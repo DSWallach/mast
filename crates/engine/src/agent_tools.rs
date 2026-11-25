@@ -3551,7 +3551,9 @@ impl AgentToolsService {
             if !description.sourced.is_empty() {
                 preview.push_str(&format!("WARNING: this script also reads {}. The pin covers only the script itself, so those files can change after you accept.\n\n", description.sourced.join(", ")));
             }
-            if !description.complete {
+            if description.first_line_cut {
+                preview.push_str("The first line is longer than the card can show, so it is cut here. The rest of the script is pinned but not shown; read the whole file (repositoryExecutable under cwdScope) before accepting.\n\n");
+            } else if !description.complete {
                 preview.push_str(&format!("Showing the first {} of {} lines. The rest is pinned but not shown here; read the whole file (repositoryExecutable under cwdScope) before accepting.\n\n", description.shown_lines, description.total_lines));
             } else {
                 preview.push_str(&format!("All {} lines:\n", description.total_lines));

@@ -6743,6 +6743,17 @@ async fn a_script_proposal_warns_about_sourced_files_and_says_when_the_script_is
     assert!(!info.contains("WARNING") && !info.contains("full text in the chat"), "{info}");
     assert!(info.chars().count() <= mast_proto::user_action_limits::MAX_REQUEST_INFO_CHARS, "{}", info.chars().count());
     assert!(shown["sha256"].is_string());
+    // The shebang fits and the next line does not: whole lines only, counted as 1 of 2.
+    executable_script(&rig, "wide.sh", &format!("#!/bin/sh\n{}\n", "x".repeat(3000)));
+    let (request_id, _) = propose_script(&rig, agent.token(), script_proposal_arguments(&rig, "wide.sh", "preview-wide", json!({}))).await;
+    let info = info_of(&request_id);
+    assert!(info.contains("Showing the first 1 of 2 lines.") && info.contains("#!/bin/sh") && !info.contains("The first line is longer"), "{info}");
+    // A script whose only line is over the budget says that line is cut, though the counts match.
+    executable_script(&rig, "one.sh", &"x".repeat(3000));
+    let (request_id, _) = propose_script(&rig, agent.token(), script_proposal_arguments(&rig, "one.sh", "preview-one", json!({}))).await;
+    let info = info_of(&request_id);
+    assert!(info.contains("The first line is longer than the card can show") && !info.contains("All 1 lines") && !info.contains("Showing the first"), "{info}");
+    assert!(info.chars().count() <= mast_proto::user_action_limits::MAX_REQUEST_INFO_CHARS, "{}", info.chars().count());
     // A script with nothing hidden gets no warning.
     executable_script(&rig, "plain.sh", PINNED_BODY);
     let (request_id, _) = propose_script(&rig, agent.token(), script_proposal_arguments(&rig, "plain.sh", "preview-plain", json!({}))).await;

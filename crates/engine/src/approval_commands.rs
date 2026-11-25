@@ -373,6 +373,8 @@ pub(crate) struct RepositoryExecutableDescription {
     pub shown_lines: usize,
     /// Whether `preview` is the whole file.
     pub complete: bool,
+    /// The first line alone is over the budget, so `preview` stops inside it.
+    pub first_line_cut: bool,
     /// The start of the file, whole lines, with invisible characters spelled out.
     pub preview: String,
     /// Files the script reads with `source` or `.`; the digest does not cover them.
@@ -402,10 +404,15 @@ pub(crate) fn describe_repository_executable(scope: &str, relative: &str) -> Opt
     let mut preview = String::new();
     let mut shown_lines = 0;
     let mut complete = true;
+    let mut first_line_cut = false;
     for line in text.lines() {
         let line = visible_text(line);
         if preview.chars().count() + line.chars().count() + 1 > PREVIEW_CHAR_BUDGET {
-            if shown_lines == 0 { preview = line.chars().take(PREVIEW_CHAR_BUDGET).collect(); }
+            if shown_lines == 0 {
+                preview = cut_before_partial_escape(&line, PREVIEW_CHAR_BUDGET);
+                shown_lines = 1;
+                first_line_cut = true;
+            }
             complete = false;
             break;
         }
@@ -413,7 +420,17 @@ pub(crate) fn describe_repository_executable(scope: &str, relative: &str) -> Opt
         preview.push('\n');
         shown_lines += 1;
     }
-    Some(RepositoryExecutableDescription { sha256, size: bytes.len(), total_lines, shown_lines, complete, preview, sourced: sourced_files(&text) })
+    Some(RepositoryExecutableDescription { sha256, size: bytes.len(), total_lines, shown_lines, complete, first_line_cut, preview, sourced: sourced_files(&text) })
+}
+
+/// The first `max` characters of already-escaped `line`, ending before a `\u{..}` escape the cut
+/// would split, so a hidden character is never shown half spelled out.
+fn cut_before_partial_escape(line: &str, max: usize) -> String {
+    let mut cut: String = line.chars().take(max).collect();
+    if let Some(start) = cut.rfind("\\u{") {
+        if !cut[start..].contains('}') { cut.truncate(start); }
+    }
+    cut
 }
 
 /// `text` with control, zero-width and bidirectional characters written as `\u{..}`, so the card
@@ -1560,8 +1577,13 @@ mod tests {
         assert!(long.shown_lines > 5 && long.shown_lines < 201 && !long.complete, "{}", long.shown_lines);
         assert!(long.preview.chars().count() <= PREVIEW_CHAR_BUDGET && long.preview.ends_with('\n'));
         let one_line = describe_script(&"x".repeat(PREVIEW_CHAR_BUDGET * 3));
-        assert_eq!((one_line.total_lines, one_line.shown_lines, one_line.complete), (1, 0, false), "a cut inside one line is never called complete");
+        assert_eq!((one_line.total_lines, one_line.shown_lines, one_line.complete, one_line.first_line_cut), (1, 1, false, true), "a cut inside one line is never called complete");
         assert_eq!(one_line.preview.chars().count(), PREVIEW_CHAR_BUDGET);
+        // The cut never leaves half of a spelled-out escape: the control character sits across it.
+        let split = describe_script(&format!("{}\x1btail\n", "x".repeat(PREVIEW_CHAR_BUDGET - 3)));
+        assert!(split.first_line_cut && split.preview == "x".repeat(PREVIEW_CHAR_BUDGET - 3), "{:?}", &split.preview[PREVIEW_CHAR_BUDGET - 8..]);
+        let whole = describe_script(&format!("{}\x1btail\n", "x".repeat(PREVIEW_CHAR_BUDGET - 6)));
+        assert!(whole.preview.ends_with("\\u{1b}") && whole.first_line_cut, "{:?}", &whole.preview[PREVIEW_CHAR_BUDGET - 12..]);
     }
 
     #[cfg(unix)]
