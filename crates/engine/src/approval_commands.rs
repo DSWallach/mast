@@ -427,8 +427,11 @@ pub(crate) fn describe_repository_executable(scope: &str, relative: &str) -> Opt
 /// would split, so a hidden character is never shown half spelled out.
 fn cut_before_partial_escape(line: &str, max: usize) -> String {
     let mut cut: String = line.chars().take(max).collect();
-    if let Some(start) = cut.rfind("\\u{") {
-        if !cut[start..].contains('}') { cut.truncate(start); }
+    // An escape holds the only backslash it can end on, so a cut inside one leaves the last
+    // backslash followed by nothing, `u`, or `u{` and some digits.
+    if let Some(start) = cut.rfind('\\') {
+        let tail = &cut[start..];
+        if tail == "\\" || tail == "\\u" || (tail.starts_with("\\u{") && !tail.contains('}')) { cut.truncate(start); }
     }
     cut
 }
@@ -1580,8 +1583,12 @@ mod tests {
         assert_eq!((one_line.total_lines, one_line.shown_lines, one_line.complete, one_line.first_line_cut), (1, 1, false, true), "a cut inside one line is never called complete");
         assert_eq!(one_line.preview.chars().count(), PREVIEW_CHAR_BUDGET);
         // The cut never leaves half of a spelled-out escape: the control character sits across it.
-        let split = describe_script(&format!("{}\x1btail\n", "x".repeat(PREVIEW_CHAR_BUDGET - 3)));
-        assert!(split.first_line_cut && split.preview == "x".repeat(PREVIEW_CHAR_BUDGET - 3), "{:?}", &split.preview[PREVIEW_CHAR_BUDGET - 8..]);
+        // The escape is `\u{1b}`, six characters; the cut falls after its `\`, `u`, `{`, `1` and `b`.
+        for (after, kept) in [("backslash", 1), ("u", 2), ("brace", 3), ("first digit", 4), ("second digit", 5)] {
+            let filler = PREVIEW_CHAR_BUDGET - kept;
+            let split = describe_script(&format!("{}\x1btail\n", "x".repeat(filler)));
+            assert!(split.first_line_cut && split.preview == "x".repeat(filler), "cut after the {after}: {:?}", &split.preview[filler - 4..]);
+        }
         let whole = describe_script(&format!("{}\x1btail\n", "x".repeat(PREVIEW_CHAR_BUDGET - 6)));
         assert!(whole.preview.ends_with("\\u{1b}") && whole.first_line_cut, "{:?}", &whole.preview[PREVIEW_CHAR_BUDGET - 12..]);
     }
