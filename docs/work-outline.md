@@ -62,7 +62,12 @@ version for Accept to appear.
 A rule may pin a **repository executable**, a relative path such as
 `scripts/<name>.sh` inside a checkout. The Space's host device fingerprints the
 file when you save the rule, and a proposal from an agent shows the same
-digest, size and first lines for you to review. Saving again in the editor
+digest, size and as many whole lines as fit in the card (about 2,000 characters,
+with invisible and bidirectional characters spelled out); a longer script says
+how many lines are shown, and the rest is pinned but unseen until you open the
+file. The pin covers only the script: if it reads other files with `source` or
+`.`, the card names them in a warning, because they can change after you accept.
+Saving again in the editor
 fingerprints the current contents. If the file's contents change, the rule
 stops matching until you save it again. Files over 1 MiB are never pinned. A
 device that does not host the Space cannot fingerprint, so it rejects a save

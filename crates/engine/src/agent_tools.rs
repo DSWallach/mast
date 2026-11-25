@@ -3547,7 +3547,17 @@ impl AgentToolsService {
             };
             rule["repositoryExecutable"] = json!(path);
             rule["sha256"] = json!(description.sha256);
-            preview = format!("Pinned contents: sha256 {}, {} bytes. Accepting fails if the file changes first. First lines:\n{}\n\n", description.sha256, description.size, description.head);
+            preview = format!("Pinned contents: sha256 {}, {} bytes. Accepting fails if the file changes first.\n\n", description.sha256, description.size);
+            if !description.sourced.is_empty() {
+                preview.push_str(&format!("WARNING: this script also reads {}. The pin covers only the script itself, so those files can change after you accept.\n\n", description.sourced.join(", ")));
+            }
+            if !description.complete {
+                preview.push_str(&format!("Showing the first {} of {} lines. The rest is pinned but not shown here; read the whole file (repositoryExecutable under cwdScope) before accepting.\n\n", description.shown_lines, description.total_lines));
+            } else {
+                preview.push_str(&format!("All {} lines:\n", description.total_lines));
+            }
+            preview.push_str(&description.preview);
+            preview.push_str("\n\n");
         }
         let rationale = arguments.get("rationale").and_then(Value::as_str).unwrap_or("");
         let detail = format!("Review this proposed rule. Accept rule enables it; agents cannot enable rules.\n\n{}\n\n{preview}{}", serde_json::to_string_pretty(&rule).unwrap_or_default(), rationale);

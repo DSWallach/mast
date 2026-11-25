@@ -369,10 +369,22 @@ pub(crate) fn fingerprint_repository_executable(scope: &str, relative: &str) -> 
 pub(crate) struct RepositoryExecutableDescription {
     pub sha256: String,
     pub size: usize,
-    pub head: String,
+    pub total_lines: usize,
+    pub shown_lines: usize,
+    /// Whether `preview` is the whole file.
+    pub complete: bool,
+    /// The start of the file, whole lines, with invisible characters spelled out.
+    pub preview: String,
+    /// Files the script reads with `source` or `.`; the digest does not cover them.
+    pub sourced: Vec<String>,
 }
 
-/// The digest, size and first lines of a checkout executable, for the
+/// The most script text a proposal card shows. The card holds 4,000 characters, shared with the
+/// rule and the agent's note, so a longer script is cut at a line and says so.
+const PREVIEW_CHAR_BUDGET: usize = 2_000;
+const MAX_SOURCED_LISTED: usize = 8;
+
+/// The digest, size and start of a checkout executable, for the
 /// proposal a user reviews.
 pub(crate) fn describe_repository_executable(scope: &str, relative: &str) -> Option<RepositoryExecutableDescription> {
     if !mast_proto::work_outline::repository_executable_path(relative) { return None; }
@@ -385,8 +397,54 @@ pub(crate) fn describe_repository_executable(scope: &str, relative: &str) -> Opt
         if std::fs::metadata(&path).ok()?.permissions().mode() & 0o111 == 0 { return None; }
     }
     let (sha256, bytes) = read_executable_digest(&path)?;
-    let head = String::from_utf8_lossy(&bytes).lines().take(5).map(|line| line.chars().take(120).collect::<String>()).collect::<Vec<_>>().join("\n");
-    Some(RepositoryExecutableDescription { sha256, size: bytes.len(), head })
+    let text = String::from_utf8_lossy(&bytes);
+    let total_lines = text.lines().count();
+    let mut preview = String::new();
+    let mut shown_lines = 0;
+    let mut complete = true;
+    for line in text.lines() {
+        let line = visible_text(line);
+        if preview.chars().count() + line.chars().count() + 1 > PREVIEW_CHAR_BUDGET {
+            if shown_lines == 0 { preview = line.chars().take(PREVIEW_CHAR_BUDGET).collect(); }
+            complete = false;
+            break;
+        }
+        preview.push_str(&line);
+        preview.push('\n');
+        shown_lines += 1;
+    }
+    Some(RepositoryExecutableDescription { sha256, size: bytes.len(), total_lines, shown_lines, complete, preview, sourced: sourced_files(&text) })
+}
+
+/// `text` with control, zero-width and bidirectional characters written as `\u{..}`, so the card
+/// cannot show a script that reads differently from what it contains.
+fn visible_text(text: &str) -> String {
+    text.chars().fold(String::with_capacity(text.len()), |mut out, ch| {
+        let hidden = (ch.is_control() && ch != '\t')
+            || matches!(ch, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{feff}');
+        if hidden { out.push_str(&format!("\\u{{{:x}}}", ch as u32)); } else { out.push(ch); }
+        out
+    })
+}
+
+/// The arguments of `source`/`.` commands, at the start of a line or after `;`, `&&`, `||`, `|`,
+/// `(`, `{`, `then` or `do`. A heuristic for a warning, not a parser: it can miss
+/// `eval "$(cat x)"` or a second script run with `sh other.sh`.
+fn sourced_files(text: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for line in text.lines() {
+        for command in line.split(|ch: char| matches!(ch, ';' | '&' | '|' | '(' | '{')) {
+            let mut words = command.split_whitespace().peekable();
+            while matches!(words.peek(), Some(&("then" | "do" | "else" | "!"))) { words.next(); }
+            if matches!(words.next(), Some("source" | ".")) {
+                if let Some(file) = words.next() {
+                    let file = visible_text(file.trim_matches(|ch: char| matches!(ch, '"' | '\'')));
+                    if !found.contains(&file) && found.len() < MAX_SOURCED_LISTED { found.push(file); }
+                }
+            }
+        }
+    }
+    found
 }
 
 // Resolve the nearest existing ancestor as well as checking the lexical path:
@@ -1479,6 +1537,47 @@ mod tests {
         std::fs::set_permissions(&big, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(fingerprint_repository_executable(root.path().to_str().unwrap(), "scripts/big.sh").is_none());
         assert!(fingerprint_repository_executable(root.path().to_str().unwrap(), "scripts/run.sh").is_some());
+    }
+
+    #[cfg(unix)]
+    fn describe_script(body: &str) -> RepositoryExecutableDescription {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("run.sh");
+        std::fs::write(&path, body).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        describe_repository_executable(root.path().to_str().unwrap(), "run.sh").unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_proposal_preview_shows_every_line_that_fits_and_counts_the_rest() {
+        let short = describe_script("#!/bin/sh\n\n# six\n# lines\n# of\nexit 0\n");
+        assert_eq!((short.total_lines, short.shown_lines, short.complete), (6, 6, true), "the old 5-line cut is gone");
+        assert!(short.preview.ends_with("exit 0\n"), "{}", short.preview);
+        let long = describe_script(&format!("#!/bin/sh\n{}", "echo 0123456789012345678901234567890123456789\n".repeat(200)));
+        assert_eq!(long.total_lines, 201);
+        assert!(long.shown_lines > 5 && long.shown_lines < 201 && !long.complete, "{}", long.shown_lines);
+        assert!(long.preview.chars().count() <= PREVIEW_CHAR_BUDGET && long.preview.ends_with('\n'));
+        let one_line = describe_script(&"x".repeat(PREVIEW_CHAR_BUDGET * 3));
+        assert_eq!((one_line.total_lines, one_line.shown_lines, one_line.complete), (1, 0, false), "a cut inside one line is never called complete");
+        assert_eq!(one_line.preview.chars().count(), PREVIEW_CHAR_BUDGET);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_proposal_preview_spells_out_characters_that_hide_text() {
+        let shown = describe_script("#!/bin/sh\necho ok\u{202e}evil\u{200b} \u{1b}[2K\rrm\n");
+        assert!(!shown.preview.chars().any(|ch| ch == '\u{202e}' || ch == '\u{200b}' || ch == '\u{1b}' || ch == '\r'), "{:?}", shown.preview);
+        assert!(shown.preview.contains("\\u{202e}") && shown.preview.contains("\\u{1b}") && shown.preview.contains("\\u{d}"), "{}", shown.preview);
+    }
+
+    #[test]
+    fn sourced_files_are_listed_for_the_warning() {
+        let text = "#!/bin/sh\nsource ./lib.sh\n. \"$HOME/env.sh\"\nif true; then . ./a.sh; fi\nx && source 'b.sh'\nsource_not() { :; }\necho . notsourced\n# . commented.sh\n";
+        assert_eq!(sourced_files(text), ["./lib.sh", "$HOME/env.sh", "./a.sh", "b.sh"]);
+        assert!(sourced_files("#!/bin/sh\nexit 0\n").is_empty());
+        assert!(sourced_files("source\n.\n").is_empty());
     }
 
     #[cfg(unix)]

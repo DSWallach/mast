@@ -6722,6 +6722,36 @@ async fn an_agent_supplied_digest_is_ignored_and_the_proposal_pins_the_real_file
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
+async fn a_script_proposal_warns_about_sourced_files_and_says_when_the_script_is_cut() {
+    let rig = rig().await;
+    let agent = proposing_agent(&rig, "preview-card").await;
+    let info_of = |request_id: &str| snapshot(&rig).user_action_requests.into_iter().find(|request| request.id == request_id).unwrap().info.unwrap();
+    // A short script is shown whole, past the old five lines, and warns about what it sources.
+    let short = format!("#!/bin/sh\n. ./lib/env.sh\n{}exit 0\n", "# note\n".repeat(7));
+    executable_script(&rig, "short.sh", &short);
+    let (request_id, shown) = propose_script(&rig, agent.token(), script_proposal_arguments(&rig, "short.sh", "preview-short", json!({"rationale": "RATIONALE"}))).await;
+    let info = info_of(&request_id);
+    assert!(info.contains("WARNING: this script also reads ./lib/env.sh"), "{info}");
+    assert!(info.contains("All 10 lines:\n") && info.contains("exit 0"), "{info}");
+    assert!(info.find("WARNING").unwrap() < info.find("exit 0").unwrap() && info.ends_with("RATIONALE"), "{info}");
+    assert_eq!(shown["sha256"], crate_digest(&Path::new(&rig.space_path).join("scripts/short.sh")), "the pin still comes from the file");
+    // A long script says how much is shown and stays under the card's limit with its pin intact.
+    executable_script(&rig, "long.sh", &format!("#!/bin/sh\n{}exit 0\n", "echo 0123456789012345678901234567890123456789\n".repeat(300)));
+    let (request_id, shown) = propose_script(&rig, agent.token(), script_proposal_arguments(&rig, "long.sh", "preview-long", json!({}))).await;
+    let info = info_of(&request_id);
+    assert!(info.contains("Showing the first ") && info.contains(" of 302 lines") && !info.contains("All 302 lines"), "{info}");
+    assert!(!info.contains("WARNING") && !info.contains("full text in the chat"), "{info}");
+    assert!(info.chars().count() <= mast_proto::user_action_limits::MAX_REQUEST_INFO_CHARS, "{}", info.chars().count());
+    assert!(shown["sha256"].is_string());
+    // A script with nothing hidden gets no warning.
+    executable_script(&rig, "plain.sh", PINNED_BODY);
+    let (request_id, _) = propose_script(&rig, agent.token(), script_proposal_arguments(&rig, "plain.sh", "preview-plain", json!({}))).await;
+    assert!(!info_of(&request_id).contains("WARNING"));
+    rig.core.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
 async fn accept_binds_the_shown_digest_and_a_refusal_keeps_the_request_open_and_retryable() {
     let rig = rig_for(true).await;
     let agent = proposing_agent(&rig, "accept-binds").await;
