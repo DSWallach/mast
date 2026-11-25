@@ -655,7 +655,7 @@ impl WorkItemDetails {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let effective = snapshot.effective_instructions(&item.id);
+        let effective = snapshot.budgeted_instructions(&item.id);
         let open = self.effective_open;
         let mut section = crate::components::outline_section("work-item-effective", theme)
             .child(
@@ -706,7 +706,7 @@ impl WorkItemDetails {
                             )
                             .child(
                                 crate::components::outline_effective_source(ix, entry.scope_title.clone(), theme)
-                                    .when(!local, |el| {
+                                    .when(!local && entry.instruction_id != mast_proto::MANAGER_ROLE_INSTRUCTION_ID, |el| {
                                         el.on_click(cx.listener(move |_, _, _, cx| {
                                             cx.emit(DetailsEvent::OpenItem {
                                                 space_id: space_id.clone(),

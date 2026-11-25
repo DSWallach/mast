@@ -471,7 +471,13 @@ impl RegistryDoc {
         };
         let mut checked: BTreeSet<Vec<&str>> = BTreeSet::new();
         for id in &affected {
+            // A Manager's revisions carry the built-in role text, so its
+            // item is checked with that text counted.
+            let manager = self.standing_role(mast_proto::StandingRoleKind::Manager, id);
             let mut key = Vec::new();
+            if manager.is_some() {
+                key.push("\u{0}manager");
+            }
             let mut seen = BTreeSet::new();
             let mut cursor = by_id.get(id.as_str()).copied();
             while let Some(item) = cursor {
@@ -492,7 +498,11 @@ impl RegistryDoc {
             if !checked.insert(key) {
                 continue;
             }
-            let effective = resolve_effective_instructions(id, |x| by_id.get(x).copied(), &live);
+            let mut effective =
+                resolve_effective_instructions(id, |x| by_id.get(x).copied(), &live);
+            if manager.is_some() {
+                effective = effective.with_manager_role(manager.as_ref());
+            }
             if let Some(error) = effective.budget_error {
                 let target = if id == ROOT_PROBE {
                     SPACE_ROOT_SCOPE_TITLE.to_owned()

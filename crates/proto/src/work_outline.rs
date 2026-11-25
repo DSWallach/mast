@@ -1640,6 +1640,18 @@ impl WorkOutlineSnapshot {
         resolve_effective_instructions_in(work_item_id, &self.items, &self.instructions)
     }
 
+    /// [`Self::effective_instructions`] as the item's budget is judged: a
+    /// project with a Manager record also carries the built-in Manager role,
+    /// which its Manager's revisions include. For display and budget checks
+    /// only; revisions and drift hashes stack the role themselves.
+    pub fn budgeted_instructions(&self, work_item_id: &str) -> EffectiveInstructions {
+        let effective = self.effective_instructions(work_item_id);
+        match self.standing_role(crate::StandingRoleKind::Manager, work_item_id) {
+            Some(role) => effective.with_manager_role(Some(role)),
+            None => effective,
+        }
+    }
+
     pub fn chat_instruction_state(&self, chat_id: &str) -> Option<&ChatInstructionState> {
         self.chat_instruction_states
             .iter()
