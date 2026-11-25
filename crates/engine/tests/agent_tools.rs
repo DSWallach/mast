@@ -6731,7 +6731,8 @@ async fn a_script_proposal_warns_about_sourced_files_and_says_when_the_script_is
     executable_script(&rig, "short.sh", &short);
     let (request_id, shown) = propose_script(&rig, agent.token(), script_proposal_arguments(&rig, "short.sh", "preview-short", json!({"rationale": "RATIONALE"}))).await;
     let info = info_of(&request_id);
-    assert!(info.contains("WARNING: this script also reads ./lib/env.sh"), "{info}");
+    assert!(info.contains("WARNING: this script sources ./lib/env.sh."), "{info}");
+    assert!(info.contains("Only this script file is pinned"), "{info}");
     assert!(info.contains("All 10 lines:\n") && info.contains("exit 0"), "{info}");
     assert!(info.find("WARNING").unwrap() < info.find("exit 0").unwrap() && info.ends_with("RATIONALE"), "{info}");
     assert_eq!(shown["sha256"], crate_digest(&Path::new(&rig.space_path).join("scripts/short.sh")), "the pin still comes from the file");
@@ -6754,10 +6755,26 @@ async fn a_script_proposal_warns_about_sourced_files_and_says_when_the_script_is
     let info = info_of(&request_id);
     assert!(info.contains("The first line is longer than the card can show") && !info.contains("All 1 lines") && !info.contains("Showing the first"), "{info}");
     assert!(info.chars().count() <= mast_proto::user_action_limits::MAX_REQUEST_INFO_CHARS, "{}", info.chars().count());
-    // A script with nothing hidden gets no warning.
+    // A script with nothing hidden gets no warning, but still says what the pin covers.
     executable_script(&rig, "plain.sh", PINNED_BODY);
     let (request_id, _) = propose_script(&rig, agent.token(), script_proposal_arguments(&rig, "plain.sh", "preview-plain", json!({}))).await;
-    assert!(!info_of(&request_id).contains("WARNING"));
+    let info = info_of(&request_id);
+    assert!(!info.contains("WARNING") && info.contains("Only this script file is pinned"), "{info}");
+    // Every long field at once: twelve sourced files, a long script, a long regex and a huge note.
+    // The card stays under its limit, shows the rule whole, lists eight names with a count of the
+    // rest and marks the cut note and the cut script.
+    let many = (0..12).map(|n| format!(". ./lib/{n}.sh\n")).collect::<String>();
+    executable_script(&rig, "many.sh", &format!("#!/bin/sh\n{many}{}exit 0\n", "echo 0123456789012345678901234567890123456789\n".repeat(300)));
+    let regex = format!("^scripts/many\\.sh {}$", "a".repeat(400));
+    let (request_id, shown) = propose_script(&rig, agent.token(), script_proposal_arguments(&rig, "many.sh", "preview-many", json!({"commandRegex": regex, "rationale": "note ".repeat(2000)}))).await;
+    let info = info_of(&request_id);
+    assert!(info.chars().count() <= mast_proto::user_action_limits::MAX_REQUEST_INFO_CHARS, "{}", info.chars().count());
+    assert_eq!(shown["commandRegex"], regex.as_str(), "the rule is shown whole");
+    assert!(info.contains("./lib/7.sh, and 4 more.") && !info.contains("./lib/8.sh"), "{info}");
+    assert!(info.contains("(note cut at 400 characters)") && info.contains("Showing the first ") && !info.contains("full text in the chat"), "{info}");
+    // A rule too long to show is refused instead of cut.
+    let too_wide = format!("^scripts/many\\.sh {}$", "a".repeat(1500));
+    assert!(tool(&rig, agent.token(), "propose_approval_rule", script_proposal_arguments(&rig, "many.sh", "preview-too-wide", json!({"commandRegex": too_wide}))).await.is_err());
     rig.core.shutdown().await;
 }
 

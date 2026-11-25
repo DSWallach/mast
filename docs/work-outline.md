@@ -62,11 +62,24 @@ version for Accept to appear.
 A rule may pin a **repository executable**, a relative path such as
 `scripts/<name>.sh` inside a checkout. The Space's host device fingerprints the
 file when you save the rule, and a proposal from an agent shows the same
-digest, size and as many whole lines as fit in the card (about 2,000 characters,
-with invisible and bidirectional characters spelled out); a longer script says
-how many lines are shown, and the rest is pinned but unseen until you open the
-file. The pin covers only the script: if it reads other files with `source` or
-`.`, the card names them in a warning, because they can change after you accept.
+digest, size and as many whole lines as fit in the card. The card holds 4,000
+characters in all, and nothing the user relies on is cut silently: the rule is
+shown whole or the proposal is refused (a rule over 1,200 characters displayed),
+the agent's note is capped at 400 characters and says when it was cut, and the
+script preview gets the room left (at most about 2,000 characters) and says how
+many lines are shown, or that the first line itself is cut. The rest is pinned
+but unseen until you open the file. Invisible and direction-changing characters
+(controls, soft hyphen, bidirectional and tag characters, variation selectors,
+fillers and line separators) are spelled out as `\u{..}` in the script and as
+JSON `\uXXXX` in the rule, which still parses to the same value.
+
+The pin covers only the script file. Every script card says so: anything the
+script sources, runs or reads can change after you accept. The card also lists
+files the script reads with `source` or `.` (eight names of 60 characters at
+most, then "and N more"). That scan is a best-effort heuristic. It misses
+`eval "$(cat x)"`, running another script with `sh other.sh`, and `elif`
+conditions, so no warning is not proof that the script reads nothing else.
+
 Saving again in the editor
 fingerprints the current contents. If the file's contents change, the rule
 stops matching until you save it again. Files over 1 MiB are never pinned. A

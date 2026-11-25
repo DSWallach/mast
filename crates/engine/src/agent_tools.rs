@@ -3540,29 +3540,18 @@ impl AgentToolsService {
             }
         }
         let mut rule = json!({"label": label, "harness": harness, "argvPrefix": prefix, "commandRegex": regex, "cwdScope": cwd});
-        let mut preview = String::new();
+        let mut description = None;
         if let Some(path) = script {
-            let Some(description) = crate::approval_commands::describe_repository_executable(cwd.unwrap_or_default(), path) else {
+            let Some(found) = crate::approval_commands::describe_repository_executable(cwd.unwrap_or_default(), path) else {
                 return Err(AgentToolError::invalid("repositoryExecutable must be an executable file inside cwdScope, at most 1 MiB"));
             };
             rule["repositoryExecutable"] = json!(path);
-            rule["sha256"] = json!(description.sha256);
-            preview = format!("Pinned contents: sha256 {}, {} bytes. Accepting fails if the file changes first.\n\n", description.sha256, description.size);
-            if !description.sourced.is_empty() {
-                preview.push_str(&format!("WARNING: this script also reads {}. The pin covers only the script itself, so those files can change after you accept.\n\n", description.sourced.join(", ")));
-            }
-            if description.first_line_cut {
-                preview.push_str("The first line is longer than the card can show, so it is cut here. The rest of the script is pinned but not shown; read the whole file (repositoryExecutable under cwdScope) before accepting.\n\n");
-            } else if !description.complete {
-                preview.push_str(&format!("Showing the first {} of {} lines. The rest is pinned but not shown here; read the whole file (repositoryExecutable under cwdScope) before accepting.\n\n", description.shown_lines, description.total_lines));
-            } else {
-                preview.push_str(&format!("All {} lines:\n", description.total_lines));
-            }
-            preview.push_str(&description.preview);
-            preview.push_str("\n\n");
+            rule["sha256"] = json!(found.sha256);
+            description = Some(found);
         }
         let rationale = arguments.get("rationale").and_then(Value::as_str).unwrap_or("");
-        let detail = format!("Review this proposed rule. Accept rule enables it; agents cannot enable rules.\n\n{}\n\n{preview}{}", serde_json::to_string_pretty(&rule).unwrap_or_default(), rationale);
+        let detail = crate::approval_commands::proposal_detail(&rule, description.as_ref(), rationale, mast_proto::user_action_limits::MAX_REQUEST_INFO_CHARS)
+            .map_err(AgentToolError::invalid)?;
         // The marker is the request's `dedupeKey`, keyed by the proposing chat and the rule's
         // identity (not its digest): the same chat proposing the same rule again after the script
         // changed updates its one open card, and another chat's proposal is its own visible card.
