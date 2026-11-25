@@ -963,7 +963,11 @@ impl ChatDocHandle {
         if self.doc.read_entries()?.iter().any(|entry| entry.id == message_id) {
             return Ok(());
         }
-        self.doc.push_message(&SessionMessageEntry {
+        self.doc.push_message(&self.system_notice_entry(message_id, text, created_at))
+    }
+
+    fn system_notice_entry(&self, message_id: &str, text: &str, created_at: i64) -> SessionMessageEntry {
+        SessionMessageEntry {
             id: message_id.to_owned(),
             role: MessageRole::System,
             parts: vec![MessagePart::Text { id: "t0".into(), text: text.to_owned() }],
@@ -971,7 +975,7 @@ impl ChatDocHandle {
             device_id: self.device_id.clone(),
             status: Some(MessageStatus::Complete),
             continuation_of: None,
-        })
+        }
     }
 
     /// Recovery sweep: stamp this device's abandoned `streaming` entries `aborted`, appending
@@ -5092,6 +5096,17 @@ impl DocHost {
     /// to the head of the queue behind a review gate with a visible notice:
     /// whether the agent saw it cannot be known, so the user decides.
     fn recover_interrupted_deliveries(&self, handle: &ChatDocHandle) {
+        // A claim that cannot be read back can never be restored or settled.
+        match handle.doc.discard_unreadable_delivery_claims() {
+            Ok(ids) => {
+                for id in ids {
+                    tracing::warn!(chat = %handle.chat_id, message = %id, "discarded a queue delivery claim that could not be read");
+                }
+            }
+            Err(error) => {
+                tracing::warn!(chat = %handle.chat_id, %error, "discarding unreadable queue delivery claims failed");
+            }
+        }
         let claims = match handle.doc.delivery_claims() {
             Ok(claims) if !claims.is_empty() => claims,
             Ok(_) => return,
@@ -5142,25 +5157,23 @@ impl DocHost {
                 handle.doc.clear_delivery_claim(id).map(|_| false)
             } else {
                 let gate = self.steer_recovery_gate(&claim.item, steer_recovery_lease(&new_id()));
-                handle.doc.restore_interrupted_delivery(id, &gate)
+                // One notice per interruption: the same row can be
+                // interrupted again after the user reviews and resends it.
+                // It commits with the restore, so a crash cannot leave a
+                // restored row without it.
+                let notice_id = mast_proto::derive_id(
+                    &format!("{id}:{}", claim.claimed_at_ms),
+                    "interrupted-delivery-recovered",
+                );
+                let notice = handle.system_notice_entry(
+                    &notice_id,
+                    "[Mast system message: A queued message was interrupted while sending. It is back in the queue and needs review before it is sent; the agent may not have received it.]",
+                    now,
+                );
+                handle.doc.restore_interrupted_delivery(id, &gate, &notice)
             };
             match result {
-                Ok(true) => {
-                    // One notice per interruption: the same row can be
-                    // interrupted again after the user reviews and resends it.
-                    let notice_id = mast_proto::derive_id(
-                        &format!("{id}:{}", claim.claimed_at_ms),
-                        "interrupted-delivery-recovered",
-                    );
-                    if let Err(error) = handle.write_system_notice(
-                        &notice_id,
-                        "[Mast system message: A queued message was interrupted while sending. It is back in the queue and needs review before it is sent; the agent may not have received it.]",
-                        now,
-                    ) {
-                        tracing::warn!(chat = %handle.chat_id, message = %id, %error, "writing the interrupted delivery notice failed");
-                    }
-                    restored = true;
-                }
+                Ok(true) => restored = true,
                 Ok(false) => {}
                 Err(error) => {
                     tracing::warn!(chat = %handle.chat_id, message = %id, %error, "recovering an interrupted queue delivery failed");

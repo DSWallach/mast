@@ -10379,7 +10379,7 @@ fn wake_text_of(rig: &Rig, chat: &str, id: &str) -> Option<String> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_running_command_marks_the_chat_waiting_until_it_exits_and_its_wake_still_arrives() {
+async fn a_running_command_marks_the_chat_waiting_until_its_exit_wake_is_delivered() {
     let rig = rig().await;
     configure_command_chat(&rig, CHAT, command_config(true, false, SandboxLevel::WorkspaceWrite));
     let lease = rig.core.sessions.agent_tokens().mint(CHAT, "run-wait", SPACE, &rig.core.device_id);

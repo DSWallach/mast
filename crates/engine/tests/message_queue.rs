@@ -417,12 +417,20 @@ async fn restart_restores_the_queue_frozen_until_an_explicit_send() {
     );
     assert_eq!(queue_texts(&after), vec!["after restart"]);
 
+    // The restart may also be reviving the interrupted opening turn, so an
+    // explicit send can lose that race and put the row back; the user simply
+    // sends again.
+    let mut attempts = Vec::new();
+    for _ in 0..50 {
+        if after_prompts.lock().unwrap().iter().any(|p| p == "after restart") {
+            break;
+        }
+        attempts.push(format!("{:?}", after.doc_host.send_queued_now(CHAT, &queued_id).await));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     assert!(
-        after
-            .doc_host
-            .send_queued_now(CHAT, &queued_id)
-            .await
-            .expect("explicit send succeeds")
+        after_prompts.lock().unwrap().iter().any(|p| p == "after restart"),
+        "the explicit send never thawed the recovered queue; sends: {attempts:?}"
     );
     after_harness.wait_for_prompt("after restart").await;
 
@@ -2037,6 +2045,30 @@ async fn system_rows_do_not_get_a_delivery_claim() {
     assert!(handle.doc().delivery_claims().unwrap().is_empty());
     core.shutdown().await;
     crash_after_take(&core, false);
+    let _ = harness.finish.send(());
+}
+
+/// A claim whose row cannot be read back would sit in the document forever;
+/// the next drain clears it and leaves the readable claims to recovery.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_claim_that_cannot_be_read_is_cleared_by_the_next_drain() {
+    use loro::ToJson;
+    let (core, harness, _prompts) = setup(SteeringMode::TurnBoundary).await;
+    let handle = core.doc_host.open(CHAT).unwrap();
+    {
+        let _quiet = handle.test_queue_drain_guard().await;
+        let claims = handle.doc().doc().get_map("queueDeliveryClaims");
+        let broken = claims.insert_container("broken", loro::LoroMap::new()).unwrap();
+        broken.insert("id", "broken").unwrap();
+        broken.insert("text", "   ").unwrap();
+        handle.doc().doc().commit();
+        assert!(handle.doc().delivery_claims().unwrap().is_empty(), "the unreadable claim is not listed");
+    }
+    core.doc_host.drain_queue(&handle).await;
+    let left = handle.doc().doc().get_map("queueDeliveryClaims").get_deep_value().to_json_value();
+    assert!(left.as_object().is_none_or(|rows| rows.is_empty()), "cleared: {left}");
+    assert_eq!(recovery_notices(&core), 0);
+    core.shutdown().await;
     let _ = harness.finish.send(());
 }
 

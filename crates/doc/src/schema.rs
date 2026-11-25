@@ -401,6 +401,14 @@ impl SessionDoc {
     /// Insert a complete message entry (user/system messages, command-side inserts).
     /// Streaming assistant entries go through [`SegmentWriter`].
     pub fn push_message(&self, entry: &SessionMessageEntry) -> Result<(), DocError> {
+        self.push_message_uncommitted(entry)?;
+        self.doc.commit();
+        Ok(())
+    }
+
+    /// [`Self::push_message`] without the commit, for a caller that commits
+    /// the message together with another change.
+    pub(crate) fn push_message_uncommitted(&self, entry: &SessionMessageEntry) -> Result<(), DocError> {
         let messages = self.doc.get_list("messages");
         let map = messages.push_container(LoroMap::new())?;
         write_entry_scalar_fields(&map, entry)?;
@@ -408,7 +416,6 @@ impl SessionDoc {
         for part in &entry.parts {
             push_part(&parts, part)?;
         }
-        self.doc.commit();
         Ok(())
     }
 
