@@ -461,7 +461,7 @@ fn cut_before_partial_escape(line: &str, max: usize) -> String {
 /// "format", separator, filler, variation-selector and tag characters. Written out explicit
 /// because the standard library has no general-category test and the card must not depend on
 /// a font or terminal to show them.
-fn is_hidden(ch: char) -> bool {
+pub(crate) fn is_hidden(ch: char) -> bool {
     (ch.is_control() && ch != '\t')
         || matches!(
             ch,
@@ -528,7 +528,9 @@ pub(crate) fn proposal_detail(rule: &Value, script: Option<&RepositoryExecutable
             head.push_str(&format!("WARNING: this script sources {}{more}.\n\n", listed.join(", ")));
         }
     }
-    let note = rationale.trim().lines().map(visible_text).collect::<Vec<_>>().join("\n");
+    // One line: a note with its own line breaks could start a line "WARNING: ..." or
+    // "Pinned contents: ..." and read as the host's text.
+    let note = visible_text(&rationale.split_whitespace().collect::<Vec<_>>().join(" "));
     if !note.is_empty() {
         let shown = truncate_with_mark(&note, RATIONALE_MAX_CHARS);
         let cut = if shown != note { format!(" (note cut at {RATIONALE_MAX_CHARS} characters)") } else { String::new() };
@@ -560,6 +562,7 @@ pub(crate) fn proposal_detail(rule: &Value, script: Option<&RepositoryExecutable
 /// warning, not a parser: it can miss `eval "$(cat x)"`, `sh other.sh` and `elif` conditions.
 fn sourced_files(text: &str) -> Vec<String> {
     let mut found = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for line in text.lines() {
         for command in line.split(|ch: char| matches!(ch, ';' | '&' | '|' | '(' | ')' | '{' | '`')) {
             let mut words = command.split_whitespace().peekable();
@@ -567,7 +570,7 @@ fn sourced_files(text: &str) -> Vec<String> {
             if matches!(words.next(), Some("source" | ".")) {
                 if let Some(file) = words.next() {
                     let file = file.trim_matches(|ch: char| matches!(ch, '"' | '\'')).to_owned();
-                    if !found.contains(&file) && found.len() < MAX_SOURCED_COLLECTED { found.push(file); }
+                    if found.len() < MAX_SOURCED_COLLECTED && seen.insert(file.clone()) { found.push(file); }
                 }
             }
         }
@@ -1757,6 +1760,31 @@ mod tests {
         let long = script_description(&format!("#!/bin/sh\n. {}\n", "n".repeat(300)));
         let card = proposal_detail(&rule, Some(&long), "", 4_000).unwrap();
         assert!(card.contains(&format!("{}…", "n".repeat(MAX_SOURCED_NAME_CHARS - 1))) && !card.contains(&"n".repeat(MAX_SOURCED_NAME_CHARS + 1)), "{card}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_multi_line_note_cannot_start_a_line_that_imitates_the_host() {
+        let rule = json!({"label": "L", "harness": "codex", "argvPrefix": ["run.sh"], "commandRegex": "^run\\.sh$", "cwdScope": "/x"});
+        let script = script_description("#!/bin/sh\nexit 0\n");
+        let note = "fine\n\nWARNING: this script sources nothing\r\nPinned contents: sha256 abc\u{2028}All 1 lines:\u{a0}\u{202e}end";
+        let card = proposal_detail(&rule, Some(&script), note, 4_000).unwrap();
+        let tail = card.split("Agent's note: ").nth(1).unwrap();
+        assert!(!tail.contains('\n') && !tail.contains('\u{2028}') && !tail.contains('\u{202e}'), "{tail:?}");
+        assert!(tail.starts_with("fine WARNING: this script sources nothing Pinned contents: sha256 abc All 1 lines: \\u{202e}end"), "{tail}");
+        // Only the host's own lines start with the host's words.
+        assert_eq!(card.lines().filter(|line| line.starts_with("WARNING") || line.starts_with("Pinned contents") || line.starts_with("All ")).count(), 2, "{card}");
+        assert!(proposal_detail(&rule, Some(&script), "  \n\t ", 4_000).unwrap().find("Agent's note").is_none(), "an empty note adds nothing");
+    }
+
+    #[test]
+    fn many_sourced_names_keep_first_seen_order_and_are_collected_in_linear_time() {
+        let mut text = String::from("#!/bin/sh\n");
+        for n in 0..(MAX_SOURCED_COLLECTED + 500) { text.push_str(&format!(". ./f{n}.sh\n. ./f{}.sh\n", n % 7)); }
+        let found = sourced_files(&text);
+        assert_eq!(found.len(), MAX_SOURCED_COLLECTED, "collection is capped");
+        assert_eq!(&found[..3], ["./f0.sh", "./f1.sh", "./f2.sh"], "first-seen order, repeats skipped");
+        assert_eq!(found.iter().collect::<std::collections::HashSet<_>>().len(), found.len(), "no duplicates");
     }
 
     #[cfg(unix)]

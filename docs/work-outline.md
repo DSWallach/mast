@@ -64,8 +64,11 @@ A rule may pin a **repository executable**, a relative path such as
 file when you save the rule, and a proposal from an agent shows the same
 digest, size and as many whole lines as fit in the card. The card holds 4,000
 characters in all, and nothing the user relies on is cut silently: the rule is
-shown whole or the proposal is refused (a rule over 1,200 characters displayed),
-the agent's note is capped at 400 characters and says when it was cut, and the
+shown whole or the proposal is refused (any proposal whose rule, script or not,
+displays over 1,200 characters, and any label with a hidden character, which
+would sit raw in the card's title), the agent's note is collapsed to one line so
+it cannot imitate the card's own lines, capped at 400 characters and says when
+it was cut, and the
 script preview gets the room left (at most about 2,000 characters) and says how
 many lines are shown, or that the first line itself is cut. The rest is pinned
 but unseen until you open the file. Invisible and direction-changing characters

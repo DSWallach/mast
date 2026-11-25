@@ -6774,7 +6774,20 @@ async fn a_script_proposal_warns_about_sourced_files_and_says_when_the_script_is
     assert!(info.contains("(note cut at 400 characters)") && info.contains("Showing the first ") && !info.contains("full text in the chat"), "{info}");
     // A rule too long to show is refused instead of cut.
     let too_wide = format!("^scripts/many\\.sh {}$", "a".repeat(1500));
-    assert!(tool(&rig, agent.token(), "propose_approval_rule", script_proposal_arguments(&rig, "many.sh", "preview-too-wide", json!({"commandRegex": too_wide}))).await.is_err());
+    let cards = || snapshot(&rig).user_action_requests.len();
+    let before = cards();
+    let refused = tool(&rig, agent.token(), "propose_approval_rule", script_proposal_arguments(&rig, "many.sh", "preview-too-wide", json!({"commandRegex": too_wide}))).await.unwrap_err();
+    assert!(refused.contains("too long for the approval card"), "{refused}");
+    assert_eq!(cards(), before, "a refused proposal creates no Required Action");
+    // A label that hides text would sit raw in the request title: refused before any card exists.
+    for label in ["Release\u{202e}tests", "Zero\u{200b}width", "Tag\u{e0041}", "Mark\u{61c}", "Break\u{2028}line", "Bell\u{7}"] {
+        let refused = tool(&rig, agent.token(), "propose_approval_rule", script_proposal_arguments(&rig, "many.sh", "preview-hidden-label", json!({"label": label}))).await.unwrap_err();
+        assert!(refused.contains("no invisible or direction-changing ones") || refused.contains("printable characters"), "{label:?}: {refused}");
+        assert_eq!(cards(), before, "{label:?} created a Required Action");
+    }
+    // A plain rule with a hidden label is refused the same way.
+    assert!(tool(&rig, agent.token(), "propose_approval_rule", json!({"label": "Cargo\u{202e}test", "argvPrefix": ["cargo", "test"], "idempotencyKey": "hidden-plain"})).await.is_err());
+    assert_eq!(cards(), before);
     rig.core.shutdown().await;
 }
 

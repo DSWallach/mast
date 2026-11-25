@@ -3514,7 +3514,9 @@ impl AgentToolsService {
 
     fn propose_approval_rule(&self, context: &CallContext, arguments: &Value) -> Result<Value, AgentToolError> {
         let label = arguments.get("label").and_then(Value::as_str).unwrap_or("").trim();
-        if label.is_empty() || label.chars().count() > 100 || label.chars().any(char::is_control) { return Err(AgentToolError::invalid("label must contain 1 to 100 printable characters")); }
+        if label.is_empty() || label.chars().count() > 100 || label.chars().any(char::is_control) || label.chars().any(crate::approval_commands::is_hidden) {
+            return Err(AgentToolError::invalid("label must contain 1 to 100 printable characters, with no invisible or direction-changing ones"));
+        }
         let prefix = arguments.get("argvPrefix").cloned().unwrap_or_else(|| json!([]));
         let Some(words) = prefix.as_array() else { return Err(AgentToolError::invalid("argvPrefix must be an array of strings")); };
         if words.iter().any(|word| word.as_str().is_none_or(str::is_empty)) { return Err(AgentToolError::invalid("argvPrefix must contain nonempty strings")); }
