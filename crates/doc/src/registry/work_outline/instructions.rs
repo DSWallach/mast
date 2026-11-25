@@ -469,15 +469,19 @@ impl RegistryDoc {
                 .chain(tree.descendants(item))
                 .collect(),
         };
-        let mut checked: BTreeSet<Vec<&str>> = BTreeSet::new();
+        let mut checked: BTreeSet<(Vec<&str>, usize)> = BTreeSet::new();
         for id in &affected {
             // A Manager's revisions carry the built-in role text, so its
-            // item is checked with that text counted.
+            // item is checked with that text counted. The role's length
+            // (it follows the project's worker model) is part of the key.
             let manager = self.standing_role(mast_proto::StandingRoleKind::Manager, id);
+            let role_chars = manager.as_ref().map_or(0, |role| {
+                mast_proto::stack_manager_role_entry(Vec::new(), Some(role))[0]
+                    .text
+                    .chars()
+                    .count()
+            });
             let mut key = Vec::new();
-            if manager.is_some() {
-                key.push("\u{0}manager");
-            }
             let mut seen = BTreeSet::new();
             let mut cursor = by_id.get(id.as_str()).copied();
             while let Some(item) = cursor {
@@ -495,7 +499,7 @@ impl RegistryDoc {
                     .as_deref()
                     .and_then(|p| by_id.get(p).copied());
             }
-            if !checked.insert(key) {
+            if !checked.insert((key, role_chars)) {
                 continue;
             }
             let mut effective =

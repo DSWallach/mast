@@ -1523,6 +1523,12 @@ fn a_managers_revision_stacks_the_role_ahead_of_the_projects_instructions() {
     assert!(state(&snap(&doc), "mgr").drift);
 }
 
+fn default_role_chars() -> usize {
+    mast_proto::manager_role_instructions(&mast_proto::default_manager_worker_model())
+        .chars()
+        .count()
+}
+
 fn adopt_manager(doc: &mut RegistryDoc, scope: &str) {
     doc.upsert_chat(&space_chat("mgr", Some(SPACE))).unwrap();
     assign(doc, "as-mgr", "mgr", scope);
@@ -1540,9 +1546,14 @@ fn the_edit_time_budget_counts_the_manager_role_text() {
         instruct(&mut doc, &format!("fill-{i}"), Some(&a), &"x".repeat(1_000));
         instruct(&mut doc, &format!("plain-{i}"), Some(&plain), &"x".repeat(1_000));
     }
-    // 7,400 instruction characters fit alone but not beside the role text.
-    instruct(&mut doc, "plain-more", Some(&plain), &"y".repeat(400));
-    let error = try_instruct(&mut doc, "mgr-more", Some(&a), &"y".repeat(400)).unwrap_err();
+    // The extra text fits alone (7,000 + extra <= 9,000) but one character
+    // too many beside the role text.
+    let role = default_role_chars();
+    let extra = limits::MAX_EFFECTIVE_INSTRUCTION_CHARS - 7_000 - role + 1;
+    let small = 9_000 - 7_000 - role;
+    assert!(small > 0 && extra > 0);
+    instruct(&mut doc, "plain-more", Some(&plain), &"y".repeat(extra));
+    let error = try_instruct(&mut doc, "mgr-more", Some(&a), &"y".repeat(extra)).unwrap_err();
     assert_eq!(error.code, WorkOutlineErrorCode::LimitExceeded);
     assert!(
         error.message.contains("\"A\"") && error.message.contains("Manager role"),
@@ -1551,32 +1562,76 @@ fn the_edit_time_budget_counts_the_manager_role_text() {
     );
     // An ancestor edit that reaches the Manager's item is refused too, and a
     // descendant of the Manager's item is not a Manager scope.
-    instruct(&mut doc, "below", Some(&b), &"y".repeat(400));
+    instruct(&mut doc, "below", Some(&b), &"y".repeat(extra));
     assert_eq!(
-        try_instruct(&mut doc, "root", None, &"y".repeat(400)).unwrap_err().code,
+        try_instruct(&mut doc, "root", None, &"y".repeat(extra)).unwrap_err().code,
         WorkOutlineErrorCode::LimitExceeded
     );
-    // A smaller add still fits.
-    instruct(&mut doc, "small", Some(&a), &"y".repeat(100));
+    // An add that exactly fills the budget beside the role still fits.
+    instruct(&mut doc, "small", Some(&a), &"y".repeat(small));
 
     let snapshot = snap(&doc);
     let managed = snapshot.budgeted_instructions(&a);
     let bare = snapshot.effective_instructions(&a);
     assert!(managed.within_budget);
-    let role_chars =
-        mast_proto::manager_role_instructions(&mast_proto::default_manager_worker_model())
-            .chars()
-            .count() as u32;
-    assert_eq!(managed.rendered_chars, bare.rendered_chars + role_chars);
+    assert_eq!(managed.rendered_chars, limits::MAX_EFFECTIVE_INSTRUCTION_CHARS as u32);
+    assert_eq!(managed.rendered_chars, bare.rendered_chars + role as u32);
     assert_eq!(managed.entry_count, bare.entry_count + 1);
     assert_eq!(managed.entries[0].instruction_id, mast_proto::MANAGER_ROLE_INSTRUCTION_ID);
     assert_eq!(snapshot.budgeted_instructions(&plain), snapshot.effective_instructions(&plain));
 }
 
 #[test]
+fn the_budget_check_tells_apart_managers_whose_role_text_differs_in_length() {
+    use mast_proto::{StandingRoleKind::Manager, StandingRoleModel};
+    let role_chars = |model: Option<&StandingRoleModel>| {
+        let model = model.cloned().unwrap_or_else(mast_proto::default_manager_worker_model);
+        mast_proto::manager_role_instructions(&model).chars().count()
+    };
+    let long = StandingRoleModel {
+        harness: "claude-code".into(),
+        model: Some("a-worker-model-with-a-long-name".into()),
+    };
+    let (short_chars, long_chars) = (role_chars(None), role_chars(Some(&long)));
+    assert!(long_chars > short_chars);
+    // The shorter role fits with this Space-root text; the longer one does
+    // not. Both projects share the same contributing scopes (none).
+    let root_text = limits::MAX_EFFECTIVE_INSTRUCTION_CHARS - long_chars + 1;
+    assert!(root_text + short_chars <= limits::MAX_EFFECTIVE_INSTRUCTION_CHARS);
+
+    // Either project order, so the check cannot pass by visiting the longer
+    // role first.
+    for long_first in [true, false] {
+        let mut doc = doc_with_spaces("dev-a");
+        let p1 = item(&mut doc, "op-p1", None, "P1");
+        let p2 = item(&mut doc, "op-p2", None, "P2");
+        for (n, project) in [&p1, &p2].into_iter().enumerate() {
+            make_project(&mut doc, &format!("op-proj-{n}"), project);
+            let chat = format!("mgr-{n}");
+            doc.upsert_chat(&space_chat(&chat, Some(SPACE))).unwrap();
+            assign(&mut doc, &format!("as-{n}"), &chat, project);
+            doc.adopt_standing_role(Manager, project, &chat, &[]).unwrap();
+        }
+        let long_project = if long_first { &p1 } else { &p2 };
+        doc.set_standing_role_worker_model(Manager, long_project, Some(long.clone()))
+            .unwrap();
+        instruct(&mut doc, "root-1", None, &"r".repeat(4_000));
+        let error =
+            try_instruct(&mut doc, "root-2", None, &"r".repeat(root_text - 4_000)).unwrap_err();
+        assert_eq!(error.code, WorkOutlineErrorCode::LimitExceeded);
+        let title = if long_first { "\"P1\"" } else { "\"P2\"" };
+        assert!(error.message.contains(title), "{}", error.message);
+    }
+}
+
+#[test]
 fn an_over_budget_manager_is_flagged_and_can_still_shrink() {
     let (mut doc, a, _b, _c) = three_levels();
     make_project(&mut doc, "op-proj", &a);
+    // Eight 1,000-character rules fit alone, and the role text pushes them
+    // over; growing one by 100 stays over, and cutting it to 100 fits.
+    let role = default_role_chars();
+    assert!(role > 1_000 && role + 7_100 <= limits::MAX_EFFECTIVE_INSTRUCTION_CHARS);
     let mut ids = Vec::new();
     for i in 0..8 {
         ids.push(instruct(&mut doc, &format!("fill-{i}"), Some(&a), &"x".repeat(1_000)));
