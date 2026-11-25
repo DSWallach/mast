@@ -412,6 +412,13 @@ fn is_run_wrapper(pid: i32, run_id: &str) -> bool {
         .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).contains(&wrapper_name(run_id)))
 }
 
+/// The wrapper shell: `$0` names the run, `$1` is the command, `$2` the exit
+/// file and `$3` the pid file. It publishes its own pid first (temp file in a
+/// no-clobber subshell, then rename, so a reader never sees half a pid and a
+/// planted file is never followed), and a pid it cannot write never keeps the
+/// command from running. `$$` is the wrapper's pid even in the subshell.
+const WRAPPER_SCRIPT: &str = r#"(set -C; echo $$ > "$3.tmp") 2>/dev/null && mv "$3.tmp" "$3" 2>/dev/null; sh -c "$1" 2>&1; code=$?; echo $code > "$2.tmp"; mv "$2.tmp" "$2"; exit $code"#;
+
 /// `$0` of a run's wrapper shell.
 fn wrapper_name(run_id: &str) -> String {
     format!("mast-run-command-{run_id}")
@@ -733,16 +740,18 @@ impl AgentToolsService {
             let _ = std::fs::remove_file(&paths.meta);
             return Err(error);
         }
+        let _ = std::fs::remove_file(paths.pid.with_extension("pid.tmp"));
         let mut child = mast_harness::command("sh");
         child
             .arg("-c")
             // The command's stdout and stderr go through a pipe to `pump_log`,
             // which caps the log. `$0` names the run, so a later engine can
             // tell this wrapper from a recycled pid.
-            .arg(r#"sh -c "$1" 2>&1; code=$?; echo $code > "$2.tmp"; mv "$2.tmp" "$2"; exit $code"#)
+            .arg(WRAPPER_SCRIPT)
             .arg(wrapper_name(&run_id))
             .arg(&command)
             .arg(&paths.exit)
+            .arg(&paths.pid)
             .current_dir(&cwd)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
@@ -756,13 +765,20 @@ impl AgentToolsService {
         }
         let mut child = paths.spawn(&mut child, &mut meta)?;
         let live = LiveRun::track(&run_id, &meta.chat_id, chrono::Utc::now().timestamp_millis());
-        let pid_tmp = paths.pid.with_extension("pid.tmp");
-        let _ = std::fs::remove_file(&pid_tmp);
-        if let Err(error) = create_new(&pid_tmp)
-            .and_then(|mut file| file.write_all(child.id().to_string().as_bytes()))
-            .and_then(|()| std::fs::rename(&pid_tmp, &paths.pid))
-        {
-            tracing::warn!(%error, run = %run_id, "command-run pid file was not written; an engine restart cannot stop this command");
+        // The wrapper publishes its own pid as its first act, so an engine that
+        // dies right after the spawn still leaves it. This write only covers a
+        // wrapper that has not got there yet or could not write it, and a
+        // pid that appears meanwhile is the same one.
+        if !paths.pid.exists() {
+            let pid_tmp = paths.pid.with_extension("pid.tmp");
+            let _ = std::fs::remove_file(&pid_tmp);
+            if let Err(error) = create_new(&pid_tmp)
+                .and_then(|mut file| file.write_all(child.id().to_string().as_bytes()))
+                .and_then(|()| std::fs::rename(&pid_tmp, &paths.pid))
+                && !paths.pid.exists()
+            {
+                tracing::warn!(%error, run = %run_id, "command-run pid file was not written; an engine restart cannot stop this command");
+            }
         }
         if meta.launch_unconfirmed {
             meta.launch_unconfirmed = false;
@@ -1146,6 +1162,42 @@ mod tests {
         assert_eq!(lines[2], "...");
         assert_eq!(lines.last(), Some(&"last line"));
         assert!(lines.len() <= SUMMARY_MATCH_LINES + SUMMARY_TAIL_LINES + 1);
+    }
+
+    fn run_wrapper(dir: &Path, command: &str) -> (RunPaths, String) {
+        let paths = RunPaths::new(dir, "wrapped");
+        let out = std::process::Command::new("sh")
+            .args(["-c", WRAPPER_SCRIPT, &wrapper_name("wrapped"), command])
+            .arg(&paths.exit)
+            .arg(&paths.pid)
+            .output()
+            .unwrap();
+        (paths, String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_wrapper_publishes_its_own_pid_before_the_command_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        // The command's parent is the wrapper shell.
+        let (paths, parent) = run_wrapper(dir.path(), "echo $PPID");
+        let published = std::fs::read_to_string(&paths.pid).unwrap();
+        assert_eq!(published.trim(), parent, "the pid file names the wrapper");
+        assert_eq!(paths.exit_code(), Some(0));
+        assert!(!paths.pid.with_extension("pid.tmp").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pid_the_wrapper_cannot_write_does_not_stop_the_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RunPaths::new(dir.path(), "wrapped");
+        // A directory squats on the temp name, so the no-clobber write fails.
+        std::fs::create_dir(paths.pid.with_extension("pid.tmp")).unwrap();
+        let (paths, output) = run_wrapper(dir.path(), "echo ran; exit 7");
+        assert_eq!(output, "ran");
+        assert_eq!(paths.exit_code(), Some(7));
+        assert!(!paths.pid.exists(), "nothing was published, and the engine's own write is the fallback");
     }
 
     fn run_files(dir: &Path, run_id: &str, extensions: &[&str]) -> RunPaths {
