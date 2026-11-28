@@ -261,9 +261,10 @@ pub(crate) mod watchdog {
     const SCRIPT: &str = r#"
 # Only positive evidence of death counts: when ps gives no answer (fork
 # failure, no procps, a minimal ps) fall back to a plain liveness check.
+owner=$1
 owner_alive() {
     p=$(ps -o ppid= -p $$ 2>/dev/null | tr -d ' ')
-    if [ -n "$p" ]; then [ "$p" = "$1" ]; else kill -0 "$1" 2>/dev/null; fi
+    if [ -n "$p" ]; then [ "$p" = "$owner" ]; else kill -0 "$owner" 2>/dev/null; fi
 }
 trap 'kill -s KILL -- -"$2"' USR2
 while owner_alive; do
@@ -578,5 +579,25 @@ mod tests {
         // SAFETY: test cleanup of the group this test created.
         unsafe { libc::kill(-leader, libc::SIGKILL) };
         assert!(survived, "an unproven group was killed");
+    }
+
+    #[tokio::test]
+    async fn watchdog_leaves_the_group_of_a_live_owner_alone() {
+        let mut victim = Command::new("/bin/sh");
+        victim.args(["-c", "sleep 300"]).stdin(Stdio::null()).process_group(0);
+        let mut victim = victim.spawn().unwrap();
+        let group = victim.id().unwrap() as i32;
+
+        // This process is the owner: the watchdog is our direct child.
+        let mut watchdog = watchdog::command(std::process::id(), group, "1").spawn().unwrap();
+        tokio::time::sleep(Duration::from_millis(2500)).await; // over two polls
+        let victim_alive = victim.try_wait().unwrap().is_none();
+        let watchdog_alive = watchdog.try_wait().unwrap().is_none();
+        // SAFETY: test cleanup of the group this test created.
+        unsafe { libc::kill(-group, libc::SIGKILL) };
+        let _ = victim.wait().await;
+        let _ = watchdog.wait().await;
+        assert!(victim_alive, "watchdog killed the group of a live owner");
+        assert!(watchdog_alive, "watchdog exited while its owner lived");
     }
 }
