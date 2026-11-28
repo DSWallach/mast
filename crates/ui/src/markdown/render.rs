@@ -1818,8 +1818,8 @@ pub fn selection_surface_reset(prefix: String) -> impl IntoElement {
 }
 
 /// `(element index, byte offset, vertical distance)` for a window position
-/// among the registered elements of `scope`: the element whose vertical band
-/// contains it, else the nearest by vertical distance.
+/// among the registered elements of `scope`: the element containing it, else
+/// the nearest by straight-line distance.
 fn nearest_registered(
     position: gpui::Point<gpui::Pixels>,
     scope: &str,
@@ -1848,14 +1848,19 @@ fn nearest_registered(
             } else {
                 0.0
             };
-            if best.is_none_or(|(_, best_dy, best_dx)| (dy, dx) < (best_dy, best_dx)) {
-                best = Some((ei, dy, dx));
+            // Straight-line distance, not vertical first: a short cell beside
+            // a taller one must still win when the pointer is under its text.
+            let distance = dx.hypot(dy);
+            if best.is_none_or(|(_, best_distance, best_dy)| {
+                (distance, dy) < (best_distance, best_dy)
+            }) {
+                best = Some((ei, distance, dy));
             }
-            if dy == 0.0 && dx == 0.0 {
+            if distance == 0.0 {
                 break;
             }
         }
-        let (ei, dy, _) = best?;
+        let (ei, _, dy) = best?;
         let ix = match reg[ei].layout.index_for_position(position) {
             Ok(ix) | Err(ix) => ix,
         };

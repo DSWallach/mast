@@ -923,3 +923,62 @@ fn drag_head_resolves_to_the_text_under_the_pointer_in_a_shared_row(cx: &mut Tes
     }
     assert!(above.top() < right.top());
 }
+
+struct UnequalCellsHarness;
+
+impl Render for UnequalCellsHarness {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::of(cx).clone();
+        let opts = RenderOptions::settled("unequal-test".into());
+        let plain = |text: &str| {
+            vec![InlineRun {
+                text: text.into(),
+                style: InlineStyle::default(),
+            }]
+        };
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap(px(16.0))
+            .child(selection_frame_reset())
+            .child(div().child(text_element(&plain("heading above"), MD_TEXT_SIZE, MD_LINE_HEIGHT, false, 0, 0, &opts, &theme)))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .child(div().w(px(70.0)).child(text_element(
+                        &plain("a tall cell whose text wraps over many lines"),
+                        MD_TEXT_SIZE, MD_LINE_HEIGHT, false, 1, 1, &opts, &theme,
+                    )))
+                    .child(div().w(px(200.0)).child(text_element(
+                        &plain("short cell"),
+                        MD_TEXT_SIZE, MD_LINE_HEIGHT, false, 2, 2, &opts, &theme,
+                    ))),
+            )
+    }
+}
+
+#[gpui::test]
+fn drag_head_below_a_short_cell_stays_in_that_cell(cx: &mut TestAppContext) {
+    let _selection = super::super::selection::test_state_lock();
+    cx.update(|cx| cx.set_global(Theme::dark()));
+    let (_, cx) = cx.add_window_view(|_, _| UnequalCellsHarness);
+    cx.simulate_resize(size(px(640.0), px(400.0)));
+    cx.update(|window, cx| {
+        window.refresh();
+        let _ = window.draw(cx);
+    });
+    let tall = selection_test_bounds("unequal-test:1");
+    let short = selection_test_bounds("unequal-test:2");
+    assert!(tall.bottom() > short.bottom() + px(20.0), "fixture needs unequal heights");
+    super::super::selection::begin("unequal-test:0", 0);
+    // Below the short cell's only line, still inside the tall cell's band.
+    assert!(update_drag_at(point(short.origin.x + px(30.0), short.bottom() + px(12.0))));
+    let selected = super::super::selection::selected_text().unwrap();
+    assert!(selected.ends_with("short cell"), "head left the short cell: {selected:?}");
+    super::super::selection::end_active_drag();
+    if let Some(key) = super::super::selection::anchor_key() {
+        super::super::selection::clear_if_owner(&key);
+    }
+}
