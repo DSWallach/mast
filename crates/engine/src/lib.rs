@@ -834,6 +834,12 @@ impl EngineCore {
                 doc_host.clone(), artifacts.clone(),
             )
         };
+        if !soak {
+            sessions.set_context_swap(context_usage::swap::live_hook(
+                workspace.clone(), sessions.clone(), work_item_launch.clone(), orchestrator_wakes.clone(),
+                context_usage::swap::ContextSwapPolicy::default(),
+            ));
+        }
         let review_dispatch = review_dispatch::ReviewDispatcher::new(
             workspace.clone(),
             work_item_launch.clone(),

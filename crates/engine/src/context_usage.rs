@@ -755,6 +755,143 @@ Keep using that checkout as it is. Only if it is gone or damaged, restore the co
         }
     }
 
+    /// Called by the sessions engine on every context-usage update of a chat.
+    pub trait ContextSwapHook: Send + Sync {
+        fn on_usage(&self, chat_id: &str, tokens: Option<u64>, window: Option<u64>);
+    }
+
+    /// What decides that a chat is governed: its model and tier, `None` for a
+    /// chat that is never swapped.
+    #[derive(Debug, Clone)]
+    pub struct Governed {
+        pub model: ModelKey,
+        pub tier: ModelTier,
+        pub experiment_pinned: bool,
+    }
+
+    type Eligibility = Box<dyn Fn(&str) -> Option<Governed> + Send + Sync>;
+
+    /// The governor behind a [`ContextSwapHook`]. One swap runs per chat at a
+    /// time; a reading that arrives meanwhile is dropped (the next one decides
+    /// again from the governor's own record).
+    pub struct GovernedSwap<E, F> {
+        governor: ContextSwapGovernor,
+        eligible: Eligibility,
+        make_effects: F,
+        in_flight: std::sync::Arc<Mutex<std::collections::HashSet<String>>>,
+        _effects: std::marker::PhantomData<fn() -> E>,
+    }
+
+    impl<E, F> GovernedSwap<E, F>
+    where
+        E: ContextSwapEffects,
+        F: Fn() -> E,
+    {
+        pub fn new(governor: ContextSwapGovernor, eligible: Eligibility, make_effects: F) -> Self {
+            Self {
+                governor,
+                eligible,
+                make_effects,
+                in_flight: Default::default(),
+                _effects: std::marker::PhantomData,
+            }
+        }
+
+        /// Decide and act on one usage reading. Chats that are not governed,
+        /// and readings without a known window, do nothing.
+        pub async fn handle(
+            &self,
+            chat_id: &str,
+            tokens: Option<u64>,
+            window: Option<u64>,
+        ) -> Result<ContextAction, EngineError> {
+            let (Some(tokens), Some(window)) = (tokens, window.filter(|w| *w > 0)) else {
+                return Ok(ContextAction::None);
+            };
+            let Some(governed) = (self.eligible)(chat_id) else {
+                return Ok(ContextAction::None);
+            };
+            if !super::lock(&self.in_flight).insert(chat_id.to_owned()) {
+                return Ok(ContextAction::None);
+            }
+            let reading = ContextObservation {
+                chat_id: chat_id.to_owned(),
+                supports_clearing: harness_supports_clearing_key(&governed.model.harness),
+                model: governed.model,
+                tier: governed.tier,
+                fraction: (tokens as f64 / window as f64).min(1.0) as f32,
+                experiment_pinned: governed.experiment_pinned,
+            };
+            let result = self.governor.observe(&reading, &mut (self.make_effects)()).await;
+            super::lock(&self.in_flight).remove(chat_id);
+            result
+        }
+    }
+
+    fn harness_supports_clearing_key(_harness: &str) -> bool {
+        false // see `harness_supports_clearing`
+    }
+
+    impl<E, F> ContextSwapHook for std::sync::Arc<GovernedSwap<E, F>>
+    where
+        E: ContextSwapEffects + Send + 'static,
+        F: Fn() -> E + Send + Sync + 'static,
+    {
+        fn on_usage(&self, chat_id: &str, tokens: Option<u64>, window: Option<u64>) {
+            let this = self.clone();
+            let chat_id = chat_id.to_owned();
+            tokio::spawn(async move {
+                if let Err(error) = this.handle(&chat_id, tokens, window).await {
+                    tracing::warn!(%chat_id, %error, "context swap did not finish; the next reading retries");
+                }
+            });
+        }
+    }
+
+    /// The live hook. Only orchestration workers (chats with a parent) and
+    /// standing-role chats on a work item, in a Space that has a model-fit
+    /// policy row, are governed; every other chat is untouched. The row is
+    /// read by Space id and its `minTier` sets the tier; Spaces whose policy is
+    /// not synced here yet are not governed.
+    pub fn live_hook(
+        workspace: crate::WorkspaceHost,
+        sessions: crate::sessions::SessionsEngine,
+        launch: crate::work_outline_launch::WorkItemLaunchService,
+        wakes: crate::orchestrator_wakes::OrchestratorWakes,
+        policy: ContextSwapPolicy,
+    ) -> std::sync::Arc<dyn ContextSwapHook> {
+        let eligible_workspace = workspace.clone();
+        let eligible: Eligibility = Box::new(move |chat_id| {
+            let ws = &eligible_workspace;
+            let chat = ws.chat(chat_id).ok().flatten().filter(|c| !c.archived)?;
+            if chat.parent_chat_id.is_none() && !ws.chat_in_standing_role(chat_id) {
+                return None;
+            }
+            ws.registry_row(mast_doc::KIND_WORK_ITEM_CHAT_ASSIGNMENTS, chat_id)
+                .filter(|row| !row.deleted)?;
+            let row = ws
+                .registry_row(mast_doc::KIND_MODEL_FIT_POLICIES, chat.space_id.as_deref()?)
+                .filter(|row| !row.deleted)?;
+            let tier = row
+                .fields
+                .get("minTier")
+                .and_then(|v| serde_json::from_value::<ModelTier>(v.clone()).ok())
+                .unwrap_or_default();
+            let config = ws.chat_config(chat_id)?;
+            let harness = serde_json::to_value(config.harness)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_default();
+            Some(Governed {
+                model: ModelKey::new(harness, config.model.unwrap_or_default()),
+                tier,
+                experiment_pinned: false,
+            })
+        });
+        let make = move || LiveContextSwap::new(workspace.clone(), sessions.clone(), launch.clone(), wakes.clone());
+        std::sync::Arc::new(GovernedSwap::new(ContextSwapGovernor::new(policy), eligible, make))
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -907,6 +1044,66 @@ Keep using that checkout as it is. Only if it is gone or damaged, restore the co
             r.experiment_pinned = true;
             assert_eq!(governor.observe(&r, &mut fx).await.unwrap(), ContextAction::Swapped);
             assert_eq!(fx.calls.last().unwrap(), "swap:chat:haiku");
+        }
+
+        #[derive(Clone, Default)]
+        struct Shared(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+        impl ContextSwapEffects for Shared {
+            async fn clear_tool_results(&mut self, _: &str) -> Result<(), EngineError> {
+                self.0.lock().unwrap().push("clear".into());
+                Ok(())
+            }
+            async fn checkpoint(&mut self, chat: &str) -> Result<(), EngineError> {
+                self.0.lock().unwrap().push(format!("checkpoint:{chat}"));
+                Ok(())
+            }
+            async fn swap(&mut self, chat: &str, _: &ModelKey) -> Result<(), EngineError> {
+                self.0.lock().unwrap().push(format!("swap:{chat}"));
+                Ok(())
+            }
+        }
+
+        fn hook(log: &Shared) -> GovernedSwap<Shared, impl Fn() -> Shared> {
+            let eligible: Eligibility = Box::new(|chat| {
+                (chat == "worker").then(|| Governed {
+                    model: ModelKey::new("claude", "haiku"),
+                    tier: ModelTier::Small,
+                    experiment_pinned: false,
+                })
+            });
+            let log = log.clone();
+            GovernedSwap::new(ContextSwapGovernor::default(), eligible, move || log.clone())
+        }
+
+        #[tokio::test]
+        async fn a_tier_one_worker_past_sixty_percent_checkpoints_and_swaps_once() {
+            let log = Shared::default();
+            let hook = hook(&log);
+            // 100k of 200k is 0.50: soft wrap only (unsupported here, so nothing).
+            assert_eq!(
+                hook.handle("worker", Some(100_000), Some(200_000)).await.unwrap(),
+                ContextAction::SoftWrapUnsupported
+            );
+            for tokens in [121_000, 130_000, 190_000] {
+                hook.handle("worker", Some(tokens), Some(200_000)).await.unwrap();
+            }
+            assert_eq!(*log.0.lock().unwrap(), ["checkpoint:worker", "swap:worker"]);
+        }
+
+        #[tokio::test]
+        async fn an_ordinary_chat_or_an_unknown_window_never_swaps() {
+            let log = Shared::default();
+            let hook = hook(&log);
+            assert_eq!(
+                hook.handle("ordinary", Some(199_000), Some(200_000)).await.unwrap(),
+                ContextAction::None
+            );
+            assert_eq!(
+                hook.handle("worker", Some(199_000), None).await.unwrap(),
+                ContextAction::None
+            );
+            assert!(log.0.lock().unwrap().is_empty());
         }
 
         #[tokio::test]

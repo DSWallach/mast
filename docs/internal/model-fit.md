@@ -135,6 +135,13 @@ comes from the chat, so a repeat after a restart replays. No harness exposes
 in-place clearing yet (`harness_supports_clearing` is false), so today the hard
 swap does the work.
 
+The governor is called from the sessions engine on every context-usage update
+(`SessionsEngine::set_context_swap`, installed at assembly). Only orchestration
+workers (chats with a parent) and standing-role chats on a work item are
+governed, and only in a Space with a `modelFitPolicies` row (read by Space id;
+its `minTier` sets the tier). Every other chat is untouched, and so is a Space
+whose policy has not been synced to this device.
+
 Not done yet: reading the overrides from the Space's model-fit policy (the
 policy has no threshold fields, which need proto, and is not synced between
 devices), and calling the governor from the context-meter update. The ceiling
