@@ -75,8 +75,8 @@ fn quota_row_uses_the_fullest_window_and_falls_back_to_the_estimate() {
             ProviderHeadroom { harness: "claude-code".into(), ..Default::default() },
         ],
     };
-    let rows = quota_rows(&headroom, &[("codex".into(), 12_000)]);
-    assert_eq!((rows[0].window.as_str(), rows[0].used, rows[0].tokens), ("Week", 0.6, Some(12_000)));
+    let rows = quota_rows(&headroom);
+    assert_eq!((rows[0].window.as_str(), rows[0].used), ("Week", 0.6));
     assert_eq!((rows[1].window.as_str(), rows[1].used), ("Estimated", 0.4));
     assert!(rows[2].window.is_empty());
 }
@@ -102,8 +102,37 @@ fn matrix_rows_come_from_a_plan_with_requirements_only() {
 }
 
 #[test]
-fn token_counts_are_compact() {
-    assert_eq!(compact_tokens(950), "950");
-    assert_eq!(compact_tokens(12_300), "12.3k");
-    assert_eq!(compact_tokens(2_500_000), "2.5M");
+fn docs_say_why_they_are_empty_and_never_read_as_all_clear() {
+    let doc = |status| LivingDocRow { doc_id: "repo:a.md".into(), drift_status: status, ..LivingDocRow::default() };
+    assert_eq!(docs_lines(&Load::Idle), ["Reading Living Docs\u{2026}"]);
+    assert_eq!(docs_lines(&Load::Loading), ["Reading Living Docs\u{2026}"]);
+    assert_eq!(docs_lines(&Load::Failed), ["Living Docs unavailable."]);
+    assert_eq!(docs_lines(&Load::Ready(Vec::new())), ["No Living Docs recorded."]);
+    let lines = docs_lines(&Load::Ready(vec![doc(DocDriftStatus::DriftDetected)]));
+    assert_eq!(lines[0], "0 fresh, 0 owed update, 1 drift detected");
+    assert_eq!(lines[1], "Drift detected: repo:a.md");
+}
+
+#[test]
+fn matrix_states_never_flash_a_wrong_answer() {
+    let body = |state: MatrixState| matrix_lines(&state).1;
+    assert_eq!(body(MatrixState::Idle), ["Reading the pinned plan\u{2026}"]);
+    assert_eq!(body(MatrixState::Loading), ["Reading the pinned plan\u{2026}"]);
+    assert_eq!(body(MatrixState::NoPinnedPlan), ["No pinned plan."]);
+    assert_eq!(body(MatrixState::NoRequirements), ["The pinned plan has no requirements matrix."]);
+    assert_eq!(body(MatrixState::Unavailable), ["Pinned plan unavailable."]);
+    let row = MatrixRow { req_id: "REQ-1".into(), text: "first".into(), tickets: 1, commands: 2, docs: 3 };
+    let (heading, lines) = matrix_lines(&MatrixState::Ready(vec![row]));
+    assert_eq!(heading, "Verification matrix (1 requirements)");
+    assert_eq!(lines, ["REQ-1: first \u{2014} 1 ticket(s), 2 command(s), 3 doc(s)"]);
+}
+
+#[test]
+fn a_section_nobody_opened_has_asked_for_nothing() {
+    // Reads start only in `toggle_swarm`; until then every read is idle.
+    let state = SwarmState::default();
+    assert!(!state.open);
+    assert_eq!(state.docs, Load::Idle);
+    assert_eq!(state.headroom, Load::Idle);
+    assert_eq!(state.matrix, MatrixState::Idle);
 }

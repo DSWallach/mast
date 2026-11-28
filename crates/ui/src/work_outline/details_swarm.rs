@@ -1,15 +1,16 @@
 //! Project Tracker swarm view in Work Item Details (W5-T4).
 //!
 //! One collapsed "Swarm" section on a project item: active Leads, Living
-//! Docs freshness, quota and token burn, and the REQ verification matrix.
+//! Docs freshness, quota, and the REQ verification matrix.
 //! Everything is built by pure functions from data the panel already holds
 //! or reads on expand, so a project nobody opens costs nothing, and the
 //! Overview list (`overview/list_rendering.rs`) is not involved at all
 //! (Conflict C5): no work is added there when `orchestration_state` is none.
 //!
-//! Data seams: Lead digests, Living Doc rows and the matrix have no read RPC
-//! yet, so the panel feeds them through [`SwarmState`] setters. Quota comes
-//! from the existing `GetQuotaHeadroom`.
+//! Sources: Leads come from the snapshot's standing roles, Living Docs from
+//! `GetLivingDocs` (asked of the project's owner device), quota from
+//! `GetQuotaHeadroom`, and the matrix from the pinned plan's `requirements`.
+//! Lead digests and token burn have no source yet; the section says so.
 use gpui::{Context, div, prelude::*, px};
 use mast_engine::quota_probes::QuotaHeadroom;
 use mast_proto::{
@@ -128,11 +129,9 @@ pub(crate) struct QuotaRow {
     pub used: f32,
     pub needs_sign_in: bool,
     pub pending: bool,
-    /// Tokens burned, when a source supplies them.
-    pub tokens: Option<u64>,
 }
 
-pub(crate) fn quota_rows(headroom: &QuotaHeadroom, tokens: &[(String, u64)]) -> Vec<QuotaRow> {
+pub(crate) fn quota_rows(headroom: &QuotaHeadroom) -> Vec<QuotaRow> {
     headroom
         .providers
         .iter()
@@ -153,7 +152,6 @@ pub(crate) fn quota_rows(headroom: &QuotaHeadroom, tokens: &[(String, u64)]) -> 
                 used: used.clamp(0.0, 1.0),
                 needs_sign_in: provider.needs_sign_in,
                 pending: provider.pending,
-                tokens: tokens.iter().find(|(h, _)| *h == provider.harness).map(|(_, n)| *n),
             }
         })
         .collect()
@@ -187,33 +185,93 @@ pub(crate) fn matrix_rows(plan_source: &str) -> Option<Vec<MatrixRow>> {
     )
 }
 
-/// What the Swarm section holds. Loaded only once the section is opened.
+/// Where a read of the Swarm section stands. A read that has not answered is
+/// never shown as an empty result.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) enum Load<T> {
+    /// Not asked for: the section has not been opened.
+    #[default]
+    Idle,
+    Loading,
+    Ready(T),
+    Failed,
+}
+
+/// The REQ matrix of the project's pinned plan.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) enum MatrixState {
+    #[default]
+    Idle,
+    Loading,
+    NoPinnedPlan,
+    /// The plan has no `requirements` (the matrix is opt-in), or does not parse.
+    NoRequirements,
+    Unavailable,
+    Ready(Vec<MatrixRow>),
+}
+
+/// What the Swarm section holds. Nothing is read until the section is opened.
 #[derive(Default)]
 pub(crate) struct SwarmState {
     pub open: bool,
+    /// Lead digests are not stored yet, so this stays empty; the Lead rows
+    /// take their state from the standing roles alone.
     pub digests: Vec<LeadDigest>,
-    pub docs: Vec<LivingDocRow>,
-    pub headroom: Option<QuotaHeadroom>,
-    pub headroom_loading: bool,
-    pub tokens: Vec<(String, u64)>,
-    /// `None` until a matrix is available (W5-T2).
-    pub matrix: Option<Vec<MatrixRow>>,
+    pub docs: Load<Vec<LivingDocRow>>,
+    pub headroom: Load<QuotaHeadroom>,
+    pub matrix: MatrixState,
 }
 
 fn percent(fraction: f32) -> String {
     format!("{:.0}%", (fraction * 100.0).clamp(0.0, 100.0))
 }
 
-fn compact_tokens(n: u64) -> String {
-    match n {
-        0..=999 => n.to_string(),
-        1_000..=999_999 => format!("{:.1}k", n as f64 / 1_000.0),
-        _ => format!("{:.1}M", n as f64 / 1_000_000.0),
+/// The line for the Living Docs counts, or the reason there are none.
+pub(crate) fn docs_lines(docs: &Load<Vec<LivingDocRow>>) -> Vec<String> {
+    match docs {
+        Load::Idle | Load::Loading => vec!["Reading Living Docs\u{2026}".into()],
+        Load::Failed => vec!["Living Docs unavailable.".into()],
+        Load::Ready(rows) if rows.is_empty() => vec!["No Living Docs recorded.".into()],
+        Load::Ready(rows) => {
+            let docs = doc_freshness(rows);
+            let mut lines = vec![format!(
+                "{} fresh, {} owed update, {} drift detected{}",
+                docs.fresh,
+                docs.owed,
+                docs.drift,
+                if docs.review > 0 { format!(", {} pending review", docs.review) } else { String::new() },
+            )];
+            lines.extend(docs.attention.iter().take(8).map(|(doc_id, label)| format!("{label}: {doc_id}")));
+            lines
+        }
+    }
+}
+
+/// The heading and lines of the matrix block.
+pub(crate) fn matrix_lines(matrix: &MatrixState) -> (String, Vec<String>) {
+    let heading = "Verification matrix".to_owned();
+    match matrix {
+        MatrixState::Idle | MatrixState::Loading => (heading, vec!["Reading the pinned plan\u{2026}".into()]),
+        MatrixState::NoPinnedPlan => (heading, vec!["No pinned plan.".into()]),
+        MatrixState::NoRequirements => (heading, vec!["The pinned plan has no requirements matrix.".into()]),
+        MatrixState::Unavailable => (heading, vec!["Pinned plan unavailable.".into()]),
+        MatrixState::Ready(rows) => (
+            format!("{heading} ({} requirements)", rows.len()),
+            rows.iter()
+                .map(|row| {
+                    format!(
+                        "{}: {} \u{2014} {} ticket(s), {} command(s), {} doc(s)",
+                        row.req_id, row.text, row.tickets, row.commands, row.docs
+                    )
+                })
+                .collect(),
+        ),
     }
 }
 
 impl WorkItemDetails {
-    /// Open or close the Swarm section; the first open asks for quota.
+    /// Open or close the Swarm section. Opening reads quota, the project's
+    /// Living Docs and its pinned plan again; a closed section reads nothing.
     pub(super) fn toggle_swarm(&mut self, cx: &mut Context<Self>) {
         self.swarm.open = !self.swarm.open;
         if self.swarm.open {
@@ -224,11 +282,10 @@ impl WorkItemDetails {
         cx.notify();
     }
 
-    /// Read the project's pinned plan and take its REQ matrix. A project with
-    /// no pinned plan, or a plan without `requirements`, has no matrix.
+    /// Read the project's pinned plan and take its REQ matrix.
     fn load_swarm_matrix(&mut self, cx: &mut Context<Self>) {
         let Some(artifact_id) = self.pinned_plan_id(&self.item_id, cx) else {
-            self.swarm.matrix = None;
+            self.swarm.matrix = MatrixState::NoPinnedPlan;
             return;
         };
         let target_device_id = self
@@ -240,12 +297,19 @@ impl WorkItemDetails {
             companion: None,
             target_device_id,
         });
+        self.swarm.matrix = MatrixState::Loading;
         let project = self.item_id.clone();
         cx.spawn(async move |this, cx| {
             let reply = call.await;
             this.update(cx, |this, cx| {
                 if this.item_id == project {
-                    this.swarm.matrix = reply.ok().and_then(|reply| matrix_rows(&reply.content));
+                    this.swarm.matrix = match reply {
+                        Err(_) => MatrixState::Unavailable,
+                        Ok(reply) => match matrix_rows(&reply.content) {
+                            Some(rows) => MatrixState::Ready(rows),
+                            None => MatrixState::NoRequirements,
+                        },
+                    };
                 }
                 cx.notify();
             })
@@ -254,22 +318,32 @@ impl WorkItemDetails {
         .detach();
     }
 
-    /// Read the project's Living Doc rows. An engine without the method
-    /// leaves the rows empty.
+    /// Read the project's Living Doc rows from the device that owns the
+    /// project, as the documentation inventory does. An engine that cannot
+    /// answer shows "unavailable", never an empty ledger.
     fn load_swarm_docs(&mut self, cx: &mut Context<Self>) {
         let Some(engine) = self.state.read(cx).engine().cloned() else {
+            self.swarm.docs = Load::Failed;
             return;
         };
-        let params = serde_json::json!({"spaceId": self.space_id, "projectId": self.item_id});
+        let owner = self
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.execution_space.as_ref())
+            .map(|space| space.device_id.clone())
+            .filter(|id| !id.is_empty());
+        let params = serde_json::json!({"spaceId": self.space_id, "projectId": self.item_id, "targetDeviceId": owner});
+        self.swarm.docs = Load::Loading;
         let project = self.item_id.clone();
         cx.spawn(async move |this, cx| {
             let result = engine.client().call(mast_rpc::methods::GET_LIVING_DOCS, params).await;
             this.update(cx, |this, cx| {
-                if this.item_id == project
-                    && let Ok(reply) = result
-                    && let Some(rows) = reply.get("rows").cloned().and_then(|rows| serde_json::from_value(rows).ok())
-                {
-                    this.swarm.docs = rows;
+                if this.item_id == project {
+                    this.swarm.docs = result
+                        .ok()
+                        .and_then(|reply| reply.get("rows").cloned())
+                        .and_then(|rows| serde_json::from_value(rows).ok())
+                        .map_or(Load::Failed, Load::Ready);
                 }
                 cx.notify();
             })
@@ -279,13 +353,14 @@ impl WorkItemDetails {
     }
 
     fn load_swarm_headroom(&mut self, cx: &mut Context<Self>) {
-        if self.swarm.headroom_loading {
+        if self.swarm.headroom == Load::Loading {
             return;
         }
         let Some(engine) = self.state.read(cx).engine().cloned() else {
+            self.swarm.headroom = Load::Failed;
             return;
         };
-        self.swarm.headroom_loading = true;
+        self.swarm.headroom = Load::Loading;
         let params = serde_json::json!({"spaceId": self.space_id});
         cx.spawn(async move |this, cx| {
             let result = engine
@@ -293,9 +368,10 @@ impl WorkItemDetails {
                 .call(mast_rpc::methods::GET_QUOTA_HEADROOM, params)
                 .await;
             this.update(cx, |this, cx| {
-                this.swarm.headroom_loading = false;
-                // An engine without the method leaves the section without quota.
-                this.swarm.headroom = result.ok().and_then(|v| serde_json::from_value(v).ok());
+                this.swarm.headroom = result
+                    .ok()
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .map_or(Load::Failed, Load::Ready);
                 cx.notify();
             })
             .ok();
@@ -349,27 +425,19 @@ impl WorkItemDetails {
             }
             section = section.child(line(text));
         }
+        section = section.child(line("Lead digests: not available yet.".into()));
 
-        let docs = doc_freshness(&self.swarm.docs);
         section = section.child(heading("Living Docs"));
-        section = section.child(line(format!(
-            "{} fresh, {} owed update, {} drift detected{}",
-            docs.fresh,
-            docs.owed,
-            docs.drift,
-            if docs.review > 0 { format!(", {} pending review", docs.review) } else { String::new() },
-        )));
-        for (doc_id, label) in docs.attention.iter().take(8) {
-            section = section.child(line(format!("{label}: {doc_id}")));
+        for text in docs_lines(&self.swarm.docs) {
+            section = section.child(line(text));
         }
 
         section = section.child(heading("Quota and token burn"));
         match &self.swarm.headroom {
-            None => {
-                section = section.child(line(if self.swarm.headroom_loading { "Reading quota\u{2026}".into() } else { "Quota unavailable.".into() }));
-            }
-            Some(headroom) => {
-                for row in quota_rows(headroom, &self.swarm.tokens) {
+            Load::Idle | Load::Loading => section = section.child(line("Reading quota\u{2026}".into())),
+            Load::Failed => section = section.child(line("Quota unavailable.".into())),
+            Load::Ready(headroom) => {
+                for row in quota_rows(headroom) {
                     let text = if row.needs_sign_in {
                         format!("{}: sign in to read usage", row.provider)
                     } else if row.pending {
@@ -377,29 +445,18 @@ impl WorkItemDetails {
                     } else if row.window.is_empty() {
                         format!("{}: usage unavailable", row.provider)
                     } else {
-                        let burn = row.tokens.map(|n| format!(", {} tokens", compact_tokens(n))).unwrap_or_default();
-                        format!("{}: {} of {}{burn}", row.provider, percent(row.used), row.window)
+                        format!("{}: {} of {}", row.provider, percent(row.used), row.window)
                     };
                     section = section.child(line(text));
                 }
             }
         }
+        section = section.child(line("Token burn: not available yet.".into()));
 
-        match &self.swarm.matrix {
-            None => {
-                section = section
-                    .child(heading("Verification matrix"))
-                    .child(line("This project's pinned plan has no requirements matrix.".into()));
-            }
-            Some(rows) => {
-                section = section.child(heading(&format!("Verification matrix ({} requirements)", rows.len())));
-                for row in rows {
-                    section = section.child(line(format!(
-                        "{}: {} \u{2014} {} ticket(s), {} command(s), {} doc(s)",
-                        row.req_id, row.text, row.tickets, row.commands, row.docs
-                    )));
-                }
-            }
+        let (matrix_heading, matrix_body) = matrix_lines(&self.swarm.matrix);
+        section = section.child(heading(&matrix_heading));
+        for text in matrix_body {
+            section = section.child(line(text));
         }
         Some(section)
     }
@@ -448,32 +505,24 @@ impl WorkItemDetails {
         let doc = |id: &str, status| LivingDocRow { doc_id: id.into(), drift_status: status, ..LivingDocRow::default() };
         self.swarm = SwarmState {
             open: true,
-            digests: vec![LeadDigest {
-                lead_item_id: crate::work_outline::store::fixture_ids::UI.into(),
-                status: LeadDigestStatus::Blocked,
-                summary: "Waiting on the preview theme tokens".into(),
-                blockers: vec!["theme tokens".into()],
-                ..LeadDigest::default()
-            }],
-            docs: vec![
+            digests: Vec::new(),
+            docs: Load::Ready(vec![
                 doc("repo:docs/guide/work-outline.md", DocDriftStatus::OwedUpdate),
                 doc("repo:ARCHITECTURE.md", DocDriftStatus::Fresh),
                 doc("repo:docs/mcp.md", DocDriftStatus::DriftDetected),
                 doc("repo:README.md", DocDriftStatus::Fresh),
-            ],
-            headroom: Some(QuotaHeadroom {
+            ]),
+            headroom: Load::Ready(QuotaHeadroom {
                 providers: vec![
                     ProviderHeadroom { harness: "claude-code".into(), windows: vec![window("5h", 0.41), window("Week", 0.63)], ..Default::default() },
                     ProviderHeadroom { harness: "codex".into(), windows: vec![window("Week", 0.78)], ..Default::default() },
                     ProviderHeadroom { harness: "antigravity".into(), estimated: Some(0.22), ..Default::default() },
                 ],
             }),
-            headroom_loading: false,
-            tokens: vec![("claude-code".into(), 4_820_000), ("codex".into(), 1_310_000)],
-            matrix: Some(vec![
+            matrix: MatrixState::Ready(vec![
                 MatrixRow { req_id: "REQ-1".into(), text: "Leads show in the Tracker".into(), tickets: 2, commands: 1, docs: 1 },
                 MatrixRow { req_id: "REQ-2".into(), text: "Docs show their freshness".into(), tickets: 1, commands: 1, docs: 1 },
-                MatrixRow { req_id: "REQ-3".into(), text: "Quota and burn roll up".into(), tickets: 1, commands: 2, docs: 1 },
+                MatrixRow { req_id: "REQ-3".into(), text: "Quota rolls up".into(), tickets: 1, commands: 2, docs: 1 },
             ]),
         };
         cx.notify();

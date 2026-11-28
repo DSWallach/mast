@@ -273,12 +273,6 @@ impl EngineRpc {
         }
     }
 
-    /// Start a Lead on a paired device for the calling Manager. This engine
-    /// is the authority: it runs the same admission as a local Lead (Manager
-    /// parent, limits counted across local Leads and the Leads every paired
-    /// device holds, leases from the Manager's own outline), under the launch
-    /// gate, and only then asks the device to create it. The device honours a
-    /// Lead only on this path (`PeerLeadCreate`).
     /// `GetLivingDocs`: a small plain fn, so the arm adds nothing to `handle`'s frame.
     fn get_living_docs(&self, params: &serde_json::Value) -> Result<RpcReply, RpcError> {
         let store = self.sessions.agent_tokens().pending_handoffs.living_docs();
@@ -286,6 +280,12 @@ impl EngineRpc {
         Ok(RpcReply::Value(reply))
     }
 
+    /// Start a Lead on a paired device for the calling Manager. This engine
+    /// is the authority: it runs the same admission as a local Lead (Manager
+    /// parent, limits counted across local Leads and the Leads every paired
+    /// device holds, leases from the Manager's own outline), under the launch
+    /// gate, and only then asks the device to create it. The device honours a
+    /// Lead only on this path (`PeerLeadCreate`).
     fn launch_peer_lead(
         &self,
         launch: crate::agent_tools::PeerLeadLaunch,
