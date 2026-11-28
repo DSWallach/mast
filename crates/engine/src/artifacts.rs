@@ -3143,6 +3143,14 @@ impl ArtifactsService {
         };
         let operation_id = publish_operation_id(&caller.chat_id, key);
         if args.content.is_some()
+            && args.role.as_deref().is_some_and(|role| {
+                role.trim().eq_ignore_ascii_case(crate::coordinator_handoff::COORDINATOR_STATUS_ROLE)
+            })
+        {
+            let _serial = lock(&self.inner.agent_publish_serial);
+            return self.publish_coordinator_status(caller, &args, operation_id);
+        }
+        if args.content.is_some()
             || args.role.as_deref().is_some_and(mast_proto::is_manager_status_role)
         {
             let _serial = lock(&self.inner.agent_publish_serial);
@@ -3274,6 +3282,64 @@ impl ArtifactsService {
             "storedPath": reply.stored_path,
             "note": "Manager status recorded. An unchanged document records no new revision.",
         }), inserted))
+    }
+
+    /// A coordinating chat's status, published from the chat as inline text
+    /// (it need not have a project): fixed title and role, on the chat's own
+    /// item. Any chat may publish it; the successor reads the newest revision
+    /// a chat wrote after the request for it.
+    fn publish_coordinator_status(
+        &self,
+        caller: &AgentCaller,
+        args: &PublishArgs,
+        operation_id: String,
+    ) -> Outcome<(Value, Option<u32>)> {
+        const TITLE: &str = "Coordinator status";
+        let invalid = |message: &str| ArtifactError::invalid(message.to_owned());
+        let content = args.content.as_deref().unwrap_or_default();
+        if !args.path.trim().is_empty() {
+            return Err(invalid("send either `path` or `content`, not both"));
+        }
+        if mast_proto::artifacts::normalize_title(&args.title) != mast_proto::artifacts::normalize_title(TITLE) {
+            return Err(invalid("the Coordinator status has the title \"Coordinator status\""));
+        }
+        if args.pin_as_plan {
+            return Err(invalid("the Coordinator status is not the item's plan; publish it without pinAsPlan"));
+        }
+        if content.trim().is_empty() || content.len() > mast_proto::MANAGER_STATUS_MAX_BYTES {
+            return Err(invalid("the Coordinator status must be a non-empty document of at most 64 KB"));
+        }
+        let Some(item) = caller.work_item_id.clone() else {
+            return Err(invalid("a chat with no work item has nowhere to record a Coordinator status"));
+        };
+        let dir = tempfile::tempdir().map_err(|e| ArtifactError::io(e.to_string()))?;
+        let source = dir.path().join("coordinator-status.md");
+        std::fs::write(&source, content)
+            .map_err(|e| ArtifactError::invalid(format!("could not stage the status document: {e}")))?;
+        let recorded = self.record_with_receipt(PublishRequest {
+            space_id: caller.space_id.clone(),
+            work_item_id: Some(item),
+            chat_id: Some(caller.chat_id.clone()),
+            source,
+            title: TITLE.to_owned(),
+            kind: Some(ArtifactKind::Markdown),
+            role: Some(crate::coordinator_handoff::COORDINATOR_STATUS_ROLE.to_owned()),
+            note: args.note.clone().unwrap_or_default(),
+            pin_as_plan: false,
+            operation_id: Some(operation_id),
+            expected_base: None,
+            by: caller.actor(),
+        });
+        drop(dir);
+        let (reply, _) = recorded?;
+        Ok((json!({
+            "artifactId": reply.artifact_id,
+            "revision": reply.revision,
+            "changed": reply.changed,
+            "url": reply.url,
+            "storedPath": reply.stored_path,
+            "note": "Coordinator status recorded. An unchanged document records no new revision.",
+        }), None))
     }
 
     /// A Background scheduled run owns one revision of its task's results

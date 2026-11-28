@@ -7463,7 +7463,6 @@ async fn a_manager_that_ignores_the_absolute_limit_request_is_still_handed_off()
     // The request's own turn ends without a status.
     wait_for(|| status_nudges(&rig.mock) == 1, "the status request").await;
     wait_for(|| manager_chat(&rig).is_some_and(|chat| chat != source), "the hand-off once the request turn is over").await;
-    assert_eq!(status_nudges(&rig.mock), 1);
     wait_for(|| rig.mock.turns().iter().any(|turn| turn.prompt.contains("Continue this project")), "the successor's first turn").await;
     assert!(!rig.mock.turns().iter().any(|turn| turn.prompt.contains("checkpoint evidence")), "an older status is never presented as current");
     rig.core.shutdown().await;

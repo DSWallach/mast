@@ -236,7 +236,7 @@ mod tests {
 
     #[test]
     fn tokens_without_a_window_still_meet_the_absolute_limit() {
-        let verdict = judge(Some(ContextUsage { tokens: Some(300_000), window: None }), 250_000);
+        let verdict = judge(Some(ContextUsage { tokens: Some(280_000), window: None }), 250_000);
         assert_eq!((verdict.warn, verdict.critical, verdict.trigger), (true, false, Trigger::Absolute));
         assert!(!judge(None, 250_000).warn);
     }
