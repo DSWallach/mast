@@ -113,8 +113,13 @@ fn spawn_on_stable_thread(command: &mut Command) -> std::io::Result<GroupChild> 
             .spawn(move || {
                 while let Ok(job) = rx.recv() {
                     let _enter = job.runtime.enter();
-                    // SAFETY: see `Job`.
-                    let result = unsafe { &mut *job.command }.spawn().map(GroupChild::adopt);
+                    // A panic must neither kill this thread nor leave the
+                    // caller waiting: report it as that caller's spawn error.
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        // SAFETY: see `Job`.
+                        unsafe { &mut *job.command }.spawn().map(GroupChild::adopt)
+                    }))
+                    .unwrap_or_else(|_| Err(std::io::Error::other("child spawn panicked")));
                     let _ = job.done.send(result);
                 }
             })
@@ -124,11 +129,13 @@ fn spawn_on_stable_thread(command: &mut Command) -> std::io::Result<GroupChild> 
     // No runtime or no spawner thread: spawn inline (tokio would fail the
     // former itself); the group and watchdog still apply.
     let (Some(sender), Ok(runtime)) = (sender, tokio::runtime::Handle::try_current()) else {
+        tracing::warn!("child spawner thread unavailable; spawning inline");
         return command.spawn().map(GroupChild::adopt);
     };
     let (done, wait) = mpsc::sync_channel(1);
     let job = Job { command, runtime, done };
     if sender.send(job).is_err() {
+        tracing::warn!("child spawner thread has exited; spawning inline");
         return command.spawn().map(GroupChild::adopt);
     }
     wait.recv().unwrap_or_else(|_| Err(std::io::Error::other("child spawner thread exited")))
