@@ -865,10 +865,10 @@ Keep using that checkout as it is. Only if it is gone or damaged, restore the co
     /// read by Space id and its `minTier` sets the tier; Spaces whose policy is
     /// not synced here yet are not governed.
     ///
-    /// The returned hook holds a `SessionsEngine` clone and the sessions engine
-    /// holds the hook (`set_context_swap`): an `Arc` cycle. It is deliberate and
-    /// lasts the engine's lifetime; the hook is installed once at assembly and
-    /// never replaced, so nothing is leaked beyond the engine itself.
+    /// The returned hook holds a `SessionsEngine` clone, so the sessions engine
+    /// must hold it only weakly (`set_context_swap` takes a reference and
+    /// downgrades it) and the caller owns the `Arc`. A strong hold back is a
+    /// cycle that keeps the engine graph alive after shutdown.
     pub fn live_hook(
         workspace: crate::WorkspaceHost,
         sessions: crate::sessions::SessionsEngine,

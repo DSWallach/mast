@@ -285,7 +285,7 @@ struct Inner {
     token_usage: OnceLock<crate::token_usage::TokenUsage>,
     /// Context-swap governor, called on every context-usage update (wired at
     /// engine assembly; absent in bare tests).
-    context_swap: OnceLock<Arc<dyn crate::context_usage::swap::ContextSwapHook>>,
+    context_swap: OnceLock<std::sync::Weak<dyn crate::context_usage::swap::ContextSwapHook>>,
     /// Text for the agent to see before a new chat's first prompt (the
     /// briefing index); wired at engine assembly, absent in bare tests.
     chat_start_notice: Mutex<Option<ChatStartNotice>>,
@@ -444,7 +444,8 @@ impl SessionsEngine {
     pub fn set_chat_start_notice(&self, notice: ChatStartNotice) { *lock(&self.inner.chat_start_notice) = Some(notice); }
 
     pub fn set_token_usage(&self, usage: crate::token_usage::TokenUsage) { let _ = self.inner.token_usage.set(usage); }
-    pub fn set_context_swap(&self, hook: Arc<dyn crate::context_usage::swap::ContextSwapHook>) { let _ = self.inner.context_swap.set(hook); }
+    /// Held weakly: the hook holds this engine, so the caller keeps the owning `Arc`.
+    pub fn set_context_swap(&self, hook: &Arc<dyn crate::context_usage::swap::ContextSwapHook>) { let _ = self.inner.context_swap.set(Arc::downgrade(hook)); }
     pub fn token_usage(&self) -> Option<crate::token_usage::TokenUsage> { self.inner.token_usage.get().cloned() }
 
     /// Erase this engine's run state for a permanently purged chat: its
@@ -4955,7 +4956,7 @@ async fn drive_run(
             if let Err(err) = doc_ref.update_context_usage(*tokens, *window) {
                 tracing::warn!(%chat_id, error = %err, "context usage write failed");
             }
-            if let Some(hook) = inner.context_swap.get() { hook.on_usage(&chat_id, *tokens, *window); }
+            if let Some(hook) = inner.context_swap.get().and_then(std::sync::Weak::upgrade) { hook.on_usage(&chat_id, *tokens, *window); }
             continue;
         }
         // PARKED: a steer boundary, a terminal Done, or SELF-CONTINUED OUTPUT

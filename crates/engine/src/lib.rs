@@ -282,6 +282,10 @@ pub struct EngineCore {
     pub review_dispatch: review_dispatch::ReviewDispatcher,
     automatic_manager_handoff: tokio_util::sync::CancellationToken,
     credit_fallback: tokio_util::sync::CancellationToken,
+    /// Owns the context-swap hook. The sessions engine holds it only weakly:
+    /// the hook holds the sessions engine, and a strong hold back would keep
+    /// the whole engine graph alive after shutdown.
+    _context_swap: Option<Arc<dyn context_usage::swap::ContextSwapHook>>,
     work_queue_cancel: tokio_util::sync::CancellationToken,
     /// Ends the loop that collects worker reports from saved paired devices.
     peer_outbound_cancel: tokio_util::sync::CancellationToken,
@@ -834,12 +838,14 @@ impl EngineCore {
                 doc_host.clone(), artifacts.clone(),
             )
         };
-        if !soak {
-            sessions.set_context_swap(context_usage::swap::live_hook(
+        let context_swap = (!soak).then(|| {
+            let hook = context_usage::swap::live_hook(
                 workspace.clone(), sessions.clone(), work_item_launch.clone(), orchestrator_wakes.clone(),
                 context_usage::swap::ContextSwapPolicy::default(),
-            ));
-        }
+            );
+            sessions.set_context_swap(&hook);
+            hook
+        });
         let review_dispatch = review_dispatch::ReviewDispatcher::new(
             workspace.clone(),
             work_item_launch.clone(),
@@ -962,6 +968,7 @@ impl EngineCore {
             review_dispatch,
             automatic_manager_handoff,
             credit_fallback,
+            _context_swap: context_swap,
             work_queue_cancel,
             peer_outbound_cancel,
             workspace_scope: profile.scope(),
