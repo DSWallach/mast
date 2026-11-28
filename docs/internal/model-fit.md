@@ -137,8 +137,7 @@ swap does the work.
 
 The governor is called from the sessions engine on every context-usage update
 (`SessionsEngine::set_context_swap`, installed at assembly). Only orchestration
-workers (chats with a parent) and standing-role chats on a work item are
-governed, and only in a Space with a `modelFitPolicies` row (read by Space id;
+workers (chats with a parent, not standing roles) are governed, and only in a Space with a `modelFitPolicies` row (read by Space id;
 its `minTier` sets the tier). Every other chat is untouched, and so is a Space
 whose policy has not been synced to this device.
 
@@ -147,7 +146,18 @@ sync must match it or change `live_hook`): kind `modelFitPolicies`, row id =
 the Space id, and a camelCase `minTier` field (`small`, `medium` or `large`)
 that sets the tier. A missing or unreadable `minTier` reads as `small`.
 
+A swap also stops the source chat (`SessionsEngine::interrupt`), so two agents
+never share a worktree, and the source is recorded as handed off. Skipped
+entirely: a chat that is already handed off, one credit fallback already
+continued (its `credit-fallback-succ` ledger key), and standing-role chats
+(Managers and Leads). The swap writes the same key, so a later credit fallback
+on the source makes no third chat. A failed checkpoint is retried a few times;
+after that the swap goes ahead without one and the successor's prompt says so.
+A replay of the same operation after a restart accepts a prompt that differs
+from the first.
+
 Not done yet: reading the overrides from the Space's model-fit policy (the
 policy has no threshold fields, which need proto, and is not synced between
-devices), and calling the governor from the context-meter update. The ceiling
-used for attribution is still the tier's, not a per-model override.
+devices). The ceiling used for attribution is still the tier's, not a
+per-model override. Follow-up: a test that dropping `EngineCore` frees the
+engine graph.

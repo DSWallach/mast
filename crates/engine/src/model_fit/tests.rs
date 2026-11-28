@@ -1093,7 +1093,6 @@ fn pinned_selection_does_not_touch_the_ledger() {
             .observe_version(&model("haiku"), "2.0", T0)
             .unwrap()
     );
-
 }
 
 #[test]
