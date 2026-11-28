@@ -63,9 +63,8 @@ impl Child {
 
     pub(super) fn terminate_group(&mut self) {
         #[cfg(unix)]
-        if let Some(group) = self.group.take() {
-            crate::send_signal(&group, crate::Signal::Kill);
-        }
+        self.group = None;
+        self.inner.kill_group();
     }
 }
 

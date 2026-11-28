@@ -70,30 +70,39 @@ fn set_parent_death_signal(signal: libc::c_int, parent: libc::pid_t) -> std::io:
 /// Spawn `command` so it dies with this process, and take ownership of its
 /// process group.
 ///
-/// On Linux the fork happens on one process-lifetime thread: PDEATHSIG fires
-/// when the *spawning thread* exits, and the caller may be a tokio blocking
-/// thread that idles out after seconds.
+/// On Linux the fork, and the start of the group watchdog, happen on one
+/// process-lifetime thread: PDEATHSIG fires when the *spawning thread* exits,
+/// and the caller may be on a tokio blocking thread (including a worker moved
+/// there by `block_in_place`) that idles out after seconds. Must be called
+/// from within a tokio runtime.
 pub(crate) fn spawn(command: &mut Command) -> std::io::Result<GroupChild> {
     #[cfg(unix)]
     {
         die_with_parent(command);
-        let child = spawn_on_stable_thread(command)?;
-        if let Some(group) = child.group {
-            watchdog::start(-group);
-        }
-        Ok(child)
+        spawn_owned(command)
     }
     #[cfg(not(unix))]
     Ok(GroupChild { inner: command.spawn()? })
 }
 
+/// Fork the child and start its watchdog, on the current thread.
+#[cfg(unix)]
+fn start_owned(command: &mut Command) -> std::io::Result<GroupChild> {
+    let mut child = GroupChild::adopt(command.spawn()?);
+    if let Some(group) = child.group {
+        child.pin = watchdog::start(-group);
+    }
+    Ok(child)
+}
+
 #[cfg(all(unix, not(target_os = "linux")))]
-fn spawn_on_stable_thread(command: &mut Command) -> std::io::Result<GroupChild> {
-    command.spawn().map(GroupChild::adopt)
+fn spawn_owned(command: &mut Command) -> std::io::Result<GroupChild> {
+    // No PDEATHSIG here, so the spawning thread does not matter.
+    start_owned(command)
 }
 
 #[cfg(target_os = "linux")]
-fn spawn_on_stable_thread(command: &mut Command) -> std::io::Result<GroupChild> {
+fn spawn_owned(command: &mut Command) -> std::io::Result<GroupChild> {
     use std::sync::{OnceLock, mpsc};
 
     struct Job {
@@ -117,7 +126,7 @@ fn spawn_on_stable_thread(command: &mut Command) -> std::io::Result<GroupChild> 
                     // caller waiting: report it as that caller's spawn error.
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         // SAFETY: see `Job`.
-                        unsafe { &mut *job.command }.spawn().map(GroupChild::adopt)
+                        start_owned(unsafe { &mut *job.command })
                     }))
                     .unwrap_or_else(|_| Err(std::io::Error::other("child spawn panicked")));
                     let _ = job.done.send(result);
@@ -126,18 +135,17 @@ fn spawn_on_stable_thread(command: &mut Command) -> std::io::Result<GroupChild> 
             .ok()
             .map(|_| tx)
     });
-    // No runtime or no spawner thread: spawn inline (tokio would fail the
-    // former itself); the group and watchdog still apply.
-    let (Some(sender), Ok(runtime)) = (sender, tokio::runtime::Handle::try_current()) else {
-        tracing::warn!("child spawner thread unavailable; spawning inline");
-        return command.spawn().map(GroupChild::adopt);
+    // There is no inline fallback: a child forked on an arbitrary thread could
+    // have its PDEATHSIG, and its watchdog's, fire while Mast is alive.
+    let Some(sender) = sender else {
+        return Err(std::io::Error::other("child spawner thread could not start"));
     };
+    let runtime = tokio::runtime::Handle::try_current()
+        .map_err(|_| std::io::Error::other("child spawn needs a tokio runtime"))?;
     let (done, wait) = mpsc::sync_channel(1);
-    let job = Job { command, runtime, done };
-    if sender.send(job).is_err() {
-        tracing::warn!("child spawner thread has exited; spawning inline");
-        return command.spawn().map(GroupChild::adopt);
-    }
+    sender
+        .send(Job { command, runtime, done })
+        .map_err(|_| std::io::Error::other("child spawner thread has exited"))?;
     wait.recv().unwrap_or_else(|_| Err(std::io::Error::other("child spawner thread exited")))
 }
 
@@ -149,6 +157,11 @@ pub struct GroupChild {
     /// escape cleanup.
     #[cfg(unix)]
     group: Option<i32>,
+    /// True while the group's watchdog, a member of the group, is running.
+    /// While it is, the group has never been empty since spawn, so its id
+    /// cannot have been recycled by an unrelated process.
+    #[cfg(unix)]
+    pin: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl GroupChild {
@@ -160,14 +173,45 @@ impl GroupChild {
             let pgid = unsafe { libc::getpgid(*pid) };
             pgid == *pid
         });
-        Self { inner, group: group.map(|pid| -pid) }
+        Self { inner, group: group.map(|pid| -pid), pin: None }
     }
 
-    /// SIGKILL every process in the child's group.
+    /// Whether the group id still names the group we created. Its id is the
+    /// leader's pid, which the kernel can hand to another process once the
+    /// group is empty; signalling then would hit a stranger.
+    #[cfg(unix)]
+    fn group_is_ours(&mut self) -> bool {
+        // An unreaped leader holds its pid, so the id cannot be recycled.
+        let leader_held = self.inner.id().is_some() && matches!(self.inner.try_wait(), Ok(None));
+        leader_held
+            || self
+                .pin
+                .as_ref()
+                .is_some_and(|pin| pin.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    /// SIGKILL every process in the child's group, unless it can no longer be
+    /// shown to be ours (see [`Self::group_is_ours`]); then the group is left
+    /// alone rather than risk killing a stranger.
     pub fn kill_group(&mut self) {
         #[cfg(unix)]
-        if let Some(group) = self.group.take() {
+        if let Some(group) = self.group.take()
+            && self.group_is_ours()
+        {
             // SAFETY: kill(2) on the private group created for this child.
+            unsafe {
+                libc::kill(group, libc::SIGKILL);
+            }
+        }
+    }
+
+    /// Like [`Self::kill_group`] without the ownership proof, for the moments
+    /// right after this code itself reaped the leader, when the id cannot have
+    /// been recycled yet.
+    pub(crate) fn kill_group_now(&mut self) {
+        #[cfg(unix)]
+        if let Some(group) = self.group.take() {
+            // SAFETY: as in `kill_group`; the leader was reaped an instant ago.
             unsafe {
                 libc::kill(group, libc::SIGKILL);
             }
@@ -199,21 +243,29 @@ impl Drop for GroupChild {
 /// the group when this process disappears. PDEATHSIG only signals the direct
 /// child, and macOS has no equivalent, so this is what takes down the
 /// grandchildren (MCP servers, agent shells) after a SIGKILL or crash.
+///
+/// The watchdog stays in the group until its owner dies or the group is
+/// killed, even after the leader exits, so the group id stays reserved and
+/// grandchildren left behind are still covered. A group TERM (orderly
+/// shutdown) also ends it, which is why grandchildren lose their grace period
+/// once the leader has exited: the next signal is the final KILL.
 #[cfg(unix)]
 pub(crate) mod watchdog {
     use super::{Command, Stdio};
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 
     /// `$1` = owner pid, `$2` = group id (= leader pid), `$3` = poll seconds.
-    /// Exits quietly once the leader is gone while the owner lives; the group
-    /// kill on drop covers the rest.
+    /// The owner is whoever spawned us, so "owner alive" means our parent is
+    /// still `$1`: a recycled pid cannot fool that, and reparenting (to init
+    /// or a subreaper) shows the owner is gone.
     const SCRIPT: &str = r#"
+owner_alive() { [ "$(ps -o ppid= -p $$ 2>/dev/null | tr -d ' ')" = "$1" ]; }
 trap 'kill -s KILL -- -"$2"' USR2
-while kill -0 "$1" 2>/dev/null && kill -0 "$2" 2>/dev/null; do
+while owner_alive; do
     sleep "$3" &
     wait $!
 done
-# The owner died (the leader may already be gone via PDEATHSIG): take the group.
-kill -0 "$1" 2>/dev/null || kill -s KILL -- -"$2" 2>/dev/null
+kill -s KILL -- -"$2" 2>/dev/null
 exit 0
 "#;
 
@@ -224,12 +276,15 @@ exit 0
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            // Joining the child's group makes the final SIGKILL take us too.
+            // Joins the child's group between fork and exec, so the final
+            // SIGKILL takes the watchdog too. If the leader is already gone
+            // the join fails and the spawn errors (no watchdog, no pin).
             .process_group(group);
         #[cfg(target_os = "linux")]
         {
             // Instant path: our own death is delivered to the shell as USR2,
-            // which its trap turns into the group kill. Polling is the backup.
+            // which its trap turns into the group kill. Polling is the backup,
+            // and covers USR2 arriving before the shell installed its trap.
             // Not TERM: orderly shutdown sends TERM to the whole group and
             // must get its grace period before anything is killed.
             // SAFETY: getpid has no preconditions.
@@ -242,16 +297,29 @@ exit 0
         command
     }
 
-    pub(crate) fn start(group: i32) {
+    /// Start the watchdog for `group` (a positive pgid). Returns a flag that
+    /// stays true while the watchdog runs. Must run on the thread that owns the
+    /// spawn (see `spawn_owned`), inside the tokio runtime.
+    pub(crate) fn start(group: i32) -> Option<Arc<AtomicBool>> {
         if group <= 0 {
-            return;
+            return None;
         }
-        // A failure means the child already exited (no group to join); the
-        // kernel-side PDEATHSIG and the drop-time group kill remain.
         match command(std::process::id(), group, "1").spawn() {
-            // Dropping the handle hands the shell to tokio's orphan reaper.
-            Ok(handle) => drop(handle),
-            Err(error) => tracing::debug!(%error, group, "parent-death watchdog not started"),
+            Ok(mut handle) => {
+                let alive = Arc::new(AtomicBool::new(true));
+                let flag = alive.clone();
+                // Reaping at once keeps a dead watchdog from lingering as a
+                // zombie that would make the group look occupied.
+                tokio::spawn(async move {
+                    let _ = handle.wait().await;
+                    flag.store(false, Ordering::SeqCst);
+                });
+                Some(alive)
+            }
+            Err(error) => {
+                tracing::debug!(%error, group, "parent-death watchdog not started");
+                None
+            }
         }
     }
 }
@@ -351,15 +419,26 @@ mod tests {
         }
     }
 
-    async fn spawn_tree() -> (GroupChild, (i32, i32)) {
+    /// Like `TREE`, but the leader exits at once, leaving the grandchild.
+    const TREE_LEADER_EXITS: &str = "sleep 300 & echo \"$$ $!\"";
+
+    async fn tree_pids(child: &mut GroupChild) -> (i32, i32) {
         use tokio::io::{AsyncBufReadExt, BufReader};
-        let mut command = Command::new("/bin/sh");
-        command.args(["-c", TREE]).stdin(Stdio::null()).stdout(Stdio::piped());
-        die_with_parent(&mut command);
-        let mut child = spawn(&mut command).unwrap();
         let stdout = child.stdout.take().unwrap();
         let line = BufReader::new(stdout).lines().next_line().await.unwrap().unwrap();
-        (child, pids_of(&line))
+        pids_of(&line)
+    }
+
+    async fn spawn_script(script: &str) -> (GroupChild, (i32, i32)) {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", script]).stdin(Stdio::null()).stdout(Stdio::piped());
+        let mut child = spawn(&mut command).unwrap();
+        let pids = tree_pids(&mut child).await;
+        (child, pids)
+    }
+
+    async fn spawn_tree() -> (GroupChild, (i32, i32)) {
+        spawn_script(TREE).await
     }
 
     /// Generous on macOS, where the watchdog polls once a second.
@@ -441,5 +520,54 @@ mod tests {
         let gone = all_gone(&[leader, grandchild], death_deadline()).await;
         let _ = victim.wait().await;
         assert!(gone, "watchdog left the group of a dead owner running");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_caller_thread_that_exits_does_not_kill_the_tree() {
+        // PDEATHSIG tracks the forking thread; spawning from a thread that
+        // then ends must not take the tree (or its watchdog's trap) with it.
+        let runtime = tokio::runtime::Handle::current();
+        let mut child = std::thread::spawn(move || {
+            let _enter = runtime.enter();
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", TREE]).stdin(Stdio::null()).stdout(Stdio::piped());
+            spawn(&mut command).unwrap()
+        })
+        .join()
+        .unwrap();
+        let (leader, grandchild) = tree_pids(&mut child).await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(alive(leader) && alive(grandchild), "tree died with its spawning thread");
+        #[cfg(unix)]
+        assert!(
+            child.pin.as_ref().unwrap().load(std::sync::atomic::Ordering::SeqCst),
+            "watchdog died with its spawning thread"
+        );
+        drop(child);
+        assert!(all_gone(&[leader, grandchild], Duration::from_secs(2)).await);
+    }
+
+    #[tokio::test]
+    async fn dropping_after_the_leader_exited_still_kills_its_descendants() {
+        let (mut child, (_, grandchild)) = spawn_script(TREE_LEADER_EXITS).await;
+        child.wait().await.unwrap();
+        assert!(alive(grandchild));
+        drop(child);
+        assert!(all_gone(&[grandchild], Duration::from_secs(2)).await);
+    }
+
+    #[tokio::test]
+    async fn a_group_that_may_have_been_recycled_is_left_alone() {
+        // Leader reaped and the watchdog's pin gone: nothing proves the group
+        // id still names our group, so it must not be signalled.
+        let (mut child, (leader, grandchild)) = spawn_script(TREE_LEADER_EXITS).await;
+        child.wait().await.unwrap();
+        child.pin.as_ref().unwrap().store(false, std::sync::atomic::Ordering::SeqCst);
+        drop(child);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let survived = alive(grandchild);
+        // SAFETY: test cleanup of the group this test created.
+        unsafe { libc::kill(-leader, libc::SIGKILL) };
+        assert!(survived, "an unproven group was killed");
     }
 }

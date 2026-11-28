@@ -753,29 +753,29 @@ pub use opencode::OpencodeHarness;
 // Child lifecycle (shared by the codex and ACP harnesses)
 // ---------------------------------------------------------------------------
 
-/// Reap the child: send SIGTERM then SIGKILL after `kill_grace`.
-pub(crate) async fn shutdown_child(child: &mut process::Child, kill_grace: std::time::Duration) {
-    let target = process::signal_target(child);
+/// Reap the child: send SIGTERM then SIGKILL after `kill_grace`, then kill
+/// whatever is left of its process group.
+pub(crate) async fn shutdown_child(
+    child: &mut process::GroupChild,
+    kill_grace: std::time::Duration,
+) {
     if matches!(child.try_wait(), Ok(Some(_))) {
-        if let Some(group) = target.filter(|pid| *pid < 0) {
-            send_signal(&group, Signal::Kill);
-        }
+        // Reaped earlier: only kill the group if it is provably still ours.
+        child.kill_group();
         return;
     }
-    if let Some(pid) = target {
+    if let Some(pid) = process::signal_target(child) {
         send_signal(&pid, Signal::Term);
         if tokio::time::timeout(kill_grace, child.wait()).await.is_ok() {
-            if pid < 0 {
-                send_signal(&pid, Signal::Kill);
-            }
+            // We reaped the leader an instant ago, so the group id is ours.
+            child.kill_group_now();
             return;
         }
-    }
-    if let Some(pid) = target {
         send_signal(&pid, Signal::Kill);
     }
     let _ = child.start_kill();
     let _ = child.wait().await;
+    child.kill_group_now();
 }
 
 #[derive(Clone, Copy)]

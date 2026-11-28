@@ -58,7 +58,12 @@ How the desktop host is reached over Tailscale, how its ssh key and GitHub sync 
 
 ## Agent process lifetime
 
-Every harness child (Claude, Codex, Cursor, opencode, ACP) is spawned through `mast_harness::process::spawn`, which gives it a private process group. Dropping the handle (`GroupChild`) kills the whole group. If Mast itself is killed, Linux sends the child SIGKILL (`PR_SET_PDEATHSIG`) and a small `sh` watchdog joined to the group kills the rest; macOS has no PDEATHSIG, so the same watchdog polls once a second. On Linux the signal follows the spawning thread, so `process::spawn` forks on one process-lifetime thread (`mast-child-spawner`) whatever thread calls it. `compose_child_path` alone does not set any of this; commands spawned without `process::spawn` (for example the login commands) are unchanged.
+Every harness child (Claude, Codex, Cursor, opencode, ACP, the Antigravity sign-in) is spawned through `mast_harness::process::spawn`, which gives it a private process group. Dropping the handle (`GroupChild`) kills the whole group. If Mast itself is killed, Linux sends the child SIGKILL (`PR_SET_PDEATHSIG`) and a small `sh` watchdog joined to the group kills the rest; macOS has no PDEATHSIG, so the same watchdog polls once a second (it exits when its parent is no longer the Mast process that started it).
+
+- Linux ties PDEATHSIG to the spawning *thread*, so `process::spawn` forks and starts the watchdog on one process-lifetime thread (`mast-child-spawner`) whatever thread calls it. It must be called inside a tokio runtime and returns an error, never a silent inline spawn, if the spawner is unavailable.
+- The watchdog stays in the group until Mast dies or the group is killed, so it also reserves the group id. The group kill on drop only fires while the leader is unreaped or the watchdog is still running; otherwise the id may have been recycled and the group is left alone.
+- Orderly shutdown sends TERM to the whole group, which also ends the watchdog. Once the leader has exited, descendants such as MCP servers therefore get no grace period (the next signal is the final KILL), which is still better than orphaning them.
+- Commands that are not spawned through `process::spawn` are unchanged: `login_command` for each CLI, and the short-lived probes that use `Command::output`.
 
 Check it with `cargo nextest run -p mast-harness process::tests` (Linux or macOS): the tests SIGKILL a parent and assert the leader and grandchild are gone.
 
