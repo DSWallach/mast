@@ -429,6 +429,346 @@ fn parse_assistant_usage_line(line: &str) -> Option<u64> {
     found.then_some(sum)
 }
 
+/// Context swap (design plan P11): as a chat's context fills, first do the
+/// lightest thing, then checkpoint and continue in a fresh session.
+///
+/// - At the soft-wrap fraction, old large tool results are cleared or replaced
+///   by replay references, if the harness can do that in place.
+/// - At the hard-swap fraction, the work is saved as a task checkpoint and the
+///   chat is continued by a successor through the existing hand-off /
+///   continuation path. The successor keeps the model: a swap changes the
+///   session, never the model, so an experiment-pinned item is swapped like any
+///   other and stays on its pin.
+///
+/// Running out of context is not the model's fault. This module never records
+/// to the model-fit ledger, and a failure above the ceiling is attributed
+/// [`crate::model_fit::Attribution::ContextOverload`], not
+/// `ReasoningInadequacy` (see [`crate::model_fit::attribute`]).
+pub mod swap {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    use mast_proto::ModelTier;
+
+    use crate::EngineError;
+    use crate::context_slice::PacketTier;
+    use crate::model_fit::ModelKey;
+
+    /// Soft-wrap and hard-swap fractions of the context window.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct ContextThresholds {
+        pub soft_wrap: f32,
+        pub hard_swap: f32,
+    }
+
+    impl ContextThresholds {
+        /// `None` unless `0 < soft_wrap < hard_swap <= 1`.
+        pub fn new(soft_wrap: f32, hard_swap: f32) -> Option<Self> {
+            (soft_wrap > 0.0 && soft_wrap < hard_swap && hard_swap <= 1.0).then_some(Self {
+                soft_wrap,
+                hard_swap,
+            })
+        }
+
+        /// The tier's defaults: 0.45 / 0.60 for Tier 1, 0.65 / 0.78 above.
+        pub fn for_tier(tier: ModelTier) -> Self {
+            let tier = match tier {
+                ModelTier::Small => PacketTier::Tier1,
+                ModelTier::Medium => PacketTier::Tier2,
+                ModelTier::Large => PacketTier::Tier3,
+            };
+            Self {
+                soft_wrap: tier.soft_wrap_fraction(),
+                hard_swap: tier.hard_swap_fraction(),
+            }
+        }
+    }
+
+    /// Thresholds by tier, with per-model overrides. The overrides are meant to
+    /// be filled from the Space's model-fit policy; until that policy carries
+    /// them (and is synced) a caller sets them with [`Self::set_override`].
+    #[derive(Debug, Clone, Default)]
+    pub struct ContextSwapPolicy {
+        overrides: HashMap<ModelKey, ContextThresholds>,
+    }
+
+    impl ContextSwapPolicy {
+        pub fn set_override(&mut self, model: ModelKey, thresholds: ContextThresholds) {
+            self.overrides.insert(model, thresholds);
+        }
+
+        pub fn thresholds(&self, model: &ModelKey, tier: ModelTier) -> ContextThresholds {
+            self.overrides
+                .get(model)
+                .copied()
+                .unwrap_or_else(|| ContextThresholds::for_tier(tier))
+        }
+    }
+
+    /// One reading of a chat's context occupancy.
+    #[derive(Debug, Clone)]
+    pub struct ContextObservation {
+        pub chat_id: String,
+        pub model: ModelKey,
+        pub tier: ModelTier,
+        /// Tokens in the context over the model's real window, `0.0..=1.0`.
+        pub fraction: f32,
+        /// The item's model is fixed by an experiment.
+        pub experiment_pinned: bool,
+        /// The harness can clear tool results in place.
+        pub supports_clearing: bool,
+    }
+
+    /// What one observation did.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum ContextAction {
+        None,
+        /// Tool results were cleared or replaced by replay references.
+        SoftWrapped,
+        /// Below the soft-wrap point for a harness that cannot clear in place:
+        /// nothing to do until the hard swap.
+        SoftWrapUnsupported,
+        /// Checkpointed and continued in a fresh session.
+        Swapped,
+    }
+
+    /// The side effects of a swap. The real implementation checkpoints through
+    /// [`crate::task_checkpoint`] and continues through the hand-off path.
+    pub trait ContextSwapEffects {
+        fn clear_tool_results(&mut self, chat_id: &str) -> Result<(), EngineError>;
+        fn checkpoint(&mut self, chat_id: &str) -> Result<(), EngineError>;
+        /// Start the successor. It runs on `model`, the chat's own.
+        fn swap(&mut self, chat_id: &str, model: &ModelKey) -> Result<(), EngineError>;
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    enum Stage {
+        SoftWrapped,
+        Checkpointed,
+        Swapped,
+    }
+
+    /// Remembers how far each chat got, so a reading that stays above a
+    /// threshold acts once. A failed step is retried by the next reading.
+    #[derive(Default)]
+    pub struct ContextSwapGovernor {
+        policy: ContextSwapPolicy,
+        stages: Mutex<HashMap<String, Stage>>,
+    }
+
+    impl ContextSwapGovernor {
+        pub fn new(policy: ContextSwapPolicy) -> Self {
+            Self {
+                policy,
+                stages: Mutex::default(),
+            }
+        }
+
+        pub fn observe(
+            &self,
+            reading: &ContextObservation,
+            effects: &mut dyn ContextSwapEffects,
+        ) -> Result<ContextAction, EngineError> {
+            let limits = self.policy.thresholds(&reading.model, reading.tier);
+            let stage = super::lock(&self.stages).get(&reading.chat_id).copied();
+            if stage == Some(Stage::Swapped) || reading.fraction < limits.soft_wrap {
+                return Ok(ContextAction::None);
+            }
+            let record = |stage| {
+                super::lock(&self.stages).insert(reading.chat_id.clone(), stage);
+            };
+            if reading.fraction < limits.hard_swap {
+                if stage.is_some() {
+                    return Ok(ContextAction::None);
+                }
+                if !reading.supports_clearing {
+                    return Ok(ContextAction::SoftWrapUnsupported);
+                }
+                effects.clear_tool_results(&reading.chat_id)?;
+                record(Stage::SoftWrapped);
+                return Ok(ContextAction::SoftWrapped);
+            }
+            if stage < Some(Stage::Checkpointed) {
+                effects.checkpoint(&reading.chat_id)?;
+                record(Stage::Checkpointed);
+            }
+            effects.swap(&reading.chat_id, &reading.model)?;
+            record(Stage::Swapped);
+            Ok(ContextAction::Swapped)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::model_fit::{
+            Attribution, FailureKind, TaskResult, attribute, context_overloaded,
+        };
+
+        #[derive(Default)]
+        struct Recorder {
+            calls: Vec<String>,
+            fail_swap_once: bool,
+        }
+
+        impl ContextSwapEffects for Recorder {
+            fn clear_tool_results(&mut self, chat: &str) -> Result<(), EngineError> {
+                self.calls.push(format!("clear:{chat}"));
+                Ok(())
+            }
+            fn checkpoint(&mut self, chat: &str) -> Result<(), EngineError> {
+                self.calls.push(format!("checkpoint:{chat}"));
+                Ok(())
+            }
+            fn swap(&mut self, chat: &str, model: &ModelKey) -> Result<(), EngineError> {
+                if std::mem::take(&mut self.fail_swap_once) {
+                    return Err(EngineError::Other("swap failed".into()));
+                }
+                self.calls.push(format!("swap:{chat}:{}", model.model));
+                Ok(())
+            }
+        }
+
+        fn reading(fraction: f32) -> ContextObservation {
+            ContextObservation {
+                chat_id: "chat".into(),
+                model: ModelKey::new("claude", "haiku"),
+                tier: ModelTier::Small,
+                fraction,
+                experiment_pinned: false,
+                supports_clearing: true,
+            }
+        }
+
+        #[test]
+        fn defaults_are_the_plan_values() {
+            let t1 = ContextThresholds::for_tier(ModelTier::Small);
+            assert_eq!((t1.soft_wrap, t1.hard_swap), (0.45, 0.60));
+            let t2 = ContextThresholds::for_tier(ModelTier::Medium);
+            assert_eq!((t2.soft_wrap, t2.hard_swap), (0.65, 0.78));
+        }
+
+        #[test]
+        fn soft_wrap_clears_once_and_does_not_swap() {
+            let governor = ContextSwapGovernor::default();
+            let mut fx = Recorder::default();
+            assert_eq!(
+                governor.observe(&reading(0.30), &mut fx).unwrap(),
+                ContextAction::None
+            );
+            assert_eq!(
+                governor.observe(&reading(0.45), &mut fx).unwrap(),
+                ContextAction::SoftWrapped
+            );
+            assert_eq!(
+                governor.observe(&reading(0.50), &mut fx).unwrap(),
+                ContextAction::None
+            );
+            assert_eq!(fx.calls, ["clear:chat"]);
+        }
+
+        #[test]
+        fn soft_wrap_without_harness_support_waits_for_the_hard_swap() {
+            let governor = ContextSwapGovernor::default();
+            let mut fx = Recorder::default();
+            let mut r = reading(0.50);
+            r.supports_clearing = false;
+            assert_eq!(
+                governor.observe(&r, &mut fx).unwrap(),
+                ContextAction::SoftWrapUnsupported
+            );
+            r.fraction = 0.60;
+            assert_eq!(governor.observe(&r, &mut fx).unwrap(), ContextAction::Swapped);
+            assert_eq!(fx.calls, ["checkpoint:chat", "swap:chat:haiku"]);
+        }
+
+        #[test]
+        fn hard_swap_checkpoints_then_swaps_exactly_once() {
+            let governor = ContextSwapGovernor::default();
+            let mut fx = Recorder::default();
+            governor.observe(&reading(0.45), &mut fx).unwrap();
+            for fraction in [0.60, 0.61, 0.90] {
+                governor.observe(&reading(fraction), &mut fx).unwrap();
+            }
+            assert_eq!(
+                fx.calls,
+                ["clear:chat", "checkpoint:chat", "swap:chat:haiku"]
+            );
+        }
+
+        #[test]
+        fn a_failed_swap_is_retried_without_a_second_checkpoint() {
+            let governor = ContextSwapGovernor::default();
+            let mut fx = Recorder {
+                fail_swap_once: true,
+                ..Default::default()
+            };
+            assert!(governor.observe(&reading(0.7), &mut fx).is_err());
+            assert_eq!(
+                governor.observe(&reading(0.7), &mut fx).unwrap(),
+                ContextAction::Swapped
+            );
+            assert_eq!(fx.calls, ["checkpoint:chat", "swap:chat:haiku"]);
+        }
+
+        #[test]
+        fn a_per_model_override_moves_both_thresholds() {
+            let mut policy = ContextSwapPolicy::default();
+            policy.set_override(
+                ModelKey::new("claude", "haiku"),
+                ContextThresholds::new(0.20, 0.30).unwrap(),
+            );
+            let governor = ContextSwapGovernor::new(policy);
+            let mut fx = Recorder::default();
+            // 0.35 is below the Tier 1 default hard swap but over the override.
+            assert_eq!(
+                governor.observe(&reading(0.35), &mut fx).unwrap(),
+                ContextAction::Swapped
+            );
+            // Another model keeps the tier defaults.
+            let mut other = reading(0.35);
+            other.chat_id = "other".into();
+            other.model = ModelKey::new("claude", "sonnet");
+            assert_eq!(
+                governor.observe(&other, &mut fx).unwrap(),
+                ContextAction::None
+            );
+        }
+
+        #[test]
+        fn invalid_thresholds_are_refused() {
+            assert!(ContextThresholds::new(0.6, 0.5).is_none());
+            assert!(ContextThresholds::new(0.0, 0.5).is_none());
+            assert!(ContextThresholds::new(0.5, 1.5).is_none());
+        }
+
+        #[test]
+        fn an_experiment_pinned_item_swaps_its_session_but_never_its_model() {
+            let governor = ContextSwapGovernor::default();
+            let mut fx = Recorder::default();
+            let mut r = reading(0.70);
+            r.experiment_pinned = true;
+            assert_eq!(governor.observe(&r, &mut fx).unwrap(), ContextAction::Swapped);
+            assert_eq!(fx.calls.last().unwrap(), "swap:chat:haiku");
+        }
+
+        #[test]
+        fn context_overload_is_not_reasoning_inadequacy() {
+            // Peak 70% of the window on a Tier 1 model, past the 60% ceiling.
+            let failed = TaskResult::Failed(FailureKind::GateCompileOrTestFail);
+            assert!(context_overloaded(ModelTier::Small, Some(70), Some(100)));
+            assert_eq!(
+                attribute(failed, ModelTier::Small, Some(70), Some(100), 0),
+                Attribution::ContextOverload
+            );
+            assert_eq!(
+                attribute(failed, ModelTier::Small, Some(50), Some(100), 0),
+                Attribution::ReasoningInadequacy
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

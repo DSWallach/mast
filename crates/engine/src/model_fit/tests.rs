@@ -1047,7 +1047,7 @@ fn project_pin_is_used_and_the_item_pin_wins_over_it() {
 fn project_pin_is_never_demoted_or_canaried() {
     let mut rig = canary_ready_rig();
     let project = RouteRequest {
-        project_pin: Some(model("flash_unlisted_but_demoted")),
+        project_pin: Some(model("not_a_candidate")),
         ..request()
     };
     // Not among the candidates: an error, never a substitute.
@@ -1076,11 +1076,24 @@ fn pinned_selection_does_not_touch_the_ledger() {
         item_pin: Some(model("opus")),
         ..request()
     };
+    rig.router
+        .ledger()
+        .observe_version(&model("haiku"), "1.0", T0)
+        .unwrap();
     let before = rig.router.ledger().floor(&class()).unwrap();
     rig.router
         .select(&pinned, &stale, &Quota::default())
         .unwrap();
     assert_eq!(rig.router.ledger().floor(&class()).unwrap(), before);
+    // Pinned selection did not observe haiku's new version: that is still a
+    // first sight, so it resets the model's evidence now.
+    assert!(
+        rig.router
+            .ledger()
+            .observe_version(&model("haiku"), "2.0", T0)
+            .unwrap()
+    );
+
 }
 
 #[test]

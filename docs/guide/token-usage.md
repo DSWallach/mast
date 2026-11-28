@@ -205,3 +205,10 @@ escalated or probed with a cheaper one. Scorecard (`experiment_pinned`) items
 likewise never get a canary probe or an automatic model change. See
 [model fit](../internal/model-fit.md) for how floors, demotions and canaries
 work. Routing is not yet connected to launch.
+
+### Context swap
+
+Past 45% of the context window (65% for larger models) Mast clears old tool
+results where the harness allows it. Past 60% (78%) it saves a checkpoint and
+continues the work in a fresh session on the same model. A failure in an
+overfull context is not counted against the model.

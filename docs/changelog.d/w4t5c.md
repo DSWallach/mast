@@ -1,0 +1,1 @@
+- Added the context-swap policy: tool results are cleared at the soft-wrap fraction, and the work is checkpointed and continued in a fresh session at the hard-swap fraction, with per-model overrides. Not yet connected to live chats.

@@ -104,3 +104,30 @@ infrastructure failure, which changes nothing.
 - `model_versions`: versions each model has been seen running.
 
 A database written by a newer schema version is refused.
+
+## Context swap
+
+A chat that fills its context window is swapped for a fresh session before it
+fails. The code is `context_usage::swap`.
+
+| Tier | Soft wrap | Hard swap |
+| --- | --- | --- |
+| Tier 1 (small) | 0.45 | 0.60 |
+| Tier 2 and 3 | 0.65 | 0.78 |
+
+- At the soft-wrap fraction the governor clears old tool results (or swaps in
+  replay references) in place, once per chat. A harness that cannot do that is
+  left alone until the hard swap.
+- At the hard-swap fraction it saves a task checkpoint, then starts the
+  successor through the hand-off path. Each step runs once per chat; a failed
+  step is retried by the next reading, and a saved checkpoint is not saved again.
+- A swap changes the session, never the model. An experiment-pinned item is
+  swapped like any other and keeps its model.
+- Thresholds can be overridden per model with `ContextSwapPolicy::set_override`.
+- Overload stays separate from the model: the governor never writes to the
+  ledger, and a failure above the tier ceiling is `ContextOverload`.
+
+Not done yet: reading the overrides from the Space's model-fit policy (the
+policy has no threshold fields and is not synced between devices), and the
+effects that checkpoint and start the successor on a live chat. The ceiling used
+for attribution is still the tier's, not a per-model override.
