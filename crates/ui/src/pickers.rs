@@ -1400,16 +1400,17 @@ impl Pickers {
                 None
             };
             let known_limit = value.as_str() == Some("default") || mast_proto::context_limit_tokens(&options).is_some();
+            let lenient = model.is_some_and(|row| !row.options.iter().any(|option| option.id == "contextWindow"));
             let valid = match model.or(offline.as_ref()) {
-                Some(row) if row.options.iter().any(|option| option.id == "contextWindow") => {
-                    row.options.iter().any(|option| {
-                        option.id == "contextWindow" && choices_with_legacy(option, &options)
-                            .iter().any(|choice| Some(choice.id.as_str()) == value.as_str())
-                    })
-                }
-                // A row from a stale metadata cache may not advertise the
-                // option; keep a validated size like the unknown-model case.
-                _ => known_limit,
+                // A discovered row from a stale metadata cache may not
+                // advertise the option; keep a validated size like the
+                // unknown-model case. Known static capabilities stay strict.
+                Some(_) if lenient => known_limit,
+                Some(row) => row.options.iter().any(|option| {
+                    option.id == "contextWindow" && choices_with_legacy(option, &options)
+                        .iter().any(|choice| Some(choice.id.as_str()) == value.as_str())
+                }),
+                None => known_limit,
             };
             if !valid {
                 options.remove("contextWindow");
