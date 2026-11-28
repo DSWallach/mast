@@ -119,6 +119,28 @@ call also waited on the lock and the larger lock-wait figure above dominated the
 reader's worst total stall (the larger of the two) is lower or equal at every size (1.14→1.12, 4.15→0.32,
 8.02→0.91, 19.78→0.26 ms). Mean `peek` is 0.09–0.11 ms in both builds.
 
+**Rebuilding the "before" build.** `7356a92e5` ("TEMP: before") is a throwaway commit that no branch keeps,
+so it can be garbage-collected. It is exactly v0.3.0 `e4d133879` (the old `SwrStore`, with the lock-held
+clone and free) plus the bench target. To recreate it in a fresh worktree on the desktop build host:
+
+```sh
+git worktree add --detach <dir> e4d133879
+cd <dir>
+git checkout 83aebd20b -- crates/engine/tests/swr_bench.rs crates/engine/Cargo.toml   # bench only, not swr.rs
+cargo test -p mast-engine --profile installed --test swr_bench -- --ignored --nocapture --test-threads=1
+```
+
+`git diff e4d133879 7356a92e5 -- crates/engine` is those two files and nothing else, so the result is
+byte-identical for the engine crate. The "after" build is `6ebc35713` with the same command, with no
+checkout step.
+
+**Should `peek` return the `Arc`?** No change was made. `peek` returns an owned `Entry` so its callers
+(`linear.rs`, `pr_dash.rs`) can move `entry.value` out; each of them would clone the value anyway after
+an `Arc` return, which moves the same allocation back to the caller instead of removing it. The 0.16 to
+0.91 ms difference at 16 keys is the allocator-bound clone made after the lock is released (MAD up to
+0.12 ms), not lock time, and the reader's total stall is lower in the new build at every key count. The
+change would alter the public `peek` signature for no measured gain, so it is left as is.
+
 **The 8-key anomaly.** An earlier version of the change (`1d5bb8cdc`, entry cloned into its `Arc` and the
 replaced entry dropped under the lock) measured a bimodal pure lock wait at 8 keys (median 5.3 ± 4.6 ms; 0.5
 to 10.5 ms across runs), where 16 and 32 keys were clean. A control (reader on an idle store while another
