@@ -5,6 +5,7 @@
 #![allow(clippy::disallowed_methods)] // spawn sites here are tests
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -31,6 +32,8 @@ type Prompts = Arc<Mutex<Vec<String>>>;
 /// the successor's included, reports a nearly empty one.
 struct Scripted {
     prompts: Prompts,
+    /// Runs wait until this is true, so a test can act while a turn is in flight.
+    gate: Arc<AtomicBool>,
 }
 
 #[async_trait]
@@ -55,12 +58,23 @@ impl Harness for Scripted {
     ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
         self.prompts.lock().unwrap().push(request.prompt.clone());
         let tokens = if request.prompt == WORKER_PROMPT { 130_000 } else { 1_000 };
-        let events = vec![
+        let gate = self.gate.clone();
+        let events: Vec<Result<AgentEvent, HarnessError>> = vec![
             AgentEvent::ContextUsage { tokens: Some(tokens), window: Some(200_000) },
             AgentEvent::TextDelta { text: "ok".into() },
             AgentEvent::Done { status: DoneStatus::Completed, result: None, error: None, session_id: None },
-        ];
-        Ok(futures::stream::iter(events.into_iter().map(Ok)).boxed())
+        ]
+        .into_iter()
+        .map(Ok)
+        .collect();
+        let held = futures::stream::once(async move {
+            while !gate.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            futures::stream::iter(events)
+        })
+        .flatten();
+        Ok(held.boxed())
     }
 }
 
@@ -82,6 +96,7 @@ struct Rig {
     core: EngineCore,
     client: RpcClient,
     prompts: Prompts,
+    gate: Arc<AtomicBool>,
     repo: std::path::PathBuf,
     _tmp: tempfile::TempDir,
 }
@@ -102,8 +117,9 @@ async fn rig(policy: bool) -> Rig {
     std::fs::write(data.join("device-id"), DEVICE).unwrap();
 
     let prompts: Prompts = Arc::default();
+    let gate = Arc::new(AtomicBool::new(true));
     let registry = HarnessRegistry::new();
-    registry.register(Arc::new(Scripted { prompts: prompts.clone() }));
+    registry.register(Arc::new(Scripted { prompts: prompts.clone(), gate: gate.clone() }));
     let core = EngineCore::assemble(&data, Arc::new(registry), HarnessId::ClaudeCode, None).unwrap();
     let client = mast_rpc::memory_client(core.rpc_service());
     client
@@ -130,11 +146,17 @@ async fn rig(policy: bool) -> Rig {
         .unwrap();
         assert!(core.workspace.apply_registry_rows(1, vec![row]));
     }
-    Rig { core, client, prompts, repo, _tmp: tmp }
+    Rig { core, client, prompts, gate, repo, _tmp: tmp }
 }
 
 /// Start a worker for the work item; returns its chat id.
 async fn worker(rig: &Rig, operation: &str, parent: Option<&str>) -> String {
+    worker_as(rig, operation, parent, None).await
+}
+
+async fn worker_as(
+    rig: &Rig, operation: &str, parent: Option<&str>, standing_role: Option<mast_proto::StandingRoleKind>,
+) -> String {
     let request = CreateChatForWorkItemParams {
         work_item_id: derive_id("item-w", roles::ITEM),
         initial_prompt: WorkItemPrompt { text: WORKER_PROMPT.into(), attachments: Vec::new() },
@@ -153,7 +175,7 @@ async fn worker(rig: &Rig, operation: &str, parent: Option<&str>) -> String {
         parent_chat_id: parent.map(str::to_owned),
         target_device_id: None,
         account_id: None,
-        standing_role: None,
+        standing_role,
     };
     let reply: CreateChatForWorkItemReply = serde_json::from_value(
         rig.client.call(methods::CREATE_CHAT_FOR_WORK_ITEM, serde_json::to_value(request).unwrap()).await.unwrap(),
@@ -254,6 +276,47 @@ async fn a_chat_credit_fallback_already_continued_is_not_swapped_again() {
     until("the worker's turn", || !rig.prompts.lock().unwrap().is_empty()).await;
     settle().await;
     assert_eq!(chat_count(&rig), 1, "no second successor");
+    assert_eq!(wip_refs(&rig), 0);
+    assert!(successor_prompts(&rig).is_empty());
+}
+
+#[tokio::test]
+async fn a_chat_handed_off_by_hand_is_not_swapped() {
+    let rig = rig(true).await;
+    rig.gate.store(false, Ordering::SeqCst);
+    let chat = worker(&rig, "launch-w", Some("manager")).await;
+    until("the worker's turn to start", || !rig.prompts.lock().unwrap().is_empty()).await;
+    rig.client
+        .call(
+            methods::HAND_OFF_ORCHESTRATOR,
+            json!({"chatId": chat, "summary": "Continue by hand", "operationId": "manual-handoff", "archive": false}),
+        )
+        .await
+        .unwrap();
+    let by_hand = rig.core.workspace.handed_off_to(&chat).expect("the hand-off was recorded");
+    rig.gate.store(true, Ordering::SeqCst);
+    settle().await;
+    assert_eq!(rig.core.workspace.handed_off_to(&chat).as_deref(), Some(by_hand.as_str()));
+    assert_eq!(wip_refs(&rig), 0);
+    assert!(successor_prompts(&rig).is_empty(), "no context-swap successor");
+}
+
+#[tokio::test]
+async fn a_standing_role_chat_is_never_swapped() {
+    let rig = rig(true).await;
+    // Only a project has a Manager.
+    rig.client
+        .call(
+            methods::WORK_OUTLINE_MUTATE,
+            json!({"op":"updateWorkItem","workItemId":derive_id("item-w", roles::ITEM),
+                   "changes":{"isProject":true},"operationId":"mark-project"}),
+        )
+        .await
+        .unwrap();
+    let _chat = worker_as(&rig, "launch-manager", None, Some(mast_proto::StandingRoleKind::Manager)).await;
+    until("the Manager's turn", || !rig.prompts.lock().unwrap().is_empty()).await;
+    settle().await;
+    assert_eq!(chat_count(&rig), 1);
     assert_eq!(wip_refs(&rig), 0);
     assert!(successor_prompts(&rig).is_empty());
 }

@@ -47,6 +47,8 @@ mod codex_login_resolution;
 mod codex_login_resolver;
 #[path = "../codex_subagents.rs"]
 mod codex_subagents;
+#[path = "../context_swap.rs"]
+mod context_swap;
 #[path = "../context_usage.rs"]
 mod context_usage;
 #[path = "../cursor_live.rs"]

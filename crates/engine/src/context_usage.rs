@@ -671,7 +671,8 @@ pub mod swap {
         let mut text = format!(
             "Chat {chat_id} was working on this work item and its context window filled up, so you continue its work in a fresh session. \
 Read that chat (read_chat) to recover the branch, the worktree and the remaining task, then call bind_chat_worktree for the worktree. \
-Do not redo work that is already committed. Chat {chat_id} has been stopped; do not resume it."
+Do not redo work that is already committed. Chat {chat_id} has been stopped; do not resume it. \
+If it was stopped in the middle of a tool call, a stale .git/index.lock may be left in the checkout; remove it only when no git process is running."
         );
         match checkpoint {
             Checkpoint::Saved(SavedRef { commit, repository }) => text.push_str(&format!(
@@ -1263,6 +1264,7 @@ Keep using that checkout as it is. Only if it is gone or damaged, restore the co
             assert!(swap_prompt("c", &Checkpoint::Failed).contains("could not be saved"));
             assert!(!swap_prompt("c", &Checkpoint::NothingToSave).contains("refs/mast/wip"));
             assert!(swap_prompt("c", &saved).contains("has been stopped"));
+            assert!(swap_prompt("c", &saved).contains("index.lock"));
         }
 
         #[tokio::test]
