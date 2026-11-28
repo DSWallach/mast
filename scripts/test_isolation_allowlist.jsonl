@@ -424,7 +424,6 @@
 {"path": "crates/proto/src/env.rs", "line": "std::env::var_os(\"CODEX_HOME\"),", "occurrence": 1, "reason": "Unit test reference uses the per-process isolated home or synthetic fixture."}
 {"path": "crates/proto/src/env.rs", "line": "Some(home.join(\".codex\").into_os_string())", "occurrence": 1, "reason": "Unit test reference uses the per-process isolated home or synthetic fixture."}
 {"path": "crates/proto/src/env.rs", "line": "std::env::var_os(\"MAST_DATA_DIR\"),", "occurrence": 1, "reason": "Unit test reference uses the per-process isolated home or synthetic fixture."}
-{"path": "crates/proto/src/env.rs", "line": "assert_test_home_isolated(&std::path::PathBuf::from(&original).join(\".zeron\"));", "occurrence": 1, "reason": "Verifies that the guard rejects the original data path before filesystem access."}
 {"path": "crates/proto/src/work_outline_execution/tests.rs", "line": "path: \"/Users/me\".into(),", "occurrence": 1, "reason": "Test fixture or environment behavior uses the per-process isolated home."}
 {"path": "crates/proto/src/workflow_pack.rs", "line": "let home = Regex::new(r#\"(?:/Users/|/home/|~/)[^\\s\"'<>]+\"#).unwrap();", "occurrence": 1, "reason": "Redaction regex and inert example inputs test removal of home paths; no path is accessed."}
 {"path": "crates/proto/src/workflow_pack.rs", "line": "\"Reach user@example.org at /Users/example/work token=abcdef0123456789\".into(),", "occurrence": 1, "reason": "Redaction regex and inert example inputs test removal of home paths; no path is accessed."}
