@@ -989,7 +989,8 @@ impl OrchestratorWakes {
             return;
         };
         let workspace = self.inner.workspace.clone();
-        let usage = self.inner.sessions.token_usage();
+        let usage = (!self.inner.sessions.turn_in_flight(chat_id))
+            .then(|| self.inner.sessions.token_usage()).flatten();
         let id = chat_id.to_owned();
         let at_end = self.now();
         match tokio::task::spawn_blocking(move || {
@@ -998,6 +999,22 @@ impl OrchestratorWakes {
             Ok(Ok(())) => {}
             Ok(Err(error)) => tracing::warn!(%error, %chat_id, "could not record a model-fit attempt"),
             Err(error) => tracing::warn!(%error, %chat_id, "model-fit attempt recorder failed"),
+        }
+        // The turn can settle while the blocking write is in progress.
+        if !self.inner.sessions.turn_in_flight(chat_id) {
+            self.settle_model_fit_usage(chat_id).await;
+        }
+    }
+
+    async fn settle_model_fit_usage(&self, chat_id: &str) {
+        let (Some(ledger), Some(usage)) = (self.inner.model_fit.get().cloned(), self.inner.sessions.token_usage()) else {
+            return;
+        };
+        let id = chat_id.to_owned();
+        match tokio::task::spawn_blocking(move || crate::model_fit::settle_task_usage(&ledger, &usage, &id)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!(%error, %chat_id, "could not settle model-fit token totals"),
+            Err(error) => tracing::warn!(%error, %chat_id, "model-fit usage recorder failed"),
         }
     }
 
@@ -1933,6 +1950,7 @@ impl OrchestratorWakes {
         // Turn starts and finished turns, for the autonomous scope check.
         let mut turns_started = Vec::new();
         let mut turns_ended = Vec::new();
+        let mut usage_settled = Vec::new();
         // Recovery may read a journal once; never do that under the wake lock.
         let limited_sessions: HashSet<String> = sessions.iter()
             .filter(|session| session.status == SessionStatus::Errored)
@@ -1978,6 +1996,7 @@ impl OrchestratorWakes {
                 // A turn that ended (or parked) has no tool call open.
                 if !in_flight && prev.is_some_and(is_in_flight) {
                     crate::tool_watch::chat_turn_boundary(&session.chat_id);
+                    usage_settled.push(&session.chat_id);
                 }
                 if !seeded {
                     continue;
@@ -2023,6 +2042,9 @@ impl OrchestratorWakes {
         }
         for chat in turns_ended {
             self.check_scope(&chat, true).await;
+        }
+        for chat in usage_settled {
+            self.settle_model_fit_usage(chat).await;
         }
         for chat in turns_started {
             self.note_turn_head(&chat).await;
@@ -2431,6 +2453,7 @@ impl OrchestratorWakes {
         completion: Option<&mast_proto::ReportCompletion>,
     ) -> Result<mast_proto::ReportToParentResult, String> {
         let digest = self.worker_digest(from, completion.is_some()).await;
+        let normalized_completion = completion.and_then(|completion| completion.normalized().ok());
         if let Some(sink) = self.inner.remote_reports.get().cloned() {
             let title = self.inner.workspace.chat(from).ok().flatten().and_then(|chat| chat.title);
             let text = match &digest {
@@ -2443,15 +2466,15 @@ impl OrchestratorWakes {
                 .await
                 .map_err(|error| format!("remote report worker failed: {error}"))?;
             if let Some(result) = routed {
-                if result.is_ok() && let Some(completion) = completion {
-                    self.capture_model_fit_attempt(from, crate::model_fit::AttemptEnd::Reported(completion.tested_sha.clone()), None).await;
+                if result.is_ok() && let Some(completion) = normalized_completion {
+                    self.capture_model_fit_attempt(from, crate::model_fit::AttemptEnd::Reported(completion.tested_sha), None).await;
                 }
                 return result;
             }
         }
         let result = self.report_to_parent_inner(from, text, None, digest, completion.is_some()).await;
-        if result.is_ok() && let Some(completion) = completion {
-            self.capture_model_fit_attempt(from, crate::model_fit::AttemptEnd::Reported(completion.tested_sha.clone()), None).await;
+        if result.is_ok() && let Some(completion) = normalized_completion {
+            self.capture_model_fit_attempt(from, crate::model_fit::AttemptEnd::Reported(completion.tested_sha), None).await;
         }
         result
     }

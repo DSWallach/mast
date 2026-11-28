@@ -30,12 +30,7 @@ pub(super) const SCHEMA: &str = "
         wall_ms INTEGER NOT NULL,
         turns INTEGER,
         tool_calls INTEGER,
-        tested_sha TEXT,
-        outcome TEXT,
-        attribution TEXT,
-        successor_chat_id TEXT,
-        link_kind TEXT,
-        predecessor_record_id TEXT,
+        experiment_pinned INTEGER NOT NULL,
         reviewed_sha TEXT,
         reviewer_harness TEXT,
         reviewer_model TEXT,
@@ -48,7 +43,56 @@ pub(super) const SCHEMA: &str = "
         findings_low INTEGER,
         findings_other INTEGER
     );
-    CREATE INDEX IF NOT EXISTS run_records_successor ON run_records(successor_chat_id);
+    CREATE TABLE IF NOT EXISTS run_observations(
+        record_id TEXT NOT NULL REFERENCES run_records(record_id),
+        kind TEXT NOT NULL,
+        at INTEGER NOT NULL,
+        tested_sha TEXT,
+        outcome TEXT,
+        attribution TEXT,
+        successor_chat_id TEXT,
+        link_kind TEXT,
+        PRIMARY KEY(record_id, kind)
+    );
+    CREATE INDEX IF NOT EXISTS run_observations_successor ON run_observations(successor_chat_id);
+    CREATE TABLE IF NOT EXISTS run_usage_snapshots(
+        record_id TEXT PRIMARY KEY NOT NULL REFERENCES run_records(record_id),
+        input INTEGER,
+        output INTEGER,
+        cache_read INTEGER,
+        cache_write INTEGER,
+        reasoning INTEGER,
+        turns INTEGER NOT NULL,
+        tool_calls INTEGER NOT NULL
+    );
+    CREATE VIEW IF NOT EXISTS model_fit_runs AS
+        SELECT run.record_id,run.kind,run.work_item_id,run.chat_id,run.parent_chat_id,
+            run.at_start,run.at_end,run.task_class,run.harness,run.model,run.version,
+            run.effort,run.context_window_tokens,run.tier,run.experiment_pinned,
+            COALESCE(usage.input,run.input) AS input,
+            COALESCE(usage.output,run.output) AS output,
+            COALESCE(usage.cache_read,run.cache_read) AS cache_read,
+            COALESCE(usage.cache_write,run.cache_write) AS cache_write,
+            COALESCE(usage.reasoning,run.reasoning) AS reasoning,
+            COALESCE(usage.turns,run.turns) AS turns,
+            COALESCE(usage.tool_calls,run.tool_calls) AS tool_calls,
+            run.est_cost_micros,run.quota_used_pct_start,run.quota_used_pct_end,run.wall_ms,
+            run.reviewed_sha,run.reviewer_harness,run.reviewer_model,run.reviewer_effort,
+            run.cross_family,run.implementer_record_id,run.approved,run.findings_high,
+            run.findings_medium,run.findings_low,run.findings_other,
+            report.tested_sha,
+            COALESCE(gate.outcome, interrupted.outcome) AS outcome,
+            COALESCE(gate.attribution, interrupted.attribution) AS attribution,
+            interrupted.successor_chat_id, interrupted.link_kind,
+            (SELECT link.record_id FROM run_observations link
+             WHERE link.successor_chat_id=run.chat_id ORDER BY link.at,link.record_id LIMIT 1)
+             AS predecessor_record_id
+        FROM run_records run
+        LEFT JOIN run_usage_snapshots usage ON usage.record_id=run.record_id
+        LEFT JOIN run_observations report ON report.record_id=run.record_id AND report.kind='report'
+        LEFT JOIN run_observations gate ON gate.record_id=run.record_id AND gate.kind='gate'
+        LEFT JOIN run_observations interrupted
+            ON interrupted.record_id=run.record_id AND interrupted.kind='interrupted';
 ";
 
 /// Provider totals on this device. Optional counts preserve missing measurements.
@@ -94,6 +138,14 @@ pub enum AttemptEnd {
 }
 
 impl AttemptEnd {
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::Reported(_) => "report",
+            Self::Interrupted(_) => "interrupted",
+            Self::VerifiedGate(_) => "gate",
+        }
+    }
+
     fn result(&self) -> Option<TaskResult> {
         match self {
             Self::Reported(_) => None,
@@ -136,110 +188,121 @@ pub struct RunRecord {
 }
 
 impl ModelFitLedger {
-    /// Append the run and any verified routing evidence in one transaction.
-    /// Returns whether this call inserted the record.
+    /// Append the attempt and its observation in the same transaction.
+    /// Each kind of observation has its own replay identity.
     pub fn record_run(&self, run: &RunRecord) -> Result<bool, EngineError> {
         let class = class_key(&run.task_class)?;
         self.write(|tx| {
+            let kind = run.end.kind();
             let already_recorded: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM run_records WHERE record_id=?1)",
-                [&run.record_id],
+                "SELECT EXISTS(SELECT 1 FROM run_observations WHERE record_id=?1 AND kind=?2)",
+                params![run.record_id, kind],
                 |row| row.get(0),
             )?;
             if already_recorded {
                 return Ok(false);
             }
-            let result = run.end.result();
-            let attribution =
-                if let (AttemptEnd::VerifiedGate(result), false, Some(tier), Some(model)) = (
-                    &run.end,
-                    run.experiment_pinned,
-                    run.tier,
-                    run.model.as_deref(),
-                ) {
-                    Some(
-                        record_in(
-                            tx,
-                            &class,
-                            &Outcome {
-                                outcome_id: run.record_id.clone(),
-                                task_id: run.work_item_id.clone(),
-                                task_class: run.task_class,
-                                model: ModelKey::new(&run.harness, model),
-                                version: run.version.clone().unwrap_or_default(),
-                                tier,
-                                result: *result,
-                                canary: run.canary,
-                                peak_context_tokens: run.peak_context_tokens,
-                                context_window_tokens: run.context_window_tokens,
-                            },
-                            run.at_end,
-                        )?
-                        .attribution,
-                    )
-                } else {
-                    result.map(|result| {
-                        attribute(
-                            result,
-                            run.tier.unwrap_or_default(),
-                            run.peak_context_tokens.filter(|_| run.tier.is_some()),
-                            run.context_window_tokens,
-                            0,
-                        )
-                    })
-                };
-            let predecessor: Option<String> = tx
-                .query_row(
-                    "SELECT record_id FROM run_records WHERE successor_chat_id=?1
-                 ORDER BY at_end DESC, record_id LIMIT 1",
-                    [&run.chat_id],
-                    |row| row.get(0),
-                )
-                .optional()?;
             let usage = run.usage.unwrap_or_default();
             tx.execute(
                 "INSERT INTO run_records(
                     record_id,kind,work_item_id,chat_id,parent_chat_id,at_start,at_end,
                     task_class,harness,model,version,effort,context_window_tokens,tier,
-                    input,output,cache_read,cache_write,reasoning,wall_ms,turns,tool_calls,
-                    outcome,attribution,successor_chat_id,link_kind,predecessor_record_id,tested_sha)
+                    input,output,cache_read,cache_write,reasoning,wall_ms,turns,tool_calls,experiment_pinned)
                  VALUES(?1,'task',?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,
-                    ?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27)",
+                    ?14,?15,?16,?17,?18,?19,?20,?21,?22)
+                 ON CONFLICT(record_id) DO NOTHING",
                 params![
-                    run.record_id,
-                    run.work_item_id,
-                    run.chat_id,
-                    run.parent_chat_id,
-                    run.at_start,
-                    run.at_end,
-                    class,
-                    run.harness,
-                    run.model,
-                    run.version,
-                    run.effort,
-                    run.context_window_tokens.map(sql_count),
-                    run.tier.map(tier_number),
-                    usage.input.map(sql_count),
-                    usage.output.map(sql_count),
-                    usage.cache_read.map(sql_count),
-                    usage.cache_write.map(sql_count),
-                    usage.reasoning.map(sql_count),
+                    run.record_id, run.work_item_id, run.chat_id, run.parent_chat_id,
+                    run.at_start, run.at_end, class, run.harness, run.model, run.version,
+                    run.effort, run.context_window_tokens.map(sql_count), run.tier.map(tier_number),
+                    usage.input.map(sql_count), usage.output.map(sql_count), usage.cache_read.map(sql_count),
+                    usage.cache_write.map(sql_count), usage.reasoning.map(sql_count),
                     run.at_end.saturating_sub(run.at_start).max(0),
                     run.usage.map(|usage| sql_count(usage.turns)),
                     run.usage.map(|usage| sql_count(usage.tool_calls)),
-                    result.map(TaskResult::as_str),
-                    attribution.map(|value| value.as_str()),
-                    run.link
-                        .as_ref()
-                        .map(|link| link.successor_chat_id.as_str()),
+                    run.experiment_pinned,
+                ],
+            )?;
+            let pinned: bool = tx.query_row(
+                "SELECT experiment_pinned FROM run_records WHERE record_id=?1",
+                [&run.record_id],
+                |row| row.get(0),
+            )?;
+            let result = run.end.result();
+            let attribution = match (&run.end, pinned, run.tier, run.model.as_deref()) {
+                (AttemptEnd::VerifiedGate(result), false, Some(tier), Some(model)) => {
+                    let outcome = Outcome {
+                        outcome_id: run.record_id.clone(),
+                        task_id: run.work_item_id.clone(),
+                        task_class: run.task_class,
+                        model: ModelKey::new(&run.harness, model),
+                        version: run.version.clone().unwrap_or_default(),
+                        tier,
+                        result: *result,
+                        canary: run.canary,
+                        peak_context_tokens: run.peak_context_tokens,
+                        context_window_tokens: run.context_window_tokens,
+                    };
+                    Some(record_in(tx, &class, &outcome, run.at_end)?.attribution)
+                }
+                _ => result.map(|result| attribute(
+                    result,
+                    run.tier.unwrap_or_default(),
+                    run.peak_context_tokens.filter(|_| run.tier.is_some()),
+                    run.context_window_tokens,
+                    0,
+                )),
+            };
+            tx.execute(
+                "INSERT INTO run_observations(record_id,kind,at,tested_sha,outcome,attribution,successor_chat_id,link_kind)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                params![
+                    run.record_id, kind, run.at_end, run.end.tested_sha(),
+                    result.map(TaskResult::as_str), attribution.map(|value| value.as_str()),
+                    run.link.as_ref().map(|link| link.successor_chat_id.as_str()),
                     run.link.as_ref().map(|link| link.kind.as_str()),
-                    predecessor,
-                    run.end.tested_sha(),
                 ],
             )?;
             Ok(true)
         })
     }
+}
+
+pub(crate) fn settle_task_usage(
+    ledger: &ModelFitLedger,
+    usage: &crate::token_usage::TokenUsage,
+    chat_id: &str,
+) -> Result<(), EngineError> {
+    let record_id = attempt_id(chat_id);
+    let period = ledger.read(|db| {
+        db.query_row(
+            "SELECT at_start,at_end FROM run_records WHERE record_id=?1 AND turns IS NULL
+             AND NOT EXISTS(SELECT 1 FROM run_usage_snapshots WHERE record_id=?1)",
+            [&record_id],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .optional()
+    })?;
+    let Some((start, end)) = period else {
+        return Ok(());
+    };
+    let totals = usage.attempt_usage(chat_id, start, end.saturating_add(1))?;
+    ledger.write(|tx| {
+        tx.execute(
+            "INSERT INTO run_usage_snapshots(record_id,input,output,cache_read,cache_write,reasoning,turns,tool_calls)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(record_id) DO NOTHING",
+            params![
+                record_id, totals.input.map(sql_count), totals.output.map(sql_count),
+                totals.cache_read.map(sql_count), totals.cache_write.map(sql_count),
+                totals.reasoning.map(sql_count), sql_count(totals.turns), sql_count(totals.tool_calls),
+            ],
+        )?;
+        Ok(())
+    })
+}
+
+fn attempt_id(chat_id: &str) -> String {
+    mast_proto::derive_id(chat_id, "model-fit-attempt")
 }
 
 /// Record only attempts from chats hosted on this device and assigned to work.
@@ -282,7 +345,7 @@ pub(crate) fn capture_task_run(
         .and_then(|level| serde_json::to_value(level).ok())
         .and_then(|level| level.as_str().map(str::to_owned));
     let run = RunRecord {
-        record_id: mast_proto::derive_id(chat_id, "model-fit-attempt"),
+        record_id: attempt_id(chat_id),
         work_item_id,
         chat_id: chat_id.to_owned(),
         parent_chat_id: chat.parent_chat_id,

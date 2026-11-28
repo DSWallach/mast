@@ -3,11 +3,11 @@
 Update this file in every push to `work/v030-model-stats`. Plan:
 [w5t11-model-stats-macbook.md](w5t11-model-stats-macbook.md).
 
-- **Milestone:** (a) run-record schema and task capture. Local candidate ready for targeted verification.
+- **Milestone:** (a) run-record schema and task capture. Initial candidate verified. Follow-up fixes separate replayable observations, preserve out-of-order predecessor links, normalize reported SHAs and sample usage after an active reporting turn.
 - **Last synced v0.3.0 SHA:** `e6469146528639eb900b01bfb26b0ebcf0323def`, verified against origin and already an ancestor of the handoff.
 - **remote-cargo.sh source:** Script extracted from the verified `origin/david/cargo-slots-e-f` commit `94ca40a612afa7ce90c0b8a2f4a1dbae353f0744` and run with Homebrew Bash. The branch is separate from the feature checkout.
-- **Builds in use:** No active W5-T11 job. Slot e completed baseline verification. Slot f and MacBook local are unused by this work.
-- **Tested SHA and evidence:** Baseline `be3d72cc16bd3f372d2c785f8ff151058ad2efda`, Fedora slot e job `w5t11-a-baseline-be3d72cc`, `cargo nextest run -p mast-engine --lib model_fit`, 50 passed.
+- **Builds in use:** No active W5-T11 job. Slot e completed baseline and initial candidate verification. Slot f and MacBook local are unused by this work.
+- **Tested SHA and evidence:** Baseline `be3d72cc16bd3f372d2c785f8ff151058ad2efda`, Fedora slot e job `w5t11-a-baseline-be3d72cc`, `cargo nextest run -p mast-engine --lib model_fit`, 50 passed. Initial candidate `535b81c6ea9a6b84477f0d00c828ede8959300e5`, job `w5t11-a-candidate-535b81c6`, `cargo nextest run -p mast-engine --lib --test engine -E test(model_fit)`, 55 passed.
 - **Proto/RPC changes announced:** none
 - **Hooks added to non-owned files:** Completion capture in `orchestrator_wakes.rs`, successor capture in `credit_fallback.rs`, `context_usage.rs`, `work_outline_launch.rs`, and `automatic_manager_handoff.rs`. The engine opens the ledger at assembly, and `token_usage/query.rs` supplies attempt totals.
 - **Open questions for the user:**

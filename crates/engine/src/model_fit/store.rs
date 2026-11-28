@@ -206,7 +206,7 @@ impl ModelFitLedger {
         Ok(value)
     }
 
-    fn read<T>(
+    pub(super) fn read<T>(
         &self,
         work: impl FnOnce(&Connection) -> rusqlite::Result<T>,
     ) -> Result<T, EngineError> {
