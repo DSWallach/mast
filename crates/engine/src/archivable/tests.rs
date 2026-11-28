@@ -390,7 +390,7 @@ fn the_closeout_guard_names_every_worktree_holding_work() {
 }
 
 fn git_in(dir: &std::path::Path, args: &[&str]) {
-    let status = std::process::Command::new("git")
+    let status = mast_harness::git_command()
         .current_dir(dir)
         .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"])
         .args(args)
