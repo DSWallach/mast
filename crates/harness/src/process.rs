@@ -259,7 +259,12 @@ pub(crate) mod watchdog {
     /// still `$1`: a recycled pid cannot fool that, and reparenting (to init
     /// or a subreaper) shows the owner is gone.
     const SCRIPT: &str = r#"
-owner_alive() { [ "$(ps -o ppid= -p $$ 2>/dev/null | tr -d ' ')" = "$1" ]; }
+# Only positive evidence of death counts: when ps gives no answer (fork
+# failure, no procps, a minimal ps) fall back to a plain liveness check.
+owner_alive() {
+    p=$(ps -o ppid= -p $$ 2>/dev/null | tr -d ' ')
+    if [ -n "$p" ]; then [ "$p" = "$1" ]; else kill -0 "$1" 2>/dev/null; fi
+}
 trap 'kill -s KILL -- -"$2"' USR2
 while owner_alive; do
     sleep "$3" &
@@ -283,8 +288,12 @@ exit 0
         #[cfg(target_os = "linux")]
         {
             // Instant path: our own death is delivered to the shell as USR2,
-            // which its trap turns into the group kill. Polling is the backup,
-            // and covers USR2 arriving before the shell installed its trap.
+            // which its trap turns into the group kill. Polling is the backup
+            // for macOS and for an owner that dies before the shell is
+            // polling. A USR2 that lands before the trap is installed (the
+            // first few milliseconds after exec) kills the shell by default,
+            // so in that window only the leader's own PDEATHSIG fires and
+            // grandchildren are not covered.
             // Not TERM: orderly shutdown sends TERM to the whole group and
             // must get its grace period before anything is killed.
             // SAFETY: getpid has no preconditions.
