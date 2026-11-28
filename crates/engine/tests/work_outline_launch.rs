@@ -7333,3 +7333,98 @@ async fn a_spec_audit_is_never_started_without_an_independent_family() {
     assert!(dispatcher.records_for_item(&item).is_empty(), "nothing recorded");
     rig.core.shutdown().await;
 }
+
+// ---- Manager controls: Use Existing Chat (`AdoptManagerChat`) ----
+
+async fn adopt(rig: &Rig, project: &str, chat: &str, op: &str) -> Result<Value, String> {
+    rig.client
+        .call(methods::ADOPT_MANAGER_CHAT, json!({ "projectItemId": project, "chatId": chat, "operationId": op }))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+fn adopt_params(project: &str, chat: &str) -> mast_proto::AdoptManagerChatParams {
+    mast_proto::AdoptManagerChatParams { project_item_id: project.into(), chat_id: chat.into(), operation_id: "adopt-op".into(), target_device_id: None }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn adopting_an_existing_chat_fills_a_vacant_slot_once_and_refuses_a_second_holder() {
+    let rig = rig().await;
+    mark_project(&rig).await;
+    let first = launch(&rig, &params(&rig, "adopt-first", "Existing chat one")).await.unwrap().chat_id;
+    let second = launch(&rig, &params(&rig, "adopt-second", "Existing chat two")).await.unwrap().chat_id;
+    let reply = adopt(&rig, &rig.item, &first, "adopt-1").await.unwrap();
+    assert_eq!(reply["replayed"], false);
+    assert_eq!(reply["role"]["currentChatId"], first.as_str());
+    assert_eq!(reply["role"]["chain"], json!([first]));
+    assert_eq!(manager_chat(&rig).as_deref(), Some(first.as_str()));
+    // A retry or a second click succeeds without change.
+    let again = adopt(&rig, &rig.item, &first, "adopt-1").await.unwrap();
+    assert_eq!(again["replayed"], true);
+    assert_eq!(rig.core.workspace.standing_role(mast_proto::StandingRoleKind::Manager, &rig.item).unwrap().chain, [first.clone()]);
+    // A live holder is replaced by a hand-off, never by adoption.
+    let error = adopt(&rig, &rig.item, &second, "adopt-2").await.unwrap_err();
+    assert!(error.contains("rotate"), "{error}");
+    assert_eq!(manager_chat(&rig).as_deref(), Some(first.as_str()));
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn adopting_refuses_a_non_project_a_worker_a_role_chat_and_a_missing_chat() {
+    let rig = rig().await;
+    mark_project(&rig).await;
+    rig.client.call(methods::MUTATE, json!({"op":"createChat", "chatId":"parent", "spaceId":SPACE, "deviceId":DEVICE})).await.unwrap();
+    let mut worker = params(&rig, "adopt-worker", "A worker");
+    worker.parent_chat_id = Some("parent".into());
+    let worker = launch(&rig, &worker).await.unwrap().chat_id;
+    let ordinary = launch(&rig, &params(&rig, "adopt-ordinary", "An ordinary chat")).await.unwrap().chat_id;
+    assert!(adopt(&rig, &rig.item, &worker, "w").await.unwrap_err().contains("ordinary chat"));
+    assert!(adopt(&rig, &rig.item, "no-such-chat", "m").await.unwrap_err().contains("does not exist"));
+    // An item that is not a project has no Manager slot.
+    rig.client.call(methods::WORK_OUTLINE_MUTATE, json!({ "op": "createWorkItem", "spaceId": SPACE, "title": "Plain", "operationId": "adopt-plain" })).await.unwrap();
+    let plain = derive_id("adopt-plain", roles::ITEM);
+    assert!(adopt(&rig, &plain, &ordinary, "p").await.unwrap_err().contains("only a project"));
+    // A chat that holds another project's Manager role cannot take this slot too.
+    rig.client.call(methods::WORK_OUTLINE_MUTATE, json!({ "op": "createWorkItem", "spaceId": SPACE, "title": "Other project", "operationId": "adopt-other" })).await.unwrap();
+    let other = derive_id("adopt-other", roles::ITEM);
+    rig.client.call(methods::WORK_OUTLINE_MUTATE, json!({ "op": "updateWorkItem", "workItemId": other, "changes": { "isProject": true }, "operationId": "adopt-mark-other" })).await.unwrap();
+    adopt(&rig, &other, &ordinary, "o").await.unwrap();
+    assert!(adopt(&rig, &rig.item, &ordinary, "o2").await.unwrap_err().contains("ordinary chat"));
+    assert_eq!(manager_chat(&rig), None);
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_manager_of_an_enclosing_project_may_adopt_for_a_descendant() {
+    use mast_engine::manager_controls::{Actor, adopt_manager_chat};
+    let rig = rig().await;
+    mark_project(&rig).await;
+    // A descendant project inside `rig.item`.
+    rig.client.call(methods::WORK_OUTLINE_MUTATE, json!({ "op": "createWorkItem", "spaceId": SPACE, "title": "Child project", "parentWorkItemId": rig.item, "operationId": "adopt-child" })).await.unwrap();
+    let child = derive_id("adopt-child", roles::ITEM);
+    rig.client.call(methods::WORK_OUTLINE_MUTATE, json!({ "op": "updateWorkItem", "workItemId": child, "changes": { "isProject": true }, "operationId": "adopt-mark-child" })).await.unwrap();
+    // An unrelated project with its own Manager.
+    rig.client.call(methods::WORK_OUTLINE_MUTATE, json!({ "op": "createWorkItem", "spaceId": SPACE, "title": "Unrelated", "operationId": "adopt-unrelated" })).await.unwrap();
+    let unrelated = derive_id("adopt-unrelated", roles::ITEM);
+    rig.client.call(methods::WORK_OUTLINE_MUTATE, json!({ "op": "updateWorkItem", "workItemId": unrelated, "changes": { "isProject": true }, "operationId": "adopt-mark-unrelated" })).await.unwrap();
+    let parent_manager = launch(&rig, &manager_params(&rig, "adopt-parent-manager", "Parent manager")).await.unwrap().chat_id;
+    let mut other = manager_params(&rig, "adopt-unrelated-manager", "Unrelated manager");
+    other.work_item_id = unrelated.clone();
+    let unrelated_manager = launch(&rig, &other).await.unwrap().chat_id;
+    let target = launch(&rig, &params(&rig, "adopt-target", "Chat for the child slot")).await.unwrap().chat_id;
+    wait_for(|| manager_chat(&rig).as_deref() == Some(parent_manager.as_str()), "parent Manager role").await;
+    let outline = mast_engine::work_outline::WorkOutlineService::new(rig.core.workspace.clone());
+    let ask = |actor: Actor<'_>, project: &str, chat: &str| adopt_manager_chat(&rig.core.workspace, &outline, actor, &adopt_params(project, chat));
+    // Refused: an ordinary chat, a Manager of an unrelated project, and a Manager for its own slot.
+    for caller in [target.as_str(), unrelated_manager.as_str()] {
+        assert_eq!(ask(Actor::Chat(caller), &child, &target).unwrap_err(), mast_proto::AdoptRefusal::NotAncestor, "{caller}");
+    }
+    assert_eq!(ask(Actor::Chat(&parent_manager), &rig.item, &target).unwrap_err(), mast_proto::AdoptRefusal::NotAncestor);
+    assert!(rig.core.workspace.standing_role(mast_proto::StandingRoleKind::Manager, &child).and_then(|role| role.current_chat_id).is_none());
+    // Allowed: the enclosing project's Manager, and the user.
+    let reply = ask(Actor::Chat(&parent_manager), &child, &target).unwrap();
+    assert!(!reply.replayed);
+    assert_eq!(reply.role.current_chat_id.as_deref(), Some(target.as_str()));
+    assert!(ask(Actor::User, &child, &target).unwrap().replayed);
+    rig.core.shutdown().await;
+}

@@ -273,6 +273,34 @@ impl EngineRpc {
         }
     }
 
+    /// `AdoptManagerChat` (see `crate::manager_controls`). Thin by design: the
+    /// STACK RULE on `handle` keeps its futures out of that frame.
+    fn adopt_manager_chat_rpc(
+        &self,
+        p: mast_proto::AdoptManagerChatParams,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<RpcReply, RpcError>> + Send + '_>> {
+        Box::pin(async move {
+            let chat = self.workspace.chat(&p.chat_id).map_err(|e| RpcError::Failed(e.to_string()))?;
+            // Only the chat's own host adopts it; any other device forwards.
+            if let Some(chat) = chat.filter(|chat| chat.device_id != self.workspace.device_id()) {
+                if p.target_device_id.is_some() {
+                    return Err(RpcError::Failed("The chat's host changed. Reconnect and try again.".into()));
+                }
+                let supported = self.workspace.read_devices().ok().and_then(|devices| devices.into_iter().find(|device| device.id == chat.device_id))
+                    .is_some_and(|device| device.supports(mast_proto::capabilities::MANAGER_ADOPT_V1));
+                if !supported {
+                    return Err(RpcError::Failed(format!("Update Mast on {} and reconnect to use this chat as the Manager.", self.device_label(&chat.device_id))));
+                }
+                let mut forwarded = serde_json::to_value(&p).map_err(|e| RpcError::Failed(e.to_string()))?;
+                forwarded["targetDeviceId"] = serde_json::json!(chat.device_id);
+                return self.forward(&chat.device_id, methods::ADOPT_MANAGER_CHAT, forwarded).await;
+            }
+            let reply = crate::manager_controls::adopt_manager_chat(&self.workspace, &self.work_outline, crate::manager_controls::Actor::User, &p)
+                .map_err(|refusal| RpcError::Failed(refusal.to_string()))?;
+            RpcReply::value(&reply)
+        })
+    }
+
     /// Start a Lead on a paired device for the calling Manager. This engine
     /// is the authority: it runs the same admission as a local Lead (Manager
     /// parent, limits counted across local Leads and the Leads every paired
@@ -4035,6 +4063,10 @@ impl RpcService for EngineRpc {
                 )
                     .await.map_err(|e| RpcError::Failed(e.to_wire_message()))?;
                 RpcReply::value(&reply)
+            }
+            methods::ADOPT_MANAGER_CHAT => {
+                let p: mast_proto::AdoptManagerChatParams = parse_params(params)?;
+                self.adopt_manager_chat_rpc(p).await
             }
             methods::CONTINUE_CHAT_FOR_WORK_ITEM => {
                 let p: mast_proto::ContinueChatForWorkItemParams = parse_params(params)?;

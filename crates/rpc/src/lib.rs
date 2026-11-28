@@ -300,6 +300,10 @@ pub mod methods {
     pub const CREATE_CHAT_FOR_WORK_ITEM: &str = "CreateChatForWorkItem";
     /// Stage a coordinator successor and transfer its active workers.
     pub const HAND_OFF_ORCHESTRATOR: &str = "HandOffOrchestrator";
+    /// Put an existing chat into a project's vacant Manager slot.
+    /// `mast_proto::AdoptManagerChatParams` → `AdoptManagerChatReply`.
+    /// Forwardable to the chat's host (`manager-adopt-v1`).
+    pub const ADOPT_MANAGER_CHAT: &str = "AdoptManagerChat";
     /// Send a side chat's not-yet-absorbed exchanges to its main chat as
     /// context: a Run when the main chat is idle, else a held queue row.
     /// `{ chatId }` (the side chat) → `mast_proto::AbsorbSideChatReply`.

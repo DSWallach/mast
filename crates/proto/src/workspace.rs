@@ -142,6 +142,9 @@ pub mod capabilities {
     /// whole report reaches the Manager, so a Lead is only placed on a host
     /// that advertises it.
     pub const LEAD_TIER_V1: &str = "lead-tier-v1";
+    /// The host adopts an existing chat into a project's vacant Manager slot
+    /// (`AdoptManagerChat`).
+    pub const MANAGER_ADOPT_V1: &str = "manager-adopt-v1";
 
     /// Per-harness token: `work-outline-instruction-envelope-v1/<harness>`,
     /// where `<harness>` is the harness id's wire spelling (`claude-code`,
@@ -193,6 +196,7 @@ pub mod capabilities {
         MESSAGE_QUEUE_ID_REPLAY_V1,
         RESPOND_SCOPED_LIVE_INPUT_V1,
         LEAD_TIER_V1,
+        MANAGER_ADOPT_V1,
     ];
 
     pub fn current() -> Vec<String> {

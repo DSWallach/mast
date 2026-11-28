@@ -1,0 +1,67 @@
+//! Manager controls: put an existing chat into a project's vacant Manager slot
+//! ("Use Existing Chat"). Hand Off of an occupied slot stays on
+//! `HandOffOrchestrator`; the holder and its hand-off history are read from
+//! the project's [`crate::StandingRole`] (`currentChatId`, `chain`, `state`).
+
+use serde::{Deserialize, Serialize};
+
+/// Params of `AdoptManagerChat`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdoptManagerChatParams {
+    /// The project whose Manager slot is vacant.
+    pub project_item_id: String,
+    /// The existing chat that becomes the Manager. It keeps its transcript
+    /// and receives the Manager's instructions on its next turn.
+    pub chat_id: String,
+    /// A retry with the same id replays the first answer.
+    pub operation_id: String,
+    /// Set by the engine when it forwards the call to the chat's host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_device_id: Option<String>,
+}
+
+/// Reply of `AdoptManagerChat`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdoptManagerChatReply {
+    /// The project's Manager role after the call.
+    pub role: crate::StandingRole,
+    /// True when the chat already held the slot (a retry or a second click).
+    pub replayed: bool,
+}
+
+/// Why a chat cannot be adopted. The wire message is `refusal.to_string()`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdoptRefusal {
+    NotAProject,
+    ChatMissing,
+    OtherSpace,
+    NotOrdinary,
+    NotAncestor,
+    Other(String),
+}
+
+impl std::fmt::Display for AdoptRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotAProject => f.write_str("only a project has a Manager slot"),
+            Self::ChatMissing => f.write_str("chat does not exist"),
+            Self::OtherSpace => f.write_str("the chat belongs to another Space"),
+            Self::NotOrdinary => f.write_str("only an ordinary chat can become the Manager: not a worker, side chat, scheduled run, or a chat that holds a role"),
+            Self::NotAncestor => f.write_str("unauthorized: only the user, or the Manager of an enclosing project, can put a chat into this project's Manager slot"),
+            Self::Other(message) => f.write_str(message),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn params_use_camel_case_and_omit_the_forward_target() {
+        let p = AdoptManagerChatParams { project_item_id: "p".into(), chat_id: "c".into(), operation_id: "o".into(), target_device_id: None };
+        assert_eq!(serde_json::to_value(&p).unwrap(), serde_json::json!({"projectItemId":"p","chatId":"c","operationId":"o"}));
+    }
+}

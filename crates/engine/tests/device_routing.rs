@@ -912,6 +912,53 @@ async fn loop_hand_off(client: &mast_rpc::RpcClient, params: serde_json::Value) 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn adopt_manager_chat_routes_to_the_chats_host_and_requires_its_capability() {
+    let (relay_url, _relay) = fake_device_room().await;
+    let dirs = tempfile::tempdir().unwrap();
+    let cwd = dirs.path().join("work");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let core_b = assemble(&dirs.path().join("b"), "device-b");
+    core_b.workspace.create_space("adopt-space", "device-b", cwd.to_str().unwrap(), None, false).unwrap();
+    core_b.workspace.create_chat("remote-adopt", Some("adopt-space"), None, None, None).unwrap();
+    let on_b = mast_rpc::memory_client(core_b.rpc_service());
+    on_b.call(methods::WORK_OUTLINE_MUTATE, serde_json::json!({"op":"createWorkItem","spaceId":"adopt-space","title":"Remote project","operationId":"adopt-project"})).await.unwrap();
+    let project = mast_proto::work_outline::derive_id("adopt-project", mast_proto::work_outline::roles::ITEM);
+    on_b.call(methods::WORK_OUTLINE_MUTATE, serde_json::json!({"op":"updateWorkItem","workItemId":project,"changes":{"isProject":true},"operationId":"adopt-mark"})).await.unwrap();
+    let _host = core_b.start_host_relay(&relay_url);
+    let core_a = assemble(&dirs.path().join("a"), "device-a");
+    let source = core_b.workspace.chat("remote-adopt").unwrap().unwrap();
+    core_a.workspace.import_chat_row(&source).unwrap();
+    let mut device = core_b.workspace.read_devices().unwrap().into_iter().find(|device| device.id == "device-b").unwrap();
+    assert!(device.supports(mast_proto::capabilities::MANAGER_ADOPT_V1));
+    device.capabilities.clear();
+    core_a.workspace.upsert_device_row(&device);
+    let mut config = LinkCacheConfig::new(relay_url, Arc::new(StaticToken("test-user".into())));
+    config.probe_timeout = Duration::from_secs(5);
+    core_a.set_links(LinkCache::new(config));
+    let client = mast_rpc::memory_client(core_a.rpc_service());
+    let params = serde_json::json!({"projectItemId": project, "chatId": "remote-adopt", "operationId": "remote-adopt-op"});
+    let error = client.call(methods::ADOPT_MANAGER_CHAT, params.clone()).await.unwrap_err();
+    assert!(error.to_string().contains("Update Mast"), "{error}");
+    assert!(core_b.workspace.standing_role(mast_proto::StandingRoleKind::Manager, &project).is_none_or(|role| role.current_chat_id.is_none()));
+    device.capabilities.push(mast_proto::capabilities::MANAGER_ADOPT_V1.into());
+    core_a.workspace.upsert_device_row(&device);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let reply = loop {
+        match client.call(methods::ADOPT_MANAGER_CHAT, params.clone()).await {
+            Ok(reply) => break reply,
+            Err(error) => {
+                assert!(tokio::time::Instant::now() < deadline, "{error}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    };
+    assert_eq!(reply["role"]["currentChatId"], "remote-adopt");
+    assert_eq!(core_b.workspace.standing_role_chat(mast_proto::StandingRoleKind::Manager, &project).as_deref(), Some("remote-adopt"));
+    // A retry through the same route replays instead of failing.
+    assert_eq!(client.call(methods::ADOPT_MANAGER_CHAT, params).await.unwrap()["replayed"], true);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn checkout_change_request_stream_matches_locally_and_through_device_routing() {
     let (relay_url, _relay) = fake_device_room().await;
     let dirs = tempfile::tempdir().expect("tempdir");

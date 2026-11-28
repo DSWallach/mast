@@ -54,6 +54,7 @@ pub fn operations() -> Value {
             {"op":"setManagerReadOnly", "workItemId":"PROJECT", "readOnly":false, "operationId":"UNIQUE"},
             {"op":"setManagerWorkerModel", "workItemId":"PROJECT", "workerModel":{"harness":"claude-code","model":"claude-opus-5-5"}, "operationId":"UNIQUE"}
         ]},
+        "AdoptManagerChat": {"section":"work outline", "notes":"Put an existing, ordinary chat into a project's vacant Manager slot; it keeps its transcript and gets Manager instructions on its next turn. Refused when the slot has a live holder (hand it off instead), the chat holds a role or is a worker, or the project is not a project. A retry with the same chat succeeds without change.", "params":{"projectItemId":"PROJECT", "chatId":"CHAT", "operationId":"UNIQUE"}},
         "WorkOutlineQuery": {"section":"work outline", "params":{"query":"resolveEffectiveInstructions", "workItemId":"ITEM"}},
         "ListProjectActions": {"section":"project actions", "params":{"spaceId":"SPACE"}},
         "UpsertProjectAction": {"section":"project actions", "params":{"spaceId":"SPACE", "actionId":null, "action":{"name":"Test", "command":"cargo test", "icon":"test"}}},
