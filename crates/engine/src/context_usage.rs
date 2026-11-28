@@ -534,12 +534,23 @@ pub mod swap {
 
     /// The side effects of a swap. The real implementation checkpoints through
     /// [`crate::task_checkpoint`] and continues through the hand-off path.
-    #[allow(async_fn_in_trait)]
+    ///
+    /// The futures are `Send` so the hook can run them on a spawned task.
     pub trait ContextSwapEffects {
-        async fn clear_tool_results(&mut self, chat_id: &str) -> Result<(), EngineError>;
-        async fn checkpoint(&mut self, chat_id: &str) -> Result<(), EngineError>;
+        fn clear_tool_results(
+            &mut self,
+            chat_id: &str,
+        ) -> impl Future<Output = Result<(), EngineError>> + Send;
+        fn checkpoint(
+            &mut self,
+            chat_id: &str,
+        ) -> impl Future<Output = Result<(), EngineError>> + Send;
         /// Start the successor. It runs on `model`, the chat's own.
-        async fn swap(&mut self, chat_id: &str, model: &ModelKey) -> Result<(), EngineError>;
+        fn swap(
+            &mut self,
+            chat_id: &str,
+            model: &ModelKey,
+        ) -> impl Future<Output = Result<(), EngineError>> + Send;
     }
 
     /// No harness exposes in-place tool-result clearing to the engine yet, so
@@ -894,7 +905,12 @@ Keep using that checkout as it is. Only if it is gone or damaged, restore the co
             })
         });
         let make = move || LiveContextSwap::new(workspace.clone(), sessions.clone(), launch.clone(), wakes.clone());
-        std::sync::Arc::new(GovernedSwap::new(ContextSwapGovernor::new(policy), eligible, make))
+        // `Arc<GovernedSwap>` is the hook (it needs its own `Arc` to spawn).
+        std::sync::Arc::new(std::sync::Arc::new(GovernedSwap::new(
+            ContextSwapGovernor::new(policy),
+            eligible,
+            make,
+        )))
     }
 
     #[cfg(test)]
