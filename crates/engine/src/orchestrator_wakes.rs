@@ -558,9 +558,10 @@ impl EventTurns {
         }
     }
 
-    /// A wake for this chat is queued, being dispatched or running.
-    pub fn in_flight(&self, chat_id: &str) -> bool {
-        lock(&self.turns).contains_key(chat_id)
+    /// `None` with no wake for the chat, `Some(false)` while it is queued and
+    /// `Some(true)` once dispatched or started.
+    pub(crate) fn phase(&self, chat_id: &str) -> Option<bool> {
+        lock(&self.turns).get(chat_id).map(|turn| turn.dispatched || turn.started)
     }
 
     /// An event turn is running (or about to).
@@ -1517,7 +1518,10 @@ impl OrchestratorWakes {
     /// A worker report is being delivered to `chat_id`: a wake is queued or
     /// running for it, so a hand-off now would split the report from its turn.
     pub(crate) fn report_in_flight(&self, chat_id: &str) -> bool {
-        self.inner.event_turns.in_flight(chat_id)
+        crate::coordinator_handoff::wake_in_flight(
+            self.inner.event_turns.phase(chat_id),
+            self.inner.sessions.turn_in_flight(chat_id),
+        )
     }
 
     pub(crate) fn hold_automatic_manager_handoff(&self, successor: &str, operation: &str) {

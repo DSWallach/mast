@@ -62,7 +62,10 @@ pub(crate) fn judge(usage: Option<ContextUsage>, absolute: u64) -> Verdict {
     let fraction = usage.and_then(|usage| usage.fraction());
     let critical = fraction.is_some_and(|fraction| fraction >= CRITICAL_FRACTION);
     let percentage = fraction.is_some_and(|fraction| fraction >= WARN_FRACTION);
-    let over = absolute > 0 && usage.and_then(|usage| usage.tokens).is_some_and(|tokens| tokens >= absolute);
+    let tokens = usage.and_then(|usage| usage.tokens);
+    let over = absolute > 0 && tokens.is_some_and(|tokens| tokens >= absolute);
+    // A chat that ignores the request for its status must still stop growing.
+    let critical = critical || (absolute > 0 && tokens.is_some_and(|tokens| tokens >= ceiling(absolute)));
     // Both can hold at once; the absolute limit is named only when it fired
     // before the percentage did.
     let trigger = if percentage {
@@ -74,6 +77,15 @@ pub(crate) fn judge(usage: Option<ContextUsage>, absolute: u64) -> Verdict {
     };
     Verdict { warn: percentage || over, critical, trigger }
 }
+
+/// The tokens at which a chat is handed off at once whatever it has answered:
+/// 1.2 times the limit, held to 300k unless the limit itself is higher.
+pub(crate) fn ceiling(absolute: u64) -> u64 {
+    if absolute >= HARD_CEILING_TOKENS { absolute } else { (absolute / 5 * 6).min(HARD_CEILING_TOKENS) }
+}
+
+/// The most a limit below it is allowed to grow to before the hand-off is forced.
+const HARD_CEILING_TOKENS: u64 = 300_000;
 
 /// The absolute limit that applies to a holder of `role`: only coordinating
 /// roles have one.
@@ -94,15 +106,31 @@ pub(crate) fn has_live_workers(workspace: &WorkspaceHost, chat: &str) -> bool {
 
 /// The quiet point: the chat is between turns with nothing queued or pending
 /// (as the standing roles already required), no command it started is still
-/// running, and no worker report is being delivered to it.
+/// running, and no worker report is being delivered to it. A chat past its
+/// critical threshold may have commands running: a chat that keeps relaunching
+/// long watchers would otherwise never be handed off. A landing is a git
+/// operation the merge queue records, not a state of the chat, and its report
+/// reaches the coordinator as a worker report, so it needs no check of its own.
 pub(crate) fn at_quiet_point(
-    sessions: &SessionsEngine, wakes: &OrchestratorWakes, handle: &ChatDocHandle,
+    sessions: &SessionsEngine, wakes: &OrchestratorWakes, handle: &ChatDocHandle, critical: bool,
 ) -> bool {
-    quiet(crate::automatic_manager_handoff::source_ready(sessions, handle), handle.chat_id(), wakes)
+    quiet(crate::automatic_manager_handoff::source_ready(sessions, handle), handle.chat_id(), wakes, critical)
 }
 
-fn quiet(ready: bool, chat: &str, wakes: &OrchestratorWakes) -> bool {
-    ready && !chat_has_running_command(chat) && !wakes.report_in_flight(chat)
+fn quiet(ready: bool, chat: &str, wakes: &OrchestratorWakes, critical: bool) -> bool {
+    ready && (critical || !chat_has_running_command(chat)) && !wakes.report_in_flight(chat)
+}
+
+/// Whether a wake for a chat still stands between its report and its turn.
+/// `phase` is `None` with no wake, `Some(false)` queued and `Some(true)` once
+/// dispatched. A dispatched wake whose session is idle was missed or errored:
+/// no turn will finish it, so it must not hold a hand-off.
+pub(crate) fn wake_in_flight(phase: Option<bool>, session_busy: bool) -> bool {
+    match phase {
+        None => false,
+        Some(false) => true,
+        Some(true) => session_busy,
+    }
 }
 
 /// What a coordinating chat is asked for at the warning threshold.
@@ -162,6 +190,25 @@ mod tests {
         assert!(verdict.warn && !verdict.critical);
         assert_eq!(verdict.trigger, Trigger::Percentage);
         assert!(judge(usage(190_000, 200_000), 250_000).critical);
+    }
+
+    #[test]
+    fn a_chat_that_ignores_the_request_is_forced_at_the_ceiling() {
+        assert_eq!(ceiling(250_000), 300_000);
+        assert_eq!(ceiling(100_000), 120_000);
+        assert_eq!(ceiling(400_000), 400_000);
+        assert!(!judge(usage(299_999, 1_000_000), 250_000).critical);
+        let forced = judge(usage(300_000, 1_000_000), 250_000);
+        assert!(forced.critical && forced.trigger == Trigger::Absolute);
+        assert!(!judge(usage(900_000, 1_000_000), 0).critical);
+    }
+
+    #[test]
+    fn a_dispatched_wake_on_an_idle_session_is_not_in_flight() {
+        assert!(!wake_in_flight(None, true));
+        assert!(wake_in_flight(Some(false), false), "a queued wake is still owed");
+        assert!(wake_in_flight(Some(true), true));
+        assert!(!wake_in_flight(Some(true), false));
     }
 
     #[test]

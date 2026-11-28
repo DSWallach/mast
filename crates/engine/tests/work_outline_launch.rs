@@ -7351,6 +7351,8 @@ async fn a_coordinating_chat_hands_off_at_the_absolute_limit_from_its_status_wit
     let successor = rig.core.workspace.chat(&worker).unwrap().unwrap().parent_chat_id.unwrap();
     assert_ne!(successor, source, "the worker now reports to the successor");
     assert_eq!(coordinator_nudges(&rig.mock), 1);
+    // The wakes moved too: the worker's report reaches the successor.
+    assert_eq!(rig.core.orchestrator_wakes.report_to_parent(&worker, "finished").await.unwrap().parent_chat_id, successor);
     rig.core.shutdown().await;
 }
 
@@ -7413,7 +7415,7 @@ async fn a_zero_space_limit_leaves_only_the_percentage_rule() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_running_command_defers_the_hand_off_to_the_next_quiet_point() {
+async fn a_running_command_defers_a_due_hand_off_but_not_a_critical_one() {
     let rig = rig().await;
     mark_project(&rig).await;
     let source = launch(&rig, &manager_params(&rig, "quiet-manager", "Start managing")).await.unwrap().chat_id;
@@ -7426,15 +7428,54 @@ async fn a_running_command_defers_the_hand_off_to_the_next_quiet_point() {
         false
     })));
     let command = mast_engine::agent_tools::track_running_command_for_test(&source, "quiet-run");
-    rig.mock.hold_matching(Some("Quiet work"));
-    continue_chat(&rig, &source, "quiet-turn", "Quiet work").await.unwrap();
-    wait_for(|| rig.core.sessions.turn_in_flight(&source), "the turn to start").await;
-    rig.core.doc_host.open(&source).unwrap().doc().update_context_usage(Some(92), Some(100)).unwrap();
-    rig.mock.hold_matching(None);
-    rig.mock.release();
-    wait_for(|| deferred.load(std::sync::atomic::Ordering::SeqCst) > 0, "the gate to hold the hand-off").await;
-    assert_eq!(manager_chat(&rig).as_deref(), Some(source.as_str()), "no hand-off while a command runs");
+    // 250k of 1M: the absolute limit is due, not critical.
+    finish_turn_at(&rig, &source, "quiet-turn", 250_000, None).await;
+    wait_for(|| deferred.load(std::sync::atomic::Ordering::SeqCst) > 0, "the gate to hold the request").await;
+    assert_eq!(status_nudges(&rig.mock), 0, "nothing is asked while a command runs");
     drop(command);
-    wait_for(|| manager_chat(&rig).is_some_and(|chat| chat != source), "the hand-off at the quiet point").await;
+    wait_for(|| status_nudges(&rig.mock) == 1, "the status request at the quiet point").await;
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_past_the_ceiling_is_handed_off_despite_a_running_command() {
+    let rig = rig().await;
+    mark_project(&rig).await;
+    let source = launch(&rig, &manager_params(&rig, "ceiling-manager", "Start managing")).await.unwrap().chat_id;
+    wait_for(|| manager_chat(&rig).as_deref() == Some(source.as_str()), "Manager role").await;
+    settle(&rig, &source).await;
+    let _command = mast_engine::agent_tools::track_running_command_for_test(&source, "ceiling-run");
+    finish_turn_at(&rig, &source, "ceiling-turn", 300_000, None).await;
+    wait_for(|| manager_chat(&rig).is_some_and(|chat| chat != source), "a hand-off past a running command").await;
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_manager_that_ignores_the_absolute_limit_request_is_still_handed_off() {
+    let rig = rig().await;
+    mark_project(&rig).await;
+    let source = launch(&rig, &manager_params(&rig, "ignoring-manager", "Start managing")).await.unwrap().chat_id;
+    wait_for(|| manager_chat(&rig).as_deref() == Some(source.as_str()), "Manager role").await;
+    settle(&rig, &source).await;
+    finish_turn_at(&rig, &source, "ignoring-turn", 250_000, None).await;
+    // The request's own turn ends without a status.
+    wait_for(|| status_nudges(&rig.mock) == 1, "the status request").await;
+    wait_for(|| manager_chat(&rig).is_some_and(|chat| chat != source), "the hand-off once the request turn is over").await;
+    assert_eq!(status_nudges(&rig.mock), 1);
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_coordinator_that_publishes_nothing_new_hands_off_without_its_old_status() {
+    let rig = rig().await;
+    let (source, worker) = coordinator_with_worker(&rig, "silent-coord").await;
+    // A status from an earlier generation of this chat.
+    publish_coordinator_status(&rig, &source, "old-status", "Updated: before\n\n## Goal\nstale-evidence\n").await;
+    finish_turn_at(&rig, &source, "silent-turn", 250_000, None).await;
+    wait_for(|| rig.core.workspace.chat(&source).unwrap().unwrap().archived, "the predecessor to be archived").await;
+    wait_for(|| rig.mock.turns().iter().any(|turn| turn.prompt.contains("published no Coordinator status")), "the successor's first turn").await;
+    assert!(!rig.mock.turns().iter().any(|turn| turn.prompt.contains("stale-evidence")), "an older status is never presented as current");
+    let successor = rig.core.workspace.chat(&worker).unwrap().unwrap().parent_chat_id.unwrap();
+    assert_ne!(successor, source);
     rig.core.shutdown().await;
 }

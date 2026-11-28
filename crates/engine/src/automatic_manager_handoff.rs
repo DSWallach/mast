@@ -178,7 +178,8 @@ fn start_inner(
                 let ready = if intent.credit_entry.is_some() {
                     !sessions.turn_in_flight(&intent.source)
                 } else {
-                    crate::coordinator_handoff::at_quiet_point(&sessions, &wakes, &handle)
+                    // The hand-off is already decided: commands do not hold it.
+                    crate::coordinator_handoff::at_quiet_point(&sessions, &wakes, &handle, true)
                 };
                 if !committed && launch.automatic_handoff_still_owned(intent) && !ready {
                     continue;
@@ -248,6 +249,8 @@ fn start_inner(
             let rows: Vec<Session> = if rescan_all { rx.borrow_and_update().clone() } else { rx.borrow().clone() };
             // One registry decode per pass, and only when a candidate needs it.
             let mut roles_by_chat: Option<HashMap<String, StandingRole>> = None;
+            // The Space limits read in this pass: one materialization each.
+            let mut space_limits: HashMap<String, u64> = HashMap::new();
             for session in rows {
                 if pending_sources.contains(session.chat_id.as_str()) {
                     continue;
@@ -289,7 +292,7 @@ fn start_inner(
                     }
                     // A chat with no role is handed off only as a coordinator:
                     // over the limit, with live workers it started.
-                    None => match roleless_coordinator(&workspace, &host, &session.chat_id) {
+                    None => match roleless_coordinator(&workspace, &host, &mut space_limits, &session.chat_id) {
                         Some(role) => {
                             coordinator = true;
                             role
@@ -329,13 +332,6 @@ fn start_inner(
                     deferred.remove(&session.chat_id);
                     continue;
                 }
-                // Let the current Manager consume queued input before rotating
-                // its role. An unreadable queue must also defer the handoff.
-                if !crate::coordinator_handoff::at_quiet_point(&sessions, &wakes, &source_handle) {
-                    // Tells a test that the gate held this chat back.
-                    tokens.manager_status().test_hook("handoff_deferred", &session.chat_id);
-                    continue;
-                }
                 let Some(space) = chat.space_id.as_deref() else {
                     continue;
                 };
@@ -369,9 +365,19 @@ fn start_inner(
                 let usage = measured.and_then(|value| value.fraction());
                 let absolute = crate::coordinator_handoff::absolute_limit(
                     if coordinator { StandingRoleKind::Lead } else { role.role },
-                    coordinator_limit(&workspace, space),
+                    cached_limit(&workspace, &mut space_limits, space),
                 );
                 let verdict = crate::coordinator_handoff::judge(measured, absolute);
+                // Only a chat with a hand-off or a status request due is held to
+                // the quiet point: let the current holder consume queued input
+                // before its role rotates. An unreadable queue defers it too.
+                if verdict.warn
+                    && !crate::coordinator_handoff::at_quiet_point(&sessions, &wakes, &source_handle, verdict.critical)
+                {
+                    // Tells a test that the gate held this chat back.
+                    tokens.manager_status().test_hook("handoff_deferred", &session.chat_id);
+                    continue;
+                }
                 if usage.is_none() && !verdict.warn {
                     let id = mast_proto::derive_id(&session.chat_id, &format!("{}-context-window-unavailable", role.role.as_str()));
                     let label = match role.role {
@@ -400,6 +406,7 @@ fn start_inner(
                     forget_checkpoint(&tokens, &mut checkpoints, &session.chat_id);
                 }
                 let checkpoint = checkpoints.get(&session.chat_id);
+                let asked_at = checkpoint.map(|checkpoint| checkpoint.revision);
                 let critical = verdict.critical;
                 let ready = if critical {
                     true
@@ -412,10 +419,15 @@ fn start_inner(
                     // stops growing.
                     checkpoint.is_some_and(|checkpoint| restored.contains(&session.chat_id) || turn != checkpoint.turn)
                 } else if let Some(checkpoint) = checkpoint {
+                    // Only the absolute limit lets a Manager go without a newer
+                    // status once the request's turn is over: a Manager that
+                    // ignores it must not drift to the percentage threshold.
+                    // The percentage rule keeps waiting for the status.
                     (restored.contains(&session.chat_id) || turn != checkpoint.turn)
-                        && status().is_some_and(|entry| {
-                            entry.revision > checkpoint.revision && entry.content.is_some()
-                        })
+                        && (verdict.trigger == crate::coordinator_handoff::Trigger::Absolute
+                            || status().is_some_and(|entry| {
+                                entry.revision > checkpoint.revision && entry.content.is_some()
+                            }))
                 } else {
                     false
                 };
@@ -465,7 +477,11 @@ fn start_inner(
                     "automatic coordinator hand-off"
                 );
                 let prompt = if coordinator {
-                    let status = status().and_then(|entry| entry.content);
+                    // Only a status written after the request is current: an
+                    // older one belongs to an earlier generation of this chat.
+                    let status = status()
+                        .filter(|entry| asked_at.is_some_and(|revision| entry.revision > revision))
+                        .and_then(|entry| entry.content);
                     crate::coordinator_handoff::successor_prompt(&session.chat_id, status.as_deref(), verdict.trigger)
                 } else if manager {
                     let status = status().and_then(|entry| entry.content)
@@ -539,10 +555,17 @@ fn coordinator_limit(workspace: &WorkspaceHost, space: &str) -> u64 {
         .space_settings.coordinator_handoff_tokens
 }
 
+/// [`coordinator_limit`] read once per Space for one pass over the sessions.
+fn cached_limit(workspace: &WorkspaceHost, limits: &mut HashMap<String, u64>, space: &str) -> u64 {
+    *limits.entry(space.to_owned()).or_insert_with(|| coordinator_limit(workspace, space))
+}
+
 /// A role-less chat that is over its context rule and has live workers it
 /// started: the stand-in role the hand-off flow treats it as. Its item is the
 /// one its chat is on (made on demand, as for a Lead a peer started).
-fn roleless_coordinator(workspace: &WorkspaceHost, host: &DocHost, chat_id: &str) -> Option<StandingRole> {
+fn roleless_coordinator(
+    workspace: &WorkspaceHost, host: &DocHost, limits: &mut HashMap<String, u64>, chat_id: &str,
+) -> Option<StandingRole> {
     let chat = workspace.chat(chat_id).ok().flatten()?;
     let space = chat.space_id.as_deref()?;
     if chat.archived || chat.device_id != workspace.device_id() {
@@ -550,7 +573,7 @@ fn roleless_coordinator(workspace: &WorkspaceHost, host: &DocHost, chat_id: &str
     }
     let measured = host.open(chat_id).ok()?.doc().context_usage()?;
     let limit = workspace.chat_config(chat_id).and_then(|config| mast_proto::context_limit_tokens(&config.model_options));
-    let verdict = crate::coordinator_handoff::judge(Some(measured.within_limit(limit)), coordinator_limit(workspace, space));
+    let verdict = crate::coordinator_handoff::judge(Some(measured.within_limit(limit)), cached_limit(workspace, limits, space));
     if !verdict.warn || !crate::coordinator_handoff::has_live_workers(workspace, chat_id) {
         return None;
     }
