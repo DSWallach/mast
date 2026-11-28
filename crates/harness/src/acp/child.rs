@@ -63,7 +63,7 @@ impl Child {
 
     pub(super) fn terminate_group(&mut self) {
         #[cfg(unix)]
-        self.group = None;
+        let _ = self.group.take();
         self.inner.kill_group();
     }
 }
