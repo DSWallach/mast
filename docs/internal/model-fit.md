@@ -127,7 +127,15 @@ fails. The code is `context_usage::swap`.
 - Overload stays separate from the model: the governor never writes to the
   ledger, and a failure above the tier ceiling is `ContextOverload`.
 
+`LiveContextSwap` is the real effect: it saves the checkpoint with
+`task_checkpoint::save`, then continues through `create_credit_successor`, the
+successor path credit fallback uses (it keeps the chat's model and options,
+moves workers and wakes, and keeps the old chat). The successor's operation id
+comes from the chat, so a repeat after a restart replays. No harness exposes
+in-place clearing yet (`harness_supports_clearing` is false), so today the hard
+swap does the work.
+
 Not done yet: reading the overrides from the Space's model-fit policy (the
-policy has no threshold fields and is not synced between devices), and the
-effects that checkpoint and start the successor on a live chat. The ceiling used
-for attribution is still the tier's, not a per-model override.
+policy has no threshold fields, which need proto, and is not synced between
+devices), and calling the governor from the context-meter update. The ceiling
+used for attribution is still the tier's, not a per-model override.

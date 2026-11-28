@@ -534,11 +534,168 @@ pub mod swap {
 
     /// The side effects of a swap. The real implementation checkpoints through
     /// [`crate::task_checkpoint`] and continues through the hand-off path.
+    #[allow(async_fn_in_trait)]
     pub trait ContextSwapEffects {
-        fn clear_tool_results(&mut self, chat_id: &str) -> Result<(), EngineError>;
-        fn checkpoint(&mut self, chat_id: &str) -> Result<(), EngineError>;
+        async fn clear_tool_results(&mut self, chat_id: &str) -> Result<(), EngineError>;
+        async fn checkpoint(&mut self, chat_id: &str) -> Result<(), EngineError>;
         /// Start the successor. It runs on `model`, the chat's own.
-        fn swap(&mut self, chat_id: &str, model: &ModelKey) -> Result<(), EngineError>;
+        async fn swap(&mut self, chat_id: &str, model: &ModelKey) -> Result<(), EngineError>;
+    }
+
+    /// No harness exposes in-place tool-result clearing to the engine yet, so
+    /// the soft wrap is skipped for all of them and the hard swap does the work.
+    pub fn harness_supports_clearing(_harness: mast_proto::HarnessId) -> bool {
+        false
+    }
+
+    /// The real effects: save the chat's worktree as a task checkpoint, then
+    /// continue the work through the same successor path credit fallback uses
+    /// ([`crate::work_outline_launch::WorkItemLaunchService::create_credit_successor`]),
+    /// which keeps the chat's model and options, moves its workers and wakes to
+    /// the successor and keeps the old chat. Both steps are idempotent: the
+    /// checkpoint ref holds one tree per HEAD and the successor's operation id
+    /// is derived from the chat, so a repeat after a restart replays.
+    pub struct LiveContextSwap {
+        pub workspace: crate::WorkspaceHost,
+        pub sessions: crate::sessions::SessionsEngine,
+        pub launch: crate::work_outline_launch::WorkItemLaunchService,
+        pub wakes: crate::orchestrator_wakes::OrchestratorWakes,
+        saved: Option<(String, String)>,
+    }
+
+    impl LiveContextSwap {
+        pub fn new(
+            workspace: crate::WorkspaceHost,
+            sessions: crate::sessions::SessionsEngine,
+            launch: crate::work_outline_launch::WorkItemLaunchService,
+            wakes: crate::orchestrator_wakes::OrchestratorWakes,
+        ) -> Self {
+            Self { workspace, sessions, launch, wakes, saved: None }
+        }
+
+        /// The worktree the agent bound last, else the execution root, and what
+        /// to record about it. `None` when the chat has no work item or folder.
+        fn checkpoint_target(
+            &self,
+            chat_id: &str,
+        ) -> Option<(std::path::PathBuf, crate::task_checkpoint::CheckpointRequest)> {
+            use mast_proto::ChatDiffTargetSource;
+            let item_id = self
+                .workspace
+                .registry_row(mast_doc::KIND_WORK_ITEM_CHAT_ASSIGNMENTS, chat_id)
+                .filter(|row| !row.deleted)
+                .and_then(|row| row.fields.get("workItemId").and_then(|v| v.as_str()).map(str::to_owned))?;
+            let bound = self
+                .workspace
+                .chat_diff_targets(chat_id)
+                .ok()
+                .flatten()?
+                .targets
+                .into_iter()
+                .filter(|t| {
+                    t.source == ChatDiffTargetSource::Agent
+                        && std::path::Path::new(&t.path).join(".git").exists()
+                })
+                .max_by_key(|t| t.bound_at)
+                .map(|t| t.path);
+            let worktree = bound
+                .or_else(|| {
+                    self.workspace
+                        .checked_chat_execution_binding(chat_id)
+                        .ok()
+                        .flatten()
+                        .map(|b| b.resolved.configuration.execution_root)
+                })
+                .or_else(|| self.workspace.chat(chat_id).ok().flatten().and_then(|c| c.cwd))?;
+            let config = self.workspace.chat_config(chat_id)?;
+            let model = self.sessions.last_request(chat_id).and_then(|r| r.model).or(config.model);
+            let request = crate::task_checkpoint::CheckpointRequest {
+                item_id,
+                chat_id: chat_id.to_owned(),
+                account_id: self.sessions.chat_account_pin(chat_id, config.harness),
+                harness: serde_json::to_value(config.harness)
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_owned))
+                    .unwrap_or_default(),
+                model,
+                reason: "context_swap".into(),
+                note: format!("Chat {chat_id} reached its context swap point."),
+            };
+            Some((std::path::PathBuf::from(worktree), request))
+        }
+    }
+
+    /// Operation id of a chat's context-swap successor.
+    fn swap_operation(chat_id: &str) -> String {
+        mast_proto::work_outline::derive_id(chat_id, "context-swap-successor")
+    }
+
+    fn swap_prompt(chat_id: &str, saved: Option<&(String, String)>) -> String {
+        let mut text = format!(
+            "Chat {chat_id} was working on this work item and its context window filled up, so you continue its work in a fresh session. \
+Read that chat (read_chat) to recover the branch, the worktree and the remaining task, then call bind_chat_worktree for the worktree. \
+Do not redo work that is already committed. Leave chat {chat_id} as it is."
+        );
+        if let Some((commit, repository)) = saved {
+            text.push_str(&format!(
+                " The checkout at {repository} was saved, uncommitted and untracked files included, as commit {commit} under refs/mast/wip. \
+Keep using that checkout as it is. Only if it is gone or damaged, restore the commit into a new worktree of the same repository \
+(git worktree add -b <branch> <folder> {commit}, then git reset --soft {commit}^ inside it)."
+            ));
+        }
+        text
+    }
+
+    impl ContextSwapEffects for LiveContextSwap {
+        async fn clear_tool_results(&mut self, _chat_id: &str) -> Result<(), EngineError> {
+            Ok(()) // see `harness_supports_clearing`: never asked for yet
+        }
+
+        async fn checkpoint(&mut self, chat_id: &str) -> Result<(), EngineError> {
+            let Some((worktree, request)) = self.checkpoint_target(chat_id) else {
+                return Ok(()); // nothing to save; the successor starts in the same folder
+            };
+            let saved = tokio::task::spawn_blocking(move || {
+                // A repository rooted at the home folder is left alone.
+                let home = std::env::var_os("HOME").and_then(|h| std::fs::canonicalize(h).ok());
+                let root = std::fs::canonicalize(&worktree)?
+                    .ancestors()
+                    .find(|dir| dir.join(".git").exists())
+                    .map(std::path::Path::to_path_buf);
+                match root {
+                    Some(root) if home.as_ref() != Some(&root) => {
+                        let saved = crate::task_checkpoint::save(&root, &request)?;
+                        Ok::<_, EngineError>(Some((saved.checkpoint.commit, root.display().to_string())))
+                    }
+                    _ => Ok(None),
+                }
+            })
+            .await
+            .map_err(|e| EngineError::Other(format!("context swap checkpoint: {e}")))??;
+            self.saved = saved;
+            Ok(())
+        }
+
+        async fn swap(&mut self, chat_id: &str, _model: &ModelKey) -> Result<(), EngineError> {
+            // The model is the chat's own: `create_credit_successor` keeps the
+            // config when the harness is unchanged.
+            let harness = self
+                .workspace
+                .chat_config(chat_id)
+                .ok_or_else(|| EngineError::Other(format!("context swap: chat {chat_id} has no configuration")))?
+                .harness;
+            self.launch
+                .create_credit_successor(
+                    chat_id,
+                    &swap_operation(chat_id),
+                    harness,
+                    swap_prompt(chat_id, self.saved.as_ref()),
+                    &self.wakes,
+                )
+                .await
+                .map(|_| ())
+                .map_err(|e| EngineError::Other(format!("context swap successor: {e}")))
+        }
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -564,10 +721,10 @@ pub mod swap {
             }
         }
 
-        pub fn observe(
+        pub async fn observe(
             &self,
             reading: &ContextObservation,
-            effects: &mut dyn ContextSwapEffects,
+            effects: &mut impl ContextSwapEffects,
         ) -> Result<ContextAction, EngineError> {
             let limits = self.policy.thresholds(&reading.model, reading.tier);
             let stage = super::lock(&self.stages).get(&reading.chat_id).copied();
@@ -584,15 +741,15 @@ pub mod swap {
                 if !reading.supports_clearing {
                     return Ok(ContextAction::SoftWrapUnsupported);
                 }
-                effects.clear_tool_results(&reading.chat_id)?;
+                effects.clear_tool_results(&reading.chat_id).await?;
                 record(Stage::SoftWrapped);
                 return Ok(ContextAction::SoftWrapped);
             }
             if stage < Some(Stage::Checkpointed) {
-                effects.checkpoint(&reading.chat_id)?;
+                effects.checkpoint(&reading.chat_id).await?;
                 record(Stage::Checkpointed);
             }
-            effects.swap(&reading.chat_id, &reading.model)?;
+            effects.swap(&reading.chat_id, &reading.model).await?;
             record(Stage::Swapped);
             Ok(ContextAction::Swapped)
         }
@@ -612,15 +769,15 @@ pub mod swap {
         }
 
         impl ContextSwapEffects for Recorder {
-            fn clear_tool_results(&mut self, chat: &str) -> Result<(), EngineError> {
+            async fn clear_tool_results(&mut self, chat: &str) -> Result<(), EngineError> {
                 self.calls.push(format!("clear:{chat}"));
                 Ok(())
             }
-            fn checkpoint(&mut self, chat: &str) -> Result<(), EngineError> {
+            async fn checkpoint(&mut self, chat: &str) -> Result<(), EngineError> {
                 self.calls.push(format!("checkpoint:{chat}"));
                 Ok(())
             }
-            fn swap(&mut self, chat: &str, model: &ModelKey) -> Result<(), EngineError> {
+            async fn swap(&mut self, chat: &str, model: &ModelKey) -> Result<(), EngineError> {
                 if std::mem::take(&mut self.fail_swap_once) {
                     return Err(EngineError::Other("swap failed".into()));
                 }
@@ -640,55 +797,55 @@ pub mod swap {
             }
         }
 
-        #[test]
-        fn defaults_are_the_plan_values() {
+        #[tokio::test]
+        async fn defaults_are_the_plan_values() {
             let t1 = ContextThresholds::for_tier(ModelTier::Small);
             assert_eq!((t1.soft_wrap, t1.hard_swap), (0.45, 0.60));
             let t2 = ContextThresholds::for_tier(ModelTier::Medium);
             assert_eq!((t2.soft_wrap, t2.hard_swap), (0.65, 0.78));
         }
 
-        #[test]
-        fn soft_wrap_clears_once_and_does_not_swap() {
+        #[tokio::test]
+        async fn soft_wrap_clears_once_and_does_not_swap() {
             let governor = ContextSwapGovernor::default();
             let mut fx = Recorder::default();
             assert_eq!(
-                governor.observe(&reading(0.30), &mut fx).unwrap(),
+                governor.observe(&reading(0.30), &mut fx).await.unwrap(),
                 ContextAction::None
             );
             assert_eq!(
-                governor.observe(&reading(0.45), &mut fx).unwrap(),
+                governor.observe(&reading(0.45), &mut fx).await.unwrap(),
                 ContextAction::SoftWrapped
             );
             assert_eq!(
-                governor.observe(&reading(0.50), &mut fx).unwrap(),
+                governor.observe(&reading(0.50), &mut fx).await.unwrap(),
                 ContextAction::None
             );
             assert_eq!(fx.calls, ["clear:chat"]);
         }
 
-        #[test]
-        fn soft_wrap_without_harness_support_waits_for_the_hard_swap() {
+        #[tokio::test]
+        async fn soft_wrap_without_harness_support_waits_for_the_hard_swap() {
             let governor = ContextSwapGovernor::default();
             let mut fx = Recorder::default();
             let mut r = reading(0.50);
             r.supports_clearing = false;
             assert_eq!(
-                governor.observe(&r, &mut fx).unwrap(),
+                governor.observe(&r, &mut fx).await.unwrap(),
                 ContextAction::SoftWrapUnsupported
             );
             r.fraction = 0.60;
-            assert_eq!(governor.observe(&r, &mut fx).unwrap(), ContextAction::Swapped);
+            assert_eq!(governor.observe(&r, &mut fx).await.unwrap(), ContextAction::Swapped);
             assert_eq!(fx.calls, ["checkpoint:chat", "swap:chat:haiku"]);
         }
 
-        #[test]
-        fn hard_swap_checkpoints_then_swaps_exactly_once() {
+        #[tokio::test]
+        async fn hard_swap_checkpoints_then_swaps_exactly_once() {
             let governor = ContextSwapGovernor::default();
             let mut fx = Recorder::default();
-            governor.observe(&reading(0.45), &mut fx).unwrap();
+            governor.observe(&reading(0.45), &mut fx).await.unwrap();
             for fraction in [0.60, 0.61, 0.90] {
-                governor.observe(&reading(fraction), &mut fx).unwrap();
+                governor.observe(&reading(fraction), &mut fx).await.unwrap();
             }
             assert_eq!(
                 fx.calls,
@@ -696,23 +853,23 @@ pub mod swap {
             );
         }
 
-        #[test]
-        fn a_failed_swap_is_retried_without_a_second_checkpoint() {
+        #[tokio::test]
+        async fn a_failed_swap_is_retried_without_a_second_checkpoint() {
             let governor = ContextSwapGovernor::default();
             let mut fx = Recorder {
                 fail_swap_once: true,
                 ..Default::default()
             };
-            assert!(governor.observe(&reading(0.7), &mut fx).is_err());
+            assert!(governor.observe(&reading(0.7), &mut fx).await.is_err());
             assert_eq!(
-                governor.observe(&reading(0.7), &mut fx).unwrap(),
+                governor.observe(&reading(0.7), &mut fx).await.unwrap(),
                 ContextAction::Swapped
             );
             assert_eq!(fx.calls, ["checkpoint:chat", "swap:chat:haiku"]);
         }
 
-        #[test]
-        fn a_per_model_override_moves_both_thresholds() {
+        #[tokio::test]
+        async fn a_per_model_override_moves_both_thresholds() {
             let mut policy = ContextSwapPolicy::default();
             policy.set_override(
                 ModelKey::new("claude", "haiku"),
@@ -722,7 +879,7 @@ pub mod swap {
             let mut fx = Recorder::default();
             // 0.35 is below the Tier 1 default hard swap but over the override.
             assert_eq!(
-                governor.observe(&reading(0.35), &mut fx).unwrap(),
+                governor.observe(&reading(0.35), &mut fx).await.unwrap(),
                 ContextAction::Swapped
             );
             // Another model keeps the tier defaults.
@@ -730,30 +887,30 @@ pub mod swap {
             other.chat_id = "other".into();
             other.model = ModelKey::new("claude", "sonnet");
             assert_eq!(
-                governor.observe(&other, &mut fx).unwrap(),
+                governor.observe(&other, &mut fx).await.unwrap(),
                 ContextAction::None
             );
         }
 
-        #[test]
-        fn invalid_thresholds_are_refused() {
+        #[tokio::test]
+        async fn invalid_thresholds_are_refused() {
             assert!(ContextThresholds::new(0.6, 0.5).is_none());
             assert!(ContextThresholds::new(0.0, 0.5).is_none());
             assert!(ContextThresholds::new(0.5, 1.5).is_none());
         }
 
-        #[test]
-        fn an_experiment_pinned_item_swaps_its_session_but_never_its_model() {
+        #[tokio::test]
+        async fn an_experiment_pinned_item_swaps_its_session_but_never_its_model() {
             let governor = ContextSwapGovernor::default();
             let mut fx = Recorder::default();
             let mut r = reading(0.70);
             r.experiment_pinned = true;
-            assert_eq!(governor.observe(&r, &mut fx).unwrap(), ContextAction::Swapped);
+            assert_eq!(governor.observe(&r, &mut fx).await.unwrap(), ContextAction::Swapped);
             assert_eq!(fx.calls.last().unwrap(), "swap:chat:haiku");
         }
 
-        #[test]
-        fn context_overload_is_not_reasoning_inadequacy() {
+        #[tokio::test]
+        async fn context_overload_is_not_reasoning_inadequacy() {
             // Peak 70% of the window on a Tier 1 model, past the 60% ceiling.
             let failed = TaskResult::Failed(FailureKind::GateCompileOrTestFail);
             assert!(context_overloaded(ModelTier::Small, Some(70), Some(100)));
