@@ -105,7 +105,8 @@ infrastructure failure, which changes nothing.
 - `run_records`: local, append-only task attempts keyed by the chat that
   executed the attempt.
 - `run_observations`: separate completion, interruption and verified gate
-  observations. Each observation kind can be recorded once per attempt.
+  observations. Completion reports deduplicate by tested SHA. A later distinct
+  SHA becomes the current completion for that attempt.
 - `run_usage_snapshots`: final totals for attempts captured during an active turn.
 - `model_fit_runs`: reads these records together and resolves predecessor links
   even if the successor reported first.
