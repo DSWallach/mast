@@ -3286,8 +3286,9 @@ impl ArtifactsService {
 
     /// A coordinating chat's status, published from the chat as inline text
     /// (it need not have a project): fixed title and role, on the chat's own
-    /// item. Any chat may publish it; the successor reads the newest revision
-    /// a chat wrote after the request for it.
+    /// item. Only a coordinating chat may publish it (one with live workers or
+    /// a standing role), and a successor trusts only the revisions written by
+    /// the chat it replaces, because every chat on the item shares the artifact.
     fn publish_coordinator_status(
         &self,
         caller: &AgentCaller,
@@ -3305,6 +3306,14 @@ impl ArtifactsService {
         }
         if args.pin_as_plan {
             return Err(invalid("the Coordinator status is not the item's plan; publish it without pinAsPlan"));
+        }
+        if args.kind.as_deref().is_some_and(|kind| !kind.trim().is_empty()) || !args.addressed_comments.is_empty() {
+            return Err(invalid("the Coordinator status is plain text: send no `kind` or `addressedComments`"));
+        }
+        if !crate::coordinator_handoff::has_live_workers(self.workspace(), &caller.chat_id)
+            && self.workspace().standing_role_of_chat(&caller.chat_id).is_none()
+        {
+            return Err(invalid("only a coordinating chat (live workers or a standing role) publishes a Coordinator status"));
         }
         if content.trim().is_empty() || content.len() > mast_proto::MANAGER_STATUS_MAX_BYTES {
             return Err(invalid("the Coordinator status must be a non-empty document of at most 64 KB"));

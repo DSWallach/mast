@@ -339,17 +339,19 @@ fn start_inner(
                 // they were asked to publish; a Lead or assistant hands off
                 // at once.
                 let writes_status = manager || coordinator;
-                let status_kind = if coordinator { BriefingKind::CoordinatorStatus } else { BriefingKind::ManagerStatus };
                 let status = || {
                     briefing::read(
                         &artifacts,
                         &ProjectSubtreeScope::new(space, &role.scope_item_id),
-                        &BriefingQuery::new(status_kind),
+                        &BriefingQuery::new(BriefingKind::ManagerStatus),
                         space,
                     )
                     .ok()
                     .and_then(|entries| entries.into_iter().next())
                 };
+                // A coordinator's status is the one the chat itself wrote.
+                let coordinator_status = || crate::coordinator_handoff::status_of(
+                    &artifacts, &workspace, space, &role.scope_item_id, &session.chat_id);
                 let context = host
                     .open(&session.chat_id)
                     .ok()
@@ -432,7 +434,11 @@ fn start_inner(
                 };
                 if !ready {
                     if checkpoint.is_none() && writes_status && verdict.warn && !critical {
-                        let baseline = status().map_or(0, |entry| entry.revision);
+                        let baseline = if coordinator {
+                            coordinator_status().map_or(0, |(revision, _)| revision)
+                        } else {
+                            status().map_or(0, |entry| entry.revision)
+                        };
                         let id = mast_proto::derive_id(
                             &format!("{}:{turn}", session.chat_id),
                             "manager-handoff-checkpoint",
@@ -480,9 +486,9 @@ fn start_inner(
                     // older one belongs to an earlier generation of this chat.
                     // With no request made (it went straight to critical) the
                     // latest status is all there is.
-                    let status = status()
-                        .filter(|entry| asked_at.is_none_or(|revision| entry.revision > revision))
-                        .and_then(|entry| entry.content);
+                    let status = coordinator_status()
+                        .filter(|(revision, _)| asked_at.is_none_or(|asked| *revision > asked))
+                        .map(|(_, text)| text);
                     let running = crate::agent_tools::command_run::running_commands(workspace.device_id(), &session.chat_id);
                     crate::coordinator_handoff::successor_prompt(&session.chat_id, status.as_deref(), verdict.trigger, &running)
                 } else if manager {

@@ -7460,7 +7460,8 @@ async fn a_manager_that_ignores_the_absolute_limit_request_is_still_handed_off()
     // A status from before the request: it must not be handed over as current.
     publish_manager_status(&rig.core, &rig.client, &source, "ignoring-old-status").await;
     finish_turn_at(&rig, &source, "ignoring-turn", 250_000, None).await;
-    // The request's own turn ends without a status.
+    // Exactly one request is made, and it is counted before the successor
+    // exists, so only the source's own prompts are in the count.
     wait_for(|| status_nudges(&rig.mock) == 1, "the status request").await;
     wait_for(|| manager_chat(&rig).is_some_and(|chat| chat != source), "the hand-off once the request turn is over").await;
     wait_for(|| rig.mock.turns().iter().any(|turn| turn.prompt.contains("Continue this project")), "the successor's first turn").await;
@@ -7494,5 +7495,28 @@ async fn a_coordinator_that_publishes_nothing_new_hands_off_without_its_old_stat
     assert!(!rig.mock.turns().iter().any(|turn| turn.prompt.contains("stale-evidence")), "an older status is never presented as current");
     let successor = rig.core.workspace.chat(&worker).unwrap().unwrap().parent_chat_id.unwrap();
     assert_ne!(successor, source);
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_workers_status_on_the_same_item_never_seeds_the_successor() {
+    let rig = rig().await;
+    let (source, worker) = coordinator_with_worker(&rig, "spoof-coord").await;
+    // A worker with nothing to coordinate may not publish a Coordinator status.
+    let lease = rig.core.sessions.agent_tokens().mint(&worker, "spoof-refused", SPACE, &rig.core.device_id);
+    let refused = rig.client.call(mast_proto::agent_tools::TOOL_CALL_METHOD, json!({"token": lease.token(), "tool": "artifact_publish", "arguments": {
+        "title": "Coordinator status", "role": "coordinator-status", "content": "spoof-evidence", "note": "x", "idempotencyKey": "spoof-refused"
+    }})).await;
+    assert!(refused.is_err(), "a chat with no workers and no role is not a coordinator");
+    // One that does coordinate may, on the same item, and the artifact is shared.
+    let mut sub = params(&rig, "spoof-sub", "Sub work");
+    sub.parent_chat_id = Some(worker.clone());
+    let sub = launch(&rig, &sub).await.unwrap().chat_id;
+    settle(&rig, &sub).await;
+    publish_coordinator_status(&rig, &worker, "spoof-status", "Updated: now\n\n## Goal\nspoof-evidence\n").await;
+    finish_turn_at(&rig, &source, "spoof-turn", 300_000, None).await;
+    wait_for(|| rig.core.workspace.chat(&source).unwrap().unwrap().archived, "the predecessor to be archived").await;
+    wait_for(|| rig.mock.turns().iter().any(|turn| turn.prompt.contains("published no Coordinator status")), "the successor's first turn").await;
+    assert!(!rig.mock.turns().iter().any(|turn| turn.prompt.contains("spoof-evidence")), "only the source's own status seeds its successor");
     rig.core.shutdown().await;
 }

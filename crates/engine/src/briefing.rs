@@ -35,8 +35,6 @@ pub enum BriefingKind {
     ScheduledResults,
     /// A project's Manager status record (`manager-status` role).
     ManagerStatus,
-    /// A coordinating chat's status record (`coordinator-status` role).
-    CoordinatorStatus,
 }
 
 impl BriefingKind {
@@ -44,15 +42,12 @@ impl BriefingKind {
         match self {
             Self::ScheduledResults => role.is_some_and(ScheduledRunResults::is_results_role),
             Self::ManagerStatus => role.is_some_and(mast_proto::is_manager_status_role),
-            Self::CoordinatorStatus => role.is_some_and(|role| {
-                role.trim().eq_ignore_ascii_case(crate::coordinator_handoff::COORDINATOR_STATUS_ROLE)
-            }),
         }
     }
 
     /// Identifies one briefing of this kind across renames and items.
     fn identity(self, artifact: &ArtifactView) -> String {
-        if matches!(self, Self::ManagerStatus | Self::CoordinatorStatus) {
+        if self == Self::ManagerStatus {
             return artifact.work_item_id.clone().unwrap_or_else(|| artifact.id.clone());
         }
         artifact
@@ -76,12 +71,6 @@ impl BriefingKind {
                 .revisions
                 .iter()
                 .find(|revision| manager_provenance(artifact, revision))
-                .map(|revision| revision.id),
-            // Written by a chat, not stamped as a Manager's.
-            Self::CoordinatorStatus => artifact
-                .revisions
-                .iter()
-                .find(|revision| revision.by.kind == WorkOutlineActorKind::Agent)
                 .map(|revision| revision.id),
         }
     }
@@ -189,7 +178,7 @@ impl ProjectSubtreeScope {
 
 impl BriefingScope for ProjectSubtreeScope {
     fn permits(&self, source: &BriefingSource<'_>) -> bool {
-        matches!(source.kind, BriefingKind::ManagerStatus | BriefingKind::CoordinatorStatus)
+        source.kind == BriefingKind::ManagerStatus
             && source.artifact.space_id == self.space_id
             && source.artifact.work_item_id.as_deref() == Some(self.project_id.as_str())
     }
@@ -384,7 +373,7 @@ pub fn select(
 
 /// The artifact as of `revision`: later revisions are dropped, so `current()`
 /// and `current_revision` are that revision.
-fn pinned_to(mut artifact: ArtifactView, revision: u32) -> ArtifactView {
+pub(crate) fn pinned_to(mut artifact: ArtifactView, revision: u32) -> ArtifactView {
     artifact.revisions.retain(|r| r.id <= revision);
     artifact.current_revision = revision;
     artifact

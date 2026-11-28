@@ -96,6 +96,28 @@ pub(crate) fn absolute_limit(role: StandingRoleKind, setting: u64) -> u64 {
     }
 }
 
+/// The newest Coordinator status that `source` itself wrote, as its revision
+/// and text. The artifact is shared by every chat on the item, so only
+/// revisions written by the chat that was asked are trusted: a worker on the
+/// same item can not put words in a coordinator's mouth.
+pub(crate) fn status_of(
+    artifacts: &crate::artifacts::ArtifactsService, workspace: &WorkspaceHost, space: &str, item: &str, source: &str,
+) -> Option<(u32, String)> {
+    let artifact = workspace.artifacts_of_space(space).into_iter().find(|artifact| {
+        artifact.archived_at.is_none()
+            && artifact.work_item_id.as_deref() == Some(item)
+            && artifact.role.as_deref().is_some_and(|role| role.trim().eq_ignore_ascii_case(COORDINATOR_STATUS_ROLE))
+    })?;
+    let revision = artifact.revisions.iter()
+        .filter(|revision| revision.by.kind == mast_proto::WorkOutlineActorKind::Agent
+            && revision.by.chat_id.as_deref() == Some(source))
+        .map(|revision| revision.id).max()?;
+    let bytes = artifacts.revision_bytes(&crate::briefing::pinned_to(artifact, revision)).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    let text: String = text.chars().take(32 * 1024).collect();
+    Some((revision, text))
+}
+
 /// Whether `chat` has live workers it started: a chat that is not archived
 /// and was started by it.
 pub(crate) fn has_live_workers(workspace: &WorkspaceHost, chat: &str) -> bool {
