@@ -18,6 +18,8 @@ path = "tests/swr_bench.rs"
 startup-bench = []
 # Seams for the offscreen UI driver; only `mast-ui-driver` enables it.
 ui-driver-hooks = []
+# Test-only PR fixture loader used by mast-ui-driver.
+ui-driver = []
 
 [dependencies]
 mast-syntax.workspace = true

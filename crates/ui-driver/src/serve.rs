@@ -36,7 +36,9 @@ fn mock_knob(name: &str) -> Result<&'static str, String> {
         "approval" => Ok("MAST_MOCK_APPROVAL"),
         "question" => Ok("MAST_MOCK_QUESTION"),
         "error" => Ok("MAST_MOCK_ERROR"),
-        other => Err(format!("unknown mock {other:?}; use approval, question or error")),
+        other => Err(format!(
+            "unknown mock {other:?}; use approval, question or error"
+        )),
     }
 }
 
@@ -46,7 +48,7 @@ impl Config {
     }
     pub fn from_json(value: &Value) -> Result<Self, String> {
         let preset = value["preset"].as_str().unwrap_or("small").to_owned();
-        SmallWorld::preset_name(&preset)?;
+        if !matches!(preset.as_str(), "medium" | "scale") { SmallWorld::preset_name(&preset)?; }
         Ok(Self {
             preset,
             seed: value["seed"].as_u64().unwrap_or(1),
@@ -94,7 +96,9 @@ fn handle(session: &mut Session, ctl: &Path, request: &Value) -> (Value, bool) {
         "tree" => Ok(Some(session.settle())),
         "click" => session.click(locator).map(Some),
         "type" => session.type_text(locator, text).map(Some),
-        "key" => session.key(request["chord"].as_str().unwrap_or("")).map(Some),
+        "key" => session
+            .key(request["chord"].as_str().unwrap_or(""))
+            .map(Some),
         "png" => {
             let path = ctl.join("step.png");
             session.settle();
@@ -237,7 +241,18 @@ pub fn serve_in(scratch: &ScratchDirectories) -> Result<(), String> {
     let config = Config::from_json(&config)?;
     apply_mock(&config)?;
     let runtime = new_runtime()?;
-    let world = SmallWorld::from_preset(&config.preset, config.seed)?;
+    let world = match config.preset.as_str() {
+        "small" => SmallWorld::small(config.seed),
+        "medium" => SmallWorld::shaped(config.seed, "medium", &crate::shape::WorldShape::medium())?,
+        "scale" => {
+            let bytes = std::fs::read(ctl.join("shape.json"))
+                .map_err(|_| "scale preset requires MAST_UI_DRIVER_SHAPE")?;
+            let shape =
+                serde_json::from_slice(&bytes).map_err(|e| format!("invalid world shape: {e}"))?;
+            SmallWorld::shaped(config.seed, "scale", &shape)?
+        }
+        preset => SmallWorld::from_preset(preset, config.seed)?,
+    };
     let template = runtime.block_on(Template::build(scratch, &world))?;
     let mut session = boot_session(scratch, &template, &world, &runtime, config.render, false)?;
     let first = json!({

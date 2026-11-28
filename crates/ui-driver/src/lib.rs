@@ -14,6 +14,7 @@ pub mod scenario;
 pub mod serve;
 pub mod session;
 mod storyboard;
+pub mod shape;
 pub mod template;
 pub mod tree;
 pub mod world;
@@ -23,5 +24,9 @@ pub fn preflight() -> Result<(), String> {
     if !mast_harness::soak::enabled() {
         return Err("driver requires MAST_SOAK=1".to_owned());
     }
-    mast_harness::soak::preflight()
+    mast_harness::soak::driver_preflight()?;
+    if std::env::var("MAST_DISABLE_EXTERNAL_IMPORT").as_deref() != Ok("1") {
+        return Err("driver requires MAST_DISABLE_EXTERNAL_IMPORT=1".into());
+    }
+    Ok(())
 }
