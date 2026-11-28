@@ -558,6 +558,11 @@ impl EventTurns {
         }
     }
 
+    /// A wake for this chat is queued, being dispatched or running.
+    pub fn in_flight(&self, chat_id: &str) -> bool {
+        lock(&self.turns).contains_key(chat_id)
+    }
+
     /// An event turn is running (or about to).
     pub fn has_started(&self, chat_id: &str) -> bool {
         lock(&self.turns)
@@ -1507,6 +1512,12 @@ impl OrchestratorWakes {
             workers
         };
         Ok(workers)
+    }
+
+    /// A worker report is being delivered to `chat_id`: a wake is queued or
+    /// running for it, so a hand-off now would split the report from its turn.
+    pub(crate) fn report_in_flight(&self, chat_id: &str) -> bool {
+        self.inner.event_turns.in_flight(chat_id)
     }
 
     pub(crate) fn hold_automatic_manager_handoff(&self, successor: &str, operation: &str) {

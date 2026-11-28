@@ -178,7 +178,7 @@ fn start_inner(
                 let ready = if intent.credit_entry.is_some() {
                     !sessions.turn_in_flight(&intent.source)
                 } else {
-                    source_ready(&sessions, &handle)
+                    crate::coordinator_handoff::at_quiet_point(&sessions, &wakes, &handle)
                 };
                 if !committed && launch.automatic_handoff_still_owned(intent) && !ready {
                     continue;
@@ -270,6 +270,7 @@ fn start_inner(
                 // A Lead a paired Manager started on this device holds no
                 // standing role here: its role lives in the peer registry, and
                 // its successor takes it over when the hand-off moves the Workers.
+                let mut coordinator = false;
                 let role = match roles.get(&session.chat_id).cloned() {
                     Some(role) => role,
                     None if workspace.peer_lead_item(&session.chat_id).is_some() => {
@@ -286,10 +287,20 @@ fn start_inner(
                             read_only: None,
                         }
                     }
-                    None => {
-                        deferred.remove(&session.chat_id);
-                        continue;
-                    }
+                    // A chat with no role is handed off only as a coordinator:
+                    // over the limit, with live workers it started.
+                    None => match roleless_coordinator(&workspace, &host, &session.chat_id) {
+                        Some(role) => {
+                            coordinator = true;
+                            role
+                        }
+                        None => {
+                            deferred.remove(&session.chat_id);
+                            previous.insert(session.chat_id.clone(), Some(turn.into()));
+                            tokens.manager_status().test_hook("manager_handoff_evaluated", &session.chat_id);
+                            continue;
+                        }
+                    },
                 };
                 if role.current_chat_id.as_deref() != Some(session.chat_id.as_str()) {
                     deferred.remove(&session.chat_id);
@@ -305,7 +316,8 @@ fn start_inner(
                 // The deferred set retries this candidate on the next tick.
                 let Ok(_source_queue) = source_handle.drain_lock.try_lock() else { continue; };
                 // The role may have changed while waiting for the queue gate.
-                if workspace.standing_role_of_chat(&session.chat_id).as_ref() != Some(&role)
+                if !coordinator
+                    && workspace.standing_role_of_chat(&session.chat_id).as_ref() != Some(&role)
                     && !(role.role == StandingRoleKind::Lead && workspace.peer_lead_item(&session.chat_id).is_some())
                 {
                     continue;
@@ -319,18 +331,25 @@ fn start_inner(
                 }
                 // Let the current Manager consume queued input before rotating
                 // its role. An unreadable queue must also defer the handoff.
-                if !source_ready(&sessions, &source_handle) {
+                if !crate::coordinator_handoff::at_quiet_point(&sessions, &wakes, &source_handle) {
+                    // Tells a test that the gate held this chat back.
+                    tokens.manager_status().test_hook("handoff_deferred", &session.chat_id);
                     continue;
                 }
                 let Some(space) = chat.space_id.as_deref() else {
                     continue;
                 };
                 let manager = role.role == StandingRoleKind::Manager;
+                // A Manager and any other coordinator hand off from a status
+                // they were asked to publish; a Lead or assistant hands off
+                // at once.
+                let writes_status = manager || coordinator;
+                let status_kind = if coordinator { BriefingKind::CoordinatorStatus } else { BriefingKind::ManagerStatus };
                 let status = || {
                     briefing::read(
                         &artifacts,
                         &ProjectSubtreeScope::new(space, &role.scope_item_id),
-                        &BriefingQuery::new(BriefingKind::ManagerStatus),
+                        &BriefingQuery::new(status_kind),
                         space,
                     )
                     .ok()
@@ -346,12 +365,17 @@ fn start_inner(
                 let limit = workspace
                     .chat_config(&session.chat_id)
                     .and_then(|config| mast_proto::context_limit_tokens(&config.model_options));
-                let usage = context
-                    .map(|value| value.within_limit(limit))
-                    .and_then(|value| value.fraction());
-                if usage.is_none() {
+                let measured = context.map(|value| value.within_limit(limit));
+                let usage = measured.and_then(|value| value.fraction());
+                let absolute = crate::coordinator_handoff::absolute_limit(
+                    if coordinator { StandingRoleKind::Lead } else { role.role },
+                    coordinator_limit(&workspace, space),
+                );
+                let verdict = crate::coordinator_handoff::judge(measured, absolute);
+                if usage.is_none() && !verdict.warn {
                     let id = mast_proto::derive_id(&session.chat_id, &format!("{}-context-window-unavailable", role.role.as_str()));
                     let label = match role.role {
+                        _ if coordinator => "coordinator",
                         StandingRoleKind::Manager => "Manager",
                         StandingRoleKind::Lead => "Lead",
                         _ => "assistant",
@@ -372,15 +396,21 @@ fn start_inner(
                 // fallen below the threshold (a reset or compaction), a newer
                 // status must not hand the Manager off, and the next climb
                 // asks again.
-                if usage.is_some_and(|fraction| fraction < 0.80) && checkpoints.contains_key(&session.chat_id) {
+                if !verdict.warn && checkpoints.contains_key(&session.chat_id) {
                     forget_checkpoint(&tokens, &mut checkpoints, &session.chat_id);
                 }
                 let checkpoint = checkpoints.get(&session.chat_id);
-                let critical = usage.is_some_and(|fraction| fraction >= 0.92);
+                let critical = verdict.critical;
                 let ready = if critical {
                     true
-                } else if !manager {
-                    usage.is_some_and(|fraction| fraction >= 0.80)
+                } else if !writes_status {
+                    verdict.warn
+                } else if coordinator {
+                    // A coordinator was asked for its status on an earlier
+                    // turn; once that turn is over it goes, with the status
+                    // if it wrote one, so a chat that does not answer still
+                    // stops growing.
+                    checkpoint.is_some_and(|checkpoint| restored.contains(&session.chat_id) || turn != checkpoint.turn)
                 } else if let Some(checkpoint) = checkpoint {
                     (restored.contains(&session.chat_id) || turn != checkpoint.turn)
                         && status().is_some_and(|entry| {
@@ -390,9 +420,7 @@ fn start_inner(
                     false
                 };
                 if !ready {
-                    if checkpoint.is_none()
-                        && usage.is_some_and(|fraction| fraction >= 0.80 && fraction < 0.92)
-                    {
+                    if checkpoint.is_none() && writes_status && verdict.warn && !critical {
                         let baseline = status().map_or(0, |entry| entry.revision);
                         let id = mast_proto::derive_id(
                             &format!("{}:{turn}", session.chat_id),
@@ -401,7 +429,11 @@ fn start_inner(
                         match host.queue_context_message(
                             &session.chat_id,
                             &id,
-                            &mast_proto::manager_status_nudge_text(baseline),
+                            &if coordinator {
+                                crate::coordinator_handoff::status_nudge_text(baseline)
+                            } else {
+                                mast_proto::manager_status_nudge_text(baseline)
+                            },
                         ) {
                             Ok(_) => {
                                 let checkpoint = ManagerCheckpoint { turn: turn.into(), revision: baseline };
@@ -427,7 +459,15 @@ fn start_inner(
                     tokens.manager_status().test_hook("manager_handoff_evaluated", &session.chat_id);
                     continue;
                 }
-                let prompt = if manager {
+                tracing::info!(
+                    chat = %session.chat_id, role = role.role.as_str(), coordinator,
+                    trigger = verdict.trigger.name(), critical, tokens = ?measured.and_then(|value| value.tokens),
+                    "automatic coordinator hand-off"
+                );
+                let prompt = if coordinator {
+                    let status = status().and_then(|entry| entry.content);
+                    crate::coordinator_handoff::successor_prompt(&session.chat_id, status.as_deref(), verdict.trigger)
+                } else if manager {
                     let status = status().and_then(|entry| entry.content)
                         .unwrap_or_else(|| no_status_text(&host, &session.chat_id));
                     manager_prompt(&status, tokens.pending_handoffs.living_docs().as_deref(), &role.scope_item_id)
@@ -452,7 +492,7 @@ fn start_inner(
                     worktree_choice: None,
                     operation_id: mast_proto::derive_id(
                         &format!("{}:{turn}", session.chat_id),
-                        &format!("automatic-{}-handoff", role.role.as_str()),
+                        &format!("automatic-{}-handoff", if coordinator { "coordinator" } else { role.role.as_str() }),
                     ),
                     parent_chat_id: None,
                     target_device_id: None,
@@ -460,7 +500,8 @@ fn start_inner(
                     standing_role: None,
                 };
                 match launch.prepare_automatic_handoff(&request, &session.chat_id, space, observations).await {
-                    Ok(intent) => {
+                    Ok(mut intent) => {
+                        intent.coordinator = coordinator;
                         if let Err(error) = tokens.pending_handoffs.remember_automatic(intent) {
                             tracing::warn!(chat = %session.chat_id, %error, "automatic handoff intent could not be saved");
                             continue;
@@ -490,6 +531,42 @@ fn start_inner(
     cancel
 }
 
+
+/// The Space's absolute coordinator token limit (`0`: the percentage rule
+/// alone). Read at each completed turn, so an edit applies from the next one.
+fn coordinator_limit(workspace: &WorkspaceHost, space: &str) -> u64 {
+    mast_doc::materialize_work_outline(space, &workspace.work_outline_inputs(space))
+        .space_settings.coordinator_handoff_tokens
+}
+
+/// A role-less chat that is over its context rule and has live workers it
+/// started: the stand-in role the hand-off flow treats it as. Its item is the
+/// one its chat is on (made on demand, as for a Lead a peer started).
+fn roleless_coordinator(workspace: &WorkspaceHost, host: &DocHost, chat_id: &str) -> Option<StandingRole> {
+    let chat = workspace.chat(chat_id).ok().flatten()?;
+    let space = chat.space_id.as_deref()?;
+    if chat.archived || chat.device_id != workspace.device_id() {
+        return None;
+    }
+    let measured = host.open(chat_id).ok()?.doc().context_usage()?;
+    let limit = workspace.chat_config(chat_id).and_then(|config| mast_proto::context_limit_tokens(&config.model_options));
+    let verdict = crate::coordinator_handoff::judge(Some(measured.within_limit(limit)), coordinator_limit(workspace, space));
+    if !verdict.warn || !crate::coordinator_handoff::has_live_workers(workspace, chat_id) {
+        return None;
+    }
+    let item = workspace.ensure_chat_work_item(chat_id).ok()?;
+    Some(StandingRole {
+        id: chat_id.to_owned(),
+        role: StandingRoleKind::Lead,
+        scope_item_id: item,
+        current_chat_id: Some(chat_id.to_owned()),
+        chain: Vec::new(),
+        fallback_chain: Vec::new(),
+        state: StandingRoleState::Idle,
+        worker_model: None,
+        read_only: None,
+    })
+}
 
 /// The successor Manager's first prompt: the latest status, then the project's
 /// documentation ledger. Every row still owed work and every queued delta is
@@ -553,7 +630,7 @@ pub(crate) fn no_status_text(host: &DocHost, chat_id: &str) -> String {
     format!("No readable Manager status is available. Review the prior chat for its decisions. Recent conversation:\n{recent}\n\nRecent submitted prompts:\n{commands}")
 }
 
-fn source_ready(sessions: &SessionsEngine, handle: &crate::doc_host::ChatDocHandle) -> bool {
+pub(crate) fn source_ready(sessions: &SessionsEngine, handle: &crate::doc_host::ChatDocHandle) -> bool {
     let chat_id = handle.chat_id();
     !sessions.turn_in_flight(chat_id)
         && !sessions.has_queued_steer_recovery(chat_id)

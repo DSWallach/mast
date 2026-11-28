@@ -1316,6 +1316,8 @@ impl AgentToolsService {
                 let query = crate::briefing::BriefingQuery::new(kind).index_only(index_only);
                 (crate::briefing::read(&service, &scope, &query, &caller.space_id)?, 0)
             }
+            // Read by Mast to seed a successor, never named by this tool.
+            crate::briefing::BriefingKind::CoordinatorStatus => (Vec::new(), 0),
         };
         Ok(json!({
             "briefings": entries.iter().map(crate::briefing::BriefingEntry::to_json).collect::<Vec<_>>(),

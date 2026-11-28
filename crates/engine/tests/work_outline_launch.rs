@@ -7296,6 +7296,61 @@ async fn a_spec_audit_starts_one_read_only_cross_family_auditor_per_commit() {
     // A new integrated commit is a new audit.
     assert!(!restarted.dispatch_spec_audit(&request("abcdef2")).await.unwrap().replayed);
     assert_eq!(restarted.records_for_item(&item).len(), 2);
+// ---- Coordinator auto hand-off (absolute token limit, quiet point) ----
+
+fn coordinator_nudges(mock: &InstructionMockHarness) -> usize {
+    mock.turns().iter().filter(|turn| turn.prompt.contains("for the Coordinator status")).count()
+}
+
+async fn set_coordinator_limit(rig: &Rig, tokens: Option<u64>, key: &str) {
+    rig.client.call(methods::WORK_OUTLINE_MUTATE, json!({
+        "op": "setCoordinatorHandoffTokens", "spaceId": SPACE, "tokens": tokens, "operationId": key,
+    })).await.unwrap();
+}
+
+/// A chat on the project's item with one worker it started, past its first turn.
+async fn coordinator_with_worker(rig: &Rig, op: &str) -> (String, String) {
+    let source = launch(rig, &params(rig, op, "Start coordinating")).await.unwrap().chat_id;
+    settle(rig, &source).await;
+    let mut worker = params(rig, &format!("{op}-worker"), "Do the work");
+    worker.parent_chat_id = Some(source.clone());
+    let worker = launch(rig, &worker).await.unwrap().chat_id;
+    settle(rig, &worker).await;
+    (source, worker)
+}
+
+/// Finish one turn of `chat` that ends with `tokens` of a 1M window in use.
+async fn finish_turn_at(rig: &Rig, chat: &str, op: &str, tokens: u64, hold_next: Option<&str>) {
+    rig.mock.hold_matching(Some(op));
+    continue_chat(rig, chat, op, op).await.unwrap();
+    wait_for(|| rig.core.sessions.turn_in_flight(chat), "the turn to start").await;
+    rig.core.doc_host.open(chat).unwrap().doc().update_context_usage(Some(tokens), Some(1_000_000)).unwrap();
+    rig.mock.hold_matching(hold_next);
+    rig.mock.release();
+}
+
+async fn publish_coordinator_status(rig: &Rig, chat: &str, key: &str, body: &str) {
+    let lease = rig.core.sessions.agent_tokens().mint(chat, key, SPACE, &rig.core.device_id);
+    rig.client.call(mast_proto::agent_tools::TOOL_CALL_METHOD, json!({"token": lease.token(), "tool": "artifact_publish", "arguments": {
+        "title": "Coordinator status", "role": "coordinator-status", "content": body, "note": key, "idempotencyKey": key
+    }})).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_coordinating_chat_hands_off_at_the_absolute_limit_from_its_status_with_its_workers() {
+    let rig = rig().await;
+    let (source, worker) = coordinator_with_worker(&rig, "abs-coord").await;
+    // 250k of a 1M window is 25%: only the absolute limit has fired.
+    finish_turn_at(&rig, &source, "abs-turn", 250_000, Some("for the Coordinator status")).await;
+    wait_for(|| coordinator_nudges(&rig.mock) == 1 && rig.core.sessions.turn_in_flight(&source), "the status request turn").await;
+    publish_coordinator_status(&rig, &source, "abs-status", "Updated: now\n\n## Goal\ncoordinator-status-evidence\n").await;
+    rig.mock.hold_matching(None);
+    rig.mock.release();
+    wait_for(|| rig.core.workspace.chat(&source).unwrap().unwrap().archived, "the predecessor to be archived").await;
+    wait_for(|| rig.mock.turns().iter().any(|turn| turn.prompt.contains("coordinator-status-evidence")), "the successor's first turn").await;
+    let successor = rig.core.workspace.chat(&worker).unwrap().unwrap().parent_chat_id.unwrap();
+    assert_ne!(successor, source, "the worker now reports to the successor");
+    assert_eq!(coordinator_nudges(&rig.mock), 1);
     rig.core.shutdown().await;
 }
 
@@ -7331,5 +7386,55 @@ async fn a_spec_audit_is_never_started_without_an_independent_family() {
     }
     assert_eq!(all_chats(&rig), before, "no auditor chat");
     assert!(dispatcher.records_for_item(&item).is_empty(), "nothing recorded");
+async fn a_chat_with_no_live_workers_is_not_a_coordinator() {
+    let rig = rig().await;
+    let source = launch(&rig, &params(&rig, "alone", "Start")).await.unwrap().chat_id;
+    settle(&rig, &source).await;
+    let evaluations = Evaluations::watch(&rig.core, &source);
+    finish_turn_at(&rig, &source, "alone-turn", 900_000, None).await;
+    evaluations.wait_for_more_than(0, "the turn to be judged").await;
+    settle(&rig, &source).await;
+    assert!(!rig.core.workspace.chat(&source).unwrap().unwrap().archived);
+    assert_eq!(coordinator_nudges(&rig.mock), 0);
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_zero_space_limit_leaves_only_the_percentage_rule() {
+    let rig = rig().await;
+    set_coordinator_limit(&rig, Some(0), "limit-off").await;
+    let (source, _worker) = coordinator_with_worker(&rig, "off-coord").await;
+    let evaluations = Evaluations::watch(&rig.core, &source);
+    finish_turn_at(&rig, &source, "off-turn", 400_000, None).await;
+    evaluations.wait_for_more_than(0, "the turn to be judged").await;
+    assert_eq!(coordinator_nudges(&rig.mock), 0);
+    assert!(!rig.core.workspace.chat(&source).unwrap().unwrap().archived);
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_running_command_defers_the_hand_off_to_the_next_quiet_point() {
+    let rig = rig().await;
+    mark_project(&rig).await;
+    let source = launch(&rig, &manager_params(&rig, "quiet-manager", "Start managing")).await.unwrap().chat_id;
+    wait_for(|| manager_chat(&rig).as_deref() == Some(source.as_str()), "Manager role").await;
+    settle(&rig, &source).await;
+    let deferred = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (seen, owner) = (deferred.clone(), source.clone());
+    rig.core.sessions.agent_tokens().manager_status().set_test_hook(Some(Arc::new(move |event, chat| {
+        if event == "handoff_deferred" && chat == owner { seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }
+        false
+    })));
+    let command = mast_engine::agent_tools::track_running_command_for_test(&source, "quiet-run");
+    rig.mock.hold_matching(Some("Quiet work"));
+    continue_chat(&rig, &source, "quiet-turn", "Quiet work").await.unwrap();
+    wait_for(|| rig.core.sessions.turn_in_flight(&source), "the turn to start").await;
+    rig.core.doc_host.open(&source).unwrap().doc().update_context_usage(Some(92), Some(100)).unwrap();
+    rig.mock.hold_matching(None);
+    rig.mock.release();
+    wait_for(|| deferred.load(std::sync::atomic::Ordering::SeqCst) > 0, "the gate to hold the hand-off").await;
+    assert_eq!(manager_chat(&rig).as_deref(), Some(source.as_str()), "no hand-off while a command runs");
+    drop(command);
+    wait_for(|| manager_chat(&rig).is_some_and(|chat| chat != source), "the hand-off at the quiet point").await;
     rig.core.shutdown().await;
 }

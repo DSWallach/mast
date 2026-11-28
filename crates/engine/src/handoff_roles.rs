@@ -104,6 +104,10 @@ pub(crate) struct AutomaticHandoff {
     /// any other user row is carried to the successor once the role moves.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub carried: Vec<String>,
+    /// The source holds no standing role: it is a chat with live workers
+    /// that is being handed off for the size of its context.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub coordinator: bool,
 }
 
 /// The status checkpoint a Manager at 80% context was asked for: the

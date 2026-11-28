@@ -1,0 +1,199 @@
+//! Rules the automatic hand-off applies to a coordinating chat: when its
+//! context is too large, what it is asked to write first, and the point at
+//! which it may be handed off.
+//!
+//! A coordinator is a Manager, a Lead, or any other chat that has live workers
+//! it started. A chat hands off at whichever comes first of the percentage
+//! thresholds of its context limit (80% asks for a status, 92% hands off at
+//! once) and the Space's absolute token limit.
+
+use mast_proto::{ContextUsage, StandingRoleKind};
+
+use crate::agent_tools::chat_has_running_command;
+use crate::orchestrator_wakes::OrchestratorWakes;
+use crate::sessions::SessionsEngine;
+use crate::{WorkspaceHost, doc_host::ChatDocHandle};
+
+/// Role of the artifact a coordinating chat publishes its status under.
+pub(crate) const COORDINATOR_STATUS_ROLE: &str = "coordinator-status";
+
+/// Fraction of the context limit at which a status is asked for.
+pub(crate) const WARN_FRACTION: f64 = 0.80;
+/// Fraction of the context limit at which the hand-off happens at once.
+pub(crate) const CRITICAL_FRACTION: f64 = 0.92;
+
+/// Which rule made a chat's context too large.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Trigger {
+    /// Under both rules.
+    None,
+    /// The Space's absolute token limit was reached.
+    Absolute,
+    /// 80% or more of the chat's context limit.
+    Percentage,
+}
+
+impl Trigger {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Absolute => "absolute",
+            Self::Percentage => "percentage",
+        }
+    }
+}
+
+/// The verdict on one chat's context.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Verdict {
+    /// The status should be asked for (or the chat handed off, for a chat
+    /// that writes none).
+    pub warn: bool,
+    /// Hand off now, from whatever status exists.
+    pub critical: bool,
+    /// The rule that fired first, `None` when `warn` is false.
+    pub trigger: Trigger,
+}
+
+/// Judge `usage`, already measured against the chat's own limit, and the raw
+/// token count against `absolute` (`0` turns the absolute rule off). A role
+/// that is not a coordinator passes `absolute = 0`.
+pub(crate) fn judge(usage: Option<ContextUsage>, absolute: u64) -> Verdict {
+    let fraction = usage.and_then(|usage| usage.fraction());
+    let critical = fraction.is_some_and(|fraction| fraction >= CRITICAL_FRACTION);
+    let percentage = fraction.is_some_and(|fraction| fraction >= WARN_FRACTION);
+    let over = absolute > 0 && usage.and_then(|usage| usage.tokens).is_some_and(|tokens| tokens >= absolute);
+    // Both can hold at once; the absolute limit is named only when it fired
+    // before the percentage did.
+    let trigger = if percentage {
+        Trigger::Percentage
+    } else if over {
+        Trigger::Absolute
+    } else {
+        Trigger::None
+    };
+    Verdict { warn: percentage || over, critical, trigger }
+}
+
+/// The absolute limit that applies to a holder of `role`: only coordinating
+/// roles have one.
+pub(crate) fn absolute_limit(role: StandingRoleKind, setting: u64) -> u64 {
+    match role {
+        StandingRoleKind::Manager | StandingRoleKind::Lead => setting,
+        _ => 0,
+    }
+}
+
+/// Whether `chat` has live workers it started: a chat that is not archived
+/// and was started by it.
+pub(crate) fn has_live_workers(workspace: &WorkspaceHost, chat: &str) -> bool {
+    workspace.read_chats().is_ok_and(|chats| {
+        chats.iter().any(|worker| !worker.archived && worker.parent_chat_id.as_deref() == Some(chat))
+    })
+}
+
+/// The quiet point: the chat is between turns with nothing queued or pending
+/// (as the standing roles already required), no command it started is still
+/// running, and no worker report is being delivered to it.
+pub(crate) fn at_quiet_point(
+    sessions: &SessionsEngine, wakes: &OrchestratorWakes, handle: &ChatDocHandle,
+) -> bool {
+    quiet(crate::automatic_manager_handoff::source_ready(sessions, handle), handle.chat_id(), wakes)
+}
+
+fn quiet(ready: bool, chat: &str, wakes: &OrchestratorWakes) -> bool {
+    ready && !chat_has_running_command(chat) && !wakes.report_in_flight(chat)
+}
+
+/// What a coordinating chat is asked for at the warning threshold.
+pub(crate) fn status_nudge_text(baseline_revision: u32) -> String {
+    let basis = if baseline_revision == 0 {
+        "none exists yet".to_owned()
+    } else {
+        format!("the latest is revision {baseline_revision}")
+    };
+    format!(
+        "{} for the Coordinator status]\nThis chat's context is large and Mast will hand it off to a fresh chat at the next quiet point. \
+Publish your Coordinator status now with `artifact_publish`: `role: \"{COORDINATOR_STATUS_ROLE}\"`, `title: \"Coordinator status\"`, the whole document as inline `content` (no `path`), a one-line `note` and an `idempotencyKey` ({basis}). \
+Start with a line `Updated: <current date and time>`, then these level-two sections in order: Goal; Workers and what each is doing; Pending wakes and reports; Decisions; Open questions; Next steps. \
+Write \"None\" under an empty section. The successor starts from this document, not from this chat's transcript. Then stop; do not do other work in this turn.",
+        mast_proto::SYSTEM_MESSAGE_PREFIX,
+    )
+}
+
+/// The successor's first prompt, from the predecessor's Coordinator status.
+pub(crate) fn successor_prompt(source: &str, status: Option<&str>, trigger: Trigger) -> String {
+    let basis = match trigger {
+        Trigger::Absolute => "its context reached the Space's token limit for coordinators",
+        _ => "its context neared the window",
+    };
+    match status {
+        Some(status) => format!(
+            "Continue as the coordinator of the workers now reporting to you. The previous chat ({source}) was handed off because {basis}. \
+Start from its Coordinator status, not its transcript:\n\n{status}"
+        ),
+        None => format!(
+            "Continue as the coordinator of the workers now reporting to you. The previous chat ({source}) was handed off because {basis}, \
+and it published no Coordinator status. Read it with read_chat for its conversation and decisions, then pick up where it left off."
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn usage(tokens: u64, window: u64) -> Option<ContextUsage> {
+        Some(ContextUsage { tokens: Some(tokens), window: Some(window) })
+    }
+
+    #[test]
+    fn the_absolute_limit_fires_before_the_percentage() {
+        // 250k of a 1M window is 25%.
+        let verdict = judge(usage(250_000, 1_000_000), 250_000);
+        assert!(verdict.warn && !verdict.critical);
+        assert_eq!(verdict.trigger, Trigger::Absolute);
+    }
+
+    #[test]
+    fn the_percentage_fires_before_the_absolute_limit() {
+        // 80% of a 200k window is 160k, under a 250k limit.
+        let verdict = judge(usage(160_000, 200_000), 250_000);
+        assert!(verdict.warn && !verdict.critical);
+        assert_eq!(verdict.trigger, Trigger::Percentage);
+        assert!(judge(usage(190_000, 200_000), 250_000).critical);
+    }
+
+    #[test]
+    fn neither_rule_firing_leaves_the_chat_alone() {
+        assert_eq!(judge(usage(249_999, 1_000_000), 250_000).trigger, Trigger::None);
+        assert!(!judge(usage(249_999, 1_000_000), 250_000).warn);
+    }
+
+    #[test]
+    fn a_zero_limit_leaves_only_the_percentage_rule() {
+        assert!(judge(usage(900_000, 1_000_000), 0).warn);
+        assert_eq!(judge(usage(500_000, 1_000_000), 0).trigger, Trigger::None);
+    }
+
+    #[test]
+    fn tokens_without_a_window_still_meet_the_absolute_limit() {
+        let verdict = judge(Some(ContextUsage { tokens: Some(300_000), window: None }), 250_000);
+        assert_eq!((verdict.warn, verdict.critical, verdict.trigger), (true, false, Trigger::Absolute));
+        assert!(!judge(None, 250_000).warn);
+    }
+
+    #[test]
+    fn only_coordinating_roles_have_an_absolute_limit() {
+        assert_eq!(absolute_limit(StandingRoleKind::Manager, 250_000), 250_000);
+        assert_eq!(absolute_limit(StandingRoleKind::Lead, 250_000), 250_000);
+        assert_eq!(absolute_limit(StandingRoleKind::Assistant, 250_000), 0);
+    }
+
+    #[test]
+    fn the_successor_is_told_to_start_from_the_status() {
+        let text = successor_prompt("chat-a", Some("## Goal\nShip"), Trigger::Absolute);
+        assert!(text.contains("## Goal\nShip") && text.contains("token limit"));
+        assert!(successor_prompt("chat-a", None, Trigger::Percentage).contains("read_chat"));
+    }
+}

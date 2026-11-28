@@ -838,6 +838,13 @@ impl RegistryDoc {
                 "Only a user may change the worker call nudge",
             ));
         }
+        if matches!(mutation, WorkOutlineMutation::SetCoordinatorHandoffTokens(_))
+            && actor.kind != WorkOutlineActorKind::User
+        {
+            return Err(WorkOutlineError::unauthorized(
+                "Only a user may change the coordinator hand-off limit",
+            ));
+        }
         if actor.kind == WorkOutlineActorKind::Agent {
             let chat_id = actor.chat_id.as_deref().ok_or_else(|| {
                 WorkOutlineError::unauthorized("Agent changes need an originating Chat")
@@ -990,6 +997,9 @@ impl RegistryDoc {
             }
             WorkOutlineMutation::SetWorkerCallNudge(p) => {
                 self.set_worker_call_nudge(p, now_ms).map(|_| empty)
+            }
+            WorkOutlineMutation::SetCoordinatorHandoffTokens(p) => {
+                self.set_coordinator_handoff_tokens(p, now_ms).map(|_| empty)
             }
             WorkOutlineMutation::SetManagerReadOnly(p) => {
                 self.set_manager_read_only_setting(p).map(|_| empty)

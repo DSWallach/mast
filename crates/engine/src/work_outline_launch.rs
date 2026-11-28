@@ -1113,7 +1113,8 @@ impl WorkItemLaunchService {
             .map(|chat| chat.id).collect::<Vec<_>>();
         let worker_appendix = self.handoff_worker_appendix(space, workers)?;
         Ok(AutomaticHandoff { source: source.into(), request, execution, instructions,
-            worker_appendix, observations, parked: false, credit_entry: None, carried: Vec::new() })
+            worker_appendix, observations, parked: false, credit_entry: None, carried: Vec::new(),
+            coordinator: false })
     }
 
     /// Write one system notice into `chat_id`; a repeat of `message_id` is a no-op.
@@ -1213,6 +1214,23 @@ impl WorkItemLaunchService {
 
     fn check_automatic_handoff(&self, intent: &AutomaticHandoff, successor: &str) -> Result<(), WorkOutlineError> {
         let p = &intent.request;
+        if intent.coordinator {
+            // A coordinator holds no role: the source must still be a live
+            // chat of this item and device, and still hold no role. Its
+            // Workers and wakes move with the hand-off.
+            if self.workspace.standing_role_of_chat(&intent.source).is_some() {
+                return Err(conflict("The chat took a standing role during automatic handoff"));
+            }
+            let source = self.workspace.chat(&intent.source).map_err(engine_error)?
+                .ok_or_else(|| conflict("The original chat no longer exists"))?;
+            if source.archived || source.device_id != self.workspace.device_id()
+                || source.space_id.as_deref() != Some(intent.execution.space_id.as_str())
+                || self.workspace.work_item_space(&p.work_item_id).as_deref() != source.space_id.as_deref()
+            {
+                return Err(conflict("The original chat no longer belongs to this item and device"));
+            }
+            return Ok(());
+        }
         let held = self.workspace.standing_role_of_chat(&intent.source)
             .filter(|role| role.scope_item_id == p.work_item_id)
             .ok_or_else(|| conflict("The standing role changed during automatic handoff"))?;

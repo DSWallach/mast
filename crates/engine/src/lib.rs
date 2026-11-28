@@ -65,6 +65,7 @@ pub mod model_fit;
 mod model_catalogs;
 pub mod orchestrator_wakes;
 mod automatic_manager_handoff;
+mod coordinator_handoff;
 mod credit_fallback;
 pub mod quota_broker;
 pub mod quota_probes;
