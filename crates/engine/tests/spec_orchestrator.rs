@@ -50,6 +50,7 @@ fn scaled_plan(tickets: usize, lines: [u64; 2]) -> Plan {
         v["tickets"][i]["dependsOn"] = json!([]);
     }
     v["contracts"] = json!([]);
+    v["questions"] = json!([]);
     v["requirements"] = json!([
         {"id":"REQ-1","text":"list","tickets":[ids[0]],"acceptanceCommands":["cargo test"],"docRequirements":["docs/a.md"]},
         {"id":"REQ-2","text":"export","tickets":[ids[ids.len() - 1]],"acceptanceCommands":["cargo clippy"],"docRequirements":["docs/b.md"]}
