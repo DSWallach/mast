@@ -45,6 +45,7 @@ ok) echo "test result: ok. 1 passed" ;;
 fail) echo "error: boom"; exit 3 ;;
 sleep) sleep 60 & echo $! > "$FAKE_CARGO_DIR/sleep.pid"; wait ;;
 env) echo "INC=${CARGO_INCREMENTAL-} TGT=${CARGO_TARGET_DIR-}" ;;
+jobs) echo "JOBS=${CARGO_BUILD_JOBS-} NT=${NEXTEST_TEST_THREADS-} RT=${RUST_TEST_THREADS-}" ;;
 daemon) sleep 30 & echo $! > "$FAKE_CARGO_DIR/daemon.pid"; echo "test result: ok. 1 passed" ;;
 esac
 EOF
@@ -189,7 +190,7 @@ unset FAKE_FLOCK_REAL REMOTE_CARGO_DEVICE_LOCK REMOTE_CARGO_DEVICE_WAIT FAKE_DF_
 # cap, projected disk and memory checks, and exclusion with --device-serial jobs and quiet windows.
 # Lock, slot and conf paths are the test's own, and HOME is the test's home.
 W=$tmp/home/Work
-mkdir -p $W/mast-wt-build-a $W/mast-wt-build-b $W/mast-wt-build-c $W/mast-wt-build-d $W/other
+mkdir -p $W/mast-wt-build-a $W/mast-wt-build-b $W/mast-wt-build-c $W/mast-wt-build-d $W/mast-wt-build-e $W/other
 export FAKE_FLOCK_REAL=1 REMOTE_CARGO_SLOT_PREFIX="$tmp/slot-" REMOTE_CARGO_QUIET_LOCK="$tmp/quiet.lock" \
     REMOTE_CARGO_ADMIT_LOCK="$tmp/admit.lock" REMOTE_CARGO_DEVICE_LOCK="$tmp/device2.lock" \
     REMOTE_CARGO_QUIET_WAIT=2 REMOTE_CARGO_DEVICE_WAIT=2 REMOTE_CARGO_MIN_MEM_KIB=1 REMOTE_CARGO_JOB_MEM_KIB=0
@@ -200,7 +201,7 @@ check "--admit and --device-serial together are a usage error" 2 "Usage" -- rc s
 check "--device-serial twice is a usage error" 2 "Usage" -- rc start --device-serial S --device-serial T h $W/mast-wt-build-a a $tag-both -- cargo ok
 
 # Resource policy: slot allowlist, checkout and cache mapping, incremental only in slot a.
-check "an unlisted slot is refused" 1 "not one of" -- $A $W/mast-wt-build-d d $tag-badslot -- cargo ok
+check "an unlisted slot is refused" 1 "not one of" -- $A $W/mast-wt-build-e e $tag-badslot -- cargo ok
 check "a slot in another slot's checkout is refused" 1 "must run in" -- $A $W/mast-wt-build-a b $tag-baddir -- cargo ok
 check "a slot in an unrelated checkout is refused" 1 "must run in" -- $A $W/other a $tag-baddir2 -- cargo ok
 mkdir -p $tmp/home/Work
@@ -212,15 +213,20 @@ check "slot b runs admitted with its own cache" 0 "started" -- $A $W/mast-wt-bui
 check "slot b is forced to CARGO_INCREMENTAL=0 whatever its env says" 0 "INC=0 TGT=$W/mast-target-b" -- rc wait h $tag-inc 20s
 check "slot a keeps its own incremental setting" 0 "started" -- $A $W/mast-wt-build-a a $tag-inca -- cargo env
 check "slot a is not forced" 0 "INC= TGT=$W/mast-target-a" -- rc wait h $tag-inca 20s
+check "an admitted slot with no job limit in its env gets 6" 0 "started" -- $A $W/mast-wt-build-b b $tag-jobs -- cargo jobs
+check "the default job limits are applied" 0 "JOBS=6 NT=6 RT=6" -- rc wait h $tag-jobs 20s
+check "a limit set by the caller is kept" 0 "started" -- env CARGO_BUILD_JOBS=3 sh "$script" start --admit h $W/mast-wt-build-b b $tag-jobs2 -- cargo jobs
+check "the caller's limit is kept" 0 "JOBS=3 NT=6" -- rc wait h $tag-jobs2 20s
 rm -f $W/mast-slot-b.env
 check "a plain start keeps the old slot freedom" 0 "started" -- rc start h $W/other zz $tag-free -- cargo ok
 check "that plain job finishes" 0 "exit 0" -- rc wait h $tag-free 20s
 
 # Admission cap, aggregate disk and memory, and the serial rollback.
-check "three admitted jobs start side by side (1)" 0 "started $tag-ad1" -- $A $W/mast-wt-build-a a $tag-ad1 -- cargo sleep
-check "three admitted jobs start side by side (2)" 0 "started $tag-ad2" -- $A $W/mast-wt-build-b b $tag-ad2 -- cargo sleep
-check "three admitted jobs start side by side (3)" 0 "started $tag-ad3" -- $A $W/mast-wt-build-c c $tag-ad3 -- cargo sleep
-check "a fourth job is refused at the cap" 1 "limit 3" -- env REMOTE_CARGO_SLOTS="a b c d" sh "$script" start --admit h $W/mast-wt-build-d d $tag-ad4 -- cargo ok
+check "four admitted jobs start side by side (1)" 0 "started $tag-ad1" -- $A $W/mast-wt-build-a a $tag-ad1 -- cargo sleep
+check "four admitted jobs start side by side (2)" 0 "started $tag-ad2" -- $A $W/mast-wt-build-b b $tag-ad2 -- cargo sleep
+check "four admitted jobs start side by side (3)" 0 "started $tag-ad3" -- $A $W/mast-wt-build-c c $tag-ad3 -- cargo sleep
+check "four admitted jobs start side by side (4)" 0 "started $tag-ad8" -- $A $W/mast-wt-build-d d $tag-ad8 -- cargo sleep
+check "a fifth job is refused at the cap" 1 "limit 4" -- env REMOTE_CARGO_SLOTS="a b c d e" sh "$script" start --admit h $W/mast-wt-build-e e $tag-ad4 -- cargo ok
 [ ! -e "/tmp/$tag-ad4.pid" ] && pass "a refused admission leaves no pid file" || fail "a refused admission left its pid file"
 check "an occupied slot is refused" 1 "slot a busy" -- env REMOTE_CARGO_MAX_JOBS=9 sh "$script" start --admit h $W/mast-wt-build-a a $tag-ad5 -- cargo ok
 check "a limit of one refuses a second job" 1 "limit 1" -- env REMOTE_CARGO_MAX_JOBS=1 sh "$script" start --admit h $W/mast-wt-build-b b $tag-ad6 -- cargo ok
@@ -229,7 +235,7 @@ check "a quiet window is refused while admitted jobs run" 1 "refused" -- rc star
 check "a --device-serial start is refused while admitted jobs run" 1 "device SER busy" -- rc start --device-serial SER h $W/other zz $tag-dev0 -- cargo ok
 check "a plain start still runs beside admitted jobs" 0 "started" -- rc start h $W/other zz $tag-plain -- cargo ok
 check "the plain job finishes" 0 "exit 0" -- rc wait h $tag-plain 20s
-for n in ad1 ad2 ad3; do check "stop $n" 0 "stopped" -- rc stop h $tag-$n; done
+for n in ad1 ad2 ad3 ad8; do check "stop $n" 0 "stopped" -- rc stop h $tag-$n; done
 
 # The conf file: read for --admit and --quiet-window only, and malformed values are refused.
 printf 'export REMOTE_CARGO_MAX_JOBS=oops\n' > $tmp/home/Work/mast-remote-cargo.conf

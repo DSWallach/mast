@@ -20,14 +20,14 @@ and the job. It writes ~/Work/mast-slot-<slot>.env (CARGO_TARGET_DIR ~/<target d
 <0|1>) unless an unmanaged file is there. <repo> and <target dir> are relative to $HOME.
 fence: settle a start whose answer was lost. Prints "fenced" when the job has not started and now never
 will, "started" when its runner claimed it, or "exit <code>". The name stays used either way.
---admit: concurrent slots. Only slots a b c, each in ~/Work/mast-wt-build-<slot> with CARGO_TARGET_DIR
-~/Work/mast-target-<slot>, and CARGO_INCREMENTAL=0 except in slot a. Refuses when REMOTE_CARGO_MAX_JOBS (3)
+--admit: concurrent slots. Only slots a b c d, each in ~/Work/mast-wt-build-<slot> with CARGO_TARGET_DIR
+~/Work/mast-target-<slot>, and CARGO_INCREMENTAL=0 except in slot a, and CARGO_BUILD_JOBS, NEXTEST_TEST_THREADS and RUST_TEST_THREADS default to 6 (4 slots x 6 = 24 cores) when the slot env sets none. Refuses when REMOTE_CARGO_MAX_JOBS (4)
 jobs already run, when free disk after reserving 10 GiB per running job is under 15 GiB, or when
 MemAvailable less 2 GiB per running job is under 4 GiB. It shares the device lock, so it excludes
 --device-serial jobs, and it holds the quiet-window lock shared. --quiet-window: same slot policy; needs an
 idle host and takes both locks exclusively. Every start, with or without an option, holds the quiet-window
 lock shared, so no start runs during a window. The options cannot be combined.
-<name> is [A-Za-z0-9._-]+ and is single-use; <slot> is [A-Za-z0-9_-]+ (a, b). The command after
+<name> is [A-Za-z0-9._-]+ and is single-use; <slot> is [A-Za-z0-9_-]+ (a, b, c, d). The command after
 `--` must be a `cargo` command and runs verbatim. Files on the host:
 /tmp/<name>.log|.pid|.start|.claim|.exit.
 Exit codes (wait): 0 job ok, 1 job failed, 2 unknown job/usage, 124 timeout, 125 job died
@@ -114,11 +114,11 @@ if [ -e "$f.log" ] || [ -e "$f.exit" ] || [ -e "$f.claim" ]; then echo "name in 
 (set -C; echo $$ > "$f.pid") 2>/dev/null || { echo "name in use: $name"; exit 1; }
 if [ "$mode" != - ]; then
     # Resource policy for the concurrent slots: a known slot, its own checkout, its own cache.
-    max=$(conf REMOTE_CARGO_MAX_JOBS 3) || fail "$confbad"; num REMOTE_CARGO_MAX_JOBS "$max"
+    max=$(conf REMOTE_CARGO_MAX_JOBS 4) || fail "$confbad"; num REMOTE_CARGO_MAX_JOBS "$max"
     reserve=$(conf REMOTE_CARGO_JOB_RESERVE_KIB 10485760) || fail "$confbad"; num REMOTE_CARGO_JOB_RESERVE_KIB "$reserve"
     minmem=$(conf REMOTE_CARGO_MIN_MEM_KIB 4194304) || fail "$confbad"; num REMOTE_CARGO_MIN_MEM_KIB "$minmem"
     jobmem=$(conf REMOTE_CARGO_JOB_MEM_KIB 2097152) || fail "$confbad"; num REMOTE_CARGO_JOB_MEM_KIB "$jobmem"
-    slots=$(conf REMOTE_CARGO_SLOTS "a b c") || fail "$confbad"
+    slots=$(conf REMOTE_CARGO_SLOTS "a b c d") || fail "$confbad"
     ok=0
     for sl in $slots; do [ "$sl" = "$slot" ] && ok=1; done
     [ "$ok" = 1 ] || fail "refused: slot $slot is not one of: $slots"
@@ -252,6 +252,11 @@ PATH=$HOME/.cargo/bin:$PATH
     fi
     # The concurrent slots keep incremental compilation to slot a.
     if [ "$mode" != - ] && [ "$slot" != a ]; then CARGO_INCREMENTAL=0; export CARGO_INCREMENTAL; fi
+    # Four concurrent slots share 24 cores: a slot env that sets no job limit gets 6 of each.
+    if [ "$mode" != - ]; then
+        : "${CARGO_BUILD_JOBS:=6}" "${NEXTEST_TEST_THREADS:=6}" "${RUST_TEST_THREADS:=6}"
+        export CARGO_BUILD_JOBS NEXTEST_TEST_THREADS RUST_TEST_THREADS
+    fi
     cd "$dir" && exec "$@"
 ) 8>&- 6>&- > "/tmp/$name.log" 2>&1
 rc=$?
