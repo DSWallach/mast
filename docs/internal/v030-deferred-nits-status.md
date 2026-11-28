@@ -60,10 +60,10 @@ Commits: `984ab60a4` (code and doc sweep), `da4d86790` (perf-baseline doc), and 
 | NIT-050 | deferred-to-final-gate (`ContextPackBuilder` heading/short-title/task_ref findings and the predecessor window, owners W5-T6 and W4-T3) | |
 | NIT-051 | wontfix (process rule PM-013 covers hand checkouts; `remote-cargo.sh` cannot block them) | |
 | NIT-052 | deferred-to-final-gate (N18 force-abandon for an unreachable host is a build-jobs behavior change) | |
-| NIT-053 | deferred-to-final-gate (N9 one engine per host, W3-T2 wiring; not verified here) | |
+| NIT-053 | deferred-to-final-gate (N9 one engine per host, W3-T2 wiring; host-wide gate still pending) | W3-T2 production startup uses the configured queue. The desktop slot lock fences each checkout across engines. |
 | NIT-054 | deferred-to-final-gate (N20 stale lease_id validation) | |
 | NIT-055 | deferred-to-final-gate (N21 free-space read failure mapped to Failed) | |
-| NIT-056 | deferred-to-final-gate (N22 backoff map pruning; also the `BuildJobs::builder(..)` startup wiring from NIT-004, owned by W3-T2) | |
+| NIT-056 | deferred-to-final-gate (N22 backoff map pruning) | The W3-T2 startup calls `build_jobs::startup::open`, which uses `BuildJobs::builder(..)` with the configured transport and wake sink. |
 
 ## Work Outline nit items
 
@@ -90,3 +90,5 @@ Commits: `984ab60a4` (code and doc sweep), `da4d86790` (perf-baseline doc), and 
 - `crates/engine`: `chat2_host.rs` temp-dir names, `change_requests.rs`/`pr_ticket_cache.rs` fixtures, `external_import.rs` comments.
 - Root docs: `ARCHITECTURE.md` (marked as Zeron-era history), `README.md` / `THIRD_PARTY_NOTICES.md` attribution (intentional), `.gitignore` `.zeron/`.
 - No Windows code remnants found beyond `docs/internal/plans/*` history text.
+
+W3-T2 catalog deviation: Verifier exposes 17 tools versus the plan’s roughly 10–13. The 17 include build status, listing and logs, plus tools for publishing reviews, reporting and resuming review work. W3-T2b keeps that set and caps the estimated schema and description cost at 2,500 tokens for Verifier and 4,000 for Worker.

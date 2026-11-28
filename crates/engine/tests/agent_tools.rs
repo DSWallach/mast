@@ -11929,11 +11929,14 @@ async fn a_build_card_never_becomes_a_plan_approval() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn cancelling_a_build_supersedes_its_approval_from_the_tool_and_panel() {
-    let (rig, _, _) = build_rig().await;
+    let rig = rig_with_build_settings(Some(build_settings())).await;
+    configure_command_chat(&rig, CHAT, command_config(false, false, SandboxLevel::WorkspaceWrite));
+    let item = create_item(&rig, "cancel-build-item", "Build", None).await;
+    assign_chat(&rig, "cancel-build-assign", CHAT, &item).await;
     let owner = build_token(&rig, CHAT);
     for (key, panel) in [("cancel-tool", false), ("cancel-panel", true)] {
         let queued = tool(&rig, owner.token(), "build_enqueue", json!({
-            "idempotencyKey": key, "argv": ["cargo", "test", key]
+            "idempotencyKey": key, "argv": ["cargo", "test", key], "headSha": "abc1234"
         })).await.unwrap();
         let job_id = queued["job"]["jobId"].as_str().unwrap();
         let request = queued["approvalRequestId"].as_str().unwrap();

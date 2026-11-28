@@ -113,6 +113,24 @@ check "stop of a job that finishes mid-check finds it finished" 0 "already finis
     env FAKE_FINISH=$tag-finishing sh "$script" stop h $tag-finishing
 rm -f "$tmp/bin/cat"
 
+# The runner can finish after alive has confirmed its identity, during the group lookup.
+rc start h "$tmp/wt" "$tag" "$tag-pgid-race" -- cargo sleep
+REAL_PS=$(command -v ps)
+export REAL_PS
+cat > "$tmp/bin/ps" <<'EOF'
+#!/bin/sh
+if [ "${1:-}" = "-o" ] && [ "${2:-}" = "pgid=" ] && [ -n "${FAKE_FINISH_PGID:-}" ]; then
+    echo 0 > "/tmp/$FAKE_FINISH_PGID.exit"
+    exit 1
+fi
+exec "$REAL_PS" "$@"
+EOF
+chmod +x "$tmp/bin/ps"
+check "stop sees completion during the group lookup" 0 "already finished: exit 0" -- \
+    env FAKE_FINISH_PGID="$tag-pgid-race" sh "$script" stop h "$tag-pgid-race"
+rm -f "$tmp/bin/ps" "/tmp/$tag-pgid-race.exit"
+check "the group was left for a verified stop" 0 "stopped: exit" -- rc stop h "$tag-pgid-race"
+
 # A pid the host reused for another process is not the job: wait and status say it died, stop
 # refuses and leaves the stranger alone.
 sleep 60 & stranger=$!

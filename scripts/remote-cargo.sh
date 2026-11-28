@@ -346,15 +346,28 @@ EOF
 STOP=$(cat <<'EOF'
 name=$1
 f=/tmp/$name
-if [ -e "$f.exit" ]; then echo "already finished: exit $(cat "$f.exit")"; exit 0; fi
+finished() {
+    [ -e "$f.exit" ] || return 1
+    echo "already finished: exit $(cat "$f.exit")"
+    exit 0
+}
+not_running() {
+    finished
+    echo "not running: it died without an exit marker"
+    exit 1
+}
+finished
 if [ ! -e "$f.pid" ]; then echo "unknown job: $name"; exit 2; fi
-if ! alive "$name"; then
-    if [ -e "$f.exit" ]; then echo "already finished: exit $(cat "$f.exit")"; exit 0; fi
-    echo "not running: it died without an exit marker"; exit 1
+# alive reads the PID into p. Keep that verified PID for the group check.
+alive "$name" || not_running
+if [ ! -s "$f.start" ]; then
+    finished
+    echo "refusing: no recorded start time to tell pid $p from a reused one"
+    exit 1
 fi
-p=$(cat "$f.pid")
-if [ ! -s "$f.start" ]; then echo "refusing: no recorded start time to tell pid $p from a reused one"; exit 1; fi
 g=$(ps -o pgid= -p "$p" 2>/dev/null | tr -d ' ')
+finished
+[ "$(starttime "$p")" = "$(cat "$f.start")" ] || not_running
 if [ "$g" != "$p" ]; then echo "refusing: pid $p does not lead its own process group"; exit 1; fi
 # The runner leads the job's own session, so this reaches the job and nothing else.
 kill -s TERM -- "-$p" 2>/dev/null || true

@@ -30,7 +30,7 @@ impl EngineRpc {
         // the desktop's management authority.
         let origin = self
             .agent_tools
-            .authenticate(&call.token)
+            .authenticate_tool(call)
             .map_err(|e| RpcError::Failed(e.to_wire_message()))?;
         if !origin.personal_assistant {
             return Err(RpcError::Failed(

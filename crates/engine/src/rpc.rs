@@ -3901,24 +3901,8 @@ impl RpcService for EngineRpc {
                 // attributable when the per-run token itself is still valid.
                 let grant = service.tokens().authenticate(&p.token).ok();
                 let tool = p.tool.clone();
-                // Only tools dispatched here need a separate role check. The ordinary
-                // dispatcher authenticates and checks the role in a single context.
-                use mast_proto::agent_tools::tools as agent;
-                let rpc_dispatch = matches!(p.tool.as_str(),
-                    mast_proto::mast_management::TOOL | agent::QUOTA_STATUS | agent::FINAL_HANDBACK
-                    | agent::LAUNCH_CHILD_CHAT | agent::LAUNCH_PEER_LEAD | agent::HAND_OFF_ORCHESTRATOR);
-                let allowed = if rpc_dispatch {
-                    let (gate, gated) = (service.clone(), p.clone());
-                    tokio::task::spawn_blocking(move || gate.authorize_role(&gated))
-                        .await
-                        .map_err(|e| RpcError::Failed(e.to_string()))?
-                } else {
-                    Ok(())
-                };
                 let result: Result<serde_json::Value, RpcError> =
-                    if let Err(refused) = allowed {
-                        Err(RpcError::Failed(refused.to_wire_message()))
-                    } else if p.tool == mast_proto::mast_management::TOOL {
+                    if p.tool == mast_proto::mast_management::TOOL {
                         self.assistant_manage(&p).await
                     } else if p.tool == mast_proto::agent_tools::tools::QUOTA_STATUS {
                         self.quota_status(&p).await

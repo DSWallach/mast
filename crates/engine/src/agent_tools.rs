@@ -1442,12 +1442,23 @@ impl AgentToolsService {
     /// Chat row only; no outline is materialized).
     pub fn authenticate(&self, token: &str) -> Result<AgentOrigin, AgentToolError> {
         let context = self.context(token)?;
+        Ok(self.origin_for(&context))
+    }
+
+    pub(crate) fn authenticate_tool(&self, params: &AgentToolCallParams) -> Result<AgentOrigin, AgentToolError> {
+        let context = self.context(&params.token)?;
+        let origin = self.origin_for(&context);
+        Self::require_listed_tool(origin.catalog_role, &params.tool)?;
+        Ok(origin)
+    }
+
+    fn origin_for(&self, context: &CallContext<'_>) -> AgentOrigin {
         let mut origin = context.grant.origin();
         origin.admin_space_id = context.admin_space.clone();
         origin.personal_assistant = context.personal_assistant;
         origin.manager_scope_item_id = context.manager_scope.clone();
-        origin.catalog_role = self.catalog_role(&context);
-        Ok(origin)
+        origin.catalog_role = self.catalog_role(context);
+        origin
     }
 
     fn catalog_role(&self, context: &CallContext<'_>) -> Option<mast_proto::AgentRoleProfile> {
@@ -1580,8 +1591,7 @@ impl AgentToolsService {
     /// `request` map to the real parameter), and an argument error carries
     /// the tool's expected parameters and an example call.
     pub fn call(&self, params: &AgentToolCallParams) -> Result<Value, AgentToolError> {
-        let context = self.context(&params.token)?;
-        self.require_listed_tool(&context, &params.tool)?;
+        let context = self.call_context(params)?;
         let arguments = agent_tools::normalize_arguments(&params.tool, &params.arguments);
         // Reminder tracking is disabled along with the watcher. In particular,
         // ordinary tool calls must not retain per-chat state indefinitely.
@@ -1596,17 +1606,16 @@ impl AgentToolsService {
             })
     }
 
-    /// Role gate for tools dispatched by the RPC surface. The normal dispatcher
-    /// checks the role using its own call context.
-    pub(crate) fn authorize_role(&self, params: &AgentToolCallParams) -> Result<(), AgentToolError> {
+    /// Build and authorize one call context before entering a tool's own checks.
+    fn call_context(&self, params: &AgentToolCallParams) -> Result<CallContext<'_>, AgentToolError> {
         let context = self.context(&params.token)?;
-        self.require_listed_tool(&context, &params.tool)
+        Self::require_listed_tool(self.catalog_role(&context), &params.tool)?;
+        Ok(context)
     }
 
-    /// A Worker or Verifier may call the tools on its role's list, and `mast-mcp`'s own
-    /// internal calls.
-    fn require_listed_tool(&self, context: &CallContext, tool: &str) -> Result<(), AgentToolError> {
-        let listed: &[&str] = match self.catalog_role(context) {
+    /// A Worker or Verifier may call its listed tools and mast-mcp's internal calls.
+    fn require_listed_tool(role: Option<mast_proto::AgentRoleProfile>, tool: &str) -> Result<(), AgentToolError> {
+        let listed: &[&str] = match role {
             Some(mast_proto::AgentRoleProfile::Worker) => &mast_proto::context_slice::WORKER_TOOL_NAMES,
             Some(mast_proto::AgentRoleProfile::Verifier) => &mast_proto::context_slice::VERIFIER_TOOL_NAMES,
             _ => return Ok(()),
@@ -1621,7 +1630,7 @@ impl AgentToolsService {
         &self,
         params: &AgentToolCallParams,
     ) -> Result<String, AgentToolError> {
-        let context = self.context(&params.token)?;
+        let context = self.call_context(params)?;
         let role = self.workspace.standing_role_of_chat(&context.grant.chat_id);
         let allowed = role.is_some_and(|role| {
             matches!(
@@ -3935,7 +3944,7 @@ impl AgentToolsService {
         &self,
         params: &AgentToolCallParams,
     ) -> Result<mast_doc::registry::final_handback::FinalHandbackIntent, AgentToolError> {
-        let context = self.context(&params.token)?;
+        let context = self.call_context(params)?;
         let operation_id = context.operation_id(&params.arguments)?;
         let args: FinalHandbackArgs = parse_args(&params.arguments)?;
         let report = args.report.trim();
@@ -3953,7 +3962,7 @@ impl AgentToolsService {
         &self,
         params: &AgentToolCallParams,
     ) -> Result<ChildLaunch, AgentToolError> {
-        let context = self.context(&params.token)?;
+        let context = self.call_context(params)?;
         let operation_id = context.operation_id(&params.arguments)?;
         let mut args: LaunchChildArgs = parse_args(&params.arguments)?;
         args.work_item_id = self.resolve_work_item_id(&context, &args.work_item_id)?;
@@ -4056,7 +4065,7 @@ impl AgentToolsService {
     /// launch is for the caller's own item or a descendant, parented to the
     /// caller; the engine then admits it (see `RpcService::launch_peer_lead`).
     pub fn prepare_peer_lead(&self, params: &AgentToolCallParams) -> Result<PeerLeadLaunch, AgentToolError> {
-        let context = self.context(&params.token)?;
+        let context = self.call_context(params)?;
         let operation_id = context.operation_id(&params.arguments)?;
         let args: LaunchPeerLeadArgs = parse_args(&params.arguments)?;
         let work_item_id = self.resolve_work_item_id(&context, &args.work_item_id)?;
@@ -4160,7 +4169,7 @@ impl AgentToolsService {
         &self,
         params: &AgentToolCallParams,
     ) -> Result<OrchestratorSuccessor, AgentToolError> {
-        let context = self.context(&params.token)?;
+        let context = self.call_context(params)?;
         let operation_id = context.operation_id(&params.arguments)?;
         let summary = params.arguments.get("summary").and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
