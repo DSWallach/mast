@@ -705,7 +705,7 @@ async fn workers_and_verifiers_keep_the_reach_mcp_resolves_through_internal_call
         .expect("a Worker reads its hand-off predecessor");
 
     // The RPC surface dispatches some tools itself; the role gate covers those too, whatever
-    // the MCP catalog would have shown (`mast agent-tool` does not consult it).
+    // the MCP catalog would have shown.
     let chats_before = core.workspace.read_chats().unwrap().len();
     for token in [worker_lease.token(), reviewer_lease.token()] {
         for (tool, arguments) in [
@@ -733,8 +733,10 @@ async fn workers_and_verifiers_keep_the_reach_mcp_resolves_through_internal_call
             .to_string();
         assert!(!handback.contains("not available to this role"), "{handback}");
     }
-    // Through the CLI's dispatcher too.
+    // Both engine-backed and MCP-local tools are gated through the CLI dispatcher.
     for tools in [&worker, &reviewer] {
+        let local = tools.call("list_harnesses", json!({})).await.unwrap_err();
+        assert!(local.contains("not available to this role"), "{local}");
         let refused = tools.call("hand_off_orchestrator", json!({ "summary": "take over", "idempotencyKey": "cli" })).await.unwrap_err();
         assert!(refused.contains("not available to this role"), "{refused}");
     }

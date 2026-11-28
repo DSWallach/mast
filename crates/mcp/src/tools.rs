@@ -563,6 +563,9 @@ impl Tools {
         }
         let origin = self.zeron.authenticate().await.map_err(|e| e.to_string())?;
         let origin = origin.as_ref();
+        if !tool_catalog::tool_visible(origin.and_then(|origin| origin.catalog_role), name) {
+            return Err("tool is not available to this role".into());
+        }
         let result = match name {
             "whoami" => self.whoami(origin).await,
             "list_devices" => self.list_devices(origin).await,

@@ -22,7 +22,7 @@ pub(crate) struct CommandSegment {
 /// what a person reads differ from what runs.
 pub(crate) fn has_hidden_characters(text: &str) -> bool {
     text.chars().any(|c| c.is_control() || matches!(c,
-        '\u{00ad}' | '\u{034f}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+        '\u{00ad}' | '\u{034f}' | '\u{115f}'..='\u{1160}' | '\u{ffa0}' | '\u{fff9}'..='\u{fffb}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
         | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{e0000}'..='\u{e007f}'))
 }
 
@@ -1091,6 +1091,14 @@ fn outside_quotes(prefix: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn approval_cards_reject_hidden_fillers_and_annotation_controls() {
+        for hidden in ['\u{115f}', '\u{1160}', '\u{ffa0}', '\u{fff9}', '\u{fffa}', '\u{fffb}'] {
+            assert!(super::unsafe_on_a_card(&format!("check{hidden}")), "U+{:04X}", u32::from(hidden));
+        }
+    }
+
     use super::*;
     use serde_json::json;
 

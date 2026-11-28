@@ -191,18 +191,6 @@ fn failed(error: BuildJobError) -> RpcError {
     RpcError::Failed(error.to_string())
 }
 
-/// `CancelBuildJob`: a queued job is cancelled at once; a running one is asked to stop. The
-/// request is made on behalf of the chat the panel shows as the job's owner, so `BuildJobs`
-/// applies its own owner check.
-///
-/// Known gap (W3-T1 followup N4, not fixed here): a job that other chats joined as waiters is
-/// stopped for all of them when its owner's cancel arrives.
-pub(super) fn cancel(jobs: &BuildJobs, job_id: &str) -> Result<BuildJobView, RpcError> {
-    let owner = jobs.get(job_id).map_err(failed)?.chat_id;
-    let job = jobs.cancel(job_id, Some(&owner)).map_err(failed)?;
-    Ok(view_of(jobs, &job))
-}
-
 /// The job's log file, only when it is a regular file inside `dir` (symlinks resolved). `None`
 /// when there is no log yet; `Err` when the recorded path leads outside the log directory.
 fn confined_log(dir: &Path, log_path: &str) -> Result<Option<PathBuf>, RpcError> {
@@ -354,16 +342,6 @@ mod tests {
         assert_eq!(position(&first), Some(1));
         assert_eq!(position(&second), Some(2));
         assert!(!snapshot.quiet_window_active);
-    }
-
-    #[test]
-    fn cancelling_a_queued_job_shows_it_cancelled_without_a_position() {
-        let (dir, jobs) = queue();
-        let id = enqueue(&jobs, dir.path(), "space-1", "chat-a", "one");
-        let view = cancel(&jobs, &id).unwrap();
-        assert_eq!(view.state, BuildJobState::Cancelled);
-        assert_eq!(view.position, None);
-        assert!(cancel(&jobs, "no-such-job").is_err());
     }
 
     #[test]

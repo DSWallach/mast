@@ -942,8 +942,15 @@ impl ToolCatalogProfile {
             agent_tool_names::ARTIFACT_GET_PLAN => {
                 tool.description = "Read your work item's pinned plan, answers, open comments and picked options. Call at chat start and build on the pinned revision when present.";
             }
+            agent_tool_names::CREATE_USER_ACTION_REQUEST => {
+                tool.description = "Ask the user in chat and in Required Actions when this item is blocked. Use a one-line request, detail for context and dedupeKey per topic (updates an open request; replaces idempotencyKey). Resolve after the user answers. Options use id and label. Link targets use type and id (artifact/chat), path and optional line (file), optional branch (diff), or url (pr/url).";
+                tool.input_schema["properties"]["links"]["items"]["properties"]["target"] = json!({"type": "object"});
+            }
             agent_tool_names::ARTIFACT_RENDER_CHECK => {
-                tool.description = "Render a visual artifact as Mast displays it. Inspect screenshots, errors and layout warnings after visual changes. If rendering is unavailable, report that gap.";
+                tool.description = "Check a visual artifact by artifactId or path after edits. Inspect warnings and screenshots (set screenshots=true). Default: narrow and wide in the current theme; at most four images. Report renderUnavailable.";
+            }
+            agent_tool_names::RUN_COMMAND => {
+                tool.description = "Start an allowed long command or attach using its idempotencyKey. Returns the log path; end the turn and Mast wakes you on exit. Use command_status to check state. Read-only chats cannot start commands.";
             }
             agent_tool_names::BIND_CHAT_WORKTREE => {
                 tool.description = "Call immediately after git worktree add and on resume. Pass the absolute git rev-parse --show-toplevel path once per repository or submodule worktree. Rebinding the same path is idempotent.";
@@ -954,10 +961,7 @@ impl ToolCatalogProfile {
                     "type": "object",
                     "properties": {
                         "schema": {"type": "string", "enum": ["mast.review/v1"]},
-                        "pr": {"type": "object", "properties": {
-                            "repo": {"type": "string"}, "number": {"type": "integer"},
-                            "headSha": {"type": "string"}, "baseSha": {"type": "string"}
-                        }},
+                        "pr": {"type": "object"},
                         "summary": {"type": "string"},
                         "steps": {"type": "array", "items": {"type": "object"}},
                         "highlights": {"type": "array", "items": {"type": "object"}},
@@ -970,7 +974,10 @@ impl ToolCatalogProfile {
             }
             _ => {}
         }
-        normalize_schema(&mut tool.input_schema, false);
+        let trim = matches!(tool.name,
+            agent_tool_names::CREATE_USER_ACTION_REQUEST | agent_tool_names::ARTIFACT_RENDER_CHECK
+                | agent_tool_names::REVIEW_PUBLISH);
+        normalize_schema(&mut tool.input_schema, trim);
         if tool.input_schema.to_string().len() >= 1400 {
             normalize_schema(&mut tool.input_schema, true);
         }

@@ -219,6 +219,11 @@ async fn handle_request_with_catalog(
             };
             let mut definitions = tools.list();
             definitions.retain(|tool| tool_visible(role, tool.name));
+            let profile = if matches!(role, Some(mast_proto::AgentRoleProfile::Worker | mast_proto::AgentRoleProfile::Verifier)) {
+                ToolCatalogProfile::Compact
+            } else {
+                profile
+            };
             for tool in &mut definitions {
                 profile.shape(tool);
             }
@@ -423,6 +428,21 @@ mod catalog_tests {
             assert!(bytes < 1400, "{}: {bytes} bytes", tool.name);
             assert_eq!(schema["type"], "object", "{}", tool.name);
             assert_portable(schema);
+        }
+    }
+
+    #[tokio::test]
+    async fn role_catalogs_fit_their_token_budgets() {
+        let engine = Arc::new(CatalogEngine::default());
+        let tools = agent_tools(engine.clone());
+        for (role, budget) in [(AgentRoleProfile::Worker, 4_000), (AgentRoleProfile::Verifier, 2_500)] {
+            *engine.role.lock().unwrap() = Some(role);
+            for profile in [ToolCatalogProfile::Full, ToolCatalogProfile::Compact] {
+                let reply = handle_request_with_catalog(&tools, profile, json!(1), "tools/list", json!({})).await;
+                let catalog = reply["result"]["tools"].as_array().expect("tools/list succeeded");
+                let estimate = mast_proto::standing_role::approx_tokens(&serde_json::to_string(catalog).unwrap());
+                assert!(estimate <= budget, "{role:?}: estimated {estimate} tokens, budget {budget}");
+            }
         }
     }
 

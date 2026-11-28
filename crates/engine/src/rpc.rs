@@ -3642,7 +3642,12 @@ impl RpcService for EngineRpc {
             methods::CANCEL_BUILD_JOB => {
                 let p: mast_proto::BuildJobCancelRequest = parse_params(params)?;
                 let jobs = self.build_jobs.clone().ok_or_else(|| RpcError::Failed("no build queue on this device".into()))?;
-                let view = tokio::task::spawn_blocking(move || build_watch::cancel(&jobs, &p.job_id))
+                let service = self.agent_tools.clone();
+                let view = tokio::task::spawn_blocking(move || {
+                    let job = service.cancel_build_job(&jobs, &p.job_id, None)
+                        .map_err(|error| RpcError::Failed(error.to_wire_message()))?;
+                    Ok::<_, RpcError>(build_watch::view_of(&jobs, &job))
+                })
                     .await
                     .map_err(|e| RpcError::Failed(e.to_string()))??;
                 RpcReply::value(&view)
@@ -3896,11 +3901,20 @@ impl RpcService for EngineRpc {
                 // attributable when the per-run token itself is still valid.
                 let grant = service.tokens().authenticate(&p.token).ok();
                 let tool = p.tool.clone();
-                // The role gate comes first: several tools below never reach `service.call`.
-                let (gate, gated) = (service.clone(), p.clone());
-                let allowed = tokio::task::spawn_blocking(move || gate.authorize_role(&gated))
-                    .await
-                    .map_err(|e| RpcError::Failed(e.to_string()))?;
+                // Only tools dispatched here need a separate role check. The ordinary
+                // dispatcher authenticates and checks the role in a single context.
+                use mast_proto::agent_tools::tools as agent;
+                let rpc_dispatch = matches!(p.tool.as_str(),
+                    mast_proto::mast_management::TOOL | agent::QUOTA_STATUS | agent::FINAL_HANDBACK
+                    | agent::LAUNCH_CHILD_CHAT | agent::LAUNCH_PEER_LEAD | agent::HAND_OFF_ORCHESTRATOR);
+                let allowed = if rpc_dispatch {
+                    let (gate, gated) = (service.clone(), p.clone());
+                    tokio::task::spawn_blocking(move || gate.authorize_role(&gated))
+                        .await
+                        .map_err(|e| RpcError::Failed(e.to_string()))?
+                } else {
+                    Ok(())
+                };
                 let result: Result<serde_json::Value, RpcError> =
                     if let Err(refused) = allowed {
                         Err(RpcError::Failed(refused.to_wire_message()))

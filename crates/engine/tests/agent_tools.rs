@@ -11928,6 +11928,33 @@ async fn a_build_card_never_becomes_a_plan_approval() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn cancelling_a_build_supersedes_its_approval_from_the_tool_and_panel() {
+    let (rig, _, _) = build_rig().await;
+    let owner = build_token(&rig, CHAT);
+    for (key, panel) in [("cancel-tool", false), ("cancel-panel", true)] {
+        let queued = tool(&rig, owner.token(), "build_enqueue", json!({
+            "idempotencyKey": key, "argv": ["cargo", "test", key]
+        })).await.unwrap();
+        let job_id = queued["job"]["jobId"].as_str().unwrap();
+        let request = queued["approvalRequestId"].as_str().unwrap();
+        assert_eq!(queued["job"]["state"], "awaiting_approval");
+        assert!(card(&rig, request).is_open());
+        if panel {
+            let view = mast_rpc::memory_client(rig.core.rpc_service())
+                .call(methods::CANCEL_BUILD_JOB, json!({ "jobId": job_id })).await.unwrap();
+            assert_eq!(view["state"], "cancelled");
+            assert!(view["position"].is_null());
+        } else {
+            let reply = tool(&rig, owner.token(), "build_cancel", json!({ "jobId": job_id })).await.unwrap();
+            assert_eq!(reply["job"]["state"], "cancelled");
+        }
+        let resolved = card(&rig, request);
+        assert!(!resolved.is_open());
+        assert_eq!(resolved.resolution.unwrap().outcome.as_deref(), Some("superseded"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn only_an_untouched_card_the_user_approves_queues_a_build() {
     use mast_proto::work_outline::{WorkOutlineActorKind, WorkOutlineMutation};
     use mast_engine::build_jobs::JobState;

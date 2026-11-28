@@ -1596,8 +1596,8 @@ impl AgentToolsService {
             })
     }
 
-    /// The role gate for an `AgentToolCall`. The RPC surface runs it before it dispatches any
-    /// tool itself, and [`Self::call`] runs it again for its direct callers.
+    /// Role gate for tools dispatched by the RPC surface. The normal dispatcher
+    /// checks the role using its own call context.
     pub(crate) fn authorize_role(&self, params: &AgentToolCallParams) -> Result<(), AgentToolError> {
         let context = self.context(&params.token)?;
         self.require_listed_tool(&context, &params.tool)
@@ -1811,7 +1811,7 @@ impl AgentToolsService {
         match tool {
             "build_status" => Ok(json!({"job":build_job_view(&job),"position":jobs.position(id).map_err(error)?})),
             "build_cancel" => {
-                let job = jobs.cancel(id, Some(&context.grant.chat_id)).map_err(error)?;
+                let job = self.cancel_build_job(&jobs, id, Some(&context.grant.chat_id))?;
                 // A chat that shared another chat's job only leaves it; the job carries on.
                 let detached = !jobs.is_waiter(id, &context.grant.chat_id).map_err(error)?;
                 Ok(json!({"job":build_job_view(&job),"detached":detached}))
@@ -1890,7 +1890,7 @@ impl AgentToolsService {
             awaiting_approval: rule.is_none(), ..Default::default()
         };
         let queued = jobs.enqueue(new).map_err(|e| AgentToolError::invalid(e.to_string()))?;
-        let job = queued.job;
+        let mut job = queued.job;
         // This chat cancelled its part of a shared job: it can no longer read it, so say that
         // instead of handing back a job that every other build tool would refuse.
         if queued.replay && !jobs.is_waiter(&job.id, &context.grant.chat_id).map_err(|e| AgentToolError::invalid(e.to_string()))? {
@@ -1907,11 +1907,54 @@ impl AgentToolsService {
                     return Err(error);
                 }
             };
+            // Cancel can win before the card exists. Re-read after publishing so either
+            // this call or the canceller can close it.
+            job = jobs.get(&job.id).map_err(|error| AgentToolError::invalid(error.to_string()))?;
+            self.close_cancelled_build_approval(&job)?;
         } else if let (Some(rule), Some(sessions), false) = (&rule, &sessions, queued.replay || queued.coalesced) {
             sessions.record_build_rule_use(&context.grant.chat_id, rule, &shell_words::join(&argv));
         }
         Ok(json!({"job":build_job_view(&job),"position":queued.position,"coalesced":queued.coalesced,"replay":queued.replay,
             "approvalRequestId":approval,"matchedRule":rule}))
+    }
+
+    pub(crate) fn cancel_build_job(
+        &self,
+        jobs: &crate::build_jobs::BuildJobs,
+        job_id: &str,
+        requester: Option<&str>,
+    ) -> Result<crate::build_jobs::Job, AgentToolError> {
+        let job = jobs.cancel(job_id, requester)
+            .map_err(|error| AgentToolError::invalid(error.to_string()))?;
+        self.close_cancelled_build_approval(&job)?;
+        Ok(job)
+    }
+
+    fn close_cancelled_build_approval(&self, job: &crate::build_jobs::Job) -> Result<(), AgentToolError> {
+        if job.state != crate::build_jobs::JobState::Cancelled {
+            return Ok(());
+        }
+        let key = format!("{BUILD_APPROVAL_KEY_PREFIX}{}", job.id);
+        let snapshot = self.work_outline.snapshot(&job.space_id);
+        if let Some(request) = snapshot.user_action_requests.iter().find(|request| {
+            request.is_open()
+                && request.chat_id == job.chat_id
+                && request.dedupe_key.as_deref() == Some(key.as_str())
+        }) {
+            self.work_outline.mutate_as(
+                &WorkOutlineMutation::ResolveUserActionRequest(ResolveUserActionRequestParams {
+                    user_action_request_id: request.id.clone(),
+                    operation_id: mast_proto::derive_id(&request.id, "build-cancel"),
+                    outcome: Some("superseded".into()),
+                    note: Some("The build was cancelled.".into()),
+                    values: None,
+                    via: None,
+                    answer: None,
+                }),
+                &self.work_outline.system_actor(),
+            )?;
+        }
+        Ok(())
     }
 
     fn raise_build_approval(&self, context: &CallContext, job: &crate::build_jobs::Job) -> Result<Option<String>, AgentToolError> {
