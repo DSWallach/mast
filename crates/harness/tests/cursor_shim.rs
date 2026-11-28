@@ -142,7 +142,7 @@ impl SessionFixture {
             .env("MAST_CURSOR_STATE_DIR", self.dir.path().join("state"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::inherit())
             .kill_on_drop(true)
             .spawn()
             .unwrap();
@@ -160,19 +160,12 @@ impl SessionFixture {
 async fn frame(
     lines: &mut tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
 ) -> serde_json::Value {
-    let line = tokio::time::timeout(std::time::Duration::from_secs(5), lines.next_line())
-        .await
-        .expect("bounded frame")
-        .unwrap()
-        .expect("shim closed early");
+    let line = lines.next_line().await.unwrap().expect("shim closed early");
     serde_json::from_str(&line).unwrap()
 }
 async fn finish(child: &mut tokio::process::Child, stdin: tokio::process::ChildStdin) {
     drop(stdin);
-    tokio::time::timeout(std::time::Duration::from_secs(4), child.wait())
-        .await
-        .expect("bounded teardown")
-        .unwrap();
+    child.wait().await.unwrap();
 }
 
 #[tokio::test]

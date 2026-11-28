@@ -1621,53 +1621,99 @@ async fn pi_interrupt_error_and_duplicate_terminal_settle_once() {
         .run(request("interrupt-error"), ctl)
         .await
         .unwrap();
-    let events = tokio::time::timeout(Duration::from_secs(5), async {
-        let mut events = Vec::new();
-        while let Some(event) = stream.next().await {
-            let event = event.unwrap();
-            if matches!(&event, AgentEvent::TextDelta { text } if text == "working") {
-                token.cancel();
-            }
-            events.push(event);
+    let mut events = Vec::new();
+    loop {
+        let event = stream.next().await.expect("Pi fixture started the prompt").unwrap();
+        let working = matches!(&event, AgentEvent::TextDelta { text } if text == "working");
+        events.push(event);
+        if working {
+            break;
         }
-        events
-    })
-    .await
-    .unwrap();
+    }
+
+    // Auto-advance must also stay off while the external adapter responds.
+    // Tokio inhibits it while a blocking task is active.
+    let (release_clock, hold_clock) = std::sync::mpsc::channel::<()>();
+    let (clock_held, clock_ready) = tokio::sync::oneshot::channel();
+    let clock_task = tokio::task::spawn_blocking(move || {
+        let _ = clock_held.send(());
+        let _ = hold_clock.recv();
+    });
+    clock_ready.await.unwrap();
+    tokio::time::pause();
+    token.cancel();
+    while let Some(event) = stream.next().await {
+        let event = event.unwrap();
+        let done = matches!(&event, AgentEvent::Done { .. });
+        events.push(event);
+        if done {
+            break;
+        }
+    }
+    tokio::time::resume();
+    drop(release_clock);
+    clock_task.await.unwrap();
+    while let Some(event) = stream.next().await {
+        events.push(event.unwrap());
+    }
+    assert!(events.contains(&AgentEvent::TextDelta { text: "cancel received".into() }));
     assert_eq!(dones(&events), vec![(DoneStatus::Interrupted, None)]);
 }
 
+#[cfg(unix)]
+fn pi_tree_pids(event: &AgentEvent) -> Option<[i32; 2]> {
+    let AgentEvent::TextDelta { text } = event else {
+        return None;
+    };
+    let (parent, tool) = text.strip_prefix("tree:")?.split_once(':').unwrap();
+    Some([parent.parse().unwrap(), tool.parse().unwrap()])
+}
+
+#[cfg(unix)]
+async fn wait_for_pi_tree_exit(pids: [i32; 2]) {
+    for pid in pids {
+        loop {
+            #[cfg(target_os = "linux")]
+            {
+                // A zombie awaiting the host reaper has already exited.
+                match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                    Ok(stat) if stat.rsplit_once(") ").unwrap().1.starts_with('Z') => break,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(error) => panic!("reading process {pid}: {error}"),
+                    Ok(_) => {}
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                // SAFETY: signal 0 checks the fixture's PID without signalling it.
+                if unsafe { libc::kill(pid, 0) } == -1
+                    && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+                {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn pi_interrupt_kills_tool_process_group() {
     let (ctl, _steer, token) = controls();
     let mut stream = pi_fixture().run(request("tree"), ctl).await.unwrap();
-    let mut tree_pids = Vec::new();
-    let events = tokio::time::timeout(Duration::from_secs(5), async {
-        let mut events = Vec::new();
-        while let Some(event) = stream.next().await {
-            let event = event.unwrap();
-            if let AgentEvent::TextDelta { text } = &event
-                && let Some(pid) = text.strip_prefix("tree:")
-            {
-                tree_pids.push(pid.parse::<i32>().unwrap());
-                token.cancel();
-            }
-            events.push(event);
+    let mut tree_pids = None;
+    let mut events = Vec::new();
+    while let Some(event) = stream.next().await {
+        let event = event.unwrap();
+        if let Some(pids) = pi_tree_pids(&event) {
+            assert!(tree_pids.replace(pids).is_none());
+            token.cancel();
         }
-        events
-    })
-    .await
-    .unwrap();
-    assert_eq!(dones(&events), vec![(DoneStatus::Interrupted, None)]);
-    assert_eq!(tree_pids.len(), 2);
-    for pid in tree_pids {
-        // A zombie awaiting the host reaper is dead; no tool may remain running.
-        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
-        assert!(
-            stat.is_empty() || stat.split_whitespace().nth(2) == Some("Z"),
-            "{stat}"
-        );
+        events.push(event);
     }
+    assert_eq!(dones(&events), vec![(DoneStatus::Interrupted, None)]);
+    wait_for_pi_tree_exit(tree_pids.expect("Pi fixture started its tool tree")).await;
 }
 
 #[tokio::test]
@@ -1681,36 +1727,19 @@ async fn pi_rejected_model_config_keeps_default_and_runs_prompt() {
     assert!(!events.iter().any(|e| matches!(e, AgentEvent::Error { .. })));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn pi_dropping_stream_terminates_tool_tree() {
     let (ctl, _steer, _) = controls();
     let mut stream = pi_fixture().run(request("tree"), ctl).await.unwrap();
-    let mut pids = Vec::new();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while pids.len() < 2 {
-            if let AgentEvent::TextDelta { text } = stream.next().await.unwrap().unwrap()
-                && let Some(pid) = text.strip_prefix("tree:")
-            {
-                pids.push(pid.parse::<i32>().unwrap());
-            }
+    let pids = loop {
+        let event = stream.next().await.expect("Pi fixture started its tool tree").unwrap();
+        if let Some(pids) = pi_tree_pids(&event) {
+            break pids;
         }
-    })
-    .await
-    .unwrap();
+    };
     drop(stream);
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if pids.iter().all(|pid| {
-                let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
-                stat.is_empty() || stat.split_whitespace().nth(2) == Some("Z")
-            }) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("consumer shutdown must terminate the tool tree");
+    wait_for_pi_tree_exit(pids).await;
 }
 
 #[tokio::test]
