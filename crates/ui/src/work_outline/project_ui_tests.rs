@@ -174,3 +174,72 @@ fn project_page_queue_section_has_no_note_for_a_running_queue(cx: &mut gpui::Tes
     assert!(vcx.debug_bounds("work-queue-pause-toggle").is_some());
     assert!(vcx.debug_bounds("work-queue-pause-note").is_none());
 }
+
+// The Tracker flow for one descendant project's Manager slot: adopt an
+// existing chat into the vacant slot, see its settings, then hand the occupied
+// slot off. Each step sends the one call the host expects, for the same
+// project and (for the hand-off) the chat the adoption made the holder.
+#[gpui::test]
+fn manager_slot_flow_adopts_a_chat_shows_its_settings_and_hands_it_off(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut snapshot = instruction_fixture::snapshot("s1");
+    snapshot.items.iter_mut().find(|item| item.id == HOUSEKEEPING).unwrap().is_project = true;
+    let reply = |params: &serde_json::Value| {
+        if params.get("projectItemId").is_some() {
+            let role = serde_json::json!({
+                "id": "r", "role": "manager", "scopeItemId": HOUSEKEEPING, "currentChatId": params["chatId"],
+                "chain": [params["chatId"]], "fallbackChain": [], "state": "idle",
+            });
+            return Ok(serde_json::json!({"role": role, "replayed": false}));
+        }
+        if params.get("summary").is_some() {
+            return Ok(serde_json::json!({
+                "chatId": "successor", "messageId": "m", "commandId": "c", "executionRoot": "/tmp", "state": "started",
+            }));
+        }
+        Ok(serde_json::json!({}))
+    };
+    let (overview, calls, vcx) = instruction_overview(cx, dir.path(), snapshot.clone(), reply);
+    let details = open_details(&overview, vcx, HOUSEKEEPING);
+    let chats = vec![crate::work_outline::model::tests::chat("c1", Some("s1"))];
+    let set = |vcx: &mut gpui::VisualTestContext, snapshot: &WorkOutlineSnapshot, chats: &[crate::work_outline::model::OutlineChat]| {
+        let (snapshot, chats) = (Arc::new(snapshot.clone()), Arc::new(chats.to_vec()));
+        details.update(vcx, |details, _| details.set_data(Some(snapshot), chats));
+        draw(vcx);
+    };
+    let click = |vcx: &mut gpui::VisualTestContext, selector: &'static str| {
+        let at = vcx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector} is drawn")).center();
+        vcx.simulate_click(at, gpui::Modifiers::default());
+        vcx.run_until_parked();
+        draw(vcx);
+    };
+    set(vcx, &snapshot, &chats);
+    // Vacant: settings show their defaults, there is no Hand Off.
+    assert!(vcx.debug_bounds("project-manager-read-only").is_some() && vcx.debug_bounds("project-manager-worker-model").is_some());
+    assert!(vcx.debug_bounds("project-manager-hand-off").is_none());
+    click(vcx, "project-manager-use-existing");
+    click(vcx, "project-manager-adopt:c1");
+    let sent = calls.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!((sent[0]["projectItemId"].as_str(), sent[0]["chatId"].as_str()), (Some(HOUSEKEEPING), Some("c1")));
+    // The watch frame then carries the holder: Hand Off replaces Use Existing Chat.
+    snapshot.standing_roles.push(mast_proto::StandingRole {
+        id: "r".into(),
+        role: mast_proto::StandingRoleKind::Manager,
+        scope_item_id: HOUSEKEEPING.into(),
+        current_chat_id: Some("c1".into()),
+        chain: vec!["c1".into()],
+        fallback_chain: Vec::new(),
+        state: mast_proto::StandingRoleState::Idle,
+        worker_model: None,
+        read_only: None,
+    });
+    set(vcx, &snapshot, &chats);
+    assert!(vcx.debug_bounds("project-manager-use-existing").is_none());
+    click(vcx, "project-manager-hand-off");
+    assert_eq!(calls.lock().unwrap().len(), 1, "asking for confirmation sends nothing");
+    click(vcx, "project-manager-hand-off-confirm");
+    let sent = calls.lock().unwrap().clone();
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert_eq!((sent[1]["chatId"].as_str(), sent[1]["archive"].as_bool()), (Some("c1"), Some(true)));
+}
