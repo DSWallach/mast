@@ -123,6 +123,8 @@ const MAX_PENDING_QUEUED_TURNS: usize = 256;
 const SELECTION_SCROLL_TICK_MS: u64 = 24;
 const SELECTION_SCROLL_EDGE_PX: f32 = 36.0;
 const SELECTION_SCROLL_MAX_STEP_PX: f32 = 24.0;
+/// Travel before a press outside any text becomes a selection drag.
+const SELECTION_PRESS_SLOP_PX: f32 = 5.0;
 /// Activity row height / gap — analytic, so fold heights need no measurement.
 /// Ordinary tools place their icon on the rail; subagents retain a 30px card.
 /// Rows stack without a gap so the rail continues alongside expanded output.
@@ -1463,10 +1465,10 @@ pub struct Transcript {
     scroll_anim: Option<Task<()>>,
     /// Last pointer sample while markdown selection owns a left-button drag.
     selection_drag_position: Option<Point<Pixels>>,
-    /// A drag anchored from a press that missed every text element. The
-    /// viewport is released on its first move, so a click on a row action
-    /// there leaves following and scrolling alone.
-    selection_press_deferred: bool,
+    /// Where a press landed that missed every text element. It becomes a
+    /// selection only after the pointer travels `SELECTION_PRESS_SLOP_PX`, so
+    /// a click on a row action leaves following and scrolling alone.
+    selection_press_origin: Option<Point<Pixels>>,
     /// One-shot timer rescheduled only while the pointer remains in an edge
     /// zone. Dropping it on mouse-up stops all selection scroll work.
     selection_scroll_task: Option<Task<()>>,
@@ -1762,7 +1764,7 @@ impl Transcript {
             spring_scheduled: false,
             scroll_anim: None,
             selection_drag_position: None,
-            selection_press_deferred: false,
+            selection_press_origin: None,
             selection_scroll_task: None,
             rail_enabled,
             bottom_clearance: 0.0,

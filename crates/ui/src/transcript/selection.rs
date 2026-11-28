@@ -7,14 +7,16 @@ impl Transcript {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(origin) = self.selection_press_origin
+            && !self.promote_selection_press(origin, event, cx)
+        {
+            return;
+        }
         if !event.dragging() || !crate::markdown::selection::is_dragging() {
             self.stop_selection_scroll();
             return;
         }
         self.selection_drag_position = Some(event.position);
-        if std::mem::take(&mut self.selection_press_deferred) {
-            self.release_viewport_for_selection();
-        }
         if render::update_drag_at(event.position) {
             cx.notify();
         }
@@ -31,14 +33,39 @@ impl Transcript {
         // immediately: a stream commit can otherwise virtualize the anchor
         // before the first mouse move. Keep the user bubble's long-press timer.
         if !crate::markdown::selection::is_dragging() {
-            // A press in a gap, padding or beside a short line anchors at the
-            // nearest text; the viewport stays put until the pointer moves.
-            self.selection_press_deferred = render::begin_drag_near(event.position);
+            // A press in a gap, padding or beside a short line may anchor at
+            // the nearest text once the pointer travels; a click does nothing.
+            self.selection_press_origin = Some(event.position);
             return;
         }
         self.selection_drag_position = Some(event.position);
         self.release_viewport_for_selection();
         cx.notify();
+    }
+
+    /// Handle a move while a text-less press is pending. True once it has
+    /// become a selection drag, false while it is still a click or was
+    /// abandoned (button released, or another control started its own drag).
+    fn promote_selection_press(
+        &mut self,
+        origin: Point<Pixels>,
+        event: &MouseMoveEvent,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !event.dragging() || cx.has_active_drag() {
+            self.selection_press_origin = None;
+            return false;
+        }
+        let travel = event.position - origin;
+        if f32::from(travel.x).hypot(f32::from(travel.y)) < SELECTION_PRESS_SLOP_PX {
+            return false;
+        }
+        self.selection_press_origin = None;
+        if !render::begin_drag_near(origin) {
+            return false;
+        }
+        self.release_viewport_for_selection();
+        true
     }
 
     fn release_viewport_for_selection(&mut self) {
@@ -55,7 +82,7 @@ impl Transcript {
         cx: &mut Context<Self>,
     ) {
         let was_selecting = self.selection_drag_position.is_some();
-        self.selection_press_deferred = false;
+        self.selection_press_origin = None;
         self.stop_selection_scroll();
         if let Some(_text) = crate::markdown::selection::end_active_drag() {
             // X11 middle-click paste parity, including the case where the
