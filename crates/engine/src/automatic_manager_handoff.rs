@@ -178,8 +178,7 @@ fn start_inner(
                 let ready = if intent.credit_entry.is_some() {
                     !sessions.turn_in_flight(&intent.source)
                 } else {
-                    // The hand-off is already decided: commands do not hold it.
-                    crate::coordinator_handoff::at_quiet_point(&sessions, &wakes, &handle, true)
+                    crate::coordinator_handoff::at_quiet_point(&sessions, &wakes, &handle, intent.critical)
                 };
                 if !committed && launch.automatic_handoff_still_owned(intent) && !ready {
                     continue;
@@ -479,12 +478,20 @@ fn start_inner(
                 let prompt = if coordinator {
                     // Only a status written after the request is current: an
                     // older one belongs to an earlier generation of this chat.
+                    // With no request made (it went straight to critical) the
+                    // latest status is all there is.
                     let status = status()
-                        .filter(|entry| asked_at.is_some_and(|revision| entry.revision > revision))
+                        .filter(|entry| asked_at.is_none_or(|revision| entry.revision > revision))
                         .and_then(|entry| entry.content);
-                    crate::coordinator_handoff::successor_prompt(&session.chat_id, status.as_deref(), verdict.trigger)
+                    let running = crate::agent_tools::command_run::running_commands(workspace.device_id(), &session.chat_id);
+                    crate::coordinator_handoff::successor_prompt(&session.chat_id, status.as_deref(), verdict.trigger, &running)
                 } else if manager {
-                    let status = status().and_then(|entry| entry.content)
+                    // At 92 percent the last status stands. Otherwise the request's
+                    // turn is over, and a status no newer than the request is an
+                    // earlier generation's: it is not presented as current.
+                    let status = status()
+                        .filter(|entry| critical || asked_at.is_some_and(|revision| entry.revision > revision))
+                        .and_then(|entry| entry.content)
                         .unwrap_or_else(|| no_status_text(&host, &session.chat_id));
                     manager_prompt(&status, tokens.pending_handoffs.living_docs().as_deref(), &role.scope_item_id)
                 } else if role.role == StandingRoleKind::Lead {
@@ -518,6 +525,7 @@ fn start_inner(
                 match launch.prepare_automatic_handoff(&request, &session.chat_id, space, observations).await {
                     Ok(mut intent) => {
                         intent.coordinator = coordinator;
+                        intent.critical = critical;
                         if let Err(error) = tokens.pending_handoffs.remember_automatic(intent) {
                             tracing::warn!(chat = %session.chat_id, %error, "automatic handoff intent could not be saved");
                             continue;

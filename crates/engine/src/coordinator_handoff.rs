@@ -75,13 +75,13 @@ pub(crate) fn judge(usage: Option<ContextUsage>, absolute: u64) -> Verdict {
     } else {
         Trigger::None
     };
-    Verdict { warn: percentage || over, critical, trigger }
+    Verdict { warn: percentage || over || critical, critical, trigger }
 }
 
 /// The tokens at which a chat is handed off at once whatever it has answered:
 /// 1.2 times the limit, held to 300k unless the limit itself is higher.
 pub(crate) fn ceiling(absolute: u64) -> u64 {
-    if absolute >= HARD_CEILING_TOKENS { absolute } else { (absolute / 5 * 6).min(HARD_CEILING_TOKENS) }
+    (absolute.saturating_mul(6) / 5).min(HARD_CEILING_TOKENS).max(absolute)
 }
 
 /// The most a limit below it is allowed to grow to before the hand-off is forced.
@@ -150,12 +150,14 @@ Write \"None\" under an empty section. The successor starts from this document, 
 }
 
 /// The successor's first prompt, from the predecessor's Coordinator status.
-pub(crate) fn successor_prompt(source: &str, status: Option<&str>, trigger: Trigger) -> String {
+pub(crate) fn successor_prompt(
+    source: &str, status: Option<&str>, trigger: Trigger, running: &[(String, std::path::PathBuf)],
+) -> String {
     let basis = match trigger {
         Trigger::Absolute => "its context reached the Space's token limit for coordinators",
         _ => "its context neared the window",
     };
-    match status {
+    let mut prompt = match status {
         Some(status) => format!(
             "Continue as the coordinator of the workers now reporting to you. The previous chat ({source}) was handed off because {basis}. \
 Start from its Coordinator status, not its transcript:\n\n{status}"
@@ -164,7 +166,16 @@ Start from its Coordinator status, not its transcript:\n\n{status}"
             "Continue as the coordinator of the workers now reporting to you. The previous chat ({source}) was handed off because {basis}, \
 and it published no Coordinator status. Read it with read_chat for its conversation and decisions, then pick up where it left off."
         ),
+    };
+    // A chat with no role leaves no successor link, so the exit of a command
+    // it started would wake nobody: say which are running and where to look.
+    if !running.is_empty() {
+        prompt.push_str("\n\n[Mast: the previous chat started these commands and they are still running. Their exit will not wake you; read each log to see how it ended.]");
+        for (run, log) in running {
+            prompt.push_str(&format!("\n- run {run}: {}", log.display()));
+        }
     }
+    prompt
 }
 
 #[cfg(test)]
@@ -239,8 +250,11 @@ mod tests {
 
     #[test]
     fn the_successor_is_told_to_start_from_the_status() {
-        let text = successor_prompt("chat-a", Some("## Goal\nShip"), Trigger::Absolute);
+        let text = successor_prompt("chat-a", Some("## Goal\nShip"), Trigger::Absolute, &[]);
         assert!(text.contains("## Goal\nShip") && text.contains("token limit"));
-        assert!(successor_prompt("chat-a", None, Trigger::Percentage).contains("read_chat"));
+        assert!(successor_prompt("chat-a", None, Trigger::Percentage, &[]).contains("read_chat"));
+        let running = [("run-7".to_owned(), std::path::PathBuf::from("/runs/run-7.log"))];
+        let listed = successor_prompt("chat-a", None, Trigger::Percentage, &running);
+        assert!(listed.contains("run-7") && listed.contains("/runs/run-7.log"));
     }
 }

@@ -108,6 +108,10 @@ pub(crate) struct AutomaticHandoff {
     /// that is being handed off for the size of its context.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub coordinator: bool,
+    /// The hand-off was due past the critical threshold: running commands do
+    /// not hold it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub critical: bool,
 }
 
 /// The status checkpoint a Manager at 80% context was asked for: the

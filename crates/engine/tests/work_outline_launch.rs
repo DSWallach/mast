@@ -7457,11 +7457,29 @@ async fn a_manager_that_ignores_the_absolute_limit_request_is_still_handed_off()
     let source = launch(&rig, &manager_params(&rig, "ignoring-manager", "Start managing")).await.unwrap().chat_id;
     wait_for(|| manager_chat(&rig).as_deref() == Some(source.as_str()), "Manager role").await;
     settle(&rig, &source).await;
+    // A status from before the request: it must not be handed over as current.
+    publish_manager_status(&rig.core, &rig.client, &source, "ignoring-old-status").await;
     finish_turn_at(&rig, &source, "ignoring-turn", 250_000, None).await;
     // The request's own turn ends without a status.
     wait_for(|| status_nudges(&rig.mock) == 1, "the status request").await;
     wait_for(|| manager_chat(&rig).is_some_and(|chat| chat != source), "the hand-off once the request turn is over").await;
     assert_eq!(status_nudges(&rig.mock), 1);
+    wait_for(|| rig.mock.turns().iter().any(|turn| turn.prompt.contains("Continue this project")), "the successor's first turn").await;
+    assert!(!rig.mock.turns().iter().any(|turn| turn.prompt.contains("checkpoint evidence")), "an older status is never presented as current");
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_coordinator_handed_off_past_the_ceiling_names_its_running_commands_and_keeps_its_latest_status() {
+    let rig = rig().await;
+    let (source, worker) = coordinator_with_worker(&rig, "orphan-coord").await;
+    publish_coordinator_status(&rig, &source, "orphan-status", "Updated: now\n\n## Goal\nlatest-evidence\n").await;
+    let _command = mast_engine::agent_tools::track_running_command_for_test(&source, "orphan-run");
+    // Past the ceiling with no request made: the latest status is all there is.
+    finish_turn_at(&rig, &source, "orphan-turn", 300_000, None).await;
+    wait_for(|| rig.core.workspace.chat(&source).unwrap().unwrap().archived, "the predecessor to be archived").await;
+    wait_for(|| rig.mock.turns().iter().any(|turn| turn.prompt.contains("latest-evidence") && turn.prompt.contains("run orphan-run")), "the successor's first turn").await;
+    assert_ne!(rig.core.workspace.chat(&worker).unwrap().unwrap().parent_chat_id.unwrap(), source);
     rig.core.shutdown().await;
 }
 
