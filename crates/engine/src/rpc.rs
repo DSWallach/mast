@@ -279,6 +279,13 @@ impl EngineRpc {
     /// device holds, leases from the Manager's own outline), under the launch
     /// gate, and only then asks the device to create it. The device honours a
     /// Lead only on this path (`PeerLeadCreate`).
+    /// `GetLivingDocs`: a small plain fn, so the arm adds nothing to `handle`'s frame.
+    fn get_living_docs(&self, params: &serde_json::Value) -> Result<RpcReply, RpcError> {
+        let store = self.sessions.agent_tokens().pending_handoffs.living_docs();
+        let reply = crate::living_docs::read::read(store.as_deref(), params).map_err(RpcError::Failed)?;
+        Ok(RpcReply::Value(reply))
+    }
+
     fn launch_peer_lead(
         &self,
         launch: crate::agent_tools::PeerLeadLaunch,
@@ -2530,6 +2537,7 @@ impl RpcService for EngineRpc {
                     .map_err(RpcError::Failed)?;
                 RpcReply::value(&headroom)
             }
+            methods::GET_LIVING_DOCS => self.get_living_docs(&params),
             methods::GET_TITLE_SETTINGS => RpcReply::value(&self.registry.title_settings()),
             methods::SET_TITLE_SETTINGS => {
                 let p: crate::registry::TitleSettings = parse_params(params)?;

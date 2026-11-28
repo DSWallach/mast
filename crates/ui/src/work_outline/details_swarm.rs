@@ -204,8 +204,33 @@ impl WorkItemDetails {
         self.swarm.open = !self.swarm.open;
         if self.swarm.open {
             self.load_swarm_headroom(cx);
+            self.load_swarm_docs(cx);
         }
         cx.notify();
+    }
+
+    /// Read the project's Living Doc rows. An engine without the method
+    /// leaves the rows empty.
+    fn load_swarm_docs(&mut self, cx: &mut Context<Self>) {
+        let Some(engine) = self.state.read(cx).engine().cloned() else {
+            return;
+        };
+        let params = serde_json::json!({"spaceId": self.space_id, "projectId": self.item_id});
+        let project = self.item_id.clone();
+        cx.spawn(async move |this, cx| {
+            let result = engine.client().call(mast_rpc::methods::GET_LIVING_DOCS, params).await;
+            this.update(cx, |this, cx| {
+                if this.item_id == project
+                    && let Ok(reply) = result
+                    && let Some(rows) = reply.get("rows").cloned().and_then(|rows| serde_json::from_value(rows).ok())
+                {
+                    this.swarm.docs = rows;
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn load_swarm_headroom(&mut self, cx: &mut Context<Self>) {
