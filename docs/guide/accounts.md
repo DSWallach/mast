@@ -46,7 +46,7 @@ Chats on Antigravity, Grok, Devin, Hermes, Pi and opencode tag a quota error the
 
 ## Cap modes (upcoming)
 
-Cap modes are not active in Mast yet. The quota broker reads usage when this section or an agent's `quota_status` asks for it, but Mast does not yet use it to move work, pause, freeze, save a checkpoint or send a notification. You can choose the mode and caps now; they are saved and take effect once quota-aware dispatch is on.
+Cap modes apply when a worker is launched (a child chat started by a Manager or Lead). Before it starts, the quota broker checks its provider. **Balanced failover** moves the launch to the provider with the most room if the asked-for one would pass its hard cap, and refuses it only when none has room. **Pinned freeze** keeps the provider and refuses the launch with a message naming the usage and cap, so you can checkpoint and retry after the window resets. A provider whose usage is unknown (signed out, or no reading and no estimate) is never treated as over its cap. Each launch reserves a small share of the provider until the next reading includes it. The broker polls in the background only while a Manager or worker is running, and otherwise shows the last readings. Moving work between providers while it runs, and notifications, are not done yet.
 
 ### Set the mode and caps
 
