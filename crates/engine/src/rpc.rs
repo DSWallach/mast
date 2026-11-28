@@ -634,6 +634,13 @@ impl EngineRpc {
             crate::orchestrator_wakes::system_clock(),
         );
         let quota = crate::quota_probes::QuotaService::shared(&workspace.store_root());
+        crate::quota_probes::wire_launch_quota(
+            &quota,
+            &launch,
+            &agent_accounts,
+            &sessions,
+            &workspace,
+        );
         Self {
             sessions,
             doc_host,

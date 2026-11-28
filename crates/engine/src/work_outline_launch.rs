@@ -496,6 +496,15 @@ pub struct WorkItemLaunchService {
     /// They count against a project's Lead limit with the local Leads; the
     /// engine refreshes a device's entry whenever it admits a Lead.
     peer_leads: Arc<Mutex<std::collections::HashMap<String, Vec<String>>>>,
+    /// Quota broker consulted before a worker launch (set once by the RPC
+    /// surface; absent on bare services, where launches are never held back).
+    quota: Arc<std::sync::OnceLock<Arc<dyn LaunchQuotaGate>>>,
+}
+
+/// Asks the quota broker whether a worker may start on a harness.
+#[async_trait::async_trait]
+pub(crate) trait LaunchQuotaGate: Send + Sync {
+    async fn admit(&self, harness: mast_proto::HarnessId) -> crate::quota_probes::LaunchQuota;
 }
 
 /// A standing-role chat created provisionally: its marker, and whether it
@@ -527,6 +536,49 @@ impl WorkItemLaunchService {
             gate: Arc::new(tokio::sync::Mutex::new(())),
             fault: Arc::new(Mutex::new(None)),
             peer_leads: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            quota: Arc::new(std::sync::OnceLock::new()),
+        }
+    }
+
+    /// Route worker launches through the quota broker. The first call wins.
+    pub(crate) fn set_quota_gate(&self, gate: Arc<dyn LaunchQuotaGate>) {
+        let _ = self.quota.set(gate);
+    }
+
+    /// The quota broker's say on a plain worker launch (a child chat: no role,
+    /// hand-off or schedule). Over the cap, `BalancedFailover` moves the launch
+    /// to the provider with the most headroom and `PinnedFreeze` refuses it.
+    /// Runs before the launch claims anything, so a refused launch can be
+    /// retried under the same operation id.
+    async fn quota_checked(
+        &self,
+        p: &CreateChatForWorkItemParams,
+        chat_id: &str,
+        settings: &mast_proto::work_outline::WorkOutlineSpaceSettings,
+    ) -> Result<Option<CreateChatForWorkItemParams>, WorkOutlineError> {
+        let (Some(gate), Some(config)) = (self.quota.get(), p.config.as_ref()) else {
+            return Ok(None);
+        };
+        if p.parent_chat_id.is_none() || p.standing_role.is_some() {
+            return Ok(None);
+        }
+        match gate.admit(config.harness).await {
+            crate::quota_probes::LaunchQuota::Proceed => Ok(None),
+            crate::quota_probes::LaunchQuota::Refuse(why) => {
+                Err(error(WorkOutlineErrorCode::LimitExceeded, why))
+            }
+            crate::quota_probes::LaunchQuota::Reroute(harness) => {
+                tracing::info!(target: "usage", from = ?config.harness, to = ?harness, "quota failover");
+                let mut moved = p.clone();
+                if let Some(config) = moved.config.as_mut() {
+                    // Model ids and options mean nothing on another harness.
+                    config.harness = harness;
+                    config.model = None;
+                    config.reasoning = None;
+                    config.model_options = Default::default();
+                }
+                Ok(Some(with_default_model(&moved, harness, chat_id, Some(settings))))
+            }
         }
     }
 
@@ -1316,6 +1368,18 @@ No active workers.");
                 &windowed
             }
             None => p,
+        };
+        let quota_moved;
+        let p = if hand_off.is_none() && automatic.is_none() && scheduled.is_none() {
+            match self.quota_checked(p, &chat_id, &snapshot.space_settings).await? {
+                Some(moved) => {
+                    quota_moved = moved;
+                    &quota_moved
+                }
+                None => p,
+            }
+        } else {
+            p
         };
         // Lead tier: admission (parent, depth, limits, budget, lease) and the
         // read-only sandbox. A hand-off successor of a Lead only keeps the

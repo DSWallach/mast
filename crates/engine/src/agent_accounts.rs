@@ -1661,16 +1661,21 @@ impl AgentAccounts {
     /// One usage probe of the live sign-in, for the quota broker. Read-only:
     /// it saves no slot, fills no cache and **never refreshes a token**
     /// (refresh tokens are single-use, and the CLI owns the live one). A
-    /// missing or rejected sign-in is `NeedsSignIn`.
+    /// missing sign-in, or a rejected one with no refresh token, is
+    /// `NeedsSignIn`. A rejected access token the CLI can still refresh is
+    /// only stale: `Unavailable`, and the CLI refreshes it on its next use.
     pub(crate) async fn quota_probe(
         &self,
         harness: HarnessId,
     ) -> Result<Vec<ScopedUsageWindow>, ProbeError> {
+        let refreshable = std::cell::Cell::new(false);
         let rejected = |reason: String| {
-            if reason == TOKEN_REJECTED {
-                ProbeError::NeedsSignIn
-            } else {
+            if reason != TOKEN_REJECTED {
                 ProbeError::Unavailable(reason)
+            } else if refreshable.get() {
+                ProbeError::Unavailable("the access token expired; the CLI will refresh it".into())
+            } else {
+                ProbeError::NeedsSignIn
             }
         };
         let unavailable = || ProbeError::Unavailable("no usage data returned".into());
@@ -1682,6 +1687,13 @@ impl AgentAccounts {
                     .and_then(|c| c.get("claudeAiOauth"))
                     .and_then(|oauth| str_field(oauth, "accessToken"))
                     .ok_or(ProbeError::NeedsSignIn)?;
+                refreshable.set(
+                    credentials
+                        .as_ref()
+                        .and_then(|c| c.get("claudeAiOauth"))
+                        .and_then(|oauth| str_field(oauth, "refreshToken"))
+                        .is_some(),
+                );
                 self.claude_usage_request(&token)
                     .await
                     .map_err(rejected)?
@@ -1690,6 +1702,12 @@ impl AgentAccounts {
             HarnessId::Codex => {
                 let credentials = read_json(&self.inner.config.codex_auth_file())
                     .ok_or(ProbeError::NeedsSignIn)?;
+                refreshable.set(
+                    credentials
+                        .get("tokens")
+                        .and_then(|t| str_field(t, "refresh_token"))
+                        .is_some(),
+                );
                 self.codex_probe(&credentials).await.map_err(rejected)?
             }
             HarnessId::Antigravity => {

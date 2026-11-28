@@ -7,11 +7,15 @@
 //! estimate is the last good probe scaled by how much the provider's token
 //! total has grown since; with no recent good probe, usage is unknown.
 //!
-//! There is no background poll loop: a read polls whatever is due, so a
-//! provider is probed at most once per poll interval however often it is read.
-//! Nothing here dispatches work.
+//! A background loop polls on the broker's schedule, but only while
+//! orchestration is active (a Manager or worker has a turn running, or work was
+//! dispatched through the broker recently). Reads return the cached payload;
+//! only a cold broker, never polled, polls once on the first read. The launch
+//! gate ([`QuotaLaunchGate`]) is what dispatches worker launches through the
+//! broker.
 
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
 
@@ -22,7 +26,7 @@ use serde_json::Value;
 
 use crate::agent_accounts::{lock, AgentAccounts};
 use crate::quota_broker::{
-    BrokerConfig, Clock, LocalUsageFallback, ProbeError, ProbeReading, Provider, QuotaBroker,
+    BrokerConfig, Clock, Decision, LocalUsageFallback, ProbeError, ProbeReading, Provider, QuotaBroker,
     SystemClock, UsageProbe,
 };
 use crate::quota_settings::{self, QuotaSettings};
@@ -66,11 +70,47 @@ struct Anchor {
 /// The last good probe per provider, and the estimate scaled from it.
 struct Estimator {
     clock: Box<dyn Clock>,
-    totals: Option<Box<dyn TokenTotals>>,
+    /// Replaced by each caller that has a ledger, so no caller's handle is
+    /// pinned for the life of the service.
+    totals: Mutex<Option<Arc<dyn TokenTotals>>>,
     anchors: Mutex<[Option<Anchor>; 3]>,
+    /// Where the anchors survive a restart; `None` keeps them in memory only.
+    path: Option<PathBuf>,
 }
 
+const ESTIMATE_FILE: &str = "quota-estimate.json";
+
 impl Estimator {
+    fn new(clock: Box<dyn Clock>, path: Option<PathBuf>) -> Self {
+        let anchors = path.as_deref().map(load_anchors).unwrap_or_default();
+        Self {
+            clock,
+            totals: Mutex::new(None),
+            anchors: Mutex::new(anchors),
+            path,
+        }
+    }
+
+    fn totals(&self) -> Option<Arc<dyn TokenTotals>> {
+        lock(&self.totals).clone()
+    }
+
+    fn save(&self, anchors: &[Option<Anchor>; 3]) {
+        let Some(path) = &self.path else { return };
+        let rows: Vec<Option<(f32, i64, u64)>> = anchors
+            .iter()
+            .map(|a| a.map(|a| (a.fraction, a.at.timestamp_millis(), a.tokens)))
+            .collect();
+        let write = || -> std::io::Result<()> {
+            let tmp = path.with_extension("json.tmp");
+            std::fs::write(&tmp, serde_json::to_vec(&rows)?)?;
+            std::fs::rename(&tmp, path)
+        };
+        if let Err(error) = write() {
+            tracing::debug!(target: "usage", %error, "could not save the quota estimate");
+        }
+    }
+
     fn window() -> chrono::Duration {
         chrono::Duration::hours(ESTIMATE_WINDOW_HOURS)
     }
@@ -85,15 +125,15 @@ impl Estimator {
             .filter(|f| f.is_finite())
             .reduce(f32::max);
         let tokens = self
-            .totals
-            .as_ref()
+            .totals()
             .and_then(|t| t.total_since(provider, at - Self::window()));
-        lock(&self.anchors)[provider as usize] =
-            fraction.zip(tokens).map(|(fraction, tokens)| Anchor {
-                fraction,
-                at,
-                tokens,
-            });
+        let mut anchors = lock(&self.anchors);
+        anchors[provider as usize] = fraction.zip(tokens).map(|(fraction, tokens)| Anchor {
+            fraction,
+            at,
+            tokens,
+        });
+        self.save(&anchors);
     }
 
     /// `None` (unknown) without a good probe in the last five hours, or when
@@ -104,8 +144,7 @@ impl Estimator {
             return None;
         }
         let tokens = self
-            .totals
-            .as_ref()?
+            .totals()?
             .total_since(provider, anchor.at - Self::window())?;
         // Never below the last real reading, even if ledger rows were deleted.
         let growth = (tokens as f64 / anchor.tokens as f64).max(1.0);
@@ -113,18 +152,37 @@ impl Estimator {
     }
 }
 
+/// The anchors a previous run saved; anything unreadable is dropped.
+fn load_anchors(path: &Path) -> [Option<Anchor>; 3] {
+    let rows: Vec<Option<(f32, i64, u64)>> = std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    let mut anchors = [None; 3];
+    for (slot, row) in anchors.iter_mut().zip(rows) {
+        *slot = row.and_then(|(fraction, at, tokens)| {
+            Some(Anchor {
+                fraction: fraction.is_finite().then_some(fraction)?,
+                at: DateTime::from_timestamp_millis(at)?,
+                tokens,
+            })
+        });
+    }
+    anchors
+}
+
 struct LiveProbe {
     accounts: AgentAccounts,
-    runtime: tokio::runtime::Handle,
+    /// The runtime of the latest caller; see [`Inner::runtime`].
+    runtime: Arc<Mutex<Option<tokio::runtime::Handle>>>,
     estimator: Arc<Estimator>,
 }
 
 impl UsageProbe for LiveProbe {
     /// Blocks; the service calls `poll_due` on a blocking thread.
     fn probe(&self, provider: Provider) -> Result<ProbeReading, ProbeError> {
-        let windows = self
-            .runtime
-            .block_on(self.accounts.quota_probe(harness(provider)))?;
+        let runtime = lock(&self.runtime).clone().ok_or_else(|| ProbeError::Unavailable("no runtime".into()))?;
+        let windows = runtime.block_on(self.accounts.quota_probe(harness(provider)))?;
         let reading = ProbeReading {
             windows,
             credit_budget_fraction: None,
@@ -173,12 +231,28 @@ pub(crate) struct BrokerStatus {
 #[derive(Clone, Default)]
 pub(crate) struct QuotaService(Arc<Inner>);
 
+/// Whether a Manager or worker is running, asked every [`ACTIVITY_CHECK`].
+/// Blocking; the loop runs it off the async threads.
+pub(crate) type Activity = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// How often the background loop decides whether to poll.
+const ACTIVITY_CHECK: Duration = Duration::from_secs(15);
+/// Work dispatched through the broker keeps polling on for this long, before
+/// its turn shows as running.
+const DISPATCH_GRACE: Duration = Duration::from_secs(5 * 60);
+
 #[derive(Default)]
 struct Inner {
     estimator: OnceLock<Arc<Estimator>>,
+    /// The latest caller's runtime, shared with the probe. It is replaced on
+    /// every pickup, so the broker does not hold the first caller's.
+    runtime: Arc<Mutex<Option<tokio::runtime::Handle>>>,
     /// Locked only to pick up the broker, never while probing: the broker
     /// itself keeps one probe per provider in flight.
     broker: Mutex<Option<(QuotaSettings, Arc<QuotaBroker>)>>,
+    /// Without it (bare surfaces) the broker stays active and reads poll.
+    activity: OnceLock<Activity>,
+    last_dispatch: Mutex<Option<Instant>>,
 }
 
 /// An engine builds one RPC surface per transport (in-app, relay, peers), so
@@ -198,16 +272,35 @@ impl QuotaService {
         service
     }
 
+    /// Say how to tell that orchestration is active. The first call wins; every
+    /// surface of a profile passes an equivalent one.
+    pub(crate) fn set_activity(&self, activity: Activity) {
+        let _ = self.0.activity.set(activity);
+    }
+
     /// The one broker, holding the saved caps. Changed caps are applied to it
     /// in place, keeping its readings and poll times.
     fn broker(
         &self,
         accounts: &AgentAccounts,
         usage: Option<TokenUsage>,
-        settings: QuotaSettings,
+        store_root: &Path,
     ) -> Result<Arc<QuotaBroker>, String> {
+        let settings = quota_settings::load(store_root);
         let mut config = BrokerConfig::default();
         settings.apply_to(&mut config);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            *lock(&self.0.runtime) = Some(handle);
+        }
+        let estimator = self.0.estimator.get_or_init(|| {
+            Arc::new(Estimator::new(
+                Box::new(SystemClock),
+                Some(store_root.join(ESTIMATE_FILE)),
+            ))
+        });
+        if let Some(usage) = usage {
+            *lock(&estimator.totals) = Some(Arc::new(usage));
+        }
         let mut slot = lock(&self.0.broker);
         if let Some((saved, broker)) = slot.as_mut() {
             if *saved != settings {
@@ -218,16 +311,9 @@ impl QuotaService {
             }
             return Ok(broker.clone());
         }
-        let estimator = self.0.estimator.get_or_init(|| {
-            Arc::new(Estimator {
-                clock: Box::new(SystemClock),
-                totals: usage.map(|u| Box::new(u) as Box<dyn TokenTotals>),
-                anchors: Mutex::default(),
-            })
-        });
         let probe = LiveProbe {
             accounts: accounts.clone(),
-            runtime: tokio::runtime::Handle::current(),
+            runtime: self.0.runtime.clone(),
             estimator: estimator.clone(),
         };
         let broker = QuotaBroker::new(
@@ -240,22 +326,62 @@ impl QuotaService {
         broker.set_orchestration_active(true);
         let broker = Arc::new(broker);
         *slot = Some((settings, broker.clone()));
+        self.spawn_poll_loop(&broker);
         Ok(broker)
     }
 
-    /// The broker after polling what is due and not already being polled by
-    /// another read; that read's providers show their last data.
-    async fn refreshed(
+    fn dispatched_recently(&self) -> bool {
+        lock(&self.0.last_dispatch).is_some_and(|at| at.elapsed() < DISPATCH_GRACE)
+    }
+
+    /// Poll on the broker's schedule while orchestration is active. Ends with
+    /// the broker. Needs a runtime and an activity check, else reads poll.
+    fn spawn_poll_loop(&self, broker: &Arc<QuotaBroker>) {
+        let (Some(activity), Ok(runtime)) = (
+            self.0.activity.get().cloned(),
+            tokio::runtime::Handle::try_current(),
+        ) else {
+            return;
+        };
+        let (broker, inner) = (Arc::downgrade(broker), Arc::downgrade(&self.0));
+        runtime.spawn(async move {
+            let mut tick = tokio::time::interval_at(
+                tokio::time::Instant::now() + ACTIVITY_CHECK,
+                ACTIVITY_CHECK,
+            );
+            loop {
+                tick.tick().await;
+                let (Some(broker), Some(inner)) = (broker.upgrade(), inner.upgrade()) else {
+                    return;
+                };
+                let service = Self(inner);
+                let _ = tokio::task::spawn_blocking(move || {
+                    let active = activity() || service.dispatched_recently();
+                    // Going idle -> active makes every provider due at once.
+                    broker.set_orchestration_active(active);
+                    broker.poll_due();
+                })
+                .await;
+            }
+        });
+    }
+
+    /// The broker for a read. Polls only a cold broker (nothing read yet) or,
+    /// on a surface with no activity check, whatever is due; otherwise the
+    /// cached readings are returned at once and the loop keeps them fresh.
+    async fn cached(
         &self,
         accounts: &AgentAccounts,
         usage: Option<TokenUsage>,
         store_root: PathBuf,
     ) -> Result<Arc<QuotaBroker>, String> {
-        let broker = self.broker(accounts, usage, quota_settings::load(&store_root))?;
-        let polling = broker.clone();
-        tokio::task::spawn_blocking(move || polling.poll_due())
-            .await
-            .map_err(|error| error.to_string())?;
+        let broker = self.broker(accounts, usage, &store_root)?;
+        if self.0.activity.get().is_none() || !broker.has_polled() {
+            let polling = broker.clone();
+            tokio::task::spawn_blocking(move || polling.poll_due())
+                .await
+                .map_err(|error| error.to_string())?;
+        }
         Ok(broker)
     }
 
@@ -265,7 +391,7 @@ impl QuotaService {
         usage: Option<TokenUsage>,
         store_root: PathBuf,
     ) -> Result<BrokerStatus, String> {
-        let broker = self.refreshed(accounts, usage, store_root).await?;
+        let broker = self.cached(accounts, usage, store_root).await?;
         Ok(BrokerStatus {
             payload: broker.status_payload(),
             wake: broker.wake_header(),
@@ -278,8 +404,152 @@ impl QuotaService {
         usage: Option<TokenUsage>,
         store_root: PathBuf,
     ) -> Result<QuotaHeadroom, String> {
-        let broker = self.refreshed(accounts, usage, store_root).await?;
+        let broker = self.cached(accounts, usage, store_root).await?;
         Ok(broker.headroom())
+    }
+
+    /// Dispatch a worker launch on `pinned` through the broker, polling first
+    /// when its readings are stale. See [`LaunchQuota`].
+    pub(crate) async fn admit_launch(
+        &self,
+        accounts: &AgentAccounts,
+        usage: Option<TokenUsage>,
+        store_root: PathBuf,
+        pinned: HarnessId,
+    ) -> LaunchQuota {
+        let Some(pinned) = provider_of(pinned) else {
+            return LaunchQuota::Proceed;
+        };
+        let Ok(broker) = self.broker(accounts, usage, &store_root) else {
+            return LaunchQuota::Proceed;
+        };
+        *lock(&self.0.last_dispatch) = Some(Instant::now());
+        broker.set_orchestration_active(true);
+        let polling = broker.clone();
+        if tokio::task::spawn_blocking(move || polling.poll_due())
+            .await
+            .is_err()
+        {
+            return LaunchQuota::Proceed;
+        }
+        let policy = quota_settings::load(&store_root).policy;
+        launch_decision(&broker, policy, pinned)
+    }
+}
+
+/// The launch service's view of the broker.
+struct LaunchGate {
+    service: QuotaService,
+    accounts: AgentAccounts,
+    sessions: crate::sessions::SessionsEngine,
+    store_root: PathBuf,
+}
+
+#[async_trait::async_trait]
+impl crate::work_outline_launch::LaunchQuotaGate for LaunchGate {
+    async fn admit(&self, harness: HarnessId) -> LaunchQuota {
+        self.service
+            .admit_launch(
+                &self.accounts,
+                self.sessions.token_usage(),
+                self.store_root.clone(),
+                harness,
+            )
+            .await
+    }
+}
+
+/// Dispatch worker launches through the broker, and poll in the background
+/// while a Manager or worker has a turn running.
+pub(crate) fn wire_launch_quota(
+    service: &QuotaService,
+    launch: &crate::work_outline_launch::WorkItemLaunchService,
+    accounts: &AgentAccounts,
+    sessions: &crate::sessions::SessionsEngine,
+    workspace: &crate::workspace_host::WorkspaceHost,
+) {
+    let (watch_sessions, watch_workspace) = (sessions.clone(), workspace.clone());
+    service.set_activity(Arc::new(move || {
+        let Ok(chats) = watch_workspace.read_chats() else {
+            return false;
+        };
+        let parents: std::collections::HashSet<&str> = chats
+            .iter()
+            .filter(|c| !c.archived)
+            .filter_map(|c| c.parent_chat_id.as_deref())
+            .collect();
+        chats.iter().filter(|c| !c.archived).any(|c| {
+            (c.parent_chat_id.is_some() || parents.contains(c.id.as_str()))
+                && watch_sessions.turn_in_flight(&c.id)
+        })
+    }));
+    launch.set_quota_gate(Arc::new(LaunchGate {
+        service: service.clone(),
+        accounts: accounts.clone(),
+        sessions: sessions.clone(),
+        store_root: workspace.store_root().to_path_buf(),
+    }));
+}
+
+/// What a worker launch may do, per the broker.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum LaunchQuota {
+    /// Launch as asked. The broker holds a reservation for it.
+    Proceed,
+    /// BalancedFailover: the asked-for provider is over its hard cap; launch
+    /// on this one, which has the most headroom.
+    Reroute(HarnessId),
+    /// Do not launch; the message says why and when to retry.
+    Refuse(String),
+}
+
+/// Estimated share of a provider's window one worker launch adds. A guess, but
+/// only until the next poll reads the real usage.
+const LAUNCH_COST: f32 = 0.02;
+
+fn provider_of(id: HarnessId) -> Option<Provider> {
+    Provider::ALL.into_iter().find(|p| harness(*p) == id)
+}
+
+fn pct(fraction: f32) -> String {
+    format!("{:.0}%", fraction * 100.0)
+}
+
+fn launch_decision(
+    broker: &QuotaBroker,
+    policy: mast_proto::ProviderQuotaPolicy,
+    pinned: Provider,
+) -> LaunchQuota {
+    // Unknown usage (no reading, no estimate, or not signed in) is not over a
+    // cap: launch rather than block every worker for a provider with no
+    // quota windows. The reservation still counts.
+    if broker.effective_fraction(pinned).is_none() {
+        broker.reserve(pinned, LAUNCH_COST);
+        return LaunchQuota::Proceed;
+    }
+    let cfg = broker.config();
+    let (decision, _) = broker.dispatch(policy, pinned, LAUNCH_COST);
+    match decision {
+        Decision::Dispatch(provider) if provider == pinned => LaunchQuota::Proceed,
+        Decision::Dispatch(provider) => LaunchQuota::Reroute(harness(provider)),
+        Decision::Freeze { provider, fraction } => LaunchQuota::Refuse(format!(
+            "Launch refused: {} is at {} of its quota and this launch would pass its {} cap \
+             (pinned freeze). Checkpoint the work and retry once the usage window resets, or \
+             choose balanced failover in Settings > Accounts.",
+            provider.slug(),
+            fraction.map_or("an unknown share".into(), pct),
+            pct(cfg.pinned_cap_for(provider)),
+        )),
+        Decision::PauseAll { resume_at } => LaunchQuota::Refuse(format!(
+            "Launch refused: no provider has quota headroom under its hard cap ({} for {}).{} \
+             Retry then.",
+            pct(cfg.hard_cap_for(pinned)),
+            pinned.slug(),
+            resume_at.map_or(String::new(), |at| format!(
+                " Earliest room: {}.",
+                at.format("%H:%M UTC")
+            )),
+        )),
     }
 }
 
@@ -287,6 +557,7 @@ impl QuotaService {
 mod tests {
     use super::*;
     use crate::quota_broker::MockClock;
+    use mast_proto::ProviderQuotaPolicy;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
 
@@ -306,11 +577,8 @@ mod tests {
     fn rig() -> (Estimator, Arc<MockClock>, Arc<AtomicU64>) {
         let clock = Arc::new(MockClock::new(Utc::now()));
         let tokens = Arc::new(AtomicU64::new(1_000));
-        let estimator = Estimator {
-            clock: Box::new(Shared(clock.clone())),
-            totals: Some(Box::new(Totals(tokens.clone()))),
-            anchors: Mutex::default(),
-        };
+        let estimator = Estimator::new(Box::new(Shared(clock.clone())), None);
+        *lock(&estimator.totals) = Some(Arc::new(Totals(tokens.clone())));
         (estimator, clock, tokens)
     }
 
@@ -348,11 +616,7 @@ mod tests {
         estimator.record(Provider::Codex, &reading(0.25));
         tokens.store(1_000, Ordering::SeqCst);
         assert_eq!(estimator.estimate(Provider::Codex), None);
-        let no_ledger = Estimator {
-            clock: Box::new(SystemClock),
-            totals: None,
-            anchors: Mutex::default(),
-        };
+        let no_ledger = Estimator::new(Box::new(SystemClock), None);
         no_ledger.record(Provider::Codex, &reading(0.25));
         assert_eq!(no_ledger.estimate(Provider::Codex), None);
     }
@@ -475,8 +739,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_rejected_sign_in_is_reported_and_never_refreshed() {
+        // Without a refresh token a rejected token really needs a sign-in.
         let root = tempfile::tempdir().unwrap();
         let (accounts, files) = signed_in(root.path());
+        std::fs::write(&files[0], r#"{"claudeAiOauth":{"accessToken":"a","expiresAt":0}}"#).unwrap();
+        std::fs::write(&files[1], r#"{"tokens":{"access_token":"b"}}"#).unwrap();
         let before = files.clone().map(|f| std::fs::read(f).unwrap());
         let (url, requests) = fake_usage(Arc::new(Mutex::new((401, "{}")))).await;
         accounts.set_usage_urls(&url, &url);
@@ -500,6 +767,37 @@ mod tests {
             !root.path().join("data/agent-accounts").exists(),
             "no slot is saved"
         );
+    }
+
+    #[tokio::test]
+    async fn an_expired_token_the_cli_can_refresh_is_stale_not_signed_out() {
+        let root = tempfile::tempdir().unwrap();
+        let (accounts, _) = signed_in(root.path());
+        let (url, _) = fake_usage(Arc::new(Mutex::new((401, "{}")))).await;
+        accounts.set_usage_urls(&url, &url);
+        let status = QuotaService::default()
+            .status(&accounts, None, root.path().to_path_buf())
+            .await
+            .unwrap();
+        for provider in ["claude", "codex"] {
+            let seen = &status.payload["providers"][provider];
+            assert_eq!(seen["signIn"], false, "{seen}");
+            assert!(seen["used"].is_null(), "{seen}");
+        }
+    }
+
+    #[test]
+    fn the_estimate_anchor_survives_a_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join(ESTIMATE_FILE);
+        let (tokens, clock) = (Arc::new(AtomicU64::new(1_000)), Arc::new(MockClock::new(Utc::now())));
+        let first = Estimator::new(Box::new(Shared(clock.clone())), Some(path.clone()));
+        *lock(&first.totals) = Some(Arc::new(Totals(tokens.clone())));
+        first.record(Provider::Codex, &reading(0.25));
+        let second = Estimator::new(Box::new(Shared(clock)), Some(path));
+        *lock(&second.totals) = Some(Arc::new(Totals(tokens.clone())));
+        tokens.store(2_000, Ordering::SeqCst);
+        assert_eq!(second.estimate(Provider::Codex), Some(0.5));
     }
 
     #[tokio::test]
@@ -538,6 +836,80 @@ mod tests {
         quota_settings::save(root.path(), &settings).unwrap();
         assert_eq!(read().await.unwrap().wake, None);
         assert_eq!(lock(&requests).len(), 2, "saving caps does not probe early");
+    }
+
+    struct Fixed([Option<f32>; 3]);
+    impl UsageProbe for Fixed {
+        fn probe(&self, provider: Provider) -> Result<ProbeReading, ProbeError> {
+            self.0[provider as usize]
+                .map(reading)
+                .ok_or(ProbeError::NeedsSignIn)
+        }
+    }
+    struct NoFallback;
+    impl LocalUsageFallback for NoFallback {
+        fn local_fraction(&self, _: Provider) -> Option<f32> {
+            None
+        }
+    }
+
+    /// Antigravity, Claude, Codex usage; `None` is signed out.
+    fn polled(usage: [Option<f32>; 3]) -> QuotaBroker {
+        let clock = Arc::new(MockClock::new(Utc::now()));
+        let broker = QuotaBroker::new(
+            BrokerConfig::default(),
+            Box::new(Shared(clock)),
+            Box::new(Fixed(usage)),
+            Box::new(NoFallback),
+        )
+        .unwrap();
+        broker.set_orchestration_active(true);
+        broker.poll_due();
+        broker
+    }
+
+    #[test]
+    fn pinned_freeze_refuses_a_launch_past_the_cap_and_names_why() {
+        let broker = polled([None, Some(0.95), Some(0.1)]);
+        let verdict = launch_decision(&broker, ProviderQuotaPolicy::PinnedFreeze, Provider::ClaudeCode);
+        let LaunchQuota::Refuse(why) = verdict else {
+            panic!("{verdict:?}")
+        };
+        assert!(why.contains("claude-code") && why.contains("95%") && why.contains("90%"), "{why}");
+        let ok = launch_decision(&broker, ProviderQuotaPolicy::PinnedFreeze, Provider::Codex);
+        assert_eq!(ok, LaunchQuota::Proceed);
+    }
+
+    #[test]
+    fn balanced_failover_moves_a_launch_to_the_most_headroom() {
+        let broker = polled([Some(0.5), Some(0.9), Some(0.1)]);
+        let verdict = launch_decision(&broker, ProviderQuotaPolicy::BalancedFailover, Provider::ClaudeCode);
+        assert_eq!(verdict, LaunchQuota::Reroute(HarnessId::Codex));
+        let none = polled([Some(0.9), Some(0.9), Some(0.9)]);
+        assert!(matches!(
+            launch_decision(&none, ProviderQuotaPolicy::BalancedFailover, Provider::Codex),
+            LaunchQuota::Refuse(_)
+        ));
+    }
+
+    #[test]
+    fn unknown_usage_does_not_block_a_launch() {
+        let broker = polled([None, None, None]);
+        for policy in [ProviderQuotaPolicy::PinnedFreeze, ProviderQuotaPolicy::BalancedFailover] {
+            assert_eq!(launch_decision(&broker, policy, Provider::Codex), LaunchQuota::Proceed);
+        }
+    }
+
+    #[test]
+    fn a_launch_reserves_so_the_next_one_sees_it() {
+        let broker = polled([None, Some(0.80), None]);
+        // 0.80 + 0.02 per launch passes the 0.90 freeze cap five times, not six.
+        let verdicts: Vec<_> = (0..6)
+            .map(|_| launch_decision(&broker, ProviderQuotaPolicy::PinnedFreeze, Provider::ClaudeCode))
+            .collect();
+        assert!(verdicts[..5].iter().all(|v| *v == LaunchQuota::Proceed), "{verdicts:?}");
+        assert!(matches!(verdicts[5], LaunchQuota::Refuse(_)), "{verdicts:?}");
+        assert!(broker.status_payload()["providers"]["claude"]["inflight"].as_f64().unwrap() > 0.0);
     }
 
     #[test]

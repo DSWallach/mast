@@ -457,6 +457,20 @@ impl QuotaBroker {
         state.active = active;
     }
 
+    /// Whether orchestration is active, so `poll_due` probes.
+    pub fn is_active(&self) -> bool {
+        self.lock_state().active
+    }
+
+    /// Whether any provider has been polled yet. A cold broker has nothing
+    /// to show, so the first read polls once even when orchestration is idle.
+    pub fn has_polled(&self) -> bool {
+        self.lock_state()
+            .providers
+            .values()
+            .any(|p| p.last_polled.is_some())
+    }
+
     /// Whether a provider has no reading recent enough to dispatch on.
     fn is_stale(&self, state: &State, provider: Provider, now: DateTime<Utc>) -> bool {
         let max_age = self.interval(provider) * STALE_AFTER_INTERVALS;
