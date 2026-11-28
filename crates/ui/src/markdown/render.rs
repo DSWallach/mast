@@ -1817,16 +1817,18 @@ pub fn selection_surface_reset(prefix: String) -> impl IntoElement {
     .h(px(0.0))
 }
 
-/// `(element index, byte offset)` for a window position: the registered
-/// element whose vertical band contains it, else the nearest by vertical
-/// distance (a drag past the gutter or between blocks clamps sensibly).
-fn registry_point(position: gpui::Point<gpui::Pixels>) -> Option<(usize, usize)> {
+/// `(element index, byte offset, vertical distance)` for a window position
+/// among the registered elements of `scope`: the element whose vertical band
+/// contains it, else the nearest by vertical distance.
+fn nearest_registered(
+    position: gpui::Point<gpui::Pixels>,
+    scope: &str,
+) -> Option<(usize, usize, f32)> {
     REGISTRY.with(|r| {
         let reg = r.borrow();
-        let anchor = super::selection::anchor_key().unwrap_or_default();
-        let mut best: Option<(usize, f32)> = None;
+        let mut best: Option<(usize, f32, f32)> = None;
         for (ei, entry) in reg.iter().enumerate() {
-            if selection_scope(&entry.key) != selection_scope(&anchor) {
+            if selection_scope(&entry.key) != scope {
                 continue;
             }
             let b = entry.layout.bounds();
@@ -1837,22 +1839,57 @@ fn registry_point(position: gpui::Point<gpui::Pixels>) -> Option<(usize, usize)>
             } else {
                 0.0
             };
-            if best.is_none_or(|(_, d)| dy < d) {
-                best = Some((ei, dy));
+            // Elements side by side (table cells) share a vertical band; the
+            // horizontal distance picks the one under or nearest the pointer.
+            let dx = if position.x < b.left() {
+                f32::from(b.left() - position.x)
+            } else if position.x > b.right() {
+                f32::from(position.x - b.right())
+            } else {
+                0.0
+            };
+            if best.is_none_or(|(_, best_dy, best_dx)| (dy, dx) < (best_dy, best_dx)) {
+                best = Some((ei, dy, dx));
             }
-            if dy == 0.0 {
+            if dy == 0.0 && dx == 0.0 {
                 break;
             }
         }
-        let (ei, _) = best?;
+        let (ei, dy, _) = best?;
         let ix = match reg[ei].layout.index_for_position(position) {
             Ok(ix) | Err(ix) => ix,
         };
         Some((
             ei,
             reg[ei].offsets.as_ref().map_or(ix, |map| map.original(ix)),
+            dy,
         ))
     })
+}
+
+/// `(element index, byte offset)` for a window position (a drag past the
+/// gutter or between blocks clamps to the nearest element).
+fn registry_point(position: gpui::Point<gpui::Pixels>) -> Option<(usize, usize)> {
+    let anchor = super::selection::anchor_key().unwrap_or_default();
+    nearest_registered(position, selection_scope(&anchor)).map(|(ei, ix, _)| (ei, ix))
+}
+
+/// Farthest a press may land from transcript text and still anchor a drag.
+const SELECTION_PRESS_REACH_PX: f32 = 24.0;
+
+/// Start a transcript drag for a press that no text element claimed: in the
+/// gap between blocks, in row padding or beside a short line. Anchors at the
+/// nearest transcript text within reach; false when there is none.
+pub(crate) fn begin_drag_near(position: gpui::Point<gpui::Pixels>) -> bool {
+    let Some((ei, ix, dy)) = nearest_registered(position, "") else {
+        return false;
+    };
+    if dy > SELECTION_PRESS_REACH_PX {
+        return false;
+    }
+    let key = REGISTRY.with(|r| r.borrow()[ei].key.clone());
+    super::selection::begin(&key, ix);
+    true
 }
 
 /// Resolve the drag head into document-ordered spans over the frame's registry
