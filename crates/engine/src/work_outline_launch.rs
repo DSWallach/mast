@@ -2280,10 +2280,13 @@ No active workers.");
             .map_err(|err| error(WorkOutlineErrorCode::Invalid, format!("Could not name the worker branch: {err}")))
     }
 
+    /// A Lead here, or one a paired Manager started on this device: its
+    /// hand-off successor stays read-only either way.
     fn chat_holds_lead(&self, chat: &str) -> bool {
         self.workspace
             .standing_role_of_chat(chat)
             .is_some_and(|role| role.role == mast_proto::StandingRoleKind::Lead)
+            || self.workspace.peer_lead_item(chat).is_some()
     }
 
     /// The Lead tier's launch rules (see `lead_role`): a new Lead needs the

@@ -4122,7 +4122,17 @@ impl AgentToolsService {
         let summary = params.arguments.get("summary").and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| AgentToolError::invalid("summary is required"))?;
-        let own_item = context.require_item("handing off orchestration")?;
+        // A Lead a paired Manager started here has no item of this device's
+        // outline (its item is the Manager's); it hands off on a local item
+        // made for its chat, as a hand-off from the dialog does.
+        let own_item = match context.current_item_id() {
+            Some(item) => item,
+            None if self.workspace.peer_lead_item(&context.grant.chat_id).is_some() => self
+                .workspace
+                .ensure_chat_work_item(&context.grant.chat_id)
+                .map_err(|error| AgentToolError::invalid(error.to_string()))?,
+            None => context.require_item("handing off orchestration")?,
+        };
         #[derive(serde::Deserialize)]
         struct Selection {
             harness: Option<mast_proto::HarnessId>,

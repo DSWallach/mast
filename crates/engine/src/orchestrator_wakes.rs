@@ -1464,7 +1464,27 @@ impl OrchestratorWakes {
                 cursor = next;
                 remaining -= 1;
             }
-            let (workers, replayed) = self.inner.workspace.hand_off_chat_children(from, to, actor, self.now())?;
+            // A Lead a paired Manager started here keeps its role across the
+            // hand-off. The successor is registered as that Lead before any
+            // Worker moves to it, so no Worker can be admitted past the Lead's
+            // limits and no event of the subtree falls outside its firewall in
+            // between. Repeating it (a retried hand-off) changes nothing.
+            if let Some(sink) = self.inner.remote_reports.get() {
+                sink.transfer_lead(from, to)?;
+            }
+            let moved = self.inner.workspace.hand_off_chat_children(from, to, actor, self.now());
+            let (workers, replayed) = match moved {
+                Ok(moved) => moved,
+                Err(error) => {
+                    // The predecessor still owns its Workers, so it keeps the role.
+                    if let Some(sink) = self.inner.remote_reports.get()
+                        && let Err(undo) = sink.transfer_lead(to, from)
+                    {
+                        tracing::warn!(%from, %to, error = %undo, "could not give a Lead's role back after a failed hand-off");
+                    }
+                    return Err(error);
+                }
+            };
             state.hand_off_pending.insert(to.to_owned());
             // Registry and wake settings use separate stores. If a process
             // stopped after the registry write, complete the transfer on retry.

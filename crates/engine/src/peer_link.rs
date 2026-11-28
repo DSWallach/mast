@@ -321,6 +321,10 @@ pub trait RemoteReportSink: Send + Sync {
     }
     /// The work item a paired Manager started `chat_id` as a Lead for, if it did.
     fn lead_item_of(&self, _chat_id: &str) -> Option<String> { None }
+    /// A Lead a paired Manager started here handed off to `to`: the successor
+    /// takes over the Lead's role (item, lease, parent on the Manager's device)
+    /// and `from` stops holding it. Not a Lead, or already moved, is `Ok`.
+    fn transfer_lead(&self, _from: &str, _to: &str) -> Result<(), String> { Ok(()) }
 }
 
 impl PairedPeer {
@@ -726,6 +730,47 @@ impl PeerRegistry {
         outcome
     }
 
+    /// Move a Lead's role from `from` to its hand-off successor `to`, in one
+    /// update: the successor takes the Lead's item, lease and remote parent,
+    /// and the predecessor keeps only the peer's access to read it. The slot
+    /// and the lease are therefore held by one chat at any time, so the Lead
+    /// is counted once and neither limit can be passed by a hand-off. A repeat
+    /// (a retried hand-off) changes nothing.
+    pub fn transfer_lead(&self, from: &str, to: &str) -> Result<(), String> {
+        let peer = self
+            .update(|state| {
+                let Some(source) = state.chats.iter().position(|c| c.chat_id == from && c.lead_item_id.is_some()) else {
+                    return Ok(None);
+                };
+                if from == to {
+                    return Ok(None);
+                }
+                let peer_id = state.chats[source].peer_id.clone();
+                if let Some(existing) = state.chats.iter().find(|c| c.chat_id == to) {
+                    // Only the same peer's chat that holds no Lead role yet.
+                    if existing.peer_id != peer_id || existing.lead_item_id.is_some() {
+                        return Err("the successor chat already belongs to another role".to_string());
+                    }
+                }
+                let held = state.chats[source].clone();
+                let successor = PeerChat { chat_id: to.to_string(), created_at_ms: now_ms(), ..held };
+                match state.chats.iter().position(|c| c.chat_id == to) {
+                    Some(at) => state.chats[at] = successor,
+                    None => state.chats.push(successor),
+                }
+                let predecessor = &mut state.chats[source];
+                predecessor.lead_item_id = None;
+                predecessor.lead_owned_paths.clear();
+                predecessor.remote_parent = None;
+                Ok(Some(peer_id))
+            })
+            .map_err(|e| format!("could not record the Lead hand-off: {e}"))??;
+        if let Some(peer) = peer {
+            self.access.lock().unwrap().remove(&peer);
+        }
+        Ok(())
+    }
+
     /// The Leads `peer_id` started here that still hold a slot (`archived`
     /// are the chats that do not).
     pub fn live_leads(&self, peer_id: &str, archived: &HashSet<String>) -> Vec<wire::PeerLeadInfo> {
@@ -883,6 +928,10 @@ impl RemoteReportSink for PeerRegistry {
 
     fn lead_item_of(&self, chat_id: &str) -> Option<String> {
         self.state_or_deny_all().chats.iter().find(|c| c.chat_id == chat_id)?.lead_item_id.clone()
+    }
+
+    fn transfer_lead(&self, from: &str, to: &str) -> Result<(), String> {
+        PeerRegistry::transfer_lead(self, from, to)
     }
 
     fn report_status(&self, chat_id: &str, title: Option<&str>, text: &str, done: bool) -> Option<Result<mast_proto::ReportToParentResult, String>> {
@@ -2443,5 +2492,81 @@ mod tests {
         let (_dir, registry) = registry();
         let error = serve_peer_link("0.0.0.0:27700".parse().unwrap(), registry, Arc::new(Echo)).await.unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    fn lead(item: &str, paths: &[&str]) -> PeerLeadClaim {
+        PeerLeadClaim { item_id: item.into(), owned_paths: paths.iter().map(|p| (*p).to_string()).collect() }
+    }
+
+    fn live_lead_chats(registry: &PeerRegistry, peer: &str) -> Vec<String> {
+        let mut chats: Vec<String> = registry.live_leads(peer, &HashSet::new()).into_iter().map(|l| l.chat_id).collect();
+        chats.sort();
+        chats
+    }
+
+    #[test]
+    fn a_lead_hand_off_moves_the_slot_and_the_lease_to_the_successor() {
+        let (_dir, registry) = registry();
+        let token = pair(&registry, "mac");
+        let (peer, _) = registry.identify(&token).unwrap();
+        let none = HashSet::new();
+        registry.claim_chat_as(&peer, "lead-1", Some("mgr"), Some(&lead("item-1", &["crates/a/**"])), &none).unwrap();
+        for n in 2..=4 {
+            registry.claim_chat_as(&peer, &format!("lead-{n}"), Some("mgr"), Some(&lead(&format!("item-{n}"), &[&format!("crates/l{n}/**")])), &none).unwrap();
+        }
+        registry.transfer_lead("lead-1", "lead-1b").unwrap();
+        // Counted once: still four Leads, and a fifth is refused.
+        assert_eq!(live_lead_chats(&registry, &peer), ["lead-1b", "lead-2", "lead-3", "lead-4"]);
+        let fifth = registry.claim_chat_as(&peer, "lead-5", Some("mgr"), Some(&lead("item-5", &["crates/e/**"])), &none).unwrap_err();
+        assert!(fifth.contains("Leads"), "{fifth}");
+        // The lease is the successor's: an overlapping Lead is refused while it holds it.
+        // (A slot is freed by archiving a Lead, so only the lease can refuse the next one.)
+        let archived: HashSet<String> = ["lead-4".to_string()].into();
+        let overlap = registry.claim_chat_as(&peer, "lead-6", Some("mgr"), Some(&lead("item-6", &["crates/a/src/**"])), &archived).unwrap_err();
+        assert!(overlap.contains("subtree lease"), "{overlap}");
+        // The successor keeps the remote parent (reports still go to the Manager) and the item.
+        assert_eq!(registry.remote_parent("lead-1b"), Some((peer.clone(), "mgr".to_string())));
+        assert_eq!(registry.lead_item_of("lead-1b").as_deref(), Some("item-1"));
+        // The predecessor holds nothing and reports nowhere, but the peer can still read it.
+        assert_eq!(registry.remote_parent("lead-1"), None);
+        assert_eq!(registry.lead_item_of("lead-1"), None);
+        assert!(registry.access(&peer).unwrap().allows("lead-1"));
+        assert!(registry.access(&peer).unwrap().allows("lead-1b"));
+    }
+
+    #[test]
+    fn a_lead_hand_off_repeated_or_undone_changes_nothing_more() {
+        let (_dir, registry) = registry();
+        let token = pair(&registry, "mac");
+        let (peer, _) = registry.identify(&token).unwrap();
+        registry.claim_chat_as(&peer, "lead-1", Some("mgr"), Some(&lead("item-1", &[])), &HashSet::new()).unwrap();
+        registry.transfer_lead("lead-1", "lead-1b").unwrap();
+        registry.transfer_lead("lead-1", "lead-1b").unwrap();
+        assert_eq!(live_lead_chats(&registry, &peer), ["lead-1b"]);
+        // A failed hand-off gives the role back.
+        registry.transfer_lead("lead-1b", "lead-1").unwrap();
+        assert_eq!(live_lead_chats(&registry, &peer), ["lead-1"]);
+        // A chat that is no Lead (a Worker, or no peer chat at all) is left alone.
+        registry.claim_chat(&peer, "worker", Some("mgr")).unwrap();
+        registry.transfer_lead("worker", "worker-2").unwrap();
+        registry.transfer_lead("unknown", "unknown-2").unwrap();
+        assert_eq!(registry.remote_parent("worker"), Some((peer.clone(), "mgr".to_string())));
+        assert_eq!(registry.remote_parent("worker-2"), None);
+        assert_eq!(live_lead_chats(&registry, &peer), ["lead-1"]);
+    }
+
+    #[test]
+    fn a_lead_hand_off_never_takes_a_chat_of_another_peer_or_another_role() {
+        let (_dir, registry) = registry();
+        let (mac, _) = registry.identify(&pair(&registry, "mac")).unwrap();
+        let (pc, _) = registry.identify(&pair(&registry, "pc")).unwrap();
+        let none = HashSet::new();
+        registry.claim_chat_as(&mac, "lead-1", Some("mgr"), Some(&lead("item-1", &[])), &none).unwrap();
+        registry.claim_chat_as(&pc, "other", Some("mgr2"), None, &none).unwrap();
+        registry.claim_chat_as(&mac, "lead-2", Some("mgr"), Some(&lead("item-2", &[])), &none).unwrap();
+        assert!(registry.transfer_lead("lead-1", "other").is_err(), "another peer's chat");
+        assert!(registry.transfer_lead("lead-1", "lead-2").is_err(), "a chat that holds a Lead role already");
+        assert_eq!(live_lead_chats(&registry, &mac), ["lead-1", "lead-2"]);
+        assert!(live_lead_chats(&registry, &pc).is_empty());
     }
 }

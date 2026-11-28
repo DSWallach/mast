@@ -686,3 +686,156 @@ async fn a_paired_devices_server_cannot_start_a_lead() {
     assert!(refused.contains("workItemId"), "{refused}");
     assert!(rig.b.workspace.read_chats().unwrap().iter().all(|chat| rig.b.workspace.peer_lead_item(&chat.id).is_none()));
 }
+
+impl Rig {
+    /// Hand `lead`'s role off through its own MCP server on B. Returns the successor chat.
+    async fn hand_off_lead(&self, lead_tools: &Tools, key: &str) -> String {
+        let handed = lead_tools
+            .call("hand_off_orchestrator", json!({ "idempotencyKey": key, "summary": "Continue the slice; your Workers now report to you." }))
+            .await
+            .unwrap();
+        handed["chatId"].as_str().expect("the hand-off names the successor").to_string()
+    }
+
+    fn peer_lead_chats(&self) -> Vec<String> {
+        let mut chats: Vec<String> = self
+            .b
+            .workspace
+            .read_chats()
+            .unwrap()
+            .into_iter()
+            .filter(|chat| self.b.workspace.peer_lead_item(&chat.id).is_some())
+            .map(|chat| chat.id)
+            .collect();
+        chats.sort();
+        chats
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_lead_hand_off_keeps_its_role_workers_limits_and_the_firewall() {
+    let rig = Rig::start(true).await;
+    let (manager, manager_tools, _manager_lease) = rig.manager_world().await;
+    let item = rig.lead_item("Slice", &["crates/a/**"]).await;
+    let lead = rig.start_lead(&manager_tools, &item).await.unwrap();
+    let (lead_tools, _lease) = rig.worker_tools(&lead);
+    let mut workers = Vec::new();
+    for n in 0..4 {
+        let made = lead_tools.call("create_chat", json!({ "idempotencyKey": format!("w{n}"), "title": format!("leaf {n}") })).await.unwrap();
+        workers.push(made["chatId"].as_str().unwrap().to_string());
+    }
+
+    // Leaves keep reporting while the hand-off runs; none of it may reach the Manager.
+    let noisy: Vec<_> = workers
+        .iter()
+        .enumerate()
+        .map(|(n, worker)| {
+            let (tools, lease) = rig.worker_tools(worker);
+            tokio::spawn(async move {
+                let _lease = lease;
+                for round in 0..6 {
+                    let _ = tools.call("report_to_parent", json!({ "text": format!("LEAF-NOISE {n}/{round} tests green") })).await;
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                }
+            })
+        })
+        .collect();
+    let successor = rig.hand_off_lead(&lead_tools, "hand-off-1").await;
+    for task in noisy {
+        task.await.unwrap();
+    }
+
+    // One Lead, the successor, read-only, keeping the Manager as its parent and every Worker.
+    assert_eq!(rig.peer_lead_chats(), [successor.clone()], "the successor is counted once and the predecessor's slot is free");
+    assert_eq!(rig.b.workspace.peer_lead_item(&successor).as_deref(), Some(item.as_str()));
+    assert_eq!(rig.b.workspace.chat(&successor).unwrap().unwrap().config.unwrap().sandbox, mast_proto::SandboxLevel::ReadOnly);
+    assert_eq!(rig.b.orchestrator_wakes.remote_parent(&successor).map(|(_, parent)| parent), Some(manager.clone()));
+    assert!(rig.b.orchestrator_wakes.remote_parent(&lead).is_none(), "the predecessor no longer reports to the Manager");
+    for worker in &workers {
+        assert_eq!(rig.b.workspace.live_parent(worker).as_deref(), Some(successor.as_str()), "{worker} follows the successor");
+    }
+
+    // The Worker and depth limits still hold under the successor.
+    let (succ_tools, _succ_lease) = rig.worker_tools(&successor);
+    for n in 4..mast_proto::MAX_WORKERS_PER_LEAD {
+        succ_tools.call("create_chat", json!({ "idempotencyKey": format!("w{n}"), "title": format!("leaf {n}") })).await.unwrap();
+    }
+    let seventh = succ_tools.call("create_chat", json!({ "idempotencyKey": "w-extra", "title": "one too many" })).await.unwrap_err();
+    assert!(seventh.contains("already has 6 Workers"), "{seventh}");
+    let (leaf_tools, _leaf_lease) = rig.worker_tools(&workers[0]);
+    let deeper = leaf_tools.call("create_chat", json!({ "idempotencyKey": "deep", "title": "too deep" })).await.unwrap_err();
+    assert!(deeper.contains("depth 3 is over the limit of 2"), "{deeper}");
+    succ_tools.call("read_chat", json!({ "chat": workers[0] })).await.unwrap();
+    assert!(succ_tools.call("read_chat", json!({ "chat": "client-work" })).await.is_err(), "still limited to its own subtree");
+
+    // The Worker's report reaches the successor, not the Manager.
+    leaf_tools.call("report_to_parent", json!({ "text": "LEAF-FOR-SUCCESSOR merged" })).await.unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
+    while !rig.worker_prompts.lock().unwrap().iter().any(|p| p.contains("Worker updates:") && p.contains("LEAF-FOR-SUCCESSOR")) {
+        assert!(tokio::time::Instant::now() < deadline, "the successor never heard its Worker");
+        rig.b.orchestrator_wakes.deliver_now(&successor).await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+
+    // The successor's report is the digest the Manager hears, under the successor's chat id.
+    let long = format!("Slice merged by the successor.\n{}", "internal detail ".repeat(3_000));
+    succ_tools.call("report_to_parent", json!({ "text": long })).await.unwrap();
+    let update = rig.wait_for_update_to(&manager, "[Lead digest, item ").await;
+    assert!(update.contains("Slice merged by the successor."), "{update}");
+    assert!(update.contains(&successor), "{update}");
+    assert!(update.len() < 3_000, "{} bytes", update.len());
+    // The predecessor can no longer speak for the Lead.
+    let _ = lead_tools.call("report_to_parent", json!({ "text": "STALE-PREDECESSOR report" })).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    rig.a.orchestrator_wakes.deliver_now(&manager).await;
+    for update in rig.manager_updates() {
+        assert!(!update.contains("LEAF-NOISE") && !update.contains("LEAF-FOR-SUCCESSOR") && !update.contains("STALE-PREDECESSOR"), "the Manager hears only digests: {update}");
+    }
+    // The Manager can read the Lead's new chat through the link.
+    rig.manager_tools().call("read_chat", json!({ "chat": successor })).await.unwrap();
+
+    // The four-Lead limit counts the successor once: three more Leads fit, a fifth does not.
+    for n in 2..=4 {
+        let other = rig.lead_item(&format!("Slice {n}"), &[&format!("crates/s{n}/**")]).await;
+        rig.start_lead(&manager_tools, &other).await.unwrap_or_else(|e| panic!("Lead {n} should fit: {e}"));
+    }
+    let fifth = rig.lead_item("Slice 5", &["crates/s5/**"]).await;
+    let refused = rig.start_lead(&manager_tools, &fifth).await.unwrap_err();
+    assert!(refused.contains("already has 4 Leads"), "{refused}");
+    // The successor holds the lease: an overlapping slice is refused whatever the count.
+    let overlap = rig.lead_item("Overlap", &["crates/a/src/**"]).await;
+    let refused = rig.start_lead(&manager_tools, &overlap).await.unwrap_err();
+    assert!(refused.contains("already has 4 Leads") || refused.contains("lease"), "{refused}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_lead_hand_off_frees_the_lease_for_the_next_slice_when_the_successor_ends() {
+    let rig = Rig::start(true).await;
+    let (_manager, manager_tools, _manager_lease) = rig.manager_world().await;
+    let item = rig.lead_item("Slice", &["crates/a/**"]).await;
+    let lead = rig.start_lead(&manager_tools, &item).await.unwrap();
+    let (lead_tools, _lease) = rig.worker_tools(&lead);
+    let successor = rig.hand_off_lead(&lead_tools, "hand-off-lease").await;
+    // The successor holds the Lead's lease.
+    let overlap = rig.lead_item("Overlap", &["crates/a/src/**"]).await;
+    let refused = rig.start_lead(&manager_tools, &overlap).await.unwrap_err();
+    assert!(refused.contains("lease"), "{refused}");
+    // Archiving the predecessor changes nothing; archiving the successor frees the slot and the lease.
+    rig.manager_tools().call("archive_chat", json!({ "chat": lead })).await.ok();
+    assert!(rig.start_lead(&manager_tools, &overlap).await.is_err());
+    rig.manager_tools().call("archive_chat", json!({ "chat": successor })).await.unwrap();
+    rig.start_lead(&manager_tools, &overlap).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_lead_hand_off_repeated_with_the_same_key_names_the_same_successor() {
+    let rig = Rig::start(true).await;
+    let (_manager, manager_tools, _manager_lease) = rig.manager_world().await;
+    let item = rig.lead_item("Slice", &[]).await;
+    let lead = rig.start_lead(&manager_tools, &item).await.unwrap();
+    let (lead_tools, _lease) = rig.worker_tools(&lead);
+    let first = rig.hand_off_lead(&lead_tools, "hand-off-twice").await;
+    let again = rig.hand_off_lead(&lead_tools, "hand-off-twice").await;
+    assert_eq!(first, again);
+    assert_eq!(rig.peer_lead_chats(), [first]);
+}

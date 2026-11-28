@@ -97,7 +97,7 @@ A Lead's Workers are your ordinary Workers: they report to the Lead with `report
 
 When a Lead reports to the Manager, Mast sends a *Lead digest*: the first part of the report, cut to about 350 tokens, with the Lead's item and chat ids. Put the outcome, blockers and PR links first. A Manager that needs the detail reads the Lead's chat with `read_chat`.
 
-A Lead hands off like any other chat (`hand_off_orchestrator`). The successor takes over the Lead role for the same item, stays read-only under the same Manager, and its Workers follow it. A hand-off does not count as a new Lead.
+A Lead hands off like any other chat (`hand_off_orchestrator`), and an automatic hand-off at 80% context uses a Lead prompt, not the assistant's. The successor takes over the Lead role for the same item, stays read-only under the same Manager, and its Workers follow it. A hand-off does not count as a new Lead.
 
 ### A Lead on a paired device
 
@@ -117,7 +117,14 @@ Once running, the same rules hold, split between the two devices:
 - A Worker of a Lead never reports to the Manager, even after its Lead is archived.
 - A Lead whose work item is Completed frees its slot and lease even if its chat is not archived. A report sent with a completion reads `status: Done`.
 
-Not yet covered for a Lead on a paired device: handing it off, and keeping the paired-device count across an engine restart (it is asked from the devices at every Lead launch, so a restart loses nothing, but a device that is down counts as it last did).
+A Lead on a paired device hands off like any Lead, by hand (`hand_off_orchestrator` from the Lead, or the hand-off dialog on that device) or automatically when its context fills (80%, forced at 92%). The successor runs on the same paired device and takes the Lead over:
+
+- It keeps the Lead's item, `ownedPaths` lease and parent (your Manager), stays read-only, and the Lead's Workers move to it with their pending wakes. Mast makes the successor the Lead before any Worker moves, so no Worker is admitted past six and nothing from the subtree is heard outside it in between.
+- It is counted once. The predecessor stops holding the slot and the lease at the same moment, so the four-Lead limit and the lease check give the same answer before and after, and a fifth Lead is still refused. Archiving the successor frees both.
+- Its reports reach you as Lead digests under its own chat id, with the same 350-token bound and warnings. The predecessor no longer reports to you, but you can still read its chat through the link. Its Workers' reports go to the successor and never reach you.
+- Repeating the same hand-off (the same idempotency key) names the same successor and changes nothing more.
+
+A hand-off needs the Lead to be on a build with this change; the Manager's device needs nothing new. Not yet covered for a Lead on a paired device: keeping the paired-device count across an engine restart (it is asked from the devices at every Lead launch, so a restart loses nothing, but a device that is down counts as it last did). A hand-off of a plain Worker that a paired Manager started still does not carry its remote parent.
 
 Scheduled runs keep the firewall too. A scheduled run on an item inside a live Lead's slice is a child of that Lead and reports to it, not to the Manager; a scheduled run on any other item of the project reports to the Manager. Once the Lead is archived or its item is Completed, its slice's runs go back to the Manager. A scheduled run does not count against the Lead's six Workers.
 

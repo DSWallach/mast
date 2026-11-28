@@ -267,9 +267,29 @@ fn start_inner(
                         .filter_map(|role| Some((role.current_chat_id.clone()?, role)))
                         .collect()
                 });
-                let Some(role) = roles.get(&session.chat_id).cloned() else {
-                    deferred.remove(&session.chat_id);
-                    continue;
+                // A Lead a paired Manager started on this device holds no
+                // standing role here: its role lives in the peer registry, and
+                // its successor takes it over when the hand-off moves the Workers.
+                let role = match roles.get(&session.chat_id).cloned() {
+                    Some(role) => role,
+                    None if workspace.peer_lead_item(&session.chat_id).is_some() => {
+                        let Ok(item) = workspace.ensure_chat_work_item(&session.chat_id) else { continue; };
+                        StandingRole {
+                            id: session.chat_id.clone(),
+                            role: StandingRoleKind::Lead,
+                            scope_item_id: item,
+                            current_chat_id: Some(session.chat_id.clone()),
+                            chain: Vec::new(),
+                            fallback_chain: Vec::new(),
+                            state: StandingRoleState::Idle,
+                            worker_model: None,
+                            read_only: None,
+                        }
+                    }
+                    None => {
+                        deferred.remove(&session.chat_id);
+                        continue;
+                    }
                 };
                 if role.current_chat_id.as_deref() != Some(session.chat_id.as_str()) {
                     deferred.remove(&session.chat_id);
@@ -285,7 +305,11 @@ fn start_inner(
                 // The deferred set retries this candidate on the next tick.
                 let Ok(_source_queue) = source_handle.drain_lock.try_lock() else { continue; };
                 // The role may have changed while waiting for the queue gate.
-                if workspace.standing_role_of_chat(&session.chat_id).as_ref() != Some(&role) { continue; }
+                if workspace.standing_role_of_chat(&session.chat_id).as_ref() != Some(&role)
+                    && !(role.role == StandingRoleKind::Lead && workspace.peer_lead_item(&session.chat_id).is_some())
+                {
+                    continue;
+                }
                 let Some(chat) = workspace.chat(&session.chat_id).ok().flatten() else {
                     continue;
                 };
@@ -327,7 +351,11 @@ fn start_inner(
                     .and_then(|value| value.fraction());
                 if usage.is_none() {
                     let id = mast_proto::derive_id(&session.chat_id, &format!("{}-context-window-unavailable", role.role.as_str()));
-                    let label = if manager { "Manager" } else { "assistant" };
+                    let label = match role.role {
+                        StandingRoleKind::Manager => "Manager",
+                        StandingRoleKind::Lead => "Lead",
+                        _ => "assistant",
+                    };
                     if let Err(error) = source_handle.write_system_notice(
                         &id,
                         &format!("[Mast system message: automatic {label} handoff is unavailable because this session did not report its context window. You can hand off manually.]"),
@@ -403,6 +431,8 @@ fn start_inner(
                     let status = status().and_then(|entry| entry.content)
                         .unwrap_or_else(|| no_status_text(&host, &session.chat_id));
                     manager_prompt(&status, tokens.pending_handoffs.living_docs().as_deref(), &role.scope_item_id)
+                } else if role.role == StandingRoleKind::Lead {
+                    format!("Continue the Lead role for your slice of the project. Read the preceding chat {} for its conversation and decisions, then pick up where it left off. Your Workers now report to you.", session.chat_id)
                 } else {
                     format!("Continue the personal assistant role. Read the preceding chat {} for its conversation and decisions, then pick up where it left off.", session.chat_id)
                 };
