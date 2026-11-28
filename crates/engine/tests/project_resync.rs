@@ -544,4 +544,83 @@ mod multi {
         assert!(matches!(d.multi.apply(&[wrong_class])[0].outcome, PatchOutcome::Failed(_)));
         assert_eq!(revision(&d, &d.arch), 1);
     }
+
+    // ── ResyncService level: the reviewed fingerprint follows the outcome ──
+
+    fn service(d: &Docs) -> Arc<mast_engine::project_resync::ResyncService> {
+        let (calls, answer) = (d.calls.clone(), d.answer.clone());
+        let model: ModelStep = Arc::new(move |_prompt: String| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            let reply = answer.lock().unwrap().clone();
+            Box::pin(async move { Ok(reply) })
+        });
+        Arc::new(mast_engine::project_resync::ResyncService::new(
+            d.rig.core.workspace.clone(),
+            Arc::new(mast_engine::work_outline::WorkOutlineService::new(d.rig.core.workspace.clone())),
+            d.rig.core.artifacts.clone(),
+            d.rig.core.project_document_inventory_gate.clone(),
+            &d.rig.root.join("data"),
+            d.rig.core.device_id.clone(),
+            model,
+        ))
+    }
+
+    async fn reviewed(d: &Docs) -> (Option<String>, String) {
+        let saved: Value = d
+            .rig
+            .client
+            .call(methods::READ_PROJECT_DOCUMENT_INVENTORY, json!({"spaceId": SPACE, "projectId": d.rig.project}))
+            .await
+            .unwrap();
+        let row = &saved["inventory"];
+        (row["reviewedFingerprint"].as_str().map(str::to_owned), row["fingerprint"].as_str().unwrap().to_owned())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn applying_nothing_marks_nothing_reviewed() {
+        let d = docs().await;
+        d.rig.inventory().await;
+        let service = service(&d);
+        assert!(service.apply_doc_patches(SPACE, &d.rig.project, &[]).unwrap().is_empty());
+        assert_eq!(reviewed(&d).await.0, None);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_fully_applied_set_marks_the_project_reviewed_and_the_next_check_is_free() {
+        let d = docs().await;
+        d.rig.inventory().await;
+        let service = service(&d);
+        *d.answer.lock().unwrap() = reply(&d);
+        let DocCheck::Proposed(set) = service.resync_docs(SPACE, &d.rig.project, &targets(&d)).await.unwrap() else {
+            panic!("expected patches");
+        };
+        assert_eq!(reviewed(&d).await.0, None, "a proposal alone reviews nothing");
+        let reports = service.apply_doc_patches(SPACE, &d.rig.project, &set.patches).unwrap();
+        assert!(reports.iter().all(|r| matches!(r.outcome, PatchOutcome::Applied { .. })), "{reports:?}");
+        let (reviewed_fp, fingerprint) = reviewed(&d).await;
+        assert_eq!(reviewed_fp.as_deref(), Some(fingerprint.as_str()));
+        let calls = d.calls.load(Ordering::SeqCst);
+        assert_eq!(service.resync_docs(SPACE, &d.rig.project, &targets(&d)).await.unwrap(), DocCheck::Unchanged);
+        assert_eq!(d.calls.load(Ordering::SeqCst), calls, "no model call once reviewed");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stale_patch_leaves_the_project_unreviewed_and_clobbers_nothing() {
+        let d = docs().await;
+        d.rig.inventory().await;
+        let service = service(&d);
+        *d.answer.lock().unwrap() = reply(&d);
+        let DocCheck::Proposed(set) = service.resync_docs(SPACE, &d.rig.project, &targets(&d)).await.unwrap() else {
+            panic!("expected patches");
+        };
+        d.rig
+            .client
+            .call(methods::ARTIFACT_WRITE_CONTENT, json!({"artifactId": d.arch, "content": "# Arch\n\nOne queue, edited.\n", "baseRevision": 1}))
+            .await
+            .unwrap();
+        let reports = service.apply_doc_patches(SPACE, &d.rig.project, &set.patches).unwrap();
+        assert!(matches!(reports[0].outcome, PatchOutcome::Stale(_)), "{reports:?}");
+        assert_eq!(text(&d, &d.arch), "# Arch\n\nOne queue, edited.\n");
+        assert_eq!(reviewed(&d).await.0, None, "a stale patch must not mark the project reviewed");
+    }
 }
