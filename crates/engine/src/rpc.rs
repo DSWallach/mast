@@ -273,6 +273,13 @@ impl EngineRpc {
         }
     }
 
+    /// `GetLivingDocs`: a small plain fn, so the arm adds nothing to `handle`'s frame.
+    fn get_living_docs(&self, params: &serde_json::Value) -> Result<RpcReply, RpcError> {
+        let store = self.sessions.agent_tokens().pending_handoffs.living_docs();
+        let reply = crate::living_docs::read::read(store.as_deref(), params).map_err(RpcError::Failed)?;
+        Ok(RpcReply::Value(reply))
+    }
+
     /// Start a Lead on a paired device for the calling Manager. This engine
     /// is the authority: it runs the same admission as a local Lead (Manager
     /// parent, limits counted across local Leads and the Leads every paired
@@ -2530,6 +2537,7 @@ impl RpcService for EngineRpc {
                     .map_err(RpcError::Failed)?;
                 RpcReply::value(&headroom)
             }
+            methods::GET_LIVING_DOCS => self.get_living_docs(&params),
             methods::GET_TITLE_SETTINGS => RpcReply::value(&self.registry.title_settings()),
             methods::SET_TITLE_SETTINGS => {
                 let p: crate::registry::TitleSettings = parse_params(params)?;

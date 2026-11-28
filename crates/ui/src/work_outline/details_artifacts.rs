@@ -52,7 +52,7 @@ pub(crate) fn register_path_refusal(space_path: &str, path: &str) -> Option<Stri
 }
 
 impl WorkItemDetails {
-    fn artifact_params(&self, artifact_id: &str, cx: &gpui::App) -> Option<(bool, String)> {
+    pub(super) fn artifact_params(&self, artifact_id: &str, cx: &gpui::App) -> Option<(bool, String)> {
         let state = self.state.read(cx);
         let artifact = state.artifacts().artifact(artifact_id)?;
         let local = state.local_device_id.as_deref() == Some(artifact.device_id.as_str());
