@@ -159,18 +159,32 @@ pub(crate) fn quota_rows(headroom: &QuotaHeadroom, tokens: &[(String, u64)]) -> 
         .collect()
 }
 
-/// One REQ row of the verification matrix. W5-T2's `SpecTraceabilityMatrix`
-/// converts into this once it lands; until then the matrix is `None`.
+/// One REQ row of the plan's spec traceability matrix: what maps to it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MatrixRow {
     pub req_id: String,
-    pub verified: bool,
-    pub evidence: String,
+    pub text: String,
+    pub tickets: usize,
+    pub commands: usize,
+    pub docs: usize,
 }
 
-/// Verified count and total, for the collapsed heading.
-pub(crate) fn matrix_summary(rows: &[MatrixRow]) -> (usize, usize) {
-    (rows.iter().filter(|r| r.verified).count(), rows.len())
+/// The matrix of a plan's source. `None` for a plan that does not parse or
+/// has no `requirements` (the matrix is opt-in).
+pub(crate) fn matrix_rows(plan_source: &str) -> Option<Vec<MatrixRow>> {
+    let plan = mast_proto::plan::Plan::parse(plan_source).ok()?;
+    Some(
+        plan.requirements?
+            .into_iter()
+            .map(|req| MatrixRow {
+                req_id: req.id,
+                text: req.text,
+                tickets: req.tickets.len(),
+                commands: req.acceptance_commands.len(),
+                docs: req.doc_requirements.len(),
+            })
+            .collect(),
+    )
 }
 
 /// What the Swarm section holds. Loaded only once the section is opened.
@@ -205,8 +219,39 @@ impl WorkItemDetails {
         if self.swarm.open {
             self.load_swarm_headroom(cx);
             self.load_swarm_docs(cx);
+            self.load_swarm_matrix(cx);
         }
         cx.notify();
+    }
+
+    /// Read the project's pinned plan and take its REQ matrix. A project with
+    /// no pinned plan, or a plan without `requirements`, has no matrix.
+    fn load_swarm_matrix(&mut self, cx: &mut Context<Self>) {
+        let Some(artifact_id) = self.pinned_plan_id(&self.item_id, cx) else {
+            self.swarm.matrix = None;
+            return;
+        };
+        let target_device_id = self
+            .artifact_params(&artifact_id, cx)
+            .and_then(|(local, device)| (!local).then_some(device));
+        let call = self.state.read(cx).artifact_actions().content(mast_proto::ArtifactContentParams {
+            artifact_id,
+            revision: None,
+            companion: None,
+            target_device_id,
+        });
+        let project = self.item_id.clone();
+        cx.spawn(async move |this, cx| {
+            let reply = call.await;
+            this.update(cx, |this, cx| {
+                if this.item_id == project {
+                    this.swarm.matrix = reply.ok().and_then(|reply| matrix_rows(&reply.content));
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Read the project's Living Doc rows. An engine without the method
@@ -344,14 +389,15 @@ impl WorkItemDetails {
             None => {
                 section = section
                     .child(heading("Verification matrix"))
-                    .child(line("No spec traceability matrix yet.".into()));
+                    .child(line("This project's pinned plan has no requirements matrix.".into()));
             }
             Some(rows) => {
-                let (verified, total) = matrix_summary(rows);
-                section = section.child(heading(&format!("Verification matrix ({verified}/{total} verified)")));
+                section = section.child(heading(&format!("Verification matrix ({} requirements)", rows.len())));
                 for row in rows {
-                    let mark = if row.verified { "verified" } else { "open" };
-                    section = section.child(line(format!("{}: {mark}{}", row.req_id, if row.evidence.is_empty() { String::new() } else { format!(" \u{2014} {}", row.evidence) })));
+                    section = section.child(line(format!(
+                        "{}: {} \u{2014} {} ticket(s), {} command(s), {} doc(s)",
+                        row.req_id, row.text, row.tickets, row.commands, row.docs
+                    )));
                 }
             }
         }
@@ -425,9 +471,9 @@ impl WorkItemDetails {
             headroom_loading: false,
             tokens: vec![("claude-code".into(), 4_820_000), ("codex".into(), 1_310_000)],
             matrix: Some(vec![
-                MatrixRow { req_id: "REQ-1".into(), verified: true, evidence: "swarm_tests::leads".into() },
-                MatrixRow { req_id: "REQ-2".into(), verified: true, evidence: "swarm_tests::docs".into() },
-                MatrixRow { req_id: "REQ-3".into(), verified: false, evidence: String::new() },
+                MatrixRow { req_id: "REQ-1".into(), text: "Leads show in the Tracker".into(), tickets: 2, commands: 1, docs: 1 },
+                MatrixRow { req_id: "REQ-2".into(), text: "Docs show their freshness".into(), tickets: 1, commands: 1, docs: 1 },
+                MatrixRow { req_id: "REQ-3".into(), text: "Quota and burn roll up".into(), tickets: 1, commands: 2, docs: 1 },
             ]),
         };
         cx.notify();

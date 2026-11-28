@@ -82,10 +82,23 @@ fn quota_row_uses_the_fullest_window_and_falls_back_to_the_estimate() {
 }
 
 #[test]
-fn matrix_summary_counts_verified_rows() {
-    let row = |verified| MatrixRow { req_id: "REQ-1".into(), verified, evidence: String::new() };
-    assert_eq!(matrix_summary(&[row(true), row(false), row(true)]), (2, 3));
-    assert_eq!(matrix_summary(&[]), (0, 0));
+fn matrix_rows_come_from_a_plan_with_requirements_only() {
+    let plan = include_str!("../../../../docs/artifact-kit/plan-example.json");
+    assert_eq!(matrix_rows(plan), None, "the example plan has no requirements");
+    assert_eq!(matrix_rows("not json"), None);
+    let mut value: serde_json::Value = serde_json::from_str(plan).unwrap();
+    for ticket in value["tickets"].as_array_mut().unwrap() {
+        ticket["contextPacket"] = serde_json::json!({"tier": 2, "estimatedTokens": 4000});
+    }
+    let first = value["tickets"][0]["id"].as_str().unwrap().to_owned();
+    value["requirements"] = serde_json::json!([
+        {"id": "REQ-1", "text": "first", "tickets": [first], "acceptanceCommands": ["cargo test", "cargo clippy"], "docRequirements": ["docs/a.md"]}
+    ]);
+    let rows = matrix_rows(&value.to_string()).expect("a valid matrix");
+    assert_eq!(rows, [MatrixRow { req_id: "REQ-1".into(), text: "first".into(), tickets: 1, commands: 2, docs: 1 }]);
+    // An empty matrix does not validate, so it is not shown.
+    value["requirements"] = serde_json::json!([]);
+    assert_eq!(matrix_rows(&value.to_string()), None);
 }
 
 #[test]
