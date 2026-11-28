@@ -18,6 +18,7 @@
 mod classify;
 mod failure;
 mod router;
+mod runs;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -30,6 +31,8 @@ pub use router::{
     CANARY_MAX_USAGE, CANARY_PROBABILITY, Candidate, Clock, Headroom, ModelRouter, Rejected,
     Rejection, RouteError, RouteRequest, SeededRng, Selection, SystemClock, UniformRng,
 };
+pub use runs::{AttemptEnd, RunLink, RunLinkKind, RunRecord, RunUsage};
+pub(crate) use runs::capture_task_run;
 pub use store::{
     CANARY_PASSES_TO_DEESCALATE, DEMOTE_CONSECUTIVE, DEMOTE_FAIL_RATE, DEMOTE_MIN_TRIALS,
     DEMOTION_BASE_MS, DEMOTION_MAX_MS, EWMA_ALPHA, FitState, FloorState, HALF_LIFE_MS,

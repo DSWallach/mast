@@ -678,6 +678,7 @@ struct Inner {
     /// Where a report goes when its worker was started by a paired peer that
     /// named a parent chat on its own device (set once, when the peer listener starts).
     remote_reports: std::sync::OnceLock<Arc<dyn crate::peer_link::RemoteReportSink>>,
+    model_fit: std::sync::OnceLock<crate::model_fit::ModelFitLedger>,
 }
 
 /// What became of a report a paired device collected (see [`OrchestratorWakes::report_from_peer`]).
@@ -962,6 +963,7 @@ impl OrchestratorWakes {
                 store,
                 cancel: tokio_util::sync::CancellationToken::new(),
                 remote_reports: std::sync::OnceLock::new(),
+                model_fit: std::sync::OnceLock::new(),
             }),
         }
     }
@@ -971,6 +973,32 @@ impl OrchestratorWakes {
     pub fn set_remote_reports(&self, sink: Arc<dyn crate::peer_link::RemoteReportSink>) {
         self.inner.workspace.set_peer_leads(sink.clone());
         let _ = self.inner.remote_reports.set(sink);
+    }
+
+    pub(crate) fn set_model_fit(&self, ledger: crate::model_fit::ModelFitLedger) {
+        let _ = self.inner.model_fit.set(ledger);
+    }
+
+    pub(crate) async fn capture_model_fit_attempt(
+        &self,
+        chat_id: &str,
+        end: crate::model_fit::AttemptEnd,
+        link: Option<crate::model_fit::RunLink>,
+    ) {
+        let Some(ledger) = self.inner.model_fit.get().cloned() else {
+            return;
+        };
+        let workspace = self.inner.workspace.clone();
+        let usage = self.inner.sessions.token_usage();
+        let id = chat_id.to_owned();
+        let at_end = self.now();
+        match tokio::task::spawn_blocking(move || {
+            crate::model_fit::capture_task_run(&ledger, &workspace, usage.as_ref(), &id, at_end, end, link)
+        }).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!(%error, %chat_id, "could not record a model-fit attempt"),
+            Err(error) => tracing::warn!(%error, %chat_id, "model-fit attempt recorder failed"),
+        }
     }
 
     /// The paired device and chat `chat_id` reports to when its parent lives
@@ -2409,16 +2437,23 @@ impl OrchestratorWakes {
                 Some(digest) => format!("{}\n{digest}", text.trim_end()),
                 None => text.to_owned(),
             };
-            let from = from.to_owned();
+            let worker_id = from.to_owned();
             let done = completion.is_some();
-            let routed = tokio::task::spawn_blocking(move || sink.report_status(&from, title.as_deref(), &text, done))
+            let routed = tokio::task::spawn_blocking(move || sink.report_status(&worker_id, title.as_deref(), &text, done))
                 .await
                 .map_err(|error| format!("remote report worker failed: {error}"))?;
             if let Some(result) = routed {
+                if result.is_ok() && let Some(completion) = completion {
+                    self.capture_model_fit_attempt(from, crate::model_fit::AttemptEnd::Reported(completion.tested_sha.clone()), None).await;
+                }
                 return result;
             }
         }
-        self.report_to_parent_inner(from, text, None, digest, completion.is_some()).await
+        let result = self.report_to_parent_inner(from, text, None, digest, completion.is_some()).await;
+        if result.is_ok() && let Some(completion) = completion {
+            self.capture_model_fit_attempt(from, crate::model_fit::AttemptEnd::Reported(completion.tested_sha.clone()), None).await;
+        }
+        result
     }
 
     /// The lines added under a worker's report (see [`Self::report_to_parent_with`]).

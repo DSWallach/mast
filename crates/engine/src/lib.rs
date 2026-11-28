@@ -469,6 +469,10 @@ impl EngineCore {
             Some(data_dir.join("orchestrator-wakes.json")),
             orchestrator_wakes::system_clock(),
         );
+        match model_fit::ModelFitLedger::open(profile.store_root()) {
+            Ok(ledger) => orchestrator_wakes.set_model_fit(ledger),
+            Err(error) => tracing::warn!(%error, "model-fit recording unavailable"),
+        }
         // Load device-local grants before wiring sessions: wiring starts queue
         // drains, and a recovered Assistant turn must see its designation.
         sessions.agent_tokens().admin().set_store(data_dir.join("admin-grants.json"));
