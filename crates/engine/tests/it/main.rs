@@ -167,6 +167,8 @@ mod self_continued_quiesce;
 mod session_publication;
 #[path = "../side_chat.rs"]
 mod side_chat;
+#[path = "../spec_orchestrator.rs"]
+mod spec_orchestrator;
 #[path = "../subagent_scan_harness_session.rs"]
 mod subagent_scan_harness_session;
 #[path = "../subagent_scan_harness_session_real_smoke.rs"]

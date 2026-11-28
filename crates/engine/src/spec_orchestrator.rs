@@ -23,7 +23,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use mast_proto::plan::{Plan, TIER1_PACKET_CAP_TOKENS, TIER23_PACKET_CAP_TOKENS};
+use mast_proto::plan::Plan;
 use mast_proto::{
     DocDriftStatus, LivingDocRow, MAX_AUDIT_REMEDIATIONS, OrchestrationState, SpecStage,
     artifacts::content_hash,
@@ -448,6 +448,7 @@ impl SpecOrchestrator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mast_proto::plan::{TIER1_PACKET_CAP_TOKENS, TIER23_PACKET_CAP_TOKENS};
 
     #[test]
     fn tier_caps_equal_the_packet_tier_caps() {
