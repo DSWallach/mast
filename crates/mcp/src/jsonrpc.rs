@@ -191,6 +191,9 @@ async fn handle_request_with_catalog(
             } else {
                 LATEST_PROTOCOL
             };
+            // Only the instructions text depends on the role here, so a failed lookup falls
+            // back to the default role. `tools/list` and `tools/call` below return an error
+            // instead, because they would otherwise expose or run the wrong catalog.
             let role = tools.catalog_role().await.unwrap_or_default();
             ok_response(
                 id,
