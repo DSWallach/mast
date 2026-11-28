@@ -813,8 +813,8 @@ impl CreditFallback {
         if self.holds(&settled) { return; }
         let line = crate::stale_needs_you::continued_line(&self.workspace, successor);
         if let Err(error) = self.launch.notify_chat(chat_id, &derive_id(base, "credit-fallback-continued-notice"), &line) {
+            // The status and the requests matter more than the line: settle anyway.
             tracing::warn!(chat = %chat_id, %error, "credit fallback continuation notice was not written");
-            return;
         }
         crate::stale_needs_you::settle(&self.workspace, &self.sessions, chat_id, successor);
         self.mark(&settled);
