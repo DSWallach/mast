@@ -122,7 +122,7 @@ A Lead on a paired device hands off like any Lead, by hand (`hand_off_orchestrat
 - It keeps the Lead's item, `ownedPaths` lease and parent (your Manager), stays read-only, and the Lead's Workers move to it with their pending wakes. Mast makes the successor the Lead before any Worker moves, so no Worker is admitted past six and nothing from the subtree is heard outside it in between.
 - It is counted once. The predecessor stops holding the slot and the lease at the same moment, so the four-Lead limit and the lease check give the same answer before and after, and a fifth Lead is still refused. Archiving the successor frees both.
 - Its reports reach you as Lead digests under its own chat id, with the same 350-token bound and warnings. The predecessor no longer reports to you, but you can still read its chat through the link. Its Workers' reports go to the successor and never reach you.
-- Repeating the same hand-off (the same idempotency key) names the same successor and changes nothing more.
+- Repeating the same hand-off (the same idempotency key) names the same successor and changes nothing more. If Mast stops after the successor takes the Lead role but before the Workers move, the Workers stay under the predecessor until the hand-off is retried.
 
 A hand-off needs the Lead to be on a build with this change; the Manager's device needs nothing new. Not yet covered for a Lead on a paired device: keeping the paired-device count across an engine restart (it is asked from the devices at every Lead launch, so a restart loses nothing, but a device that is down counts as it last did). A hand-off of a plain Worker that a paired Manager started still does not carry its remote parent.
 

@@ -803,7 +803,7 @@ async fn a_peer_lead_hand_off_keeps_its_role_workers_limits_and_the_firewall() {
     // The successor holds the lease: an overlapping slice is refused whatever the count.
     let overlap = rig.lead_item("Overlap", &["crates/a/src/**"]).await;
     let refused = rig.start_lead(&manager_tools, &overlap).await.unwrap_err();
-    assert!(refused.contains("already has 4 Leads") || refused.contains("lease"), "{refused}");
+    assert!(refused.contains("already has 4 Leads"), "the four-Lead limit answers first: {refused}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

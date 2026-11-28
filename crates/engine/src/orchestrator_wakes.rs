@@ -1469,15 +1469,19 @@ impl OrchestratorWakes {
             // Worker moves to it, so no Worker can be admitted past the Lead's
             // limits and no event of the subtree falls outside its firewall in
             // between. Repeating it (a retried hand-off) changes nothing.
-            if let Some(sink) = self.inner.remote_reports.get() {
-                sink.transfer_lead(from, to)?;
-            }
+            let lead_moved = match self.inner.remote_reports.get() {
+                Some(sink) => sink.transfer_lead(from, to)?,
+                None => false,
+            };
             let moved = self.inner.workspace.hand_off_chat_children(from, to, actor, self.now());
             let (workers, replayed) = match moved {
                 Ok(moved) => moved,
                 Err(error) => {
                     // The predecessor still owns its Workers, so it keeps the role.
-                    if let Some(sink) = self.inner.remote_reports.get()
+                    // Only when this call moved it: on a replay of a committed
+                    // hand-off the Workers are already under the successor.
+                    if lead_moved
+                        && let Some(sink) = self.inner.remote_reports.get()
                         && let Err(undo) = sink.transfer_lead(to, from)
                     {
                         tracing::warn!(%from, %to, error = %undo, "could not give a Lead's role back after a failed hand-off");

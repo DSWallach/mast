@@ -323,8 +323,9 @@ pub trait RemoteReportSink: Send + Sync {
     fn lead_item_of(&self, _chat_id: &str) -> Option<String> { None }
     /// A Lead a paired Manager started here handed off to `to`: the successor
     /// takes over the Lead's role (item, lease, parent on the Manager's device)
-    /// and `from` stops holding it. Not a Lead, or already moved, is `Ok`.
-    fn transfer_lead(&self, _from: &str, _to: &str) -> Result<(), String> { Ok(()) }
+    /// and `from` stops holding it. `Ok(true)` when the role moved now; `Ok(false)`
+    /// when there was nothing to move (not a Lead, or already moved by an earlier try).
+    fn transfer_lead(&self, _from: &str, _to: &str) -> Result<bool, String> { Ok(false) }
 }
 
 impl PairedPeer {
@@ -735,8 +736,8 @@ impl PeerRegistry {
     /// and the predecessor keeps only the peer's access to read it. The slot
     /// and the lease are therefore held by one chat at any time, so the Lead
     /// is counted once and neither limit can be passed by a hand-off. A repeat
-    /// (a retried hand-off) changes nothing.
-    pub fn transfer_lead(&self, from: &str, to: &str) -> Result<(), String> {
+    /// (a retried hand-off) changes nothing and returns `false`.
+    pub fn transfer_lead(&self, from: &str, to: &str) -> Result<bool, String> {
         let peer = self
             .update(|state| {
                 let Some(source) = state.chats.iter().position(|c| c.chat_id == from && c.lead_item_id.is_some()) else {
@@ -765,10 +766,11 @@ impl PeerRegistry {
                 Ok(Some(peer_id))
             })
             .map_err(|e| format!("could not record the Lead hand-off: {e}"))??;
+        let moved = peer.is_some();
         if let Some(peer) = peer {
             self.access.lock().unwrap().remove(&peer);
         }
-        Ok(())
+        Ok(moved)
     }
 
     /// The Leads `peer_id` started here that still hold a slot (`archived`
@@ -930,7 +932,7 @@ impl RemoteReportSink for PeerRegistry {
         self.state_or_deny_all().chats.iter().find(|c| c.chat_id == chat_id)?.lead_item_id.clone()
     }
 
-    fn transfer_lead(&self, from: &str, to: &str) -> Result<(), String> {
+    fn transfer_lead(&self, from: &str, to: &str) -> Result<bool, String> {
         PeerRegistry::transfer_lead(self, from, to)
     }
 
@@ -2540,11 +2542,11 @@ mod tests {
         let token = pair(&registry, "mac");
         let (peer, _) = registry.identify(&token).unwrap();
         registry.claim_chat_as(&peer, "lead-1", Some("mgr"), Some(&lead("item-1", &[])), &HashSet::new()).unwrap();
-        registry.transfer_lead("lead-1", "lead-1b").unwrap();
-        registry.transfer_lead("lead-1", "lead-1b").unwrap();
+        assert!(registry.transfer_lead("lead-1", "lead-1b").unwrap(), "the first try moves the role");
+        assert!(!registry.transfer_lead("lead-1", "lead-1b").unwrap(), "a replay moves nothing, so there is nothing to undo");
         assert_eq!(live_lead_chats(&registry, &peer), ["lead-1b"]);
-        // A failed hand-off gives the role back.
-        registry.transfer_lead("lead-1b", "lead-1").unwrap();
+        // A failed hand-off that did move the role gives it back.
+        assert!(registry.transfer_lead("lead-1b", "lead-1").unwrap());
         assert_eq!(live_lead_chats(&registry, &peer), ["lead-1"]);
         // A chat that is no Lead (a Worker, or no peer chat at all) is left alone.
         registry.claim_chat(&peer, "worker", Some("mgr")).unwrap();
