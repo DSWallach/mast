@@ -8,7 +8,8 @@ questions) are computed by Mast. Ids are nonempty, unique within their array, an
 revisions.
 
 The top-level object has `kind`, `title`, `summary`, and optional `sheet`, `scope`, `findings`,
-`decisions`, `tickets`, `contracts`, `questions`, `blastRadius`, `verification` and `superseded`.
+`decisions`, `tickets`, `contracts`, `questions`, `blastRadius`, `verification`, `superseded` and
+`requirements`.
 
 - `sheet`: `{ "ref": "mast-artifact:<id>", "rev": 14 }`, the decision sheet this plan builds on.
   Ticket `behavior[].row` ids are checked against it.
@@ -30,9 +31,14 @@ The top-level object has `kind`, `title`, `summary`, and optional `sheet`, `scop
     plus optional `external[]`: `{ "label", "url", "state": "open" | "merged" }`.
   - `status`: `{ "state": "buildable" | "blocked-by-tickets" | "blocked-by-questions", "questions": [ids] }`.
   - `size`: `{ "label": "S" | "M" | "L", "lines": [low, high] }`. Lines are a diff estimate, not time.
+  - `contextPacket` (optional): `{ "tier": 1 | 2 | 3, "estimatedTokens": n }`, the worker context packet the
+    ticket is sized for. Required on every ticket that a requirement maps to.
 - `contracts[]`: `id`, `name`, `summary`, `producedBy[]` and `consumedBy[]` (ticket ids), optional `example`.
 - `questions[]`: `id`, `text`, `row` (a sheet row id), `blocking`, `blocks[]` (ticket ids), `example`.
   A plan with a sheet may omit this array and let the sheet carry the questions.
+- `requirements[]` (optional, the spec traceability matrix): `id` (`REQ-1`, `REQ-2`, … in order),
+  `text`, `tickets[]` (ticket ids), `acceptanceCommands[]` and `docRequirements[]` (docs to update).
+  Present means the matrix rules below apply; absent, plans validate as before.
 - `blastRadius[]`: `surface`, `kind` (`page`, `endpoint`, `model`, `task`), `audience`, `change`, `gate`.
 - `verification[]`: `ticket` (id or null for plan-wide), `text`. `superseded[]`: `item`, `reason`, `date`.
 
@@ -51,6 +57,11 @@ Publish refuses a plan that fails any of these, with the path of the first offen
    `size.lines` values that aren't integers with `low ≤ high`.
 7. `measured` and `claimed` findings and `where[]` entries need a `cite`/path.
 8. A ticket whose `goal`, `behavior` or `acceptance` is empty is rejected; `outOfScope` and `where` may be empty.
+9. When `requirements` is present it must be nonempty and numbered `REQ-1..N`. Each requirement maps to at
+   least one existing ticket, at least one nonblank `acceptanceCommands` entry and at least one nonblank
+   `docRequirements` entry. Every mapped ticket needs a `contextPacket` whose `estimatedTokens` fits its
+   tier: 3,000 for Tier 1, 6,000 for Tier 2 and 3. An unmapped requirement or missing `docRequirements`
+   fails validation with the path of the requirement.
 
 ## Linear body
 

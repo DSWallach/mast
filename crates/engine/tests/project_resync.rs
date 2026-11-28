@@ -385,3 +385,163 @@ async fn a_review_whose_proposal_file_is_gone_is_checked_again() {
     assert_eq!(rig.calls.load(Ordering::SeqCst), 2);
     assert_eq!(rig.plan().current_revision, 1);
 }
+
+// ── Multi-target patches (ArchDoc / SubsystemDoc) ──
+
+mod multi {
+    use super::*;
+    use mast_engine::project_resync::{DocCheck, DocPatch, DocTarget, MultiTargetResync, PatchOutcome};
+    use mast_proto::project_document_inventory::{DocumentationInventory, LivingDocClass};
+
+    struct Docs {
+        rig: Rig,
+        arch: String,
+        sub: String,
+        multi: MultiTargetResync,
+        calls: Arc<AtomicUsize>,
+        answer: Arc<std::sync::Mutex<String>>,
+    }
+
+    async fn register(rig: &Rig, file: &str, text: &str) -> String {
+        std::fs::write(rig.space_path.join(file), text).unwrap();
+        let reply: Value = rig
+            .client
+            .call(methods::ARTIFACT_REGISTER, json!({"spaceId": SPACE, "workItemId": rig.project, "path": file, "role": "doc"}))
+            .await
+            .unwrap();
+        reply["artifactId"].as_str().unwrap().to_owned()
+    }
+
+    async fn docs() -> Docs {
+        let rig = rig().await;
+        let arch = register(&rig, "arch.md", "# Arch\n\nOne queue.\n").await;
+        let sub = register(&rig, "sub.md", "# Sub\n\nOne lock.\n").await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let answer = Arc::new(std::sync::Mutex::new(String::new()));
+        let model: ModelStep = {
+            let (calls, answer) = (calls.clone(), answer.clone());
+            Arc::new(move |_prompt: String| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let reply = answer.lock().unwrap().clone();
+                Box::pin(async move { Ok(reply) })
+            })
+        };
+        let multi = MultiTargetResync::new(
+            rig.core.workspace.clone(),
+            rig.core.artifacts.clone(),
+            rig.core.project_document_inventory_gate.clone(),
+            rig.core.device_id.clone(),
+            model,
+        );
+        Docs { rig, arch, sub, multi, calls, answer }
+    }
+
+    fn targets(d: &Docs) -> Vec<DocTarget> {
+        vec![
+            DocTarget { doc_id: d.arch.clone(), class: LivingDocClass::Arch },
+            DocTarget { doc_id: d.sub.clone(), class: LivingDocClass::Subsystem },
+        ]
+    }
+
+    fn inventory(fingerprint: &str, reviewed: Option<&str>) -> DocumentationInventory {
+        DocumentationInventory {
+            coverage_complete: true,
+            fingerprint: fingerprint.into(),
+            reviewed_fingerprint: reviewed.map(str::to_owned),
+            ..Default::default()
+        }
+    }
+
+    fn reply(d: &Docs) -> String {
+        json!({"summary": "Two queues, two locks", "evidence": ["Decision D7"], "patches": [
+            {"docId": d.arch, "newContent": "# Arch\n\nTwo queues.\n"},
+            {"docId": d.sub, "newContent": "# Sub\n\nTwo locks.\n"}
+        ]})
+        .to_string()
+    }
+
+    fn text(d: &Docs, id: &str) -> String {
+        std::fs::read_to_string(d.rig.core.workspace.artifact(id).unwrap().stored_path).unwrap()
+    }
+
+    fn revision(d: &Docs, id: &str) -> u32 {
+        d.rig.core.workspace.artifact(id).unwrap().current_revision
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unchanged_fingerprint_makes_no_model_call() {
+        let d = docs().await;
+        *d.answer.lock().unwrap() = reply(&d);
+        for _ in 0..3 {
+            let checked = d.multi.check(SPACE, &inventory("fp1", Some("fp1")), &targets(&d)).await.unwrap();
+            assert_eq!(checked, DocCheck::Unchanged);
+        }
+        assert_eq!(d.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(revision(&d, &d.arch), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_changed_fingerprint_patches_both_targets_once() {
+        let d = docs().await;
+        *d.answer.lock().unwrap() = reply(&d);
+        let DocCheck::Proposed(set) = d.multi.check(SPACE, &inventory("fp2", Some("fp1")), &targets(&d)).await.unwrap() else {
+            panic!("expected patches");
+        };
+        assert_eq!(d.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(set.patches.len(), 2);
+        assert_eq!(revision(&d, &d.arch), 1, "checking writes nothing");
+        let reports = d.multi.apply(&set.patches);
+        assert!(reports.iter().all(|r| r.outcome == PatchOutcome::Applied { revision: 2 }), "{reports:?}");
+        assert_eq!(text(&d, &d.arch), "# Arch\n\nTwo queues.\n");
+        assert_eq!(text(&d, &d.sub), "# Sub\n\nTwo locks.\n");
+        // A retry of the same patches lands nothing new.
+        let again = d.multi.apply(&set.patches);
+        assert!(again.iter().all(|r| r.outcome == PatchOutcome::Applied { revision: 2 }));
+        assert_eq!(revision(&d, &d.arch), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stale_base_hash_is_rejected_without_clobbering_the_concurrent_edit() {
+        let d = docs().await;
+        *d.answer.lock().unwrap() = reply(&d);
+        let DocCheck::Proposed(set) = d.multi.check(SPACE, &inventory("fp2", None), &targets(&d)).await.unwrap() else {
+            panic!("expected patches");
+        };
+        // Someone edits the architecture doc after the model read it.
+        d.rig
+            .client
+            .call(methods::ARTIFACT_WRITE_CONTENT, json!({"artifactId": d.arch, "content": "# Arch\n\nOne queue, edited.\n", "baseRevision": 1}))
+            .await
+            .unwrap();
+        let reports = d.multi.apply(&set.patches);
+        assert!(matches!(reports[0].outcome, PatchOutcome::Stale(_)), "{reports:?}");
+        assert_eq!(text(&d, &d.arch), "# Arch\n\nOne queue, edited.\n", "the concurrent edit survives");
+        assert_eq!(revision(&d, &d.arch), 2, "the stale patch wrote no revision");
+        // The untouched document still takes its patch.
+        assert_eq!(reports[1].outcome, PatchOutcome::Applied { revision: 2 });
+        // A patch forged against the right revision but a wrong hash is also refused.
+        let forged = DocPatch { base_hash: "0".repeat(64), base_revision: 2, ..set.patches[0].clone() };
+        assert!(matches!(d.multi.apply(&[forged])[0].outcome, PatchOutcome::Stale(_)));
+        assert_eq!(text(&d, &d.arch), "# Arch\n\nOne queue, edited.\n");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_arch_and_subsystem_targets_in_the_shown_set_are_patchable() {
+        let d = docs().await;
+        let spec = vec![DocTarget { doc_id: d.arch.clone(), class: LivingDocClass::Spec }];
+        assert!(d.multi.check(SPACE, &inventory("fp2", None), &spec).await.is_err());
+        assert_eq!(d.calls.load(Ordering::SeqCst), 0);
+        *d.answer.lock().unwrap() = json!({"summary": "s", "evidence": ["e"], "patches": [{"docId": "other", "newContent": "x"}]}).to_string();
+        assert!(d.multi.check(SPACE, &inventory("fp2", None), &targets(&d)).await.is_err());
+        // No evidence, no patch.
+        *d.answer.lock().unwrap() = json!({"summary": "s", "evidence": [], "patches": [{"docId": d.arch, "newContent": "y"}]}).to_string();
+        assert!(d.multi.check(SPACE, &inventory("fp2", None), &targets(&d)).await.is_err());
+        // Nothing to change is a valid answer.
+        *d.answer.lock().unwrap() = json!({"summary": "", "evidence": [], "patches": []}).to_string();
+        let DocCheck::Proposed(set) = d.multi.check(SPACE, &inventory("fp2", None), &targets(&d)).await.unwrap() else { panic!() };
+        assert!(set.patches.is_empty());
+        let wrong_class = DocPatch { class: LivingDocClass::Spec, base_revision: 1, base_hash: String::new(), doc_id: d.arch.clone(), new_content: "z".into() };
+        assert!(matches!(d.multi.apply(&[wrong_class])[0].outcome, PatchOutcome::Failed(_)));
+        assert_eq!(revision(&d, &d.arch), 1);
+    }
+}

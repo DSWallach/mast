@@ -8,7 +8,7 @@ macro_rules! types { ($($name:ident { $($field:ident : $ty:ty),* $(,)? })*) => {
     pub struct $name { $(pub $field: $ty,)* }
 )*}; }
 types! {
- Plan { kind: String, title: String, summary: String, sheet: Option<Sheet>, scope: Option<Scope>, findings: Option<Vec<Finding>>, decisions: Option<Vec<Decision>>, tickets: Option<Vec<Ticket>>, contracts: Option<Vec<Contract>>, questions: Option<Vec<Question>>, blast_radius: Option<Vec<Blast>>, verification: Option<Vec<Verification>>, superseded: Option<Vec<Superseded>> }
+ Plan { kind: String, title: String, summary: String, sheet: Option<Sheet>, scope: Option<Scope>, findings: Option<Vec<Finding>>, decisions: Option<Vec<Decision>>, tickets: Option<Vec<Ticket>>, contracts: Option<Vec<Contract>>, questions: Option<Vec<Question>>, blast_radius: Option<Vec<Blast>>, verification: Option<Vec<Verification>>, superseded: Option<Vec<Superseded>>, requirements: Option<Vec<Requirement>> }
  Sheet { r#ref: String, rev: u64 }
  Scope { constraints: Vec<String>, r#in: Vec<String>, out: Vec<ScopeOut>, optional: Vec<ScopeOptional> }
  ScopeOut { item: String, lives_in: String }
@@ -16,7 +16,7 @@ types! {
  Citation { path: Option<String>, line: Option<u64>, url: Option<String> }
  Finding { id: String, claim: String, cite: Option<Citation>, status: String, section: Option<String> }
  Decision { id: String, title: String, text: String, rows: Vec<String>, origin: String }
- Ticket { id: String, title: String, goal: String, linear: Option<Linear>, behavior: Vec<Behavior>, acceptance: Vec<String>, out_of_scope: Vec<TicketOut>, contract: Option<TicketContract>, r#where: Vec<Location>, depends_on: Vec<Dependency>, external: Option<Vec<External>>, status: TicketStatus, size: Size }
+ Ticket { id: String, title: String, goal: String, linear: Option<Linear>, behavior: Vec<Behavior>, acceptance: Vec<String>, out_of_scope: Vec<TicketOut>, contract: Option<TicketContract>, r#where: Vec<Location>, depends_on: Vec<Dependency>, external: Option<Vec<External>>, status: TicketStatus, size: Size, context_packet: Option<ContextPacketSpec> }
  Linear { id: String, url: String }
  Behavior { text: String, row: Option<String>, rows: Option<Vec<String>>, questions: Option<Vec<String>> }
  TicketOut { text: String, lives_in: String }
@@ -31,7 +31,12 @@ types! {
  Blast { surface: String, kind: String, audience: String, change: String, gate: String }
  Verification { ticket: Option<String>, text: String }
  Superseded { item: String, reason: String, date: String }
+ Requirement { id: String, text: String, tickets: Vec<String>, acceptance_commands: Vec<String>, doc_requirements: Vec<String> }
+ ContextPacketSpec { tier: u8, estimated_tokens: u32 }
 }
+/// Worker context packet caps; mirror `PacketTier::packet_cap_tokens` in the engine.
+const TIER1_PACKET_CAP_TOKENS: u32 = 3_000;
+const TIER23_PACKET_CAP_TOKENS: u32 = 6_000;
 impl Plan {
     pub fn parse(source: &str) -> Result<Self, String> {
         let mut deserializer = serde_json::Deserializer::from_str(source);
@@ -186,6 +191,61 @@ impl Plan {
                 })
             {
                 return Err(format!("findings[{i}].cite: required"));
+            }
+        }
+        self.validate_traceability()
+    }
+    /// Spec traceability matrix. Opt-in: a plan without `requirements` is not
+    /// checked, so plans written before the matrix existed still validate.
+    /// With it, requirements are `REQ-1..N` in order and each maps to a
+    /// ticket, an acceptance command and a doc requirement, and every mapped
+    /// ticket declares a context packet that fits its tier's token cap.
+    fn validate_traceability(&self) -> Result<(), String> {
+        let Some(reqs) = self.requirements.as_deref() else {
+            return Ok(());
+        };
+        if reqs.is_empty() {
+            return Err("requirements: empty".into());
+        }
+        let tickets = self.tickets.as_deref().unwrap_or(&[]);
+        let nonempty = |v: &[String]| !v.is_empty() && v.iter().all(|s| !s.trim().is_empty());
+        for (i, r) in reqs.iter().enumerate() {
+            let path = format!("requirements[{i}]");
+            if r.id != format!("REQ-{}", i + 1) {
+                return Err(format!("{path}.id: expected REQ-{}", i + 1));
+            }
+            if r.text.trim().is_empty() {
+                return Err(format!("{path}.text: empty"));
+            }
+            if r.tickets.is_empty() {
+                return Err(format!("{path}.tickets: {} maps to no ticket", r.id));
+            }
+            if !nonempty(&r.acceptance_commands) {
+                return Err(format!("{path}.acceptanceCommands: {} needs a command", r.id));
+            }
+            if !nonempty(&r.doc_requirements) {
+                return Err(format!("{path}.docRequirements: {} needs a doc requirement", r.id));
+            }
+            for (j, id) in r.tickets.iter().enumerate() {
+                let t = tickets
+                    .iter()
+                    .find(|t| t.id == *id)
+                    .ok_or_else(|| format!("{path}.tickets[{j}]: unknown ticket {id}"))?;
+                let packet = t
+                    .context_packet
+                    .as_ref()
+                    .ok_or_else(|| format!("{path}.tickets[{j}]: {id} has no contextPacket"))?;
+                let cap = match packet.tier {
+                    1 => TIER1_PACKET_CAP_TOKENS,
+                    2 | 3 => TIER23_PACKET_CAP_TOKENS,
+                    _ => return Err(format!("{path}.tickets[{j}]: {id} contextPacket.tier must be 1, 2 or 3")),
+                };
+                if packet.estimated_tokens > cap {
+                    return Err(format!(
+                        "{path}.tickets[{j}]: {id} packet of {} tokens exceeds the Tier {} cap of {cap}",
+                        packet.estimated_tokens, packet.tier
+                    ));
+                }
             }
         }
         Ok(())
@@ -474,5 +534,65 @@ mod tests {
                 .unwrap_err()
                 .contains("decisions[0].rows[0]")
         );
+    }
+    fn with_matrix() -> serde_json::Value {
+        let mut v = fixture();
+        let n = v["tickets"].as_array().unwrap().len();
+        for i in 0..n {
+            v["tickets"][i]["contextPacket"] = serde_json::json!({"tier": 2, "estimatedTokens": 4000});
+        }
+        v["requirements"] = serde_json::json!([
+            {"id":"REQ-1","text":"first","tickets":["T1","T2"],"acceptanceCommands":["cargo test"],"docRequirements":["docs/a.md"]},
+            {"id":"REQ-2","text":"second","tickets":["T3"],"acceptanceCommands":["cargo clippy"],"docRequirements":["docs/b.md"]}
+        ]);
+        v
+    }
+    #[test]
+    fn plans_without_requirements_still_validate() {
+        assert!(fixture().get("requirements").is_none());
+        parse(&fixture()).unwrap();
+    }
+    #[test]
+    fn a_fully_mapped_matrix_validates() {
+        parse(&with_matrix()).unwrap();
+    }
+    #[test]
+    fn matrix_rejects_unmapped_or_undocumented_requirements() {
+        let cases: [(&str, serde_json::Value, &str); 8] = [
+            ("tickets", serde_json::json!([]), "requirements[1].tickets"),
+            ("tickets", serde_json::json!(["T99"]), "unknown ticket"),
+            ("acceptanceCommands", serde_json::json!([]), "acceptanceCommands"),
+            ("acceptanceCommands", serde_json::json!(["  "]), "acceptanceCommands"),
+            ("docRequirements", serde_json::json!([]), "docRequirements"),
+            ("docRequirements", serde_json::json!([""]), "docRequirements"),
+            ("id", serde_json::json!("REQ-3"), "expected REQ-2"),
+            ("text", serde_json::json!(""), "requirements[1].text"),
+        ];
+        for (field, value, needle) in cases {
+            let mut v = with_matrix();
+            v["requirements"][1][field] = value;
+            let error = parse(&v).unwrap_err();
+            assert!(error.contains(needle), "{field}: {error}");
+        }
+        let mut v = with_matrix();
+        v["requirements"] = serde_json::json!([]);
+        assert!(parse(&v).unwrap_err().contains("requirements: empty"));
+    }
+    #[test]
+    fn matrix_requires_a_tier_fitting_context_packet() {
+        let mut v = with_matrix();
+        v["tickets"][2]["contextPacket"] = serde_json::Value::Null;
+        assert!(parse(&v).unwrap_err().contains("has no contextPacket"));
+        let mut v = with_matrix();
+        v["tickets"][2]["contextPacket"] = serde_json::json!({"tier": 1, "estimatedTokens": 3001});
+        assert!(parse(&v).unwrap_err().contains("exceeds the Tier 1 cap"));
+        let mut v = with_matrix();
+        v["tickets"][2]["contextPacket"] = serde_json::json!({"tier": 3, "estimatedTokens": 6001});
+        assert!(parse(&v).unwrap_err().contains("exceeds the Tier 3 cap"));
+        let mut v = with_matrix();
+        v["tickets"][2]["contextPacket"] = serde_json::json!({"tier": 1, "estimatedTokens": 3000});
+        parse(&v).unwrap();
+        v["tickets"][2]["contextPacket"] = serde_json::json!({"tier": 4, "estimatedTokens": 1});
+        assert!(parse(&v).unwrap_err().contains("tier must be"));
     }
 }
