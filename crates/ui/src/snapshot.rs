@@ -887,6 +887,16 @@ pub fn preview_chat_outline(state: &mut crate::state::AppState) {
 }
 
 pub fn outline_fixture(data_dir: PathBuf, cx: &mut App) -> Entity<impl Render + use<>> {
+    outline_fixture_with(data_dir, false, cx)
+}
+
+/// The Work Outline fixture with the project's Swarm section open: two Leads,
+/// Living Docs freshness, provider quota and a REQ matrix.
+pub fn swarm_fixture(data_dir: PathBuf, cx: &mut App) -> Entity<impl Render + use<>> {
+    outline_fixture_with(data_dir, true, cx)
+}
+
+fn outline_fixture_with(data_dir: PathBuf, swarm: bool, cx: &mut App) -> Entity<impl Render + use<>> {
     use crate::work_outline::{
         model::{OutlineChat, OutlineSpace},
         outline_view::{OutlineInputs, OutlineView},
@@ -963,7 +973,8 @@ pub fn outline_fixture(data_dir: PathBuf, cx: &mut App) -> Entity<impl Render + 
                 || std::env::var_os("MAST_PREVIEW_APPROVAL_LEDGER").is_some()
             {
                 ""
-            } else if std::env::var("MAST_PREVIEW_QUEUE").as_deref() == Ok("project")
+            } else if swarm
+                || std::env::var("MAST_PREVIEW_QUEUE").as_deref() == Ok("project")
                 || std::env::var_os("MAST_PREVIEW_RESYNC").is_some()
             {
                 fixture_ids::LAUNCH
@@ -975,8 +986,15 @@ pub fn outline_fixture(data_dir: PathBuf, cx: &mut App) -> Entity<impl Render + 
         )
     });
     details.update(cx, |details, cx| {
+        if swarm {
+            details.set_preview_swarm(cx);
+        }
         details.set_data(
-            Some(Arc::new(outline_with_requests("s1"))),
+            Some(Arc::new(if swarm {
+                crate::work_outline::details_panel::swarm_preview_snapshot(outline_with_requests("s1"))
+            } else {
+                outline_with_requests("s1")
+            })),
             Arc::new(chats),
         );
         // `MAST_PREVIEW_RESYNC=1` shows a project with a re-sync awaiting review.

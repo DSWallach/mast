@@ -362,3 +362,74 @@ impl WorkItemDetails {
 #[cfg(test)]
 #[path = "details_swarm_tests.rs"]
 mod tests;
+
+/// Preview fixture data: `launch` becomes a project whose API and UI items
+/// each have a Lead.
+#[cfg(feature = "snapshot")]
+pub(crate) fn preview_snapshot(mut snapshot: WorkOutlineSnapshot) -> WorkOutlineSnapshot {
+    use crate::work_outline::store::fixture_ids::{API, LAUNCH, UI};
+    if let Some(item) = snapshot.items.iter_mut().find(|item| item.id == LAUNCH) {
+        item.is_project = true;
+    }
+    let lead = |scope: &str, chat: &str| mast_proto::StandingRole {
+        id: mast_proto::standing_role_id(StandingRoleKind::Lead, scope),
+        role: StandingRoleKind::Lead,
+        scope_item_id: scope.into(),
+        current_chat_id: Some(chat.into()),
+        chain: vec![chat.into()],
+        fallback_chain: Vec::new(),
+        state: StandingRoleState::Idle,
+        worker_model: None,
+        read_only: None,
+    };
+    snapshot.standing_roles = vec![lead(API, "lead-api"), lead(UI, "lead-ui")];
+    snapshot
+}
+
+#[cfg(feature = "snapshot")]
+impl WorkItemDetails {
+    /// Open the Swarm section with fixed data, so the preview needs no engine.
+    pub(crate) fn set_preview_swarm(&mut self, cx: &mut Context<Self>) {
+        use mast_engine::quota_probes::ProviderHeadroom;
+        use mast_proto::{ScopedUsageWindow, UsageWindowScope};
+        let window = |label: &str, used| ScopedUsageWindow {
+            label: label.into(),
+            used_fraction: used,
+            resets_at: None,
+            scope: UsageWindowScope::AccountWide,
+            credit_budget_fraction: None,
+        };
+        let doc = |id: &str, status| LivingDocRow { doc_id: id.into(), drift_status: status, ..LivingDocRow::default() };
+        self.swarm = SwarmState {
+            open: true,
+            digests: vec![LeadDigest {
+                lead_item_id: crate::work_outline::store::fixture_ids::UI.into(),
+                status: LeadDigestStatus::Blocked,
+                summary: "Waiting on the preview theme tokens".into(),
+                blockers: vec!["theme tokens".into()],
+                ..LeadDigest::default()
+            }],
+            docs: vec![
+                doc("repo:docs/guide/work-outline.md", DocDriftStatus::OwedUpdate),
+                doc("repo:ARCHITECTURE.md", DocDriftStatus::Fresh),
+                doc("repo:docs/mcp.md", DocDriftStatus::DriftDetected),
+                doc("repo:README.md", DocDriftStatus::Fresh),
+            ],
+            headroom: Some(QuotaHeadroom {
+                providers: vec![
+                    ProviderHeadroom { harness: "claude-code".into(), windows: vec![window("5h", 0.41), window("Week", 0.63)], ..Default::default() },
+                    ProviderHeadroom { harness: "codex".into(), windows: vec![window("Week", 0.78)], ..Default::default() },
+                    ProviderHeadroom { harness: "antigravity".into(), estimated: Some(0.22), ..Default::default() },
+                ],
+            }),
+            headroom_loading: false,
+            tokens: vec![("claude-code".into(), 4_820_000), ("codex".into(), 1_310_000)],
+            matrix: Some(vec![
+                MatrixRow { req_id: "REQ-1".into(), verified: true, evidence: "swarm_tests::leads".into() },
+                MatrixRow { req_id: "REQ-2".into(), verified: true, evidence: "swarm_tests::docs".into() },
+                MatrixRow { req_id: "REQ-3".into(), verified: false, evidence: String::new() },
+            ]),
+        };
+        cx.notify();
+    }
+}
