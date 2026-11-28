@@ -35,9 +35,15 @@ impl Transcript {
         if !crate::markdown::selection::is_dragging() {
             // A press in a gap, padding or beside a short line may anchor at
             // the nearest text once the pointer travels; a click does nothing.
+            // Until then the viewport is untouched, so a stream commit can
+            // virtualize that text first and the drag then anchors on whatever
+            // is nearest the press point.
             self.selection_press_origin = Some(event.position);
             return;
         }
+        // Text claimed this press. A control that stops propagation never
+        // delivers its mouse-up here, so drop any origin it left behind.
+        self.selection_press_origin = None;
         self.selection_drag_position = Some(event.position);
         self.release_viewport_for_selection();
         cx.notify();
