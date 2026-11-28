@@ -5325,7 +5325,7 @@ impl DocHost {
         // Validated above; skip the chokepoint's second validation. A warm
         // NextTurn uses the same mailbox as an explicit queued steer.
         self.stamp_dispatch_source(chat_id, &request).await;
-        sessions.dispatch_with_queue(chat_id, harness, request, queued, &dispatch_guard).await?;
+        sessions.dispatch_with_queue(chat_id, harness, request, queued, dispatch_guard).await?;
         let turns = self.inner.event_turns.clone();
         let handle = handle.clone();
         let _ = tokio::task::spawn_blocking(move || turns.mark_delivered(&handle, &message_id)).await;

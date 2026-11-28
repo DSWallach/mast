@@ -1285,19 +1285,22 @@ impl SessionsEngine {
     /// Dispatch a queued row under a dispatch lock the caller already holds,
     /// so a decision made under that lock (an Interrupt send's "is a turn in
     /// flight?") cannot be overtaken by a revival or another dispatch before
-    /// the dispatch itself runs.
+    /// the dispatch itself runs. The lock is released as soon as the dispatch
+    /// returns, as it was when this took the lock itself.
     pub(crate) async fn dispatch_with_queue(
         &self,
         chat_id: &str,
         harness_id: HarnessId,
         request: RunRequest,
         queued: QueuedSteer,
-        _guard: &tokio::sync::OwnedMutexGuard<()>,
+        guard: tokio::sync::OwnedMutexGuard<()>,
     ) -> Result<String, EngineError> {
         let run = self.dispatch_locked(
             chat_id, harness_id, request, Some(queued.item.id.clone()),
             false, None, false, Some(queued), None,
-        ).await?;
+        ).await;
+        drop(guard);
+        let run = run?;
         self.inner.agent_tokens.manager_status().test_hook("queued_dispatch_return", chat_id);
         Ok(run)
     }
