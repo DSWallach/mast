@@ -64,6 +64,17 @@ An item can carry instructions. A chat started in it gets, in order, the Space's
 
 Press `⌘↩` on an item (or click **Start Chat**). The dialog has the prompt, the agent, model, reasoning and approval pickers, and where the chat runs (the Space folder, an existing checkout, or a new worktree). Nothing starts until you click **Start Chat**.
 
+## Swarm
+
+A project's Details has a **Swarm** section, collapsed until you open it. It shows:
+
+- **Active Leads**: each running Lead, the item it leads, and whether it is in progress, blocked, done or handing off, with its latest digest line.
+- **Living Docs**: how many docs are fresh, owed an update, drifted or waiting for review, and which ones need attention.
+- **Quota and token burn**: each provider's fullest usage window, from the quota broker.
+- **Verification matrix**: how many REQ rows are verified, once the project has a spec traceability matrix.
+
+Opening it asks the engine for quota once. The Overview list never reads any of this.
+
 ## Required Actions
 
 Agents ask for decisions on their item. Open **Required actions** in the outline toolbar to see all of them, oldest first.

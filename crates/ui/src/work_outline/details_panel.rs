@@ -61,6 +61,9 @@ mod pr_sync_section;
 #[path = "details_friction.rs"]
 mod friction_section;
 
+#[path = "details_swarm.rs"]
+mod swarm_section;
+
 #[path = "details_role_models.rs"]
 mod role_models_section;
 
@@ -453,6 +456,8 @@ pub(crate) struct WorkItemDetails {
     /// Project templates (`details_templates.rs`).
     pub(crate) templates: templates_section::TemplatesDetailsState,
     friction: friction_section::FrictionDetailsState,
+    /// The collapsed Swarm section of a project item (W5-T4).
+    pub(crate) swarm: swarm_section::SwarmState,
     /// Space default models for the Manager and worker roles (`details_role_models.rs`).
     role_models: role_models_section::RoleModelsState,
     /// Container templates: the rules editor (`details_container_template.rs`).
@@ -726,6 +731,7 @@ impl WorkItemDetails {
             resync_busy: false,
             templates: Default::default(),
             friction: Default::default(),
+            swarm: Default::default(),
             role_models: Default::default(),
             container_template: Default::default(),
             template_name_input,
@@ -2364,6 +2370,7 @@ impl Render for WorkItemDetails {
 
         // Project (templates): the project flag and its worker destination.
         let project_section = self.render_project_section(&item, &snapshot, &theme, cx);
+        let swarm_section = self.render_swarm_section(&snapshot, &theme, cx);
         let queue_section = self.render_queue_section(&item, &snapshot, &theme, cx);
         let resync_section = if item.is_project { self.render_resync(&theme, cx) } else { None };
 
@@ -2448,6 +2455,7 @@ impl Render for WorkItemDetails {
                 .when_some(children_section, |el, section| el.child(section))
                 .child(refs_section)
                 .child(project_section)
+                .when_some(swarm_section, |el, section| el.child(section))
                 .when_some(queue_section, |el, section| el.child(section))
                 .child(container_template_section)
                 .children(linear_hint)
