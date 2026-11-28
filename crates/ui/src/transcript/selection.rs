@@ -12,6 +12,9 @@ impl Transcript {
             return;
         }
         self.selection_drag_position = Some(event.position);
+        if std::mem::take(&mut self.selection_press_deferred) {
+            self.release_viewport_for_selection();
+        }
         if render::update_drag_at(event.position) {
             cx.notify();
         }
@@ -28,14 +31,21 @@ impl Transcript {
         // immediately: a stream commit can otherwise virtualize the anchor
         // before the first mouse move. Keep the user bubble's long-press timer.
         if !crate::markdown::selection::is_dragging() {
+            // A press in a gap, padding or beside a short line anchors at the
+            // nearest text; the viewport stays put until the pointer moves.
+            self.selection_press_deferred = render::begin_drag_near(event.position);
             return;
         }
         self.selection_drag_position = Some(event.position);
+        self.release_viewport_for_selection();
+        cx.notify();
+    }
+
+    fn release_viewport_for_selection(&mut self) {
         self.discard_pending_viewport();
         self.user_collapse_scroll = None;
         self.stop_automatic_scrolling();
         self.materialize_scroll_anchor();
-        cx.notify();
     }
 
     pub(super) fn on_selection_mouse_up(
@@ -45,6 +55,7 @@ impl Transcript {
         cx: &mut Context<Self>,
     ) {
         let was_selecting = self.selection_drag_position.is_some();
+        self.selection_press_deferred = false;
         self.stop_selection_scroll();
         if let Some(_text) = crate::markdown::selection::end_active_drag() {
             // X11 middle-click paste parity, including the case where the

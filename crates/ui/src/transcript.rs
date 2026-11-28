@@ -1463,6 +1463,10 @@ pub struct Transcript {
     scroll_anim: Option<Task<()>>,
     /// Last pointer sample while markdown selection owns a left-button drag.
     selection_drag_position: Option<Point<Pixels>>,
+    /// A drag anchored from a press that missed every text element. The
+    /// viewport is released on its first move, so a click on a row action
+    /// there leaves following and scrolling alone.
+    selection_press_deferred: bool,
     /// One-shot timer rescheduled only while the pointer remains in an edge
     /// zone. Dropping it on mouse-up stops all selection scroll work.
     selection_scroll_task: Option<Task<()>>,
@@ -1758,6 +1762,7 @@ impl Transcript {
             spring_scheduled: false,
             scroll_anim: None,
             selection_drag_position: None,
+            selection_press_deferred: false,
             selection_scroll_task: None,
             rail_enabled,
             bottom_clearance: 0.0,
