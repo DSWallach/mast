@@ -64,6 +64,9 @@ mod friction_section;
 #[path = "details_role_models.rs"]
 mod role_models_section;
 
+#[path = "details_manager.rs"]
+mod manager_section;
+
 #[path = "details_templates.rs"]
 pub(crate) mod templates_section;
 
@@ -453,6 +456,8 @@ pub(crate) struct WorkItemDetails {
     /// Project templates (`details_templates.rs`).
     pub(crate) templates: templates_section::TemplatesDetailsState,
     friction: friction_section::FrictionDetailsState,
+    /// The project's Manager section (`details_manager.rs`).
+    manager: manager_section::ManagerState,
     /// Space default models for the Manager and worker roles (`details_role_models.rs`).
     role_models: role_models_section::RoleModelsState,
     /// Container templates: the rules editor (`details_container_template.rs`).
@@ -726,6 +731,7 @@ impl WorkItemDetails {
             resync_busy: false,
             templates: Default::default(),
             friction: Default::default(),
+            manager: Default::default(),
             role_models: Default::default(),
             container_template: Default::default(),
             template_name_input,
@@ -1427,10 +1433,7 @@ impl WorkItemDetails {
         for element in self.render_template_review(item, theme, cx) {
             section = section.child(element);
         }
-        section = section.child(crate::components::outline_secondary_text(
-            "Manager settings (runs read-only, worker model, fallback chain, hand-off log) are in the Settings tab of the Manager's chat: open it from the + menu.".into(),
-            theme,
-        ));
+        section = section.child(self.render_manager_section(snapshot, theme, cx));
         let current = item.worker_destination_id.clone();
         let mut buttons = div().flex().flex_wrap().gap(px(4.0));
         for (ix, child_id) in item.child_ids.iter().take(12).enumerate() {

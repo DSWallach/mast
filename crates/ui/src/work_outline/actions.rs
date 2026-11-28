@@ -697,6 +697,25 @@ impl WorkOutlineActions {
         }
     }
 
+    /// `AdoptManagerChat`: put an existing chat into a project's vacant
+    /// Manager slot. The host replays a retry of the same chat.
+    pub(crate) fn adopt_manager_chat(
+        &self,
+        params: mast_proto::AdoptManagerChatParams,
+    ) -> Task<Result<mast_proto::AdoptManagerChatReply, WorkOutlineError>> {
+        match serde_json::to_value(&params) {
+            Ok(value) => self.call(
+                methods::ADOPT_MANAGER_CHAT,
+                value,
+                decode_json::<mast_proto::AdoptManagerChatReply>,
+            ),
+            Err(error) => Task::ready(Err(WorkOutlineError::new(
+                WorkOutlineErrorCode::Invalid,
+                error.to_string(),
+            ))),
+        }
+    }
+
     /// `ContinueChatForWorkItem`: queue the next Turn of an existing Chat
     /// with ids derived from `operationId` (message `derive_id(op,
     /// "message")`, command `derive_id(op, "command")`). The host pins the
