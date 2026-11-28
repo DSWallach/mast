@@ -157,7 +157,8 @@ impl GroupChild {
         let group = inner.id().map(|pid| pid as i32).filter(|pid| {
             // Only a group this child leads is ours to signal; never our own.
             // SAFETY: getpgid only inspects a live, unreaped child.
-            unsafe { libc::getpgid(*pid) } == *pid
+            let pgid = unsafe { libc::getpgid(*pid) };
+            pgid == *pid
         });
         Self { inner, group: group.map(|pid| -pid) }
     }
