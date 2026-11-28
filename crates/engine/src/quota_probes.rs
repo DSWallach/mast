@@ -355,6 +355,7 @@ impl QuotaService {
                     return;
                 };
                 let service = Self(inner);
+                let activity = activity.clone();
                 let _ = tokio::task::spawn_blocking(move || {
                     let active = activity() || service.dispatched_recently();
                     // Going idle -> active makes every provider due at once.
