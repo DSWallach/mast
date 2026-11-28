@@ -203,7 +203,7 @@ fn manager_slot_flow_adopts_a_chat_shows_its_settings_and_hands_it_off(cx: &mut 
     let details = open_details(&overview, vcx, HOUSEKEEPING);
     let chats = vec![crate::work_outline::model::tests::chat("c1", Some("s1"))];
     let set = |vcx: &mut gpui::VisualTestContext, snapshot: &WorkOutlineSnapshot, chats: &[crate::work_outline::model::OutlineChat]| {
-        let (snapshot, chats) = (Arc::new(snapshot.clone()), Arc::new(chats.to_vec()));
+        let (snapshot, chats) = (std::sync::Arc::new(snapshot.clone()), std::sync::Arc::new(chats.to_vec()));
         details.update(vcx, |details, _| details.set_data(Some(snapshot), chats));
         draw(vcx);
     };
