@@ -782,7 +782,7 @@ mod tests {
             .unwrap();
         for provider in ["claude", "codex"] {
             let seen = &status.payload["providers"][provider];
-            assert_eq!(seen["signIn"], false, "{seen}");
+            assert!(seen["signIn"].is_null(), "{seen}");
             assert!(seen["used"].is_null(), "{seen}");
         }
     }
@@ -876,7 +876,7 @@ mod tests {
         let LaunchQuota::Refuse(why) = verdict else {
             panic!("{verdict:?}")
         };
-        assert!(why.contains("claude-code") && why.contains("95%") && why.contains("90%"), "{why}");
+        assert!(why.contains("claude is") && why.contains("95%") && why.contains("90%"), "{why}");
         let ok = launch_decision(&broker, ProviderQuotaPolicy::PinnedFreeze, Provider::Codex);
         assert_eq!(ok, LaunchQuota::Proceed);
     }
