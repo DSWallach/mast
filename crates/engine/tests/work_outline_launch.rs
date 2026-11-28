@@ -6992,26 +6992,43 @@ async fn model_fit_captures_a_completion_rpc_once_without_scoring_its_evidence()
     let chats = rig.core.workspace.read_chats().unwrap();
     rig.core.orchestrator_wakes.ingest_chats(&chats).await;
 
-    for text in ["First delivery.", "Retried after a lost reply."] {
+    for (text, sha) in [("Invalid completion.", "broken"), ("First delivery.", "ABCDEF1")] {
         rig.client.call(methods::REPORT_TO_PARENT, json!({
             "chatId": worker,
             "text": text,
-            "completion": { "testedSha": "abcdef1", "evidence": "Tests passed." }
+            "completion": { "testedSha": sha, "evidence": "Tests passed." }
         })).await.unwrap();
     }
 
+    let Rig { _tmp, core, mock, client, root, .. } = rig;
+    drop(client);
+    core.shutdown().await;
+    drop(core);
+
+    let registry = HarnessRegistry::new();
+    registry.register(Arc::new(mock));
+    let restarted = EngineCore::assemble(&root.join("data"), Arc::new(registry), HarnessId::Mock, None).unwrap();
+    let chats = restarted.workspace.read_chats().unwrap();
+    restarted.orchestrator_wakes.ingest_chats(&chats).await;
+    let client = mast_rpc::memory_client(restarted.rpc_service());
+    client.call(methods::REPORT_TO_PARENT, json!({
+        "chatId": worker,
+        "text": "Retried after a lost reply.",
+        "completion": { "testedSha": "abcdef1", "evidence": "Tests passed." }
+    })).await.unwrap();
+
     let org = std::env::var("MAST_ORG_ID").unwrap_or_else(|_| "dev-org".into());
     let user = std::env::var("MAST_USER_ID").unwrap_or_else(|_| "dev-user".into());
-    let profile = mast_engine::EngineProfile::development(&rig.root.join("data"), &org, &user);
+    let profile = mast_engine::EngineProfile::development(&root.join("data"), &org, &user);
     let db = rusqlite::Connection::open(profile.store_root().join("model-fit.sqlite3")).unwrap();
     let stored: (u32, String, Option<String>) = db.query_row(
-        "SELECT COUNT(*), tested_sha, outcome FROM run_records WHERE chat_id=?1",
+        "SELECT COUNT(*), tested_sha, outcome FROM model_fit_runs WHERE chat_id=?1",
         [&worker],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     ).unwrap();
     assert_eq!(stored, (1, "abcdef1".into(), None));
     assert_eq!(db.query_row("SELECT COUNT(*) FROM model_outcomes", [], |row| row.get::<_, u32>(0)).unwrap(), 0);
-    rig.core.shutdown().await;
+    restarted.shutdown().await;
 }
 
 // ---------------------------------------------------------------------------

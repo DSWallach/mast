@@ -97,18 +97,22 @@ fn run_records_upgrade_v1_and_keep_its_outcomes_and_floors() {
     drop(old);
     let db = rusqlite::Connection::open(root.path().join("model-fit.sqlite3")).unwrap();
     // Restore the v1 schema while keeping the fixture's real v1-format rows.
-    db.execute_batch("DROP TABLE run_records; PRAGMA user_version=1;")
+    db.execute_batch("DROP VIEW model_fit_runs; DROP TABLE run_usage_snapshots; DROP TABLE run_observations; DROP TABLE run_records; PRAGMA user_version=1;")
         .unwrap();
     let upgraded = ModelFitLedger::open(root.path()).unwrap();
     assert_eq!(upgraded.outcome_count().unwrap(), 4);
     assert_eq!(upgraded.floor(&class()).unwrap(), previous_floor);
+    let report = run("worker", AttemptEnd::Reported("abcdef0".into()));
+    assert!(upgraded.record_run(&report).unwrap());
+    assert_eq!(upgraded.outcome_count().unwrap(), 4);
+    drop(upgraded);
+    let reopened = ModelFitLedger::open(root.path()).unwrap();
+    assert!(!reopened.record_run(&report).unwrap());
     assert!(
-        upgraded
+        reopened
             .record_run(&run("worker", AttemptEnd::VerifiedGate(PASS)))
             .unwrap()
     );
-    drop(upgraded);
-    let reopened = ModelFitLedger::open(root.path()).unwrap();
     assert!(
         !reopened
             .record_run(&run("worker", AttemptEnd::VerifiedGate(FAILED)))
@@ -153,17 +157,21 @@ fn quota_fallback_links_to_a_pinned_successor_without_teaching_the_router() {
         kind: RunLinkKind::CreditFallback,
         successor_chat_id: "successor".into(),
     });
-    assert!(ledger.record_run(&first).unwrap());
+    let report = run("first", AttemptEnd::Reported("abcdef0".into()));
+    assert!(ledger.record_run(&report).unwrap());
     let mut successor = run("successor", AttemptEnd::VerifiedGate(PASS));
     successor.experiment_pinned = true;
     assert!(ledger.record_run(&successor).unwrap());
+    // The child can report as soon as the successor has been launched.
+    assert!(ledger.record_run(&first).unwrap());
+    assert!(!ledger.record_run(&first).unwrap());
     assert_eq!(ledger.outcome_count().unwrap(), 0);
 
     let db = rusqlite::Connection::open(root.path().join("model-fit.sqlite3")).unwrap();
     let link: (String, String, String) = db
         .query_row(
             "SELECT first.link_kind, first.attribution, child.predecessor_record_id
-         FROM run_records first JOIN run_records child ON child.chat_id=first.successor_chat_id",
+         FROM model_fit_runs first JOIN model_fit_runs child ON child.chat_id=first.successor_chat_id",
             [],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
