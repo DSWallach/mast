@@ -118,6 +118,9 @@ pub mod workspace_content_search;
 pub mod workspace_files;
 pub mod workspace_host;
 
+#[cfg(test)]
+mod send_now_revival_race_tests;
+
 pub use agent_accounts::{AgentAccounts, AgentAccountsConfig, PromotableSlot};
 pub use auth::{Auth, AuthConfig, AuthState, AuthUser, OrgMembership};
 pub use change_requests::{ChangeRequestCacheKey, CheckoutChangeRequests};

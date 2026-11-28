@@ -5310,6 +5310,11 @@ impl DocHost {
         sessions.preflight_resume(chat_id, &request)?;
         // Same reading of "busy" as the drain: a turn parked on a question is
         // still a turn, and it has to be stopped before this one starts.
+        // The dispatch lock is held from this check through the dispatch: a
+        // revival dispatches through the same lock, so it can no longer slip
+        // in between "no turn in flight" and our dispatch, where the explicit
+        // send would be steered into the revived run instead of replacing it.
+        let dispatch_guard = sessions.lock_dispatch(chat_id).await;
         if send == QueueSend::Interrupt && sessions.turn_in_flight(chat_id) {
             sessions.interrupt(chat_id).await?;
         }
@@ -5320,7 +5325,7 @@ impl DocHost {
         // Validated above; skip the chokepoint's second validation. A warm
         // NextTurn uses the same mailbox as an explicit queued steer.
         self.stamp_dispatch_source(chat_id, &request).await;
-        sessions.dispatch_with_queue(chat_id, harness, request, queued).await?;
+        sessions.dispatch_with_queue(chat_id, harness, request, queued, &dispatch_guard).await?;
         let turns = self.inner.event_turns.clone();
         let handle = handle.clone();
         let _ = tokio::task::spawn_blocking(move || turns.mark_delivered(&handle, &message_id)).await;
