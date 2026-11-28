@@ -68,7 +68,7 @@ pub(super) const SCHEMA: &str = "
     );
     CREATE VIEW IF NOT EXISTS model_fit_runs AS
         SELECT run.record_id,run.kind,run.work_item_id,run.chat_id,run.parent_chat_id,
-            run.at_start,run.at_end,run.task_class,run.harness,run.model,run.version,
+            run.at_start,run.at_end AS first_observed_at,run.task_class,run.harness,run.model,run.version,
             run.effort,run.context_window_tokens,run.tier,run.experiment_pinned,
             COALESCE(usage.input,run.input) AS input,
             COALESCE(usage.output,run.output) AS output,
@@ -77,13 +77,13 @@ pub(super) const SCHEMA: &str = "
             COALESCE(usage.reasoning,run.reasoning) AS reasoning,
             COALESCE(usage.turns,run.turns) AS turns,
             COALESCE(usage.tool_calls,run.tool_calls) AS tool_calls,
-            run.est_cost_micros,run.quota_used_pct_start,run.quota_used_pct_end,run.wall_ms,
+            run.est_cost_micros,run.quota_used_pct_start,run.quota_used_pct_end,run.wall_ms AS wall_ms_to_first_observation,
             run.reviewed_sha,run.reviewer_harness,run.reviewer_model,run.reviewer_effort,
             run.cross_family,run.implementer_record_id,run.approved,run.findings_high,
             run.findings_medium,run.findings_low,run.findings_other,
             (SELECT report.tested_sha FROM run_observations report
              WHERE report.record_id=run.record_id AND report.kind='report'
-             ORDER BY report.at DESC, report.rowid DESC LIMIT 1) AS tested_sha,
+             ORDER BY report.rowid DESC LIMIT 1) AS tested_sha,
             COALESCE(gate.outcome, interrupted.outcome) AS outcome,
             COALESCE(gate.attribution, interrupted.attribution) AS attribution,
             interrupted.successor_chat_id, interrupted.link_kind,
@@ -165,7 +165,8 @@ impl AttemptEnd {
 }
 
 /// One task attempt. Its identity belongs to the attempt and survives retries
-/// of the event that reported it.
+/// of the event that reported it. Its usage window and timing describe the
+/// first recorded observation, while later distinct events append separately.
 #[derive(Debug, Clone)]
 pub struct RunRecord {
     pub record_id: String,

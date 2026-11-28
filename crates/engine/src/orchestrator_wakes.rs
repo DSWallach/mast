@@ -1015,6 +1015,15 @@ impl OrchestratorWakes {
         }
     }
 
+    async fn recover_model_fit_usage(&self) {
+        let pending: Vec<_> = lock(&self.inner.pending_model_fit_usage).iter().cloned().collect();
+        for chat_id in pending {
+            if !self.inner.sessions.turn_in_flight(&chat_id) {
+                self.settle_model_fit_usage(&chat_id).await;
+            }
+        }
+    }
+
     async fn settle_model_fit_usage(&self, chat_id: &str) {
         let (Some(ledger), Some(usage)) = (self.inner.model_fit.get().cloned(), self.inner.sessions.token_usage()) else {
             return;
@@ -1138,6 +1147,8 @@ impl OrchestratorWakes {
         let this = self.clone();
         tokio::spawn(async move {
             let mut rx = this.inner.sessions.watch_sessions();
+            // An already-finished chat may have no live session on restart.
+            this.recover_model_fit_usage().await;
             loop {
                 let sessions = rx.borrow_and_update().clone();
                 this.ingest_sessions(&sessions).await;
