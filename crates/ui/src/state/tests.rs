@@ -1656,6 +1656,55 @@ fn status_light_summarizes_chats_sessions_and_loaded_requests() {
     assert_eq!(summarize_state(&state, now).light, AppLight::Error);
 }
 
+#[test]
+fn a_chain_of_hand_offs_supersedes_a_chat_while_any_later_link_is_live() {
+    use mast_proto::view::superseded_chat_ids;
+    let mut chats = vec![chat("a", 0, None), chat("b", 1, None), chat("c", 2, None), chat("loop", 3, None)];
+    chats[1].hand_off_from = Some("a".into());
+    chats[2].hand_off_from = Some("b".into());
+    // A lineage that points back at itself terminates and supersedes nothing live.
+    chats[3].hand_off_from = Some("loop".into());
+    let ids = |chats: &[Chat]| {
+        let mut ids: Vec<String> = superseded_chat_ids(chats).into_iter().map(str::to_owned).collect();
+        ids.sort();
+        ids
+    };
+    assert_eq!(ids(&chats), vec!["a", "b", "loop"]);
+    // The middle link archived: a is still carried on by c.
+    chats[1].archived = true;
+    assert_eq!(ids(&chats), vec!["a", "b", "loop"]);
+    // The live end archived too: nothing is carried on any more.
+    chats[2].archived = true;
+    assert_eq!(ids(&chats), vec!["loop"]);
+}
+
+#[test]
+fn attention_chats_quiet_a_superseded_errored_chat_but_not_a_live_one() {
+    use crate::state::Indicator;
+    let now = Utc::now();
+    let mut state = AppState::new();
+    state.chats = vec![chat("stalled", 0, None), chat("next", 1, None), chat("other", 2, None)];
+    state.chats[1].hand_off_from = Some("stalled".into());
+    state.sessions = vec![
+        session("stalled", SessionStatus::Errored, 1, now),
+        session("next", SessionStatus::Working, 1, now),
+        session("other", SessionStatus::Errored, 1, now),
+    ];
+    let indicators: Vec<(String, Indicator)> = state
+        .attention_chats(now)
+        .into_iter()
+        .map(|(chat, indicator)| (chat.id.clone(), indicator))
+        .collect();
+    assert_eq!(
+        indicators,
+        vec![
+            ("stalled".to_owned(), Indicator::None),
+            ("next".to_owned(), Indicator::Working),
+            ("other".to_owned(), Indicator::Errored),
+        ]
+    );
+}
+
 /// Answer every request the client has sent: `WatchWorkOutline` gets the
 /// scripted reply for its Space. Returns the Spaces asked for.
 fn answer_outline_watches(

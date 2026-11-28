@@ -282,6 +282,12 @@ fn successor_prefix(chat: &str) -> String {
     format!("{LEDGER_KEY_PREFIX}credit-fallback-succ:{chat}:")
 }
 
+/// The credit-fallback successor of `chat`, if it has one.
+pub(crate) fn successor_of(workspace: &WorkspaceHost, chat: &str) -> Option<String> {
+    let prefix = successor_prefix(chat);
+    workspace.ledger_find_prefix(&prefix).ok().flatten()?.strip_prefix(&prefix).map(str::to_owned)
+}
+
 /// Whether `chat` was already continued by a credit-fallback successor.
 pub(crate) fn has_successor(workspace: &WorkspaceHost, chat: &str) -> bool {
     workspace.ledger_find_prefix(&successor_prefix(chat)).ok().flatten().is_some()
@@ -335,7 +341,7 @@ pub(crate) fn report_stuck(workspace: &WorkspaceHost, launch: &WorkItemLaunchSer
     }
     if let Some(role) = workspace.standing_role_of_chat(chat)
         && let Err(error) = launch.raise_request(
-            &role.scope_item_id, "A Manager is out of credits and its hand-off keeps failing", &line,
+            &role.scope_item_id, crate::stale_needs_you::STUCK_TEXT, &line,
             &derive_id(&base, "credit-fallback-stuck-request"))
     {
         tracing::warn!(%error, "credit fallback request could not be raised");
@@ -609,7 +615,7 @@ impl CreditFallback {
         let raised = format!("{base}:escalated");
         if self.holds(&raised) { return true; }
         match self.launch.raise_request(
-            &role.scope_item_id, "A Manager is out of credits and has nothing left to switch to", line,
+            &role.scope_item_id, crate::stale_needs_you::ESCALATION_TEXT, line,
             &derive_id(base, "credit-fallback-escalation"),
         ) {
             Ok(()) => self.mark(&raised),
@@ -791,10 +797,27 @@ impl CreditFallback {
             self.mark(&format!("{}{successor}", successor_prefix(chat_id)));
             self.mark(&created);
         }
+        self.settle_stalled(chat_id, base, &successor);
         let login = if same_harness { " with another account" } else { "" };
         Ok(Some(format!(
             "Credit fallback: chat {chat_id} hit {}; continued as chat {successor} on {}{login}. The stalled chat is kept.",
             limit_label(code), harness_name(harness))))
+    }
+
+    /// The successor carries the work: the stalled chat stops counting as
+    /// needing the user (its error text stays), says where it continued, and
+    /// its open requests follow the work. Once per record, and every step is
+    /// safe to repeat, so a restart that lost the marker finishes the rest.
+    fn settle_stalled(&self, chat_id: &str, base: &str, successor: &str) {
+        let settled = format!("{base}:settled");
+        if self.holds(&settled) { return; }
+        let line = crate::stale_needs_you::continued_line(&self.workspace, successor);
+        if let Err(error) = self.launch.notify_chat(chat_id, &derive_id(base, "credit-fallback-continued-notice"), &line) {
+            tracing::warn!(chat = %chat_id, %error, "credit fallback continuation notice was not written");
+            return;
+        }
+        crate::stale_needs_you::settle(&self.workspace, &self.sessions, chat_id, successor);
+        self.mark(&settled);
     }
 
     /// Save the stalled chat's worktree, once per record: the commit and the

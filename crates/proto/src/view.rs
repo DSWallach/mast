@@ -84,6 +84,39 @@ pub fn live_awaiting_input<'a>(
     }
 }
 
+/// Chats whose work a live successor carries on, found through `hand_off_from`.
+/// Such a chat may keep an errored or waiting status of its own (a usage-limit
+/// stop keeps the stalled chat), but it no longer needs the user: whoever owns
+/// the work now does. A chain counts through archived links, so `A -> B -> C`
+/// with `B` archived still supersedes `A` while `C` is live. Pure, and safe on
+/// a cyclic or dangling lineage.
+pub fn superseded_chat_ids(chats: &[Chat]) -> std::collections::HashSet<&str> {
+    use std::collections::HashMap;
+    let mut successors: HashMap<&str, Vec<&Chat>> = HashMap::new();
+    for chat in chats {
+        if let Some(from) = chat.hand_off_from.as_deref() {
+            successors.entry(from).or_default().push(chat);
+        }
+    }
+    let carried_on = |id: &str| {
+        let mut seen = std::collections::HashSet::new();
+        let mut stack = vec![id];
+        while let Some(current) = stack.pop() {
+            if !seen.insert(current) {
+                continue;
+            }
+            for next in successors.get(current).into_iter().flatten() {
+                if !next.archived {
+                    return true;
+                }
+                stack.push(next.id.as_str());
+            }
+        }
+        false
+    };
+    chats.iter().filter(|chat| carried_on(&chat.id)).map(|chat| chat.id.as_str()).collect()
+}
+
 /// The full display status for a chat row / tab dot: live states win, then the
 /// synced seen marker decides completed-vs-idle. Staleness gating rides on
 /// [`effective_indicator`]; the derivation itself is [`crate::chat_indicator`].

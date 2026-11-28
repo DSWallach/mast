@@ -326,6 +326,27 @@ impl AppState {
         })
     }
 
+    /// The chats that can ask for the user, each with its attention state: the
+    /// one list behind the pop-up's "Needs you", the tray menu's chat rows and
+    /// the lamp and badge, so the three can never count different things.
+    /// Archived chats, side chats and provisional role chats are out, and a
+    /// chat whose work a live successor carries on is quiet (its own errored or
+    /// waiting status does not count).
+    pub fn attention_chats(&self, now: DateTime<Utc>) -> Vec<(&Chat, Indicator)> {
+        let superseded = mast_proto::view::superseded_chat_ids(&self.chats);
+        self.chats
+            .iter()
+            .filter(|chat| !chat.archived && !chat.is_side_chat())
+            .filter(|chat| chat.standing_role_provisional().is_none())
+            .map(|chat| {
+                let indicator = self.indicator_for(&chat.id, now);
+                let quiet = superseded.contains(chat.id.as_str())
+                    && matches!(indicator, Indicator::Errored | Indicator::AwaitingInput);
+                (chat, if quiet { Indicator::None } else { indicator })
+            })
+            .collect()
+    }
+
     /// Staleness-checked status dot for a chat row. A send in flight reads as
     /// Working (see [`Self::display_status_for`]).
     pub fn indicator_for(&self, chat_id: &str, now: DateTime<Utc>) -> Indicator {

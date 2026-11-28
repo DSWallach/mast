@@ -144,11 +144,7 @@ pub(crate) fn summarize_state(
         })
         .collect();
     app_light(
-        state
-            .chats
-            .iter()
-            .filter(|chat| !chat.archived)
-            .map(|chat| state.indicator_for(&chat.id, now)),
+        state.attention_chats(now).into_iter().map(|(_, indicator)| indicator),
         requests,
     )
 }

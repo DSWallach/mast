@@ -898,6 +898,39 @@ impl SessionsEngine {
         lock(&self.inner.statuses).get(chat_id).cloned()
     }
 
+    /// Settle a chat whose work moved on (a successor took it over) so its
+    /// `Errored` status stops counting as needing the user. Only the status
+    /// changes: the error text stays in the transcript, and a later turn on the
+    /// chat starts normally. A chat with a live run, or one that is not errored,
+    /// is left alone. The in-memory session wins; after a restart the persisted
+    /// row is the only record of the error, so that one is rewritten.
+    pub fn settle_continued(&self, chat_id: &str) -> bool {
+        let transition = self.inner.transition(chat_id);
+        let fence = lock(&transition);
+        if lock(&self.inner.runs).contains_key(chat_id) { return false; }
+        let live = lock(&self.inner.statuses).get(chat_id).map(|session| session.status);
+        match live {
+            Some(SessionStatus::Errored) => {
+                let closed = self.inner.update_status(chat_id, SessionStatus::Idle, false, None);
+                drop(fence);
+                self.inner.publish_transition(chat_id, closed);
+                true
+            }
+            Some(_) => false,
+            None => {
+                let Some(workspace) = self.inner.workspace() else { return false };
+                let Some(mut session) = workspace.session(chat_id).filter(|s| s.status == SessionStatus::Errored) else {
+                    return false;
+                };
+                session.status = SessionStatus::Idle;
+                session.started_at = None;
+                session.updated_at = Utc::now();
+                workspace.record_session(&session);
+                true
+            }
+        }
+    }
+
     /// A scheduled turn can finish before shutdown and before the scheduler
     /// observes its live status. Check the recovered journal on the next boot.
     pub(crate) fn last_journaled_turn_outcome(

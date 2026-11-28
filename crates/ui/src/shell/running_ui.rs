@@ -119,18 +119,17 @@ impl Shell {
         let now = Utc::now();
         let state = self.state.read(cx);
         let mut inputs = Vec::new();
-        for chat in state
-            .chats
-            .iter()
-            .filter(|chat| !chat.archived && !chat.is_side_chat())
-            .filter(|chat| chat.standing_role_provisional().is_none())
-        {
+        let superseded = mast_proto::view::superseded_chat_ids(&state.chats);
+        // The same list the lamp and the badge count (`attention_chats`).
+        for (chat, indicator) in state.attention_chats(now) {
             // An idle chat waiting on a queued or running build counts it as background work.
             let background = state.build_jobs().active_for_chat(&chat.id);
             let session = state.session_for(&chat.id);
-            let failed = session.is_some_and(|s| s.last_turn_tool_failures.is_some());
+            // A chat a live successor carries on has nothing left for the user.
+            let failed = session.is_some_and(|s| s.last_turn_tool_failures.is_some())
+                && !superseded.contains(chat.id.as_str());
             let Some(run) = run_state(
-                state.indicator_for(&chat.id, now),
+                indicator,
                 chat.unseen(),
                 background,
                 failed,
@@ -1739,6 +1738,48 @@ mod tests {
         redraw(cx);
         assert!(cx.debug_bounds("running-stalled-c0").is_some());
         assert!(cx.debug_bounds("running-stalled-c1").is_some());
+    }
+
+    #[gpui::test]
+    fn a_chat_its_successor_carries_on_stops_needing_you_in_the_popover_the_lamp_and_the_badge(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::status_light::{AppLight, summarize_state};
+        let dir = tempfile::tempdir().unwrap();
+        let (shell, cx) = test_shell(cx, dir.path());
+        let state = shell.read_with(cx, |shell, _| shell.state.clone());
+        state.update(cx, |state, _| {
+            // c0 hit a usage limit and was continued by c1, which works; c2 is errored on its own.
+            let mut successor = chat("c1", None);
+            successor.hand_off_from = Some("c0".into());
+            state.chats = vec![chat("c0", None), successor, chat("c2", None)];
+            state.sessions = vec![
+                session("c0", SessionStatus::Errored, 30),
+                session("c1", SessionStatus::Working, 5),
+                session("c2", SessionStatus::Errored, 10),
+            ];
+        });
+        let (needs_you, badge, light) = shell.read_with(cx, |shell, cx| {
+            let snapshot = shell.running_snapshot(cx);
+            let summary = summarize_state(shell.state.read(cx), chrono::Utc::now());
+            (snapshot.needs_you, summary.badge, summary.light)
+        });
+        assert_eq!(needs_you, 1, "only the chat nobody carries on");
+        assert_eq!(badge as usize, needs_you, "the badge and the pop-up count the same chats");
+        assert_eq!(light, AppLight::Error);
+        // Archiving the successor makes the stalled chat need the user again.
+        state.update(cx, |state, _| state.chats[1].archived = true);
+        let needs_you = shell.read_with(cx, |shell, cx| shell.running_snapshot(cx).needs_you);
+        assert_eq!(needs_you, 2);
+        // With the other chat settled too, nothing is left and the lamp is quiet.
+        state.update(cx, |state, _| {
+            state.sessions[0].status = SessionStatus::Idle;
+            state.sessions[2].status = SessionStatus::Idle;
+        });
+        let (needs_you, summary) = shell.read_with(cx, |shell, cx| {
+            (shell.running_snapshot(cx).needs_you, summarize_state(shell.state.read(cx), chrono::Utc::now()))
+        });
+        assert_eq!((needs_you, summary.badge), (0, 0));
     }
 
     #[gpui::test]

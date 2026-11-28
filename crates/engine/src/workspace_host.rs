@@ -3269,12 +3269,24 @@ impl WorkspaceHost {
     }
 
     pub fn set_chat_archived(&self, chat_id: &str, archived: bool) -> Result<bool, EngineError> {
-        let _transition = lock(&self.inner.chat_archive_transition);
-        if !archived && self.chat(chat_id)?.is_some_and(|chat| chat.archived) {
-            let hook = lock(&self.inner.before_chat_unarchive).clone();
-            if let Some(hook) = hook { hook(chat_id).map_err(EngineError::Other)?; }
+        let changed = {
+            let _transition = lock(&self.inner.chat_archive_transition);
+            if !archived && self.chat(chat_id)?.is_some_and(|chat| chat.archived) {
+                let hook = lock(&self.inner.before_chat_unarchive).clone();
+                if let Some(hook) = hook { hook(chat_id).map_err(EngineError::Other)?; }
+            }
+            self.mutate(|doc| doc.set_chat_archived(chat_id, archived))?
+        };
+        if archived && changed { self.settle_archived(chat_id); }
+        Ok(changed)
+    }
+
+    /// An archived chat can no longer act on what credit fallback raised about
+    /// it: resolve those system requests. Runs after the archive lock is gone.
+    fn settle_archived(&self, chat_id: &str) {
+        if crate::credit_fallback::has_record(self, chat_id) {
+            crate::stale_needs_you::resolve_credit_requests(self, chat_id, "The chat was archived");
         }
-        Ok(self.mutate(|doc| doc.set_chat_archived(chat_id, archived))?)
     }
 
     /// Archive a chat unless `keep` finds it in use. Takes the archive
@@ -3286,12 +3298,16 @@ impl WorkspaceHost {
         work_ingress: &Mutex<()>,
         keep: impl FnOnce() -> bool,
     ) -> Result<bool, EngineError> {
-        let _transition = lock(&self.inner.chat_archive_transition);
-        let _ingress = lock(work_ingress);
-        if keep() {
-            return Ok(false);
-        }
-        Ok(self.mutate(|doc| doc.set_chat_archived(chat_id, true))?)
+        let changed = {
+            let _transition = lock(&self.inner.chat_archive_transition);
+            let _ingress = lock(work_ingress);
+            if keep() {
+                return Ok(false);
+            }
+            self.mutate(|doc| doc.set_chat_archived(chat_id, true))?
+        };
+        if changed { self.settle_archived(chat_id); }
+        Ok(changed)
     }
 
     /// A command imported after final archival makes the worker available
@@ -3489,9 +3505,10 @@ impl WorkspaceHost {
         space_id: &str,
         predicate: impl FnOnce(&mast_proto::Chat, &mast_proto::WorkOutlineSnapshot) -> bool,
     ) -> Result<bool, EngineError> {
+        let changed = {
         let _transition = lock(&self.inner.chat_archive_transition);
         let synced = self.registry_synced();
-        Ok(self.mutate(|doc| {
+        self.mutate(|doc| {
             let Some(chat) = doc.chat(chat_id)? else { return Ok(false); };
             if chat.space_id.as_deref() != Some(space_id) { return Ok(false); }
             // A standing role remains live across turns even when its current chat is idle.
@@ -3500,7 +3517,10 @@ impl WorkspaceHost {
             let snapshot = doc.work_outline_snapshot(space_id, synced);
             if !predicate(&chat, &snapshot) { return Ok(false); }
             doc.set_chat_archived(chat_id, true)
-        })?)
+        })?
+        };
+        if changed { self.settle_archived(chat_id); }
+        Ok(changed)
     }
 
     /// [`Self::set_chat_scheduled_task_info`] for many chats in one registry

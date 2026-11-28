@@ -68,6 +68,7 @@ pub mod orchestrator_wakes;
 mod automatic_manager_handoff;
 mod coordinator_handoff;
 mod credit_fallback;
+mod stale_needs_you;
 pub mod quota_broker;
 pub mod quota_probes;
 pub mod quota_settings;
@@ -870,6 +871,11 @@ impl EngineCore {
         let credit_fallback = if soak {
             tokio_util::sync::CancellationToken::new()
         } else {
+            // One pass: chats whose work already moved on stop counting as
+            // needing the user, and requests that outlived their chat clear.
+            // Later changes arrive as events (a successor, an archive).
+            let (reconcile_workspace, reconcile_sessions) = (workspace.clone(), sessions.clone());
+            tokio::task::spawn_blocking(move || stale_needs_you::reconcile(&reconcile_workspace, &reconcile_sessions));
             credit_fallback::start(
                 workspace.clone(), sessions.clone(), work_item_launch.clone(), orchestrator_wakes.clone(),
                 doc_host.clone(), artifacts.clone(),

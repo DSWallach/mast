@@ -882,3 +882,145 @@ async fn a_message_queued_after_the_intent_was_saved_reaches_the_successor_once(
         .count();
     assert_eq!(carried, 1, "carried once");
 }
+
+// ---------------------------------------------------------------------------
+// The stalled chat stops counting as needing the user once its successor runs.
+// ---------------------------------------------------------------------------
+
+fn session_status(rig: &Rig, chat: &str) -> Option<mast_proto::SessionStatus> {
+    rig.core.workspace.session(chat).map(|session| session.status)
+}
+
+fn open_requests(rig: &Rig) -> Vec<mast_proto::work_outline_user_actions::UserActionRequestView> {
+    let inputs = rig.core.workspace.work_outline_inputs(SPACE);
+    mast_doc::materialize_work_outline(SPACE, &inputs).user_action_requests
+}
+
+fn actor(kind: mast_proto::WorkOutlineActorKind, chat: Option<&str>) -> mast_proto::WorkOutlineActor {
+    mast_proto::WorkOutlineActor {
+        kind, device_id: DEVICE.into(), chat_id: chat.map(str::to_owned), message_id: None,
+    }
+}
+
+/// An ask the stalled chat raised for the user, before its successor existed.
+fn ask_from(rig: &Rig, chat: &str, operation: &str) {
+    use mast_proto::work_outline_user_actions::{
+        CreateUserActionRequestParams, UserActionKind, UserActionOriginKind, UserActionRequestOrigin,
+    };
+    let mutation = mast_proto::WorkOutlineMutation::CreateUserActionRequest(CreateUserActionRequestParams {
+        options: Vec::new(), links: Vec::new(), facts: Vec::new(),
+        kind: Some(UserActionKind::Ask), priority: None, work_item_id: project_item(),
+        origin: UserActionRequestOrigin {
+            kind: UserActionOriginKind::Chat, chat_id: chat.to_owned(), message_id: None, tool_call_id: None,
+        },
+        text: "Which database?".into(), info: None, dedupe_key: Some(format!("ask-{operation}")),
+        operation_id: operation.to_owned(),
+    });
+    rig.core.workspace
+        .work_outline_mutate(&mutation, &actor(mast_proto::WorkOutlineActorKind::Agent, Some(chat)), &[])
+        .expect("the ask is raised");
+}
+
+/// A system request credit fallback raised about `chat` (its escalation).
+fn escalation_about(rig: &Rig, chat: &str, operation: &str) {
+    use mast_proto::work_outline_user_actions::{
+        CreateUserActionRequestParams, UserActionKind, UserActionOriginKind, UserActionRequestOrigin,
+    };
+    let mutation = mast_proto::WorkOutlineMutation::CreateUserActionRequest(CreateUserActionRequestParams {
+        options: Vec::new(), links: Vec::new(), facts: Vec::new(),
+        kind: Some(UserActionKind::Ask), priority: None, work_item_id: project_item(),
+        origin: UserActionRequestOrigin {
+            kind: UserActionOriginKind::System, chat_id: String::new(), message_id: None, tool_call_id: None,
+        },
+        text: "A Manager is out of credits and has nothing left to switch to".into(),
+        info: Some(format!("Credit fallback: chat {chat} hit its limit.")),
+        dedupe_key: Some(format!("esc-{operation}")), operation_id: operation.to_owned(),
+    });
+    rig.core.workspace
+        .work_outline_mutate(&mutation, &actor(mast_proto::WorkOutlineActorKind::System, None), &[])
+        .expect("the escalation is raised");
+}
+
+fn is_open(rig: &Rig, text: &str) -> bool {
+    open_requests(rig).iter().any(|request| request.text == text && request.is_unresolved())
+}
+
+#[tokio::test]
+async fn a_credit_successor_settles_the_stalled_chat_and_moves_its_asks_to_the_successor() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    let rule = limits(|harness, _| (harness == HarnessId::Codex).then_some("usage_limit"));
+    let rig = host(&root, &[HarnessId::ClaudeCode, HarnessId::Codex], rule, true).await;
+    hold(&rig, "credit_fallback_successor");
+    let stalled = worker(&rig, HarnessId::Codex, "gpt-5").await;
+    until("the decision", || ledger_entry(&rig, &stalled).is_some()).await;
+    until("the stalled chat to be errored", || session_status(&rig, &stalled) == Some(mast_proto::SessionStatus::Errored)).await;
+    ask_from(&rig, &stalled, "ask-1");
+    release(&rig);
+
+    until("the successor", || children_of_manager(&rig).len() == 2).await;
+    let successor = children_of_manager(&rig).into_iter().find(|id| *id != stalled).unwrap();
+    until("the stalled chat to settle", || session_status(&rig, &stalled) == Some(mast_proto::SessionStatus::Idle)).await;
+    settle().await;
+
+    // The error stays in the transcript; the chat says where it continued.
+    let entries = rig.core.doc_host.open(&stalled).unwrap().doc().read_entries().unwrap();
+    assert!(entries.iter().any(|entry| entry.parts.iter().any(|part| matches!(part, mast_doc::MessagePart::Error { .. }))));
+    let continued = entries.iter().filter(|entry| entry.parts.iter().any(|part| matches!(
+        part, mast_doc::MessagePart::Text { text, .. } if text.contains("Continued in") && text.contains(&format!("mast://chat/{successor}")))))
+        .count();
+    assert_eq!(continued, 1, "one notice with a link to the successor");
+    assert_eq!(session_status(&rig, &stalled), Some(mast_proto::SessionStatus::Idle), "it stays settled");
+
+    // The ask now belongs to the successor, with the original chat kept.
+    let ask = open_requests(&rig).into_iter().find(|request| request.text == "Which database?").unwrap();
+    assert!(ask.is_unresolved());
+    assert_eq!(ask.chat_id, successor);
+    assert!(ask.facts.iter().any(|fact| fact.value == stalled), "provenance names the stalled chat");
+}
+
+#[tokio::test]
+async fn archiving_a_chat_resolves_the_credit_requests_raised_about_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    let rule = limits(|harness, _| (harness == HarnessId::Codex).then_some("usage_limit"));
+    let rig = host(&root, &[HarnessId::ClaudeCode, HarnessId::Codex], rule, true).await;
+    let chat = worker(&rig, HarnessId::ClaudeCode, SONNET).await;
+    // A record the chat would hold after a decision; the escalation names the chat.
+    rig.core.workspace.ledger_mark(&format!("work-outline:credit-fallback:{chat}:entry-1:decided:report")).unwrap();
+    escalation_about(&rig, &chat, "esc-1");
+    let text = "A Manager is out of credits and has nothing left to switch to";
+    assert!(is_open(&rig, text));
+
+    rig.core.workspace.set_chat_archived(&chat, true).unwrap();
+    assert!(!is_open(&rig, text), "the escalation resolved with the chat");
+    let resolved = open_requests(&rig).into_iter().find(|request| request.text == text).unwrap();
+    assert_eq!(resolved.resolution.as_ref().and_then(|r| r.outcome.as_deref()), Some("superseded"));
+}
+
+#[tokio::test]
+async fn a_start_settles_a_stalled_chat_and_its_asks_left_from_before() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    let rule = || limits(|harness, _| (harness == HarnessId::Codex).then_some("usage_limit"));
+    let all = [HarnessId::ClaudeCode, HarnessId::Codex];
+    let first = host(&root, &all, rule(), true).await;
+    let stalled = worker(&first, HarnessId::Codex, "gpt-5").await;
+    until("the successor", || children_of_manager(&first).len() == 2).await;
+    let successor = children_of_manager(&first).into_iter().find(|id| *id != stalled).unwrap();
+    settle().await;
+    // The state an earlier version left: errored again, with an ask on the old chat.
+    let mut session = first.core.workspace.session(&stalled).unwrap();
+    session.status = mast_proto::SessionStatus::Errored;
+    first.core.workspace.record_session(&session);
+    ask_from(&first, &stalled, "ask-old");
+    escalation_about(&first, &stalled, "esc-old");
+    first.core.shutdown().await;
+    drop(first);
+
+    let second = host(&root, &all, rule(), false).await;
+    until("the start pass", || session_status(&second, &stalled) == Some(mast_proto::SessionStatus::Idle)).await;
+    until("the ask to move", || open_requests(&second).iter()
+        .any(|r| r.text == "Which database?" && r.chat_id == successor)).await;
+    assert!(!is_open(&second, "A Manager is out of credits and has nothing left to switch to"));
+}
