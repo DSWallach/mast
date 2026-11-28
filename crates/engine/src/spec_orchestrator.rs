@@ -25,12 +25,13 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use mast_proto::plan::Plan;
 use mast_proto::{
-    DocDriftStatus, LivingDocRow, MAX_AUDIT_REMEDIATIONS, OrchestrationState, SpecStage,
+    DocDriftStatus, ExecutionScale, LivingDocRow, MAX_AUDIT_REMEDIATIONS, OrchestrationState, SpecStage,
     artifacts::content_hash,
 };
 
 use crate::context_slice::PacketTier;
 use crate::project_resync::{DocCheck, DocPatch, DocTarget, PatchOutcome, PatchReport, ResyncService};
+use crate::archivable::{WorktreeState, closeout_guard};
 use crate::review_dispatch::AuditVerdict;
 use crate::build_jobs::BuildJobs;
 use crate::living_docs::LivingDocStore;
@@ -76,6 +77,34 @@ pub fn check_trace(plan: &Plan) -> Result<Vec<String>, String> {
     Ok(requirements.iter().map(|r| r.id.clone()).collect())
 }
 
+/// Pick the execution scale (plan P5) from the traced plan's tickets.
+///
+/// - more than 6 tickets, or 2+ subsystems (the first two path components of
+///   a ticket's `where`): `HierarchicalSwarm`, up to 4 Leads;
+/// - one ticket touching at most 2 files and at most 150 lines:
+///   `DirectSingleAgent`, one worker and no Lead;
+/// - otherwise `FlatSwarm`: up to 4 workers, no Lead, and `S4` is skipped.
+pub fn classify_scale(plan: &Plan) -> ExecutionScale {
+    let tickets = plan.tickets.as_deref().unwrap_or_default();
+    let mut files = std::collections::BTreeSet::new();
+    let mut subsystems = std::collections::BTreeSet::new();
+    let mut lines = 0u64;
+    for ticket in tickets {
+        lines += ticket.size.lines[1];
+        for location in &ticket.r#where {
+            files.insert(location.path.as_str());
+            subsystems.insert(location.path.split('/').take(2).collect::<Vec<_>>().join("/"));
+        }
+    }
+    if tickets.len() > 6 || subsystems.len() >= 2 {
+        ExecutionScale::HierarchicalSwarm
+    } else if tickets.len() == 1 && files.len() <= 2 && lines <= 150 {
+        ExecutionScale::DirectSingleAgent
+    } else {
+        ExecutionScale::FlatSwarm
+    }
+}
+
 /// Rows that block the audit and closeout: documentation still owed or drifted.
 pub fn blocking_doc_rows(rows: &[LivingDocRow]) -> Vec<&LivingDocRow> {
     rows.iter()
@@ -85,13 +114,15 @@ pub fn blocking_doc_rows(rows: &[LivingDocRow]) -> Vec<&LivingDocRow> {
 
 /// Where the state lives between steps.
 pub trait StateStore: Send + Sync {
-    fn load(&self, project_id: &str) -> Option<OrchestrationState>;
+    /// `Ok(None)` only when the project has no saved state. A saved state that
+    /// cannot be read is an error: the loop must never start over on top of it.
+    fn load(&self, project_id: &str) -> Result<Option<OrchestrationState>, String>;
     fn save(&self, state: &OrchestrationState) -> Result<(), String>;
 }
 
 /// The synced registry row of each project.
 impl StateStore for WorkspaceHost {
-    fn load(&self, project_id: &str) -> Option<OrchestrationState> {
+    fn load(&self, project_id: &str) -> Result<Option<OrchestrationState>, String> {
         self.orchestration_state(project_id)
     }
 
@@ -141,6 +172,15 @@ pub struct Integrated {
     pub doc_targets: Vec<DocTarget>,
 }
 
+/// What the audit came back with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuditResult {
+    Verdict(AuditVerdict),
+    /// No auditor from another model family could be started. The stage waits
+    /// and the user is told; a same-family audit is never accepted.
+    NoIndependentAuditor(String),
+}
+
 /// What closeout did with the project's chats and worktrees.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Closeout {
@@ -162,15 +202,27 @@ pub trait SpecWorld: Send + Sync {
     /// Decompose the spec into a plan with the `REQ` matrix.
     async fn decompose(&self, spec: &str) -> Result<Plan, String>;
     /// Run tickets (and remediate `gaps`) through Leads and workers.
-    async fn execute(&self, req_ids: &[String], gaps: &[String]) -> Result<Executed, String>;
-    /// Merge each Lead's subtree through the merge queue.
+    /// `scale` bounds the machinery: no Lead is created unless it has a lead merge.
+    async fn execute(&self, req_ids: &[String], gaps: &[String], scale: ExecutionScale) -> Result<Executed, String>;
+    /// Merge each Lead's subtree through the merge queue. Only called for a
+    /// `HierarchicalSwarm`.
     async fn merge_leads(&self) -> Result<LeadMerge, String>;
     /// Land the project's work on its integration branch.
     async fn integrate(&self) -> Result<Integrated, String>;
+    /// The wave-boundary "Dreaming" consolidation of the project's docs and
+    /// memory (W4-T4), run once the work is integrated and before the docs are
+    /// settled and audited.
+    async fn consolidate_docs(&self, integrated: &Integrated) -> Result<(), String>;
     async fn living_docs(&self) -> Result<Vec<LivingDocRow>, String>;
     /// Run the cross-family auditor on `integrated` against `spec`.
-    async fn audit(&self, spec: &str, req_ids: &[String], integrated: &Integrated) -> Result<AuditVerdict, String>;
-    /// Archive finished chats (not Work Items) and prune worktrees.
+    async fn audit(&self, spec: &str, req_ids: &[String], integrated: &Integrated) -> Result<AuditResult, String>;
+    /// Tell the user something blocks the loop and only they can fix it.
+    /// The key makes a repeat return the same request.
+    async fn raise_required_action(&self, key: &str, text: &str) -> Result<String, String>;
+    /// The project's worktrees as they are now, read from git.
+    async fn worktrees(&self) -> Result<Vec<WorktreeState>, String>;
+    /// Archive finished chats (not Work Items) and prune worktrees. Called only
+    /// after [`closeout_guard`] passed on [`SpecWorld::worktrees`].
     async fn closeout(&self) -> Result<Closeout, String>;
     /// Raise "Ready to merge"; the key makes a repeat return the same id.
     async fn raise_ready_to_merge(&self, key: &str, summary: &str) -> Result<String, String>;
@@ -232,7 +284,7 @@ impl SpecOrchestrator {
 
     /// Start a project's loop, or return the saved state of one already begun.
     pub fn begin(&self, space_id: &str, project_id: &str, spec_artifact_id: &str) -> Result<OrchestrationState, String> {
-        if let Some(saved) = self.store.load(project_id) {
+        if let Some(saved) = self.store.load(project_id)? {
             return Ok(saved);
         }
         let state = OrchestrationState {
@@ -259,9 +311,20 @@ impl SpecOrchestrator {
 
     /// Run the project's current stage once and save the result.
     pub async fn step(&self, project_id: &str) -> Result<Step, String> {
-        let mut state = self.store.load(project_id).ok_or_else(|| format!("{project_id} has no orchestration state; begin it first"))?;
-        if state.stage == SpecStage::Done {
-            return Ok(Step::Finished);
+        let mut state = self
+            .store
+            .load(project_id)?
+            .ok_or_else(|| format!("{project_id} has no orchestration state; begin it first"))?;
+        match state.stage {
+            SpecStage::Done => return Ok(Step::Finished),
+            // Written by a newer build. Saving would overwrite its stage with
+            // `Unknown`, so stop without touching the row.
+            SpecStage::Unknown => {
+                return Ok(Step::Blocked(
+                    "the saved stage is not known to this version; update Mast to continue this run".into(),
+                ));
+            }
+            _ => {}
         }
         let outcome = self.run_stage(&mut state).await;
         state.updated_at = (self.now_ms)();
@@ -286,6 +349,7 @@ impl SpecOrchestrator {
             SpecStage::S6SpecAudit => self.audit(state).await,
             SpecStage::S7CloseoutArchive => self.closeout(state).await,
             SpecStage::Done => Ok(Step::Finished),
+            SpecStage::Unknown => Ok(Step::Blocked("unknown stage".into())),
         }
     }
 
@@ -335,6 +399,7 @@ impl SpecOrchestrator {
         let spec = self.pinned_spec(state).await?;
         let plan = self.world.decompose(&spec).await?;
         state.req_ids = check_trace(&plan).map_err(|e| format!("the traced plan was rejected: {e}"))?;
+        state.execution_scale = classify_scale(&plan);
         Self::advance(state, SpecStage::S3ExecuteAndTrack)
     }
 
@@ -343,13 +408,22 @@ impl SpecOrchestrator {
         if state.execution_rounds > MAX_EXECUTION_ROUNDS + u32::from(state.audit_loops) * MAX_EXECUTION_ROUNDS {
             return Ok(Step::Blocked(format!("execution did not settle after {} rounds", state.execution_rounds - 1)));
         }
-        match self.world.execute(&state.req_ids, &state.open_gaps).await? {
-            Executed::Waiting(reason) => {
+        let executed = self.world.execute(&state.req_ids, &state.open_gaps, state.execution_scale).await;
+        match executed {
+            Ok(Executed::Complete) if state.execution_scale.has_lead_merge() => {
+                Self::advance(state, SpecStage::S4LeadSubtreeMerge)
+            }
+            // No Leads were created, so there is no subtree to merge.
+            Ok(Executed::Complete) => Self::advance(state, SpecStage::S5ProjectIntegrate),
+            Ok(Executed::Waiting(reason)) => {
                 // Not a new round: the same round resumes when it is unblocked.
                 state.execution_rounds -= 1;
                 Ok(Step::Blocked(reason))
             }
-            Executed::Complete => Self::advance(state, SpecStage::S4LeadSubtreeMerge),
+            Err(error) => {
+                state.execution_rounds -= 1;
+                Err(error)
+            }
         }
     }
 
@@ -388,6 +462,7 @@ impl SpecOrchestrator {
 
     async fn integrate(&self, state: &mut OrchestrationState) -> Result<Step, String> {
         let integrated = self.world.integrate().await?;
+        self.world.consolidate_docs(&integrated).await?;
         if let Some(reason) = self.settle_docs(&integrated.doc_targets).await? {
             return Ok(Step::Blocked(reason));
         }
@@ -401,7 +476,18 @@ impl SpecOrchestrator {
         if let Some(reason) = self.settle_docs(&integrated.doc_targets).await? {
             return Ok(Step::Blocked(reason));
         }
-        let verdict = self.world.audit(&spec, &state.req_ids, &integrated).await?;
+        let verdict = match self.world.audit(&spec, &state.req_ids, &integrated).await? {
+            AuditResult::Verdict(verdict) => verdict,
+            AuditResult::NoIndependentAuditor(reason) => {
+                let key = format!("spec-audit-independent:{}:{}", state.project_id, integrated.sha);
+                let text = format!(
+                    "The spec audit needs a model from another family than the implementer, and none is available: {reason} \
+                     Sign one in or free its quota; the run retries the audit."
+                );
+                self.world.raise_required_action(&key, &text).await?;
+                return Ok(Step::Blocked(format!("no independent auditor: {reason}")));
+            }
+        };
         if verdict.clear {
             state.open_gaps.clear();
             return Self::advance(state, SpecStage::S7CloseoutArchive);
@@ -424,6 +510,12 @@ impl SpecOrchestrator {
         let rows = self.world.living_docs().await?;
         if !blocking_doc_rows(&rows).is_empty() {
             return Ok(Step::Blocked("living documents became owed again before closeout".into()));
+        }
+        // Never prune a worktree that still holds work: unlanded commits or
+        // uncommitted files. This runs in the engine, ahead of the world's
+        // archive and prune.
+        if let Err(reason) = closeout_guard(&self.world.worktrees().await?) {
+            return Ok(Step::Blocked(format!("closeout is held: {reason}")));
         }
         let closed = self.world.closeout().await?;
         if state.ready_handoff_id.is_none() {

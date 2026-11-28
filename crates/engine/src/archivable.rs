@@ -253,6 +253,63 @@ pub fn plan_closeout(inputs: &[ArchivableInput<'_>]) -> CloseoutArchive {
     plan
 }
 
+/// What a project worktree still holds that closeout must not throw away.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorktreeState {
+    pub path: String,
+    /// Uncommitted or untracked changes.
+    pub dirty: bool,
+    /// Commits on the worktree's HEAD that are not on the integration target.
+    pub unlanded_commits: u32,
+}
+
+/// Why closeout must wait, or `Ok` when archiving the chats and pruning the
+/// worktrees loses nothing. Run it before either: pruning a worktree with
+/// unlanded commits or uncommitted changes destroys that work.
+pub fn closeout_guard(worktrees: &[WorktreeState]) -> Result<(), String> {
+    let held: Vec<String> = worktrees
+        .iter()
+        .filter(|w| w.dirty || w.unlanded_commits > 0)
+        .map(|w| match (w.dirty, w.unlanded_commits) {
+            (true, 0) => format!("{} has uncommitted changes", w.path),
+            (false, n) => format!("{} has {n} unlanded commit(s)", w.path),
+            (true, n) => format!("{} has uncommitted changes and {n} unlanded commit(s)", w.path),
+        })
+        .collect();
+    if held.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("closeout would lose work: {}", held.join("; ")))
+    }
+}
+
+/// Read one worktree's state: dirty, and how many commits it has beyond
+/// `target_ref` (the branch the project lands on). Any git failure is an
+/// error, never "clean".
+pub fn inspect_worktree(path: &std::path::Path, target_ref: &str) -> Result<WorktreeState, String> {
+    let run = |args: &[&str]| -> Result<String, String> {
+        let _permit = crate::git_gate::acquire_blocking("archivable:worktree");
+        let out = mast_harness::git_command()
+            .current_dir(path)
+            .args(["-c", "core.fsmonitor=false"])
+            .args(args)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .map_err(|e| format!("git {}: {e}", args.join(" ")))?;
+        if out.status.success() {
+            Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        } else {
+            Err(format!("git {} in {}: {}", args.join(" "), path.display(), String::from_utf8_lossy(&out.stderr).trim()))
+        }
+    };
+    let dirty = !run(&["status", "--porcelain", "--untracked-files=all"])?.is_empty();
+    let range = format!("{target_ref}..HEAD");
+    let unlanded_commits = run(&["rev-list", "--count", &range])?
+        .parse()
+        .map_err(|e| format!("git rev-list --count {range}: {e}"))?;
+    Ok(WorktreeState { path: path.display().to_string(), dirty, unlanded_commits })
+}
+
 fn safety_block(input: &ArchivableInput<'_>) -> Option<Archivable> {
     if input.chat.archived {
         return Some(Archivable::no("already archived"));

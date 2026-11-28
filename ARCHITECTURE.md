@@ -272,11 +272,21 @@ subtree merge → `S5` project integrate (multi-target doc re-sync) → `S6` spe
   (conditional `(doc_id, base_hash)` patches, no model call while the inventory fingerprint is unchanged). While
   any `LivingDocRow` is `OwedUpdate` or `DriftDetected` the audit does not run and closeout does not start.
 - **`S6` audit.** `DispatchKind::SpecAudit` (`ReviewDispatcher::dispatch_spec_audit`) starts a read-only auditor,
-  from another model family than the implementer when one is signed in, keyed by the audited commit. It reads the
+  from another model family than the implementer, keyed by the audited commit. When no other family is signed in
+  (or the auditor's family is unknown) nothing is dispatched: the stage stays at `S6`, raises one Required
+  Action and retries, so a same-family audit never counts as CLEAR. It reads the
   integrated diff, the updated documents and the `pr-review` verdict against the spec quoted verbatim, and ends
   with `VERDICT: CLEAR` or `GAP REQ-n: …` lines (`parse_audit_verdict`; anything else is not clear). Gaps send
   the work back to `S3`, at most 3 times; then the loop stops and says so.
-- **`S7` closeout.** `archivable::plan_closeout` (built on `reconcile`) names the chats to archive. It names
+- **Effort scale (`ExecutionScale`).** `S2` classifies the plan: one ticket of at most 2 files and 150 lines is
+  `DirectSingleAgent`; 2 to 6 tickets in one subsystem is `FlatSwarm`; more tickets or 2 or more subsystems is
+  `HierarchicalSwarm`. Direct and flat runs create no Lead, so `S3` goes straight to `S5` and `S4` is skipped.
+- **Consolidation.** `S5` calls `SpecWorld::consolidate_docs` (the "Dreaming" pass) after integration and before
+  the documentation re-sync.
+- **Unreadable state.** An absent row starts at `S0`; a row that exists but cannot be parsed is an error and is
+  never overwritten. A stage written by a newer build reads as `Unknown` and stops the run without a save.
+- **`S7` closeout.** Before anything is archived or pruned, `archivable::closeout_guard` checks every worktree
+  with git: uncommitted changes or commits not on the integration target hold the stage. `archivable::plan_closeout` (built on `reconcile`) names the chats to archive. It names
   chats only: child Work Items stay visible and unarchived (D5). Worktrees are pruned, then exactly one
   "Ready to merge" hand-off is raised under a key derived from the project, spec hash and audited commit (D6).
   Only the user merges.

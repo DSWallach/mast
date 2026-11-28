@@ -2020,7 +2020,7 @@ impl WorkspaceHost {
     }
 
     /// The saved spec-orchestration state of a project.
-    pub(crate) fn orchestration_state(&self, project_id: &str) -> Option<mast_proto::OrchestrationState> {
+    pub(crate) fn orchestration_state(&self, project_id: &str) -> Result<Option<mast_proto::OrchestrationState>, String> {
         self.read(|doc| doc.orchestration_state(project_id))
     }
 

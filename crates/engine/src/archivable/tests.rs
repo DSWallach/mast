@@ -374,3 +374,57 @@ fn closeout_archives_finished_chats_and_keeps_the_rest_with_a_reason() {
     assert_eq!((plan.keep[0].0.as_str(), plan.keep[0].1.as_str()), ("busy", "still working"));
     assert!(plan.keep[1].1.contains("is not completed"), "{:?}", plan.keep[1]);
 }
+
+#[test]
+fn the_closeout_guard_names_every_worktree_holding_work() {
+    let clean = WorktreeState { path: "a".into(), ..Default::default() };
+    assert_eq!(closeout_guard(std::slice::from_ref(&clean)), Ok(()));
+    let dirty = WorktreeState { path: "b".into(), dirty: true, unlanded_commits: 0 };
+    let ahead = WorktreeState { path: "c".into(), dirty: false, unlanded_commits: 2 };
+    let both = WorktreeState { path: "d".into(), dirty: true, unlanded_commits: 1 };
+    let error = closeout_guard(&[clean, dirty, ahead, both]).unwrap_err();
+    assert!(error.contains("b has uncommitted changes;"), "{error}");
+    assert!(error.contains("c has 2 unlanded commit(s)"), "{error}");
+    assert!(error.contains("d has uncommitted changes and 1 unlanded commit(s)"), "{error}");
+    assert!(!error.contains("a "), "{error}");
+}
+
+fn git_in(dir: &std::path::Path, args: &[&str]) {
+    let status = std::process::Command::new("git")
+        .current_dir(dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"])
+        .args(args)
+        .status()
+        .expect("git runs");
+    assert!(status.success(), "git {args:?}");
+}
+
+#[test]
+fn inspecting_a_worktree_sees_unlanded_commits_and_uncommitted_files() {
+    let repo = tempfile::tempdir().unwrap();
+    let dir = repo.path();
+    git_in(dir, &["init", "-q", "-b", "main"]);
+    std::fs::write(dir.join("a.txt"), "a").unwrap();
+    git_in(dir, &["add", "."]);
+    git_in(dir, &["commit", "-q", "-m", "base"]);
+    let state = inspect_worktree(dir, "main").unwrap();
+    assert_eq!((state.dirty, state.unlanded_commits), (false, 0));
+    assert_eq!(closeout_guard(&[state]), Ok(()));
+
+    std::fs::write(dir.join("new.txt"), "untracked").unwrap();
+    let state = inspect_worktree(dir, "main").unwrap();
+    assert!(state.dirty, "an untracked file counts");
+    git_in(dir, &["checkout", "-q", "-b", "work"]);
+    git_in(dir, &["add", "."]);
+    git_in(dir, &["commit", "-q", "-m", "unlanded"]);
+    let state = inspect_worktree(dir, "main").unwrap();
+    assert_eq!((state.dirty, state.unlanded_commits), (false, 1));
+    assert!(closeout_guard(&[state]).is_err());
+
+    // Landing it (the target moves to the same commit) clears the guard.
+    git_in(dir, &["branch", "-f", "main", "work"]);
+    assert_eq!(inspect_worktree(dir, "main").unwrap().unlanded_commits, 0);
+    // A git failure is an error, never "clean".
+    assert!(inspect_worktree(dir, "no-such-ref").is_err());
+    assert!(inspect_worktree(&dir.join("missing"), "main").is_err());
+}

@@ -7250,7 +7250,7 @@ async fn a_scheduled_run_inside_a_leads_slice_reports_to_that_lead_and_any_other
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_spec_audit_starts_one_read_only_auditor_per_commit() {
+async fn a_spec_audit_starts_one_read_only_cross_family_auditor_per_commit() {
     use mast_engine::review_dispatch::{ReviewerCandidate, SpecAuditRequest};
     use mast_proto::{DispatchKind, DispatchState, HarnessId, SandboxLevel, dispatch_operation_id};
     let rig = rig().await;
@@ -7264,17 +7264,16 @@ async fn a_spec_audit_starts_one_read_only_auditor_per_commit() {
         diff_range: format!("base..{sha}"),
         updated_docs: vec!["repo:ARCHITECTURE.md".into()],
         pr_review_evidence: "pr-review: CLEAR".into(),
+        // The rig only runs the mock harness, so the model id names the family:
+        // a GPT implementer and a Claude auditor.
         implementer_harness: HarnessId::Mock,
-        implementer_model: None,
-        // The rig only runs the mock harness; cross-family choice is covered by
-        // the `select_reviewer` tests.
-        candidates: vec![ReviewerCandidate { harness: HarnessId::Mock, model: None }],
+        implementer_model: Some("gpt-test".into()),
+        candidates: vec![ReviewerCandidate { harness: HarnessId::Mock, model: Some("claude-test".into()) }],
     };
     let dispatcher = records_at(&rig, Some(rig.root.join("spec-audit-test.json")));
     let before = all_chats(&rig);
     let first = dispatcher.dispatch_spec_audit(&request("abcdef1")).await.unwrap();
-    assert!(!first.replayed);
-    assert_eq!(first.choice.harness, HarnessId::Mock);
+    assert!(!first.replayed && first.choice.is_cross_family());
     assert_eq!(first.operation_id, dispatch_operation_id(DispatchKind::SpecAudit, &item, "abcdef1"));
     assert_eq!(all_chats(&rig), before + 1);
     wait_for(|| turns_with(&rig, "You are the spec auditor").len() == 1, "the auditor's first turn").await;
@@ -7286,7 +7285,7 @@ async fn a_spec_audit_starts_one_read_only_auditor_per_commit() {
     assert_eq!(records[0].kind, DispatchKind::SpecAudit);
     assert_eq!(records[0].state, DispatchState::Started { chat_id: first.chat_id.clone() });
     let config = records[0].launch.as_ref().and_then(|l| l.config.as_ref()).expect("a launch config");
-    assert_eq!((config.harness, config.sandbox), (HarnessId::Mock, SandboxLevel::ReadOnly));
+    assert_eq!((config.model.as_deref(), config.sandbox), (Some("claude-test"), SandboxLevel::ReadOnly));
 
     // A repeat, and a restarted dispatcher, start nothing new.
     let again = dispatcher.dispatch_spec_audit(&request("abcdef1")).await.unwrap();
@@ -7297,5 +7296,40 @@ async fn a_spec_audit_starts_one_read_only_auditor_per_commit() {
     // A new integrated commit is a new audit.
     assert!(!restarted.dispatch_spec_audit(&request("abcdef2")).await.unwrap().replayed);
     assert_eq!(restarted.records_for_item(&item).len(), 2);
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_spec_audit_is_never_started_without_an_independent_family() {
+    use mast_engine::review_dispatch::{ReviewerCandidate, SpecAuditError, SpecAuditRequest};
+    use mast_proto::HarnessId;
+    let rig = rig().await;
+    let (manager, item, _worker) = manager_with_worker(&rig, "sb").await;
+    let request = |implementer: &str, auditors: &[&str]| SpecAuditRequest {
+        project_item_id: item.clone(),
+        manager_chat_id: manager.clone(),
+        integrated_sha: "abcdef1".into(),
+        spec_text: "REQ-1".into(),
+        req_ids: vec!["REQ-1".into()],
+        diff_range: "base..abcdef1".into(),
+        updated_docs: vec![],
+        pr_review_evidence: "CLEAR".into(),
+        implementer_harness: HarnessId::Mock,
+        implementer_model: Some(implementer.into()),
+        candidates: auditors
+            .iter()
+            .map(|m| ReviewerCandidate { harness: HarnessId::Mock, model: Some((*m).into()) })
+            .collect(),
+    };
+    let dispatcher = records_at(&rig, None);
+    let before = all_chats(&rig);
+    // Only the implementer's own family is signed in, an unknown family is no
+    // proof of independence, and no candidate at all: none starts an auditor.
+    for case in [request("gpt-test", &["gpt-other"]), request("gpt-test", &["mystery-model"]), request("gpt-test", &[])] {
+        let error = dispatcher.dispatch_spec_audit(&case).await.unwrap_err();
+        assert!(matches!(error, SpecAuditError::NoIndependentAuditor(_)), "{error}");
+    }
+    assert_eq!(all_chats(&rig), before, "no auditor chat");
+    assert!(dispatcher.records_for_item(&item).is_empty(), "nothing recorded");
     rig.core.shutdown().await;
 }

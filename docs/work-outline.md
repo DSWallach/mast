@@ -1044,13 +1044,17 @@ ingest the spec, ask any blocking questions in one decision sheet, break the spe
 (`REQ-1..N`, each with a ticket, an acceptance command and a documentation requirement), execute the tickets
 through Leads and workers, merge each Lead's subtree, integrate the project, audit, and close out.
 
-- **The audit** is a separate, read-only chat on a different model family than the implementer when one is signed
-  in. It checks the integrated diff, the updated documents and the merge-gate `pr-review` verdict against the
+- **Size decides the shape.** A one-ticket change of at most 2 files and 150 lines goes to a single worker; 2 to 6
+  tickets in one subsystem go to a flat group of workers; anything larger uses Leads. Without Leads there is no
+  Lead merge step.
+- **The audit** is a separate, read-only chat on a different model family than the implementer. If only one family
+  is signed in, no audit starts: the run waits at the audit stage and shows a Required Action to sign in another
+  provider. It checks the integrated diff, the updated documents and the merge-gate `pr-review` verdict against the
   spec exactly as it was when the run started. If it finds a gap the work goes back to execution, up to 3 times;
   then the run stops and shows the remaining gaps.
 - **Documentation blocks the audit.** While any living document is owed an update or has drifted, the audit does
   not start and closeout does not run.
-- **Closeout** archives the run's finished chats but leaves every child Work Item visible and unarchived, prunes
+- **Closeout** first checks every run worktree: uncommitted changes or unlanded commits hold it. It then archives the run's finished chats but leaves every child Work Item visible and unarchived, prunes
   the run's worktrees, and raises one **Ready to merge** Required Action. You merge; the run never does.
 - **Rotation.** The run's stage is saved with the project, so a replacement Manager continues at the same stage.
   If the spec text changes after it was pinned, the run stops instead of auditing a different spec.

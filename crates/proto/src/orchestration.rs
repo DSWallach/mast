@@ -21,6 +21,10 @@ pub enum SpecStage {
     S7CloseoutArchive,
     /// Closeout finished; nothing is left to do.
     Done,
+    /// A stage this build does not know (a row written by a newer one). The
+    /// loop stops on it and never rewrites the row.
+    #[serde(other)]
+    Unknown,
 }
 
 impl SpecStage {
@@ -36,7 +40,37 @@ impl SpecStage {
             Self::S6SpecAudit => "S6",
             Self::S7CloseoutArchive => "S7",
             Self::Done => "done",
+            Self::Unknown => "unknown",
         }
+    }
+}
+
+/// How much machinery a spec needs (plan P5), chosen at `S2`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ExecutionScale {
+    /// One or two files, at most 150 lines, one worker and no Lead.
+    DirectSingleAgent,
+    /// Two to six disjoint tickets in one subsystem: up to 4 workers, no Lead,
+    /// and `S4` is skipped.
+    FlatSwarm,
+    /// More than six tickets or two or more subsystems: up to 4 Leads.
+    #[default]
+    HierarchicalSwarm,
+}
+
+impl ExecutionScale {
+    /// Most Leads this scale may create.
+    pub fn max_leads(self) -> u8 {
+        match self {
+            Self::DirectSingleAgent | Self::FlatSwarm => 0,
+            Self::HierarchicalSwarm => 4,
+        }
+    }
+
+    /// Whether `S4` (the Lead subtree merge) runs.
+    pub fn has_lead_merge(self) -> bool {
+        self.max_leads() > 0
     }
 }
 
@@ -53,6 +87,9 @@ pub struct OrchestrationState {
     pub stage: SpecStage,
     /// `REQ-1..N`, as traced at `S2`.
     pub req_ids: Vec<String>,
+    /// Chosen at `S2`. A state saved before this field existed runs fully
+    /// hierarchical, the safe default.
+    pub execution_scale: ExecutionScale,
     /// The one upfront decision sheet was raised (`S1`).
     pub decision_sheet_raised: bool,
     /// How many times `S3`/`S4` ran, counting the first pass.

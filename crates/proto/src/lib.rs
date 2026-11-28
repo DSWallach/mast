@@ -98,7 +98,7 @@ pub use personal_assistant::*;
 pub use pr_dash::*;
 pub use pr_review::*;
 pub use pr_review_sync::*;
-pub use orchestration::{MAX_AUDIT_REMEDIATIONS, OrchestrationState, SpecStage};
+pub use orchestration::{ExecutionScale, MAX_AUDIT_REMEDIATIONS, OrchestrationState, SpecStage};
 pub use review_dispatch::*;
 pub use preview::*;
 pub use review_sidecar::*;

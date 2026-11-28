@@ -5,10 +5,21 @@ use super::*;
 use mast_proto::OrchestrationState;
 
 impl RegistryDoc {
-    /// The saved state of `project_id`, if the loop ever started.
-    pub fn orchestration_state(&self, project_id: &str) -> Option<OrchestrationState> {
-        let row = self.overlay_row(KIND_ORCHESTRATION_STATES, project_id)?;
-        serde_json::from_str(row.fields.get("payload")?.as_str()?).ok()
+    /// The saved state of `project_id`: `Ok(None)` when the loop never
+    /// started, an error when a row exists but cannot be read. A caller must
+    /// not treat an unreadable row as absent and write a fresh state over it.
+    pub fn orchestration_state(&self, project_id: &str) -> Result<Option<OrchestrationState>, String> {
+        let Some(row) = self.overlay_row(KIND_ORCHESTRATION_STATES, project_id) else {
+            return Ok(None);
+        };
+        let payload = row
+            .fields
+            .get("payload")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("the orchestration state of {project_id} has no payload"))?;
+        serde_json::from_str(payload)
+            .map(Some)
+            .map_err(|error| format!("the orchestration state of {project_id} is unreadable: {error}"))
     }
 
     /// Save `value`. `false` when it equals what is saved.
@@ -16,7 +27,9 @@ impl RegistryDoc {
         if value.space_id.is_empty() || value.project_id.is_empty() {
             return Err(DocError::Schema("Orchestration state needs a Space and a project".into()));
         }
-        if self.orchestration_state(&value.project_id).as_ref() == Some(value) {
+        // An unreadable row is replaced only by an explicit write of a good
+        // state; the orchestrator itself never does that for a row it cannot read.
+        if self.orchestration_state(&value.project_id).ok().flatten().as_ref() == Some(value) {
             return Ok(false);
         }
         self.write(
@@ -57,8 +70,36 @@ mod tests {
         state.stage = SpecStage::S7CloseoutArchive;
         assert!(doc.put_orchestration_state(&state).unwrap());
         let reopened = RegistryDoc::from_bytes(&doc.to_bytes().unwrap(), "device").unwrap();
-        assert_eq!(reopened.orchestration_state("project"), Some(state));
-        assert_eq!(reopened.orchestration_state("other"), None);
+        assert_eq!(reopened.orchestration_state("project"), Ok(Some(state)));
+        assert_eq!(reopened.orchestration_state("other"), Ok(None));
         assert!(doc.put_orchestration_state(&OrchestrationState::default()).is_err());
+    }
+
+    #[test]
+    fn an_unreadable_row_is_an_error_not_an_absent_one() {
+        let mut doc = RegistryDoc::new("device");
+        doc.write(
+            KIND_ORCHESTRATION_STATES,
+            "project",
+            OpKind::Upsert,
+            fields([("spaceId", json!("space")), ("payload", json!("{ not json"))]),
+        );
+        assert!(doc.orchestration_state("project").unwrap_err().contains("unreadable"));
+        doc.write(KIND_ORCHESTRATION_STATES, "bare", OpKind::Upsert, fields([("spaceId", json!("space"))]));
+        assert!(doc.orchestration_state("bare").unwrap_err().contains("no payload"));
+    }
+
+    #[test]
+    fn a_stage_from_a_newer_build_reads_as_unknown() {
+        let mut doc = RegistryDoc::new("device");
+        let payload = r#"{"spaceId":"space","projectId":"project","stage":"S9FutureStage","auditLoops":1}"#;
+        doc.write(
+            KIND_ORCHESTRATION_STATES,
+            "project",
+            OpKind::Upsert,
+            fields([("spaceId", json!("space")), ("payload", json!(payload))]),
+        );
+        let state = doc.orchestration_state("project").unwrap().unwrap();
+        assert_eq!((state.stage, state.audit_loops), (SpecStage::Unknown, 1));
     }
 }

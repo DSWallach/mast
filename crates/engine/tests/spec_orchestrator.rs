@@ -7,13 +7,13 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use mast_engine::archivable::{ArchivableInput, plan_closeout};
+use mast_engine::archivable::{ArchivableInput, WorktreeState, plan_closeout};
 use mast_engine::project_resync::{DocCheck, DocPatch, DocPatchSet, DocTarget, PatchOutcome, PatchReport};
-use mast_engine::review_dispatch::{AuditVerdict, parse_audit_verdict};
+use mast_engine::review_dispatch::parse_audit_verdict;
 use mast_engine::spec_orchestrator::*;
 use mast_proto::plan::Plan;
 use mast_proto::{
-    Chat, ChatIndicator, DocDriftStatus, LivingDocClass, LivingDocRow, MAX_AUDIT_REMEDIATIONS,
+    Chat, ChatIndicator, DocDriftStatus, ExecutionScale, LivingDocClass, LivingDocRow, MAX_AUDIT_REMEDIATIONS,
     OrchestrationState, SpecStage, WorkItemView,
 };
 use serde_json::json;
@@ -32,6 +32,28 @@ fn plan(with_matrix: bool) -> Plan {
             {"id":"REQ-2","text":"export","tickets":["T3"],"acceptanceCommands":["cargo clippy"],"docRequirements":["docs/b.md"]}
         ]);
     }
+    Plan::parse(&v.to_string()).unwrap()
+}
+
+/// The example plan cut down to `tickets` tickets, every requirement traced to
+/// the tickets that remain.
+fn scaled_plan(tickets: usize, lines: [u64; 2]) -> Plan {
+    let mut v: serde_json::Value =
+        serde_json::from_str(include_str!("../../../docs/artifact-kit/plan-example.json")).unwrap();
+    let kept: Vec<serde_json::Value> = v["tickets"].as_array().unwrap().iter().take(tickets).cloned().collect();
+    let ids: Vec<String> = kept.iter().map(|t| t["id"].as_str().unwrap().to_owned()).collect();
+    v["tickets"] = json!(kept);
+    for i in 0..tickets {
+        v["tickets"][i]["contextPacket"] = json!({"tier": 2, "estimatedTokens": 4000});
+        v["tickets"][i]["size"] = json!({"label": "S", "lines": lines});
+        v["tickets"][i]["contract"] = json!(null);
+        v["tickets"][i]["dependsOn"] = json!([]);
+    }
+    v["contracts"] = json!([]);
+    v["requirements"] = json!([
+        {"id":"REQ-1","text":"list","tickets":[ids[0]],"acceptanceCommands":["cargo test"],"docRequirements":["docs/a.md"]},
+        {"id":"REQ-2","text":"export","tickets":[ids[ids.len() - 1]],"acceptanceCommands":["cargo clippy"],"docRequirements":["docs/b.md"]}
+    ]);
     Plan::parse(&v.to_string()).unwrap()
 }
 
@@ -65,6 +87,18 @@ struct Inner {
     owed: bool,
     archived: Vec<String>,
     handoffs: BTreeMap<String, String>,
+    /// What `decompose` returns instead of the default plan.
+    plan: Option<Plan>,
+    merges: u32,
+    scales: Vec<ExecutionScale>,
+    consolidations: u32,
+    /// No auditor from another family can run.
+    no_auditor: bool,
+    required_actions: BTreeMap<String, String>,
+    /// Worktrees as git reports them at closeout.
+    worktrees: Vec<WorktreeState>,
+    closeouts: u32,
+    fail_execute: bool,
 }
 
 #[derive(Clone)]
@@ -95,10 +129,14 @@ impl SpecWorld for World {
         Ok(self.with(|w| w.answered))
     }
     async fn decompose(&self, _: &str) -> Result<Plan, String> {
-        Ok(plan(true))
+        Ok(self.with(|w| w.plan.clone()).unwrap_or_else(|| plan(true)))
     }
-    async fn execute(&self, req_ids: &[String], gaps: &[String]) -> Result<Executed, String> {
+    async fn execute(&self, req_ids: &[String], gaps: &[String], scale: ExecutionScale) -> Result<Executed, String> {
+        if self.with(|w| w.fail_execute) {
+            return Err("the harness is not signed in".into());
+        }
         self.with(|w| {
+            w.scales.push(scale);
             w.executes.push(gaps.to_vec());
             if gaps.is_empty() {
                 // The first pass misses REQ-2: the seeded gap.
@@ -113,7 +151,22 @@ impl SpecWorld for World {
         Ok(Executed::Complete)
     }
     async fn merge_leads(&self) -> Result<LeadMerge, String> {
+        self.with(|w| w.merges += 1);
         Ok(LeadMerge::Merged)
+    }
+    async fn consolidate_docs(&self, _: &Integrated) -> Result<(), String> {
+        self.with(|w| w.consolidations += 1);
+        Ok(())
+    }
+    async fn raise_required_action(&self, key: &str, text: &str) -> Result<String, String> {
+        Ok(self.with(|w| {
+            let next = format!("action-{}", w.required_actions.len() + 1);
+            w.required_actions.entry(key.to_owned()).or_insert(text.to_owned());
+            next
+        }))
+    }
+    async fn worktrees(&self) -> Result<Vec<WorktreeState>, String> {
+        Ok(self.with(|w| w.worktrees.clone()))
     }
     async fn integrate(&self) -> Result<Integrated, String> {
         self.with(|w| w.owed = w.owed || w.audits == 0 && w.executes.len() == 1);
@@ -126,7 +179,10 @@ impl SpecWorld for World {
         let status = if self.with(|w| w.owed) { DocDriftStatus::OwedUpdate } else { DocDriftStatus::Fresh };
         Ok(vec![LivingDocRow { doc_id: "artifact:arch".into(), drift_status: status, ..Default::default() }])
     }
-    async fn audit(&self, spec: &str, req_ids: &[String], integrated: &Integrated) -> Result<AuditVerdict, String> {
+    async fn audit(&self, spec: &str, req_ids: &[String], integrated: &Integrated) -> Result<AuditResult, String> {
+        if self.with(|w| w.no_auditor) {
+            return Ok(AuditResult::NoIndependentAuditor("only the implementer's family is signed in".into()));
+        }
         assert_eq!(spec, SPEC, "the auditor reads the spec verbatim");
         assert!(integrated.sha.starts_with("abc"));
         let report = self.with(|w| {
@@ -139,7 +195,7 @@ impl SpecWorld for World {
             lines.push(if lines.is_empty() { "VERDICT: CLEAR" } else { "VERDICT: GAPS" }.into());
             lines.join("\n")
         });
-        Ok(parse_audit_verdict(&report))
+        Ok(AuditResult::Verdict(parse_audit_verdict(&report)))
     }
     async fn closeout(&self) -> Result<Closeout, String> {
         let chats: Vec<(Chat, WorkItemView)> =
@@ -158,7 +214,10 @@ impl SpecWorld for World {
             })
             .collect();
         let plan = plan_closeout(&inputs);
-        self.with(|w| w.archived = plan.archive.clone());
+        self.with(|w| {
+            w.closeouts += 1;
+            w.archived = plan.archive.clone();
+        });
         Ok(Closeout { archived_chats: plan.archive, kept_chats: plan.keep, pruned_worktrees: vec![".worktrees/p/a".into()] })
     }
     async fn raise_ready_to_merge(&self, key: &str, _: &str) -> Result<String, String> {
@@ -206,8 +265,8 @@ impl DocResync for Resync {
 struct Memory(Mutex<BTreeMap<String, OrchestrationState>>);
 
 impl StateStore for Memory {
-    fn load(&self, project: &str) -> Option<OrchestrationState> {
-        self.0.lock().unwrap().get(project).cloned()
+    fn load(&self, project: &str) -> Result<Option<OrchestrationState>, String> {
+        Ok(self.0.lock().unwrap().get(project).cloned())
     }
     fn save(&self, state: &OrchestrationState) -> Result<(), String> {
         self.0.lock().unwrap().insert(state.project_id.clone(), state.clone());
@@ -230,7 +289,7 @@ fn started() -> (Arc<Memory>, World) {
 async fn s0_to_s7_remediates_a_seeded_gap_archives_chats_and_raises_one_handoff() {
     let (store, world) = started();
     let orchestrator = orchestrator(&store, &world, false);
-    let mut stages = vec![store.load("p").unwrap().stage];
+    let mut stages = vec![store.load("p").unwrap().unwrap().stage];
     loop {
         match orchestrator.step("p").await.unwrap() {
             Step::Advanced(next) => stages.push(next),
@@ -248,13 +307,16 @@ async fn s0_to_s7_remediates_a_seeded_gap_archives_chats_and_raises_one_handoff(
             S3ExecuteAndTrack, S4LeadSubtreeMerge, S5ProjectIntegrate, S6SpecAudit, S7CloseoutArchive,
         ]
     );
-    let state = store.load("p").unwrap();
+    let state = store.load("p").unwrap().unwrap();
     assert_eq!((state.stage, state.audit_loops), (Done, 1));
     assert_eq!(state.req_ids, ["REQ-1", "REQ-2"]);
     assert_eq!(state.spec_sha256, mast_proto::artifacts::content_hash(SPEC.as_bytes()));
     assert!(state.open_gaps.is_empty());
     world.with(|w| {
         assert_eq!(w.audits, 2);
+        assert_eq!(w.scales, [ExecutionScale::HierarchicalSwarm; 2]);
+        assert_eq!(w.merges, 2, "a hierarchical run merges its Lead subtrees");
+        assert_eq!(w.consolidations, 2, "the consolidation runs at every S5");
         assert_eq!(w.executes, [vec![], vec!["REQ-2: not implemented".to_owned()]]);
         // Every child chat is archived; closeout names chats only, so the
         // child Work Items (all completed, none archived) stay visible.
@@ -278,7 +340,7 @@ async fn a_rotated_manager_resumes_from_the_saved_stage() {
             Step::Blocked(reason) => panic!("blocked: {reason}"),
         }
     }
-    let state = store.load("p").unwrap();
+    let state = store.load("p").unwrap().unwrap();
     assert_eq!((state.stage, state.audit_loops), (SpecStage::Done, 1));
     assert_eq!(world.with(|w| (w.audits, w.handoffs.len())), (2, 1));
     // `begin` on a started project returns what was saved.
@@ -289,19 +351,19 @@ async fn a_rotated_manager_resumes_from_the_saved_stage() {
 async fn owed_documentation_hard_blocks_the_audit_until_it_is_fresh() {
     let (store, world) = started();
     // Stop at S6, then owe a document.
-    while store.load("p").unwrap().stage != SpecStage::S6SpecAudit {
+    while store.load("p").unwrap().unwrap().stage != SpecStage::S6SpecAudit {
         orchestrator(&store, &world, false).step("p").await.unwrap();
     }
     world.with(|w| w.owed = true);
     let blocked = orchestrator(&store, &world, true).run("p").await.unwrap();
     assert!(matches!(&blocked, Step::Blocked(reason) if reason.contains("artifact:arch")), "{blocked:?}");
     assert_eq!(world.with(|w| w.audits), 0, "no audit while a row is owed");
-    let state = store.load("p").unwrap();
+    let state = store.load("p").unwrap().unwrap();
     assert_eq!(state.stage, SpecStage::S6SpecAudit);
     assert!(state.blocked.is_some());
     // A re-sync that patches the document unblocks the same stage.
     assert_eq!(orchestrator(&store, &world, false).run("p").await.unwrap(), Step::Finished);
-    assert!(store.load("p").unwrap().blocked.is_none());
+    assert!(store.load("p").unwrap().unwrap().blocked.is_none());
 }
 
 #[tokio::test]
@@ -310,7 +372,7 @@ async fn the_audit_sends_work_back_at_most_three_times() {
     world.with(|w| w.gap_forever = true);
     let result = orchestrator(&store, &world, false).run("p").await.unwrap();
     assert!(matches!(&result, Step::Blocked(reason) if reason.contains("3 remediation loops")), "{result:?}");
-    let state = store.load("p").unwrap();
+    let state = store.load("p").unwrap().unwrap();
     assert_eq!(state.audit_loops, MAX_AUDIT_REMEDIATIONS);
     assert_eq!(state.stage, SpecStage::S6SpecAudit);
     assert_eq!(world.with(|w| (w.audits, w.handoffs.len())), (4, 0));
@@ -325,7 +387,7 @@ async fn one_decision_sheet_is_raised_and_the_loop_waits_for_it() {
     // Resuming while unanswered neither re-raises nor advances.
     assert!(matches!(orchestrator(&store, &world, false).run("p").await.unwrap(), Step::Blocked(_)));
     assert_eq!(world.with(|w| w.sheets), 1);
-    assert_eq!(store.load("p").unwrap().stage, SpecStage::S1ClarifyBlockers);
+    assert_eq!(store.load("p").unwrap().unwrap().stage, SpecStage::S1ClarifyBlockers);
     world.with(|w| w.answered = true);
     assert_eq!(orchestrator(&store, &world, false).run("p").await.unwrap(), Step::Finished);
     assert_eq!(world.with(|w| w.sheets), 1);
@@ -338,11 +400,143 @@ async fn a_changed_spec_stops_the_run() {
     world.with(|w| w.spec.push_str("REQ-3 sneaked in.\n"));
     let error = orchestrator(&store, &world, false).run("p").await.unwrap_err();
     assert!(error.contains("spec changed"), "{error}");
-    assert_eq!(store.load("p").unwrap().stage, SpecStage::S1ClarifyBlockers);
+    assert_eq!(store.load("p").unwrap().unwrap().stage, SpecStage::S1ClarifyBlockers);
 }
 
 #[test]
 fn the_trace_needs_a_requirements_matrix() {
     assert_eq!(check_trace(&plan(true)).unwrap(), ["REQ-1", "REQ-2"]);
     assert!(check_trace(&plan(false)).unwrap_err().contains("no requirements matrix"));
+}
+
+async fn run_to_end(store: &Arc<Memory>, world: &World) -> Vec<SpecStage> {
+    let mut stages = Vec::new();
+    loop {
+        match orchestrator(store, world, false).step("p").await.unwrap() {
+            Step::Advanced(next) => stages.push(next),
+            Step::Finished => return stages,
+            Step::Blocked(reason) => panic!("blocked: {reason}"),
+        }
+    }
+}
+
+#[test]
+fn the_scale_follows_the_plan() {
+    assert_eq!(classify_scale(&scaled_plan(1, [20, 80])), ExecutionScale::DirectSingleAgent);
+    assert_eq!(classify_scale(&scaled_plan(1, [100, 400])), ExecutionScale::FlatSwarm);
+    assert_eq!(classify_scale(&scaled_plan(3, [20, 80])), ExecutionScale::FlatSwarm);
+    assert_eq!(classify_scale(&plan(true)), ExecutionScale::HierarchicalSwarm);
+}
+
+#[tokio::test]
+async fn a_direct_or_flat_run_creates_no_lead_and_skips_the_lead_merge() {
+    use SpecStage::*;
+    for (tickets, lines, scale) in
+        [(1, [20, 80], ExecutionScale::DirectSingleAgent), (3, [20, 80], ExecutionScale::FlatSwarm)]
+    {
+        let (store, world) = started();
+        world.with(|w| w.plan = Some(scaled_plan(tickets, lines)));
+        let stages = run_to_end(&store, &world).await;
+        assert!(!stages.contains(&S4LeadSubtreeMerge), "{scale:?} has no Lead subtree: {stages:?}");
+        // The audit still finds the seeded gap and sends the work back once.
+        assert_eq!(stages[..4], [S1ClarifyBlockers, S2DecomposeAndTrace, S3ExecuteAndTrack, S5ProjectIntegrate]);
+        assert_eq!(store.load("p").unwrap().unwrap().execution_scale, scale);
+        world.with(|w| {
+            assert_eq!(w.merges, 0, "{scale:?} never asks for a Lead merge");
+            assert_eq!(w.scales, [scale; 2]);
+            assert_eq!(w.handoffs.len(), 1);
+        });
+    }
+}
+
+#[tokio::test]
+async fn an_audit_with_no_independent_family_blocks_and_never_clears() {
+    let (store, world) = started();
+    while store.load("p").unwrap().unwrap().stage != SpecStage::S6SpecAudit {
+        orchestrator(&store, &world, false).step("p").await.unwrap();
+    }
+    world.with(|w| w.no_auditor = true);
+    for _ in 0..2 {
+        let blocked = orchestrator(&store, &world, false).step("p").await.unwrap();
+        assert!(matches!(&blocked, Step::Blocked(reason) if reason.contains("only the implementer")), "{blocked:?}");
+    }
+    let state = store.load("p").unwrap().unwrap();
+    assert_eq!((state.stage, state.audit_loops), (SpecStage::S6SpecAudit, 0));
+    world.with(|w| {
+        assert_eq!(w.audits, 0, "no same-family audit ran");
+        assert_eq!(w.required_actions.len(), 1, "one Required Action however often it is retried");
+        assert_eq!(w.handoffs.len(), 0);
+    });
+    // Another family signs in: the same stage audits and the run finishes.
+    world.with(|w| w.no_auditor = false);
+    assert_eq!(orchestrator(&store, &world, false).run("p").await.unwrap(), Step::Finished);
+    assert_eq!(world.with(|w| w.handoffs.len()), 1);
+}
+
+/// A store whose row cannot be read.
+struct Unreadable;
+
+impl StateStore for Unreadable {
+    fn load(&self, _: &str) -> Result<Option<OrchestrationState>, String> {
+        Err("the saved orchestration state cannot be read".into())
+    }
+    fn save(&self, _: &OrchestrationState) -> Result<(), String> {
+        panic!("nothing may be written over an unreadable row");
+    }
+}
+
+#[tokio::test]
+async fn an_unreadable_state_is_an_error_and_is_never_overwritten() {
+    let world = World::new();
+    let store: Arc<dyn StateStore> = Arc::new(Unreadable);
+    let orchestrator = SpecOrchestrator::new(store, Arc::new(world.clone()), Arc::new(Resync { world, stuck: false }));
+    assert!(orchestrator.begin("s", "p", "spec").unwrap_err().contains("cannot be read"));
+    assert!(orchestrator.step("p").await.unwrap_err().contains("cannot be read"));
+}
+
+#[tokio::test]
+async fn a_stage_from_a_newer_build_stops_without_saving() {
+    let (store, world) = started();
+    let mut state = store.load("p").unwrap().unwrap();
+    state.stage = SpecStage::Unknown;
+    store.save(&state).unwrap();
+    let step = orchestrator(&store, &world, false).step("p").await.unwrap();
+    assert!(matches!(step, Step::Blocked(_)));
+    assert_eq!(store.load("p").unwrap().unwrap(), state, "the row is left as it was");
+}
+
+#[tokio::test]
+async fn closeout_is_held_while_a_worktree_has_unlanded_work() {
+    let (store, world) = started();
+    while store.load("p").unwrap().unwrap().stage != SpecStage::S7CloseoutArchive {
+        orchestrator(&store, &world, false).step("p").await.unwrap();
+    }
+    world.with(|w| {
+        w.worktrees =
+            vec![WorktreeState { path: ".worktrees/p/a".into(), dirty: true, unlanded_commits: 2 }];
+    });
+    let held = orchestrator(&store, &world, false).step("p").await.unwrap();
+    assert!(matches!(&held, Step::Blocked(reason) if reason.contains(".worktrees/p/a")), "{held:?}");
+    assert_eq!(store.load("p").unwrap().unwrap().stage, SpecStage::S7CloseoutArchive);
+    world.with(|w| assert_eq!((w.closeouts, w.handoffs.len()), (0, 0), "nothing archived or handed off"));
+    // Landed and clean: the same stage closes out.
+    world.with(|w| w.worktrees.clear());
+    assert_eq!(orchestrator(&store, &world, false).run("p").await.unwrap(), Step::Finished);
+    assert_eq!(world.with(|w| (w.closeouts, w.handoffs.len())), (1, 1));
+}
+
+#[tokio::test]
+async fn a_failed_execute_does_not_use_up_a_round() {
+    let (store, world) = started();
+    while store.load("p").unwrap().unwrap().stage != SpecStage::S3ExecuteAndTrack {
+        orchestrator(&store, &world, false).step("p").await.unwrap();
+    }
+    world.with(|w| w.fail_execute = true);
+    for _ in 0..(MAX_EXECUTION_ROUNDS + 2) {
+        assert!(orchestrator(&store, &world, false).step("p").await.is_err());
+    }
+    let state = store.load("p").unwrap().unwrap();
+    assert_eq!((state.stage, state.execution_rounds), (SpecStage::S3ExecuteAndTrack, 0));
+    world.with(|w| w.fail_execute = false);
+    assert_eq!(orchestrator(&store, &world, false).run("p").await.unwrap(), Step::Finished);
 }
