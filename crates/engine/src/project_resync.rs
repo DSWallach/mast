@@ -1005,6 +1005,9 @@ impl ResyncService {
         project_id: &str,
         patches: &[DocPatch],
     ) -> Result<Vec<PatchReport>, String> {
+        if patches.is_empty() {
+            return Ok(Vec::new());
+        }
         let reports = self.multi().apply(patches);
         if reports.iter().all(|r| matches!(r.outcome, PatchOutcome::Applied { .. })) {
             let _guard = self.gate.lock().unwrap_or_else(|e| e.into_inner());
