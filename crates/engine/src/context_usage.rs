@@ -853,6 +853,11 @@ Keep using that checkout as it is. Only if it is gone or damaged, restore the co
     /// policy row, are governed; every other chat is untouched. The row is
     /// read by Space id and its `minTier` sets the tier; Spaces whose policy is
     /// not synced here yet are not governed.
+    ///
+    /// The returned hook holds a `SessionsEngine` clone and the sessions engine
+    /// holds the hook (`set_context_swap`): an `Arc` cycle. It is deliberate and
+    /// lasts the engine's lifetime; the hook is installed once at assembly and
+    /// never replaced, so nothing is leaked beyond the engine itself.
     pub fn live_hook(
         workspace: crate::WorkspaceHost,
         sessions: crate::sessions::SessionsEngine,

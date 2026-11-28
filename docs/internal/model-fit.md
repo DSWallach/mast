@@ -142,6 +142,11 @@ governed, and only in a Space with a `modelFitPolicies` row (read by Space id;
 its `minTier` sets the tier). Every other chat is untouched, and so is a Space
 whose policy has not been synced to this device.
 
+Assumed row convention (nothing writes these rows yet; the per-Space policy
+sync must match it or change `live_hook`): kind `modelFitPolicies`, row id =
+the Space id, and a camelCase `minTier` field (`small`, `medium` or `large`)
+that sets the tier. A missing or unreadable `minTier` reads as `small`.
+
 Not done yet: reading the overrides from the Space's model-fit policy (the
 policy has no threshold fields, which need proto, and is not synced between
 devices), and calling the governor from the context-meter update. The ceiling
