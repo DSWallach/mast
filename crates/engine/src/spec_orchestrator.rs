@@ -363,19 +363,19 @@ impl SpecOrchestrator {
     /// Re-sync `targets` until nothing is owed. Returns why the documents are
     /// still not clear, or `None` when they are.
     async fn settle_docs(&self, targets: &[DocTarget]) -> Result<Option<String>, String> {
-        if !targets.is_empty() {
-            if let DocCheck::Proposed(set) = self.resync.check(targets).await? {
-                let reports = self.resync.apply(&set.patches)?;
-                let stuck: Vec<String> = reports
-                    .iter()
-                    .filter_map(|r| match &r.outcome {
-                        PatchOutcome::Applied { .. } => None,
-                        PatchOutcome::Stale(why) | PatchOutcome::Failed(why) => Some(format!("{}: {why}", r.doc_id)),
-                    })
-                    .collect();
-                if !stuck.is_empty() {
-                    return Ok(Some(format!("documentation patches did not apply: {}", stuck.join("; "))));
-                }
+        if !targets.is_empty()
+            && let DocCheck::Proposed(set) = self.resync.check(targets).await?
+        {
+            let reports = self.resync.apply(&set.patches)?;
+            let stuck: Vec<String> = reports
+                .iter()
+                .filter_map(|r| match &r.outcome {
+                    PatchOutcome::Applied { .. } => None,
+                    PatchOutcome::Stale(why) | PatchOutcome::Failed(why) => Some(format!("{}: {why}", r.doc_id)),
+                })
+                .collect();
+            if !stuck.is_empty() {
+                return Ok(Some(format!("documentation patches did not apply: {}", stuck.join("; "))));
             }
         }
         let rows = self.world.living_docs().await?;

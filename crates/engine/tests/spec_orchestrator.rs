@@ -65,7 +65,6 @@ struct Inner {
     owed: bool,
     archived: Vec<String>,
     handoffs: BTreeMap<String, String>,
-    visited: Vec<SpecStage>,
 }
 
 #[derive(Clone)]
