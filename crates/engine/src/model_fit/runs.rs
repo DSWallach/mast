@@ -46,13 +46,14 @@ pub(super) const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS run_observations(
         record_id TEXT NOT NULL REFERENCES run_records(record_id),
         kind TEXT NOT NULL,
+        observation_key TEXT NOT NULL,
         at INTEGER NOT NULL,
         tested_sha TEXT,
         outcome TEXT,
         attribution TEXT,
         successor_chat_id TEXT,
         link_kind TEXT,
-        PRIMARY KEY(record_id, kind)
+        PRIMARY KEY(record_id, kind, observation_key)
     );
     CREATE INDEX IF NOT EXISTS run_observations_successor ON run_observations(successor_chat_id);
     CREATE TABLE IF NOT EXISTS run_usage_snapshots(
@@ -80,7 +81,9 @@ pub(super) const SCHEMA: &str = "
             run.reviewed_sha,run.reviewer_harness,run.reviewer_model,run.reviewer_effort,
             run.cross_family,run.implementer_record_id,run.approved,run.findings_high,
             run.findings_medium,run.findings_low,run.findings_other,
-            report.tested_sha,
+            (SELECT report.tested_sha FROM run_observations report
+             WHERE report.record_id=run.record_id AND report.kind='report'
+             ORDER BY report.at DESC, report.rowid DESC LIMIT 1) AS tested_sha,
             COALESCE(gate.outcome, interrupted.outcome) AS outcome,
             COALESCE(gate.attribution, interrupted.attribution) AS attribution,
             interrupted.successor_chat_id, interrupted.link_kind,
@@ -89,7 +92,6 @@ pub(super) const SCHEMA: &str = "
              AS predecessor_record_id
         FROM run_records run
         LEFT JOIN run_usage_snapshots usage ON usage.record_id=run.record_id
-        LEFT JOIN run_observations report ON report.record_id=run.record_id AND report.kind='report'
         LEFT JOIN run_observations gate ON gate.record_id=run.record_id AND gate.kind='gate'
         LEFT JOIN run_observations interrupted
             ON interrupted.record_id=run.record_id AND interrupted.kind='interrupted';
@@ -194,9 +196,10 @@ impl ModelFitLedger {
         let class = class_key(&run.task_class)?;
         self.write(|tx| {
             let kind = run.end.kind();
+            let observation_key = run.end.tested_sha().unwrap_or_default();
             let already_recorded: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM run_observations WHERE record_id=?1 AND kind=?2)",
-                params![run.record_id, kind],
+                "SELECT EXISTS(SELECT 1 FROM run_observations WHERE record_id=?1 AND kind=?2 AND observation_key=?3)",
+                params![run.record_id, kind, observation_key],
                 |row| row.get(0),
             )?;
             if already_recorded {
@@ -254,10 +257,10 @@ impl ModelFitLedger {
                 )),
             };
             tx.execute(
-                "INSERT INTO run_observations(record_id,kind,at,tested_sha,outcome,attribution,successor_chat_id,link_kind)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                "INSERT INTO run_observations(record_id,kind,observation_key,at,tested_sha,outcome,attribution,successor_chat_id,link_kind)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
                 params![
-                    run.record_id, kind, run.at_end, run.end.tested_sha(),
+                    run.record_id, kind, observation_key, run.at_end, run.end.tested_sha(),
                     result.map(TaskResult::as_str), attribution.map(|value| value.as_str()),
                     run.link.as_ref().map(|link| link.successor_chat_id.as_str()),
                     run.link.as_ref().map(|link| link.kind.as_str()),
@@ -266,6 +269,16 @@ impl ModelFitLedger {
             Ok(true)
         })
     }
+}
+
+pub(crate) fn pending_task_usage(ledger: &ModelFitLedger) -> Result<Vec<String>, EngineError> {
+    ledger.read(|db| {
+        let mut stmt = db.prepare(
+            "SELECT chat_id FROM run_records WHERE kind='task' AND turns IS NULL
+             AND NOT EXISTS(SELECT 1 FROM run_usage_snapshots WHERE record_id=run_records.record_id)",
+        )?;
+        stmt.query_map([], |row| row.get(0))?.collect()
+    })
 }
 
 pub(crate) fn settle_task_usage(
@@ -314,21 +327,21 @@ pub(crate) fn capture_task_run(
     at_end: i64,
     end: AttemptEnd,
     link: Option<RunLink>,
-) -> Result<(), EngineError> {
+) -> Result<bool, EngineError> {
     let Some(chat) = workspace.chat(chat_id)? else {
-        return Ok(());
+        return Ok(false);
     };
     if chat.device_id != workspace.device_id() {
-        return Ok(());
+        return Ok(false);
     }
     let Some(space) = chat.space_id.as_deref() else {
-        return Ok(());
+        return Ok(false);
     };
     let Some(work_item_id) = workspace.chat_assigned_work_item(chat_id, space) else {
-        return Ok(());
+        return Ok(false);
     };
     let Some(config) = workspace.chat_config(chat_id) else {
-        return Ok(());
+        return Ok(false);
     };
     let spec = workspace.chat_task_spec(chat_id, space).unwrap_or_default();
     let at_start = chat.created_at.timestamp_millis();
@@ -366,5 +379,5 @@ pub(crate) fn capture_task_run(
         link,
     };
     ledger.record_run(&run)?;
-    Ok(())
+    Ok(usage.is_none())
 }

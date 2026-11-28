@@ -7011,11 +7011,17 @@ async fn model_fit_captures_a_completion_rpc_once_without_scoring_its_evidence()
     let chats = restarted.workspace.read_chats().unwrap();
     restarted.orchestrator_wakes.ingest_chats(&chats).await;
     let client = mast_rpc::memory_client(restarted.rpc_service());
-    client.call(methods::REPORT_TO_PARENT, json!({
-        "chatId": worker,
-        "text": "Retried after a lost reply.",
-        "completion": { "testedSha": "abcdef1", "evidence": "Tests passed." }
-    })).await.unwrap();
+    for (text, sha) in [
+        ("Retried after a lost reply.", "abcdef1"),
+        ("Revised after review.", "abcdef2"),
+        ("Replayed old completion.", "ABCDEF1"),
+    ] {
+        client.call(methods::REPORT_TO_PARENT, json!({
+            "chatId": worker,
+            "text": text,
+            "completion": { "testedSha": sha, "evidence": "Tests passed." }
+        })).await.unwrap();
+    }
 
     let org = std::env::var("MAST_ORG_ID").unwrap_or_else(|_| "dev-org".into());
     let user = std::env::var("MAST_USER_ID").unwrap_or_else(|_| "dev-user".into());
@@ -7026,7 +7032,12 @@ async fn model_fit_captures_a_completion_rpc_once_without_scoring_its_evidence()
         [&worker],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     ).unwrap();
-    assert_eq!(stored, (1, "abcdef1".into(), None));
+    assert_eq!(stored, (1, "abcdef2".into(), None));
+    let report_count: u32 = db.query_row(
+        "SELECT COUNT(*) FROM run_observations WHERE kind='report'", [],
+        |row| row.get(0),
+    ).unwrap();
+    assert_eq!(report_count, 2);
     assert_eq!(db.query_row("SELECT COUNT(*) FROM model_outcomes", [], |row| row.get::<_, u32>(0)).unwrap(), 0);
     restarted.shutdown().await;
 }

@@ -673,6 +673,7 @@ struct Inner {
     /// named a parent chat on its own device (set once, when the peer listener starts).
     remote_reports: std::sync::OnceLock<Arc<dyn crate::peer_link::RemoteReportSink>>,
     model_fit: std::sync::OnceLock<crate::model_fit::ModelFitLedger>,
+    pending_model_fit_usage: Mutex<HashSet<String>>,
 }
 
 /// What became of a report a paired device collected (see [`OrchestratorWakes::report_from_peer`]).
@@ -958,6 +959,7 @@ impl OrchestratorWakes {
                 cancel: tokio_util::sync::CancellationToken::new(),
                 remote_reports: std::sync::OnceLock::new(),
                 model_fit: std::sync::OnceLock::new(),
+                pending_model_fit_usage: Mutex::new(HashSet::new()),
             }),
         }
     }
@@ -970,6 +972,10 @@ impl OrchestratorWakes {
     }
 
     pub(crate) fn set_model_fit(&self, ledger: crate::model_fit::ModelFitLedger) {
+        match crate::model_fit::pending_task_usage(&ledger) {
+            Ok(chats) => lock(&self.inner.pending_model_fit_usage).extend(chats),
+            Err(error) => tracing::warn!(%error, "could not recover pending model-fit token totals"),
+        }
         let _ = self.inner.model_fit.set(ledger);
     }
 
@@ -990,7 +996,10 @@ impl OrchestratorWakes {
         match tokio::task::spawn_blocking(move || {
             crate::model_fit::capture_task_run(&ledger, &workspace, usage.as_ref(), &id, at_end, end, link)
         }).await {
-            Ok(Ok(())) => {}
+            Ok(Ok(true)) => {
+                lock(&self.inner.pending_model_fit_usage).insert(chat_id.to_owned());
+            }
+            Ok(Ok(false)) => {}
             Ok(Err(error)) => tracing::warn!(%error, %chat_id, "could not record a model-fit attempt"),
             Err(error) => tracing::warn!(%error, %chat_id, "model-fit attempt recorder failed"),
         }
@@ -1004,8 +1013,15 @@ impl OrchestratorWakes {
         let (Some(ledger), Some(usage)) = (self.inner.model_fit.get().cloned(), self.inner.sessions.token_usage()) else {
             return;
         };
+        if !lock(&self.inner.pending_model_fit_usage).remove(chat_id) {
+            return;
+        }
         let id = chat_id.to_owned();
-        match tokio::task::spawn_blocking(move || crate::model_fit::settle_task_usage(&ledger, &usage, &id)).await {
+        let result = tokio::task::spawn_blocking(move || crate::model_fit::settle_task_usage(&ledger, &usage, &id)).await;
+        if !matches!(result, Ok(Ok(()))) {
+            lock(&self.inner.pending_model_fit_usage).insert(chat_id.to_owned());
+        }
+        match result {
             Ok(Ok(())) => {}
             Ok(Err(error)) => tracing::warn!(%error, %chat_id, "could not settle model-fit token totals"),
             Err(error) => tracing::warn!(%error, %chat_id, "model-fit usage recorder failed"),
@@ -1981,6 +1997,8 @@ impl OrchestratorWakes {
                 // A turn that ended (or parked) has no tool call open.
                 if !in_flight && prev.is_some_and(is_in_flight) {
                     crate::tool_watch::chat_turn_boundary(&session.chat_id);
+                }
+                if !in_flight && lock(&self.inner.pending_model_fit_usage).contains(&session.chat_id) {
                     usage_settled.push(&session.chat_id);
                 }
                 if !seeded {
