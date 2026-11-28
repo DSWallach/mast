@@ -426,6 +426,7 @@ impl<'a> ScheduledEnv<'a> {
 pub fn compose_child_path(cmd: &mut process::Command, exe: &std::path::Path) {
     #[cfg(unix)]
     process::raise_child_file_limit(cmd);
+    process::die_with_parent(cmd);
     compose_path(
         cmd.as_std_mut(),
         exe.parent().filter(|d| !d.as_os_str().is_empty()),

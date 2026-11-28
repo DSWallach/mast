@@ -64,7 +64,7 @@ use mast_proto::{
     RunRequest, SlashCommand, TodoItem, ToolCall, UserInputAnswer, UserInputQuestion,
 };
 
-use crate::process::{Child, Command, Stdio};
+use crate::process::{Command, GroupChild as Child, Stdio};
 use crate::{Harness, HarnessError, RunControls, shutdown_child};
 
 /// opencode loads plugins and MCP config before the server answers; cold
@@ -662,7 +662,7 @@ impl Server {
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        let mut child = cmd.spawn().map_err(|e| {
+        let mut child = crate::process::spawn(&mut cmd).map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 HarnessError::NotInstalled(crate::executable::binary_hint(exe))
             } else {

@@ -496,7 +496,7 @@ impl AcpHarness {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        let child = cmd.spawn().map_err(|e| {
+        let child = crate::process::spawn(&mut cmd).map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 HarnessError::NotInstalled(crate::executable::binary_hint(&exe))
             } else {
@@ -2407,7 +2407,7 @@ mod session_lifecycle_tests {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .kill_on_drop(true);
-        let mut child = Child::new(command.spawn().unwrap());
+        let mut child = Child::new(crate::process::spawn(&mut command).unwrap());
         let pid = child.id().unwrap() as libc::pid_t;
         let (client, incoming) =
             RpcClient::new(child.stdin.take().unwrap(), child.stdout.take().unwrap());

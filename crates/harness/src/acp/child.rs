@@ -1,7 +1,7 @@
 //! ACP process ownership, including descendants that outlive their adapter.
 use std::ops::{Deref, DerefMut};
 
-use crate::process::{Child as ProcessChild, Command};
+use crate::process::{Command, GroupChild as ProcessChild};
 
 pub(super) fn configure(command: &mut Command) {
     #[cfg(unix)]

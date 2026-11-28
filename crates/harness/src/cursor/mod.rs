@@ -53,7 +53,7 @@ use mast_proto::{
     RunRequest, TodoItem, ToolCall,
 };
 
-use crate::process::{Child, ChildStdin, Command, Stdio};
+use crate::process::{ChildStdin, Command, GroupChild as Child, Stdio};
 use crate::{Harness, HarnessError, RunControls, Signal, send_signal, shutdown_child};
 
 /// The pinned SDK (public beta 1.0.x line; inspected against 1.0.31's
@@ -340,7 +340,7 @@ impl CursorHarness {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        let mut child = cmd.spawn().map_err(|e| {
+        let mut child = crate::process::spawn(&mut cmd).map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 HarnessError::NotInstalled(exe.display().to_string())
             } else {

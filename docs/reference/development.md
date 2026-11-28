@@ -56,6 +56,12 @@ How the desktop host is reached over Tailscale, how its ssh key and GitHub sync 
 
 `sh scripts/tests/test-remote-cargo.sh` tests the script on one machine with a fake `ssh`, `df`, `flock`, `setsid` and `cargo` (the device-lock, `--admit` and `--quiet-window` tests use the real `flock` and lock paths of their own; `RC_SH=bash` or `RC_SH=dash` runs the remote script under that shell); it needs `perl`.
 
+## Agent process lifetime
+
+Every harness child (Claude, Codex, Cursor, opencode, ACP) is spawned through `mast_harness::process::spawn` after `compose_child_path`, which gives it a private process group. Dropping the handle (`GroupChild`) kills the whole group. If Mast itself is killed, Linux sends the child SIGKILL (`PR_SET_PDEATHSIG`) and a small `sh` watchdog joined to the group kills the rest; macOS has no PDEATHSIG, so the same watchdog polls once a second. On Linux the signal follows the spawning thread, so spawn from async tasks, not short-lived `spawn_blocking` threads.
+
+Check it with `cargo nextest run -p mast-harness process::tests` (Linux or macOS): the tests SIGKILL a parent and assert the leader and grandchild are gone.
+
 ## Quota check
 
 `python3 -B scripts/check-quotas.py` reads the running engine's `ListAgentAccounts` and `ListManagedAccounts` (over its loopback IPC WebSocket, port `MAST_IPC_PORT` or 27654, with a fresh usage probe unless `--cached`) and `agy --output-format json --print /usage`. It prints one JSON object with `usedPercent` and `remainingPercent` for each window of `antigravity`, `claude-code` and `codex`. It exits 1 when a harness has no window, and still prints the reasons in `errors`. The script uses only the standard library and accepts loopback URLs only.

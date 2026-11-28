@@ -56,7 +56,7 @@ use mast_proto::{
     UserInputAnswer, UserInputQuestion,
 };
 
-use crate::process::{Child, ChildStdin, Command, Stdio};
+use crate::process::{ChildStdin, Command, GroupChild as Child, Stdio};
 use crate::{
     Harness, HarnessError, InstructionSupport, RunControls, Signal, send_signal, shutdown_child,
 };
@@ -493,7 +493,7 @@ impl ClaudeHarness {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
-        let mut child = cmd.spawn().map_err(|e| {
+        let mut child = crate::process::spawn(&mut cmd).map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 HarnessError::NotInstalled(crate::executable::binary_hint(&exe))
             } else {
@@ -797,7 +797,7 @@ impl ClaudeHarness {
                 "",
             ]);
         }
-        let mut child = cmd.spawn().map_err(|e| {
+        let mut child = crate::process::spawn(&mut cmd).map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 HarnessError::NotInstalled(crate::executable::binary_hint(&exe))
             } else {

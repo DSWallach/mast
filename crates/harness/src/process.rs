@@ -30,10 +30,175 @@ pub(crate) fn raise_child_file_limit(command: &mut Command) {
     }
 }
 
+/// Make `command`'s child die with this process.
+///
+/// The child leads a private process group (so one signal reaches every
+/// descendant) and, on Linux, receives SIGKILL when the spawning thread dies
+/// (`PR_SET_PDEATHSIG`). Linux delivers that signal per spawning *thread*;
+/// harness spawns run on tokio runtime workers, which live as long as the
+/// runtime. The group is torn down by [`GroupChild`] on drop and by the
+/// [`spawn`] watchdog if this process is killed outright.
+#[cfg(unix)]
+pub(crate) fn die_with_parent(command: &mut Command) {
+    command.process_group(0);
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: getpid has no preconditions.
+        let parent = unsafe { libc::getpid() };
+        // SAFETY: the hook only calls prctl and getppid.
+        unsafe {
+            command.pre_exec(move || set_parent_death_signal(libc::SIGKILL, parent));
+        }
+    }
+}
+
+/// Ask the kernel to signal this (post-fork) process when `parent` dies, and
+/// close the race where it already died before the request took effect.
+#[cfg(target_os = "linux")]
+fn set_parent_death_signal(signal: libc::c_int, parent: libc::pid_t) -> std::io::Result<()> {
+    // SAFETY: prctl and getppid are async-signal-safe and touch no memory.
+    unsafe {
+        if libc::prctl(libc::PR_SET_PDEATHSIG, signal as libc::c_ulong) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if libc::getppid() != parent {
+            return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+        }
+    }
+    Ok(())
+}
+
+/// Spawn `command` and take ownership of its process group.
+pub(crate) fn spawn(command: &mut Command) -> std::io::Result<GroupChild> {
+    let inner = command.spawn()?;
+    #[cfg(unix)]
+    {
+        let child = GroupChild::adopt(inner);
+        if let Some(group) = child.group {
+            watchdog::start(-group);
+        }
+        Ok(child)
+    }
+    #[cfg(not(unix))]
+    Ok(GroupChild { inner })
+}
+
+/// A spawned harness child. Dropping it kills the whole process group
+/// (when the child leads one), not just the direct child.
+pub struct GroupChild {
+    inner: Child,
+    /// Negative pgid, kept after the leader is reaped so descendants cannot
+    /// escape cleanup.
+    #[cfg(unix)]
+    group: Option<i32>,
+}
+
+impl GroupChild {
+    #[cfg(unix)]
+    fn adopt(inner: Child) -> Self {
+        let group = inner.id().map(|pid| pid as i32).filter(|pid| {
+            // Only a group this child leads is ours to signal; never our own.
+            // SAFETY: getpgid only inspects a live, unreaped child.
+            unsafe { libc::getpgid(*pid) } == *pid
+        });
+        Self { inner, group: group.map(|pid| -pid) }
+    }
+
+    /// SIGKILL every process in the child's group.
+    pub fn kill_group(&mut self) {
+        #[cfg(unix)]
+        if let Some(group) = self.group.take() {
+            // SAFETY: kill(2) on the private group created for this child.
+            unsafe {
+                libc::kill(group, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+impl std::ops::Deref for GroupChild {
+    type Target = Child;
+    fn deref(&self) -> &Child {
+        &self.inner
+    }
+}
+
+impl std::ops::DerefMut for GroupChild {
+    fn deref_mut(&mut self) -> &mut Child {
+        &mut self.inner
+    }
+}
+
+impl Drop for GroupChild {
+    fn drop(&mut self) {
+        // kill_on_drop covers the direct child; this covers its descendants.
+        self.kill_group();
+    }
+}
+
+/// Out-of-process guard: a tiny `sh` joined to the child's group that kills
+/// the group when this process disappears. PDEATHSIG only signals the direct
+/// child, and macOS has no equivalent, so this is what takes down the
+/// grandchildren (MCP servers, agent shells) after a SIGKILL or crash.
+#[cfg(unix)]
+pub(crate) mod watchdog {
+    use super::{Command, Stdio};
+
+    /// `$1` = owner pid, `$2` = group id (= leader pid), `$3` = poll seconds.
+    /// Exits quietly once the leader is gone while the owner lives; the group
+    /// kill on drop covers the rest.
+    const SCRIPT: &str = r#"
+trap 'kill -s KILL -- -"$2"' TERM
+while kill -0 "$1" 2>/dev/null && kill -0 "$2" 2>/dev/null; do
+    sleep "$3" &
+    wait $!
+done
+# The owner died (the leader may already be gone via PDEATHSIG): take the group.
+kill -0 "$1" 2>/dev/null || kill -s KILL -- -"$2" 2>/dev/null
+exit 0
+"#;
+
+    pub(crate) fn command(owner: u32, group: i32, poll: &str) -> Command {
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", SCRIPT, "mast-watchdog", owner.to_string().as_str(), group.to_string().as_str(), poll])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            // Joining the child's group makes the final SIGKILL take us too.
+            .process_group(group);
+        #[cfg(target_os = "linux")]
+        {
+            // Instant path: our own death is delivered to the shell as TERM,
+            // which its trap turns into the group kill. Polling is the backup.
+            // SAFETY: getpid has no preconditions.
+            let parent = unsafe { libc::getpid() };
+            // SAFETY: the hook only calls prctl and getppid.
+            unsafe {
+                command.pre_exec(move || super::set_parent_death_signal(libc::SIGTERM, parent));
+            }
+        }
+        command
+    }
+
+    pub(crate) fn start(group: i32) {
+        if group <= 0 {
+            return;
+        }
+        // A failure means the child already exited (no group to join); the
+        // kernel-side PDEATHSIG and the drop-time group kill remain.
+        match command(std::process::id(), group, "1").spawn() {
+            // Dropping the handle hands the shell to tokio's orphan reaper.
+            Ok(handle) => drop(handle),
+            Err(error) => tracing::debug!(%error, group, "parent-death watchdog not started"),
+        }
+    }
+}
+
 #[cfg(unix)]
 pub(crate) fn signal_target(child: &Child) -> Option<i32> {
     let pid = child.id()? as i32;
-    // ACP children lead a private group; other harnesses retain pid signaling.
+    // Harness children lead a private group; anything else is signaled by pid.
     // SAFETY: getpgid only inspects the owned, unreaped child.
     Some(if unsafe { libc::getpgid(pid) } == pid {
         -pid
@@ -87,5 +252,133 @@ mod tests {
         let result = command.output().await.unwrap();
         assert!(result.status.success());
         assert!(!result.stdout.is_empty());
+    }
+
+    // ---- Death propagation -------------------------------------------------
+
+    use std::time::{Duration, Instant};
+
+    /// `sh` leader that starts one grandchild and prints "leader grandchild".
+    const TREE: &str = "sleep 300 & echo \"$$ $!\"; wait";
+
+    fn pids_of(line: &str) -> (i32, i32) {
+        let mut parts = line.split_whitespace().map(|p| p.parse::<i32>().unwrap());
+        (parts.next().unwrap(), parts.next().unwrap())
+    }
+
+    /// Alive means present and not a zombie awaiting an absent reaper.
+    fn alive(pid: i32) -> bool {
+        let out = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .unwrap();
+        let stat = String::from_utf8_lossy(&out.stdout);
+        let stat = stat.trim();
+        !stat.is_empty() && !stat.starts_with('Z')
+    }
+
+    async fn all_gone(pids: &[i32], within: Duration) -> bool {
+        let deadline = Instant::now() + within;
+        loop {
+            if pids.iter().all(|pid| !alive(*pid)) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    async fn spawn_tree() -> (GroupChild, (i32, i32)) {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", TREE]).stdin(Stdio::null()).stdout(Stdio::piped());
+        die_with_parent(&mut command);
+        let mut child = spawn(&mut command).unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let line = BufReader::new(stdout).lines().next_line().await.unwrap().unwrap();
+        (child, pids_of(&line))
+    }
+
+    /// Generous on macOS, where the watchdog polls once a second.
+    fn death_deadline() -> Duration {
+        if cfg!(target_os = "macos") { Duration::from_secs(5) } else { Duration::from_secs(2) }
+    }
+
+    /// Runs only when re-executed by `killing_the_parent_kills_the_whole_tree`:
+    /// it plays the Mast process that gets SIGKILLed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "fixture for killing_the_parent_kills_the_whole_tree"]
+    async fn death_fixture_parent() {
+        if std::env::var_os("MAST_DEATH_FIXTURE").is_none() {
+            return;
+        }
+        let (_child, (leader, grandchild)) = spawn_tree().await;
+        println!("TREE {leader} {grandchild}");
+        tokio::time::sleep(Duration::from_secs(600)).await;
+    }
+
+    #[tokio::test]
+    async fn killing_the_parent_kills_the_whole_tree() {
+        use std::io::{BufRead, BufReader};
+        let mut parent = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "process::tests::death_fixture_parent", "--ignored", "--nocapture"])
+            .env("MAST_DEATH_FIXTURE", "1")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pids = BufReader::new(parent.stdout.take().unwrap())
+            .lines()
+            .map_while(Result::ok)
+            .find_map(|line| line.strip_prefix("TREE ").map(pids_of))
+            .expect("fixture did not report its tree");
+        let pids = [pids.0, pids.1];
+        assert!(pids.iter().all(|pid| alive(*pid)), "tree should be running");
+
+        parent.kill().unwrap(); // SIGKILL: no destructors run.
+        parent.wait().unwrap();
+        let gone = all_gone(&pids, death_deadline()).await;
+        for pid in pids {
+            // SAFETY: cleanup of a test-owned pid on failure.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        assert!(gone, "leader or grandchild survived the parent's SIGKILL");
+    }
+
+    #[tokio::test]
+    async fn dropping_the_child_kills_the_whole_group() {
+        let (child, (leader, grandchild)) = spawn_tree().await;
+        assert!(alive(leader) && alive(grandchild));
+        drop(child);
+        assert!(all_gone(&[leader, grandchild], Duration::from_secs(2)).await);
+    }
+
+    #[tokio::test]
+    async fn watchdog_kills_the_group_of_a_dead_owner() {
+        // The polling path (all that macOS has): the owner pid is already gone.
+        let mut gone = std::process::Command::new("true").spawn().unwrap();
+        let dead_owner = gone.id();
+        gone.wait().unwrap();
+
+        let mut victim = Command::new("/bin/sh");
+        victim.args(["-c", TREE]).stdin(Stdio::null()).stdout(Stdio::piped()).process_group(0);
+        let mut victim = victim.spawn().unwrap();
+        let group = victim.id().unwrap() as i32;
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let line = BufReader::new(victim.stdout.take().unwrap())
+            .lines()
+            .next_line()
+            .await
+            .unwrap()
+            .unwrap();
+        let (leader, grandchild) = pids_of(&line);
+
+        let _watchdog = watchdog::command(dead_owner, group, "1").spawn().unwrap();
+        let gone = all_gone(&[leader, grandchild], death_deadline()).await;
+        let _ = victim.wait().await;
+        assert!(gone, "watchdog left the group of a dead owner running");
     }
 }
