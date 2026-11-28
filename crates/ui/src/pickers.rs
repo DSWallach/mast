@@ -1399,12 +1399,17 @@ impl Pickers {
             } else {
                 None
             };
+            let known_limit = value.as_str() == Some("default") || mast_proto::context_limit_tokens(&options).is_some();
             let valid = match model.or(offline.as_ref()) {
-                Some(row) => row.options.iter().any(|option| {
-                    option.id == "contextWindow" && choices_with_legacy(option, &options)
-                        .iter().any(|choice| Some(choice.id.as_str()) == value.as_str())
-                }),
-                None => value.as_str() == Some("default") || mast_proto::context_limit_tokens(&options).is_some(),
+                Some(row) if row.options.iter().any(|option| option.id == "contextWindow") => {
+                    row.options.iter().any(|option| {
+                        option.id == "contextWindow" && choices_with_legacy(option, &options)
+                            .iter().any(|choice| Some(choice.id.as_str()) == value.as_str())
+                    })
+                }
+                // A row from a stale metadata cache may not advertise the
+                // option; keep a validated size like the unknown-model case.
+                _ => known_limit,
             };
             if !valid {
                 options.remove("contextWindow");
