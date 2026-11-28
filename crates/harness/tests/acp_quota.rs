@@ -274,3 +274,6 @@ async fn a_sandboxed_acp_worker_child_sees_no_foreign_credentials_or_homes() {
         );
     }
 }
+
+#[path = "../../../test_support/isolation.rs"]
+mod test_isolation;

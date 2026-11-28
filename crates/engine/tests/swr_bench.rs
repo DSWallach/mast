@@ -131,3 +131,6 @@ fn bench_swr_reader_stall_control() {
         eprintln!("SAMPLE swr-control | {keys} | idle-store reader max stall | ms={worst:.3}");
     }
 }
+
+#[path = "../../../test_support/isolation.rs"]
+mod test_isolation;

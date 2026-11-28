@@ -273,3 +273,6 @@ async fn every_harness_spawn_path_scrubs_a_flagged_worker_and_only_that() {
         }
     }
 }
+
+#[path = "../../../test_support/isolation.rs"]
+mod test_isolation;

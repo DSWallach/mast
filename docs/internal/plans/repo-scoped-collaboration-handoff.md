@@ -50,7 +50,7 @@ The findings below describe code inspected for this handoff, not a tested Window
 | Storage | [`profile.rs`](../../../crates/engine/src/profile.rs) separates personal profile stores, but repos/worktrees/accounts remain device resources. | Add resource-level collaboration scope and separate caches; do not replace immutable engine profile scope. |
 | Previews | [`preview-route.ts`](../../../edge/src/preview-route.ts) is user-scoped; [`crates/preview`](../../../crates/preview) tunnels HTTP/WebSockets over WebRTC. | Reuse transport, add share/peer/service authorization and expiring access. |
 | Attachments | [`uploads.rs`](../../../crates/engine/src/uploads.rs) owns native local uploads. Legacy edge `PUT /attachments/*` acknowledges and discards. `/blob/*` uses user-prefixed R2 keys. | Scope active native attachment delivery first. Do not design around the retired mirror or assume all tool sidecars are enabled. |
-| Windows | [Windows development](../../reference/windows-development.md) documents portable builds; [`browser/mod.rs`](../../../crates/ui/src/browser/mod.rs) opens URLs in the default browser on Windows. | Reuse desktop UI and external preview opening. Actual cross-device acceptance remains required. |
+| Windows | (Windows support was removed in Mast 0.3.0; historical note.) [`browser/mod.rs`](../../../crates/ui/src/browser/mod.rs) opens URLs in the default browser on Windows. | Reuse desktop UI and external preview opening. Actual cross-device acceptance remains required. |
 
 Some older architecture and chat2 design comments are historical. For example, preview WebRTC exists despite earlier architecture prose about its removal. Use implementation and focused current docs as the source of truth.
 

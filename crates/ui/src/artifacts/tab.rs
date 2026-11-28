@@ -508,7 +508,7 @@ impl ArtifactTab {
             .cloned()
     }
 
-    /// The artifact's canonical checkout (the parent of `.mast/` or the legacy `.zeron/`), the root
+    /// The artifact's canonical checkout (the parent of `.mast/`), the root
     /// its links resolve against first.
     pub(crate) fn canonical_root(&self, cx: &App) -> Option<String> {
         let artifact = self.artifact(cx)?;

@@ -164,6 +164,7 @@ On a big project the workers pile up. A worker is **finished** (`archivable: tru
 - Archiving hides a chat; it can always be restored. The Tracker tab’s **Show archived (N)** lists archived workers, each with **Unarchive**.
 - In the Tracker tab, **Archive finished (N)** lists the chats and asks before archiving them all. With three or more finished workers the tab says so.
 - A coordinator never archives itself or chats outside its project.
+- A worker's path lease lasts until its chat is archived or its item is Completed, not until the work is done, so archive finished workers to free the lease for the next one. Archiving a worker removes its worktree but keeps its `work/<slug>` branch (it may carry unmerged commits); delete the branch once merged, or finished workers' branches accumulate.
 
 ## Coordinator tips
 

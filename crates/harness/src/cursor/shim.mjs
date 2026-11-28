@@ -1,7 +1,7 @@
-// zeron cursor shim — a thin, zeron-owned wrapper around the PINNED
+// Mast cursor shim — a thin, Mast-owned wrapper around the PINNED
 // @cursor/sdk (see CURSOR_SDK_PIN in crates/harness/src/cursor/mod.rs; the
 // SDK is public beta with ~weekly releases — expect churn, revalidate on
-// every bump). Materialized by zeron into the SDK's managed install dir so
+// every bump). Materialized by Mast into the SDK's managed install dir so
 // `import("@cursor/sdk")` resolves from the sibling node_modules.
 //
 // Why a shim at all: @cursor/sdk does NOT wrap the cursor-agent binary — it
@@ -149,7 +149,7 @@ function rememberAgentDir(agentId, dir) {
 let ownedStore = null;
 let ownerPath = null;
 async function claimStore(local) {
-  const marker = path.join(local.dir, ".zeron-owner.json");
+  const marker = path.join(local.dir, ".mast-owner.json");
   let previous;
   try { previous = JSON.parse(fs.readFileSync(marker, "utf8")); }
   catch (error) { if (error.code !== "ENOENT") throw error; }
@@ -323,7 +323,7 @@ if (process.argv[2] === "login") {
       openBrowser: false,
       onLoginUrl: (url) => out({ ev: "auth-url", url }),
       store: new FileCredentialStore(storePath),
-      apiKeyName: `zeron — ${os.hostname()}`,
+      apiKeyName: `Mast — ${os.hostname()}`,
     });
     out({
       ev: "logged-in",
@@ -553,7 +553,7 @@ async function start(msg) {
     model,
     // askQuestion has no public answer channel in this SDK (SDKRequestMessage
     // carries only a request id) — a question would block the run forever.
-    // generateImage has nowhere to land in a zeron session (ACP parity).
+    // generateImage has nowhere to land in a Mast session (ACP parity).
     disallowedTools: ["askQuestion", "generateImage"],
     local,
   };
@@ -595,8 +595,8 @@ async function start(msg) {
   }
   if (runDir) {
     rememberAgentDir(agent.agentId, runDir);
-    receiptPath = path.join(runDir, ".zeron-user-receipt.json");
-    repinPath = path.join(runDir, ".zeron-summarized.json");
+    receiptPath = path.join(runDir, ".mast-user-receipt.json");
+    repinPath = path.join(runDir, ".mast-summarized.json");
   }
   if (typeof msg.repin === "string" && msg.repin) {
     repinText = msg.repin;

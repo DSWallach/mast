@@ -245,7 +245,7 @@ pub fn active_holders(
         .filter(|other| snapshot.listed_chat_ids(other).any(|chat| has_live_worker(chat)))
         .filter_map(|other| {
             let spec = spec_of(&other.id)?;
-            (!spec.owned_paths.is_empty()).then(|| Lease::from_spec(&other.id, &spec))
+            (!spec.owned_paths.is_empty() || spec.touches_hot_paths).then(|| Lease::from_spec(&other.id, &spec))
         })
         .collect()
 }

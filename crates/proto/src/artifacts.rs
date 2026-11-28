@@ -1363,7 +1363,7 @@ pub(crate) fn find_first_of(text: &str, needles: &[&str]) -> Option<usize> {
 
 /// Open questions (conventions section 4): `> [!question] Q-n` blocks whose
 /// `status:` is not `resolved` (absent = open), plus HTML
-/// `data-mast-question` (legacy `data-zeron-question`) elements without
+/// `data-mast-question` elements without
 /// `data-status="resolved"`.
 /// Phase 1 counts; the questions panel (phase 3) parses fully.
 pub fn count_open_questions(text: &str) -> u32 {

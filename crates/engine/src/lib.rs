@@ -200,7 +200,7 @@ pub(crate) fn new_id() -> String {
 
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
-    /// Data directory (default `~/.zeron`, dev `~/.zeron-dev`).
+    /// Data directory (default `~/.mast`, dev `~/.mast-dev`).
     pub data_dir: PathBuf,
     /// Edge base URL. An empty value selects local-only mode.
     pub edge_url: String,
@@ -1990,7 +1990,6 @@ fn select_local_device_name(
         .unwrap_or_else(|| {
             let platform = match platform {
                 "macos" => "macOS",
-                "windows" => "Windows",
                 "linux" => "Linux",
                 _ => "Local",
             };
@@ -2060,12 +2059,12 @@ mod device_name_tests {
     }
 
     #[test]
-    fn windows_computer_name_is_used_when_present() {
+    fn the_first_non_blank_candidate_name_is_used() {
         assert_eq!(
             name(
                 &[None, Some("DESKTOP-123"), Some("shell-host")],
                 "17bc0aa2-rest",
-                "windows"
+                "linux"
             ),
             "DESKTOP-123"
         );

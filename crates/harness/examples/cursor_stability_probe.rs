@@ -93,7 +93,7 @@ async fn turn(
                             let dir =
                                 std::fs::read_to_string(root.join("by-agent").join(&id)).unwrap();
                             let owner: serde_json::Value = serde_json::from_slice(
-                                &std::fs::read(PathBuf::from(dir.trim()).join(".zeron-owner.json"))
+                                &std::fs::read(PathBuf::from(dir.trim()).join(".mast-owner.json"))
                                     .unwrap(),
                             )
                             .unwrap();
