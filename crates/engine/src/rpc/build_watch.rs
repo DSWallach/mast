@@ -390,7 +390,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        cancel(&jobs, &id).unwrap();
+        jobs.cancel(&id, None).unwrap();
         let next = stream.next().await.unwrap();
         assert_eq!(next["jobs"][0]["state"], "cancelled");
     }
