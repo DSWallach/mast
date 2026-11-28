@@ -48,6 +48,7 @@ fn scaled_plan(tickets: usize, lines: [u64; 2]) -> Plan {
         v["tickets"][i]["size"] = json!({"label": "S", "lines": lines});
         v["tickets"][i]["contract"] = json!(null);
         v["tickets"][i]["dependsOn"] = json!([]);
+        v["tickets"][i]["status"] = json!({"state": "buildable", "questions": []});
     }
     v["contracts"] = json!([]);
     v["questions"] = json!([]);
