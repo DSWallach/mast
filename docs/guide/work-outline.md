@@ -64,6 +64,17 @@ An item can carry instructions. A chat started in it gets, in order, the Space's
 
 Press `⌘↩` on an item (or click **Start Chat**). The dialog has the prompt, the agent, model, reasoning and approval pickers, and where the chat runs (the Space folder, an existing checkout, or a new worktree). Nothing starts until you click **Start Chat**.
 
+## Swarm
+
+A project's Details has a **Swarm** section, collapsed until you open it. It shows:
+
+- **Active Leads**: each running Lead and the item it leads, as in progress or handing off. Lead digests are not available yet, so a Lead never shows blocked or done, and the section says so.
+- **Living Docs**: how many docs are fresh, owed an update, drifted or waiting for review, and which ones need attention. It reads the project's owner device, and says "No Living Docs recorded" when there are none or "Living Docs unavailable" when the read fails.
+- **Quota and token burn**: each provider's fullest usage window, from the quota broker. Token burn is not available yet, and the section says so.
+- **Verification matrix**: the REQ rows of the project's pinned plan with the tickets, commands and docs mapped to each. It says when there is no pinned plan or the plan has no requirements.
+
+Each time you open it, Mast reads quota, the project's Living Docs and its pinned plan again; while closed it reads nothing. The Overview list never reads any of this.
+
 ## Required Actions
 
 Agents ask for decisions on their item. Open **Required actions** in the outline toolbar to see all of them, oldest first.

@@ -61,6 +61,11 @@ mod pr_sync_section;
 #[path = "details_friction.rs"]
 mod friction_section;
 
+#[path = "details_swarm.rs"]
+mod swarm_section;
+#[cfg(feature = "snapshot")]
+pub(crate) use swarm_section::preview_snapshot as swarm_preview_snapshot;
+
 #[path = "details_role_models.rs"]
 mod role_models_section;
 
@@ -458,6 +463,8 @@ pub(crate) struct WorkItemDetails {
     friction: friction_section::FrictionDetailsState,
     /// The project's Manager section (`details_manager.rs`).
     manager: manager_section::ManagerState,
+    /// The collapsed Swarm section of a project item (W5-T4).
+    pub(crate) swarm: swarm_section::SwarmState,
     /// Space default models for the Manager and worker roles (`details_role_models.rs`).
     role_models: role_models_section::RoleModelsState,
     /// Container templates: the rules editor (`details_container_template.rs`).
@@ -732,6 +739,7 @@ impl WorkItemDetails {
             templates: Default::default(),
             friction: Default::default(),
             manager: Default::default(),
+            swarm: Default::default(),
             role_models: Default::default(),
             container_template: Default::default(),
             template_name_input,
@@ -2367,6 +2375,7 @@ impl Render for WorkItemDetails {
 
         // Project (templates): the project flag and its worker destination.
         let project_section = self.render_project_section(&item, &snapshot, &theme, cx);
+        let swarm_section = self.render_swarm_section(&snapshot, &theme, cx);
         let queue_section = self.render_queue_section(&item, &snapshot, &theme, cx);
         let resync_section = if item.is_project { self.render_resync(&theme, cx) } else { None };
 
@@ -2439,6 +2448,7 @@ impl Render for WorkItemDetails {
                         .child(crate::work_outline::hints::details_button("waiting-custom", "Set date", &theme).on_click(cx.listener(|this, _, _, cx| this.save_waiting_date(cx)))))
                 )
                 .child(required_actions)
+                .when_some(swarm_section, |el, section| el.child(section))
                 .children(linear)
                 .children(pull_request)
                 .child(artifacts)

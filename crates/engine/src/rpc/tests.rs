@@ -789,6 +789,21 @@ fn tool_file_paths_keep_workspace_activity_only() {
 }
 
 #[tokio::test]
+async fn get_living_docs_answers_a_projects_rows_and_rejects_a_missing_project() {
+    use super::*;
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let core = crate::EngineCore::assemble(dir.path(), std::sync::Arc::new(HarnessRegistry::new()), HarnessId::Mock, None).unwrap();
+    let rpc = core.rpc_service();
+    match rpc.handle(methods::GET_LIVING_DOCS, json!({"projectId": "p"})).await.unwrap() {
+        RpcReply::Value(reply) => assert_eq!(reply["rows"], json!([])),
+        RpcReply::Stream(_) => panic!("expected a value"),
+    }
+    assert!(rpc.handle(methods::GET_LIVING_DOCS, json!({})).await.is_err());
+    core.shutdown().await;
+}
+
+#[tokio::test]
 async fn quota_status_reads_account_caches_and_only_the_authorized_chat() {
     use super::*;
     use mast_proto::{
