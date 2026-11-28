@@ -104,7 +104,7 @@ mod tests {
         );
         assert_eq!(
             std::env::var_os("MAST_DATA_DIR"),
-            Some(home.join(".zeron").into_os_string())
+            Some(home.join(".mast").into_os_string())
         );
         assert_test_home_isolated(&home);
         assert!(
@@ -113,7 +113,7 @@ mod tests {
         );
         assert!(
             std::panic::catch_unwind(|| {
-                assert_test_home_isolated(&std::path::PathBuf::from(&original).join(".zeron"));
+                assert_test_home_isolated(&std::path::PathBuf::from(&original).join(".mast"));
             })
             .is_err()
         );
