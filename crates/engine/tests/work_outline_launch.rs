@@ -7248,3 +7248,55 @@ async fn a_scheduled_run_inside_a_leads_slice_reports_to_that_lead_and_any_other
     assert_eq!(scheduled_run_parent(&rig, "after-task", &inside).await.as_deref(), Some(manager.as_str()));
     rig.core.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_spec_audit_starts_one_read_only_cross_family_auditor_per_commit() {
+    use mast_engine::review_dispatch::{ReviewerCandidate, SpecAuditRequest};
+    use mast_proto::{DispatchKind, DispatchState, HarnessId, SandboxLevel, dispatch_operation_id};
+    let rig = rig().await;
+    let (manager, item, _worker) = manager_with_worker(&rig, "sa").await;
+    let request = |sha: &str| SpecAuditRequest {
+        project_item_id: item.clone(),
+        manager_chat_id: manager.clone(),
+        integrated_sha: sha.into(),
+        spec_text: "REQ-1 orders list.".into(),
+        req_ids: vec!["REQ-1".into()],
+        diff_range: format!("base..{sha}"),
+        updated_docs: vec!["repo:ARCHITECTURE.md".into()],
+        pr_review_evidence: "pr-review: CLEAR".into(),
+        implementer_harness: HarnessId::Codex,
+        implementer_model: None,
+        candidates: vec![
+            ReviewerCandidate { harness: HarnessId::Codex, model: None },
+            ReviewerCandidate { harness: HarnessId::ClaudeCode, model: None },
+        ],
+    };
+    let dispatcher = records_at(&rig, Some(rig.root.join("spec-audit-test.json")));
+    let before = all_chats(&rig);
+    let first = dispatcher.dispatch_spec_audit(&request("abcdef1")).await.unwrap();
+    assert!(!first.replayed && first.choice.is_cross_family());
+    assert_eq!(first.choice.harness, HarnessId::ClaudeCode, "not the implementer's family");
+    assert_eq!(first.operation_id, dispatch_operation_id(DispatchKind::SpecAudit, &item, "abcdef1"));
+    assert_eq!(all_chats(&rig), before + 1);
+    wait_for(|| turns_with(&rig, "You are the spec auditor").len() == 1, "the auditor's first turn").await;
+    let prompt = &turns_with(&rig, "You are the spec auditor")[0].prompt;
+    assert!(prompt.contains("<spec>\nREQ-1 orders list.\n</spec>") && prompt.contains("pr-review: CLEAR"), "{prompt}");
+
+    let records = dispatcher.records_for_item(&item);
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].kind, DispatchKind::SpecAudit);
+    assert_eq!(records[0].state, DispatchState::Started { chat_id: first.chat_id.clone() });
+    let config = records[0].launch.as_ref().and_then(|l| l.config.as_ref()).expect("a launch config");
+    assert_eq!((config.harness, config.sandbox), (HarnessId::ClaudeCode, SandboxLevel::ReadOnly));
+
+    // A repeat, and a restarted dispatcher, start nothing new.
+    let again = dispatcher.dispatch_spec_audit(&request("abcdef1")).await.unwrap();
+    assert!(again.replayed && again.chat_id == first.chat_id);
+    let restarted = records_at(&rig, Some(rig.root.join("spec-audit-test.json")));
+    assert!(restarted.dispatch_spec_audit(&request("abcdef1")).await.unwrap().replayed);
+    assert_eq!(all_chats(&rig), before + 1);
+    // A new integrated commit is a new audit.
+    assert!(!restarted.dispatch_spec_audit(&request("abcdef2")).await.unwrap().replayed);
+    assert_eq!(restarted.records_for_item(&item).len(), 2);
+    rig.core.shutdown().await;
+}

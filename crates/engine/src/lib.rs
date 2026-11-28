@@ -86,6 +86,7 @@ pub mod registry;
 pub mod repos;
 pub mod repository_discovery;
 pub mod review_dispatch;
+pub mod spec_orchestrator;
 pub mod review_sidecar;
 pub mod rpc;
 pub mod run_journal;
@@ -272,6 +273,9 @@ pub struct EngineCore {
     /// The engine's one build queue, or why it has none; every RPC surface shares it.
     build_queue: Result<build_jobs::BuildJobs, build_jobs::startup::Unavailable>,
     build_queue_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// The engine's one merge queue, with the living-docs land hook installed;
+    /// absent while there is no build queue or documentation ledger.
+    merge_queue: Option<merge_queue::MergeQueue>,
     pub orchestrator_wakes: orchestrator_wakes::OrchestratorWakes,
     /// Shared launch and handoff serialization for every engine RPC surface.
     pub(crate) work_item_launch: work_outline_launch::WorkItemLaunchService,
@@ -849,6 +853,12 @@ impl EngineCore {
             let workspace = workspace.clone();
             jobs.serve(move |jobs| agent_tools::apply_build_approvals(jobs, &workspace))
         });
+        let merge_queue = match (&build_queue, sessions.agent_tokens().pending_handoffs.living_docs()) {
+            (Ok(jobs), Some(ledger)) => spec_orchestrator::open_merge_queue(data_dir, jobs.clone(), ledger)
+                .inspect_err(|error| tracing::warn!(%error, "merge queue is unavailable"))
+                .ok(),
+            _ => None,
+        };
         let peer_outbound_cancel = tokio_util::sync::CancellationToken::new();
         if !soak {
             // Worker reports queued for chats here by devices this one paired with.
@@ -957,6 +967,7 @@ impl EngineCore {
             pr_ticket_sweep: std::sync::Mutex::new(pr_ticket_sweep),
             token_usage_retention:std::sync::Mutex::new(token_usage_retention),
             build_queue,
+            merge_queue,
             build_queue_task: std::sync::Mutex::new(build_queue_task),
             _instance_lock: lock,
         })
@@ -1083,6 +1094,11 @@ impl EngineCore {
     /// The build queue this engine runs, when `build-queue.json` configures one.
     pub fn build_jobs(&self) -> Result<&build_jobs::BuildJobs, &build_jobs::startup::Unavailable> {
         self.build_queue.as_ref()
+    }
+
+    /// The merge queue, when a build queue and the documentation ledger exist.
+    pub fn merge_queue(&self) -> Option<&merge_queue::MergeQueue> {
+        self.merge_queue.as_ref()
     }
 
     pub fn rpc_service(&self) -> Arc<EngineRpc> {

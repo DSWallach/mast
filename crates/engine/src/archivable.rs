@@ -227,6 +227,32 @@ pub fn reconcile(input: &ArchivableInput<'_>) -> Archivable {
     })
 }
 
+/// The chats a finished project's closeout archives, and why it keeps the rest.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CloseoutArchive {
+    /// Chat ids to archive.
+    pub archive: Vec<String>,
+    /// Chat ids kept, each with the reason [`reconcile`] gave.
+    pub keep: Vec<(String, String)>,
+}
+
+/// Decide, chat by chat, what closeout archives. This only ever names chats:
+/// the project's child Work Items stay visible and unarchived (D5), and a chat
+/// whose item is not completed, or that is busy or has an open Required
+/// Action, is kept with its reason.
+pub fn plan_closeout(inputs: &[ArchivableInput<'_>]) -> CloseoutArchive {
+    let mut plan = CloseoutArchive::default();
+    for input in inputs {
+        let verdict = reconcile(input);
+        if verdict.archivable {
+            plan.archive.push(input.chat.id.clone());
+        } else {
+            plan.keep.push((input.chat.id.clone(), verdict.reason));
+        }
+    }
+    plan
+}
+
 fn safety_block(input: &ArchivableInput<'_>) -> Option<Archivable> {
     if input.chat.archived {
         return Some(Archivable::no("already archived"));

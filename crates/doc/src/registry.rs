@@ -37,6 +37,7 @@ pub const KIND_CHAT_PR_LINKS: &str = "chatPrLinks";
 pub const KIND_CHAT_DIFF_TARGETS: &str = "chatDiffTargets";
 pub const KIND_MODEL_FIT_POLICIES: &str = "modelFitPolicies";
 pub const KIND_PROJECT_DOCUMENT_INVENTORY: &str = "projectDocumentInventory";
+pub const KIND_ORCHESTRATION_STATES: &str = "orchestrationStates";
 pub const KIND_COMMIT_PROVENANCE: &str = "commitProvenance";
 pub const KIND_REVIEW_DRAFTS: &str = "reviewDrafts";
 pub const KIND_DIFF_REVIEW_STATE: &str = "diffReviewState";
@@ -49,6 +50,7 @@ pub const KIND_SIDEBAR_PINS: &str = "sidebarPins";
 
 type RegistryUpdate = (&'static str, String, OpKind, BTreeMap<String, Value>);
 pub mod artifacts;
+mod orchestration_states;
 pub mod project_document_inventory;
 mod chat_diff_targets;
 mod commit_provenance;
@@ -1323,6 +1325,7 @@ impl RegistryDoc {
         let outline_keys = self.work_outline_rows_of_space(space_id);
         let item_ids: Vec<&str> = outline_keys.iter().filter_map(|(kind, id)| (*kind == work_outline::KIND_WORK_ITEMS).then_some(id.as_str())).collect();
         let inventory_ids = self.project_document_inventory_rows_of_space(space_id, &item_ids);
+        let orchestration_ids = self.orchestration_state_rows_of_space(space_id);
         let mut keys: Vec<(&str, &str)> = Vec::with_capacity(
             chat_ids.len() * 2 + pr_link_ids.len() + diff_target_ids.len() + outline_keys.len() + 1,
         );
@@ -1338,6 +1341,9 @@ impl RegistryDoc {
         }
         for id in &inventory_ids {
             keys.push((KIND_PROJECT_DOCUMENT_INVENTORY, id));
+        }
+        for id in &orchestration_ids {
+            keys.push((KIND_ORCHESTRATION_STATES, id));
         }
         for (kind, id) in &outline_keys {
             keys.push((kind, id));

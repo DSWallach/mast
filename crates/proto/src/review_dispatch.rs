@@ -52,6 +52,9 @@ pub enum DispatchKind {
     /// A queued item offered to its project's Manager, and the worker the
     /// Manager then started on it. Keyed by the item's queue key.
     Worker,
+    /// The cross-family auditor of a project's integrated result against its
+    /// spec. Keyed by the audited commit.
+    SpecAudit,
 }
 
 /// Progress of one dispatch.
@@ -115,6 +118,7 @@ pub fn dispatch_operation_id(kind: DispatchKind, work_item_id: &str, commit_sha:
     let kind = match kind {
         DispatchKind::Review => "review",
         DispatchKind::Worker => "worker",
+        DispatchKind::SpecAudit => "spec-audit",
     };
     crate::work_outline::derive_id(
         &format!("mast-dispatch\u{0}{kind}\u{0}{work_item_id}\u{0}{commit_sha}"),

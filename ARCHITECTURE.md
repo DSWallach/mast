@@ -255,6 +255,32 @@ Direct ports of zeron behaviors (spec: feature-inventory §3):
 - **Auth**: WorkOS through edge routes (`/auth/exchange`, `/auth/refresh`, orgs); loopback
   callback server headed, paste-code headless; dev mode (no key ⇒ bearer = configured user id).
 
+### Spec orchestrator (`engine/src/spec_orchestrator.rs`)
+
+One Manager takes a spec from `S0` to a single "Ready to merge" hand-off, and a successor Manager resumes it
+where it stopped. The stage and its facts (`specSha256`, `REQ-1..N`, audit loop count, open gaps, the raised
+hand-off) are an `OrchestrationState` row per project under `KIND_ORCHESTRATION_STATES`, saved after every stage.
+
+`S0` ingest (pin `specSha256`) → `S1` clarify (at most one decision sheet) → `S2` decompose and trace (the plan's
+`SpecTraceabilityMatrix`, each ticket's context packet within its `PacketTier` cap) → `S3` execute ⇄ `S4` Lead
+subtree merge → `S5` project integrate (multi-target doc re-sync) → `S6` spec audit → `S7` closeout.
+
+- **Effects** sit behind `SpecWorld`, so the machine is tested end to end with a mock; every call may be
+  repeated after a restart. Landing goes through the engine's one `MergeQueue` (`Engine::merge_queue()`, opened
+  by `open_merge_queue` with the living-docs land hook installed).
+- **Documentation gate.** `S5` and `S6` run `ResyncService::resync_docs` / `apply_doc_patches`
+  (conditional `(doc_id, base_hash)` patches, no model call while the inventory fingerprint is unchanged). While
+  any `LivingDocRow` is `OwedUpdate` or `DriftDetected` the audit does not run and closeout does not start.
+- **`S6` audit.** `DispatchKind::SpecAudit` (`ReviewDispatcher::dispatch_spec_audit`) starts a read-only auditor,
+  from another model family than the implementer when one is signed in, keyed by the audited commit. It reads the
+  integrated diff, the updated documents and the `pr-review` verdict against the spec quoted verbatim, and ends
+  with `VERDICT: CLEAR` or `GAP REQ-n: …` lines (`parse_audit_verdict`; anything else is not clear). Gaps send
+  the work back to `S3`, at most 3 times; then the loop stops and says so.
+- **`S7` closeout.** `archivable::plan_closeout` (built on `reconcile`) names the chats to archive. It names
+  chats only: child Work Items stay visible and unarchived (D5). Worktrees are pruned, then exactly one
+  "Ready to merge" hand-off is raised under a key derived from the project, spec hash and audited commit (D6).
+  Only the user merges.
+
 ### Work Outline instruction envelopes
 
 New revisions render as `<mast_work_outline_instructions>` envelopes. The engine verifies the pinned revision and its envelope digest before delivery, and Claude Code receives the verified text in its system-prompt append file. Existing pinned revisions retain the exact bytes identified by their stored digest.

@@ -35,8 +35,8 @@ types! {
  ContextPacketSpec { tier: u8, estimated_tokens: u32 }
 }
 /// Worker context packet caps; mirror `PacketTier::packet_cap_tokens` in the engine.
-const TIER1_PACKET_CAP_TOKENS: u32 = 3_000;
-const TIER23_PACKET_CAP_TOKENS: u32 = 6_000;
+pub const TIER1_PACKET_CAP_TOKENS: u32 = 3_000;
+pub const TIER23_PACKET_CAP_TOKENS: u32 = 6_000;
 impl Plan {
     pub fn parse(source: &str) -> Result<Self, String> {
         let mut deserializer = serde_json::Deserializer::from_str(source);

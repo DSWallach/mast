@@ -348,3 +348,29 @@ fn reconcile_archives_only_on_a_completed_item_and_names_why_it_keeps_the_rest()
     c.requests.push(request("Action", "open"));
     assert_eq!(reconcile_of(&c).reason, "has an open Required Action");
 }
+
+#[test]
+fn closeout_archives_finished_chats_and_keeps_the_rest_with_a_reason() {
+    let done = chat(json!({ "id": "done" }));
+    let busy = chat(json!({ "id": "busy" }));
+    let open = chat(json!({ "id": "open" }));
+    let (completed, active) = (item("completed", None), item("active", None));
+    let input = |chat, indicator, item| ArchivableInput {
+        chat,
+        indicator,
+        queued: false,
+        item: Some(item),
+        requests: Vec::new(),
+        pr_states: Vec::new(),
+        now: now(),
+    };
+    let plan = plan_closeout(&[
+        input(&done, ChatIndicator::Idle, &completed),
+        input(&busy, ChatIndicator::Working, &completed),
+        input(&open, ChatIndicator::Idle, &active),
+    ]);
+    assert_eq!(plan.archive, ["done"]);
+    assert_eq!(plan.keep.len(), 2);
+    assert_eq!((plan.keep[0].0.as_str(), plan.keep[0].1.as_str()), ("busy", "still working"));
+    assert!(plan.keep[1].1.contains("is not completed"), "{:?}", plan.keep[1]);
+}

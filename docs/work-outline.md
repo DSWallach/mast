@@ -1037,6 +1037,24 @@ interrupted, and **Resume auto-start** offers the next ready item. Moving an ite
 drops its queue membership. Users and admin chats edit the
 queue and the pause setting, and a project's Manager orders it with the queue tools; other agents cannot.
 
+### Spec runs
+
+A Manager can drive a project from a written spec to a mergeable branch. The run has eight stages:
+ingest the spec, ask any blocking questions in one decision sheet, break the spec into requirements
+(`REQ-1..N`, each with a ticket, an acceptance command and a documentation requirement), execute the tickets
+through Leads and workers, merge each Lead's subtree, integrate the project, audit, and close out.
+
+- **The audit** is a separate, read-only chat on a different model family than the implementer when one is signed
+  in. It checks the integrated diff, the updated documents and the merge-gate `pr-review` verdict against the
+  spec exactly as it was when the run started. If it finds a gap the work goes back to execution, up to 3 times;
+  then the run stops and shows the remaining gaps.
+- **Documentation blocks the audit.** While any living document is owed an update or has drifted, the audit does
+  not start and closeout does not run.
+- **Closeout** archives the run's finished chats but leaves every child Work Item visible and unarchived, prunes
+  the run's worktrees, and raises one **Ready to merge** Required Action. You merge; the run never does.
+- **Rotation.** The run's stage is saved with the project, so a replacement Manager continues at the same stage.
+  If the spec text changes after it was pinned, the run stops instead of auditing a different spec.
+
 ## Child templates
 
 Configure a **Child template** in a parent item's details to apply a structure and

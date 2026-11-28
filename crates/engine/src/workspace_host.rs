@@ -2019,6 +2019,16 @@ impl WorkspaceHost {
         })
     }
 
+    /// The saved spec-orchestration state of a project.
+    pub(crate) fn orchestration_state(&self, project_id: &str) -> Option<mast_proto::OrchestrationState> {
+        self.read(|doc| doc.orchestration_state(project_id))
+    }
+
+    /// Save a project's spec-orchestration state. `false` when unchanged.
+    pub(crate) fn put_orchestration_state(&self, value: &mast_proto::OrchestrationState) -> Result<bool, String> {
+        self.mutate(|doc| doc.put_orchestration_state(value).map_err(|error| error.to_string()))
+    }
+
     /// Change marker of the artifact rows.
     pub fn artifacts_generation(&self) -> u64 {
         self.read(|doc| doc.artifacts_generation())
