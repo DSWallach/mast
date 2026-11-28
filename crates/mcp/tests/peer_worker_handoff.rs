@@ -726,20 +726,18 @@ async fn a_peer_lead_hand_off_keeps_its_role_workers_limits_and_the_firewall() {
     }
 
     // Leaves keep reporting while the hand-off runs; none of it may reach the Manager.
-    let noisy: Vec<_> = workers
-        .iter()
-        .enumerate()
-        .map(|(n, worker)| {
-            let (tools, lease) = rig.worker_tools(worker);
-            tokio::spawn(async move {
-                let _lease = lease;
-                for round in 0..6 {
-                    let _ = tools.call("report_to_parent", json!({ "text": format!("LEAF-NOISE {n}/{round} tests green") })).await;
-                    tokio::time::sleep(Duration::from_millis(40)).await;
-                }
-            })
-        })
-        .collect();
+    let mut leases = Vec::new();
+    let mut noisy = Vec::new();
+    for (n, worker) in workers.iter().enumerate() {
+        let (tools, lease) = rig.worker_tools(worker);
+        leases.push(lease);
+        noisy.push(tokio::spawn(async move {
+            for round in 0..6 {
+                let _ = tools.call("report_to_parent", json!({ "text": format!("LEAF-NOISE {n}/{round} tests green") })).await;
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+        }));
+    }
     let successor = rig.hand_off_lead(&lead_tools, "hand-off-1").await;
     for task in noisy {
         task.await.unwrap();
