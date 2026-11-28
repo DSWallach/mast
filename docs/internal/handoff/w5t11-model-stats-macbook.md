@@ -254,40 +254,63 @@ path, which avoids touching `rpc.rs`.
 
 ## 5. Builds and tests
 
-All Cargo runs on the desktop build host, never on the MacBook or the laptop.
-The Space rules, verbatim:
+The MacBook has two kinds of build capacity: two dedicated slots on the desktop
+build host, and one local Cargo build at a time on the MacBook itself. The
+laptop is never used.
 
-> All Cargo work runs on the desktop, never the laptop or MacBook: queue it or do code-only work until a slot frees.
->
-> Desktop: 4 slots a/b/c/d, one job each, own worktree and `~/Work/mast-target-<slot>`, never shared; incremental only on a. Start with `scripts/remote-cargo.sh start --admit` (`--quiet-window` for benchmarks; if your checkout lacks `--admit`, use `/home/david/Work/mast/.worktrees/v030-int-int1/scripts/remote-cargo.sh`). Memory-bound: at most 2 heavy jobs at once (engine/UI builds, multi-crate clippy, workspace nextest for its whole run), started only at load < 24 with ≥ 12 GB available. `EngineRpc::handle` changes need `cargo nextest run --workspace`. Desktop ui-flow over ssh holds a slot.
->
-> Run `df -h .` before Rust builds/tests; aim for ~50 GiB free, and below 15 GiB hold new Cargo work.
+### Desktop slots e and f (MacBook only)
+
+The user's rules for the MacBook (2026-11-28):
+
+- The MacBook has two dedicated desktop slots, **e** and **f**. Each has its own
+  worktree `~/Work/mast-wt-build-<e|f>` and target dir `~/Work/mast-target-<e|f>`.
+- The MacBook must **never** use slots a, b, c or d. Those belong to the v0.3.0
+  release work on the laptop/desktop side.
+- At most **1 heavy job across e and f at a time**. A heavy job is an engine or
+  UI build, a multi-crate clippy, or a workspace `nextest` for its whole run.
+  The other slot can run a light check at the same time.
+- Every heavy start still needs desktop load < 24 and at least 12 GB available.
+  Disk: aim for ~50 GiB free on `/home`; below 15 GiB, hold new Cargo work.
+- `EngineRpc::handle` changes need `cargo nextest run --workspace` (heavy).
+- Never prune target directories without the user's approval.
+
+`--owner` support and slots e/f are being added on branch
+`david/cargo-slots-e-f` (not on origin yet when this was written: verify).
+Until that branch lands in v0.3.0, merge it into `work/v030-model-stats`
+(`git fetch origin && git merge origin/david/cargo-slots-e-f`), or run
+`scripts/remote-cargo.sh` from a checkout of that branch. Record which you did in
+the status file.
 
 How to run a job:
 
-1. Push your commit to the branch (the desktop fetches from GitHub).
-2. Check the host: `ssh desktop 'uptime; free -g; df -h /home; cat /tmp/remote-cargo-slot-*.job'`
-   for a free slot (b, c or d; a is for integration) and the number of running
-   heavy jobs. `scripts/remote-cargo.sh status <host> <name>` reports one job by name.
-3. Start with the checkout under the slot lock (`<repo>` and `<target dir>` are
-   relative to `$HOME`; the last `0` turns incremental off), for example:
-   `scripts/remote-cargo.sh start --admit --checkout Work/mast <sha> Work/mast-target-c 0 david@desktop Work/mast-wt-build-c c w5t11-a-1 -- cargo nextest run -p mast-engine model_fit`
-   (names are single-use; check the usage text at the top of the script if it
-   refuses).
-4. Wait with `scripts/remote-cargo.sh wait david@desktop w5t11-a-1 40`, through
-   Mast `run_command` if you are in a Mast chat. Record the result in the status file.
+1. Push your commit to the branch (the slot checkout comes from GitHub).
+2. Check the host: `ssh desktop 'uptime; free -g; df -h /home; cat /tmp/remote-cargo-slot-e.job /tmp/remote-cargo-slot-f.job'`.
+   Confirm load < 24, at least 12 GB available, and no other heavy job in e or f.
+3. Start, moving the slot worktree to the tested SHA under the slot lock:
+   `scripts/remote-cargo.sh start --admit --owner macbook --checkout Work/mast <sha> Work/mast-target-e 0 desktop ~/Work/mast-wt-build-e e w5t11-a-1 -- cargo nextest run -p mast-engine model_fit`
+   The base form is `scripts/remote-cargo.sh start --admit --owner macbook desktop ~/Work/mast-wt-build-<e|f> <e|f> <name> -- cargo …`.
+   With `--checkout`, `<repo>` and `<target dir>` are relative to `$HOME`, and the
+   last `0` turns incremental off. Where `--checkout` goes relative to `--owner`
+   follows the usage text at the top of the script on `david/cargo-slots-e-f`
+   (verify). Names are single-use.
+4. Wait with `scripts/remote-cargo.sh wait desktop w5t11-a-1 40` (through Mast
+   `run_command` if you are in a Mast chat). `scripts/remote-cargo.sh status
+   desktop <name>` reports one job. Record the result in the status file.
 
-Prefer narrow targets (`-p mast-engine`, a test filter). Never prune target
-directories without the user's approval.
+Prefer narrow targets (`-p mast-engine`, a test filter).
 
 Reaching the desktop: it is the tailnet host `desktop` (plain sshd as `david`).
 See `docs/internal/desktop-build-host.md` and, for Mast peer pairing over an SSH
 tunnel, `docs/internal/peer-link.md`. The MacBook needs Tailscale up and an ssh
 key the desktop accepts (verify; it was set up for the laptop). If `ssh desktop
-true` fails, ask the user. Do not fall back to local Cargo.
+true` fails, ask the user, and use the local build below meanwhile.
 
-Exception: macOS-only tests (for example the macOS parent watchdog in
-`mast-harness`) run on the MacBook, with the user's approval for each run.
+### Local builds on the MacBook
+
+The MacBook may also run **one local Cargo build at a time** on itself. That is
+in addition to the desktop slots, with no other limit. macOS-only tests (for
+example the macOS parent watchdog in `mast-harness`) count as that one local
+build. Before a local build, check `df -h .` with the same disk thresholds.
 
 ## 6. Working rules
 
@@ -306,7 +329,7 @@ Exception: macOS-only tests (for example the macOS parent watchdog in
 - Coordinating chats (if you run workers) hand off at about 250k context, at a
   quiet point after updating the status file.
 - Don't raise Required Actions just to wait for a build slot. Note it in the
-  status file and carry on with code-only work.
+  status file and carry on with code-only work or the local build.
 - Every chat you start runs in Auto with auto-approve, and you pass that rule on.
 
 ## 7. Kick-off checklist
@@ -314,8 +337,9 @@ Exception: macOS-only tests (for example the macOS parent watchdog in
 1. `git clone https://github.com/DSWallach/mast.git` (or `git fetch origin` in
    an existing clone), then `git checkout work/v030-model-stats`.
 2. `git merge origin/v0.3.0` if v0.3.0 has moved; push.
-3. `ssh desktop 'uptime; df -h /home'`. If it fails, ask the user; do code-only
-   work meanwhile.
+3. `ssh desktop 'uptime; df -h /home'`. If it fails, ask the user; use the one
+   local build meanwhile. Merge `origin/david/cargo-slots-e-f` (or check it out
+   separately) for `--owner` and slots e/f until it lands in v0.3.0.
 4. Read this document and `docs/internal/model-fit.md`. Skim `model_fit/store.rs`
    and `failure.rs`.
 5. Fill in the status file (milestone (a) started, synced SHA, any questions,
