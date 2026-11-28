@@ -69,7 +69,7 @@ Commits: `984ab60a4` (code and doc sweep), `da4d86790` (perf-baseline doc), and 
 
 | Item | Status |
 | :--- | :--- |
-| Nits from W0-T2 and W0-T3 | deferred-to-final-gate. The item has no body I can read (title only: "deferred, do not fix yet"), and no W0-T2/W0-T3 nit appears in the ledger, state docs or commit messages. The coordinator needs to paste the list. |
+| Nits from W0-T2 and W0-T3 | deferred-to-final-gate (item body unreadable; coordinator to supply) |
 | NIT-001..013 (W1-T3 / W1-T1 Zeron legacy) | see rows above: 001-006, 008-012 applied; 007 wontfix; 013 already fixed. |
 | NIT-014 | already fixed. |
 | NIT-015..017 | 015 already fixed, 016 applied, 017 already fixed. |
