@@ -6984,6 +6984,36 @@ async fn a_completed_lead_report_digests_as_done() {
     rig.core.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn model_fit_captures_a_completion_rpc_once_without_scoring_its_evidence() {
+    let (rig, manager) = lead_rig().await;
+    let item = lead_item(&rig, "Capture", None, json!({})).await;
+    let worker = start_lead(&rig, &item, "lead-capture", Some(&manager)).await.unwrap();
+    let chats = rig.core.workspace.read_chats().unwrap();
+    rig.core.orchestrator_wakes.ingest_chats(&chats).await;
+
+    for text in ["First delivery.", "Retried after a lost reply."] {
+        rig.client.call(methods::REPORT_TO_PARENT, json!({
+            "chatId": worker,
+            "text": text,
+            "completion": { "testedSha": "abcdef1", "evidence": "Tests passed." }
+        })).await.unwrap();
+    }
+
+    let org = std::env::var("MAST_ORG_ID").unwrap_or_else(|_| "dev-org".into());
+    let user = std::env::var("MAST_USER_ID").unwrap_or_else(|_| "dev-user".into());
+    let profile = mast_engine::EngineProfile::development(&rig.root.join("data"), &org, &user);
+    let db = rusqlite::Connection::open(profile.store_root().join("model-fit.sqlite3")).unwrap();
+    let stored: (u32, String, Option<String>) = db.query_row(
+        "SELECT COUNT(*), tested_sha, outcome FROM run_records WHERE chat_id=?1",
+        [&worker],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    ).unwrap();
+    assert_eq!(stored, (1, "abcdef1".into(), None));
+    assert_eq!(db.query_row("SELECT COUNT(*) FROM model_outcomes", [], |row| row.get::<_, u32>(0)).unwrap(), 0);
+    rig.core.shutdown().await;
+}
+
 // ---------------------------------------------------------------------------
 // A Lead on a paired device is admitted by the Manager's own engine.
 // ---------------------------------------------------------------------------

@@ -102,6 +102,17 @@ infrastructure failure, which changes nothing.
 - `task_class_floors`: floor, canary cooldown and clean-probe count.
 - `floor_raisers`: the demotions behind each floor's cooldown.
 - `model_versions`: versions each model has been seen running.
+- `run_records`: local, append-only task attempts keyed by the chat that
+  executed the attempt. Schema v2 adds this table to existing profiles and
+  preserves their outcomes and floors.
+
+Task attempts are captured on completion reports, credit or context successors,
+and orchestration hand-offs. A completion report preserves the reported SHA.
+Scoring an attempt requires a verified gate result. Quota failures carry
+`excluded` attribution, and experiment-pinned attempts are kept out of the
+routing outcome ledger. Token totals use the local token-usage ledger and its
+existing measurement precedence. The price estimate is empty until a price
+table is configured.
 
 A database written by a newer schema version is refused.
 

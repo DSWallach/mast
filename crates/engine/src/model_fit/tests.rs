@@ -61,6 +61,119 @@ fn raise_floor_to_medium(ledger: &ModelFitLedger) {
     assert_eq!(ledger.floor(&class()).unwrap().min_tier, ModelTier::Medium);
 }
 
+fn run(chat_id: &str, end: AttemptEnd) -> RunRecord {
+    RunRecord {
+        record_id: format!("attempt-{chat_id}"),
+        work_item_id: "item".into(),
+        chat_id: chat_id.into(),
+        parent_chat_id: Some("parent".into()),
+        at_start: T0,
+        at_end: T0 + 1_000,
+        task_class: class(),
+        harness: "claudeCode".into(),
+        model: Some("haiku".into()),
+        version: Some("1.0".into()),
+        effort: None,
+        tier: Some(ModelTier::Small),
+        context_window_tokens: Some(200_000),
+        peak_context_tokens: Some(10_000),
+        usage: Some(RunUsage {
+            input: Some(700),
+            turns: 1,
+            ..Default::default()
+        }),
+        end,
+        canary: false,
+        experiment_pinned: false,
+        link: None,
+    }
+}
+
+#[test]
+fn run_records_upgrade_v1_and_keep_its_outcomes_and_floors() {
+    let (root, old) = ledger();
+    raise_floor_to_medium(&old);
+    let previous_floor = old.floor(&class()).unwrap();
+    drop(old);
+    let db = rusqlite::Connection::open(root.path().join("model-fit.sqlite3")).unwrap();
+    // Restore the v1 schema while keeping the fixture's real v1-format rows.
+    db.execute_batch("DROP TABLE run_records; PRAGMA user_version=1;")
+        .unwrap();
+    let upgraded = ModelFitLedger::open(root.path()).unwrap();
+    assert_eq!(upgraded.outcome_count().unwrap(), 4);
+    assert_eq!(upgraded.floor(&class()).unwrap(), previous_floor);
+    assert!(
+        upgraded
+            .record_run(&run("worker", AttemptEnd::VerifiedGate(PASS)))
+            .unwrap()
+    );
+    drop(upgraded);
+    let reopened = ModelFitLedger::open(root.path()).unwrap();
+    assert!(
+        !reopened
+            .record_run(&run("worker", AttemptEnd::VerifiedGate(FAILED)))
+            .unwrap()
+    );
+    assert_eq!(reopened.outcome_count().unwrap(), 5);
+    assert_eq!(
+        db.query_row("SELECT COUNT(*) FROM run_records", [], |row| row
+            .get::<_, u32>(0))
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))
+            .unwrap(),
+        2
+    );
+}
+
+#[test]
+fn refuses_a_v3_model_fit_database() {
+    let (root, ledger) = ledger();
+    drop(ledger);
+    let db = rusqlite::Connection::open(root.path().join("model-fit.sqlite3")).unwrap();
+    db.pragma_update(None, "user_version", 3).unwrap();
+    assert!(ModelFitLedger::open(root.path()).is_err());
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))
+            .unwrap(),
+        3
+    );
+}
+
+#[test]
+fn quota_fallback_links_to_a_pinned_successor_without_teaching_the_router() {
+    let (root, ledger) = ledger();
+    let mut first = run(
+        "first",
+        AttemptEnd::Interrupted(Some(TaskResult::Failed(FailureKind::QuotaOrRateLimit))),
+    );
+    first.link = Some(RunLink {
+        kind: RunLinkKind::CreditFallback,
+        successor_chat_id: "successor".into(),
+    });
+    assert!(ledger.record_run(&first).unwrap());
+    let mut successor = run("successor", AttemptEnd::VerifiedGate(PASS));
+    successor.experiment_pinned = true;
+    assert!(ledger.record_run(&successor).unwrap());
+    assert_eq!(ledger.outcome_count().unwrap(), 0);
+
+    let db = rusqlite::Connection::open(root.path().join("model-fit.sqlite3")).unwrap();
+    let link: (String, String, String) = db
+        .query_row(
+            "SELECT first.link_kind, first.attribution, child.predecessor_record_id
+         FROM run_records first JOIN run_records child ON child.chat_id=first.successor_chat_id",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        link,
+        ("credit_fallback".into(), "excluded".into(), first.record_id)
+    );
+}
+
 #[test]
 fn domain_comes_from_the_hardest_path() {
     for (paths, domain) in [

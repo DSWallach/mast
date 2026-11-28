@@ -204,6 +204,18 @@ fn start_inner(
                         {
                             continue;
                         }
+                        if let Some(successor_chat_id) = workspace.handed_off_to(&intent.source) {
+                            use crate::model_fit::{AttemptEnd, FailureKind, RunLink, RunLinkKind, TaskResult};
+                            let credit = intent.credit_entry.is_some();
+                            wakes.capture_model_fit_attempt(
+                                &intent.source,
+                                AttemptEnd::Interrupted(credit.then_some(TaskResult::Failed(FailureKind::QuotaOrRateLimit))),
+                                Some(RunLink {
+                                    kind: if credit { RunLinkKind::CreditFallback } else { RunLinkKind::Handoff },
+                                    successor_chat_id,
+                                }),
+                            ).await;
+                        }
                         if let Err(error) = tokens.pending_handoffs.settle_automatic(&intent.source, operation, false) {
                             tracing::warn!(chat = %intent.source, %error, "completed automatic handoff intent could not be cleared");
                         } else {
