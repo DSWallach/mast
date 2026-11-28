@@ -887,22 +887,42 @@ pub fn preview_chat_outline(state: &mut crate::state::AppState) {
 }
 
 pub fn outline_fixture(data_dir: PathBuf, cx: &mut App) -> Entity<impl Render + use<>> {
-    outline_fixture_with(data_dir, false, cx)
+    outline_fixture_with(data_dir, DetailsPreview::Plain, cx)
+}
+
+/// Which variant of the Work Item Details preview to draw.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DetailsPreview {
+    Plain,
+    Swarm,
+    /// A project's Manager section with Hand Off asking for confirmation.
+    Tracker,
+}
+
+/// The Work Outline fixture on a project whose Manager has handed off once,
+/// with the Manager section expanded: holder, settings, Hand Off confirmation
+/// and holder history.
+pub fn tracker_expanded_fixture(data_dir: PathBuf, cx: &mut App) -> Entity<impl Render + use<>> {
+    outline_fixture_with(data_dir, DetailsPreview::Tracker, cx)
 }
 
 /// The Work Outline fixture with the project's Swarm section open: two Leads,
 /// Living Docs freshness, provider quota and a REQ matrix.
 pub fn swarm_fixture(data_dir: PathBuf, cx: &mut App) -> Entity<impl Render + use<>> {
-    outline_fixture_with(data_dir, true, cx)
+    outline_fixture_with(data_dir, DetailsPreview::Swarm, cx)
 }
 
-fn outline_fixture_with(data_dir: PathBuf, swarm: bool, cx: &mut App) -> Entity<impl Render + use<>> {
+fn outline_fixture_with(data_dir: PathBuf, preview: DetailsPreview, cx: &mut App) -> Entity<impl Render + use<>> {
     use crate::work_outline::{
         model::{OutlineChat, OutlineSpace},
         outline_view::{OutlineInputs, OutlineView},
         store::{WorkOutlineLoad, fixture_ids},
     };
-    let chats = if std::env::var_os("MAST_PREVIEW_REQUEST_OPTIONS").is_some() {
+    let swarm = preview == DetailsPreview::Swarm;
+    let tracker = preview == DetailsPreview::Tracker;
+    let chats = if tracker {
+        crate::work_outline::details_panel::manager_preview_chats()
+    } else if std::env::var_os("MAST_PREVIEW_REQUEST_OPTIONS").is_some() {
         vec![OutlineChat {
             id: "fixture-chat".into(),
             space_id: Some("s1".into()),
@@ -974,6 +994,7 @@ fn outline_fixture_with(data_dir: PathBuf, swarm: bool, cx: &mut App) -> Entity<
             {
                 ""
             } else if swarm
+                || tracker
                 || std::env::var("MAST_PREVIEW_QUEUE").as_deref() == Ok("project")
                 || std::env::var_os("MAST_PREVIEW_RESYNC").is_some()
             {
@@ -989,9 +1010,14 @@ fn outline_fixture_with(data_dir: PathBuf, swarm: bool, cx: &mut App) -> Entity<
         if swarm {
             details.set_preview_swarm(cx);
         }
+        if tracker {
+            details.set_preview_manager();
+        }
         details.set_data(
             Some(Arc::new(if swarm {
                 crate::work_outline::details_panel::swarm_preview_snapshot(outline_with_requests("s1"))
+            } else if tracker {
+                crate::work_outline::details_panel::manager_preview_snapshot(outline_with_requests("s1"))
             } else {
                 outline_with_requests("s1")
             })),

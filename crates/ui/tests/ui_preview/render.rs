@@ -244,6 +244,7 @@ pub fn render(
                 "changes-since" => mast_ui::snapshot::changes_rereview_fixture(true, cx).into(),
                 "details" => mast_ui::snapshot::outline_fixture(data_dir, cx).into(),
                 "details-swarm" => mast_ui::snapshot::swarm_fixture(data_dir, cx).into(),
+                "tracker-expanded" => mast_ui::snapshot::tracker_expanded_fixture(data_dir, cx).into(),
                 "artifact" => mast_ui::snapshot::artifact_fixture(window, cx).into(),
                 "walkthrough" => mast_ui::snapshot::walkthrough_fixture(cx).into(),
                 "appearance" => cx

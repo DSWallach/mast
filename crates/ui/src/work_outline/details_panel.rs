@@ -71,6 +71,8 @@ mod role_models_section;
 
 #[path = "details_manager.rs"]
 mod manager_section;
+#[cfg(feature = "snapshot")]
+pub(crate) use manager_section::{preview_chats as manager_preview_chats, preview_snapshot as manager_preview_snapshot};
 
 #[path = "details_templates.rs"]
 pub(crate) mod templates_section;

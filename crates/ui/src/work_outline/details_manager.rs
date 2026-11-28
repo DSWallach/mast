@@ -265,6 +265,60 @@ impl WorkItemDetails {
     }
 }
 
+/// The preview's project: LAUNCH, a project whose Manager has handed off once,
+/// with one worker model and a two-entry fallback chain.
+#[cfg(feature = "snapshot")]
+pub(crate) fn preview_snapshot(mut snapshot: WorkOutlineSnapshot) -> WorkOutlineSnapshot {
+    use crate::work_outline::store::fixture_ids::LAUNCH;
+    if let Some(item) = snapshot.items.iter_mut().find(|item| item.id == LAUNCH) {
+        item.is_project = true;
+    }
+    snapshot.standing_roles = vec![StandingRole {
+        id: mast_proto::standing_role_id(StandingRoleKind::Manager, LAUNCH),
+        role: StandingRoleKind::Manager,
+        scope_item_id: LAUNCH.into(),
+        current_chat_id: Some("preview-manager-2".into()),
+        chain: vec!["preview-manager-1".into(), "preview-manager-2".into()],
+        fallback_chain: vec![
+            mast_proto::StandingRoleModel { harness: "codex".into(), model: None },
+            mast_proto::StandingRoleModel { harness: "claude-code".into(), model: Some("claude-sonnet-5-5".into()) },
+        ],
+        state: StandingRoleState::Idle,
+        worker_model: None,
+        read_only: Some(false),
+    }];
+    snapshot
+}
+
+/// The preview's chats: the two Managers and one chat that could take a vacant slot.
+#[cfg(feature = "snapshot")]
+pub(crate) fn preview_chats() -> Vec<OutlineChat> {
+    let chat = |id: &str, title: &str, activity: i64| OutlineChat {
+        id: id.into(),
+        space_id: Some("s1".into()),
+        parent_chat_id: None,
+        title: title.into(),
+        status: mast_proto::ChatIndicator::Idle,
+        archived: id == "preview-manager-1",
+        stale: false,
+        branch: None,
+        harness: None,
+        pr_number: None,
+        visible: true,
+        activity,
+        tool_failures: None,
+    };
+    vec![chat("preview-manager-1", "Release Manager (earlier)", 1), chat("preview-manager-2", "Release Manager", 3), chat("preview-spare", "Spec cleanup", 2)]
+}
+
+#[cfg(feature = "snapshot")]
+impl WorkItemDetails {
+    /// Show Hand Off already asking for confirmation.
+    pub(crate) fn set_preview_manager(&mut self) {
+        self.manager.confirming_hand_off = true;
+    }
+}
+
 #[cfg(test)]
 #[path = "details_manager_tests.rs"]
 mod tests;
