@@ -53,9 +53,18 @@ impl Harness for Scripted {
     async fn models(&self) -> Result<Vec<Model>, HarnessError> {
         Ok(Vec::new())
     }
+    /// A Manager launch delivers its role as instructions, so this harness takes them.
+    fn instruction_support(&self) -> mast_harness::InstructionSupport {
+        mast_harness::InstructionSupport::Supported {
+            channel: mast_harness::InstructionChannel::Test,
+            replace_strategy: mast_harness::InstructionReplaceStrategy::RespawnResume,
+            max_bytes: 64 * 1024,
+        }
+    }
     async fn run(
         &self, request: RunRequest, _controls: RunControls,
     ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
+        mast_harness::require_instruction_support(self.id(), &self.instruction_support(), &request)?;
         self.prompts.lock().unwrap().push(request.prompt.clone());
         let tokens = if request.prompt == WORKER_PROMPT { 130_000 } else { 1_000 };
         let gate = self.gate.clone();
