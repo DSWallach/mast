@@ -109,7 +109,9 @@ infrastructure failure, which changes nothing.
   SHA becomes the current completion for that attempt.
 - `run_usage_snapshots`: final totals for attempts captured during an active turn.
 - `model_fit_runs`: reads these records together and resolves predecessor links
-  even if the successor reported first.
+  even if the successor reported first. The timing and token totals cover the
+  window through `first_observed_at`, the first recorded completion or
+  interruption. Later distinct reports preserve their own SHA and timestamp.
 
 Schema v2 adds the run storage to existing profiles and preserves their outcomes
 and floors.
