@@ -207,7 +207,7 @@ pub(crate) mod watchdog {
     /// Exits quietly once the leader is gone while the owner lives; the group
     /// kill on drop covers the rest.
     const SCRIPT: &str = r#"
-trap 'kill -s KILL -- -"$2"' TERM
+trap 'kill -s KILL -- -"$2"' USR2
 while kill -0 "$1" 2>/dev/null && kill -0 "$2" 2>/dev/null; do
     sleep "$3" &
     wait $!
@@ -228,13 +228,15 @@ exit 0
             .process_group(group);
         #[cfg(target_os = "linux")]
         {
-            // Instant path: our own death is delivered to the shell as TERM,
+            // Instant path: our own death is delivered to the shell as USR2,
             // which its trap turns into the group kill. Polling is the backup.
+            // Not TERM: orderly shutdown sends TERM to the whole group and
+            // must get its grace period before anything is killed.
             // SAFETY: getpid has no preconditions.
             let parent = unsafe { libc::getpid() };
             // SAFETY: the hook only calls prctl and getppid.
             unsafe {
-                command.pre_exec(move || super::set_parent_death_signal(libc::SIGTERM, parent));
+                command.pre_exec(move || super::set_parent_death_signal(libc::SIGUSR2, parent));
             }
         }
         command
