@@ -254,6 +254,7 @@ check "the macbook job finishes" 0 "exit 0" -- rc wait h $tag-ow7 20s
 check "a default start records the laptop owner" 0 "started $tag-ow8" -- $A $W/mast-wt-build-a a $tag-ow8 -- cargo ok
 check "the laptop job finishes" 0 "exit 0" -- rc wait h $tag-ow8 20s
 [ "$(cat /tmp/$tag-ow8.owner)" = laptop ] && pass "the default owner is laptop" || fail "owner file for default: $(cat /tmp/$tag-ow8.owner 2>&1)"
+check "a macbook start on an unlisted slot is refused" 1 "only use slots e and f" -- rc start --admit --owner macbook h $W/mast-wt-build-g g $tag-ow9 -- cargo ok
 check "--owner needs a value" 2 "Usage" -- rc start --owner
 
 # The conf file: read for --admit and --quiet-window only, and malformed values are refused.
