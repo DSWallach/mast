@@ -196,9 +196,7 @@ pub(crate) const FRAME_SCRIPT: &str = r##"(() => {
       suffix: x.text.slice(a + exact.length, a + exact.length + 40),
     };
   };
-  // `data-zeron-anchor` / `data-zeron-question` are the pre-rename spellings;
-  // artifacts agents wrote earlier still carry them.
-  const anchorAttr = (n) => (n.getAttribute && (n.getAttribute("data-mast-anchor") || n.getAttribute("data-zeron-anchor"))) || null;
+  const anchorAttr = (n) => (n.getAttribute && n.getAttribute("data-mast-anchor")) || null;
   const nodeId = (el) => {
     const m = /^(?:flowchart|state|class|er|requirement)-(.+)-\d+$/.exec(el.id || "");
     return m ? "mermaid:" + m[1] : null;
@@ -209,7 +207,7 @@ pub(crate) const FRAME_SCRIPT: &str = r##"(() => {
       if (d) return d;
       const m = nodeId(n);
       if (m) return m;
-      if (n.id && !/^mermaid-|^mast-|^zeron-|^zq-/.test(n.id)) return n.id;
+      if (n.id && !/^mermaid-|^mast-|^zq-/.test(n.id)) return n.id;
     }
     return null;
   };
@@ -227,7 +225,7 @@ pub(crate) const FRAME_SCRIPT: &str = r##"(() => {
       const n = id.slice(8), e = CSS.escape(n);
       return document.querySelector('[id^="flowchart-' + e + '-"],[id^="state-' + e + '-"],[id^="class-' + e + '-"],[id="' + e + '"]');
     }
-    return document.getElementById(id) || document.querySelector('[data-mast-anchor="' + CSS.escape(id) + '"],[data-zeron-anchor="' + CSS.escape(id) + '"]');
+    return document.getElementById(id) || document.querySelector('[data-mast-anchor="' + CSS.escape(id) + '"]');
   };
   const rangeForQuote = (a) => {
     if (!a || !a.exact) return null;
@@ -283,7 +281,7 @@ pub(crate) const FRAME_SCRIPT: &str = r##"(() => {
     if (!s || s.isCollapsed || !s.rangeCount) { if (sent) { sent = ""; post({ t: "selection-clear" }); } return; }
     const r = s.getRangeAt(0);
     const host = r.commonAncestorContainer.nodeType === 1 ? r.commonAncestorContainer : r.commonAncestorContainer.parentElement;
-    if (!host || host.closest(SKIP + ",textarea,input,[data-mast-question] .zq-answer,[data-zeron-question] .zq-answer")) return;
+    if (!host || host.closest(SKIP + ",textarea,input,[data-mast-question] .zq-answer")) return;
     invalidate();
     const i0 = posOf(r.startContainer, r.startOffset, false), i1 = posOf(r.endContainer, r.endOffset, true);
     if (i0 == null || i1 == null || i1 - i0 < 2) { if (sent) { sent = ""; post({ t: "selection-clear" }); } return; }
@@ -301,9 +299,9 @@ pub(crate) const FRAME_SCRIPT: &str = r##"(() => {
   const COMMENTABLE = /^(h[1-6]|p|li|tr|td|th|pre|blockquote|figure|figcaption|section|article|dt|dd|summary|button|img|svg|table)$/;
   const target = (e) => {
     for (let n = e; n && n !== document.body && n !== document.documentElement; n = n.parentElement) {
-      if (n.closest && n.closest("[data-mast-question],[data-zeron-question]") && n.matches && !n.hasAttribute("data-mast-question") && !n.hasAttribute("data-zeron-question")) continue;
+      if (n.closest && n.closest("[data-mast-question]") && n.matches && !n.hasAttribute("data-mast-question")) continue;
       const cls = n.classList;
-      if (n.id || (n.hasAttribute && (n.hasAttribute("data-mast-anchor") || n.hasAttribute("data-zeron-anchor"))) || COMMENTABLE.test(n.localName) || (cls && (cls.contains("node") || cls.contains("cluster") || cls.contains("actor") || cls.contains("note")))) return n;
+      if (n.id || (n.hasAttribute && n.hasAttribute("data-mast-anchor")) || COMMENTABLE.test(n.localName) || (cls && (cls.contains("node") || cls.contains("cluster") || cls.contains("actor") || cls.contains("note")))) return n;
     }
     return null;
   };
@@ -426,18 +424,11 @@ mod tests {
     }
 
     #[test]
-    fn frame_script_reads_both_anchor_and_question_spellings() {
-        for name in [
-            "data-mast-anchor",
-            "data-zeron-anchor",
-            "data-mast-question",
-            "data-zeron-question",
-        ] {
+    fn frame_script_uses_the_mast_anchor_and_question_attributes_only() {
+        for name in ["data-mast-anchor", "data-mast-question"] {
             assert!(FRAME_SCRIPT.contains(name), "{name}");
         }
-        // Everything the script writes uses the new names only.
-        assert!(!FRAME_SCRIPT.contains("setAttribute(\"data-zeron"));
-        assert!(!FRAME_SCRIPT.contains("__zeron"));
+        assert!(!FRAME_SCRIPT.contains("zeron"));
     }
 
     #[test]

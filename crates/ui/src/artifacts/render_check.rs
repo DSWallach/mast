@@ -855,7 +855,7 @@ pub(crate) mod webkit {
 }
 
 /// The Linux offscreen renderer: an offscreen `WebKitWebView` inside Mast's
-/// `zeron-webkit` WebKitGTK helper process, captured via
+/// `mast-webkit` WebKitGTK helper process, captured via
 /// `webkit_web_view_get_snapshot`.
 #[cfg(target_os = "linux")]
 pub(crate) mod webkit {

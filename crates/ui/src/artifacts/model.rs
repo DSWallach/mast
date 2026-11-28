@@ -8,7 +8,7 @@ use mast_proto::{ArtifactContentEncoding, ArtifactContentReply, ArtifactKind, Ar
 
 use super::store::ArtifactStore;
 
-/// The target of a `mast-artifact:` (or legacy `zeron-artifact:`) link
+/// The target of a `mast-artifact:` link
 /// (`None` for any other link).
 pub(crate) fn link_target(url: &str) -> Option<&str> {
     let target = strip_artifact_scheme(url.trim())?.trim();
@@ -403,8 +403,7 @@ pub(crate) fn source_text(reply: &ArtifactContentReply) -> Option<String> {
 }
 
 /// The checkout-relative path Markdown links resolve against:
-/// `.mast/artifacts/<folder>/<file>` (or the legacy `.zeron/artifacts/...`;
-/// so `mast-file:` and repo-relative links resolve from the canonical
+/// `.mast/artifacts/<folder>/<file>` (so `mast-file:` and repo-relative links resolve from the canonical
 /// checkout's root), else the file name.
 pub(crate) fn markdown_document_path(stored_path: &str) -> String {
     match artifacts_marker(stored_path) {

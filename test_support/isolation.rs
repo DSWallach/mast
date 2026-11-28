@@ -30,7 +30,6 @@ fn isolate_test_home() {
                 "CLAUDE_CONFIG_DIR",
                 "CODEX_HOME",
                 "MAST_DATA_DIR",
-                "ZERON_DATA_DIR",
             ] {
                 if let Some(value) = std::env::var_os(key) {
                     assert!(
@@ -76,7 +75,6 @@ fn isolate_test_home() {
         std::env::set_var("HOME", &home);
         std::env::set_var("CLAUDE_CONFIG_DIR", home.join(".claude"));
         std::env::set_var("CODEX_HOME", home.join(".codex"));
-        std::env::set_var("MAST_DATA_DIR", home.join(".zeron"));
-        std::env::set_var("ZERON_DATA_DIR", home.join(".zeron"));
+        std::env::set_var("MAST_DATA_DIR", home.join(".mast"));
     }
 }

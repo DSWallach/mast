@@ -56,7 +56,7 @@ impl Lease {
             std::fs::set_permissions(&lock_dir, std::fs::Permissions::from_mode(0o700))?;
         }
         let name = if store_dir.is_some() {
-            ".zeron-owner.lock".into()
+            ".mast-owner.lock".into()
         } else {
             format!(
                 "{:x}.lock",

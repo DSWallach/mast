@@ -396,17 +396,21 @@ fn linear_check(env: &impl Environment) -> Check {
             );
         };
         // No -w: security only reports item attributes, and stdout is discarded.
-        if ["computer.mikey.mast.linear", "sh.zeron.linear"]
-            .iter()
-            .any(|service| {
-                env.run(
-                    "security",
-                    &security,
-                    &["find-generic-password", "-s", service, "-a", "api-key"],
-                    false,
-                )
-                .is_some_and(|result| result.success)
-            }) {
+        if env
+            .run(
+                "security",
+                &security,
+                &[
+                    "find-generic-password",
+                    "-s",
+                    "computer.mikey.mast.linear",
+                    "-a",
+                    "api-key",
+                ],
+                false,
+            )
+            .is_some_and(|result| result.success)
+        {
             Check::new("Linear", Status::Ok, "Keychain item present", None)
         } else {
             Check::new(

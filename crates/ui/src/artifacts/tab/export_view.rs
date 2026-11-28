@@ -53,7 +53,7 @@ fn safe_destination(path: &std::path::Path) -> bool {
     let Some(home) = std::env::var_os("HOME") else {
         return false;
     };
-    let store = std::path::PathBuf::from(home).join(".zeron");
+    let store = std::path::PathBuf::from(home).join(".mast");
     let store = store.canonicalize().unwrap_or(store);
     let resolved = path
         .canonicalize()

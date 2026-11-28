@@ -36,6 +36,9 @@ terminal-heavy = { max-threads = 2 }
 # Each diff_sync binary registers dozens of FSEvents watchers (two at a time per process);
 # several in parallel saturate fseventsd and time out on "startup settles" (releases 105/106).
 fsevents-heavy = { max-threads = 1 }
+# The native workspace_files watch_* tests each register inotify watchers and time out when run beside
+# the rest of the parallel engine suite (NIT-023); they pass alone, so run them one at a time.
+inotify-watch = { max-threads = 1 }
 # provenance_budget asserts exact git-spawn counts for an idle engine, so any other test spawning
 # git beside it (a load-5.6 run saw 31 spawns against a budget of 28) fails it. The group keeps these
 # tests one at a time; `threads-required = "num-test-threads"` below also keeps every other test
@@ -176,3 +179,11 @@ default-filter = '''
   | test(~actual_webrtc_pair_streams_in_both_directions)
   | test(~same_seed_same_hash_different_seed_different_hash)
 '''
+
+[[profile.default.overrides]]
+filter = 'package(mast-engine) & kind(lib) & test(/^workspace_files::tests::watch_/)'
+test-group = 'inotify-watch'
+
+[[profile.release.overrides]]
+filter = 'package(mast-engine) & kind(lib) & test(/^workspace_files::tests::watch_/)'
+test-group = 'inotify-watch'

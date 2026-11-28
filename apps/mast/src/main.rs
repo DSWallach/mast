@@ -10,7 +10,6 @@ mod daemon;
 mod doctor;
 mod paths;
 mod peer_cli;
-mod preferences;
 mod update_cli;
 
 use clap::{Parser, Subcommand};
