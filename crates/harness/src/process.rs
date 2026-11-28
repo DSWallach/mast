@@ -34,9 +34,8 @@ pub(crate) fn raise_child_file_limit(command: &mut Command) {
 ///
 /// The child leads a private process group (so one signal reaches every
 /// descendant) and, on Linux, receives SIGKILL when the spawning thread dies
-/// (`PR_SET_PDEATHSIG`). Linux delivers that signal per spawning *thread*;
-/// harness spawns run on tokio runtime workers, which live as long as the
-/// runtime. The group is torn down by [`GroupChild`] on drop and by the
+/// (`PR_SET_PDEATHSIG`). Linux delivers that signal per spawning *thread*, so
+/// [`spawn`] forks from one process-lifetime thread. The group is torn down by [`GroupChild`] on drop and by the
 /// [`spawn`] watchdog if this process is killed outright.
 #[cfg(unix)]
 pub(crate) fn die_with_parent(command: &mut Command) {
@@ -68,19 +67,71 @@ fn set_parent_death_signal(signal: libc::c_int, parent: libc::pid_t) -> std::io:
     Ok(())
 }
 
-/// Spawn `command` and take ownership of its process group.
+/// Spawn `command` so it dies with this process, and take ownership of its
+/// process group.
+///
+/// On Linux the fork happens on one process-lifetime thread: PDEATHSIG fires
+/// when the *spawning thread* exits, and the caller may be a tokio blocking
+/// thread that idles out after seconds.
 pub(crate) fn spawn(command: &mut Command) -> std::io::Result<GroupChild> {
-    let inner = command.spawn()?;
     #[cfg(unix)]
     {
-        let child = GroupChild::adopt(inner);
+        die_with_parent(command);
+        let child = spawn_on_stable_thread(command)?;
         if let Some(group) = child.group {
             watchdog::start(-group);
         }
         Ok(child)
     }
     #[cfg(not(unix))]
-    Ok(GroupChild { inner })
+    Ok(GroupChild { inner: command.spawn()? })
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn spawn_on_stable_thread(command: &mut Command) -> std::io::Result<GroupChild> {
+    command.spawn().map(GroupChild::adopt)
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_on_stable_thread(command: &mut Command) -> std::io::Result<GroupChild> {
+    use std::sync::{OnceLock, mpsc};
+
+    struct Job {
+        command: *mut Command,
+        runtime: tokio::runtime::Handle,
+        done: mpsc::SyncSender<std::io::Result<GroupChild>>,
+    }
+    // SAFETY: the submitting thread blocks on `done` until the job has run, so
+    // the pointer outlives its use and nothing else touches the command.
+    unsafe impl Send for Job {}
+
+    static SPAWNER: OnceLock<Option<mpsc::Sender<Job>>> = OnceLock::new();
+    let sender = SPAWNER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<Job>();
+        std::thread::Builder::new()
+            .name("mast-child-spawner".into())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    let _enter = job.runtime.enter();
+                    // SAFETY: see `Job`.
+                    let result = unsafe { &mut *job.command }.spawn().map(GroupChild::adopt);
+                    let _ = job.done.send(result);
+                }
+            })
+            .ok()
+            .map(|_| tx)
+    });
+    // No runtime or no spawner thread: spawn inline (tokio would fail the
+    // former itself); the group and watchdog still apply.
+    let (Some(sender), Ok(runtime)) = (sender, tokio::runtime::Handle::try_current()) else {
+        return command.spawn().map(GroupChild::adopt);
+    };
+    let (done, wait) = mpsc::sync_channel(1);
+    let job = Job { command, runtime, done };
+    if sender.send(job).is_err() {
+        return command.spawn().map(GroupChild::adopt);
+    }
+    wait.recv().unwrap_or_else(|_| Err(std::io::Error::other("child spawner thread exited")))
 }
 
 /// A spawned harness child. Dropping it kills the whole process group

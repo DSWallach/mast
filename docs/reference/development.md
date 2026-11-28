@@ -58,7 +58,7 @@ How the desktop host is reached over Tailscale, how its ssh key and GitHub sync 
 
 ## Agent process lifetime
 
-Every harness child (Claude, Codex, Cursor, opencode, ACP) is spawned through `mast_harness::process::spawn` after `compose_child_path`, which gives it a private process group. Dropping the handle (`GroupChild`) kills the whole group. If Mast itself is killed, Linux sends the child SIGKILL (`PR_SET_PDEATHSIG`) and a small `sh` watchdog joined to the group kills the rest; macOS has no PDEATHSIG, so the same watchdog polls once a second. On Linux the signal follows the spawning thread, so spawn from async tasks, not short-lived `spawn_blocking` threads.
+Every harness child (Claude, Codex, Cursor, opencode, ACP) is spawned through `mast_harness::process::spawn`, which gives it a private process group. Dropping the handle (`GroupChild`) kills the whole group. If Mast itself is killed, Linux sends the child SIGKILL (`PR_SET_PDEATHSIG`) and a small `sh` watchdog joined to the group kills the rest; macOS has no PDEATHSIG, so the same watchdog polls once a second. On Linux the signal follows the spawning thread, so `process::spawn` forks on one process-lifetime thread (`mast-child-spawner`) whatever thread calls it. `compose_child_path` alone does not set any of this; commands spawned without `process::spawn` (for example the login commands) are unchanged.
 
 Check it with `cargo nextest run -p mast-harness process::tests` (Linux or macOS): the tests SIGKILL a parent and assert the leader and grandchild are gone.
 
