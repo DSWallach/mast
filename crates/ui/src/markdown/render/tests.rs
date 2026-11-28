@@ -808,8 +808,26 @@ impl Render for GapHarness {
             .flex_col()
             .gap(px(16.0))
             .child(selection_frame_reset())
-            .child(text_element(&plain("first paragraph"), MD_TEXT_SIZE, MD_LINE_HEIGHT, false, 0, 0, &opts, &theme))
-            .child(text_element(&plain("second paragraph"), MD_TEXT_SIZE, MD_LINE_HEIGHT, false, 1, 1, &opts, &theme))
+            .child(text_element(
+                &plain("first paragraph"),
+                MD_TEXT_SIZE,
+                MD_LINE_HEIGHT,
+                false,
+                0,
+                0,
+                &opts,
+                &theme,
+            ))
+            .child(text_element(
+                &plain("second paragraph"),
+                MD_TEXT_SIZE,
+                MD_LINE_HEIGHT,
+                false,
+                1,
+                1,
+                &opts,
+                &theme,
+            ))
     }
 }
 
@@ -840,7 +858,10 @@ fn press_in_gap_anchors_at_nearest_text(cx: &mut TestAppContext) {
     // The transcript falls back to the nearest text within reach. A press
     // below a paragraph lands at its end, as in a text editor.
     assert!(begin_drag_near(gap));
-    assert!(update_drag_at(point(second.right(), second.top() + px(9.0))));
+    assert!(update_drag_at(point(
+        second.right(),
+        second.top() + px(9.0)
+    )));
     assert_eq!(
         super::super::selection::selected_text().as_deref(),
         Some("second paragraph")
@@ -851,7 +872,10 @@ fn press_in_gap_anchors_at_nearest_text(cx: &mut TestAppContext) {
     }
 
     // Far from any text there is nothing to anchor.
-    assert!(!begin_drag_near(point(px(2.0), second.bottom() + px(200.0))));
+    assert!(!begin_drag_near(point(
+        px(2.0),
+        second.bottom() + px(200.0)
+    )));
     assert!(!super::super::selection::is_dragging());
 }
 
@@ -885,7 +909,16 @@ impl Render for SideBySideHarness {
             .flex_col()
             .gap(px(16.0))
             .child(selection_frame_reset())
-            .child(div().child(text_element(&plain("heading above"), MD_TEXT_SIZE, MD_LINE_HEIGHT, false, 0, 0, &opts, &theme)))
+            .child(div().child(text_element(
+                &plain("heading above"),
+                MD_TEXT_SIZE,
+                MD_LINE_HEIGHT,
+                false,
+                0,
+                0,
+                &opts,
+                &theme,
+            )))
             .child(
                 div()
                     .flex()
@@ -942,18 +975,39 @@ impl Render for UnequalCellsHarness {
             .flex_col()
             .gap(px(16.0))
             .child(selection_frame_reset())
-            .child(div().child(text_element(&plain("heading above"), MD_TEXT_SIZE, MD_LINE_HEIGHT, false, 0, 0, &opts, &theme)))
+            .child(div().child(text_element(
+                &plain("heading above"),
+                MD_TEXT_SIZE,
+                MD_LINE_HEIGHT,
+                false,
+                0,
+                0,
+                &opts,
+                &theme,
+            )))
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .child(div().w(px(70.0)).child(text_element(
                         &plain("a tall cell whose text wraps over many lines"),
-                        MD_TEXT_SIZE, MD_LINE_HEIGHT, false, 1, 1, &opts, &theme,
+                        MD_TEXT_SIZE,
+                        MD_LINE_HEIGHT,
+                        false,
+                        1,
+                        1,
+                        &opts,
+                        &theme,
                     )))
                     .child(div().w(px(200.0)).child(text_element(
                         &plain("short cell"),
-                        MD_TEXT_SIZE, MD_LINE_HEIGHT, false, 2, 2, &opts, &theme,
+                        MD_TEXT_SIZE,
+                        MD_LINE_HEIGHT,
+                        false,
+                        2,
+                        2,
+                        &opts,
+                        &theme,
                     ))),
             )
     }
@@ -971,12 +1025,21 @@ fn drag_head_below_a_short_cell_stays_in_that_cell(cx: &mut TestAppContext) {
     });
     let tall = selection_test_bounds("unequal-test:1");
     let short = selection_test_bounds("unequal-test:2");
-    assert!(tall.bottom() > short.bottom() + px(20.0), "fixture needs unequal heights");
+    assert!(
+        tall.bottom() > short.bottom() + px(20.0),
+        "fixture needs unequal heights"
+    );
     super::super::selection::begin("unequal-test:0", 0);
     // Below the short cell's only line, still inside the tall cell's band.
-    assert!(update_drag_at(point(short.origin.x + px(30.0), short.bottom() + px(12.0))));
+    assert!(update_drag_at(point(
+        short.origin.x + px(30.0),
+        short.bottom() + px(12.0)
+    )));
     let selected = super::super::selection::selected_text().unwrap();
-    assert!(selected.ends_with("short cell"), "head left the short cell: {selected:?}");
+    assert!(
+        selected.ends_with("short cell"),
+        "head left the short cell: {selected:?}"
+    );
     super::super::selection::end_active_drag();
     if let Some(key) = super::super::selection::anchor_key() {
         super::super::selection::clear_if_owner(&key);
