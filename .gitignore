@@ -17,3 +17,7 @@ edge/dist/
 .zeron/
 target-*/
 .worktrees/
+
+# Python bytecode
+__pycache__/
+*.pyc
