@@ -160,12 +160,20 @@ impl SessionFixture {
 async fn frame(
     lines: &mut tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
 ) -> serde_json::Value {
-    let line = lines.next_line().await.unwrap().expect("shim closed early");
+    // Hang guard only: the shim's output is the real synchronization.
+    let line = tokio::time::timeout(std::time::Duration::from_secs(60), lines.next_line())
+        .await
+        .expect("hang guard: no frame from the shim within 60s")
+        .unwrap()
+        .expect("shim closed early");
     serde_json::from_str(&line).unwrap()
 }
 async fn finish(child: &mut tokio::process::Child, stdin: tokio::process::ChildStdin) {
     drop(stdin);
-    child.wait().await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(60), child.wait())
+        .await
+        .expect("hang guard: shim did not exit within 60s")
+        .unwrap();
 }
 
 #[tokio::test]

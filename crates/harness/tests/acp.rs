@@ -1616,6 +1616,10 @@ async fn pi_error_stop_reason_is_failed() {
 
 #[tokio::test]
 async fn pi_interrupt_error_and_duplicate_terminal_settle_once() {
+    hang_guard("pi_interrupt_error_and_duplicate_terminal_settle_once", pi_interrupt_error_and_duplicate_terminal_settle_once_body()).await
+}
+
+async fn pi_interrupt_error_and_duplicate_terminal_settle_once_body() {
     let (ctl, _steer, token) = controls();
     let mut stream = pi_fixture()
         .run(request("interrupt-error"), ctl)
@@ -1660,6 +1664,21 @@ async fn pi_interrupt_error_and_duplicate_terminal_settle_once() {
     assert_eq!(dones(&events), vec![(DoneStatus::Interrupted, None)]);
 }
 
+/// Hang guard only (the explicit stream and process signals are the real
+/// waits): fail instead of hanging if a fixture regresses. It runs on a real
+/// thread so it still fires while the tokio clock is paused.
+async fn hang_guard<T>(what: &str, fut: impl std::future::Future<Output = T>) -> T {
+    let (expired, expiry) = oneshot::channel::<()>();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(60));
+        let _ = expired.send(());
+    });
+    tokio::select! {
+        value = fut => value,
+        _ = expiry => panic!("hang guard: {what} did not finish within 60s"),
+    }
+}
+
 #[cfg(unix)]
 fn pi_tree_pids(event: &AgentEvent) -> Option<[i32; 2]> {
     let AgentEvent::TextDelta { text } = event else {
@@ -1700,6 +1719,11 @@ async fn wait_for_pi_tree_exit(pids: [i32; 2]) {
 #[cfg(unix)]
 #[tokio::test]
 async fn pi_interrupt_kills_tool_process_group() {
+    hang_guard("pi_interrupt_kills_tool_process_group", pi_interrupt_kills_tool_process_group_body()).await
+}
+
+#[cfg(unix)]
+async fn pi_interrupt_kills_tool_process_group_body() {
     let (ctl, _steer, token) = controls();
     let mut stream = pi_fixture().run(request("tree"), ctl).await.unwrap();
     let mut tree_pids = None;
@@ -1730,6 +1754,11 @@ async fn pi_rejected_model_config_keeps_default_and_runs_prompt() {
 #[cfg(unix)]
 #[tokio::test]
 async fn pi_dropping_stream_terminates_tool_tree() {
+    hang_guard("pi_dropping_stream_terminates_tool_tree", pi_dropping_stream_terminates_tool_tree_body()).await
+}
+
+#[cfg(unix)]
+async fn pi_dropping_stream_terminates_tool_tree_body() {
     let (ctl, _steer, _) = controls();
     let mut stream = pi_fixture().run(request("tree"), ctl).await.unwrap();
     let pids = loop {

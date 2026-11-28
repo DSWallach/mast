@@ -703,9 +703,14 @@ impl Rig {
     }
 
     async fn wait_for_prompt(&self, matches: impl Fn(&str) -> bool) {
-        while !self.prompts.lock().unwrap().iter().any(|prompt| matches(prompt)) {
-            self.prompt_ready.notified().await;
-        }
+        // Hang guard only: the prompt notification is the real wait.
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while !self.prompts.lock().unwrap().iter().any(|prompt| matches(prompt)) {
+                self.prompt_ready.notified().await;
+            }
+        })
+        .await
+        .expect("hang guard: expected prompt never reached the harness within 60s");
     }
 
     async fn wait_for<F: FnMut() -> bool>(&self, mut f: F, what: &str) {
