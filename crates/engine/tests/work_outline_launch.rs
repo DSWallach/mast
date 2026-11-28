@@ -7508,6 +7508,12 @@ async fn a_workers_status_on_the_same_item_never_seeds_the_successor() {
         "title": "Coordinator status", "role": "coordinator-status", "content": "spoof-evidence", "note": "x", "idempotencyKey": "spoof-refused"
     }})).await;
     assert!(refused.is_err(), "a chat with no workers and no role is not a coordinator");
+    // The role is never taken from a file publish, even by the coordinator.
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "spoof-path", SPACE, &rig.core.device_id);
+    let by_path = rig.client.call(mast_proto::agent_tools::TOOL_CALL_METHOD, json!({"token": lease.token(), "tool": "artifact_publish", "arguments": {
+        "path": "status.md", "title": "Other title", "role": "coordinator-status", "note": "x", "idempotencyKey": "spoof-path"
+    }})).await;
+    assert!(by_path.is_err(), "the coordinator-status role needs inline content");
     // One that does coordinate may, on the same item, and the artifact is shared.
     let mut sub = params(&rig, "spoof-sub", "Sub work");
     sub.parent_chat_id = Some(worker.clone());

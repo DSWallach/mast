@@ -3156,6 +3156,13 @@ impl ArtifactsService {
             let _serial = lock(&self.inner.agent_publish_serial);
             return self.publish_manager_status(caller, &args, operation_id);
         }
+        if args.role.as_deref().is_some_and(|role| {
+            role.trim().eq_ignore_ascii_case(crate::coordinator_handoff::COORDINATOR_STATUS_ROLE)
+        }) {
+            return Err(ArtifactError::invalid(
+                "the coordinator-status role is published as inline `content` with the title \"Coordinator status\", not a file path".to_owned(),
+            ));
+        }
         let source = self.agent_path(caller, &args.path)?;
         let _serial = lock(&self.inner.agent_publish_serial);
         self.guard_results_publish(caller, &args, &operation_id)?;
@@ -3295,7 +3302,7 @@ impl ArtifactsService {
         args: &PublishArgs,
         operation_id: String,
     ) -> Outcome<(Value, Option<u32>)> {
-        const TITLE: &str = "Coordinator status";
+        const TITLE: &str = crate::coordinator_handoff::STATUS_TITLE;
         let invalid = |message: &str| ArtifactError::invalid(message.to_owned());
         let content = args.content.as_deref().unwrap_or_default();
         if !args.path.trim().is_empty() {
@@ -3313,7 +3320,7 @@ impl ArtifactsService {
         if !crate::coordinator_handoff::has_live_workers(self.workspace(), &caller.chat_id)
             && self.workspace().standing_role_of_chat(&caller.chat_id).is_none()
         {
-            return Err(invalid("only a coordinating chat (live workers or a standing role) publishes a Coordinator status"));
+            return Err(invalid("only a coordinating chat (live workers or a standing role) publishes a Coordinator status. That is fine when no workers remain: Mast hands such a chat off without one"));
         }
         if content.trim().is_empty() || content.len() > mast_proto::MANAGER_STATUS_MAX_BYTES {
             return Err(invalid("the Coordinator status must be a non-empty document of at most 64 KB"));

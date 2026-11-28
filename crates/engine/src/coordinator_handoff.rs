@@ -16,6 +16,8 @@ use crate::{WorkspaceHost, doc_host::ChatDocHandle};
 
 /// Role of the artifact a coordinating chat publishes its status under.
 pub(crate) const COORDINATOR_STATUS_ROLE: &str = "coordinator-status";
+/// Title of the artifact a coordinating chat publishes its status under.
+pub(crate) const STATUS_TITLE: &str = "Coordinator status";
 
 /// Fraction of the context limit at which a status is asked for.
 pub(crate) const WARN_FRACTION: f64 = 0.80;
@@ -103,19 +105,21 @@ pub(crate) fn absolute_limit(role: StandingRoleKind, setting: u64) -> u64 {
 pub(crate) fn status_of(
     artifacts: &crate::artifacts::ArtifactsService, workspace: &WorkspaceHost, space: &str, item: &str, source: &str,
 ) -> Option<(u32, String)> {
+    // The fixed title and role together name the artifact; a look-alike under
+    // the role alone (a file publish) is never the status.
     let artifact = workspace.artifacts_of_space(space).into_iter().find(|artifact| {
         artifact.archived_at.is_none()
             && artifact.work_item_id.as_deref() == Some(item)
             && artifact.role.as_deref().is_some_and(|role| role.trim().eq_ignore_ascii_case(COORDINATOR_STATUS_ROLE))
+            && mast_proto::artifacts::normalize_title(&artifact.title) == mast_proto::artifacts::normalize_title(STATUS_TITLE)
     })?;
     let revision = artifact.revisions.iter()
         .filter(|revision| revision.by.kind == mast_proto::WorkOutlineActorKind::Agent
             && revision.by.chat_id.as_deref() == Some(source))
         .map(|revision| revision.id).max()?;
     let bytes = artifacts.revision_bytes(&crate::briefing::pinned_to(artifact, revision)).ok()?;
-    let text = String::from_utf8_lossy(&bytes);
-    let text: String = text.chars().take(32 * 1024).collect();
-    Some((revision, text))
+    // The publish refuses a document over MANAGER_STATUS_MAX_BYTES, so nothing is cut here.
+    Some((revision, String::from_utf8_lossy(&bytes).into_owned()))
 }
 
 /// Whether `chat` has live workers it started: a chat that is not archived
@@ -160,7 +164,7 @@ pub(crate) fn status_nudge_text(baseline_revision: u32) -> String {
     let basis = if baseline_revision == 0 {
         "none exists yet".to_owned()
     } else {
-        format!("the latest is revision {baseline_revision}")
+        format!("your latest revision is {baseline_revision}")
     };
     format!(
         "{} for the Coordinator status]\nThis chat's context is large and Mast will hand it off to a fresh chat at the next quiet point. \
