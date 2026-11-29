@@ -870,6 +870,50 @@ pub(crate) fn peer_catalog() -> Vec<ToolDef> {
     ]
 }
 
+/// The directive ledger tools: role catalogs only, never the Verifier's.
+/// Descriptions stay short; `docs/mcp.md` has the details.
+pub(super) fn directive_catalog() -> Vec<ToolDef> {
+    vec![
+        ToolDef {
+            name: agent_tool_names::DIRECTIVE_PROPOSE,
+            description: "Record a rule, decision or preference the user stated so it outlives this chat. Cite their message (sourceMessageId); name what it replaces (supersedes). Conflicts come back to resolve.",
+            input_schema: json!({"type":"object","properties":{
+                "text":{"type":"string"},
+                "kind":{"type":"string","enum":["rule","decision","preference"]},
+                "topic":{"type":"string"},
+                "scope":{"type":"string","enum":["project","item","spaceRoot"]},
+                "sourceMessageId":{"type":"string"},
+                "sourceExcerpt":{"type":"string"},
+                "supersedes":{"type":"array","items":{"type":"string"}},
+                "coexists":{"type":"boolean"},
+                "expiresWhen":{"type":"object"},
+                "rationale":{"type":"string"},
+                "idempotencyKey":{"type":"string"}
+            },"required":["text","idempotencyKey"]}),
+        },
+        ToolDef {
+            name: agent_tool_names::DIRECTIVE_LIST,
+            description: "The directives in force and proposed for your item; status retired or all adds retired ones.",
+            input_schema: json!({"type":"object","properties":{
+                "status":{"type":"string","enum":["current","retired","all"]},
+                "topic":{"type":"string"},
+                "workItemId":{"type":"string"}
+            }}),
+        },
+        ToolDef {
+            name: agent_tool_names::DIRECTIVE_RECORD_COPY,
+            description: "Record where you copied a directive's text so it can be retired later.",
+            input_schema: json!({"type":"object","properties":{
+                "directiveId":{"type":"string"},
+                "kind":{"type":"string","enum":["instruction","claudeMemory","artifact","repoDoc","chatPacket"]},
+                "locator":{"type":"string"},
+                "hash":{"type":"string"},
+                "idempotencyKey":{"type":"string"}
+            },"required":["directiveId","kind","locator","idempotencyKey"]}),
+        },
+    ]
+}
+
 #[derive(Clone, Copy, Default)]
 pub(crate) enum ToolCatalogProfile {
     #[default]
@@ -877,7 +921,7 @@ pub(crate) enum ToolCatalogProfile {
     Compact,
 }
 
-const WORKER_TOOLS: [&str; 25] = mast_proto::context_slice::WORKER_TOOL_NAMES;
+const WORKER_TOOLS: [&str; 28] = mast_proto::context_slice::WORKER_TOOL_NAMES;
 
 pub(crate) fn worker_catalog(role: Option<AgentRoleProfile>) -> bool {
     role == Some(AgentRoleProfile::Worker)

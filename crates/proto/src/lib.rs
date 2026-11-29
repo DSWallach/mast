@@ -23,6 +23,7 @@ pub mod plan;
 pub mod plan_render;
 pub mod decision_sheet;
 pub mod decision_sheet_render;
+pub mod directives;
 pub mod entities;
 pub mod external_run_state;
 pub mod external_runs;

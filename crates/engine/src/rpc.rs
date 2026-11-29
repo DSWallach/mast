@@ -83,6 +83,7 @@ use crate::uploads::Uploads;
 use crate::workspace_host::WorkspaceHost;
 
 mod build_watch;
+mod directives;
 mod forwarding_policy;
 mod quota_settings;
 mod transcript_streams;
@@ -3436,6 +3437,7 @@ impl RpcService for EngineRpc {
                         action: mast_proto::ProposalAction::Add,
                         instruction_id: None,
                         rationale: None,
+                        supersedes_proposal_id: None,
                         operation_id: mast_proto::derive_id(&row.id, "friction-proposal"),
                     },
                 );
@@ -3874,6 +3876,9 @@ impl RpcService for EngineRpc {
             methods::PR_REVIEW_REQUESTED => {
                 let p: mast_proto::PrReviewRequestedParams = parse_params(params)?;
                 Self::github_reply(self.pr_review_sync.review_requested(&p.space_id).await)
+            }
+            methods::PROPOSE_DIRECTIVE | methods::REVIEW_DIRECTIVES | methods::LIST_DIRECTIVES | methods::GET_DIRECTIVE_SET | methods::COMPARE_DIRECTIVE_SETS | methods::RECORD_DIRECTIVE_COPY => {
+                self.directive_rpc(method, params).await
             }
             methods::WORK_OUTLINE_QUERY => {
                 let query: mast_proto::WorkOutlineQueryRequest = parse_params(params)?;

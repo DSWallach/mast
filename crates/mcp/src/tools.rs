@@ -48,8 +48,8 @@ use crate::transcript::{RenderOptions, RenderedMessage, cap_messages, render_ent
 
 pub(crate) mod tool_catalog;
 use tool_catalog::{
-    DIFF_TARGET_TOOLS, artifact_catalog, catalog, diff_target_catalog, friction_catalog,
-    peer_catalog, work_outline_catalog,
+    DIFF_TARGET_TOOLS, artifact_catalog, catalog, diff_target_catalog, directive_catalog,
+    friction_catalog, peer_catalog, work_outline_catalog,
 };
 
 /// Default and ceiling for the blocking waits.
@@ -95,6 +95,7 @@ fn is_engine_agent_tool(name: &str) -> bool {
         || name == mast_proto::mast_management::TOOL
         || agent_tool_names::WORK_OUTLINE.contains(&name)
         || agent_tool_names::ARTIFACTS.contains(&name)
+        || agent_tool_names::DIRECTIVES.contains(&name)
         || DIFF_TARGET_TOOLS.contains(&name)
         || name == agent_tool_names::REPORT_FRICTION
         || name == agent_tool_names::LIST_FRICTION
@@ -475,6 +476,7 @@ impl Tools {
             defs.extend(artifact_catalog());
             defs.extend(diff_target_catalog());
             defs.extend(friction_catalog());
+            defs.extend(directive_catalog());
             let catalog = mast_proto::mast_management::operations();
             let methods: Vec<_> = catalog
                 .as_object()

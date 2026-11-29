@@ -943,6 +943,7 @@ pub(crate) mod fixture {
             base_text: None,
             base_updated_at: 0,
             rationale: None,
+            supersedes_proposal_id: None,
             review: None,
             status: InstructionProposalStatus::Pending,
         }

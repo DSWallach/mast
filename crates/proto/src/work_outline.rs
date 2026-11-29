@@ -2419,6 +2419,12 @@ pub enum WorkOutlineMutation {
     // ── Container templates ──
     SetContainerTemplate(crate::work_outline_container_templates::SetContainerTemplateParams),
     ApplyContainerTemplate(crate::work_outline_container_templates::ApplyContainerTemplateParams),
+    // ── Directive ledger (capability `directive-ledger-v1`) ──
+    ProposeDirective(crate::directives::ProposeDirectiveParams),
+    ReviewDirectives(crate::directives::ReviewDirectivesParams),
+    RecordDirectiveCopy(crate::directives::RecordDirectiveCopyParams),
+    RecordDirectiveSetRevision(crate::directives::RecordDirectiveSetRevisionParams),
+    ExpireDirective(crate::directives::ExpireDirectiveParams),
 }
 
 impl WorkOutlineMutation {
@@ -2477,6 +2483,11 @@ impl WorkOutlineMutation {
             Self::DeleteWorkItemTemplate(p) => &p.operation_id,
             Self::SetContainerTemplate(p) => &p.operation_id,
             Self::ApplyContainerTemplate(p) => &p.operation_id,
+            Self::ProposeDirective(p) => &p.operation_id,
+            Self::ReviewDirectives(p) => &p.operation_id,
+            Self::RecordDirectiveCopy(p) => &p.operation_id,
+            Self::RecordDirectiveSetRevision(p) => &p.operation_id,
+            Self::ExpireDirective(p) => &p.operation_id,
         }
     }
 
@@ -2535,6 +2546,11 @@ impl WorkOutlineMutation {
             Self::DeleteWorkItemTemplate(_) => "deleteWorkItemTemplate",
             Self::SetContainerTemplate(_) => "setContainerTemplate",
             Self::ApplyContainerTemplate(_) => "applyContainerTemplate",
+            Self::ProposeDirective(_) => "proposeDirective",
+            Self::ReviewDirectives(_) => "reviewDirectives",
+            Self::RecordDirectiveCopy(_) => "recordDirectiveCopy",
+            Self::RecordDirectiveSetRevision(_) => "recordDirectiveSetRevision",
+            Self::ExpireDirective(_) => "expireDirective",
         }
     }
 
@@ -2599,6 +2615,15 @@ pub struct WorkOutlineMutateReply {
     /// `upsertExternalRun`: the run's content-derived row id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_run_id: Option<String>,
+    /// `proposeDirective` / `expireDirective`: the directive's id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directive_id: Option<String>,
+    /// `recordDirectiveCopy`: the copy row's id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directive_copy_id: Option<String>,
+    /// `recordDirectiveSetRevision`: the new revision's id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directive_set_revision_id: Option<String>,
 }
 
 impl WorkOutlineMutateReply {

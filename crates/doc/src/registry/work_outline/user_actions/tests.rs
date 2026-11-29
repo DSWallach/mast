@@ -242,6 +242,7 @@ fn propose_params(
         action: ProposalAction::Add,
         instruction_id: None,
         rationale: None,
+        supersedes_proposal_id: None,
         operation_id: op.into(),
     })
 }
@@ -260,6 +261,7 @@ fn modify_params(
         action,
         instruction_id: Some(instruction_id.into()),
         rationale: Some("clearer".into()),
+        supersedes_proposal_id: None,
         operation_id: op.into(),
     })
 }

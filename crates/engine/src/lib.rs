@@ -40,6 +40,7 @@ pub mod chat_workspace_plan;
 pub mod context_slice;
 pub mod context_usage;
 pub mod diff_sync;
+pub mod directives;
 pub mod provenance;
 pub mod diff_targets;
 pub mod doc_host;
