@@ -314,12 +314,31 @@ async fn a_swap_waits_for_the_turn_to_end_unless_asked_to_interrupt() {
 async fn when_now_interrupts_the_running_turn_first() {
     let (rig, _tmp) = host(true).await;
     let chat = worker(&rig, MANAGED_ITEM_OP, "launch-w", Some("manager"), HarnessId::ClaudeCode).await;
-    until("the running turn", || rig.core.sessions.turn_in_flight(&chat)).await;
+    let source = rig.core.doc_host.open(&chat).unwrap();
+    until("the running turn's streaming entry", || {
+        source.doc().read_entries().unwrap().iter()
+            .any(|entry| entry.status == Some(mast_doc::MessageStatus::Streaming))
+    }).await;
 
     let reply = swap(&rig, json!({"chat": chat, "harness": "codex", "when": "now", "idempotencyKey": "now"})).await.unwrap();
-    assert_eq!(reply["status"], "swapped");
-    assert!(!rig.core.sessions.turn_in_flight(&chat), "the old turn was interrupted");
+    assert!(matches!(reply["status"].as_str(), Some("scheduled" | "swapped")), "{reply}");
+    // The source harness is still gated. Only an interrupt can abort this turn.
+    until("the source turn's durable aborted status", || {
+        source.doc().read_entries().unwrap().iter()
+            .any(|entry| entry.status == Some(mast_doc::MessageStatus::Aborted))
+    }).await;
+    // The boundary watcher can win the swap claim while the RPC is settling the interrupt.
+    let prefix = format!("work-outline:worker-swap-request:{}:{chat}:first:", chat.len());
+    let request = rig.core.workspace.ledger_find_prefix(&prefix).unwrap().expect("durable swap request");
+    let terminal = format!("terminal:{request}");
+    until("the durable swap completion", || rig.core.workspace.ledger_holds(&terminal)).await;
+    let replay = swap(&rig, json!({"chat": chat, "idempotencyKey": "now"})).await.unwrap();
+    assert_eq!(replay["status"], "swapped");
+    assert_eq!(replay["replayed"], true);
+    let successor = rig.core.workspace.handed_off_to(&chat).expect("durable hand-off");
+    assert_eq!(replay["successorChatId"], successor.as_str());
     until("the successor's run", || !swapped_runs(&rig).is_empty()).await;
+    assert_eq!(swapped_runs(&rig).len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
