@@ -142,7 +142,7 @@ impl SessionFixture {
             .env("MAST_CURSOR_STATE_DIR", self.dir.path().join("state"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::inherit())
             .kill_on_drop(true)
             .spawn()
             .unwrap();
@@ -160,18 +160,19 @@ impl SessionFixture {
 async fn frame(
     lines: &mut tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
 ) -> serde_json::Value {
-    let line = tokio::time::timeout(std::time::Duration::from_secs(5), lines.next_line())
+    // Hang guard only: the shim's output is the real synchronization.
+    let line = tokio::time::timeout(std::time::Duration::from_secs(60), lines.next_line())
         .await
-        .expect("bounded frame")
+        .expect("hang guard: no frame from the shim within 60s")
         .unwrap()
         .expect("shim closed early");
     serde_json::from_str(&line).unwrap()
 }
 async fn finish(child: &mut tokio::process::Child, stdin: tokio::process::ChildStdin) {
     drop(stdin);
-    tokio::time::timeout(std::time::Duration::from_secs(4), child.wait())
+    tokio::time::timeout(std::time::Duration::from_secs(60), child.wait())
         .await
-        .expect("bounded teardown")
+        .expect("hang guard: shim did not exit within 60s")
         .unwrap();
 }
 

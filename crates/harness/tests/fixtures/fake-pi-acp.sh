@@ -45,14 +45,16 @@ for line in sys.stdin:
             update("x" * (1024 * 1024 + 17))
         if text == "tree":
             child = subprocess.Popen(["sh", "-c", "trap \"\" TERM; sleep 300 & echo $!; wait"], stdout=subprocess.PIPE, text=True)
-            update("tree:" + str(child.pid))
-            update("tree:" + child.stdout.readline().strip())
+            tool_pid = int(child.stdout.readline())
             signal.signal(signal.SIGTERM, signal.SIG_IGN)
-            time.sleep(300)
+            update(f"tree:{child.pid}:{tool_pid}")
+            while True:
+                signal.pause()
         if text == "interrupt-error":
             update("working")
             cancel = json.loads(sys.stdin.readline())
             assert cancel["method"] == "session/cancel"
+            update("cancel received")
             for _ in range(2):
                 emit({"id":req["id"],"error":{"code":-1,"message":"aborted"}})
             continue

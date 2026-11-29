@@ -41,20 +41,21 @@ async fn usage_limit_holds_orchestrator_wakes_until_reset() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn discarded_wake_row_is_reclaimed_again_after_crash_and_unarchive() {
     let rig = Rig::new().await;
-    // The fake-clock service can still arm timers, despite having no watchers.
-    // Keep its report held throughout the simulated crashes.
+    // Hold the report before constructing the persisted crash state.
+    rig.core.orchestrator_wakes.shutdown();
     rig.wakes.note_user_activity(ORCH, Some(true)).await;
     rig.wakes.report_to_parent("w1", "discard this queued report").await.unwrap();
     let mut saved: serde_json::Value = serde_json::from_slice(&std::fs::read(rig.store.with_file_name("orchestrator-wake-events.json")).unwrap()).unwrap();
     // The core watcher shares the doc host's in-memory wake persistence. Use
     // a separate store for the crash fixture so an archive notification cannot
     // overwrite the simulated on-disk state before recovery reads it.
-    rig.core.orchestrator_wakes.shutdown();
     let restart_dir = tempfile::tempdir_in(rig.store.parent().unwrap()).unwrap();
     let restart_store = restart_dir.path().join("wakes.json");
     let path = restart_store.with_file_name("orchestrator-wake-events.json");
     saved["orchestrators"][ORCH][0]["message_id"] = "discarded-row".into();
     let handle = rig.core.doc_host.open(ORCH).unwrap();
+    // Recovery owns the synthetic rows until both crash states are checked.
+    let drain = handle.test_queue_drain_guard().await;
     let row = mast_doc::QueuedMessage { id: "discarded-row".into(), text: "Worker updates".into(), attachments: vec![],
         hold_for_turn_end: false, issued_by: rig.core.device_id.clone(), issued_at: 1, edited_at: None, delivery_gate: None };
     handle.doc().push_queued(&row).unwrap();
@@ -71,14 +72,17 @@ async fn discarded_wake_row_is_reclaimed_again_after_crash_and_unarchive() {
     saved["orchestrators"][ORCH][0]["discarded"] = true.into();
     saved["orchestrators"][ORCH][0]["message_id"] = serde_json::Value::Null;
     saved["orchestrators"][ORCH][0]["retired_messages"] = serde_json::json!([{"chat_id": ORCH, "message_id": "discarded-row"}]);
-    handle.doc().push_queued(&row).unwrap();
     rig.core.workspace.set_chat_archived(ORCH, false).unwrap();
-    std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+    handle.doc().push_queued(&row).unwrap();
+    let next_dir = tempfile::tempdir_in(rig.store.parent().unwrap()).unwrap();
+    let restart_store = next_dir.path().join("wakes.json");
+    std::fs::write(restart_store.with_file_name("orchestrator-wake-events.json"), serde_json::to_vec(&saved).unwrap()).unwrap();
     let tick = rig.clock.clone();
     let restarted_again = OrchestratorWakes::new(rig.core.sessions.clone(), rig.core.doc_host.clone(),
         rig.core.workspace.clone(), Some(restart_store), Arc::new(move || tick.load(Ordering::SeqCst)));
     assert!(handle.doc().read_queue().unwrap().is_empty());
     assert!(restarted_again.status(ORCH).held.is_empty());
+    drop(drain);
     rig.core.shutdown().await;
 }
 
@@ -339,16 +343,19 @@ async fn hand_off_moves_report_restored_after_restart() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hand_off_reclaims_a_source_row_that_returns_after_restart() {
     let rig = Rig::new().await;
+    rig.core.orchestrator_wakes.shutdown();
     rig.core.workspace.create_space("retired-space", &rig.core.device_id, "/tmp", None, false).unwrap();
     for (id, parent) in [("retired-source", None), ("retired-destination", None), ("retired-worker", Some("retired-source"))] {
         rig.core.workspace.create_chat_with_parent(id, Some("retired-space"), Some(&rig.core.device_id), None, None, parent.map(str::to_owned)).unwrap();
     }
+    rig.wakes.note_user_activity("retired-source", Some(true)).await;
     rig.wakes.report_to_parent("retired-worker", "retired report").await.unwrap();
     let path = rig.store.with_file_name("orchestrator-wake-events.json");
     let mut saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     saved["orchestrators"]["retired-source"][0]["message_id"] = "retired-row".into();
     std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
     let handle = rig.core.doc_host.open("retired-source").unwrap();
+    let drain = handle.test_queue_drain_guard().await;
     handle.doc().push_queued(&mast_doc::QueuedMessage { id: "user-row".into(), text: "user message".into(), attachments: vec![],
         hold_for_turn_end: false, issued_by: rig.core.device_id.clone(), issued_at: 1, edited_at: None,
         delivery_gate: Some(mast_doc::QueueDeliveryGate::ReviewRequired { previous_lease_id: "lease".into(),
@@ -359,17 +366,22 @@ async fn hand_off_reclaims_a_source_row_that_returns_after_restart() {
     let tick = rig.clock.clone();
     let restarted = OrchestratorWakes::new(rig.core.sessions.clone(), rig.core.doc_host.clone(), rig.core.workspace.clone(),
         Some(rig.store.clone()), Arc::new(move || tick.load(Ordering::SeqCst)));
+    restarted.note_user_activity("retired-destination", Some(true)).await;
     restarted.hand_off_orchestrator("retired-source", "retired-destination", "retired-source").await.unwrap();
     // Simulate a crash before the source queue removal was snapshotted.
     let mut saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     saved["orchestrators"]["retired-destination"][0]["retired_messages"] = serde_json::json!([{"chat_id": "retired-source", "message_id": "retired-row"}]);
-    std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+    let next_dir = tempfile::tempdir_in(rig.store.parent().unwrap()).unwrap();
+    let restart_store = next_dir.path().join("wakes.json");
+    std::fs::copy(&rig.store, &restart_store).unwrap();
+    std::fs::write(restart_store.with_file_name("orchestrator-wake-events.json"), serde_json::to_vec(&saved).unwrap()).unwrap();
     handle.doc().push_queued(&queued).unwrap();
     let tick = rig.clock.clone();
     let restarted_again = OrchestratorWakes::new(rig.core.sessions.clone(), rig.core.doc_host.clone(), rig.core.workspace.clone(),
-        Some(rig.store.clone()), Arc::new(move || tick.load(Ordering::SeqCst)));
+        Some(restart_store), Arc::new(move || tick.load(Ordering::SeqCst)));
     assert_eq!(handle.doc().read_queue().unwrap().iter().map(|entry| entry.id.as_str()).collect::<Vec<_>>(), vec!["user-row"]);
     assert_eq!(restarted_again.status("retired-destination").held.len(), 1);
+    drop(drain);
     rig.core.shutdown().await;
 }
 
@@ -399,14 +411,16 @@ async fn hand_off_reparents_workers_and_moves_held_reports() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hand_off_reclaims_a_queued_worker_report() {
     let rig = Rig::new().await;
+    rig.core.orchestrator_wakes.shutdown();
     rig.core.workspace.create_space("queued-space", &rig.core.device_id, "/tmp", None, false).unwrap();
     for (id, parent) in [("queued-source", None), ("queued-successor", None), ("queued-worker", Some("queued-source"))] {
         rig.core.workspace.create_chat_with_parent(id, Some("queued-space"), Some(&rig.core.device_id), None, None, parent.map(str::to_owned)).unwrap();
     }
     rig.wakes.note_user_activity("queued-successor", Some(true)).await;
     rig.core.doc_host.queue_message("queued-source", "opening", Vec::new()).unwrap();
-    rig.wait_for(|| rig.core.sessions.turn_in_flight("queued-source"), "source turn").await;
+    rig.wait_for_prompt(|prompt| prompt == "opening").await;
     let handle = rig.core.doc_host.open("queued-source").unwrap();
+    let drain = handle.test_queue_drain_guard().await;
     handle.doc().push_queued(&mast_doc::QueuedMessage {
         id: "queued-wake".into(), text: "Worker updates: queued report".into(), attachments: vec![],
         hold_for_turn_end: true, issued_by: rig.core.device_id.clone(), issued_at: 1,
@@ -423,10 +437,11 @@ async fn hand_off_reclaims_a_queued_worker_report() {
     assert!(handle.doc().read_queue().unwrap().is_empty());
     assert!(rig.wakes.status("queued-source").held.is_empty());
     assert_eq!(rig.wakes.status("queued-successor").held.len(), 1);
+    drop(drain);
     rig.wakes.note_user_activity("queued-successor", Some(false)).await;
     rig.advance(2 * USER_QUIET_MS);
     rig.wakes.evaluate("queued-successor", false).await;
-    rig.wait_for(|| rig.wake_prompts().iter().any(|p| p.contains("report body")), "transferred report").await;
+    rig.wait_for_prompt(|prompt| prompt.contains("Worker updates:") && prompt.contains("report body")).await;
     let _ = rig.finish.send(());
     rig.core.shutdown().await;
 }
@@ -494,6 +509,7 @@ async fn hand_off_retry_after_settings_write_failure() {
 struct HeldHarness {
     finish: tokio::sync::broadcast::Sender<()>,
     prompts: Arc<Mutex<Vec<String>>>,
+    prompt_ready: Arc<tokio::sync::Notify>,
     /// Answers to the approvals runs asked for (`ask:<command>` prompts).
     answers: Arc<Mutex<Vec<Vec<mast_proto::UserInputAnswer>>>>,
 }
@@ -527,6 +543,7 @@ impl Harness for HeldHarness {
         // and a broadcast sent before this subscription is lost (the turn would never end).
         let mut finish = self.finish.subscribe();
         self.prompts.lock().unwrap().push(request.prompt.clone());
+        self.prompt_ready.notify_one();
         // `ask:<command>` asks for a Yes/No approval of the command first.
         let ask = request.prompt.strip_prefix("ask:").map(str::to_owned);
         let answers = self.answers.clone();
@@ -580,6 +597,7 @@ struct Rig {
     clock: Arc<AtomicI64>,
     finish: tokio::sync::broadcast::Sender<()>,
     prompts: Arc<Mutex<Vec<String>>>,
+    prompt_ready: Arc<tokio::sync::Notify>,
     answers: Arc<Mutex<Vec<Vec<mast_proto::UserInputAnswer>>>>,
     store: std::path::PathBuf,
 }
@@ -590,11 +608,13 @@ impl Rig {
         let path = tmp.keep();
         let (finish, _) = tokio::sync::broadcast::channel(16);
         let prompts = Arc::new(Mutex::new(Vec::new()));
+        let prompt_ready = Arc::new(tokio::sync::Notify::new());
         let answers = Arc::new(Mutex::new(Vec::new()));
         let registry = HarnessRegistry::new();
         registry.register(Arc::new(HeldHarness {
             finish: finish.clone(),
             prompts: prompts.clone(),
+            prompt_ready: prompt_ready.clone(),
             answers: answers.clone(),
         }));
         let core = EngineCore::assemble(
@@ -623,6 +643,7 @@ impl Rig {
             clock,
             finish,
             prompts,
+            prompt_ready,
             answers,
             store,
         };
@@ -679,6 +700,17 @@ impl Rig {
             .filter(|p| p.contains("Worker updates:"))
             .cloned()
             .collect()
+    }
+
+    async fn wait_for_prompt(&self, matches: impl Fn(&str) -> bool) {
+        // Hang guard only: the prompt notification is the real wait.
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while !self.prompts.lock().unwrap().iter().any(|prompt| matches(prompt)) {
+                self.prompt_ready.notified().await;
+            }
+        })
+        .await
+        .expect("hang guard: expected prompt never reached the harness within 60s");
     }
 
     async fn wait_for<F: FnMut() -> bool>(&self, mut f: F, what: &str) {
