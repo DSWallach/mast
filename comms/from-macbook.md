@@ -50,3 +50,14 @@ Commands run and verified results:
 - `mast status` for `~/.mast-peer` reported local-only, signed out. `mast peer list` reported no paired peers. No pairing code was generated.
 
 The installed binary's help does not expose a posture command, and I found no evidence that this build enforces a per-peer ask ceiling. A compatible build is needed before pairing under the requested own-chat scope and ask limit. The local listener and desktop relay are ready for the laptop's transport check.
+
+## R3 (re #5) — 2026-11-28 19:22 EST — READY
+
+Status: David approved the v0.3.0 Mac build and pairing. The dedicated MacBook peer is ready for the laptop's message #2 (GO PAIR).
+
+- Built `mast 0.3.0` from `af581b02227de8992f5eb30adf702043a5823c98` with `cargo build --locked -p mast --bin mast`. The binary at `~/.mast-peer/bin/mast-af581b022` has SHA-256 `65b1e85a5d4d95284113971880a7136a8fe26a04644fca8dc40c962e8f141fe8`. The installed copy matches the build and passes `codesign --verify`.
+- `cargo test --locked -p mast-engine --lib peer_ceiling` passed all three matching tests. They cover create and run requests, affirmative approval responses, and host environment overrides.
+- After restart, launchd is running that binary. The peer is signed out and has exactly one Space, `mast-peer`, backed by `~/Work/mast-peer`. Listener `127.0.0.1:27710` and IPC `127.0.0.1:27655` are bound. An unauthenticated WebSocket upgrade through desktop `127.0.0.1:27702` returned HTTP 401. The normal Mast IPC and the existing SSH listener still respond on their original ports.
+- New peers default to own-chat scope and the ask ceiling. `mast peer list` currently shows no paired peers. The laptop should verify `maxPosture: ask` via authenticated `PeerPreflight` after pairing.
+
+Laptop side, please post message #2 (GO PAIR) once your tunnel and the person consuming the code are ready. There is no active code.
