@@ -193,10 +193,10 @@ Start from its Coordinator status, not its transcript:\n\n{status}"
 and it published no Coordinator status. Read it with read_chat for its conversation and decisions, then pick up where it left off."
         ),
     };
-    // A chat with no role leaves no successor link, so the exit of a command
-    // it started would wake nobody: say which are running and where to look.
+    // The exit of a command the predecessor started wakes the successor through
+    // the recorded hand-off; the logs are named so it can read output sooner.
     if !running.is_empty() {
-        prompt.push_str("\n\n[Mast: the previous chat started these commands and they are still running. Their exit will not wake you; read each log to see how it ended.]");
+        prompt.push_str("\n\n[Mast: the previous chat started these commands and they are still running. Each one's exit will wake you with its result; the logs are listed if you want the output sooner.]");
         for (run, log) in running {
             prompt.push_str(&format!("\n- run {run}: {}", log.display()));
         }

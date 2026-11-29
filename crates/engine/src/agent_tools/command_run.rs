@@ -488,6 +488,19 @@ enum Outcome {
     Interrupted,
 }
 
+/// The live end of the hand-offs recorded out of `chat_id` (each successor
+/// carries its source), or `None` when none is recorded.
+fn recorded_hand_off_end(workspace: &crate::workspace_host::WorkspaceHost, chat_id: &str) -> Option<String> {
+    let mut seen = vec![chat_id.to_owned()];
+    while let Some(next) = workspace.handed_off_to(seen.last()?) {
+        if seen.contains(&next) {
+            break;
+        }
+        seen.push(next);
+    }
+    (seen.len() > 1).then(|| seen.pop()).flatten()
+}
+
 fn wake_text(key: &str, command: &str, outcome: &Outcome, paths: &RunPaths) -> String {
     let log = paths.log.display();
     match outcome {
@@ -875,20 +888,37 @@ impl AgentToolsService {
                     .and_then(|chain| chain.last().cloned())
                     .and_then(|destination| workspace.chat(&destination).ok().flatten())
                     .is_some_and(|destination| destination.archived);
-            if !destination_retired && chat.as_ref().is_some_and(|chat| !chat.archived || handed_over) {
+            // A chat handed off without a standing role (a coordinator) leaves
+            // a recorded hand-off on its successor, not a role link: an
+            // archived chat's wake follows that record to the live end.
+            let relayed = if handed_over || chat.as_ref().is_none_or(|chat| !chat.archived) {
+                None
+            } else {
+                recorded_hand_off_end(&workspace, &chat_id)
+            };
+            let recipient = match &relayed {
+                Some(end) => workspace.chat(end).ok().flatten().filter(|end| !end.archived).map(|end| end.id),
+                None => (!destination_retired && chat.as_ref().is_some_and(|chat| !chat.archived || handed_over))
+                    .then(|| chat_id.clone()),
+            };
+            if let Some(recipient) = recipient {
                 let mut text = wake_text(&meta.key, &meta.command, &outcome, &paths);
                 if handed_over {
                     text = format!(
                         "Chat {chat_id}, which held your role before you, started this command and the role was handed to you, so you get its result. command_status only answers the chat that started the command, so read the log.\n{text}"
+                    );
+                } else if relayed.is_some() {
+                    text = format!(
+                        "Chat {chat_id}, which handed its work to you, started this command, so you get its result. command_status only answers the chat that started the command, so read the log.\n{text}"
                     );
                 }
                 let message_id = derive_id(&run_id, "command-wake");
                 let mut attempt = 0;
                 let delivered = loop {
                     let result = if provisional {
-                        handle.block_on(doc_host.queue_message_with_id(&chat_id, &message_id, &text, Vec::new(), true))
+                        handle.block_on(doc_host.queue_message_with_id(&recipient, &message_id, &text, Vec::new(), true))
                     } else {
-                        handle.block_on(doc_host.queue_user_message(&chat_id, Some(message_id.as_str()), &text, Vec::new(), true))
+                        handle.block_on(doc_host.queue_user_message(&recipient, Some(message_id.as_str()), &text, Vec::new(), true))
                     };
                     // A hand-off still in flight refuses the send for a moment.
                     if result.is_err() && attempt < SEND_RETRIES {
