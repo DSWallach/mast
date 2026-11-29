@@ -7501,6 +7501,8 @@ async fn a_coordinator_that_publishes_nothing_new_hands_off_without_its_old_stat
     assert!(!rig.mock.turns().iter().any(|turn| turn.prompt.contains("stale-evidence")), "an older status is never presented as current");
     let successor = rig.core.workspace.chat(&worker).unwrap().unwrap().parent_chat_id.unwrap();
     assert_ne!(successor, source);
+    // The wakes moved too: the worker's report reaches the successor.
+    assert_eq!(rig.core.orchestrator_wakes.report_to_parent(&worker, "finished").await.unwrap().parent_chat_id, successor);
     rig.core.shutdown().await;
 }
 
