@@ -47,6 +47,21 @@ pub struct ReviewDispatcher {
     records: Arc<Mutex<BTreeMap<String, DispatchRecord>>>,
     completion_hook: Arc<Mutex<Option<CompletionHook>>>,
     reviewers: ReviewerSource,
+    /// Review operations whose launch is running now. A report that overlaps
+    /// one leaves its record alone.
+    launching: Arc<Mutex<std::collections::BTreeSet<String>>>,
+}
+
+/// Takes an operation out of [`ReviewDispatcher::launching`] when its launch ends.
+struct Launching {
+    set: Arc<Mutex<std::collections::BTreeSet<String>>>,
+    operation_id: String,
+}
+
+impl Drop for Launching {
+    fn drop(&mut self) {
+        lock(&self.set).remove(&self.operation_id);
+    }
 }
 
 /// Where the signed-in reviewers come from. Without one, the Reviewer default
@@ -178,6 +193,7 @@ impl ReviewDispatcher {
             records: Arc::new(Mutex::new(records)),
             completion_hook: Arc::new(Mutex::new(None)),
             reviewers: ReviewerSource::None,
+            launching: Arc::new(Mutex::new(Default::default())),
         }
     }
 
@@ -386,9 +402,12 @@ impl ReviewDispatcher {
                 if record.kind != DispatchKind::Review {
                     return false;
                 }
+                // Any record that holds a launch names its reviewer chat, in
+                // whatever state a later report left it: a reviewer whose
+                // turn was queued before its launch failed is still one.
                 match &record.state {
                     DispatchState::Started { chat_id } => chat_id == worker_chat_id,
-                    DispatchState::Claimed if record.launch.is_some() => {
+                    _ if record.launch.is_some() => {
                         mast_proto::work_outline::derive_id(
                             &record.operation_id,
                             mast_proto::work_outline::roles::CHAT,
@@ -398,6 +417,18 @@ impl ReviewDispatcher {
                 }
             }) {
                 return Ok(None);
+            }
+            // A launch of this operation is running: it owns the record until
+            // it ends, so an overlapping report writes nothing.
+            if lock(&self.launching).contains(&operation_id) {
+                return Ok(Some((
+                    format!(
+                        "Review dispatch already starting: reviewer chat {} on commit {} (operation {operation_id}).",
+                        mast_proto::work_outline::derive_id(&operation_id, mast_proto::work_outline::roles::CHAT),
+                        completion.tested_sha,
+                    ),
+                    None,
+                )));
             }
             let replay = match records.get(&operation_id) {
                 Some(record) if matches!(record.state, DispatchState::Started { .. }) => {
@@ -461,7 +492,7 @@ impl ReviewDispatcher {
                 // Absent, blocked earlier, or claimed with no chat: look at the blockers again.
                 _ => None,
             };
-            match replay {
+            let chosen = match replay {
                 Some(replay) => replay,
                 None => {
                     let earlier = records.get(&operation_id);
@@ -515,11 +546,16 @@ impl ReviewDispatcher {
                     }
                     (launch, record)
                 }
+            };
+            if chosen.0.is_some() {
+                lock(&self.launching).insert(operation_id.clone());
             }
+            chosen
         };
         let Some(launch) = launch else {
             return Ok(Some((blocked_line(&claimed), None)));
         };
+        let _launching = Launching { set: self.launching.clone(), operation_id: operation_id.clone() };
         match self.launch.create_chat_for_work_item(&launch).await {
             Ok(reply) => {
                 let (record, unsaved) =

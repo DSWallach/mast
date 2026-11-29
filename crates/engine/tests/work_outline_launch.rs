@@ -5846,7 +5846,8 @@ async fn a_dispatched_review_runs_on_the_codex_reviewer_default_it_records_for_a
 }
 
 /// Rev 7 §9.9 E3: the config a launch records is the resolved role default or
-/// the explicit override, field by field, and a hand-off successor keeps it.
+/// the explicit override, field by field, and a hand-off successor keeps it
+/// after the defaults change (it inherits, it does not resolve again).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_launch_records_its_resolved_default_or_override_and_a_hand_off_successor_keeps_it() {
     let rig = rig_with_harnesses(InstructionMockHarness::default(), false, vec![Arc::new(IdFixture(HarnessId::Codex))]).await;
@@ -5890,13 +5891,26 @@ async fn a_launch_records_its_resolved_default_or_override_and_a_hand_off_succes
         (HarnessId::Codex, Some("gpt-6-luna".to_owned()), Some(mast_proto::ReasoningLevel::Medium), Some("272000".to_owned()))
     );
 
-    // The hand-off successor keeps its predecessor's recorded config.
-    let reply = rig.client
-        .call(methods::HAND_OFF_ORCHESTRATOR, json!({ "chatId": defaulted, "summary": "Continue", "operationId": "e3-handoff", "archive": true }))
+    // The effective defaults change before the hand-offs: a successor that
+    // re-resolved would pick these up, one that inherits keeps its
+    // predecessor's recorded config.
+    rig.client
+        .call(methods::WORK_OUTLINE_MUTATE, json!({
+            "op": "setRoleModelDefault", "spaceId": SPACE, "role": "worker",
+            "model": { "value": { "harness": "codex", "model": "gpt-6-terra" } },
+            "effort": "inherit", "contextWindow": { "value": 500000 },
+            "operationId": "e3-default-changed"
+        }))
         .await
         .unwrap();
-    let successor = reply["chatId"].as_str().unwrap().to_owned();
-    assert_eq!(recorded(&successor), from_default);
+    let hand_off = |chat: &str, op: &str| {
+        rig.client.call(methods::HAND_OFF_ORCHESTRATOR, json!({ "chatId": chat, "summary": "Continue", "operationId": op, "archive": true }))
+    };
+    let from_override = recorded(&overridden);
+    let successor = hand_off(&overridden, "e3-handoff-override").await.unwrap()["chatId"].as_str().unwrap().to_owned();
+    assert_eq!(recorded(&successor), from_override, "the overridden chat's successor keeps its recorded config");
+    let successor = hand_off(&defaulted, "e3-handoff-default").await.unwrap()["chatId"].as_str().unwrap().to_owned();
+    assert_eq!(recorded(&successor), from_default, "the defaulted chat's successor keeps the old defaults");
     rig.core.shutdown().await;
 }
 
@@ -6274,6 +6288,48 @@ async fn a_resumed_review_is_claimed_again_so_its_reviewer_never_dispatches_anot
     let reply = report_completion(&rig, &reviewer, "abcdef3").await;
     assert!(reply["reviewDispatch"].is_null(), "a reviewer's report dispatches nothing: {reply}");
     assert_eq!(all_chats(&rig), chats);
+    rig.core.shutdown().await;
+}
+
+/// A report that overlaps a resumed launch leaves that launch's record alone:
+/// the worker is archived and reports again while the resume runs and fails
+/// after queuing its reviewer's first turn. Whatever the interleaving, a
+/// reviewer chat that exists is never behind a Blocked record and its own
+/// report dispatches nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_overlapping_report_never_blocks_a_resumed_review_or_hides_its_reviewer() {
+    use mast_proto::DispatchState;
+    let rig = rig().await;
+    let (_, item, worker) = manager_with_worker(&rig, "ro").await;
+    rig.core.test_inject_work_item_launch_fault(LaunchStep::Validated);
+    let line = dispatch_line(&report_completion(&rig, &worker, "abcdef4").await);
+    assert!(line.contains("not started yet"), "{line}");
+
+    // The resume fails after its first turn is queued; the overlapping report
+    // comes from the now archived worker.
+    rig.core.test_inject_work_item_launch_fault(LaunchStep::TurnQueued);
+    let dispatcher = rig.core.review_dispatch.clone();
+    let resume = {
+        let dispatcher = dispatcher.clone();
+        let worker = worker.clone();
+        tokio::spawn(async move { dispatcher.dispatch(&worker, &completion("abcdef4")).await })
+    };
+    rig.core.workspace.set_chat_archived(&worker, true).unwrap();
+    let overlapping = dispatcher.dispatch(&worker, &completion("abcdef4")).await.unwrap();
+    resume.await.unwrap().unwrap();
+    assert!(overlapping.is_some());
+
+    let reviewer = reviewer_of(&item, "abcdef4");
+    // Both reports blocked (the archive won the race) leaves no reviewer to check.
+    if rig.core.workspace.chat(&reviewer).unwrap().is_some() {
+        assert!(
+            !matches!(dispatch_state(&rig, &item, "abcdef4"), DispatchState::Blocked { .. }),
+            "a reviewer chat is never behind a Blocked record"
+        );
+        let records_before = rig.core.review_dispatch.records_for_item(&item).len();
+        assert_eq!(rig.core.review_dispatch.dispatch(&reviewer, &completion("abcdef5")).await.unwrap(), None);
+        assert_eq!(rig.core.review_dispatch.records_for_item(&item).len(), records_before);
+    }
     rig.core.shutdown().await;
 }
 

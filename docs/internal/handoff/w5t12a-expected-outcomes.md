@@ -4,6 +4,7 @@ The outcomes the per-role model defaults, review dispatch and hand-off role chan
 
 ## Replay
 
+- A hand-off successor inherits its predecessor's recorded harness, model, effort and window. It doesn't resolve the role defaults again, even after they changed.
 - A launch retried under the same operation id reuses the config its first attempt stored (harness, model, effort, context window), even if a role default changed in between. It never resolves again.
 - A review retried under the same `(item, commit)` operation keeps the launch config and `RecordedReviewer` its first attempt chose, through a blocked attempt and a changed or cleared Reviewer default. A review that already claimed its inputs replays exactly those inputs.
 - A `hand_off_orchestrator` retry names the launch role its first attempt recorded (`handOffLaunchRole:<op>:coordinator|standing`). This holds even after the successor became a Manager or handed off again. An operation an older build claimed keeps no launch role.
@@ -26,4 +27,6 @@ The outcomes the per-role model defaults, review dispatch and hand-off role chan
 
 - A Reviewer launch that quota would move to another harness is refused with `LimitExceeded` instead. Nothing is created, and the same operation later starts on the recorded reviewer.
 - A blocked claim that resumes is set back to Claimed before its launch runs. A reviewer whose launch failed after queuing its first turn is still recognised as a reviewer, so its own completion dispatches nothing.
+- A report that overlaps a running review launch, such as the worker reporting again after it was archived, writes nothing and answers that the review is already starting. The running launch keeps the record.
+- The recursion guard recognises a reviewer chat from any record that holds its launch, whatever state a later report left that record in.
 - A refused `setRoleModelDefault` (agent or system actor, an invalid model id, an unlisted window, Assistant off the Space root) changes nothing and records no operation id.
