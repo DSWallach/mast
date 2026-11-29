@@ -743,6 +743,11 @@ impl QuotaBroker {
         self.lock_state().reservations.remove(&id);
     }
 
+    #[cfg(test)]
+    pub(crate) fn reservations_issued(&self) -> u64 {
+        self.lock_state().next_reservation
+    }
+
     /// Used fraction including in-flight reservations; `None` when unknown.
     pub fn effective_fraction(&self, provider: Provider) -> Option<f32> {
         self.lock_state().effective(provider)

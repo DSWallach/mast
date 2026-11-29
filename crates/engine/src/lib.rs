@@ -69,6 +69,7 @@ mod automatic_manager_handoff;
 mod coordinator_handoff;
 mod credit_fallback;
 mod stale_needs_you;
+pub mod quota_admission;
 pub mod quota_broker;
 pub mod quota_probes;
 pub mod quota_settings;
