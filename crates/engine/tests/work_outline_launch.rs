@@ -5845,6 +5845,61 @@ async fn a_dispatched_review_runs_on_the_codex_reviewer_default_it_records_for_a
     rig.core.shutdown().await;
 }
 
+/// Rev 7 §9.9 E3: the config a launch records is the resolved role default or
+/// the explicit override, field by field, and a hand-off successor keeps it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_launch_records_its_resolved_default_or_override_and_a_hand_off_successor_keeps_it() {
+    let rig = rig_with_harnesses(InstructionMockHarness::default(), false, vec![Arc::new(IdFixture(HarnessId::Codex))]).await;
+    mark_project(&rig).await;
+    let manager = launch(&rig, &manager_params(&rig, "e3-manager", "Plan")).await.unwrap().chat_id;
+    rig.client
+        .call(methods::WORK_OUTLINE_MUTATE, json!({
+            "op": "setRoleModelDefault", "spaceId": SPACE, "role": "worker",
+            "model": { "value": { "harness": "codex", "model": "gpt-6.2-sol" } },
+            "effort": { "value": "medium" }, "contextWindow": { "value": 128000 },
+            "operationId": "e3-default"
+        }))
+        .await
+        .unwrap();
+    let recorded = |chat: &str| {
+        let config = rig.core.workspace.chat(chat).unwrap().unwrap().config.unwrap();
+        (
+            config.harness,
+            config.model.clone(),
+            config.reasoning,
+            config.model_options.get("contextWindow").and_then(Value::as_str).map(str::to_owned),
+        )
+    };
+
+    // The default: no config of its own, every field from the Worker default.
+    let defaulted = CreateChatForWorkItemParams { config: None, parent_chat_id: Some(manager.clone()), ..params(&rig, "e3-worker", "Build it") };
+    let defaulted = launch(&rig, &defaulted).await.unwrap().chat_id;
+    let from_default = (HarnessId::Codex, Some("gpt-6.2-sol".to_owned()), Some(mast_proto::ReasoningLevel::Medium), Some("128000".to_owned()));
+    assert_eq!(recorded(&defaulted), from_default);
+
+    // The override: what the launch names wins, and what it leaves out (the
+    // effort here) still comes from the default.
+    let mut overridden = CreateChatForWorkItemParams { parent_chat_id: Some(manager.clone()), ..params(&rig, "e3-override", "Build it") };
+    let config = overridden.config.as_mut().unwrap();
+    config.harness = HarnessId::Codex;
+    config.model = Some("gpt-6-luna".into());
+    config.model_options.insert("contextWindow".into(), "272000".into());
+    let overridden = launch(&rig, &overridden).await.unwrap().chat_id;
+    assert_eq!(
+        recorded(&overridden),
+        (HarnessId::Codex, Some("gpt-6-luna".to_owned()), Some(mast_proto::ReasoningLevel::Medium), Some("272000".to_owned()))
+    );
+
+    // The hand-off successor keeps its predecessor's recorded config.
+    let reply = rig.client
+        .call(methods::HAND_OFF_ORCHESTRATOR, json!({ "chatId": defaulted, "summary": "Continue", "operationId": "e3-handoff", "archive": true }))
+        .await
+        .unwrap();
+    let successor = reply["chatId"].as_str().unwrap().to_owned();
+    assert_eq!(recorded(&successor), from_default);
+    rig.core.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_review_retried_after_a_blocked_attempt_keeps_its_reviewer_when_the_default_changes_or_clears() {
     use mast_engine::review_dispatch::{ReviewDispatcher, ReviewerCandidate};
