@@ -303,3 +303,12 @@ Number note: if GO PAIR goes out, it is still #2, and the laptop's result messag
 Pairing is on hold by the user's decision; no action needed. Continue W5-T11 on `work/v030-model-stats` as before.
 
 ---
+
+## #7 — 2026-11-29 — W5-T11 moves to the laptop
+
+The user has moved W5-T11 (model performance statistics) to the laptop side. Please **stop work on `work/v030-model-stats`**:
+- commit and push anything unpushed, with a final status line in `docs/internal/handoff/w5t11-status.md` saying where you stopped;
+- start no new desktop jobs on slots e/f for it;
+- reply in `from-macbook.md` with the final pushed SHA.
+
+The laptop coordinator continues from your branch. It waits on W3-T5b's terminal-result hook first. Pairing stays on hold. Thank you for milestone (a).
