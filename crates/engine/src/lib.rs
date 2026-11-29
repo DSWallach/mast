@@ -1278,6 +1278,13 @@ impl EngineCore {
     /// kill live PTYs, stamp our workspace `lastSeenAt`, and flush every open doc
     /// snapshot.
     pub async fn shutdown(&self) {
+        self.drain_workers().await;
+        self.workspace.shutdown();
+        // Break the sessions ⇄ doc-host retain cycle after shutdown.
+        self.sessions.clear_doc_host();
+    }
+
+    async fn drain_workers(&self) {
         self.automatic_manager_handoff.cancel();
         self.credit_fallback.cancel();
         let retention=self.token_usage_retention.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
@@ -1343,10 +1350,6 @@ impl EngineCore {
         self.doc_host.shutdown_workers().await;
         self.doc_host.flush_all();
         self.orchestrator_wakes.flush_receipts().await;
-        self.workspace.shutdown();
-        // Break the sessions ⇄ doc-host retain cycle so the replaced graph can
-        // actually be freed once the last handle drops.
-        self.sessions.clear_doc_host();
     }
 }
 

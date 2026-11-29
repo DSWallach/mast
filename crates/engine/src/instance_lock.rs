@@ -22,6 +22,11 @@ pub struct InstanceLock {
 }
 
 impl InstanceLock {
+    #[cfg(feature = "ui-driver-hooks")]
+    pub(crate) fn try_clone(&self) -> std::io::Result<Self> {
+        Ok(Self { _file: self._file.try_clone()? })
+    }
+
     /// Acquire the exclusive lock, non-blocking. Errors with a descriptive
     /// message (including the holder's pid when readable) if another engine
     /// already owns this data dir.
