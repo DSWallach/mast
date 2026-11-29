@@ -135,8 +135,11 @@ async fn bootstrap_embeds_engine_when_port_is_free() {
     handle.shutdown().await;
 }
 
-#[tokio::test]
-async fn bootstrap_reports_local_assembly_failure_before_returning_a_handle() {
+/// One failed bootstrap on a fresh data dir and port. Returns whether the IPC listener was released.
+/// `Ok(true)`: nothing listens on the port. `Ok(false)`: something else answers there, so the
+/// port was reused by another test or process and this attempt proves nothing. `Err`: the failed
+/// bootstrap's own listener is still up.
+async fn failed_bootstrap_releases_its_listener() -> Result<bool, String> {
     let dir = tempfile::tempdir().unwrap();
     mast_engine::EngineProfile::local(dir.path()).unwrap();
     std::fs::create_dir(dir.path().join("profiles")).unwrap();
@@ -160,14 +163,37 @@ async fn bootstrap_reports_local_assembly_failure_before_returning_a_handle() {
         }
         Err(error) => error,
     };
-
     assert!(!format!("{error:#}").is_empty());
-    assert!(
-        tokio::net::TcpStream::connect(("127.0.0.1", port))
-            .await
-            .is_err(),
-        "failed bootstrap must release the IPC listener"
-    );
+
+    if tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_err() {
+        return Ok(true);
+    }
+    // The port is no longer ours alone: `free_port` closed it before bootstrap, and any test or
+    // process binding an ephemeral port may have taken it since. Only a listener that answers
+    // with this data dir's device id is the one the failed bootstrap left behind.
+    let ours = std::fs::read_to_string(dir.path().join("device-id")).unwrap();
+    let answered = match connect_ws(&format!("ws://127.0.0.1:{port}")).await {
+        Ok(client) => query_engine_info(&client).await.ok().map(|info| info.device_id),
+        Err(_) => None,
+    };
+    match answered {
+        Some(id) if id == ours.trim() => Err(format!("port {port} still serves the failed engine")),
+        _ => Ok(false),
+    }
+}
+
+#[tokio::test]
+async fn bootstrap_reports_local_assembly_failure_before_returning_a_handle() {
+    // A real leak is deterministic and always identifies as the failed engine, so it fails on the
+    // first attempt. A foreign listener on the reused port is random: try again on a new port.
+    for _ in 0..8 {
+        match failed_bootstrap_releases_its_listener().await {
+            Ok(true) => return,
+            Ok(false) => continue,
+            Err(leak) => panic!("failed bootstrap must release the IPC listener: {leak}"),
+        }
+    }
+    panic!("every attempt found its port taken by another listener");
 }
 
 #[tokio::test]
