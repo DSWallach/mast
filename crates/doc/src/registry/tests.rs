@@ -2612,6 +2612,30 @@ fn outline_fingerprint_ignores_chat_and_session_writes_the_outline_cannot_see() 
     assert_eq!(mark(&doc), after);
 }
 
+#[test]
+fn coordinator_judgement_generation_ignores_session_writes() {
+    let mut doc = RegistryDoc::new("dev-a");
+    doc.upsert_space(&space("space-1", "dev-a", "/tmp/repo")).unwrap();
+    let mut c = chat("chat-1", "dev-a");
+    c.space_id = Some("space-1".into());
+    doc.upsert_chat(&c).unwrap();
+    let start = doc.coordinator_judgement_generation();
+    // Heartbeats and turn bookkeeping are session rows: the memo of role-less
+    // verdicts survives them.
+    doc.upsert_session(&session("chat-1", "dev-a", SessionStatus::Working)).unwrap();
+    doc.upsert_session(&session("chat-1", "dev-a", SessionStatus::Idle)).unwrap();
+    assert_eq!(doc.coordinator_judgement_generation(), start);
+    // A worker started under the chat, or the chat archived, is a Chat write.
+    let mut worker = chat("chat-2", "dev-a");
+    worker.space_id = Some("space-1".into());
+    worker.parent_chat_id = Some("chat-1".into());
+    doc.upsert_chat(&worker).unwrap();
+    let with_worker = doc.coordinator_judgement_generation();
+    assert!(with_worker > start);
+    doc.set_chat_archived("chat-2", true).unwrap();
+    assert!(doc.coordinator_judgement_generation() > with_worker);
+}
+
 /// A local profile's queued writes settle into the table: every overlay
 /// read (live rows, tombstones, per-field clocks) is unchanged, the queue
 /// is empty, and the settled state survives a persist round trip.
