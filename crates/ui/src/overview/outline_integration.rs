@@ -135,20 +135,28 @@ impl Overview {
                 .into_any_element(),
         ];
         // Required Actions: always reachable; the count uses the attention token.
-        let open = crate::work_outline::required_actions::open_request_count(
-            &self.required_action_spaces(cx),
+        use crate::work_outline::required_actions::{RequestScope, needs_you_count};
+        use crate::work_outline::required_actions_view::pending_native_inputs;
+        let spaces = self.required_action_spaces(cx);
+        let native = pending_native_inputs(
+            self.state.read(cx),
+            &spaces,
+            &self.outline_chats,
+            &RequestScope::Global,
         );
+        let open = needs_you_count(&spaces, native.len());
+        let label = if open > 0 {
+            format!("Required actions ({open})")
+        } else {
+            "Required actions".to_string()
+        };
         out.push(
             pill(
                 "outline-required-actions",
-                if open > 0 {
-                    format!("Required actions ({open})")
-                } else {
-                    "Required actions".to_string()
-                },
+                label.clone(),
                 self.required_actions_panel.is_some(),
             )
-            .debug_selector(|| "outline-required-actions".into())
+            .debug_selector(|| format!("outline-required-actions-{label}"))
             .hint(
                 "Requests waiting on you",
                 HintKey::Command(WorkOutlineCommand::OpenRequiredActions),
@@ -1193,6 +1201,9 @@ impl Overview {
                 }
                 RequiredActionsEvent::OpenItem { space_id, item_id } => {
                     this.open_work_item_details(space_id.clone(), item_id.clone(), cx);
+                }
+                RequiredActionsEvent::OpenProposals { space_id, item_id } => {
+                    this.open_proposals(space_id.clone(), item_id.clone(), cx);
                 }
             });
             self.required_actions_panel = Some(list);

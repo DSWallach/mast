@@ -470,6 +470,12 @@ impl EngineCore {
             Some(data_dir.join("orchestrator-wakes.json")),
             orchestrator_wakes::system_clock(),
         );
+        let model_fit = model_fit::ModelFitLedger::open(profile.store_root())
+            .inspect_err(|error| tracing::warn!(%error, "model-fit recording unavailable"))
+            .ok();
+        if let Some(ledger) = &model_fit {
+            orchestrator_wakes.set_model_fit(ledger.clone());
+        }
         // Load device-local grants before wiring sessions: wiring starts queue
         // drains, and a recovered Assistant turn must see its designation.
         sessions.agent_tokens().admin().set_store(data_dir.join("admin-grants.json"));
@@ -926,6 +932,13 @@ impl EngineCore {
                 .ok(),
             _ => None,
         };
+        if !soak && let (Some(queue), Some(ledger)) = (&merge_queue, model_fit) {
+            if let Err(error) = ledger.observe_merge_queue(
+                queue, workspace.clone(), artifacts.clone(), sessions.token_usage(),
+            ) {
+                tracing::warn!(%error, "model-fit queue capture unavailable");
+            }
+        }
         let peer_outbound_cancel = tokio_util::sync::CancellationToken::new();
         if !soak {
             // Worker reports queued for chats here by devices this one paired with.

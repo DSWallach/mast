@@ -752,6 +752,9 @@ Keep using that checkout as it is. Only if it is gone or damaged, restore the co
             // Both agents must not work in one worktree: stop the source. A
             // failure here is retried by the next reading (the successor replays).
             self.sessions.interrupt(chat_id).await?;
+            use crate::model_fit::{AttemptEnd, RunLink, RunLinkKind};
+            self.wakes.capture_model_fit_attempt(chat_id, AttemptEnd::Interrupted(None),
+                Some(RunLink { kind: RunLinkKind::ContextSwap, successor_chat_id: successor })).await;
             Ok(())
         }
     }

@@ -1,0 +1,130 @@
+//! Read-only statistics for the active profile, including an older ledger
+//! which the engine has not opened and upgraded yet.
+
+use super::{fail, store::SCHEMA_VERSION};
+use crate::EngineError;
+use rusqlite::{Connection, OpenFlags};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::path::Path;
+
+#[derive(Debug, Default, Serialize)]
+pub struct ModelStats {
+    pub ledger_available: bool,
+    pub runs: Vec<Value>,
+    pub terminal_attempts: Vec<OutcomeProjection>,
+    pub outcomes: Vec<Value>,
+}
+
+/// Allowlisted terminal observations. A missing optional field is a gap in
+/// the evidence. Build revision and the full landing SHA refer to different
+/// commits and are recorded independently.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct OutcomeProjection {
+    pub attempt_id: String,
+    pub record_id: Option<String>,
+    pub work_item_id: String,
+    pub chat_id: String,
+    pub branch: String,
+    pub tested_sha: String,
+    pub accepted: Option<bool>,
+    pub landed_sha: Option<String>,
+    pub terminal_outcome: String,
+    pub attribution: String,
+    pub scored_outcome_id: Option<String>,
+    pub harness: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub experiment_pinned: Option<bool>,
+    pub build: String,
+    pub build_revision: String,
+}
+
+pub fn read_model_stats(root: &Path) -> Result<ModelStats, EngineError> {
+    let path = root.join("model-fit.sqlite3");
+    match path.try_exists() {
+        Ok(false) => return Ok(ModelStats::default()),
+        Ok(true) => {}
+        Err(error) => return Err(fail(error)),
+    }
+    let mut db =
+        Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(fail)?;
+    db.busy_timeout(std::time::Duration::from_secs(2))
+        .map_err(fail)?;
+    let tx = db.transaction().map_err(fail)?;
+    let version: i64 = tx
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(fail)?;
+    if version > SCHEMA_VERSION {
+        return Err(fail("ledger was written by a newer Mast version"));
+    }
+    let (build, revision) = if version >= 3 {
+        ("build", "build_revision")
+    } else {
+        ("'unknown'", "'unknown'")
+    };
+    let runs = if version >= 2 {
+        json_rows(&tx, &format!(
+            "SELECT json_object(
+                'record_id',r.record_id,'kind',r.kind,'work_item_id',r.work_item_id,'chat_id',r.chat_id,
+                'task_class',json(r.task_class),'harness',r.harness,'model',r.model,'effort',r.effort,
+                'input',v.input,'output',v.output,'cache_read',v.cache_read,'cache_write',v.cache_write,
+                'reasoning',v.reasoning,'estimated_cost_usd_micros',r.est_cost_micros,
+                'turns',v.turns,'tool_calls',v.tool_calls,'tested_sha',v.tested_sha,
+                'reviewed_sha',r.reviewed_sha,
+                'approved',json(CASE r.approved WHEN 1 THEN 'true' WHEN 0 THEN 'false' ELSE 'null' END),
+                'cross_family',json(CASE r.cross_family WHEN 1 THEN 'true' WHEN 0 THEN 'false' ELSE 'null' END),
+                'findings_high',r.findings_high,'findings_medium',r.findings_medium,
+                'findings_low',r.findings_low,'findings_other',r.findings_other,
+                'build',{build},'build_revision',{revision})
+             FROM run_records r JOIN model_fit_runs v USING(record_id)
+             ORDER BY r.at_end,r.record_id"
+        ))?
+    } else {
+        Vec::new()
+    };
+    let terminal_attempts = if version >= 3 {
+        json_rows(&tx,
+            "SELECT json_object(
+                'attempt_id',attempt_id,'record_id',record_id,'work_item_id',work_item_id,'chat_id',chat_id,
+                'branch',branch,'tested_sha',tested_sha,'landed_sha',landed_sha,'terminal_outcome',terminal_outcome,
+                'accepted',json(CASE accepted WHEN 1 THEN 'true' WHEN 0 THEN 'false' ELSE 'null' END),
+                'attribution',attribution,'scored_outcome_id',scored_outcome_id,
+                'harness',harness,'model',model,'effort',effort,
+                'experiment_pinned',json(CASE experiment_pinned WHEN 1 THEN 'true' WHEN 0 THEN 'false' ELSE 'null' END),
+                'build',build,'build_revision',build_revision)
+             FROM run_terminal_attempts ORDER BY at,attempt_id"
+        )?
+    } else {
+        Vec::new()
+    };
+    let outcomes = if version >= 1 {
+        json_rows(&tx, &format!(
+            "SELECT json_object(
+                'outcome_id',outcome_id,'work_item_id',task_id,'task_class',json(task_class),'harness',harness,
+                'model',model,'model_version',NULLIF(version,''),'result',result,'attribution',attribution,
+                'build',{build},'build_revision',{revision})
+             FROM model_outcomes ORDER BY seq"
+        ))?
+    } else {
+        Vec::new()
+    };
+    Ok(ModelStats {
+        ledger_available: true,
+        runs,
+        terminal_attempts,
+        outcomes,
+    })
+}
+
+fn json_rows<T: serde::de::DeserializeOwned>(
+    db: &Connection,
+    sql: &str,
+) -> Result<Vec<T>, EngineError> {
+    let mut statement = db.prepare(sql).map_err(fail)?;
+    statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(fail)?
+        .map(|row| serde_json::from_str(&row.map_err(fail)?).map_err(fail))
+        .collect()
+}

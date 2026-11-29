@@ -705,7 +705,7 @@ fn requests_are_ordered_by_priority_then_age() {
         request("normal", NeedsGroup::ReadyToMerge, 1),
         request("later", NeedsGroup::Blocking, 3),
         request("earlier", NeedsGroup::Blocking, 2),
-    ], now());
+    ], Vec::new(), now());
     let ids: Vec<&str> = view.items.iter().filter_map(|item| match item {
         Item::Action { action: MenuAction::OpenRequest { request_id, .. }, .. } => Some(request_id.as_str()),
         _ => None,
@@ -718,10 +718,58 @@ fn requests_are_ordered_by_priority_then_age() {
 }
 
 #[test]
+fn mixed_requests_and_proposals_count_both_but_dismiss_only_requests() {
+    use crate::work_outline::required_actions::NeedsGroup;
+    use mast_proto::work_outline_user_actions::UserActionKind;
+
+    let mut view = menu(&snapshot(&[]), None, None);
+    insert_requests(
+        &mut view,
+        vec![RequestPreview {
+            space_id: "space-a".into(),
+            request_id: "req-1".into(),
+            group: NeedsGroup::Blocking,
+            kind: UserActionKind::Ask,
+            text: "Confirm the release scope".into(),
+            origin: "Chat / Release".into(),
+            created_at: 2,
+            actions: Vec::new(),
+        }],
+        vec![ProposalPreview {
+            space_id: "space-b".into(),
+            item_id: "release".into(),
+            text: "Keep the build log".into(),
+            origin: "Release".into(),
+            created_at: 1,
+        }],
+        now(),
+    );
+
+    assert_eq!(view.items[1], Item::Section("Requests · 2".into()));
+    assert!(matches!(
+        &view.items[2],
+        Item::Action { action: MenuAction::OpenRequest { request_id, .. }, .. }
+            if request_id == "req-1"
+    ));
+    assert!(matches!(
+        &view.items[3],
+        Item::Action { action: MenuAction::OpenInstructionProposals { item_id, .. }, .. }
+            if item_id == "release"
+    ));
+    assert_eq!(
+        view.items[4],
+        Item::Action {
+            action: MenuAction::DismissAllRequests(vec!["req-1".into()]),
+            label: "Dismiss all requests".into(),
+        }
+    );
+}
+
+#[test]
 fn empty_requests_do_not_offer_dismiss_all() {
     let mut view = menu(&snapshot(&[]), None, None);
     let before = view.clone();
-    insert_requests(&mut view, Vec::new(), now());
+    insert_requests(&mut view, Vec::new(), Vec::new(), now());
     assert_eq!(view, before);
 }
 
