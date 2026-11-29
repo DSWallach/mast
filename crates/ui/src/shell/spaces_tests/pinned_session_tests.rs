@@ -82,6 +82,8 @@ fn appearance_scheduled_tasks_setting_saves_and_updates_overview(cx: &mut gpui::
             assert!(!shell.settings.show_scheduled_tasks_in_overview);
             assert!(!shell.sidebar_chat_navigation_order(cx).contains(&"a-run".into()));
             crate::settings::flush(cx);
+            shell.appearance_settings_sub = None;
+            shell.appearance_page = None;
         })
         .unwrap();
     assert!(!crate::settings::UiSettings::load_for_startup(dir.path()).show_scheduled_tasks_in_overview);
