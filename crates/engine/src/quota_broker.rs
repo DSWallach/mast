@@ -315,6 +315,34 @@ pub enum AutomaticTransferQuota {
     ConsiderDestination,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdmissionVerdict {
+    AccountUnverified,
+    AccountMismatch,
+    NeedsSignIn,
+    ReadingMissing,
+    ReadingStale,
+    Capped,
+    Reserved,
+}
+
+/// Redacted facts from the same decision that updates reservations. The
+/// limiting source is the ordinal in the sample's plan and credit windows.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct AccountAdmission {
+    pub verdict: AdmissionVerdict,
+    pub checked_at: DateTime<Utc>,
+    pub polled_at: Option<DateTime<Utc>>,
+    pub usage_fraction: Option<f32>,
+    pub limiting_source: Option<usize>,
+    pub limiting_reset_at: Option<DateTime<Utc>>,
+    pub pending_fraction: Option<f32>,
+    pub policy: ProviderQuotaPolicy,
+    pub cap: f32,
+    pub reservation: Option<u64>,
+}
+
 #[derive(Default)]
 struct ProviderState {
     reading: Option<ProbeReading>,
@@ -811,24 +839,65 @@ impl QuotaBroker {
         provider: Provider,
         account: Option<ProbeAccount>,
         cost: f32,
-    ) -> Option<u64> {
-        let account = account?;
+    ) -> AccountAdmission {
         let mut state = self.lock_state();
         let now = self.clock.now();
         let config = self.config();
-        if state
-            .providers
-            .get(&provider)
-            .and_then(|entry| entry.account)
-            != Some(account)
-            || !matches!(
-                self.decide_exact(&state, config, provider, cost, now),
-                Decision::Dispatch(_)
-            )
-        {
-            return None;
+        let mut receipt = AccountAdmission {
+            verdict: AdmissionVerdict::AccountUnverified,
+            checked_at: now,
+            polled_at: None,
+            usage_fraction: None,
+            limiting_source: None,
+            limiting_reset_at: None,
+            pending_fraction: None,
+            policy: config.policy,
+            cap: config.cap_for(config.policy, provider),
+            reservation: None,
+        };
+        let Some(account) = account else {
+            return receipt;
+        };
+        let Some(entry) = state.providers.get(&provider) else {
+            receipt.verdict = AdmissionVerdict::ReadingMissing;
+            return receipt;
+        };
+        if entry.account != Some(account) {
+            receipt.verdict = AdmissionVerdict::AccountMismatch;
+            return receipt;
         }
-        Some(Self::reserve_locked(&mut state, provider, cost, now))
+        receipt.polled_at = entry.last_polled;
+        if entry.needs_sign_in {
+            receipt.verdict = AdmissionVerdict::NeedsSignIn;
+            return receipt;
+        }
+        let pending = state.inflight(provider);
+        receipt.pending_fraction = Some(pending);
+        let Some(reading) = entry.reading.as_ref() else {
+            receipt.verdict = AdmissionVerdict::ReadingMissing;
+            return receipt;
+        };
+        let Some(used) = authoritative_fraction(reading) else {
+            receipt.verdict = AdmissionVerdict::ReadingMissing;
+            return receipt;
+        };
+        receipt.usage_fraction = Some(used);
+        if let Some((ordinal, (_, reset_at))) = reading_sources(reading)
+            .enumerate()
+            .find(|(_, (fraction, _))| *fraction == used)
+        {
+            receipt.limiting_source = Some(ordinal);
+            receipt.limiting_reset_at = reset_at;
+        }
+        if self.is_stale(&state, provider, now) {
+            receipt.verdict = AdmissionVerdict::ReadingStale;
+        } else if fits(used + pending, cost, receipt.cap) {
+            receipt.verdict = AdmissionVerdict::Reserved;
+            receipt.reservation = Some(Self::reserve_locked(&mut state, provider, cost, now));
+        } else {
+            receipt.verdict = AdmissionVerdict::Capped;
+        }
+        receipt
     }
 
     fn dispatch_with_policy(
@@ -1769,19 +1838,38 @@ mod tests {
             Box::new(FakeFallback(None)),
         )
         .unwrap();
-        let admit = |account| broker.dispatch_on_account(Provider::ClaudeCode, account, 0.02);
+        let check = |account| broker.dispatch_on_account(Provider::ClaudeCode, account, 0.02);
+        let admit = |account| check(account).reservation;
         broker.set_orchestration_active(true);
+        assert_eq!(
+            check(Some(first_login)).verdict,
+            AdmissionVerdict::ReadingMissing
+        );
         broker.poll_due();
-        assert!(admit(None).is_none());
-        assert!(admit(Some(rotated_login)).is_none());
-        let first = admit(Some(first_login)).unwrap();
+        assert_eq!(check(None).verdict, AdmissionVerdict::AccountUnverified);
+        let mismatch = check(Some(rotated_login));
+        assert_eq!(mismatch.verdict, AdmissionVerdict::AccountMismatch);
+        assert!(mismatch.usage_fraction.is_none());
+        let admitted = check(Some(first_login));
+        assert_eq!(admitted.verdict, AdmissionVerdict::Reserved);
+        assert_eq!(admitted.usage_fraction, Some(0.82));
+        assert_eq!(admitted.polled_at, Some(now));
+        assert_eq!(admitted.limiting_source, Some(0));
+        assert_eq!(admitted.cap, 0.85);
+        let first = admitted.reservation.unwrap();
 
         clock.advance(Duration::from_secs(30));
-        assert!(admit(Some(first_login)).is_none());
+        let stale = check(Some(first_login));
+        assert_eq!(stale.verdict, AdmissionVerdict::ReadingStale);
+        assert_eq!(stale.limiting_reset_at, Some(clock.now()));
+        assert!(stale.reservation.is_none());
         *samples.lock().unwrap() = (sample(45), Some(rotated_login));
         broker.poll_due();
         assert!(admit(Some(first_login)).is_none());
-        assert!(admit(Some(rotated_login)).is_none());
+        let capped = check(Some(rotated_login));
+        assert_eq!(capped.verdict, AdmissionVerdict::Capped);
+        assert_eq!(capped.pending_fraction, Some(0.02));
+        assert!(capped.reservation.is_none());
 
         clock.advance(Duration::from_secs(15));
         *samples.lock().unwrap() = (sample(75), Some(other_pool));
