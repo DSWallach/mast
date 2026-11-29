@@ -5846,6 +5846,72 @@ async fn a_dispatched_review_runs_on_the_codex_reviewer_default_it_records_for_a
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_review_retried_after_a_blocked_attempt_keeps_its_reviewer_when_the_default_changes_or_clears() {
+    use mast_engine::review_dispatch::{ReviewDispatcher, ReviewerCandidate};
+    use mast_proto::{DispatchKind, dispatch_operation_id};
+    let rig = rig_with_harnesses(
+        InstructionMockHarness::default(),
+        false,
+        vec![Arc::new(IdFixture(HarnessId::ClaudeCode)), Arc::new(IdFixture(HarnessId::Codex))],
+    )
+    .await;
+    mark_project(&rig).await;
+    let manager = launch(&rig, &manager_params(&rig, "rs-manager", "Plan")).await.unwrap().chat_id;
+    let item = create_child(&rig, "rs-item", "Feature").await;
+    let mut worker = CreateChatForWorkItemParams {
+        work_item_id: item.clone(),
+        parent_chat_id: Some(manager.clone()),
+        ..params(&rig, "rs-worker", "Build it")
+    };
+    let worker_config = worker.config.as_mut().unwrap();
+    worker_config.harness = HarnessId::ClaudeCode;
+    worker_config.model = Some("claude-sonnet-5-5".into());
+    let worker = launch(&rig, &worker).await.unwrap().chat_id;
+    let set_reviewer = |model: Value, op: &'static str| {
+        rig.client.call(methods::WORK_OUTLINE_MUTATE, json!({
+            "op": "setRoleModelDefault", "spaceId": SPACE, "role": "reviewer", "model": model, "operationId": op
+        }))
+    };
+    set_reviewer(json!({ "value": { "harness": "codex", "model": "gpt-6.2-sol" } }), "rs-default-1").await.unwrap();
+    let launcher = service(&rig);
+    let dispatcher = ReviewDispatcher::new(rig.core.workspace.clone(), launcher.clone(), None).with_reviewer_candidates(vec![
+        ReviewerCandidate { harness: HarnessId::ClaudeCode, model: Some("claude-opus-5-5".into()) },
+        ReviewerCandidate { harness: HarnessId::Codex, model: Some("gpt-6.2-sol".into()) },
+    ]);
+    let chosen = |dispatcher: &ReviewDispatcher| {
+        let record = dispatcher.records_for_item(&item).into_iter().next().unwrap();
+        let config = record.launch.and_then(|launch| launch.config).expect("the record keeps its launch");
+        let recorded = record.reviewer.expect("the record keeps its reviewer");
+        (config.harness, config.model, recorded.harness, recorded.model)
+    };
+    let first = (HarnessId::Codex, Some("gpt-6.2-sol".to_owned()), HarnessId::Codex, Some("gpt-6.2-sol".to_owned()));
+
+    // The first attempt claims its inputs and stops before making a chat.
+    launcher.inject_fault(Some(LaunchStep::Validated));
+    let line = dispatcher.dispatch(&worker, &completion("abcdef1")).await.unwrap().unwrap();
+    assert!(line.contains("not started yet"), "{line}");
+    assert_eq!(chosen(&dispatcher), first);
+
+    // The default changes, and an attempt is blocked: the record keeps its launch.
+    set_reviewer(json!({ "value": { "harness": "codex", "model": "gpt-6-luna" } }), "rs-default-2").await.unwrap();
+    rig.core.workspace.set_chat_archived(&manager, true).unwrap();
+    let line = dispatcher.dispatch(&worker, &completion("abcdef1")).await.unwrap().unwrap();
+    assert!(line.contains("blocked"), "{line}");
+    assert_eq!(chosen(&dispatcher), first);
+
+    // The default is cleared and the block lifts: the retry runs the claimed inputs.
+    set_reviewer(json!("inherit"), "rs-default-3").await.unwrap();
+    rig.core.workspace.set_chat_archived(&manager, false).unwrap();
+    let line = dispatcher.dispatch(&worker, &completion("abcdef1")).await.unwrap().unwrap();
+    assert!(line.contains("Review dispatched"), "{line}");
+    assert_eq!(chosen(&dispatcher), first);
+    let reviewer = derive_id(&dispatch_operation_id(DispatchKind::Review, &item, "abcdef1"), roles::CHAT);
+    let stored = rig.core.workspace.chat(&reviewer).unwrap().unwrap().config.unwrap();
+    assert_eq!((stored.harness, stored.model.as_deref()), (HarnessId::Codex, Some("gpt-6.2-sol")));
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_review_whose_launch_failed_resumes_as_the_same_chat() {
     use mast_engine::review_dispatch::ReviewDispatcher;
     use mast_proto::DispatchState;
@@ -7930,6 +7996,26 @@ async fn adopt(rig: &Rig, project: &str, chat: &str, op: &str) -> Result<Value, 
 
 fn adopt_params(project: &str, chat: &str) -> mast_proto::AdoptManagerChatParams {
     mast_proto::AdoptManagerChatParams { project_item_id: project.into(), chat_id: chat.into(), operation_id: "adopt-op".into(), target_device_id: None }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retried_roleless_hand_off_keeps_its_coordinator_role_after_the_successor_becomes_the_manager() {
+    let rig = rig().await;
+    mark_project(&rig).await;
+    let source = launch(&rig, &params(&rig, "rl-source", "Coordinate this")).await.unwrap().chat_id;
+    let request = json!({ "chatId": source, "summary": "Keep coordinating", "operationId": "rl-ho", "archive": true });
+    let successor = derive_id("rl-ho", roles::CHAT);
+    let first = rig.client.call(methods::HAND_OFF_ORCHESTRATOR, request.clone()).await.unwrap();
+    assert_eq!(first["chatId"], successor.as_str());
+    // The successor later takes the project's vacant Manager slot.
+    adopt(&rig, &rig.item, &successor, "rl-adopt").await.unwrap();
+    assert_eq!(manager_chat(&rig).as_deref(), Some(successor.as_str()));
+    // A retry of the original hand-off still names the coordinator role its
+    // first attempt did, so its inputs match and it replays.
+    let again = rig.client.call(methods::HAND_OFF_ORCHESTRATOR, request).await.expect("the retry replays");
+    assert_eq!(again["chatId"], successor.as_str());
+    assert_eq!(rig.core.workspace.read_chats().unwrap().iter().filter(|chat| chat.id == successor).count(), 1);
+    rig.core.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

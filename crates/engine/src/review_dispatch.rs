@@ -418,6 +418,14 @@ impl ReviewDispatcher {
                     }
                     Some((record.launch.clone(), record.clone()))
                 }
+                // The launch claimed its inputs but made no chat yet: only the
+                // exact same inputs may finish it, so replay them as recorded.
+                Some(record) if record.launch.is_some() && self.launch.operation_claimed(&operation_id) => {
+                    if let Some(line) = replay_blocked_line(&blocked, &manager, record) {
+                        return Ok(Some((line, None)));
+                    }
+                    Some((record.launch.clone(), record.clone()))
+                }
                 // Absent, blocked earlier, or claimed with no chat: look at the blockers again.
                 _ => None,
             };
@@ -455,7 +463,9 @@ impl ReviewDispatcher {
                             || completion.evidence.clone(),
                             |record| record.evidence.clone(),
                         ),
-                        launch: launch.clone(),
+                        // A blocked attempt keeps the launch an earlier one
+                        // chose, so the next attempt runs the same reviewer.
+                        launch: launch.clone().or_else(|| earlier.and_then(|record| record.launch.clone())),
                         reviewer: reviewer.or_else(|| earlier.and_then(|record| record.reviewer.clone())),
                         state: match blocked {
                             Some((reason, owner)) => DispatchState::Blocked { reason, owner },

@@ -33,6 +33,29 @@ pub(crate) fn orchestrator_successor_role(holds_standing_role: bool) -> Option<L
     (!holds_standing_role).then_some(LaunchRole::Coordinator)
 }
 
+/// The launch role of the `hand_off_orchestrator` successor `operation_id`
+/// makes from `source`. The first attempt decides it and records the choice,
+/// so every retry of that operation names the same role and hashes the same,
+/// even after the successor later became a Manager or the role moved on.
+pub(crate) fn hand_off_successor_role(
+    workspace: &crate::workspace_host::WorkspaceHost,
+    source: &mast_proto::Chat,
+    operation_id: &str,
+) -> Option<LaunchRole> {
+    let key = |choice: &str| format!("handOffLaunchRole:{operation_id}:{choice}");
+    if workspace.ledger_holds(&key("coordinator")) {
+        return Some(LaunchRole::Coordinator);
+    }
+    if workspace.ledger_holds(&key("standing")) {
+        return None;
+    }
+    let holds = holds_standing_role(workspace, source, operation_id);
+    if let Err(error) = workspace.ledger_mark(&key(if holds { "standing" } else { "coordinator" })) {
+        tracing::warn!(operation = %operation_id, %error, "could not record the hand-off's launch role");
+    }
+    orchestrator_successor_role(holds)
+}
+
 /// Whether `source` holds a standing role, for [`orchestrator_successor_role`].
 /// A retry runs after the hand-off moved the role, and maybe after the
 /// successor handed off again (a peer Lead's registration moves along each

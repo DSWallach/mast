@@ -674,6 +674,12 @@ impl WorkItemLaunchService {
             .work_outline_mutate(&mutation, &self.actor(), &[])
     }
 
+    /// Whether a launch under `operation_id` already claimed its inputs, so a
+    /// retry must send exactly those inputs.
+    pub(crate) fn operation_claimed(&self, operation_id: &str) -> bool {
+        self.workspace.ledger_holds(&ledger_launch_key(operation_id))
+    }
+
     /// Claim the operation's inputs: the first call records them, a replay
     /// with the same inputs proceeds (to complete missing steps), a replay
     /// with other inputs is `operationConflict`.
