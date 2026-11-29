@@ -391,7 +391,7 @@ fn render_v1_golden() {
 }
 
 #[test]
-fn the_envelope_preamble_and_the_precedence_rule_carry_the_ladder() {
+fn the_envelope_preamble_carries_the_precedence_ladder() {
     let steps = [
         "1. Runtime safety.",
         "2. Repository and global instructions and skills.",
@@ -407,17 +407,8 @@ fn the_envelope_preamble_and_the_precedence_rule_carry_the_ladder() {
             .unwrap_or_else(|| panic!("preamble lacks {step}"));
         at += found + step.len();
     }
-    let rule = INSTRUCTION_PRECEDENCE_RULE;
-    for needle in [
-        "1. Runtime safety.",
-        "2. Repository and global instructions and skills.",
-        "3. The user's latest message in this chat.",
-        "4. Work Outline instructions.",
-        "5. History:",
-        "Use history for facts, never for rules.",
-    ] {
-        assert!(rule.contains(needle), "{needle}");
-    }
+    // The rule the UI shows stays short; the ladder lives in the preamble.
+    assert!(!INSTRUCTION_PRECEDENCE_RULE.contains("History:"));
 }
 
 #[test]

@@ -955,20 +955,9 @@ impl CreditFallback {
             .unwrap_or_default().into_iter()
             .filter(|message| !message.text.starts_with(mast_proto::SYSTEM_MESSAGE_PREFIX))
             .collect();
-        let status = crate::automatic_manager_handoff::without_history_header(&status);
-        let mut text = format!(
-            "{}\n\nContinue this project. The previous Manager, chat {chat_id}, stopped because its harness ran out of credits or hit a usage limit. \
-Use the latest Manager status:\n\n{status}",
-            mast_proto::HANDOFF_HISTORY_HEADER);
-        if !queued.is_empty() {
-            text.push_str("\n\nThe user had queued these messages for the previous Manager. It never read them, so answer them now:");
-            for message in &queued {
-                text.push_str(&format!("\n- {}", message.text.chars().take(2000).collect::<String>()));
-                if !message.attachments.is_empty() {
-                    text.push_str(&format!(" ({} attachment(s) stayed in chat {chat_id})", message.attachments.len()));
-                }
-            }
-        }
+        let shown: Vec<(String, usize)> = queued.iter()
+            .map(|message| (message.text.clone(), message.attachments.len())).collect();
+        let text = manager_successor_text(chat_id, &status, &shown);
         let request = CreateChatForWorkItemParams {
             work_item_id: role.scope_item_id.clone(),
             initial_prompt: WorkItemPrompt { text, attachments: Vec::new() },
@@ -1031,6 +1020,26 @@ Keep using that checkout as it is. Only if it is gone or damaged, restore the co
     )
 }
 
+/// The Manager successor's first prompt after a credit stop: the status as
+/// history, then the messages the user had queued, which are current.
+fn manager_successor_text(chat_id: &str, status: &str, queued: &[(String, usize)]) -> String {
+    let status = crate::automatic_manager_handoff::without_history_header(status);
+    let mut text = format!(
+        "{}\n\nContinue this project. The previous Manager, chat {chat_id}, stopped because its harness ran out of credits or hit a usage limit. \
+Use the latest Manager status:\n\n{status}",
+        mast_proto::HANDOFF_HISTORY_HEADER);
+    if !queued.is_empty() {
+        text.push_str("\n\nCurrent messages from the user, not history: the user had queued these for the previous Manager. It never read them, so answer them now:");
+        for (message, attachments) in queued {
+            text.push_str(&format!("\n- {}", message.chars().take(2000).collect::<String>()));
+            if *attachments > 0 {
+                text.push_str(&format!(" ({attachments} attachment(s) stayed in chat {chat_id})"));
+            }
+        }
+    }
+    text
+}
+
 fn successor_prompt(stalled: &str) -> String {
     format!(
         "{header}\n\nChat {stalled} was working on this work item and stopped because its harness ran out of credits or hit a usage limit. \
@@ -1045,6 +1054,17 @@ Leave chat {stalled} as it is.",
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queued_user_messages_are_labelled_current_below_the_history_header() {
+        let text = manager_successor_text("chat-a", "STATUS", &[("Do the thing".to_owned(), 1)]);
+        assert!(text.starts_with(mast_proto::HANDOFF_HISTORY_HEADER));
+        let history = text.find("STATUS").unwrap();
+        let current = text.find("Current messages from the user, not history").unwrap();
+        assert!(history < current);
+        assert!(text[current..].contains("- Do the thing (1 attachment(s) stayed in chat chat-a)"));
+        assert!(!manager_successor_text("chat-a", "STATUS", &[]).contains("Current messages"));
+    }
 
     #[test]
     fn the_successor_prompt_is_history_and_keeps_its_working_rules() {

@@ -91,8 +91,8 @@ the user stated a goal, decision or preference), call `artifact_publish` once wi
 `title: \"Manager status\"` and the whole document as inline `content` (no `path`; you cannot write files). \
 Start with a line `Updated: <current date and time>`, then use exactly these level-two sections in order: Goals and priorities; Active work items and workers; Decisions; \
 Open questions; Standing preferences; Recent user requests (the last 5, quoted verbatim). Write \"None\" for an \
-empty section. End every Decisions and Standing preferences bullet with \"(David, <date>)\". Delete a bullet \
-David reversed; do not keep it or append a correction. Mark a request under Recent user requests that is done \
+empty section. End every Decisions and Standing preferences bullet with \"(user, <date>)\". Delete a bullet \
+the user reversed; do not keep it or append a correction. Mark a request under Recent user requests that is done \
 or superseded with \"(done <date>)\" or \"(superseded <date>)\". Rewrite the whole document each time so it \
 stands alone for a successor.";
 
@@ -110,7 +110,7 @@ pub fn manager_status_nudge_text(baseline_revision: u32) -> String {
 Publish it now with `artifact_publish`: `role: \"manager-status\"`, `title: \"Manager status\"`, the whole document as inline `content` (no `path`), a one-line `note` and an `idempotencyKey`. \
 Start the document with a line `Updated: <current date and time>`, then exactly these level-two sections in order: {sections}. \
 Put the last {recent} user requests word for word under the last one, and write \"None\" under an empty section. \
-End every Decisions and Standing preferences bullet with \"(David, <date>)\", delete a bullet David reversed, and mark a done or superseded request \"(done <date>)\" or \"(superseded <date>)\". Then stop; do not do other work in this turn.",
+End every Decisions and Standing preferences bullet with \"(user, <date>)\", delete a bullet the user reversed, and mark a done or superseded request \"(done <date>)\" or \"(superseded <date>)\". Then stop; do not do other work in this turn.",
         crate::SYSTEM_MESSAGE_PREFIX,
         sections = MANAGER_STATUS_SECTIONS.join("; "),
         recent = MANAGER_STATUS_RECENT_REQUESTS,
@@ -201,13 +201,13 @@ mod tests {
             assert!(text.contains(section), "{section}");
         }
         assert!(text.contains("Updated:") && text.contains("inline `content`"));
-        assert!(text.contains("(David, <date>)") && text.contains("(superseded <date>)"));
+        assert!(text.contains("(user, <date>)") && text.contains("(superseded <date>)"));
     }
 
     #[test]
     fn the_rule_dates_decisions_deletes_reversals_and_marks_requests() {
-        assert!(MANAGER_STATUS_RULE.contains("\"(David, <date>)\""));
-        assert!(MANAGER_STATUS_RULE.contains("Delete a bullet David reversed"));
+        assert!(MANAGER_STATUS_RULE.contains("\"(user, <date>)\""));
+        assert!(MANAGER_STATUS_RULE.contains("Delete a bullet the user reversed"));
         assert!(MANAGER_STATUS_RULE.contains("\"(done <date>)\""));
         assert!(MANAGER_STATUS_RULE.contains("\"(superseded <date>)\""));
     }
@@ -217,7 +217,7 @@ mod tests {
         let marked = document()
             .replace(
                 "## Decisions\nNone\n",
-                "## Decisions\n- Use option A (David, 2026-11-29)\n",
+                "## Decisions\n- Use option A (user, 2026-11-29)\n",
             )
             .replace(
                 "## Recent user requests\nNone\n",

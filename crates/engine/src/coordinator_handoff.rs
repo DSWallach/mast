@@ -170,7 +170,7 @@ pub(crate) fn status_nudge_text(baseline_revision: u32) -> String {
         "{} for the Coordinator status]\nThis chat's context is large and Mast will hand it off to a fresh chat at the next quiet point. \
 Publish your Coordinator status now with `artifact_publish`: `role: \"{COORDINATOR_STATUS_ROLE}\"`, `title: \"Coordinator status\"`, the whole document as inline `content` (no `path`), a one-line `note` and an `idempotencyKey` ({basis}). \
 Start with a line `Updated: <current date and time>`, then these level-two sections in order: Goal; Workers and what each is doing; Pending wakes and reports; Decisions; Open questions; Next steps. \
-Write \"None\" under an empty section. End every Decisions bullet with \"(David, <date>)\" and delete a bullet David reversed instead of keeping it or appending a correction. The successor starts from this document, not from this chat's transcript. Then stop; do not do other work in this turn.",
+Write \"None\" under an empty section. End every Decisions bullet with \"(user, <date>)\" and delete a bullet the user reversed instead of keeping it or appending a correction. The successor starts from this document, not from this chat's transcript. Then stop; do not do other work in this turn.",
         mast_proto::SYSTEM_MESSAGE_PREFIX,
     )
 }
@@ -280,8 +280,8 @@ mod tests {
     #[test]
     fn the_status_request_dates_decisions_and_deletes_reversals() {
         let text = status_nudge_text(2);
-        assert!(text.contains("\"(David, <date>)\""));
-        assert!(text.contains("delete a bullet David reversed"));
+        assert!(text.contains("\"(user, <date>)\""));
+        assert!(text.contains("delete a bullet the user reversed"));
         for section in ["Goal", "Workers and what each is doing", "Decisions", "Next steps"] {
             assert!(text.contains(section), "{section}");
         }
