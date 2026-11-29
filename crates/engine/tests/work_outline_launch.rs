@@ -6291,11 +6291,10 @@ async fn a_resumed_review_is_claimed_again_so_its_reviewer_never_dispatches_anot
     rig.core.shutdown().await;
 }
 
-/// A report that overlaps a resumed launch leaves that launch's record alone:
-/// the worker is archived and reports again while the resume runs and fails
-/// after queuing its reviewer's first turn. Whatever the interleaving, a
-/// reviewer chat that exists is never behind a Blocked record and its own
-/// report dispatches nothing.
+/// A report that overlaps a resumed launch leaves that launch's record alone.
+/// The resume is held after it registers as running and before it makes its
+/// chat; the worker, now archived, reports again; then the resume goes on and
+/// fails after queuing its reviewer's first turn.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_overlapping_report_never_blocks_a_resumed_review_or_hides_its_reviewer() {
     use mast_proto::DispatchState;
@@ -6305,31 +6304,37 @@ async fn an_overlapping_report_never_blocks_a_resumed_review_or_hides_its_review
     let line = dispatch_line(&report_completion(&rig, &worker, "abcdef4").await);
     assert!(line.contains("not started yet"), "{line}");
 
-    // The resume fails after its first turn is queued; the overlapping report
-    // comes from the now archived worker.
     rig.core.test_inject_work_item_launch_fault(LaunchStep::TurnQueued);
     let dispatcher = rig.core.review_dispatch.clone();
+    let pause = dispatcher.pause_next_launch();
     let resume = {
         let dispatcher = dispatcher.clone();
         let worker = worker.clone();
         tokio::spawn(async move { dispatcher.dispatch(&worker, &completion("abcdef4")).await })
     };
-    rig.core.workspace.set_chat_archived(&worker, true).unwrap();
-    let overlapping = dispatcher.dispatch(&worker, &completion("abcdef4")).await.unwrap();
-    resume.await.unwrap().unwrap();
-    assert!(overlapping.is_some());
+    pause.reached().await;
+    let record = |dispatcher: &mast_engine::review_dispatch::ReviewDispatcher| {
+        dispatcher.records_for_item(&item).into_iter().find(|record| record.commit_sha == "abcdef4").unwrap()
+    };
+    let held = record(&dispatcher);
+    assert_eq!(held.state, DispatchState::Claimed);
 
+    // The overlapping report, from the now archived worker, writes nothing.
+    rig.core.workspace.set_chat_archived(&worker, true).unwrap();
+    let overlapping = dispatcher.dispatch(&worker, &completion("abcdef4")).await.unwrap().unwrap();
+    assert!(overlapping.contains("already starting"), "{overlapping}");
+    assert_eq!(record(&dispatcher), held, "the running launch keeps its record");
+
+    // The resume goes on and fails after its reviewer's first turn is queued.
+    pause.release();
+    let line = resume.await.unwrap().unwrap().unwrap();
+    assert!(line.contains("not started yet"), "{line}");
     let reviewer = reviewer_of(&item, "abcdef4");
-    // Both reports blocked (the archive won the race) leaves no reviewer to check.
-    if rig.core.workspace.chat(&reviewer).unwrap().is_some() {
-        assert!(
-            !matches!(dispatch_state(&rig, &item, "abcdef4"), DispatchState::Blocked { .. }),
-            "a reviewer chat is never behind a Blocked record"
-        );
-        let records_before = rig.core.review_dispatch.records_for_item(&item).len();
-        assert_eq!(rig.core.review_dispatch.dispatch(&reviewer, &completion("abcdef5")).await.unwrap(), None);
-        assert_eq!(rig.core.review_dispatch.records_for_item(&item).len(), records_before);
-    }
+    assert!(rig.core.workspace.chat(&reviewer).unwrap().is_some(), "the reviewer chat exists");
+    assert!(!matches!(dispatch_state(&rig, &item, "abcdef4"), DispatchState::Blocked { .. }));
+    let records_before = dispatcher.records_for_item(&item).len();
+    assert_eq!(dispatcher.dispatch(&reviewer, &completion("abcdef5")).await.unwrap(), None);
+    assert_eq!(dispatcher.records_for_item(&item).len(), records_before);
     rig.core.shutdown().await;
 }
 

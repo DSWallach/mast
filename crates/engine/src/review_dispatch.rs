@@ -50,6 +50,29 @@ pub struct ReviewDispatcher {
     /// Review operations whose launch is running now. A report that overlaps
     /// one leaves its record alone.
     launching: Arc<Mutex<std::collections::BTreeSet<String>>>,
+    /// Test hook: the next launch waits here once it is in `launching`.
+    launch_pause: Arc<Mutex<Option<Arc<LaunchPause>>>>,
+}
+
+/// Holds one review launch after it is registered as running and before it
+/// makes its chat (tests only; see [`ReviewDispatcher::pause_next_launch`]).
+#[doc(hidden)]
+#[derive(Default)]
+pub struct LaunchPause {
+    reached: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+impl LaunchPause {
+    /// Wait until the paused launch is registered and waiting.
+    pub async fn reached(&self) {
+        self.reached.notified().await;
+    }
+
+    /// Let the paused launch go on.
+    pub fn release(&self) {
+        self.release.notify_one();
+    }
 }
 
 /// Takes an operation out of [`ReviewDispatcher::launching`] when its launch ends.
@@ -194,7 +217,18 @@ impl ReviewDispatcher {
             completion_hook: Arc::new(Mutex::new(None)),
             reviewers: ReviewerSource::None,
             launching: Arc::new(Mutex::new(Default::default())),
+            launch_pause: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Tests only: hold the next review launch after it is registered as
+    /// running and before it makes its chat, until the returned pause is
+    /// released.
+    #[doc(hidden)]
+    pub fn pause_next_launch(&self) -> Arc<LaunchPause> {
+        let pause = Arc::new(LaunchPause::default());
+        *lock(&self.launch_pause) = Some(pause.clone());
+        pause
     }
 
     /// Check each review's Reviewer default against the implementer's model
@@ -556,6 +590,11 @@ impl ReviewDispatcher {
             return Ok(Some((blocked_line(&claimed), None)));
         };
         let _launching = Launching { set: self.launching.clone(), operation_id: operation_id.clone() };
+        let pause = lock(&self.launch_pause).take();
+        if let Some(pause) = pause {
+            pause.reached.notify_one();
+            pause.release.notified().await;
+        }
         match self.launch.create_chat_for_work_item(&launch).await {
             Ok(reply) => {
                 let (record, unsaved) =
