@@ -420,11 +420,29 @@ impl ReviewDispatcher {
                 }
                 // The launch claimed its inputs but made no chat yet: only the
                 // exact same inputs may finish it, so replay them as recorded.
+                // A blocker that appeared since is recorded, launch and
+                // reviewer kept, so the retry after it lifts replays them.
                 Some(record) if record.launch.is_some() && self.launch.operation_claimed(&operation_id) => {
-                    if let Some(line) = replay_blocked_line(&blocked, &manager, record) {
-                        return Ok(Some((line, None)));
+                    let record = record.clone();
+                    let block = blocked.clone().or_else(|| {
+                        (record.manager_chat_id != manager).then(|| {
+                            ("The Manager changed since this review was dispatched.".to_owned(), "user".to_owned())
+                        })
+                    });
+                    if let Some((reason, owner)) = block {
+                        let mut held = record.clone();
+                        held.state = DispatchState::Blocked { reason, owner };
+                        held.updated_at = now_ms();
+                        let previous = records.insert(operation_id.clone(), held.clone());
+                        if let Err(error) = self.save(&records) {
+                            if let Some(previous) = previous {
+                                records.insert(operation_id.clone(), previous);
+                            }
+                            return Err(error);
+                        }
+                        return Ok(Some((blocked_line(&held), None)));
                     }
-                    Some((record.launch.clone(), record.clone()))
+                    Some((record.launch.clone(), record))
                 }
                 // Absent, blocked earlier, or claimed with no chat: look at the blockers again.
                 _ => None,
