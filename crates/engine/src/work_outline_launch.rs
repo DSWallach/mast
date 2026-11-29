@@ -1436,7 +1436,7 @@ No active workers.");
         // A replay of an operation whose chat already exists was admitted the
         // first time: it takes no second reservation and is never refused or
         // moved to another provider after the fact.
-        let replay = self.workspace.chat(&chat_id).ok().flatten().is_some();
+        let replay = self.workspace.chat(&chat_id).map_err(engine_error)?.is_some();
         let quota_moved;
         let p = if hand_off.is_none() && automatic.is_none() && scheduled.is_none() && !replay {
             match self.quota_checked(p, &chat_id, &snapshot.space_settings, ticket).await? {

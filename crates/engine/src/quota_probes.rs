@@ -466,7 +466,6 @@ impl crate::work_outline_launch::LaunchQuotaGate for LaunchGate {
             )
             .await
     }
-
 }
 
 /// Dispatch worker launches through the broker, and poll in the background
