@@ -136,16 +136,14 @@ async fn bootstrap_embeds_engine_when_port_is_free() {
 }
 
 /// One failed bootstrap on a fresh data dir and port. Returns whether the IPC listener was released.
-/// `Ok(true)`: nothing listens on the port. `Ok(false)`: something else answers there, so the
-/// port was reused by another test or process and this attempt proves nothing. `Err`: the failed
-/// bootstrap's own listener is still up.
-async fn failed_bootstrap_releases_its_listener() -> Result<bool, String> {
+/// `Ok(true)`: the failed bootstrap released the port. `Ok(false)`: a listener of uncertain
+/// ownership held the port, so retry. `Err`: assembly did not fail as expected or the failed
+/// engine still answers on the port.
+async fn failed_bootstrap_releases_its_listener(port: u16) -> Result<bool, String> {
     let dir = tempfile::tempdir().unwrap();
     mast_engine::EngineProfile::local(dir.path()).unwrap();
     std::fs::create_dir(dir.path().join("profiles")).unwrap();
     std::fs::write(dir.path().join("profiles/local"), b"not a directory").unwrap();
-    let port = free_port().await;
-
     let error = match EngineHandle::bootstrap(EngineBootConfig {
         data_dir: dir.path().to_path_buf(),
         ipc_port: port,
@@ -158,20 +156,31 @@ async fn failed_bootstrap_releases_its_listener() -> Result<bool, String> {
     .await
     {
         Ok(handle) => {
+            let attached_elsewhere = matches!(handle.mode(), EngineMode::Remote { .. });
             handle.shutdown().await;
-            panic!("a corrupt local store must fail bootstrap")
+            if attached_elsewhere {
+                return Ok(false);
+            }
+            return Err("a corrupt local store produced an embedded engine handle".into());
         }
         Err(error) => error,
     };
-    assert!(!format!("{error:#}").is_empty());
+    let ours = std::fs::read_to_string(dir.path().join("device-id"))
+        .map_err(|_| format!("bootstrap failed before publishing its identity: {error:#}"))?;
 
-    if tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_err() {
-        return Ok(true);
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        tokio::net::TcpStream::connect(("127.0.0.1", port)),
+    )
+    .await
+    {
+        Ok(Err(err)) if err.kind() == std::io::ErrorKind::ConnectionRefused => return Ok(true),
+        Ok(Ok(_)) => {}
+        _ => return Ok(false),
     }
     // The port is no longer ours alone: `free_port` closed it before bootstrap, and any test or
     // process binding an ephemeral port may have taken it since. Only a listener that answers
     // with this data dir's device id is the one the failed bootstrap left behind.
-    let ours = std::fs::read_to_string(dir.path().join("device-id")).unwrap();
     let answered = match connect_ws(&format!("ws://127.0.0.1:{port}")).await {
         Ok(client) => query_engine_info(&client).await.ok().map(|info| info.device_id),
         Err(_) => None,
@@ -187,13 +196,62 @@ async fn bootstrap_reports_local_assembly_failure_before_returning_a_handle() {
     // A real leak is deterministic and always identifies as the failed engine, so it fails on the
     // first attempt. A foreign listener on the reused port is random: try again on a new port.
     for _ in 0..8 {
-        match failed_bootstrap_releases_its_listener().await {
+        match failed_bootstrap_releases_its_listener(free_port().await).await {
             Ok(true) => return,
             Ok(false) => continue,
-            Err(leak) => panic!("failed bootstrap must release the IPC listener: {leak}"),
+            Err(error) => panic!("failed bootstrap must release the IPC listener: {error}"),
         }
     }
     panic!("every attempt found its port taken by another listener");
+}
+
+#[tokio::test]
+async fn bootstrap_failure_regression_retries_when_a_daemon_claims_the_port_first() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(mast_rpc::serve_ws_listener(
+        listener,
+        Arc::new(LegacyIdentityRpc),
+    ));
+
+    let attempt = failed_bootstrap_releases_its_listener(port).await;
+    server.abort();
+    assert_eq!(attempt, Ok(false));
+}
+
+struct SilentIdentityRpc(std::sync::atomic::AtomicUsize);
+
+#[async_trait]
+impl RpcService for SilentIdentityRpc {
+    async fn handle(&self, method: &str, _params: serde_json::Value) -> Result<RpcReply, RpcError> {
+        match method {
+            methods::ENGINE_INFO => Err(RpcError::UnknownMethod(method.into())),
+            methods::LOCAL_DEVICE => {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                std::future::pending().await
+            }
+            other => Err(RpcError::UnknownMethod(other.into())),
+        }
+    }
+}
+
+#[tokio::test]
+async fn bootstrap_failure_regression_retries_when_a_daemon_never_answers_identity() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let service = Arc::new(SilentIdentityRpc(Default::default()));
+    let server = tokio::spawn(mast_rpc::serve_ws_listener(listener, service.clone()));
+
+    // Exercise both the early attach and the post-failure listener check against
+    // a peer that completes the handshake but never answers the legacy identity RPC.
+    let attempt = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        failed_bootstrap_releases_its_listener(port),
+    )
+    .await;
+    server.abort();
+    assert_eq!(attempt.expect("both identity checks must time out"), Ok(false));
+    assert_eq!(service.0.load(std::sync::atomic::Ordering::Relaxed), 2);
 }
 
 #[tokio::test]

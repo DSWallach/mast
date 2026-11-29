@@ -1,103 +1,200 @@
-//! The test isolation in `test_support/isolation.rs` must not leave directories behind in `/tmp`:
-//! the isolated home and the process `TMPDIR` are removed when the test process exits, and a later
-//! process sweeps stale directories whose owner is gone.
+//! Regressions for normal exit and the Linux orphan sweep. The child and the
+//! sweep both operate below scratch directories owned by their test fixture.
 
+use super::test_isolation::{EXIT_PROBE_ROOT, test_home};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, SystemTime};
 
-const PROBE_ENV: &str = "MAST_TEST_DIR_CLEANUP_PROBE";
 const PROBE_TEST: &str = "test_dir_cleanup::cleanup_probe_child";
 
-/// Runs only as the re-executed child of the tests below: records where its isolated dirs are and
-/// writes into them, then exits normally so the exit handler has work to do.
+fn assert_probe_dir(root: &Path, dir: &Path, prefix: &str) {
+    assert_eq!(
+        dir.parent(),
+        Some(root),
+        "{dir:?} is outside the probe root"
+    );
+    assert!(
+        dir.file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with(prefix),
+        "{dir:?} is not a freshly initialized probe directory"
+    );
+}
+
 #[test]
 fn cleanup_probe_child() {
-    let Some(out) = std::env::var_os(PROBE_ENV) else {
+    let Some(root) = std::env::var_os(EXIT_PROBE_ROOT).map(PathBuf::from) else {
         return;
     };
     let tmp = std::env::temp_dir();
-    let home = PathBuf::from(std::env::var_os("HOME").expect("HOME"));
-    // What the engine does for command runs: a directory below `temp_dir()` with files in it.
+    let home = test_home().expect("child has an isolated home");
+    assert_probe_dir(&root, &home, "mast-test-home-");
+    assert_probe_dir(&root, &tmp, "mast-test-tmp-");
     let runs = tmp.join("mast-command-runs-probe");
-    std::fs::create_dir_all(&runs).unwrap();
+    std::fs::create_dir(&runs).unwrap();
     std::fs::write(runs.join("run.log"), "x").unwrap();
     std::fs::write(home.join("file"), "x").unwrap();
-    std::fs::write(&out, format!("{}\n{}\n", home.display(), tmp.display())).unwrap();
-}
-
-/// Re-executes this binary as a fresh process with no inherited isolation, so it builds (and must
-/// clean up) its own isolated directories.
-fn run_probe_child(out: &Path) {
-    let original_home = std::env::var_os("MAST_TEST_ORIGINAL_HOME").expect("isolation marker");
-    let status = Command::new(std::env::current_exe().unwrap())
-        .args([PROBE_TEST, "--exact", "--nocapture"])
-        .env(PROBE_ENV, out)
-        .env("HOME", original_home)
-        .env_remove("MAST_TEST_ORIGINAL_HOME")
-        .env_remove("TMPDIR")
-        .status()
-        .unwrap();
-    assert!(status.success(), "probe child failed: {status}");
+    std::fs::write(
+        root.join("paths"),
+        format!("{}\n{}\n", home.display(), tmp.display()),
+    )
+    .unwrap();
 }
 
 #[test]
 fn isolated_home_and_temp_dir_are_removed_at_process_exit() {
-    let out = std::env::temp_dir().join("cleanup-probe-out");
-    run_probe_child(&out);
-    let recorded = std::fs::read_to_string(&out).unwrap();
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args([PROBE_TEST, "--exact", "--nocapture"])
+        .env(EXIT_PROBE_ROOT, &root)
+        .status()
+        .unwrap();
+    assert!(status.success(), "probe child failed: {status}");
+
+    let recorded = std::fs::read_to_string(root.join("paths")).unwrap();
     let mut lines = recorded.lines().map(PathBuf::from);
     let (home, tmp) = (lines.next().unwrap(), lines.next().unwrap());
-    assert!(home.starts_with("/tmp") && tmp.starts_with("/tmp"), "{home:?} {tmp:?}");
-    assert!(
-        tmp.file_name().unwrap().to_string_lossy().starts_with("mast-test-tmp-"),
-        "child TMPDIR is its own isolated dir: {tmp:?}"
-    );
-    assert_ne!(home, tmp);
+    assert_probe_dir(&root, &home, "mast-test-home-");
+    assert_probe_dir(&root, &tmp, "mast-test-tmp-");
     assert!(!home.exists(), "isolated home leaked: {home:?}");
-    assert!(!tmp.exists(), "isolated temp dir (command-run dirs) leaked: {tmp:?}");
+    assert!(
+        !tmp.exists(),
+        "isolated temp dir (command-run dirs) leaked: {tmp:?}"
+    );
 }
 
-#[test]
-fn stale_dirs_of_dead_processes_are_swept_but_live_or_recent_ones_are_kept() {
-    // A pid that is certainly dead: a child we already waited for.
-    let mut finished = Command::new("true").spawn().unwrap();
-    let dead_pid = finished.id();
-    finished.wait().unwrap();
+#[cfg(target_os = "linux")]
+mod linux {
+    use super::super::test_isolation::{create_private_dir, sweep};
+    use super::*;
+    use std::fs::{self, File};
+    use std::os::unix::fs::{MetadataExt, symlink};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-    let old = SystemTime::now() - Duration::from_secs(3 * 60 * 60);
-    let make = |name: String, aged: bool| {
-        let dir = PathBuf::from("/tmp").join(name);
-        std::fs::create_dir_all(dir.join("inner")).unwrap();
-        if aged {
-            std::fs::File::open(&dir).unwrap().set_modified(old).unwrap();
-        }
+    // Linux's process ID limit is well below the maximum signed integer.
+    // A reaped child PID could be reused while the test is running.
+    const DEAD_PID: i32 = i32::MAX;
+
+    fn stale_dir(root: &Path, prefix: &str, pid: impl std::fmt::Display, nanos: u128) -> PathBuf {
+        let dir = root.join(format!("{prefix}-{pid}-{nanos}"));
+        create_private_dir(&dir).unwrap();
+        age_dir(&dir);
         dir
-    };
-    let unique = std::process::id();
-    let stale = make(format!("mast-test-home-{dead_pid}-{unique}"), true);
-    let stale_tmp = make(format!("mast-test-tmp-{dead_pid}-{unique}"), true);
-    // Live owner: this very process, however old the name says it is.
-    let live = make(format!("mast-test-home-{}-{unique}", std::process::id()), true);
-    // Dead owner but too recent by name (nanos near now).
-    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos();
-    let recent = make(format!("mast-test-home-{dead_pid}-{now}"), true);
-    // Dead owner, old name, but modified recently.
-    let touched = make(format!("mast-test-tmp-{dead_pid}-{}", unique + 1), false);
-    // Not ours to touch: wrong prefix.
-    let foreign = make(format!("mast-other-{dead_pid}-{unique}"), true);
-
-    // Bypass the once-per-interval throttle so the child sweeps.
-    let uid = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(&stale).unwrap());
-    let _ = std::fs::remove_file(format!("/tmp/mast-test-sweep-{uid}"));
-    let out = std::env::temp_dir().join("cleanup-probe-out");
-    run_probe_child(&out);
-
-    let swept = (!stale.exists(), !stale_tmp.exists());
-    let kept = (live.exists(), recent.exists(), touched.exists(), foreign.exists());
-    for dir in [&stale, &stale_tmp, &live, &recent, &touched, &foreign] {
-        let _ = std::fs::remove_dir_all(dir);
     }
-    assert_eq!(swept, (true, true), "stale dirs of a dead pid are swept");
-    assert_eq!(kept, (true, true, true, true), "live, recent, touched and foreign dirs are kept");
+
+    fn age_dir(dir: &Path) {
+        let old = SystemTime::now() - Duration::from_secs(3 * 60 * 60);
+        File::open(dir).unwrap().set_modified(old).unwrap();
+    }
+
+    fn sweep_root(fixture: &tempfile::TempDir) -> PathBuf {
+        let root = fixture.path().join("sweep-root");
+        create_private_dir(&root).unwrap();
+        root
+    }
+
+    fn control_dir(root: &Path) -> PathBuf {
+        let uid = fs::metadata(root).unwrap().uid();
+        root.join(format!("mast-test-sweep-private-{uid}"))
+    }
+
+    #[test]
+    fn stale_dirs_of_dead_processes_are_swept_but_live_or_recent_ones_are_kept() {
+        if !sweep::supported() {
+            return;
+        }
+        let fixture = tempfile::tempdir().unwrap();
+        let root = &sweep_root(&fixture);
+        let stale = stale_dir(root, "mast-test-home", DEAD_PID, 1);
+        let stale_tmp = stale_dir(root, "mast-test-tmp", DEAD_PID, 1);
+        create_private_dir(&stale_tmp.join("nested")).unwrap();
+        fs::write(stale_tmp.join("nested/log"), "x").unwrap();
+
+        // PID 1 is alive in this PID namespace. This exercises the liveness check.
+        let live = stale_dir(root, "mast-test-home", 1, 1);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let recent = stale_dir(root, "mast-test-home", DEAD_PID, now);
+        let touched = root.join(format!("mast-test-tmp-{DEAD_PID}-2"));
+        create_private_dir(&touched).unwrap();
+        let foreign = stale_dir(root, "mast-other", DEAD_PID, 1);
+        let link = root.join(format!("mast-test-home-{DEAD_PID}-3"));
+        symlink(&foreign, &link).unwrap();
+        symlink(&foreign, stale_tmp.join("nested/link")).unwrap();
+        age_dir(&stale_tmp);
+
+        sweep::sweep_stale(root);
+        assert!(!stale.exists() && !stale_tmp.exists());
+        for kept in [live, recent, touched, foreign, link] {
+            assert!(kept.exists(), "swept {kept:?}");
+        }
+    }
+
+    #[test]
+    fn orphan_sweep_admission_is_private_exclusive_and_throttled() {
+        if !sweep::supported() {
+            return;
+        }
+        let fixture = tempfile::tempdir().unwrap();
+        let sweep_root = sweep_root(&fixture);
+        let unrelated = fixture.path().join("unrelated");
+        create_private_dir(&unrelated).unwrap();
+        let control = control_dir(&sweep_root);
+        let first = stale_dir(&sweep_root, "mast-test-home", DEAD_PID, 1);
+
+        symlink(&unrelated, &control).unwrap();
+        sweep::sweep_stale(&sweep_root);
+        assert!(first.exists());
+        assert_eq!(fs::read_dir(&unrelated).unwrap().count(), 0);
+        fs::remove_file(&control).unwrap();
+        create_private_dir(&control).unwrap();
+
+        let stamp = control.join("last-completed");
+        let sentinel = unrelated.join("sentinel");
+        fs::write(&sentinel, "keep").unwrap();
+        symlink(&sentinel, &stamp).unwrap();
+        sweep::sweep_stale(&sweep_root);
+        assert!(first.exists());
+        assert_eq!(fs::read_to_string(&sentinel).unwrap(), "keep");
+        fs::remove_file(&stamp).unwrap();
+
+        let lock = File::open(&control).unwrap();
+        lock.try_lock().unwrap();
+        sweep::sweep_stale(&sweep_root);
+        assert!(first.exists());
+        drop(lock);
+
+        sweep::sweep_stale(&sweep_root);
+        assert!(!first.exists());
+        let second = stale_dir(&sweep_root, "mast-test-home", DEAD_PID, 2);
+        sweep::sweep_stale(&sweep_root);
+        assert!(second.exists());
+    }
+
+    #[test]
+    fn orphan_sweep_checks_its_budget_inside_a_stale_tree() {
+        if !sweep::supported() {
+            return;
+        }
+        let fixture = tempfile::tempdir().unwrap();
+        let root = &sweep_root(&fixture);
+        let stale = stale_dir(root, "mast-test-tmp", DEAD_PID, 1);
+        for i in 0..32 {
+            fs::write(stale.join(i.to_string()), "x").unwrap();
+        }
+        age_dir(&stale);
+
+        sweep::sweep_with_limit(root, 16);
+        let remaining = fs::read_dir(&stale).unwrap().count();
+        assert!((1..32).contains(&remaining), "remaining files: {remaining}");
+        assert!(!control_dir(root).join("last-completed").exists());
+
+        age_dir(&stale);
+        sweep::sweep_stale(root);
+        assert!(!stale.exists());
+    }
 }
