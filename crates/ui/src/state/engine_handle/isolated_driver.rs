@@ -215,6 +215,7 @@ impl DriverEngine {
             });
             executor.drain_session(engine);
             executor.quiesce();
+            self.client.finish_transport_shutdown();
             let Life::Running { executor, engine } = std::mem::replace(&mut *life, Life::Stopped)
             else {
                 unreachable!("serialized driver teardown changed phase");
