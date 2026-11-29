@@ -127,11 +127,14 @@ const EVICT_MIN_IDLE_MS: i64 = 30_000;
 /// the link suspect; attempts retry on this backoff, cut short by the online
 /// bus / system wake.
 const TRANSFER_CHUNK_B64: usize = 60_000;
-/// How long a hand-off waits for the predecessor's turn to end before its
-/// successor starts anyway (the interrupt's own settle wait is about 5 s).
-const END_TURN_BOUND: std::time::Duration = std::time::Duration::from_secs(8);
+/// Pause between attempts to confirm a handed-off chat stopped, doubling up to
+/// the cap (the interrupt itself waits about 5 s for the run to settle).
+const STOP_RETRY_BASE: std::time::Duration = std::time::Duration::from_millis(250);
+const STOP_RETRY_CAP: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Keeps a chat's pending commands from running; dropping it releases them.
+/// Keeps a chat's pending commands from running for the short window between
+/// queueing a hand-off's successor turn and the hand-off's commit; dropping it
+/// releases them. After the commit the registry holds the successor instead.
 pub(crate) struct FirstDispatchHold {
     host: DocHost,
     chat: String,
@@ -140,13 +143,7 @@ pub(crate) struct FirstDispatchHold {
 impl Drop for FirstDispatchHold {
     fn drop(&mut self) {
         lock(&self.host.inner.first_dispatch_holds).remove(&self.chat);
-        let host = self.host.clone();
-        let chat = std::mem::take(&mut self.chat);
-        self.host.spawn_worker(async move {
-            if let Ok(handle) = host.open(&chat) {
-                host.drain_commands(&handle).await;
-            }
-        });
+        self.host.kick_command_drain(&self.chat);
     }
 }
 
@@ -352,6 +349,9 @@ struct DocHostInner {
     /// ended. A restart drops it, which is why the commit already protects the
     /// predecessor.
     first_dispatch_holds: Mutex<HashSet<String>>,
+    /// Handed-off chats whose stop is being confirmed right now, so one loop
+    /// runs per chat however many callers ask.
+    stopping: Mutex<HashSet<String>>,
     /// Peer links (engine assembly, edge runtimes only) — the transport that
     /// pushes queued attachment bytes to a remote host.
     links: OnceLock<Arc<mast_rpc::LinkCache>>,
@@ -1127,6 +1127,7 @@ impl DocHost {
                 connectivity_grace: Mutex::new(DegradeGrace::default()),
                 executing: Mutex::new(HashSet::new()),
                 first_dispatch_holds: Mutex::new(HashSet::new()),
+                stopping: Mutex::new(HashSet::new()),
                 links: OnceLock::new(),
                 instruction_registry: Mutex::new(None),
                 revision_wait: Mutex::new(RevisionWait::default()),
@@ -3353,35 +3354,123 @@ impl DocHost {
 
     /// Keep `chat_id`'s pending commands from running until the returned guard
     /// is dropped, which also runs the chat's drain. Taken for a hand-off's
-    /// successor before its first turn is queued.
+    /// successor before its first turn is queued, to cover the window until the
+    /// hand-off commits (the registry holds it from then on).
     pub(crate) fn hold_first_dispatch(&self, chat_id: &str) -> FirstDispatchHold {
         lock(&self.inner.first_dispatch_holds).insert(chat_id.to_owned());
         FirstDispatchHold { host: self.clone(), chat: chat_id.to_owned() }
     }
 
-    /// [`Self::end_handed_off_turn`], waited for up to [`END_TURN_BOUND`]. When
-    /// the bound passes the chat stays marked and refused, the caller goes on
-    /// (the successor starts), and the ending keeps being tried in the
-    /// background.
-    pub(crate) async fn end_handed_off_turn_bounded(&self, chat_id: &str) {
-        let bound = if self.test_hook("handoff_short_bound", chat_id) {
-            std::time::Duration::from_millis(150)
-        } else {
-            END_TURN_BOUND
-        };
-        let ended = tokio::time::timeout(bound, async {
-            // Test seam: an interrupt that does not acknowledge.
-            while self.test_hook("handoff_interrupt_stall", chat_id) {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    /// Run `chat_id`'s command drain soon.
+    fn kick_command_drain(&self, chat_id: &str) {
+        let host = self.clone();
+        let chat = chat_id.to_owned();
+        self.spawn_worker(async move {
+            if let Ok(handle) = host.open(&chat) {
+                host.drain_commands(&handle).await;
             }
-            self.end_handed_off_turn(chat_id).await;
-        })
-        .await
-        .is_ok();
-        if !ended {
-            tracing::warn!(chat = %chat_id, "ending a handed-off chat's turn is taking long; its successor starts anyway");
-            self.end_handed_off_turn_soon(chat_id);
+        });
+    }
+
+    /// Whether a handed-off chat's turn is gone: it is not hosted here (nothing
+    /// of it runs on this device) or its run has settled, which the interrupt
+    /// only reports after the harness tore the turn down.
+    fn handed_off_chat_stopped(&self, chat_id: &str) -> bool {
+        !self.is_host(chat_id)
+            || self.sessions().is_some_and(|sessions| !sessions.turn_in_flight(chat_id))
+    }
+
+    /// End a handed-off chat's turn and keep trying, with a growing pause, until
+    /// it is confirmed stopped; then record that durably and let its
+    /// successor's turns run. There is no timeout: refusing new calls does not
+    /// stop a tool call or write already in flight, so the successor waits for
+    /// the stop however long it takes. One loop runs per chat.
+    pub(crate) async fn confirm_handed_off_stopped(&self, chat_id: &str) {
+        if !lock(&self.inner.stopping).insert(chat_id.to_owned()) {
+            // Another loop owns the confirmation: return once it is done.
+            while lock(&self.inner.stopping).contains(chat_id) {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            return;
         }
+        let (mut delay, cap) = if self.test_hook("handoff_short_bound", chat_id) {
+            (std::time::Duration::from_millis(20), std::time::Duration::from_millis(20))
+        } else {
+            (STOP_RETRY_BASE, STOP_RETRY_CAP)
+        };
+        loop {
+            // Test seam: an interrupt that does not take effect.
+            if !self.test_hook("handoff_interrupt_stall", chat_id) {
+                self.end_handed_off_turn(chat_id).await;
+            }
+            if self.handed_off_chat_stopped(chat_id) {
+                let recorded = match self.workspace() {
+                    Some(workspace) => match workspace.mark_hand_off_stopped(chat_id) {
+                        Ok(_) => workspace.persist_registry_now().map_err(|error| {
+                            tracing::warn!(chat = %chat_id, %error, "could not save a handed-off chat's stop");
+                        }).is_ok(),
+                        Err(error) => {
+                            tracing::warn!(chat = %chat_id, %error, "could not record a handed-off chat's stop");
+                            false
+                        }
+                    },
+                    None => false,
+                };
+                if recorded {
+                    break;
+                }
+            }
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(cap);
+        }
+        lock(&self.inner.stopping).remove(chat_id);
+        if let Some(successor) = self.workspace().and_then(|workspace| workspace.superseded_by(chat_id)) {
+            self.kick_command_drain(&successor);
+        }
+    }
+
+    /// After takeover, a successor's first turn whose command was rejected (it
+    /// could not start) is issued again on the successor, a few times with a
+    /// growing pause. Nothing here touches the predecessor, which never runs
+    /// again whatever becomes of the successor's turn.
+    pub(crate) async fn retry_rejected_first_turn(&self, chat_id: &str, message_id: &str) {
+        const RETRIES: u64 = 3;
+        for attempt in 1..=RETRIES {
+            let waited = std::time::Instant::now();
+            let rejected = loop {
+                match self.message_command_state(chat_id, message_id) {
+                    Ok((Some(entry), false)) => match entry.status {
+                        SessionCommandStatus::Pending => {
+                            if waited.elapsed() > std::time::Duration::from_secs(60) {
+                                return;
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                        }
+                        SessionCommandStatus::Rejected | SessionCommandStatus::Expired => break true,
+                        _ => break false,
+                    },
+                    _ => break false,
+                }
+            };
+            if !rejected {
+                return;
+            }
+            if let Err(error) = self.retry_delivery(chat_id) {
+                tracing::warn!(chat = %chat_id, %error, "could not retry a hand-off successor's first turn");
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(attempt)).await;
+        }
+    }
+
+    /// [`Self::confirm_handed_off_stopped`] on its own task.
+    pub(crate) fn confirm_handed_off_stopped_soon(&self, chat_id: &str) {
+        if lock(&self.inner.stopping).contains(chat_id) {
+            return;
+        }
+        let host = self.clone();
+        let chat = chat_id.to_owned();
+        self.spawn_worker(async move { host.confirm_handed_off_stopped(&chat).await });
     }
 
     /// [`Self::end_handed_off_turn`] detached from the caller: the hand-off's
@@ -3434,24 +3523,26 @@ impl DocHost {
                 let mut candidates: Vec<String> = workspace.standing_roles().iter()
                     .flat_map(|role| role.predecessors().iter().rev().take(RECENT).cloned())
                     .collect();
-                // Every other chat a terminal hand-off ended.
+                // Other chats a terminal hand-off ended (their queues forward).
                 candidates.extend(
                     workspace.read_chats().unwrap_or_default().into_iter()
                         .filter(|chat| workspace.superseded_by(&chat.id).is_some())
                         .map(|chat| chat.id)
                         .take(MAX_ENDED),
                 );
+                // A run a restart left behind is ended, not resumed, and its
+                // successor stays held until that is recorded: every chat a
+                // hand-off ended whose stop is not recorded yet, however many.
+                for chat in workspace.hand_off_stops_pending() {
+                    host.confirm_handed_off_stopped_soon(&chat);
+                }
                 for chat in candidates {
                     if opened.contains(&chat) || !host.is_host(&chat) {
                         continue;
                     }
                     if let Ok(handle) = host.open(&chat) {
-                        opened.insert(chat.clone());
+                        opened.insert(chat);
                         host.drain_queue(&handle).await;
-                        // A run a restart left behind is ended, not resumed.
-                        if workspace.superseded_by(&chat).is_some() {
-                            host.end_handed_off_turn(&chat).await;
-                        }
                     }
                 }
             }
@@ -6307,6 +6398,14 @@ impl DocHost {
         // A hand-off's successor waits for the predecessor's turn to end; the
         // hold's release runs this drain again.
         if lock(&self.inner.first_dispatch_holds).contains(&handle.chat_id) {
+            return;
+        }
+        // After the commit the wait is recorded in the registry, so it also
+        // holds across a restart. Asking for the stop here makes every path
+        // that ended a chat (and any restart) confirm it; the confirmation
+        // runs this drain again.
+        if let Some(from) = self.workspace().and_then(|workspace| workspace.hand_off_awaiting_stop(&handle.chat_id)) {
+            self.confirm_handed_off_stopped_soon(&from);
             return;
         }
         // Entries this pass decided to leave alone (processed dedupe hits).

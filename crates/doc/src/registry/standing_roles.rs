@@ -14,6 +14,10 @@ const MAX_CHAIN: usize = 64;
 /// Field on a chat row naming the chat a terminal hand-off made out of it.
 const HANDED_OFF_TO: &str = "handedOffTo";
 
+/// Field on a handed-off chat's row, set once its turn and everything the turn
+/// started were confirmed stopped. Until then the successor's turns wait.
+const HANDED_OFF_STOPPED: &str = "handedOffStopped";
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawStandingRole {
@@ -694,6 +698,52 @@ impl RegistryDoc {
             .find_map(|key| row.fields.get(key).and_then(Value::as_str))
             .filter(|successor| !successor.is_empty())
             .map(str::to_owned)
+    }
+
+    fn hand_off_stopped(&self, chat_id: &str) -> bool {
+        self.overlay_row(KIND_CHATS, chat_id)
+            .is_some_and(|row| row.fields.get(HANDED_OFF_STOPPED).and_then(Value::as_bool) == Some(true))
+    }
+
+    /// The predecessor `chat_id` waits on: set when `chat_id` is the successor
+    /// of a terminal hand-off whose predecessor is not yet confirmed stopped.
+    /// Read only from registry rows, so a restart finds the same answer: the
+    /// successor's turns keep waiting until the stop is confirmed again and
+    /// recorded.
+    pub fn hand_off_awaiting_stop(&self, chat_id: &str) -> Option<String> {
+        let row = self.overlay_row(KIND_CHATS, chat_id)?;
+        let from = row
+            .fields
+            .get("orchestratorHandOff")
+            .and_then(|handoff| handoff.get("fromChatId"))
+            .and_then(Value::as_str)?;
+        (self.superseded_by(from).as_deref() == Some(chat_id) && !self.hand_off_stopped(from))
+            .then(|| from.to_owned())
+    }
+
+    /// Chats a terminal hand-off ended whose stop is not confirmed yet.
+    pub fn hand_off_stops_pending(&self) -> Vec<String> {
+        self.read_chats()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|chat| self.superseded_by(&chat.id).is_some() && !self.hand_off_stopped(&chat.id))
+            .map(|chat| chat.id)
+            .collect()
+    }
+
+    /// Record that the chat's turn and its in-flight effects are stopped.
+    /// `false` when the chat was not handed off or the record already exists.
+    pub fn mark_hand_off_stopped(&mut self, chat_id: &str) -> Result<bool, String> {
+        if self.superseded_by(chat_id).is_none() || self.hand_off_stopped(chat_id) {
+            return Ok(false);
+        }
+        self.commit_rows(vec![(
+            KIND_CHATS,
+            chat_id.to_owned(),
+            OpKind::Update,
+            fields([(HANDED_OFF_STOPPED, json!(true))]),
+        )])
+        .map(|()| true)
     }
 
     /// End a chat with no standing role by an agent's own hand-off: archive it

@@ -2079,26 +2079,30 @@ No active workers.");
                 .is_some_and(|role| role.role == mast_proto::StandingRoleKind::Assistant);
             if automatic.is_none() {
                 if state != WorkItemLaunchState::Rejected && self.workspace.superseded_by(source).is_some() {
-                    // The order is: commit (done), end the predecessor's turn,
-                    // then let the successor start and its wakes flow. The
-                    // ending is detached because the hand-off's own tool call
-                    // may belong to the chat being ended, and it is bounded:
-                    // past the bound the successor starts anyway while the
-                    // predecessor stays marked and refused. A replay lands
-                    // here too and finishes a hand-off that committed but did
-                    // not get this far.
+                    // The order is: commit (done), end the predecessor's turn
+                    // and confirm it stopped, then let the successor start and
+                    // its wakes flow. From the commit on the registry holds the
+                    // successor (the in-memory hold only covered the window
+                    // before it), and the hold survives a restart. The
+                    // confirmation is detached because the hand-off's own tool
+                    // call may belong to the chat being ended, and it has no
+                    // timeout: refusing new calls does not stop a call or write
+                    // already in flight. A replay lands here too and finishes a
+                    // hand-off that committed but did not get this far.
+                    drop(first_dispatch_hold.take());
                     let host = self.doc_host.clone();
                     let wakes = wakes.clone();
-                    let (ended, successor) = (source.to_owned(), chat_id.clone());
-                    let hold = first_dispatch_hold.take();
+                    let (ended, successor, first_turn) = (source.to_owned(), chat_id.clone(), message_id.clone());
                     self.doc_host.spawn_worker(async move {
-                        host.end_handed_off_turn_bounded(&ended).await;
-                        drop(hold);
+                        host.confirm_handed_off_stopped(&ended).await;
                         wakes.finish_orchestrator_hand_off(&successor);
                         wakes.evaluate(&successor, false).await;
                         if to_assistant {
                             host.kick_drains();
                         }
+                        // A first turn the successor could not start is retried
+                        // on the successor, never on the predecessor.
+                        host.retry_rejected_first_turn(&successor, &first_turn).await;
                     });
                 } else {
                     wakes.finish_orchestrator_hand_off(&chat_id);
@@ -2107,6 +2111,10 @@ No active workers.");
                         self.doc_host.kick_drains();
                     }
                 }
+            } else if self.workspace.superseded_by(source).is_some() {
+                // An automatic hand-off's source is idle: record its stop so
+                // the successor is not held.
+                self.doc_host.confirm_handed_off_stopped_soon(source);
             }
         }
         // Nothing left to wait for (no hand-off, one that archived nothing, or

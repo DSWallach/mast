@@ -910,6 +910,23 @@ impl WorkspaceHost {
         self.read(|doc| doc.superseded_by(chat_id))
     }
 
+    /// The predecessor `chat_id` waits on, when it is the successor of a
+    /// hand-off whose predecessor is not yet confirmed stopped (its turns wait;
+    /// durable across restarts).
+    pub fn hand_off_awaiting_stop(&self, chat_id: &str) -> Option<String> {
+        self.read(|doc| doc.hand_off_awaiting_stop(chat_id))
+    }
+
+    /// Chats a terminal hand-off ended whose stop is not confirmed yet.
+    pub fn hand_off_stops_pending(&self) -> Vec<String> {
+        self.read(|doc| doc.hand_off_stops_pending())
+    }
+
+    /// Record, durably, that a handed-off chat is confirmed stopped.
+    pub fn mark_hand_off_stopped(&self, chat_id: &str) -> Result<bool, String> {
+        self.mutate(|doc| doc.mark_hand_off_stopped(chat_id))
+    }
+
     /// Archive a chat with no standing role and mark it handed off to `to`.
     pub(crate) fn end_chat_by_hand_off(&self, from: &str, to: &str) -> Result<(), String> {
         self.mutate(|doc| doc.end_chat_by_hand_off(from, to))

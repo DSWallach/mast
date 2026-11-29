@@ -83,14 +83,14 @@ the report.
   changes visibility only and clears nothing. Someone who wants to continue the
   work starts a new chat. Nothing in this change removes a marker.
 - **Termination.** Ending the source chat's run (the same interrupt a user Stop
-  uses), then moving any children left under it to the successor
-  (`repair_stale_parent_chats`). It targets the hand-off source only, never a
-  delegated caller. It is issued after every other post-commit step (queue
-  forward, role transfer, model-fit capture, the successor's first turn) and
-  runs detached from the request that caused it. A self hand-off's own tool
-  call is the predecessor's in-flight call, and ending the run drops that
-  connection, so termination must neither wait on the reply nor run before the
-  rest has finished. The reply to the hand-off call is returned first.
+  uses), repeated until the run is confirmed stopped, then moving any children
+  left under it to the successor (`repair_stale_parent_chats`). It targets the
+  hand-off source only, never a delegated caller. It starts right after the
+  commit and runs detached from the request that caused it: a self hand-off's
+  own tool call is the predecessor's in-flight call, and ending the run drops
+  that connection, so the request neither waits for it nor can cancel it. The
+  reply to the hand-off call is returned first. The successor's first turn does
+  not start until the stop is confirmed and recorded (see Ordering).
 
 The linearization point for tool calls is the commit point. A call whose
 superseded check ran before the commit is the predecessor's own earlier work
@@ -124,15 +124,13 @@ Expected: after the commit the predecessor's run is interrupted and settles as
 `Done { interrupted }` with its streaming entry stamped `aborted`. Its status
 leaves "working" and stays idle. Its harness process and any native tool child
 process are torn down. No graceful-restart or interrupted-run marker is left
-that could resume it. The successor's first turn starts whether or not the
-predecessor stops promptly. A predecessor that is idle at the commit point
-needs no interruption.
+that could resume it. The successor's first turn starts only after the predecessor is
+confirmed stopped. A predecessor that is idle at the commit point is
+confirmed at once.
 
-Test: `explicit_hand_off_ends_the_predecessors_running_turn`. It uses a fake
-harness that starts a real child process and asserts the child is gone. A second
-case in the body uses a fake harness that ignores cancel, and asserts the
-hand-off reply returns and the successor's first turn starts without waiting
-for the interrupt's settle wait (about 5 seconds).
+Test: `explicit_hand_off_ends_the_predecessors_running_turn`. The mock harness
+neither starts a real child process nor ignores cancel; the case "a shutdown
+that does not take effect" is covered by the Ordering tests below.
 
 ### 2. A tool call already in flight
 
@@ -261,49 +259,58 @@ successor and no run starts on the predecessor, and the successor's own token is
 accepted for the same calls. It runs once for a delegated hand-off and once for
 the agent's own hand-off of a chat with no role.
 
-## Ordering: the predecessor ends before the successor starts (added after the first implementation)
+## Ordering: the predecessor is confirmed stopped before the successor starts
 
-The release coordinator ruled that no overlap is acceptable: after takeover only
-the successor may act, so both chats must never run task work at once. The
-order for a terminal hand-off launched by a user, the tool or a delegated call
-is: commit the hand-off, end the predecessor's running turn, then let the
-successor's first turn start.
+The release coordinator ruled that no overlap is acceptable and that no timeout
+may release the successor: refusing new calls does not stop a tool call or a
+worktree write already in flight. The rules:
 
-- The successor's first turn is still queued before the commit (so recovery can
-  find it), but its chat is held: `drain_commands` runs nothing for it while a
-  hold is in memory. The hold is released by a guard, so every exit path of the
-  launch (an error, a rejected successor, a replay) releases it.
-- After the commit, a detached task ends the predecessor's turn (the same
-  interrupt a user's Stop uses) and waits for it, bounded by 8 seconds. When
-  the bound passes, the successor starts anyway, the predecessor stays marked
-  (every call and turn refused) and its ending keeps being tried in the
-  background. The successor's wakes (`finish_orchestrator_hand_off`, evaluate)
-  also wait for the same point.
-- A restart or crash between the commit and the dispatch drops the in-memory
-  hold. The pending first turn then dispatches on startup exactly once (its
-  command id is derived from the operation, and the ledger marks it before it
-  runs). The marker keeps the predecessor from resuming, and the startup sweep
-  ends anything left of it.
-- A replay never queues or dispatches a second first turn (landed commands are
-  left alone); it only repeats the idempotent ending.
-- Automatic context hand-offs take no hold: their source is idle at a quiet
-  point. A hand-off that archives nothing holds the successor only until the
-  commit step finishes.
-- Trade-off: the item also says to preserve the original if the successor's
-  startup fails. Failures that can be seen before the commit (agent not
-  installed, a rejected launch, a failed save) keep the original, since nothing
-  commits. A failure only discovered once the held first turn runs comes after
-  the predecessor was ended and is not undone; the successor reports it like
-  any failed turn.
+1. Before durable takeover (the commit), a failure while setting up the
+   successor leaves the original fully usable: nothing is marked, nothing is
+   ended. The successor's first turn is queued before the commit but held by an
+   in-memory guard for that short window; the guard is released on every exit
+   path.
+2. At the commit the predecessor gets its `handedOffTo` marker. From then on
+   the registry holds the successor: `drain_commands` runs nothing for a chat
+   whose predecessor carries the marker but not `handedOffStopped`. This is
+   read from registry rows only, so it survives a restart.
+3. After the commit a detached loop ends the predecessor's turn and checks that
+   its run is gone (the interrupt reports only after the harness tore the turn
+   down; a chat not hosted here has nothing running). It retries with a growing
+   pause (250 ms doubling to 10 s) until that holds, with no timeout. Then it
+   records `handedOffStopped` on the predecessor and runs the successor's
+   drain. The successor's wakes follow the same point.
+4. Every path that ends a chat (the tool, the dialog, a standing-role rotation,
+   an automatic hand-off, recovery) is covered, because the held successor's own
+   drain asks for the stop when it finds the wait in the registry. The startup
+   sweep also asks for every handed-off chat whose stop is not recorded.
+5. A restart between the commit and the dispatch finds the same wait in the
+   registry. The engine re-checks the predecessor (nothing runs it after a
+   restart), records the stop, and dispatches the pending first turn once. The
+   marker keeps the predecessor from resuming.
+6. After takeover, a successor's first turn whose command is rejected is issued
+   again on the successor (up to three times); the predecessor is never
+   reactivated, whatever happens to the successor. A run that starts and then
+   fails is the successor's own failed turn, shown and retried like any other.
+7. A replay queues no second first turn and only repeats the idempotent
+   confirmation.
+8. Automatic context hand-offs take no in-memory guard (their source is idle at
+   a quiet point) but record the stop the same way.
 
-Tests (same file as above):
-`the_predecessors_turn_has_ended_before_the_successors_first_turn_starts`
-(a gate on the interrupt, no sleeps: while it is stalled the predecessor still
-runs, the successor's command is pending and no successor turn exists; after
-release the predecessor has ended before the successor's turn appears),
-`an_interrupt_that_does_not_acknowledge_times_out_and_the_successor_still_starts`
-and
-`a_restart_between_commit_and_dispatch_starts_the_successor_once_and_keeps_the_predecessor_ended`.
+Residual limits, stated: the stop is the harness's own report that the turn
+ended; an orphaned child process of a crashed engine is the process-group
+watchdog's job. A crash between queueing the successor's turn and the commit
+leaves no marker, so no hold: that is the existing pending-intent recovery.
+
+Tests (same file as above): `the_predecessors_turn_has_ended_before_the_successors_first_turn_starts`
+(a gate on the shutdown, no sleeps),
+`a_hand_off_whose_predecessor_cannot_be_stopped_keeps_the_successor_held_past_any_timeout`,
+`the_shutdown_of_the_predecessor_is_retried_until_it_takes_effect`,
+`a_restart_during_the_hold_re_checks_the_predecessor_and_starts_the_successor_once`,
+`a_successor_failure_before_takeover_leaves_the_original_usable` and
+`a_successor_first_turn_failure_after_takeover_stays_on_the_successor_and_the_predecessor_stays_ended`.
+The last one covers a run that fails at start (`[fail-before-start]`); the
+rejected-command retry of rule 6 has no test of its own.
 
 ## Not in scope
 
