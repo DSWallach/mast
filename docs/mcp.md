@@ -72,9 +72,10 @@ may discard it when rewriting the options.
 | `wait_for_turn`, `read_chat` | Chats the caller created, plus non-archived chats on items in its subtree or project; `read_chat` also reads the caller and recorded handoff predecessors in scope even after archiving. |
 | `archive_chat` | Chats the caller created; eligible project workers can also be archived. |
 | `send_message` | Chats the caller created, its parent, or non-archived chats on items in its subtree or project. A non-child, non-parent target cannot have a wider sandbox. An Ask chat can send a plain note to an Auto chat in the same nearest project using the default delivery or queue mode without waiting. Unknown argument fields now return an error. |
-| `report_to_parent` | Needs a parent chat. Optional `completion` (`testedSha`, `evidence`) starts one reviewer for the full diff against the integration base, ending at that commit. The reviewer cannot change the reviewed item's status. The reply gains `reviewDispatch`. Not combinable with `finalHandback`. |
-| `list_chats` | Lists the caller and chats it created; `workers: true` also lists workers in project scope. |
-| `get_chat` | Reads a reachable chat’s metadata and status. |
+| `report_to_parent` | Needs a parent chat. Optional `completion` (`testedSha`, `evidence`) starts one reviewer for the full diff against the integration base, ending at that commit. The reviewer cannot change the reviewed item's status or use final handback for that item. The reply gains `reviewDispatch`. Not combinable with `finalHandback`. |
+| `hand_off_orchestrator` | Starts a successor on the same work item and transfers worker chats, including idle and archived workers. Use the same `idempotencyKey` to retry. Pass `autoApprove: true` only from an Auto chat. Omitting it keeps the source's approval settings. Pass `false` to turn off Auto. A delegated hand-off also requires the source chat to be on Auto when explicitly requesting Auto. |
+| `list_chats` | Lists the caller and its child chats. `workers: true` also lists workers in project scope. Each summary includes `autoApprove` and the configured `contextWindow` option, or `null` when no window is configured. |
+| `get_chat` | Reads a reachable chat’s metadata and status, including the same `autoApprove` and `contextWindow` fields. |
 | `list_projects`, `list_devices` | Only the token's project / device. |
 | `whoami`, `list_harnesses`, `list_models` | Unscoped (this device's capabilities). |
 
