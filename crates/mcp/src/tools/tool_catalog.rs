@@ -956,7 +956,7 @@ impl ToolCatalogProfile {
                 tool.description = "Call immediately after git worktree add and on resume. Pass the absolute git rev-parse --show-toplevel path once per repository or submodule worktree. Rebinding the same path is idempotent.";
             }
             agent_tool_names::REVIEW_GET => {
-                tool.description = "Read this chat's published review, or null. Select with prUrl or target (kind pr or branch, with headSha and the repo or base fields that kind needs); omit both for the latest.";
+                tool.description = "Read this chat's published review, or null. Select with prUrl or target (kind pr or branch, headSha, repo, base fields); omit both for the latest.";
             }
             agent_tool_names::REVIEW_PUBLISH => {
                 tool.description = "Publish a mast.review/v1 review. Supply target, or prUrl with headSha and review.pr (repo, number, headSha, baseSha). Include a 3–8 line summary, steps, highlights, questions and suggestedComments. Each step includes id, title, file, hunks, what, why, risk, riskNote and tags. Anchors and hunks must match the merge-base diff.";

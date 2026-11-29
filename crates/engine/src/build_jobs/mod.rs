@@ -786,11 +786,6 @@ impl BuildJobs {
         self.get(&job_id)
     }
 
-    /// Cancel the queued jobs only `chat_id` waits on (archiving a chat). Running jobs finish.
-    pub fn cancel_queued_for_chat(&self, chat_id: &str) -> Result<Vec<String>, BuildJobError> {
-        self.inner.store.cancel_queued_for_chat(chat_id, self.now())
-    }
-
     pub fn get(&self, job_id: &str) -> Result<Job, BuildJobError> {
         self.inner
             .store

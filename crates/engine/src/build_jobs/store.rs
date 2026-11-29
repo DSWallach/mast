@@ -512,33 +512,6 @@ impl Store {
             .ok_or_else(|| BuildJobError::NotFound(id.into()))
     }
 
-    pub fn cancel_queued_for_chat(
-        &self,
-        chat_id: &str,
-        now: i64,
-    ) -> Result<Vec<String>, BuildJobError> {
-        self.with(|c| {
-            let tx = c.transaction()?;
-            // Only jobs this chat alone waits on: a coalesced job other chats still need keeps running.
-            let ids: Vec<String> = {
-                let mut stmt = tx.prepare(
-                    "SELECT j.id FROM jobs j JOIN waiters w ON w.job_id=j.id WHERE w.chat_id=?1 \
-                       AND j.state IN ('awaiting_approval','queued') \
-                       AND (SELECT COUNT(*) FROM waiters x WHERE x.job_id=j.id)=1",
-                )?;
-                stmt.query_map([chat_id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
-            };
-            for id in &ids {
-                tx.execute(
-                    "UPDATE jobs SET state='cancelled', reason='chat archived', finished_at=?2 WHERE id=?1",
-                    params![id, now],
-                )?;
-            }
-            tx.commit()?;
-            Ok(ids)
-        })
-    }
-
     /// Claim the job's slot: `queued` -> `running` in one statement. `false` when the job is no
     /// longer queued or another running job owns the slot (the partial unique index).
     pub fn claim_running(
