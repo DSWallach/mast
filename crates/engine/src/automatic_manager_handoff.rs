@@ -104,6 +104,9 @@ fn start_inner(
         let mut retries = HashMap::<String, tokio::time::Instant>::new();
         let mut failures = HashMap::<String, u32>::new();
         let mut rescan_all = true;
+        // Role-less chats judged not to be coordinators, by the turn judged. A
+        // change to the registry (a role adopted, a worker started) clears it.
+        let mut roleless_judged: HashMap<String, String> = HashMap::new();
         loop {
             if stopped.is_cancelled() { break; }
             // Durable intents are independent of the current completion and
@@ -291,6 +294,7 @@ fn start_inner(
                     }
                     // A chat with no role is handed off only as a coordinator:
                     // over the limit, with live workers it started.
+                    None if roleless_judged.get(&session.chat_id).is_some_and(|judged| judged == turn) => continue,
                     None => match roleless_coordinator(&workspace, &host, &mut space_limits, &session.chat_id) {
                         Some(role) => {
                             coordinator = true;
@@ -298,7 +302,7 @@ fn start_inner(
                         }
                         None => {
                             deferred.remove(&session.chat_id);
-                            previous.insert(session.chat_id.clone(), Some(turn.into()));
+                            roleless_judged.insert(session.chat_id.clone(), turn.into());
                             tokens.manager_status().test_hook("manager_handoff_evaluated", &session.chat_id);
                             continue;
                         }
@@ -554,7 +558,7 @@ fn start_inner(
                     false
                 },
                 result = rx.changed() => { if result.is_err() { break; } true },
-                result = registry_rx.changed() => { if result.is_err() { break; } true },
+                result = registry_rx.changed() => { if result.is_err() { break; } roleless_judged.clear(); true },
             };
         }
     });

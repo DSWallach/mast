@@ -7342,7 +7342,13 @@ async fn a_coordinating_chat_hands_off_at_the_absolute_limit_from_its_status_wit
     let (source, worker) = coordinator_with_worker(&rig, "abs-coord").await;
     // 250k of a 1M window is 25%: only the absolute limit has fired.
     finish_turn_at(&rig, &source, "abs-turn", 250_000, Some("for the Coordinator status")).await;
-    wait_for(|| coordinator_nudges(&rig.mock) == 1 && rig.core.sessions.turn_in_flight(&source), "the status request turn").await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while !(coordinator_nudges(&rig.mock) == 1 && rig.core.sessions.turn_in_flight(&source)) {
+        assert!(tokio::time::Instant::now() < deadline, "no status request turn: nudges {}, session {:?}, turns {:?}, queue {:?}, usage {:?}",
+            coordinator_nudges(&rig.mock), rig.core.sessions.session_status(&source), rig.mock.turns().iter().map(|turn| turn.prompt.chars().take(60).collect::<String>()).collect::<Vec<_>>(),
+            rig.core.doc_host.open(&source).unwrap().doc().read_queue(), rig.core.doc_host.open(&source).unwrap().doc().context_usage());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     publish_coordinator_status(&rig, &source, "abs-status", "Updated: now\n\n## Goal\ncoordinator-status-evidence\n").await;
     rig.mock.hold_matching(None);
     rig.mock.release();
