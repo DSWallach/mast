@@ -330,8 +330,9 @@ impl AppState {
     /// one list behind the pop-up's "Needs you", the tray menu's chat rows and
     /// the lamp and badge, so the three can never count different things.
     /// Archived chats, side chats and provisional role chats are out, and a
-    /// chat whose work a live successor carries on is quiet (its own errored or
-    /// waiting status does not count).
+    /// chat whose work a live successor carries on is quiet when it is only
+    /// errored. One still waiting on an answer (an approval, a question) keeps
+    /// counting: nobody else can give it that answer.
     pub fn attention_chats(&self, now: DateTime<Utc>) -> Vec<(&Chat, Indicator)> {
         let superseded = mast_proto::view::superseded_chat_ids(&self.chats);
         self.chats
@@ -340,8 +341,7 @@ impl AppState {
             .filter(|chat| chat.standing_role_provisional().is_none())
             .map(|chat| {
                 let indicator = self.indicator_for(&chat.id, now);
-                let quiet = superseded.contains(chat.id.as_str())
-                    && matches!(indicator, Indicator::Errored | Indicator::AwaitingInput);
+                let quiet = superseded.contains(chat.id.as_str()) && indicator == Indicator::Errored;
                 (chat, if quiet { Indicator::None } else { indicator })
             })
             .collect()

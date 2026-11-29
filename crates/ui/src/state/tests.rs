@@ -1705,6 +1705,22 @@ fn attention_chats_quiet_a_superseded_errored_chat_but_not_a_live_one() {
     );
 }
 
+#[test]
+fn a_superseded_chat_still_waiting_on_an_answer_keeps_counting() {
+    use crate::state::Indicator;
+    let now = Utc::now();
+    let mut state = AppState::new();
+    state.chats = vec![chat("asks", 0, None), chat("next", 1, None)];
+    state.chats[1].hand_off_from = Some("asks".into());
+    state.sessions = vec![
+        session("asks", SessionStatus::AwaitingInput, 1, now),
+        session("next", SessionStatus::Working, 1, now),
+    ];
+    let first = state.attention_chats(now);
+    assert_eq!(first[0].1, Indicator::AwaitingInput, "nobody else can give it that answer");
+    assert_eq!(crate::status_light::summarize_state(&state, now).badge, 1);
+}
+
 /// Answer every request the client has sent: `WatchWorkOutline` gets the
 /// scripted reply for its Space. Returns the Spaces asked for.
 fn answer_outline_watches(

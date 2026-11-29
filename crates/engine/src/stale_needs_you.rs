@@ -201,21 +201,35 @@ pub(crate) fn reconcile(workspace: &WorkspaceHost, sessions: &SessionsEngine) {
             successors.insert(from, chat);
         }
     }
-    let mut moved: HashMap<&str, &str> = HashMap::new();
-    for chat in chats.iter().filter(|chat| chat.device_id == device) {
-        let errored = workspace.session(&chat.id).is_some_and(|session| session.status == mast_proto::SessionStatus::Errored);
-        let successor = successors.get(chat.id.as_str()).map(|next| next.id.clone())
-            .or_else(|| errored.then(|| crate::credit_fallback::successor_of(workspace, &chat.id)).flatten())
-            .filter(|id| by_id.contains_key(id.as_str()));
-        if let Some(successor) = successor {
-            sessions.settle_continued(&chat.id);
-            moved.insert(chat.id.as_str(), by_id[successor.as_str()].id.as_str());
+    // The live chat that carries `id`'s work on: its successor, or the next
+    // one down the chain when that one is archived. An archived end carries
+    // nothing on, so the chat stays as it is and needs the user again (the
+    // rule `superseded_chat_ids` gives the UI).
+    let live_successor = |id: &str, first: Option<&str>| -> Option<String> {
+        let mut next = first.or_else(|| successors.get(id).map(|chat| chat.id.as_str()));
+        for _ in 0..16 {
+            let chat = by_id.get(next?)?;
+            if !chat.archived {
+                return Some(chat.id.clone());
+            }
+            next = successors.get(chat.id.as_str()).map(|following| following.id.as_str());
         }
-    }
+        None
+    };
+    let mut moved: HashMap<&str, String> = HashMap::new();
     for chat in &chats {
-        if let Some(next) = successors.get(chat.id.as_str()) {
-            moved.entry(chat.id.as_str()).or_insert(next.id.as_str());
+        let credit = if successors.contains_key(chat.id.as_str()) || chat.device_id != device {
+            None
+        } else if workspace.session(&chat.id).is_some_and(|session| session.status == mast_proto::SessionStatus::Errored) {
+            crate::credit_fallback::successor_of(workspace, &chat.id)
+        } else {
+            None
+        };
+        let Some(successor) = live_successor(&chat.id, credit.as_deref()) else { continue };
+        if chat.device_id == device {
+            sessions.settle_continued(&chat.id);
         }
+        moved.insert(chat.id.as_str(), successor);
     }
     let mut spaces: Vec<&str> = chats.iter().filter_map(|chat| chat.space_id.as_deref()).collect();
     spaces.sort_unstable();
@@ -224,7 +238,7 @@ pub(crate) fn reconcile(workspace: &WorkspaceHost, sessions: &SessionsEngine) {
         for request in open_requests(workspace, space_id) {
             if follows_the_work(&request)
                 && let Some(to) = moved.get(request.chat_id.as_str())
-                && by_id.get(*to).is_some_and(|next| !next.archived && next.space_id.as_deref() == Some(space_id))
+                && by_id.get(to.as_str()).is_some_and(|next| !next.archived && next.space_id.as_deref() == Some(space_id))
             {
                 repoint(workspace, &request, &request.chat_id, to);
             } else if request.origin_kind == UserActionOriginKind::System

@@ -1024,3 +1024,29 @@ async fn a_start_settles_a_stalled_chat_and_its_asks_left_from_before() {
         .any(|r| r.text == "Which database?" && r.chat_id == successor)).await;
     assert!(!is_open(&second, "A Manager is out of credits and has nothing left to switch to"));
 }
+
+#[tokio::test]
+async fn a_start_leaves_a_stalled_chat_alone_when_its_only_successor_is_archived() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    let rule = || limits(|harness, _| (harness == HarnessId::Codex).then_some("usage_limit"));
+    let all = [HarnessId::ClaudeCode, HarnessId::Codex];
+    let first = host(&root, &all, rule(), true).await;
+    let stalled = worker(&first, HarnessId::Codex, "gpt-5").await;
+    until("the successor", || children_of_manager(&first).len() == 2).await;
+    let successor = children_of_manager(&first).into_iter().find(|id| *id != stalled).unwrap();
+    until("the stalled chat to settle", || session_status(&first, &stalled) == Some(mast_proto::SessionStatus::Idle)).await;
+    settle().await;
+    // The successor is archived (it finished or was dropped); the stalled chat errored again later.
+    first.core.workspace.set_chat_archived(&successor, true).unwrap();
+    let mut session = first.core.workspace.session(&stalled).unwrap();
+    session.status = mast_proto::SessionStatus::Errored;
+    first.core.workspace.record_session(&session);
+    first.core.shutdown().await;
+    drop(first);
+
+    let second = host(&root, &all, rule(), false).await;
+    settle().await;
+    // Nothing carries its work on, so the start must not hide it.
+    assert_ne!(session_status(&second, &stalled), Some(mast_proto::SessionStatus::Idle));
+}

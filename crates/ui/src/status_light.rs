@@ -144,6 +144,9 @@ pub(crate) fn summarize_state(
         })
         .collect();
     app_light(
+        // Side chats and provisional role chats stay out of the lamp on purpose:
+        // the pop-up leaves them out, and the lamp and the badge must count the
+        // same chats (`attention_chats`).
         state.attention_chats(now).into_iter().map(|(_, indicator)| indicator),
         requests,
     )
