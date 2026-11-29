@@ -1,0 +1,34 @@
+name: overview-scheduled-visibility
+world: { preset: scheduled-pins, seed: 1 }
+screenshot: every-step
+steps:
+  - expect:
+      visible: "#outline-disclosure-scheduled"
+      bounds:
+        outline-row-scheduled-fixture-task-1-0: { top_edge_within: [0, 760] }
+    criterion: overview-scheduled-visibility.1
+    caption: Scheduled is visible in Overview by default.
+  - key: "mod-,"
+  - click: "#settings-nav-Appearance"
+  - scroll: { at: "#appearance-page", dy: -1000 }
+  - click: "#show-scheduled-tasks-in-overview-toggle-on"
+  - expect: { visible: "#show-scheduled-tasks-in-overview-toggle-off" }
+    criterion: overview-scheduled-visibility.2
+    caption: Scheduled Tasks in Overview is off in Appearance.
+  - click: "#settings-back"
+  - expect:
+      visible: "#work-outline"
+      not_visible: "#outline-disclosure-scheduled"
+    criterion: overview-scheduled-visibility.3
+    caption: The Work Outline remains visible and the Scheduled section is gone.
+  - key: "mod-,"
+  - click: "#settings-nav-Appearance"
+  - scroll: { at: "#appearance-page", dy: -1000 }
+  - click: "#show-scheduled-tasks-in-overview-toggle-off"
+  - click: "#settings-back"
+  - expect:
+      visible: "#outline-disclosure-scheduled"
+      bounds:
+        outline-row-scheduled-fixture-task-1-0: { top_edge_within: [0, 760] }
+    criterion: overview-scheduled-visibility.4
+    caption: Turning the setting back on restores the Scheduled section and its rows.
