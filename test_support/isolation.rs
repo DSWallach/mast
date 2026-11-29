@@ -4,13 +4,8 @@
 //! timing tests depend on tmpfs). A second sibling directory becomes the
 //! process `TMPDIR`, so everything that calls `std::env::temp_dir()` (engine
 //! command-run dirs, scratch dirs, `tempfile`) lands somewhere this process
-//! owns. Both directories are removed by an `atexit` handler. A process that is
-//! killed or aborts skips that handler, so later runs sweep stale directories
-//! left by dead pids on Linux (see `sweep::sweep_stale`).
-
-#[cfg(target_os = "linux")]
-#[path = "isolation_sweep.rs"]
-pub(crate) mod sweep;
+//! owns. Both directories are removed by an `atexit` handler. Cleanup of
+//! directories left by abrupt exit is deferred.
 
 /// A re-executed cleanup probe may initialize inside its parent's isolated scratch.
 pub(crate) const EXIT_PROBE_ROOT: &str = "MAST_TEST_ISOLATION_EXIT_PROBE_ROOT";
@@ -101,6 +96,11 @@ fn isolate_test_home() {
                 && !root.starts_with(&inherited),
             "cleanup probe root must be directly inside the inherited isolated scratch"
         );
+        // The consolidated test binary links this constructor more than once.
+        // Consume the validated override before changing HOME and TMPDIR so
+        // subsequent constructors use the ordinary inherited-isolation path.
+        // SAFETY: the constructor runs before the test harness starts threads.
+        unsafe { std::env::remove_var(EXIT_PROBE_ROOT) };
         Some(root)
     } else {
         None
@@ -109,8 +109,6 @@ fn isolate_test_home() {
         .duration_since(UNIX_EPOCH)
         .expect("system clock before epoch")
         .as_nanos();
-    #[cfg(target_os = "linux")]
-    let is_probe = probe_root.is_some();
     let temporary_root = probe_root.unwrap_or_else(|| PathBuf::from("/tmp"));
     assert!(
         !temporary_root.starts_with(std::path::Path::new(&original_home)),
@@ -132,10 +130,6 @@ fn isolate_test_home() {
     create_private_dir(&scratch).expect("create isolated test temp dir");
     #[cfg(unix)]
     cleanup::remove_at_exit(vec![home.clone(), scratch.clone()]);
-    #[cfg(target_os = "linux")]
-    if !is_probe {
-        sweep::sweep_stale(&temporary_root);
-    }
     // The `codex` CLI refuses to start when CODEX_HOME names a missing directory.
     std::fs::create_dir(home.join(".codex")).expect("create isolated CODEX_HOME");
 
@@ -150,7 +144,7 @@ fn isolate_test_home() {
     }
 }
 
-pub(crate) fn create_private_dir(path: &std::path::Path) -> std::io::Result<()> {
+fn create_private_dir(path: &std::path::Path) -> std::io::Result<()> {
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {

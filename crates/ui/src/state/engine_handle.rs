@@ -466,33 +466,27 @@ impl EngineHandle {
 /// Query the current protocol first, with a conservative fallback for daemons
 /// from before `EngineInfo` existed. Old daemons are always treated as synced.
 pub(super) async fn query_engine_info(client: &RpcClient) -> Result<EngineInfo, RpcError> {
-    // The WebSocket handshake has its own deadline. A peer that completes it
-    // can still leave either identity RPC unanswered.
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        match client
-            .call_as(methods::ENGINE_INFO, serde_json::json!({}))
-            .await
-        {
-            Ok(info) => Ok(info),
-            Err(RpcError::UnknownMethod(method)) if method == methods::ENGINE_INFO => {
-                #[derive(serde::Deserialize)]
-                #[serde(rename_all = "camelCase")]
-                struct LocalDevice {
-                    device_id: String,
-                }
-                let legacy: LocalDevice = client
-                    .call_as(methods::LOCAL_DEVICE, serde_json::json!({}))
-                    .await?;
-                Ok(EngineInfo {
-                    device_id: legacy.device_id,
-                    workspace_scope: WorkspaceScope::Synced,
-                    cursor_sdk_version: None,
-                    capabilities: Vec::new(),
-                })
+    match client
+        .call_as(methods::ENGINE_INFO, serde_json::json!({}))
+        .await
+    {
+        Ok(info) => Ok(info),
+        Err(RpcError::UnknownMethod(method)) if method == methods::ENGINE_INFO => {
+            #[derive(serde::Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct LocalDevice {
+                device_id: String,
             }
-            Err(err) => Err(err),
+            let legacy: LocalDevice = client
+                .call_as(methods::LOCAL_DEVICE, serde_json::json!({}))
+                .await?;
+            Ok(EngineInfo {
+                device_id: legacy.device_id,
+                workspace_scope: WorkspaceScope::Synced,
+                cursor_sdk_version: None,
+                capabilities: Vec::new(),
+            })
         }
-    })
-    .await
-    .map_err(|_| RpcError::Transport("timed out waiting for engine identity".into()))?
+        Err(err) => Err(err),
+    }
 }
