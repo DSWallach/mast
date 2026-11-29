@@ -472,3 +472,60 @@ fn approving_a_superseding_proposal_rejects_the_one_it_replaces() {
     let error = apply(&mut doc, propose_instruction("p-late", "Slots a–g", Some(&old))).unwrap_err();
     assert_eq!(error.code, WorkOutlineErrorCode::Invalid);
 }
+
+// ── standing checks: lost reply, restart, delayed sync, new operation ids ──
+
+#[test]
+fn a_lost_reply_retried_after_a_restart_returns_the_same_directive() {
+    let mut doc = doc_with_spaces("dev-a");
+    let first = directive_id(apply_as(&mut doc, &agent("c1"), propose("op-1", "Use option A", &[], None)));
+    // The reply was lost and the client restarted from its persisted state.
+    let mut restarted = RegistryDoc::from_bytes(&doc.to_bytes().unwrap(), "dev-a").unwrap();
+    let retried = directive_id(apply_as(&mut restarted, &agent("c1"), propose("op-1", "Use option A", &[], None)));
+    assert_eq!(retried, first);
+    assert_eq!(restarted.directive_records(SPACE).len(), 1);
+    // A review retried after the restart writes nothing new.
+    let approve = review("ap", vec![decide(&first, DirectiveDecisionAction::Approve)], None);
+    apply(&mut restarted, approve.clone()).unwrap();
+    let at = view(&restarted, &first).review.unwrap().at;
+    restarted.apply_work_outline_mutation(&approve, &user("dev-a"), NOW + 5_000).unwrap();
+    assert_eq!(view(&restarted, &first).review.unwrap().at, at);
+}
+
+#[test]
+fn a_delayed_peer_rejection_still_converges_to_approved() {
+    let (mut a, mut b, mut server, mut seq) = synced_pair();
+    let id = directive_id(apply_as(&mut a, &agent("c1"), propose("op-1", "Use option A", &[], None)));
+    server_round(&mut server, &mut seq, &mut [&mut a, &mut b]);
+    // B goes offline and rejects; A approves and syncs; B syncs much later.
+    apply(&mut b, review("rj", vec![decide(&id, DirectiveDecisionAction::Reject)], None)).unwrap();
+    apply(&mut a, review("ap", vec![decide(&id, DirectiveDecisionAction::Approve)], None)).unwrap();
+    server_round(&mut server, &mut seq, &mut [&mut a]);
+    assert_eq!(status(&a, &id), DirectiveStatus::Active);
+    assert!(matches!(status(&b, &id), DirectiveStatus::Rejected { .. }), "B has not synced yet");
+    server_round(&mut server, &mut seq, &mut [&mut a, &mut b]);
+    for doc in [&a, &b] {
+        assert_eq!(status(doc, &id), DirectiveStatus::Active);
+    }
+    assert_eq!(a.directive_views(SPACE, NOW), b.directive_views(SPACE, NOW));
+}
+
+#[test]
+fn a_new_operation_id_is_a_new_change() {
+    let mut doc = doc_with_spaces("dev-a");
+    // The same words under two keys are two directives (the agent tool's
+    // conflict check catches the duplicate before it is written).
+    let one = directive_id(apply(&mut doc, propose("op-1", "Use option A", &[], None)));
+    let two = directive_id(apply(&mut doc, propose("op-2", "Use option A", &[], None)));
+    assert_ne!(one, two);
+    assert_eq!((view(&doc, &one).label, view(&doc, &two).label), ("D-1".to_owned(), "D-2".to_owned()));
+    // Approving an approved directive again under a new key changes nothing.
+    let at = view(&doc, &one).review.unwrap().at;
+    doc.apply_work_outline_mutation(
+        &review("again", vec![decide(&one, DirectiveDecisionAction::Approve)], None),
+        &user("dev-a"),
+        NOW + 5_000,
+    )
+    .unwrap();
+    assert_eq!(view(&doc, &one).review.unwrap().at, at);
+}
