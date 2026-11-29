@@ -75,13 +75,17 @@ UI submits to it yet, and no `LandPlanResolver` is installed.
 branch is not a land on `main`.
 
 The work queue reads it: `WorkQueueDispatcher::with_merge_queue` passes
-`MergeQueue::landed(item).is_some()` to
+`MergeQueue::landed_for_project(item, project)` to
 `WorkOutlineSnapshot::work_queue_with_landed` / `next_queue_offer_with_landed`
-(proto `work_queue.rs`; the plain methods keep today's rule). A landing on any
-target ref counts as landed for an item whose `queueCompletion` is `landed`; an
-archived item never does. A landing writes nothing to the registry, so the
-Space is noticed by the held recheck clock, which already covers `NotLanded`
-waits. The UI, `work_queue_read` and the health probe still call the plain
+(proto `work_queue.rs`; the plain methods keep today's rule). For an item whose
+`queueCompletion` is `landed`, only a landing on `main` or on one of the
+queue's project's own integration branches (`mast/int/<project>/<lead>`,
+`lands_for_project`) counts; another project's branch does not, and an archived
+item never counts. A store error is logged and reads as not landed for that
+pass. Each landing ticks `MergeQueue::watch_landings()`, which wakes the
+dispatcher to look at its held Spaces at once; the held recheck clock stays as
+the fallback. The lookup is one store read per queued item and prerequisite per
+pass, deliberately uncached. The UI, `work_queue_read` and the health probe still call the plain
 `work_queue` and do not see merge-queue landings: a follow-up.
 
 ## Cross-family reviewers
@@ -129,10 +133,16 @@ pub enum TerminalOutcome {
   conflicted or cancelled commit is a new request, so a new attempt and a new
   `attempt_id`. Repeating a submit of an unfinished, landed or rejected request
   returns the existing one and reports nothing.
-- **Under the change lock.** `record` must be cheap and non-blocking: no file,
-  database or network I/O, no waiting on other locks, no call back into the
-  queue. The queue logs a warning above 50 ms (`SLOW_SINK`). Use `ChannelSink`
-  (an unbounded `tokio` channel send) and write the ledger from the receiver.
+- **After the change lock.** The queue saves the change, drops its lock, and
+  only then calls the sink (and the land hook), on the thread of the call that
+  made the change (`submit`, `record_verdict`, `cancel`, `force_cancel`,
+  `tick`), before that call returns. Each result is taken off a pending list
+  before it is delivered, so it is delivered once, and a sink that calls back
+  into the queue (even `submit`) cannot deadlock; what that call saves is
+  delivered in turn. `record` still delays its caller, so keep it cheap and
+  non-blocking: no file, database or network I/O, no waiting on other locks.
+  The queue logs a warning above 50 ms (`SLOW_SINK`). Use `ChannelSink` (an
+  unbounded `tokio` channel send) and write the ledger from the receiver.
 - **Not durable.** The call is in memory after the request is saved. A result is
   lost if the engine stops in between and is not replayed. A persisting sink
   dedupes on `attempt_id` and may reconcile against `MergeQueue::list()`
@@ -141,13 +151,21 @@ pub enum TerminalOutcome {
   `Landed` (passed build and review), `GateFailed` (its change failed its own
   tests) and `ReviewRejected` (a reviewer rejected it on the merits) count;
   `Infra` (not the model's doing), `Conflicted` (depends on what landed first),
-  `Cancelled` (withdrawn, or already in the target), `routing.experiment_pinned`
+  `Cancelled` (withdrawn, or already in the target: that case ends the request
+  in state `Failed` with the reason "the tested commit is already in the
+  target", and `reason` tells it from a withdrawal), `routing.experiment_pinned`
   (model fixed by hand) and a missing `routing` (cannot be attributed) do not.
   An excluded result is still delivered, so a sink can write a run record
   without an outcome row. Mapping onto `model_fit::failure::TaskResult` is the
   sink's: `Landed` → `CleanPass`, `GateFailed` → `GateCompileOrTestFail`,
   `ReviewRejected` → `SubstantiveReviewReject`, the excluded kinds →
   `Attribution::Excluded`. No second outcome taxonomy lives here.
+- **`GateFailed` vs `Infra`.** A failed build job is `GateFailed` only when it
+  ran and exited with a code the engine did not ask for (`exit_code` set and no
+  `stop_reason`). A job that never started (no exit code: the commit is not on
+  the build host, a spawn failure), one stopped by the engine (the disk-abort
+  gate, which also leaves an exit code), a timeout, a lost host and a cancelled
+  job are `Infra(BuildHost)`.
 - **Routing.** The submitter supplies `NewLandRequest::routing` (additive,
   stored on the request with `serde(default)`). `ReviewerProvenance` is built
   from the request's `ReviewerChoice` (`cross_family` = `is_cross_family()`) and

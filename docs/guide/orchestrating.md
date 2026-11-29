@@ -159,7 +159,7 @@ This only runs where one engine is the sole authority: once a workspace syncs th
 
 The engine has a merge queue that lands a worker's tested commit on `main` or on a Lead's integration branch (`mast/int/<project>/<lead>`), one commit at a time per branch. A land merges the commit onto the branch's current head in a scratch worktree, folds the changelog fragment into that merge commit, builds and tests it, waits for an approving review of the commit, and only then moves the branch with a compare-and-swap. If the branch moved meanwhile, it merges and builds again instead of overwriting it. A rejected review, a failed build or a conflict leaves the branch alone and says why on the request.
 
-What you see today: when the queue lands an item, every queue item that waits on it with the `landed` completion is released on the next recheck, without a pull request. An archived item never counts as landed.
+What you see today: when the queue lands an item, every queue item that waits on it with the `landed` completion is released within a few seconds, without a pull request. Only a landing on `main` or on one of the project's own integration branches counts, and an archived item never counts as landed.
 
 Reviews of a land prefer another model family than the implementer's (a Claude implementer is reviewed by a Codex or Antigravity reviewer when one is signed in). When only the implementer's family is signed in, the request records why, so you can tell a cross-family review from a fallback.
 

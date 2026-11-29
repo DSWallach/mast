@@ -23,24 +23,30 @@ use std::sync::{Arc, Mutex};
 const LEAD: &str = "mast/int/proj/lead";
 const LEAD_REF: &str = "refs/heads/mast/int/proj/lead";
 
-struct Disk;
-impl DiskProbe for Disk {
-    fn free_gib(&self, _: &HostProfile) -> Result<f64, String> {
-        Ok(1000.0)
-    }
-}
-
 /// Ends every job with `exit` once one is set, and records the files each job
 /// was started over.
 #[derive(Default)]
 struct Builder {
     exit: Mutex<Option<i32>>,
+    /// Refuse to start a job, the way a host that lacks the commit does.
+    start_error: Mutex<Option<String>>,
+    /// Free disk the build host reports; 1000 GiB until set.
+    free_gib: Mutex<Option<f64>>,
     /// The `CHANGELOG.md` (or empty) of every tree a job started in.
     trees: Mutex<Vec<(PathBuf, String)>>,
 }
 
+impl DiskProbe for Builder {
+    fn free_gib(&self, _: &HostProfile) -> Result<f64, String> {
+        Ok(self.free_gib.lock().unwrap().unwrap_or(1000.0))
+    }
+}
+
 impl Executor for Builder {
     fn start(&self, ctx: &StartCtx<'_>) -> Result<Started, StartError> {
+        if let Some(why) = self.start_error.lock().unwrap().clone() {
+            return Err(StartError::Failed(why));
+        }
         let cwd = PathBuf::from(&ctx.job.cwd);
         let changelog = std::fs::read_to_string(cwd.join("CHANGELOG.md")).unwrap_or_default();
         self.trees.lock().unwrap().push((cwd, changelog));
@@ -119,7 +125,7 @@ fn open(root: &Path, builder: &Arc<Builder>) -> (BuildJobs, MergeQueue) {
     );
     let builds = BuildJobs::builder(config)
         .executor("local", builder.clone())
-        .disk(Arc::new(Disk))
+        .disk(builder.clone())
         .open()
         .unwrap();
     let queue = MergeQueue::open(&root.join("queue"), builds.clone()).unwrap();
@@ -1450,4 +1456,152 @@ fn a_completion_without_a_plan_submits_nothing() {
         None
     );
     assert!(f.queue.list().unwrap().is_empty());
+}
+
+#[test]
+fn a_build_that_could_not_start_or_was_aborted_by_the_host_is_not_the_changes_fault() {
+    let f = Fixture::new(&[]);
+    let sink = f.sink();
+    git(&f.repo, &["update-ref", LEAD_REF, &f.base]);
+    let a = f.branch("a", &[("a1.txt", "1\n")]);
+    let b = f.branch("b", &[("b1.txt", "1\n")]);
+
+    // The host does not have the commit: the job fails with no exit code.
+    *f.builder.start_error.lock().unwrap() =
+        Some("commit abc123 is not on this host; push the branch to it first".into());
+    let refused = f.queue.submit(f.request("item-a", &a, None)).unwrap();
+    f.drive();
+    let ended = f.state(&refused);
+    assert_eq!(ended.state, LandState::Failed);
+    assert!(ended.reason.unwrap().contains("not on this host"));
+    *f.builder.start_error.lock().unwrap() = None;
+
+    // The disk-abort gate stops a running job, which then exits with a code.
+    let aborted = f.queue.submit(f.request("item-b", &b, None)).unwrap();
+    f.drive();
+    assert_eq!(f.state(&aborted).state, LandState::Building);
+    *f.builder.free_gib.lock().unwrap() = Some(0.5);
+    f.builds.tick();
+    f.builds.tick();
+    *f.builder.exit.lock().unwrap() = Some(143);
+    f.drive();
+    let ended = f.state(&aborted);
+    assert_eq!(ended.state, LandState::Failed, "{:?}", ended.reason);
+    assert!(ended.reason.unwrap().contains("abort gate"));
+
+    let all = sink.all();
+    assert_eq!(all.len(), 2, "{all:?}");
+    for result in &all {
+        assert_eq!(
+            result.outcome,
+            TerminalOutcome::Infra(InfraKind::BuildHost),
+            "{result:?}"
+        );
+        assert!(!result.scoreable());
+    }
+}
+
+// ---- delivery outside the lock ------------------------------------------------
+
+/// A sink that uses the queue it reports on, which needs the change lock.
+struct ReentrantSink {
+    queue: MergeQueue,
+    seen: Mutex<Vec<TerminalResult>>,
+    extra: Mutex<Option<NewLandRequest>>,
+}
+
+impl TerminalSink for ReentrantSink {
+    fn record(&self, result: &TerminalResult) {
+        self.seen.lock().unwrap().push(result.clone());
+        // Each of these takes the change lock.
+        assert!(!self.queue.list().unwrap().is_empty());
+        if let Some(extra) = self.extra.lock().unwrap().take() {
+            self.queue.submit(extra).unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_sink_and_a_land_hook_may_use_the_queue_and_still_hear_each_attempt_once() {
+    let f = Fixture::new(&[]);
+    git(&f.repo, &["update-ref", LEAD_REF, &f.base]);
+    let sha = f.branch("one", &[("one.txt", "1\n")]);
+    let other = f.branch("other", &[("other.txt", "2\n")]);
+    let sink = Arc::new(ReentrantSink {
+        queue: f.queue.clone(),
+        seen: Mutex::default(),
+        extra: Mutex::new(Some(f.request("item-2", &other, None))),
+    });
+    f.queue.set_terminal_sink(sink.clone());
+    let hooked: Arc<Mutex<Vec<String>>> = Arc::default();
+    let (hook_queue, hook_log) = (f.queue.clone(), hooked.clone());
+    f.queue.set_land_hook(Arc::new(move |request, landed| {
+        // The landing is already readable, and the queue is free to use.
+        assert!(hook_queue.landed(&landed.work_item_id).unwrap().is_some());
+        assert!(!hook_queue.list().unwrap().is_empty());
+        hook_log.lock().unwrap().push(request.id.clone());
+    }));
+    let mut landings = f.queue.watch_landings();
+    assert!(!landings.has_changed().unwrap());
+
+    let request = f.queue.submit(f.request("item-1", &sha, None)).unwrap();
+    *f.builder.exit.lock().unwrap() = Some(0);
+    f.drive();
+    // A deadlock would hang here, so the landing runs on a thread with a limit.
+    let (done, finished) = std::sync::mpsc::channel();
+    let queue = f.queue.clone();
+    let id = request.id.clone();
+    std::thread::spawn(move || {
+        queue.record_verdict(&id, approve(&sha)).unwrap();
+        for _ in 0..4 {
+            queue.tick();
+        }
+        done.send(()).unwrap();
+    });
+    finished
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .expect("the queue did not deadlock on a sink that uses it");
+    f.builds.tick();
+    f.drive();
+
+    assert_eq!(f.state(&request).state, LandState::Landed);
+    let seen = sink.seen.lock().unwrap().clone();
+    let landed: Vec<_> = seen.iter().filter(|r| r.attempt_id == request.id).collect();
+    assert_eq!(landed.len(), 1, "{seen:?}");
+    assert_eq!(landed[0].outcome, TerminalOutcome::Landed);
+    assert_eq!(
+        *hooked.lock().unwrap(),
+        vec![request.id.clone()],
+        "the hook ran once"
+    );
+    // The change made inside the sink was delivered in its own right.
+    assert!(
+        f.queue
+            .list()
+            .unwrap()
+            .iter()
+            .any(|r| r.work_item_id == "item-2")
+    );
+    // Each landing ticked the watch.
+    assert!(landings.has_changed().unwrap());
+    assert_eq!(*landings.borrow_and_update(), 1);
+}
+
+#[test]
+fn a_landing_counts_only_for_the_project_whose_branch_it_reached() {
+    let f = Fixture::new(&[]);
+    let ready = ready_to_land(&f);
+    assert!(
+        !f.queue.landed_for_project("item-1", "proj").unwrap(),
+        "not landed yet"
+    );
+    let candidate = ready.candidate_sha.clone().unwrap();
+    f.queue.tick();
+    assert_eq!(f.state(&ready).state, LandState::Landed);
+    assert_eq!(f.target().as_deref(), Some(candidate.as_str()));
+    // It landed on mast/int/proj/lead.
+    assert!(f.queue.landed("item-1").unwrap().is_some());
+    assert!(f.queue.landed_for_project("item-1", "proj").unwrap());
+    assert!(!f.queue.landed_for_project("item-1", "other").unwrap());
+    assert!(!f.queue.landed_for_project("item-2", "proj").unwrap());
 }

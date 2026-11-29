@@ -297,10 +297,40 @@ struct Inner {
     land_hook: Mutex<Option<LandHook>>,
     /// Called once per terminal transition; see [`terminal`].
     terminal_sink: Mutex<Option<Arc<dyn TerminalSink>>>,
+    /// Results and landings saved under the change lock, delivered to the sink
+    /// and the hook once it is released (see [`ChangeGuard`]).
+    pending: Mutex<Vec<Pending>>,
+    /// Counts landings, so a watcher wakes on each one.
+    landings: tokio::sync::watch::Sender<u64>,
 }
 
-/// Runs after a landing is recorded, under the queue's change lock: keep it
-/// short and never call back into the queue. A hook cannot fail the land.
+/// A notification waiting for the change lock to be released.
+enum Pending {
+    Terminal(TerminalResult),
+    Landed(Box<(LandRequest, LandedRecord)>),
+}
+
+/// The change lock. Dropping it releases the lock first and then delivers
+/// whatever the change saved to the terminal sink and the land hook, so
+/// neither runs under the lock and either may call back into the queue.
+struct ChangeGuard<'a> {
+    queue: &'a MergeQueue,
+    lock: Option<MutexGuard<'a, ()>>,
+}
+
+impl Drop for ChangeGuard<'_> {
+    fn drop(&mut self) {
+        self.lock.take();
+        // An unwinding thread leaves them for the next change.
+        if !std::thread::panicking() {
+            self.queue.deliver();
+        }
+    }
+}
+
+/// Runs after a landing is recorded, once the queue's change lock is released
+/// and before the call that made the landing returns, on that call's thread:
+/// keep it short. It may call back into the queue. A hook cannot fail the land.
 pub type LandHook = Arc<dyn Fn(&LandRequest, &LandedRecord) + Send + Sync>;
 
 fn now_ms() -> i64 {
@@ -328,6 +358,19 @@ fn safe_id(id: &str) -> bool {
         && id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// Whether a landing on `target_ref` is a landing for the work queue of
+/// `project_id`: one on `main`, or on an integration branch of that project
+/// (`mast/int/<project_id>/<lead>`). A landing on another project's integration
+/// branch is not.
+pub fn lands_for_project(target_ref: &str, project_id: &str) -> bool {
+    let short = target_ref.strip_prefix("refs/heads/").unwrap_or(target_ref);
+    short == "main"
+        || short
+            .strip_prefix("mast/int/")
+            .and_then(|rest| rest.split_once('/'))
+            .is_some_and(|(project, lead)| project == project_id && !lead.is_empty())
 }
 
 /// The full ref a land may advance: `refs/heads/main` or
@@ -373,6 +416,8 @@ impl MergeQueue {
                 changes: Mutex::new(()),
                 land_hook: Mutex::new(None),
                 terminal_sink: Mutex::new(None),
+                pending: Mutex::new(Vec::new()),
+                landings: tokio::sync::watch::channel(0).0,
             }),
         })
     }
@@ -386,8 +431,14 @@ impl MergeQueue {
             .unwrap_or_else(|e| e.into_inner()) = Some(hook);
     }
 
+    /// A receiver whose value changes after each landing is saved and its
+    /// hook has run (a counter: only the change matters).
+    pub fn watch_landings(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.inner.landings.subscribe()
+    }
+
     /// Send every terminal result from now on to `sink` (replacing any earlier
-    /// one). The sink runs under the change lock: see [`terminal`].
+    /// one). The sink runs after the change lock is released: see [`terminal`].
     pub fn set_terminal_sink(&self, sink: Arc<dyn TerminalSink>) {
         *self
             .inner
@@ -404,13 +455,15 @@ impl MergeQueue {
         outcome: TerminalOutcome,
         landed_sha: Option<String>,
     ) {
-        let sink = self
+        let has_sink = self
             .inner
             .terminal_sink
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let Some(sink) = sink else { return };
+            .is_some();
+        if !has_sink {
+            return;
+        }
         let reviewer = request.reviewer.as_ref().map(|choice| ReviewerProvenance {
             harness: choice.harness,
             model: choice.model.clone(),
@@ -430,19 +483,63 @@ impl MergeQueue {
             routing: request.routing.clone(),
             reviewer,
         };
-        let started = std::time::Instant::now();
-        sink.record(&result);
-        if started.elapsed() > SLOW_SINK {
-            tracing::warn!(
-                attempt = %result.attempt_id,
-                elapsed_ms = started.elapsed().as_millis() as u64,
-                "merge queue: the terminal sink is slow; it runs under the queue's lock"
-            );
+        self.pending().push(Pending::Terminal(result));
+    }
+
+    fn pending(&self) -> MutexGuard<'_, Vec<Pending>> {
+        self.inner.pending.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Hand what the last change saved to the sink and the hook. Called with
+    /// the change lock released. Each item is taken off the list before it is
+    /// delivered, so it is delivered once, and a sink that changes the queue
+    /// delivers its own results in turn.
+    fn deliver(&self) {
+        let pending = std::mem::take(&mut *self.pending());
+        if pending.is_empty() {
+            return;
+        }
+        let sink = self
+            .inner
+            .terminal_sink
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let hook = self
+            .inner
+            .land_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        for item in pending {
+            match item {
+                Pending::Terminal(result) => {
+                    let Some(sink) = &sink else { continue };
+                    let started = std::time::Instant::now();
+                    sink.record(&result);
+                    if started.elapsed() > SLOW_SINK {
+                        tracing::warn!(
+                            attempt = %result.attempt_id,
+                            elapsed_ms = started.elapsed().as_millis() as u64,
+                            "merge queue: the terminal sink is slow; it delays the call that made the change"
+                        );
+                    }
+                }
+                Pending::Landed(landing) => {
+                    if let Some(hook) = &hook {
+                        hook(&landing.0, &landing.1);
+                    }
+                    self.inner.landings.send_modify(|count| *count += 1);
+                }
+            }
         }
     }
 
-    fn changes(&self) -> MutexGuard<'_, ()> {
-        self.inner.changes.lock().unwrap_or_else(|e| e.into_inner())
+    fn changes(&self) -> ChangeGuard<'_> {
+        ChangeGuard {
+            queue: self,
+            lock: Some(self.inner.changes.lock().unwrap_or_else(|e| e.into_inner())),
+        }
     }
 
     /// Record a land request after the early conflict check. A repeat of an
@@ -587,6 +684,21 @@ impl MergeQueue {
     /// [`Self::landings`]).
     pub fn landed(&self, work_item_id: &str) -> Result<Option<LandedRecord>, MergeQueueError> {
         Ok(self.landings(work_item_id)?.into_iter().next())
+    }
+
+    /// Whether `work_item_id` landed on a target that counts for the work queue
+    /// of `project_id` (see [`lands_for_project`]). One indexed read of the
+    /// store per call; the work queue asks once per queued item and prerequisite
+    /// per pass, which is cheap enough not to cache.
+    pub fn landed_for_project(
+        &self,
+        work_item_id: &str,
+        project_id: &str,
+    ) -> Result<bool, MergeQueueError> {
+        Ok(self
+            .landings(work_item_id)?
+            .iter()
+            .any(|landing| lands_for_project(&landing.target_ref, project_id)))
     }
 
     /// Every landing of a work item, newest first.
@@ -1198,9 +1310,15 @@ impl MergeQueue {
             if let Some(why) = &job.reason {
                 reason.push_str(&format!(": {why}"));
             }
-            // A failed run is the change failing its tests. A timeout, a lost
-            // host or a cancelled job says nothing about the change.
-            let outcome = if job.state == JobState::Failed {
+            // The change failed its tests only when its build ran and exited
+            // with a code the engine did not ask for. A job that never started
+            // (no exit code: the commit is not on the host, a spawn failure), one
+            // the supervisor stopped (the disk-abort gate; it exits with a signal
+            // code too), a timeout, a lost host or a cancel say nothing about it.
+            let build_failed = job.state == JobState::Failed
+                && job.exit_code.is_some()
+                && job.stop_reason.is_none();
+            let outcome = if build_failed {
                 TerminalOutcome::GateFailed
             } else {
                 TerminalOutcome::Infra(InfraKind::BuildHost)
@@ -1260,15 +1378,8 @@ impl MergeQueue {
             TerminalOutcome::Landed,
             Some(landing.landed_sha.clone()),
         );
-        let hook = self
-            .inner
-            .land_hook
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        if let Some(hook) = hook {
-            hook(request, &landing);
-        }
+        self.pending()
+            .push(Pending::Landed(Box::new((request.clone(), landing))));
         self.clean_up(request);
         Ok(())
     }
@@ -1427,6 +1538,27 @@ mod tests {
             "mast/int/proj/a b",
         ] {
             assert!(normalize_target_ref(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_landing_counts_for_main_and_the_projects_own_integration_branches() {
+        for (target, project, counts) in [
+            ("refs/heads/main", "proj", true),
+            ("main", "proj", true),
+            ("refs/heads/mast/int/proj/lead", "proj", true),
+            ("mast/int/proj/lead-2", "proj", true),
+            ("refs/heads/mast/int/other/lead", "proj", false),
+            ("refs/heads/mast/int/proj", "proj", false),
+            ("refs/heads/mast/int/proj/", "proj", false),
+            ("refs/heads/mast/int/pro/lead", "proj", false),
+            ("refs/heads/feature", "proj", false),
+        ] {
+            assert_eq!(
+                lands_for_project(target, project),
+                counts,
+                "{target} {project}"
+            );
         }
     }
 
