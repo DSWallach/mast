@@ -92,3 +92,12 @@ This is a separate milestone, (b2), after (b). It must not hold up landing (a)+(
 - **Tests:** parsing a JSON fixture (no live fetch), the stale-cache fallback, the weekly schedule, the manual trigger, and an unknown model giving an empty cost.
 
 Ownership: W5-T11 moved to the laptop-side coordinator on 2026-11-29. The MacBook has stopped work on this branch.
+
+## Inputs from the item-UI scoping work (2026-11-29, before part (c))
+
+From the item-UI scoping (item 48d36367; plan `mast-artifact:dabfa4ef04c9d6a053e93e8fee4ef3be`):
+
+- **(c):** add a `launch_role` column to `run_records`, so statistics can be split by task role (worker, coordinator, manager, reviewer, build runner, and so on).
+- **(d):** expose `RouteRequest.use_recommendations` rather than a separate Space flag.
+- **Known gap:** an auto-dispatched reviewer launches with config `None`, so it gets the worker default model (`review_dispatch.rs:770`). The scoping work's T1 fixes this, tied to Batch E2's reviewer role assignment (705a987d). Fix it once and keep the two consistent; until then, reviewer rows may show the worker default model.
+- **Model rule:** where a Haiku model is used (defaults, fixtures, prompts), use Haiku 5.5 (`claude-haiku-5-5`), never Haiku 4.5.
