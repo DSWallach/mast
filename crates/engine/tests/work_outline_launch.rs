@@ -162,6 +162,10 @@ async fn rig_with(mock: InstructionMockHarness, instructions: bool) -> Rig {
 }
 
 async fn rig_with_extra(mock: InstructionMockHarness, instructions: bool, extra: Option<Arc<dyn mast_harness::Harness>>) -> Rig {
+    rig_with_harnesses(mock, instructions, extra.into_iter().collect()).await
+}
+
+async fn rig_with_harnesses(mock: InstructionMockHarness, instructions: bool, extras: Vec<Arc<dyn mast_harness::Harness>>) -> Rig {
     let tmp = tempfile::tempdir().unwrap();
     let root = std::fs::canonicalize(tmp.path()).unwrap();
     let repo = root.join("repo");
@@ -171,7 +175,7 @@ async fn rig_with_extra(mock: InstructionMockHarness, instructions: bool, extra:
     std::fs::write(data.join("device-id"), DEVICE).unwrap();
     let harnesses = HarnessRegistry::new();
     harnesses.register(Arc::new(mock.clone()));
-    if let Some(extra) = extra {
+    for extra in extras {
         harnesses.register(extra);
     }
     let core = EngineCore::assemble(&data, Arc::new(harnesses), HarnessId::Mock, None)
@@ -5741,6 +5745,106 @@ async fn a_completion_report_starts_one_review_across_duplicates_restart_and_ano
     rig.core.shutdown().await;
 }
 
+/// A deterministic adapter under a real harness id, so a launch on it runs
+/// without a CLI.
+struct IdFixture(HarnessId);
+#[async_trait::async_trait]
+impl mast_harness::Harness for IdFixture {
+    fn id(&self) -> HarnessId {
+        self.0
+    }
+    fn display_name(&self) -> &str {
+        "Id fixture"
+    }
+    fn supports_steering(&self) -> bool {
+        false
+    }
+    fn steering_mode(&self) -> mast_proto::SteeringMode {
+        mast_proto::SteeringMode::TurnBoundary
+    }
+    fn reasoning_levels(&self) -> &[mast_proto::ReasoningLevel] {
+        &[mast_proto::ReasoningLevel::Medium]
+    }
+    async fn models(&self) -> Result<Vec<mast_proto::agent::Model>, mast_harness::HarnessError> {
+        Ok(Vec::new())
+    }
+    async fn run(
+        &self,
+        request: mast_proto::RunRequest,
+        _: mast_harness::RunControls,
+    ) -> Result<
+        futures::stream::BoxStream<'static, Result<mast_proto::AgentEvent, mast_harness::HarnessError>>,
+        mast_harness::HarnessError,
+    > {
+        Ok(Box::pin(futures::stream::iter(vec![
+            Ok(mast_proto::AgentEvent::SessionStarted {
+                harness: self.0,
+                model: request.model.clone().unwrap_or_default(),
+                tools: vec![],
+                cwd: request.cwd,
+                session_id: format!("fixture-{:?}", self.0),
+                assistant_message_id: "reply".into(),
+                chat_id: None,
+                space_id: None,
+            }),
+            Ok(mast_proto::AgentEvent::Done {
+                status: mast_proto::DoneStatus::Completed,
+                result: None,
+                error: None,
+                session_id: None,
+            }),
+        ])))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dispatched_review_runs_on_the_codex_reviewer_default_it_records_for_a_claude_implementer() {
+    use mast_engine::review_dispatch::{ReviewDispatcher, ReviewerCandidate};
+    use mast_proto::{DispatchKind, DispatchState, dispatch_operation_id};
+    let rig = rig_with_harnesses(
+        InstructionMockHarness::default(),
+        false,
+        vec![Arc::new(IdFixture(HarnessId::ClaudeCode)), Arc::new(IdFixture(HarnessId::Codex))],
+    )
+    .await;
+    mark_project(&rig).await;
+    let manager = launch(&rig, &manager_params(&rig, "rc-manager", "Plan")).await.unwrap().chat_id;
+    let item = create_child(&rig, "rc-item", "Feature").await;
+    let mut worker = CreateChatForWorkItemParams {
+        work_item_id: item.clone(),
+        parent_chat_id: Some(manager.clone()),
+        ..params(&rig, "rc-worker", "Build it")
+    };
+    let worker_config = worker.config.as_mut().unwrap();
+    worker_config.harness = HarnessId::ClaudeCode;
+    worker_config.model = Some("claude-sonnet-5-5".into());
+    let worker = launch(&rig, &worker).await.unwrap().chat_id;
+    rig.client
+        .call(methods::WORK_OUTLINE_MUTATE, json!({
+            "op": "setRoleModelDefault", "spaceId": SPACE, "role": "reviewer",
+            "model": { "value": { "harness": "codex", "model": "gpt-6.2-sol" } }, "operationId": "rc-reviewer-default"
+        }))
+        .await
+        .unwrap();
+
+    let dispatcher = ReviewDispatcher::new(rig.core.workspace.clone(), service(&rig), None).with_reviewer_candidates(vec![
+        ReviewerCandidate { harness: HarnessId::ClaudeCode, model: Some("claude-opus-5-5".into()) },
+        ReviewerCandidate { harness: HarnessId::Codex, model: Some("gpt-6.2-sol".into()) },
+    ]);
+    let line = dispatcher.dispatch(&worker, &completion("abcdef1")).await.unwrap().unwrap();
+    assert!(line.contains("Review dispatched"), "{line}");
+    let op = dispatch_operation_id(DispatchKind::Review, &item, "abcdef1");
+    let reviewer = derive_id(&op, roles::CHAT);
+    let record = dispatcher.records_for_item(&item).into_iter().next().unwrap();
+    assert_eq!(record.state, DispatchState::Started { chat_id: reviewer.clone() });
+    let recorded = record.reviewer.expect("the dispatch records its reviewer");
+    assert_eq!((recorded.harness, recorded.model.as_deref()), (HarnessId::Codex, Some("gpt-6.2-sol")));
+    assert!(!recorded.substituted && recorded.fallback_reason.is_none(), "{recorded:?}");
+    let stored = rig.core.workspace.chat(&reviewer).unwrap().unwrap().config.unwrap();
+    assert_eq!((stored.harness, stored.model.as_deref()), (HarnessId::Codex, Some("gpt-6.2-sol")), "the stored chat matches the record");
+    rig.core.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_review_whose_launch_failed_resumes_as_the_same_chat() {
     use mast_engine::review_dispatch::ReviewDispatcher;
@@ -7235,16 +7339,27 @@ async fn a_retried_hand_off_of_a_peer_lead_names_the_same_role_and_replays_its_l
     let slice = lead_item(&rig, "Slice", None, json!({ "ownedPaths": ["crates/a/**"] })).await;
     let lead = peer_lead(&rig, &manager, "pl-ho", &slice).await.unwrap()["chatId"].as_str().unwrap().to_owned();
     let client = mast_rpc::memory_client(b.core.rpc_service());
-    let request = json!({ "chatId": lead, "summary": "Continue the slice", "operationId": "peer-lead-ho", "archive": true });
+    // The peer registers only the mock harness, so each hand-off names it.
+    let hand_off = |chat: &str, op: &str| {
+        json!({ "chatId": chat, "summary": "Continue the slice", "operationId": op, "archive": true, "harness": "mock" })
+    };
+    let first = client.call(methods::HAND_OFF_ORCHESTRATOR, hand_off(&lead, "peer-lead-ho")).await.unwrap();
     let successor = derive_id("peer-lead-ho", roles::CHAT);
-    let first = client.call(methods::HAND_OFF_ORCHESTRATOR, request.clone()).await.unwrap();
     assert_eq!(first["chatId"], successor.as_str());
     // The retry runs after the Lead's registration moved: it must name the
     // same launch role, or its inputs no longer hash the same.
-    let again = client.call(methods::HAND_OFF_ORCHESTRATOR, request).await.expect("the retry replays the first launch");
+    let again = client.call(methods::HAND_OFF_ORCHESTRATOR, hand_off(&lead, "peer-lead-ho")).await.expect("the retry replays the first launch");
     assert_eq!(again["chatId"], successor.as_str());
-    let successors = b.core.workspace.read_chats().unwrap().into_iter().filter(|chat| chat.id == successor).count();
-    assert_eq!(successors, 1);
+    // The successor hands off again; a late retry of the first hand-off still
+    // names the role its first attempt did.
+    let third = derive_id("peer-lead-ho-2", roles::CHAT);
+    let next = client.call(methods::HAND_OFF_ORCHESTRATOR, hand_off(&successor, "peer-lead-ho-2")).await.unwrap();
+    assert_eq!(next["chatId"], third.as_str());
+    let late = client.call(methods::HAND_OFF_ORCHESTRATOR, hand_off(&lead, "peer-lead-ho")).await.expect("a late retry replays too");
+    assert_eq!(late["chatId"], successor.as_str());
+    let chats = b.core.workspace.read_chats().unwrap();
+    assert_eq!(chats.iter().filter(|chat| chat.id == successor).count(), 1);
+    assert_eq!(chats.iter().filter(|chat| chat.id == third).count(), 1);
     b.core.shutdown().await;
     rig.core.shutdown().await;
 }

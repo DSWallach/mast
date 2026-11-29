@@ -991,14 +991,15 @@ impl SessionsEngine {
         self.inner.registry.installed_for(harness)
     }
 
-    /// The reasoning levels a registered harness offers, or `None` when this
-    /// host does not list it. Catalog lookup only — never spawns.
+    /// The reasoning levels a harness offers when it is installed on this
+    /// host, or `None` when it is not listed or its CLI is not installed (a
+    /// launch could not run on it). Catalog lookup only — never spawns.
     pub(crate) fn reasoning_levels_of(&self, harness: HarnessId) -> Option<Vec<mast_proto::ReasoningLevel>> {
         self.inner
             .registry
             .descriptors()
             .into_iter()
-            .find(|d| d.id == harness)
+            .find(|d| d.id == harness && d.installed)
             .map(|d| d.reasoning_levels)
     }
 

@@ -596,6 +596,15 @@ impl WorkItemLaunchService {
             crate::quota_probes::LaunchQuota::Refuse(why) => {
                 Err(error(WorkOutlineErrorCode::LimitExceeded, why))
             }
+            // A review runs on the reviewer its dispatch recorded and chose for
+            // family independence; moving it would leave the record wrong and
+            // a retry's stored config on another harness. It waits instead.
+            crate::quota_probes::LaunchQuota::Reroute(_) if p.launch_role == Some(mast_proto::LaunchRole::Reviewer) => {
+                Err(error(
+                    WorkOutlineErrorCode::LimitExceeded,
+                    format!("The reviewer's harness {:?} is over its usage limit; the review starts when it has room.", config.harness),
+                ))
+            }
             crate::quota_probes::LaunchQuota::Reroute(harness) => {
                 tracing::info!(target: "usage", from = ?config.harness, to = ?harness, "quota failover");
                 ticket.rerouted = Some((config.harness, harness));
@@ -3386,6 +3395,19 @@ mod launch_quota_tests {
         let moved = launch.create_chat_for_work_item(&params("quota-reroute", HarnessId::ClaudeCode)).await.unwrap();
         assert_eq!(core.workspace.chat_config(&moved.chat_id).unwrap().harness, HarnessId::Codex);
         assert!(moved.detail.as_deref().is_some_and(|detail| detail.contains("balanced failover")), "{:?}", moved.detail);
+
+        // A review never moves off the reviewer its dispatch recorded: it is
+        // refused, nothing is made, and it starts on that harness later.
+        let mut review = params("quota-review", HarnessId::Codex);
+        review.launch_role = Some(mast_proto::LaunchRole::Reviewer);
+        review.config.as_mut().unwrap().model = Some("gpt-6.2-sol".into());
+        script(vec![(LaunchQuota::Reroute(HarnessId::ClaudeCode), None), (LaunchQuota::Proceed, Some(4))]);
+        let held = launch.create_chat_for_work_item(&review).await.unwrap_err();
+        assert_eq!(held.code, WorkOutlineErrorCode::LimitExceeded);
+        assert!(core.workspace.chat(&derive_id("quota-review", roles::CHAT)).unwrap().is_none());
+        let started = launch.create_chat_for_work_item(&review).await.unwrap();
+        let config = core.workspace.chat_config(&started.chat_id).unwrap();
+        assert_eq!((config.harness, config.model.as_deref()), (HarnessId::Codex, Some("gpt-6.2-sol")));
 
         // A launch that fails after the broker said yes gives its share back;
         // the retry under the same operation id replays without a new admission.

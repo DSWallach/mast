@@ -424,10 +424,17 @@ impl ReviewDispatcher {
             match replay {
                 Some(replay) => replay,
                 None => {
+                    let earlier = records.get(&operation_id);
+                    // A rebuilt launch keeps the reviewer an earlier attempt
+                    // chose, so its record and its launch inputs never change
+                    // between attempts; only the Manager and blockers are new.
+                    let (reviewer, reviewer_launch_config) = match earlier.and_then(|record| record.launch.as_ref()) {
+                        Some(earlier_launch) => (earlier.and_then(|record| record.reviewer.clone()), earlier_launch.config.clone()),
+                        None => (reviewer.clone(), reviewer_launch_config.clone()),
+                    };
                     let launch = blocked.is_none().then(|| {
                         review_launch(&item, &completion, &manager, &operation_id, reviewer_launch_config.clone())
                     });
-                    let earlier = records.get(&operation_id);
                     // Launch blockers can change on a replay. The operation's
                     // implementing chat and evidence still belong to its first report.
                     let record = DispatchRecord {
@@ -449,9 +456,7 @@ impl ReviewDispatcher {
                             |record| record.evidence.clone(),
                         ),
                         launch: launch.clone(),
-                        reviewer: earlier
-                            .and_then(|record| record.reviewer.clone())
-                            .or_else(|| reviewer.clone()),
+                        reviewer: reviewer.or_else(|| earlier.and_then(|record| record.reviewer.clone())),
                         state: match blocked {
                             Some((reason, owner)) => DispatchState::Blocked { reason, owner },
                             None => DispatchState::Claimed,

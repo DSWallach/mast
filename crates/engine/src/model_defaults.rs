@@ -34,17 +34,48 @@ pub(crate) fn orchestrator_successor_role(holds_standing_role: bool) -> Option<L
 }
 
 /// Whether `source` holds a standing role, for [`orchestrator_successor_role`].
-/// A retry after the hand-off moved the role (a peer Lead's registration
-/// moves to its successor) asks the successor of `operation_id` too, so the
-/// retry names the role its first attempt did and hashes the same.
+/// A retry runs after the hand-off moved the role, and maybe after the
+/// successor handed off again (a peer Lead's registration moves along each
+/// time), so the chain from `source` through each `handOffFrom` successor,
+/// and the successor `operation_id` derives, are all asked: the retry then
+/// names the role its first attempt did and its inputs hash the same.
 pub(crate) fn holds_standing_role(
     workspace: &crate::workspace_host::WorkspaceHost,
     source: &mast_proto::Chat,
     operation_id: &str,
 ) -> bool {
     let holds = |chat: &str| workspace.standing_role_of_chat(chat).is_some() || workspace.peer_lead_item(chat).is_some();
-    let successor = mast_proto::work_outline::derive_id(operation_id, mast_proto::work_outline::roles::CHAT);
-    source.is_standing_role_predecessor() || holds(&source.id) || holds(&successor)
+    if source.is_standing_role_predecessor() || holds(&source.id) {
+        return true;
+    }
+    let derived = mast_proto::work_outline::derive_id(operation_id, mast_proto::work_outline::roles::CHAT);
+    if holds(&derived) {
+        return true;
+    }
+    let chats: Vec<(String, Option<String>)> = workspace
+        .read_chats()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|chat| (chat.id, chat.hand_off_from))
+        .collect();
+    successor_chain(&chats, &source.id).iter().chain(successor_chain(&chats, &derived).iter()).any(|chat| holds(chat))
+}
+
+/// The chats that continued `from`, in order, following each chat's
+/// `handOffFrom` (given as `(id, hand_off_from)` pairs).
+fn successor_chain(chats: &[(String, Option<String>)], from: &str) -> Vec<String> {
+    let mut chain = Vec::new();
+    let mut current = from.to_owned();
+    // Bounded: a bad row can't loop the walk.
+    for _ in 0..64 {
+        let Some((next, _)) = chats.iter().find(|(_, from)| from.as_deref() == Some(current.as_str())) else { break };
+        if chain.contains(next) {
+            break;
+        }
+        chain.push(next.clone());
+        current = next.clone();
+    }
+    chain
 }
 
 /// The layers of `role` for `item_id`, nearest first. A reviewer with no
@@ -572,6 +603,16 @@ mod tests {
         assert_eq!(fill(&coordinator).as_deref(), Some("claude-haiku-5-5"));
         coordinator.parent_chat_id = None;
         assert_eq!(fill(&coordinator).as_deref(), Some("claude-opus-5-5"), "without a parent it never launched as a worker");
+    }
+
+    #[test]
+    fn the_successor_chain_follows_each_hand_off_and_stops_on_a_loop() {
+        let chat = |id: &str, from: Option<&str>| (id.to_owned(), from.map(str::to_owned));
+        let chats = vec![chat("a", None), chat("b", Some("a")), chat("c", Some("b"))];
+        assert_eq!(successor_chain(&chats, "a"), vec!["b".to_owned(), "c".to_owned()]);
+        assert!(successor_chain(&chats, "c").is_empty());
+        let looped = vec![chat("x", Some("y")), chat("y", Some("x"))];
+        assert_eq!(successor_chain(&looped, "x").len(), 2);
     }
 
     #[test]
