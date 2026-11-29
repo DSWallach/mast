@@ -214,7 +214,7 @@ impl DriverEngine {
                 .await;
             });
             executor.drain_session(engine);
-            executor.quiesce();
+            executor.quiesce_store(engine.core());
             self.client.finish_transport_shutdown();
             let Life::Running { executor, engine } = std::mem::replace(&mut *life, Life::Stopped)
             else {

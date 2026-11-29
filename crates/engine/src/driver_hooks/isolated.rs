@@ -66,9 +66,20 @@ impl DriverRuntime {
         });
     }
 
+    /// Join the generation's runtime and its dedicated ledger writer while
+    /// the original store lock is held.
+    pub fn quiesce_store(&mut self, core: &EngineCore) {
+        self.quiesce();
+        // The runtime's producers are gone. Drain already accepted ledger
+        // jobs even if the store and sessions retain clones of the writer.
+        if let Some(usage) = core.sessions.token_usage() {
+            usage.join_driver_writer();
+        }
+    }
+
     /// Drop the executor without a timeout. This also joins any blocking work
     /// that outlived its async caller, while the same store lock is still held.
-    pub fn quiesce(&mut self) {
+    fn quiesce(&mut self) {
         if let Some(runtime) = self.runtime.take() {
             if Handle::try_current().is_ok() {
                 // DriverRuntime is owned by the caller, never by a task running

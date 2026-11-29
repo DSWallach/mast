@@ -244,7 +244,7 @@ pub(crate) fn with_temporary_core<T>(
     let core = executor.block_on(async { open_locked_core(data, lock) })?;
     let result = executor.block_on(work(&core));
     executor.drain(&core);
-    executor.quiesce();
+    executor.quiesce_store(&core);
     let value = result?;
     executor.persist(&core).map_err(|error| error.to_string())?;
     Ok(value)
