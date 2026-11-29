@@ -417,6 +417,27 @@ fn a_role_model_default_is_user_only_and_validated() {
         "unknown harness"
     );
     assert!(snap(&doc).space_settings.role_model_defaults.is_empty(), "a refused write changes nothing");
+
+    // The assistant's default is the Space root's alone; item and unlisted
+    // windows are held to the offered sizes.
+    let item = plain_item(&mut doc, "item-v", "Item", None);
+    let on_item = |doc: &mut RegistryDoc, role, patch: Box<dyn FnOnce(&mut mast_proto::work_outline::SetRoleModelDefaultParams)>| {
+        role_default(doc, user, Some(&item), role, patch, "bad-item").unwrap_err().code
+    };
+    assert_eq!(
+        on_item(&mut doc, LaunchRole::Assistant, Box::new(|p| p.model = Some(claude("m")))),
+        WorkOutlineErrorCode::Invalid
+    );
+    assert_eq!(
+        on_item(&mut doc, LaunchRole::Reviewer, Box::new(|p| p.context_window = Some(FieldSetting::Value(333_000)))),
+        WorkOutlineErrorCode::Invalid
+    );
+    role_default(&mut doc, user, None, LaunchRole::Assistant, |p| p.model = Some(claude("m")), "assistant-root").unwrap();
+    role_default(&mut doc, user, Some(&item), LaunchRole::Reviewer, |p| p.context_window = Some(FieldSetting::Value(128_000)), "item-win").unwrap();
+    assert_eq!(
+        snap(&doc).item(&item).unwrap().model_defaults.get(LaunchRole::Reviewer).unwrap().context_window,
+        FieldSetting::Value(128_000)
+    );
 }
 
 #[test]
@@ -453,14 +474,15 @@ fn space_role_defaults_mirror_the_legacy_fields_both_ways() {
     }));
     assert_eq!(refused.unwrap_err().code, WorkOutlineErrorCode::Unauthorized);
 
-    // The worker window: a listed size lives in the legacy field, any other in the new one.
+    // The worker window: an offered size lives in the legacy field, any other
+    // size is refused, and `auto` lives in the new one.
     role_default(&mut doc, user, None, LaunchRole::Worker, |p| p.context_window = Some(FieldSetting::Value(128_000)), "win-1").unwrap();
     assert_eq!(settings(&doc).worker_context_window, Some(128_000));
-    role_default(&mut doc, user, None, LaunchRole::Worker, |p| p.context_window = Some(FieldSetting::Value(333_000)), "win-2").unwrap();
-    assert_eq!(
-        settings(&doc).role_model_defaults.get(LaunchRole::Worker).unwrap().context_window,
-        FieldSetting::Value(333_000)
-    );
+    let unlisted = role_default(&mut doc, user, None, LaunchRole::Worker, |p| p.context_window = Some(FieldSetting::Value(333_000)), "win-x");
+    assert_eq!(unlisted.unwrap_err().code, WorkOutlineErrorCode::Invalid);
+    assert_eq!(settings(&doc).worker_context_window, Some(128_000), "a refused size changes nothing");
+    role_default(&mut doc, user, None, LaunchRole::Worker, |p| p.context_window = Some(FieldSetting::Auto), "win-2").unwrap();
+    assert_eq!(settings(&doc).role_model_defaults.get(LaunchRole::Worker).unwrap().context_window, FieldSetting::Auto);
     apply(&mut doc, WorkOutlineMutation::SetWorkerContextWindow(SetWorkerContextWindowParams {
         space_id: SPACE.into(), tokens: Some(64_000), operation_id: "legacy-win".into(),
     })).unwrap();

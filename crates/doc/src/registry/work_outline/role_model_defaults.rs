@@ -31,8 +31,6 @@ const FIELD_PREFIX: &str = "modelDefault:";
 const OPS_FIELD: &str = "modelDefaultOps";
 const KEEP_OPS: usize = 16;
 const MAX_DISMISSED_LEN: usize = 200;
-/// Far above any real window; keeps a typo from becoming a launch option.
-const MAX_CONTEXT_WINDOW: u64 = 100_000_000;
 
 fn field_name(role: LaunchRole) -> String {
     format!("{FIELD_PREFIX}{}", role.as_str())
@@ -87,10 +85,13 @@ fn check_params(p: &SetRoleModelDefaultParams) -> Outcome<()> {
         serde_json::from_value::<HarnessId>(Value::String(model.harness.clone()))
             .map_err(|_| invalid(format!("Unknown harness {:?}", model.harness)))?;
     }
+    if p.role == LaunchRole::Assistant && p.work_item_id.is_some() {
+        return Err(invalid("The assistant's default is set on the Space root only"));
+    }
     if let Some(FieldSetting::Value(tokens)) = &p.context_window
-        && (*tokens == 0 || *tokens > MAX_CONTEXT_WINDOW)
+        && !WORKER_CONTEXT_WINDOW_SIZES.contains(tokens)
     {
-        return Err(invalid("A context window must be a positive number of tokens"));
+        return Err(invalid("A context window must be one of the offered sizes"));
     }
     if let FieldPatch::Set(fingerprint) = &p.dismissed
         && (fingerprint.chars().count() > MAX_DISMISSED_LEN || fingerprint.chars().any(char::is_control))

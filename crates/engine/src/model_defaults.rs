@@ -34,21 +34,31 @@ pub(crate) fn orchestrator_successor_role(holds_standing_role: bool) -> Option<L
 }
 
 /// Whether `source` holds a standing role, for [`orchestrator_successor_role`].
-pub(crate) fn holds_standing_role(workspace: &crate::workspace_host::WorkspaceHost, source: &mast_proto::Chat) -> bool {
-    source.is_standing_role_predecessor()
-        || workspace.standing_role_of_chat(&source.id).is_some()
-        || workspace.peer_lead_item(&source.id).is_some()
+/// A retry after the hand-off moved the role (a peer Lead's registration
+/// moves to its successor) asks the successor of `operation_id` too, so the
+/// retry names the role its first attempt did and hashes the same.
+pub(crate) fn holds_standing_role(
+    workspace: &crate::workspace_host::WorkspaceHost,
+    source: &mast_proto::Chat,
+    operation_id: &str,
+) -> bool {
+    let holds = |chat: &str| workspace.standing_role_of_chat(chat).is_some() || workspace.peer_lead_item(chat).is_some();
+    let successor = mast_proto::work_outline::derive_id(operation_id, mast_proto::work_outline::roles::CHAT);
+    source.is_standing_role_predecessor() || holds(&source.id) || holds(&successor)
 }
 
 /// The layers of `role` for `item_id`, nearest first. A reviewer with no
-/// default of its own follows the worker's Space default.
+/// default of its own follows the worker's Space default, and so does a
+/// coordinator with a parent (`worker_fallback`), which launched as a worker
+/// before the coordinator role existed.
 pub(crate) fn role_layers(
     snapshot: &WorkOutlineSnapshot,
     item_id: &str,
     role: LaunchRole,
+    worker_fallback: bool,
 ) -> Vec<mast_proto::ModelLayer> {
     let mut layers = mast_proto::layers_for(snapshot, item_id, role);
-    if role == LaunchRole::Reviewer
+    if (role == LaunchRole::Reviewer || (role == LaunchRole::Coordinator && worker_fallback))
         && let Some(worker_space) = mast_proto::layers_for(snapshot, item_id, LaunchRole::Worker).pop()
     {
         layers.push(worker_space);
@@ -64,7 +74,7 @@ pub(crate) fn reviewer_default(
     snapshot: &WorkOutlineSnapshot,
     item_id: &str,
 ) -> Option<(HarnessId, Option<String>)> {
-    let resolved = resolve_layers(&role_layers(snapshot, item_id, LaunchRole::Reviewer), &ExplicitChoice::default());
+    let resolved = resolve_layers(&role_layers(snapshot, item_id, LaunchRole::Reviewer, false), &ExplicitChoice::default());
     let model = resolved.model.value?;
     harness_of(&model).map(|harness| (harness, model.model))
 }
@@ -109,9 +119,28 @@ pub(crate) fn with_role_defaults(
 ) -> (CreateChatForWorkItemParams, Vec<String>) {
     let mut p = p.clone();
     let mut notes = Vec::new();
+    let role = launch_role(&p);
+    // A launch that names no config runs on the harness its retry stored, else
+    // on the harness of its resolved role default when this host offers it,
+    // else on the host's default harness.
+    let unconfigured_harness = match (stored, role, snapshot) {
+        _ if p.config.is_some() => default_harness,
+        (Some(stored), _, _) => stored.harness,
+        (None, Some(role), Some(snapshot)) => resolve_layers(
+            &role_layers(snapshot, &p.work_item_id, role, p.parent_chat_id.is_some()),
+            &ExplicitChoice::default(),
+        )
+        .model
+        .value
+        .as_ref()
+        .and_then(harness_of)
+        .filter(|harness| levels_of(*harness).is_some())
+        .unwrap_or(default_harness),
+        _ => default_harness,
+    };
     let mut config = p.config.take().unwrap_or_else(|| ChatConfig {
         approval_rules: false,
-        harness: default_harness,
+        harness: unconfigured_harness,
         model: None,
         reasoning: None,
         model_options: Default::default(),
@@ -120,7 +149,6 @@ pub(crate) fn with_role_defaults(
     });
     let model_requested = config.model.as_deref().is_some_and(|m| !m.trim().is_empty());
     let stored = stored.filter(|stored| stored.harness == config.harness);
-    let role = launch_role(&p);
 
     if let Some(stored) = stored {
         if !model_requested {
@@ -135,7 +163,7 @@ pub(crate) fn with_role_defaults(
             config.model_options.insert(CONTEXT_WINDOW_OPTION.into(), window.clone());
         }
     } else if let (Some(role), Some(snapshot)) = (role, snapshot) {
-        let layers = role_layers(snapshot, &p.work_item_id, role);
+        let layers = role_layers(snapshot, &p.work_item_id, role, p.parent_chat_id.is_some());
         let explicit = ExplicitChoice {
             model: model_requested.then(|| StandingRoleModel {
                 harness: harness_name(config.harness),
@@ -487,6 +515,63 @@ mod tests {
             Some(mast_proto::DEFAULT_WORKER_CLAUDE_MODEL),
             "a chat merely started with a parent stays a worker"
         );
+    }
+
+    #[test]
+    fn a_launch_without_a_config_runs_on_its_role_defaults_harness_when_the_host_offers_it() {
+        let codex_reviewer = role_setting(
+            LaunchRole::Reviewer,
+            RoleModelSetting {
+                model: FieldSetting::Value(StandingRoleModel { harness: "codex".into(), model: Some("gpt-6.2-sol".into()) }),
+                ..Default::default()
+            },
+        );
+        let mut reviewer = params(None);
+        reviewer.parent_chat_id = Some("manager".into());
+        reviewer.launch_role = Some(LaunchRole::Reviewer);
+        let (c, notes) = run(&reviewer, Some(codex_reviewer.clone()));
+        assert_eq!((c.harness, c.model.as_deref()), (HarnessId::Codex, Some("gpt-6.2-sol")));
+        assert!(notes.is_empty(), "{notes:?}");
+
+        // A harness this host lacks leaves the host default, with the note.
+        let antigravity = role_setting(
+            LaunchRole::Reviewer,
+            RoleModelSetting {
+                model: FieldSetting::Value(StandingRoleModel { harness: "antigravity".into(), model: Some("g".into()) }),
+                ..Default::default()
+            },
+        );
+        let (c, notes) = run(&reviewer, Some(antigravity));
+        assert_eq!(c.harness, HarnessId::ClaudeCode);
+        assert_eq!(notes.len(), 1);
+
+        // A retry reuses the stored harness, whatever the default says now.
+        let mut stored = config(HarnessId::Codex);
+        stored.model = Some("gpt-first".into());
+        let snapshot = snapshot(WorkOutlineSpaceSettings::default());
+        let (p, _) = with_role_defaults(&reviewer, HarnessId::ClaudeCode, "c", Some(&snapshot), Some(&stored), false, &levels);
+        let c = p.config.unwrap();
+        assert_eq!((c.harness, c.model.as_deref()), (HarnessId::Codex, Some("gpt-first")));
+
+        // An explicit config keeps its harness.
+        let mut explicit = reviewer.clone();
+        explicit.config = Some(config(HarnessId::ClaudeCode));
+        assert_eq!(run(&explicit, Some(codex_reviewer)).0.harness, HarnessId::ClaudeCode);
+    }
+
+    #[test]
+    fn a_coordinator_with_a_parent_keeps_the_worker_space_default() {
+        let settings = WorkOutlineSpaceSettings { worker_default_model: Some("claude-haiku-5-5".into()), ..Default::default() };
+        let mut coordinator = params(Some(config(HarnessId::ClaudeCode)));
+        coordinator.launch_role = Some(LaunchRole::Coordinator);
+        coordinator.parent_chat_id = Some("parent".into());
+        let snapshot = snapshot(settings);
+        let fill = |p: &CreateChatForWorkItemParams| {
+            with_role_defaults(p, HarnessId::ClaudeCode, "c", Some(&snapshot), None, true, &levels).0.config.unwrap().model
+        };
+        assert_eq!(fill(&coordinator).as_deref(), Some("claude-haiku-5-5"));
+        coordinator.parent_chat_id = None;
+        assert_eq!(fill(&coordinator).as_deref(), Some("claude-opus-5-5"), "without a parent it never launched as a worker");
     }
 
     #[test]

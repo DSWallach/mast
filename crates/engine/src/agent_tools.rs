@@ -4243,7 +4243,7 @@ impl AgentToolsService {
             return Err(AgentToolError::invalid("an archived chat cannot hand off orchestration"));
         }
         let launch_role = crate::model_defaults::orchestrator_successor_role(
-            crate::model_defaults::holds_standing_role(&self.workspace, &source_row),
+            crate::model_defaults::holds_standing_role(&self.workspace, &source_row, &operation_id),
         );
         let mut config = source_row.config;
         if selection.auto_approve == Some(true) {

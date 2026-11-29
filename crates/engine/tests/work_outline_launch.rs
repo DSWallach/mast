@@ -7229,6 +7229,27 @@ fn peer_lead_chats(b: &PeerB) -> Vec<String> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_retried_hand_off_of_a_peer_lead_names_the_same_role_and_replays_its_launch() {
+    let (rig, manager) = lead_rig().await;
+    let b = start_peer_b(&rig).await;
+    let slice = lead_item(&rig, "Slice", None, json!({ "ownedPaths": ["crates/a/**"] })).await;
+    let lead = peer_lead(&rig, &manager, "pl-ho", &slice).await.unwrap()["chatId"].as_str().unwrap().to_owned();
+    let client = mast_rpc::memory_client(b.core.rpc_service());
+    let request = json!({ "chatId": lead, "summary": "Continue the slice", "operationId": "peer-lead-ho", "archive": true });
+    let successor = derive_id("peer-lead-ho", roles::CHAT);
+    let first = client.call(methods::HAND_OFF_ORCHESTRATOR, request.clone()).await.unwrap();
+    assert_eq!(first["chatId"], successor.as_str());
+    // The retry runs after the Lead's registration moved: it must name the
+    // same launch role, or its inputs no longer hash the same.
+    let again = client.call(methods::HAND_OFF_ORCHESTRATOR, request).await.expect("the retry replays the first launch");
+    assert_eq!(again["chatId"], successor.as_str());
+    let successors = b.core.workspace.read_chats().unwrap().into_iter().filter(|chat| chat.id == successor).count();
+    assert_eq!(successors, 1);
+    b.core.shutdown().await;
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_peer_lead_is_admitted_by_the_managers_engine_and_a_bare_create_chat_cannot_start_one() {
     let (rig, manager) = lead_rig().await;
     let b = start_peer_b(&rig).await;
