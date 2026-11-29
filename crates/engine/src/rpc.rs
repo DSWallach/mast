@@ -882,7 +882,15 @@ impl EngineRpc {
 
     /// `swap_worker`: authorize, then save the worker's worktree and continue
     /// it in a successor. See [`crate::credit_fallback::CreditFallback::request_swap`].
-    async fn swap_worker(
+    /// See the stack rule on `handle` for why this constructs the future here.
+    fn swap_worker(
+        &self,
+        params: mast_proto::agent_tools::AgentToolCallParams,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<serde_json::Value, RpcError>> + Send + '_>> {
+        Box::pin(self.swap_worker_inner(params))
+    }
+
+    async fn swap_worker_inner(
         &self,
         params: mast_proto::agent_tools::AgentToolCallParams,
     ) -> Result<serde_json::Value, RpcError> {
@@ -3988,8 +3996,7 @@ impl RpcService for EngineRpc {
                             Err(e) => Err(RpcError::Failed(e.to_string())),
                         }
                     } else if p.tool == mast_proto::agent_tools::tools::SWAP_WORKER {
-                        // Boxed: this future stays out of `handle`'s own stack frame.
-                        Box::pin(self.swap_worker(p)).await
+                        self.swap_worker(p).await
                     } else if p.tool == mast_proto::agent_tools::tools::HAND_OFF_ORCHESTRATOR {
                         match tokio::task::spawn_blocking(move || {
                             service.prepare_orchestrator_successor(&p)
