@@ -14,12 +14,7 @@ Update this file in every push to `work/v030-model-stats`. See the
   land-plan resolver, tick driver and verdict caller. The coordinator has
   the proposed durable replay and `mast stats` upgrade acceptance case
   for reviewer agreement.
-- Rev 7 A1 derivatives are in the private desktop release stash at
-  `macbook-takeover-20261129/token-spend-versioned-v1/{laptop,desktop}`.
-  Both checksums pass. The laptop derivative preserves 4,039 measurements
-  across 3,244 turns. Eleven turns have unknown build. The desktop
-  derivative preserves 765 measurements across 480 turns, all from
-  0.2.82. Both sources report unknown revision throughout.
+- See the private release handoff for the Rev 7 A1 export location and checksums.
 - The coordinator agreed the first release covers milestones (a) and (b)
   plus read-only `mast stats --format json`. The schema upgrade retains old
   outcomes and task runs. The merge queue commits terminal observations and
