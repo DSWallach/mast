@@ -731,6 +731,15 @@ fn command_payload_message_id(payload: &SessionCommandPayload) -> Option<&str> {
     }
 }
 
+/// The id of the transcript entry a Run, Steer or AutoMessage command writes
+/// for its own note.
+fn note_message_id(entry: &SessionCommandEntry) -> Option<&str> {
+    command_payload_message_id(&entry.payload).or(match &entry.payload {
+        SessionCommandPayload::AutoMessage { message_id, .. } => Some(message_id.as_str()),
+        _ => None,
+    })
+}
+
 /// What [`DocHost::forward_queue_to_successor`] decided about a chat's queue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum QueueForward {
@@ -5270,7 +5279,7 @@ impl DocHost {
         // Accepted: the released rows land now, each as its own message, and
         // only then are their claims cleared. A crash in between leaves claims
         // with no transcript entry, which recovery restores behind review.
-        self.write_folded_rows(handle, &fold);
+        self.write_folded_rows(handle, &fold, Some(&item.id));
         for row in &fold {
             if let Err(error) = handle.doc.clear_delivery_claim(&row.id) {
                 tracing::warn!(chat = %handle.chat_id, row = %row.id, %error, "released claim not cleared");
@@ -6903,7 +6912,7 @@ impl DocHost {
                 let delivered = self
                     .execute_run_folded(sessions, handle, entry, request.clone(), message_id, None, None, &folded)
                     .await;
-                self.settle_folded_rows(handle, folded, &delivered);
+                self.settle_folded_rows(handle, folded, &delivered, entry);
                 delivered
             }
             SessionCommandPayload::RetryProviderTurn {
@@ -6950,7 +6959,7 @@ impl DocHost {
                         &folded,
                     )
                     .await;
-                self.settle_folded_rows(handle, folded, &delivered);
+                self.settle_folded_rows(handle, folded, &delivered, entry);
                 delivered
             }
             SessionCommandPayload::Steer { prompt, message_id } => {
@@ -6966,7 +6975,7 @@ impl DocHost {
                         &folded,
                     )
                     .await;
-                self.settle_folded_rows(handle, folded, &delivered);
+                self.settle_folded_rows(handle, folded, &delivered, entry);
                 delivered
             }
             SessionCommandPayload::AutoMessage { request, message_id, instructions } => {
@@ -6974,7 +6983,7 @@ impl DocHost {
                 let delivered = self
                     .deliver_auto_message(sessions, handle, entry, request, message_id, instructions.as_ref(), &folded)
                     .await;
-                self.settle_folded_rows(handle, folded, &delivered);
+                self.settle_folded_rows(handle, folded, &delivered, entry);
                 delivered
             }
             SessionCommandPayload::Interrupt {} => {
@@ -7721,12 +7730,8 @@ impl DocHost {
             SessionCommandPayload::RunWithInstructions { instructions, .. } => Some(instructions.revision_id.as_str()),
             _ => None,
         };
-        let message_id = command_payload_message_id(&entry.payload).or(match &entry.payload {
-            SessionCommandPayload::AutoMessage { message_id, .. } => Some(message_id.as_str()),
-            _ => None,
-        });
         self.claim_release_rows(
-            handle, entry.source_chat_id.as_deref(), revision, message_id, entry_prompt(&entry.payload), false,
+            handle, entry.source_chat_id.as_deref(), revision, note_message_id(entry), entry_prompt(&entry.payload), false,
         )
     }
 
@@ -7775,14 +7780,29 @@ impl DocHost {
         }
     }
 
-    /// Land each folded row in the transcript as its own user message, under
-    /// its row id, so recovery sees it as delivered.
-    fn write_folded_rows(&self, handle: &Arc<ChatDocHandle>, fold: &[QueuedMessage]) {
-        for row in fold {
-            let text = self.resolve_prompt_attachments(&row.text);
-            if let Err(error) = handle.write_user_message(&row.id, &text, row.issued_at.min(now_ms())) {
-                tracing::warn!(chat = %handle.chat_id, row = %row.id, %error, "folded row write failed");
-            }
+    /// Land the folded rows in the transcript as their own user messages,
+    /// under their row ids so recovery sees them as delivered, immediately
+    /// before the note's entry (`anchor`) in one commit: the transcript reads
+    /// held rows, then the note, even when the note was written first and the
+    /// turn has streamed output since.
+    fn write_folded_rows(&self, handle: &Arc<ChatDocHandle>, fold: &[QueuedMessage], anchor: Option<&str>) {
+        if fold.is_empty() {
+            return;
+        }
+        let entries: Vec<SessionMessageEntry> = fold
+            .iter()
+            .map(|row| SessionMessageEntry {
+                id: row.id.clone(),
+                role: MessageRole::User,
+                parts: vec![MessagePart::Text { id: "t0".into(), text: self.resolve_prompt_attachments(&row.text) }],
+                created_at: row.issued_at.min(now_ms()),
+                device_id: handle.device_id.clone(),
+                status: Some(MessageStatus::Complete),
+                continuation_of: None,
+            })
+            .collect();
+        if let Err(error) = handle.doc.insert_messages_before(anchor.unwrap_or_default(), &entries) {
+            tracing::warn!(chat = %handle.chat_id, %error, "folded rows write failed");
         }
     }
 
@@ -7817,6 +7837,7 @@ impl DocHost {
         handle: &Arc<ChatDocHandle>,
         folded: Vec<QueuedMessage>,
         delivered: &Result<(SessionCommandStatus, Option<String>), EngineError>,
+        entry: &SessionCommandEntry,
     ) {
         if folded.is_empty() {
             return;
@@ -7827,7 +7848,7 @@ impl DocHost {
         if accepted {
             // Written only now that the provider took the delivery, then the
             // claims go; a crash between the two is recovered behind review.
-            self.write_folded_rows(handle, &folded);
+            self.write_folded_rows(handle, &folded, note_message_id(entry));
             for row in &folded {
                 if let Err(error) = handle.doc.clear_delivery_claim(&row.id) {
                     tracing::warn!(chat = %handle.chat_id, row = %row.id, %error, "folded claim not cleared");

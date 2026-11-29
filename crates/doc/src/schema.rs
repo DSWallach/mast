@@ -382,6 +382,41 @@ impl SessionDoc {
         Ok(())
     }
 
+    /// Insert complete entries immediately before the entry with id `anchor`,
+    /// in the given order and in one commit, so a delivery's earlier messages
+    /// read ahead of the message that carried them even when that message was
+    /// written first and the turn has already streamed output after it. An
+    /// entry whose id is already present is skipped. With no such anchor the
+    /// entries are appended.
+    pub fn insert_messages_before(&self, anchor: &str, entries: &[SessionMessageEntry]) -> Result<(), DocError> {
+        let messages = self.doc.get_list("messages");
+        let id_at = |index: usize| match messages.get(index) {
+            Some(loro::ValueOrContainer::Container(loro::Container::Map(map))) => match map.get("id") {
+                Some(loro::ValueOrContainer::Value(LoroValue::String(id))) => Some(id.to_string()),
+                _ => None,
+            },
+            _ => None,
+        };
+        let present: std::collections::HashSet<String> = (0..messages.len()).filter_map(id_at).collect();
+        let mut at = (0..messages.len()).find(|index| id_at(*index).as_deref() == Some(anchor));
+        for entry in entries.iter().filter(|entry| !present.contains(&entry.id)) {
+            let map = match at {
+                Some(index) => {
+                    at = Some(index + 1);
+                    messages.insert_container(index, LoroMap::new())?
+                }
+                None => messages.push_container(LoroMap::new())?,
+            };
+            write_entry_scalar_fields(&map, entry)?;
+            let parts = map.insert_container("parts", LoroList::new())?;
+            for part in &entry.parts {
+                push_part(&parts, part)?;
+            }
+        }
+        self.doc.commit();
+        Ok(())
+    }
+
     /// Patch the admitted canonical user entry during a queue mutation.
     /// The queue caller commits the two changes together.
     pub(crate) fn reconcile_recovered_user_entry(

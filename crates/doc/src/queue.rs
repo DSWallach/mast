@@ -1274,6 +1274,33 @@ mod tests {
         SessionDoc::init("chat-1").unwrap()
     }
 
+    fn message(id: &str, role: crate::schema::MessageRole) -> crate::schema::SessionMessageEntry {
+        crate::schema::SessionMessageEntry {
+            id: id.into(),
+            role,
+            parts: vec![crate::parts::MessagePart::Text { id: "t0".into(), text: id.into() }],
+            created_at: 1,
+            device_id: "device-a".into(),
+            status: Some(crate::parts::MessageStatus::Complete),
+            continuation_of: None,
+        }
+    }
+
+    #[test]
+    fn messages_insert_before_the_anchor_in_order_skip_duplicates_and_append_without_one() {
+        use crate::schema::MessageRole::{Assistant, User};
+        let doc = doc();
+        for entry in [message("note", User), message("streamed", Assistant)] {
+            doc.push_message(&entry).unwrap();
+        }
+        let ids = |doc: &SessionDoc| doc.read_entries().unwrap().into_iter().map(|e| e.id).collect::<Vec<_>>();
+        doc.insert_messages_before("note", &[message("held", User), message("typed", User), message("note", User)])
+            .unwrap();
+        assert_eq!(ids(&doc), ["held", "typed", "note", "streamed"]);
+        doc.insert_messages_before("missing", &[message("late", User)]).unwrap();
+        assert_eq!(ids(&doc), ["held", "typed", "note", "streamed", "late"]);
+    }
+
     #[test]
     fn a_release_mark_survives_a_take_a_restore_and_a_reload_and_a_row_without_one_has_none() {
         let doc = doc();

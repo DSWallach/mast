@@ -189,12 +189,11 @@ fn user_messages(core: &EngineCore) -> Vec<String> {
         .ok()
         .and_then(|h| h.doc().read_entries().ok())
         .unwrap_or_default();
-    // Released rows are written once their delivery is accepted, each with the
-    // time it was queued, so the transcript reads in send order, not write order.
-    let mut users: Vec<&SessionMessageEntry> = entries.iter().filter(|e| e.role == MessageRole::User).collect();
-    users.sort_by_key(|e| e.created_at);
-    users
-        .into_iter()
+    // Raw document order, never sorted: released rows are inserted ahead of
+    // their note, and this is the order the UI and `read_chat` show.
+    entries
+        .iter()
+        .filter(|e| e.role == MessageRole::User)
         .map(|e| {
             e.parts
                 .iter()
@@ -208,8 +207,9 @@ fn user_messages(core: &EngineCore) -> Vec<String> {
         .collect()
 }
 
-/// The transcript's user messages, in send order, once every released row has landed. A
-/// released row is written after its delivery is accepted, a moment after the note itself.
+/// The transcript's user messages in raw document order, once every released row has landed. A
+/// released row is written after its delivery is accepted, a moment after the note itself, and
+/// is inserted ahead of the note.
 async fn expect_user_messages<S: Into<String>>(core: &EngineCore, expected: impl IntoIterator<Item = S>) {
     let expected: Vec<String> = expected.into_iter().map(Into::into).collect();
     for _ in 0..200 {
@@ -2817,6 +2817,30 @@ async fn a_user_steer_releases_held_rows_into_the_running_turn() {
     wait_for(|| user_message_id(&core, "warm steer").is_some(), "the steer").await;
     expect_user_messages(&core, ["opening", "held one", "warm steer"]).await;
     assert_eq!(queue_texts(&core), vec!["other"], "other rows stay single deliveries");
+    let _ = harness.finish.send(());
+    core.shutdown().await;
+}
+
+/// The raw transcript order, standing in for the UI check: a held relay row, the sender's own
+/// queued row and the note read in that order, each under its own id, with the relay still a
+/// relay, and nothing is sorted by time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn released_rows_sit_ahead_of_their_note_in_raw_transcript_order() {
+    let (core, harness, prompts) = setup(SteeringMode::StepBoundary).await;
+    core.doc_host.queue_message(CHAT, "opening", Vec::new()).unwrap();
+    wait_for(|| prompts.lock().unwrap().len() == 1, "opening turn").await;
+    let relay = format!("{} mgr (Manager)]\nkeep tests small", mast_proto::RELAYED_MESSAGE_PREFIX);
+    hold(&core, "h1", &relay).await.unwrap();
+    core.doc_host.queue_user_message(CHAT, Some("n1"), "sender note", Vec::new(), true, Some("mgr".into())).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(3)).await;
+    send_steer(&core, "steer-raw", "now", Some("mgr"));
+    wait_for(|| user_message_id(&core, "now").is_some(), "the steer").await;
+    expect_user_messages(&core, ["opening".to_owned(), relay.clone(), "sender note".to_owned(), "now".to_owned()]).await;
+    let entries = core.doc_host.open(CHAT).unwrap().doc().read_entries().unwrap();
+    let ids: Vec<&str> = entries.iter().filter(|e| e.role == MessageRole::User).map(|e| e.id.as_str()).collect();
+    assert_eq!(&ids[1..3], ["h1", "n1"]);
+    assert!(mast_proto::is_relayed_or_system_message(&user_messages(&core)[1]));
+    assert!(!mast_proto::is_relayed_or_system_message(&user_messages(&core)[3]));
     let _ = harness.finish.send(());
     core.shutdown().await;
 }
