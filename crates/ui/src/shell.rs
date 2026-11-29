@@ -780,8 +780,10 @@ pub struct Shell {
     unobserved_local_handoff_pins: std::collections::HashSet<String>,
     sidebar_pin_write_generation: u64,
     sidebar_pin_write_notice: Option<SharedString>,
-    #[cfg(feature = "snapshot")]
+    #[cfg(feature = "ui-driver")]
     sidebar_pin_restart_error: Option<SharedString>,
+    #[cfg(feature = "ui-driver")]
+    sidebar_pin_restart_frozen: bool,
     /// `settings.last_space_id` applied once after the first spaces frame.
     space_boot_applied: bool,
     /// Last seen session status per chat — the chime trigger compares against
@@ -1360,8 +1362,10 @@ impl Shell {
             unobserved_local_handoff_pins: std::collections::HashSet::new(),
             sidebar_pin_write_generation: 0,
             sidebar_pin_write_notice: None,
-            #[cfg(feature = "snapshot")]
+            #[cfg(feature = "ui-driver")]
             sidebar_pin_restart_error: None,
+            #[cfg(feature = "ui-driver")]
+            sidebar_pin_restart_frozen: false,
             space_boot_applied: false,
             sound_prev: std::collections::HashMap::new(),
             user_action_notifier: Default::default(),

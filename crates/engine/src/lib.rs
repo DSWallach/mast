@@ -313,7 +313,6 @@ pub struct EngineCore {
     token_usage_retention: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// Exclusive data-dir lock — held for the engine's lifetime (single-instance).
     _instance_lock: InstanceLock,
-    shutdown_drained: tokio::sync::Mutex<bool>,
 }
 
 impl EngineCore {
@@ -1027,7 +1026,6 @@ impl EngineCore {
             merge_queue,
             build_queue_task: std::sync::Mutex::new(build_queue_task),
             _instance_lock: lock,
-            shutdown_drained: tokio::sync::Mutex::new(false),
         })
     }
 
@@ -1262,21 +1260,10 @@ impl EngineCore {
     /// kill live PTYs, stamp our workspace `lastSeenAt`, and flush every open doc
     /// snapshot.
     pub async fn shutdown(&self) {
-        if let Err(error) = self.shutdown_checked().await {
-            tracing::warn!(%error, "engine shutdown registry save failed");
-        }
-    }
-
-    /// Drain workers once and report the final registry save result. The caller
-    /// can retry persistence while this engine still owns the data directory.
-    pub async fn shutdown_checked(&self) -> Result<(), EngineError> {
-        let mut drained = self.shutdown_drained.lock().await;
-        if !*drained {
-            self.workspace.close_sidebar_pin_writes();
-            self.drain_workers().await;
-            *drained = true;
-        }
-        self.workspace.shutdown().await
+        self.drain_workers().await;
+        self.workspace.shutdown();
+        // Break the sessions ⇄ doc-host retain cycle after shutdown.
+        self.sessions.clear_doc_host();
     }
 
     async fn drain_workers(&self) {
@@ -1345,9 +1332,6 @@ impl EngineCore {
         self.doc_host.shutdown_workers().await;
         self.doc_host.flush_all();
         self.orchestrator_wakes.flush_receipts().await;
-        // Break the sessions ⇄ doc-host retain cycle so the replaced graph can
-        // actually be freed once the last handle drops.
-        self.sessions.clear_doc_host();
     }
 }
 
@@ -1412,11 +1396,6 @@ impl EngineRuntime {
     pub async fn shutdown(&self) {
         self.disconnect_edge();
         self.core.shutdown().await;
-    }
-
-    pub async fn shutdown_checked(&self) -> Result<(), EngineError> {
-        self.disconnect_edge();
-        self.core.shutdown_checked().await
     }
 }
 

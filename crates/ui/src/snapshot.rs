@@ -378,22 +378,89 @@ pub fn world_boot_engine(shell: &Entity<crate::shell::Shell>, cx: &mut App) {
     crate::state::AppState::bootstrap(state, boot, cx);
 }
 
-/// Whether the fixture still has sidebar edits awaiting positive acknowledgements.
-pub fn world_pin_writes_pending(
-    shell: &Entity<crate::shell::Shell>,
-    cx: &App,
-) -> Result<bool, String> {
-    shell.read(cx).fixture_pin_writes_pending()
+/// Boot the scheduled-pins fixture without a daemon or a shared engine executor.
+#[cfg(feature = "ui-driver")]
+pub fn world_boot_restartable_engine(shell: &Entity<crate::shell::Shell>, cx: &mut App) {
+    let (state, boot) = shell.read(cx).fixture_boot_params();
+    crate::state::AppState::bootstrap_driver(state, boot, cx);
 }
 
-/// Drain the fixture engine and persist its registry before releasing ownership.
-pub fn world_engine_shutdown(
+/// Wait for the live sidebar preferences frame, even when its pins are empty.
+#[cfg(feature = "ui-driver")]
+pub fn world_sidebar_preferences_observed(shell: &Entity<crate::shell::Shell>, cx: &App) -> bool {
+    let (state, _) = shell.read(cx).fixture_boot_params();
+    state.read(cx).sidebar_preferences_observed
+}
+
+/// The isolated engine attached when a fixture restart began.
+#[cfg(feature = "ui-driver")]
+#[derive(Clone)]
+pub struct WorldRestart(crate::state::EngineHandle);
+
+/// Freeze new pin edits and capture the engine that must acknowledge the queue.
+#[cfg(feature = "ui-driver")]
+pub fn world_begin_restart(
+    shell: &Entity<crate::shell::Shell>,
+    cx: &mut App,
+) -> Result<WorldRestart, String> {
+    let restart = world_restart_owner(shell, cx)?;
+    shell.update(cx, |shell, _| shell.fixture_freeze_pin_writes(true));
+    Ok(restart)
+}
+
+#[cfg(feature = "ui-driver")]
+pub fn world_restart_owner(
     shell: &Entity<crate::shell::Shell>,
     cx: &App,
-) -> Result<impl std::future::Future<Output = Result<(), String>> + Send + use<>, String> {
+) -> Result<WorldRestart, String> {
     let (state, _) = shell.read(cx).fixture_boot_params();
-    let handle = state.read(cx).engine().cloned().ok_or("engine is not attached")?;
-    Ok(async move { handle.shutdown_for_restart().await })
+    let handle = state
+        .read(cx)
+        .engine()
+        .cloned()
+        .ok_or("engine is not attached")?;
+    if !handle.owns_driver_engine() {
+        return Err("the driver does not own an isolated engine".into());
+    }
+    Ok(WorldRestart(handle))
+}
+
+/// A rejected or timed-out UI drain leaves the current session available.
+#[cfg(feature = "ui-driver")]
+pub fn world_cancel_restart(shell: &Entity<crate::shell::Shell>, cx: &mut App) {
+    shell.update(cx, |shell, _| shell.fixture_freeze_pin_writes(false));
+}
+
+#[cfg(feature = "ui-driver")]
+impl WorldRestart {
+    pub fn same_engine(&self, other: &Self) -> bool {
+        self.0.same_driver_connection(&other.0)
+    }
+
+    pub fn rpc(&self) -> &mast_rpc::RpcClient {
+        self.0.client()
+    }
+
+    pub fn pin_writes_pending(
+        &self,
+        shell: &Entity<crate::shell::Shell>,
+        cx: &App,
+    ) -> Result<bool, String> {
+        let shell = shell.read(cx);
+        let (state, _) = shell.fixture_boot_params();
+        if !state
+            .read(cx)
+            .engine()
+            .is_some_and(|engine| self.0.same_driver_connection(engine))
+        {
+            return Err("engine attachment changed during restart".into());
+        }
+        shell.fixture_pin_writes_pending()
+    }
+
+    pub async fn shutdown(self) -> Result<(), String> {
+        self.0.shutdown_for_restart().await
+    }
 }
 
 /// Connection, chat count, selection and splash state of a [`world_shell`].

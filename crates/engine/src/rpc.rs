@@ -4744,10 +4744,16 @@ impl RpcService for EngineRpc {
             methods::MUTATE => {
                 let p: MutateParams = parse_params(params)?;
                 let sidebar_pins = matches!(&p, MutateParams::ChangeSidebarPin { .. });
+                #[cfg(feature = "ui-driver-hooks")]
+                if sidebar_pins
+                    && let Some(hooks) = crate::driver_hooks::pins_restart_hooks(&self.workspace.store_root())
+                {
+                    (hooks.before_pin_write)().await.map_err(RpcError::Failed)?;
+                }
                 self.mutate(p).await?;
                 if sidebar_pins {
                     #[cfg(feature = "ui-driver-hooks")]
-                    self.workspace.driver_hold_sidebar_pin_reply().await;
+                    self.workspace.driver_hold_sidebar_pin_reply().await.map_err(RpcError::Failed)?;
                     return RpcReply::value(&serde_json::json!({
                         "ok": true, "sidebarPreferences": self.workspace.sidebar_preferences_snapshot(),
                     }));

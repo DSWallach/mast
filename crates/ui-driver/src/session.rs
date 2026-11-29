@@ -51,6 +51,12 @@ pub struct Timing {
     pub notifies: Option<u64>,
 }
 
+#[cfg(test)]
+pub(crate) struct CancelShutdownWait {
+    pub cancel_first: tokio::sync::oneshot::Receiver<()>,
+    pub second_started: tokio::sync::oneshot::Sender<()>,
+}
+
 pub struct Session {
     // Field order matters: the shell handle must drop before the context, or
     // gpui reports it as a leaked handle.
@@ -60,10 +66,14 @@ pub struct Session {
     render: bool,
     frame: Frame,
     header: String,
-    // Keeps the tokio runtime alive for the engine.
+    // Drives the UI tasks and restart coordination.
     _runtime: Arc<tokio::runtime::Runtime>,
     #[cfg(test)]
     pub(crate) drain_pending: Option<tokio::sync::oneshot::Sender<()>>,
+    #[cfg(test)]
+    pub(crate) cancel_shutdown_wait: Option<CancelShutdownWait>,
+    #[cfg(test)]
+    pub(crate) pin_drain_timeout: Duration,
 }
 
 fn init_app(
@@ -140,8 +150,10 @@ impl Session {
         runtime: Arc<tokio::runtime::Runtime>,
         render: bool,
         flow: bool,
+        restartable: bool,
     ) -> Result<Self, String> {
-        let _guard = runtime.enter();
+        let handle = runtime.handle().clone();
+        let _guard = handle.enter();
         let native = gpui_platform::current_platform(true);
         let renderer: fn() -> Option<Box<dyn gpui::PlatformHeadlessRenderer>> = if render {
             gpui_platform::current_headless_renderer
@@ -154,7 +166,6 @@ impl Session {
             renderer,
         );
         cx.set_a11y_enabled(true);
-        let handle = runtime.handle().clone();
         cx.update(|cx| init_app(cx, data, &handle, flow));
         let dir = data.to_path_buf();
         let shell = std::rc::Rc::new(std::cell::RefCell::new(None));
@@ -179,46 +190,127 @@ impl Session {
             _runtime: runtime,
             #[cfg(test)]
             drain_pending: None,
+            #[cfg(test)]
+            cancel_shutdown_wait: None,
+            #[cfg(test)]
+            pin_drain_timeout: Duration::from_secs(20),
         };
         session.draw();
         session.draw();
         let shell = session.shell.clone();
-        session
-            .cx
-            .update(|cx| mast_ui::snapshot::world_boot_engine(&shell, cx));
-        session.wait_for_engine(Duration::from_secs(20))?;
+        session.cx.update(|cx| {
+            if restartable {
+                mast_ui::snapshot::world_boot_restartable_engine(&shell, cx);
+            } else {
+                mast_ui::snapshot::world_boot_engine(&shell, cx);
+            }
+        });
+        session.wait_for_engine(Duration::from_secs(20), restartable)?;
         Ok(session)
     }
 
     /// Keep the UI executor running as queued writes finish and the engine flushes.
     pub fn shutdown_engine(&mut self) -> Result<(), String> {
+        let restart = self
+            .cx
+            .update(|cx| mast_ui::snapshot::world_begin_restart(&self.shell, cx))?;
+        if let Err(error) = self.drain_pin_writes(&restart) {
+            self.cx
+                .update(|cx| mast_ui::snapshot::world_cancel_restart(&self.shell, cx));
+            return Err(error);
+        }
+        #[cfg(test)]
+        let cancel_wait = self.cancel_shutdown_wait.take();
+        let task = self._runtime.spawn(async move {
+            #[cfg(test)]
+            if let Some(cancel) = cancel_wait {
+                let first = tokio::spawn(restart.clone().shutdown());
+                cancel
+                    .cancel_first
+                    .await
+                    .map_err(|error| error.to_string())?;
+                first.abort();
+                if !first
+                    .await
+                    .expect_err("first shutdown waiter must cancel")
+                    .is_cancelled()
+                {
+                    return Err("first shutdown waiter did not cancel".into());
+                }
+                let mut second = std::pin::pin!(restart.shutdown());
+                let mut started = Some(cancel.second_started);
+                return std::future::poll_fn(|cx| {
+                    let result = std::future::Future::poll(second.as_mut(), cx);
+                    if let Some(started) = started.take() {
+                        let _ = started.send(());
+                    }
+                    result
+                })
+                .await;
+            }
+            restart.shutdown().await
+        });
+        while !task.is_finished() {
+            self.pump(Duration::from_millis(20));
+        }
+        self._runtime
+            .block_on(task)
+            .map_err(|error| error.to_string())?
+    }
+
+    fn drain_pin_writes(
+        &mut self,
+        restart: &mast_ui::snapshot::WorldRestart,
+    ) -> Result<(), String> {
+        #[cfg(test)]
+        let timeout = self.pin_drain_timeout;
+        #[cfg(not(test))]
+        let timeout = Duration::from_secs(20);
         let started = Instant::now();
-        while self.cx.update(|cx| mast_ui::snapshot::world_pin_writes_pending(&self.shell, cx))? {
+        while self
+            .cx
+            .update(|cx| restart.pin_writes_pending(&self.shell, cx))?
+        {
             #[cfg(test)]
             if let Some(pending) = self.drain_pending.take() {
                 let _ = pending.send(());
             }
-            if started.elapsed() >= Duration::from_secs(20) {
+            if started.elapsed() >= timeout {
                 return Err("timed out waiting for sidebar pin acknowledgements".into());
             }
             self.pump(Duration::from_millis(20));
+            if started.elapsed() >= timeout {
+                return Err("timed out waiting for sidebar pin acknowledgements".into());
+            }
         }
-        let shutdown = self.cx.update(|cx| mast_ui::snapshot::world_engine_shutdown(&self.shell, cx))?;
-        let task = self._runtime.spawn(shutdown);
-        while !task.is_finished() {
-            self.pump(Duration::from_millis(20));
-        }
-        self._runtime.block_on(task).map_err(|error| error.to_string())?
+        Ok(())
     }
 
-    fn engine_ready(&mut self) -> bool {
-        self.cx.update(|cx| self.shell.read(cx).fixture_engine_ready(cx))
+    #[cfg(test)]
+    pub(crate) fn restart_owner(&mut self) -> mast_ui::snapshot::WorldRestart {
+        self.cx
+            .update(|cx| mast_ui::snapshot::world_restart_owner(&self.shell, cx).unwrap())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pin_writes_pending(&mut self) -> Result<bool, String> {
+        let owner = self.restart_owner();
+        self.cx
+            .update(|cx| owner.pin_writes_pending(&self.shell, cx))
+    }
+
+    fn engine_ready(&mut self, restartable: bool) -> bool {
+        self.cx.update(|cx| {
+            self.shell.read(cx).fixture_engine_ready(cx)
+                && (!restartable
+                    || mast_ui::snapshot::world_sidebar_preferences_observed(&self.shell, cx))
+        })
     }
 
     /// Pump until the engine is attached and its first frames have settled.
-    fn wait_for_engine(&mut self, limit: Duration) -> Result<(), String> {
+    fn wait_for_engine(&mut self, limit: Duration, restartable: bool) -> Result<(), String> {
         let started = Instant::now();
-        while !self.engine_ready() {
+        while !self.engine_ready(restartable) {
             if started.elapsed() > limit {
                 let status = self.status();
                 return Err(format!("engine did not attach in time ({status})"));

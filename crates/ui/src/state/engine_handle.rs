@@ -1,3 +1,6 @@
+#[cfg(feature = "ui-driver")]
+mod isolated_driver;
+
 use super::*;
 
 // ---------------------------------------------------------------------------
@@ -40,7 +43,7 @@ trait EngineBackend: Send + Sync {
     fn client(&self) -> &RpcClient;
     fn mode(&self) -> EngineMode;
     /// Graceful teardown (drains runs / flushes docs for the in-process engine).
-    async fn shutdown(&self, retain_on_error: bool) -> anyhow::Result<()>;
+    async fn shutdown(&self);
 }
 
 /// Embedded engine: owns the [`EngineCore`] and an in-memory RPC loop.
@@ -62,7 +65,7 @@ impl EngineBackend for InProcessEngine {
     fn mode(&self) -> EngineMode {
         EngineMode::InProcess
     }
-    async fn shutdown(&self, retain_on_error: bool) -> anyhow::Result<()> {
+    async fn shutdown(&self) {
         self.boot_task.abort();
         // Stop accepting first: a viewport must not connect midway through the
         // drain and queue work against stores that are closing.
@@ -73,16 +76,10 @@ impl EngineBackend for InProcessEngine {
             // listener is closed before bootstrap reports an assembly failure.
             let _ = ipc.await;
         }
-        self.refresh_task.abort();
-        let mut runtime = self.runtime.lock().await;
-        let Some(engine) = runtime.as_ref() else {
-            return Ok(());
-        };
-        let result = engine.shutdown_checked().await;
-        if result.is_ok() || !retain_on_error {
-            *runtime = None;
+        if let Some(runtime) = self.runtime.lock().await.take() {
+            runtime.shutdown().await;
         }
-        result.map_err(Into::into)
+        self.refresh_task.abort();
     }
 }
 
@@ -174,12 +171,11 @@ impl EngineBackend for RemoteEngine {
             url: self.url.clone(),
         }
     }
-    async fn shutdown(&self, _retain_on_error: bool) -> anyhow::Result<()> {
+    async fn shutdown(&self) {
         // The daemon outlives this viewport; only stop our readiness probe.
         if let Some(task) = self.lifecycle_task.lock().await.take() {
             task.abort();
         }
-        Ok(())
     }
 }
 
@@ -189,9 +185,31 @@ pub struct EngineHandle {
     inner: Arc<dyn EngineBackend>,
     engine_info: EngineInfo,
     deferred_state: Option<tokio::sync::watch::Receiver<DeferredEngineState>>,
+    #[cfg(feature = "ui-driver")]
+    driver: Option<Arc<isolated_driver::DriverEngine>>,
 }
 
 impl EngineHandle {
+    #[cfg(feature = "ui-driver")]
+    pub(crate) fn same_driver_connection(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    #[cfg(feature = "ui-driver")]
+    pub(crate) fn owns_driver_engine(&self) -> bool {
+        self.driver.is_some()
+    }
+
+    #[cfg(feature = "ui-driver")]
+    pub(crate) async fn shutdown_for_restart(&self) -> Result<(), String> {
+        self.driver
+            .as_ref()
+            .ok_or("the driver has no isolated engine owner to restart")?
+            .shutdown_checked()
+            .await
+            .map_err(|error| error.to_string())
+    }
+
     pub(crate) fn same_connection(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.inner, &other.inner)
     }
@@ -346,6 +364,8 @@ impl EngineHandle {
             }),
             engine_info,
             deferred_state: Some(state_rx.clone()),
+            #[cfg(feature = "ui-driver")]
+            driver: None,
         };
         // Local, development, and already-resolved synced profiles need no
         // authentication UI while assembling. Keep the viewport Connecting
@@ -404,6 +424,8 @@ impl EngineHandle {
                         }),
                         engine_info,
                         deferred_state: Some(state_rx),
+                        #[cfg(feature = "ui-driver")]
+                        driver: None,
                     })
                 }
                 Err(err) => {
@@ -440,6 +462,8 @@ impl EngineHandle {
                 capabilities: Vec::new(),
             },
             deferred_state: None,
+            #[cfg(feature = "ui-driver")]
+            driver: None,
         }
     }
 
@@ -466,17 +490,7 @@ impl EngineHandle {
     }
 
     pub async fn shutdown(&self) {
-        if let Err(error) = self.inner.shutdown(false).await {
-            tracing::warn!(%error, "engine shutdown failed");
-        }
-    }
-
-    #[cfg(feature = "snapshot")]
-    pub(crate) async fn shutdown_for_restart(&self) -> Result<(), String> {
-        if self.mode() != EngineMode::InProcess {
-            return Err("the driver does not own the engine".into());
-        }
-        self.inner.shutdown(true).await.map_err(|error| error.to_string())
+        self.inner.shutdown().await;
     }
 }
 

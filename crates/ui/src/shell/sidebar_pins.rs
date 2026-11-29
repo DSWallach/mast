@@ -67,7 +67,7 @@ impl Shell {
             .is_some_and(|pending| !self.pin_write_is_current(pending, cx))
         {
             self.sidebar_pin_write = None;
-            #[cfg(feature = "snapshot")]
+            #[cfg(feature = "ui-driver")]
             {
                 self.sidebar_pin_restart_error =
                     Some("Engine changed while sidebar writes were pending".into());
@@ -75,7 +75,12 @@ impl Shell {
         }
     }
 
-    #[cfg(feature = "snapshot")]
+    #[cfg(feature = "ui-driver")]
+    pub(crate) fn fixture_freeze_pin_writes(&mut self, frozen: bool) {
+        self.sidebar_pin_restart_frozen = frozen;
+    }
+
+    #[cfg(feature = "ui-driver")]
     pub(crate) fn fixture_pin_writes_pending(&self) -> Result<bool, String> {
         if let Some(error) = &self.sidebar_pin_restart_error {
             return Err(error.to_string());
@@ -89,6 +94,10 @@ impl Shell {
         change: SidebarPinChange,
         cx: &mut Context<Self>,
     ) -> bool {
+        #[cfg(feature = "ui-driver")]
+        if self.sidebar_pin_restart_frozen {
+            return false;
+        }
         self.discard_stale_sidebar_pin_writes(cx);
         let Some(engine) = self.state.read(cx).engine().cloned() else {
             self.set_pin_write_notice("Engine not connected. Sidebar was not changed.".into());
@@ -107,7 +116,7 @@ impl Shell {
             cx.notify();
             return true;
         }
-        #[cfg(feature = "snapshot")]
+        #[cfg(feature = "ui-driver")]
         {
             self.sidebar_pin_restart_error = None;
         }
@@ -203,7 +212,7 @@ impl Shell {
             }
             Err(error) => {
                 let notice: SharedString = format!("Couldn't save sidebar changes: {error}").into();
-                #[cfg(feature = "snapshot")]
+                #[cfg(feature = "ui-driver")]
                 {
                     self.sidebar_pin_restart_error = Some(notice.clone());
                 }
@@ -237,7 +246,7 @@ impl Shell {
             let pending = self.sidebar_pin_write.as_mut().unwrap();
             pending.queue.clear();
             pending.unconfirmed = true;
-            #[cfg(feature = "snapshot")]
+            #[cfg(feature = "ui-driver")]
             {
                 self.sidebar_pin_restart_error = Some("Sidebar write was not confirmed".into());
             }

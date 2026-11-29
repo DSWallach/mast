@@ -753,6 +753,9 @@ impl Runner<'_> {
                 total
             }
             Action::Reset => {
+                if self.world.preset == SmallWorld::SCHEDULED_PINS {
+                    self.session().shutdown_engine()?;
+                }
                 self.session = None; // drop the app before its stores are replaced
                 let session = serve::boot_session(
                     self.scratch,
@@ -812,7 +815,7 @@ pub fn serve_scenario(
             }
             preset => SmallWorld::from_preset(preset, config.seed)?,
         };
-        let template = runtime.block_on(Template::build(scratch, &world))?;
+        let template = serve::build_template(scratch, &world, &runtime)?;
         let session = serve::boot_session(scratch, &template, &world, &runtime, render, true)?;
         Ok(Runner {
             scratch,
@@ -1066,12 +1069,17 @@ mod tests {
     #[test]
     #[ignore = "started by the sandboxed restart regression launcher"]
     fn scheduled_pins_restart_inside_sandbox() {
+        use std::os::unix::fs::MetadataExt;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use std::sync::{Arc, Mutex, mpsc};
         use std::time::Duration;
 
         use mast_engine::InstanceLock;
         use mast_engine::driver_hooks::{PinsRestartHooks, install_pins_restart_hooks};
+        use mast_proto::{SidebarPinChange, SidebarSectionChange};
         use tokio::sync::oneshot;
+
+        use crate::session::CancelShutdownWait;
 
         const WEEKLY: &str = "#outline-row-scheduled-fixture-task-1-0";
         const MORNING: &str = "#outline-row-scheduled-fixture-task-1-1";
@@ -1080,7 +1088,7 @@ mod tests {
         let scratch = ScratchDirectories::from_env().unwrap();
         let runtime = serve::new_runtime().unwrap();
         let world = SmallWorld::from_preset("scheduled-pins", 1).unwrap();
-        let template = runtime.block_on(Template::build(&scratch, &world)).unwrap();
+        let template = serve::build_template(&scratch, &world, &runtime).unwrap();
         let session =
             serve::boot_session(&scratch, &template, &world, &runtime, false, true).unwrap();
         let mut runner = Runner {
@@ -1094,66 +1102,207 @@ mod tests {
             report: Report::default(),
         };
 
+        let lock_path = scratch.data().join("engine.lock");
+        let lock_inode = std::fs::metadata(&lock_path).unwrap().ino();
+        let mut timing = Timing::default();
+        let owner = runner.session().restart_owner();
         let (reply_release, reply_gate) = oneshot::channel();
         let reply_gate = Mutex::new(Some(reply_gate));
+        let (admitted, admitted_started) = oneshot::channel();
+        let (admitted_release, admitted_gate) = oneshot::channel();
+        let admitted_write = Mutex::new(Some((admitted, admitted_gate)));
+        let pin_calls = Arc::new(AtomicUsize::new(0));
+        let (fence_waiting, fence_polled) = oneshot::channel();
+        let fence_waiting = Mutex::new(Some(fence_waiting));
         let (save_waiting, save_started) = mpsc::channel();
         let (save_release, save_gate) = mpsc::channel();
         let save_gate = Mutex::new(Some(save_gate));
-        let (stopping, writer_stopping) = oneshot::channel();
+        let (stopping, writer_waiting) = oneshot::channel();
         let stopping = Mutex::new(Some(stopping));
+        let writer_started = Arc::new(AtomicBool::new(false));
+        let writer_finished = Arc::new(AtomicBool::new(false));
+        let final_saves = Arc::new(AtomicUsize::new(0));
+        let teardowns = Arc::new(AtomicUsize::new(0));
         install_pins_restart_hooks(
             scratch.data(),
             PinsRestartHooks {
+                before_pin_write: Box::new({
+                    let pin_calls = pin_calls.clone();
+                    move || {
+                        let gate = (pin_calls.fetch_add(1, Ordering::SeqCst) == 1)
+                            .then(|| admitted_write.lock().unwrap().take().unwrap());
+                        Box::pin(async move {
+                            if let Some((admitted, release)) = gate {
+                                admitted.send(()).unwrap();
+                                tokio::time::timeout(WAIT, release).await.unwrap().unwrap();
+                            }
+                            Ok(())
+                        })
+                    }
+                }),
                 before_reply: Box::new(move || {
                     let gate = reply_gate.lock().unwrap().take();
                     Box::pin(async move {
                         if let Some(gate) = gate {
                             tokio::time::timeout(WAIT, gate).await.unwrap().unwrap();
                         }
+                        Ok(())
                     })
                 }),
-                before_debounced_save: Box::new(move |pins| {
-                    if pins.iter().any(|pin| pin == "fixture-task-1-0")
-                        && let Some(gate) = save_gate.lock().unwrap().take()
-                    {
-                        save_waiting.send(()).unwrap();
-                        gate.recv_timeout(WAIT).unwrap();
+                before_debounced_save: Box::new({
+                    let writer_started = writer_started.clone();
+                    move |pins| {
+                        if pins.iter().any(|pin| pin == "fixture-task-1-0")
+                            && let Some(gate) = save_gate.lock().unwrap().take()
+                        {
+                            writer_started.store(true, Ordering::SeqCst);
+                            save_waiting.send(()).unwrap();
+                            gate.recv_timeout(WAIT).unwrap();
+                        }
                     }
                 }),
-                writer_stopping: Box::new(move || {
+                after_debounced_save: Box::new({
+                    let writer_started = writer_started.clone();
+                    let writer_finished = writer_finished.clone();
+                    move || {
+                        if writer_started.load(Ordering::SeqCst) {
+                            writer_finished.store(true, Ordering::SeqCst);
+                        }
+                    }
+                }),
+                teardown_started: Box::new({
+                    let teardowns = teardowns.clone();
+                    move || {
+                        teardowns.fetch_add(1, Ordering::SeqCst);
+                    }
+                }),
+                writer_waiting: Box::new(move || {
                     if let Some(stopping) = stopping.lock().unwrap().take() {
                         let _ = stopping.send(());
+                    }
+                }),
+                ingress_waiting: Box::new(move || {
+                    if let Some(waiting) = fence_waiting.lock().unwrap().take() {
+                        let _ = waiting.send(());
+                    }
+                }),
+                before_final_save: Box::new({
+                    let writer_finished = writer_finished.clone();
+                    let final_saves = final_saves.clone();
+                    move || {
+                        assert!(writer_finished.load(Ordering::SeqCst));
+                        final_saves.fetch_add(1, Ordering::SeqCst);
                     }
                 }),
             },
         );
 
-        // Queue Morning behind Weekly's held reply, then wait for the first
-        // engine's debounced SQLite save to be in flight.
+        // Queue Morning behind Weekly's held reply. Hold the old writer
+        // inside its actual blocking save before requesting a restart.
         for row in [WEEKLY, MORNING] {
             runner.session().right_click(row).unwrap();
             runner.session().click("#chat-menu-pin").unwrap();
         }
         save_started.recv_timeout(WAIT).unwrap();
+        runner.session().pin_drain_timeout = Duration::ZERO;
+        let error = runner.act(&Action::Restart, &mut timing).unwrap_err();
+        assert!(
+            error.contains("timed out waiting for sidebar pin acknowledgements"),
+            "{error}"
+        );
+        assert!(owner.same_engine(&runner.session().restart_owner()));
+        assert!(InstanceLock::holder(scratch.data()).is_some());
+        assert_eq!(std::fs::metadata(&lock_path).unwrap().ino(), lock_inode);
+        runner.session().pin_drain_timeout = WAIT;
+
+        // The same session accepts new UI edits after deadline refusal.
+        // Toggle Morning twice, so that the intended final state is pinned.
+        for _ in 0..2 {
+            runner.session().right_click(MORNING).unwrap();
+            runner.session().click("#chat-menu-pin").unwrap();
+        }
+
+        let pin = serde_json::json!({
+            "op": "changeSidebarPin",
+            "change": SidebarPinChange::Section {
+                change: SidebarSectionChange::PinScheduled {
+                    task_id: "fixture-task-1-0".into(),
+                    pinned: true,
+                },
+            },
+        });
+        // Admit a real engine call outside the UI queue and cancel its client.
+        // The write is held before execution, so the transport fence must join
+        // it even though no UI acknowledgement or reply waiter can see it.
+        let caller = runtime.spawn({
+            let owner = owner.clone();
+            let pin = pin.clone();
+            async move { owner.rpc().call(mast_rpc::methods::MUTATE, pin).await }
+        });
+        runtime.block_on(async {
+            tokio::time::timeout(WAIT, admitted_started)
+                .await
+                .unwrap()
+                .unwrap()
+        });
+        caller.abort();
+        assert!(runtime.block_on(caller).unwrap_err().is_cancelled());
+
         let (drain_pending, drain_started) = oneshot::channel();
         runner.session().drain_pending = Some(drain_pending);
-        let path = scratch.data().to_owned();
-        let gates = runtime.spawn(async move {
-            tokio::time::timeout(WAIT, drain_started)
-                .await
-                .unwrap()
-                .unwrap();
-            reply_release.send(()).unwrap();
-            tokio::time::timeout(WAIT, writer_stopping)
-                .await
-                .unwrap()
-                .unwrap();
-            assert!(InstanceLock::holder(&path).is_some());
-            save_release.send(()).unwrap();
+        let (cancel_first, cancel_wait) = oneshot::channel();
+        let (second_started, second_wait) = oneshot::channel();
+        runner.session().cancel_shutdown_wait = Some(CancelShutdownWait {
+            cancel_first: cancel_wait,
+            second_started,
         });
-        let mut timing = Timing::default();
+        let path = scratch.data().to_owned();
+        let gates = runtime.spawn({
+            let owner = owner.clone();
+            let writer_finished = writer_finished.clone();
+            let final_saves = final_saves.clone();
+            async move {
+                tokio::time::timeout(WAIT, drain_started)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                reply_release.send(()).unwrap();
+                tokio::time::timeout(WAIT, fence_polled)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(final_saves.load(Ordering::SeqCst), 0);
+                assert!(InstanceLock::holder(&path).is_some());
+                let error =
+                    tokio::time::timeout(WAIT, owner.rpc().call(mast_rpc::methods::MUTATE, pin))
+                        .await
+                        .unwrap()
+                        .unwrap_err();
+                assert!(error.to_string().contains("connection closed"), "{error}");
+                admitted_release.send(()).unwrap();
+                tokio::time::timeout(WAIT, writer_waiting)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                cancel_first.send(()).unwrap();
+                tokio::time::timeout(WAIT, second_wait)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(!writer_finished.load(Ordering::SeqCst));
+                assert_eq!(final_saves.load(Ordering::SeqCst), 0);
+                assert!(InstanceLock::holder(&path).is_some());
+                save_release.send(()).unwrap();
+            }
+        });
         runner.act(&Action::Restart, &mut timing).unwrap();
         runtime.block_on(gates).unwrap();
+        assert!(!owner.same_engine(&runner.session().restart_owner()));
+        runtime.block_on(owner.shutdown()).unwrap();
+        assert_eq!(final_saves.load(Ordering::SeqCst), 1);
+        assert_eq!(teardowns.load(Ordering::SeqCst), 1);
+        assert_eq!(pin_calls.load(Ordering::SeqCst), 5);
+        assert_eq!(std::fs::metadata(&lock_path).unwrap().ino(), lock_inode);
         collapse_scheduled_with_pins_visible(&mut runner);
         for row in [WEEKLY, MORNING] {
             runner
@@ -1180,14 +1329,21 @@ mod tests {
         .unwrap();
         runner.session().right_click(WEEKLY).unwrap();
         runner.session().click("#chat-menu-pin").unwrap();
+        let retry_owner = runner.session().restart_owner();
         let error = runner.act(&Action::Restart, &mut timing).unwrap_err();
         assert!(error.contains("injected registry save failure"), "{error}");
-        assert!(runner.session.is_some());
+        assert!(retry_owner.same_engine(&runner.session().restart_owner()));
         assert!(InstanceLock::holder(scratch.data()).is_some());
+        assert_eq!(final_saves.load(Ordering::SeqCst), 2);
+        assert_eq!(teardowns.load(Ordering::SeqCst), 2);
         conn.execute_batch("DROP TRIGGER fail_registry_save")
             .unwrap();
         drop(conn);
         runner.act(&Action::Restart, &mut timing).unwrap();
+        assert!(!retry_owner.same_engine(&runner.session().restart_owner()));
+        assert_eq!(final_saves.load(Ordering::SeqCst), 3);
+        assert_eq!(teardowns.load(Ordering::SeqCst), 2);
+        assert_eq!(std::fs::metadata(&lock_path).unwrap().ino(), lock_inode);
         collapse_scheduled_with_pins_visible(&mut runner);
         runner
             .expect(
@@ -1199,7 +1355,64 @@ mod tests {
                 &timing,
             )
             .unwrap();
-        runner.session().shutdown_engine().unwrap();
+        let reject_once = AtomicBool::new(true);
+        install_pins_restart_hooks(
+            scratch.data(),
+            PinsRestartHooks {
+                before_pin_write: Box::new(move || {
+                    let reject = reject_once.swap(false, Ordering::SeqCst);
+                    Box::pin(async move {
+                        if reject {
+                            Err("injected pin rejection".into())
+                        } else {
+                            Ok(())
+                        }
+                    })
+                }),
+                before_reply: Box::new(|| Box::pin(async { Ok(()) })),
+                before_debounced_save: Box::new(|_| {}),
+                after_debounced_save: Box::new(|| {}),
+                ingress_waiting: Box::new(|| {}),
+                teardown_started: Box::new(|| panic!("refusal must skip teardown")),
+                writer_waiting: Box::new(|| {}),
+                before_final_save: Box::new(|| panic!("refusal must skip final save")),
+            },
+        );
+        runner
+            .session()
+            .click("#outline-disclosure-scheduled")
+            .unwrap();
+        runner.session().right_click(WEEKLY).unwrap();
+        runner.session().click("#chat-menu-pin").unwrap();
+        let rejecting_owner = runner.session().restart_owner();
+        let error = runner.act(&Action::Restart, &mut timing).unwrap_err();
+        assert!(error.contains("injected pin rejection"), "{error}");
+        assert!(rejecting_owner.same_engine(&runner.session().restart_owner()));
+        assert!(InstanceLock::holder(scratch.data()).is_some());
+        assert_eq!(std::fs::metadata(&lock_path).unwrap().ino(), lock_inode);
+        runner.session().right_click(WEEKLY).unwrap();
+        runner.session().click("#chat-menu-pin").unwrap();
+        let started = std::time::Instant::now();
+        while runner.session().pin_writes_pending().unwrap() {
+            assert!(
+                started.elapsed() < WAIT,
+                "editable session did not acknowledge a pin"
+            );
+            runner.session().settle();
+        }
+        runner
+            .session()
+            .click("#outline-disclosure-scheduled")
+            .unwrap();
+        runner
+            .expect(
+                &Expect {
+                    visible: Some(WEEKLY.into()),
+                    ..Expect::default()
+                },
+                &timing,
+            )
+            .unwrap();
     }
 
     fn collapse_scheduled_with_pins_visible(runner: &mut Runner<'_>) {

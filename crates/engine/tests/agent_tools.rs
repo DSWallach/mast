@@ -3504,7 +3504,7 @@ async fn a_coordinator_resolving_its_childs_deduped_request_persists_across_read
     } = rig;
     drop(client);
     // A graceful restart flushes the debounced registry snapshot first.
-    core.workspace.shutdown().await.unwrap();
+    core.workspace.shutdown();
     drop(core);
     let root_dir = std::fs::canonicalize(_tmp.path()).unwrap();
     let registry = HarnessRegistry::new();
@@ -6529,7 +6529,7 @@ fn request_is_open(rig: &Rig, request_id: &str) -> bool {
 async fn restarted(rig: Rig, while_down: impl FnOnce()) -> Rig {
     let Rig { _tmp, core, client, service, space_path, .. } = rig;
     drop(client); drop(service);
-    core.workspace.shutdown().await.unwrap();
+    core.workspace.shutdown();
     drop(core);
     while_down();
     let harness = GatedHarness { fake_codex: true, ..Default::default() };
@@ -6904,7 +6904,7 @@ async fn configured_command_rule_survives_restart_and_disable_applies_live() {
     }), &actor, &[]).unwrap();
     let Rig { _tmp, core, client, service, .. } = rig;
     drop(client); drop(service);
-    core.workspace.shutdown().await.unwrap();
+    core.workspace.shutdown();
     drop(core);
     let harness = GatedHarness { fake_codex: true, ..Default::default() };
     let registry = HarnessRegistry::new();

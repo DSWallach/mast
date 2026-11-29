@@ -190,16 +190,33 @@ pub fn reboot_session(
     runtime: &Arc<tokio::runtime::Runtime>,
     render: bool,
 ) -> Result<Session, String> {
-    let rows = runtime.block_on(async {
-        let core = crate::materialize::open_core(scratch.data())?;
-        let rows = crate::materialize::load_rows(world, &core, false);
-        if world.preset == SmallWorld::BUILDS {
-            crate::materialize::attach_build_queue(scratch.data(), world, &core)?;
-        }
-        core.shutdown_checked().await.map_err(|error| error.to_string())?;
-        rows
+    if world.preset != SmallWorld::SCHEDULED_PINS {
+        return Err("restart requires the isolated scheduled-pins fixture".into());
+    }
+    let rows = crate::materialize::with_temporary_core(scratch.data(), async |core| {
+        crate::materialize::load_rows(world, core, false)
     })?;
-    Session::open(scratch.data(), template.header(), rows, runtime.clone(), render, true)
+    Session::open(
+        scratch.data(),
+        template.header(),
+        rows,
+        runtime.clone(),
+        render,
+        true,
+        true,
+    )
+}
+
+pub(crate) fn build_template(
+    scratch: &ScratchDirectories,
+    world: &SmallWorld,
+    runtime: &tokio::runtime::Runtime,
+) -> Result<Template, String> {
+    if world.preset == SmallWorld::SCHEDULED_PINS {
+        Template::build_restartable(scratch, world)
+    } else {
+        runtime.block_on(Template::build(scratch, world))
+    }
 }
 
 /// Restore the template into the scratch data dir and open the app on it.
@@ -212,18 +229,32 @@ pub fn boot_session(
     flow: bool,
 ) -> Result<Session, String> {
     template.restore(scratch).map_err(|e| e.to_string())?;
-    // The engine opens the restored stores to read the first frame's rows,
-    // then shuts down; the session boots it again behind the window.
-    let rows = runtime.block_on(async {
-        let core = crate::materialize::open_core(scratch.data())?;
-        let rows = crate::materialize::load_rows(world, &core, !flow);
-        if world.preset == SmallWorld::BUILDS {
-            crate::materialize::attach_build_queue(scratch.data(), world, &core)?;
-        }
-        core.shutdown().await;
-        rows
-    })?;
-    Session::open(scratch.data(), template.header(), rows, runtime.clone(), render, flow)
+    let restartable = flow && world.preset == SmallWorld::SCHEDULED_PINS;
+    // Load the first frame, then release ownership before the headed boot.
+    let rows = if restartable {
+        crate::materialize::with_temporary_core(scratch.data(), async |core| {
+            crate::materialize::load_rows(world, core, !flow)
+        })?
+    } else {
+        runtime.block_on(async {
+            let core = crate::materialize::open_core(scratch.data())?;
+            let rows = crate::materialize::load_rows(world, &core, !flow);
+            if world.preset == SmallWorld::BUILDS {
+                crate::materialize::attach_build_queue(scratch.data(), world, &core)?;
+            }
+            core.shutdown().await;
+            rows
+        })?
+    };
+    Session::open(
+        scratch.data(),
+        template.header(),
+        rows,
+        runtime.clone(),
+        render,
+        flow,
+        restartable,
+    )
 }
 
 /// The serve loop on an already validated scratch root.
@@ -248,7 +279,7 @@ pub fn serve_in(scratch: &ScratchDirectories) -> Result<(), String> {
         }
         preset => SmallWorld::from_preset(preset, config.seed)?,
     };
-    let template = runtime.block_on(Template::build(scratch, &world))?;
+    let template = build_template(scratch, &world, &runtime)?;
     let mut session = boot_session(scratch, &template, &world, &runtime, config.render, false)?;
     let first = json!({
         "header": session.header(),
