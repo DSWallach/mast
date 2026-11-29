@@ -1551,7 +1551,7 @@ impl Tools {
                     })
                 }
                 None => {
-                    self.deliver(&chat, space.as_ref(), &harnesses, None, prompt, "run", None)
+                    self.deliver(&chat, space.as_ref(), &harnesses, None, prompt, "run", None, None)
                         .await?
                 }
             };
@@ -1751,7 +1751,7 @@ impl Tools {
             "title": chat.title,
         });
         result["sent"] = self
-            .deliver(&chat, space, &harnesses, baseline.as_ref(), body, mode, args.operation_id.as_deref())
+            .deliver(&chat, space, &harnesses, baseline.as_ref(), body, mode, args.operation_id.as_deref(), origin.map(|o| o.chat_id.as_str()))
             .await?;
         if args.wait {
             result["turn"] = self
@@ -2253,6 +2253,7 @@ impl Tools {
         text: String,
         mode: &str,
         operation_id: Option<&str>,
+        source: Option<&str>,
     ) -> anyhow::Result<Value> {
         let harness = chat
             .config
@@ -2298,18 +2299,24 @@ impl Tools {
                     let command = SessionCommandPayload::AutoMessage {
                         request: run_request(chat, space, harness, text), message_id, instructions: None,
                     };
-                    self.zeron.call(methods::QUEUE_COMMAND, json!({"chatId": chat.id, "commandId": command_id, "command": command})).await?;
+                    let mut params = json!({"chatId": chat.id, "commandId": command_id, "command": command});
+                    if let Some(source) = source { params["sourceChatId"] = json!(source); }
+                    self.zeron.call(methods::QUEUE_COMMAND, params).await?;
                     command_id
                 }
                 "run" | "steer" => {
                     let command = if chosen == "run" {
                         SessionCommandPayload::Run { request: run_request(chat, space, harness, text), message_id }
                     } else { SessionCommandPayload::Steer { prompt: text, message_id: Some(message_id) } };
-                    self.zeron.call(methods::QUEUE_COMMAND, json!({"chatId": chat.id, "commandId": command_id, "command": command})).await?;
+                    let mut params = json!({"chatId": chat.id, "commandId": command_id, "command": command});
+                    if let Some(source) = source { params["sourceChatId"] = json!(source); }
+                    self.zeron.call(methods::QUEUE_COMMAND, params).await?;
                     command_id
                 }
                 _ => {
-                    self.zeron.call(methods::QUEUE_MESSAGE, json!({"chatId": chat.id, "messageId": message_id, "text": text, "holdForTurnEnd": true})).await?;
+                    let mut params = json!({"chatId": chat.id, "messageId": message_id, "text": text, "holdForTurnEnd": true});
+                    if let Some(source) = source { params["sourceChatId"] = json!(source); }
+                    self.zeron.call(methods::QUEUE_MESSAGE, params).await?;
                     message_id
                 }
             }
@@ -2317,27 +2324,29 @@ impl Tools {
             "run" => {
                 let request = run_request(chat, space, harness, text);
                 self.zeron
-                    .queue_command(
+                    .queue_command_from(
                         &chat.id,
                         &SessionCommandPayload::Run {
                             request,
                             message_id: uuid::Uuid::new_v4().to_string(),
                         },
+                        source,
                     )
                     .await?
             }
             "steer" => {
                 self.zeron
-                    .queue_command(
+                    .queue_command_from(
                         &chat.id,
                         &SessionCommandPayload::Steer {
                             prompt: text,
                             message_id: Some(uuid::Uuid::new_v4().to_string()),
                         },
+                        source,
                     )
                     .await?
             }
-            _ => self.zeron.queue_message(&chat.id, &text).await?,
+            _ => self.zeron.queue_message_from(&chat.id, &text, source).await?,
         }};
         Ok(json!({
             "delivery": chosen,

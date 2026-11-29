@@ -642,6 +642,9 @@ impl SessionDoc {
         if let Some(expires_at) = entry.expires_at {
             map.insert("expiresAt", expires_at)?;
         }
+        if let Some(source) = &entry.source_chat_id {
+            map.insert("sourceChatId", source.as_str())?;
+        }
         map.insert(
             "status",
             serde_json::to_value(entry.status)?
@@ -2174,6 +2177,7 @@ mod tests {
             expires_at: None,
             status: SessionCommandStatus::Pending,
             resolution: None,
+            source_chat_id: None,
         };
         doc.queue_command(&entry).unwrap();
         doc.set_command_status("c1", SessionCommandStatus::Applied, None)
@@ -2207,6 +2211,7 @@ mod tests {
             expires_at: None,
             status: SessionCommandStatus::Pending,
             resolution: None,
+            source_chat_id: None,
         }
     }
 

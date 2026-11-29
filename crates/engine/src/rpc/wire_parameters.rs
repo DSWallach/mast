@@ -51,6 +51,10 @@ pub(super) struct QueueCommandParams {
     /// durably queued — never as a gate in front of it.
     #[serde(default)]
     pub(super) transfers: Vec<crate::uploads::AttachmentTransfer>,
+    /// The agent chat that sent this message; absent for user sends and from
+    /// older callers.
+    #[serde(default)]
+    pub(super) source_chat_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -173,6 +177,9 @@ pub(super) struct QueueMessageParams {
     /// supports mid-turn steering.
     #[serde(default)]
     pub(super) hold_for_turn_end: bool,
+    /// The agent chat that sent this note, stamped on the queued row.
+    #[serde(default)]
+    pub(super) source_chat_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

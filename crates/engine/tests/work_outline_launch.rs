@@ -3329,6 +3329,7 @@ fn left_behind(id: &str, text: &str) -> mast_doc::QueuedMessage {
         issued_at: 1,
         edited_at: None,
         delivery_gate: None,
+        source_chat_id: None,
     }
 }
 
@@ -3900,6 +3901,7 @@ async fn a_provisional_chat_takes_no_continue_queue_or_relayed_message() {
         expires_at: None,
         status: SessionCommandStatus::Pending,
         resolution: None,
+        source_chat_id: None,
     };
     assert!(rig.core.doc_host.ingest_relayed_command(&chat, relayed).await.is_err());
     assert_eq!(commands(&rig, &chat).len(), 0, "nothing reached the chat");
@@ -3992,6 +3994,7 @@ async fn a_provisional_chat_drains_its_launch_message_even_when_reissued_and_rej
         expires_at: None,
         status: SessionCommandStatus::Pending,
         resolution: None,
+        source_chat_id: None,
     };
     // What a retry of a rejected or expired launch writes: the launch's
     // message under a NEW command id. And a message nobody authorized.
@@ -5500,6 +5503,7 @@ async fn legacy_sender_to_unsupported_manager_is_rejected_by_host() {
         expires_at: None,
         status: SessionCommandStatus::Pending,
         resolution: None,
+        source_chat_id: None,
     };
     handle.doc().queue_command(&entry).unwrap();
     rig.core.doc_host.drain_commands(&handle).await;

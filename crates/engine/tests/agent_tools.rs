@@ -2816,6 +2816,7 @@ async fn health_archive_keeps_a_standing_role_chat_and_a_chat_with_a_queued_mess
             since_ms: 1,
             base_text_hash: String::new(),
         }),
+        source_chat_id: None,
     }).unwrap();
     assert_eq!(health_archive_reasons(&rig, &p.project, &[HAND_CHAT]).await, vec![(false, Some("has a queued message".into()))]);
     assert!(!rig.core.workspace.chat(HAND_CHAT).unwrap().unwrap().archived);
@@ -5493,6 +5494,7 @@ async fn final_handback_rpc_recovers_held_report_and_archives_once() {
             since_ms: 1,
             base_text_hash: String::new(),
         }),
+        source_chat_id: None,
     }).unwrap();
     core.orchestrator_wakes.evaluate(CHAT, true).await;
     wait_for(|| harness.requests.lock().unwrap().iter().any(|request|
@@ -5535,6 +5537,7 @@ async fn final_handback_rpc_recovers_held_report_and_archives_once() {
         expires_at: None,
         status: mast_doc::SessionCommandStatus::Pending,
         resolution: None,
+        source_chat_id: None,
     }).await.unwrap();
     assert_eq!(relay_result, "executed");
     assert!(!core.workspace.chat(ARCHIVE_CHILD).unwrap().unwrap().archived);

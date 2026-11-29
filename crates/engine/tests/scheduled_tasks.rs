@@ -2404,6 +2404,7 @@ async fn cleanup_previews_and_archives_only_confirmed_idle_runs_on_the_host() {
             previous_lease_id: "lease".into(), owner_device_id: ITEM_DEVICE.into(),
             since_ms: 0, base_text_hash: "test".into(),
         }),
+        source_chat_id: None,
     }).unwrap();
     client.call(methods::SET_PERSONAL_ASSISTANT, json!({"chatId": "assistant-old"})).await.unwrap();
     client.call(methods::WORK_OUTLINE_MUTATE, json!({

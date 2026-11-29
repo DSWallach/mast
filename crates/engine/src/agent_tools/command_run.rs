@@ -919,7 +919,7 @@ impl AgentToolsService {
                     let result = if provisional {
                         handle.block_on(doc_host.queue_message_with_id(&recipient, &message_id, &text, Vec::new(), true))
                     } else {
-                        handle.block_on(doc_host.queue_user_message(&recipient, Some(message_id.as_str()), &text, Vec::new(), true))
+                        handle.block_on(doc_host.queue_user_message(&recipient, Some(message_id.as_str()), &text, Vec::new(), true, None))
                     };
                     // A hand-off still in flight refuses the send for a moment.
                     if result.is_err() && attempt < SEND_RETRIES {

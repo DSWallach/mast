@@ -639,6 +639,42 @@ async fn automatic_command_rejects_a_chat_waiting_for_input() {
     core.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_steer_from_a_sender_delivers_its_queued_notes_first() {
+    let (core, harness, prompts) = setup(SteeringMode::StepBoundary).await;
+    core.doc_host.queue_message(CHAT, "opening", Vec::new()).unwrap();
+    wait_for(|| prompts.lock().unwrap().len() == 1, "opening turn").await;
+    for (text, sender) in [("note a", "mgr"), ("other", "peer"), ("note b", "mgr")] {
+        core.doc_host.queue_user_message(CHAT, None, text, Vec::new(), true, Some(sender.into()))
+            .await.unwrap();
+    }
+    assert_eq!(queue_texts(&core), vec!["note a", "other", "note b"]);
+    core.doc_host.queue_command_from_sender(CHAT, "steer-fold",
+        SessionCommandPayload::Steer { prompt: "now".into(), message_id: Some("steer-fold-message".into()) },
+        Vec::new(), Some("mgr".into())).unwrap();
+    wait_for(|| user_message_id(&core, "now").is_some(), "folded steer").await;
+    assert_eq!(user_messages(&core), vec!["opening", "note a", "note b", "now"]);
+    assert_eq!(queue_texts(&core), vec!["other"]);
+    let _ = harness.finish.send(());
+    core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_steer_without_a_sender_leaves_queued_notes_alone() {
+    let (core, harness, prompts) = setup(SteeringMode::StepBoundary).await;
+    core.doc_host.queue_message(CHAT, "opening", Vec::new()).unwrap();
+    wait_for(|| prompts.lock().unwrap().len() == 1, "opening turn").await;
+    core.doc_host.queue_user_message(CHAT, None, "note a", Vec::new(), true, Some("mgr".into()))
+        .await.unwrap();
+    core.doc_host.queue_command_with_transfers_and_id(CHAT, "steer-plain",
+        SessionCommandPayload::Steer { prompt: "now".into(), message_id: Some("steer-plain-message".into()) },
+        Vec::new()).unwrap();
+    wait_for(|| user_message_id(&core, "now").is_some(), "plain steer").await;
+    assert_eq!(queue_texts(&core), vec!["note a"]);
+    let _ = harness.finish.send(());
+    core.shutdown().await;
+}
+
 /// Remote sync can land a whole batch before the host gets a chance to drain.
 /// Every steer is a user message, including those preceding a newer steer.
 #[tokio::test]
@@ -670,6 +706,7 @@ async fn batched_remote_steers_preserve_every_message_in_order_exactly_once() {
                 expires_at: None,
                 status: mast_doc::SessionCommandStatus::Pending,
                 resolution: None,
+                source_chat_id: None,
             })
             .unwrap();
     }

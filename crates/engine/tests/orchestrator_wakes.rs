@@ -57,7 +57,7 @@ async fn discarded_wake_row_is_reclaimed_again_after_crash_and_unarchive() {
     // Recovery owns the synthetic rows until both crash states are checked.
     let drain = handle.test_queue_drain_guard().await;
     let row = mast_doc::QueuedMessage { id: "discarded-row".into(), text: "Worker updates".into(), attachments: vec![],
-        hold_for_turn_end: false, issued_by: rig.core.device_id.clone(), issued_at: 1, edited_at: None, delivery_gate: None };
+        hold_for_turn_end: false, issued_by: rig.core.device_id.clone(), issued_at: 1, edited_at: None, delivery_gate: None, source_chat_id: None };
     handle.doc().push_queued(&row).unwrap();
     rig.core.workspace.set_chat_archived(ORCH, true).unwrap();
     std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
@@ -231,7 +231,7 @@ async fn restart_reclaims_only_wake_rows() {
             hold_for_turn_end: false, issued_by: rig.core.device_id.clone(), issued_at: 1, edited_at: None,
             delivery_gate: (id == "user-row").then(|| mast_doc::QueueDeliveryGate::ReviewRequired {
                 previous_lease_id: "lease".into(), owner_device_id: rig.core.device_id.clone(), since_ms: 1, base_text_hash: "hash".into(),
-            }) }).unwrap();
+            }), source_chat_id: None }).unwrap();
     }
     let tick = rig.clock.clone();
     let restarted = OrchestratorWakes::new(rig.core.sessions.clone(), rig.core.doc_host.clone(),
@@ -242,7 +242,7 @@ async fn restart_reclaims_only_wake_rows() {
     // The first removal might not have reached the session snapshot before a
     // second crash; recovery must reclaim the same old row again.
     handle.doc().push_queued(&mast_doc::QueuedMessage { id: "wake-row".into(), text: "Worker updates".into(), attachments: vec![],
-        hold_for_turn_end: false, issued_by: rig.core.device_id.clone(), issued_at: 1, edited_at: None, delivery_gate: None }).unwrap();
+        hold_for_turn_end: false, issued_by: rig.core.device_id.clone(), issued_at: 1, edited_at: None, delivery_gate: None, source_chat_id: None }).unwrap();
     let tick = rig.clock.clone();
     let restarted_again = OrchestratorWakes::new(rig.core.sessions.clone(), rig.core.doc_host.clone(),
         rig.core.workspace.clone(), Some(rig.store.clone()), Arc::new(move || tick.load(Ordering::SeqCst)));
@@ -263,7 +263,7 @@ async fn restart_with_reports_off_drops_a_pulled_back_ordinary_report() {
     saved["orchestrators"][ORCH][0]["retired_messages"] = serde_json::json!([{"chat_id": ORCH, "message_id": "wake-row"}]);
     let handle = rig.core.doc_host.open(ORCH).unwrap();
     handle.doc().push_queued(&mast_doc::QueuedMessage { id: "wake-row".into(), text: "Worker updates".into(), attachments: vec![],
-        hold_for_turn_end: false, issued_by: rig.core.device_id.clone(), issued_at: 1, edited_at: None, delivery_gate: None }).unwrap();
+        hold_for_turn_end: false, issued_by: rig.core.device_id.clone(), issued_at: 1, edited_at: None, delivery_gate: None, source_chat_id: None }).unwrap();
     let mut settings = rig.wakes.settings(ORCH);
     settings.worker_reports = false;
     rig.wakes.set_settings(ORCH, settings).await;
@@ -359,9 +359,9 @@ async fn hand_off_reclaims_a_source_row_that_returns_after_restart() {
     handle.doc().push_queued(&mast_doc::QueuedMessage { id: "user-row".into(), text: "user message".into(), attachments: vec![],
         hold_for_turn_end: false, issued_by: rig.core.device_id.clone(), issued_at: 1, edited_at: None,
         delivery_gate: Some(mast_doc::QueueDeliveryGate::ReviewRequired { previous_lease_id: "lease".into(),
-            owner_device_id: rig.core.device_id.clone(), since_ms: 1, base_text_hash: "hash".into() }) }).unwrap();
+            owner_device_id: rig.core.device_id.clone(), since_ms: 1, base_text_hash: "hash".into() }), source_chat_id: None }).unwrap();
     let queued = mast_doc::QueuedMessage { id: "retired-row".into(), text: "Worker updates".into(), attachments: vec![],
-        hold_for_turn_end: false, issued_by: rig.core.device_id.clone(), issued_at: 1, edited_at: None, delivery_gate: None };
+        hold_for_turn_end: false, issued_by: rig.core.device_id.clone(), issued_at: 1, edited_at: None, delivery_gate: None, source_chat_id: None };
     handle.doc().push_queued(&queued).unwrap();
     let tick = rig.clock.clone();
     let restarted = OrchestratorWakes::new(rig.core.sessions.clone(), rig.core.doc_host.clone(), rig.core.workspace.clone(),
@@ -424,7 +424,7 @@ async fn hand_off_reclaims_a_queued_worker_report() {
     handle.doc().push_queued(&mast_doc::QueuedMessage {
         id: "queued-wake".into(), text: "Worker updates: queued report".into(), attachments: vec![],
         hold_for_turn_end: true, issued_by: rig.core.device_id.clone(), issued_at: 1,
-        edited_at: None, delivery_gate: None,
+        edited_at: None, delivery_gate: None, source_chat_id: None,
     }).unwrap();
     rig.core.doc_host.event_turns().register("queued-source", "queued-wake".into(), vec![
         mast_engine::orchestrator_wakes::WakeEvent {
@@ -1796,7 +1796,7 @@ async fn queued_wake_is_discarded_if_coordinator_is_archived_before_dispatch() {
     handle.doc().push_queued(&mast_doc::QueuedMessage {
         id: "archive-queued-wake".into(), text: "Worker updates: queued report".into(), attachments: vec![],
         hold_for_turn_end: false, issued_by: rig.core.device_id.clone(), issued_at: 1,
-        edited_at: None, delivery_gate: None,
+        edited_at: None, delivery_gate: None, source_chat_id: None,
     }).unwrap();
     rig.core.doc_host.event_turns().register(ORCH, "archive-queued-wake".into(), vec![]);
     rig.core.workspace.set_chat_archived(ORCH, true).unwrap();
