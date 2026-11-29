@@ -405,6 +405,11 @@ fn a_role_model_default_is_user_only_and_validated() {
         invalid(&mut doc, LaunchRole::Worker, Box::new(|p| p.context_window = Some(FieldSetting::Value(0)))),
         WorkOutlineErrorCode::Invalid
     );
+    assert_eq!(
+        invalid(&mut doc, LaunchRole::Worker, Box::new(|p| p.model = Some(claude("bad\nid")))),
+        WorkOutlineErrorCode::Invalid,
+        "a control character in the model id"
+    );
     let typo = StandingRoleModel { harness: "claude_code".into(), model: None };
     assert_eq!(
         invalid(&mut doc, LaunchRole::Worker, Box::new(move |p| p.model = Some(FieldSetting::Value(typo)))),
