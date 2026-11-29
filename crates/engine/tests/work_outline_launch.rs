@@ -7814,3 +7814,63 @@ async fn only_the_manager_of_an_enclosing_project_may_adopt_for_a_descendant() {
     assert!(ask(Actor::User, &child, &target).unwrap().replayed);
     rig.core.shutdown().await;
 }
+
+/// A Manager that holds two instruction-only notes when its context fills, and
+/// the successor the automatic hand-off creates.
+async fn manager_handoff_with_held_rows(rig: &Rig) -> (String, String) {
+    mark_project(rig).await;
+    let source = launch(rig, &manager_params(rig, "held-manager", "Initial project priority")).await.unwrap().chat_id;
+    wait_for(|| manager_chat(rig).as_deref() == Some(source.as_str()), "Manager role").await;
+    settle(rig, &source).await;
+    rig.mock.hold_matching(Some("Recent decision context"));
+    rig.client.call(methods::CONTINUE_CHAT_FOR_WORK_ITEM, json!({ "chatId": source, "prompt": { "text": "Recent decision context" }, "operationId": "held-turn" })).await.unwrap();
+    wait_for(|| rig.core.sessions.turn_in_flight(&source), "threshold turn start").await;
+    for (id, text) in [("held-1", "held one"), ("held-2", "held two")] {
+        rig.core.doc_host.hold_message(&source, id, text, "peer-chat").await.unwrap();
+    }
+    rig.core.doc_host.open(&source).unwrap().doc().update_context_usage(Some(92), Some(100)).unwrap();
+    rig.mock.hold_matching(None);
+    rig.mock.release();
+    wait_for(|| manager_chat(rig).is_some_and(|chat| chat != source), "automatic successor").await;
+    (source.clone(), manager_chat(rig).unwrap())
+}
+
+fn queue_ids(rig: &Rig, chat: &str) -> Vec<String> {
+    rig.core.doc_host.open(chat).unwrap().doc().read_queue().unwrap().into_iter().map(|row| row.id).collect()
+}
+
+/// H11
+#[tokio::test(flavor = "multi_thread")]
+async fn a_successor_takes_each_held_row_exactly_once() {
+    let rig = rig().await;
+    let (source, successor) = manager_handoff_with_held_rows(&rig).await;
+    wait_for(|| queue_ids(&rig, &successor) == ["held-1", "held-2"], "the held rows at the successor").await;
+    let rows = rig.core.doc_host.open(&successor).unwrap().doc().read_queue().unwrap();
+    assert!(rows.iter().all(|row| matches!(row.delivery_gate, Some(mast_doc::QueueDeliveryGate::HeldUntilWork { .. }))));
+    assert_eq!(rows.iter().map(|row| row.text.as_str()).collect::<Vec<_>>(), ["held one", "held two"], "not wrapped in any answer-now text");
+    assert!(queue_ids(&rig, &source).is_empty());
+    // Another sweep of the predecessor adds nothing.
+    let handle = rig.core.doc_host.open(&source).unwrap();
+    rig.core.doc_host.drain_queue(&handle).await;
+    rig.core.doc_host.drain_queue(&handle).await;
+    assert_eq!(queue_ids(&rig, &successor), ["held-1", "held-2"]);
+    assert!(queue_ids(&rig, &source).is_empty());
+    rig.core.shutdown().await;
+}
+
+/// H11
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forwarded_held_row_does_not_wake_the_successor() {
+    let rig = rig().await;
+    let (_source, successor) = manager_handoff_with_held_rows(&rig).await;
+    wait_for(|| queue_ids(&rig, &successor) == ["held-1", "held-2"], "the held rows at the successor").await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while rig.core.sessions.turn_in_flight(&successor) {
+        assert!(tokio::time::Instant::now() < deadline, "successor did not settle");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!rig.mock.turns().iter().any(|turn| turn.prompt.contains("held one") || turn.prompt.contains("held two")));
+    assert_eq!(queue_ids(&rig, &successor), ["held-1", "held-2"]);
+    rig.core.shutdown().await;
+}

@@ -1400,6 +1400,49 @@ mod tests {
     }
 
     #[test]
+    fn a_held_row_survives_an_instruction_revision_change() {
+        let pin = mast_proto::InstructionRevisionPin {
+            revision_id: "rev-a".into(),
+            revision_hash: "ha".into(),
+        };
+        let doc = doc();
+        doc.push_queued(&held("h1", "keep", "chat-a")).unwrap();
+        doc.push_queued_with_instructions(&from_sender("p1", "pinned", "chat-a"), Some(&pin)).unwrap();
+        let taken = doc.take_release_rows(Some("chat-a"), Some("rev-b"), "dev", 5, true).unwrap();
+        assert_eq!(taken.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["h1"]);
+        assert_eq!(ids(&doc), ["p1"], "the pinned ordinary row still waits for its own revision");
+    }
+
+    #[test]
+    fn a_release_takes_every_held_row_even_past_the_budget() {
+        let doc = doc();
+        let total = HELD_MAX_ROWS + 4;
+        for i in 0..total {
+            doc.push_queued(&held(&format!("h{i}"), "x", "chat-a")).unwrap();
+        }
+        assert_eq!(doc.held_totals().unwrap().0, total);
+        let taken = doc.take_release_rows(None, None, "dev", 5, true).unwrap();
+        assert_eq!(taken.len(), total);
+        assert_eq!(taken[0].id, "h0");
+        assert!(ids(&doc).is_empty());
+    }
+
+    #[test]
+    fn a_row_without_the_hold_gate_is_an_ordinary_note() {
+        let old = serde_json::json!({
+            "id": "q1", "text": "from an old host", "issuedBy": "dev", "issuedAt": 7,
+            "sourceChatId": "chat-a"
+        });
+        let row: QueuedMessage = serde_json::from_value(old).unwrap();
+        assert_eq!(row.delivery_gate, None);
+        let doc = doc();
+        doc.push_queued(&row).unwrap();
+        assert_eq!(doc.held_totals().unwrap(), (0, 0));
+        let taken = doc.take_queued_for_delivery_claimed("q1", "dev", 1).unwrap();
+        assert_eq!(taken.map(|r| r.id), Some("q1".to_owned()));
+    }
+
+    #[test]
     fn fold_caps_leave_the_rest_queued_in_order() {
         let doc = doc();
         for i in 0..(FOLD_MAX_ROWS + 2) {
