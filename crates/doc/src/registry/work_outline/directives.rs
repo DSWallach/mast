@@ -845,6 +845,18 @@ fn label_or_id(records: &[DirectiveRecord], id: &str) -> String {
         .unwrap_or_else(|| id.to_owned())
 }
 
+/// Whether a `WorkOutlineMutate` `op` tag names a directive op.
+pub fn is_directive_op(op: &str) -> bool {
+    matches!(
+        op,
+        "proposeDirective"
+            | "reviewDirectives"
+            | "recordDirectiveCopy"
+            | "recordDirectiveSetRevision"
+            | "expireDirective"
+    )
+}
+
 /// Whether a mutation is a directive op.
 pub fn is_directive_mutation(mutation: &WorkOutlineMutation) -> bool {
     matches!(

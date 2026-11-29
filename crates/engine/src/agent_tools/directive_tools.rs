@@ -302,7 +302,7 @@ impl AgentToolsService {
             }));
         }
 
-        let mutation = WorkOutlineMutation::ProposeDirective(ProposeDirectiveParams {
+        let mutation = WorkOutlineMutation::ProposeDirective(Box::new(ProposeDirectiveParams {
             space_id: Some(space_id.clone()),
             scope,
             kind,
@@ -313,7 +313,7 @@ impl AgentToolsService {
             expires_when: args.expires_when,
             rationale: non_empty(args.rationale),
             operation_id,
-        });
+        }));
         let reply = self.apply(context, &mutation)?;
         let id = reply
             .directive_id
@@ -397,14 +397,14 @@ impl AgentToolsService {
         }
         let views = context.workspace.directive_views(&context.grant.space_id, Utc::now().timestamp_millis());
         let directive = resolve_reference(&views, &args.directive_id)?;
-        let mutation = WorkOutlineMutation::RecordDirectiveCopy(RecordDirectiveCopyParams {
+        let mutation = WorkOutlineMutation::RecordDirectiveCopy(Box::new(RecordDirectiveCopyParams {
             directive_id: directive.id.clone(),
             kind: args.kind,
             locator: args.locator.trim().to_owned(),
             device_id: None,
             hash: non_empty(args.hash),
             operation_id,
-        });
+        }));
         let reply = self.apply(context, &mutation)?;
         Ok(json!({
             "copyId": reply.directive_copy_id,

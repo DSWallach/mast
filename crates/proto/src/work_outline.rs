@@ -2464,11 +2464,13 @@ pub enum WorkOutlineMutation {
     SetContainerTemplate(crate::work_outline_container_templates::SetContainerTemplateParams),
     ApplyContainerTemplate(crate::work_outline_container_templates::ApplyContainerTemplateParams),
     // ── Directive ledger (capability `directive-ledger-v1`) ──
-    ProposeDirective(crate::directives::ProposeDirectiveParams),
-    ReviewDirectives(crate::directives::ReviewDirectivesParams),
-    RecordDirectiveCopy(crate::directives::RecordDirectiveCopyParams),
-    RecordDirectiveSetRevision(crate::directives::RecordDirectiveSetRevisionParams),
-    ExpireDirective(crate::directives::ExpireDirectiveParams),
+    // Boxed so the variants add only a pointer to the debug-build frames of
+    // this enum's deserializer, which runs inside `EngineRpc::handle`.
+    ProposeDirective(Box<crate::directives::ProposeDirectiveParams>),
+    ReviewDirectives(Box<crate::directives::ReviewDirectivesParams>),
+    RecordDirectiveCopy(Box<crate::directives::RecordDirectiveCopyParams>),
+    RecordDirectiveSetRevision(Box<crate::directives::RecordDirectiveSetRevisionParams>),
+    ExpireDirective(Box<crate::directives::ExpireDirectiveParams>),
 }
 
 impl WorkOutlineMutation {

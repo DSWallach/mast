@@ -101,7 +101,7 @@ fn assign(doc: &mut RegistryDoc, op: &str, chat_id: &str, work_item: &str) {
 }
 
 fn propose(op: &str, text: &str, supersedes: &[&str], source: Option<DirectiveSource>) -> WorkOutlineMutation {
-    WorkOutlineMutation::ProposeDirective(ProposeDirectiveParams {
+    WorkOutlineMutation::ProposeDirective(Box::new(ProposeDirectiveParams {
         space_id: Some(SPACE.into()),
         scope: DirectiveScope::space_root(),
         kind: DirectiveKind::Rule,
@@ -112,7 +112,7 @@ fn propose(op: &str, text: &str, supersedes: &[&str], source: Option<DirectiveSo
         expires_when: None,
         rationale: None,
         operation_id: op.into(),
-    })
+    }))
 }
 
 fn cited(chat_id: &str) -> DirectiveSource {
@@ -129,14 +129,14 @@ fn directive_id(reply: Outcome<WorkOutlineMutateReply>) -> String {
 }
 
 fn review(op: &str, decisions: Vec<DirectiveDecision>, accept_all: Option<DirectiveAcceptScope>) -> WorkOutlineMutation {
-    WorkOutlineMutation::ReviewDirectives(ReviewDirectivesParams {
+    WorkOutlineMutation::ReviewDirectives(Box::new(ReviewDirectivesParams {
         space_id: SPACE.into(),
         project_item_id: None,
         review_id: None,
         decisions,
         accept_all,
         operation_id: op.into(),
-    })
+    }))
 }
 
 fn decide(id: &str, action: DirectiveDecisionAction) -> DirectiveDecision {
@@ -191,19 +191,19 @@ fn only_a_user_reviews_directives() {
     }
     let accept = review("rv-all", vec![], Some(DirectiveAcceptScope::All));
     assert_eq!(apply_as(&mut doc, &agent("c1"), accept).unwrap_err().code, WorkOutlineErrorCode::Unauthorized);
-    let expire = WorkOutlineMutation::ExpireDirective(ExpireDirectiveParams {
+    let expire = WorkOutlineMutation::ExpireDirective(Box::new(ExpireDirectiveParams {
         directive_id: id.clone(),
         reason: "done".into(),
         operation_id: "ex".into(),
-    });
+    }));
     assert_eq!(apply_as(&mut doc, &agent("c1"), expire).unwrap_err().code, WorkOutlineErrorCode::Unauthorized);
-    let set = WorkOutlineMutation::RecordDirectiveSetRevision(RecordDirectiveSetRevisionParams {
+    let set = WorkOutlineMutation::RecordDirectiveSetRevision(Box::new(RecordDirectiveSetRevisionParams {
         space_id: SPACE.into(),
         project_item_id: None,
         holder_chat_id: None,
         approved: false,
         operation_id: "set".into(),
-    });
+    }));
     assert_eq!(apply_as(&mut doc, &agent("c1"), set).unwrap_err().code, WorkOutlineErrorCode::Unauthorized);
     assert_eq!(status(&doc, &id), DirectiveStatus::Proposed, "nothing changed");
     apply(&mut doc, review("rv-user", vec![decide(&id, DirectiveDecisionAction::Approve)], None)).unwrap();
@@ -372,14 +372,14 @@ fn completing_the_expiry_item_expires_the_directive() {
 fn copies_and_set_revisions_are_recorded() {
     let mut doc = doc_with_spaces("dev-a");
     let id = directive_id(apply(&mut doc, propose("op-1", "a", &[], None)));
-    let copy = WorkOutlineMutation::RecordDirectiveCopy(RecordDirectiveCopyParams {
+    let copy = WorkOutlineMutation::RecordDirectiveCopy(Box::new(RecordDirectiveCopyParams {
         directive_id: id.clone(),
         kind: DirectiveCopyKind::ClaudeMemory,
         locator: "memory/desktop-build-capacity.md".into(),
         device_id: None,
         hash: None,
         operation_id: "copy-1".into(),
-    });
+    }));
     let copy_id = apply_as(&mut doc, &agent("c1"), copy.clone()).unwrap().directive_copy_id.unwrap();
     assert_eq!(apply_as(&mut doc, &agent("c1"), copy).unwrap().directive_copy_id.unwrap(), copy_id);
     let copies = view(&doc, &id).copies;
@@ -388,13 +388,13 @@ fn copies_and_set_revisions_are_recorded() {
     assert_eq!(copies[0].device_id.as_deref(), Some("dev-a"));
 
     let set = |op: &str| {
-        WorkOutlineMutation::RecordDirectiveSetRevision(RecordDirectiveSetRevisionParams {
+        WorkOutlineMutation::RecordDirectiveSetRevision(Box::new(RecordDirectiveSetRevisionParams {
             space_id: SPACE.into(),
             project_item_id: None,
             holder_chat_id: Some("c1".into()),
             approved: false,
             operation_id: op.into(),
-        })
+        }))
     };
     let first = apply_as(&mut doc, &system(), set("set-1")).unwrap().directive_set_revision_id.unwrap();
     assert_eq!(apply_as(&mut doc, &system(), set("set-1")).unwrap().directive_set_revision_id.unwrap(), first);
@@ -543,4 +543,16 @@ fn a_proposal_supersedes_only_the_same_target_or_its_own_chats_proposal() {
     // A Space-root proposal from the user may not replace an item proposal.
     let error = apply(&mut doc, propose_instruction("p-root", "Lint later", Some(&item_proposal))).unwrap_err();
     assert_eq!(error.code, WorkOutlineErrorCode::Invalid);
+}
+
+#[test]
+fn directive_op_tags_match_the_mutation_variants() {
+    for mutation in [propose("o", "t", &[], None), review("r", vec![], None)] {
+        assert!(is_directive_mutation(&mutation));
+        assert!(is_directive_op(mutation.op_name()));
+    }
+    for op in ["recordDirectiveCopy", "recordDirectiveSetRevision", "expireDirective"] {
+        assert!(is_directive_op(op), "{op}");
+    }
+    assert!(!is_directive_op("updateWorkItem"));
 }

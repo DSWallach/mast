@@ -23,14 +23,14 @@ impl EngineRpc {
             let now = chrono::Utc::now().timestamp_millis();
             let mutation = match method {
                 methods::PROPOSE_DIRECTIVE => {
-                    mast_proto::WorkOutlineMutation::ProposeDirective(parse_params::<ProposeDirectiveParams>(params)?)
+                    mast_proto::WorkOutlineMutation::ProposeDirective(Box::new(parse_params::<ProposeDirectiveParams>(params)?))
                 }
                 methods::REVIEW_DIRECTIVES => {
-                    mast_proto::WorkOutlineMutation::ReviewDirectives(parse_params::<ReviewDirectivesParams>(params)?)
+                    mast_proto::WorkOutlineMutation::ReviewDirectives(Box::new(parse_params::<ReviewDirectivesParams>(params)?))
                 }
-                methods::RECORD_DIRECTIVE_COPY => mast_proto::WorkOutlineMutation::RecordDirectiveCopy(
+                methods::RECORD_DIRECTIVE_COPY => mast_proto::WorkOutlineMutation::RecordDirectiveCopy(Box::new(
                     parse_params::<RecordDirectiveCopyParams>(params)?,
-                ),
+                )),
                 methods::LIST_DIRECTIVES => {
                     let p: ListDirectivesParams = parse_params(params)?;
                     return RpcReply::value(&crate::directives::ledger::list(&self.workspace, &p, now).map_err(failed)?);

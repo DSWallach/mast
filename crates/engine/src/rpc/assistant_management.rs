@@ -157,9 +157,12 @@ fn refuse_assistant_task_spec_write(method: &str, params: &serde_json::Value) ->
 /// approve or record directives as their own: the assistant proposes with
 /// `directive_propose` like any agent.
 fn refuse_assistant_directive_write(method: &str, params: &serde_json::Value) -> Result<(), RpcError> {
+    // The tag alone decides; no need to deserialize the whole mutation.
     if method == methods::WORK_OUTLINE_MUTATE
-        && serde_json::from_value::<mast_proto::WorkOutlineMutation>(params.clone())
-            .is_ok_and(|mutation| mast_doc::registry::work_outline::directives::is_directive_mutation(&mutation))
+        && params
+            .get("op")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(mast_doc::registry::work_outline::directives::is_directive_op)
     {
         return Err(RpcError::Failed(
             "unauthorized: directives are reviewed by the user directly; propose with directive_propose".into(),
