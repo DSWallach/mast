@@ -105,8 +105,10 @@ fn start_inner(
         let mut failures = HashMap::<String, u32>::new();
         let mut rescan_all = true;
         // Role-less chats judged not to be coordinators, by the turn judged. A
-        // change to the registry (a role adopted, a worker started) clears it.
+        // change to what the judgement reads (a role adopted, a worker started
+        // or archived, the Space limit) clears it; session heartbeats do not.
         let mut roleless_judged: HashMap<String, String> = HashMap::new();
+        let mut judged_generation = workspace.coordinator_judgement_generation();
         loop {
             if stopped.is_cancelled() { break; }
             // Durable intents are independent of the current completion and
@@ -558,7 +560,15 @@ fn start_inner(
                     false
                 },
                 result = rx.changed() => { if result.is_err() { break; } true },
-                result = registry_rx.changed() => { if result.is_err() { break; } roleless_judged.clear(); true },
+                result = registry_rx.changed() => {
+                    if result.is_err() { break; }
+                    let generation = workspace.coordinator_judgement_generation();
+                    if generation != judged_generation {
+                        judged_generation = generation;
+                        roleless_judged.clear();
+                    }
+                    true
+                },
             };
         }
     });

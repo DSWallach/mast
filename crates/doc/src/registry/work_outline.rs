@@ -466,6 +466,14 @@ impl RegistryDoc {
         ]))
     }
 
+    /// Change marker of what a coordinator judgement reads: the outline kinds,
+    /// Spaces (the hand-off token limit), standing roles and Chat rows
+    /// (parents, archive state, model options). Session rows are left out, so
+    /// heartbeats and turn bookkeeping do not move it.
+    pub fn coordinator_judgement_generation(&self) -> u64 {
+        self.work_outline_structure_generation().max(self.kinds_generation(&[KIND_CHATS]))
+    }
+
     /// Change marker of the outline kinds plus Spaces, without the Chat and
     /// session rows (those are covered by
     /// [`Self::work_outline_chat_session_fingerprint`], which ignores writes

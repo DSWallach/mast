@@ -2040,6 +2040,13 @@ impl WorkspaceHost {
         self.read(|doc| doc.work_outline_kinds_generation())
     }
 
+    /// Change marker of the rows a role-less coordinator judgement reads:
+    /// unchanged ⇒ an earlier "not a coordinator" verdict for the same turn
+    /// still holds.
+    pub fn coordinator_judgement_generation(&self) -> u64 {
+        self.read(|doc| doc.coordinator_judgement_generation())
+    }
+
     /// Hold the registry lock across a Manager status file and row commit, so
     /// a hand-off cannot pass the authorization check before that write.
     pub(crate) fn commit_manager_status<R>(
