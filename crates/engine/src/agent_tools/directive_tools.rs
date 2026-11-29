@@ -278,7 +278,7 @@ impl AgentToolsService {
             .find(|v| v.id == id)
             .ok_or_else(|| AgentToolError::invalid("The directive could not be read back"))?;
         let note = if view.in_force() {
-            "In force now (David's own words); he confirms the wording later."
+            "In force now (the user's own words); the user confirms the wording later."
         } else {
             "Proposed, NOT in force until the user approves it."
         };

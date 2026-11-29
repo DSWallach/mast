@@ -1256,6 +1256,21 @@ impl RegistryDoc {
             if old.status != InstructionProposalStatus::Pending {
                 return Err(invalid("The superseded proposal was already reviewed"));
             }
+            // Only a proposal about the same thing, or the proposer's own.
+            let same_target = old.target.scope == target.scope
+                && old.target.work_item_id == target.work_item_id
+                && old.instruction_id.is_none()
+                && existing.is_none();
+            let same_instruction = existing
+                .as_ref()
+                .is_some_and(|i| old.instruction_id.as_deref() == Some(i.id.as_str()));
+            let same_proposer =
+                origin.chat_id.is_some() && old.source_ref.chat_id == origin.chat_id;
+            if !(same_target || same_instruction || same_proposer) {
+                return Err(invalid(
+                    "A proposal can only supersede one for the same target or instruction, or one from the same chat",
+                ));
+            }
             set.insert("supersedesProposalId".to_owned(), json!(replaced));
         }
         let extra: Vec<(&str, &str)> = target

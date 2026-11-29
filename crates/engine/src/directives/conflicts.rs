@@ -1,5 +1,5 @@
 //! The deterministic conflict matcher (design §5.2). Nothing here calls a
-//! model: it only finds candidates, and the agent (or David) decides whether
+//! model: it only finds candidates, and the agent (or the user) decides whether
 //! a new directive supersedes or coexists with each one.
 //!
 //! A candidate is reported when:

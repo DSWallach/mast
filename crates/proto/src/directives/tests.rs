@@ -16,6 +16,7 @@ fn record(id: &str, seq: u32, created_at: i64, source: DirectiveSource) -> Direc
         id: id.into(),
         space_id: "space".into(),
         seq,
+        scope: DirectiveScope::space_root(),
         text: format!("text of {id}"),
         source,
         created_at,
@@ -243,6 +244,8 @@ fn unknown_enums_from_a_newer_peer_read_leniently() {
     let record: DirectiveRecord = serde_json::from_value(row).unwrap();
     assert_eq!(record.kind, DirectiveKind::Unknown);
     assert_eq!(record.scope.scope, DirectiveScopeKind::Unknown);
+    let missing: DirectiveRecord = serde_json::from_value(serde_json::json!({"id": "y"})).unwrap();
+    assert_eq!(missing.scope.scope, DirectiveScopeKind::Unknown, "a missing scope applies nowhere");
     assert_eq!(record.source, DirectiveSource::Unknown);
     assert_eq!(record.expires_when, Some(DirectiveExpiry::Unknown));
     let status: DirectiveStatus = serde_json::from_value(serde_json::json!({"state": "paused"})).unwrap();

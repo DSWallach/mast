@@ -588,6 +588,32 @@ pub(crate) fn proposal_target_item(proposal: &WorkItemInstructionProposalView) -
     }
 }
 
+/// The card note of a proposal that replaces an earlier one: its text when
+/// the snapshot has it, else its short id.
+pub(crate) fn superseded_proposal_note(
+    snapshot: &WorkOutlineSnapshot,
+    proposal: &WorkItemInstructionProposalView,
+) -> Option<String> {
+    let replaced = proposal.supersedes_proposal_id.as_deref()?;
+    let text = snapshot
+        .instruction_proposals
+        .iter()
+        .find(|p| p.id == replaced)
+        .map(|p| p.text.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|t| !t.is_empty());
+    Some(match text {
+        Some(text) if text.chars().count() > 80 => {
+            let cut: String = text.chars().take(79).collect();
+            format!("Replaces the earlier proposal \u{201c}{}\u{2026}\u{201d}; approving this dismisses it.", cut.trim_end())
+        }
+        Some(text) => format!("Replaces the earlier proposal \u{201c}{text}\u{201d}; approving this dismisses it."),
+        None => format!(
+            "Replaces proposal {}; approving this dismisses it.",
+            &replaced[..replaced.len().min(8)]
+        ),
+    })
+}
+
 pub(crate) enum ProposalReviewTarget<'a> {
     SpaceRoot,
     Item(&'a mast_proto::WorkItemView),

@@ -3,7 +3,7 @@
 //! their `WorkOutlineMutate` operations, and the pure resolver every reader
 //! shares.
 //!
-//! A directive is one rule, decision or preference David stated, stored once
+//! A directive is one rule, decision or preference the user stated, stored once
 //! with an identity, a source and a status. Rows hold facts only; the status
 //! is derived at read time by [`resolve_directives`] so devices converge
 //! without a background writer:
@@ -88,15 +88,16 @@ impl DirectiveKind {
     }
 }
 
-/// Lenient: unknown reads as `unknown` (mutators reject it).
+/// Lenient: unknown (or missing) reads as `unknown`, which applies nowhere;
+/// mutators reject it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum DirectiveScopeKind {
-    #[default]
     SpaceRoot,
     /// The item and its descendants.
     WorkItem,
     #[doc(hidden)]
+    #[default]
     #[serde(other)]
     Unknown,
 }
@@ -114,7 +115,7 @@ pub struct DirectiveScope {
 
 impl DirectiveScope {
     pub fn space_root() -> Self {
-        Self::default()
+        Self { scope: DirectiveScopeKind::SpaceRoot, work_item_id: None }
     }
 
     pub fn work_item(id: impl Into<String>) -> Self {

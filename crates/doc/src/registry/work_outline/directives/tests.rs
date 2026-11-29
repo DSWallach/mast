@@ -529,3 +529,18 @@ fn a_new_operation_id_is_a_new_change() {
     .unwrap();
     assert_eq!(view(&doc, &one).review.unwrap().at, at);
 }
+
+#[test]
+fn a_proposal_supersedes_only_the_same_target_or_its_own_chats_proposal() {
+    let mut doc = doc_with_spaces("dev-a");
+    let w = item(&mut doc, "op-w", None);
+    let mut on_item = match propose_instruction("p-item", "Lint first", None) {
+        WorkOutlineMutation::ProposeWorkItemInstruction(p) => p,
+        _ => unreachable!(),
+    };
+    on_item.target = InstructionProposalTarget::work_item(&w);
+    let item_proposal = apply(&mut doc, WorkOutlineMutation::ProposeWorkItemInstruction(on_item)).unwrap().proposal_id.unwrap();
+    // A Space-root proposal from the user may not replace an item proposal.
+    let error = apply(&mut doc, propose_instruction("p-root", "Lint later", Some(&item_proposal))).unwrap_err();
+    assert_eq!(error.code, WorkOutlineErrorCode::Invalid);
+}

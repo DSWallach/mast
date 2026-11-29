@@ -253,7 +253,9 @@ rejects or retires a directive, so there is no review tool.
   reasons}]}`. Otherwise it replies `{directiveId, label, status, provisional,
   supersedes, note, sourceRejected?, conflicts?}`. A `supersedes` cycle is
   refused. `expiresWhen` is `{kind: "itemCompleted", workItemId}`, `{kind:
-  "at", at}` or `{kind: "commitLanded", sha}`.
+  "at", at}` or `{kind: "commitLanded", sha}`. `commitLanded` never fires on
+  its own yet: the directive stays in force until the user or the engine
+  calls `expireDirective`.
 - `directive_list {status?, topic?, workItemId?}` returns the directives that
   apply to the item (default: the caller's), Space-root ones included, as
   `{inForce, proposedNotInForce, retiredCount}`; `status: "retired"` lists
