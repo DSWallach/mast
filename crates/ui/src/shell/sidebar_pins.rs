@@ -90,6 +90,11 @@ impl Shell {
     #[cfg(feature = "ui-driver")]
     pub(crate) fn fixture_freeze_pin_writes(&mut self, frozen: bool) {
         self.sidebar_pin_restart_frozen = frozen;
+        if !frozen {
+            // The failed attempt has reported this batch error. A new attempt
+            // still waits for pending work and observes any subsequent failure.
+            self.sidebar_pin_restart_error = None;
+        }
     }
 
     #[cfg(feature = "ui-driver")]

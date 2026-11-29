@@ -1119,6 +1119,14 @@ mod tests {
                 }),
             ),
             (methods::SCHEDULED_TASKS, serde_json::json!({"action": "runNow"})),
+            (
+                methods::WATCH_DOC_MESSAGES,
+                serde_json::json!({"chatId": "missing-fixture-run", "openingTail": true}),
+            ),
+            (
+                methods::WATCH_QUEUE,
+                serde_json::json!({"chatId": "missing-fixture-run"}),
+            ),
         ] {
             let error = runtime
                 .block_on(owner.rpc().call(method, params))
@@ -1352,6 +1360,23 @@ mod tests {
                 &timing,
             )
             .unwrap();
+        let run_owner = runner.session().restart_owner();
+        let mut existing_run_watch = runtime.block_on(async {
+            let mut watch = run_owner
+                .rpc()
+                .subscribe(
+                    methods::WATCH_DOC_MESSAGES,
+                    serde_json::json!({"chatId": "fixture-task-1-1-run", "openingTail": true}),
+                )
+                .await
+                .unwrap();
+            let opening = tokio::time::timeout(WAIT, watch.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(opening["historyPending"], true);
+            watch
+        });
         let conn = rusqlite::Connection::open(scratch.data().join("docs.sqlite3")).unwrap();
         conn.busy_timeout(Duration::from_secs(5)).unwrap();
         conn.execute_batch(&format!(
@@ -1366,6 +1391,13 @@ mod tests {
         let retry_owner = runner.session().restart_owner();
         let error = runner.act(&Action::Restart, &mut timing).unwrap_err();
         assert!(error.contains("injected registry save failure"), "{error}");
+        runtime.block_on(async {
+            tokio::time::timeout(WAIT, async {
+                while existing_run_watch.recv().await.is_some() {}
+            })
+            .await
+            .expect("old run subscription should close");
+        });
         assert!(retry_owner.same_engine(&runner.session().restart_owner()));
         assert!(InstanceLock::holder(scratch.data()).is_some());
         assert_eq!(final_saves.load(Ordering::SeqCst), 2);
@@ -1480,12 +1512,18 @@ mod tests {
                 before_debounced_save: Box::new(|_| {}),
                 after_debounced_save: Box::new(|_| {}),
                 ingress_waiting: Box::new(|| {}),
-                teardown_started: Box::new(|| {
-                    panic!("UI acknowledgement timeout must skip teardown")
+                teardown_started: Box::new({
+                    let teardowns = teardowns.clone();
+                    move || {
+                        teardowns.fetch_add(1, Ordering::SeqCst);
+                    }
                 }),
                 writer_waiting: Box::new(|| {}),
-                before_final_save: Box::new(|| {
-                    panic!("UI acknowledgement timeout must skip final save")
+                before_final_save: Box::new({
+                    let final_saves = final_saves.clone();
+                    move || {
+                        final_saves.fetch_add(1, Ordering::SeqCst);
+                    }
                 }),
             },
         );
@@ -1499,6 +1537,8 @@ mod tests {
         assert!(error.contains("Sidebar write was not confirmed"), "{error}");
         assert!(rejecting_owner.same_engine(&runner.session().restart_owner()));
         assert!(InstanceLock::holder(scratch.data()).is_some());
+        assert_eq!(teardowns.load(Ordering::SeqCst), 2);
+        assert_eq!(final_saves.load(Ordering::SeqCst), 3);
         // The discarded unpin has no overlay, so Morning is selectable again.
         runner.session().right_click(MORNING).unwrap();
         runner.session().click("#chat-menu-pin").unwrap();
@@ -1523,6 +1563,24 @@ mod tests {
             serde_json::from_value(frame).unwrap()
         });
         assert!(prefs.scheduled_pinned_task_ids.is_empty());
+        // Retry the refused restart without another edit. The prior timeout
+        // was reported, and the accepted follow-up still needs its reply.
+        runner.act(&Action::Restart, &mut timing).unwrap();
+        assert!(!rejecting_owner.same_engine(&runner.session().restart_owner()));
+        assert_eq!(teardowns.load(Ordering::SeqCst), 3);
+        assert_eq!(final_saves.load(Ordering::SeqCst), 4);
+        collapse_scheduled_with_pins_visible(&mut runner);
+        for row in [WEEKLY, MORNING] {
+            runner
+                .expect(
+                    &Expect {
+                        not_visible: Some(row.into()),
+                        ..Expect::default()
+                    },
+                    &timing,
+                )
+                .unwrap();
+        }
     }
 
     fn collapse_scheduled_with_pins_visible(runner: &mut Runner<'_>) {

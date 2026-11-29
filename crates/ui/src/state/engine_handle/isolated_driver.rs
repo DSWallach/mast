@@ -1,6 +1,7 @@
 //! Private transport and restart lifecycle for the scheduled-pins driver. The
 //! regular desktop and remote backends never transfer ownership through here.
 
+use std::collections::HashSet;
 use std::future::{Future, poll_fn};
 use std::sync::Mutex;
 
@@ -20,36 +21,46 @@ struct Admission {
 struct DriverRpc {
     admission: Arc<Admission>,
     service: Arc<dyn RpcService>,
+    existing_runs: HashSet<String>,
 }
 
-fn fixture_method(method: &str, params: &serde_json::Value) -> bool {
-    match method {
-        // Attachment, outline, and the existing run's transcript and queue.
-        methods::AUTH_STATUS
-        | methods::LOCAL_DEVICE
-        | methods::WATCH_CHATS
-        | methods::WATCH_SESSIONS
-        | methods::WATCH_SIDEBAR_PREFERENCES
-        | methods::WATCH_DEVICES
-        | methods::WATCH_CONNECTIVITY
-        | methods::WATCH_TRANSFERS
-        | methods::WATCH_CHAT_DIFF_TARGETS
-        | methods::WATCH_SPACES
-        | methods::WATCH_WORK_OUTLINE
-        | methods::WATCH_DOC_MESSAGES
-        | methods::WATCH_QUEUE => true,
-        methods::SCHEDULED_TASKS => params.get("action").and_then(|v| v.as_str()) == Some("list"),
-        methods::MUTATE => match params.get("op").and_then(|v| v.as_str()) {
-            Some("markChatSeen") => true,
-            Some("changeSidebarPin") => matches!(
-                params.get("change").cloned().map(serde_json::from_value),
-                Some(Ok(SidebarPinChange::Section {
-                    change: SidebarSectionChange::PinScheduled { .. },
-                }))
-            ),
+impl DriverRpc {
+    fn fixture_method(&self, method: &str, params: &serde_json::Value) -> bool {
+        let existing_run = || {
+            params
+                .get("chatId")
+                .and_then(|value| value.as_str())
+                .is_some_and(|id| self.existing_runs.contains(id))
+        };
+        match method {
+            // Attachment, outline, and the existing run's transcript and queue.
+            methods::AUTH_STATUS
+            | methods::LOCAL_DEVICE
+            | methods::WATCH_CHATS
+            | methods::WATCH_SESSIONS
+            | methods::WATCH_SIDEBAR_PREFERENCES
+            | methods::WATCH_DEVICES
+            | methods::WATCH_CONNECTIVITY
+            | methods::WATCH_TRANSFERS
+            | methods::WATCH_CHAT_DIFF_TARGETS
+            | methods::WATCH_SPACES
+            | methods::WATCH_WORK_OUTLINE => true,
+            methods::WATCH_DOC_MESSAGES | methods::WATCH_QUEUE => existing_run(),
+            methods::SCHEDULED_TASKS => {
+                params.get("action").and_then(|v| v.as_str()) == Some("list")
+            }
+            methods::MUTATE => match params.get("op").and_then(|v| v.as_str()) {
+                Some("markChatSeen") => existing_run(),
+                Some("changeSidebarPin") => matches!(
+                    params.get("change").cloned().map(serde_json::from_value),
+                    Some(Ok(SidebarPinChange::Section {
+                        change: SidebarSectionChange::PinScheduled { .. },
+                    }))
+                ),
+                _ => false,
+            },
             _ => false,
-        },
-        _ => false,
+        }
     }
 }
 
@@ -60,7 +71,7 @@ impl RpcService for DriverRpc {
         if *closed.borrow() {
             return Err(RpcError::Closed);
         }
-        if !fixture_method(method, &params) {
+        if !self.fixture_method(method, &params) {
             return Err(RpcError::Failed(format!(
                 "{method} is outside the scheduled-pins fixture RPC boundary"
             )));
@@ -150,10 +161,21 @@ impl DriverEngine {
             let engine =
                 Engine::assemble_runtime_with_lock(&config, auth, profile, executor.engine_lock()?)
                     .await?;
+            let core = engine.core();
+            let existing_runs = core
+                .workspace
+                .read_chats()?
+                .into_iter()
+                .filter(|chat| {
+                    chat.device_id == core.device_id && chat.scheduled_task_info.is_some()
+                })
+                .map(|chat| chat.id)
+                .collect();
             let admission = Arc::new(Admission::default());
             let client = memory_client(Arc::new(DriverRpc {
                 admission: admission.clone(),
-                service: engine.core().rpc_service(),
+                service: core.rpc_service(),
+                existing_runs,
             }));
             Ok::<_, anyhow::Error>((engine, engine_info, admission, client))
         })?;
