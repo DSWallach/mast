@@ -5747,7 +5747,7 @@ async fn dispatched_reviewer_cannot_complete_or_reopen_the_reviewed_item() {
     use mast_proto::work_outline::WorkItemStatus;
 
     let rig = rig().await;
-    let (_, item, worker) = manager_with_worker(&rig, "review-status").await;
+    let (owner, item, worker) = manager_with_worker(&rig, "review-status").await;
     let reply = report_completion(&rig, &worker, "abcdef1").await;
     assert!(reply["reviewDispatch"].as_str().unwrap().contains("Review dispatched"));
     let operation = mast_proto::dispatch_operation_id(mast_proto::DispatchKind::Review, &item, "abcdef1");
@@ -5755,6 +5755,7 @@ async fn dispatched_reviewer_cannot_complete_or_reopen_the_reviewed_item() {
     let tokens = rig.core.sessions.agent_tokens();
     let reviewer_token = tokens.mint(&reviewer, "review-status", SPACE, &rig.core.device_id);
     let worker_token = tokens.mint(&worker, "worker-status", SPACE, &rig.core.device_id);
+    let owner_token = tokens.mint(&owner, "owner-status", SPACE, &rig.core.device_id);
     let set_status = |token: &str, arguments| {
         rig.client.call(TOOL_CALL_METHOD, json!({ "token": token, "tool": SET_STATUS, "arguments": arguments }))
     };
@@ -5770,6 +5771,10 @@ async fn dispatched_reviewer_cannot_complete_or_reopen_the_reviewed_item() {
     assert_eq!(outline(&rig).item(&item).unwrap().status, WorkItemStatus::Completed);
     set_status(worker_token.token(), json!({ "status": "active", "idempotencyKey": "reopen" })).await.unwrap();
     assert_eq!(outline(&rig).item(&item).unwrap().status, WorkItemStatus::Active);
+    set_status(owner_token.token(), json!({
+        "workItemId": &item, "status": "completed", "idempotencyKey": "owner-complete",
+    })).await.unwrap();
+    assert_eq!(outline(&rig).item(&item).unwrap().status, WorkItemStatus::Completed);
     rig.core.shutdown().await;
 }
 
@@ -7038,11 +7043,13 @@ async fn a_worker_launch_refuses_an_unsupported_read_only_sandbox_before_creatin
     config.sandbox = SandboxLevel::ReadOnly;
     config.auto_approve = false;
 
+    let chats_before = all_chats(&rig);
     let error = launch(&rig, &request).await.unwrap_err();
     assert_eq!(error.code, WorkOutlineErrorCode::Capability);
     assert!(error.message.contains("cannot enforce the read-only sandbox"), "{error:?}");
     let target = derive_id(&request.operation_id, roles::CHAT);
     assert!(rig.core.workspace.chat(&target).unwrap().is_none());
+    assert_eq!(all_chats(&rig), chats_before);
 
     request.config.as_mut().unwrap().harness = HarnessId::Mock;
     assert_eq!(launch(&rig, &request).await.unwrap().chat_id, target);

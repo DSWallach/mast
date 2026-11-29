@@ -24,6 +24,7 @@ struct World {
     /// When set, chat-beta-2 (the agent) runs with this sandbox.
     beta_sandbox: Option<&'static str>,
     beta_auto_approve: bool,
+    alpha_sandbox: Option<&'static str>,
     /// When set, the agent's project has this worker destination.
     destination: Option<&'static str>,
     /// When set, chat-beta-2 (the agent) was started by this chat.
@@ -119,6 +120,9 @@ impl RpcService for World {
                 ];
                 chats[0]["archived"] = json!(self.alpha_archived);
                 chats[0]["config"]["autoApprove"] = json!(self.alpha_auto_approve);
+                if let Some(sandbox) = self.alpha_sandbox {
+                    chats[0]["config"]["sandbox"] = json!(sandbox);
+                }
                 if let Some(parent) = self.beta_parent {
                     chats[1]["parentChatId"] = json!(parent);
                 }
@@ -1377,7 +1381,9 @@ async fn an_admin_chat_reaches_every_chat_of_its_space_and_no_other_space() {
 #[tokio::test]
 async fn sibling_approval_cannot_be_answered() {
     let world = Arc::new(World {
+        alpha_auto_approve: true,
         project_chats: vec!["chat-alpha-1"],
+        same_project_chats: vec!["chat-alpha-1"],
         pending_questions: Some(
             json!([{ "id": "q", "header": "Approve command", "question": "Continue?", "options": ["Yes", "No"], "multiSelect": false }]),
         ),
@@ -1743,6 +1749,7 @@ async fn create_chat_refuses_unavailable_posture_before_claiming_or_launching() 
     assert!(world.agent_calls(agent_tool_names::CLAIM_CHILD_CHAT).is_empty());
     assert!(world.agent_calls(agent_tool_names::CREATE_CHILD).is_empty());
     assert!(world.agent_calls(agent_tool_names::LAUNCH_CHILD_CHAT).is_empty());
+    assert!(world.created.lock().unwrap().is_empty());
     assert!(world.writes_of(methods::MUTATE).is_empty());
     assert!(world.writes_of(methods::QUEUE_COMMAND).is_empty());
 
@@ -1807,10 +1814,14 @@ async fn read_only_worker_can_message_wider_parent() {
 
 #[tokio::test]
 async fn same_project_plain_notes_cross_the_auto_boundary() {
-    for (caller_auto, target_auto) in [(false, true), (true, false)] {
+    for (caller_auto, target_auto, target_sandbox) in [
+        (false, true, "read-only"),
+        (true, false, "workspace-write"),
+    ] {
         let world = Arc::new(World {
             beta_auto_approve: caller_auto,
             alpha_auto_approve: target_auto,
+            alpha_sandbox: Some(target_sandbox),
             project_chats: vec!["chat-alpha-1"],
             same_project_chats: vec!["chat-alpha-1"],
             ..World::default()
@@ -1823,7 +1834,7 @@ async fn same_project_plain_notes_cross_the_auto_boundary() {
         assert_eq!(writes.len(), 1);
         let request = &writes[0]["command"]["request"];
         assert_eq!(request["autoApprove"], target_auto);
-        assert_eq!(request["sandbox"], "workspace-write");
+        assert_eq!(request["sandbox"], target_sandbox);
         assert!(request["prompt"].as_str().unwrap().starts_with(mast_proto::RELAYED_MESSAGE_PREFIX));
         assert!(world.writes_of(methods::MUTATE).is_empty());
     }
