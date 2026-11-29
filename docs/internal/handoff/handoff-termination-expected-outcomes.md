@@ -11,17 +11,12 @@ the rig, the mock harness and the hand-off helpers) unless a different file is
 named. A test may run extra cases inside its body; the name listed is the one
 the coordinator filters on.
 
-Implementation limits, stated so nothing is claimed that was not run: the mock
-harness neither starts a real child process nor ignores cancel, so the two
-extra cases in outcome 1 (a real child gone, a harness that ignores cancel)
-are not covered; the interrupt itself is the one a user's Stop already uses.
-The in-flight window of outcome 2 is not deterministic, so that test checks the
-two sides of the commit (a call before it succeeds, every call after it is
-refused) and the re-parenting of a late child. The credit-limit half of the
-non-terminal test relies on its archive choice being false, which writes no
-marker; it is not driven through `create_credit_successor`. Outcome 7 checks
-the committed hand-off, the ended turn and the forwarded queue, not a count of
-`Done` entries.
+Test coverage added after the first implementation, so the agreed spec is met
+where a fixture allows: a real child process that ignores INT and TERM
+(`crates/harness/tests/fixtures/fake-claude-stubborn.sh`, run through
+`ClaudeHarness` with an isolated profile), the count of terminal `Done` entries
+in outcome 7, and the credit-limit path through the existing credit-fallback
+test. What is still not covered is listed at the end of the Ordering section.
 
 ## Why the predecessor can still act today
 
@@ -128,9 +123,10 @@ that could resume it. The successor's first turn starts only after the predecess
 confirmed stopped. A predecessor that is idle at the commit point is
 confirmed at once.
 
-Test: `explicit_hand_off_ends_the_predecessors_running_turn`. The mock harness
-neither starts a real child process nor ignores cancel; the case "a shutdown
-that does not take effect" is covered by the Ordering tests below.
+Test: `explicit_hand_off_ends_the_predecessors_running_turn`. The two extra
+cases of the agreed spec (a real child process gone, a process that ignores the
+interrupt) are the two stubborn-process tests in the Ordering section, which use
+a real process group instead of the mock.
 
 ### 2. A tool call already in flight
 
@@ -242,7 +238,11 @@ message sent to it is queued and run on it, and a new run on it starts, so a
 stalled chat can still run once its limit resets.
 
 Test: `a_hand_off_that_archives_nothing_never_refuses_or_blocks_its_source`.
-It covers both hand-offs and fails if either chat is marked superseded.
+It drives the dialog hand-off with archive declined and fails if that chat is
+marked superseded. The credit-limit half is asserted in the existing
+`credit_fallback::a_codex_credits_error_yields_one_sonnet_successor_through_a_restart`,
+which already drives a real credit hand-off: no marker on the stalled chat and
+the successor is not held.
 
 ## End-to-end proof
 
@@ -300,24 +300,40 @@ worktree write already in flight. The rules:
    lock that the launch holds instead of deadlocking on it.
 9. A predecessor that does not stop is not silent: after five failed attempts
    the successor's transcript gets one notice saying its first turn waits for
-   the previous chat to stop, and every attempt is logged. Mast has no way to
-   kill a harness's process group from here, so escalation beyond repeating the
-   interrupt is not implemented; this is stated as a limit.
+   the previous chat to stop, and every attempt is logged. The escalation to
+   killing the process group is the harness's own (see The fence below); the
+   engine has no handle on the group, so it adds no second kill.
 
-Residual limits, stated: the stop is the harness's own report that the turn
-ended; an orphaned child process of a crashed engine is the process-group
-watchdog's job. A crash between queueing the successor's turn and the commit
-leaves no marker, so no hold: that is the existing pending-intent recovery.
+The fence. A harness run ends only when its child is reaped. On interrupt the
+harness sends its protocol interrupt, then SIGTERM to the child's process group
+after `interrupt_grace`, then SIGKILL to the group after `kill_grace` (Claude:
+`claude/mod.rs`; the others use `shutdown_child`, which also kills what is left
+of the group). SIGKILL cannot be ignored, so a process that traps INT and TERM
+dies with its group by that last step, and only then does the run settle and the
+successor start. That is the "equivalent fence": killing the group after the
+grace period. It lives in the harness and runs from the first interrupt, so the
+engine's loop does not add a second kill: it has no handle on the group, and a
+run that does not settle even after SIGKILL is a harness bug that the engine can
+only keep retrying and report (the one notice after five attempts).
 
-Tests (same file as above): `the_predecessors_turn_has_ended_before_the_successors_first_turn_starts`
-(a gate on the shutdown, no sleeps),
-`a_hand_off_whose_predecessor_cannot_be_stopped_keeps_the_successor_held_past_any_timeout`,
-`the_shutdown_of_the_predecessor_is_retried_until_it_takes_effect`,
-`a_restart_during_the_hold_re_checks_the_predecessor_and_starts_the_successor_once`,
-`a_successor_failure_before_takeover_leaves_the_original_usable` and
-`a_successor_first_turn_failure_after_takeover_stays_on_the_successor_and_the_predecessor_stays_ended`.
-The last one covers a run that fails at start (`[fail-before-start]`); the
-rejected-command retry of rule 6 has no test of its own.
+Tests for this: `a_process_that_ignores_the_interrupt_is_killed_with_its_group_before_the_successor_starts`
+(real process group, short graces: the successor starts once, after the group
+was killed, and nothing writes after that) and
+`a_live_process_that_ignores_the_interrupt_keeps_the_successor_held_until_it_is_fenced`
+(long graces: while the process keeps writing after the commit the successor is
+held and the predecessor refused; the test then SIGKILLs the group itself, and
+the successor starts exactly once with no further writes). Outcome 7 now counts
+the terminal `Done { interrupted }` entries in the run journal (exactly one),
+and the credit-limit hand-off is checked in
+`credit_fallback::a_codex_credits_error_yields_one_sonnet_successor_through_a_restart`
+(no marker on the stalled chat, the successor is not held).
+
+Still not covered: a harness whose run task itself never settles (the stall hook
+stands in for it); the rejected-command retry of rule 6 has no test of its own;
+an orphaned child of a crashed engine is the process-group watchdog's job
+(`harness/src/process.rs`), not re-verified here. A crash between queueing the
+successor's turn and the commit leaves no marker, so no hold: that is the
+existing pending-intent recovery.
 
 ## Not in scope
 

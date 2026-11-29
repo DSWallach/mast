@@ -8078,6 +8078,12 @@ async fn a_user_stop_racing_the_hand_off_leaves_one_terminal_turn_and_a_committe
     assert_eq!(mock_turns_with(&rig.mock, "race-busy"), 1, "the stop did not resume it");
     rig.mock.release();
     rig.core.shutdown().await;
+    // Exactly one terminal `Done { interrupted }` for the stopped turn, however the two stops raced.
+    let journal = mast_engine::RunJournal::open(rig.root.join("data/orgs/dev-org/dev-user/journals")).unwrap();
+    let interrupted = journal.replay(&source, 0).unwrap().into_iter()
+        .filter(|(_, event)| matches!(event, mast_proto::AgentEvent::Done { status: mast_proto::DoneStatus::Interrupted, .. }))
+        .count();
+    assert_eq!(interrupted, 1, "one terminal Done for the stopped turn");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -8354,5 +8360,120 @@ async fn a_successor_first_turn_failure_after_takeover_stays_on_the_successor_an
     let refused = call_tool(&rig, lease.token(), "work_outline_read_current", json!({})).await.unwrap_err();
     assert!(refused.contains("handed off"), "{refused}");
     rig.mock.release();
+    rig.core.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// A predecessor that is a real child process which ignores INT and TERM
+// ---------------------------------------------------------------------------
+
+/// Run the named test of this file again in a child process whose profile (HOME, the Claude
+/// and Codex homes, the data dir) is a throwaway, so no real account or Keychain is touched.
+/// `true` means the child ran it and the caller is done.
+fn run_isolated(test: &str, flag: &str) -> bool {
+    if std::env::var_os(flag).is_some() {
+        return false;
+    }
+    let profile = tempfile::Builder::new().prefix("mast-handoff-").tempdir().unwrap();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &format!("work_outline_launch::{test}")])
+        .env(flag, "1")
+        .env("HOME", profile.path())
+        .env("MAST_DATA_DIR", profile.path().join("data"))
+        .env("CLAUDE_CONFIG_DIR", profile.path().join("claude"))
+        .env("CODEX_HOME", profile.path().join("codex"))
+        .env("TMPDIR", std::env::temp_dir())
+        .env("MAST_NO_LOGIN_SHELL", "1")
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&output.stdout).contains("test result: ok. 1 passed;"),
+        "child did not run exactly one test: {}", String::from_utf8_lossy(&output.stdout));
+    assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    true
+}
+
+/// A rig whose Claude harness runs `fake-claude-stubborn.sh`, with the given escalation graces
+/// (protocol interrupt, then SIGTERM to the group, then SIGKILL to the group).
+async fn stubborn_rig(interrupt_grace: Duration, kill_grace: Duration) -> (Rig, tempfile::TempDir) {
+    let account = tempfile::tempdir().unwrap();
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../harness/tests/fixtures/fake-claude-stubborn.sh");
+    let claude = mast_harness::ClaudeHarness::new()
+        .with_executable(fixture)
+        .with_account_home(account.path().join("claude"))
+        .with_graces(interrupt_grace, kill_grace);
+    (rig_with_extra(InstructionMockHarness::default(), true, Some(Arc::new(claude))).await, account)
+}
+
+fn log_len(log: &Path) -> u64 {
+    std::fs::metadata(log).map(|meta| meta.len()).unwrap_or(0)
+}
+
+/// The stubborn predecessor: a Claude chat whose process is writing to `log`.
+async fn stubborn_predecessor(rig: &Rig, log: &Path) -> String {
+    let mut request = params(rig, "stubborn", &format!("scenario:stubborn file={}", log.display()));
+    request.config.as_mut().unwrap().harness = HarnessId::ClaudeCode;
+    let source = launch(rig, &request).await.unwrap().chat_id;
+    wait_for(|| log_len(log) > 0, "the stubborn process to start writing").await;
+    assert!(rig.core.sessions.turn_in_flight(&source));
+    source
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_process_that_ignores_the_interrupt_is_killed_with_its_group_before_the_successor_starts() {
+    if run_isolated("a_process_that_ignores_the_interrupt_is_killed_with_its_group_before_the_successor_starts", "MAST_TEST_HANDOFF_STUBBORN_ESCALATION") {
+        return;
+    }
+    // The escalation is the harness's own: protocol interrupt, SIGTERM to the group, SIGKILL to the group.
+    let (rig, _account) = stubborn_rig(Duration::from_millis(200), Duration::from_millis(300)).await;
+    let log = rig.root.join("stubborn.log");
+    let source = stubborn_predecessor(&rig, &log).await;
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "stubborn-key", SPACE, &rig.core.device_id);
+    let reply = call_tool(&rig, lease.token(), "hand_off_orchestrator",
+        json!({ "summary": "Continue stubborn", "idempotencyKey": "stubborn-key", "harness": "mock" })).await.unwrap();
+    let successor = reply["chatId"].as_str().unwrap().to_owned();
+    wait_for(|| mock_turns_with(&rig.mock, "Continue stubborn") == 1, "the successor to start once the process group was killed").await;
+    assert!(!rig.core.sessions.turn_in_flight(&source));
+    assert!(rig.core.workspace.hand_off_awaiting_stop(&successor).is_none());
+    // No write after the fence, and the successor started exactly once.
+    let fenced_at = log_len(&log);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(log_len(&log), fenced_at, "the process kept writing after the fence");
+    assert_eq!(mock_turns_with(&rig.mock, "Continue stubborn"), 1);
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_live_process_that_ignores_the_interrupt_keeps_the_successor_held_until_it_is_fenced() {
+    if run_isolated("a_live_process_that_ignores_the_interrupt_keeps_the_successor_held_until_it_is_fenced", "MAST_TEST_HANDOFF_STUBBORN_HOLD") {
+        return;
+    }
+    // Long graces: the harness's own escalation does not fire during the test, so the process
+    // lives until the test fences its group itself.
+    let (rig, _account) = stubborn_rig(Duration::from_secs(60), Duration::from_secs(60)).await;
+    let log = rig.root.join("stubborn.log");
+    let source = stubborn_predecessor(&rig, &log).await;
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "stubborn-key", SPACE, &rig.core.device_id);
+    let reply = call_tool(&rig, lease.token(), "hand_off_orchestrator",
+        json!({ "summary": "Continue stubborn", "idempotencyKey": "stubborn-key", "harness": "mock" })).await.unwrap();
+    let successor = reply["chatId"].as_str().unwrap().to_owned();
+    wait_for(|| rig.core.workspace.superseded_by(&source).is_some(), "the hand-off to commit").await;
+    // Committed, and the process is still writing: the successor is held, the predecessor refused.
+    let committed_at = log_len(&log);
+    wait_for(|| log_len(&log) > committed_at + 12, "the process to keep writing after the commit").await;
+    assert!(rig.core.sessions.turn_in_flight(&source));
+    assert_eq!(mock_turns_with(&rig.mock, "Continue stubborn"), 0, "the successor is held while the process lives");
+    assert_eq!(rig.core.workspace.hand_off_awaiting_stop(&successor).as_deref(), Some(source.as_str()));
+    let refused = call_tool(&rig, lease.token(), "work_outline_read_current", json!({})).await.unwrap_err();
+    assert!(refused.contains("handed off"), "{refused}");
+    // Fence it: SIGKILL to the group the fixture leads.
+    let pid: i32 = std::fs::read_to_string(format!("{}.pid", log.display())).unwrap().trim().parse().unwrap();
+    let killed = Command::new("kill").args(["-KILL", "--", &format!("-{pid}")]).status().unwrap();
+    assert!(killed.success());
+    wait_for(|| mock_turns_with(&rig.mock, "Continue stubborn") == 1, "the successor to start once the group was fenced").await;
+    assert!(!rig.core.sessions.turn_in_flight(&source));
+    let fenced_at = log_len(&log);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(log_len(&log), fenced_at, "the process kept writing after the fence");
+    assert_eq!(mock_turns_with(&rig.mock, "Continue stubborn"), 1, "exactly once");
     rig.core.shutdown().await;
 }

@@ -307,6 +307,10 @@ async fn a_codex_credits_error_yields_one_sonnet_successor_through_a_restart() {
     assert_eq!(prompts.iter().filter(|p| p.contains(&format!("Chat {stalled} was working"))).count(), 1);
     // The stalled chat is kept, not archived.
     assert!(!second.core.workspace.chat(&stalled).unwrap().unwrap().archived);
+    // A credit-limit hand-off is not terminal: no marker on the stalled chat, and the
+    // successor is not held for it (it ran the recovery prompt above).
+    assert!(second.core.workspace.superseded_by(&stalled).is_none());
+    assert!(second.core.workspace.hand_off_awaiting_stop(&successor).is_none());
     assert_eq!(reports(&second, &stalled), 1);
 
     // A manual Retry of the stalled chat does not start a second successor.
