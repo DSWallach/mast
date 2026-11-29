@@ -1817,7 +1817,7 @@ pub fn selection_surface_reset(prefix: String) -> impl IntoElement {
     .h(px(0.0))
 }
 
-/// `(element index, byte offset, vertical distance)` for a window position
+/// `(element index, byte offset, distance)` for a window position
 /// among the registered elements of `scope`: the element containing it, else
 /// the nearest by straight-line distance.
 fn nearest_registered(
@@ -1860,14 +1860,14 @@ fn nearest_registered(
                 break;
             }
         }
-        let (ei, _, dy) = best?;
+        let (ei, distance, _) = best?;
         let ix = match reg[ei].layout.index_for_position(position) {
             Ok(ix) | Err(ix) => ix,
         };
         Some((
             ei,
             reg[ei].offsets.as_ref().map_or(ix, |map| map.original(ix)),
-            dy,
+            distance,
         ))
     })
 }
@@ -1886,10 +1886,10 @@ const SELECTION_PRESS_REACH_PX: f32 = 24.0;
 /// gap between blocks, in row padding or beside a short line. Anchors at the
 /// nearest transcript text within reach; false when there is none.
 pub(crate) fn begin_drag_near(position: gpui::Point<gpui::Pixels>) -> bool {
-    let Some((ei, ix, dy)) = nearest_registered(position, "") else {
+    let Some((ei, ix, distance)) = nearest_registered(position, "") else {
         return false;
     };
-    if dy > SELECTION_PRESS_REACH_PX {
+    if distance > SELECTION_PRESS_REACH_PX {
         return false;
     }
     let key = REGISTRY.with(|r| r.borrow()[ei].key.clone());

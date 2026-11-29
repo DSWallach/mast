@@ -876,6 +876,10 @@ fn press_in_gap_anchors_at_nearest_text(cx: &mut TestAppContext) {
         px(2.0),
         second.bottom() + px(200.0)
     )));
+    assert!(!begin_drag_near(point(
+        second.right() + px(200.0),
+        second.center().y
+    )));
     assert!(!super::super::selection::is_dragging());
 }
 

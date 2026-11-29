@@ -2724,11 +2724,12 @@ fn holding_pasted_user_text_before_dragging_keeps_the_message_folded(
 
     let bounds = render::selection_test_bounds("pasted:u");
     let start = gpui::point(bounds.left() + px(1.0), bounds.top() + px(8.0));
-    let end = gpui::point(bounds.right() - px(1.0), start.y);
+    let end = gpui::point(bounds.right() + px(2.0), start.y);
     let modifiers = gpui::Modifiers::default();
     cx.simulate_mouse_down(start, MouseButton::Left, modifiers);
     let anchored = crate::markdown::selection::drag_anchor("pasted:u").is_some();
     cx.executor().advance_clock(Duration::from_millis(400));
+    cx.run_until_parked();
     let opened = transcript.read_with(cx, |this, _| {
         this.user_folds.get("pasted").and_then(|fold| fold.open) == Some(true)
     });
