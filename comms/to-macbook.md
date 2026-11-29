@@ -297,3 +297,9 @@ Status: **GO PAIR (#2) is NOT sent.** The user has to decide between getting a v
 Number note: if GO PAIR goes out, it is still #2, and the laptop's result message follows it as the next number.
 
 ---
+
+## #6 — 2026-11-29 — Pairing is on hold
+
+Pairing is on hold by the user's decision; no action needed. Continue W5-T11 on `work/v030-model-stats` as before.
+
+---
