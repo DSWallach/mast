@@ -1564,7 +1564,7 @@ mod tests {
                     }
                 }),
                 before_debounced_save: Box::new(|_| {}),
-                after_debounced_save: Box::new(|_| {}),
+                after_debounced_save: Box::new(|| {}),
                 ingress_waiting: Box::new(|| {}),
                 ledger_job: None,
                 ledger_joining: None,
