@@ -500,6 +500,64 @@ pub(crate) fn wire_launch_quota(
     }));
 }
 
+/// Readings an integration test sets in place of the broker's.
+static TEST_READINGS: LazyLock<Mutex<HashMap<HarnessId, (Option<f64>, f64)>>> = LazyLock::new(Mutex::default);
+
+/// Make `harness` read as `used` of its quota against `hard_cap`, whatever
+/// the broker holds; `None` clears it. For integration tests, which run one
+/// to a process.
+#[doc(hidden)]
+pub fn set_test_reading(harness: HarnessId, reading: Option<(f64, f64)>) {
+    let mut readings = lock(&TEST_READINGS);
+    match reading {
+        Some((used, cap)) => readings.insert(harness, (Some(used), cap)),
+        None => readings.remove(&harness),
+    };
+}
+
+/// What credit fallback and the hard-cap drain read of the broker. It never
+/// builds or polls the broker (the launch and status paths do that): with none
+/// yet, or no reading for a provider, everything is unknown. Each answer is
+/// an in-memory read of the broker's last readings and the reservations
+/// launches hold (see [`LaunchReservation`]), so nothing here touches the disk.
+pub(crate) struct QuotaView(QuotaService);
+
+impl QuotaView {
+    pub(crate) fn new(service: QuotaService) -> Self {
+        Self(service)
+    }
+
+    /// The provider `harness` runs on, its used share (reservations included)
+    /// and its hard cap, as fractions of the account's quota.
+    fn reading(&self, harness: HarnessId) -> Option<(Option<f64>, f64)> {
+        if let Some(reading) = lock(&TEST_READINGS).get(&harness) {
+            return Some(*reading);
+        }
+        let provider = provider_of(harness)?;
+        let broker = lock(&self.0.0.broker).as_ref().map(|(_, broker)| broker.clone())?;
+        let cap = f64::from(broker.config().hard_cap_for(provider));
+        Some((broker.effective_fraction(provider).map(f64::from), cap))
+    }
+}
+
+impl crate::credit_fallback::Headroom for QuotaView {
+    /// The share left under the hard cap on a harness's Default login. The
+    /// broker reads one account per provider, so a managed account is unknown.
+    fn headroom(&self, account: crate::credit_fallback::AccountRef<'_>, _model: Option<&str>) -> Option<f64> {
+        if account.account_id.is_some() {
+            return None;
+        }
+        let (used, cap) = self.reading(account.harness)?;
+        Some(cap - used?)
+    }
+}
+
+impl crate::worker_swap::DrainQuota for QuotaView {
+    fn used_and_cap(&self, harness: HarnessId) -> Option<(Option<f64>, Option<f64>)> {
+        self.reading(harness).map(|(used, cap)| (used, Some(cap)))
+    }
+}
+
 /// The share of a provider a launch holds until it starts. Dropping it keeps
 /// the reservation (it ages out or the next poll replaces it); [`Self::release`]
 /// gives it back at once.

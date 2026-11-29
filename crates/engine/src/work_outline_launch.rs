@@ -979,6 +979,17 @@ impl WorkItemLaunchService {
         &self, stalled: &str, operation_id: &str, harness: mast_proto::HarnessId, prompt: String,
         wakes: &crate::orchestrator_wakes::OrchestratorWakes,
     ) -> Result<CreateChatForWorkItemReply, WorkOutlineError> {
+        self.create_swap_successor(stalled, operation_id, harness, None, prompt, wakes).await
+    }
+
+    /// [`Self::create_credit_successor`] on a chosen `model` (an orchestrator's
+    /// swap). A model the chat does not already run drops its reasoning level
+    /// and model options, which belong to the old model; `None` keeps the
+    /// chat's own on the same harness.
+    pub(crate) async fn create_swap_successor(
+        &self, stalled: &str, operation_id: &str, harness: mast_proto::HarnessId, model: Option<&str>, prompt: String,
+        wakes: &crate::orchestrator_wakes::OrchestratorWakes,
+    ) -> Result<CreateChatForWorkItemReply, WorkOutlineError> {
         let work_item_id = self.workspace
             .registry_row(mast_doc::KIND_WORK_ITEM_CHAT_ASSIGNMENTS, stalled)
             .filter(|row| !row.deleted)
@@ -989,6 +1000,13 @@ impl WorkItemLaunchService {
         if config.harness != harness {
             config.harness = harness;
             config.model = None;
+            config.reasoning = None;
+            config.model_options.clear();
+        }
+        if let Some(model) = model.map(str::trim).filter(|m| !m.is_empty())
+            && config.model.as_deref() != Some(model)
+        {
+            config.model = Some(model.to_owned());
             config.reasoning = None;
             config.model_options.clear();
         }

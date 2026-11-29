@@ -880,6 +880,43 @@ impl EngineRpc {
         Ok(snapshot)
     }
 
+    /// `swap_worker`: authorize, then save the worker's worktree and continue
+    /// it in a successor. See [`crate::credit_fallback::CreditFallback::request_swap`].
+    async fn swap_worker(
+        &self,
+        params: mast_proto::agent_tools::AgentToolCallParams,
+    ) -> Result<serde_json::Value, RpcError> {
+        use crate::credit_fallback::{SwapOutcome, SwapRequest};
+        let service = self.agent_tools.clone();
+        let swap = tokio::task::spawn_blocking(move || service.prepare_worker_swap(&params))
+            .await
+            .map_err(|e| RpcError::Failed(e.to_string()))?
+            .map_err(|e| RpcError::Failed(e.to_wire_message()))?;
+        let fallback = crate::credit_fallback::swapper(
+            self.workspace.clone(), self.sessions.clone(), self.launch.clone(),
+            self.orchestrator_wakes.clone(), self.doc_host.clone(), self.artifacts.clone(),
+            std::sync::Arc::new(crate::quota_probes::QuotaView::new(self.quota.clone())),
+        );
+        let request = SwapRequest {
+            harness: swap.harness, account: swap.account, model: swap.model, drain: false, reason: swap.reason,
+        };
+        match fallback.request_swap(&swap.worker, request, swap.now).await {
+            Ok(SwapOutcome::Swapped { successor, checkpoint, replayed }) => Ok(serde_json::json!({
+                "status": "swapped",
+                "chat": swap.worker,
+                "successorChatId": successor,
+                "checkpoint": checkpoint.map(|(commit, repository)| serde_json::json!({"commit": commit, "repository": repository})),
+                "replayed": replayed,
+            })),
+            Ok(SwapOutcome::Scheduled) => Ok(serde_json::json!({
+                "status": "scheduled",
+                "chat": swap.worker,
+                "note": "The worker's turn is still running; Mast swaps it when the turn ends.",
+            })),
+            Err(error) => Err(RpcError::Failed(error)),
+        }
+    }
+
     async fn quota_status(
         &self,
         params: &mast_proto::agent_tools::AgentToolCallParams,
@@ -3950,6 +3987,9 @@ impl RpcService for EngineRpc {
                             Ok(Err(e)) => Err(RpcError::Failed(e.to_wire_message())),
                             Err(e) => Err(RpcError::Failed(e.to_string())),
                         }
+                    } else if p.tool == mast_proto::agent_tools::tools::SWAP_WORKER {
+                        // Boxed: this future stays out of `handle`'s own stack frame.
+                        Box::pin(self.swap_worker(p)).await
                     } else if p.tool == mast_proto::agent_tools::tools::HAND_OFF_ORCHESTRATOR {
                         match tokio::task::spawn_blocking(move || {
                             service.prepare_orchestrator_successor(&p)

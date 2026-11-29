@@ -105,6 +105,7 @@ fn is_engine_agent_tool(name: &str) -> bool {
         || name == agent_tool_names::PEER_COMMAND_STATUS
         || name == agent_tool_names::AWAIT_BACKGROUND
         || name == agent_tool_names::HAND_OFF_ORCHESTRATOR
+        || name == agent_tool_names::SWAP_WORKER
 }
 
 /// Split a render-check result into MCP content: every screenshot as an

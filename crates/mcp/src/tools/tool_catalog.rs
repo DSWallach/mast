@@ -86,6 +86,19 @@ pub(super) fn catalog() -> Vec<ToolDef> {
             }, "required":["summary", "idempotencyKey"]}),
         },
         ToolDef {
+            name: agent_tool_names::SWAP_WORKER,
+            description: "Move one of your workers to a new chat on another harness, model or account, for example off a provider near its cap. Mast saves its worktree as a checkpoint, starts a successor on the same item that continues it, and keeps the old chat. chat is a worker you created or one in your item's subtree. Omit harness and model to keep the worker's. By default the swap waits for the worker's turn to end; when=now interrupts a running turn first, which can cut off a tool call. Reuse idempotencyKey on retry; a chat is swapped once.",
+            input_schema: json!({"type":"object", "properties": {
+                "chat": {"type":"string", "description":"The worker's chat id, unique prefix or exact title."},
+                "harness": {"type":"string", "description":"Target harness id (see list_harnesses)."},
+                "model": {"type":"string", "description":"Target model id (see list_models); reasoning and model options reset for a new model."},
+                "accountId": {"type":"string", "description":"Managed account of the target harness; omit for the project's default."},
+                "when": {"type":"string", "enum":["after_turn","now"], "default":"after_turn"},
+                "reason": {"type":"string", "description":"Short note for the successor, at most 200 characters."},
+                "idempotencyKey": {"type":"string", "description":"Stable key for this swap; reuse on retry."}
+            }, "required":["chat", "idempotencyKey"]}),
+        },
+        ToolDef {
             name: agent_tool_names::MCP_ONLY[7],
             description: "With workItemId, reuse a live chat on that item and send it the prompt using the composer's auto delivery (a running worker is steered, unlike a plain send_message note); set newChat to true to force a new chat. Create a chat in a Space (or without a Space on a device) with a harness and model. Mast tools, worker reports and Required Actions work for claude-code and codex workers; worker approvals reach the user as prompts, and pending approvals wake the orchestrator. The new chat records your chat as its parent (parentChatId); a child in your Space inherits your work item and instructions. To run work on an allowed work item, pass `workItemId`: the child is started for that item (the same way Start Chat on an item is), attached to it with that item's effective instructions and execution setup, and a `prompt` is required when starting a new chat (`cwd` and `branch` come from the item, so they are refused). `workItemId` must be your own item, one of its descendants, or anything inside your project (the nearest ancestor marked as a project; see `work_outline_read_subtree`; create items with `work_outline_create_child`). If `workItemId` is a project that has a worker destination (e.g. its \"Tasks\" container), the chat starts for that destination. Without `workItemId`, a chat inside a project that has a worker destination (and a `prompt`) starts its worker on a NEW item created under that destination, titled from `title` or the prompt, instead of nesting under your own item. Finished workers (`archivable: true` in list_chats / get_chat) can be archived with `archive_chat`. A child reports back with `report_to_parent` (queued, batched into your next \"Worker updates:\" when you are idle); suggest a compact STATUS / RESULT / NEXT report of at most 5 lines, without restating the task; you can also collect its result with `wait_for_turn` / `read_chat`, or from the Required Actions it raises (use `work_outline_read_subtree` for open requests). Optionally send a first prompt and wait for the reply. Returns the new chat id. When you run inside a Mast chat, idempotency_key (idempotencyKey also works) is required: reuse it when retrying the same request and you get the same chat back (never a duplicate; the same key with different inputs is an error), and the chat is created in your own Space on your device, with a sandbox no wider than yours (a child is Ask unless `autoApprove: true`, allowed only when you are on Auto).",
             input_schema: json!({
@@ -890,6 +903,11 @@ pub(crate) fn tool_visible(role: Option<AgentRoleProfile>, name: &str) -> bool {
     match name {
         // Declared once in `work_outline_catalog`; visible to coordinators only.
         "quota_status" => matches!(
+            role,
+            Some(AgentRoleProfile::Manager | AgentRoleProfile::Lead)
+        ),
+        // Orchestrators move workers; a Worker or Verifier never sees it.
+        agent_tool_names::SWAP_WORKER => matches!(
             role,
             Some(AgentRoleProfile::Manager | AgentRoleProfile::Lead)
         ),

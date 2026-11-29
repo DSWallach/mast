@@ -68,6 +68,7 @@ pub mod orchestrator_wakes;
 mod automatic_manager_handoff;
 mod coordinator_handoff;
 mod credit_fallback;
+mod worker_swap;
 mod stale_needs_you;
 pub mod quota_broker;
 pub mod quota_probes;
@@ -876,10 +877,21 @@ impl EngineCore {
             // Later changes arrive as events (a successor, an archive).
             let (reconcile_workspace, reconcile_sessions) = (workspace.clone(), sessions.clone());
             tokio::task::spawn_blocking(move || stale_needs_you::reconcile(&reconcile_workspace, &reconcile_sessions));
-            credit_fallback::start(
+            // Fallback and the drain read the broker's last readings; without
+            // a broker (nothing launched yet) everything is unknown, as before.
+            let quota = Arc::new(quota_probes::QuotaView::new(quota_probes::QuotaService::shared(&workspace.store_root())));
+            let cancel = credit_fallback::start_with_headroom(
                 workspace.clone(), sessions.clone(), work_item_launch.clone(), orchestrator_wakes.clone(),
-                doc_host.clone(), artifacts.clone(),
-            )
+                doc_host.clone(), artifacts.clone(), quota.clone(),
+            );
+            worker_swap::start(
+                credit_fallback::swapper(
+                    workspace.clone(), sessions.clone(), work_item_launch.clone(), orchestrator_wakes.clone(),
+                    doc_host.clone(), artifacts.clone(), quota.clone(),
+                ),
+                sessions.clone(), quota, cancel.child_token(),
+            );
+            cancel
         };
         let context_swap = (!soak).then(|| {
             let hook = context_usage::swap::live_hook(
