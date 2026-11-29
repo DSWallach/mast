@@ -14,7 +14,10 @@ pub struct AdoptManagerChatParams {
     /// The existing chat that becomes the Manager. It keeps its transcript
     /// and receives the Manager's instructions on its next turn.
     pub chat_id: String,
-    /// A retry with the same id replays the first answer.
+    /// Required, for audit and tracing. A retry is idempotent by chat: while
+    /// `chatId` still holds the slot the call succeeds with `replayed: true`;
+    /// once the slot has moved on (a hand-off) a retry is refused like any
+    /// adoption into an occupied slot.
     pub operation_id: String,
     /// Set by the engine when it forwards the call to the chat's host.
     #[serde(default, skip_serializing_if = "Option::is_none")]

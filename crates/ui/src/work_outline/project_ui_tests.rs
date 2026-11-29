@@ -243,4 +243,8 @@ fn manager_slot_flow_adopts_a_chat_shows_its_settings_and_hands_it_off(cx: &mut 
     let sent = calls.lock().unwrap().clone();
     assert_eq!(sent.len(), 2, "{sent:?}");
     assert_eq!((sent[1]["chatId"].as_str(), sent[1]["archive"].as_bool()), (Some(chat), Some(true)));
+    // The slot still shows the old holder until the watch frame moves it, but
+    // a second hand-off cannot be started meanwhile.
+    assert!(row_bounds(vcx, "project-manager-hand-off".into()).is_none());
+    assert!(row_bounds(vcx, "project-manager-hand-off-pending".into()).is_some());
 }

@@ -17,6 +17,9 @@ pub enum Actor<'a> {
     Chat(&'a str),
 }
 
+/// Replay is by chat, not by `operationId`: a retry while `chat_id` still holds
+/// the slot returns it with `replayed`; after a hand-off moved the slot on, the
+/// retry gets the usual refusal for an occupied slot.
 pub fn adopt_manager_chat(
     workspace: &WorkspaceHost,
     outline: &WorkOutlineService,

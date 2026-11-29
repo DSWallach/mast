@@ -25,8 +25,14 @@ const MAX_CANDIDATES: usize = 8;
 pub(super) struct ManagerState {
     /// The Use Existing Chat picker is open.
     picking: bool,
-    /// Hand Off asked "are you sure" and shows what the successor is told.
-    confirming_hand_off: bool,
+    /// Hand Off asked "are you sure" for this holder and shows what the
+    /// successor is told. Naming the holder keeps a later confirm from
+    /// targeting a chat that has since been replaced.
+    confirming_hand_off: Option<String>,
+    /// The holder a hand-off was last sent for. Hand Off stays hidden until
+    /// the snapshot shows another holder, so a second click cannot hand off
+    /// the same chat twice.
+    handed_off: Option<String>,
     /// An adopt or hand-off is in flight; the buttons wait for it.
     busy: bool,
     error: Option<String>,
@@ -70,12 +76,13 @@ pub(super) fn manager_view(snapshot: &WorkOutlineSnapshot, project_id: &str, cha
 }
 
 /// Chats that may become the project's Manager: live, in this Space, not a
-/// worker, and not holding or having held a role. Newest activity first.
-pub(super) fn adoptable_chats(snapshot: &WorkOutlineSnapshot, chats: &[OutlineChat], space_id: &str) -> Vec<(String, String)> {
+/// worker, not a side chat or scheduled run (`ordinary` says so, from the chat
+/// rows), and not holding or having held a role. Newest activity first.
+pub(super) fn adoptable_chats(snapshot: &WorkOutlineSnapshot, chats: &[OutlineChat], space_id: &str, ordinary: impl Fn(&str) -> bool) -> Vec<(String, String)> {
     let in_a_role = |id: &str| snapshot.standing_roles.iter().any(|role| role.chain.iter().any(|chat| chat == id));
     let mut rows: Vec<&OutlineChat> = chats
         .iter()
-        .filter(|chat| chat.space_id.as_deref() == Some(space_id) && !chat.archived && chat.parent_chat_id.is_none() && !in_a_role(&chat.id))
+        .filter(|chat| chat.space_id.as_deref() == Some(space_id) && !chat.archived && chat.parent_chat_id.is_none() && !in_a_role(&chat.id) && ordinary(&chat.id))
         .collect();
     rows.sort_by(|a, b| b.activity.cmp(&a.activity).then_with(|| a.id.cmp(&b.id)));
     rows.into_iter().take(MAX_CANDIDATES).map(|chat| (chat.id.clone(), chat.title.clone())).collect()
@@ -129,7 +136,7 @@ impl WorkItemDetails {
     }
 
     fn begin_hand_off(&mut self, holder: String, cx: &mut Context<Self>) {
-        if self.manager.busy {
+        if self.manager.busy || self.manager.confirming_hand_off.as_deref() != Some(holder.as_str()) {
             return;
         }
         let title = self.item().map(|item| item.title.clone()).unwrap_or_default();
@@ -141,7 +148,10 @@ impl WorkItemDetails {
             this.update(cx, |this, cx| {
                 this.manager.busy = false;
                 match result {
-                    Ok(_) => this.manager.confirming_hand_off = false,
+                    Ok(_) => {
+                        this.manager.confirming_hand_off = None;
+                        this.manager.handed_off = Some(holder);
+                    }
                     Err(error) => this.manager.error = Some(error.message),
                 }
                 cx.notify();
@@ -202,7 +212,10 @@ impl WorkItemDetails {
                     ),
                 );
                 if picking {
-                    let candidates = adoptable_chats(snapshot, &self.chats, &self.space_id);
+                    let rows = self.state.read(cx).chats.clone();
+                    let candidates = adoptable_chats(snapshot, &self.chats, &self.space_id, |id| {
+                        rows.iter().find(|row| row.id == id).is_none_or(|row| row.side_of.is_none() && row.scheduled_task.is_none())
+                    });
                     if candidates.is_empty() {
                         section = section.child(faint("project-manager-no-candidates", "No ordinary chat in this Space can become the Manager.".into()));
                     }
@@ -221,30 +234,40 @@ impl WorkItemDetails {
                 }
             }
             Some(holder) => {
-                let confirming = self.manager.confirming_hand_off;
-                let mut row = crate::components::outline_detail_row(theme).child(
-                    crate::work_outline::hints::details_button("project-manager-hand-off", if confirming { "Cancel" } else { "Hand Off\u{2026}" }, theme)
-                        .debug_selector(|| "project-manager-hand-off".into())
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.manager.confirming_hand_off = !this.manager.confirming_hand_off;
-                            this.manager.error = None;
-                            cx.notify();
-                        })),
-                );
-                if confirming {
-                    row = row.child(
-                        crate::work_outline::hints::details_button("project-manager-hand-off-confirm", if busy { "Handing off" } else { "Hand off now" }, theme)
-                            .debug_selector(|| "project-manager-hand-off-confirm".into())
-                            .on_click(cx.listener(move |this, _, _, cx| this.begin_hand_off(holder.clone(), cx))),
+                // Not while a hand-off runs, nor after one was sent for this holder
+                // and the snapshot still shows it: a second one would target a
+                // chat that is already being replaced.
+                let sent = self.manager.handed_off.as_deref() == Some(holder.as_str());
+                if sent || view.state == "Hand-off in progress" {
+                    section = section.child(faint("project-manager-hand-off-pending", "A hand-off is under way. This updates when the successor takes over.".into()));
+                } else {
+                    let confirming = self.manager.confirming_hand_off.as_deref() == Some(holder.as_str());
+                    let (toggle, confirm) = (holder.clone(), holder);
+                    let mut row = crate::components::outline_detail_row(theme).child(
+                        crate::work_outline::hints::details_button("project-manager-hand-off", if confirming { "Cancel" } else { "Hand Off\u{2026}" }, theme)
+                            .debug_selector(|| "project-manager-hand-off".into())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let open = this.manager.confirming_hand_off.as_deref() == Some(toggle.as_str());
+                                this.manager.confirming_hand_off = (!open).then(|| toggle.clone());
+                                this.manager.error = None;
+                                cx.notify();
+                            })),
                     );
-                }
-                section = section.child(row);
-                if confirming {
-                    let title = self.item().map(|item| item.title.clone()).unwrap_or_default();
-                    section = section.child(faint(
-                        "project-manager-hand-off-summary",
-                        format!("A successor starts at once, takes the workers, wakes and status, and is told: {}", hand_off_summary(&title)),
-                    ));
+                    if confirming {
+                        row = row.child(
+                            crate::work_outline::hints::details_button("project-manager-hand-off-confirm", if busy { "Handing off" } else { "Hand off now" }, theme)
+                                .debug_selector(|| "project-manager-hand-off-confirm".into())
+                                .on_click(cx.listener(move |this, _, _, cx| this.begin_hand_off(confirm.clone(), cx))),
+                        );
+                    }
+                    section = section.child(row);
+                    if confirming {
+                        let title = self.item().map(|item| item.title.clone()).unwrap_or_default();
+                        section = section.child(faint(
+                            "project-manager-hand-off-summary",
+                            format!("A successor starts at once, takes the workers, wakes and status, and is told: {}", hand_off_summary(&title)),
+                        ));
+                    }
                 }
             }
         }
@@ -317,7 +340,7 @@ pub(crate) fn preview_chats() -> Vec<OutlineChat> {
 impl WorkItemDetails {
     /// Show Hand Off already asking for confirmation.
     pub(crate) fn set_preview_manager(&mut self) {
-        self.manager.confirming_hand_off = true;
+        self.manager.confirming_hand_off = Some("preview-manager-2".into());
     }
 }
 

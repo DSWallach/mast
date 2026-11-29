@@ -67,16 +67,17 @@ fn only_ordinary_live_chats_of_the_space_are_offered_newest_first() {
         archived,
         chat("elsewhere", Some("other")),
         chat("former-manager", Some(SPACE)),
+        chat("side", Some(SPACE)),
     ];
     let snapshot = snapshot_with(Some(role(None, &["former-manager"])));
-    let ids: Vec<_> = adoptable_chats(&snapshot, &chats, SPACE).into_iter().map(|(id, _)| id).collect();
+    let ids: Vec<_> = adoptable_chats(&snapshot, &chats, SPACE, |id| id != "side").into_iter().map(|(id, _)| id).collect();
     assert_eq!(ids, ["newer", "older"]);
 }
 
 #[test]
 fn the_picker_is_capped() {
     let chats: Vec<_> = (0..20).map(|n| chat(&format!("c{n:02}"), Some(SPACE))).collect();
-    assert_eq!(adoptable_chats(&snapshot_with(None), &chats, SPACE).len(), MAX_CANDIDATES);
+    assert_eq!(adoptable_chats(&snapshot_with(None), &chats, SPACE, |_| true).len(), MAX_CANDIDATES);
 }
 
 #[test]
