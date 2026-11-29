@@ -423,6 +423,7 @@ impl QuotaService {
         usage: Option<TokenUsage>,
         store_root: PathBuf,
         pinned: HarnessId,
+        allow_reroute: bool,
     ) -> (LaunchQuota, Option<LaunchReservation>) {
         let Some(pinned) = provider_of(pinned) else {
             return (LaunchQuota::Proceed, None);
@@ -445,7 +446,7 @@ impl QuotaService {
                 None,
             );
         }
-        let (quota, id) = launch_decision_reserved(&broker, pinned);
+        let (quota, id) = launch_decision_reserved(&broker, pinned, allow_reroute);
         let reservation = id.map(|id| LaunchReservation::new(move || broker.release(id)));
         (quota, reservation)
     }
@@ -461,13 +462,18 @@ struct LaunchGate {
 
 #[async_trait::async_trait]
 impl crate::work_outline_launch::LaunchQuotaGate for LaunchGate {
-    async fn admit(&self, harness: HarnessId) -> (LaunchQuota, Option<LaunchReservation>) {
+    async fn admit(
+        &self,
+        harness: HarnessId,
+        allow_reroute: bool,
+    ) -> (LaunchQuota, Option<LaunchReservation>) {
         self.service
             .admit_launch(
                 &self.accounts,
                 self.sessions.token_usage(),
                 self.store_root.clone(),
                 harness,
+                allow_reroute,
             )
             .await
     }
@@ -556,17 +562,25 @@ fn launch_decision(
             ..broker.config()
         })
         .unwrap();
-    launch_decision_reserved(broker, pinned).0
+    launch_decision_reserved(broker, pinned, true).0
 }
 
 /// [`LaunchQuota`] with the id of the reservation the decision took, if any.
-fn launch_decision_reserved(broker: &QuotaBroker, pinned: Provider) -> (LaunchQuota, Option<u64>) {
-    let (decision, reservation, cfg) = broker.dispatch_configured(pinned, LAUNCH_COST);
+fn launch_decision_reserved(
+    broker: &QuotaBroker,
+    pinned: Provider,
+    allow_reroute: bool,
+) -> (LaunchQuota, Option<u64>) {
+    let (decision, reservation, cfg) = if allow_reroute {
+        broker.dispatch_configured(pinned, LAUNCH_COST)
+    } else {
+        broker.dispatch_exact_configured(pinned, LAUNCH_COST)
+    };
     let quota = match decision {
         Decision::Dispatch(provider) if provider == pinned => LaunchQuota::Proceed,
         Decision::Dispatch(provider) => LaunchQuota::Reroute(harness(provider)),
         Decision::Freeze { provider, fraction } => LaunchQuota::Refuse(format!(
-            "Launch held: {} is at {} of its quota and needs a fresh reading with room under its {} cap (pinned freeze).",
+            "Launch held: {} is at {} of its quota and needs a fresh reading with room under its {} cap.",
             provider.slug(),
             fraction.map_or("an unknown share".into(), pct),
             pct(cfg.cap_for(cfg.policy, provider)),
@@ -940,7 +954,7 @@ mod tests {
                     ..broker.config()
                 })
                 .unwrap();
-            let (verdict, reservation) = launch_decision_reserved(&broker, Provider::Codex);
+            let (verdict, reservation) = launch_decision_reserved(&broker, Provider::Codex, true);
             assert!(matches!(verdict, LaunchQuota::Refuse(_)));
             assert!(reservation.is_none());
         }

@@ -508,6 +508,7 @@ pub(crate) trait LaunchQuotaGate: Send + Sync {
     async fn admit(
         &self,
         harness: mast_proto::HarnessId,
+        allow_reroute: bool,
     ) -> (crate::quota_probes::LaunchQuota, Option<crate::quota_probes::LaunchReservation>);
 }
 
@@ -570,9 +571,8 @@ impl WorkItemLaunchService {
 
     /// The quota broker's say on a plain worker launch (a child chat: no role,
     /// hand-off or schedule). Over the cap, `BalancedFailover` moves the launch
-    /// to the provider with the most headroom and `PinnedFreeze` refuses it.
-    /// Runs before the launch claims anything, so a refused launch can be
-    /// retried under the same operation id.
+    /// to the provider with the most headroom if the route is still unbound.
+    /// A refused launch can be retried under the same operation id.
     async fn quota_checked(
         &self,
         p: &CreateChatForWorkItemParams,
@@ -580,16 +580,46 @@ impl WorkItemLaunchService {
         settings: &mast_proto::work_outline::WorkOutlineSpaceSettings,
         ticket: &mut QuotaTicket,
     ) -> Result<Option<CreateChatForWorkItemParams>, WorkOutlineError> {
-        let (Some(gate), Some(config)) = (self.quota.get(), p.config.as_ref()) else {
+        let Some(gate) = self.quota.get() else {
             return Ok(None);
         };
         if p.parent_chat_id.is_none() || p.standing_role.is_some() {
             return Ok(None);
         }
-        let (quota, reservation) = gate.admit(config.harness).await;
+        let existing = self.workspace.chat(chat_id).map_err(engine_error)?;
+        let allow_reroute = existing.is_none();
+        let mut resumed = None;
+        if let Some(chat) = existing {
+            // A registry row can survive a failure before the first command
+            // was queued. A replay that won't reissue its command is free.
+            let message_id = derive_id(&p.operation_id, roles::MESSAGE);
+            let (command, landed) = self
+                .doc_host
+                .message_command_state(chat_id, &message_id)
+                .map_err(engine_error)?;
+            if landed
+                || command.is_some_and(|entry| {
+                    !matches!(
+                        entry.status,
+                        SessionCommandStatus::Rejected | SessionCommandStatus::Expired
+                    )
+                })
+            {
+                return Ok(None);
+            }
+            if let Some(config) = chat.config {
+                let mut retry = p.clone();
+                retry.config = Some(config);
+                resumed = Some(retry);
+            }
+        }
+        let Some(config) = resumed.as_ref().unwrap_or(p).config.as_ref() else {
+            return Ok(None);
+        };
+        let (quota, reservation) = gate.admit(config.harness, allow_reroute).await;
         ticket.reservation = reservation;
         match quota {
-            crate::quota_probes::LaunchQuota::Proceed => Ok(None),
+            crate::quota_probes::LaunchQuota::Proceed => Ok(resumed),
             crate::quota_probes::LaunchQuota::Refuse(why) => {
                 Err(error(WorkOutlineErrorCode::LimitExceeded, why))
             }
@@ -1342,9 +1372,8 @@ No active workers.");
     ) -> Result<CreateChatForWorkItemReply, WorkOutlineError> {
         let mut ticket = QuotaTicket::default();
         let result = self.launch_chat_for_work_item_attempt(p, hand_off, automatic, scheduled, &mut ticket).await;
-        // Any error gives the share back, even one after the chat exists: the
-        // retry replays without admission, and the broker's next poll reads
-        // the real usage in place of the reservation.
+        // Return a failed launch's share. If the first command was never
+        // queued, a retry must earn a fresh reservation on the saved route.
         if result.is_err() {
             ticket.release();
         }
@@ -1438,16 +1467,12 @@ No active workers.");
             }
             None => p,
         };
-        // A replay of an operation whose chat already exists was admitted the
-        // first time: it takes no second reservation and is never refused or
-        // moved to another provider after the fact.
-        let replay = self.workspace.chat(&chat_id).map_err(engine_error)?.is_some();
-        let quota_moved;
-        let p = if hand_off.is_none() && automatic.is_none() && scheduled.is_none() && !replay {
+        let admitted;
+        let p = if hand_off.is_none() && automatic.is_none() && scheduled.is_none() {
             match self.quota_checked(p, &chat_id, &snapshot.space_settings, ticket).await? {
-                Some(moved) => {
-                    quota_moved = moved;
-                    &quota_moved
+                Some(effective) => {
+                    admitted = effective;
+                    &admitted
                 }
                 None => p,
             }
@@ -3558,7 +3583,7 @@ mod launch_quota_tests {
 
     #[async_trait]
     impl LaunchQuotaGate for FakeGate {
-        async fn admit(&self, _: HarnessId) -> (LaunchQuota, Option<LaunchReservation>) {
+        async fn admit(&self, _: HarnessId, _: bool) -> (LaunchQuota, Option<LaunchReservation>) {
             self.admissions.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let (quota, id) = self.script.lock().unwrap().pop_front().expect("one scripted answer per admission");
             let released = self.released.clone();
@@ -3634,15 +3659,31 @@ mod launch_quota_tests {
         assert_eq!(core.workspace.chat_config(&moved.chat_id).unwrap().harness, HarnessId::Codex);
         assert!(moved.detail.as_deref().is_some_and(|detail| detail.contains("balanced failover")), "{:?}", moved.detail);
 
-        // A launch that fails after the broker said yes gives its share back;
-        // the retry under the same operation id replays without a new admission.
-        script(vec![(LaunchQuota::Proceed, Some(3))]);
-        core.test_inject_work_item_launch_fault(LaunchStep::ChatCreated);
-        launch.create_chat_for_work_item(&params("quota-fail", HarnessId::ClaudeCode)).await.unwrap_err();
+        // A row created before the first command was queued still needs a
+        // new admission. A refused retry leaves the first command absent.
+        script(vec![
+            (LaunchQuota::Reroute(HarnessId::Codex), Some(3)),
+            (LaunchQuota::Refuse("no room".into()), None),
+            (LaunchQuota::Proceed, Some(4)),
+        ]);
+        core.test_inject_work_item_launch_fault(LaunchStep::RegistryPersisted);
+        let incomplete = params("quota-fail", HarnessId::ClaudeCode);
+        launch.create_chat_for_work_item(&incomplete).await.unwrap_err();
         assert_eq!(*gate.released.lock().unwrap(), vec![3]);
         let admitted = gate.admissions.load(std::sync::atomic::Ordering::SeqCst);
-        launch.create_chat_for_work_item(&params("quota-fail", HarnessId::ClaudeCode)).await.unwrap();
-        assert_eq!(gate.admissions.load(std::sync::atomic::Ordering::SeqCst), admitted, "the replay is not admitted again");
+        let refused = launch.create_chat_for_work_item(&incomplete).await.unwrap_err();
+        assert_eq!(refused.code, WorkOutlineErrorCode::LimitExceeded);
+        let incomplete_chat = derive_id("quota-fail", roles::CHAT);
+        let command = derive_id("quota-fail", roles::COMMAND);
+        assert!(!core.doc_host.has_launch_command(&incomplete_chat, &command).unwrap());
+        let resumed = launch.create_chat_for_work_item(&incomplete).await.unwrap();
+        assert_eq!(resumed.chat_id, incomplete_chat);
+        assert_eq!(resumed.command_id, command);
+        assert_eq!(core.workspace.chat_config(&incomplete_chat).unwrap().harness, HarnessId::Codex);
+        assert_eq!(
+            gate.admissions.load(std::sync::atomic::Ordering::SeqCst),
+            admitted + 2
+        );
         assert_eq!(*gate.released.lock().unwrap(), vec![3]);
 
         // Replaying an operation that already started takes no second

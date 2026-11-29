@@ -695,6 +695,22 @@ impl QuotaBroker {
         self.dispatch_with_policy(None, pinned, cost)
     }
 
+    /// Admit a submission on its resolved route. A persisted chat already
+    /// has a harness and account binding, so this never selects a fallback.
+    pub(crate) fn dispatch_exact_configured(
+        &self,
+        provider: Provider,
+        cost: f32,
+    ) -> (Decision, Option<u64>, BrokerConfig) {
+        let mut state = self.lock_state();
+        let now = self.clock.now();
+        let config = self.config();
+        let decision = self.decide_exact(&state, config, provider, cost, now);
+        let reservation = matches!(decision, Decision::Dispatch(_))
+            .then(|| Self::reserve_locked(&mut state, provider, cost, now));
+        (decision, reservation, config)
+    }
+
     fn dispatch_with_policy(
         &self,
         policy: Option<ProviderQuotaPolicy>,
@@ -729,16 +745,35 @@ impl QuotaBroker {
         now: DateTime<Utc>,
     ) -> Decision {
         match policy {
-            ProviderQuotaPolicy::PinnedFreeze => match self.dispatchable(state, pinned, now) {
-                Some(fraction) if fits(fraction, cost, self.config().cap_for(policy, pinned)) => {
-                    Decision::Dispatch(pinned)
-                }
-                _ => Decision::Freeze {
-                    provider: pinned,
-                    fraction: state.effective(pinned),
+            ProviderQuotaPolicy::PinnedFreeze => self.decide_exact(
+                state,
+                BrokerConfig {
+                    policy,
+                    ..self.config()
                 },
-            },
+                pinned,
+                cost,
+                now,
+            ),
             ProviderQuotaPolicy::BalancedFailover => self.decide_balanced(state, cost, now),
+        }
+    }
+
+    fn decide_exact(
+        &self,
+        state: &State,
+        config: BrokerConfig,
+        provider: Provider,
+        cost: f32,
+        now: DateTime<Utc>,
+    ) -> Decision {
+        let cap = config.cap_for(config.policy, provider);
+        match self.dispatchable(state, provider, now) {
+            Some(fraction) if fits(fraction, cost, cap) => Decision::Dispatch(provider),
+            _ => Decision::Freeze {
+                provider,
+                fraction: state.effective(provider),
+            },
         }
     }
 
@@ -1541,6 +1576,36 @@ mod tests {
         assert!(matches!(pinned(), (Decision::Freeze { .. }, None, _)));
         assert_eq!(b.status_payload()["hard"].as_f64(), Some(0.80));
         assert_eq!(balanced(&b), Decision::Dispatch(Provider::ClaudeCode));
+    }
+
+    #[test]
+    fn an_exact_route_holds_in_balanced_mode_even_when_another_provider_has_room() {
+        let (b, clock, readings, _) = rig(None);
+        set(&readings, 0.90, 0.85, 0.20);
+        b.set_orchestration_active(true);
+        b.poll_due();
+
+        let submit = || b.dispatch_exact_configured(Provider::ClaudeCode, 0.02);
+        let (decision, reservation, config) = submit();
+        assert_eq!(config.policy, ProviderQuotaPolicy::BalancedFailover);
+        assert_eq!(config.cap_for(config.policy, Provider::ClaudeCode), 0.85);
+        assert!(matches!(
+            decision,
+            Decision::Freeze {
+                provider: Provider::ClaudeCode,
+                ..
+            }
+        ));
+        assert!(reservation.is_none());
+        assert_eq!(balanced(&b), Decision::Dispatch(Provider::Codex));
+
+        set(&readings, 0.90, 0.82, 0.20);
+        clock.advance(b.config().poll_interval);
+        b.poll_due();
+        let (decision, reservation, _) = submit();
+        assert_eq!(decision, Decision::Dispatch(Provider::ClaudeCode));
+        assert!(reservation.is_some());
+        assert!(matches!(submit(), (Decision::Freeze { .. }, None, _)));
     }
 
     #[test]
