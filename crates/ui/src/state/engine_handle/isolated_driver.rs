@@ -159,7 +159,7 @@ impl DriverEngine {
             let profile = EngineProfile::local(&config.data_dir)?;
             let engine_info = Engine::engine_info(&config, WorkspaceScope::Local)?;
             let engine =
-                Engine::assemble_runtime_with_lock(&config, auth, profile, executor.engine_lock()?)
+                Engine::assemble_runtime_with_lock(&config, auth, profile, executor.engine_lock())
                     .await?;
             let core = engine.core();
             let existing_runs = core

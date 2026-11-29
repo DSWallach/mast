@@ -34,10 +34,8 @@ impl DriverRuntime {
         })
     }
 
-    pub fn engine_lock(&self) -> Result<InstanceLock, EngineError> {
-        // Duplicate the open file description, so dropping either handle
-        // cannot release the flock while the other still owns it.
-        Ok(self.lock.try_clone()?)
+    pub fn engine_lock(&self) -> InstanceLock {
+        self.lock.clone_for_driver()
     }
 
     pub fn block_on<F: Future>(&self, work: F) -> F::Output {

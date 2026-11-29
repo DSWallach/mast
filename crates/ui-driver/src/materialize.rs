@@ -240,7 +240,7 @@ pub(crate) fn with_temporary_core<T>(
 ) -> Result<T, String> {
     validate_core_path(data)?;
     let mut executor = DriverRuntime::acquire(data).map_err(|error| error.to_string())?;
-    let lock = executor.engine_lock().map_err(|error| error.to_string())?;
+    let lock = executor.engine_lock();
     let core = executor.block_on(async { open_locked_core(data, lock) })?;
     let result = executor.block_on(work(&core));
     executor.drain(&core);
