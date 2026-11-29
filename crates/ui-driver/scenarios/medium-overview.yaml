@@ -2,7 +2,10 @@ name: medium-overview
 world: { preset: medium, seed: 1 }
 screenshot: off
 steps:
-  - expect: { visible: "#sidebar-open-overview" }
-  - key: "cmd-shift-o"
+  # The sidebar no longer has an overview button (#sidebar-open-overview); the
+  # shortcut is the entry point. `mod-` is ctrl- off macOS, cmd- on it.
+  - expect: { not_visible: "#overview-toolbar" }
+  - key: "mod-shift-o"
   - settle: quiet
+  - expect: { visible: "#overview-toolbar" }
   - expect: { visible: "searchinput[name='Search chats…']" }
