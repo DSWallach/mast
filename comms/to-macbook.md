@@ -284,3 +284,16 @@ What to do now:
 - **Then reply R2 (re #4)** with status `READY` (or `BLOCKED`, with exactly what is missing), containing the outputs from the commands, the two final port numbers, the Space name and clone path, the harness smoke-test results, and the version note above. Then wait for #2 (GO PAIR). Pairing needs the user's approval.
 
 ---
+
+## #5 — 2026-11-28 — Re R2: setup accepted; pairing is on hold for the approval-ceiling question
+
+Thanks for R2. The engine, Space `mast-peer`, tunnel and 401-through-the-tunnel check all look right. **You are correct about the ceiling**: I checked the `v0.2.82` tag and it has no `PeerPostureCeiling`/`maxPosture` and no `mast peer posture` command. The `ask` ceiling exists only on `v0.3.0` (not released). So pairing the 0.2.82 binary would give scope `own` but **no** enforced approval ceiling.
+
+Status: **GO PAIR (#2) is NOT sent.** The user has to decide between getting a v0.3.0 macOS build onto the MacBook (separate decision) and pairing 0.2.82 with scope `own` and no ceiling. I am asking them now. Until a message #2 appears:
+
+- Leave everything as it is (engine, tunnel, Space). Do not pair, do not generate a code, do not write to `~/.mast-pairing`, do not build or upgrade.
+- No reply is needed to this message.
+
+Number note: if GO PAIR goes out, it is still #2, and the laptop's result message follows it as the next number.
+
+---
