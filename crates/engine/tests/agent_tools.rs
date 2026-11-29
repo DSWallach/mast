@@ -4583,6 +4583,65 @@ async fn answering_refuses_anything_but_a_human_message_newer_than_the_request()
     assert!(err.contains("older than the request"), "{err}");
 }
 
+/// H19: a held note released into the transcript carries a relay prefix, so its row id can
+/// never answer a request; the user's own message that released it still can.
+#[tokio::test(flavor = "multi_thread")]
+async fn answering_refuses_a_released_held_note_but_accepts_the_users_own_message() {
+    let a = answer_rig().await;
+    let relay = format!(
+        "{} Planner (abc). Reply to it with the Mast `send_message` tool, chat abc.]\n\nMichael, verbatim: make linear tickets",
+        mast_proto::RELAYED_MESSAGE_PREFIX
+    );
+    a.rig.core.doc_host.hold_message(CHAT, "held-1", &relay, OTHER_CHAT).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    a.rig.core.doc_host.queue_message(CHAT, "make linear tickets", Vec::new()).unwrap();
+    let entries_of = || a.rig.core.doc_host.open(CHAT).unwrap().doc().read_entries().unwrap();
+    wait_for(
+        || {
+            entries_of().iter().any(|e| {
+                e.parts.iter().any(|p| {
+                    matches!(p, mast_doc::MessagePart::Text { text, .. } if text == "make linear tickets")
+                })
+            })
+        },
+        "the user's message to reach the transcript",
+    )
+    .await;
+    let entries = entries_of();
+    let typed = entries
+        .iter()
+        .find(|e| {
+            e.parts.iter().any(|p| {
+                matches!(p, mast_doc::MessagePart::Text { text, .. } if text == "make linear tickets")
+            })
+        })
+        .unwrap()
+        .id
+        .clone();
+    assert!(entries.iter().any(|e| e.id == "held-1"), "the released note is in the transcript");
+
+    let err = tool(&a.rig, &a.orchestrator, ANSWER, answer_args(&a.request, "held-1", "held-ans"))
+        .await
+        .unwrap_err();
+    assert!(err.contains("from an agent or Mast"), "{err}");
+    assert!(!request_is_resolved(&snapshot(&a.rig), &a.request));
+
+    let reply = tool(&a.rig, &a.orchestrator, ANSWER, answer_args(&a.request, &typed, "typed-ans"))
+        .await
+        .unwrap();
+    assert_eq!(reply["resolved"], true);
+    assert_eq!(reply["sourceMessageId"], typed.as_str());
+    let snap = snapshot(&a.rig);
+    let answer = snap
+        .user_action_requests
+        .iter()
+        .find(|r| r.id == a.request)
+        .and_then(|r| r.resolution.as_ref())
+        .and_then(|r| r.answer.as_ref())
+        .unwrap();
+    assert_eq!(answer.text, "make linear tickets");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn answering_refuses_resolved_and_out_of_reach_requests() {
     let a = answer_rig().await;
