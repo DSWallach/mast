@@ -2,7 +2,12 @@ name: medium-tracker
 world: { preset: medium, seed: 1 }
 screenshot: off
 steps:
-  - key: "cmd-alt-t"
+  # The medium world starts with no chat selected, and the Tracker tab needs one. Fixture chat 0 is
+  # assigned to the root item of the first Space, so the chats under that item are its workers.
+  - open: { chat: "Fixture chat 0" }
+  - settle: quiet
+  # `mod-` is ctrl- off macOS; the driver leaves a literal `cmd-` as the Super key, which is unbound.
+  - key: "mod-alt-t"
   - settle: quiet
   - expect: { visible: "#right-surface-team-tab" }
   - expect: { visible: "#tracker-stage-bar" }
