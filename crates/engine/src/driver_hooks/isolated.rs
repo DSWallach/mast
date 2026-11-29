@@ -51,11 +51,6 @@ impl DriverRuntime {
         let core = engine.core();
         if let Some(hooks) = pins_restart_hooks(&core.workspace.store_root()) {
             (hooks.teardown_started)();
-            if let Some(job) = hooks.ledger_job.clone()
-                && let Some(usage) = core.sessions.token_usage()
-            {
-                usage.queue_driver_job(move || job());
-            }
         }
         self.block_on(async { engine.disconnect_edge() });
         self.drain(core);
@@ -78,10 +73,16 @@ impl DriverRuntime {
         // The runtime's producers are gone. Drain already accepted ledger
         // jobs even if the store and sessions retain clones of the writer.
         if let Some(usage) = core.sessions.token_usage() {
+            let hooks = pins_restart_hooks(&core.workspace.store_root());
+            if let Some(job) = hooks.as_ref().and_then(|hooks| hooks.ledger_job.clone()) {
+                // A held test job must not block a Tokio retention flush.
+                usage.queue_driver_job(move || job());
+            }
+            let joining = hooks
+                .as_ref()
+                .and_then(|hooks| hooks.ledger_joining.as_deref());
             usage.join_driver_writer(|| {
-                if let Some(hooks) = pins_restart_hooks(&core.workspace.store_root())
-                    && let Some(joining) = &hooks.ledger_joining
-                {
+                if let Some(joining) = joining {
                     joining();
                 }
             });
