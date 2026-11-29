@@ -678,7 +678,7 @@ pub(crate) fn request_actions(
 pub(crate) fn insert_requests(
     view: &mut MenuView,
     mut requests: Vec<RequestPreview>,
-    proposals: Vec<ProposalPreview>,
+    mut proposals: Vec<ProposalPreview>,
     now: DateTime<Utc>,
 ) {
     use mast_proto::work_outline_user_actions::UserActionKind;
@@ -708,6 +708,10 @@ pub(crate) fn insert_requests(
         }
     }
     let has_proposals = !proposals.is_empty();
+    proposals.sort_by(|a, b| {
+        (a.created_at, &a.space_id, &a.item_id, &a.text, &a.origin)
+            .cmp(&(b.created_at, &b.space_id, &b.item_id, &b.text, &b.origin))
+    });
     for proposal in proposals {
         let age = crate::work_outline::required_actions::age_label(proposal.created_at, now);
         let text = proposal
