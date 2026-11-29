@@ -3,6 +3,28 @@
 Update this file in every push to `work/v030-model-stats`. See the
 [laptop handoff plan](w5t11-model-stats-macbook.md).
 
+## Rev 7 takeover
+
+- The MacBook worker bound `work/v030-model-stats-rev7` and rebased the
+  prior branch from `6856be1bc` onto release base `6d41242db`. The
+  rebased implementation tip is `f502f9542`. The credit fallback conflict
+  retained both stalled-chat settlement and attempt capture.
+- The landed W3-T5b base exposes the typed terminal sink and the
+  `MergeQueue::record_verdict` entry point. Batch E2 owns the production
+  land-plan resolver, tick driver and verdict caller. The coordinator has
+  the proposed durable replay and `mast stats` upgrade acceptance case
+  for reviewer agreement.
+- Rev 7 A1 derivatives are in the private desktop release stash at
+  `macbook-takeover-20261129/token-spend-versioned-v1/{laptop,desktop}`.
+  Both checksums pass. The laptop derivative preserves 4,039 measurements
+  across 3,244 turns. Eleven turns have unknown build. The desktop
+  derivative preserves 765 measurements across 480 turns, all from
+  0.2.82. Both sources report unknown revision throughout.
+- The rebased range passes `git diff --check`. Cargo verification on
+  this range awaits a Fedora GO.
+
+## Prior handoff and verification
+
 - **Milestone:** (a) run-record schema and task capture stays open for production gate scoring. Milestones (b) through (d) stay queued.
 - **Ownership:** The MacBook stopped at `05a47b8e3283e12bd073699618da50dc8d97caef` after updating the desktop runner instructions. The Fedora laptop now owns W5-T11, starting with the pending verified terminal gate integration for milestone (a).
 - **Last synced v0.3.0 SHA:** `af581b02227de8992f5eb30adf702043a5823c98`, merged by the Manager at `208aaa45aa5ae50d4dd9f7787acffc7144bf1122`.
