@@ -1596,12 +1596,12 @@ impl RegistryDoc {
             .map(|(_, id)| id)
     }
 
-    /// Live chats a hand-off from `from` owns: those recorded under `from`
+    /// Chats a hand-off from `from` owns: those recorded under `from`
     /// directly, and those whose recorded parent chain reaches `from` through
     /// archived hand-off predecessors. Never `except`.
     fn hand_off_children(&self, from: &str, except: &str) -> Vec<String> {
         self.read_chats().unwrap_or_default().into_iter()
-            .filter(|chat| !chat.archived && chat.id != except
+            .filter(|chat| chat.id != except
                 && (chat.parent_chat_id.as_deref() == Some(from)
                     || self.live_parent(&chat.id).as_deref() == Some(from)))
             .map(|chat| chat.id)
@@ -1625,7 +1625,7 @@ impl RegistryDoc {
         stale.into_iter().map(|(chat, _)| chat).collect()
     }
 
-    /// Reparent active direct children and record the hand-off on the destination.
+    /// Reparent worker chats (including archived ones) and record the hand-off on the destination.
     pub fn hand_off_chat_children(
         &mut self,
         from: &str,

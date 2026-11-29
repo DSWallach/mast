@@ -447,6 +447,51 @@ async fn hand_off_reclaims_a_queued_worker_report() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hand_off_keeps_a_racing_peer_report_once() {
+    let rig = Rig::new().await;
+    let workspace = &rig.core.workspace;
+    workspace
+        .create_space("peer-handoff", &rig.core.device_id, "/tmp", None, false)
+        .unwrap();
+    for chat in ["peer-source", "peer-successor"] {
+        workspace
+            .create_chat(
+                chat,
+                Some("peer-handoff"),
+                Some(&rig.core.device_id),
+                None,
+                None,
+            )
+            .unwrap();
+        rig.wakes.note_user_activity(chat, Some(true)).await;
+    }
+    let report = mast_proto::peer_link::PeerReportItem {
+        id: "peer-report-race".into(),
+        chat_id: "remote-worker".into(),
+        title: None,
+        parent_chat_id: "peer-source".into(),
+        text: "Peer result during hand-off".into(),
+        created_at_ms: 1,
+        lead_item_id: None,
+    };
+    let (handoff, outcome) = tokio::join!(
+        rig.wakes
+            .hand_off_orchestrator("peer-source", "peer-successor", "peer-source"),
+        rig.wakes.report_from_peer("fedora", &report),
+    );
+    handoff.unwrap();
+    assert_eq!(
+        outcome,
+        Ok(mast_engine::orchestrator_wakes::PeerReportOutcome::Queued)
+    );
+    assert!(rig.wakes.status("peer-source").held.is_empty());
+    assert_eq!(rig.wakes.status("peer-successor").held.len(), 1);
+    assert_eq!(rig.wakes.report_from_peer("fedora", &report).await, outcome);
+    assert_eq!(rig.wakes.status("peer-successor").held.len(), 1);
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hand_off_retry_finishes_after_registry_write() {
     let rig = Rig::new().await;
     rig.core.workspace.create_space("retry-space", &rig.core.device_id, "/tmp", None, false).unwrap();

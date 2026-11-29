@@ -423,6 +423,8 @@ fn summarize_chat(chat: &Chat, spaces: &[Space], sessions: &[Session]) -> Value 
         "actualModel": chat.actual_model,
         "configuredModel": chat.config.as_ref().and_then(|c| c.model.clone()),
         "reasoning": chat.config.as_ref().and_then(|c| c.reasoning),
+        "contextWindow": chat.config.as_ref().and_then(|c| c.model_options.get("contextWindow")),
+        "autoApprove": chat.config.as_ref().is_some_and(|c| c.auto_approve),
         "archived": chat.archived,
         "parentChatId": chat.parent_chat_id,
         "status": status,

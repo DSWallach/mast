@@ -343,10 +343,13 @@ fn hand_off_chat_children_records_provenance_and_replays() {
         row.archived = id == "archived";
         doc.upsert_chat(&row).unwrap();
     }
-    assert_eq!(doc.hand_off_chat_children("source", "destination", "source", 123).unwrap(), (vec!["worker".into()], false));
-    assert_eq!(doc.hand_off_chat_children("source", "destination", "source", 999).unwrap(), (vec!["worker".into()], true));
+    let workers = vec![String::from("archived"), String::from("worker")];
+    assert_eq!(doc.hand_off_chat_children("source", "destination", "source", 123).unwrap(), (workers.clone(), false));
+    assert_eq!(doc.hand_off_chat_children("source", "destination", "source", 999).unwrap(), (workers, true));
     assert_eq!(doc.chat("worker").unwrap().unwrap().parent_chat_id.as_deref(), Some("destination"));
-    assert_eq!(doc.chat("archived").unwrap().unwrap().parent_chat_id.as_deref(), Some("source"));
+    let archived = doc.chat("archived").unwrap().unwrap();
+    assert!(archived.archived);
+    assert_eq!(archived.parent_chat_id.as_deref(), Some("destination"));
     let provenance = doc.overlay_row(KIND_CHATS, "destination").unwrap().fields["orchestratorHandOff"].clone();
     assert_eq!(provenance["at"], 123);
 }
