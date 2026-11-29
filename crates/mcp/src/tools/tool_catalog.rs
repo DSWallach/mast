@@ -959,7 +959,7 @@ impl ToolCatalogProfile {
                 tool.description = "Read this chat's published review, or null. Select with prUrl or target (kind pr or branch, with headSha and the repo or base fields that kind needs); omit both for the latest.";
             }
             agent_tool_names::REVIEW_PUBLISH => {
-                tool.description = "Publish a mast.review/v1 review. Supply target, or prUrl with headSha and review.pr. Include a 3–8 line summary, steps, highlights, questions and suggestedComments. Each step includes id, title, file, hunks, what, why, risk, riskNote and tags. Anchors and hunks must match the merge-base diff.";
+                tool.description = "Publish a mast.review/v1 review. Supply target, or prUrl with headSha and review.pr (repo, number, headSha, baseSha). Include a 3–8 line summary, steps, highlights, questions and suggestedComments. Each step includes id, title, file, hunks, what, why, risk, riskNote and tags. Anchors and hunks must match the merge-base diff.";
                 tool.input_schema["properties"]["review"] = json!({
                     "type": "object",
                     "properties": {

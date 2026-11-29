@@ -1091,16 +1091,15 @@ fn outside_quotes(prefix: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use serde_json::json;
 
     #[test]
     fn approval_cards_reject_hidden_fillers_and_annotation_controls() {
         for hidden in ['\u{115f}', '\u{1160}', '\u{ffa0}', '\u{fff9}', '\u{fffa}', '\u{fffb}'] {
-            assert!(super::unsafe_on_a_card(&format!("check{hidden}")), "U+{:04X}", u32::from(hidden));
+            assert!(unsafe_on_a_card(&format!("check{hidden}")), "U+{:04X}", u32::from(hidden));
         }
     }
-
-    use super::*;
-    use serde_json::json;
 
     #[test]
     fn build_argv_is_restricted_to_reviewed_direct_commands() {

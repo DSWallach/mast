@@ -1920,6 +1920,7 @@ impl AgentToolsService {
             // this call or the canceller can close it.
             job = jobs.get(&job.id).map_err(|error| AgentToolError::invalid(error.to_string()))?;
             self.close_cancelled_build_approval(&job)?;
+            approval = live_build_approval(job.state, approval);
         } else if let (Some(rule), Some(sessions), false) = (&rule, &sessions, queued.replay || queued.coalesced) {
             sessions.record_build_rule_use(&context.grant.chat_id, rule, &shell_words::join(&argv));
         }
@@ -4509,9 +4510,24 @@ fn child_run_request(
     }
 }
 
+/// The approval card id a build reply may carry: a job cancelled while its card was being
+/// raised has had the card superseded, so there is nothing left to answer.
+fn live_build_approval(state: crate::build_jobs::JobState, approval: Option<String>) -> Option<String> {
+    if state == crate::build_jobs::JobState::Cancelled { None } else { approval }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_build_cancelled_before_its_card_was_raised_replies_without_an_approval_id() {
+        use crate::build_jobs::JobState;
+        let id = || Some("card-1".to_owned());
+        assert_eq!(live_build_approval(JobState::Cancelled, id()), None);
+        assert_eq!(live_build_approval(JobState::AwaitingApproval, id()), id());
+        assert_eq!(live_build_approval(JobState::Queued, id()), id());
+    }
 
     #[test]
     fn catalog_worker_requires_explicit_report_and_leaf_task_role() {
