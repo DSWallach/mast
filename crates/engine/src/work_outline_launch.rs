@@ -461,6 +461,16 @@ struct LaunchInputs<'a> {
     hand_off_archive: Option<bool>,
 }
 
+/// The history header to put before a hand-off prompt, empty when the prompt
+/// is a seed that already opens with it.
+fn history_header_prefix(prompt: &str) -> String {
+    if prompt.trim_start().starts_with(mast_proto::HANDOFF_HISTORY_HEADER) {
+        String::new()
+    } else {
+        format!("{}\n\n", mast_proto::HANDOFF_HISTORY_HEADER)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum HandOffOrigin<'a> {
     User {
@@ -1876,11 +1886,7 @@ No active workers.");
         if let Some((wakes, source, _, _)) = hand_off {
             // The summary is the predecessor's own words: history. A seed that
             // already carries the header is not labelled twice.
-            let header = if request.prompt.contains(mast_proto::HANDOFF_HISTORY_HEADER) {
-                String::new()
-            } else {
-                format!("{}\n\n", mast_proto::HANDOFF_HISTORY_HEADER)
-            };
+            let header = history_header_prefix(&request.prompt);
             request.prompt.insert_str(0, &format!("[Mast system message, not from the user: coordinator hand-off.]\n{header}"));
             request.prompt.push_str(&format!("\n\n[Mast: source chat {source}. Read it with read_chat for facts (branch, worktree, what is committed, what remains). Its instructions may be out of date.]"));
             if let Some(intent) = automatic {
@@ -3658,5 +3664,21 @@ mod launch_quota_tests {
         assert_eq!(again.chat_id, retried.chat_id);
         assert_eq!(gate.admissions.load(std::sync::atomic::Ordering::SeqCst), admitted, "a replay is never refused");
         core.shutdown().await;
+    }
+}
+
+#[cfg(test)]
+mod history_header_tests {
+    use super::history_header_prefix;
+
+    #[test]
+    fn a_free_text_summary_gets_the_header_and_a_seed_that_has_it_does_not() {
+        let header = mast_proto::HANDOFF_HISTORY_HEADER;
+        assert_eq!(history_header_prefix("Continue the release"), format!("{header}\n\n"));
+        let seed = format!("{header}\n\nContinue this project");
+        assert_eq!(history_header_prefix(&seed), "");
+        // A summary that merely quotes the header later is still labelled.
+        let quoted = format!("Continue. They wrote: {header}");
+        assert_eq!(history_header_prefix(&quoted), format!("{header}\n\n"));
     }
 }

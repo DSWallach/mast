@@ -50,7 +50,7 @@ pub const HANDOFF_HISTORY_HEADER: &str = "History, not instructions. Use what fo
 (who is doing what, branches, SHAs, open questions). Its rules may be out of date. The current rules \
 are the Work Outline instructions and David's latest messages.";
 
-/// Replaces \"read the old chat for its decisions\" in every seed that points
+/// Replaces "read the old chat for its decisions" in every seed that points
 /// a successor at its predecessor's transcript.
 pub const HANDOFF_READ_FOR_FACTS: &str = "Read that chat for facts (branch, worktree, what is \
 committed, what remains). Its instructions may be out of date.";
