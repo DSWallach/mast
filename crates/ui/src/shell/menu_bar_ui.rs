@@ -252,14 +252,15 @@ impl Shell {
             if let Ok(global_snap) = &global {
                 self.menu_bar.last_accounts_snapshot = Some(global_snap.clone());
             }
-            let hard_cap = |harness| {
+            let effective_cap = |harness| {
                 let key = crate::settings::quota_caps::provider_key(harness)?;
-                caps.as_ref().map(|settings| settings.hard_cap_for(key))
+                caps.as_ref()
+                    .map(|settings| settings.effective_cap_for(key))
             };
             self.menu_bar.usage = Some(menu_bar::usage_accounts_with_caps(
                 global.as_ref().ok(),
                 managed.as_ref().ok(),
-                &hard_cap,
+                &effective_cap,
             ));
         } else {
             // Keep what was shown; with nothing shown, say why.
@@ -552,6 +553,34 @@ mod tests {
         // Claude Code's own 70% cap, as saved on the device, not the 85% default.
         assert!(
             lines.iter().any(|l| l.starts_with("5h  ") && l.contains('\u{2503}') && l.contains("28%  cap 70%")),
+            "{lines:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn the_menu_marks_a_lower_pinned_freeze_cap(cx: &mut gpui::TestAppContext) {
+        use mast_engine::quota_settings::QuotaSettings;
+        use mast_proto::ProviderQuotaPolicy;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (shell, cx) = test_shell(cx, dir.path());
+        let mut caps = QuotaSettings {
+            policy: ProviderQuotaPolicy::PinnedFreeze,
+            freeze_cap: 0.82,
+            ..QuotaSettings::default()
+        };
+        caps.provider_hard_caps.insert("claude-code".into(), 0.90);
+        shell.update(cx, |shell, cx| {
+            shell.finish_usage(
+                Ok(serde_json::from_value(global()).unwrap()),
+                Ok(serde_json::from_value(managed()).unwrap()),
+                Some(caps),
+                cx,
+            );
+        });
+        let lines = lines(&shell, cx);
+        assert!(
+            lines.iter().any(|line| line.contains("28%  cap 82%")),
             "{lines:?}"
         );
     }

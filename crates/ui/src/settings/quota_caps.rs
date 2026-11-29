@@ -90,9 +90,9 @@ impl Cap {
             Cap::Soft => {
                 "Balanced failover leaves a provider here when another one below it has room."
             }
-            Cap::Hard => "Balanced failover gives a provider no new work that would pass this.",
+            Cap::Hard => "Applies in both quota modes.",
             Cap::Freeze => {
-                "Pinned freeze stops before new work would pass this. A provider with its own hard cap stops there instead."
+                "Pinned freeze uses this limit when it is lower than the provider's hard cap."
             }
         }
     }
@@ -115,7 +115,7 @@ pub const MODES: [(ProviderQuotaPolicy, &str, &str); 2] = [
     (
         ProviderQuotaPolicy::PinnedFreeze,
         "Pinned freeze",
-        "Never switches provider; freezes before new work would pass its own hard cap if set, else the freeze cap.",
+        "Keeps the current provider and waits at the lower of its hard cap and the freeze cap.",
     ),
 ];
 
@@ -203,17 +203,6 @@ impl CapEditor {
         self.draft.hard_cap_for(id)
     }
 
-    /// The highest slider notch a provider's hard cap can take and still save:
-    /// the broker needs the hard cap strictly below the freeze cap, so a 95%
-    /// cap needs a freeze cap above 95%.
-    pub fn provider_cap_max_percent(&self) -> u8 {
-        (HARD_CAP_MIN_PERCENT..=HARD_CAP_MAX_PERCENT)
-            .step_by(usize::from(SLIDER_STEP_PERCENT))
-            .rev()
-            .find(|notch| fraction(*notch) < self.draft.freeze_cap)
-            .unwrap_or(HARD_CAP_MIN_PERCENT)
-    }
-
     /// Set a provider's hard cap to `percent` (clamped to the slider's range).
     /// Going back to the percent the provider has saved restores that saved
     /// value, or no entry at all when it had none.
@@ -233,13 +222,9 @@ impl CapEditor {
     }
 
     /// Why a provider's hard cap cannot be saved. Its range applies only once
-    /// the user moves it; its place between the soft and freeze caps always.
+    /// the user moves it. It must always stay above the soft cap.
     fn provider_error(&self) -> Option<String> {
-        let QuotaSettings {
-            soft_cap,
-            freeze_cap,
-            ..
-        } = self.draft;
+        let soft_cap = self.draft.soft_cap;
         let range = fraction(HARD_CAP_MIN_PERCENT)..=fraction(HARD_CAP_MAX_PERCENT);
         for (id, cap) in &self.draft.provider_hard_caps {
             let name = PROVIDERS
@@ -254,8 +239,6 @@ impl CapEditor {
                 ));
             } else if *cap <= soft_cap {
                 return Some(format!("The {name} hard cap must be above the soft cap."));
-            } else if *cap >= freeze_cap {
-                return Some(format!("The freeze cap must be above the {name} hard cap."));
             }
         }
         None
@@ -278,8 +261,8 @@ impl CapEditor {
             Some("The soft cap must be above 0%.".into())
         } else if soft_cap >= hard_cap {
             Some("The soft cap must be below the hard cap.".into())
-        } else if hard_cap >= freeze_cap {
-            Some("The freeze cap must be above the hard cap.".into())
+        } else if soft_cap >= freeze_cap {
+            Some("The freeze cap must be above the soft cap.".into())
         } else if freeze_cap > 1.0 {
             Some("The freeze cap cannot pass 100%.".into())
         } else {
@@ -488,52 +471,57 @@ impl QuotaCaps {
         let now = chrono::Utc::now();
         widgets::section_card(theme)
             .mt(px(8.0))
-            .children(PROVIDERS.into_iter().enumerate().map(|(ix, (id, name, harness))| {
-                let cap = editor.provider_cap(id);
-                let windows = self.windows_of(harness);
-                widgets::card_row(theme, ix == 0)
-                    .id(("quota-provider", ix))
-                    .debug_selector(move || format!("quota-provider-{id}"))
-                    .flex_col()
-                    .items_stretch()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .child(text_column(
-                                theme,
-                                name,
-                                "Hard cap: no new work that would pass it.",
-                            ))
+            .children(
+                PROVIDERS
+                    .into_iter()
+                    .enumerate()
+                    .map(|(ix, (id, name, harness))| {
+                        let cap = editor.provider_cap(id);
+                        let effective_cap = editor.draft.effective_cap_for(id);
+                        let windows = self.windows_of(harness);
+                        widgets::card_row(theme, ix == 0)
+                            .id(("quota-provider", ix))
+                            .debug_selector(move || format!("quota-provider-{id}"))
+                            .flex_col()
+                            .items_stretch()
+                            .gap(px(8.0))
                             .child(
                                 div()
-                                    .id(("quota-provider-value", ix))
-                                    .debug_selector(move || {
-                                        format!("quota-cap-value-{id}-{}", percent(cap))
-                                    })
-                                    .flex_none()
-                                    .text_size(crate::typography::ui_rems(widgets::ROW_TITLE_SIZE))
-                                    .text_color(theme.text)
-                                    .child(SharedString::from(percent_label(cap))),
-                            ),
-                    )
-                    .child(self.render_slider(id, cap, editor.provider_cap_max_percent(), theme, cx))
-                    .when(editor.provider_cap_max_percent() < HARD_CAP_MAX_PERCENT, |el| {
-                        el.child(
-                            div()
-                                .text_size(crate::typography::ui_rems(widgets::ROW_DESCRIPTION_SIZE))
-                                .text_color(theme.text_muted.opacity(0.7))
-                                .child(SharedString::from(format!(
-                                    "Highest hard cap is {}% while the freeze cap is {}%; raise the freeze cap to go higher.",
-                                    editor.provider_cap_max_percent(),
-                                    percent_label(editor.draft.freeze_cap).trim_end_matches('%'),
-                                ))),
-                        )
-                    })
-                    .child(render_headroom(id, windows, cap, theme, now))
-            }))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .child(text_column(
+                                        theme,
+                                        name,
+                                        "Hard cap: no new work that would pass it.",
+                                    ))
+                                    .child(
+                                        div()
+                                            .id(("quota-provider-value", ix))
+                                            .debug_selector(move || {
+                                                format!("quota-cap-value-{id}-{}", percent(cap))
+                                            })
+                                            .flex_none()
+                                            .text_size(crate::typography::ui_rems(
+                                                widgets::ROW_TITLE_SIZE,
+                                            ))
+                                            .text_color(theme.text)
+                                            .child(SharedString::from(percent_label(cap))),
+                                    ),
+                            )
+                            .child(self.render_slider(id, cap, theme, cx))
+                            .when(effective_cap < cap, |row| {
+                                row.child(widgets::page_subtitle(
+                                    theme,
+                                    format!(
+                                        "Pinned freeze waits at {}",
+                                        percent_label(effective_cap)
+                                    ),
+                                ))
+                            })
+                            .child(render_headroom(id, windows, effective_cap, theme, now))
+                    }),
+            )
             .into_any_element()
     }
 
@@ -543,7 +531,6 @@ impl QuotaCaps {
         &self,
         id: &'static str,
         cap: f32,
-        max_percent: u8,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -557,21 +544,19 @@ impl QuotaCaps {
                     .step_by(usize::from(SLIDER_STEP_PERCENT))
                     .map(|notch| {
                         let filled = value >= notch;
-                        let reachable = notch <= max_percent;
                         div()
                             .id((id, usize::from(notch)))
                             .debug_selector(move || format!("quota-cap-{id}-{notch}"))
                             .flex_1()
                             .h(px(14.0))
                             .rounded(px(3.0))
-                            .when(reachable, |el| el.cursor_pointer())
-                            .when(!reachable, |el| el.cursor_default().opacity(crate::components::DISABLED_BUTTON_OPACITY))
+                            .cursor_pointer()
                             .bg(if filled {
                                 theme.accent.opacity(0.8)
                             } else {
                                 crate::theme::ink(0.07)
                             })
-                            .when(!self.saving && reachable, |el| {
+                            .when(!self.saving, |el| {
                                 el.hover(|s| s.opacity(0.8)).on_click(cx.listener(
                                     move |this, _, _, cx| {
                                         this.edit(|editor| editor.set_provider_cap(id, notch), cx)
@@ -935,8 +920,8 @@ mod tests {
             (0, 85, 90),
             (85, 85, 90),
             (86, 85, 90),
-            (78, 90, 90),
-            (78, 91, 90),
+            (78, 85, 78),
+            (78, 85, 77),
             (78, 85, 101),
         ] {
             let editor = drafted(soft, hard, freeze);
@@ -1036,7 +1021,7 @@ mod tests {
     }
 
     #[test]
-    fn soft_and_freeze_may_cross_the_hard_cap_but_cannot_be_saved() {
+    fn soft_cap_may_reach_hard_cap_but_cannot_be_saved_there() {
         let mut editor = CapEditor::new(QuotaSettings::default());
         assert!(!editor.can_save(), "unchanged");
         for _ in 0..7 {
@@ -1091,7 +1076,7 @@ mod tests {
     }
 
     #[test]
-    fn provider_caps_must_sit_between_the_soft_and_freeze_caps() {
+    fn provider_and_freeze_caps_must_stay_above_the_soft_cap() {
         let mut editor = CapEditor::new(QuotaSettings::default());
         editor.set_provider_cap("claude-code", 80);
         assert_eq!(editor.error(), None);
@@ -1103,39 +1088,25 @@ mod tests {
         assert!(!editor.can_save());
 
         let mut editor = CapEditor::new(QuotaSettings::default());
-        editor.set_provider_cap("antigravity", 95);
-        for _ in 0..4 {
-            editor.step(Cap::Freeze, -1);
-        }
-        assert_eq!(editor.draft.freeze_cap, 0.86);
-        let error = editor.error().unwrap();
-        assert_eq!(error, "The freeze cap must be above the Antigravity hard cap.");
+        editor.draft.freeze_cap = editor.draft.soft_cap;
+        assert_eq!(
+            editor.error().as_deref(),
+            Some("The freeze cap must be above the soft cap.")
+        );
         assert!(!editor.can_save());
     }
 
     #[test]
-    fn provider_slider_stops_below_the_freeze_cap() {
+    fn the_usage_marker_uses_the_lower_cap_in_pinned_mode() {
         let mut editor = CapEditor::new(QuotaSettings::default());
-        editor.draft.freeze_cap = 1.0;
-        assert_eq!(editor.provider_cap_max_percent(), 95);
-        editor.draft.freeze_cap = 0.96;
-        assert_eq!(editor.provider_cap_max_percent(), 95);
-        // Freeze equal to the top notch leaves 95% unsaveable: 90% is the highest.
-        editor.draft.freeze_cap = 0.95;
-        assert_eq!(editor.provider_cap_max_percent(), 90);
-        editor.draft.freeze_cap = 0.51;
-        assert_eq!(editor.provider_cap_max_percent(), 50);
-        // Floor: never below the slider's own minimum.
-        editor.draft.freeze_cap = 0.50;
-        assert_eq!(editor.provider_cap_max_percent(), HARD_CAP_MIN_PERCENT);
-        // Every notch up to the maximum saves; the one above does not.
-        editor.draft = record(0.40, 0.70, 0.80);
-        let max = editor.provider_cap_max_percent();
-        assert_eq!(max, 75);
-        editor.set_provider_cap("codex", max);
+        editor.set_provider_cap("codex", 95);
+        editor.draft.freeze_cap = 0.82;
         assert_eq!(editor.error(), None);
-        editor.set_provider_cap("codex", max + 5);
-        assert!(editor.error().is_some());
+        assert_eq!(editor.provider_cap("codex"), 0.95);
+        assert_eq!(editor.draft.effective_cap_for("codex"), 0.95);
+        editor.draft.policy = ProviderQuotaPolicy::PinnedFreeze;
+        assert_eq!(editor.draft.effective_cap_for("codex"), 0.82);
+        assert_eq!(editor.draft.effective_cap_for("claude-code"), 0.82);
     }
 
     type Calls = Arc<Mutex<Vec<(String, serde_json::Value)>>>;

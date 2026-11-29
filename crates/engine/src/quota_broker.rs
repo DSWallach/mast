@@ -10,11 +10,10 @@
 //!   stay on the current provider until it reaches `soft_cap` and another one
 //!   below `soft_cap` has room; pause when no provider is eligible.
 //! - `PinnedFreeze`: never fail over; answer `Freeze` when the work would
-//!   pass `freeze_cap`. Checkpointing and notifying are the caller's job.
+//!   pass the lower of the hard cap and `freeze_cap`.
 //!
-//! Unknown usage is never read as 0%: a provider that was never polled, or
-//! whose probe failed with no local estimate, is ineligible, and so is one
-//! that needs sign-in (even with a local estimate).
+//! Admission requires a current, authoritative reading. A local estimate is
+//! available for display after a failed probe and cannot authorize work.
 
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, PoisonError, RwLock};
@@ -25,6 +24,14 @@ use mast_proto::{ProviderQuotaPolicy, ScopedUsageWindow};
 use serde_json::{json, Value};
 
 use crate::quota_probes::{ProviderHeadroom, QuotaHeadroom};
+
+/// The freeze setting can tighten the limit for pinned work.
+pub(crate) fn effective_cap(policy: ProviderQuotaPolicy, hard: f32, freeze: f32) -> f32 {
+    match policy {
+        ProviderQuotaPolicy::BalancedFailover => hard,
+        ProviderQuotaPolicy::PinnedFreeze => hard.min(freeze),
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Provider {
@@ -109,6 +116,7 @@ pub trait LocalUsageFallback: Send + Sync {
 
 #[derive(Debug, Clone, Copy)]
 pub struct BrokerConfig {
+    pub policy: ProviderQuotaPolicy,
     pub hard_cap: f32,
     pub soft_cap: f32,
     pub freeze_cap: f32,
@@ -125,6 +133,7 @@ pub struct BrokerConfig {
 impl Default for BrokerConfig {
     fn default() -> Self {
         Self {
+            policy: ProviderQuotaPolicy::BalancedFailover,
             hard_cap: 0.85,
             soft_cap: 0.78,
             freeze_cap: 0.90,
@@ -144,8 +153,8 @@ pub const MAX_RESERVATION_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const STALE_AFTER_INTERVALS: i32 = 3;
 
 impl BrokerConfig {
-    /// Caps must satisfy `0 < soft_cap < hard_cap < freeze_cap <= 1`, each
-    /// per-provider hard cap included. Poll intervals must be non-zero and at
+    /// Both hard and freeze caps must be above the soft cap and at most 1.
+    /// This includes each per-provider hard cap. Poll intervals must be non-zero and at
     /// most [`MAX_POLL_INTERVAL`]; `reservation_ttl` must be longer than both
     /// and at most [`MAX_RESERVATION_TTL`]. The bounds keep every time sum in
     /// the broker in range.
@@ -153,7 +162,8 @@ impl BrokerConfig {
         let ordered = |hard: f32| {
             0.0 < self.soft_cap
                 && self.soft_cap < hard
-                && hard < self.freeze_cap
+                && hard <= 1.0
+                && self.soft_cap < self.freeze_cap
                 && self.freeze_cap <= 1.0
         };
         let hard_caps =
@@ -180,15 +190,13 @@ impl BrokerConfig {
         Ok(())
     }
 
-    /// The hard cap a provider is held to under balanced failover.
+    /// A provider's configured hard cap, applicable in either mode.
     pub fn hard_cap_for(&self, provider: Provider) -> f32 {
         self.provider_hard_caps[provider as usize].unwrap_or(self.hard_cap)
     }
 
-    /// Where pinned freeze stops: the provider's own hard cap when the user
-    /// set one, else `freeze_cap`.
-    pub fn pinned_cap_for(&self, provider: Provider) -> f32 {
-        self.provider_hard_caps[provider as usize].unwrap_or(self.freeze_cap)
+    pub fn cap_for(&self, policy: ProviderQuotaPolicy, provider: Provider) -> f32 {
+        effective_cap(policy, self.hard_cap_for(provider), self.freeze_cap)
     }
 
     fn interval(&self, provider: Provider) -> Duration {
@@ -223,7 +231,7 @@ impl std::fmt::Display for InvalidBrokerConfig {
                 freeze_cap,
             } => write!(
                 f,
-                "quota caps must satisfy 0 < soft < hard < freeze <= 1 (soft {soft_cap}, hard {hard_cap}, freeze {freeze_cap})"
+                "quota caps require hard and freeze to be above soft and at most 1 (soft {soft_cap}, hard {hard_cap}, freeze {freeze_cap})"
             ),
             Self::PollInterval { interval } => write!(
                 f,
@@ -259,8 +267,8 @@ pub enum Decision {
     PauseAll {
         resume_at: Option<DateTime<Utc>>,
     },
-    /// PinnedFreeze cannot continue: the work would pass the pinned cap
-    /// ([`BrokerConfig::pinned_cap_for`]), or the provider needs sign-in or
+    /// PinnedFreeze cannot continue: the work would pass the effective cap
+    /// ([`BrokerConfig::cap_for`]), or the provider needs sign-in or
     /// its usage is unknown or stale. `fraction` is the last usage before this
     /// work (it can be under the cap when the cost is what does not fit);
     /// `None` when unknown.
@@ -313,15 +321,6 @@ impl State {
         let used = self.providers.get(&provider).and_then(used_fraction)?;
         Some(used + self.inflight(provider))
     }
-
-    /// `effective`, withheld from providers that must not take new work.
-    fn dispatchable(&self, provider: Provider) -> Option<f32> {
-        let needs_sign_in = self
-            .providers
-            .get(&provider)
-            .is_some_and(|p| p.needs_sign_in);
-        self.effective(provider).filter(|_| !needs_sign_in)
-    }
 }
 
 /// Clears a provider's in-flight mark, also when its probe panics.
@@ -359,28 +358,58 @@ pub struct QuotaBroker {
 /// the work will use, so an exhausted model-family window caps the whole
 /// provider too. This can hold back work another model could have taken, but never
 /// sends work into an exhausted window.
-fn usage_sources(p: &ProviderState) -> Vec<(f32, Option<DateTime<Utc>>)> {
-    let Some(reading) = &p.reading else {
-        return p.fallback_fraction.map(|f| (f, None)).into_iter().collect();
-    };
+fn reading_sources(
+    reading: &ProbeReading,
+) -> impl Iterator<Item = (f32, Option<DateTime<Utc>>)> + '_ {
     let windows = reading.windows.iter().flat_map(|w| {
         std::iter::once(w.used_fraction)
             .chain(w.credit_budget_fraction)
             .map(|f| (f, w.resets_at))
     });
-    windows
-        .chain(reading.credit_budget_fraction.map(|f| (f, None)))
-        .collect()
+    windows.chain(reading.credit_budget_fraction.map(|f| (f, None)))
 }
 
-/// The highest usage figure. A reading with no figures, or with a non-finite
-/// one, is unknown rather than 0%.
+fn usage_sources(p: &ProviderState) -> impl Iterator<Item = (f32, Option<DateTime<Utc>>)> + '_ {
+    p.reading
+        .as_ref()
+        .into_iter()
+        .flat_map(reading_sources)
+        .chain(
+            p.fallback_fraction
+                .filter(|_| p.reading.is_none())
+                .map(|f| (f, None)),
+        )
+}
+
+/// Missing, non-finite and negative usage figures cannot establish headroom.
+fn highest_fraction(sources: impl Iterator<Item = (f32, Option<DateTime<Utc>>)>) -> Option<f32> {
+    let mut highest = None::<f32>;
+    for (used, _) in sources {
+        if !used.is_finite() || used < 0.0 {
+            return None;
+        }
+        highest = Some(highest.map_or(used, |previous| previous.max(used)));
+    }
+    highest
+}
+
 fn used_fraction(p: &ProviderState) -> Option<f32> {
-    let sources = usage_sources(p);
-    if sources.iter().any(|(f, _)| !f.is_finite()) {
+    highest_fraction(usage_sources(p))
+}
+
+/// A credit reading can tighten a limit, but does not establish plan headroom.
+fn authoritative_fraction(reading: &ProbeReading) -> Option<f32> {
+    if reading.windows.is_empty() {
         return None;
     }
-    sources.into_iter().map(|(f, _)| f).reduce(f32::max)
+    highest_fraction(reading_sources(reading))
+}
+
+fn reset_passed(reading: &ProbeReading, now: DateTime<Utc>) -> bool {
+    reading
+        .windows
+        .iter()
+        .any(|window| window.resets_at.is_some_and(|at| at <= now))
 }
 
 /// Two decimals, widened to f64 first so `0.85` does not print as
@@ -471,25 +500,57 @@ impl QuotaBroker {
             .any(|p| p.last_polled.is_some())
     }
 
-    /// Whether a provider has no reading recent enough to dispatch on.
+    /// A cached reading expires on age or when one of its windows resets.
     fn is_stale(&self, state: &State, provider: Provider, now: DateTime<Utc>) -> bool {
         let max_age = self.interval(provider) * STALE_AFTER_INTERVALS;
-        state
-            .providers
-            .get(&provider)
-            .and_then(|p| p.last_polled)
-            .is_none_or(|at| now - at > max_age)
+        state.providers.get(&provider).is_none_or(|entry| {
+            entry.last_polled.is_none_or(|at| now - at > max_age)
+                || entry
+                    .reading
+                    .as_ref()
+                    .is_some_and(|reading| reset_passed(reading, now))
+        })
     }
 
-    /// The usage new work is judged on: `None` unless the provider is signed
-    /// in with a known, fresh reading.
+    fn next_poll_at(
+        &self,
+        entry: &ProviderState,
+        provider: Provider,
+        now: DateTime<Utc>,
+    ) -> DateTime<Utc> {
+        let Some(last_polled) = entry.last_polled else {
+            return now;
+        };
+        // Poll on the first reset after the sample, even if the ordinary
+        // cadence is longer. If a post-reset probe still reports the expired
+        // window, wait for the normal cadence before retrying.
+        let ordinary = last_polled + self.interval(provider);
+        entry
+            .reading
+            .as_ref()
+            .and_then(|reading| {
+                reading
+                    .windows
+                    .iter()
+                    .filter_map(|window| window.resets_at)
+                    .filter(|reset| *reset > last_polled)
+                    .min()
+            })
+            .map_or(ordinary, |reset| reset.min(ordinary))
+    }
+
+    /// The usage new work is judged on. Fallback estimates remain visible in
+    /// status, but only a fresh provider reading can authorize spend.
     fn dispatchable(&self, state: &State, provider: Provider, now: DateTime<Utc>) -> Option<f32> {
-        state
-            .dispatchable(provider)
-            .filter(|_| !self.is_stale(state, provider, now))
+        let entry = state.providers.get(&provider)?;
+        if entry.needs_sign_in || self.is_stale(state, provider, now) {
+            return None;
+        }
+        let used = authoritative_fraction(entry.reading.as_ref()?)?;
+        Some(used + state.inflight(provider))
     }
 
-    /// Poll every provider whose interval has elapsed, in parallel, and block
+    /// Poll every provider due by interval or window reset, in parallel, and block
     /// until those probes finish. Returns the providers polled. A no-op while
     /// orchestration is inactive.
     ///
@@ -497,11 +558,11 @@ impl QuotaBroker {
     /// it and returns without waiting. The lock is not held while probing, so
     /// reads see the last data, and each result as soon as it arrives.
     ///
-    /// A successful probe drops that provider's reservations that are at least
+    /// A usable probe drops that provider's reservations that are at least
     /// one poll interval old: the reading has had time to include their usage,
     /// so keeping them would count it twice. Younger ones are kept. A failed
-    /// probe drops none; `reservation_ttl` bounds how long a reservation that
-    /// is never released can hold headroom while probes keep failing.
+    /// or unusable probe keeps them. The reservation TTL bounds how long
+    /// unreleased work can hold headroom while probes keep failing.
     pub fn poll_due(&self) -> Vec<Provider> {
         let now = self.clock.now();
         let due: Vec<Provider> = {
@@ -516,8 +577,7 @@ impl QuotaBroker {
                     state
                         .providers
                         .get(p)
-                        .and_then(|s| s.last_polled)
-                        .is_none_or(|at| now - at >= self.interval(*p))
+                        .is_none_or(|entry| self.next_poll_at(entry, *p, now) <= now)
                 })
                 .collect();
             for provider in &due {
@@ -545,7 +605,9 @@ impl QuotaBroker {
             Err(_) => self.fallback.local_fraction(provider),
         };
         let mut state = self.lock_state();
-        if result.is_ok() {
+        if result.as_ref().is_ok_and(|reading| {
+            authoritative_fraction(reading).is_some() && !reset_passed(reading, self.clock.now())
+        }) {
             let max_age = self.interval(provider);
             state
                 .reservations
@@ -612,26 +674,50 @@ impl QuotaBroker {
     }
 
     /// Decide and, on dispatch, reserve `cost` under one lock, so a burst of
-    /// spawns sees each other's reservations. Under either policy, work that
-    /// would pass the cap (`hard_cap` balanced, `freeze_cap` pinned) is not
-    /// dispatched. Returns the decision and the reservation id when one was
-    /// taken.
+    /// spawns sees each other's reservations. Returns the decision and the
+    /// reservation id when the fresh reading and effective cap permit work.
     pub fn dispatch(
         &self,
         policy: ProviderQuotaPolicy,
         pinned: Provider,
         cost: f32,
     ) -> (Decision, Option<u64>) {
-        let now = self.clock.now();
+        let (decision, reservation, _) = self.dispatch_with_policy(Some(policy), pinned, cost);
+        (decision, reservation)
+    }
+
+    /// Apply the saved policy and caps from one snapshot, also used for the verdict.
+    pub(crate) fn dispatch_configured(
+        &self,
+        pinned: Provider,
+        cost: f32,
+    ) -> (Decision, Option<u64>, BrokerConfig) {
+        self.dispatch_with_policy(None, pinned, cost)
+    }
+
+    fn dispatch_with_policy(
+        &self,
+        policy: Option<ProviderQuotaPolicy>,
+        pinned: Provider,
+        cost: f32,
+    ) -> (Decision, Option<u64>, BrokerConfig) {
         let mut state = self.lock_state();
-        let decision = self.decide_locked(&mut state, policy, pinned, cost, now);
+        let now = self.clock.now();
+        let config = self.config();
+        let decision = self.decide_locked(
+            &mut state,
+            policy.unwrap_or(config.policy),
+            pinned,
+            cost,
+            now,
+        );
         let id = match decision {
             Decision::Dispatch(provider) => {
                 Some(Self::reserve_locked(&mut state, provider, cost, now))
             }
             _ => None,
         };
-        (decision, id)
+        (decision, id, config)
     }
 
     fn decide_locked(
@@ -644,7 +730,7 @@ impl QuotaBroker {
     ) -> Decision {
         match policy {
             ProviderQuotaPolicy::PinnedFreeze => match self.dispatchable(state, pinned, now) {
-                Some(fraction) if fits(fraction, cost, self.config().pinned_cap_for(pinned)) => {
+                Some(fraction) if fits(fraction, cost, self.config().cap_for(policy, pinned)) => {
                     Decision::Dispatch(pinned)
                 }
                 _ => Decision::Freeze {
@@ -708,7 +794,7 @@ impl QuotaBroker {
     /// window must have reset (so the latest of those resets governs) and
     /// enough reservations must have aged out or expired. Usage with no future reset
     /// (credit budget, local estimate, stale window) can next change at the
-    /// next poll, as can unknown usage; a stale provider is due now. `None` if
+    /// next poll, as can unknown usage. `None` if
     /// waiting cannot help: it needs sign-in or the cost is above its cap.
     fn room_again_at(
         &self,
@@ -722,16 +808,15 @@ impl QuotaBroker {
         if entry.is_some_and(|p| p.needs_sign_in) || !fits(0.0, cost, cap) {
             return None;
         }
-        let Some(entry) = entry.filter(|_| !self.is_stale(state, provider, now)) else {
+        let Some(entry) = entry else {
             return Some(now);
         };
         let interval = self.interval(provider);
-        let next_poll = entry.last_polled.map_or(now, |at| at + interval).max(now);
-        if used_fraction(entry).is_none() {
+        let next_poll = self.next_poll_at(entry, provider, now).max(now);
+        if self.dispatchable(state, provider, now).is_none() {
             return Some(next_poll);
         }
         let usage: Vec<(f32, DateTime<Utc>)> = usage_sources(entry)
-            .into_iter()
             .map(|(f, reset)| (f, reset.filter(|at| *at > now).unwrap_or(next_poll)))
             .collect();
         let reserved: Vec<(f32, DateTime<Utc>)> = state
@@ -812,6 +897,8 @@ impl QuotaBroker {
     pub fn status_payload(&self) -> Value {
         let now = self.clock.now();
         let state = self.lock_state();
+        let config = self.config();
+        let default_cap = effective_cap(config.policy, config.hard_cap, config.freeze_cap);
         let mut providers = serde_json::Map::new();
         for p in Provider::ALL {
             let entry = state.providers.get(&p);
@@ -825,8 +912,8 @@ impl QuotaBroker {
             {
                 obj.insert("credit".into(), percent(c));
             }
-            if self.config().provider_hard_caps[p as usize].is_some() {
-                let cap = self.config().hard_cap_for(p);
+            let cap = config.cap_for(config.policy, p);
+            if config.provider_hard_caps[p as usize].is_some() {
                 obj.insert("cap".into(), percent(cap));
             }
             if used.is_some() && self.is_stale(&state, p, now) {
@@ -842,8 +929,8 @@ impl QuotaBroker {
         }
         json!({
             "active": state.active,
-            "hard": percent(self.config().hard_cap),
-            "soft": percent(self.config().soft_cap),
+            "hard": percent(default_cap),
+            "soft": percent(config.soft_cap),
             "providers": providers,
         })
     }
@@ -1051,6 +1138,44 @@ mod tests {
     }
 
     #[test]
+    fn empty_and_expired_probe_responses_keep_reservations() {
+        let (b, clock, readings, _) = rig(None);
+        set(&readings, 0.5, 0.5, 0.5);
+        b.set_orchestration_active(true);
+        b.poll_due();
+        let provider = Provider::Codex;
+        b.reserve(provider, 0.25);
+        let inflight = || b.status_payload()["providers"]["codex"]["inflight"].as_f64();
+        let decide = || b.dispatch(ProviderQuotaPolicy::PinnedFreeze, provider, 0.0);
+
+        put(&readings, provider, vec![], None);
+        clock.advance(Duration::from_secs(90));
+        b.poll_due();
+        assert!(matches!(decide(), (Decision::Freeze { .. }, None)));
+        assert_eq!(inflight(), Some(0.25));
+
+        put(
+            &readings,
+            provider,
+            vec![window(0.5, Some(clock.now()))],
+            None,
+        );
+        clock.advance(Duration::from_secs(90));
+        b.poll_due();
+        assert!(matches!(decide(), (Decision::Freeze { .. }, None)));
+        assert_eq!(inflight(), Some(0.25));
+
+        set(&readings, 0.5, 0.5, 0.5);
+        clock.advance(Duration::from_secs(90));
+        b.poll_due();
+        assert_eq!(inflight(), Some(0.0));
+        assert!(matches!(
+            decide(),
+            (Decision::Dispatch(Provider::Codex), Some(_))
+        ));
+    }
+
+    #[test]
     fn leaked_reservation_expires_during_a_probe_outage() {
         let (b, clock, readings, _) = rig(Some(0.5));
         b.set_orchestration_active(true);
@@ -1063,13 +1188,13 @@ mod tests {
         // The TTL applies without another poll, even while inactive.
         b.set_orchestration_active(false);
         clock.advance(Duration::from_secs(1));
-        assert_eq!(pinned(), Decision::Dispatch(Provider::Codex));
+        assert!(matches!(pinned(), Decision::Freeze { .. }));
         assert_eq!(b.effective_fraction(Provider::Codex), Some(0.5));
         assert!(readings.lock().unwrap().is_empty(), "every probe failed");
     }
 
     #[test]
-    fn resume_uses_the_reservation_ttl_when_it_comes_before_the_next_poll() {
+    fn estimate_only_waits_for_a_provider_probe_even_if_a_reservation_expires_first() {
         let (b, clock, readings, _) = rig(Some(0.0));
         let t = clock.now();
         let later = Some(t + chrono::Duration::minutes(60));
@@ -1091,8 +1216,9 @@ mod tests {
         clock.advance(Duration::from_secs(540));
         b.poll_due();
         clock.advance(Duration::from_secs(50));
-        // Next codex poll is at 630 s; the reservation expires at 600 s.
-        assert_eq!(resume_at(&b, 0.0), Some(t + chrono::Duration::seconds(600)));
+        // The reservation expires at 600 s. The estimate still cannot
+        // authorize a dispatch until the next Codex probe at 630 s.
+        assert_eq!(resume_at(&b, 0.0), Some(t + chrono::Duration::seconds(630)));
     }
 
     #[test]
@@ -1232,6 +1358,10 @@ mod tests {
         b.set_orchestration_active(true);
         b.poll_due();
         assert_eq!(b.effective_fraction(Provider::Codex), Some(0.6));
+        assert!(matches!(
+            b.dispatch(ProviderQuotaPolicy::PinnedFreeze, Provider::Codex, 0.0),
+            (Decision::Freeze { .. }, None)
+        ));
     }
 
     #[test]
@@ -1384,18 +1514,102 @@ mod tests {
     }
 
     #[test]
-    fn pinned_freezes_at_the_freeze_cap_without_a_provider_cap() {
-        let (b, clock, readings) = rig_with(capped(0.80));
+    fn pinned_freezes_at_the_hard_cap_and_can_use_a_lower_freeze_cap() {
+        let (b, clock, readings, _) = rig(None);
         set(&readings, 0.0, 0.87, 0.0);
         b.set_orchestration_active(true);
         b.poll_due();
-        let claude = || b.decide(ProviderQuotaPolicy::PinnedFreeze, Provider::ClaudeCode);
-        // Over the 0.85 hard cap, which pinned freeze does not use.
-        assert_eq!(claude(), Decision::Dispatch(Provider::ClaudeCode));
-        set(&readings, 0.0, 0.90, 0.0);
-        clock.advance(Duration::from_secs(180));
+        let policy = ProviderQuotaPolicy::PinnedFreeze;
+        b.set_config(BrokerConfig {
+            policy,
+            ..Default::default()
+        })
+        .unwrap();
+        let pinned = || b.dispatch_configured(Provider::ClaudeCode, 0.0);
+        assert!(matches!(pinned(), (Decision::Freeze { .. }, None, _)));
+        assert_eq!(b.status_payload()["hard"].as_f64(), Some(0.85));
+
+        b.set_config(BrokerConfig {
+            policy,
+            freeze_cap: 0.80,
+            ..Default::default()
+        })
+        .unwrap();
+        clock.advance(Duration::from_secs(90));
+        set(&readings, 0.90, 0.81, 0.90);
         b.poll_due();
-        assert!(matches!(claude(), Decision::Freeze { .. }));
+        assert!(matches!(pinned(), (Decision::Freeze { .. }, None, _)));
+        assert_eq!(b.status_payload()["hard"].as_f64(), Some(0.80));
+        assert_eq!(balanced(&b), Decision::Dispatch(Provider::ClaudeCode));
+    }
+
+    #[test]
+    fn quota_admission_requires_a_fresh_post_reset_sample() {
+        let (b, clock, readings, _) = rig(None);
+        let reset = clock.now() + chrono::Duration::seconds(15);
+        let week_reset = reset + chrono::Duration::days(5);
+        let put_claude = |windows| put(&readings, Provider::ClaudeCode, windows, None);
+        put_claude(vec![
+            window(0.80, Some(reset)),
+            window(0.12, Some(week_reset)),
+        ]);
+        b.set_orchestration_active(true);
+        b.poll_due();
+        let submit = || {
+            b.dispatch(
+                ProviderQuotaPolicy::PinnedFreeze,
+                Provider::ClaudeCode,
+                0.02,
+            )
+        };
+        let (_, reservation) = submit();
+        b.release(reservation.unwrap());
+
+        clock.advance(Duration::from_secs(15));
+        assert!(matches!(submit(), (Decision::Freeze { .. }, None)));
+        let next_reset = reset + chrono::Duration::hours(5);
+        put_claude(vec![
+            window(0.02, Some(next_reset)),
+            window(0.85, Some(week_reset)),
+        ]);
+        assert_eq!(
+            b.poll_due(),
+            vec![Provider::ClaudeCode],
+            "one probe at reset"
+        );
+        assert!(matches!(submit(), (Decision::Freeze { .. }, None)));
+        assert!(b.poll_due().is_empty());
+
+        clock.advance(Duration::from_secs(90));
+        put_claude(vec![
+            window(0.02, Some(next_reset)),
+            window(0.12, Some(week_reset)),
+        ]);
+        b.poll_due();
+        assert!(matches!(
+            submit(),
+            (Decision::Dispatch(Provider::ClaudeCode), Some(_))
+        ));
+    }
+
+    #[test]
+    fn quota_admission_never_reserves_against_an_estimate() {
+        let (b, clock, readings, _) = rig(Some(0.10));
+        set(&readings, 0.90, 0.80, 0.90);
+        b.set_orchestration_active(true);
+        b.poll_due();
+        readings.lock().unwrap().remove(&Provider::ClaudeCode);
+        clock.advance(Duration::from_secs(90));
+        b.poll_due();
+        for policy in [
+            ProviderQuotaPolicy::PinnedFreeze,
+            ProviderQuotaPolicy::BalancedFailover,
+        ] {
+            let (verdict, reservation) = b.dispatch(policy, Provider::ClaudeCode, 0.02);
+            assert!(!matches!(verdict, Decision::Dispatch(_)));
+            assert!(reservation.is_none());
+        }
+        assert_eq!(b.effective_fraction(Provider::ClaudeCode), Some(0.10));
     }
 
     #[test]
@@ -1492,17 +1706,17 @@ mod tests {
             }
         }
         assert!(capped(0.78).validate().is_err());
-        assert!(capped(0.90).validate().is_err());
+        assert!(capped(0.90).validate().is_ok());
     }
 
     #[test]
-    fn config_requires_soft_below_hard_below_freeze() {
+    fn config_requires_soft_below_hard_and_freeze() {
         assert!(BrokerConfig::default().validate().is_ok());
         for (soft_cap, hard_cap, freeze_cap) in [
             (0.85, 0.85, 0.90),
             (0.86, 0.85, 0.90),
-            (0.78, 0.90, 0.90),
-            (0.78, 0.95, 0.90),
+            (0.78, 0.85, 0.78),
+            (0.78, 1.01, 0.90),
             (0.0, 0.85, 0.90),
             (0.78, 0.85, 1.5),
             (f32::NAN, 0.85, 0.90),
@@ -1727,54 +1941,30 @@ mod tests {
     }
 
     #[test]
-    fn pinned_dispatch_counts_cost_against_the_freeze_cap() {
+    fn pinned_dispatch_counts_cost_against_the_hard_cap() {
         let (b, _c, readings, _) = rig(None);
-        set(&readings, 0.0, 0.75, 0.0);
+        set(&readings, 0.0, 0.82, 0.0);
         b.set_orchestration_active(true);
         b.poll_due();
-        let pinned = || {
+        let start = std::sync::Barrier::new(2);
+        let submit = || {
+            start.wait();
             b.dispatch(
                 ProviderQuotaPolicy::PinnedFreeze,
                 Provider::ClaudeCode,
-                0.125,
+                0.02,
             )
         };
-        assert!(matches!(
-            pinned(),
-            (Decision::Dispatch(Provider::ClaudeCode), Some(_))
-        ));
-        assert_eq!(
-            pinned(),
-            (
-                Decision::Freeze {
-                    provider: Provider::ClaudeCode,
-                    fraction: Some(0.875)
-                },
-                None
-            )
-        );
-        assert_eq!(b.effective_fraction(Provider::ClaudeCode), Some(0.875));
-    }
-
-    #[test]
-    fn pinned_never_fails_over_and_freezes_at_ninety() {
-        let (b, _c, readings, _) = rig(None);
-        set(&readings, 0.0, 0.89, 0.0);
-        b.set_orchestration_active(true);
-        b.poll_due();
-        // 0.89 is above the balanced hard cap but pinned keeps going.
-        assert_eq!(
-            b.decide(ProviderQuotaPolicy::PinnedFreeze, Provider::ClaudeCode),
-            Decision::Dispatch(Provider::ClaudeCode)
-        );
-        b.reserve(Provider::ClaudeCode, 0.02);
-        assert!(matches!(
-            b.decide(ProviderQuotaPolicy::PinnedFreeze, Provider::ClaudeCode),
-            Decision::Freeze {
-                provider: Provider::ClaudeCode,
-                ..
-            }
-        ));
+        let reservations = std::thread::scope(|scope| {
+            let first = scope.spawn(submit);
+            let second = scope.spawn(submit);
+            [first.join().unwrap(), second.join().unwrap()]
+        });
+        let admitted = reservations.iter().filter(|(_, id)| id.is_some()).count();
+        assert_eq!(admitted, 1, "{reservations:?}");
+        assert!(reservations.contains(&(Decision::Dispatch(Provider::ClaudeCode), Some(1))));
+        let used = b.effective_fraction(Provider::ClaudeCode).unwrap();
+        assert!((used - 0.84).abs() < 1e-6, "{used}");
     }
 
     #[test]

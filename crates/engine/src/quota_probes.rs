@@ -292,9 +292,6 @@ impl QuotaService {
         usage: Option<TokenUsage>,
         store_root: &Path,
     ) -> Result<Arc<QuotaBroker>, String> {
-        let settings = quota_settings::load(store_root);
-        let mut config = BrokerConfig::default();
-        settings.apply_to(&mut config);
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             *lock(&self.0.runtime) = Some(handle);
         }
@@ -308,6 +305,9 @@ impl QuotaService {
             *lock(&estimator.totals) = Some(Arc::new(usage));
         }
         let mut slot = lock(&self.0.broker);
+        let settings = quota_settings::load(store_root);
+        let mut config = BrokerConfig::default();
+        settings.apply_to(&mut config);
         if let Some((saved, broker)) = slot.as_mut() {
             if *saved != settings {
                 broker
@@ -428,7 +428,10 @@ impl QuotaService {
             return (LaunchQuota::Proceed, None);
         };
         let Ok(broker) = self.broker(accounts, usage, &store_root) else {
-            return (LaunchQuota::Proceed, None);
+            return (
+                LaunchQuota::Refuse("Provider quota broker is unavailable.".into()),
+                None,
+            );
         };
         *lock(&self.0.last_dispatch) = Some(Instant::now());
         broker.set_orchestration_active(true);
@@ -437,10 +440,12 @@ impl QuotaService {
             .await
             .is_err()
         {
-            return (LaunchQuota::Proceed, None);
+            return (
+                LaunchQuota::Refuse("Provider quota probe did not complete.".into()),
+                None,
+            );
         }
-        let policy = quota_settings::load(&store_root).policy;
-        let (quota, id) = launch_decision_reserved(&broker, policy, pinned);
+        let (quota, id) = launch_decision_reserved(&broker, pinned);
         let reservation = id.map(|id| LaunchReservation::new(move || broker.release(id)));
         (quota, reservation)
     }
@@ -545,34 +550,26 @@ fn launch_decision(
     policy: mast_proto::ProviderQuotaPolicy,
     pinned: Provider,
 ) -> LaunchQuota {
-    launch_decision_reserved(broker, policy, pinned).0
+    broker
+        .set_config(BrokerConfig {
+            policy,
+            ..broker.config()
+        })
+        .unwrap();
+    launch_decision_reserved(broker, pinned).0
 }
 
 /// [`LaunchQuota`] with the id of the reservation the decision took, if any.
-fn launch_decision_reserved(
-    broker: &QuotaBroker,
-    policy: mast_proto::ProviderQuotaPolicy,
-    pinned: Provider,
-) -> (LaunchQuota, Option<u64>) {
-    // Unknown usage (no reading, no estimate, or not signed in) is not over a
-    // cap: launch rather than block every worker for a provider with no
-    // quota windows. The reservation still counts.
-    if broker.effective_fraction(pinned).is_none() {
-        let id = broker.reserve(pinned, LAUNCH_COST);
-        return (LaunchQuota::Proceed, Some(id));
-    }
-    let cfg = broker.config();
-    let (decision, reservation) = broker.dispatch(policy, pinned, LAUNCH_COST);
+fn launch_decision_reserved(broker: &QuotaBroker, pinned: Provider) -> (LaunchQuota, Option<u64>) {
+    let (decision, reservation, cfg) = broker.dispatch_configured(pinned, LAUNCH_COST);
     let quota = match decision {
         Decision::Dispatch(provider) if provider == pinned => LaunchQuota::Proceed,
         Decision::Dispatch(provider) => LaunchQuota::Reroute(harness(provider)),
         Decision::Freeze { provider, fraction } => LaunchQuota::Refuse(format!(
-            "Launch refused: {} is at {} of its quota and this launch would pass its {} cap \
-             (pinned freeze). Checkpoint the work and retry once the usage window resets, or \
-             choose balanced failover in Settings > Accounts.",
+            "Launch held: {} is at {} of its quota and needs a fresh reading with room under its {} cap (pinned freeze).",
             provider.slug(),
             fraction.map_or("an unknown share".into(), pct),
-            pct(cfg.pinned_cap_for(provider)),
+            pct(cfg.cap_for(cfg.policy, provider)),
         )),
         Decision::PauseAll { resume_at } => LaunchQuota::Refuse(format!(
             "Launch refused: no provider has quota headroom under its hard cap ({} for {}).{} \
@@ -910,7 +907,10 @@ mod tests {
         let LaunchQuota::Refuse(why) = verdict else {
             panic!("{verdict:?}")
         };
-        assert!(why.contains("claude is") && why.contains("95%") && why.contains("90%"), "{why}");
+        assert!(
+            why.contains("claude is") && why.contains("95%") && why.contains("85%"),
+            "{why}"
+        );
         let ok = launch_decision(&broker, ProviderQuotaPolicy::PinnedFreeze, Provider::Codex);
         assert_eq!(ok, LaunchQuota::Proceed);
     }
@@ -928,23 +928,51 @@ mod tests {
     }
 
     #[test]
-    fn unknown_usage_does_not_block_a_launch() {
+    fn unknown_usage_holds_a_launch_without_reserving() {
         let broker = polled([None, None, None]);
-        for policy in [ProviderQuotaPolicy::PinnedFreeze, ProviderQuotaPolicy::BalancedFailover] {
-            assert_eq!(launch_decision(&broker, policy, Provider::Codex), LaunchQuota::Proceed);
+        for policy in [
+            ProviderQuotaPolicy::PinnedFreeze,
+            ProviderQuotaPolicy::BalancedFailover,
+        ] {
+            broker
+                .set_config(BrokerConfig {
+                    policy,
+                    ..broker.config()
+                })
+                .unwrap();
+            let (verdict, reservation) = launch_decision_reserved(&broker, Provider::Codex);
+            assert!(matches!(verdict, LaunchQuota::Refuse(_)));
+            assert!(reservation.is_none());
         }
     }
 
     #[test]
     fn a_launch_reserves_so_the_next_one_sees_it() {
         let broker = polled([None, Some(0.80), None]);
-        // 0.80 + 0.02 per launch passes the 0.90 freeze cap five times, not six.
-        let verdicts: Vec<_> = (0..6)
-            .map(|_| launch_decision(&broker, ProviderQuotaPolicy::PinnedFreeze, Provider::ClaudeCode))
+        // Two 2-point reservations fit between the sample and the 85% cap.
+        let verdicts: Vec<_> = (0..3)
+            .map(|_| {
+                launch_decision(
+                    &broker,
+                    ProviderQuotaPolicy::PinnedFreeze,
+                    Provider::ClaudeCode,
+                )
+            })
             .collect();
-        assert!(verdicts[..5].iter().all(|v| *v == LaunchQuota::Proceed), "{verdicts:?}");
-        assert!(matches!(verdicts[5], LaunchQuota::Refuse(_)), "{verdicts:?}");
-        assert!(broker.status_payload()["providers"]["claude"]["inflight"].as_f64().unwrap() > 0.0);
+        assert!(
+            verdicts[..2].iter().all(|v| *v == LaunchQuota::Proceed),
+            "{verdicts:?}"
+        );
+        assert!(
+            matches!(verdicts[2], LaunchQuota::Refuse(_)),
+            "{verdicts:?}"
+        );
+        assert!(
+            broker.status_payload()["providers"]["claude"]["inflight"]
+                .as_f64()
+                .unwrap()
+                > 0.0
+        );
     }
 
     #[test]

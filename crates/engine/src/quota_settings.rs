@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use mast_proto::ProviderQuotaPolicy;
 use serde::{Deserialize, Serialize};
 
-use crate::quota_broker::{BrokerConfig, InvalidBrokerConfig, Provider};
+use crate::quota_broker::{BrokerConfig, InvalidBrokerConfig, Provider, effective_cap};
 
 const FILE_NAME: &str = "quota-settings.json";
 
@@ -53,7 +53,7 @@ impl Default for QuotaSettings {
 }
 
 impl QuotaSettings {
-    /// The broker's own ordering rule: `0 < soft < hard < freeze <= 1`.
+    /// Hard and freeze caps must each be above the soft cap.
     pub fn validate(&self) -> Result<(), InvalidBrokerConfig> {
         let mut config = BrokerConfig::default();
         self.apply_to(&mut config);
@@ -61,8 +61,7 @@ impl QuotaSettings {
         for (provider, cap) in &self.provider_hard_caps {
             let fits = !provider.is_empty()
                 && PROVIDER_HARD_CAP_RANGE.contains(cap)
-                && self.soft_cap < *cap
-                && *cap < self.freeze_cap;
+                && self.soft_cap < *cap;
             if !fits {
                 return Err(InvalidBrokerConfig::Caps {
                     soft_cap: self.soft_cap,
@@ -82,10 +81,15 @@ impl QuotaSettings {
             .unwrap_or(self.hard_cap)
     }
 
-    /// Set the caps on `config`, per-provider ones included; everything else
-    /// is left alone. Entries for ids the broker does not dispatch to are
-    /// ignored.
+    /// What admission and the usage bars apply in the saved mode.
+    pub fn effective_cap_for(&self, provider: &str) -> f32 {
+        effective_cap(self.policy, self.hard_cap_for(provider), self.freeze_cap)
+    }
+
+    /// Set the mode and caps on `config` without changing its poll settings.
+    /// Entries for ids the broker does not dispatch to are ignored.
     pub fn apply_to(&self, config: &mut BrokerConfig) {
+        config.policy = self.policy;
         config.soft_cap = self.soft_cap;
         config.hard_cap = self.hard_cap;
         config.freeze_cap = self.freeze_cap;
@@ -201,10 +205,10 @@ mod tests {
             provider_hard_caps: BTreeMap::from([("codex".to_owned(), cap)]),
             ..QuotaSettings::default()
         };
-        // 0.95 saves only with a freeze cap above it.
+        // A saved provider cap can be higher than the pinned freeze setting.
         assert!(with(0.60, 0.95, 0.96).validate().is_ok());
         assert!(with(0.60, 0.95, 1.0).validate().is_ok());
-        assert!(with(0.60, 0.95, 0.95).validate().is_err());
+        assert!(with(0.60, 0.95, 0.80).validate().is_ok());
         assert!(with(0.60, 0.951, 0.99).validate().is_err());
         // 0.50 saves only with a soft cap below it.
         assert!(with(0.49, 0.50, 0.80).validate().is_ok());
@@ -219,7 +223,7 @@ mod tests {
         for (soft_cap, hard_cap, freeze_cap) in [
             (0.0, 0.7, 0.8),
             (0.7, 0.7, 0.8),
-            (0.6, 0.8, 0.8),
+            (0.6, 0.8, 0.6),
             (0.8, 0.7, 0.9),
             (0.6, 0.7, 1.01),
             (f32::NAN, 0.7, 0.8),

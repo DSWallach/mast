@@ -46,7 +46,7 @@ Chats on Antigravity, Grok, Devin, Hermes, Pi and opencode tag a quota error the
 
 ## Cap modes (upcoming)
 
-Cap modes apply when a worker is launched (a child chat started by a Manager or Lead). Before it starts, the quota broker checks its provider. **Balanced failover** moves the launch to the provider with the most room if the asked-for one would pass its hard cap, and refuses it only when none has room. **Pinned freeze** keeps the provider and refuses the launch with a message naming the usage and cap, so you can checkpoint and retry after the window resets. A provider whose usage is unknown (signed out, or no reading and no estimate) is never treated as over its cap. Each launch reserves a small share of the provider until the next reading includes it. The broker polls in the background only while a Manager or worker is running, and otherwise shows the last readings. Moving work between providers while it runs, and notifications, are not done yet.
+Cap modes apply when a worker is launched (a child chat started by a Manager or Lead). Before it starts, the quota broker checks its provider. **Balanced failover** moves the launch to the provider with the most room if the asked-for one would pass its hard cap, and refuses it only when none has room. **Pinned freeze** keeps the provider and refuses the launch with a message naming the usage and cap, so you can checkpoint and retry after the window resets. A new worker needs a fresh provider reading. A signed-out account, an unknown reading or a local estimate cannot authorize the launch. Each launch reserves a small share of the provider until the next reading includes it. The broker polls in the background only while a Manager or worker is running, and otherwise shows the last readings. Moving work between providers while it runs, and notifications, are not done yet.
 
 ### Set the mode and caps
 
@@ -57,11 +57,11 @@ Open **Settings → Accounts** and find **Quota caps**, below the accounts. Caps
 - **Hard cap**: each provider (Claude Code, Codex, Antigravity) has its own slider, from 50% to 95% in 5% notches. Click a notch to set it. The default is 85%. A provider you don't move keeps the default.
 - **Reset to defaults** puts Balanced failover and the default caps back in the controls, and removes every provider's own hard cap. Click **Save** to keep them.
 
-Each provider's hard cap must stay above the soft cap and below the freeze cap. While it doesn't, the section names the provider, says why, and **Save** is disabled.
+The hard and freeze caps must each stay above the soft cap. The hard cap applies in both modes. Pinned freeze uses the lower of a provider's hard cap and the freeze cap. The usage bars mark the effective limit for the selected mode.
 
 ### Headroom bars
 
-Under each slider are that provider's usage windows, read by the quota broker from the sign-in the provider's own app is using (at most every 90 seconds, 180 for Antigravity, and without ever refreshing the sign-in). If a provider can't be read, the section shows a single bar, **Estimated**: local usage scaled from the last reading of the past 5 hours by the tokens Mast has recorded since; with no such reading it shows "Usage unavailable". Until the broker answers, or if the chosen device runs an older Mast, the bars show the same windows as the account rows. A window is a bar with a small tick at the provider's hard cap, how much is used, and how much room is left before the cap ("23% left to cap"). A bar turns amber when it is within 10 points of the cap, and red, reading "over cap by 4%", once it passes it. Windows the provider reports per model, such as a Sonnet or Opus limit, are listed under **Per model**. Dragging a slider moves the ticks at once, before you save. A provider with no usage reading shows "Usage unavailable".
+Under each slider are that provider's usage windows, read by the quota broker from the sign-in the provider's own app is using (normally every 90 seconds, 180 for Antigravity, or earlier at a known reset). If a provider can't be read, the section shows a single bar, **Estimated**: local usage scaled from the last reading of the past 5 hours by the tokens Mast has recorded since; with no such reading it shows "Usage unavailable". Until the broker answers, or if the chosen device runs an older Mast, the bars show the same windows as the account rows. A window is a bar with a small tick at the provider's effective cap, how much is used, and how much room is left before the cap ("23% left to cap"). A bar turns amber when it is within 10 points of the cap, and red, reading "over cap by 4%", once it passes it. Windows the provider reports per model, such as a Sonnet or Opus limit, are listed under **Per model**. Dragging a slider moves the ticks at once, before you save. A provider with no usage reading shows "Usage unavailable".
 
 The Mast menu bar's usage lines show the same cap: a tick in the bar at the cap's position, red once usage reaches it, and "cap 85%" after the percentage. The menu bar only shows it once it has the cap settings.
 
@@ -69,10 +69,10 @@ Nothing changes until you click **Save**. The device switcher at the top of the 
 
 A cap you don't adjust is saved exactly as it was. If something other than this page saved a fraction of a percent, or a hard cap outside 50% to 95%, the section shows that value, and you can change the mode without changing it.
 
-Once connected, it will check each provider's usage every 90 seconds (180 seconds for Antigravity `/usage`) while orchestration is active. It will only read usage and never refresh a single-use sign-in token. If a provider can't be read, it will use an estimate from local token usage. A provider that needs sign-in, or has neither a reading nor an estimate, will get no new work.
+Once connected, it will check each provider's usage every 90 seconds (180 seconds for Antigravity `/usage`) while orchestration is active, or earlier at a known reset. It will only read usage and never refresh a single-use sign-in token. If a provider can't be read, the usage bars can show a local estimate. Admission requires a fresh provider reading.
 
 - **Balanced failover** (default): new work will be spread by the room each provider has below the hard cap. A provider will keep the work until it reaches the soft cap and another provider below that cap has room. When no provider can take work, orchestration will pause and try again when one may have room.
-- **Pinned freeze**: work will never move to another provider. When work would pass that provider's own hard cap, if you set one, or otherwise the freeze cap, or the provider's usage can't be trusted, Mast will freeze, save a checkpoint and notify you.
+- **Pinned freeze**: work will never move to another provider. New work waits when the reading is missing or stale, or the work would exceed the lower of the provider's hard cap and the freeze cap.
 
 ## Antigravity account homes
 
