@@ -153,6 +153,7 @@ async fn worker(rig: &Rig, harness: HarnessId, model: &str) -> String {
         target_device_id: None,
         account_id: None,
         standing_role: None,
+        launch_role: None,
     };
     let reply: CreateChatForWorkItemReply = serde_json::from_value(
         rig.client.call(methods::CREATE_CHAT_FOR_WORK_ITEM, serde_json::to_value(request).unwrap()).await.unwrap(),
@@ -608,6 +609,7 @@ async fn manager_on(rig: &Rig, harness: HarnessId, model: &str) -> String {
         target_device_id: None,
         account_id: None,
         standing_role: Some(mast_proto::StandingRoleKind::Manager),
+        launch_role: None,
     };
     let reply: CreateChatForWorkItemReply = serde_json::from_value(
         rig.client.call(methods::CREATE_CHAT_FOR_WORK_ITEM, serde_json::to_value(request).unwrap()).await.unwrap(),
@@ -768,6 +770,7 @@ async fn the_assistants_chain_is_ignored_and_the_assistant_stays_errored() {
         target_device_id: None,
         account_id: None,
         standing_role: None,
+        launch_role: None,
     };
     let reply: CreateChatForWorkItemReply = serde_json::from_value(
         rig.client.call(methods::CREATE_CHAT_FOR_WORK_ITEM, serde_json::to_value(request).unwrap()).await.unwrap(),
@@ -840,6 +843,7 @@ async fn a_parked_hand_off_that_cannot_finish_tells_the_user_once() {
         target_device_id: None,
         account_id: None,
         standing_role: None,
+        launch_role: None,
     };
     rig.client.call(methods::CREATE_CHAT_FOR_WORK_ITEM, serde_json::to_value(squatter).unwrap()).await.unwrap();
     release(&rig);

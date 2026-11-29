@@ -120,6 +120,7 @@ fn refuse_assistant_task_spec_write(method: &str, params: &serde_json::Value) ->
             serde_json::from_value::<mast_proto::WorkOutlineMutation>(params.clone()),
             Ok(mast_proto::WorkOutlineMutation::UpdateWorkItem(change))
                 if !change.changes.task_spec.is_unchanged()
+                    || !change.changes.launch_effort.is_unchanged()
         )
     {
         return Err(RpcError::Failed(

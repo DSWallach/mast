@@ -866,6 +866,7 @@ impl WorkQueueDispatcher {
             target_device_id: None,
             account_id: None,
             standing_role: Some(StandingRoleKind::Manager),
+            launch_role: None,
         };
         let result = self.launch.create_chat_for_work_item(&params).await;
         lock(&self.state).launching.remove(&project.id);

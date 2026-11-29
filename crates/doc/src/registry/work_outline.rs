@@ -1248,6 +1248,22 @@ impl RegistryDoc {
                 set.insert("taskSpec".to_owned(), json!(spec));
             }
         }
+        if !p.changes.launch_effort.is_unchanged() && actor.kind != WorkOutlineActorKind::User {
+            return Err(WorkOutlineError::unauthorized("Only the user can change a work item's launch effort"));
+        }
+        match &p.changes.launch_effort {
+            FieldPatch::Unchanged => {}
+            FieldPatch::Clear => {
+                if item.launch_effort.is_some() {
+                    set.insert("launchEffort".to_owned(), Value::Null);
+                }
+            }
+            FieldPatch::Set(effort) => {
+                if item.launch_effort != Some(*effort) {
+                    set.insert("launchEffort".to_owned(), json!(effort));
+                }
+            }
+        }
         match &p.changes.waiting_until {
             FieldPatch::Unchanged => {}
             FieldPatch::Clear => {

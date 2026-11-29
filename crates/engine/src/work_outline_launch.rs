@@ -456,6 +456,9 @@ struct LaunchInputs<'a> {
     /// cannot be replayed as a plain one.
     #[serde(skip_serializing_if = "Option::is_none")]
     standing_role: &'a Option<mast_proto::StandingRoleKind>,
+    /// Omitted when absent, so a launch that names no role keeps its hash.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    launch_role: &'a Option<mast_proto::LaunchRole>,
     /// Explicit archive choices are part of a user hand-off operation.
     #[serde(skip_serializing_if = "Option::is_none")]
     hand_off_archive: Option<bool>,
@@ -854,6 +857,7 @@ impl WorkItemLaunchService {
                 target_device_id: None,
                 account_id: None,
                 standing_role: None,
+                launch_role: None,
             };
             self.create_orchestrator_successor_locked(&params, wakes, source,
                 HandOffOrigin::User { archive: Some(true), observed_roles: &observed, automatic: false }, Some((&run.snapshot, generation.as_deref())), true).await
@@ -872,6 +876,7 @@ impl WorkItemLaunchService {
                 target_device_id: None,
                 account_id: None,
                 standing_role: Some(role),
+                launch_role: None,
             };
             self.launch_chat_for_work_item_locked(&params, None, None, Some((&run.snapshot, generation.as_deref()))).await
                 .map_err(|e| EngineError::Other(e.message))?;
@@ -953,6 +958,7 @@ impl WorkItemLaunchService {
                 worktree_choice: &successor.worktree_choice,
                 parent_chat_id: &successor.parent_chat_id,
                 standing_role: &successor.standing_role,
+                launch_role: &successor.launch_role,
                 hand_off_archive: origin.archive_choice(),
             });
             if self
@@ -1003,6 +1009,7 @@ impl WorkItemLaunchService {
             target_device_id: None,
             account_id: None,
             standing_role: None,
+            launch_role: None,
         };
         // The successor is a real hand-off of the stalled chat: lineage is
         // recorded, its own workers and pending wakes move to the successor,
@@ -1374,6 +1381,7 @@ No active workers.");
             worktree_choice: &p.worktree_choice,
             parent_chat_id: &p.parent_chat_id,
             standing_role: &p.standing_role,
+            launch_role: &p.launch_role,
             hand_off_archive: hand_off.and_then(|(_, _, origin, _)| origin.archive_choice()),
         });
         // The hash above covers what the caller sent; from here on the chat
@@ -1420,13 +1428,38 @@ No active workers.");
         let filled = (automatic.is_none() || (lead_launch && p.config.is_none()))
             .then(|| self.prepare_launch_model(p, &chat_id, Some(&snapshot.space_settings)));
         let p = filled.as_ref().unwrap_or(p);
-        // A worker started without a window gets the Space's (Codex only).
+        // A retry of a launch whose chat exists keeps the effort and window that
+        // chat stored, so a later change to the item or the Space never reaches
+        // it. Otherwise a worker started without an effort gets the item's and
+        // one without a window gets the Space's (Codex only).
+        let stored = self
+            .workspace
+            .chat(&chat_id)
+            .ok()
+            .flatten()
+            .and_then(|chat| chat.config)
+            .filter(|stored| p.config.as_ref().is_some_and(|c| c.harness == stored.harness));
+        let settled;
+        let p = match stored.as_ref().map(|stored| with_stored_launch_options(p, stored)) {
+            Some(Some(changed)) => {
+                settled = changed;
+                &settled
+            }
+            Some(None) => p,
+            None => match with_item_launch_effort(p, item.launch_effort, hand_off.is_some()) {
+                Some(changed) => {
+                    settled = changed;
+                    &settled
+                }
+                None => p,
+            },
+        };
         let windowed;
-        let p = match with_worker_context_window(
+        let p = match stored.is_none().then(|| with_worker_context_window(
             p,
             &snapshot.space_settings,
             hand_off.is_some(),
-        ) {
+        )).flatten() {
             Some(changed) => {
                 windowed = changed;
                 &windowed
@@ -3075,7 +3108,8 @@ No active workers.");
 }
 
 /// The Space's default model for the role this launch starts: a Manager for a
-/// standing-role launch, a worker for any other child of a chat. `None` leaves
+/// standing-role launch, a reviewer for a launch that names that role (its own
+/// default, else the worker's), a worker for any other child of a chat. `None` leaves
 /// the built-in (a launch with no parent chat is a user start, not a worker).
 /// Automatic Manager hand-off passes no settings: it freezes the model into its
 /// durable intent, so a successor follows the request, not later setting edits.
@@ -3087,7 +3121,19 @@ fn role_default_model<'a>(
     if p.standing_role == Some(mast_proto::StandingRoleKind::Manager) {
         return settings.manager_default_model.as_deref();
     }
-    if p.standing_role.is_some() || p.parent_chat_id.is_none() {
+    if p.standing_role.is_some() {
+        return None;
+    }
+    if p.launch_role == Some(mast_proto::LaunchRole::Reviewer) {
+        return Some(
+            settings
+                .reviewer_default_model
+                .as_deref()
+                .or(settings.worker_default_model.as_deref())
+                .unwrap_or(mast_proto::DEFAULT_WORKER_CLAUDE_MODEL),
+        );
+    }
+    if p.parent_chat_id.is_none() {
         return None;
     }
     Some(
@@ -3132,6 +3178,57 @@ fn with_default_model(
     }
     p.config = Some(config);
     p
+}
+
+/// `p` with the work item's launch effort when this launch starts a worker (a
+/// child chat of a worker or untyped role, not a standing-role or hand-off
+/// launch) without a reasoning effort of its own. `None` when nothing changes.
+fn with_item_launch_effort(
+    p: &CreateChatForWorkItemParams,
+    effort: Option<mast_proto::ReasoningLevel>,
+    hand_off: bool,
+) -> Option<CreateChatForWorkItemParams> {
+    let effort = effort?;
+    let config = p.config.as_ref()?;
+    let worker_like = matches!(p.launch_role, None | Some(mast_proto::LaunchRole::Worker));
+    if hand_off
+        || config.reasoning.is_some()
+        || p.parent_chat_id.is_none()
+        || p.standing_role.is_some()
+        || !worker_like
+    {
+        return None;
+    }
+    let mut p = p.clone();
+    p.config.as_mut()?.reasoning = Some(effort);
+    Some(p)
+}
+
+/// `p` with the reasoning effort and context window a launch's chat already
+/// stored (same harness), where the request names none. `None` when nothing
+/// changes.
+fn with_stored_launch_options(
+    p: &CreateChatForWorkItemParams,
+    stored: &ChatConfig,
+) -> Option<CreateChatForWorkItemParams> {
+    let config = p.config.as_ref()?;
+    let reasoning = config.reasoning.is_none() && stored.reasoning.is_some();
+    let window = stored
+        .model_options
+        .get("contextWindow")
+        .filter(|_| !config.model_options.contains_key("contextWindow"));
+    if !reasoning && window.is_none() {
+        return None;
+    }
+    let mut p = p.clone();
+    let config = p.config.as_mut()?;
+    if reasoning {
+        config.reasoning = stored.reasoning;
+    }
+    if let Some(window) = window {
+        config.model_options.insert("contextWindow".into(), window.clone());
+    }
+    Some(p)
 }
 
 /// `p` with the Space's worker context window when this launch starts a
@@ -3223,6 +3320,7 @@ mod default_model_tests {
             target_device_id: None,
             account_id: None,
             standing_role: None,
+            launch_role: None,
         }
     }
 
@@ -3296,6 +3394,82 @@ mod default_model_tests {
         custom.worker_context_window = Some(128_000);
         let sized = with_worker_context_window(&worker(HarnessId::Codex, &[]), &custom, false).unwrap();
         assert_eq!(window_of(&sized).as_deref(), Some("128000"));
+    }
+
+    #[test]
+    fn a_reviewer_launch_takes_the_reviewer_default_else_the_workers_else_the_built_in() {
+        let reviewer = || {
+            let mut p = worker(HarnessId::ClaudeCode, &[]);
+            p.launch_role = Some(mast_proto::LaunchRole::Reviewer);
+            p
+        };
+        let model = |settings: &WorkOutlineSpaceSettings| role_default_model(&reviewer(), Some(settings)).map(str::to_owned);
+        let none = WorkOutlineSpaceSettings::default();
+        assert_eq!(model(&none).as_deref(), Some(mast_proto::DEFAULT_WORKER_CLAUDE_MODEL), "as before the role existed");
+        let worker_only = WorkOutlineSpaceSettings { worker_default_model: Some("w".into()), ..none.clone() };
+        assert_eq!(model(&worker_only).as_deref(), Some("w"));
+        let both = WorkOutlineSpaceSettings { reviewer_default_model: Some("r".into()), ..worker_only };
+        assert_eq!(model(&both).as_deref(), Some("r"));
+        // The reviewer default never reaches a worker or a Manager.
+        assert_eq!(role_default_model(&worker(HarnessId::ClaudeCode, &[]), Some(&both)), Some("w"));
+        let mut manager = reviewer();
+        manager.standing_role = Some(mast_proto::StandingRoleKind::Manager);
+        assert_eq!(role_default_model(&manager, Some(&both)), both.manager_default_model.as_deref());
+        // A reviewer launched with no settings (automatic hand-off) takes none.
+        assert_eq!(role_default_model(&reviewer(), None), None);
+    }
+
+    #[test]
+    fn an_items_launch_effort_fills_a_workers_empty_effort_only() {
+        use mast_proto::ReasoningLevel::{High, Low};
+        let base = || {
+            let mut p = worker(HarnessId::ClaudeCode, &[]);
+            p.parent_chat_id = Some("manager".into());
+            p
+        };
+        let filled = with_item_launch_effort(&base(), Some(High), false).unwrap();
+        assert_eq!(filled.config.unwrap().reasoning, Some(High));
+        assert!(with_item_launch_effort(&base(), None, false).is_none(), "an item with no effort changes nothing");
+        let mut explicit = base();
+        explicit.config.as_mut().unwrap().reasoning = Some(Low);
+        assert!(with_item_launch_effort(&explicit, Some(High), false).is_none());
+        assert!(with_item_launch_effort(&base(), Some(High), true).is_none(), "a hand-off successor keeps its own");
+        let mut user = base();
+        user.parent_chat_id = None;
+        assert!(with_item_launch_effort(&user, Some(High), false).is_none(), "a user start is not a worker");
+        let mut manager = base();
+        manager.standing_role = Some(mast_proto::StandingRoleKind::Manager);
+        assert!(with_item_launch_effort(&manager, Some(High), false).is_none());
+        for role in [mast_proto::LaunchRole::Reviewer, mast_proto::LaunchRole::Manager, mast_proto::LaunchRole::Lead] {
+            let mut p = base();
+            p.launch_role = Some(role);
+            assert!(with_item_launch_effort(&p, Some(High), false).is_none(), "{role:?}");
+        }
+        let mut named = base();
+        named.launch_role = Some(mast_proto::LaunchRole::Worker);
+        assert!(with_item_launch_effort(&named, Some(High), false).is_some());
+    }
+
+    #[test]
+    fn a_retry_takes_the_effort_and_window_its_chat_stored() {
+        let stored = |reasoning, window: Option<&str>| {
+            let mut config = worker(HarnessId::Codex, &[]).config.unwrap();
+            config.reasoning = reasoning;
+            if let Some(window) = window {
+                config.model_options.insert("contextWindow".into(), window.into());
+            }
+            config
+        };
+        let request = worker(HarnessId::Codex, &[]);
+        let both = with_stored_launch_options(&request, &stored(Some(mast_proto::ReasoningLevel::High), Some("128000"))).unwrap();
+        let config = both.config.unwrap();
+        assert_eq!(config.reasoning, Some(mast_proto::ReasoningLevel::High));
+        assert_eq!(config.model_options.get("contextWindow").and_then(|v| v.as_str()), Some("128000"));
+        assert!(with_stored_launch_options(&request, &stored(None, None)).is_none());
+        // What the request names itself wins.
+        let mut named = worker(HarnessId::Codex, &[("contextWindow", "64000")]);
+        named.config.as_mut().unwrap().reasoning = Some(mast_proto::ReasoningLevel::Low);
+        assert!(with_stored_launch_options(&named, &stored(Some(mast_proto::ReasoningLevel::High), Some("128000"))).is_none());
     }
 
     #[test]
@@ -3468,6 +3642,7 @@ mod credit_successor_tests {
             target_device_id: None,
             account_id: None,
             standing_role: None,
+            launch_role: None,
         }).await.unwrap().chat_id;
         let stalled_config = core.workspace.chat_config(&stalled).unwrap();
         core.workspace.rename_chat(&stalled, "Fix the bug").unwrap();
@@ -3581,6 +3756,7 @@ mod launch_quota_tests {
             target_device_id: None,
             account_id: None,
             standing_role: None,
+            launch_role: None,
         }
     }
 

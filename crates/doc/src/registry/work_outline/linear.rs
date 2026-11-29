@@ -107,6 +107,7 @@ pub(crate) fn decode_space_settings(row: Option<&RegistryRow>) -> WorkOutlineSpa
             .unwrap_or(mast_proto::work_outline::DEFAULT_COORDINATOR_HANDOFF_TOKENS),
         manager_default_model: decode_model(row, "managerDefaultModel"),
         worker_default_model: decode_model(row, "workerDefaultModel"),
+        reviewer_default_model: decode_model(row, "reviewerDefaultModel"),
         linear_enabled: row
             .and_then(|row| row.fields.get("linearEnabled"))
             .and_then(Value::as_bool)
@@ -399,6 +400,7 @@ impl RegistryDoc {
         let field = match p.role {
             DefaultModelRole::Manager => "managerDefaultModel",
             DefaultModelRole::Worker => "workerDefaultModel",
+            DefaultModelRole::Reviewer => "reviewerDefaultModel",
         };
         let planned = match self.row_state(KIND_WORK_OUTLINE_SPACE_SETTINGS, &p.space_id) {
             RowState::Live => Planned::update(

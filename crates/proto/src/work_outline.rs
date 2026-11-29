@@ -480,6 +480,11 @@ pub struct WorkItemView {
     /// project go (`workItems.workerDestinationId`), e.g. its "Tickets" child.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_destination_id: Option<String>,
+    /// Reasoning effort a worker launched on this item starts with when its
+    /// launch names none (`workItems.launchEffort`). Absent = the harness
+    /// default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_effort: Option<crate::ReasoningLevel>,
     /// Project work queue: the item's sort key in its project's queue
     /// (`workItems.queueOrderKey`). Set = queued. The queue is the project's
     /// queued items ordered by `(queueOrderKey, id)`.
@@ -573,6 +578,11 @@ pub struct WorkOutlineSpaceSettings {
     /// the built-in ([`crate::DEFAULT_WORKER_CLAUDE_MODEL`]). Claude Code only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_default_model: Option<String>,
+    /// Model a reviewer (a launch whose role is `reviewer`) starts on when its
+    /// launch names none; absent falls back to the worker default. Claude
+    /// Code only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer_default_model: Option<String>,
     /// Tool calls in one worker turn between checkpoint nudges; `0` = off.
     #[serde(
         default = "default_worker_call_nudge",
@@ -944,6 +954,7 @@ impl Default for WorkOutlineSpaceSettings {
             worker_context_window: default_worker_context_window(),
             manager_default_model: None,
             worker_default_model: None,
+            reviewer_default_model: None,
             worker_call_nudge: DEFAULT_WORKER_CALL_NUDGE,
             coordinator_handoff_tokens: DEFAULT_COORDINATOR_HANDOFF_TOKENS,
             linear_enabled: false,
@@ -1817,6 +1828,10 @@ pub struct WorkItemChanges {
     /// Set or clear the structured task specification (users only).
     #[serde(default, skip_serializing_if = "FieldPatch::is_unchanged")]
     pub task_spec: FieldPatch<WorkItemTaskSpec>,
+    /// Set or clear the reasoning effort workers launched on this item start
+    /// with (users only).
+    #[serde(default, skip_serializing_if = "FieldPatch::is_unchanged")]
+    pub launch_effort: FieldPatch<crate::ReasoningLevel>,
     /// Mark or unmark the item as a project (users only; absent = unchanged).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub is_project: Option<bool>,
@@ -2209,10 +2224,12 @@ pub struct SetCoordinatorHandoffTokensParams {
 pub enum DefaultModelRole {
     Manager,
     Worker,
+    Reviewer,
 }
 
 /// Choose the model a role starts on when its launch names none
-/// (`workOutlineSpaceSettings.managerDefaultModel` / `workerDefaultModel`).
+/// (`workOutlineSpaceSettings.managerDefaultModel` / `workerDefaultModel` /
+/// `reviewerDefaultModel`).
 /// `model`: absent or empty = the built-in default. User action only.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -3180,6 +3197,7 @@ mod tests {
             is_project: None,
             worker_destination: FieldPatch::Unchanged,
             task_spec: FieldPatch::Unchanged,
+            launch_effort: FieldPatch::Unchanged,
             template: FieldPatch::Unchanged,
         };
         round_trip(
@@ -3236,6 +3254,7 @@ mod tests {
                 external_sync_state: None,
                 is_project: false,
                 worker_destination_id: None,
+                launch_effort: None,
                 queue_order_key: None,
                 queue_prerequisites: Vec::new(),
                 queue_completion: QueueCompletion::default(),
@@ -3690,6 +3709,7 @@ mod tests {
                     is_project: None,
                     worker_destination: FieldPatch::Unchanged,
                     task_spec: FieldPatch::Unchanged,
+                    launch_effort: FieldPatch::Unchanged,
                     template: FieldPatch::Unchanged,
                 },
                 operation_id: "op".into(),
@@ -3998,9 +4018,18 @@ mod tests {
     fn role_default_models_are_absent_by_default_and_stay_off_the_wire() {
         let defaults = WorkOutlineSpaceSettings::default();
         let wire = serde_json::to_value(&defaults).unwrap();
-        assert!(wire.get("workerDefaultModel").is_none() && wire.get("managerDefaultModel").is_none());
+        assert!(
+            wire.get("workerDefaultModel").is_none()
+                && wire.get("managerDefaultModel").is_none()
+                && wire.get("reviewerDefaultModel").is_none()
+        );
         let old: WorkOutlineSpaceSettings = serde_json::from_value(json!({})).unwrap();
-        assert_eq!((old.worker_default_model, old.manager_default_model), (None, None));
+        assert_eq!(
+            (old.worker_default_model, old.manager_default_model, old.reviewer_default_model),
+            (None, None, None)
+        );
+        let reviewer = WorkOutlineSpaceSettings { reviewer_default_model: Some("r".into()), ..WorkOutlineSpaceSettings::default() };
+        assert_eq!(serde_json::to_value(&reviewer).unwrap()["reviewerDefaultModel"], "r");
         let set = WorkOutlineSpaceSettings { worker_default_model: Some("m".into()), ..defaults };
         let wire = serde_json::to_value(&set).unwrap();
         assert_eq!(wire["workerDefaultModel"], "m");

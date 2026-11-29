@@ -359,6 +359,81 @@ fn role_default_model_setter_stores_empty_as_null_and_is_user_only() {
 }
 
 #[test]
+fn reviewer_default_model_is_its_own_field_and_leaves_the_other_roles_alone() {
+    use mast_proto::work_outline::{DefaultModelRole, SetRoleDefaultModelParams};
+    let set = |doc: &mut RegistryDoc, role, model: Option<&str>, key: &str| {
+        apply(doc, WorkOutlineMutation::SetRoleDefaultModel(SetRoleDefaultModelParams {
+            space_id: SPACE.into(), role, model: model.map(str::to_owned), operation_id: key.into(),
+        }))
+    };
+    let models = |doc: &RegistryDoc| {
+        let s = snap(doc).space_settings;
+        (s.manager_default_model, s.worker_default_model, s.reviewer_default_model)
+    };
+    let mut doc = doc();
+    assert_eq!(models(&doc), (None, None, None), "a Space with no setting has none");
+    let before = doc.batches_written();
+    set(&mut doc, DefaultModelRole::Reviewer, None, "noop").unwrap();
+    assert_eq!(doc.batches_written(), before, "clearing an unset reviewer writes nothing");
+    set(&mut doc, DefaultModelRole::Worker, Some("claude-haiku-5-5"), "w").unwrap();
+    set(&mut doc, DefaultModelRole::Reviewer, Some(" claude-opus-5-5 "), "r").unwrap();
+    assert_eq!(models(&doc), (None, Some("claude-haiku-5-5".into()), Some("claude-opus-5-5".into())));
+    set(&mut doc, DefaultModelRole::Worker, None, "w-clear").unwrap();
+    assert_eq!(models(&doc), (None, None, Some("claude-opus-5-5".into())), "the worker write never touches the reviewer");
+    // A retried operation applies once, even after a later change.
+    set(&mut doc, DefaultModelRole::Reviewer, Some("claude-sonnet-5-5"), "r2").unwrap();
+    set(&mut doc, DefaultModelRole::Reviewer, Some("claude-opus-5-5"), "r").unwrap();
+    assert_eq!(models(&doc).2.as_deref(), Some("claude-sonnet-5-5"));
+    set(&mut doc, DefaultModelRole::Reviewer, Some("  "), "r-clear").unwrap();
+    assert_eq!(models(&doc).2, None);
+    assert_eq!(
+        set(&mut doc, DefaultModelRole::Reviewer, Some("bad\nid"), "bad").unwrap_err().code,
+        WorkOutlineErrorCode::Invalid
+    );
+    for kind in [WorkOutlineActorKind::Agent, WorkOutlineActorKind::System] {
+        let refused = apply_as(&mut doc, kind, WorkOutlineMutation::SetRoleDefaultModel(SetRoleDefaultModelParams {
+            space_id: SPACE.into(), role: DefaultModelRole::Reviewer, model: Some("claude-opus-5-5".into()),
+            operation_id: format!("agent-{kind:?}"),
+        }));
+        assert_eq!(refused.unwrap_err().code, WorkOutlineErrorCode::Unauthorized, "{kind:?}");
+    }
+    assert_eq!(models(&doc).2, None);
+}
+
+#[test]
+fn an_items_launch_effort_is_user_only_clears_and_survives_other_edits() {
+    use mast_proto::ReasoningLevel;
+    let mut doc = doc();
+    let item = plain_item(&mut doc, "item-effort", "Task", None);
+    let effort = |doc: &RegistryDoc| snap(doc).item(&item).unwrap().launch_effort;
+    let change = |doc: &mut RegistryDoc, kind, patch: mast_proto::work_outline::FieldPatch<ReasoningLevel>, op: &str| {
+        apply_as(doc, kind, WorkOutlineMutation::UpdateWorkItem(UpdateWorkItemParams {
+            work_item_id: item.clone(),
+            changes: WorkItemChanges { launch_effort: patch, ..Default::default() },
+            operation_id: op.into(),
+        }))
+    };
+    use mast_proto::work_outline::FieldPatch;
+    let user = WorkOutlineActorKind::User;
+    assert_eq!(effort(&doc), None, "an item that never chose has none");
+    for kind in [WorkOutlineActorKind::Agent, WorkOutlineActorKind::System] {
+        let refused = change(&mut doc, kind, FieldPatch::Set(ReasoningLevel::High), &format!("denied-{kind:?}"));
+        assert_eq!(refused.unwrap_err().code, WorkOutlineErrorCode::Unauthorized, "{kind:?}");
+    }
+    assert_eq!(effort(&doc), None);
+    change(&mut doc, user, FieldPatch::Set(ReasoningLevel::High), "set").unwrap();
+    assert_eq!(effort(&doc), Some(ReasoningLevel::High));
+    apply(&mut doc, WorkOutlineMutation::UpdateWorkItem(UpdateWorkItemParams {
+        work_item_id: item.clone(),
+        changes: WorkItemChanges { title: Some("Renamed".into()), ..Default::default() },
+        operation_id: "rename".into(),
+    })).unwrap();
+    assert_eq!(effort(&doc), Some(ReasoningLevel::High), "another edit leaves it");
+    change(&mut doc, user, FieldPatch::Clear, "clear").unwrap();
+    assert_eq!(effort(&doc), None);
+}
+
+#[test]
 fn spaces_default_to_linear_off_and_the_setting_is_lww() {
     let mut doc = doc();
     assert!(!snap(&doc).space_settings.linear_enabled);

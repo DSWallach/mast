@@ -247,6 +247,7 @@ fn apply_create(
         external_sync_state: None,
         is_project: false,
         worker_destination_id: None,
+        launch_effort: None,
         queue_order_key: None,
         queue_prerequisites: Vec::new(),
         queue_completion: Default::default(),

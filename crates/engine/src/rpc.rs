@@ -4062,6 +4062,7 @@ impl RpcService for EngineRpc {
                     target_device_id: None,
                     account_id: None,
                     standing_role: None,
+                    launch_role: None,
                 };
                 let reply = self.launch.create_orchestrator_successor(
                     &launch, &self.orchestrator_wakes, &p.chat_id,

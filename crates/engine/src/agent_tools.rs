@@ -4057,6 +4057,7 @@ impl AgentToolsService {
                 target_device_id: None,
                 account_id,
                 standing_role: args.standing_role,
+                launch_role: None,
             },
             continues,
         })
@@ -4097,6 +4098,7 @@ impl AgentToolsService {
                 target_device_id: None,
                 account_id: None,
                 standing_role: Some(mast_proto::StandingRoleKind::Lead),
+                launch_role: None,
             },
             peer,
             space_id: args.space_id.trim().to_owned(),
@@ -4237,6 +4239,7 @@ impl AgentToolsService {
                 target_device_id: None,
                 account_id: None,
                 standing_role: None,
+                launch_role: None,
             },
             delegated: source != caller_id,
             source,

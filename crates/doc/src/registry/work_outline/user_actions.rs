@@ -2067,7 +2067,8 @@ impl RegistryDoc {
                     && changes.is_project.is_none()
                     && changes.worker_destination.is_unchanged()
                     && changes.template.is_unchanged()
-                    && changes.task_spec.is_unchanged();
+                    && changes.task_spec.is_unchanged()
+                    && changes.launch_effort.is_unchanged();
                 if !status_only {
                     return Err(unauthorized("Agents may only change a work item's status"));
                 }

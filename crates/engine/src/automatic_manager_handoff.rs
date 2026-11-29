@@ -533,6 +533,7 @@ fn start_inner(
                     target_device_id: None,
                     account_id: None,
                     standing_role: None,
+                    launch_role: None,
                 };
                 match launch.prepare_automatic_handoff(&request, &session.chat_id, space, observations).await {
                     Ok(mut intent) => {
