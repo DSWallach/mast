@@ -295,7 +295,14 @@ worktree write already in flight. The rules:
 7. A replay queues no second first turn and only repeats the idempotent
    confirmation.
 8. Automatic context hand-offs take no in-memory guard (their source is idle at
-   a quiet point) but record the stop the same way.
+   a quiet point, so there is nothing to end) but record the stop the same way.
+   The stop is requested on its own task, so it waits for the source's drain
+   lock that the launch holds instead of deadlocking on it.
+9. A predecessor that does not stop is not silent: after five failed attempts
+   the successor's transcript gets one notice saying its first turn waits for
+   the previous chat to stop, and every attempt is logged. Mast has no way to
+   kill a harness's process group from here, so escalation beyond repeating the
+   interrupt is not implemented; this is stated as a limit.
 
 Residual limits, stated: the stop is the harness's own report that the turn
 ended; an orphaned child process of a crashed engine is the process-group

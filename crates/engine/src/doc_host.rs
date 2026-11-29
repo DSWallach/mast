@@ -142,7 +142,17 @@ pub(crate) struct FirstDispatchHold {
 
 impl Drop for FirstDispatchHold {
     fn drop(&mut self) {
-        lock(&self.host.inner.first_dispatch_holds).remove(&self.chat);
+        {
+            let mut holds = lock(&self.host.inner.first_dispatch_holds);
+            // One count per guard: a replay's guard releasing early must not
+            // release the first launch's hold.
+            if let Some(count) = holds.get_mut(&self.chat) {
+                *count -= 1;
+                if *count == 0 {
+                    holds.remove(&self.chat);
+                }
+            }
+        }
         self.host.kick_command_drain(&self.chat);
     }
 }
@@ -348,7 +358,7 @@ struct DocHostInner {
     /// successor does not start its first turn until the predecessor's has
     /// ended. A restart drops it, which is why the commit already protects the
     /// predecessor.
-    first_dispatch_holds: Mutex<HashSet<String>>,
+    first_dispatch_holds: Mutex<HashMap<String, usize>>,
     /// Handed-off chats whose stop is being confirmed right now, so one loop
     /// runs per chat however many callers ask.
     stopping: Mutex<HashSet<String>>,
@@ -1126,7 +1136,7 @@ impl DocHost {
                 transfers: watch::channel(Vec::new()).0,
                 connectivity_grace: Mutex::new(DegradeGrace::default()),
                 executing: Mutex::new(HashSet::new()),
-                first_dispatch_holds: Mutex::new(HashSet::new()),
+                first_dispatch_holds: Mutex::new(HashMap::new()),
                 stopping: Mutex::new(HashSet::new()),
                 links: OnceLock::new(),
                 instruction_registry: Mutex::new(None),
@@ -3357,8 +3367,23 @@ impl DocHost {
     /// successor before its first turn is queued, to cover the window until the
     /// hand-off commits (the registry holds it from then on).
     pub(crate) fn hold_first_dispatch(&self, chat_id: &str) -> FirstDispatchHold {
-        lock(&self.inner.first_dispatch_holds).insert(chat_id.to_owned());
+        *lock(&self.inner.first_dispatch_holds).entry(chat_id.to_owned()).or_insert(0) += 1;
         FirstDispatchHold { host: self.clone(), chat: chat_id.to_owned() }
+    }
+
+    /// Whether `chat_id`'s turns wait for a hand-off's predecessor to stop: the
+    /// in-memory guard of the window before the commit, or the registry's wait
+    /// after it (which asks for the stop, so every path that ended a chat
+    /// confirms it, and a restart picks it up again).
+    fn first_turn_held(&self, chat_id: &str) -> bool {
+        if lock(&self.inner.first_dispatch_holds).contains_key(chat_id) {
+            return true;
+        }
+        if let Some(from) = self.workspace().and_then(|workspace| workspace.hand_off_awaiting_stop(chat_id)) {
+            self.confirm_handed_off_stopped_soon(&from);
+            return true;
+        }
+        false
     }
 
     /// Run `chat_id`'s command drain soon.
@@ -3398,6 +3423,7 @@ impl DocHost {
         } else {
             (STOP_RETRY_BASE, STOP_RETRY_CAP)
         };
+        let mut failed = 0u32;
         loop {
             // Test seam: an interrupt that does not take effect.
             if !self.test_hook("handoff_interrupt_stall", chat_id) {
@@ -3418,6 +3444,19 @@ impl DocHost {
                 };
                 if recorded {
                     break;
+                }
+            }
+            failed += 1;
+            // Not stopping is never silent: the successor's transcript says why it waits.
+            if failed == 5
+                && let Some(successor) = self.workspace().and_then(|workspace| workspace.superseded_by(chat_id))
+                && let Ok(handle) = self.open(&successor)
+            {
+                let id = mast_proto::derive_id(&format!("{chat_id}:{successor}"), "handoff-stop-wait");
+                let text = format!(
+                    "[Mast system message: the previous chat ({chat_id}) was handed off to this one but has not stopped yet, so this chat's first turn is waiting. Mast keeps trying to stop it and starts this chat once it has.]");
+                if let Err(error) = handle.write_system_notice(&id, &text, now_ms()) {
+                    tracing::warn!(chat = %chat_id, %error, "could not tell the successor it is waiting");
                 }
             }
             tokio::time::sleep(delay).await;
@@ -3545,6 +3584,8 @@ impl DocHost {
                         host.drain_queue(&handle).await;
                     }
                 }
+                // Test seam: a round of the sweep finished.
+                host.test_hook("handoff_sweep_round", "");
             }
         });
     }
@@ -5101,6 +5142,11 @@ impl DocHost {
         if !self.is_host(&handle.chat_id) {
             return;
         }
+        // A queued row must not start a turn ahead of a hand-off successor's
+        // first one: the rows drain after it, as usual.
+        if self.first_turn_held(&handle.chat_id) {
+            return;
+        }
         // One drain at a time per chat. Waiters are cheap: whoever takes the
         // lock next re-reads the queue and the status, so a drain that became
         // unnecessary while it waited simply finds nothing to do.
@@ -6395,17 +6441,9 @@ impl DocHost {
         if !self.is_host(&handle.chat_id) {
             return;
         }
-        // A hand-off's successor waits for the predecessor's turn to end; the
-        // hold's release runs this drain again.
-        if lock(&self.inner.first_dispatch_holds).contains(&handle.chat_id) {
-            return;
-        }
-        // After the commit the wait is recorded in the registry, so it also
-        // holds across a restart. Asking for the stop here makes every path
-        // that ended a chat (and any restart) confirm it; the confirmation
-        // runs this drain again.
-        if let Some(from) = self.workspace().and_then(|workspace| workspace.hand_off_awaiting_stop(&handle.chat_id)) {
-            self.confirm_handed_off_stopped_soon(&from);
+        // A hand-off's successor waits for the predecessor to be confirmed
+        // stopped; releasing the wait runs this drain again.
+        if self.first_turn_held(&handle.chat_id) {
             return;
         }
         // Entries this pass decided to leave alone (processed dedupe hits).

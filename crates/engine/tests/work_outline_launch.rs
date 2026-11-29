@@ -8206,11 +8206,19 @@ async fn the_predecessors_turn_has_ended_before_the_successors_first_turn_starts
     let waiting = commands(&rig, &successor);
     assert!(waiting.iter().any(|c| c.status == SessionCommandStatus::Pending), "{waiting:?}");
     assert_eq!(mock_turns_with(&rig.mock, "Continue gate"), 0);
+    // A message queued for the successor meanwhile cannot start a turn ahead of its first one.
+    rig.client.call(methods::QUEUE_MESSAGE, json!({
+        "chatId": successor, "messageId": "held-row", "text": "Row for the held successor",
+        "attachments": [], "holdForTurnEnd": false,
+    })).await.unwrap();
+    assert_eq!(mock_turns_with(&rig.mock, "Row for the held successor"), 0);
+    assert_eq!(entries_with(&rig.core, &successor, "held-row"), 0);
     // The interrupt goes through: the predecessor ends, and only then does the successor run.
     stall.store(false, SeqCst);
     wait_for(|| mock_turns_with(&rig.mock, "Continue gate") == 1, "the successor's first turn").await;
     assert!(!rig.core.sessions.turn_in_flight(&source), "the predecessor ended before the successor started");
     assert!(rig.core.workspace.hand_off_awaiting_stop(&successor).is_none(), "the stop is recorded");
+    wait_for(|| entries_with(&rig.core, &successor, "held-row") == 1, "the held row after the first turn").await;
     assert_eq!(mock_turns_with(&rig.mock, "gate-busy"), 1);
     rig.mock.release();
     rig.core.shutdown().await;
@@ -8280,8 +8288,16 @@ async fn a_restart_during_the_hold_re_checks_the_predecessor_and_starts_the_succ
     // the predecessor stopped (nothing runs it any more), records that, and only then dispatches.
     wait_for(|| mock_turns_with(&mock, "Continue gaterestart") == 1, "the successor's first turn after the restart").await;
     assert!(restarted.workspace.hand_off_awaiting_stop(&successor).is_none());
-    // The startup sweep runs after a couple of seconds: by then nothing was resumed or dispatched twice.
-    tokio::time::sleep(Duration::from_secs(4)).await;
+    // A round of the startup sweep finishes: by then nothing was resumed or dispatched twice.
+    let rounds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = rounds.clone();
+    restarted.sessions.agent_tokens().manager_status().set_test_hook(Some(Arc::new(move |event, _| {
+        if event == "handoff_sweep_round" {
+            counted.fetch_add(1, SeqCst);
+        }
+        false
+    })));
+    wait_for(|| rounds.load(SeqCst) >= 1, "a round of the startup sweep to finish").await;
     assert_eq!(mock_turns_with(&mock, "Continue gaterestart"), 1, "dispatched exactly once");
     assert_eq!(restarted.workspace.superseded_by(&source).as_deref(), Some(successor.as_str()));
     assert!(!restarted.sessions.turn_in_flight(&source), "the predecessor stayed ended");
