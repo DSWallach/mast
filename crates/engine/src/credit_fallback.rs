@@ -157,11 +157,6 @@ pub(crate) trait Headroom: Send + Sync {
     fn accounts(&self, _harness: HarnessId) -> Vec<String> { Vec::new() }
 }
 
-/// No quota source is wired.
-pub(crate) struct UnknownHeadroom;
-
-impl Headroom for UnknownHeadroom {}
-
 /// A quota answer, with a number that means nothing read as unknown.
 fn known(headroom: &dyn Headroom, harness: HarnessId, account: &str, model: Option<&str>) -> Option<f64> {
     let account = AccountRef { harness, account_id: Some(account).filter(|id| !id.is_empty()) };
@@ -370,13 +365,6 @@ pub(crate) struct CreditFallback {
     headroom: Arc<dyn Headroom>,
 }
 
-pub(crate) fn start(
-    workspace: WorkspaceHost, sessions: SessionsEngine, launch: WorkItemLaunchService,
-    wakes: OrchestratorWakes, host: DocHost, artifacts: ArtifactsService,
-) -> CancellationToken {
-    start_with_headroom(workspace, sessions, launch, wakes, host, artifacts, Arc::new(UnknownHeadroom))
-}
-
 /// The service without its loop, for a swap asked for outside the fallback
 /// loop (the `swap_worker` tool, the hard-cap drain).
 pub(crate) fn swapper(
@@ -386,7 +374,7 @@ pub(crate) fn swapper(
     CreditFallback { workspace, sessions, launch, wakes, host, artifacts, headroom }
 }
 
-/// [`start`] with a quota source.
+/// Start the credit fallback loop with a quota source.
 pub(crate) fn start_with_headroom(
     workspace: WorkspaceHost, sessions: SessionsEngine, launch: WorkItemLaunchService,
     wakes: OrchestratorWakes, host: DocHost, artifacts: ArtifactsService, headroom: Arc<dyn Headroom>,
@@ -1485,6 +1473,10 @@ Leave chat {stalled} as it is."
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct UnknownHeadroom;
+
+    impl Headroom for UnknownHeadroom {}
 
     #[test]
     fn a_swap_request_round_trips_through_its_ledger_key() {
