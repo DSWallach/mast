@@ -26,8 +26,8 @@ use serde_json::Value;
 
 use crate::agent_accounts::{lock, AgentAccounts};
 use crate::quota_broker::{
-    BrokerConfig, Clock, Decision, LocalUsageFallback, ProbeError, ProbeReading, Provider, QuotaBroker,
-    SystemClock, UsageProbe,
+    BrokerConfig, Clock, Decision, LocalUsageFallback, ProbeAccount, ProbeError, ProbeReading,
+    Provider, QuotaBroker, SystemClock, UsageProbe,
 };
 use crate::quota_settings::{self, QuotaSettings};
 use crate::token_usage::TokenUsage;
@@ -185,16 +185,23 @@ struct LiveProbe {
 }
 
 impl UsageProbe for LiveProbe {
-    /// Blocks; the service calls `poll_due` on a blocking thread.
     fn probe(&self, provider: Provider) -> Result<ProbeReading, ProbeError> {
+        self.probe_bound(provider).map(|(reading, _)| reading)
+    }
+
+    /// Blocks; the service calls `poll_due` on a blocking thread.
+    fn probe_bound(
+        &self,
+        provider: Provider,
+    ) -> Result<(ProbeReading, Option<ProbeAccount>), ProbeError> {
         let runtime = lock(&self.runtime).clone().ok_or_else(|| ProbeError::Unavailable("no runtime".into()))?;
-        let windows = runtime.block_on(self.accounts.quota_probe(harness(provider)))?;
+        let (windows, account) = runtime.block_on(self.accounts.quota_probe(harness(provider)))?;
         let reading = ProbeReading {
             windows,
             credit_budget_fraction: None,
         };
         self.estimator.record(provider, &reading);
-        Ok(reading)
+        Ok((reading, account))
     }
 }
 

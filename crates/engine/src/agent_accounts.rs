@@ -58,7 +58,7 @@ use mast_proto::{
     ScopedUsageWindow, UsageWindowScope,
 };
 
-use crate::quota_broker::ProbeError;
+use crate::quota_broker::{ProbeAccount, ProbeError};
 use crate::repos::home_dir;
 use crate::{EngineError, new_id, now_ms};
 
@@ -330,6 +330,7 @@ struct Inner {
     usage_notes: Mutex<HashMap<String, String>>,
     /// Usage endpoints; tests point these at a local fake.
     usage_urls: Mutex<(String, String)>,
+    claude_quota_account: Mutex<Option<([u8; 32], ProbeAccount)>>,
     /// Slots with a token refresh in flight — a second refresh of the same
     /// (commonly single-use) refresh token would revoke the family.
     inflight_refreshes: Mutex<std::collections::HashSet<String>>,
@@ -412,6 +413,7 @@ impl AgentAccounts {
                 usage_cache: Mutex::new(HashMap::new()),
                 usage_notes: Mutex::new(HashMap::new()),
                 usage_urls: Mutex::new(usage_urls),
+                claude_quota_account: Mutex::new(None),
                 inflight_refreshes: Mutex::new(std::collections::HashSet::new()),
                 last_active: Mutex::new(None),
             }),
@@ -1659,7 +1661,7 @@ impl AgentAccounts {
     }
 
     /// One usage probe of the live sign-in, for the quota broker. Read-only:
-    /// it saves no slot, fills no cache and **never refreshes a token**
+    /// it saves no slot or display usage and **never refreshes a token**
     /// (refresh tokens are single-use, and the CLI owns the live one). A
     /// missing sign-in, or a rejected one with no refresh token, is
     /// `NeedsSignIn`. A rejected access token the CLI can still refresh is
@@ -1667,7 +1669,7 @@ impl AgentAccounts {
     pub(crate) async fn quota_probe(
         &self,
         harness: HarnessId,
-    ) -> Result<Vec<ScopedUsageWindow>, ProbeError> {
+    ) -> Result<(Vec<ScopedUsageWindow>, Option<ProbeAccount>), ProbeError> {
         let refreshable = std::cell::Cell::new(false);
         let rejected = |reason: String| {
             if reason != TOKEN_REJECTED {
@@ -1679,7 +1681,7 @@ impl AgentAccounts {
             }
         };
         let unavailable = || ProbeError::Unavailable("no usage data returned".into());
-        let usage = match harness {
+        let (usage, account) = match harness {
             HarnessId::ClaudeCode => {
                 let (credentials, _) = self.read_claude_credentials().await;
                 let token = credentials
@@ -1694,10 +1696,12 @@ impl AgentAccounts {
                         .and_then(|oauth| str_field(oauth, "refreshToken"))
                         .is_some(),
                 );
-                self.claude_usage_request(&token)
+                let usage = self.claude_usage_request(&token)
                     .await
                     .map_err(rejected)?
-                    .ok_or_else(unavailable)?
+                    .ok_or_else(unavailable)?;
+                let account = self.claude_probe_account(&token).await;
+                (usage, account)
             }
             HarnessId::Codex => {
                 let credentials = read_json(&self.inner.config.codex_auth_file())
@@ -1708,7 +1712,13 @@ impl AgentAccounts {
                         .and_then(|t| str_field(t, "refresh_token"))
                         .is_some(),
                 );
-                self.codex_probe(&credentials).await.map_err(rejected)?
+                let usage = self.codex_probe(&credentials).await.map_err(rejected)?;
+                let account = if lock(&self.inner.usage_urls).1 == CODEX_USAGE_URL {
+                    codex_probe_account(&credentials)
+                } else {
+                    None
+                };
+                (usage, account)
             }
             HarnessId::Antigravity => {
                 // Unit tests must never run an installed `agy`.
@@ -1716,11 +1726,43 @@ impl AgentAccounts {
                 if std::env::var_os("MAST_TEST_ANTIGRAVITY_USAGE_JSON").is_none() {
                     return Err(unavailable());
                 }
-                self.antigravity_usage().await.ok_or_else(unavailable)?
+                (self.antigravity_usage().await.ok_or_else(unavailable)?, None)
             }
             _ => return Err(unavailable()),
         };
-        Ok(usage.windows)
+        Ok((usage.windows, account))
+    }
+
+    /// The OAuth profile establishes the account and subscription organization
+    /// for the same bearer that fetched usage. Local display metadata alone
+    /// cannot bind a reading to a quota pool.
+    async fn claude_probe_account(&self, access_token: &str) -> Option<ProbeAccount> {
+        if lock(&self.inner.usage_urls).0 != CLAUDE_USAGE_URL {
+            return None;
+        }
+        let generation = quota_login_generation(access_token);
+        if let Some((cached, account)) = *lock(&self.inner.claude_quota_account)
+            && cached == generation
+        {
+            return Some(account);
+        }
+        let profile: serde_json::Value = self
+            .inner
+            .http
+            .get(CLAUDE_PROFILE_URL)
+            .bearer_auth(access_token)
+            .header("anthropic-beta", "oauth-2025-04-20")
+            .send()
+            .await
+            .ok()?
+            .error_for_status()
+            .ok()?
+            .json()
+            .await
+            .ok()?;
+        let account = claude_profile_quota_account(&profile, generation)?;
+        *lock(&self.inner.claude_quota_account) = Some((generation, account));
+        Some(account)
     }
 
     /// Usage windows for a managed (project) account, probed with the token
@@ -2022,6 +2064,42 @@ impl AgentAccounts {
         }
         Some(access_token)
     }
+}
+
+fn quota_login_generation(access_token: &str) -> [u8; 32] {
+    Sha256::digest(access_token.as_bytes()).into()
+}
+
+fn claude_profile_quota_account(
+    profile: &serde_json::Value,
+    generation: [u8; 32],
+) -> Option<ProbeAccount> {
+    let organization = profile.get("organization")?;
+    if !matches!(
+        organization.get("organization_type")?.as_str()?,
+        "claude_pro" | "claude_max"
+    ) {
+        return None;
+    }
+    let organization = uuid::Uuid::parse_str(organization.get("uuid")?.as_str()?).ok()?;
+    let account = uuid::Uuid::parse_str(profile.pointer("/account/uuid")?.as_str()?).ok()?;
+    let mut pool = Sha256::new();
+    pool.update(b"claude-oauth-subscription");
+    pool.update(organization.as_bytes());
+    pool.update(account.as_bytes());
+    Some(ProbeAccount::new(pool.finalize().into(), generation))
+}
+
+fn codex_probe_account(credentials: &serde_json::Value) -> Option<ProbeAccount> {
+    let tokens = credentials.get("tokens")?;
+    // The usage request carries this workspace in chatgpt-account-id, using
+    // the same bearer from the same auth.json snapshot.
+    let workspace = uuid::Uuid::parse_str(tokens.get("account_id")?.as_str()?).ok()?;
+    let generation = quota_login_generation(tokens.get("access_token")?.as_str()?);
+    let mut pool = Sha256::new();
+    pool.update(b"codex-chatgpt-workspace");
+    pool.update(workspace.as_bytes());
+    Some(ProbeAccount::new(pool.finalize().into(), generation))
 }
 
 // ── macOS Keychain (documented here; compiled only on macOS) ────────────────
@@ -2912,6 +2990,31 @@ impl AgentAccounts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn broker_usage_bindings_require_identified_provider_pools() {
+        let first_id = "741e2d08-eae4-40c1-bc4b-415edc19371f";
+        let second_id = "8c1bdfdc-5ca8-4378-9376-d0be07b2aada";
+        let account = |kind| serde_json::json!({
+            "account": {"uuid": first_id},
+            "organization": {"uuid": second_id, "organization_type": kind}
+        });
+        let generation = quota_login_generation("synthetic-claude-token");
+        let personal = claude_profile_quota_account(&account("claude_max"), generation).unwrap();
+        assert!(claude_profile_quota_account(&account("claude_pro"), generation) == Some(personal));
+        assert!(claude_profile_quota_account(&account("claude_team"), generation).is_none());
+        assert!(claude_profile_quota_account(&serde_json::Value::Null, generation).is_none());
+
+        let auth = |workspace, access| serde_json::json!({
+            "tokens": {"account_id": workspace, "access_token": access}
+        });
+        let first = codex_probe_account(&auth(first_id, "synthetic-codex-token")).unwrap();
+        let other_pool = codex_probe_account(&auth(second_id, "synthetic-codex-token")).unwrap();
+        let rotated = codex_probe_account(&auth(first_id, "synthetic-new-token")).unwrap();
+        assert!(first != other_pool);
+        assert!(first != rotated);
+        assert!(codex_probe_account(&auth("unverified", "synthetic-codex-token")).is_none());
+    }
 
     #[tokio::test]
     async fn local_sign_in_status_cache_is_invalidated() {
