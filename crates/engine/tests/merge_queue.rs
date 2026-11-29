@@ -12,8 +12,8 @@ use mast_engine::merge_queue::terminal::{
     InfraKind, RoutingProvenance, TerminalOutcome, TerminalResult, TerminalSink,
 };
 use mast_engine::merge_queue::{
-    BuildOwner, BuildSpec, DocDelta, LandRequest, LandState, MergeQueue, NewLandRequest,
-    ReviewVerdict, StepOutcome,
+    BuildOwner, BuildSpec, DocDelta, LandRequest, LandState, MergeQueue, MergeQueueError,
+    NewLandRequest, ReviewVerdict, StepOutcome,
 };
 use mast_engine::review_dispatch::{CompletionEvent, ReviewerCandidate, select_reviewer};
 use mast_engine::workspace_host::{WorkspaceHost, WorkspaceHostConfig};
@@ -1909,6 +1909,17 @@ async fn restart_waits_for_an_unavailable_tested_commit_before_advancing() {
 
 #[tokio::test]
 async fn an_invalid_tested_pin_intent_holds_the_lane_but_allows_withdrawal() {
+    assert_withdrawal_preserves_a_moved_tested_pin(MergeQueue::cancel);
+}
+
+#[tokio::test]
+async fn force_cancel_preserves_a_moved_tested_pin() {
+    assert_withdrawal_preserves_a_moved_tested_pin(MergeQueue::force_cancel);
+}
+
+fn assert_withdrawal_preserves_a_moved_tested_pin(
+    withdraw: impl FnOnce(&MergeQueue, &str, &str) -> Result<LandRequest, MergeQueueError>,
+) {
     let f = Fixture::new(&[]);
     let sha = f.branch("worker", &[("worker.txt", "worker\n")]);
     let resolver = FakeResolver {
@@ -1950,7 +1961,7 @@ async fn an_invalid_tested_pin_intent_holds_the_lane_but_allows_withdrawal() {
     };
     assert_eq!(request_id, accepted.id);
     assert!(reason.contains("does not resolve to the expected commit"), "{reason}");
-    let withdrawn = queue.cancel(&accepted.id, "withdrawn").unwrap();
+    let withdrawn = withdraw(&queue, &accepted.id, "withdrawn").unwrap();
     assert_eq!(withdrawn.state, LandState::Cancelled);
     assert_eq!(git(&f.repo, &["rev-parse", &reference]), f.base);
     assert!(queue.tick().is_empty());
