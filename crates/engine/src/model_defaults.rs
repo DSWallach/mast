@@ -25,6 +25,21 @@ pub(crate) fn launch_role(p: &CreateChatForWorkItemParams) -> Option<LaunchRole>
     }
 }
 
+/// The role of a `hand_off_orchestrator` successor: a coordinator when its
+/// source holds no standing role (neither a Manager, Lead nor assistant, now
+/// or as a rotated predecessor). A standing-role successor is left unnamed, as
+/// before, so it keeps its own role and its retries hash the same.
+pub(crate) fn orchestrator_successor_role(holds_standing_role: bool) -> Option<LaunchRole> {
+    (!holds_standing_role).then_some(LaunchRole::Coordinator)
+}
+
+/// Whether `source` holds a standing role, for [`orchestrator_successor_role`].
+pub(crate) fn holds_standing_role(workspace: &crate::workspace_host::WorkspaceHost, source: &mast_proto::Chat) -> bool {
+    source.is_standing_role_predecessor()
+        || workspace.standing_role_of_chat(&source.id).is_some()
+        || workspace.peer_lead_item(&source.id).is_some()
+}
+
 /// The layers of `role` for `item_id`, nearest first. A reviewer with no
 /// default of its own follows the worker's Space default.
 pub(crate) fn role_layers(
@@ -193,9 +208,11 @@ pub(crate) fn with_role_defaults(
     }
 
     // A worker or reviewer with no model of any kind starts on the built-in
-    // worker model; every other launch takes the harness default.
-    let worker_like = matches!(role, Some(LaunchRole::Worker | LaunchRole::Reviewer))
-        && (role == Some(LaunchRole::Reviewer) || p.parent_chat_id.is_some());
+    // worker model, and so does a coordinator successor with a parent, as it
+    // did when it launched as a worker; every other launch takes the harness
+    // default.
+    let worker_like = role == Some(LaunchRole::Reviewer)
+        || (matches!(role, Some(LaunchRole::Worker | LaunchRole::Coordinator)) && p.parent_chat_id.is_some());
     let built_in = snapshot.is_some() && worker_like;
     if config.fill_role_default_model(built_in.then_some(mast_proto::DEFAULT_WORKER_CLAUDE_MODEL)) {
         tracing::debug!(chat = %chat_id, "work item launch had no model; filled in the role default");
@@ -429,6 +446,47 @@ mod tests {
             &worker(HarnessId::ClaudeCode), HarnessId::ClaudeCode, "chat", Some(&settings), Some(&stored), false, &levels,
         );
         assert_eq!(p.config.unwrap().reasoning, Some(Low));
+    }
+
+    #[test]
+    fn a_coordinator_hand_off_successor_resolves_coordinator_defaults_and_a_standing_role_keeps_its_own() {
+        assert_eq!(orchestrator_successor_role(false), Some(LaunchRole::Coordinator));
+        assert_eq!(orchestrator_successor_role(true), None, "a Manager or Lead successor is not a coordinator");
+
+        let mut settings = role_setting(
+            LaunchRole::Coordinator,
+            RoleModelSetting { model: model("claude-coordinator"), ..Default::default() },
+        );
+        settings.role_model_defaults.set(LaunchRole::Manager, RoleModelSetting { model: model("claude-manager"), ..Default::default() });
+        settings.role_model_defaults.set(LaunchRole::Lead, RoleModelSetting { model: model("claude-lead"), ..Default::default() });
+        let snapshot = snapshot(settings);
+        let fill = |p: &CreateChatForWorkItemParams| {
+            with_role_defaults(p, HarnessId::ClaudeCode, "c", Some(&snapshot), None, true, &levels).0.config.unwrap().model
+        };
+
+        let mut coordinator = params(Some(config(HarnessId::ClaudeCode)));
+        coordinator.launch_role = orchestrator_successor_role(false);
+        assert_eq!(fill(&coordinator).as_deref(), Some("claude-coordinator"));
+        coordinator.parent_chat_id = Some("parent".into());
+        assert_eq!(fill(&coordinator).as_deref(), Some("claude-coordinator"), "a parent does not make it a worker");
+        let mut kept = coordinator.clone();
+        kept.config.as_mut().unwrap().model = Some("claude-own".into());
+        assert_eq!(fill(&kept).as_deref(), Some("claude-own"), "only an empty model is filled");
+
+        for (kind, expected) in [(StandingRoleKind::Manager, "claude-manager"), (StandingRoleKind::Lead, "claude-lead")] {
+            let mut successor = params(Some(config(HarnessId::ClaudeCode)));
+            successor.standing_role = Some(kind);
+            successor.launch_role = orchestrator_successor_role(true);
+            assert_eq!(fill(&successor).as_deref(), Some(expected), "{kind:?} keeps its own role");
+        }
+
+        let mut worker = worker(HarnessId::ClaudeCode);
+        worker.launch_role = None;
+        assert_eq!(
+            with_role_defaults(&worker, HarnessId::ClaudeCode, "c", Some(&snapshot), None, false, &levels).0.config.unwrap().model.as_deref(),
+            Some(mast_proto::DEFAULT_WORKER_CLAUDE_MODEL),
+            "a chat merely started with a parent stays a worker"
+        );
     }
 
     #[test]
