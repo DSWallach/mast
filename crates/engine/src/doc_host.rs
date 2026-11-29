@@ -3442,6 +3442,8 @@ impl DocHost {
             // The host can change while this waits (a sync, a host move).
             if !self.hosts_handed_off_chat(chat_id) {
                 lock(&self.inner.stopping).remove(chat_id);
+                // Test seam: the confirmation left because this device does not host the chat.
+                self.test_hook("handoff_not_host", chat_id);
                 return;
             }
             // Test seam: an interrupt that does not take effect.

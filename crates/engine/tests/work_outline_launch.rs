@@ -8546,21 +8546,37 @@ async fn only_the_predecessors_host_may_confirm_the_stop_so_another_device_never
     use std::sync::atomic::Ordering::SeqCst;
     let rig = rig().await;
     let source = chat_mid_turn(&rig, "elsewhere").await;
-    let (stall, attempts) = stall_the_interrupt(&rig, &source, None);
+    // The shutdown is stalled (so the stop cannot be recorded before the host moves); the
+    // hook also reports when the confirmation leaves because this device does not host the chat.
+    let stall = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let left = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (hook_stall, hook_attempts, hook_left, ended) = (stall.clone(), attempts.clone(), left.clone(), source.clone());
+    rig.core.sessions.agent_tokens().manager_status().set_test_hook(Some(Arc::new(move |event, chat| {
+        if chat != ended {
+            return false;
+        }
+        match event {
+            "handoff_interrupt_stall" => {
+                hook_attempts.fetch_add(1, SeqCst);
+                hook_stall.load(SeqCst)
+            }
+            "handoff_short_bound" => true,
+            "handoff_not_host" => {
+                hook_left.store(true, SeqCst);
+                false
+            }
+            _ => false,
+        }
+    })));
     let lease = rig.core.sessions.agent_tokens().mint(&source, "elsewhere-key", SPACE, &rig.core.device_id);
     let successor = hand_off_by_tool(&rig, lease.token(), "Continue elsewhere", "elsewhere-key").await;
     wait_for(|| attempts.load(SeqCst) > 0, "the hand-off to reach the interrupt of the predecessor").await;
     // The chat's host is another device now (a sync, a host move): this device must not confirm.
     rig.client.call(methods::MUTATE, json!({ "op": "setChatHost", "chatId": source, "deviceId": "dev-elsewhere" })).await.unwrap();
     stall.store(false, SeqCst);
-    // The confirmation notices it no longer hosts the chat and leaves it alone: the attempts stop.
-    let mut last = usize::MAX;
-    wait_for(|| {
-        let now = attempts.load(SeqCst);
-        let settled = now == last;
-        last = now;
-        settled
-    }, "the confirmation to stop attempting").await;
+    // The confirmation notices it no longer hosts the chat and leaves without recording a stop.
+    wait_for(|| left.load(SeqCst), "the confirmation to leave because this device is not the host").await;
     assert!(rig.core.sessions.turn_in_flight(&source), "this device did not end a chat it does not host");
     assert_eq!(mock_turns_with(&rig.mock, "Continue elsewhere"), 0, "the successor stays held");
     assert_eq!(rig.core.workspace.hand_off_awaiting_stop(&successor).as_deref(), Some(source.as_str()), "no stop was recorded");

@@ -412,6 +412,32 @@ stands in for it); an orphaned child of a crashed engine is the process-group wa
 successor's turn and the commit leaves no marker, so no hold: that is the
 existing pending-intent recovery.
 
+## Known gaps in the call fence (acceptance to be recorded by the Manager)
+
+The in-flight count covers every call that goes through the engine's agent tool
+service (`AgentTools::context`) and the launches that service prepares for the
+RPC layer. It does not cover these paths, each listed so none is a surprise:
+
+- Tools the MCP server (`mast-mcp`) runs as one `AgentAuthenticate` followed by
+  plain engine RPCs: `create_chat`, `send_message`, `report_to_parent`,
+  `interrupt_chat`, `respond_to_input`, `archive_chat` and `peer_push_branch`
+  (`crates/mcp/src/tools.rs`). `AgentAuthenticate` is refused once the chat is
+  handed off, but the RPCs that follow neither count the call nor re-check the
+  hand-off. A send or child launch authenticated before the commit and not yet
+  sent can still land after the stop is recorded.
+- `final_handback`: its durable write happens inside the counted prepare step;
+  only the wake delivery that follows runs apart from the count.
+- `mast_manage` and `quota_status`, which the RPC layer executes itself for the
+  personal assistant and for Managers and Leads.
+
+What bounds them: `mast-mcp` is a child of the predecessor's harness and dies
+with its process group at the fence, so after the stop is confirmed only a
+request that was already sent to the engine can still land, and a call made
+after the commit is refused at `AgentAuthenticate`. Fencing them fully needs
+`mast-mcp` to send these writes through `AgentToolCall`, or the follow-up RPCs
+to carry the token, which changes `rpc.rs` and triggers the workspace gate. That
+is the Manager's decision; this branch does not make it.
+
 ## Not in scope
 
 - Commands the predecessor started with `run_command` keep running. Their exit
