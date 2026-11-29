@@ -106,7 +106,7 @@
   const models = {
     'claude-sonnet-5': {label:'Sonnet 5', thinking:['low','medium','high','xhigh','max','ultrathink'], context:['200k','1m']},
     'claude-opus-5-5': {label:'Opus 5.5', thinking:['low','medium','high','xhigh','max','ultracode','ultrathink'], context:['200k','1m']},
-    'claude-haiku-4-5': {label:'Haiku 4.5', thinking:['off','on'], context:['default']}
+    'claude-haiku-5-5': {label:'Haiku 5.5', thinking:['low','medium','high','xhigh','max'], context:['200k','1m']}
   };
   const optionLabels={low:'Low',medium:'Medium',high:'High',xhigh:'Extra high',max:'Max',ultracode:'Ultracode',ultrathink:'Ultrathink',off:'Off',on:'On','200k':'200K tokens','1m':'1M tokens',default:'Model default'};
   const configFor = t => ({model:t.model||'claude-sonnet-5',thinking:t.thinking||'high',context:t.context||'200k'});
