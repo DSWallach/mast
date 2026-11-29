@@ -79,6 +79,9 @@ fn check_params(p: &SetRoleModelDefaultParams) -> Outcome<()> {
         return Err(invalid("That role is not one this host knows"));
     }
     if let Some(FieldSetting::Value(model)) = &p.model {
+        if model.model.as_deref().is_some_and(|m| m.len() > 200 || m.chars().any(char::is_control)) {
+            return Err(invalid("The model id is not valid"));
+        }
         StandingRoleModel::validate_chain(std::slice::from_ref(model)).map_err(invalid)?;
         // The launch path parses the harness the same way and drops one it can't.
         serde_json::from_value::<HarnessId>(Value::String(model.harness.clone()))
@@ -95,6 +98,15 @@ fn check_params(p: &SetRoleModelDefaultParams) -> Outcome<()> {
         return Err(invalid("The dismissed suggestion is not valid"));
     }
     Ok(())
+}
+
+/// `p` with its model id trimmed; an empty id names the harness default.
+fn normalized(p: &SetRoleModelDefaultParams) -> SetRoleModelDefaultParams {
+    let mut p = p.clone();
+    if let Some(FieldSetting::Value(model)) = &mut p.model {
+        model.model = model.model.as_deref().map(str::trim).filter(|m| !m.is_empty()).map(str::to_owned);
+    }
+    p
 }
 
 /// The effort and the dismissal, which every level stores the same way.
@@ -165,6 +177,7 @@ pub(crate) fn reset_cell(
 impl RegistryDoc {
     /// `setRoleModelDefault`. User action only (checked by the caller).
     pub fn set_role_model_default(&mut self, p: &SetRoleModelDefaultParams, now_ms: i64) -> Outcome<()> {
+        let p = &normalized(p);
         check_params(p)?;
         self.require_space(&p.space_id)?;
         match &p.work_item_id {
