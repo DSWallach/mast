@@ -3102,7 +3102,10 @@ impl DocHost {
                 if chain.len() == 1 { break; }
                 return Err(EngineError::Other("Manager handoff destination is unavailable; retry".into()));
             };
-            let Some(next) = chat.standing_role_successor.as_deref() else { break; };
+            // A standing role's successor, or the one a terminal hand-off of
+            // any other chat recorded on the chat itself.
+            let marker = chat.standing_role_successor.clone().or_else(|| workspace.superseded_by(current));
+            let Some(next) = marker.as_deref() else { break; };
             if chain.iter().any(|id| id == next) { return Err(EngineError::Other("Manager handoff chain is cyclic".into())); }
             let successor = chats.iter().find(|candidate| candidate.id == next)
                 .ok_or_else(|| EngineError::Other("Manager handoff destination is not ready; retry".into()))?;
@@ -3135,9 +3138,11 @@ impl DocHost {
         let source = handle.chat_id.as_str();
         // Every drain of every chat passes here: one row lookup rules out the
         // chats no role ever left before the chain is read.
-        let superseded = self.workspace()
-            .and_then(|workspace| workspace.chat(source).ok().flatten())
-            .is_some_and(|chat| chat.is_standing_role_predecessor() && chat.standing_role_provisional().is_none());
+        let superseded = self.workspace().is_some_and(|workspace| {
+            workspace.superseded_by(source).is_some()
+                || workspace.chat(source).ok().flatten()
+                    .is_some_and(|chat| chat.is_standing_role_predecessor() && chat.standing_role_provisional().is_none())
+        });
         if !superseded {
             return QueueForward::NotHandedOff;
         }
@@ -3296,6 +3301,36 @@ impl DocHost {
         });
     }
 
+    /// End the running turn of a chat a hand-off ended, move the children left
+    /// under it to the successor, and send what is queued on it there. It is
+    /// the same interrupt a user's Stop uses, so a Stop racing it leaves one
+    /// terminal turn. With no live run it only repeats the other two steps,
+    /// which makes it safe to call again (a replay, a restart sweep).
+    pub(crate) async fn end_handed_off_turn(&self, chat_id: &str) {
+        if !self.is_host(chat_id) {
+            return;
+        }
+        let (Some(sessions), Ok(handle)) = (self.sessions(), self.open(chat_id)) else {
+            return;
+        };
+        if let Err(error) = self.interrupt_and_pause_queue(&sessions, &handle).await {
+            tracing::warn!(chat = %chat_id, %error, "could not end a handed-off chat's turn");
+        }
+        if let Some(workspace) = self.workspace() {
+            workspace.repair_stale_parent_chats();
+        }
+        self.forward_handed_off_queue_soon(chat_id);
+    }
+
+    /// [`Self::end_handed_off_turn`] detached from the caller: the hand-off's
+    /// own tool call may belong to the chat being ended, and ending its run
+    /// drops that call, so nothing here may run inside the request.
+    pub(crate) fn end_handed_off_turn_soon(&self, chat_id: &str) {
+        let host = self.clone();
+        let chat = chat_id.to_owned();
+        self.spawn_worker(async move { host.end_handed_off_turn(&chat).await });
+    }
+
     /// Try the forward again after a message could not be moved: one pending
     /// retry per chat, waiting 1s, 2s, 4s and so on up to a minute while it
     /// keeps failing (the row stays queued and visible meanwhile).
@@ -3324,6 +3359,7 @@ impl DocHost {
         const ROUND: std::time::Duration = std::time::Duration::from_secs(15);
         const ROUNDS: usize = 5;
         const RECENT: usize = 3;
+        const MAX_ENDED: usize = 50;
         let host = self.clone();
         self.spawn_worker(async move {
             let mut opened: HashSet<String> = HashSet::new();
@@ -3333,16 +3369,27 @@ impl DocHost {
                 delay = ROUND;
                 // Without sessions an open's drain does nothing yet.
                 let Some(workspace) = host.workspace().filter(|_| host.sessions().is_some()) else { continue };
-                let candidates: Vec<String> = workspace.standing_roles().iter()
+                let mut candidates: Vec<String> = workspace.standing_roles().iter()
                     .flat_map(|role| role.predecessors().iter().rev().take(RECENT).cloned())
                     .collect();
+                // Every other chat a terminal hand-off ended.
+                candidates.extend(
+                    workspace.read_chats().unwrap_or_default().into_iter()
+                        .filter(|chat| workspace.superseded_by(&chat.id).is_some())
+                        .map(|chat| chat.id)
+                        .take(MAX_ENDED),
+                );
                 for chat in candidates {
                     if opened.contains(&chat) || !host.is_host(&chat) {
                         continue;
                     }
                     if let Ok(handle) = host.open(&chat) {
-                        opened.insert(chat);
+                        opened.insert(chat.clone());
                         host.drain_queue(&handle).await;
+                        // A run a restart left behind is ended, not resumed.
+                        if workspace.superseded_by(&chat).is_some() {
+                            host.end_handed_off_turn(&chat).await;
+                        }
                     }
                 }
             }
@@ -3840,7 +3887,8 @@ impl DocHost {
         };
         self.test_hook("before_revive", chat_id);
         match workspace.chat(chat_id) {
-            Ok(Some(chat)) if chat.archived => match workspace.set_chat_archived(chat_id, false) {
+            // A chat a hand-off ended stays archived: its sends go to the successor.
+            Ok(Some(chat)) if chat.archived && workspace.superseded_by(chat_id).is_none() => match workspace.set_chat_archived(chat_id, false) {
                 Ok(_) => true,
                 Err(err) => {
                     tracing::warn!(chat = %chat_id, error = %err, "unarchive on send failed");
@@ -3853,6 +3901,7 @@ impl DocHost {
 
     fn restore_final_archived_worker(&self, chat_id: &str) {
         if let Some(workspace) = self.workspace()
+            && workspace.superseded_by(chat_id).is_none()
             && let Err(error) = workspace.restore_final_archived_chat(chat_id)
         {
             tracing::warn!(%error, chat = %chat_id, "could not restore worker with new work");

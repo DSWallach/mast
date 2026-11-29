@@ -11,6 +11,9 @@ pub const KIND_STANDING_ROLES: &str = "standingRoles";
 /// `standingRoleSuccessor` marker, so dropping old ids loses no visibility.
 const MAX_CHAIN: usize = 64;
 
+/// Field on a chat row naming the chat a terminal hand-off made out of it.
+const HANDED_OFF_TO: &str = "handedOffTo";
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawStandingRole {
@@ -671,11 +674,49 @@ impl RegistryDoc {
                 KIND_CHATS,
                 from.to_owned(),
                 OpKind::Update,
-                fields([("archived", json!(true))]),
+                fields([("archived", json!(true)), (HANDED_OFF_TO, json!(to))]),
             )]
         } else {
             Vec::new()
         })
+    }
+
+    /// The chat a terminal hand-off made out of `chat_id`, read only from the
+    /// marker on the chat's own row: `handedOffTo`, or a rotated standing
+    /// role's `standingRoleSuccessor`. The successor's row plays no part, so a
+    /// successor that is deleted or not synced yet cannot bring the chat back.
+    /// A hand-off that archived nothing (credit limit, archive declined) leaves
+    /// no marker.
+    pub fn superseded_by(&self, chat_id: &str) -> Option<String> {
+        let row = self.overlay_row(KIND_CHATS, chat_id)?;
+        [HANDED_OFF_TO, "standingRoleSuccessor"]
+            .into_iter()
+            .find_map(|key| row.fields.get(key).and_then(Value::as_str))
+            .filter(|successor| !successor.is_empty())
+            .map(str::to_owned)
+    }
+
+    /// End a chat with no standing role by an agent's own hand-off: archive it
+    /// and write the marker, with the pin moved to the successor, in one batch.
+    /// A replay changes nothing; a chat already handed off to another
+    /// successor is an error.
+    pub fn end_chat_by_hand_off(&mut self, from: &str, to: &str) -> Result<(), String> {
+        if !self.hand_off_recorded(from, to) {
+            return Err("the chat hand-off was not recorded".into());
+        }
+        match self.superseded_by(from) {
+            Some(existing) if existing == to => return Ok(()),
+            Some(_) => return Err("source already handed off to another chat".into()),
+            None => {}
+        }
+        let mut rows: Vec<RegistryUpdate> = vec![(
+            KIND_CHATS,
+            from.to_owned(),
+            OpKind::Update,
+            fields([("archived", json!(true)), (HANDED_OFF_TO, json!(to))]),
+        )];
+        rows.extend(self.sidebar_pin_transfer_rows(from, to));
+        self.commit_rows(rows)
     }
 
     fn standing_role_rotation_rows(

@@ -6,9 +6,22 @@ coordinator, through `sourceChat`) to 752e7037 and archived, but its turn stayed
 "working" and kept editing the successor's worktree.
 
 This note is written before any code. Each outcome names the test that proves
-it. The tests live in `crates/engine/tests/handoff_termination.rs` unless a
-different file is named. A test may run extra cases inside its body; the name
-listed is the one the coordinator filters on.
+it. The tests live in `crates/engine/tests/work_outline_launch.rs` (which has
+the rig, the mock harness and the hand-off helpers) unless a different file is
+named. A test may run extra cases inside its body; the name listed is the one
+the coordinator filters on.
+
+Implementation limits, stated so nothing is claimed that was not run: the mock
+harness neither starts a real child process nor ignores cancel, so the two
+extra cases in outcome 1 (a real child gone, a harness that ignores cancel)
+are not covered; the interrupt itself is the one a user's Stop already uses.
+The in-flight window of outcome 2 is not deterministic, so that test checks the
+two sides of the commit (a call before it succeeds, every call after it is
+refused) and the re-parenting of a late child. The credit-limit half of the
+non-terminal test relies on its archive choice being false, which writes no
+marker; it is not driven through `create_credit_successor`. Outcome 7 checks
+the committed hand-off, the ended turn and the forwarded queue, not a count of
+`Done` entries.
 
 ## Why the predecessor can still act today
 

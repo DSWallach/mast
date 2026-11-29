@@ -73,7 +73,7 @@ pub(super) fn catalog() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "hand_off_orchestrator",
-            description: "Start a successor on this work item with your sandbox (or, with sourceChat, for one of your stalled chats with that chat's own sandbox); harness and model default to yours. Transfer workers and wakes. Supply a summary and a stable idempotency key. The first message includes the workers and their open Required Actions. Your chat remains active.",
+            description: "Start a successor on this work item with your sandbox (or, with sourceChat, for one of your stalled chats with that chat's own sandbox); harness and model default to yours. Transfer workers and wakes. Supply a summary and a stable idempotency key. The first message includes the workers and their open Required Actions. The handed-off chat is archived and its turn ends once the successor starts: it can make no further tool calls, so finish what you need first and hand off last.",
             input_schema: json!({"type":"object", "properties": {
                 "summary": {"type":"string", "description":"Context and next steps for the successor."},
                 "harness": {"type":"string", "description":"Successor harness id (see list_harnesses)."},

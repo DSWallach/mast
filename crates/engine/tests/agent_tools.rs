@@ -1678,8 +1678,13 @@ async fn user_hand_off_moves_pin_and_roles_with_either_archive_choice() {
                     mast_proto::agent_tools::AUTHENTICATE_METHOD,
                     json!({"token": lease.token()}),
                 )
-                .await
-                .unwrap();
+                .await;
+            if !is_successor {
+                // A chat the hand-off ended no longer authenticates.
+                assert!(origin.unwrap_err().to_string().contains("handed off"));
+                continue;
+            }
+            let origin = origin.unwrap();
             assert_eq!(
                 origin["personalAssistant"].as_bool().unwrap_or(false),
                 is_successor
@@ -2113,7 +2118,9 @@ async fn hand_off_orchestrator_starts_successor_with_workers_and_actions() {
         "summary":"Changed summary", "idempotencyKey":"handoff-one"
     })).await.is_err());
     assert_eq!(rig.core.workspace.chat("handoff-worker").unwrap().unwrap().parent_chat_id.as_deref(), Some(successor));
-    assert!(!rig.core.workspace.chat(CHAT).unwrap().unwrap().archived);
+    // The chat that handed itself off is ended: archived and marked, never left as a second owner.
+    assert!(rig.core.workspace.chat(CHAT).unwrap().unwrap().archived);
+    assert_eq!(rig.core.workspace.superseded_by(CHAT).as_deref(), Some(successor));
     wait_for(|| rig.harness.requests.lock().unwrap().iter().any(|r| r.prompt.contains("Continue the release")), "successor turn").await;
     let requests = rig.harness.requests.lock().unwrap();
     let prompt = &requests.iter().find(|r| r.prompt.contains("Continue the release")).unwrap().prompt;

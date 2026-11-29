@@ -1380,10 +1380,16 @@ impl SessionsEngine {
         if let Some(run_id) = retrying_run && !self.inner.is_retired_run(chat_id, run_id) {
             return Ok(run_id.to_owned());
         }
-        if let Some(workspace) = self.inner.workspace()
-            && workspace.chat(chat_id)?.is_some_and(|chat| chat.archived)
-        {
-            workspace.set_chat_archived(chat_id, false)?;
+        if let Some(workspace) = self.inner.workspace() {
+            // The one guard every run start passes: a chat a hand-off ended
+            // never runs again, and is never un-archived to do so.
+            if let Some(successor) = workspace.superseded_by(chat_id) {
+                return Err(EngineError::Other(format!(
+                    "this chat was handed off to chat {successor}; only the successor can act")));
+            }
+            if workspace.chat(chat_id)?.is_some_and(|chat| chat.archived) {
+                workspace.set_chat_archived(chat_id, false)?;
+            }
         }
         let user_retry = retry_error.is_some();
         if let Some(error_id) = retry_error {
@@ -2029,6 +2035,11 @@ impl SessionsEngine {
         self.inner.journal.has_interrupted_turn(chat_id)
     }
 
+    /// Whether a terminal hand-off ended this chat: it never runs again.
+    pub(crate) fn is_superseded(&self, chat_id: &str) -> bool {
+        self.inner.workspace().is_some_and(|workspace| workspace.superseded_by(chat_id).is_some())
+    }
+
     /// Apply the chat's current approval mode to its live run. Claude's CLI is
     /// switched in place; any harness's already-pending approvals are answered
     /// Yes when the chat is now Auto. A harness that cannot change posture
@@ -2377,7 +2388,14 @@ impl SessionsEngine {
             // crash signals survives. The marker is the durable evidence that
             // this was an app restart rather than the user's Stop.
             let fresh = crashed_stream_is_fresh || graceful_restart_is_fresh;
-            let will_resume = should_resume_stale(fresh, prompt.is_some(), attempts, MAX_AUTO_RESUME, standing_scheduled);
+            // A chat a hand-off ended is settled like any stale run but never
+            // resumed, and nothing is left that could resume it later.
+            let superseded = self.is_superseded(&chat_id);
+            if superseded {
+                self.inner.journal.clear_interrupted(&chat_id);
+            }
+            let will_resume = !superseded
+                && should_resume_stale(fresh, prompt.is_some(), attempts, MAX_AUTO_RESUME, standing_scheduled);
 
             if graceful_restart && !will_resume {
                 // Do not make every later boot reconsider an unrecoverable or
@@ -2650,7 +2668,7 @@ impl SessionsEngine {
     /// re-dispatch the last user message on the saved harness session. `false`
     /// when a run is live or there is nothing to re-send.
     pub fn resume_interrupted(&self, chat_id: &str) -> bool {
-        if lock(&self.inner.runs).contains_key(chat_id) {
+        if lock(&self.inner.runs).contains_key(chat_id) || self.is_superseded(chat_id) {
             return false;
         }
         let Some((user_id, prompt)) = self.last_user_prompt(chat_id) else {

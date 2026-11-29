@@ -915,10 +915,30 @@ impl WorkItemLaunchService {
         source: &str,
         origin: HandOffOrigin<'_>,
     ) -> Result<CreateChatForWorkItemReply, WorkOutlineError> {
+        // A replay of a finished hand-off must not end a turn the user has
+        // since restarted on a chat they chose to keep.
+        let requested = derive_id(&p.operation_id, roles::CHAT);
+        let finished_before = self.workspace.chat(source).ok().flatten().is_some_and(|chat| {
+            chat.space_id.as_deref().is_some_and(|space| {
+                self.workspace
+                    .completed_user_hand_off_to(source, &requested, &chat.device_id, space, origin.archive_choice())
+                    .is_some()
+            })
+        });
         let reply = {
             let _gate = self.gate.lock().await;
             self.create_orchestrator_successor_locked(p, wakes, source, origin, None, true).await?
         };
+        // A hand-off that archived nothing (the dialog's archive declined)
+        // still ends the running turn, once, when this call made it. The
+        // terminal ones end theirs inside the launch.
+        if reply.state != WorkItemLaunchState::Rejected
+            && !finished_before
+            && origin.archive_choice() == Some(false)
+            && self.workspace.superseded_by(source).is_none()
+        {
+            self.doc_host.end_handed_off_turn_soon(source);
+        }
         use crate::model_fit::{AttemptEnd, RunLink, RunLinkKind};
         if reply.state != WorkItemLaunchState::Rejected {
             wakes.capture_model_fit_attempt(source, AttemptEnd::Interrupted(None),
@@ -2058,6 +2078,13 @@ No active workers.");
                     self.doc_host.kick_drains();
                 }
             }
+            // Last, and detached: a chat a terminal hand-off ended stops
+            // running now, after the successor and everything it owns are in
+            // place. A replay lands here too and finishes a hand-off that
+            // committed but did not get this far.
+            if state != WorkItemLaunchState::Rejected && self.workspace.superseded_by(source).is_some() {
+                self.doc_host.end_handed_off_turn_soon(source);
+            }
         }
         // A launch the broker moved to another provider says so.
         let detail = match ticket.rerouted {
@@ -2093,11 +2120,22 @@ No active workers.");
     ) -> Result<(), WorkOutlineError> {
         let invalid = |detail: String| error(WorkOutlineErrorCode::Invalid, detail);
         let HandOffOrigin::User { archive, automatic, .. } = origin else {
-            return self
+            let rotated = self
                 .workspace
                 .rotate_standing_role_for_chat(source, successor)
-                .map(drop)
-                .map_err(invalid);
+                .map_err(invalid)?;
+            // An agent's own hand-off of a chat with no role ends that chat
+            // too: archived and marked in one batch, saved before returning.
+            if rotated.is_none() {
+                self.workspace
+                    .end_chat_by_hand_off(source, successor)
+                    .map_err(invalid)?;
+                self.workspace
+                    .persist_registry_now()
+                    .map_err(engine_error)?;
+                self.doc_host.forward_handed_off_queue_soon(source);
+            }
+            return Ok(());
         };
         let chat = |id| {
             self.workspace

@@ -902,6 +902,19 @@ impl WorkspaceHost {
         self.read(|doc| doc.hand_off_successor(chat_id))
     }
 
+    /// The chat a terminal hand-off made out of `chat_id`: set only when the
+    /// hand-off ended the chat (archived it or rotated its role), read from the
+    /// chat's own marker. Unlike [`Self::handed_off_to`] it never matches a
+    /// hand-off that archived nothing, and it does not need the successor's row.
+    pub fn superseded_by(&self, chat_id: &str) -> Option<String> {
+        self.read(|doc| doc.superseded_by(chat_id))
+    }
+
+    /// Archive a chat with no standing role and mark it handed off to `to`.
+    pub(crate) fn end_chat_by_hand_off(&self, from: &str, to: &str) -> Result<(), String> {
+        self.mutate(|doc| doc.end_chat_by_hand_off(from, to))
+    }
+
     /// Point chats left under an archived hand-off predecessor at its live
     /// successor. Idempotent. Returns the chats moved.
     pub fn repair_stale_parent_chats(&self) -> Vec<String> {

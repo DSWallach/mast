@@ -1449,12 +1449,12 @@ impl AgentToolsService {
     /// `AgentAuthenticate`: who the token speaks for (token lookup and the
     /// Chat row only; no outline is materialized).
     pub fn authenticate(&self, token: &str) -> Result<AgentOrigin, AgentToolError> {
-        let context = self.context(token)?;
+        let context = self.context(token, None)?;
         Ok(self.origin_for(&context))
     }
 
     pub(crate) fn authenticate_tool(&self, params: &AgentToolCallParams) -> Result<AgentOrigin, AgentToolError> {
-        let context = self.context(&params.token)?;
+        let context = self.context(&params.token, Some(params))?;
         let origin = self.origin_for(&context);
         Self::require_listed_tool(origin.catalog_role, &params.tool)?;
         Ok(origin)
@@ -1524,7 +1524,7 @@ impl AgentToolsService {
         scope
     }
 
-    fn context(&self, token: &str) -> Result<CallContext<'_>, AgentToolError> {
+    fn context(&self, token: &str, call: Option<&AgentToolCallParams>) -> Result<CallContext<'_>, AgentToolError> {
         let grant = self.tokens.authenticate(token)?;
         // The Chat must still exist in the Space the token was minted for
         // (Space is write-once; a deleted Chat ends the grant's use).
@@ -1537,6 +1537,9 @@ impl AgentToolsService {
         if chat.space_id.as_deref() != Some(grant.space_id.as_str()) {
             return Err(AgentToolError::unauthenticated());
         }
+        // Every call, read or write, passes here: a chat a hand-off ended is
+        // refused, whatever it was granted before the hand-off.
+        self.refuse_superseded(&grant.chat_id, call)?;
         let admin_space = self
             .tokens
             .admin()
@@ -1567,6 +1570,39 @@ impl AgentToolsService {
             publish_receipt: std::cell::Cell::new(None),
             admin_committed: std::cell::Cell::new(false),
         })
+    }
+
+    /// Refuse a chat that a terminal hand-off ended. The only call let through
+    /// is a replay of the `hand_off_orchestrator` operation that made its
+    /// recorded successor, which returns the recorded result.
+    fn refuse_superseded(&self, chat_id: &str, call: Option<&AgentToolCallParams>) -> Result<(), AgentToolError> {
+        let Some(successor) = self.workspace.superseded_by(chat_id) else {
+            return Ok(());
+        };
+        if call.is_some_and(|call| Self::replays_hand_off(chat_id, &successor, call)) {
+            return Ok(());
+        }
+        let message = match self.workspace.chat(&successor) {
+            Ok(Some(_)) => format!("this chat was handed off to chat {successor}; only the successor can act"),
+            _ => "this chat was handed off and its successor is unavailable; it cannot act".to_owned(),
+        };
+        Err(AgentToolError::refused(AgentToolErrorCode::Forbidden, message))
+    }
+
+    /// Whether `call` repeats the caller's own hand-off whose successor is
+    /// `recorded` (the same idempotency key, no `sourceChat`).
+    fn replays_hand_off(chat_id: &str, recorded: &str, call: &AgentToolCallParams) -> bool {
+        if call.tool != mast_proto::agent_tools::tools::HAND_OFF_ORCHESTRATOR {
+            return false;
+        }
+        let delegated = call.arguments.get("sourceChat").and_then(Value::as_str).is_some_and(|source| !source.trim().is_empty());
+        let key = call.arguments.get("idempotencyKey").and_then(Value::as_str);
+        let Ok(key) = agent_tools::validate_idempotency_key(key) else {
+            return false;
+        };
+        let operation = agent_tools::operation_id(chat_id, key);
+        !delegated
+            && mast_proto::work_outline::derive_id(&operation, mast_proto::work_outline::roles::CHAT) == recorded
     }
 
     /// The project a manager chat manages right now: its role's scope item,
@@ -1616,7 +1652,7 @@ impl AgentToolsService {
 
     /// Build and authorize one call context before entering a tool's own checks.
     fn call_context(&self, params: &AgentToolCallParams) -> Result<CallContext<'_>, AgentToolError> {
-        let context = self.context(&params.token)?;
+        let context = self.context(&params.token, Some(params))?;
         Self::require_listed_tool(self.catalog_role(&context), &params.tool)?;
         Ok(context)
     }
@@ -4232,7 +4268,13 @@ impl AgentToolsService {
             .ok_or_else(AgentToolError::unauthenticated)?;
         // A standing role archives its chat when it rotates; a retry of that
         // hand-off must reach the launch, which replays or refuses it.
-        if source == caller_id && source_row.archived && !source_row.is_standing_role_predecessor() {
+        // A chat a hand-off archived may repeat that hand-off's own operation.
+        let replay = mast_proto::work_outline::derive_id(&operation_id, mast_proto::work_outline::roles::CHAT);
+        if source == caller_id
+            && source_row.archived
+            && !source_row.is_standing_role_predecessor()
+            && !self.workspace.hand_off_recorded(&source, &replay)
+        {
             return Err(AgentToolError::invalid("an archived chat cannot hand off orchestration"));
         }
         let mut config = source_row.config;

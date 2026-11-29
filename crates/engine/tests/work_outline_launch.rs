@@ -7876,3 +7876,286 @@ async fn only_the_manager_of_an_enclosing_project_may_adopt_for_a_descendant() {
     assert!(ask(Actor::User, &child, &target).unwrap().replayed);
     rig.core.shutdown().await;
 }
+
+// ---------------------------------------------------------------------------
+// Hand-off termination: after takeover only the successor can act
+// (docs/internal/handoff/handoff-termination-expected-outcomes.md)
+// ---------------------------------------------------------------------------
+
+async fn call_tool(rig: &Rig, token: &str, name: &str, arguments: Value) -> Result<Value, String> {
+    rig.client
+        .call(
+            mast_proto::agent_tools::TOOL_CALL_METHOD,
+            json!({ "token": token, "tool": name, "arguments": arguments }),
+        )
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// A chat with no role, past its first turn and in the middle of a second one
+/// the mock holds until the chat is interrupted.
+async fn chat_mid_turn(rig: &Rig, name: &str) -> String {
+    let chat = launch(rig, &params(rig, name, "Start")).await.unwrap().chat_id;
+    settle(rig, &chat).await;
+    let busy = format!("{name}-busy");
+    rig.mock.hold_matching(Some(&busy));
+    continue_chat(rig, &chat, &busy, &busy).await.unwrap();
+    wait_for(|| rig.core.sessions.turn_in_flight(&chat), "the turn to start").await;
+    chat
+}
+
+/// The chat hands itself off with the tool and returns the successor.
+async fn hand_off_by_tool(rig: &Rig, token: &str, summary: &str, key: &str) -> String {
+    let reply = call_tool(rig, token, "hand_off_orchestrator", json!({ "summary": summary, "idempotencyKey": key }))
+        .await
+        .unwrap();
+    reply["chatId"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn explicit_hand_off_ends_the_predecessors_running_turn() {
+    let rig = rig().await;
+    let source = chat_mid_turn(&rig, "ends").await;
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "ends-key", SPACE, &rig.core.device_id);
+    let successor = hand_off_by_tool(&rig, lease.token(), "Continue ends", "ends-key").await;
+    wait_for(|| !rig.core.sessions.turn_in_flight(&source), "the predecessor's turn to end").await;
+    assert!(rig.core.workspace.chat(&source).unwrap().unwrap().archived);
+    assert_eq!(rig.core.workspace.superseded_by(&source).as_deref(), Some(successor.as_str()));
+    assert!(rig.core.sessions.interrupted_runs().iter().all(|run| run.chat_id != source), "nothing left to resume it");
+    wait_for(|| rig.mock.turns().iter().any(|turn| turn.prompt.contains("Continue ends")), "the successor's first turn").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!rig.core.sessions.turn_in_flight(&source), "nothing revived the predecessor");
+    assert_eq!(mock_turns_with(&rig.mock, "ends-busy"), 1);
+    rig.mock.release();
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_admitted_before_the_commit_finishes_and_one_after_is_refused() {
+    let rig = rig().await;
+    let source = chat_mid_turn(&rig, "admit").await;
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "admit-key", SPACE, &rig.core.device_id);
+    call_tool(&rig, lease.token(), "work_outline_read_current", json!({})).await.unwrap();
+    let successor = hand_off_by_tool(&rig, lease.token(), "Continue admit", "admit-key").await;
+    wait_for(|| !rig.core.sessions.turn_in_flight(&source), "the predecessor's turn to end").await;
+    for (tool, arguments) in [
+        ("work_outline_read_current", json!({})),
+        ("work_outline_create_child", json!({ "title": "Late child item", "idempotencyKey": "late-child" })),
+        ("send_message", json!({ "chat": successor, "text": "Late word", "mode": "queue" })),
+    ] {
+        let refused = call_tool(&rig, lease.token(), tool, arguments).await.unwrap_err();
+        assert!(refused.contains("handed off"), "{tool}: {refused}");
+    }
+    // A child a call admitted before the commit made under the predecessor is
+    // moved to the successor when the hand-off's termination runs again.
+    rig.client.call(methods::MUTATE, json!({ "op": "createChat", "chatId": "late-child-chat", "spaceId": SPACE,
+        "deviceId": rig.core.device_id, "parentChatId": source })).await.unwrap();
+    hand_off_by_tool(&rig, lease.token(), "Continue admit", "admit-key").await;
+    wait_for(
+        || rig.core.workspace.chat("late-child-chat").unwrap().unwrap().parent_chat_id.as_deref() == Some(successor.as_str()),
+        "the late child under the successor",
+    ).await;
+    rig.mock.release();
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn queued_and_late_messages_for_a_superseded_chat_go_to_the_successor() {
+    let rig = rig().await;
+    let source = launch(&rig, &params(&rig, "queued", "Start")).await.unwrap().chat_id;
+    settle(&rig, &source).await;
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "queued-key", SPACE, &rig.core.device_id);
+    let successor = hand_off_by_tool(&rig, lease.token(), "Continue queued", "queued-key").await;
+    // A row another device wrote while offline merges in after the hand-off.
+    rig.core.doc_host.open(&source).unwrap().doc()
+        .push_queued(&left_behind("late-row", "Late synced question")).unwrap();
+    wait_for(|| entries_with(&rig.core, &successor, "late-row") == 1, "the late row at the successor").await;
+    assert_eq!(entries_with(&rig.core, &source, "late-row"), 0);
+    assert!(queue_ids(&rig.core, &source).is_empty());
+    // A send addressed to the predecessor is delivered to the successor and
+    // neither un-archives nor runs the predecessor.
+    rig.client.call(methods::QUEUE_MESSAGE, json!({
+        "chatId": source, "messageId": "send-after", "text": "Sent after the hand-off",
+        "attachments": [], "holdForTurnEnd": true,
+    })).await.unwrap();
+    wait_for(|| entries_with(&rig.core, &successor, "send-after") == 1, "the send at the successor").await;
+    assert_eq!(entries_with(&rig.core, &source, "send-after"), 0);
+    assert!(rig.core.workspace.chat(&source).unwrap().unwrap().archived);
+    assert!(!rig.core.sessions.turn_in_flight(&source));
+    assert_eq!(mock_turns_with(&rig.mock, "Late synced question"), 1);
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn replaying_a_hand_off_returns_the_same_successor_and_still_ends_the_predecessor() {
+    let rig = rig().await;
+    let source = chat_mid_turn(&rig, "replay").await;
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "replay-key", SPACE, &rig.core.device_id);
+    let successor = hand_off_by_tool(&rig, lease.token(), "Continue replay", "replay-key").await;
+    wait_for(|| !rig.core.sessions.turn_in_flight(&source), "the predecessor's turn to end").await;
+    let chats = rig.core.workspace.read_chats().unwrap().len();
+    let again = hand_off_by_tool(&rig, lease.token(), "Continue replay", "replay-key").await;
+    assert_eq!(again, successor);
+    assert_eq!(rig.core.workspace.read_chats().unwrap().len(), chats, "no second successor");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(mock_turns_with(&rig.mock, "Continue replay"), 1, "no second first turn");
+    assert!(!rig.core.sessions.turn_in_flight(&source));
+    // A different operation from a superseded chat is refused.
+    let refused = call_tool(&rig, lease.token(), "hand_off_orchestrator",
+        json!({ "summary": "Another", "idempotencyKey": "other-key" })).await.unwrap_err();
+    assert!(refused.contains("handed off"), "{refused}");
+    rig.mock.release();
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn restart_around_the_commit_point_never_resumes_the_predecessor() {
+    let rig = rig().await;
+    let handed = chat_mid_turn(&rig, "restart-a").await;
+    // Never handed off: a restart leaves it unmarked and able to run.
+    let kept = chat_mid_turn(&rig, "restart-b").await;
+    let lease = rig.core.sessions.agent_tokens().mint(&handed, "restart-key", SPACE, &rig.core.device_id);
+    hand_off_by_tool(&rig, lease.token(), "Continue restart", "restart-key").await;
+    wait_for(|| !rig.core.sessions.turn_in_flight(&handed), "the predecessor's turn to end").await;
+    drop(lease);
+    let Rig { _tmp, core, mock, client, root, .. } = rig;
+    drop(client);
+    core.shutdown().await;
+    drop(core);
+    let registry = HarnessRegistry::new();
+    registry.register(Arc::new(mock.clone()));
+    let restarted = EngineCore::assemble(&root.join("data"), Arc::new(registry), HarnessId::Mock, None).unwrap();
+    // The startup sweep runs after a couple of seconds.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert!(restarted.workspace.superseded_by(&handed).is_some());
+    assert!(!restarted.sessions.turn_in_flight(&handed), "the predecessor was not resumed");
+    assert_eq!(mock_turns_with(&mock, "restart-a-busy"), 1);
+    assert!(restarted.workspace.superseded_by(&kept).is_none());
+    assert!(!restarted.workspace.chat(&kept).unwrap().unwrap().archived);
+    mock.release();
+    restarted.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_missing_successor_keeps_the_predecessor_terminated_and_its_queue_intact() {
+    let rig = rig().await;
+    let source = launch(&rig, &params(&rig, "stale", "Start")).await.unwrap().chat_id;
+    settle(&rig, &source).await;
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "stale-key", SPACE, &rig.core.device_id);
+    let successor = hand_off_by_tool(&rig, lease.token(), "Continue stale", "stale-key").await;
+    rig.client.call(methods::MUTATE, json!({ "op": "deleteChat", "chatId": successor })).await.unwrap();
+    let refused = call_tool(&rig, lease.token(), "work_outline_read_current", json!({})).await.unwrap_err();
+    assert!(refused.contains("unavailable"), "{refused}");
+    rig.core.doc_host.open(&source).unwrap().doc()
+        .push_queued(&left_behind("stale-row", "Stale question")).unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(queue_ids(&rig.core, &source), vec!["stale-row".to_string()], "kept, visible and queued");
+    assert_eq!(entries_with(&rig.core, &source, "stale-row"), 0);
+    assert_eq!(mock_turns_with(&rig.mock, "Stale question"), 0);
+    assert!(rig.core.workspace.superseded_by(&source).is_some());
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_user_stop_racing_the_hand_off_leaves_one_terminal_turn_and_a_committed_hand_off() {
+    let rig = rig().await;
+    let source = chat_mid_turn(&rig, "race").await;
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "race-key", SPACE, &rig.core.device_id);
+    let (handed, stopped) = tokio::join!(
+        call_tool(&rig, lease.token(), "hand_off_orchestrator",
+            json!({ "summary": "Continue race", "idempotencyKey": "race-key" })),
+        rig.core.sessions.interrupt(&source),
+    );
+    let successor = handed.unwrap()["chatId"].as_str().unwrap().to_owned();
+    stopped.unwrap();
+    wait_for(|| !rig.core.sessions.turn_in_flight(&source), "the turn to end").await;
+    assert_eq!(rig.core.workspace.superseded_by(&source).as_deref(), Some(successor.as_str()));
+    // The queue is not left paused with a row stuck on the predecessor.
+    rig.core.doc_host.open(&source).unwrap().doc()
+        .push_queued(&left_behind("race-row", "Race question")).unwrap();
+    wait_for(|| entries_with(&rig.core, &successor, "race-row") == 1, "the row at the successor").await;
+    assert!(!rig.core.sessions.turn_in_flight(&source));
+    assert_eq!(mock_turns_with(&rig.mock, "race-busy"), 1, "the stop did not resume it");
+    rig.mock.release();
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hand_off_that_archives_nothing_never_refuses_or_blocks_its_source() {
+    let rig = rig().await;
+    let source = chat_mid_turn(&rig, "declined").await;
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "declined-key", SPACE, &rig.core.device_id);
+    rig.client.call(methods::HAND_OFF_ORCHESTRATOR, json!({
+        "chatId": source, "summary": "Continue declined", "archive": false, "operationId": "declined-handoff",
+    })).await.unwrap();
+    wait_for(|| !rig.core.sessions.turn_in_flight(&source), "the turn to end once").await;
+    assert!(rig.core.workspace.superseded_by(&source).is_none());
+    assert!(!rig.core.workspace.chat(&source).unwrap().unwrap().archived);
+    call_tool(&rig, lease.token(), "work_outline_read_current", json!({})).await.unwrap();
+    continue_chat(&rig, &source, "declined-again", "declined-again").await.unwrap();
+    wait_for(|| mock_turns_with(&rig.mock, "declined-again") == 1, "a new run on the kept chat").await;
+    rig.mock.release();
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn after_takeover_only_the_successor_can_act() {
+    let rig = rig().await;
+    let source = chat_mid_turn(&rig, "e2e").await;
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "e2e-key", SPACE, &rig.core.device_id);
+    let successor = hand_off_by_tool(&rig, lease.token(), "Continue e2e", "e2e-key").await;
+    wait_for(|| !rig.core.sessions.turn_in_flight(&source), "the predecessor's turn to end").await;
+    let successor_lease = rig.core.sessions.agent_tokens().mint(&successor, "e2e-successor", SPACE, &rig.core.device_id);
+    for (tool, arguments) in [
+        ("work_outline_read_current", json!({})),
+        ("work_outline_create_child", json!({ "title": "Predecessor child", "idempotencyKey": "pred-child" })),
+        ("artifact_publish", json!({ "title": "Predecessor note", "content": "late", "note": "late", "idempotencyKey": "pred-note" })),
+        ("send_message", json!({ "chat": successor, "text": "From the predecessor", "mode": "queue" })),
+    ] {
+        let refused = call_tool(&rig, lease.token(), tool, arguments).await.unwrap_err();
+        assert!(refused.contains("handed off"), "{tool}: {refused}");
+    }
+    call_tool(&rig, successor_lease.token(), "work_outline_read_current", json!({})).await.unwrap();
+    call_tool(&rig, successor_lease.token(), "work_outline_create_child",
+        json!({ "title": "Successor child", "idempotencyKey": "succ-child" })).await.unwrap();
+    let outline = call_tool(&rig, successor_lease.token(), "work_outline_read_subtree", json!({})).await.unwrap().to_string();
+    assert!(outline.contains("Successor child"), "{outline}");
+    assert!(!outline.contains("Predecessor child"), "{outline}");
+    assert_eq!(mock_turns_with(&rig.mock, "From the predecessor"), 0);
+    // A message sent to the predecessor lands on the successor, and nothing runs on the predecessor.
+    rig.client.call(methods::QUEUE_MESSAGE, json!({
+        "chatId": source, "messageId": "e2e-late", "text": "Late user message",
+        "attachments": [], "holdForTurnEnd": true,
+    })).await.unwrap();
+    wait_for(|| entries_with(&rig.core, &successor, "e2e-late") == 1, "the message at the successor").await;
+    assert_eq!(entries_with(&rig.core, &source, "e2e-late"), 0);
+    assert!(!rig.core.sessions.turn_in_flight(&source));
+    rig.mock.release();
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn after_takeover_only_the_successor_can_act_for_a_delegated_hand_off() {
+    let rig = rig().await;
+    let (coordinator, worker) = coordinator_with_worker(&rig, "deleg").await;
+    rig.mock.hold_matching(Some("deleg-busy"));
+    continue_chat(&rig, &worker, "deleg-busy-worker", "deleg-busy-worker").await.unwrap();
+    continue_chat(&rig, &coordinator, "deleg-busy-coordinator", "deleg-busy-coordinator").await.unwrap();
+    wait_for(|| rig.core.sessions.turn_in_flight(&worker) && rig.core.sessions.turn_in_flight(&coordinator), "both turns to start").await;
+    let worker_lease = rig.core.sessions.agent_tokens().mint(&worker, "deleg-worker", SPACE, &rig.core.device_id);
+    let lease = rig.core.sessions.agent_tokens().mint(&coordinator, "deleg-key", SPACE, &rig.core.device_id);
+    let reply = call_tool(&rig, lease.token(), "hand_off_orchestrator", json!({
+        "summary": "Continue deleg", "idempotencyKey": "deleg-key", "sourceChat": worker,
+    })).await.unwrap();
+    let successor = reply["chatId"].as_str().unwrap().to_owned();
+    wait_for(|| !rig.core.sessions.turn_in_flight(&worker), "the stalled worker's turn to end").await;
+    assert_eq!(rig.core.workspace.superseded_by(&worker).as_deref(), Some(successor.as_str()));
+    // Only the source stops: the coordinator that asked keeps its turn and its tools.
+    assert!(rig.core.sessions.turn_in_flight(&coordinator));
+    assert!(rig.core.workspace.superseded_by(&coordinator).is_none());
+    call_tool(&rig, lease.token(), "work_outline_read_current", json!({})).await.unwrap();
+    let refused = call_tool(&rig, worker_lease.token(), "work_outline_read_current", json!({})).await.unwrap_err();
+    assert!(refused.contains("handed off"), "{refused}");
+    rig.mock.release();
+    rig.core.shutdown().await;
+}
