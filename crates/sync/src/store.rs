@@ -64,7 +64,30 @@ const MIGRATIONS: &[&str] = &[
     // Older cursors may have advanced over parked imports. Trust only writes
     // made by the causal-aware persister, not every legacy epoch-2 snapshot.
     "ALTER TABLE snapshots ADD COLUMN cursor_verified INTEGER NOT NULL DEFAULT 0;",
+    // A submit claim and the processed command mark commit together before
+    // the provider request can start. A held command remains pending.
+    "CREATE TABLE quota_attempts (
+        attempt_id TEXT PRIMARY KEY,
+        operation_id TEXT NOT NULL,
+        chat_id TEXT NOT NULL,
+        claimed INTEGER NOT NULL CHECK (claimed IN (0, 1)),
+        receipt TEXT NOT NULL
+     ) STRICT;",
 ];
+
+/// Stable delivery identities and a redacted broker receipt.
+pub struct QuotaAttemptRecord<'a> {
+    pub attempt_id: &'a str,
+    pub operation_id: &'a str,
+    pub chat_id: &'a str,
+    pub receipt: &'a str,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuotaAttemptState {
+    Held,
+    Claimed,
+}
 
 /// SQLite-backed store under a data directory (`{data_dir}/docs.sqlite3`).
 ///
@@ -552,6 +575,92 @@ impl DocsStore {
         Ok(changed > 0)
     }
 
+    /// Persist a hold without consuming the original delivery command. A
+    /// claim or identity mismatch wins over a late hold.
+    pub fn save_quota_hold(&self, attempt: &QuotaAttemptRecord<'_>) -> Result<bool, StoreError> {
+        store_blocking(|| {
+            let changed = self.conn().execute(
+                "INSERT INTO quota_attempts (attempt_id, operation_id, chat_id, claimed, receipt)
+                 VALUES (?1, ?2, ?3, 0, ?4)
+                 ON CONFLICT(attempt_id) DO UPDATE SET receipt=excluded.receipt
+                 WHERE quota_attempts.claimed=0
+                   AND quota_attempts.operation_id=excluded.operation_id
+                   AND quota_attempts.chat_id=excluded.chat_id",
+                params![
+                    attempt.attempt_id,
+                    attempt.operation_id,
+                    attempt.chat_id,
+                    attempt.receipt
+                ],
+            )?;
+            Ok(changed == 1)
+        })
+    }
+
+    pub fn quota_attempt_state(
+        &self,
+        attempt_id: &str,
+    ) -> Result<Option<QuotaAttemptState>, StoreError> {
+        store_blocking(|| {
+            self.conn()
+                .query_row(
+                    "SELECT claimed FROM quota_attempts WHERE attempt_id=?1",
+                    [attempt_id],
+                    |row| {
+                        Ok(if row.get::<_, bool>(0)? {
+                            QuotaAttemptState::Claimed
+                        } else {
+                            QuotaAttemptState::Held
+                        })
+                    },
+                )
+                .optional()
+                .map_err(StoreError::from)
+        })
+    }
+
+    /// Claim a provider request once. Doc commands pass their command id so
+    /// the crash/replay ledger and the receipt advance in one transaction.
+    pub fn claim_quota_attempt(
+        &self,
+        attempt: &QuotaAttemptRecord<'_>,
+        command_id: Option<&str>,
+    ) -> Result<bool, StoreError> {
+        store_blocking(|| {
+            let mut conn = self.conn();
+            let tx = conn.transaction()?;
+            let changed = tx.execute(
+                "INSERT INTO quota_attempts (attempt_id, operation_id, chat_id, claimed, receipt)
+                 VALUES (?1, ?2, ?3, 1, ?4)
+                 ON CONFLICT(attempt_id) DO UPDATE SET claimed=1, receipt=excluded.receipt
+                 WHERE quota_attempts.claimed=0
+                   AND quota_attempts.operation_id=excluded.operation_id
+                   AND quota_attempts.chat_id=excluded.chat_id",
+                params![
+                    attempt.attempt_id,
+                    attempt.operation_id,
+                    attempt.chat_id,
+                    attempt.receipt
+                ],
+            )?;
+            if changed == 0 {
+                return Ok(false);
+            }
+            if let Some(command_id) = command_id {
+                let marked = tx.execute(
+                    "INSERT OR IGNORE INTO processed_commands (command_id, processed_at)
+                     VALUES (?1, ?2)",
+                    params![command_id, now_ms()],
+                )?;
+                if marked == 0 {
+                    return Ok(false);
+                }
+            }
+            tx.commit()?;
+            Ok(true)
+        })
+    }
+
     // Every snapshot path, including ACK/cursor persistence, must retain a
     // replay obligation for operations whose outbox write failed. Invalidate
     // the marker atomically with those operations becoming durable in a snapshot.
@@ -619,6 +728,75 @@ fn now_ms() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quota_hold_survives_restart_and_claim_consumes_command_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let held = QuotaAttemptRecord {
+            attempt_id: "attempt-1",
+            operation_id: "operation",
+            chat_id: "owner",
+            receipt: "held",
+        };
+        let store = DocsStore::open(dir.path()).unwrap();
+        assert!(store.save_quota_hold(&held).unwrap());
+        assert!(!store.is_processed("command").unwrap());
+        drop(store);
+
+        let store = DocsStore::open(dir.path()).unwrap();
+        assert_eq!(
+            store.quota_attempt_state("attempt-1").unwrap(),
+            Some(QuotaAttemptState::Held)
+        );
+        let wrong_chat = QuotaAttemptRecord {
+            chat_id: "another",
+            ..held
+        };
+        assert!(
+            !store
+                .claim_quota_attempt(&wrong_chat, Some("command"))
+                .unwrap()
+        );
+        assert!(!store.is_processed("command").unwrap());
+
+        let accepted = QuotaAttemptRecord {
+            receipt: "allowed",
+            ..held
+        };
+        assert!(
+            store
+                .claim_quota_attempt(&accepted, Some("command"))
+                .unwrap()
+        );
+        assert!(store.is_processed("command").unwrap());
+        drop(store);
+
+        let store = DocsStore::open(dir.path()).unwrap();
+        assert_eq!(
+            store.quota_attempt_state("attempt-1").unwrap(),
+            Some(QuotaAttemptState::Claimed)
+        );
+        assert!(!store.save_quota_hold(&held).unwrap());
+        assert!(
+            !store
+                .claim_quota_attempt(&accepted, Some("command"))
+                .unwrap()
+        );
+
+        // A separately identified retry may execute, but cannot reuse a
+        // consumed delivery command or leave a false receipt behind.
+        let retry = QuotaAttemptRecord {
+            attempt_id: "attempt-2",
+            ..accepted
+        };
+        assert!(!store.claim_quota_attempt(&retry, Some("command")).unwrap());
+        assert_eq!(store.quota_attempt_state("attempt-2").unwrap(), None);
+        assert!(
+            store
+                .claim_quota_attempt(&retry, Some("retry-command"))
+                .unwrap()
+        );
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn contended_connection_does_not_starve_a_two_worker_runtime() {
