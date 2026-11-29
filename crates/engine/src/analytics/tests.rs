@@ -78,10 +78,14 @@ fn snapshot(evidence: TaskEvidence, tokens: u64, version: &str) -> Snapshot {
 }
 
 fn write(dir: &Path, instance: &str, snapshot: Snapshot) {
+    write_at(dir, instance, 0, snapshot);
+}
+
+fn write_at(dir: &Path, instance: &str, exported_at_ms: i64, snapshot: Snapshot) {
     export::write_snapshot(
         dir,
         instance,
-        0,
+        exported_at_ms,
         build("0.3.0"),
         SnapshotSource::LocalReadSnapshot,
         snapshot,
@@ -150,6 +154,26 @@ fn local_export_round_trip_matches_live_filter_and_excludes_unprojected_data() {
     drop(docs);
     drop(db);
     let dest = root.path().join("bundle");
+    let without_usage = root.path().join("without-usage");
+    let absent_db = root.path().join("absent.sqlite3");
+    export::export_local(
+        &without_usage,
+        "fixture-one",
+        &docs_path,
+        &absent_db,
+        Some(vec![]),
+    )
+    .unwrap();
+    let missing_snapshot = bundle::read(&without_usage).unwrap().snapshot;
+    assert!(missing_snapshot.turns.is_empty());
+    assert_eq!(
+        missing_snapshot.gaps,
+        [Gap {
+            kind: GapKind::MissingUsage,
+            subject_id: None
+        }]
+    );
+    assert!(!absent_db.exists());
     export::export_local(&dest, "fixture-one", &docs_path, &usage_path, None).unwrap();
     let read = bundle::read(&dest).unwrap();
     assert_eq!(read.manifest.schema_version, 1);
@@ -267,6 +291,70 @@ fn report_matches_evidenced_landing_and_keeps_colliding_local_ids_apart() {
             .iter()
             .any(|gap| gap.kind == GapKind::MissingPricing)
     );
+}
+
+#[test]
+fn report_compares_same_instance_exports_without_recounting_turns_or_outcomes() {
+    let root = tempfile::tempdir().unwrap();
+    let baseline_dir = root.path().join("baseline");
+    let later_dir = root.path().join("later");
+    let task = evidence("W5-T13", "work/task", SHA_A);
+    let mut baseline = snapshot(task.clone(), 5, "0.2.82");
+    let mut child_measurement = baseline.turns[0].clone();
+    child_measurement.measurement_role = "subagent".into();
+    child_measurement.input = 2;
+    baseline.turns.push(child_measurement);
+    baseline.outcomes.push(OutcomeProjection {
+        observation_id: "baseline-outcome".into(),
+        item_id: Some(ITEM.into()),
+        evidence: task,
+        class: Some(class()),
+        role: Some(TaskRole::Implementer),
+        build: build("0.2.82"),
+        source: OutcomeSource::ReleaseHistory,
+        accepted: None,
+        landed: Some(true),
+        review_rounds: Some(0),
+        reopens: None,
+        repair_rounds: None,
+        integrated_green_ms: None,
+        stronger_model_escalations: None,
+        quota: None,
+        cost_usd_micros: None,
+    });
+    let mut later = baseline.clone();
+    let mut baseline_only_turn = baseline.turns[0].clone();
+    baseline_only_turn.turn_id = "baseline-only-turn".into();
+    baseline_only_turn.input = 3;
+    baseline.turns.push(baseline_only_turn);
+    later.outcomes[0].review_rounds = Some(1);
+    let mut later_turn = later.turns[0].clone();
+    later_turn.turn_id = "later-turn".into();
+    later_turn.input = 11;
+    later_turn.build = build("0.3.0");
+    later.turns.insert(0, later_turn);
+    let mut later_outcome = later.outcomes[0].clone();
+    later_outcome.observation_id = "later-outcome".into();
+    later_outcome.build = build("0.3.0");
+    later.outcomes.push(later_outcome);
+    write_at(&baseline_dir, "instance", 1, baseline);
+    write_at(&later_dir, "instance", 2, later);
+
+    let report = report::compare_bundles(&[baseline_dir.clone(), later_dir.clone()]).unwrap();
+    let reordered = report::compare_bundles(&[later_dir, baseline_dir]).unwrap();
+    assert_eq!(
+        serde_json::to_vec(&report).unwrap(),
+        serde_json::to_vec(&reordered).unwrap()
+    );
+    assert_eq!(report.input_instances, 1);
+    assert_eq!(report.cohorts.len(), 2);
+    let baseline = &report.cohorts[0];
+    assert_eq!(baseline.version, "0.2.82");
+    assert_eq!(baseline.metrics["input_output_tokens"].samples, [10]);
+    assert_eq!(baseline.metrics["review_rounds"].samples, [1]);
+    let later = &report.cohorts[1];
+    assert_eq!(later.version, "0.3.0");
+    assert_eq!(later.metrics["input_output_tokens"].samples, [11]);
 }
 
 #[test]

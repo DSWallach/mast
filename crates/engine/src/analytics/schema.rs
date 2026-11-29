@@ -22,7 +22,7 @@ pub enum SnapshotSource {
     HistoricalSnapshot,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Build {
     pub version: Option<String>,
@@ -148,7 +148,7 @@ pub struct Chat {
 }
 
 /// One measurement retained by Mast's live billing FILTER. Cache counts are subsets of input.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TurnMeasurement {
     pub turn_id: String,

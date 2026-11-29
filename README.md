@@ -189,6 +189,7 @@ Reference:
 - [docs/planning-artifact-conventions.md](docs/planning-artifact-conventions.md): how agents publish plans.
 - [docs/mcp.md](docs/mcp.md): the MCP server that serves the agent tools.
 - [Developer tooling](docs/reference/development.md): release checks, headless UI driver and previews.
+- [Offline analytics bundles and comparison](docs/reference/offline-analytics.md)
 - [ARCHITECTURE.md](ARCHITECTURE.md): how the engine and UI fit together.
 
 ## Credits

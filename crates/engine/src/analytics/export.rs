@@ -1,11 +1,12 @@
 //! Read-only projection of local snapshots into the exchange format.
 use super::{bundle, schema::*};
 use anyhow::{Context, Result, ensure};
-use mast_doc::registry::{REGISTRY_DOC_ID, RegistryDoc};
+use mast_doc::registry::{REGISTRY_DOC_ID, RegistryDoc, work_outline::materialize_work_outline};
 use mast_proto::work_outline::{WorkItemChatAssignmentState, WorkItemStatus};
 use rusqlite::{Connection, OpenFlags, params};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    io::ErrorKind,
     path::Path,
     time::Duration,
 };
@@ -30,11 +31,20 @@ pub fn export_local(
         registry_device == instance_id,
         "registry snapshot belongs to a different Mast installation"
     );
-    let usage = open_snapshot(usage_db).context("open local usage snapshot")?;
     let doc = RegistryDoc::from_bytes(&registry_bytes, instance_id)
         .context("decode local registry snapshot")?;
     let mut snapshot = project_registry(&doc, instance_id)?;
-    snapshot.turns = read_usage(&usage, crate::token_usage::BILLING_FILTER)?;
+    match usage_db.metadata() {
+        Ok(_) => {
+            let usage = open_snapshot(usage_db).context("open local usage snapshot")?;
+            snapshot.turns = read_usage(&usage, crate::token_usage::BILLING_FILTER)?;
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => snapshot.gaps.push(Gap {
+            kind: GapKind::MissingUsage,
+            subject_id: None,
+        }),
+        Err(error) => return Err(error).context("inspect local usage snapshot"),
+    }
     match outcomes {
         Some(outcomes) => snapshot.outcomes = outcomes,
         None => snapshot.gaps.push(Gap {
@@ -69,6 +79,7 @@ pub fn write_snapshot(
     clean_build(&mut exporter_build);
     snapshot.work_items.sort_by(|a, b| a.id.cmp(&b.id));
     snapshot.chats.sort_by(|a, b| a.id.cmp(&b.id));
+    snapshot.turns.sort();
     snapshot
         .outcomes
         .sort_by(|a, b| a.observation_id.cmp(&b.observation_id));
@@ -137,12 +148,30 @@ fn project_registry(doc: &RegistryDoc, instance_id: &str) -> Result<Snapshot> {
     chats.retain(|chat| chat.device_id == instance_id);
     let mut assignments = BTreeMap::new();
     let mut items = Vec::new();
+    let mut classes = BTreeMap::new();
     for space in doc
         .read_spaces()?
         .into_iter()
         .filter(|space| space.device_id == instance_id)
     {
-        let outline = doc.work_outline_snapshot(&space.id, false);
+        let inputs = doc.work_outline_inputs(&space.id, false);
+        let outline = materialize_work_outline(&space.id, &inputs);
+        for row in inputs.items.iter().filter(|row| {
+            !row.deleted
+                && row.fields.get("spaceId").and_then(|id| id.as_str()) == Some(space.id.as_str())
+        }) {
+            // Read the field directly so a legacy spec cannot supply a default class.
+            if let Some(class) = row
+                .fields
+                .get("taskSpec")
+                .and_then(|spec| spec.get("taskClass"))
+                .and_then(|class| {
+                    serde_json::from_value::<mast_proto::TaskClass>(class.clone()).ok()
+                })
+            {
+                classes.insert(row.id.clone(), class);
+            }
+        }
         for assignment in outline.assignments {
             if assignment.state == WorkItemChatAssignmentState::Associated {
                 if let Some(item) = assignment.work_item_id {
@@ -154,27 +183,9 @@ fn project_registry(doc: &RegistryDoc, instance_id: &str) -> Result<Snapshot> {
     }
     let mut branches: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     let mut successors: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-    let mut specs = BTreeMap::new();
-    let mut class_evidence: BTreeMap<&str, Vec<ClassEvidence>> = BTreeMap::new();
     for chat in &chats {
         if let Some((item, branch)) = assignments.get(&chat.id).zip(chat.branch.as_deref()) {
             branches.entry(item).or_default().insert(branch);
-        }
-        if let Some(spec) = chat
-            .space_id
-            .as_ref()
-            .and_then(|space| doc.chat_task_spec(&chat.id, space))
-        {
-            // Older task specs can deserialize missing classes to a default.
-            if spec.task_class != mast_proto::TaskClass::default() {
-                if let Some(item) = assignments.get(&chat.id) {
-                    class_evidence.entry(item).or_default().push(ClassEvidence {
-                        class: spec.task_class.clone(),
-                        source: ClassSource::Recorded,
-                    });
-                }
-                specs.insert(chat.id.as_str(), spec.task_class);
-            }
         }
         if let Some(from) = &chat.hand_off_from {
             successors.entry(from).or_default().insert(&chat.id);
@@ -191,12 +202,9 @@ fn project_registry(doc: &RegistryDoc, instance_id: &str) -> Result<Snapshot> {
                 WorkItemStatus::Completed => ItemStatus::Done,
                 WorkItemStatus::Pending => ItemStatus::Pending,
             },
-            class: class_evidence.get(item.id.as_str()).and_then(|classes| {
-                let first = classes.first()?;
-                classes
-                    .iter()
-                    .all(|class| class == first)
-                    .then(|| first.clone())
+            class: classes.get(item.id.as_str()).map(|&class| ClassEvidence {
+                class,
+                source: ClassSource::Recorded,
             }),
             evidence: TaskEvidence {
                 w_task: task_code(&item.title),
@@ -217,8 +225,12 @@ fn project_registry(doc: &RegistryDoc, instance_id: &str) -> Result<Snapshot> {
             Ok(Chat {
                 id: chat.id.clone(),
                 item_id: assignments.get(&chat.id).cloned(),
-                role: specs.get(chat.id.as_str()).map(|class| class.role),
-                harness: config.map(|c| enum_text(c.harness)).transpose()?,
+                role: assignments
+                    .get(&chat.id)
+                    .and_then(|item| classes.get(item))
+                    .map(|class| class.role),
+                // Match the harness spelling persisted in token usage contexts.
+                harness: config.map(|c| format!("{:?}", c.harness)),
                 model: chat
                     .actual_model
                     .clone()

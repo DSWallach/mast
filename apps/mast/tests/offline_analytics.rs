@@ -3,7 +3,14 @@
 #[path = "../../../test_support/isolation.rs"]
 mod test_isolation;
 
-use mast_engine::{EngineCore, EngineProfile, HarnessRegistry, analytics::bundle};
+use mast_engine::{
+    EngineCore, EngineProfile, HarnessRegistry,
+    analytics::{bundle, schema::ClassSource},
+};
+use mast_proto::{
+    ComplexityTier, FieldPatch, TaskClass, TaskDomain, TaskRole, UpdateWorkItemParams,
+    WorkItemChanges, WorkItemTaskSpec, WorkOutlineActor, WorkOutlineActorKind, WorkOutlineMutation,
+};
 use std::{fs, process::Command, sync::Arc};
 
 #[tokio::test(flavor = "multi_thread")]
@@ -29,9 +36,50 @@ async fn analytics_export_uses_the_local_snapshot_without_starting_mast() {
     core.workspace
         .create_chat("fixture-chat", Some("fixture-space"), None, None, None)
         .unwrap();
+    let item_id = core
+        .workspace
+        .ensure_chat_work_item("fixture-chat")
+        .unwrap();
+    let task_class = TaskClass {
+        role: TaskRole::Implementer,
+        domain: TaskDomain::MechanicalRefactor,
+        complexity: ComplexityTier::Standard,
+    };
+    core.workspace
+        .work_outline_mutate(
+            &WorkOutlineMutation::UpdateWorkItem(UpdateWorkItemParams {
+                work_item_id: item_id.clone(),
+                operation_id: "fixture-task-spec".into(),
+                changes: WorkItemChanges {
+                    task_spec: FieldPatch::Set(WorkItemTaskSpec {
+                        task_class,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            }),
+            &WorkOutlineActor {
+                kind: WorkOutlineActorKind::User,
+                device_id: core.device_id.clone(),
+                chat_id: None,
+                message_id: None,
+            },
+            &[],
+        )
+        .unwrap();
+    core.workspace
+        .create_chat("unclassified-chat", Some("fixture-space"), None, None, None)
+        .unwrap();
+    let unclassified_id = core
+        .workspace
+        .ensure_chat_work_item("unclassified-chat")
+        .unwrap();
     core.workspace.persist_registry_now().unwrap();
     let device_id = core.device_id.clone();
     drop(core);
+    let profile = data.join("profiles").join("local");
+    let stores = ["docs.sqlite3", "token-usage.sqlite3"].map(|name| profile.join(name));
+    let before = stores.each_ref().map(|path| fs::read(path).unwrap());
 
     // A child that tries to discover a provider executable cannot find one.
     let output = root.path().join("bundle");
@@ -52,12 +100,31 @@ async fn analytics_export_uses_the_local_snapshot_without_starting_mast() {
     );
     let bundle = bundle::read(&output).unwrap();
     assert_eq!(bundle.manifest.instance_id, device_id);
-    assert!(
+    let chat = |id| {
         bundle
             .snapshot
             .chats
             .iter()
-            .any(|chat| chat.id == "fixture-chat")
+            .find(|chat| chat.id == id)
+            .unwrap()
+    };
+    let item = |id| {
+        bundle
+            .snapshot
+            .work_items
+            .iter()
+            .find(|item| item.id == id)
+            .unwrap()
+    };
+    assert_eq!(chat("fixture-chat").role, Some(TaskRole::Implementer));
+    let recorded = item(item_id.as_str()).class.as_ref().unwrap();
+    assert_eq!(recorded.class, task_class);
+    assert_eq!(recorded.source, ClassSource::Recorded);
+    assert_eq!(chat("unclassified-chat").role, None);
+    assert!(item(unclassified_id.as_str()).class.is_none());
+    assert_eq!(
+        stores.each_ref().map(|path| fs::read(path).unwrap()),
+        before
     );
     assert!(!data.join("logs").exists());
     assert_eq!(

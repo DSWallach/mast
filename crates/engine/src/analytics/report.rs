@@ -91,21 +91,42 @@ type Gaps = BTreeSet<ReportGap>;
 /// Shared callable for the stats dispatcher. This function needs no Mast profile.
 pub fn compare_bundles(dirs: &[PathBuf]) -> Result<ComparisonReport> {
     ensure!(!dirs.is_empty(), "supply at least one analytics bundle");
-    let bundles = dirs
+    let mut bundles = dirs
         .iter()
-        .map(|dir| bundle::read(dir))
+        .map(|dir| Ok((dir, bundle::read(dir)?)))
         .collect::<Result<Vec<_>>>()?;
+    bundles.sort_by(|(left_dir, left), (right_dir, right)| {
+        right
+            .manifest
+            .exported_at_ms
+            .cmp(&left.manifest.exported_at_ms)
+            .then_with(|| left_dir.cmp(right_dir))
+    });
     compare(&bundles)
 }
 
-fn compare(bundles: &[bundle::Bundle]) -> Result<ComparisonReport> {
-    let mut instances = BTreeSet::new();
+#[derive(Default)]
+struct SeenRows<'a> {
+    turns: BTreeSet<&'a str>,
+    outcomes: BTreeSet<&'a str>,
+}
+
+fn compare(bundles: &[(&PathBuf, bundle::Bundle)]) -> Result<ComparisonReport> {
+    let mut instances: BTreeMap<&str, SeenRows<'_>> = BTreeMap::new();
     let mut tasks: BTreeMap<Identity, Task<'_>> = BTreeMap::new();
     let mut gaps = Gaps::new();
-    for bundle in bundles {
+    for (_, bundle) in bundles {
         let instance = bundle.manifest.instance_id.as_str();
-        ensure!(instances.insert(instance), "supply one bundle per instance");
-        collect(bundle, &mut tasks, &mut gaps)?;
+        let seen = instances.entry(instance).or_default();
+        collect(bundle, seen, &mut tasks, &mut gaps)?;
+        // Keep every measurement of the selected turn in that export.
+        seen.turns.extend(
+            bundle
+                .snapshot
+                .turns
+                .iter()
+                .map(|turn| turn.turn_id.as_str()),
+        );
     }
 
     let mut cohorts = BTreeMap::new();
@@ -165,6 +186,7 @@ fn compare(bundles: &[bundle::Bundle]) -> Result<ComparisonReport> {
 
 fn collect<'a>(
     bundle: &'a bundle::Bundle,
+    seen: &mut SeenRows<'a>,
     tasks: &mut BTreeMap<Identity, Task<'a>>,
     gaps: &mut Gaps,
 ) -> Result<()> {
@@ -237,6 +259,9 @@ fn collect<'a>(
         local_gap(gaps, instance, gap.subject_id.as_deref(), gap.kind);
     }
     for turn in &snapshot.turns {
+        if seen.turns.contains(turn.turn_id.as_str()) {
+            continue;
+        }
         check_revision(gaps, instance, &turn.turn_id, &turn.build);
         let chat = chats.get(turn.chat_id.as_str());
         if chat.is_none() {
@@ -276,6 +301,9 @@ fn collect<'a>(
         );
     }
     for outcome in &snapshot.outcomes {
+        if !seen.outcomes.insert(outcome.observation_id.as_str()) {
+            continue;
+        }
         let subject = Some(outcome.observation_id.as_str());
         check_revision(gaps, instance, &outcome.observation_id, &outcome.build);
         if outcome_conflicts.contains(outcome.observation_id.as_str())
