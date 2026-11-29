@@ -38,6 +38,11 @@ fn plan(with_matrix: bool) -> Plan {
 /// The example plan cut down to `tickets` tickets, every requirement traced to
 /// the tickets that remain.
 fn scaled_plan(tickets: usize, lines: [u64; 2]) -> Plan {
+    scaled_plan_at(tickets, lines, &["app/orders/views.py"])
+}
+
+/// [`scaled_plan`] with every ticket touching exactly `paths`.
+fn scaled_plan_at(tickets: usize, lines: [u64; 2], paths: &[&str]) -> Plan {
     let mut v: serde_json::Value =
         serde_json::from_str(include_str!("../../../docs/artifact-kit/plan-example.json")).unwrap();
     let kept: Vec<serde_json::Value> = v["tickets"].as_array().unwrap().iter().take(tickets).cloned().collect();
@@ -49,6 +54,7 @@ fn scaled_plan(tickets: usize, lines: [u64; 2]) -> Plan {
         v["tickets"][i]["contract"] = json!(null);
         v["tickets"][i]["dependsOn"] = json!([]);
         v["tickets"][i]["status"] = json!({"state": "buildable", "questions": []});
+        v["tickets"][i]["where"] = json!(paths.iter().map(|path| json!({"path": path, "line": 1, "status": "measured"})).collect::<Vec<_>>());
     }
     v["contracts"] = json!([]);
     v["questions"] = json!([]);
@@ -101,6 +107,8 @@ struct Inner {
     worktrees: Vec<WorktreeState>,
     closeouts: u32,
     fail_execute: bool,
+    /// What `worktrees` fails with (a worktree whose gitdir is stale).
+    worktrees_error: Option<String>,
 }
 
 #[derive(Clone)]
@@ -168,6 +176,9 @@ impl SpecWorld for World {
         }))
     }
     async fn worktrees(&self) -> Result<Vec<WorktreeState>, String> {
+        if let Some(error) = self.with(|w| w.worktrees_error.clone()) {
+            return Err(error);
+        }
         Ok(self.with(|w| w.worktrees.clone()))
     }
     async fn integrate(&self) -> Result<Integrated, String> {
@@ -430,6 +441,19 @@ fn the_scale_follows_the_plan() {
     assert_eq!(classify_scale(&plan(true)), ExecutionScale::HierarchicalSwarm);
 }
 
+#[test]
+fn files_at_the_repository_root_belong_to_no_subsystem() {
+    // Two root files are not two subsystems: this stays a one-ticket direct run.
+    let roots = scaled_plan_at(1, [20, 80], &["Cargo.toml", "README.md"]);
+    assert_eq!(classify_scale(&roots), ExecutionScale::DirectSingleAgent);
+    // A root file beside one subsystem is still one subsystem.
+    let one = scaled_plan_at(3, [20, 80], &["Cargo.toml", "crates/engine/src/a.rs"]);
+    assert_eq!(classify_scale(&one), ExecutionScale::FlatSwarm);
+    // Two real subsystems still split into Leads.
+    let two = scaled_plan_at(3, [20, 80], &["crates/engine/src/a.rs", "crates/proto/src/b.rs"]);
+    assert_eq!(classify_scale(&two), ExecutionScale::HierarchicalSwarm);
+}
+
 #[tokio::test]
 async fn a_direct_or_flat_run_creates_no_lead_and_skips_the_lead_merge() {
     use SpecStage::*;
@@ -525,6 +549,28 @@ async fn closeout_is_held_while_a_worktree_has_unlanded_work() {
     world.with(|w| w.worktrees.clear());
     assert_eq!(orchestrator(&store, &world, false).run("p").await.unwrap(), Step::Finished);
     assert_eq!(world.with(|w| (w.closeouts, w.handoffs.len())), (1, 1));
+}
+
+#[tokio::test]
+async fn a_worktree_git_cannot_read_raises_one_required_action_and_holds_closeout() {
+    let (store, world) = started();
+    while store.load("p").unwrap().unwrap().stage != SpecStage::S7CloseoutArchive {
+        orchestrator(&store, &world, false).step("p").await.unwrap();
+    }
+    world.with(|w| w.worktrees_error = Some("fatal: not a git repository: /gone/.git/worktrees/a".into()));
+    for _ in 0..3 {
+        let held = orchestrator(&store, &world, false).step("p").await.unwrap();
+        assert!(matches!(&held, Step::Blocked(reason) if reason.contains("cannot be read")), "{held:?}");
+    }
+    world.with(|w| {
+        assert_eq!(w.required_actions.len(), 1, "one Required Action however often it is retried");
+        assert!(w.required_actions.keys().all(|key| key.starts_with("closeout-worktrees:")));
+        assert_eq!((w.closeouts, w.handoffs.len()), (0, 0), "nothing archived or handed off");
+    });
+    assert_eq!(store.load("p").unwrap().unwrap().stage, SpecStage::S7CloseoutArchive);
+    // Repaired: the same stage closes out.
+    world.with(|w| w.worktrees_error = None);
+    assert_eq!(orchestrator(&store, &world, false).run("p").await.unwrap(), Step::Finished);
 }
 
 #[tokio::test]

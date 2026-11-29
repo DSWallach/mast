@@ -27,10 +27,12 @@ impl RegistryDoc {
         if value.space_id.is_empty() || value.project_id.is_empty() {
             return Err(DocError::Schema("Orchestration state needs a Space and a project".into()));
         }
-        // An unreadable row is replaced only by an explicit write of a good
-        // state; the orchestrator itself never does that for a row it cannot read.
-        if self.orchestration_state(&value.project_id).ok().flatten().as_ref() == Some(value) {
-            return Ok(false);
+        // A row that exists but cannot be read is never written over: it may
+        // hold a newer build's state, and a fresh one would start the run again.
+        match self.orchestration_state(&value.project_id) {
+            Ok(Some(saved)) if &saved == value => return Ok(false),
+            Err(error) => return Err(DocError::Schema(format!("{error}; it is not overwritten"))),
+            _ => {}
         }
         self.write(
             KIND_ORCHESTRATION_STATES,
@@ -87,6 +89,21 @@ mod tests {
         assert!(doc.orchestration_state("project").unwrap_err().contains("unreadable"));
         doc.write(KIND_ORCHESTRATION_STATES, "bare", OpKind::Upsert, fields([("spaceId", json!("space"))]));
         assert!(doc.orchestration_state("bare").unwrap_err().contains("no payload"));
+    }
+
+    #[test]
+    fn a_direct_put_leaves_an_unreadable_row_alone() {
+        let mut doc = RegistryDoc::new("device");
+        doc.write(
+            KIND_ORCHESTRATION_STATES,
+            "project",
+            OpKind::Upsert,
+            fields([("spaceId", json!("space")), ("payload", json!("{ not json"))]),
+        );
+        let fresh = OrchestrationState { space_id: "space".into(), project_id: "project".into(), ..Default::default() };
+        let error = doc.put_orchestration_state(&fresh).unwrap_err().to_string();
+        assert!(error.contains("unreadable") && error.contains("not overwritten"), "{error}");
+        assert!(doc.orchestration_state("project").unwrap_err().contains("unreadable"), "the row is as it was");
     }
 
     #[test]

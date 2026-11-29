@@ -80,7 +80,8 @@ pub fn check_trace(plan: &Plan) -> Result<Vec<String>, String> {
 /// Pick the execution scale (plan P5) from the traced plan's tickets.
 ///
 /// - more than 6 tickets, or 2+ subsystems (the first two path components of
-///   a ticket's `where`): `HierarchicalSwarm`, up to 4 Leads;
+///   a ticket's `where`; root files count for none): `HierarchicalSwarm`,
+///   up to 4 Leads;
 /// - one ticket touching at most 2 files and at most 150 lines:
 ///   `DirectSingleAgent`, one worker and no Lead;
 /// - otherwise `FlatSwarm`: up to 4 workers, no Lead, and `S4` is skipped.
@@ -93,7 +94,11 @@ pub fn classify_scale(plan: &Plan) -> ExecutionScale {
         lines += ticket.size.lines[1];
         for location in &ticket.r#where {
             files.insert(location.path.as_str());
-            subsystems.insert(location.path.split('/').take(2).collect::<Vec<_>>().join("/"));
+            // A file at the repository root belongs to no subsystem: a plan that
+            // touches `Cargo.toml` and `README.md` is not a two-subsystem plan.
+            if location.path.contains('/') {
+                subsystems.insert(location.path.split('/').take(2).collect::<Vec<_>>().join("/"));
+            }
         }
     }
     if tickets.len() > 6 || subsystems.len() >= 2 {
@@ -514,7 +519,21 @@ impl SpecOrchestrator {
         // Never prune a worktree that still holds work: unlanded commits or
         // uncommitted files. This runs in the engine, ahead of the world's
         // archive and prune.
-        if let Err(reason) = closeout_guard(&self.world.worktrees().await?) {
+        let worktrees = match self.world.worktrees().await {
+            Ok(worktrees) => worktrees,
+            Err(error) => {
+                // A worktree git cannot read (a stale gitdir) never resolves by
+                // retrying: tell the user once, and keep the stage.
+                let key = format!("closeout-worktrees:{}", state.project_id);
+                let text = format!(
+                    "Closeout cannot read a worktree of this project: {error} \
+                     Repair or remove it (`git worktree prune` clears a stale one); the run retries closeout."
+                );
+                self.world.raise_required_action(&key, &text).await?;
+                return Ok(Step::Blocked(format!("closeout is held: a worktree cannot be read: {error}")));
+            }
+        };
+        if let Err(reason) = closeout_guard(&worktrees) {
             return Ok(Step::Blocked(format!("closeout is held: {reason}")));
         }
         let closed = self.world.closeout().await?;

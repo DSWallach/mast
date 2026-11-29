@@ -428,3 +428,18 @@ fn inspecting_a_worktree_sees_unlanded_commits_and_uncommitted_files() {
     assert!(inspect_worktree(dir, "no-such-ref").is_err());
     assert!(inspect_worktree(&dir.join("missing"), "main").is_err());
 }
+
+#[tokio::test]
+async fn the_async_inspection_reads_the_same_state_off_the_runtime() {
+    let repo = tempfile::tempdir().unwrap();
+    let dir = repo.path();
+    git_in(dir, &["init", "-q", "-b", "main"]);
+    std::fs::write(dir.join("a.txt"), "a").unwrap();
+    git_in(dir, &["add", "."]);
+    git_in(dir, &["commit", "-q", "-m", "base"]);
+    std::fs::write(dir.join("new.txt"), "untracked").unwrap();
+    let state = inspect_worktree_async(dir.to_path_buf(), "main".into()).await.unwrap();
+    assert_eq!(state, inspect_worktree(dir, "main").unwrap());
+    assert!(state.dirty);
+    assert!(inspect_worktree_async(dir.join("missing"), "main".into()).await.is_err());
+}

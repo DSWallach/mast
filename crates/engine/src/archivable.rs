@@ -294,6 +294,9 @@ pub fn inspect_worktree(path: &std::path::Path, target_ref: &str) -> Result<Work
             .args(["-c", "core.fsmonitor=false"])
             .args(args)
             .env("GIT_TERMINAL_PROMPT", "0")
+            // A read-only look must not take the index lock a user's own git
+            // command (or a worker's) may be holding.
+            .env("GIT_OPTIONAL_LOCKS", "0")
             .output()
             .map_err(|e| format!("git {}: {e}", args.join(" ")))?;
         if out.status.success() {
@@ -308,6 +311,14 @@ pub fn inspect_worktree(path: &std::path::Path, target_ref: &str) -> Result<Work
         .parse()
         .map_err(|e| format!("git rev-list --count {range}: {e}"))?;
     Ok(WorktreeState { path: path.display().to_string(), dirty, unlanded_commits })
+}
+
+/// [`inspect_worktree`] for async callers: the git calls and the git gate block,
+/// so they run on the blocking pool, not on a runtime worker.
+pub async fn inspect_worktree_async(path: std::path::PathBuf, target_ref: String) -> Result<WorktreeState, String> {
+    tokio::task::spawn_blocking(move || inspect_worktree(&path, &target_ref))
+        .await
+        .map_err(|e| format!("worktree inspection did not finish: {e}"))?
 }
 
 fn safety_block(input: &ArchivableInput<'_>) -> Option<Archivable> {
