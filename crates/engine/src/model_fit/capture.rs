@@ -1,19 +1,20 @@
 //! Durable projection of the merge queue's terminal results and review verdicts.
 
-use super::runs::{attempt_id, capture_task_run_with_build};
+use super::runs::{attempt_id, capture_task_run_with_build, gate_outcome_id};
 use super::store::{record_in_with_build, sql_count, tier_from};
 use super::{
     AttemptEnd, Attribution, FailureKind, ModelFitLedger, ModelKey, ModelTier, Outcome, TaskResult,
 };
 use crate::artifacts::ArtifactsService;
-use crate::merge_queue::terminal::{SavedVerdict, TerminalOutcome};
+use crate::merge_queue::terminal::{SavedTerminal, SavedVerdict, TerminalOutcome};
 use crate::merge_queue::{LandRequest, MergeQueue};
 use crate::token_usage::TokenUsage;
 use crate::{EngineError, WorkspaceHost};
 use mast_proto::{HarnessId, ReviewSidecar, TaskClass, TaskRole};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 pub(super) const SCHEMA: &str = "
+    DROP VIEW IF EXISTS model_fit_runs;
     ALTER TABLE model_outcomes ADD COLUMN build TEXT NOT NULL DEFAULT 'unknown';
     ALTER TABLE model_outcomes ADD COLUMN build_revision TEXT NOT NULL DEFAULT 'unknown';
     ALTER TABLE run_records ADD COLUMN build TEXT NOT NULL DEFAULT 'unknown';
@@ -87,58 +88,119 @@ fn capture(
     if request.owner.device_id != workspace.device_id() {
         return Ok(());
     }
-    if let Some(terminal) = &request.terminal {
-        capture_task_run_with_build(
-            ledger,
-            workspace,
-            usage,
-            &request.owner.chat_id,
-            request.updated_at,
-            AttemptEnd::TerminalObserved,
-            None,
-            Some((&request.work_item_id, &terminal.build)),
-        )?;
-        ledger.record_terminal(request)?;
-    }
-    for review in &request.saved_verdicts {
-        let findings = artifacts
-            .review_at_verdict(
-                &request.owner.space_id,
-                &review.reviewer_chat_id,
-                &review.reviewed_sha,
-                review.at,
+    capture_unrecorded(
+        ledger,
+        &request.id,
+        request.terminal.as_ref(),
+        &request.saved_verdicts,
+        |terminal| {
+            capture_task_run_with_build(
+                ledger,
+                workspace,
+                usage,
+                &request.owner.chat_id,
+                request.updated_at,
+                AttemptEnd::TerminalObserved,
+                None,
+                Some((&request.work_item_id, &terminal.build)),
+            )?;
+            ledger.record_terminal(request)
+        },
+        |record_id, review| {
+            let findings = artifacts
+                .review_at_verdict(
+                    &request.owner.space_id,
+                    &review.reviewer_chat_id,
+                    &review.reviewed_sha,
+                    review.at,
+                )
+                .as_ref()
+                .map(Findings::count);
+            let chat = workspace.chat(&review.reviewer_chat_id)?.filter(|chat| {
+                chat.device_id == workspace.device_id()
+                    && chat.space_id.as_deref() == Some(request.owner.space_id.as_str())
+            });
+            let config = chat
+                .as_ref()
+                .and_then(|chat| workspace.chat_config(&chat.id));
+            let model = chat
+                .as_ref()
+                .and_then(|chat| chat.actual_model.as_deref())
+                .or_else(|| config.as_ref().and_then(|config| config.model.as_deref()));
+            let at_start = chat.as_ref().map(|chat| chat.created_at.timestamp_millis());
+            let usage = usage.zip(at_start).and_then(|(usage, start)| {
+                match usage.attempt_usage(&review.reviewer_chat_id, start, review.at.saturating_add(1)) {
+                    Ok(totals) => Some(totals),
+                    Err(error) => {
+                        tracing::warn!(%error, chat_id = %review.reviewer_chat_id, "could not read model-fit review token totals");
+                        None
+                    }
+                }
+            });
+            ledger.record_review(
+                request,
+                record_id,
+                review,
+                findings,
+                config.as_ref(),
+                model,
+                at_start,
+                usage,
             )
-            .as_ref()
-            .map(Findings::count);
-        let chat = workspace.chat(&review.reviewer_chat_id)?.filter(|chat| {
-            chat.device_id == workspace.device_id()
-                && chat.space_id.as_deref() == Some(request.owner.space_id.as_str())
-        });
-        let config = chat
-            .as_ref()
-            .and_then(|chat| workspace.chat_config(&chat.id));
-        let model = chat
-            .as_ref()
-            .and_then(|chat| chat.actual_model.as_deref())
-            .or_else(|| config.as_ref().and_then(|config| config.model.as_deref()));
-        let at_start = chat.as_ref().map(|chat| chat.created_at.timestamp_millis());
-        let usage = usage
-            .zip(at_start)
-            .map(|(usage, start)| {
-                usage.attempt_usage(&review.reviewer_chat_id, start, review.at.saturating_add(1))
-            })
-            .transpose()?;
-        ledger.record_review(
-            request,
-            review,
-            findings,
-            config.as_ref(),
-            model,
-            at_start,
-            usage,
-        )?;
+        },
+    )
+}
+
+fn capture_unrecorded(
+    ledger: &ModelFitLedger,
+    attempt: &str,
+    terminal: Option<&SavedTerminal>,
+    reviews: &[SavedVerdict],
+    record_terminal: impl FnOnce(&SavedTerminal) -> Result<(), EngineError>,
+    mut record_review: impl FnMut(&str, &SavedVerdict) -> Result<(), EngineError>,
+) -> Result<(), EngineError> {
+    if let Some(terminal) = terminal
+        && !ledger.read(|db| terminal_exists(db, attempt))?
+    {
+        record_terminal(terminal)?;
+    }
+    for review in reviews {
+        let record_id = review_record_id(attempt, review);
+        let exists = ledger.read(|db| {
+            db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM run_records WHERE record_id=?1)",
+                [&record_id],
+                |row| row.get::<_, bool>(0),
+            )
+        })?;
+        if !exists {
+            record_review(&record_id, review)?;
+        }
     }
     Ok(())
+}
+
+fn terminal_exists(db: &Connection, attempt: &str) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM run_terminal_attempts WHERE attempt_id=?1)",
+        [attempt],
+        |row| row.get(0),
+    )
+}
+
+fn review_record_id(attempt: &str, review: &SavedVerdict) -> String {
+    let chat_key = mast_proto::derive_id(attempt, &review.reviewer_chat_id);
+    mast_proto::derive_id(&chat_key, &review.reviewed_sha)
+}
+
+fn reviewer_class(task_class: Option<&str>) -> String {
+    let class = task_class
+        .and_then(|class| serde_json::from_str::<TaskClass>(class).ok())
+        .map(|class| TaskClass {
+            role: TaskRole::Reviewer,
+            ..class
+        });
+    serde_json::to_string(&class).expect("TaskClass serializes")
 }
 
 fn wire_name(value: impl serde::Serialize) -> Option<String> {
@@ -248,10 +310,7 @@ impl ModelFitLedger {
             return Ok(());
         };
         self.write(|tx| {
-            if tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM run_terminal_attempts WHERE attempt_id=?1)",
-                [&request.id], |row| row.get::<_, bool>(0),
-            )? {
+            if terminal_exists(tx, &request.id)? {
                 return Ok(());
             }
             let run: Option<(String, String, Option<i64>, Option<String>, bool)> = tx.query_row(
@@ -277,7 +336,7 @@ impl ModelFitLedger {
                 && let Ok(task_class) = serde_json::from_str::<TaskClass>(class)
             {
                 let outcome = Outcome {
-                    outcome_id: mast_proto::derive_id(&request.id, "model-fit-terminal"),
+                    outcome_id: gate_outcome_id(&request.id),
                     task_id: request.work_item_id.clone(),
                     task_class,
                     model: ModelKey::new(harness.as_str(), model),
@@ -292,12 +351,24 @@ impl ModelFitLedger {
                     attempt_id,record_id,work_item_id,chat_id,project_id,space_id,at,branch,tested_sha,landed_sha,accepted,
                     terminal_outcome,attribution,scored_outcome_id,harness,model,effort,experiment_pinned,build,build_revision
                  ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",
-                params![request.id, run.map(|run| run.0), request.work_item_id, request.owner.chat_id,
+                params![request.id, run.as_ref().map(|run| &run.0), request.work_item_id, request.owner.chat_id,
                     request.project_id, request.owner.space_id, request.updated_at, request.branch, request.tested_sha,
                     terminal.landed_sha, request.verdict.as_ref().map(|verdict| verdict.approved),
                     terminal_kind(terminal.outcome), attribution.as_str(), scored_outcome_id,
                     harness, model, effort, experiment_pinned, marker.build.build, marker.build.build_revision],
             )?;
+            // Approval can be projected before its implementing run is captured.
+            if let Some((implementer_id, class, ..)) = &run {
+                let class = reviewer_class(Some(class));
+                for review in &request.saved_verdicts {
+                    tx.execute(
+                        "UPDATE run_records SET implementer_record_id=?1,
+                            task_class=CASE WHEN task_class='null' THEN ?2 ELSE task_class END
+                         WHERE record_id=?3 AND implementer_record_id IS NULL",
+                        params![implementer_id, class, review_record_id(&request.id, review)],
+                    )?;
+                }
+            }
             Ok(())
         })
     }
@@ -305,6 +376,7 @@ impl ModelFitLedger {
     fn record_review(
         &self,
         request: &LandRequest,
+        record_id: &str,
         review: &SavedVerdict,
         findings: Option<Findings>,
         config: Option<&mast_proto::ChatConfig>,
@@ -323,8 +395,6 @@ impl ModelFitLedger {
             .and_then(|config| config.reasoning)
             .or_else(|| reviewer.and_then(|reviewer| reviewer.effort))
             .and_then(wire_name);
-        let review_chat_key = mast_proto::derive_id(&request.id, &review.reviewer_chat_id);
-        let record_id = mast_proto::derive_id(&review_chat_key, &review.reviewed_sha);
         let implementer_id = attempt_id(&request.owner.chat_id);
         self.write(|tx| {
             let class: Option<String> = tx.query_row(
@@ -332,10 +402,7 @@ impl ModelFitLedger {
                 params![implementer_id, request.work_item_id], |row| row.get(0),
             ).optional()?;
             let implementer_id = class.as_ref().map(|_| implementer_id.as_str());
-            let review_class = class.as_deref()
-                .and_then(|class| serde_json::from_str::<TaskClass>(class).ok())
-                .map(|class| TaskClass { role: TaskRole::Reviewer, ..class });
-            let serialized = serde_json::to_string(&review_class).expect("TaskClass serializes");
+            let serialized = reviewer_class(class.as_deref());
             tx.execute(
                 "INSERT INTO run_records(
                     record_id,kind,work_item_id,chat_id,at_start,at_end,task_class,harness,model,effort,wall_ms,
@@ -375,6 +442,77 @@ impl ModelFitLedger {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn replay_skips_usage_and_review_snapshot_reads_for_recorded_events() {
+        use crate::merge_queue::terminal::BuildProvenance;
+        use std::cell::Cell;
+
+        let root = tempfile::tempdir().unwrap();
+        let terminal = SavedTerminal {
+            outcome: TerminalOutcome::GateFailed,
+            landed_sha: None,
+            build: BuildProvenance::current(),
+        };
+        let reviews = [SavedVerdict {
+            reviewed_sha: "commit".into(),
+            reviewer_chat_id: "reviewer".into(),
+            approved: true,
+            at: 1,
+            reviewer: None,
+            build: BuildProvenance::current(),
+        }];
+        let task_usage_reads = Cell::new(0);
+        let snapshot_reads = Cell::new(0);
+        let review_usage_reads = Cell::new(0);
+
+        for _ in 0..2 {
+            let ledger = ModelFitLedger::open(root.path()).unwrap();
+            capture_unrecorded(
+                &ledger,
+                "attempt",
+                Some(&terminal),
+                &reviews,
+                |_| {
+                    task_usage_reads.set(task_usage_reads.get() + 1);
+                    ledger.write(|tx| {
+                        tx.execute(
+                            "INSERT INTO run_terminal_attempts(
+                                attempt_id,work_item_id,chat_id,project_id,space_id,at,branch,tested_sha,
+                                terminal_outcome,attribution,build,build_revision
+                             ) VALUES('attempt','item','task','project','space',1,'branch','commit',
+                                'gate_failed','excluded','unknown','unknown')",
+                            [],
+                        )?;
+                        Ok(())
+                    })
+                },
+                |record_id, _| {
+                    snapshot_reads.set(snapshot_reads.get() + 1);
+                    review_usage_reads.set(review_usage_reads.get() + 1);
+                    ledger.write(|tx| {
+                        tx.execute(
+                            "INSERT INTO run_records(
+                                record_id,kind,work_item_id,chat_id,at_start,at_end,task_class,harness,
+                                wall_ms,experiment_pinned
+                             ) VALUES(?1,'review','item','reviewer',1,1,'null','unknown',0,0)",
+                            [record_id],
+                        )?;
+                        Ok(())
+                    })
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                (
+                    task_usage_reads.get(),
+                    snapshot_reads.get(),
+                    review_usage_reads.get()
+                ),
+                (1, 1, 1)
+            );
+        }
+    }
 
     #[test]
     fn review_findings_normalize_severity_and_keep_unrecognized_values() {

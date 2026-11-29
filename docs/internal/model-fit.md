@@ -102,28 +102,45 @@ infrastructure failure, which changes nothing.
 - `task_class_floors`: floor, canary cooldown and clean-probe count.
 - `floor_raisers`: the demotions behind each floor's cooldown.
 - `model_versions`: versions each model has been seen running.
-- `run_records`: local, append-only task attempts keyed by the chat that
-  executed the attempt.
+- `run_records`: local task and review records. A review records its full
+  reviewed SHA, reviewer harness, model and effort, cross-family status,
+  implementing run, and approval. It also records counts from the matching
+  immutable review snapshot when available. Finding severities are trimmed and
+  matched case-insensitively. Both `med` and `medium` count as medium, and
+  unrecognized values count as other.
 - `run_observations`: separate completion, interruption and verified gate
   observations. Completion reports deduplicate by tested SHA. A later distinct
-  SHA becomes the current completion for that attempt.
+  SHA becomes the current completion for that run.
 - `run_usage_snapshots`: final totals for attempts captured during an active turn.
-- `model_fit_runs`: reads these records together and resolves predecessor links
-  even if the successor reported first. The timing and token totals cover the
-  window through `first_observed_at`, the first recorded completion or
-  interruption. Later distinct reports preserve their own SHA and timestamp.
+- `model_fit_runs`: joins those records and resolves predecessor links even
+  if the successor reported first. Timing and token totals cover the window
+  through the first recorded observation.
+- `run_terminal_attempts`: one row per merge-queue attempt with its terminal
+  result, attribution, tested SHA, and full landing SHA when present. Accepted
+  and landed are separate observations. An explicit retry from the same chat
+  gets a separate attempt and can earn its own outcome.
 
-Schema v2 adds the run storage to existing profiles and preserves their outcomes
-and floors.
+Schema v2 adds run storage. Schema v3 adds terminal attempts and `build` and
+`build_revision` provenance. Both upgrades preserve existing outcomes and floors.
+Missing provenance is `unknown`. Build revision identifies the Mast build
+that observed the event and is separate from the change's tested or landing SHA.
 
-Task attempts are captured on completion reports, credit or context successors,
-and orchestration hand-offs. A completion report preserves the reported SHA.
-Scoring an attempt requires a verified gate result. Quota failures carry
-`excluded` attribution, and experiment-pinned attempts are kept out of the
-routing outcome ledger. Token totals use the local token-usage ledger and its
-existing measurement precedence. If the chat is still running when it reports,
-usage is sampled when that turn settles. The price estimate is empty until a price
-table is configured.
+Task runs are captured on completion reports, credit or context successors,
+and orchestration hand-offs. The merge queue saves terminal transitions and
+review verdicts before the ledger writer receives them. Startup projects
+missing observations by queue attempt and by attempt, reviewer chat, and
+reviewed SHA for verdicts. Verified gate results and queue outcomes share one
+score key per attempt. Pinned and infrastructure attempts stay visible with
+`excluded` attribution. Their results do not change model scores.
+
+Token totals use the local token-usage ledger and its existing measurement
+precedence. If the chat is still running when it reports, usage is sampled
+when that turn settles. Cost is null when no estimate is available.
+
+`mast stats --format json` reads the active profile's ledger without upgrading
+it. The report includes `ledger_available`, `runs` (task runs and review
+records), `terminal_attempts`, and `outcomes`. An absent ledger returns
+`ledger_available: false` with empty arrays.
 
 A database written by a newer schema version is refused.
 

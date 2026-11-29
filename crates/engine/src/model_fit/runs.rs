@@ -66,7 +66,10 @@ pub(super) const SCHEMA: &str = "
         turns INTEGER NOT NULL,
         tool_calls INTEGER NOT NULL
     );
-    CREATE VIEW IF NOT EXISTS model_fit_runs AS
+";
+
+pub(super) const RUNS_VIEW: &str = "
+    CREATE VIEW model_fit_runs AS
         SELECT run.record_id,run.kind,run.work_item_id,run.chat_id,run.parent_chat_id,
             run.at_start,run.at_end AS first_observed_at,run.task_class,run.harness,run.model,run.version,
             run.effort,run.context_window_tokens,run.tier,run.experiment_pinned,
@@ -92,7 +95,11 @@ pub(super) const SCHEMA: &str = "
              AS predecessor_record_id
         FROM run_records run
         LEFT JOIN run_usage_snapshots usage ON usage.record_id=run.record_id
-        LEFT JOIN run_observations gate ON gate.record_id=run.record_id AND gate.kind='gate'
+        LEFT JOIN run_observations gate ON gate.rowid=(
+            SELECT newest.rowid FROM run_observations newest
+            WHERE newest.record_id=run.record_id AND newest.kind='gate'
+            ORDER BY newest.at DESC,newest.rowid DESC LIMIT 1
+        )
         LEFT JOIN run_observations interrupted
             ON interrupted.record_id=run.record_id AND interrupted.kind='interrupted';
 ";
@@ -136,7 +143,7 @@ pub struct RunLink {
 pub enum AttemptEnd {
     Reported(String),
     Interrupted(Option<TaskResult>),
-    VerifiedGate(TaskResult),
+    VerifiedGate { attempt_id: String, result: TaskResult },
     TerminalObserved,
 }
 
@@ -145,7 +152,7 @@ impl AttemptEnd {
         match self {
             Self::Reported(_) => "report",
             Self::Interrupted(_) => "interrupted",
-            Self::VerifiedGate(_) => "gate",
+            Self::VerifiedGate { .. } => "gate",
             Self::TerminalObserved => "terminal",
         }
     }
@@ -154,7 +161,14 @@ impl AttemptEnd {
         match self {
             Self::Reported(_) | Self::TerminalObserved => None,
             Self::Interrupted(result) => *result,
-            Self::VerifiedGate(result) => Some(*result),
+            Self::VerifiedGate { result, .. } => Some(*result),
+        }
+    }
+
+    fn observation_key(&self) -> &str {
+        match self {
+            Self::VerifiedGate { attempt_id, .. } => attempt_id,
+            _ => self.tested_sha().unwrap_or_default(),
         }
     }
 
@@ -207,7 +221,7 @@ impl ModelFitLedger {
         let class = class_key(&run.task_class)?;
         self.write(|tx| {
             let kind = run.end.kind();
-            let observation_key = run.end.tested_sha().unwrap_or_default();
+            let observation_key = run.end.observation_key();
             let already_recorded: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM run_observations WHERE record_id=?1 AND kind=?2 AND observation_key=?3)",
                 params![run.record_id, kind, observation_key],
@@ -244,9 +258,9 @@ impl ModelFitLedger {
             )?;
             let result = run.end.result();
             let attribution = match (&run.end, pinned, run.tier, run.model.as_deref()) {
-                (AttemptEnd::VerifiedGate(result), false, Some(tier), Some(model)) => {
+                (AttemptEnd::VerifiedGate { attempt_id, result }, false, Some(tier), Some(model)) => {
                     let outcome = Outcome {
-                        outcome_id: run.record_id.clone(),
+                        outcome_id: gate_outcome_id(attempt_id),
                         task_id: run.work_item_id.clone(),
                         task_class: run.task_class,
                         model: ModelKey::new(&run.harness, model),
@@ -323,6 +337,10 @@ pub(crate) fn settle_task_usage(
         )?;
         Ok(())
     })
+}
+
+pub(super) fn gate_outcome_id(attempt_id: &str) -> String {
+    mast_proto::derive_id(attempt_id, "model-fit-terminal")
 }
 
 pub(super) fn attempt_id(chat_id: &str) -> String {

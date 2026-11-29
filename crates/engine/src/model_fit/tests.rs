@@ -114,12 +114,12 @@ fn run_records_upgrade_v1_and_keep_its_outcomes_and_floors() {
     assert!(!reopened.record_run(&report).unwrap());
     assert!(
         reopened
-            .record_run(&run("worker", AttemptEnd::VerifiedGate(PASS)))
+            .record_run(&run("worker", AttemptEnd::VerifiedGate { attempt_id: "gate".into(), result: PASS }))
             .unwrap()
     );
     assert!(
         !reopened
-            .record_run(&run("worker", AttemptEnd::VerifiedGate(FAILED)))
+            .record_run(&run("worker", AttemptEnd::VerifiedGate { attempt_id: "gate".into(), result: FAILED }))
             .unwrap()
     );
     assert_eq!(reopened.outcome_count().unwrap(), 5);
@@ -188,7 +188,7 @@ fn quota_fallback_links_to_a_pinned_successor_without_teaching_the_router() {
     });
     let report = run("first", AttemptEnd::Reported("abcdef0".into()));
     assert!(ledger.record_run(&report).unwrap());
-    let mut successor = run("successor", AttemptEnd::VerifiedGate(PASS));
+    let mut successor = run("successor", AttemptEnd::VerifiedGate { attempt_id: "gate".into(), result: PASS });
     successor.experiment_pinned = true;
     assert!(ledger.record_run(&successor).unwrap());
     // The child can report as soon as the successor has been launched.

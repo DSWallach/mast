@@ -189,6 +189,7 @@ impl ModelFitLedger {
         }
         if version < 3 {
             tx.execute_batch(super::capture::SCHEMA).map_err(fail)?;
+            tx.execute_batch(super::runs::RUNS_VIEW).map_err(fail)?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)
                 .map_err(fail)?;
         }

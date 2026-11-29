@@ -306,11 +306,9 @@ How to run a job:
 
 Prefer narrow targets (`-p mast-engine`, a test filter).
 
-Reaching the desktop: it is the tailnet host `desktop` (plain sshd as `david`).
-See `docs/internal/desktop-build-host.md` and, for Mast peer pairing over an SSH
-tunnel, `docs/internal/peer-link.md`. The MacBook needs Tailscale up and an ssh
-key the desktop accepts. If `ssh desktop true` fails, follow the current Mast
-build-host rules. A MacBook build needs David’s go-ahead for that run.
+For desktop access, see the [desktop build host](../desktop-build-host.md).
+For Mast peer pairing over an SSH tunnel, see [peer link](../peer-link.md).
+A MacBook build needs David’s go-ahead for that run.
 
 ### Local builds on the MacBook
 

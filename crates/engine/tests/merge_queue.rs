@@ -2465,3 +2465,105 @@ async fn model_fit_recovers_landed_review_pins_and_infrastructure_from_the_queue
     assert_eq!(reviews[0]["cross_family"], true);
     assert!(reviews[0]["findings_high"].is_null());
 }
+
+#[tokio::test]
+async fn model_fit_shares_gate_scores_and_scores_a_second_request_from_the_same_chat() {
+    use mast_engine::artifacts::ArtifactsService;
+    use mast_engine::model_fit::{
+        AttemptEnd, FailureKind, ModelFitLedger, ModelTier, RunRecord, TaskResult, read_model_stats,
+    };
+
+    let f = Fixture::new(&[]);
+    git(&f.repo, &["update-ref", LEAD_REF, &f.base]);
+    let sha = f.branch("worker", &[("worker.txt", "1\n")]);
+    let (workspace, event) = completion_event(&f, "worker", &sha);
+    let request = || {
+        let mut request = f.request(&event.work_item_id, &sha, None);
+        request.owner.chat_id = event.worker_chat_id.clone();
+        request
+    };
+    let failed = f.queue.submit(request()).unwrap();
+    *f.builder.exit.lock().unwrap() = Some(101);
+    f.drive();
+    assert_eq!(f.state(&failed).state, LandState::Failed);
+
+    let ledger = ModelFitLedger::open(&f.root).unwrap();
+    let mut run = RunRecord {
+        record_id: mast_proto::derive_id("worker", "model-fit-attempt"),
+        work_item_id: event.work_item_id.clone(),
+        chat_id: "worker".into(),
+        parent_chat_id: None,
+        at_start: 1,
+        at_end: 2,
+        task_class: mast_proto::TaskClass::default(),
+        harness: "claudeCode".into(),
+        model: Some("claude-sonnet-5-5".into()),
+        version: None,
+        effort: None,
+        tier: Some(ModelTier::Medium),
+        context_window_tokens: None,
+        peak_context_tokens: None,
+        usage: None,
+        end: AttemptEnd::VerifiedGate {
+            attempt_id: failed.id.clone(),
+            result: TaskResult::Failed(FailureKind::GateCompileOrTestFail),
+        },
+        canary: false,
+        experiment_pinned: false,
+        link: None,
+    };
+    ledger.record_run(&run).unwrap();
+    let retry = f.queue.submit(request()).unwrap();
+    assert_ne!(failed.id, retry.id);
+    *f.builder.exit.lock().unwrap() = Some(0);
+    f.drive();
+    f.queue.record_verdict(&retry.id, approve(&sha)).unwrap();
+    f.drive();
+    assert_eq!(f.state(&retry).state, LandState::Landed);
+
+    let queue = MergeQueue::open(&f.root.join("queue"), f.builds.clone()).unwrap();
+    let recorder = ledger
+        .observe_merge_queue(
+            &queue,
+            workspace.clone(),
+            ArtifactsService::new(workspace),
+            None,
+        )
+        .unwrap();
+    drop(queue);
+    recorder.await.unwrap();
+
+    run.end = AttemptEnd::VerifiedGate {
+        attempt_id: retry.id.clone(),
+        result: TaskResult::CleanPass,
+    };
+    ledger.record_run(&run).unwrap();
+    let stats = read_model_stats(&f.root).unwrap();
+    assert_eq!(stats.terminal_attempts.len(), 2);
+    assert_eq!(stats.outcomes.len(), 2);
+    assert_eq!(
+        stats
+            .runs
+            .iter()
+            .filter(|row| row["kind"] == "task")
+            .count(),
+        1
+    );
+    for (id, status) in [(failed.id, "gate_failed"), (retry.id, "landed")] {
+        let attempt = stats
+            .terminal_attempts
+            .iter()
+            .find(|attempt| attempt.attempt_id == id)
+            .unwrap();
+        assert_eq!(attempt.terminal_outcome, status);
+        let score_id = attempt.scored_outcome_id.as_deref().unwrap();
+        assert_eq!(
+            stats
+                .outcomes
+                .iter()
+                .filter(|score| score["outcome_id"] == score_id)
+                .count(),
+            1
+        );
+    }
+}
