@@ -1768,8 +1768,15 @@ async fn restart_recovers_tested_pins_on_both_sides_of_automatic_acceptance() {
     let abandoned_ref = format!("refs/mast/merge-queue/{abandoned_id}/tested");
     let accepted_ref = format!("refs/mast/merge-queue/{}/tested", accepted.id);
     let intent = |id: &str| queue_dir.join(format!("tested-pin-intent-{id}"));
-    std::fs::write(intent(&accepted.id), accepted.repo.as_bytes()).unwrap();
-    std::fs::write(intent(abandoned_id), accepted.repo.as_bytes()).unwrap();
+    let write_intent = |id: &str, sha: &str| {
+        std::fs::write(
+            intent(id),
+            json!({"repo": accepted.repo, "tested_sha": sha}).to_string(),
+        )
+        .unwrap();
+    };
+    write_intent(&accepted.id, &accepted_sha);
+    write_intent(abandoned_id, &abandoned_sha);
     git(&f.repo, &["update-ref", &abandoned_ref, &abandoned_sha]);
     git(&f.repo, &["branch", "-D", "accepted", "abandoned"]);
     drop(f.queue);
@@ -1784,6 +1791,71 @@ async fn restart_recovers_tested_pins_on_both_sides_of_automatic_acceptance() {
     let must_not_resolve = ChangingResolver(resolver, || panic!("bound replay ran the resolver"));
     let replay = land_for_completion(&workspace, &queue, &must_not_resolve, &event).unwrap();
     assert_eq!(replay, Some(accepted));
+}
+
+#[test]
+fn pin_recovery_retries_git_cleanup_and_leaves_moved_refs_alone() {
+    let f = Fixture::new(&[]);
+    let sha = f.branch("worker", &[("worker.txt", "worker\n")]);
+    let repo = git(&f.repo, &["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+    let queue_dir = f.root.join("queue");
+    let id = "ba6cb42a-ae05-4e29-a85d-5d70429655d1";
+    let moved_id = "ef74fdbd-0cf4-4fe6-883e-6f2dc5bbd590";
+    let reference = format!("refs/mast/merge-queue/{id}/tested");
+    let moved_ref = format!("refs/mast/merge-queue/{moved_id}/tested");
+    let intent = queue_dir.join(format!("tested-pin-intent-{id}"));
+    let moved_intent = queue_dir.join(format!("tested-pin-intent-{moved_id}"));
+    let data = json!({"repo": repo, "tested_sha": sha}).to_string();
+    std::fs::write(&intent, &data).unwrap();
+    std::fs::write(&moved_intent, &data).unwrap();
+    git(&f.repo, &["update-ref", &reference, &sha]);
+    git(&f.repo, &["update-ref", &moved_ref, &f.base]);
+    let git_lock = Path::new(&repo).join(format!("{reference}.lock"));
+    std::fs::write(&git_lock, "").unwrap();
+
+    MergeQueue::open(&queue_dir, f.builds.clone()).unwrap();
+    assert!(intent.exists(), "the failed delete must remain retryable");
+    assert_eq!(git(&f.repo, &["rev-parse", &reference]), sha);
+    assert_eq!(git(&f.repo, &["rev-parse", &moved_ref]), f.base);
+    assert!(!moved_intent.exists(), "the intended pin has already moved");
+
+    std::fs::remove_file(git_lock).unwrap();
+    MergeQueue::open(&queue_dir, f.builds.clone()).unwrap();
+    assert!(!intent.exists());
+    assert!(git(&f.repo, &["for-each-ref", &reference]).is_empty());
+    assert_eq!(git(&f.repo, &["rev-parse", &moved_ref]), f.base);
+}
+
+#[test]
+fn pin_recovery_requires_the_stored_identity_and_cleans_a_finished_pin() {
+    let f = Fixture::new(&[]);
+    let sha = f.branch("worker", &[("worker.txt", "worker\n")]);
+    let first = f.queue.submit(f.request("item-1", &sha, None)).unwrap();
+    let first = f.queue.cancel(&first.id, "withdrawn").unwrap();
+    let second = f.queue.submit(f.request("item-1", &sha, None)).unwrap();
+    let queue_dir = f.root.join("queue");
+    let finished_ref = format!("refs/mast/merge-queue/{}/tested", first.id);
+    let live_ref = format!("refs/mast/merge-queue/{}/tested", second.id);
+    let finished_intent = queue_dir.join(format!("tested-pin-intent-{}", first.id));
+    let live_intent = queue_dir.join(format!("tested-pin-intent-{}", second.id));
+    // Recreate a leftover pin on a finished row and a mismatched intent.
+    git(&f.repo, &["update-ref", &finished_ref, &sha]);
+    std::fs::write(
+        &finished_intent,
+        json!({"repo": first.repo, "tested_sha": sha}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        &live_intent,
+        json!({"repo": second.repo, "tested_sha": f.base}).to_string(),
+    )
+    .unwrap();
+
+    MergeQueue::open(&queue_dir, f.builds.clone()).unwrap();
+    assert!(!finished_intent.exists());
+    assert!(git(&f.repo, &["for-each-ref", &finished_ref]).is_empty());
+    assert!(live_intent.exists(), "the durable row and intent disagree");
+    assert_eq!(git(&f.repo, &["rev-parse", &live_ref]), sha);
 }
 
 #[test]

@@ -81,19 +81,34 @@ pub(super) fn run(dir: &Path, args: &[&str]) -> Result<String, MergeQueueError> 
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
-/// Keep the intent locked if the engine exits while Git is still writing the
-/// ref. This argv form of update-ref does not read its inherited stdin.
+/// Hold the queue's pin lock if the engine exits while Git writes the ref.
+/// This argv form of update-ref does not read its inherited stdin.
 pub(super) fn pin_before_acceptance(
     dir: &Path,
     reference: &str,
     sha: &str,
-    intent: &File,
+    pin_lock: &File,
 ) -> Result<(), MergeQueueError> {
     let args = ["update-ref", reference, sha];
-    let locked_file = intent.try_clone().map_err(|e| git_error(&args, e))?;
+    let locked_file = pin_lock.try_clone().map_err(|e| git_error(&args, e))?;
     let out = output_with_stdin(dir, &args, Stdio::from(locked_file))?;
     if !out.status.success() {
         return Err(failure(&args, &out));
+    }
+    Ok(())
+}
+
+/// Discard the intended pin if the ref still points to the tested object.
+pub(super) fn discard_tested_pin(dir: &Path, reference: &str, sha: &str) -> Result<(), MergeQueueError> {
+    let args = ["rev-parse", "--verify", "--quiet", "--end-of-options", reference];
+    let out = output(dir, &args)?;
+    match out.status.code() {
+        Some(0) if String::from_utf8_lossy(&out.stdout).trim() == sha => {
+            run(dir, &["update-ref", "--no-deref", "-d", reference, sha])?;
+        }
+        Some(0) => {}
+        Some(1) if out.stderr.is_empty() => {}
+        _ => return Err(failure(&args, &out)),
     }
     Ok(())
 }
