@@ -99,6 +99,7 @@ pub struct ProbeReading {
 pub enum ProbeError {
     /// The single-use token needs a refresh; the broker must not do it.
     NeedsSignIn,
+    Incomplete,
     Unavailable(String),
 }
 
@@ -322,6 +323,7 @@ pub enum AdmissionVerdict {
     AccountMismatch,
     NeedsSignIn,
     ReadingMissing,
+    ReadingIncomplete,
     ReadingStale,
     Capped,
     Reserved,
@@ -349,6 +351,7 @@ struct ProviderState {
     account: Option<ProbeAccount>,
     last_polled: Option<DateTime<Utc>>,
     needs_sign_in: bool,
+    incomplete: bool,
     fallback_fraction: Option<f32>,
     /// Smooth weighted round-robin credit.
     wrr: f32,
@@ -699,11 +702,13 @@ impl QuotaBroker {
                 entry.reading = Some(reading);
                 entry.account = account;
                 entry.needs_sign_in = false;
+                entry.incomplete = false;
                 entry.fallback_fraction = None;
             }
             Err(error) => {
                 entry.reading = None;
                 entry.needs_sign_in = error == ProbeError::NeedsSignIn;
+                entry.incomplete = error == ProbeError::Incomplete;
                 entry.fallback_fraction = fallback;
             }
         }
@@ -813,6 +818,7 @@ impl QuotaBroker {
     }
 
     /// Apply the saved policy and caps from one snapshot, also used for the verdict.
+    #[cfg(test)]
     pub(crate) fn dispatch_configured(
         &self,
         pinned: Provider,
@@ -824,6 +830,7 @@ impl QuotaBroker {
 
     /// Admit a submission on its resolved route. A persisted chat already
     /// has a harness and account binding, so this never selects a fallback.
+    #[cfg(test)]
     pub(crate) fn dispatch_exact_configured(
         &self,
         provider: Provider,
@@ -869,13 +876,13 @@ impl QuotaBroker {
             receipt.verdict = AdmissionVerdict::ReadingMissing;
             return receipt;
         };
-        if entry.account != Some(account) {
-            receipt.verdict = AdmissionVerdict::AccountMismatch;
-            return receipt;
-        }
         receipt.polled_at = entry.last_polled;
         if entry.needs_sign_in {
             receipt.verdict = AdmissionVerdict::NeedsSignIn;
+            return receipt;
+        }
+        if entry.incomplete {
+            receipt.verdict = AdmissionVerdict::ReadingIncomplete;
             return receipt;
         }
         let pending = state.inflight(provider);
@@ -888,6 +895,10 @@ impl QuotaBroker {
             receipt.verdict = AdmissionVerdict::ReadingMissing;
             return receipt;
         };
+        if entry.account != Some(account) {
+            receipt.verdict = AdmissionVerdict::AccountMismatch;
+            return receipt;
+        }
         receipt.usage_fraction = Some(used);
         if let Some((ordinal, (_, reset_at))) = reading_sources(reading)
             .enumerate()
@@ -905,6 +916,33 @@ impl QuotaBroker {
             receipt.verdict = AdmissionVerdict::Capped;
         }
         receipt
+    }
+
+    pub(crate) fn matches_account(&self, provider: Provider, account: ProbeAccount) -> bool {
+        self.lock_state()
+            .providers
+            .get(&provider)
+            .and_then(|state| state.account)
+            == Some(account)
+    }
+
+    pub(crate) fn preview_launch(
+        &self,
+        pinned: Provider,
+        cost: f32,
+        eligible: &[Provider],
+    ) -> Decision {
+        let mut state = self.lock_state();
+        self.decide_locked(&mut state, self.config().policy, pinned, cost, self.clock.now(), eligible)
+    }
+
+    pub(crate) fn has_bound_headroom(&self, provider: Provider, cost: f32) -> bool {
+        let state = self.lock_state();
+        state.pool(provider).is_some()
+            && matches!(
+                self.decide_exact(&state, self.config(), provider, cost, self.clock.now()),
+                Decision::Dispatch(_)
+            )
     }
 
     fn dispatch_with_policy(

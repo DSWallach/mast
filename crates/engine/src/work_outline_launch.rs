@@ -620,6 +620,7 @@ impl WorkItemLaunchService {
         ticket.reservation = reservation;
         match quota {
             crate::quota_probes::LaunchQuota::Proceed => Ok(resumed),
+            #[cfg(test)]
             crate::quota_probes::LaunchQuota::Refuse(why) => {
                 Err(error(WorkOutlineErrorCode::LimitExceeded, why))
             }
@@ -2006,6 +2007,9 @@ No active workers.");
         if let Some(intent) = automatic {
             self.check_automatic_handoff(intent, &chat_id)?;
         }
+        self.doc_host.quota_store()
+            .bind_quota_operation(&chat_id, &message_id, op)
+            .map_err(|error| engine_error(error.into()))?;
         self.ensure_turn_queued(&chat_id, &command_id, &message_id, payload)?;
         self.checkpoint(LaunchStep::TurnQueued)?;
 
@@ -3003,6 +3007,9 @@ No active workers.");
             request,
             message_id: message_id.clone(),
         };
+        self.doc_host.quota_store()
+            .bind_quota_operation(&p.chat_id, &message_id, op)
+            .map_err(|error| engine_error(error.into()))?;
         self.doc_host
             .queue_command_with_id(&p.chat_id, &command_id, payload)
             .map_err(|err| match err {

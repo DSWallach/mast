@@ -8,6 +8,12 @@ use serde::Serialize;
 use crate::EngineError;
 use crate::quota_broker::{AccountAdmission, ProbeAccount, Provider, QuotaBroker};
 
+tokio::task_local! {
+    /// The delivery command is consumed in the same transaction as a new
+    /// provider attempt. Capture it before spawning the driver's task.
+    pub(crate) static DELIVERY_COMMAND: String;
+}
+
 pub struct SubmissionAttempt<'a> {
     pub attempt_id: &'a str,
     pub operation_id: &'a str,
@@ -42,6 +48,7 @@ pub fn claim_submission(
     if store.quota_attempt_state(attempt.attempt_id)? == Some(QuotaAttemptState::Claimed) {
         return Ok(SubmissionQuota::AlreadyClaimed);
     }
+    let operation_id = store.quota_operation(attempt.chat_id, attempt.operation_id)?;
     let checked = broker.dispatch_on_account(provider, account, estimated_share);
     let write = || -> Result<bool, EngineError> {
         let receipt = serde_json::to_string(&Receipt {
@@ -51,7 +58,7 @@ pub fn claim_submission(
         .map_err(|error| EngineError::Other(format!("quota receipt serialization: {error}")))?;
         let record = QuotaAttemptRecord {
             attempt_id: attempt.attempt_id,
-            operation_id: attempt.operation_id,
+            operation_id: operation_id.as_deref().unwrap_or(attempt.operation_id),
             chat_id: attempt.chat_id,
             receipt: &receipt,
         };

@@ -1730,7 +1730,50 @@ impl AgentAccounts {
             }
             _ => return Err(unavailable()),
         };
+        if !quota_windows_complete(harness, &usage) {
+            return Err(ProbeError::Incomplete);
+        }
         Ok((usage.windows, account))
+    }
+
+    /// Provider pool and credential generation a new Default run would
+    /// use. Overrides need a separately verified provider route.
+    pub(crate) async fn quota_default_account(&self, harness: HarnessId) -> Option<ProbeAccount> {
+        let overridden = |names: &[&str]| {
+            names.iter().any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+        };
+        match harness {
+            HarnessId::ClaudeCode
+                if !overridden(&[
+                    "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
+                    "ANTHROPIC_BASE_URL", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX",
+                    "CLAUDE_CODE_USE_FOUNDRY",
+                ]) =>
+            {
+                let (credentials, _) = self.read_claude_credentials().await;
+                let credentials = credentials?;
+                let access = credentials.pointer("/claudeAiOauth/accessToken")?.as_str()?;
+                if access.is_empty() {
+                    return None;
+                }
+                let identity = read_json(&self.inner.config.claude_config_file)?;
+                claude_quota_account(
+                    identity.pointer("/oauthAccount/organizationUuid")?.as_str()?,
+                    identity.pointer("/oauthAccount/accountUuid")?.as_str()?,
+                    quota_login_generation(access),
+                )
+            }
+            HarnessId::Codex
+                if !overridden(&["OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL", "CODEX_BASE_URL"]) =>
+            {
+                let auth = read_json(&self.inner.config.codex_auth_file())?;
+                if auth.get("OPENAI_API_KEY").and_then(|key| key.as_str()).is_some_and(|key| !key.is_empty()) {
+                    return None;
+                }
+                codex_probe_account(&auth)
+            }
+            _ => None,
+        }
     }
 
     /// The OAuth profile establishes the account and subscription organization
@@ -2066,6 +2109,22 @@ impl AgentAccounts {
     }
 }
 
+fn quota_windows_complete(harness: HarnessId, usage: &UsageSnapshot) -> bool {
+    let has = |label: &str| {
+        usage.windows.iter().any(|window| {
+            window.label == label
+                && window.scope == UsageWindowScope::AccountWide
+                && window.used_fraction.is_finite()
+                && window.used_fraction >= 0.0
+        })
+    };
+    match harness {
+        HarnessId::Codex if usage.plan_label.as_deref() == Some("ChatGPT Free") => has("Month"),
+        HarnessId::ClaudeCode | HarnessId::Codex => has("Session") && has("Week"),
+        _ => !usage.windows.is_empty(),
+    }
+}
+
 fn quota_login_generation(access_token: &str) -> [u8; 32] {
     Sha256::digest(access_token.as_bytes()).into()
 }
@@ -2081,8 +2140,20 @@ fn claude_profile_quota_account(
     ) {
         return None;
     }
-    let organization = uuid::Uuid::parse_str(organization.get("uuid")?.as_str()?).ok()?;
-    let account = uuid::Uuid::parse_str(profile.pointer("/account/uuid")?.as_str()?).ok()?;
+    claude_quota_account(
+        organization.get("uuid")?.as_str()?,
+        profile.pointer("/account/uuid")?.as_str()?,
+        generation,
+    )
+}
+
+fn claude_quota_account(
+    organization: &str,
+    account: &str,
+    generation: [u8; 32],
+) -> Option<ProbeAccount> {
+    let organization = uuid::Uuid::parse_str(organization).ok()?;
+    let account = uuid::Uuid::parse_str(account).ok()?;
     let mut pool = Sha256::new();
     pool.update(b"claude-oauth-subscription");
     pool.update(organization.as_bytes());
@@ -2095,7 +2166,11 @@ fn codex_probe_account(credentials: &serde_json::Value) -> Option<ProbeAccount> 
     // The usage request carries this workspace in chatgpt-account-id, using
     // the same bearer from the same auth.json snapshot.
     let workspace = uuid::Uuid::parse_str(tokens.get("account_id")?.as_str()?).ok()?;
-    let generation = quota_login_generation(tokens.get("access_token")?.as_str()?);
+    let access = tokens.get("access_token")?.as_str()?;
+    if access.is_empty() {
+        return None;
+    }
+    let generation = quota_login_generation(access);
     let mut pool = Sha256::new();
     pool.update(b"codex-chatgpt-workspace");
     pool.update(workspace.as_bytes());

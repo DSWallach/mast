@@ -177,6 +177,12 @@ pub enum EngineError {
     Io(#[from] std::io::Error),
     #[error("{0}")]
     Other(String),
+    #[error("Waiting for a fresh provider quota reading with room under the configured cap")]
+    QuotaHeld,
+    #[error("Waiting for the active provider turn to finish")]
+    ProviderTurnBusy,
+    #[error("This provider submission has already been claimed")]
+    QuotaAlreadyClaimed,
     /// A typed Work Outline instruction-delivery refusal. Its display is the
     /// wire form (`instruction-delivery/{json}`), so RPC failures carry the
     /// typed outcome; command resolutions use `message` and store the
@@ -463,6 +469,22 @@ impl EngineCore {
             workspace.clone(), doc_host.clone(), sessions.clone(),
             doc_host.execution_scope().expect("repos wired").clone(),
         );
+        let agent_accounts_config = AgentAccountsConfig::detect(data_dir);
+        let managed_accounts = ManagedAccounts::new(ManagedAccountsConfig::new(
+            data_dir,
+            agent_accounts_config.claude_config_dir.clone(),
+            agent_accounts_config.codex_home.clone(),
+        ));
+        sessions.set_managed_accounts(managed_accounts.clone());
+        let agent_accounts = AgentAccounts::new(agent_accounts_config.clone());
+        quota_probes::wire_launch_quota(
+            &quota_probes::QuotaService::shared(&workspace.store_root()),
+            &work_item_launch,
+            &agent_accounts,
+            &sessions,
+            &doc_host,
+            &workspace,
+        );
         let orchestrator_wakes = orchestrator_wakes::OrchestratorWakes::new(
             sessions.clone(),
             doc_host.clone(),
@@ -484,6 +506,7 @@ impl EngineCore {
             archived => tracing::info!(archived, "archived side chats left without a pane"),
         }
         doc_host.spawn_side_chat_reaper();
+        doc_host.quota_waker()(None);
         let soak = mast_harness::soak::enabled();
         match if soak {
             Ok(0)
@@ -524,7 +547,6 @@ impl EngineCore {
         // Queued-attachment support: the doc host resolves `pending://` refs
         // against this store and pushes staged bytes to remote hosts.
         doc_host.set_uploads(uploads.clone());
-        let agent_accounts_config = AgentAccountsConfig::detect(data_dir);
         sessions.set_generated_images(
             uploads.clone(),
             agent_accounts_config.codex_home.join("generated_images"),
@@ -788,14 +810,7 @@ impl EngineCore {
                 }
             });
         }
-        let managed_accounts = ManagedAccounts::new(ManagedAccountsConfig::new(
-            data_dir,
-            agent_accounts_config.claude_config_dir.clone(),
-            agent_accounts_config.codex_home.clone(),
-        ));
-        sessions.set_managed_accounts(managed_accounts.clone());
         context_usage.set_managed_accounts(managed_accounts.clone());
-        let agent_accounts = AgentAccounts::new(agent_accounts_config);
         let titles = TitleGenerator::new(workspace.clone(), registry.clone(), repos.clone());
         if let Some(usage) = sessions.token_usage() { titles.set_token_usage(usage); }
         titles.set_managed_accounts(managed_accounts.clone());

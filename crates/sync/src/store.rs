@@ -73,6 +73,13 @@ const MIGRATIONS: &[&str] = &[
         claimed INTEGER NOT NULL CHECK (claimed IN (0, 1)),
         receipt TEXT NOT NULL
      ) STRICT;",
+    "CREATE INDEX quota_attempts_held ON quota_attempts(chat_id) WHERE claimed=0;
+     CREATE TABLE quota_operations (
+        chat_id TEXT NOT NULL,
+        message_id TEXT NOT NULL,
+        operation_id TEXT NOT NULL,
+        PRIMARY KEY (chat_id, message_id)
+     ) STRICT;",
 ];
 
 /// Stable delivery identities and a redacted broker receipt.
@@ -575,6 +582,33 @@ impl DocsStore {
         Ok(changed > 0)
     }
 
+    /// Associate the message with the caller's Work Outline operation before
+    /// queuing. All delivery retries for that message use this correlation.
+    pub fn bind_quota_operation(
+        &self,
+        chat_id: &str,
+        message_id: &str,
+        operation_id: &str,
+    ) -> Result<(), StoreError> {
+        store_blocking(|| {
+            self.conn().execute(
+                "INSERT OR IGNORE INTO quota_operations (chat_id, message_id, operation_id) VALUES (?1, ?2, ?3)",
+                params![chat_id, message_id, operation_id],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn quota_operation(&self, chat_id: &str, message_id: &str) -> Result<Option<String>, StoreError> {
+        store_blocking(|| {
+            self.conn().query_row(
+                "SELECT operation_id FROM quota_operations WHERE chat_id=?1 AND message_id=?2",
+                params![chat_id, message_id],
+                |row| row.get(0),
+            ).optional().map_err(StoreError::from)
+        })
+    }
+
     /// Persist a hold without consuming the original delivery command. A
     /// claim or identity mismatch wins over a late hold.
     pub fn save_quota_hold(&self, attempt: &QuotaAttemptRecord<'_>) -> Result<bool, StoreError> {
@@ -616,6 +650,39 @@ impl DocsStore {
                 )
                 .optional()
                 .map_err(StoreError::from)
+        })
+    }
+
+    pub fn has_held_quota_attempts(&self) -> Result<bool, StoreError> {
+        store_blocking(|| {
+            self.conn().query_row(
+                "SELECT EXISTS (SELECT 1 FROM quota_attempts WHERE claimed=0)",
+                [],
+                |row| row.get(0),
+            ).map_err(StoreError::from)
+        })
+    }
+
+    /// Chats with work held on the provider that just reported headroom.
+    /// With no provider, used at startup to recover persisted holds.
+    pub fn quota_held_chats(&self, provider: Option<&str>) -> Result<Vec<String>, StoreError> {
+        store_blocking(|| {
+            let conn = self.conn();
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT chat_id FROM quota_attempts WHERE claimed=0
+                 AND (?1 IS NULL OR CASE WHEN json_valid(receipt) THEN json_extract(receipt, '$.provider') END=?1)",
+            )?;
+            Ok(stmt.query_map([provider], |row| row.get(0))?.collect::<Result<_, _>>()?)
+        })
+    }
+
+    pub fn quota_receipt(&self, attempt_id: &str) -> Result<Option<String>, StoreError> {
+        store_blocking(|| {
+            self.conn().query_row(
+                "SELECT receipt FROM quota_attempts WHERE attempt_id=?1",
+                [attempt_id],
+                |row| row.get(0),
+            ).optional().map_err(StoreError::from)
         })
     }
 

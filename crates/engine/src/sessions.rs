@@ -41,6 +41,8 @@ use mast_proto::{
 
 use crate::agent_tools::{AgentTokenLease, AgentTokens, AgentToolsLaunch};
 use crate::doc_host::{ChatDocHandle, DocHost};
+use crate::quota_admission::{DELIVERY_COMMAND, SubmissionAttempt};
+use crate::quota_probes::{Activity, TurnGate};
 use crate::registry::{HarnessDescriptor, HarnessRegistry};
 use crate::run_journal::RunJournal;
 use crate::{EngineError, new_id, now_ms};
@@ -168,6 +170,7 @@ impl RuntimeConfig {
 
 struct RunHandle {
     run_id: String,
+    quota_account: Option<crate::quota_broker::ProbeAccount>,
     steerable: bool,
     runtime_config: RuntimeConfig,
     /// The chat's current approval mode, read by the input bridge and followed
@@ -275,6 +278,7 @@ struct Inner {
     /// Error entries already claimed by a retry, including dispatches in flight.
     retry_claims: Mutex<std::collections::HashSet<(String, String)>>,
     dispatch_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    turn_quota: OnceLock<TurnGate>,
     /// Harness-native session ids per chat (resume continuity across turns) —
     /// the live-process cache over the durable copy on the workspace chat row
     /// (zeron kept the same pair on `chats.harness_session_id`). An empty
@@ -523,6 +527,7 @@ impl SessionsEngine {
                 side_fork_failed: Mutex::new(std::collections::HashSet::new()),
                 retry_claims: Mutex::new(std::collections::HashSet::new()),
                 dispatch_locks: Mutex::new(HashMap::new()),
+                turn_quota: OnceLock::new(),
                 harness_sessions: Mutex::new(HashMap::new()),
                 titles: OnceLock::new(),
                 token_usage: OnceLock::new(),
@@ -1280,6 +1285,22 @@ impl SessionsEngine {
         dispatch_lock.lock_owned().await
     }
 
+    pub(crate) fn set_turn_quota(&self, gate: TurnGate) {
+        let _ = self.inner.turn_quota.set(gate);
+    }
+
+    pub(crate) fn has_turn_quota(&self) -> bool {
+        self.inner.turn_quota.get().is_some()
+    }
+
+    pub(crate) fn quota_activity(&self, store: Arc<mast_sync::DocsStore>) -> Activity {
+        let sessions = Arc::downgrade(&self.inner);
+        Arc::new(move || {
+            store.has_held_quota_attempts().unwrap_or(false)
+                || sessions.upgrade().is_some_and(|sessions| !lock(&sessions.runs).is_empty())
+        })
+    }
+
     /// Skip an automatic archive while a dispatch is in progress; holding
     /// this guard also prevents a new dispatch from starting during it.
     pub(crate) fn try_lock_dispatch(&self, chat_id: &str) -> Option<tokio::sync::OwnedMutexGuard<()>> {
@@ -1473,19 +1494,46 @@ impl SessionsEngine {
             request.scheduled_notion_writes = scheduled.as_ref().and_then(|task| task.write_to_notion);
             request.scheduled_task = scheduled.map(|task| task.task_name).filter(|name| !name.is_empty());
         }
-        // Every dispatched prompt is a turn — routed steer or fresh run alike.
-        self.note_turn_start(chat_id, &request.cwd);
+        let quota = self.inner.turn_quota.get().filter(|_| harness_id != HarnessId::Mock);
+        let command_id = DELIVERY_COMMAND.try_with(Clone::clone).ok();
         let routed = lock(&self.inner.runs).get(chat_id).map(|h| {
-            (h.run_id.clone(), h.steerable && h.runtime_config.can_route(harness_id, &request))
+            (h.run_id.clone(), h.steerable && h.runtime_config.can_route(harness_id, &request), h.quota_account)
         });
-        if let Some((run_id, can_route)) = routed {
+        if let Some((run_id, can_route, warm_account)) = routed {
             if can_route {
                 let user_id = message_id.clone().unwrap_or_else(new_id);
-                if self.accept_routed_steer(
+                let active = self.turn_in_flight(chat_id);
+                let mid_turn = active && self.steers_mid_turn(harness_id);
+                if quota.is_some() && active && !mid_turn {
+                    return Err(EngineError::ProviderTurnBusy);
+                }
+                let permit = if let Some(quota) = quota.filter(|_| !mid_turn) {
+                    quota.claim(
+                        SubmissionAttempt {
+                            attempt_id: command_id.as_deref().unwrap_or(&user_id),
+                            operation_id: &user_id,
+                            chat_id,
+                            command_id: command_id.as_deref(),
+                        },
+                        harness_id,
+                        self.chat_account_pin(chat_id, harness_id).is_some_and(|pin| !pin.is_empty()),
+                        warm_account,
+                        self.token_usage(),
+                    ).await?
+                } else {
+                    None
+                };
+                self.note_turn_start(chat_id, &request.cwd);
+                let routed = self.accept_routed_steer(
                     chat_id, Some(&run_id), &request.prompt, &delivered_prompt, &user_id,
                     queued.clone(),
                     request.instructions.as_ref().map(|delivery| (delivery.envelope.pin(), context_reset_confirmed)), false,
-                )? {
+                );
+                if !matches!(routed, Ok(true)) && let Some(permit) = permit {
+                    permit.release();
+                    return Err(routed.err().unwrap_or_else(|| EngineError::Other("The admitted turn's mailbox closed before delivery".into())));
+                }
+                if routed? {
                     if let Some(usage) = self.inner.token_usage.get() {
                         usage.set_trigger(chat_id, crate::token_usage::trigger_label(&request.prompt), true);
                     }
@@ -1522,7 +1570,9 @@ impl SessionsEngine {
         if queued.is_none() && self.inner.queue_owns_user_message(chat_id, handle.doc(), &user_id) {
             return Err(EngineError::Other("Send this message from the queue".into()));
         }
-        handle.write_user_message(&user_id, &request.prompt, now_ms())?;
+        if queued.is_none() || quota.is_none() {
+            handle.write_user_message(&user_id, &request.prompt, now_ms())?;
+        }
         // The briefing index goes with a main chat's first turn only, never
         // ahead of a leading slash command. With the setting off nothing more
         // is read; otherwise the first turn is the one whose message is the
@@ -1598,6 +1648,16 @@ impl SessionsEngine {
         );
 
         let run_id = new_id();
+        let (quota_start, admission_result) = if let Some(quota) = quota {
+            let (tx, rx) = oneshot::channel();
+            let managed = self.chat_account_pin(chat_id, harness_id).is_some_and(|pin| !pin.is_empty());
+            (Some(PendingTurnAdmission {
+                gate: quota.clone(), command_id, managed, queued: queued.is_some(),
+                queued_prompt: queued.as_ref().map(|_| shown_prompt.clone()), result: tx,
+            }), Some(rx))
+        } else {
+            (None, None)
+        };
         let agent_tools = self.agent_tools_for(chat_id, &run_id, harness.as_ref());
         let (steer_tx, steer_rx) = mpsc::channel::<SteerMessage>(32);
         let (cancel_tx, cancel_rx) = watch::channel(false);
@@ -1752,7 +1812,7 @@ impl SessionsEngine {
             let mut latest = lock(&transition);
             // The driver's startup retry owns this user ID as soon as the run
             // is registered. Transfer ownership before the driver can start.
-            if queued.is_some() {
+            if queued.is_some() && quota_start.is_none() {
                 self.inner.admit_recovered_steer(chat_id, handle.doc(), &user_id)?;
             }
             *latest = Some(run_id.clone());
@@ -1760,7 +1820,8 @@ impl SessionsEngine {
                 chat_id.to_string(),
                 RunHandle {
                     run_id: run_id.clone(),
-                    steerable: harness.supports_steering(),
+                    quota_account: None,
+                    steerable: quota_start.is_none() && harness.supports_steering(),
                     runtime_config: RuntimeConfig::from_request(harness_id, &request),
                     approval_tx,
                     approval_requests,
@@ -1774,26 +1835,29 @@ impl SessionsEngine {
             );
             // A fresh run delivered the reminder to this turn. Record that
             // before another transition can capture the turn's closure.
-            self.inner.agent_tokens.manager_status().reminder_confirmed(chat_id, &user_id);
-            self.inner.update_status(chat_id, SessionStatus::Working, true, None);
+            if quota_start.is_none() {
+                self.inner.agent_tokens.manager_status().reminder_confirmed(chat_id, &user_id);
+                self.inner.update_status(chat_id, SessionStatus::Working, true, None);
+            }
         }
         let retirement = RunRetirement {
             inner: self.inner.clone(),
             chat_id: chat_id.to_owned(),
             run_id: run_id.clone(),
         };
-        self.inner.mirror_status(chat_id);
-        // AFTER Working (same causal-order guarantee as the steer path): the
-        // lastMessageAt bump must never be observable ahead of the live run.
-        self.inner.note_message(chat_id, &shown_prompt);
+        if quota_start.is_none() {
+            self.inner.mirror_status(chat_id);
+            self.inner.note_message(chat_id, &shown_prompt);
+        }
 
         // Name the chat NOW, off the first prompt — not after the first
         // exchange completes ("called New session for a long time for no
         // reason"; the titler only needs the prompt and skips titled chats;
         // the Done-time call below stays as the retry for a failed
         // generation).
-        if let Some(titles) = self.inner.titles.get() {
-            titles.maybe_generate(chat_id, harness_id, &shown_prompt, &request.cwd);
+        let run_cwd = request.cwd.clone();
+        if quota_start.is_none() {
+            self.note_turn_start(chat_id, &run_cwd);
         }
 
         tokio::spawn(drive_run(
@@ -1812,10 +1876,18 @@ impl SessionsEngine {
                 resume_injected,
                 startup_retry,
                 user_retry,
+                quota_start,
             },
             agent_tools,
             retirement,
         ));
+        if let Some(result) = admission_result {
+            result.await.map_err(|_| EngineError::Other("Provider admission ended before a decision".into()))??;
+            self.inner.note_message(chat_id, &shown_prompt);
+        }
+        if let Some(titles) = self.inner.titles.get() {
+            titles.maybe_generate(chat_id, harness_id, &shown_prompt, &run_cwd);
+        }
         acknowledge_skill_notices(&self.inner.journal, chat_id, &skill_changes);
         Ok(run_id)
     }
@@ -1840,6 +1912,16 @@ impl SessionsEngine {
     }
 
     async fn steer_inner(&self, chat_id: &str, prompt: &str, message_id: Option<String>, queued: Option<QueuedSteer>, forbid_input: bool) -> Result<SteerOutcome, EngineError> {
+        if self.has_turn_quota() {
+            let harness = lock(&self.inner.runs).get(chat_id).map(|run| run.runtime_config.harness_id);
+            if harness.is_some_and(|id| id != HarnessId::Mock)
+                && (!self.turn_in_flight(chat_id) || !harness.is_some_and(|id| self.steers_mid_turn(id)))
+            {
+                // The dispatcher will admit this as a new turn when the
+                // active turn ends, or immediately if the child is idle.
+                return Ok(SteerOutcome::NotSteerable);
+            }
+        }
         let (delivered_prompt, skill_changes) = prepare_skill_notices(&self.inner.journal, chat_id, prompt);
         let user_id = message_id.unwrap_or_else(new_id);
         if !self.accept_routed_steer(chat_id, None, prompt, &delivered_prompt, &user_id, queued, None, forbid_input)? {
@@ -2483,6 +2565,16 @@ impl SessionsEngine {
                 return;
             };
             let harness_id = host.harness_for_request(&chat_id, &request);
+            if sessions.has_turn_quota() && harness_id != HarnessId::Mock {
+                let command_id = mast_proto::derive_id(&format!("{chat_id}:{user_id}:{attempt}"), "provider-revival");
+                let payload = mast_doc::SessionCommandPayload::Run { request, message_id: user_id };
+                if let Err(error) = host.queue_command_with_id(&chat_id, &command_id, payload)
+                    .and_then(|_| host.persist_chat_now(&chat_id))
+                {
+                    tracing::warn!(chat = %chat_id, %error, "could not queue revival");
+                }
+                return;
+            }
             match host
                 .dispatch_with_source_context(
                     &sessions,
@@ -4107,6 +4199,16 @@ struct RunResumeState {
     resume_injected: bool,
     startup_retry: bool,
     user_retry: bool,
+    quota_start: Option<PendingTurnAdmission>,
+}
+
+struct PendingTurnAdmission {
+    gate: TurnGate,
+    command_id: Option<String>,
+    managed: bool,
+    queued: bool,
+    queued_prompt: Option<String>,
+    result: oneshot::Sender<Result<(), EngineError>>,
 }
 
 fn session_resume_rejected(message: &str) -> bool {
@@ -4322,7 +4424,7 @@ async fn drive_run(
     controls: RunControls,
     mut engine_rx: mpsc::UnboundedReceiver<AgentEvent>,
     mut cancel_rx: watch::Receiver<bool>,
-    resume_state: RunResumeState,
+    mut resume_state: RunResumeState,
     agent_tools: Option<(AgentTokenLease, AgentToolsInjection)>,
     _retirement: RunRetirement,
 ) {
@@ -4380,6 +4482,78 @@ async fn drive_run(
     let prepared = prepared.and_then(|()| {
         mast_harness::require_named_agent_support(harness_id, harness.capabilities(), &request)
     });
+    let mut permit = None;
+    let mut admission_result = None;
+    if let Some(start) = resume_state.quota_start.take() {
+        if prepared.is_ok() {
+            let command_id = start.command_id.as_deref();
+            let attempt_id = command_id.unwrap_or_else(|| {
+                if start.queued { &resume_state.user_message_id } else { &run_id }
+            });
+            let admitted = start.gate.claim(
+                SubmissionAttempt {
+                    attempt_id,
+                    operation_id: &resume_state.user_message_id,
+                    chat_id: &chat_id,
+                    command_id,
+                },
+                harness_id,
+                start.managed,
+                None,
+                inner.token_usage.get().cloned(),
+            ).await;
+            match admitted {
+                Ok(admitted) => permit = admitted,
+                Err(error) => {
+                    inner.retire_run(&chat_id, &run_id, None);
+                    let _ = start.result.send(Err(error));
+                    return;
+                }
+            }
+            if *cancel_rx.borrow() {
+                if let Some(permit) = permit.take() {
+                    permit.release();
+                }
+                inner.retire_run(&chat_id, &run_id, None);
+                let _ = start.result.send(Err(EngineError::Other("Turn cancelled before submission".into())));
+                return;
+            }
+            if let Some(prompt) = start.queued_prompt.as_deref()
+                && let Err(error) = inner.doc_host().ok_or_else(|| EngineError::Other("Chat store unavailable".into()))
+                    .and_then(|host| host.open(&chat_id))
+                    .and_then(|handle| handle.write_user_message(&resume_state.user_message_id, prompt, now_ms()).map_err(Into::into))
+            {
+                if let Some(permit) = permit.take() {
+                    permit.release();
+                }
+                inner.retire_run(&chat_id, &run_id, None);
+                let _ = start.result.send(Err(error));
+                return;
+            }
+            if start.queued
+                && let Err(error) = inner.admit_recovered_steer(&chat_id, &doc, &resume_state.user_message_id)
+            {
+                if let Some(permit) = permit {
+                    permit.release();
+                }
+                inner.retire_run(&chat_id, &run_id, None);
+                let _ = start.result.send(Err(error));
+                return;
+            }
+        }
+        {
+            let transition = inner.transition(&chat_id);
+            let _fence = lock(&transition);
+            if let Some(run) = lock(&inner.runs).get_mut(&chat_id).filter(|run| run.run_id == run_id) {
+                run.steerable = prepared.is_ok() && harness.supports_steering();
+                run.quota_account = permit.as_ref().map(|permit| permit.account);
+            }
+            inner.agent_tokens.manager_status().reminder_confirmed(&chat_id, &resume_state.user_message_id);
+            inner.update_status(&chat_id, SessionStatus::Working, true, None);
+        }
+        inner.mirror_status(&chat_id);
+        admission_result = Some(start.result);
+    }
     if let Some(usage) = inner.token_usage.get() {
         let origin = inner.workspace()
             .ok_or_else(|| EngineError::Other("usage origin workspace is unavailable".into()))
@@ -4403,6 +4577,14 @@ async fn drive_run(
         }
     }
     let _usage_guard=inner.token_usage.get().map(|usage|usage.guard(&chat_id,&run_id));
+    if let Some(result) = admission_result {
+        if prepared.is_ok()
+            && let Some(listener) = inner.turn_listener.get()
+        {
+            listener(&chat_id, &request.cwd);
+        }
+        let _ = result.send(Ok(()));
+    }
     let started = match prepared {
         Ok(()) => match agent_tools {
             Some(tools) => harness.run_with_agent_tools(request, controls, tools).await,
@@ -4413,6 +4595,11 @@ async fn drive_run(
     let mut stream = match started {
         Ok(stream) => stream,
         Err(err) => {
+            if matches!(err, mast_harness::HarnessError::NotInstalled(_) | mast_harness::HarnessError::Install(_) | mast_harness::HarnessError::Agent { .. } | mast_harness::HarnessError::Capability { .. } | mast_harness::HarnessError::Sandbox { .. })
+                && let Some(permit) = permit.take()
+            {
+                permit.release();
+            }
             let message = err.to_string();
             if resume_state.resume_injected
                 && ((resume_state.user_retry && resume_rejected_by(harness_id, &message, resumed_session.as_deref()))
@@ -6010,7 +6197,7 @@ mod tests {
         let (cancel, _) = watch::channel(false);
         let (engine_tx, _) = mpsc::unbounded_channel();
         lock(&sessions.inner.runs).insert("chat".into(), RunHandle {
-            run_id: "run".into(), steerable: true,
+            run_id: "run".into(), quota_account: None, steerable: true,
             runtime_config: RuntimeConfig::from_request(HarnessId::Mock, &request()),
             approval_tx: watch::channel(Default::default()).0,
             approval_requests: Arc::default(),
@@ -6052,6 +6239,7 @@ mod tests {
         )])));
         lock(&sessions.inner.runs).insert("chat".into(), RunHandle {
             run_id: "run".into(),
+            quota_account: None,
             steerable: true,
             runtime_config: RuntimeConfig::from_request(HarnessId::Mock, &request()),
             approval_tx: watch::channel(Default::default()).0,

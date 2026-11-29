@@ -25,12 +25,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::agent_accounts::{lock, AgentAccounts};
+use crate::quota_admission::{SubmissionAttempt, SubmissionQuota, claim_submission};
 use crate::quota_broker::{
     BrokerConfig, Clock, Decision, LocalUsageFallback, ProbeAccount, ProbeError, ProbeReading,
     Provider, QuotaBroker, SystemClock, UsageProbe,
 };
 use crate::quota_settings::{self, QuotaSettings};
 use crate::token_usage::TokenUsage;
+use crate::EngineError;
 
 /// How far back the token total behind an estimate reaches, and how long a
 /// good probe can anchor one. Matches the shortest plan window (5 hours).
@@ -247,6 +249,7 @@ pub(crate) struct QuotaService(Arc<Inner>);
 /// Whether a Manager or worker is running, asked every [`ACTIVITY_CHECK`].
 /// Blocking; the loop runs it off the async threads.
 pub(crate) type Activity = Arc<dyn Fn() -> bool + Send + Sync>;
+pub(crate) type WakeHeld = Arc<dyn Fn(Option<&str>) + Send + Sync>;
 
 /// How often the background loop decides whether to poll.
 const ACTIVITY_CHECK: Duration = Duration::from_secs(15);
@@ -265,7 +268,10 @@ struct Inner {
     broker: Mutex<Option<(QuotaSettings, Arc<QuotaBroker>)>>,
     /// Without it (bare surfaces) the broker stays active and reads poll.
     activity: OnceLock<Activity>,
+    wake_held: OnceLock<WakeHeld>,
     last_dispatch: Mutex<Option<Instant>>,
+    #[cfg(test)]
+    test_accounts: OnceLock<[ProbeAccount; 3]>,
 }
 
 /// An engine builds one RPC surface per transport (in-app, relay, peers), so
@@ -373,11 +379,45 @@ impl QuotaService {
                     let active = activity() || service.dispatched_recently();
                     // Going idle -> active makes every provider due at once.
                     broker.set_orchestration_active(active);
-                    broker.poll_due();
+                    let polled = broker.poll_due();
+                    service.notify_fresh_headroom(&broker, polled);
                 })
                 .await;
             }
         });
+    }
+
+    fn notify_fresh_headroom(&self, broker: &QuotaBroker, polled: Vec<Provider>) {
+        if let Some(wake) = self.0.wake_held.get() {
+            for provider in polled {
+                if broker.has_bound_headroom(provider, LAUNCH_COST) {
+                    wake(Some(provider.slug()));
+                }
+            }
+        }
+    }
+
+    async fn default_account(
+        &self,
+        accounts: &AgentAccounts,
+        provider: Provider,
+    ) -> Option<ProbeAccount> {
+        #[cfg(test)]
+        if let Some(accounts) = self.0.test_accounts.get() {
+            return Some(accounts[provider as usize]);
+        }
+        accounts.quota_default_account(harness(provider)).await
+    }
+
+    async fn poll_for_dispatch(&self, broker: &Arc<QuotaBroker>) -> Result<(), EngineError> {
+        *lock(&self.0.last_dispatch) = Some(Instant::now());
+        broker.set_orchestration_active(true);
+        let polling = broker.clone();
+        let polled = tokio::task::spawn_blocking(move || polling.poll_due())
+            .await
+            .map_err(|error| EngineError::Other(format!("quota poll: {error}")))?;
+        self.notify_fresh_headroom(broker, polled);
+        Ok(())
     }
 
     /// The broker for a read. Polls only a cold broker (nothing read yet) or,
@@ -422,8 +462,8 @@ impl QuotaService {
         Ok(broker.headroom())
     }
 
-    /// Dispatch a worker launch on `pinned` through the broker, polling first
-    /// when its readings are stale. See [`LaunchQuota`].
+    /// Select a launch route before creating its chat. The send-time gate
+    /// makes the reservation when the command actually reaches the harness.
     pub(crate) async fn admit_launch(
         &self,
         accounts: &AgentAccounts,
@@ -436,27 +476,91 @@ impl QuotaService {
         let Some(pinned) = provider_of(pinned) else {
             return (LaunchQuota::Proceed, None);
         };
-        let Ok(broker) = self.broker(accounts, usage, &store_root) else {
-            return (
-                LaunchQuota::Refuse("Provider quota broker is unavailable.".into()),
-                None,
-            );
-        };
-        *lock(&self.0.last_dispatch) = Some(Instant::now());
-        broker.set_orchestration_active(true);
-        let polling = broker.clone();
-        if tokio::task::spawn_blocking(move || polling.poll_due())
-            .await
-            .is_err()
-        {
-            return (
-                LaunchQuota::Refuse("Provider quota probe did not complete.".into()),
-                None,
-            );
+        if !allow_reroute {
+            return (LaunchQuota::Proceed, None);
         }
-        let (quota, id) = launch_decision_reserved(&broker, pinned, allow_reroute, eligible);
-        let reservation = id.map(|id| LaunchReservation::new(move || broker.release(id)));
-        (quota, reservation)
+        let Ok(broker) = self.broker(accounts, usage, &store_root) else {
+            return (LaunchQuota::Proceed, None);
+        };
+        if self.poll_for_dispatch(&broker).await.is_err() {
+            return (LaunchQuota::Proceed, None);
+        }
+        let mut matched = Vec::new();
+        for &provider in eligible {
+            if let Some(account) = self.default_account(accounts, provider).await
+                && broker.matches_account(provider, account)
+            {
+                matched.push(provider);
+            }
+        }
+        match broker.preview_launch(pinned, LAUNCH_COST, &matched) {
+            Decision::Dispatch(provider) if provider != pinned => (LaunchQuota::Reroute(harness(provider)), None),
+            _ => (LaunchQuota::Proceed, None),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct TurnGate {
+    service: QuotaService,
+    accounts: AgentAccounts,
+    store_root: PathBuf,
+    store: Arc<mast_sync::DocsStore>,
+}
+
+pub(crate) struct TurnPermit {
+    broker: Arc<QuotaBroker>,
+    reservation: u64,
+    pub(crate) account: ProbeAccount,
+}
+
+impl TurnPermit {
+    pub(crate) fn release(self) {
+        self.broker.release(self.reservation);
+    }
+}
+
+impl TurnGate {
+    pub(crate) async fn claim(
+        &self,
+        attempt: SubmissionAttempt<'_>,
+        harness_id: HarnessId,
+        managed: bool,
+        warm_account: Option<ProbeAccount>,
+        usage: Option<TokenUsage>,
+    ) -> Result<Option<TurnPermit>, EngineError> {
+        if harness_id == HarnessId::Mock {
+            return Ok(None);
+        }
+        if self.store.quota_attempt_state(attempt.attempt_id)? == Some(mast_sync::QuotaAttemptState::Claimed) {
+            return Err(EngineError::QuotaAlreadyClaimed);
+        }
+        let Some(provider) = provider_of(harness_id) else {
+            let receipt = serde_json::json!({"harness": harness_id, "verdict": "authority_unavailable"});
+            self.store.save_quota_hold(&mast_sync::QuotaAttemptRecord {
+                attempt_id: attempt.attempt_id,
+                operation_id: attempt.operation_id,
+                chat_id: attempt.chat_id,
+                receipt: &receipt.to_string(),
+            })?;
+            return Err(EngineError::QuotaHeld);
+        };
+        let broker = self.service.broker(&self.accounts, usage, &self.store_root).map_err(EngineError::Other)?;
+        self.service.poll_for_dispatch(&broker).await?;
+        let account = if managed {
+            None
+        } else {
+            self.service.default_account(&self.accounts, provider).await
+                .filter(|account| warm_account.is_none_or(|original| *account == original))
+        };
+        match claim_submission(&broker, &self.store, &attempt, provider, account, LAUNCH_COST)? {
+            SubmissionQuota::Proceed { reservation } => {
+                let account = account.expect("broker reserves only for a verified account");
+                Ok(Some(TurnPermit { broker, reservation, account }))
+            }
+            SubmissionQuota::Hold(_) => Err(EngineError::QuotaHeld),
+            SubmissionQuota::AlreadyClaimed => Err(EngineError::QuotaAlreadyClaimed),
+        }
     }
 }
 
@@ -501,23 +605,18 @@ pub(crate) fn wire_launch_quota(
     launch: &crate::work_outline_launch::WorkItemLaunchService,
     accounts: &AgentAccounts,
     sessions: &crate::sessions::SessionsEngine,
+    doc_host: &crate::doc_host::DocHost,
     workspace: &crate::workspace_host::WorkspaceHost,
 ) {
-    let (watch_sessions, watch_workspace) = (sessions.clone(), workspace.clone());
-    service.set_activity(Arc::new(move || {
-        let Ok(chats) = watch_workspace.read_chats() else {
-            return false;
-        };
-        let parents: std::collections::HashSet<&str> = chats
-            .iter()
-            .filter(|c| !c.archived)
-            .filter_map(|c| c.parent_chat_id.as_deref())
-            .collect();
-        chats.iter().filter(|c| !c.archived).any(|c| {
-            (c.parent_chat_id.is_some() || parents.contains(c.id.as_str()))
-                && watch_sessions.turn_in_flight(&c.id)
-        })
-    }));
+    let store = doc_host.quota_store();
+    service.set_activity(sessions.quota_activity(store.clone()));
+    let _ = service.0.wake_held.set(doc_host.quota_waker());
+    sessions.set_turn_quota(TurnGate {
+        service: service.clone(),
+        accounts: accounts.clone(),
+        store_root: workspace.store_root().to_path_buf(),
+        store,
+    });
     launch.set_quota_gate(Arc::new(LaunchGate {
         service: service.clone(),
         accounts: accounts.clone(),
@@ -532,6 +631,7 @@ pub(crate) fn wire_launch_quota(
 pub(crate) struct LaunchReservation(Box<dyn FnOnce() + Send + Sync>);
 
 impl LaunchReservation {
+    #[cfg(test)]
     pub(crate) fn new(release: impl FnOnce() + Send + Sync + 'static) -> Self {
         Self(Box::new(release))
     }
@@ -544,12 +644,13 @@ impl LaunchReservation {
 /// What a worker launch may do, per the broker.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum LaunchQuota {
-    /// Launch as asked. The broker holds a reservation for it.
+    /// Keep the requested launch route. Submission still requires admission.
     Proceed,
     /// BalancedFailover: the asked-for provider is over its hard cap; launch
     /// on this one, which has the most headroom.
     Reroute(HarnessId),
     /// Do not launch; the message says why and when to retry.
+    #[cfg(test)]
     Refuse(String),
 }
 
@@ -561,6 +662,7 @@ fn provider_of(id: HarnessId) -> Option<Provider> {
     Provider::ALL.into_iter().find(|p| harness(*p) == id)
 }
 
+#[cfg(test)]
 fn pct(fraction: f32) -> String {
     format!("{:.0}%", fraction * 100.0)
 }
@@ -581,6 +683,7 @@ fn launch_decision(
 }
 
 /// [`LaunchQuota`] with the id of the reservation the decision took, if any.
+#[cfg(test)]
 fn launch_decision_reserved(
     broker: &QuotaBroker,
     pinned: Provider,
@@ -1053,3 +1156,6 @@ mod tests {
         assert_eq!(usage.total_since(Provider::Codex, later), Some(0));
     }
 }
+
+#[cfg(test)]
+mod entry_point_tests;
