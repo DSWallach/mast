@@ -727,6 +727,7 @@ pub struct UiSettings {
     /// Keep pinned sessions visible in the Overview sidebar when every
     /// ancestor row is collapsed.
     pub pinned_always_visible: bool,
+    pub show_scheduled_tasks_in_overview: bool,
     pub sidebar_show_project_icon: bool,
     pub sidebar_show_harness: bool,
     pub sidebar_show_branch: bool,
@@ -986,6 +987,7 @@ impl Default for UiSettings {
             team_tab_visibility: TeamTabVisibility::Auto,
             compact_single_chat: true,
             pinned_always_visible: false,
+            show_scheduled_tasks_in_overview: true,
             sidebar_show_project_icon: true,
             sidebar_show_harness: true,
             sidebar_show_branch: true,

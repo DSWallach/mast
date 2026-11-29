@@ -27,6 +27,8 @@ Choose an **Output** mode.
 The **Scheduled** section, under the outline in the Overview sidebar, lists each task's latest run in either
 mode. Drag a row to reorder the tasks; the order syncs across your devices.
 Scheduled runs stay out of Pinned and custom sections.
+To hide the section, turn off **Show Scheduled Tasks in Overview** in Settings →
+Appearance. The Scheduled tasks page and run history remain available.
 
 Right-click a Scheduled row and choose **Pin** to pin its task. The pin belongs
 to the task, so it stays on the task's newest run, and it syncs across your
