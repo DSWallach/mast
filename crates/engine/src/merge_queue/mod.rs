@@ -933,6 +933,17 @@ impl MergeQueue {
         let Some(mut request) = self.inner.store.lane_head(repo, target_ref)? else {
             return Ok(StepOutcome::Idle);
         };
+        let intent = tested_pin_intent_path(&self.inner.root, &request.id);
+        if intent.try_exists().map_err(pin_intent_error)? {
+            let pin_lock = lock_pin_intents(&self.inner.root)?;
+            // Opening the same queue can settle the intent while we wait.
+            if intent.try_exists().map_err(pin_intent_error)?
+                && let Err(error) =
+                    settle_pin_intent(&self.inner.store, &request.id, &intent, &pin_lock)
+            {
+                return self.wait(&mut request, format!("tested pin recovery blocked: {error}"));
+            }
+        }
         match request.state {
             LandState::Queued => self.prepare(&mut changes, &mut request),
             LandState::Building => self.check_build(&mut changes, &mut request),
@@ -1585,12 +1596,16 @@ struct TestedPinIntent {
     tested_sha: String,
 }
 
+fn tested_pin_intent_path(root: &Path, id: &str) -> PathBuf {
+    root.join(format!("{PIN_INTENT_PREFIX}{id}"))
+}
+
 /// Publish the recovery intent before writing any Git ref.
 fn record_pin_intent(
     root: &Path,
     request: &LandRequest,
 ) -> Result<PathBuf, MergeQueueError> {
-    let path = root.join(format!("{PIN_INTENT_PREFIX}{}", request.id));
+    let path = tested_pin_intent_path(root, &request.id);
     let intent = TestedPinIntent {
         repo: request.repo.clone(),
         tested_sha: request.tested_sha.clone(),

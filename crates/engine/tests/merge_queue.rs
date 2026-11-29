@@ -1833,6 +1833,69 @@ async fn restart_restores_a_missing_accepted_pin_without_overwriting_a_different
     assert_eq!(queue.get(&accepted.id).unwrap(), accepted);
 }
 
+#[tokio::test]
+async fn restart_waits_for_an_unavailable_tested_commit_before_advancing() {
+    let f = Fixture::new(&[]);
+    let sha = f.branch("worker", &[("worker.txt", "worker\n")]);
+    let resolver = FakeResolver {
+        repo: f.repo.clone(),
+        base: f.base.clone(),
+        with_plan: true,
+    };
+    let (workspace, event) = completion_event(&f, "worker", &sha);
+    let accepted = land_for_completion(&workspace, &f.queue, &resolver, &event)
+        .unwrap()
+        .unwrap();
+    let queue_dir = f.root.join("queue");
+    let reference = format!("refs/mast/merge-queue/{}/tested", accepted.id);
+    let intent = queue_dir.join(format!("tested-pin-intent-{}", accepted.id));
+    std::fs::write(
+        &intent,
+        json!({"repo": accepted.repo, "tested_sha": sha}).to_string(),
+    )
+    .unwrap();
+    git(&f.repo, &["branch", "-D", "worker"]);
+    git(&f.repo, &["update-ref", "-d", &reference, &sha]);
+    // Hide only the fixture commit so recovery can be retried deterministically.
+    let loose = Path::new(&accepted.repo)
+        .join("objects")
+        .join(&sha[..2])
+        .join(&sha[2..]);
+    let hidden = f.root.join("unavailable-commit");
+    std::fs::rename(&loose, &hidden).unwrap();
+    drop(f.queue);
+
+    let queue = MergeQueue::open(&queue_dir, f.builds.clone()).unwrap();
+    let sink = Arc::new(RecordingSink::default());
+    queue.set_terminal_sink(sink.clone());
+    let outcomes = queue.tick();
+    let [StepOutcome::Waiting { request_id, reason }] = outcomes.as_slice() else {
+        panic!("the request must wait for its tested commit: {outcomes:?}");
+    };
+    assert_eq!(request_id, &accepted.id);
+    assert!(reason.contains("tested pin recovery blocked"), "{reason}");
+    assert!(reason.contains(&sha), "{reason}");
+    let waiting = queue.get(&accepted.id).unwrap();
+    assert_eq!(waiting.state, LandState::Queued);
+    assert_eq!(waiting.reason.as_deref(), Some(reason.as_str()));
+    assert!(waiting.candidate_sha.is_none());
+    assert!(f.builds.list(&ListFilter::default()).unwrap().is_empty());
+    assert!(sink.all().is_empty());
+    assert!(intent.exists());
+    assert!(git(&f.repo, &["for-each-ref", &reference]).is_empty());
+
+    std::fs::rename(&hidden, &loose).unwrap();
+    assert_eq!(
+        queue.step(&accepted.repo, &accepted.target_ref).unwrap(),
+        StepOutcome::Advanced {
+            request_id: accepted.id,
+            state: LandState::Building,
+        }
+    );
+    assert_eq!(git(&f.repo, &["rev-parse", &reference]), sha);
+    assert!(!intent.exists());
+}
+
 #[test]
 fn pin_recovery_retries_git_cleanup_and_leaves_moved_refs_alone() {
     let f = Fixture::new(&[]);
