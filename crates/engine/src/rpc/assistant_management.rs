@@ -45,7 +45,7 @@ impl EngineRpc {
         if catalog.get(&method).is_none() {
             let methods = catalog
                 .as_object()
-                .expect("management catalog")
+                .ok_or_else(|| RpcError::Failed("Management catalog is unavailable".into()))?
                 .keys()
                 .map(String::as_str)
                 .collect::<Vec<_>>()

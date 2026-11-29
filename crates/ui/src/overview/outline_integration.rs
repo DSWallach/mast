@@ -140,17 +140,18 @@ impl Overview {
         };
         let spaces = self.required_action_spaces(cx);
         let open = open_request_count(&spaces) + pending_instruction_proposals(&spaces).count();
+        let label = if open > 0 {
+            format!("Required actions ({open})")
+        } else {
+            "Required actions".to_string()
+        };
         out.push(
             pill(
                 "outline-required-actions",
-                if open > 0 {
-                    format!("Required actions ({open})")
-                } else {
-                    "Required actions".to_string()
-                },
+                label.clone(),
                 self.required_actions_panel.is_some(),
             )
-            .debug_selector(|| "outline-required-actions".into())
+            .debug_selector(|| format!("outline-required-actions-{label}"))
             .hint(
                 "Requests waiting on you",
                 HintKey::Command(WorkOutlineCommand::OpenRequiredActions),

@@ -2338,11 +2338,14 @@ impl RequiredActionsList {
         } else {
             required_actions::proposal_target_item(proposal)
         };
+        let item_id = item_id.filter(|id| !id.is_empty());
         let item = item_id.and_then(|id| space.snapshot.item(id));
-        let target = item.map_or_else(
-            || format!("{} · Space instructions", space.label),
-            |item| format!("{} · {}", space.label, item.title),
-        );
+        let scope_label = match (item_id, item) {
+            (_, Some(item)) => item.title.as_str(),
+            (Some(_), None) => "Unknown item",
+            (None, None) => "Space instructions",
+        };
+        let target = format!("{} · {scope_label}", space.label);
         let action = match proposal.action {
             ProposalAction::Add => "Add instruction",
             ProposalAction::Edit => "Edit instruction",
@@ -2360,7 +2363,14 @@ impl RequiredActionsList {
         let review = format!("required-actions-proposal-review-{}", proposal.id);
         crate::components::outline_approval_card(selector, theme)
             .child(div().text_color(theme.text).child(action))
-            .child(div().text_color(theme.text_muted).child(target))
+            .child(
+                div()
+                    .debug_selector(|| {
+                        format!("required-actions-proposal-target-{}-{target}", proposal.id)
+                    })
+                    .text_color(theme.text_muted)
+                    .child(target),
+            )
             .children(preview.map(|line| {
                 div()
                     .truncate()

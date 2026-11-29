@@ -418,13 +418,25 @@ fn needs_you_shows_pending_instruction_proposals_and_opens_review(cx: &mut gpui:
     snapshot.user_action_requests.clear();
     let (overview, _, vcx) = m4_overview(cx, dir.path(), snapshot.clone(), proposal_reply);
 
-    click(vcx, "outline-required-actions".into());
+    let space_label =
+        overview.read_with(vcx, |o, cx| o.required_action_spaces(cx)[0].label.clone());
+    click(vcx, "outline-required-actions-Required actions (2)".into());
     for proposal_id in [m4::P_ROOT, m4::P_UI] {
         assert!(row_bounds(vcx, format!("required-actions-proposal-{proposal_id}")).is_some());
     }
     assert!(vcx.debug_bounds("required-actions-empty").is_none());
-    assert!(vcx.debug_bounds("required-actions-count").is_some());
+    assert!(vcx.debug_bounds("required-actions-count-2").is_some());
     assert!(row_bounds(vcx, format!("required-actions-proposal-{}", m4::P_API)).is_none());
+    assert!(
+        row_bounds(
+            vcx,
+            format!(
+                "required-actions-proposal-target-{}-{space_label} · UI",
+                m4::P_UI
+            ),
+        )
+        .is_some()
+    );
 
     click(
         vcx,
@@ -439,6 +451,18 @@ fn needs_you_shows_pending_instruction_proposals_and_opens_review(cx: &mut gpui:
         assert!(d.proposals_open);
     });
     assert!(row_bounds(vcx, format!("work-item-proposal-{}", m4::P_ROOT)).is_some());
+
+    open_global(&overview, vcx);
+    click(
+        vcx,
+        format!("required-actions-proposal-review-{}", m4::P_UI),
+    );
+    let details = overview.read_with(vcx, |o, _| o.work_item_details.clone().unwrap());
+    details.read_with(vcx, |d, _| {
+        assert_eq!(d.item_id, UI);
+        assert!(d.proposals_open);
+    });
+    assert!(row_bounds(vcx, format!("work-item-proposal-{}", m4::P_UI)).is_some());
 
     // The next outline snapshot contains both reviewed outcomes.
     for proposal in &mut snapshot.instruction_proposals {
@@ -456,7 +480,53 @@ fn needs_you_shows_pending_instruction_proposals_and_opens_review(cx: &mut gpui:
         assert!(row_bounds(vcx, format!("required-actions-proposal-{proposal_id}")).is_none());
     }
     assert!(vcx.debug_bounds("required-actions-empty").is_some());
-    assert!(vcx.debug_bounds("required-actions-count").is_none());
+    assert!(vcx.debug_bounds("required-actions-count-2").is_none());
+    assert!(
+        vcx.debug_bounds("outline-required-actions-Required actions")
+            .is_some()
+    );
+    assert!(
+        vcx.debug_bounds("outline-required-actions-Required actions (2)")
+            .is_none()
+    );
+}
+
+#[gpui::test]
+fn needs_you_routes_template_and_missing_instruction_proposals(cx: &mut gpui::TestAppContext) {
+    use crate::work_outline::details_panel::SPACE_ROOT_ITEM_ID;
+    use mast_proto::work_outline_user_actions::ProposalTargetScope;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut snapshot = m4::snapshot("s1");
+    snapshot.user_action_requests.clear();
+    let mut template = m4::proposal("template", "s1", Some(UI), CHAT_UI, "Template rule");
+    template.target.scope = ProposalTargetScope::ChildTemplate;
+    template.target.container_work_item_id = Some(LAUNCH.into());
+    let missing = m4::proposal("missing", "s1", Some("gone"), CHAT_UI, "Missing item rule");
+    snapshot.instruction_proposals = vec![template, missing];
+    let (overview, _, vcx) = m4_overview(cx, dir.path(), snapshot, proposal_reply);
+    let space_label =
+        overview.read_with(vcx, |o, cx| o.required_action_spaces(cx)[0].label.clone());
+
+    for (proposal, label, expected_item) in [
+        ("template", "Launch v2", LAUNCH),
+        ("missing", "Unknown item", SPACE_ROOT_ITEM_ID),
+    ] {
+        open_global(&overview, vcx);
+        assert!(
+            row_bounds(
+                vcx,
+                format!("required-actions-proposal-target-{proposal}-{space_label} · {label}"),
+            )
+            .is_some()
+        );
+        click(vcx, format!("required-actions-proposal-review-{proposal}"));
+        let details = overview.read_with(vcx, |o, _| o.work_item_details.clone().unwrap());
+        details.read_with(vcx, |d, _| {
+            assert_eq!(d.item_id, expected_item);
+            assert!(d.proposals_open);
+        });
+    }
 }
 
 fn proposals_snapshot() -> WorkOutlineSnapshot {
