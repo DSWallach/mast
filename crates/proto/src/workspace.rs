@@ -346,7 +346,8 @@ mod tests {
                     "message-queue-id-replay-v1",
                     "respond-scoped-live-input-v1",
                     "lead-tier-v1",
-                    "manager-adopt-v1"
+                    "manager-adopt-v1",
+                    "directive-ledger-v1"
                 ],
             })
         );
