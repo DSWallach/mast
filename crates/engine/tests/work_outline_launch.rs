@@ -8509,11 +8509,21 @@ async fn a_live_process_that_ignores_the_interrupt_keeps_the_successor_held_unti
     // Committed, and the process is still writing: the successor is held, the predecessor refused.
     let committed_at = log_len(&log);
     wait_for(|| log_len(&log) > committed_at + 12, "the process to keep writing after the commit").await;
-    assert!(rig.core.sessions.turn_in_flight(&source));
-    assert!(!live_group_members(pgid).is_empty(), "the writer is still running");
-    assert!(first_action.lock().unwrap().is_none(), "no command of the successor has executed");
-    assert_eq!(mock_turns_with(&rig.mock, "Continue stubborn"), 0, "the successor is held while the process lives");
-    assert_eq!(rig.core.workspace.hand_off_awaiting_stop(&successor).as_deref(), Some(source.as_str()));
+    // Held for longer than any timeout an earlier design had (8 s): at every look the writer is
+    // running and still writing, no command of the successor has executed, and the predecessor is refused.
+    let committed = std::time::Instant::now();
+    let mut last_len = log_len(&log);
+    while committed.elapsed() < Duration::from_secs(9) {
+        assert!(rig.core.sessions.turn_in_flight(&source));
+        assert!(!live_group_members(pgid).is_empty(), "the writer is still running");
+        assert!(first_action.lock().unwrap().is_none(), "no command of the successor has executed");
+        assert_eq!(mock_turns_with(&rig.mock, "Continue stubborn"), 0, "the successor is held while the process lives");
+        assert_eq!(rig.core.workspace.hand_off_awaiting_stop(&successor).as_deref(), Some(source.as_str()));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let len = log_len(&log);
+        assert!(len > last_len, "the writer stopped writing before it was fenced");
+        last_len = len;
+    }
     let refused = call_tool(&rig, lease.token(), "work_outline_read_current", json!({})).await.unwrap_err();
     assert!(refused.contains("handed off"), "{refused}");
     // Fence it: SIGKILL to the group the fixture leads. Sending the signal proves nothing by

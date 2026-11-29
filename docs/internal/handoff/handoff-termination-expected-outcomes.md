@@ -356,6 +356,13 @@ engine's loop does not add a second kill: it has no handle on the group, and a
 run that does not settle even after SIGKILL is a harness bug that the engine can
 only keep retrying and report (the one notice after five attempts).
 
+Only `ClaudeHarness` escalates at interrupt time (protocol interrupt, then
+SIGTERM, then SIGKILL, each to the group). The other harnesses (Codex, ACP,
+OpenCode, Cursor) run `shutdown_child` only when their run loop exits, so for
+them the fence depends on that loop ending after the cancel; a loop that does
+not end keeps the successor held, with the notice, until the user stops the
+process or restarts Mast.
+
 What the two tests below prove is not that a kill signal was sent but that the
 writer is gone before the successor acts: a test hook (`command_execute`, fired
 when a command is about to execute, so the successor's first turn starts right
@@ -365,8 +372,9 @@ reaping, does not count) and reads the length of the file the fixture appends
 to. The test asserts the live group is empty at that moment, that the group is
 still empty afterwards, and that the file's length is unchanged 400 ms after the
 successor acted (so nothing wrote after the fence). The long-grace test also
-asserts the writer is running, and no successor command has executed, before the
-group is fenced.
+asserts, at every look over 9 seconds (longer than the 8 second release an
+earlier design had), that the writer is running and still writing, no successor
+command has executed and the successor is held, before the group is fenced.
 
 Tests for this: `a_process_that_ignores_the_interrupt_is_killed_with_its_group_before_the_successor_starts`
 (real process group, short graces: the successor starts once, after the group
