@@ -358,79 +358,181 @@ fn role_default_model_setter_stores_empty_as_null_and_is_user_only() {
     assert_eq!(models(&doc), (Some("claude-sonnet-5-5".into()), None));
 }
 
-#[test]
-fn reviewer_default_model_is_its_own_field_and_leaves_the_other_roles_alone() {
-    use mast_proto::work_outline::{DefaultModelRole, SetRoleDefaultModelParams};
-    let set = |doc: &mut RegistryDoc, role, model: Option<&str>, key: &str| {
-        apply(doc, WorkOutlineMutation::SetRoleDefaultModel(SetRoleDefaultModelParams {
-            space_id: SPACE.into(), role, model: model.map(str::to_owned), operation_id: key.into(),
-        }))
+fn role_default(
+    doc: &mut RegistryDoc,
+    kind: WorkOutlineActorKind,
+    item: Option<&str>,
+    role: mast_proto::LaunchRole,
+    patch: impl FnOnce(&mut mast_proto::work_outline::SetRoleModelDefaultParams),
+    op: &str,
+) -> Result<WorkOutlineMutateReply, WorkOutlineError> {
+    let mut params = mast_proto::work_outline::SetRoleModelDefaultParams {
+        space_id: SPACE.into(),
+        work_item_id: item.map(str::to_owned),
+        role,
+        model: None,
+        effort: None,
+        context_window: None,
+        dismissed: FieldPatch::Unchanged,
+        operation_id: op.into(),
     };
-    let models = |doc: &RegistryDoc| {
-        let s = snap(doc).space_settings;
-        (s.manager_default_model, s.worker_default_model, s.reviewer_default_model)
-    };
-    let mut doc = doc();
-    assert_eq!(models(&doc), (None, None, None), "a Space with no setting has none");
-    let before = doc.batches_written();
-    set(&mut doc, DefaultModelRole::Reviewer, None, "noop").unwrap();
-    assert_eq!(doc.batches_written(), before, "clearing an unset reviewer writes nothing");
-    set(&mut doc, DefaultModelRole::Worker, Some("claude-haiku-5-5"), "w").unwrap();
-    set(&mut doc, DefaultModelRole::Reviewer, Some(" claude-opus-5-5 "), "r").unwrap();
-    assert_eq!(models(&doc), (None, Some("claude-haiku-5-5".into()), Some("claude-opus-5-5".into())));
-    set(&mut doc, DefaultModelRole::Worker, None, "w-clear").unwrap();
-    assert_eq!(models(&doc), (None, None, Some("claude-opus-5-5".into())), "the worker write never touches the reviewer");
-    // A retried operation applies once, even after a later change.
-    set(&mut doc, DefaultModelRole::Reviewer, Some("claude-sonnet-5-5"), "r2").unwrap();
-    set(&mut doc, DefaultModelRole::Reviewer, Some("claude-opus-5-5"), "r").unwrap();
-    assert_eq!(models(&doc).2.as_deref(), Some("claude-sonnet-5-5"));
-    set(&mut doc, DefaultModelRole::Reviewer, Some("  "), "r-clear").unwrap();
-    assert_eq!(models(&doc).2, None);
-    assert_eq!(
-        set(&mut doc, DefaultModelRole::Reviewer, Some("bad\nid"), "bad").unwrap_err().code,
-        WorkOutlineErrorCode::Invalid
-    );
-    for kind in [WorkOutlineActorKind::Agent, WorkOutlineActorKind::System] {
-        let refused = apply_as(&mut doc, kind, WorkOutlineMutation::SetRoleDefaultModel(SetRoleDefaultModelParams {
-            space_id: SPACE.into(), role: DefaultModelRole::Reviewer, model: Some("claude-opus-5-5".into()),
-            operation_id: format!("agent-{kind:?}"),
-        }));
-        assert_eq!(refused.unwrap_err().code, WorkOutlineErrorCode::Unauthorized, "{kind:?}");
-    }
-    assert_eq!(models(&doc).2, None);
+    patch(&mut params);
+    apply_as(doc, kind, WorkOutlineMutation::SetRoleModelDefault(params))
+}
+
+fn claude(name: &str) -> mast_proto::FieldSetting<mast_proto::StandingRoleModel> {
+    mast_proto::FieldSetting::Value(mast_proto::StandingRoleModel {
+        harness: "claude-code".into(),
+        model: Some(name.into()),
+    })
 }
 
 #[test]
-fn an_items_launch_effort_is_user_only_clears_and_survives_other_edits() {
-    use mast_proto::ReasoningLevel;
+fn a_role_model_default_is_user_only_and_validated() {
+    use mast_proto::{FieldSetting, LaunchRole, StandingRoleModel};
     let mut doc = doc();
-    let item = plain_item(&mut doc, "item-effort", "Task", None);
-    let effort = |doc: &RegistryDoc| snap(doc).item(&item).unwrap().launch_effort;
-    let change = |doc: &mut RegistryDoc, kind, patch: mast_proto::work_outline::FieldPatch<ReasoningLevel>, op: &str| {
-        apply_as(doc, kind, WorkOutlineMutation::UpdateWorkItem(UpdateWorkItemParams {
+    let user = WorkOutlineActorKind::User;
+    for kind in [WorkOutlineActorKind::Agent, WorkOutlineActorKind::System] {
+        let refused = role_default(&mut doc, kind, None, LaunchRole::Reviewer, |p| p.model = Some(claude("m")), "denied");
+        assert_eq!(refused.unwrap_err().code, WorkOutlineErrorCode::Unauthorized, "{kind:?}");
+    }
+    assert!(snap(&doc).space_settings.role_model_defaults.is_empty());
+    let invalid = |doc: &mut RegistryDoc, role, patch: Box<dyn FnOnce(&mut mast_proto::work_outline::SetRoleModelDefaultParams)>| {
+        role_default(doc, user, None, role, patch, "bad").unwrap_err().code
+    };
+    assert_eq!(invalid(&mut doc, LaunchRole::Unknown, Box::new(|_| {})), WorkOutlineErrorCode::Invalid);
+    assert_eq!(
+        invalid(&mut doc, LaunchRole::Worker, Box::new(|p| p.context_window = Some(FieldSetting::Value(0)))),
+        WorkOutlineErrorCode::Invalid
+    );
+    let typo = StandingRoleModel { harness: "claude_code".into(), model: None };
+    assert_eq!(
+        invalid(&mut doc, LaunchRole::Worker, Box::new(move |p| p.model = Some(FieldSetting::Value(typo)))),
+        WorkOutlineErrorCode::Invalid,
+        "unknown harness"
+    );
+    assert!(snap(&doc).space_settings.role_model_defaults.is_empty(), "a refused write changes nothing");
+}
+
+#[test]
+fn space_role_defaults_mirror_the_legacy_fields_both_ways() {
+    use mast_proto::work_outline::{DefaultModelRole, SetRoleDefaultModelParams, SetWorkerContextWindowParams};
+    use mast_proto::{FieldSetting, LaunchRole, ReasoningLevel};
+    let mut doc = doc();
+    let user = WorkOutlineActorKind::User;
+    let settings = |doc: &RegistryDoc| snap(doc).space_settings;
+
+    // A new-style write of a Claude model lands in the legacy field, not twice.
+    role_default(&mut doc, user, None, LaunchRole::Worker, |p| p.model = Some(claude("claude-haiku-5-5")), "w1").unwrap();
+    assert_eq!(settings(&doc).worker_default_model.as_deref(), Some("claude-haiku-5-5"));
+    assert!(settings(&doc).role_model_defaults.get(LaunchRole::Worker).is_none_or(|s| s.model.is_inherit()));
+    // A legacy write is read back by the new store.
+    apply(&mut doc, WorkOutlineMutation::SetRoleDefaultModel(SetRoleDefaultModelParams {
+        space_id: SPACE.into(), role: DefaultModelRole::Manager, model: Some("claude-sonnet-5-5".into()),
+        operation_id: "legacy-m".into(),
+    })).unwrap();
+    assert_eq!(settings(&doc).manager_default_model.as_deref(), Some("claude-sonnet-5-5"));
+    // Auto takes the legacy cell back to unset; a later legacy write takes it back.
+    role_default(&mut doc, user, None, LaunchRole::Worker, |p| p.model = Some(FieldSetting::Auto), "w-auto").unwrap();
+    assert_eq!(settings(&doc).worker_default_model, None);
+    assert_eq!(settings(&doc).role_model_defaults.get(LaunchRole::Worker).unwrap().model, FieldSetting::Auto);
+    apply(&mut doc, WorkOutlineMutation::SetRoleDefaultModel(SetRoleDefaultModelParams {
+        space_id: SPACE.into(), role: DefaultModelRole::Worker, model: Some("claude-opus-5-5".into()),
+        operation_id: "legacy-w".into(),
+    })).unwrap();
+    assert_eq!(settings(&doc).worker_default_model.as_deref(), Some("claude-opus-5-5"));
+    assert!(settings(&doc).role_model_defaults.get(LaunchRole::Worker).is_none_or(|s| s.model.is_inherit()));
+    // An agent-side legacy write is still refused.
+    let refused = apply_as(&mut doc, WorkOutlineActorKind::Agent, WorkOutlineMutation::SetRoleDefaultModel(SetRoleDefaultModelParams {
+        space_id: SPACE.into(), role: DefaultModelRole::Worker, model: Some("x".into()), operation_id: "agent".into(),
+    }));
+    assert_eq!(refused.unwrap_err().code, WorkOutlineErrorCode::Unauthorized);
+
+    // The worker window: a listed size lives in the legacy field, any other in the new one.
+    role_default(&mut doc, user, None, LaunchRole::Worker, |p| p.context_window = Some(FieldSetting::Value(128_000)), "win-1").unwrap();
+    assert_eq!(settings(&doc).worker_context_window, Some(128_000));
+    role_default(&mut doc, user, None, LaunchRole::Worker, |p| p.context_window = Some(FieldSetting::Value(333_000)), "win-2").unwrap();
+    assert_eq!(
+        settings(&doc).role_model_defaults.get(LaunchRole::Worker).unwrap().context_window,
+        FieldSetting::Value(333_000)
+    );
+    apply(&mut doc, WorkOutlineMutation::SetWorkerContextWindow(SetWorkerContextWindowParams {
+        space_id: SPACE.into(), tokens: Some(64_000), operation_id: "legacy-win".into(),
+    })).unwrap();
+    assert_eq!(settings(&doc).worker_context_window, Some(64_000));
+    assert!(settings(&doc).role_model_defaults.get(LaunchRole::Worker).is_none_or(|s| s.context_window.is_inherit()));
+
+    // Effort and dismissal keep to their own role.
+    role_default(&mut doc, user, None, LaunchRole::Reviewer, |p| p.effort = Some(FieldSetting::Value(ReasoningLevel::High)), "eff").unwrap();
+    let after = settings(&doc);
+    assert_eq!(after.role_model_defaults.get(LaunchRole::Reviewer).unwrap().effort, FieldSetting::Value(ReasoningLevel::High));
+    assert!(after.role_model_defaults.get(LaunchRole::Worker).is_none_or(|s| s.effort.is_inherit()));
+}
+
+#[test]
+fn a_role_default_operation_applies_once_even_after_a_later_change() {
+    use mast_proto::LaunchRole;
+    let mut doc = doc();
+    let user = WorkOutlineActorKind::User;
+    let model = |doc: &RegistryDoc| snap(doc).space_settings.manager_default_model;
+    role_default(&mut doc, user, None, LaunchRole::Manager, |p| p.model = Some(claude("a")), "op-1").unwrap();
+    role_default(&mut doc, user, None, LaunchRole::Manager, |p| p.model = Some(claude("b")), "op-2").unwrap();
+    let before = doc.batches_written();
+    role_default(&mut doc, user, None, LaunchRole::Manager, |p| p.model = Some(claude("a")), "op-1").unwrap();
+    assert_eq!(model(&doc).as_deref(), Some("b"), "the replay changes nothing");
+    assert_eq!(doc.batches_written(), before);
+}
+
+#[test]
+fn item_and_project_role_defaults_are_stored_per_role_and_a_project_worker_model_is_the_managers() {
+    use mast_proto::{FieldSetting, LaunchRole, ReasoningLevel, StandingRoleKind};
+    let mut doc = doc();
+    let user = WorkOutlineActorKind::User;
+    let item = plain_item(&mut doc, "item-rd", "Project", None);
+    apply(&mut doc, WorkOutlineMutation::UpdateWorkItem(UpdateWorkItemParams {
+        work_item_id: item.clone(),
+        changes: WorkItemChanges { is_project: Some(true), ..Default::default() },
+        operation_id: "mark".into(),
+    })).unwrap();
+    let view = |doc: &RegistryDoc| snap(doc).item(&item).unwrap().model_defaults.clone();
+    role_default(&mut doc, user, Some(&item), LaunchRole::Reviewer, |p| p.effort = Some(FieldSetting::Value(ReasoningLevel::High)), "i1").unwrap();
+    role_default(&mut doc, user, Some(&item), LaunchRole::Worker, |p| p.model = Some(claude("claude-haiku-5-5")), "i2").unwrap();
+    let manager_model = |doc: &RegistryDoc| {
+        snap(doc).standing_role(StandingRoleKind::Manager, &item).and_then(|r| r.worker_model.clone())
+    };
+    assert_eq!(manager_model(&doc).and_then(|m| m.model).as_deref(), Some("claude-haiku-5-5"));
+    assert_eq!(view(&doc).get(LaunchRole::Reviewer).unwrap().effort, FieldSetting::Value(ReasoningLevel::High));
+    assert!(view(&doc).get(LaunchRole::Worker).is_none_or(|s| s.model.is_inherit()), "stored once, in the Manager's field");
+    // Inherit clears it; Auto is the new store's alone.
+    role_default(&mut doc, user, Some(&item), LaunchRole::Worker, |p| p.model = Some(FieldSetting::Inherit), "i3").unwrap();
+    assert_eq!(manager_model(&doc), None);
+    role_default(&mut doc, user, Some(&item), LaunchRole::Worker, |p| p.model = Some(FieldSetting::Auto), "i4").unwrap();
+    assert_eq!(view(&doc).get(LaunchRole::Worker).unwrap().model, FieldSetting::Auto);
+    // A write to another role leaves the reviewer's effort alone, and the
+    // item is not changed by a refused agent write.
+    let refused = role_default(&mut doc, WorkOutlineActorKind::Agent, Some(&item), LaunchRole::Reviewer, |p| p.effort = Some(FieldSetting::Inherit), "i5");
+    assert_eq!(refused.unwrap_err().code, WorkOutlineErrorCode::Unauthorized);
+    assert_eq!(view(&doc).get(LaunchRole::Reviewer).unwrap().effort, FieldSetting::Value(ReasoningLevel::High));
+    // An unknown item is refused.
+    let missing = role_default(&mut doc, user, Some("nope"), LaunchRole::Worker, |p| p.model = Some(claude("m")), "i6");
+    assert_eq!(missing.unwrap_err().code, WorkOutlineErrorCode::NotFound);
+
+    // The legacy direction: an agent's Manager worker-model write is refused
+    // and leaves `auto`; a user's takes the cell back so its value resolves.
+    let legacy = |doc: &mut RegistryDoc, kind, op: &str| {
+        apply_as(doc, kind, WorkOutlineMutation::SetManagerWorkerModel(mast_proto::work_outline::SetManagerWorkerModelParams {
             work_item_id: item.clone(),
-            changes: WorkItemChanges { launch_effort: patch, ..Default::default() },
+            worker_model: Some(mast_proto::StandingRoleModel { harness: "claude-code".into(), model: Some("claude-opus-5-5".into()) }),
             operation_id: op.into(),
         }))
     };
-    use mast_proto::work_outline::FieldPatch;
-    let user = WorkOutlineActorKind::User;
-    assert_eq!(effort(&doc), None, "an item that never chose has none");
-    for kind in [WorkOutlineActorKind::Agent, WorkOutlineActorKind::System] {
-        let refused = change(&mut doc, kind, FieldPatch::Set(ReasoningLevel::High), &format!("denied-{kind:?}"));
-        assert_eq!(refused.unwrap_err().code, WorkOutlineErrorCode::Unauthorized, "{kind:?}");
-    }
-    assert_eq!(effort(&doc), None);
-    change(&mut doc, user, FieldPatch::Set(ReasoningLevel::High), "set").unwrap();
-    assert_eq!(effort(&doc), Some(ReasoningLevel::High));
-    apply(&mut doc, WorkOutlineMutation::UpdateWorkItem(UpdateWorkItemParams {
-        work_item_id: item.clone(),
-        changes: WorkItemChanges { title: Some("Renamed".into()), ..Default::default() },
-        operation_id: "rename".into(),
-    })).unwrap();
-    assert_eq!(effort(&doc), Some(ReasoningLevel::High), "another edit leaves it");
-    change(&mut doc, user, FieldPatch::Clear, "clear").unwrap();
-    assert_eq!(effort(&doc), None);
+    assert_eq!(legacy(&mut doc, WorkOutlineActorKind::Agent, "agent-wm").unwrap_err().code, WorkOutlineErrorCode::Unauthorized);
+    assert_eq!(view(&doc).get(LaunchRole::Worker).unwrap().model, FieldSetting::Auto);
+    legacy(&mut doc, user, "user-wm").unwrap();
+    assert!(view(&doc).get(LaunchRole::Worker).is_none_or(|s| s.model.is_inherit()));
+    let resolved = mast_proto::resolve(&snap(&doc), &item, LaunchRole::Worker, &mast_proto::ExplicitChoice::default());
+    assert_eq!(resolved.model.value.and_then(|m| m.model).as_deref(), Some("claude-opus-5-5"));
+    assert_eq!(resolved.model.source, mast_proto::FieldSource::Project { id: item.clone() });
 }
 
 #[test]

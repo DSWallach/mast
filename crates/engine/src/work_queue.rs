@@ -741,6 +741,7 @@ impl WorkQueueDispatcher {
             boot_id: self.boot_id.clone(),
             start_path,
             launch: None,
+            reviewer: None,
             state: DispatchState::Claimed,
             updated_at: now_ms(),
         }
@@ -1050,6 +1051,7 @@ mod tests {
             boot_id: boot.into(),
             start_path,
             launch: None,
+            reviewer: None,
             state: DispatchState::Claimed,
             updated_at: 0,
         }

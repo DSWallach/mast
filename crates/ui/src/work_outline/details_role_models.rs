@@ -49,7 +49,6 @@ fn role_key(role: DefaultModelRole) -> &'static str {
     match role {
         DefaultModelRole::Manager => "manager",
         DefaultModelRole::Worker => "worker",
-        DefaultModelRole::Reviewer => "reviewer",
     }
 }
 
@@ -57,7 +56,6 @@ fn role_title(role: DefaultModelRole) -> &'static str {
     match role {
         DefaultModelRole::Manager => "Manager default model",
         DefaultModelRole::Worker => "Worker default model",
-        DefaultModelRole::Reviewer => "Reviewer default model",
     }
 }
 
@@ -65,7 +63,7 @@ fn role_title(role: DefaultModelRole) -> &'static str {
 pub(super) fn built_in_model(role: DefaultModelRole) -> &'static str {
     match role {
         DefaultModelRole::Manager => DEFAULT_CLAUDE_MODEL,
-        DefaultModelRole::Worker | DefaultModelRole::Reviewer => DEFAULT_WORKER_CLAUDE_MODEL,
+        DefaultModelRole::Worker => DEFAULT_WORKER_CLAUDE_MODEL,
     }
 }
 
@@ -73,7 +71,6 @@ fn stored_model(settings: &WorkOutlineSpaceSettings, role: DefaultModelRole) -> 
     match role {
         DefaultModelRole::Manager => settings.manager_default_model.as_deref(),
         DefaultModelRole::Worker => settings.worker_default_model.as_deref(),
-        DefaultModelRole::Reviewer => settings.reviewer_default_model.as_deref(),
     }
 }
 

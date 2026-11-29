@@ -112,50 +112,10 @@ pub struct CreateChatForWorkItemParams {
     /// The role this launch plays, for the Space's per-role model default and
     /// for statistics. Absent keeps the role the engine infers from the
     /// launch (a Manager from `standing_role`, a worker from `parent_chat_id`).
-    /// A value this build does not know reads as absent. An older host ignores
-    /// the field and infers the role as before.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "lenient_launch_role"
-    )]
-    pub launch_role: Option<LaunchRole>,
-}
-
-/// The role a launched chat plays. Snake case on the wire, shared with the
-/// model statistics ledger.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum LaunchRole {
-    Worker,
-    Reviewer,
-    Verifier,
-    Lead,
-    Manager,
-    Coordinator,
-    Assistant,
-}
-
-impl LaunchRole {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Worker => "worker",
-            Self::Reviewer => "reviewer",
-            Self::Verifier => "verifier",
-            Self::Lead => "lead",
-            Self::Manager => "manager",
-            Self::Coordinator => "coordinator",
-            Self::Assistant => "assistant",
-        }
-    }
-}
-
-fn lenient_launch_role<'de, D>(deserializer: D) -> Result<Option<LaunchRole>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
-    Ok(value.and_then(|value| serde_json::from_value(value).ok()))
+    /// A value this build does not know reads as `Unknown`. An older host
+    /// ignores the field and infers the role as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_role: Option<crate::LaunchRole>,
 }
 
 /// Prefix of the `standingRoleSuccessor` a role's first-start Chat carries
@@ -304,7 +264,7 @@ pub struct ContinueChatForWorkItemReply {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{HarnessId, SandboxLevel};
+    use crate::{HarnessId, LaunchRole, SandboxLevel};
     use serde_json::json;
 
     #[test]
@@ -472,7 +432,11 @@ mod tests {
             assert_eq!(parsed.launch_role, Some(role));
             assert_eq!(serde_json::to_value(&parsed).unwrap()["launchRole"], name);
         }
-        assert_eq!(launch(json!({ "launchRole": "build_runner" })).launch_role, None, "an unknown role reads as absent");
+        assert_eq!(
+            launch(json!({ "launchRole": "build_runner" })).launch_role,
+            Some(LaunchRole::Unknown),
+            "an unknown role reads as Unknown, not as absent"
+        );
         assert_eq!(launch(json!({ "launchRole": null })).launch_role, None);
     }
 }

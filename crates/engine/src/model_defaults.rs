@@ -1,0 +1,444 @@
+//! The model, reasoning effort and context window a launch starts with, from
+//! the per-role defaults on the item tree and the Space (see
+//! `mast_proto::model_defaults` for the precedence). One function serves every
+//! launch path that has a work-item snapshot; a launch with nothing configured
+//! comes out exactly as it did before role defaults existed.
+
+use mast_proto::work_outline::WorkOutlineSnapshot;
+use mast_proto::{
+    ChatConfig, CreateChatForWorkItemParams, ExplicitChoice, FieldSource, HarnessId, LaunchRole, ReasoningLevel, SandboxLevel,
+    StandingRoleModel, resolve_layers,
+};
+
+const CONTEXT_WINDOW_OPTION: &str = "contextWindow";
+
+/// The role a launch plays: a standing role's own, a role the caller named, or
+/// a worker for any other child of a chat. A launch with no parent chat and no
+/// role is a user start, which has no defaults.
+pub(crate) fn launch_role(p: &CreateChatForWorkItemParams) -> Option<LaunchRole> {
+    if let Some(kind) = p.standing_role {
+        return Some(LaunchRole::of_standing_role(kind));
+    }
+    match p.launch_role {
+        Some(LaunchRole::Unknown) | None => p.parent_chat_id.is_some().then_some(LaunchRole::Worker),
+        Some(role) => Some(role),
+    }
+}
+
+/// The layers of `role` for `item_id`, nearest first. A reviewer with no
+/// default of its own follows the worker's Space default.
+pub(crate) fn role_layers(
+    snapshot: &WorkOutlineSnapshot,
+    item_id: &str,
+    role: LaunchRole,
+) -> Vec<mast_proto::ModelLayer> {
+    let mut layers = mast_proto::layers_for(snapshot, item_id, role);
+    if role == LaunchRole::Reviewer
+        && let Some(worker_space) = mast_proto::layers_for(snapshot, item_id, LaunchRole::Worker).pop()
+    {
+        layers.push(worker_space);
+    }
+    layers
+}
+
+/// The model a configured Reviewer default resolves to for `item_id`, as a
+/// harness and model. `None` when nothing is configured: the launch then picks
+/// its own harness, exactly as before role defaults. The one reviewer-config
+/// seam review dispatch and the spec audit share.
+pub(crate) fn reviewer_default(
+    snapshot: &WorkOutlineSnapshot,
+    item_id: &str,
+) -> Option<(HarnessId, Option<String>)> {
+    let resolved = resolve_layers(&role_layers(snapshot, item_id, LaunchRole::Reviewer), &ExplicitChoice::default());
+    let model = resolved.model.value?;
+    harness_of(&model).map(|harness| (harness, model.model))
+}
+
+/// What a harness supports: its reasoning levels, or `None` when it is not
+/// registered on this host.
+pub(crate) type HarnessLevels<'a> = &'a dyn Fn(HarnessId) -> Option<Vec<ReasoningLevel>>;
+
+/// The largest supported level at or below `wanted`, else `None`.
+fn lowered(wanted: ReasoningLevel, supported: &[ReasoningLevel]) -> Option<ReasoningLevel> {
+    supported.iter().copied().filter(|level| *level <= wanted).max()
+}
+
+fn harness_name(harness: HarnessId) -> String {
+    serde_json::to_value(harness)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_else(|| format!("{harness:?}"))
+}
+
+fn harness_of(model: &StandingRoleModel) -> Option<HarnessId> {
+    serde_json::from_value(serde_json::Value::String(model.harness.clone())).ok()
+}
+
+/// `p` with its config filled from the launch's role defaults, and the notes
+/// that say what the host changed to fit the harness.
+///
+/// A retry (`stored` is the config the first attempt stored, same harness)
+/// reuses that config and resolves nothing, so the chat row and its first turn
+/// never differ after a default changes in between. A hand-off successor
+/// (`successor`) keeps its frozen intent: only its empty model is filled. With
+/// no `snapshot` (an automatic hand-off, which froze its model into its
+/// durable intent) no role default applies.
+pub(crate) fn with_role_defaults(
+    p: &CreateChatForWorkItemParams,
+    default_harness: HarnessId,
+    chat_id: &str,
+    snapshot: Option<&WorkOutlineSnapshot>,
+    stored: Option<&ChatConfig>,
+    successor: bool,
+    levels_of: HarnessLevels<'_>,
+) -> (CreateChatForWorkItemParams, Vec<String>) {
+    let mut p = p.clone();
+    let mut notes = Vec::new();
+    let mut config = p.config.take().unwrap_or_else(|| ChatConfig {
+        approval_rules: false,
+        harness: default_harness,
+        model: None,
+        reasoning: None,
+        model_options: Default::default(),
+        sandbox: SandboxLevel::WorkspaceWrite,
+        auto_approve: false,
+    });
+    let model_requested = config.model.as_deref().is_some_and(|m| !m.trim().is_empty());
+    let stored = stored.filter(|stored| stored.harness == config.harness);
+    let role = launch_role(&p);
+
+    if let Some(stored) = stored {
+        if !model_requested {
+            config.model = stored.model.clone().filter(|m| !m.trim().is_empty());
+        }
+        if config.reasoning.is_none() {
+            config.reasoning = stored.reasoning;
+        }
+        if !config.model_options.contains_key(CONTEXT_WINDOW_OPTION)
+            && let Some(window) = stored.model_options.get(CONTEXT_WINDOW_OPTION)
+        {
+            config.model_options.insert(CONTEXT_WINDOW_OPTION.into(), window.clone());
+        }
+    } else if let (Some(role), Some(snapshot)) = (role, snapshot) {
+        let layers = role_layers(snapshot, &p.work_item_id, role);
+        let explicit = ExplicitChoice {
+            model: model_requested.then(|| StandingRoleModel {
+                harness: harness_name(config.harness),
+                model: config.model.clone(),
+            }),
+            effort: config.reasoning,
+            context_window: config
+                .model_options
+                .get(CONTEXT_WINDOW_OPTION)
+                .and_then(|v| v.as_str().and_then(|s| s.parse().ok()).or_else(|| v.as_u64())),
+            experiment_pin: None,
+        };
+        let resolved = resolve_layers(&layers, &explicit);
+        if !successor {
+            if config.reasoning.is_none()
+                && let Some(wanted) = resolved.effort.value
+            {
+                match levels_of(config.harness).as_deref().and_then(|levels| lowered(wanted, levels)) {
+                    Some(level) => {
+                        if level != wanted {
+                            notes.push(format!(
+                                "The {} default effort {wanted:?} is not offered on {}; started at {level:?}.",
+                                role.as_str(),
+                                harness_name(config.harness)
+                            ));
+                        }
+                        config.reasoning = Some(level);
+                    }
+                    None => notes.push(format!(
+                        "The {} default effort {wanted:?} is not offered on {}; started without one.",
+                        role.as_str(),
+                        harness_name(config.harness)
+                    )),
+                }
+            }
+            if !config.model_options.contains_key(CONTEXT_WINDOW_OPTION)
+                && let Some(tokens) = resolved.context_window.value
+            {
+                if config.harness == HarnessId::Codex {
+                    config.model_options.insert(CONTEXT_WINDOW_OPTION.into(), tokens.to_string().into());
+                } else if resolved.context_window.source != FieldSource::Space {
+                    notes.push(format!(
+                        "The {} default context window applies to Codex only; ignored on {}.",
+                        role.as_str(),
+                        harness_name(config.harness)
+                    ));
+                }
+            }
+        }
+        if !model_requested
+            && let Some(model) = resolved.model.value
+        {
+            match harness_of(&model) {
+                Some(harness) if harness == config.harness => {
+                    config.model = model.model.clone().filter(|m| !m.trim().is_empty());
+                }
+                Some(harness) if levels_of(harness).is_some() => notes.push(format!(
+                    "The {} default model is for {}; this launch runs on {}, so it was not applied.",
+                    role.as_str(),
+                    harness_name(harness),
+                    harness_name(config.harness)
+                )),
+                _ => notes.push(format!(
+                    "The {} default model names harness {:?}, which this host does not offer.",
+                    role.as_str(),
+                    model.harness
+                )),
+            }
+        }
+    }
+
+    // A worker or reviewer with no model of any kind starts on the built-in
+    // worker model; every other launch takes the harness default.
+    let worker_like = matches!(role, Some(LaunchRole::Worker | LaunchRole::Reviewer))
+        && (role == Some(LaunchRole::Reviewer) || p.parent_chat_id.is_some());
+    let built_in = snapshot.is_some() && worker_like;
+    if config.fill_role_default_model(built_in.then_some(mast_proto::DEFAULT_WORKER_CLAUDE_MODEL)) {
+        tracing::debug!(chat = %chat_id, "work item launch had no model; filled in the role default");
+    }
+    p.config = Some(config);
+    (p, notes)
+}
+
+#[cfg(test)]
+mod tests {
+    use mast_proto::work_outline::WorkOutlineSpaceSettings;
+    use mast_proto::{FieldSetting, RoleModelSetting, StandingRoleKind};
+    use ReasoningLevel::{High, Low, Medium};
+
+    use super::*;
+
+    fn params(config: Option<ChatConfig>) -> CreateChatForWorkItemParams {
+        CreateChatForWorkItemParams {
+            work_item_id: "item".into(),
+            initial_prompt: mast_proto::WorkItemPrompt { text: "go".into(), attachments: Vec::new() },
+            config,
+            execution_override: None,
+            worktree_choice: None,
+            operation_id: "op".into(),
+            parent_chat_id: None,
+            target_device_id: None,
+            account_id: None,
+            standing_role: None,
+            launch_role: None,
+        }
+    }
+
+    fn config(harness: HarnessId) -> ChatConfig {
+        ChatConfig {
+            approval_rules: false,
+            harness,
+            model: None,
+            reasoning: None,
+            model_options: Default::default(),
+            sandbox: SandboxLevel::WorkspaceWrite,
+            auto_approve: false,
+        }
+    }
+
+    fn worker(harness: HarnessId) -> CreateChatForWorkItemParams {
+        let mut p = params(Some(config(harness)));
+        p.parent_chat_id = Some("manager".into());
+        p
+    }
+
+    fn snapshot(settings: WorkOutlineSpaceSettings) -> WorkOutlineSnapshot {
+        WorkOutlineSnapshot { space_settings: settings, ..Default::default() }
+    }
+
+    fn levels(harness: HarnessId) -> Option<Vec<ReasoningLevel>> {
+        match harness {
+            HarnessId::Codex => Some(vec![Low, Medium, High]),
+            HarnessId::ClaudeCode => Some(vec![Low, Medium, High, ReasoningLevel::XHigh]),
+            _ => None,
+        }
+    }
+
+    fn run(
+        p: &CreateChatForWorkItemParams,
+        settings: Option<WorkOutlineSpaceSettings>,
+    ) -> (ChatConfig, Vec<String>) {
+        let snapshot = settings.map(snapshot);
+        let (p, notes) = with_role_defaults(p, HarnessId::ClaudeCode, "chat", snapshot.as_ref(), None, false, &levels);
+        (p.config.unwrap(), notes)
+    }
+
+    fn role_setting(role: LaunchRole, setting: RoleModelSetting) -> WorkOutlineSpaceSettings {
+        let mut settings = WorkOutlineSpaceSettings::default();
+        settings.role_model_defaults.set(role, setting);
+        settings
+    }
+
+    fn model(name: &str) -> FieldSetting<StandingRoleModel> {
+        FieldSetting::Value(StandingRoleModel { harness: "claude-code".into(), model: Some(name.into()) })
+    }
+
+    #[test]
+    fn nothing_configured_leaves_every_launch_as_it_was() {
+        let settings = WorkOutlineSpaceSettings::default();
+        let (c, notes) = run(&worker(HarnessId::ClaudeCode), Some(settings.clone()));
+        assert_eq!(c.model.as_deref(), Some(mast_proto::DEFAULT_WORKER_CLAUDE_MODEL));
+        assert!(c.reasoning.is_none() && notes.is_empty());
+        let mut manager = worker(HarnessId::ClaudeCode);
+        manager.standing_role = Some(StandingRoleKind::Manager);
+        manager.parent_chat_id = None;
+        assert_eq!(run(&manager, Some(settings.clone())).0.model.as_deref(), Some("claude-opus-5-5"));
+        let mut user = worker(HarnessId::ClaudeCode);
+        user.parent_chat_id = None;
+        assert_eq!(run(&user, Some(settings.clone())).0.model.as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(run(&worker(HarnessId::Codex), Some(settings)).0.model, None, "role defaults never reach other harnesses");
+        let (absent, _) = run(&params(None), None);
+        assert_eq!(absent.harness, HarnessId::ClaudeCode);
+        assert_eq!(absent.model.as_deref(), Some("claude-opus-5-5"));
+    }
+
+    #[test]
+    fn a_launch_role_comes_from_the_standing_role_the_named_role_or_a_parent() {
+        let mut p = params(None);
+        assert_eq!(launch_role(&p), None);
+        p.parent_chat_id = Some("m".into());
+        assert_eq!(launch_role(&p), Some(LaunchRole::Worker));
+        p.launch_role = Some(LaunchRole::Unknown);
+        assert_eq!(launch_role(&p), Some(LaunchRole::Worker), "an unknown role falls back to worker");
+        p.launch_role = Some(LaunchRole::Reviewer);
+        assert_eq!(launch_role(&p), Some(LaunchRole::Reviewer));
+        p.standing_role = Some(StandingRoleKind::Lead);
+        assert_eq!(launch_role(&p), Some(LaunchRole::Lead));
+    }
+
+    #[test]
+    fn configured_defaults_apply_and_an_explicit_model_wins() {
+        let settings = WorkOutlineSpaceSettings {
+            worker_default_model: Some("claude-haiku-5-5".into()),
+            manager_default_model: Some("claude-sonnet-5-5".into()),
+            ..Default::default()
+        };
+        assert_eq!(run(&worker(HarnessId::ClaudeCode), Some(settings.clone())).0.model.as_deref(), Some("claude-haiku-5-5"));
+        let mut manager = worker(HarnessId::ClaudeCode);
+        manager.standing_role = Some(StandingRoleKind::Manager);
+        assert_eq!(run(&manager, Some(settings.clone())).0.model.as_deref(), Some("claude-sonnet-5-5"));
+        let mut explicit = worker(HarnessId::ClaudeCode);
+        explicit.config.as_mut().unwrap().model = Some("claude-opus-5-5".into());
+        assert_eq!(run(&explicit, Some(settings)).0.model.as_deref(), Some("claude-opus-5-5"));
+    }
+
+    #[test]
+    fn a_reviewer_takes_its_own_default_else_the_workers_else_the_built_in() {
+        let mut reviewer = worker(HarnessId::ClaudeCode);
+        reviewer.launch_role = Some(LaunchRole::Reviewer);
+        let none = WorkOutlineSpaceSettings::default();
+        assert_eq!(run(&reviewer, Some(none.clone())).0.model.as_deref(), Some(mast_proto::DEFAULT_WORKER_CLAUDE_MODEL));
+        let worker_only = WorkOutlineSpaceSettings { worker_default_model: Some("w".into()), ..none };
+        assert_eq!(run(&reviewer, Some(worker_only.clone())).0.model.as_deref(), Some("w"));
+        let mut both = worker_only;
+        both.role_model_defaults.set(
+            LaunchRole::Reviewer,
+            RoleModelSetting { model: model("r"), ..Default::default() },
+        );
+        assert_eq!(run(&reviewer, Some(both.clone())).0.model.as_deref(), Some("r"));
+        assert_eq!(run(&worker(HarnessId::ClaudeCode), Some(both)).0.model.as_deref(), Some("w"), "never reaches a worker");
+        assert_eq!(run(&reviewer, None).0.model, None, "no snapshot, no defaults");
+    }
+
+    #[test]
+    fn an_unsupported_effort_is_lowered_and_noted_and_an_unlisted_one_dropped() {
+        let settings = role_setting(
+            LaunchRole::Worker,
+            RoleModelSetting { effort: FieldSetting::Value(ReasoningLevel::Ultra), ..Default::default() },
+        );
+        let (c, notes) = run(&worker(HarnessId::Codex), Some(settings.clone()));
+        assert_eq!(c.reasoning, Some(High));
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("Ultra") && notes[0].contains("High"), "{notes:?}");
+        let (supported, notes) = run(&worker(HarnessId::ClaudeCode), Some(role_setting(
+            LaunchRole::Worker,
+            RoleModelSetting { effort: FieldSetting::Value(Medium), ..Default::default() },
+        )));
+        assert_eq!(supported.reasoning, Some(Medium));
+        assert!(notes.is_empty());
+        let (c, notes) = run(&worker(HarnessId::Mock), Some(settings));
+        assert_eq!(c.reasoning, None);
+        assert_eq!(notes.len(), 1);
+        let mut explicit = worker(HarnessId::Codex);
+        explicit.config.as_mut().unwrap().reasoning = Some(Low);
+        let (c, _) = run(&explicit, Some(role_setting(
+            LaunchRole::Worker,
+            RoleModelSetting { effort: FieldSetting::Value(High), ..Default::default() },
+        )));
+        assert_eq!(c.reasoning, Some(Low), "an explicit effort wins");
+    }
+
+    #[test]
+    fn a_context_window_reaches_codex_only() {
+        let settings = WorkOutlineSpaceSettings { worker_context_window: Some(128_000), ..Default::default() };
+        let (codex, _) = run(&worker(HarnessId::Codex), Some(settings.clone()));
+        assert_eq!(codex.model_options["contextWindow"], "128000");
+        let (claude, notes) = run(&worker(HarnessId::ClaudeCode), Some(settings));
+        assert!(claude.model_options.is_empty() && notes.is_empty(), "the Space window is a Codex setting");
+        let item_level = role_setting(
+            LaunchRole::Worker,
+            RoleModelSetting { context_window: FieldSetting::Value(64_000), ..Default::default() },
+        );
+        let (claude, _) = run(&worker(HarnessId::ClaudeCode), Some(item_level.clone()));
+        assert!(claude.model_options.is_empty());
+        let mut named = worker(HarnessId::Codex);
+        named.config.as_mut().unwrap().model_options.insert("contextWindow".into(), "500000".into());
+        assert_eq!(run(&named, Some(item_level)).0.model_options["contextWindow"], "500000");
+    }
+
+    #[test]
+    fn a_default_for_another_harness_is_noted_and_not_applied() {
+        let settings = role_setting(
+            LaunchRole::Worker,
+            RoleModelSetting {
+                model: FieldSetting::Value(StandingRoleModel { harness: "codex".into(), model: Some("gpt-x".into()) }),
+                ..Default::default()
+            },
+        );
+        let (c, notes) = run(&worker(HarnessId::ClaudeCode), Some(settings));
+        assert_eq!(c.model.as_deref(), Some(mast_proto::DEFAULT_WORKER_CLAUDE_MODEL));
+        assert_eq!(notes.len(), 1);
+    }
+
+    #[test]
+    fn a_retry_reuses_the_stored_config_and_resolves_nothing() {
+        let mut stored = config(HarnessId::Codex);
+        stored.model = Some("gpt-first".into());
+        stored.reasoning = Some(High);
+        stored.model_options.insert("contextWindow".into(), "128000".into());
+        let settings = snapshot(WorkOutlineSpaceSettings {
+            worker_context_window: Some(64_000),
+            ..role_setting(
+                LaunchRole::Worker,
+                RoleModelSetting { effort: FieldSetting::Value(Low), ..Default::default() },
+            )
+        });
+        let (p, notes) = with_role_defaults(
+            &worker(HarnessId::Codex), HarnessId::Codex, "chat", Some(&settings), Some(&stored), false, &levels,
+        );
+        let c = p.config.unwrap();
+        assert_eq!((c.model.as_deref(), c.reasoning), (Some("gpt-first"), Some(High)));
+        assert_eq!(c.model_options["contextWindow"], "128000");
+        assert!(notes.is_empty());
+        // A config stored for another harness is not reused.
+        let (p, _) = with_role_defaults(
+            &worker(HarnessId::ClaudeCode), HarnessId::ClaudeCode, "chat", Some(&settings), Some(&stored), false, &levels,
+        );
+        assert_eq!(p.config.unwrap().reasoning, Some(Low));
+    }
+
+    #[test]
+    fn a_hand_off_successor_only_fills_its_model() {
+        let settings = role_setting(
+            LaunchRole::Worker,
+            RoleModelSetting { effort: FieldSetting::Value(High), ..Default::default() },
+        );
+        let snapshot = snapshot(settings);
+        let (p, _) = with_role_defaults(&worker(HarnessId::Codex), HarnessId::Codex, "c", Some(&snapshot), None, true, &levels);
+        assert_eq!(p.config.unwrap().reasoning, None);
+    }
+}

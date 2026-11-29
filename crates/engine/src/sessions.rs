@@ -991,6 +991,17 @@ impl SessionsEngine {
         self.inner.registry.installed_for(harness)
     }
 
+    /// The reasoning levels a registered harness offers, or `None` when this
+    /// host does not list it. Catalog lookup only — never spawns.
+    pub(crate) fn reasoning_levels_of(&self, harness: HarnessId) -> Option<Vec<mast_proto::ReasoningLevel>> {
+        self.inner
+            .registry
+            .descriptors()
+            .into_iter()
+            .find(|d| d.id == harness)
+            .map(|d| d.reasoning_levels)
+    }
+
     /// Whether this harness takes a prompt *during* a turn, rather than only at
     /// the boundary between turns. The queue drain's central question: a
     /// mid-turn agent gets the message now, everything else holds it until the

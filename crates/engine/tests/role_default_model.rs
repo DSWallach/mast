@@ -1,9 +1,8 @@
-//! A Claude Code chat started for a work item without a model gets its role's
-//! default: the Space's worker default for a child chat, its Manager default
-//! for a standing-role launch, its reviewer default (else the worker's) for a
-//! launch that names the reviewer role. An explicit model wins, and a replayed
-//! launch keeps the model its first run chose. A worker also takes its work
-//! item's launch effort, and a replay keeps the effort its first run chose.
+//! Per-role model defaults reach every launch: a Claude Code chat started for
+//! a work item without a model, effort or window gets its role's default from
+//! the nearest level that sets each field (item, ancestors, project, Space). A
+//! Space with nothing configured launches exactly as before, an explicit
+//! choice wins, and a retried launch keeps the config its first attempt stored.
 
 #![allow(clippy::disallowed_methods)] // spawn sites here are tests
 
@@ -211,15 +210,25 @@ async fn create_item(rig: &Rig, name: &str) {
         .unwrap();
 }
 
-async fn set_effort(rig: &Rig, name: &str, effort: Option<&str>, key: &str) {
+/// `setRoleModelDefault` on the Space (`item` is `None`) or on a work item.
+async fn set_default(rig: &Rig, key: &str, item: Option<&str>, role: &str, fields: Value) {
+    let mut params = json!({"op":"setRoleModelDefault","spaceId":SPACE,"role":role,"operationId":key});
+    if let Some(item) = item {
+        params["workItemId"] = json!(derive_id(&format!("item-{item}"), roles::ITEM));
+    }
+    for (name, value) in fields.as_object().unwrap() {
+        params[name] = value.clone();
+    }
+    rig.client.call(methods::WORK_OUTLINE_MUTATE, params).await.unwrap();
+}
+
+async fn create_child_item(rig: &Rig, name: &str, parent: &str) {
     rig.client
         .call(
             methods::WORK_OUTLINE_MUTATE,
             json!({
-                "op":"updateWorkItem",
-                "workItemId": derive_id(&format!("item-{name}"), roles::ITEM),
-                "changes": {"launchEffort": effort},
-                "operationId": key,
+                "op":"createWorkItem","spaceId":SPACE,"title":name,"operationId":format!("item-{name}"),
+                "parentWorkItemId": derive_id(&format!("item-{parent}"), roles::ITEM),
             }),
         )
         .await
@@ -244,41 +253,59 @@ fn reviewer(item: &str, op: &str, model: Option<&str>) -> CreateChatForWorkItemP
     }
 }
 
+fn model_value(name: &str) -> Value {
+    json!({"value": {"harness": "claude-code", "model": name}})
+}
+
+#[tokio::test]
+async fn a_space_with_nothing_configured_launches_every_role_exactly_as_before() {
+    let rig = rig().await;
+    for name in ["w", "r", "human"] {
+        create_item(&rig, name).await;
+    }
+    let expected = |model: &str| mast_proto::ChatConfig {
+        approval_rules: false,
+        harness: HarnessId::ClaudeCode,
+        model: Some(model.into()),
+        reasoning: None,
+        model_options: Default::default(),
+        sandbox: SandboxLevel::WorkspaceWrite,
+        auto_approve: false,
+    };
+    assert_eq!(start(&rig, &launch_params("w", "w", Some("manager"), None)).await, expected("claude-sonnet-5-5"));
+    assert_eq!(start(&rig, &reviewer("r", "r", None)).await, expected("claude-sonnet-5-5"));
+    assert_eq!(start(&rig, &launch_params("human", "human", None, None)).await, expected("claude-opus-5-5"));
+    rig.core.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_reviewer_takes_its_own_default_else_the_workers_and_a_replay_keeps_it() {
     let rig = rig().await;
-    for name in ["r1", "r2", "r3", "r4", "w"] {
+    for name in ["r1", "r2", "r3", "r4", "r5", "w"] {
         create_item(&rig, name).await;
     }
-
-    // An existing Space with no setting: a reviewer launches as it did before,
-    // on the built-in worker default.
-    assert_eq!(start(&rig, &reviewer("r1", "r1", None)).await.model.as_deref(), Some("claude-sonnet-5-5"));
-    // With only a worker default set, the reviewer follows it.
     set_model(&rig, "set-worker", "worker", Some("claude-haiku-5-5")).await;
     assert_eq!(start(&rig, &reviewer("r2", "r2", None)).await.model.as_deref(), Some("claude-haiku-5-5"));
 
-    // Its own default beats the worker's and leaves workers alone.
-    set_model(&rig, "set-reviewer", "reviewer", Some("claude-opus-5-5")).await;
+    set_default(&rig, "set-reviewer", None, "reviewer", json!({"model": model_value("claude-opus-5-5")})).await;
     assert_eq!(start(&rig, &reviewer("r3", "r3", None)).await.model.as_deref(), Some("claude-opus-5-5"));
-    assert_eq!(launch_item(&rig, "w", "w", Some("manager"), None).await, "claude-haiku-5-5");
-    // An explicit model wins.
+    assert_eq!(launch_item(&rig, "w", "w", Some("manager"), None).await, "claude-haiku-5-5", "workers keep theirs");
     assert_eq!(
         start(&rig, &reviewer("r4", "r4", Some("claude-sonnet-5-5"))).await.model.as_deref(),
-        Some("claude-sonnet-5-5")
+        Some("claude-sonnet-5-5"),
+        "an explicit model wins"
     );
 
-    // A replay after the setting changes keeps the model the first launch stored.
-    set_model(&rig, "change-reviewer", "reviewer", Some("claude-sonnet-5-5")).await;
-    assert_eq!(start(&rig, &reviewer("r3", "r3", None)).await.model.as_deref(), Some("claude-opus-5-5"));
-    // Clearing it returns to the worker default.
-    set_model(&rig, "clear-reviewer", "reviewer", None).await;
-    create_item(&rig, "r5").await;
+    set_default(&rig, "change-reviewer", None, "reviewer", json!({"model": model_value("claude-sonnet-5-5")})).await;
+    assert_eq!(
+        start(&rig, &reviewer("r3", "r3", None)).await.model.as_deref(),
+        Some("claude-opus-5-5"),
+        "a replay keeps the model the first launch stored"
+    );
+    set_default(&rig, "clear-reviewer", None, "reviewer", json!({"model": "inherit"})).await;
     assert_eq!(start(&rig, &reviewer("r5", "r5", None)).await.model.as_deref(), Some("claude-haiku-5-5"));
 
-    // A role this build does not know reads as absent: the launch is an
-    // ordinary worker's.
-    set_model(&rig, "again", "reviewer", Some("claude-opus-5-5")).await;
+    // A role this build does not know launches as an ordinary worker.
     create_item(&rig, "future").await;
     let mut wire = serde_json::to_value(launch_params("future", "future", Some("manager"), None)).unwrap();
     wire["launchRole"] = json!("an-unknown-role");
@@ -286,36 +313,63 @@ async fn a_reviewer_takes_its_own_default_else_the_workers_and_a_replay_keeps_it
         serde_json::from_value(rig.client.call(methods::CREATE_CHAT_FOR_WORK_ITEM, wire).await.unwrap()).unwrap();
     let config = rig.core.workspace.chat(&reply.chat_id).unwrap().unwrap().config.unwrap();
     assert_eq!(config.model.as_deref(), Some("claude-haiku-5-5"));
-
     rig.core.shutdown().await;
 }
 
 #[tokio::test]
-async fn a_worker_takes_its_items_effort_and_a_retry_keeps_the_first_attempts() {
+async fn an_item_override_reaches_its_descendants_until_a_nearer_one_shadows_it() {
+    use mast_proto::ReasoningLevel::{High, Low, Max};
     let rig = rig().await;
-    for name in ["legacy", "high", "explicit", "human", "crash", "later"] {
-        create_item(&rig, name).await;
-    }
-    let reasoning = |config: &mast_proto::ChatConfig| config.reasoning;
+    create_item(&rig, "parent").await;
+    create_child_item(&rig, "child", "parent").await;
+    create_child_item(&rig, "grandchild", "child").await;
+    create_child_item(&rig, "legacy", "parent").await;
+    let effort = |config: &mast_proto::ChatConfig| config.reasoning;
 
-    // An item with no effort launches exactly as before.
-    let legacy = start(&rig, &launch_params("legacy", "legacy", Some("manager"), None)).await;
-    assert_eq!(reasoning(&legacy), None);
-
-    set_effort(&rig, "high", Some("high"), "effort-high").await;
-    let worker = start(&rig, &launch_params("high", "high", Some("manager"), None)).await;
-    assert_eq!(reasoning(&worker), Some(mast_proto::ReasoningLevel::High));
+    // The Space's default is the lowest level.
+    set_default(&rig, "space", None, "worker", json!({"effort": {"value": "low"}})).await;
+    assert_eq!(effort(&start(&rig, &launch_params("legacy", "l0", Some("manager"), None)).await), Some(Low));
+    // The parent's override reaches the grandchild through the child.
+    set_default(&rig, "parent", Some("parent"), "worker", json!({"effort": {"value": "high"}})).await;
+    assert_eq!(effort(&start(&rig, &launch_params("grandchild", "g1", Some("manager"), None)).await), Some(High));
+    // A nearer override shadows it, for that item and below, and leaves the parent's own.
+    set_default(&rig, "child", Some("child"), "worker", json!({"effort": {"value": "max"}})).await;
+    assert_eq!(effort(&start(&rig, &launch_params("grandchild", "g2", Some("manager"), None)).await), Some(Max));
+    assert_eq!(effort(&start(&rig, &launch_params("legacy", "l1", Some("manager"), None)).await), Some(High));
+    // Each field resolves on its own: the effort override leaves the model to the Space.
+    set_model(&rig, "space-model", "worker", Some("claude-haiku-5-5")).await;
+    let config = start(&rig, &launch_params("grandchild", "g3", Some("manager"), None)).await;
+    assert_eq!((effort(&config), config.model.as_deref()), (Some(Max), Some("claude-haiku-5-5")));
     // An explicit effort wins, and a chat the user starts is not a worker.
-    set_effort(&rig, "explicit", Some("high"), "effort-explicit").await;
-    let mut request = launch_params("explicit", "explicit", Some("manager"), None);
-    request.config.as_mut().unwrap().reasoning = Some(mast_proto::ReasoningLevel::Low);
-    assert_eq!(reasoning(&start(&rig, &request).await), Some(mast_proto::ReasoningLevel::Low));
-    set_effort(&rig, "human", Some("high"), "effort-human").await;
-    assert_eq!(reasoning(&start(&rig, &launch_params("human", "human", None, None)).await), None);
+    let mut explicit = launch_params("grandchild", "g4", Some("manager"), None);
+    explicit.config.as_mut().unwrap().reasoning = Some(Low);
+    assert_eq!(effort(&start(&rig, &explicit).await), Some(Low));
+    assert_eq!(effort(&start(&rig, &launch_params("grandchild", "g5", None, None)).await), None);
+    rig.core.shutdown().await;
+}
 
-    // A launch that crashed after its chat exists, retried after the item's
-    // effort changed, keeps the effort the first attempt stored.
-    set_effort(&rig, "crash", Some("medium"), "effort-crash").await;
+#[tokio::test]
+async fn an_effort_the_harness_lacks_is_lowered_and_the_launch_says_so() {
+    let rig = rig().await;
+    create_item(&rig, "w").await;
+    set_default(&rig, "ultra", None, "worker", json!({"effort": {"value": "ultra"}})).await;
+    let request = launch_params("w", "w", Some("manager"), None);
+    let reply: CreateChatForWorkItemReply = serde_json::from_value(
+        rig.client.call(methods::CREATE_CHAT_FOR_WORK_ITEM, serde_json::to_value(&request).unwrap()).await.unwrap(),
+    )
+    .unwrap();
+    let config = rig.core.workspace.chat(&reply.chat_id).unwrap().unwrap().config.unwrap();
+    assert_eq!(config.reasoning, Some(mast_proto::ReasoningLevel::Max));
+    let detail = reply.detail.expect("a launch note");
+    assert!(detail.contains("Ultra") && detail.contains("Max"), "{detail}");
+    rig.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_retry_after_a_crash_keeps_the_config_even_when_defaults_change() {
+    let rig = rig().await;
+    create_item(&rig, "crash").await;
+    set_default(&rig, "first", None, "worker", json!({"effort": {"value": "medium"}})).await;
     let request = launch_params("crash", "crash", Some("manager"), None);
     rig.core.test_inject_work_item_launch_fault(mast_engine::work_outline_launch::LaunchStep::ChatCreated);
     assert!(
@@ -324,16 +378,34 @@ async fn a_worker_takes_its_items_effort_and_a_retry_keeps_the_first_attempts() 
             .await
             .is_err()
     );
-    set_effort(&rig, "crash", Some("max"), "effort-crash-2").await;
-    assert_eq!(reasoning(&start(&rig, &request).await), Some(mast_proto::ReasoningLevel::Medium));
-    // A different operation on the same item is a new launch and takes the new value.
+    set_default(&rig, "second", None, "worker", json!({"effort": {"value": "max"}})).await;
+    assert_eq!(start(&rig, &request).await.reasoning, Some(mast_proto::ReasoningLevel::Medium));
+    // A new operation is a new launch and takes the new value.
     let fresh = launch_params("crash", "crash-again", Some("manager"), None);
-    assert_eq!(reasoning(&start(&rig, &fresh).await), Some(mast_proto::ReasoningLevel::Max));
+    assert_eq!(start(&rig, &fresh).await.reasoning, Some(mast_proto::ReasoningLevel::Max));
+    rig.core.shutdown().await;
+}
 
-    // Clearing the effort returns later launches to the harness default.
-    set_effort(&rig, "later", Some("high"), "effort-later").await;
-    set_effort(&rig, "later", None, "effort-later-clear").await;
-    assert_eq!(reasoning(&start(&rig, &launch_params("later", "later", Some("manager"), None)).await), None);
-
+#[tokio::test]
+async fn a_lost_reply_retried_under_a_new_operation_id_leaves_one_default_and_one_stored_config() {
+    let rig = rig().await;
+    create_item(&rig, "w").await;
+    let fields = json!({"effort": {"value": "high"}, "model": model_value("claude-haiku-5-5")});
+    // The reply to the first write is lost; the client retries with a new id.
+    set_default(&rig, "write-1", None, "worker", fields.clone()).await;
+    set_default(&rig, "write-2", None, "worker", fields.clone()).await;
+    // A replay of an id already applied changes nothing, even after another edit.
+    set_default(&rig, "write-3", None, "worker", json!({"effort": {"value": "low"}})).await;
+    set_default(&rig, "write-1", None, "worker", fields).await;
+    let config = start(&rig, &launch_params("w", "w", Some("manager"), None)).await;
+    assert_eq!(config.reasoning, Some(mast_proto::ReasoningLevel::Low));
+    assert_eq!(config.model.as_deref(), Some("claude-haiku-5-5"));
+    // A fresh client over the same profile reads the same settings back.
+    let snapshot = rig
+        .core
+        .workspace
+        .work_outline_inputs(SPACE);
+    let snapshot = mast_doc::materialize_work_outline(SPACE, &snapshot);
+    assert_eq!(snapshot.space_settings.worker_default_model.as_deref(), Some("claude-haiku-5-5"));
     rig.core.shutdown().await;
 }
