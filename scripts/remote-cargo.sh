@@ -23,8 +23,8 @@ will, "started" when its runner claimed it, "exit <code>" for a process result, 
 for a wrapper failure or ambiguous shell exit. The name stays used either way.
 --owner <name> (default macbook): who the job is for, recorded in /tmp/<name>.owner. The MacBook manages every
 desktop slot (a-f), so only --owner macbook is accepted; any other owner, including the retired laptop, is
-refused. At most three heavy jobs across a-f at once, with load under 24 and 12 GB available, is policy: the
-script does not classify jobs.
+refused. At most two heavy jobs across a-d and one across e+f at once, with load under 24 and 12 GB
+available, is policy: the script does not classify jobs.
 --admit: concurrent slots. Only slots a b c d e f, each in ~/Work/mast-wt-build-<slot> with CARGO_TARGET_DIR
 ~/Work/mast-target-<slot>, and CARGO_INCREMENTAL=0 except in slot a, and CARGO_BUILD_JOBS, NEXTEST_TEST_THREADS and RUST_TEST_THREADS default to 6 (a-d: 4 slots x 6 = 24 cores) when the slot env sets none. Refuses when REMOTE_CARGO_MAX_JOBS (6)
 jobs already run, when free disk after reserving 10 GiB per running job is under 15 GiB, or when
