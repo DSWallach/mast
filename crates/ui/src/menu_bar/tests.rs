@@ -705,7 +705,7 @@ fn requests_are_ordered_by_priority_then_age() {
         request("normal", NeedsGroup::ReadyToMerge, 1),
         request("later", NeedsGroup::Blocking, 3),
         request("earlier", NeedsGroup::Blocking, 2),
-    ], now());
+    ], Vec::new(), now());
     let ids: Vec<&str> = view.items.iter().filter_map(|item| match item {
         Item::Action { action: MenuAction::OpenRequest { request_id, .. }, .. } => Some(request_id.as_str()),
         _ => None,
@@ -721,7 +721,7 @@ fn requests_are_ordered_by_priority_then_age() {
 fn empty_requests_do_not_offer_dismiss_all() {
     let mut view = menu(&snapshot(&[]), None, None);
     let before = view.clone();
-    insert_requests(&mut view, Vec::new(), now());
+    insert_requests(&mut view, Vec::new(), Vec::new(), now());
     assert_eq!(view, before);
 }
 
