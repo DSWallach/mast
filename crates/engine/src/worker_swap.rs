@@ -60,7 +60,7 @@ pub(crate) fn start(
         let mut woke = true;
         loop {
             if cancel.is_cancelled() { return; }
-            for chat in crate::credit_fallback::pending_swaps() {
+            for chat in fallback.pending_swaps() {
                 fallback.finish_pending_swap(&chat).await;
             }
             if woke {

@@ -95,12 +95,18 @@ struct Rig {
     root: std::path::PathBuf,
     /// The Manager's run lease: a token is only valid while it is held.
     manager_token: AgentTokenLease,
+    quota: mast_engine::quota_probes::OfflineQuotaFixture,
 }
 
 /// A host with a Manager chat that holds the Manager role of the item `w`.
 async fn host(gated: bool) -> (Rig, tempfile::TempDir) {
     let tmp = tempfile::tempdir().unwrap();
     let root = std::fs::canonicalize(tmp.path()).unwrap();
+    let rig = boot(&root, gated, true).await;
+    (rig, tmp)
+}
+
+async fn boot(root: &std::path::Path, gated: bool, first_boot: bool) -> Rig {
     let (repo, data) = (root.join("repo"), root.join("data"));
     let runs: Runs = Arc::default();
     let gate = Arc::new(Notify::new());
@@ -108,18 +114,23 @@ async fn host(gated: bool) -> (Rig, tempfile::TempDir) {
     for id in [HarnessId::ClaudeCode, HarnessId::Codex] {
         registry.register(Arc::new(Scripted { id, runs: runs.clone(), gate: gated.then(|| gate.clone()) }));
     }
-    init_repo(&repo);
-    std::fs::create_dir_all(&data).unwrap();
-    std::fs::write(data.join("device-id"), DEVICE).unwrap();
+    if first_boot {
+        init_repo(&repo);
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("device-id"), DEVICE).unwrap();
+    }
     let core = EngineCore::assemble(&data, Arc::new(registry), HarnessId::ClaudeCode, None).unwrap();
+    let quota = core.offline_quota_fixture();
     let client = mast_rpc::memory_client(core.rpc_service());
-    client.call(methods::MUTATE, json!({"op":"createSpace","spaceId":SPACE,"deviceId":DEVICE,"path":repo})).await.unwrap();
-    // Seed the Manager without an automatic work item so its role defines its scope.
-    core.workspace.create_chat("manager", Some(SPACE), Some(&core.device_id), None, None).unwrap();
-    client.call(methods::WORK_OUTLINE_MUTATE,
-        json!({"op":"createWorkItem","spaceId":SPACE,"title":"w","operationId":MANAGED_ITEM_OP})).await.unwrap();
     let item = derive_id(MANAGED_ITEM_OP, roles::ITEM);
-    core.workspace.adopt_standing_role(StandingRoleKind::Manager, &item, "manager", &[]).unwrap();
+    if first_boot {
+        client.call(methods::MUTATE, json!({"op":"createSpace","spaceId":SPACE,"deviceId":DEVICE,"path":repo})).await.unwrap();
+        // Seed the Manager without an automatic work item so its role defines its scope.
+        core.workspace.create_chat("manager", Some(SPACE), Some(&core.device_id), None, None).unwrap();
+        client.call(methods::WORK_OUTLINE_MUTATE,
+            json!({"op":"createWorkItem","spaceId":SPACE,"title":"w","operationId":MANAGED_ITEM_OP})).await.unwrap();
+        core.workspace.adopt_standing_role(StandingRoleKind::Manager, &item, "manager", &[]).unwrap();
+    }
     let manager_token = core.sessions.agent_tokens().mint("manager", "run-manager", SPACE, &core.device_id);
     let origin = client
         .call(
@@ -130,7 +141,14 @@ async fn host(gated: bool) -> (Rig, tempfile::TempDir) {
         .expect("the Manager's run token authenticates");
     assert_eq!(origin["chatId"], "manager");
     assert_eq!(origin["managerScopeItemId"], item.as_str());
-    (Rig { core, client, runs, gate, root, manager_token }, tmp)
+    Rig { core, client, runs, gate, root: root.to_path_buf(), manager_token, quota }
+}
+
+async fn restart(rig: Rig, gated: bool) -> Rig {
+    let root = rig.root.clone();
+    rig.core.shutdown().await;
+    drop(rig);
+    boot(&root, gated, false).await
 }
 
 async fn worker(
@@ -167,6 +185,15 @@ async fn swap(rig: &Rig, arguments: Value) -> Result<Value, String> {
         .call(mast_proto::agent_tools::TOOL_CALL_METHOD, json!({"token": rig.manager_token.token(), "tool": "swap_worker", "arguments": arguments}))
         .await
         .map_err(|error| error.to_string())
+}
+
+async fn replayed_swap(rig: &Rig, args: Value) -> Value {
+    for _ in 0..300 {
+        let reply = swap(rig, args.clone()).await.unwrap();
+        if reply["replayed"] == true { return reply; }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("swap did not reach durable completion");
 }
 
 async fn until(what: &str, mut ready: impl FnMut() -> bool) {
@@ -247,6 +274,10 @@ async fn a_swap_can_choose_the_model_and_is_refused_outside_the_callers_scope() 
     assert!(swap(&rig, json!({"chat": mine, "harness": "codex", "accountId": "a:b", "idempotencyKey": "s-bad"})).await.is_err());
     assert!(swap(&rig, json!({"chat": mine, "when": "later", "idempotencyKey": "s-when"})).await.is_err());
 
+    let invalid = swap(&rig, json!({"chat": mine, "harness": "codex", "accountId": "unknown", "idempotencyKey": "s-unknown"})).await.unwrap_err();
+    assert!(invalid.contains("unknown account"), "{invalid}");
+    assert!(swap(&rig, json!({"chat": mine, "harness": "cursor", "idempotencyKey": "s-disabled"})).await.is_err());
+
     let reply = swap(&rig, json!({"chat": mine, "model": "claude-sonnet-5-5", "idempotencyKey": "s-model"})).await.unwrap();
     let successor = reply["successorChatId"].as_str().unwrap();
     let config = rig.core.workspace.chat_config(successor).unwrap();
@@ -294,28 +325,179 @@ async fn when_now_interrupts_the_running_turn_first() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_drain_moves_a_worker_at_its_turn_boundary_only_when_a_provider_has_room() {
     let (rig, _tmp) = host(false).await;
-    // Claude at its cap and Codex over its own: nowhere to go, so nothing moves.
-    mast_engine::quota_probes::set_test_reading(HarnessId::ClaudeCode, Some((0.9, 0.7)));
-    mast_engine::quota_probes::set_test_reading(HarnessId::Codex, Some((0.8, 0.7)));
-    let stuck = worker(&rig, MANAGED_ITEM_OP, "launch-stuck", Some("manager"), HarnessId::ClaudeCode).await;
-    until("the first turn", || rig.runs.lock().unwrap().len() == 1).await;
+    rig.quota.set_reading(HarnessId::ClaudeCode, 0.9, 0.7);
+    let unknown = worker(&rig, MANAGED_ITEM_OP, "launch-unknown", Some("manager"), HarnessId::ClaudeCode).await;
+    until("the worker with unknown destination headroom", || rig.runs.lock().unwrap().len() == 1).await;
     settle().await;
-    assert_eq!(children_of_manager(&rig), vec![stuck.clone()], "no provider has room");
+    assert_eq!(children_of_manager(&rig), vec![unknown.clone()]);
+    assert!(swapped_runs(&rig).is_empty(), "an unknown destination is not eligible");
+
+    // Codex over its cap: still nowhere to go.
+    rig.quota.set_reading(HarnessId::Codex, 0.8, 0.7);
+    let stuck = worker(&rig, MANAGED_ITEM_OP, "launch-stuck", Some("manager"), HarnessId::ClaudeCode).await;
+    until("the second worker's turn", || rig.runs.lock().unwrap().len() == 2).await;
+    settle().await;
+    assert_eq!(children_of_manager(&rig).len(), 2, "no provider has room");
+    assert!(swapped_runs(&rig).is_empty());
 
     // Codex has room now; the next turn boundary drains the worker.
-    mast_engine::quota_probes::set_test_reading(HarnessId::Codex, Some((0.1, 0.7)));
+    rig.quota.set_reading(HarnessId::Codex, 0.1, 0.7);
+    let retries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let attempts = retries.clone();
+    rig.core.sessions.agent_tokens().manager_status().set_test_hook(Some(Arc::new(move |event, _| {
+        event == "credit_fallback_successor" && attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0
+    })));
     let moved = worker(&rig, MANAGED_ITEM_OP, "launch-moved", Some("manager"), HarnessId::ClaudeCode).await;
-    until("the drain's successor", || children_of_manager(&rig).len() == 3).await;
+    until("the drain's successor", || children_of_manager(&rig).len() == 4).await;
     settle().await;
-    assert_eq!(children_of_manager(&rig).len(), 3, "one successor");
-    let successor = children_of_manager(&rig).into_iter().find(|id| *id != stuck && *id != moved).unwrap();
+    assert_eq!(children_of_manager(&rig).len(), 4, "one successor");
+    let successor = children_of_manager(&rig).into_iter().find(|id| *id != stuck && *id != moved && *id != unknown).unwrap();
     assert_eq!(rig.core.workspace.chat_config(&successor).unwrap().harness, HarnessId::Codex);
     let runs = swapped_runs(&rig);
     assert_eq!(runs.len(), 1);
+    assert!(retries.load(std::sync::atomic::Ordering::Relaxed) >= 2, "the idle drain recovered its first failure");
     assert!(runs[0].1.contains("hard usage cap"));
 
     // The record is shared: a manual swap of the drained chat returns the same successor.
-    let again = swap(&rig, json!({"chat": moved, "harness": "codex", "idempotencyKey": "after-drain"})).await.unwrap();
+    let again = replayed_swap(&rig, json!({"chat": moved, "harness": "codex", "idempotencyKey": "after-drain"})).await;
     assert_eq!(again["successorChatId"], successor.as_str());
     assert_eq!(again["replayed"], true);
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_acknowledged_after_turn_swap_recovers_on_a_fresh_host() {
+    let (first, _tmp) = host(true).await;
+    let chat = worker(&first, MANAGED_ITEM_OP, "launch-restart-pending", Some("manager"), HarnessId::ClaudeCode).await;
+    until("the source turn", || first.core.sessions.turn_in_flight(&chat)).await;
+    let args = json!({"chat": chat, "harness": "codex", "idempotencyKey": "restart-pending"});
+    assert_eq!(swap(&first, args.clone()).await.unwrap()["status"], "scheduled");
+    assert!(swapped_runs(&first).is_empty());
+
+    let second = restart(first, false).await;
+    until("the recovered successor", || !swapped_runs(&second).is_empty()).await;
+    until("the finished hand-off", || second.core.workspace.handed_off_to(&chat).is_some()).await;
+    settle().await;
+    assert_eq!(swapped_runs(&second).len(), 1);
+    assert_eq!(replayed_swap(&second, args).await["replayed"], true);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_swap_recovers_after_the_durable_start_before_checkpoint_or_launch() {
+    let (first, _tmp) = host(false).await;
+    std::fs::write(first.root.join("repo/unfinished.txt"), "unfinished
+").unwrap();
+    let chat = worker(&first, MANAGED_ITEM_OP, "launch-restart-started", Some("manager"), HarnessId::ClaudeCode).await;
+    until("the source turn", || first.runs.lock().unwrap().len() == 1).await;
+    settle().await;
+    let source = chat.clone();
+    let claims = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = claims.clone();
+    first.core.sessions.agent_tokens().manager_status().set_test_hook(Some(Arc::new(move |event, chat| {
+        if event != "worker_swap_started" || chat != source.as_str() { return false; }
+        seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        true
+    })));
+    let args = json!({"chat": chat, "harness": "codex", "idempotencyKey": "restart-started"});
+    assert_eq!(swap(&first, args.clone()).await.unwrap()["status"], "scheduled");
+    until("the durable start", || claims.load(std::sync::atomic::Ordering::Relaxed) > 0).await;
+    assert_eq!(children_of_manager(&first), vec![chat.clone()]);
+    assert!(mast_engine::task_checkpoint::list(&first.root.join("repo")).unwrap().is_empty());
+    let queued = first.core.doc_host.queue_message(&chat, "queued during transfer", Vec::new()).unwrap();
+    let source_doc = first.core.doc_host.open(&chat).unwrap();
+    first.core.doc_host.drain_queue(&source_doc).await;
+    assert!(source_doc.doc().read_queue().unwrap().iter().any(|row| row.id == queued));
+    assert_eq!(first.runs.lock().unwrap().len(), 1, "the source's next turn waits");
+    drop(source_doc);
+
+    let second = restart(first, false).await;
+    until("the resumed successor", || !swapped_runs(&second).is_empty()).await;
+    until("the finished hand-off", || second.core.workspace.handed_off_to(&chat).is_some()).await;
+    settle().await;
+    assert_eq!(swapped_runs(&second).len(), 1);
+    assert_eq!(mast_engine::task_checkpoint::list(&second.root.join("repo")).unwrap().len(), 1);
+    assert_eq!(replayed_swap(&second, args).await["replayed"], true);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_swap_replays_provenance_and_settlement_without_starting_another_successor() {
+    for failpoint in ["worker_swap_provenance", "worker_swap_created"] {
+        let (first, _tmp) = host(false).await;
+        let chat = worker(&first, MANAGED_ITEM_OP, "launch-restart-final", Some("manager"), HarnessId::ClaudeCode).await;
+        until("the source turn", || first.runs.lock().unwrap().len() == 1).await;
+        settle().await;
+        let source = chat.clone();
+        first.core.sessions.agent_tokens().manager_status().set_test_hook(Some(Arc::new(move |event, chat| {
+            event == failpoint && chat == source.as_str()
+        })));
+        let args = json!({"chat": chat, "harness": "codex", "idempotencyKey": "restart-final"});
+        assert_eq!(swap(&first, args.clone()).await.unwrap()["status"], "scheduled");
+        until("durable hand-off provenance", || first.core.workspace.handed_off_to(&chat).is_some()).await;
+        let successor = first.core.workspace.handed_off_to(&chat).unwrap();
+        assert_eq!(swapped_runs(&first).len(), 1);
+        assert_eq!(swap(&first, args.clone()).await.unwrap()["status"], "scheduled");
+
+        let second = restart(first, false).await;
+        until("recovered settlement notice", || {
+            second.core.doc_host.open(&chat).unwrap().doc().read_entries().unwrap().iter()
+                .flat_map(|entry| &entry.parts)
+                .any(|part| matches!(part, mast_doc::MessagePart::Text { text, .. } if text.contains(&successor) && text.contains("Continued in")))
+        }).await;
+        let reply = replayed_swap(&second, args).await;
+        assert_eq!(reply["successorChatId"], successor.as_str());
+        assert_eq!(reply["replayed"], true);
+        assert!(swapped_runs(&second).is_empty());
+        assert_eq!(children_of_manager(&second).len(), 2);
+    }
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_drain_stays_cancelled_on_a_fresh_host_and_allows_an_explicit_swap() {
+    let (first, _tmp) = host(true).await;
+    let chat = worker(&first, MANAGED_ITEM_OP, "launch-cancelled", Some("manager"), HarnessId::ClaudeCode).await;
+    until("a running source", || first.core.sessions.turn_in_flight(&chat)).await;
+    let source = chat.clone();
+    let pending = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let parked = pending.clone();
+    let allow_claim = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let allowed = allow_claim.clone();
+    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = cancelled.clone();
+    first.core.sessions.agent_tokens().manager_status().set_test_hook(Some(Arc::new(move |event, chat| {
+        if chat != source.as_str() { return false; }
+        match event {
+            "worker_swap_before_claim" => {
+                parked.store(true, std::sync::atomic::Ordering::Relaxed);
+                !allowed.load(std::sync::atomic::Ordering::Relaxed)
+            }
+            "worker_swap_cancelled" => {
+                seen.store(true, std::sync::atomic::Ordering::Relaxed);
+                true
+            }
+            _ => false,
+        }
+    })));
+    first.quota.set_reading(HarnessId::ClaudeCode, 0.9, 0.7);
+    first.quota.set_reading(HarnessId::Codex, 0.1, 0.7);
+    first.gate.notify_one();
+    until("the durable drain request", || pending.load(std::sync::atomic::Ordering::Relaxed)).await;
+    // Losing eligibility at the boundary exercises cancellation without the
+    // separate reset and admission policy.
+    first.core.workspace.set_chat_archived(&chat, true).unwrap();
+    allow_claim.store(true, std::sync::atomic::Ordering::Relaxed);
+    until("durable cancellation", || cancelled.load(std::sync::atomic::Ordering::Relaxed)).await;
+
+    let second = restart(first, false).await;
+    assert!(second.core.workspace.chat(&chat).unwrap().unwrap().archived);
+    assert!(second.core.workspace.set_chat_archived(&chat, false).unwrap());
+    settle().await;
+    assert_eq!(children_of_manager(&second), vec![chat.clone()]);
+    assert!(swapped_runs(&second).is_empty());
+    assert!(second.core.workspace.handed_off_to(&chat).is_none());
+    assert!(mast_engine::task_checkpoint::list(&second.root.join("repo")).unwrap().is_empty());
+    let args = json!({"chat": chat, "harness": "codex", "idempotencyKey": "after-cancelled-drain"});
+    let reply = swap(&second, args).await.unwrap();
+    assert_eq!(reply["status"], "swapped");
+    assert_eq!(swapped_runs(&second).len(), 1);
 }

@@ -1898,6 +1898,14 @@ impl WorkspaceHost {
         Ok(self.inner.store.processed_command_with_prefix(prefix)?)
     }
 
+    pub(crate) fn ledger_unfinished(&self, prefix: &str) -> Result<Vec<String>, EngineError> {
+        Ok(self.inner.store.unfinished_commands_with_prefix(prefix)?)
+    }
+
+    pub(crate) fn ledger_claim(&self, prefix: &str, suffix: &str) -> Result<bool, EngineError> {
+        Ok(self.inner.store.claim_processed_prefix(prefix, suffix)?)
+    }
+
     /// Claim `key` in the durable processed-command ledger now (its own
     /// SQLite write, not deferred to the next snapshot). `true` when this
     /// call inserted it. Used by the Work Outline launch workflow, whose

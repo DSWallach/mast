@@ -4616,6 +4616,8 @@ impl DocHost {
                 "queued message is blocked for editing or review".into(),
             ));
         }
+        let sessions = self.sessions().ok_or_else(|| EngineError::Other("sessions engine not wired".into()))?;
+        let _dispatch = sessions.reserve_dispatch(chat_id).await.ok_or(EngineError::WorkerSwapInProgress)?;
         let pin = handle.doc.queued_instructions(id);
         let confirmed = handle.doc.queued_context_reset_confirmed(id);
         self.note_dispatching(&handle.chat_id, id);
@@ -4705,6 +4707,7 @@ impl DocHost {
                 crate::sessions::TURN_BOUNDARY_MESSAGE.into(),
             ));
         }
+        let _dispatch = sessions.reserve_dispatch(chat_id).await.ok_or(EngineError::WorkerSwapInProgress)?;
         let confirmed = handle.doc.queued_context_reset_confirmed(id);
         self.note_dispatching(&handle.chat_id, id);
         let taken = self.take_queue_row_for_delivery(&handle, id);
@@ -4997,6 +5000,7 @@ impl DocHost {
             if !self.is_host(&handle.chat_id) {
                 return;
             }
+            let Some(_dispatch) = sessions.reserve_dispatch(&handle.chat_id).await else { return; };
             let send = QueueSend::NextTurn;
             let pin = handle.doc.queued_instructions(&head.id);
             let confirmed = handle.doc.queued_context_reset_confirmed(&head.id);
@@ -5805,6 +5809,11 @@ impl DocHost {
         if matches!(disposition, CommandDisposition::Skip) {
             return Ok("duplicate");
         }
+        let _dispatch = if matches!(disposition, CommandDisposition::Execute)
+            && Self::command_claims_dispatch(&entry.payload)
+        {
+            Some(sessions.reserve_dispatch(chat_id).await.ok_or(EngineError::WorkerSwapInProgress)?)
+        } else { None };
         // In-flight claim first (the drain's dead-command sweep must see this
         // id as alive, not crashed, while the execute below runs).
         if !lock(&self.inner.executing).insert(entry.id.clone()) {
@@ -6156,6 +6165,10 @@ impl DocHost {
         )
     }
 
+    fn command_claims_dispatch(payload: &SessionCommandPayload) -> bool {
+        Self::command_has_worker_work(payload) || matches!(payload, SessionCommandPayload::AutoMessage { .. })
+    }
+
     fn is_host(&self, chat_id: &str) -> bool {
         self.workspace().is_none_or(|ws| ws.is_host(chat_id))
     }
@@ -6366,6 +6379,12 @@ impl DocHost {
                 continue;
             }
             lock(&self.inner.revision_wait_started).remove(&entry.id);
+            let _dispatch = if matches!(disposition, CommandDisposition::Execute)
+                && Self::command_claims_dispatch(&entry.payload)
+            {
+                let Some(reservation) = sessions.reserve_dispatch(&handle.chat_id).await else { return; };
+                Some(reservation)
+            } else { None };
             // In-flight claim: guards the dead-command sweep (an id in
             // `executing` is alive, not crashed) and serializes racing
             // drains on the same entry.

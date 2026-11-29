@@ -177,6 +177,8 @@ pub enum EngineError {
     Io(#[from] std::io::Error),
     #[error("{0}")]
     Other(String),
+    #[error("a worker swap is starting a successor")]
+    WorkerSwapInProgress,
     /// A typed Work Outline instruction-delivery refusal. Its display is the
     /// wire form (`instruction-delivery/{json}`), so RPC failures carry the
     /// typed outcome; command resolutions use `message` and store the
@@ -1283,6 +1285,11 @@ impl EngineCore {
         }
         self.doc_host.disconnect_edge();
         self.workspace.disconnect_edge();
+    }
+
+    #[doc(hidden)]
+    pub fn offline_quota_fixture(&self) -> quota_probes::OfflineQuotaFixture {
+        quota_probes::OfflineQuotaFixture::new(&self.workspace.store_root())
     }
 
     /// Graceful teardown: settle live runs (streaming entries stamped `aborted`),

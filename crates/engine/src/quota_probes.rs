@@ -182,11 +182,15 @@ struct LiveProbe {
     /// The runtime of the latest caller; see [`Inner::runtime`].
     runtime: Arc<Mutex<Option<tokio::runtime::Handle>>>,
     estimator: Arc<Estimator>,
+    offline: Arc<OnceLock<OfflineReadings>>,
 }
 
 impl UsageProbe for LiveProbe {
     /// Blocks; the service calls `poll_due` on a blocking thread.
     fn probe(&self, provider: Provider) -> Result<ProbeReading, ProbeError> {
+        if self.offline.get().is_some() {
+            return Err(ProbeError::Unavailable("offline quota fixture".into()));
+        }
         let runtime = lock(&self.runtime).clone().ok_or_else(|| ProbeError::Unavailable("no runtime".into()))?;
         let windows = runtime.block_on(self.accounts.quota_probe(harness(provider)))?;
         let reading = ProbeReading {
@@ -259,6 +263,7 @@ struct Inner {
     /// Without it (bare surfaces) the broker stays active and reads poll.
     activity: OnceLock<Activity>,
     last_dispatch: Mutex<Option<Instant>>,
+    offline: Arc<OnceLock<OfflineReadings>>,
 }
 
 /// An engine builds one RPC surface per transport (in-app, relay, peers), so
@@ -321,6 +326,7 @@ impl QuotaService {
             accounts: accounts.clone(),
             runtime: self.0.runtime.clone(),
             estimator: estimator.clone(),
+            offline: self.0.offline.clone(),
         };
         let broker = QuotaBroker::new(
             config,
@@ -500,19 +506,23 @@ pub(crate) fn wire_launch_quota(
     }));
 }
 
-/// Readings an integration test sets in place of the broker's.
-static TEST_READINGS: LazyLock<Mutex<HashMap<HarnessId, (Option<f64>, f64)>>> = LazyLock::new(Mutex::default);
+type OfflineReadings = Mutex<HashMap<HarnessId, (f64, f64)>>;
 
-/// Make `harness` read as `used` of its quota against `hard_cap`, whatever
-/// the broker holds; `None` clears it. For integration tests, which run one
-/// to a process.
+/// Device-local quota fixture for integration tests. It suppresses live
+/// probes, and unsupplied readings stay unknown.
 #[doc(hidden)]
-pub fn set_test_reading(harness: HarnessId, reading: Option<(f64, f64)>) {
-    let mut readings = lock(&TEST_READINGS);
-    match reading {
-        Some((used, cap)) => readings.insert(harness, (Some(used), cap)),
-        None => readings.remove(&harness),
-    };
+pub struct OfflineQuotaFixture(QuotaService);
+
+impl OfflineQuotaFixture {
+    pub(crate) fn new(store_root: &Path) -> Self {
+        let service = QuotaService::shared(store_root);
+        let _ = service.0.offline.set(Mutex::default());
+        Self(service)
+    }
+
+    pub fn set_reading(&self, harness: HarnessId, used: f64, cap: f64) {
+        lock(self.0.0.offline.get().expect("offline quota fixture installed")).insert(harness, (used, cap));
+    }
 }
 
 /// What credit fallback and the hard-cap drain read of the broker. It never
@@ -530,8 +540,8 @@ impl QuotaView {
     /// The provider `harness` runs on, its used share (reservations included)
     /// and its hard cap, as fractions of the account's quota.
     fn reading(&self, harness: HarnessId) -> Option<(Option<f64>, f64)> {
-        if let Some(reading) = lock(&TEST_READINGS).get(&harness) {
-            return Some(*reading);
+        if let Some(readings) = self.0.0.offline.get() {
+            return lock(readings).get(&harness).map(|&(used, cap)| (Some(used), cap));
         }
         let provider = provider_of(harness)?;
         let broker = lock(&self.0.0.broker).as_ref().map(|(_, broker)| broker.clone())?;

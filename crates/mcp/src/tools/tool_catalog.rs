@@ -88,14 +88,14 @@ pub(super) fn catalog() -> Vec<ToolDef> {
         },
         ToolDef {
             name: agent_tool_names::SWAP_WORKER,
-            description: "Move one of your workers to a new chat on another harness, model or account, for example off a provider near its cap. Mast saves its worktree as a checkpoint, starts a successor on the same item that continues it, and keeps the old chat. chat is a worker you created or one in your item's subtree. Omit harness and model to keep the worker's. By default the swap waits for the worker's turn to end; when=now interrupts a running turn first, which can cut off a tool call. Reuse idempotencyKey on retry; a chat is swapped once.",
+            description: "Move one of your workers to a new chat on another harness, model or account, for example off a provider near its cap. Mast starts a successor on the same item and keeps the old chat. It tries to save the checkout as a checkpoint before starting the successor. chat is a worker you created or one in your item's subtree. Omit harness and model to keep the worker's. By default the swap waits for the worker's turn to end; when=now interrupts a running turn first, which can cut off a tool call. Reuse idempotencyKey on retry; a chat is swapped once.",
             input_schema: json!({"type":"object", "properties": {
-                "chat": {"type":"string", "description":"The worker's chat id, unique prefix or exact title."},
+                "chat": {"type":"string", "description":"The worker's chat id or unique prefix (at least six characters)."},
                 "harness": {"type":"string", "description":"Target harness id (see list_harnesses)."},
                 "model": {"type":"string", "description":"Target model id (see list_models); reasoning and model options reset for a new model."},
                 "accountId": {"type":"string", "description":"Managed account of the target harness; omit for the project's default."},
                 "when": {"type":"string", "enum":["after_turn","now"], "default":"after_turn"},
-                "reason": {"type":"string", "description":"Short note for the successor, at most 200 characters."},
+                "reason": {"type":"string", "description":"Short reason recorded with the request, at most 200 characters."},
                 "idempotencyKey": {"type":"string", "description":"Stable key for this swap; reuse on retry."}
             }, "required":["chat", "idempotencyKey"]}),
         },
