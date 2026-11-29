@@ -1269,8 +1269,7 @@ mod tests {
         // Queue Morning behind Weekly's held reply. Hold the old writer
         // inside its actual blocking save before requesting a restart.
         for row in [WEEKLY, MORNING] {
-            runner.session().right_click(row).unwrap();
-            runner.session().click("#chat-menu-pin").unwrap();
+            toggle_scheduled_pin(&mut runner, row);
         }
         save_started.recv_timeout(WAIT).unwrap();
         runner.session().pin_drain_timeout = Duration::ZERO;
@@ -1287,8 +1286,7 @@ mod tests {
         // The same session accepts new UI edits after deadline refusal.
         // Toggle Morning twice, so that the intended final state is pinned.
         for _ in 0..2 {
-            runner.session().right_click(MORNING).unwrap();
-            runner.session().click("#chat-menu-pin").unwrap();
+            toggle_scheduled_pin(&mut runner, MORNING);
         }
 
         let pin = serde_json::json!({
@@ -1437,8 +1435,7 @@ mod tests {
             mast_doc::REGISTRY_DOC_ID,
         ))
         .unwrap();
-        runner.session().right_click(WEEKLY).unwrap();
-        runner.session().click("#chat-menu-pin").unwrap();
+        toggle_scheduled_pin(&mut runner, WEEKLY);
         let retry_owner = runner.session().restart_owner();
         let error = runner.act(&Action::Restart, &mut timing).unwrap_err();
         assert!(error.contains("injected registry save failure"), "{error}");
@@ -1502,16 +1499,14 @@ mod tests {
             .session()
             .click("#outline-disclosure-scheduled")
             .unwrap();
-        runner.session().right_click(WEEKLY).unwrap();
-        runner.session().click("#chat-menu-pin").unwrap();
+        toggle_scheduled_pin(&mut runner, WEEKLY);
         let rejecting_owner = runner.session().restart_owner();
         let error = runner.act(&Action::Restart, &mut timing).unwrap_err();
         assert!(error.contains("injected pin rejection"), "{error}");
         assert!(rejecting_owner.same_engine(&runner.session().restart_owner()));
         assert!(InstanceLock::holder(scratch.data()).is_some());
         assert_eq!(std::fs::metadata(&lock_path).unwrap().ino(), lock_inode);
-        runner.session().right_click(WEEKLY).unwrap();
-        runner.session().click("#chat-menu-pin").unwrap();
+        toggle_scheduled_pin(&mut runner, WEEKLY);
         let started = std::time::Instant::now();
         while runner.session().pin_writes_pending().unwrap() {
             assert!(
@@ -1584,8 +1579,7 @@ mod tests {
             },
         );
         for row in [WEEKLY, MORNING] {
-            runner.session().right_click(row).unwrap();
-            runner.session().click("#chat-menu-pin").unwrap();
+            toggle_scheduled_pin(&mut runner, row);
         }
         reply_held.recv_timeout(WAIT).unwrap();
         runner.session().advance_pin_ack_clock = Some(Duration::from_secs(21));
@@ -1596,8 +1590,7 @@ mod tests {
         assert_eq!(teardowns.load(Ordering::SeqCst), 2);
         assert_eq!(final_saves.load(Ordering::SeqCst), 3);
         // The discarded unpin has no overlay, so Morning is selectable again.
-        runner.session().right_click(MORNING).unwrap();
-        runner.session().click("#chat-menu-pin").unwrap();
+        toggle_scheduled_pin(&mut runner, MORNING);
         assert_eq!(pin_replies.load(Ordering::SeqCst), 1);
         release_reply.send(()).unwrap();
         let started = std::time::Instant::now();
@@ -1637,6 +1630,39 @@ mod tests {
                 )
                 .unwrap();
         }
+    }
+
+    fn toggle_scheduled_pin(runner: &mut Runner<'_>, row: &str) {
+        const PIN: &str = "#chat-menu-pin";
+        let timing = Timing::default();
+        // The exiting popup still consumes mouse-down. Wait for it to
+        // unmount before sending the next right-click to the sidebar.
+        runner
+            .expect(
+                &Expect {
+                    not_visible: Some(PIN.into()),
+                    ..Expect::default()
+                },
+                &timing,
+            )
+            .unwrap_or_else(|error| panic!("before right-clicking {row}: {error}"));
+        runner
+            .session()
+            .right_click(row)
+            .unwrap_or_else(|error| panic!("right-clicking {row}: {error}"));
+        runner
+            .expect(
+                &Expect {
+                    visible: Some(PIN.into()),
+                    ..Expect::default()
+                },
+                &timing,
+            )
+            .unwrap_or_else(|error| panic!("opening the pin menu for {row}: {error}"));
+        runner
+            .session()
+            .click(PIN)
+            .unwrap_or_else(|error| panic!("toggling the pin for {row}: {error}"));
     }
 
     fn collapse_scheduled_with_pins_visible(runner: &mut Runner<'_>) {
