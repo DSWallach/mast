@@ -955,9 +955,11 @@ impl CreditFallback {
             .unwrap_or_default().into_iter()
             .filter(|message| !message.text.starts_with(mast_proto::SYSTEM_MESSAGE_PREFIX))
             .collect();
+        let status = crate::automatic_manager_handoff::without_history_header(&status);
         let mut text = format!(
-            "Continue this project. The previous Manager, chat {chat_id}, stopped because its harness ran out of credits or hit a usage limit. \
-Use the latest Manager status:\n\n{status}");
+            "{}\n\nContinue this project. The previous Manager, chat {chat_id}, stopped because its harness ran out of credits or hit a usage limit. \
+Use the latest Manager status:\n\n{status}",
+            mast_proto::HANDOFF_HISTORY_HEADER);
         if !queued.is_empty() {
             text.push_str("\n\nThe user had queued these messages for the previous Manager. It never read them, so answer them now:");
             for message in &queued {
@@ -1031,16 +1033,28 @@ Keep using that checkout as it is. Only if it is gone or damaged, restore the co
 
 fn successor_prompt(stalled: &str) -> String {
     format!(
-        "Chat {stalled} was working on this work item and stopped because its harness ran out of credits or hit a usage limit. \
-Continue its work. Read that chat (read_chat) to recover the branch, the worktree and the remaining task, \
-then call bind_chat_worktree for the worktree. Do not redo work that is already committed. \
-Leave chat {stalled} as it is."
+        "{header}\n\nChat {stalled} was working on this work item and stopped because its harness ran out of credits or hit a usage limit. \
+Continue its work. {facts} Use the read_chat tool for that. \
+Then call bind_chat_worktree for the worktree. Do not redo work that is already committed. \
+Leave chat {stalled} as it is.",
+        header = mast_proto::HANDOFF_HISTORY_HEADER,
+        facts = mast_proto::HANDOFF_READ_FOR_FACTS,
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_successor_prompt_is_history_and_keeps_its_working_rules() {
+        let text = successor_prompt("chat-a");
+        assert!(text.starts_with(mast_proto::HANDOFF_HISTORY_HEADER));
+        assert!(text.contains(mast_proto::HANDOFF_READ_FOR_FACTS));
+        assert!(text.contains("bind_chat_worktree"));
+        assert!(text.contains("Do not redo work that is already committed"));
+        assert!(!text.contains("remaining task"));
+    }
 
     #[test]
     fn a_decision_round_trips_through_its_ledger_key() {

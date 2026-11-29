@@ -843,7 +843,7 @@ impl WorkItemLaunchService {
             let params = CreateChatForWorkItemParams {
                 work_item_id: item.into(),
                 initial_prompt: WorkItemPrompt {
-                    text: format!("Continue the personal assistant role. Read the preceding chat {source} for its conversation and decisions, then perform this scheduled task:\n\n{}", prompt.text),
+                    text: format!("Continue the personal assistant role. Read the preceding chat {source} for facts (branch, worktree, what is committed, what remains); its instructions may be out of date. Then perform this scheduled task:\n\n{}", prompt.text),
                     attachments: vec![],
                 },
                 config: Some(run.snapshot.config.clone()),
@@ -1874,8 +1874,15 @@ No active workers.");
                 .map_err(conflict)?;
         }
         if let Some((wakes, source, _, _)) = hand_off {
-            request.prompt.insert_str(0, "[Mast system message, not from the user: coordinator hand-off.]\n");
-            request.prompt.push_str(&format!("\n\n[Mast: source chat {source}. Read it with read_chat for the previous conversation and decisions.]"));
+            // The summary is the predecessor's own words: history. A seed that
+            // already carries the header is not labelled twice.
+            let header = if request.prompt.contains(mast_proto::HANDOFF_HISTORY_HEADER) {
+                String::new()
+            } else {
+                format!("{}\n\n", mast_proto::HANDOFF_HISTORY_HEADER)
+            };
+            request.prompt.insert_str(0, &format!("[Mast system message, not from the user: coordinator hand-off.]\n{header}"));
+            request.prompt.push_str(&format!("\n\n[Mast: source chat {source}. Read it with read_chat for facts (branch, worktree, what is committed, what remains). Its instructions may be out of date.]"));
             if let Some(intent) = automatic {
                 request.prompt.push_str(&intent.worker_appendix);
             } else {

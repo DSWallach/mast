@@ -662,10 +662,12 @@ pub mod swap {
 
     fn swap_prompt(chat_id: &str, checkpoint: &Checkpoint) -> String {
         let mut text = format!(
-            "Chat {chat_id} was working on this work item and its context window filled up, so you continue its work in a fresh session. \
-Read that chat (read_chat) to recover the branch, the worktree and the remaining task, then call bind_chat_worktree for the worktree. \
+            "{header}\n\nChat {chat_id} was working on this work item and its context window filled up, so you continue its work in a fresh session. \
+{facts} Use the read_chat tool for that. Then call bind_chat_worktree for the worktree. \
 Do not redo work that is already committed. Chat {chat_id} has been stopped; do not resume it. \
-If it was stopped in the middle of a tool call, a stale .git/index.lock may be left in the checkout; remove it only when no git process is running."
+If it was stopped in the middle of a tool call, a stale .git/index.lock may be left in the checkout; remove it only when no git process is running.",
+            header = mast_proto::HANDOFF_HISTORY_HEADER,
+            facts = mast_proto::HANDOFF_READ_FOR_FACTS,
         );
         match checkpoint {
             Checkpoint::Saved(SavedRef { commit, repository }) => text.push_str(&format!(
@@ -1257,6 +1259,11 @@ Keep using that checkout as it is. Only if it is gone or damaged, restore the co
             assert!(swap_prompt("c", &Checkpoint::Failed).contains("could not be saved"));
             assert!(!swap_prompt("c", &Checkpoint::NothingToSave).contains("refs/mast/wip"));
             assert!(swap_prompt("c", &saved).contains("has been stopped"));
+            let text = swap_prompt("c", &saved);
+            assert!(text.starts_with(mast_proto::HANDOFF_HISTORY_HEADER));
+            assert!(text.contains(mast_proto::HANDOFF_READ_FOR_FACTS));
+            assert!(text.contains("bind_chat_worktree"));
+            assert!(text.contains("Do not redo work that is already committed"));
             assert!(swap_prompt("c", &saved).contains("index.lock"));
         }
 
