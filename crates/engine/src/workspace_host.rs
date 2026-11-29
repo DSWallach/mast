@@ -2063,6 +2063,55 @@ impl WorkspaceHost {
         self.read(|doc| doc.coordinator_judgement_generation())
     }
 
+    pub(crate) fn automatic_land_assignment(
+        &self,
+        worker: &str,
+        space: &str,
+    ) -> Option<(String, Option<String>)> {
+        self.read(|doc| doc.automatic_land_assignment(worker, space))
+    }
+
+    pub(crate) fn completion_manager(&self, space: &str, item: &str) -> Option<String> {
+        self.read(|doc| doc.completion_manager(space, item))
+    }
+
+    /// The automatic land path acquires the queue change lock first. Hold the
+    /// registry only across the SQLite action, never across Git, dispatch
+    /// records, launch, or notification delivery.
+    pub(crate) fn commit_automatic_land<R>(
+        &self,
+        event: &crate::review_dispatch::CompletionEvent,
+        write: impl FnOnce() -> Result<R, crate::merge_queue::MergeQueueError>,
+    ) -> Result<R, crate::merge_queue::MergeQueueError> {
+        use crate::merge_queue::MergeQueueError::Invalid;
+
+        let doc = lock(&self.inner.reg);
+        if !self.is_local_authority() {
+            return Err(Invalid("automatic landing needs one authoritative engine".into()));
+        }
+        let live_here = |id: &str| {
+            doc.chat(id).ok().flatten().filter(|chat| {
+                !chat.archived && chat.device_id == self.device_id()
+            })
+        };
+        if !live_here(&event.worker_chat_id).is_some_and(|chat| {
+            chat.space_id.as_deref() == Some(event.space_id.as_str())
+        }) || !doc.automatic_land_assignment(&event.worker_chat_id, &event.space_id)
+            .is_some_and(|(item, generation)| {
+                item == event.work_item_id && generation == event.assignment_generation
+            })
+        {
+            return Err(Invalid("the implementing worker or assignment changed before automatic landing".into()));
+        }
+        if live_here(&event.manager_chat_id).is_none()
+            || doc.completion_manager(&event.space_id, &event.work_item_id).as_deref()
+                != Some(event.manager_chat_id.as_str())
+        {
+            return Err(Invalid("the Manager changed before automatic landing".into()));
+        }
+        write()
+    }
+
     /// Hold the registry lock across a Manager status file and row commit, so
     /// a hand-off cannot pass the authorization check before that write.
     pub(crate) fn commit_manager_status<R>(

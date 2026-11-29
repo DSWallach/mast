@@ -19,10 +19,12 @@ lock and only once the slot is idle, so no other start (from any machine) can mo
 and the job. It writes ~/Work/mast-slot-<slot>.env (CARGO_TARGET_DIR ~/<target dir>, CARGO_INCREMENTAL
 <0|1>) unless an unmanaged file is there. <repo> and <target dir> are relative to $HOME.
 fence: settle a start whose answer was lost. Prints "fenced" when the job has not started and now never
-will, "started" when its runner claimed it, or "exit <code>". The name stays used either way.
---owner <name> (default laptop): who the job is for, recorded in /tmp/<name>.owner. Slots e and f are reserved for
-the MacBook: a start there needs --owner macbook, and --owner macbook is refused on any other slot. At most one
-heavy MacBook job across e+f, and two heavy jobs across a-d, is policy: the script does not classify jobs.
+will, "started" when its runner claimed it, "exit <code>" for a process result, or "infrastructure <reason>"
+for a wrapper failure or ambiguous shell exit. The name stays used either way.
+--owner <name> (default macbook): who the job is for, recorded in /tmp/<name>.owner. The MacBook manages every
+desktop slot (a-f), so only --owner macbook is accepted; any other owner, including the retired laptop, is
+refused. At most three heavy jobs across a-d and one across e+f at once, with load under 24, 6 GiB
+available and 50 GiB projected free disk, is policy: the script does not classify jobs.
 --admit: concurrent slots. Only slots a b c d e f, each in ~/Work/mast-wt-build-<slot> with CARGO_TARGET_DIR
 ~/Work/mast-target-<slot>, and CARGO_INCREMENTAL=0 except in slot a, and CARGO_BUILD_JOBS, NEXTEST_TEST_THREADS and RUST_TEST_THREADS default to 6 (a-d: 4 slots x 6 = 24 cores) when the slot env sets none. Refuses when REMOTE_CARGO_MAX_JOBS (6)
 jobs already run, when free disk after reserving 10 GiB per running job is under 15 GiB, or when
@@ -64,6 +66,19 @@ starttime() {
         ps -o lstart= -p "$1" 2>/dev/null | tr -s ' '
     fi
 }
+job_result() {
+    marker=$(cat "$1.exit") || return 1
+    if [ "$marker" != "${marker#infrastructure }" ]; then
+        printf '%s\n' "$marker"
+        return
+    fi
+    marker=${marker#exit }
+    if [ "$marker" = 126 ] || [ "$marker" = 127 ]; then
+        printf 'infrastructure ambiguous-exit-%s\n' "$marker"
+    else
+        printf 'exit %s\n' "$marker"
+    fi
+}
 alive() {
     [ -n "$1" ] || return 1
     p=$(cat "/tmp/$1.pid" 2>/dev/null) || return 1
@@ -102,11 +117,11 @@ holder() { h=$(cut -d' ' -f1 "$1" 2>/dev/null || true); if busy "$h"; then echo 
 # script's own variables.
 conf() { ( if [ -f "$HOME/Work/mast-remote-cargo.conf" ]; then . "$HOME/Work/mast-remote-cargo.conf" || exit 1; fi; eval "printf %s \"\${$1:-$2}\"" ); }
 confbad="refused: cannot read ~/Work/mast-remote-cargo.conf (a syntax error or a failing command)"
-slotbad="refused: cannot read the slot env ~/Work/mast-slot-<slot>.env (a syntax error or a failing command)"
-num() { case $2 in '' | *[!0-9]*) fail "refused: $1 is not a number: '$2'" ;; esac; }
+slotbad="infrastructure slot-env: cannot read the slot env ~/Work/mast-slot-<slot>.env (a syntax error or a failing command)"
+num() { case $2 in ('' | *[!0-9]*) fail "refused: $1 is not a number: '$2'" ;; esac; }
 # With --checkout the directory may not exist yet: it is created under the slot lock below.
-[ "$sha" = - ] || case $dir in /*) ;; *) dir=$HOME/$dir ;; esac
-if [ "$sha" = - ] && [ ! -d "$dir" ]; then echo "no such directory on host: $dir"; exit 1; fi
+[ "$sha" = - ] || case $dir in (/*) ;; (*) dir=$HOME/$dir ;; esac
+if [ "$sha" = - ] && [ ! -d "$dir" ]; then echo "infrastructure cwd: no such directory on host: $dir"; exit 1; fi
 # physical <path>: the physical path of a directory, or of its parent when it does not exist yet.
 physical() {
     if [ -d "$1" ]; then (cd "$1" && pwd -P); else
@@ -116,11 +131,11 @@ physical() {
 }
 if [ -e "$f.log" ] || [ -e "$f.exit" ] || [ -e "$f.claim" ]; then echo "name in use: $name"; exit 1; fi
 (set -C; echo $$ > "$f.pid") 2>/dev/null || { echo "name in use: $name"; exit 1; }
-# Slots e and f belong to the MacBook; every other slot refuses it.
-case $slot in
-e | f) [ "$owner" = macbook ] || fail "refused: slot $slot is reserved for the MacBook, start it with --owner macbook (got $owner)" ;;
-*) [ "$owner" != macbook ] || fail "refused: --owner macbook may only use slots e and f, not slot $slot" ;;
-esac
+for helper in flock setsid nohup sh mv; do
+    command -v "$helper" >/dev/null 2>&1 || fail "infrastructure missing launcher helper: $helper"
+done
+# The MacBook manages every desktop slot (a-f). The laptop is retired and no other owner is accepted.
+[ "$owner" = macbook ] || fail "refused: only --owner macbook may start jobs on this host, the laptop is retired (got $owner)"
 if [ "$mode" != - ]; then
     # Resource policy for the concurrent slots: a known slot, its own checkout, its own cache.
     max=$(conf REMOTE_CARGO_MAX_JOBS 6) || fail "$confbad"; num REMOTE_CARGO_MAX_JOBS "$max"
@@ -156,7 +171,7 @@ fi
 if [ "$device" != - ]; then
     # Free space on the filesystem that holds the worktrees and the shared Cargo target.
     avail=$(df -Pk "$HOME" | awk 'NR == 2 { print $4 }')
-    case $avail in '' | *[!0-9]*) fail "cannot read free space for $HOME on device $device" ;; esac
+    case $avail in ('' | *[!0-9]*) fail "cannot read free space for $HOME on device $device" ;; esac
     if [ "$avail" -lt 15728640 ]; then
         fail "refused: device $device has $((avail / 1048576)) GiB free on $HOME, below the 15 GiB floor"
     fi
@@ -191,14 +206,14 @@ if [ "$mode" != - ]; then
         [ "$running" -lt "$max" ] || fail "refused: $running job(s) already run, limit $max"
     fi
     avail=$(df -Pk "$HOME" | awk 'NR == 2 { print $4 }')
-    case $avail in '' | *[!0-9]*) fail "refused: cannot read free space for $HOME" ;; esac
+    case $avail in ('' | *[!0-9]*) fail "refused: cannot read free space for $HOME" ;; esac
     proj=$((avail - running * reserve))
     if [ "$proj" -lt 15728640 ]; then
         fail "refused: $((avail / 1048576)) GiB free on $HOME, $((proj / 1048576)) GiB after reserving for $running running job(s), below the 15 GiB floor"
     fi
     if [ "$proj" -lt 52428800 ]; then echo "warning: $((proj / 1048576)) GiB projected free on $HOME, below the 50 GiB planning target"; fi
     mem=$(awk '/^MemAvailable:/ { print $2 }' "${REMOTE_CARGO_MEMINFO:-/proc/meminfo}" 2>/dev/null || true)
-    case $mem in '' | *[!0-9]*) echo "warning: cannot read MemAvailable; the memory check was skipped" ;; *)
+    case $mem in ('' | *[!0-9]*) echo "warning: cannot read MemAvailable; the memory check was skipped" ;; (*)
         if [ $((mem - running * jobmem)) -lt "$minmem" ]; then
             fail "refused: MemAvailable $((mem / 1024)) MiB, less $((running * jobmem / 1024)) MiB reserved for $running running job(s), is below the floor"
         fi ;;
@@ -228,11 +243,11 @@ if [ "$sha" != - ]; then
     # Always, even when HEAD already names the commit: an interrupted checkout can leave tracked
     # files that differ from it. Unchanged files are not rewritten.
     slotgit -C "$dir" checkout --detach --force "$sha" || fail "could not check out $sha in $dir"
-    mkdir -p "$HOME/Work"
+    mkdir -p "$HOME/Work" || fail "infrastructure slot-env"
     envf=$HOME/Work/mast-slot-$slot.env
     marker='# managed by mast build_jobs'
     if [ ! -e "$envf" ] || head -n 1 "$envf" | grep -qF "$marker"; then
-        { echo "$marker"; echo "CARGO_TARGET_DIR=\$HOME/$target"; echo "CARGO_INCREMENTAL=$incr"; echo "export CARGO_TARGET_DIR CARGO_INCREMENTAL"; } > "$envf.tmp.$$" && mv "$envf.tmp.$$" "$envf"
+        { echo "$marker"; echo "CARGO_TARGET_DIR=\$HOME/$target"; echo "CARGO_INCREMENTAL=$incr"; echo "export CARGO_TARGET_DIR CARGO_INCREMENTAL"; } > "$envf.tmp.$$" && mv "$envf.tmp.$$" "$envf" || fail "infrastructure slot-env"
     else
         echo "note: leaving the unmanaged $envf in place"
     fi
@@ -252,31 +267,53 @@ f=/tmp/$name
 # A stop signal reaches the whole group: the job dies and this runner still writes the marker.
 trap : TERM
 echo $$ > "$f.pid.tmp" && mv "$f.pid.tmp" "$f.pid"
+wrapper_path=$PATH
 PATH=$HOME/.cargo/bin:$PATH
-(
-    if [ -f "$HOME/Work/mast-slot-$slot.env" ]; then
-        . "$HOME/Work/mast-slot-$slot.env"
-    else
-        CARGO_TARGET_DIR=$HOME/Work/mast-target-$slot
-        export CARGO_TARGET_DIR
-    fi
-    # The concurrent slots keep incremental compilation to slot a.
-    if [ "$mode" != - ] && [ "$slot" != a ]; then CARGO_INCREMENTAL=0; export CARGO_INCREMENTAL; fi
-    # The slot env normally sets the limits; a slot env that sets no job limit gets 6 of each.
-    if [ "$mode" != - ]; then
-        : "${CARGO_BUILD_JOBS:=6}" "${NEXTEST_TEST_THREADS:=6}" "${RUST_TEST_THREADS:=6}"
-        export CARGO_BUILD_JOBS NEXTEST_TEST_THREADS RUST_TEST_THREADS
-    fi
-    cd "$dir" && exec "$@"
-) 8>&- 6>&- > "/tmp/$name.log" 2>&1
-rc=$?
-echo "$rc" > "/tmp/$name.exit.tmp" && mv "/tmp/$name.exit.tmp" "/tmp/$name.exit"
+save_result() {
+    printf "%s\n" "$1" > "$f.exit.tmp" &&
+        PATH=$wrapper_path mv "$f.exit.tmp" "$f.exit"
+}
+setup_failed() { save_result "infrastructure $setup"; }
+run_logged() {
+    (
+        # Keep the setup stage through fatal errors in a sourced env file.
+        setup=slot-env
+        trap setup_failed 0
+        envf=$HOME/Work/mast-slot-$slot.env
+        if [ -e "$envf" ] || [ -L "$envf" ]; then
+            [ -f "$envf" ] && [ -r "$envf" ] || exit 1
+            . "$envf" || exit 1
+        else
+            CARGO_TARGET_DIR=$HOME/Work/mast-target-$slot
+            export CARGO_TARGET_DIR
+        fi
+        # The concurrent slots keep incremental compilation to slot a.
+        if [ "$mode" != - ] && [ "$slot" != a ]; then CARGO_INCREMENTAL=0; export CARGO_INCREMENTAL; fi
+        if [ "$mode" != - ]; then
+            : "${CARGO_BUILD_JOBS:=6}" "${NEXTEST_TEST_THREADS:=6}" "${RUST_TEST_THREADS:=6}"
+            export CARGO_BUILD_JOBS NEXTEST_TEST_THREADS RUST_TEST_THREADS
+        fi
+        setup=cwd
+        cd "$dir" || exit 1
+        setup=cargo-unavailable
+        command -v "$1" >/dev/null 2>&1 || exit 1
+        trap - 0
+        exec "$@"
+    ) 8>&- 6>&- >&5 2>&1 5>&-
+    rc=$?
+    # Keep numeric process markers readable by earlier wrappers.
+    [ -e "$f.exit" ] || save_result "$rc"
+    return 0
+}
+if ! run_logged "$@" 5>"$f.log"; then
+    save_result "infrastructure log"
+fi
 ' sh "$name" "$slot" "$dir" "$mode" "$@" > /dev/null 2>&1 < /dev/null &
 i=0
 while [ "$(cat "$f.pid")" = "$$" ] && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
 if [ "$(cat "$f.pid")" = "$$" ]; then
     if (set -C; echo abandoned > "$f.claim") 2>/dev/null; then
-        echo "runner did not start"; rm -f "$f.pid" "$slotf"; exit 1
+        echo "infrastructure runner did not start"; rm -f "$f.pid" "$slotf"; exit 1
     fi
     # The runner claimed the job just now: give it a moment to publish its pid.
     i=0
@@ -296,7 +333,7 @@ name=$1 secs=$2
 f=/tmp/$name
 if [ ! -e "$f.pid" ] && [ ! -e "$f.exit" ]; then echo "unknown job: $name"; exit 2; fi
 report() {
-    if [ -e "$f.log" ]; then
+    if [ -f "$f.log" ]; then
         grep -aE '^error|^ *FAIL |FAILED|panicked' "$f.log" | cut -c1-200 | head -n 26 || true
         grep -aE 'test result|Summary' "$f.log" | cut -c1-200 | tail -n 4 || true
         echo "--- tail"
@@ -313,20 +350,20 @@ while [ ! -e "$f.exit" ]; do
     sleep 1
     i=$((i + 1))
 done
-code=$(cat "$f.exit")
-echo "exit $code"
+result=$(job_result "$f")
+printf '%s\n' "$result"
 report
-[ "$code" = 0 ]
+[ "$result" = "exit 0" ]
 EOF
 )
 
 STATUS=$(cat <<'EOF'
 f=/tmp/$1
-if [ -e "$f.exit" ]; then echo "exit $(cat "$f.exit")"; exit 0; fi
+if [ -e "$f.exit" ]; then job_result "$f"; exit 0; fi
 if [ ! -e "$f.pid" ]; then echo unknown; exit 1; fi
 if alive "$1"; then echo running; exit 0; fi
 # The runner writes the marker before it exits: a job that finished since the check above has one now.
-if [ -e "$f.exit" ]; then echo "exit $(cat "$f.exit")"; exit 0; fi
+if [ -e "$f.exit" ]; then job_result "$f"; exit 0; fi
 echo died; exit 1
 EOF
 )
@@ -336,7 +373,7 @@ EOF
 # including one whose start has not reached the host yet (start refuses a claimed name).
 FENCE=$(cat <<'EOF'
 f=/tmp/$1
-if [ -e "$f.exit" ]; then echo "exit $(cat "$f.exit")"; exit 0; fi
+if [ -e "$f.exit" ]; then job_result "$f"; exit 0; fi
 if (set -C; echo abandoned > "$f.claim") 2>/dev/null; then echo fenced; exit 0; fi
 [ -e "$f.claim" ] || { echo "cannot write $f.claim"; exit 1; }
 if [ "$(cat "$f.claim")" = abandoned ]; then echo fenced; else echo started; fi
@@ -348,7 +385,7 @@ name=$1
 f=/tmp/$name
 finished() {
     [ -e "$f.exit" ] || return 1
-    echo "already finished: exit $(cat "$f.exit")"
+    echo "already finished: $(job_result "$f")"
     exit 0
 }
 not_running() {
@@ -373,12 +410,12 @@ if [ "$g" != "$p" ]; then echo "refusing: pid $p does not lead its own process g
 kill -s TERM -- "-$p" 2>/dev/null || true
 i=0
 while [ ! -e "$f.exit" ] && [ "$i" -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
-if [ -e "$f.exit" ]; then echo "stopped: exit $(cat "$f.exit")"; exit 0; fi
+if [ -e "$f.exit" ]; then echo "stopped: $(job_result "$f")"; exit 0; fi
 # TERM was not enough: kill the group, then write the marker the runner can no longer write.
 kill -s KILL -- "-$p" 2>/dev/null || true
 sleep 1
 if [ ! -e "$f.exit" ]; then echo 137 > "$f.exit.tmp" && mv "$f.exit.tmp" "$f.exit"; fi
-echo "killed: exit $(cat "$f.exit")"
+echo "killed: $(job_result "$f")"
 EOF
 )
 
@@ -393,7 +430,7 @@ shift
 # device lock and checks no free space, as before.
 device=-
 mode=-
-owner=laptop
+owner=macbook
 repo=- sha=- target=- incr=-
 while [ "$cmd" = start ]; do
     case ${1-} in

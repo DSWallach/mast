@@ -53,6 +53,7 @@ pub enum AppearanceSettingsEvent {
     TeamTabVisibilityChanged(crate::settings::TeamTabVisibility),
     CompactSingleChatChanged(bool),
     PinnedAlwaysVisibleChanged(bool),
+    ScheduledTasksInOverviewChanged(bool),
     LayoutChanged(crate::ui_style::UiLayout),
 }
 
@@ -2737,6 +2738,42 @@ impl Render for AppearancePage {
                     cx.emit(AppearanceSettingsEvent::PinnedAlwaysVisibleChanged(!ui_settings.pinned_always_visible));
                     cx.notify();
                 }))).into_any_element());
+        let show_scheduled_tasks = ui_settings.show_scheduled_tasks_in_overview;
+        settings_rows.push(
+            widgets::card_row(&theme, false)
+                .child(widgets::row_tile(&theme, icons::LIST))
+                .child(
+                    div()
+                        .flex_1()
+                        .child(widgets::row_title(&theme, "Show Scheduled Tasks in Overview"))
+                        .child(widgets::meta_line(
+                            &theme,
+                            vec![div()
+                                .child("Show the Scheduled section below the Work Outline.")
+                                .into_any_element()],
+                        )),
+                )
+                .child(
+                    widgets::toggle_switch(&theme, show_scheduled_tasks)
+                        .id("show-scheduled-tasks-in-overview-toggle")
+                        .debug_selector(move || {
+                            if show_scheduled_tasks {
+                                "show-scheduled-tasks-in-overview-toggle-on"
+                            } else {
+                                "show-scheduled-tasks-in-overview-toggle-off"
+                            }
+                            .into()
+                        })
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.emit(AppearanceSettingsEvent::ScheduledTasksInOverviewChanged(
+                                !show_scheduled_tasks,
+                            ));
+                            cx.notify();
+                        })),
+                )
+                .into_any_element(),
+        );
         settings_rows.push(crate::artifacts::preview_thumb::settings_row(
             &theme,
             ui_settings.open_diagrams_automatically,

@@ -1,7 +1,7 @@
 # v0.3.0 deferred-nits ledger: W5-T6 part 1 status
 
 Triage of `deferred-nits.md` (NIT-001..NIT-056) plus the open Work Outline nit items, checked against the
-tree at v0.3.0 `2733a7315` and applied on `work/v030-w5t6b`. Part 2 (static Windows/Zeron zero-leak
+tree at v0.3.0 `2733a7315` and applied on `work/v030-w5t6b`. Batch N (`work/v030-batch-n`) re-checked NIT-001..018 against the tree after the sweep landed as `ad26fae4c`: only NIT-014 and NIT-018 needed more work, so W5-T6 need not redo them. Part 2 (static Windows/Zeron zero-leak
 audit) and part 3 (LivingDoc drift check) are run solo at the final gate and are not done here.
 
 Commits: `984ab60a4` (code and doc sweep), `da4d86790` (perf-baseline doc), and the commit that adds this file.
@@ -21,11 +21,11 @@ Commits: `984ab60a4` (code and doc sweep), `da4d86790` (perf-baseline doc), and 
 | NIT-011 | applied (984ab60a4) | `run-macos-dev.sh` no longer checks or removes `Contents/MacOS/zeron`. |
 | NIT-012 | applied (984ab60a4) | Unreferenced `ui/tests/support/settings_unit.rs` deleted. |
 | NIT-013 | already fixed (README, ios-companion, design-panel have no `.zeron-dev` / `ZERON_DATA_DIR`) | Remaining mentions are in `docs/guide/updating-to-mast.md` (intentional migration text) and `docs/internal/plans/*`, `audits/*` (history). |
-| NIT-014 | already fixed (`git diff --check` is clean; no trailing whitespace at `engine/src/artifacts.rs` doc comment) | |
+| NIT-014 | applied (Batch N) | The trailing space on the `note_assistant_text` doc comment in `crates/engine/src/artifacts.rs` was still there at `ad26fae4c`; removed. |
 | NIT-015 | already fixed (df1f48870) | |
 | NIT-016 | applied (984ab60a4) | Cursor shim comments and runtime markers (`.mast-owner.json`, `.mast-user-receipt.json`, `.mast-summarized.json`, lock file) renamed together with their Rust users and tests; `managed_install.rs` comment. `archive_install.rs` and `fake-mcp.mjs` were already clean. `cursor_shim` tests need `node`, which the desktop lacks, so the rename is covered by compile and the fake-shim tests only. Other `zeron` strings in `crates/harness` are listed under "Remnants". |
 | NIT-017 | already fixed (no `cfg(windows)` left in `crates/` or `apps/`) | |
-| NIT-018 | applied (984ab60a4) | `scripts/check_test_isolation.py` exits 0: 51 reviewed entries added with reasons, obsolete ones pruned, isolation initializer added to `swr_bench`, `acp_quota`, `worker_env_scrub`, `swr_bench` registered as its own `[[test]]`, and `test_support/isolation.rs` sets `MAST_DATA_DIR=<home>/.mast` and no longer sets `ZERON_DATA_DIR`. |
+| NIT-018 | applied (984ab60a4), re-applied in Batch N | Code merged after the sweep (ui-driver, `context_usage`, driver preflight, `orchestrator_wakes`) made `scripts/check_test_isolation.py` fail again: 19 reviewed entries added, 4 obsolete ones pruned, and the isolation initializer added to `ui-driver/tests/extract_shape.rs`. `test_support/isolation.rs` was not touched (Batch T owns it). | `scripts/check_test_isolation.py` exits 0: 51 reviewed entries added with reasons, obsolete ones pruned, isolation initializer added to `swr_bench`, `acp_quota`, `worker_env_scrub`, `swr_bench` registered as its own `[[test]]`, and `test_support/isolation.rs` sets `MAST_DATA_DIR=<home>/.mast` and no longer sets `ZERON_DATA_DIR`. |
 | NIT-019 | already fixed (fc8df99d2) | Ledger row already `applied`. |
 | NIT-020 | deferred-to-final-gate (needs an owner decision) | Lock-file `O_NOFOLLOW`/0600 and timeout, shared `/tmp` preflight lock, dead `CARGO_TARGET_DIR` vet key, `mast peer posture` confirmation, `401 Unauthorized` string match, and the revoked-token backoff test touch the peer link; not a safe cosmetic change this late. |
 | NIT-021 | already fixed (doc deleted; harness `cfg(unix)` gates only remain in `harness/src/lib.rs`, where they are harmless) | The `node`-less desktop is a host limit (see `docs/changelog.d/known-failures.md`). |
@@ -71,9 +71,9 @@ Commits: `984ab60a4` (code and doc sweep), `da4d86790` (perf-baseline doc), and 
 | :--- | :--- |
 | Nits from W0-T2 and W0-T3 | wontfix (no nit list was ever recorded: none in the NIT ledger, state/history docs or commits; the W0-T2/W0-T3 code has shipped and been in use since 11-26) |
 | NIT-001..013 (W1-T3 / W1-T1 Zeron legacy) | see rows above: 001-006, 008-012 applied; 007 wontfix; 013 already fixed. |
-| NIT-014 | already fixed. |
+| NIT-014 | applied in Batch N. |
 | NIT-015..017 | 015 already fixed, 016 applied, 017 already fixed. |
-| NIT-018 | applied. |
+| NIT-018 | applied, and re-applied in Batch N after the checker regressed. |
 | W5-T5: document rebuilding the perf "before" build `7356a92e5` | applied (da4d86790), `docs/internal/performance/perf-baseline.md`. |
 | W5-T5: should SWR `peek` return the `Arc`? | wontfix (da4d86790 documents why: callers move `entry.value` out, so each would clone anyway; the 0.16 to 0.91 ms is the allocator-bound clone made after the lock, and total reader stall is lower in every size). |
 

@@ -880,6 +880,20 @@ fn manager_worker_config(
     }
 }
 
+fn check_child_auto_approve(
+    parent: Option<&mast_proto::ChatConfig>,
+    requested: bool,
+) -> Result<(), AgentToolError> {
+    if requested && !parent.is_some_and(|config| config.auto_approve) {
+        return Err(AgentToolError::refused(
+            AgentToolErrorCode::Forbidden,
+            "autoApprove refused: a child chat can only be Auto when the calling chat is on \
+             Auto (never wider than its parent)",
+        ));
+    }
+    Ok(())
+}
+
 /// A child chat's config may never be wider than its parent's. Auto (full
 /// access, never asks) needs an Auto parent; it forces full access in the
 /// Codex harness (read-only is never widened), so an Auto child counts as
@@ -892,13 +906,7 @@ fn check_child_config(
     let cap = parent
         .map(|c| c.sandbox)
         .unwrap_or(SandboxLevel::WorkspaceWrite);
-    if child.auto_approve && !parent_auto {
-        return Err(AgentToolError::refused(
-            AgentToolErrorCode::Forbidden,
-            "autoApprove refused: a child chat can only be Auto when the calling chat is on \
-             Auto (never wider than its parent)",
-        ));
-    }
+    check_child_auto_approve(parent, child.auto_approve)?;
     let parent_rules = parent.is_some_and(|c| c.approval_rules);
     if child.approval_rules && !child.auto_approve && !parent_auto && !parent_rules {
         return Err(AgentToolError::refused(
@@ -4197,6 +4205,8 @@ impl AgentToolsService {
             context_window: Option<Value>,
             #[serde(default, rename = "sourceChat")]
             source_chat: Option<String>,
+            #[serde(rename = "autoApprove")]
+            auto_approve: Option<bool>,
         }
         let selection: Selection = serde_json::from_value(params.arguments.clone())
             .map_err(|error| AgentToolError::invalid(format!("invalid hand-off selection: {error}")))?;
@@ -4225,11 +4235,29 @@ impl AgentToolsService {
         if source == caller_id && source_row.archived && !source_row.is_standing_role_predecessor() {
             return Err(AgentToolError::invalid("an archived chat cannot hand off orchestration"));
         }
+        let mut config = source_row.config;
+        if selection.auto_approve == Some(true) {
+            if source == caller_id {
+                check_child_auto_approve(config.as_ref(), true)?;
+            } else {
+                check_child_auto_approve(self.workspace.chat_config(&caller_id).as_ref(), true)?;
+                // A delegated hand-off must also respect the source's ceiling.
+                if !config.as_ref().is_some_and(|config| config.auto_approve) {
+                    return Err(AgentToolError::refused(
+                        AgentToolErrorCode::Forbidden,
+                        "autoApprove refused: sourceChat must also be on Auto",
+                    ));
+                }
+            }
+        }
+        if let (Some(config), Some(auto_approve)) = (config.as_mut(), selection.auto_approve) {
+            config.auto_approve = auto_approve;
+        }
         Ok(OrchestratorSuccessor {
             launch: mast_proto::CreateChatForWorkItemParams {
                 work_item_id,
                 initial_prompt: mast_proto::WorkItemPrompt { text: summary.to_owned(), attachments: Vec::new() },
-                config: source_row.config,
+                config,
                 execution_override: None,
                 worktree_choice: None,
                 operation_id,
@@ -4730,10 +4758,10 @@ mod tests {
     fn a_manager_workers_take_the_projects_worker_model_but_keep_an_explicit_one() {
         let role = manager_role(Some(mast_proto::StandingRoleModel {
             harness: "claude-code".into(),
-            model: Some("claude-haiku-4-5-20251001".into()),
+            model: Some("claude-haiku-5-5".into()),
         }));
         let filled = manager_worker_config(None, &role, Some(worker_config(None)), false, false).unwrap();
-        assert_eq!(filled.model.as_deref(), Some("claude-haiku-4-5-20251001"));
+        assert_eq!(filled.model.as_deref(), Some("claude-haiku-5-5"));
         let explicit =
             manager_worker_config(None, &role, Some(worker_config(Some("claude-opus-5-5"))), false, false).unwrap();
         assert_eq!(explicit.model.as_deref(), Some("claude-opus-5-5"));

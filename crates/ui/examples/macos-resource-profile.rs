@@ -77,7 +77,7 @@ fn main() -> anyhow::Result<()> {
                 state.chats = vec![serde_json::from_value(serde_json::json!({
                     "id":"profile", "deviceId":"local", "spaceId":"project", "title":"Resource profile",
                     "archived":false, "createdAt":"2026-09-05T00:00:00Z",
-                    "config":{"harness":"claude-code", "model":"claude-haiku-4-5", "reasoning":null, "sandbox":"workspace-write"}
+                    "config":{"harness":"claude-code", "model":"claude-haiku-5-5", "reasoning":null, "sandbox":"workspace-write"}
                 })).unwrap()];
                 let background_chats = mast_proto::env::var("MAST_PROFILE_BACKGROUND_CHATS")
                     .ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);

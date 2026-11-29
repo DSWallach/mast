@@ -75,37 +75,91 @@ impl Shell {
             &chrono::Local,
         );
         if self.settings.menu_bar_needs_you {
-        let requests = {
-            let state = self.state.read(cx);
-            let mut requests = Vec::new();
-            for space in &state.spaces {
-                let load = state.work_outline(&space.id);
-                let Some(snapshot) = load.snapshot() else { continue; };
-                for request in snapshot.user_action_requests.iter().filter(|request| request.is_open() && !request.deduped) {
-                    let Some(item) = snapshot.item(&request.work_item_id).filter(|item| item.archived_at.is_none()) else { continue; };
-                    let chat = state.chats.iter().find(|chat| chat.id == request.chat_id)
-                        .and_then(|chat| chat.title.as_deref()).filter(|title| !title.trim().is_empty());
-                    let origin = chat.map_or_else(|| item.title.clone(), |title| format!("{title} / {}", item.title));
-                    let actions = menu_bar::request_actions(
-                        request.effective_kind(), &request.options,
-                        request.origin_chat_available && !request.chat_id.is_empty(),
-                    );
-                    requests.push(menu_bar::RequestPreview {
-                        space_id: space.id.clone(), request_id: request.id.clone(),
-                        group: match request.priority {
-                            Some(mast_proto::work_outline_user_actions::UserActionPriority::Blocking) => crate::work_outline::required_actions::NeedsGroup::Blocking,
-                            Some(mast_proto::work_outline_user_actions::UserActionPriority::Normal) => crate::work_outline::required_actions::NeedsGroup::ReadyToMerge,
-                            Some(mast_proto::work_outline_user_actions::UserActionPriority::Fyi) => crate::work_outline::required_actions::NeedsGroup::Fyi,
-                            None => crate::work_outline::required_actions::NeedsGroup::of(request.effective_kind(), None),
-                        },
-                        kind: request.effective_kind(), text: request.text.clone(), origin,
-                        created_at: request.created_at, actions,
-                    });
+            let (requests, proposals) = {
+                use crate::work_outline::required_actions::{self, NeedsGroup, ProposalReviewTarget};
+                use mast_proto::UserActionPriority;
+
+                let state = self.state.read(cx);
+                let mut requests = Vec::new();
+                let mut proposals = Vec::new();
+                for space in &state.spaces {
+                    let load = state.work_outline(&space.id);
+                    let Some(snapshot) = load.snapshot() else {
+                        continue;
+                    };
+                    for request in snapshot
+                        .user_action_requests
+                        .iter()
+                        .filter(|request| request.is_open() && !request.deduped)
+                    {
+                        let Some(item) = snapshot
+                            .item(&request.work_item_id)
+                            .filter(|item| item.archived_at.is_none())
+                        else {
+                            continue;
+                        };
+                        let chat = state
+                            .chats
+                            .iter()
+                            .find(|chat| chat.id == request.chat_id)
+                            .and_then(|chat| chat.title.as_deref())
+                            .filter(|title| !title.trim().is_empty());
+                        let origin = chat.map_or_else(
+                            || item.title.clone(),
+                            |title| format!("{title} / {}", item.title),
+                        );
+                        let actions = menu_bar::request_actions(
+                            request.effective_kind(),
+                            &request.options,
+                            request.origin_chat_available && !request.chat_id.is_empty(),
+                        );
+                        requests.push(menu_bar::RequestPreview {
+                            space_id: space.id.clone(),
+                            request_id: request.id.clone(),
+                            group: match request.priority {
+                                Some(UserActionPriority::Blocking) => NeedsGroup::Blocking,
+                                Some(UserActionPriority::Normal) => NeedsGroup::ReadyToMerge,
+                                Some(UserActionPriority::Fyi) => NeedsGroup::Fyi,
+                                None => NeedsGroup::of(request.effective_kind(), None),
+                            },
+                            kind: request.effective_kind(),
+                            text: request.text.clone(),
+                            origin,
+                            created_at: request.created_at,
+                            actions,
+                        });
+                    }
+                    for proposal in snapshot
+                        .instruction_proposals
+                        .iter()
+                        .filter(|proposal| required_actions::is_pending(proposal))
+                    {
+                        let target = required_actions::proposal_review_target(snapshot, proposal);
+                        let origin = match &target {
+                            ProposalReviewTarget::Item(item) => {
+                                format!("{} / {}", space.display_name(), item.title)
+                            }
+                            ProposalReviewTarget::SpaceRoot => space.display_name().to_string(),
+                            ProposalReviewTarget::MissingItem => {
+                                format!("{} / Unknown item", space.display_name())
+                            }
+                        };
+                        proposals.push(menu_bar::ProposalPreview {
+                            space_id: space.id.clone(),
+                            item_id: target.item_id().to_owned(),
+                            text: if proposal.action == mast_proto::ProposalAction::Remove {
+                                proposal.base_text.clone().unwrap_or_default()
+                            } else {
+                                proposal.text.clone()
+                            },
+                            origin,
+                            created_at: proposal.created_at,
+                        });
+                    }
                 }
-            }
-            requests
-        };
-        menu_bar::insert_requests(&mut view, requests, utc_now);
+                (requests, proposals)
+            };
+            menu_bar::insert_requests(&mut view, requests, proposals, utc_now);
         }
         if self.menu_bar.last.as_ref() != Some(&view) {
             menu_bar::apply(Some(&view));
@@ -226,6 +280,9 @@ impl Shell {
                 if !matches!(self.route, Route::Overview) { self.open_overview(cx); }
                 let page = self.ensure_overview_page(cx);
                 page.update(cx, |overview, cx| overview.open_required_action(request_id, cx));
+            }
+            MenuEvent::Action(MenuAction::OpenInstructionProposals { space_id, item_id }) => {
+                self.open_work_item_proposals(space_id, item_id, cx);
             }
             MenuEvent::Action(MenuAction::DecideRequest { space_id: _, request_id, decision }) => {
                 if !matches!(self.route, Route::Overview) { self.open_overview(cx); }
@@ -406,6 +463,65 @@ mod tests {
                 .menu_bar
                 .schedule
                 .finish(Instant::now() - Duration::from_secs(secs), true);
+        });
+    }
+
+    #[gpui::test]
+    fn pending_instruction_proposal_appears_in_requests_and_routes_to_space_root(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::work_outline::required_actions::fixture;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (shell, cx) = test_shell(cx, dir.path());
+        shell.update(cx, |shell, cx| {
+            shell.settings.show_menu_bar_item = true;
+            shell.settings.menu_bar_needs_you = true;
+            shell.state.update(cx, |state, _| {
+                state.spaces.push(
+                    serde_json::from_value(serde_json::json!({
+                        "id": "s1",
+                        "deviceId": "d",
+                        "path": "/work/alpha",
+                        "createdAt": "2026-01-01T00:00:00Z"
+                    }))
+                    .unwrap(),
+                );
+                let mut snapshot = fixture::snapshot("s1");
+                snapshot.user_action_requests.clear();
+                snapshot
+                    .instruction_proposals
+                    .retain(|proposal| proposal.id == fixture::P_API);
+                snapshot.instruction_proposals.push(fixture::proposal(
+                    "pending",
+                    "s1",
+                    Some("missing-item"),
+                    "worker",
+                    "Keep the build log",
+                ));
+                state.set_work_outline_for_test(snapshot);
+            });
+            shell.sync_menu_bar(true, cx);
+        });
+
+        assert!(lines(&shell, cx).iter().any(|line| line == "Requests · 1"));
+        shell.read_with(cx, |shell, _| {
+            let items = &shell.menu_bar.last.as_ref().unwrap().items;
+            assert!(items.iter().any(|item| matches!(
+                item,
+                Item::Action {
+                    action: MenuAction::OpenInstructionProposals { space_id, item_id },
+                    label,
+                } if space_id == "s1" && item_id.is_empty()
+                    && label.starts_with("Review instruction proposal · Keep the build log")
+            )));
+            assert!(!items.iter().any(|item| matches!(
+                item,
+                Item::Action {
+                    action: MenuAction::DismissAllRequests(_),
+                    ..
+                }
+            )));
         });
     }
 

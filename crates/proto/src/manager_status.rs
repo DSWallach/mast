@@ -47,7 +47,7 @@ pub fn validate_manager_status(content: &str) -> Result<(), String> {
         .is_some_and(|rest| !rest.trim().is_empty());
     if !stamped {
         return Err(
-            "start the document with a line `Updated: <date and time>`; an unchanged document records no revision"
+            "start the document with `Updated: <date and time>` using the current date and time, for example `Updated: 2026-11-29 09:30 UTC`. An unchanged document records no revision"
                 .into(),
         );
     }
@@ -58,8 +58,11 @@ pub fn validate_manager_status(content: &str) -> Result<(), String> {
         .collect();
     let expected = MANAGER_STATUS_SECTIONS;
     if headings != expected {
+        let sections =
+            expected.map(|heading| format!("## {heading}\n<Content from the current record>"));
+        let example = format!("Updated: <date and time>\n\n{}", sections.join("\n\n"));
         return Err(format!(
-            "the status document needs exactly these level-two headings, in order: {}. Found: {}",
+            "the status document needs exactly these level-two headings, in order: {}. Found: {}. Fill each section from the current record and update what changed. Write `None` only where a section is genuinely empty. Replace all placeholders before publishing.\nExample status document:\n{example}",
             expected.join(" | "),
             if headings.is_empty() {
                 "none".to_owned()
@@ -149,7 +152,8 @@ mod tests {
     #[test]
     fn the_document_must_carry_an_updated_line_first() {
         let plain = document().replacen("Updated: 2026-11-18 09:00\n\n", "", 1);
-        assert!(validate_manager_status(&plain).unwrap_err().contains("Updated:"));
+        let error = validate_manager_status(&plain).unwrap_err();
+        assert!(error.contains("for example `Updated: 2026-11-29 09:30 UTC`"));
         let blank = document().replacen("Updated: 2026-11-18 09:00", "Updated:", 1);
         assert!(validate_manager_status(&blank).is_err());
     }

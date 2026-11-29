@@ -630,6 +630,18 @@ impl BuildJobs {
         &self.inner.cfg
     }
 
+    /// A recorded local supervisor or its exit file proves a local child
+    /// exit even after a host profile changes. The file covers a crash
+    /// before the supervisor's group was recorded.
+    pub(crate) fn confirmed_local_exit(&self, job: &Job, code: i32) -> bool {
+        job.pgid.is_some()
+            || matches!(
+                runner::read_exit(&self.inner.cfg.jobs_dir().join(format!("{}.exit", job.id))),
+                Some(Probe::Exited(record))
+                    if record.spawn_error.is_none() && record.exit_code == Some(code)
+            )
+    }
+
     fn now(&self) -> i64 {
         (self.inner.clock)()
     }

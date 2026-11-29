@@ -135,15 +135,16 @@ async fn bootstrap_embeds_engine_when_port_is_free() {
     handle.shutdown().await;
 }
 
-#[tokio::test]
-async fn bootstrap_reports_local_assembly_failure_before_returning_a_handle() {
+/// One failed bootstrap on a fresh data dir and port. Returns whether the IPC listener was released.
+/// `Ok(true)`: the failed bootstrap released the port. `Ok(false)`: a listener of uncertain
+/// ownership held the port, so retry. `Err`: assembly did not fail as expected or the failed
+/// engine still answers on the port.
+async fn failed_bootstrap_releases_its_listener(port: u16) -> Result<bool, String> {
     let dir = tempfile::tempdir().unwrap();
     mast_engine::EngineProfile::local(dir.path()).unwrap();
     std::fs::create_dir(dir.path().join("profiles")).unwrap();
     std::fs::write(dir.path().join("profiles/local"), b"not a directory").unwrap();
-    let port = free_port().await;
-
-    let error = match EngineHandle::bootstrap(EngineBootConfig {
+    let boot = EngineHandle::bootstrap(EngineBootConfig {
         data_dir: dir.path().to_path_buf(),
         ipc_port: port,
         edge_url: "http://127.0.0.1:1".into(),
@@ -151,23 +152,173 @@ async fn bootstrap_reports_local_assembly_failure_before_returning_a_handle() {
         org_id: None,
         workos_client_id: Some("client_test".into()),
         default_harness: HarnessId::Mock,
-    })
-    .await
+    });
+    let error = match tokio::time::timeout(std::time::Duration::from_secs(10), boot)
+        .await
+        .map_err(|_| "bootstrap attempt timed out".to_string())?
     {
         Ok(handle) => {
+            let attached_elsewhere = matches!(handle.mode(), EngineMode::Remote { .. });
             handle.shutdown().await;
-            panic!("a corrupt local store must fail bootstrap")
+            if attached_elsewhere {
+                return Ok(false);
+            }
+            return Err("a corrupt local store produced an embedded engine handle".into());
         }
         Err(error) => error,
     };
+    let ours = std::fs::read_to_string(dir.path().join("device-id"))
+        .map_err(|_| format!("bootstrap failed before publishing its identity: {error:#}"))?;
 
-    assert!(!format!("{error:#}").is_empty());
-    assert!(
-        tokio::net::TcpStream::connect(("127.0.0.1", port))
-            .await
-            .is_err(),
-        "failed bootstrap must release the IPC listener"
-    );
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        tokio::net::TcpStream::connect(("127.0.0.1", port)),
+    )
+    .await
+    {
+        Ok(Err(err)) if err.kind() == std::io::ErrorKind::ConnectionRefused => return Ok(true),
+        Ok(Ok(_)) => {}
+        _ => return Ok(false),
+    }
+    // The port is no longer ours alone: `free_port` closed it before bootstrap, and any test or
+    // process binding an ephemeral port may have taken it since. Only a listener that answers
+    // with this data dir's device id is the one the failed bootstrap left behind.
+    let answered = probe_listener_identity(port).await;
+    match answered {
+        Some(id) if id == ours.trim() => Err(format!("port {port} still serves the failed engine")),
+        _ => Ok(false),
+    }
+}
+
+// Give the test's post-failure probe a deadline even when a foreign listener
+// completes the handshake and keeps the identity call open.
+async fn probe_listener_identity(port: u16) -> Option<String> {
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let client = connect_ws(&format!("ws://127.0.0.1:{port}")).await.ok()?;
+        query_engine_info(&client).await.ok().map(|info| info.device_id)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+#[tokio::test]
+async fn bootstrap_reports_local_assembly_failure_before_returning_a_handle() {
+    // A real leak is deterministic and always identifies as the failed engine, so it fails on the
+    // first attempt. A foreign listener on the reused port is random: try again on a new port.
+    for _ in 0..8 {
+        match failed_bootstrap_releases_its_listener(free_port().await).await {
+            Ok(true) => return,
+            Ok(false) => continue,
+            Err(error) => panic!("failed bootstrap must release the IPC listener: {error}"),
+        }
+    }
+    panic!("every attempt found its port taken by another listener");
+}
+
+#[tokio::test]
+async fn bootstrap_failure_regression_retries_when_a_daemon_claims_the_port_first() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(mast_rpc::serve_ws_listener(
+        listener,
+        Arc::new(LegacyIdentityRpc),
+    ));
+
+    let attempt = failed_bootstrap_releases_its_listener(port).await;
+    server.abort();
+    assert_eq!(attempt, Ok(false));
+}
+
+const SLOW_DAEMON_ID: &str = "slow-daemon";
+
+#[derive(Default)]
+struct SlowIdentityRpc {
+    observed: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl RpcService for SlowIdentityRpc {
+    async fn handle(&self, method: &str, _params: serde_json::Value) -> Result<RpcReply, RpcError> {
+        match method {
+            methods::ENGINE_INFO => {
+                self.observed.notify_one();
+                self.release.notified().await;
+                RpcReply::value(&EngineInfo {
+                    device_id: SLOW_DAEMON_ID.into(),
+                    workspace_scope: WorkspaceScope::Local,
+                    cursor_sdk_version: None,
+                    capabilities: Vec::new(),
+                })
+            }
+            methods::ENGINE_READY => RpcReply::value(&serde_json::json!({ "ready": true })),
+            other => Err(RpcError::UnknownMethod(other.into())),
+        }
+    }
+}
+
+#[tokio::test]
+async fn bootstrap_failure_probe_times_out_when_a_listener_never_answers_identity() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let service = Arc::new(SlowIdentityRpc::default());
+    let server = tokio::spawn(mast_rpc::serve_ws_listener(listener, service.clone()));
+
+    let result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(probe_listener_identity(port), service.observed.notified())
+    })
+    .await;
+    server.abort();
+    let (identity, ()) =
+        result.expect("the identity request must arrive and the test probe must time out");
+    assert_eq!(identity, None);
+}
+
+#[tokio::test]
+async fn bootstrap_waits_for_a_slow_daemon_without_starting_an_embedded_engine() {
+    use std::time::Duration;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let service = Arc::new(SlowIdentityRpc::default());
+    let server = tokio::spawn(mast_rpc::serve_ws_listener(listener, service.clone()));
+    let fixture = tempfile::tempdir().unwrap();
+    let data_dir = fixture.path().join("unused-local-store");
+
+    let result = tokio::time::timeout(Duration::from_secs(10), async {
+        let boot = EngineHandle::bootstrap(EngineBootConfig {
+            data_dir: data_dir.clone(),
+            ipc_port: port,
+            edge_url: "http://127.0.0.1:1".into(),
+            edge_token: None,
+            org_id: None,
+            workos_client_id: None,
+            default_harness: HarnessId::Mock,
+        });
+        tokio::pin!(boot);
+        tokio::select! {
+            _ = &mut boot => panic!("bootstrap returned before the daemon sent its identity"),
+            () = async {
+                service.observed.notified().await;
+                // Start the delay only once the real WebSocket identity RPC arrives.
+                tokio::time::sleep(Duration::from_millis(2250)).await;
+            } => {}
+        }
+        assert!(
+            !data_dir.exists(),
+            "bootstrap opened the local path while awaiting the daemon identity"
+        );
+        service.release.notify_one();
+        let handle = boot.await.expect("the daemon returned its identity");
+        assert!(matches!(handle.mode(), EngineMode::Remote { .. }));
+        assert_eq!(handle.engine_info().device_id, SLOW_DAEMON_ID);
+        handle.shutdown().await;
+        assert!(!data_dir.exists(), "remote attachment opened the local path");
+    })
+    .await;
+    server.abort();
+    result.expect("bootstrap must complete after the daemon sends its identity");
 }
 
 #[tokio::test]

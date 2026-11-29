@@ -347,7 +347,7 @@ mod tests {
         vec![
             model("claude-opus-5-5", "Opus 5.5"),
             model("claude-sonnet-5-5", "Sonnet 5.5"),
-            model("claude-haiku-4-5-20251001", "Haiku 4.5"),
+            model("claude-haiku-5-5", "Haiku 5.5"),
         ]
     }
 
@@ -361,20 +361,20 @@ mod tests {
         assert_eq!(selected(&worker), ["Default (Sonnet 5.5)"]);
         assert_eq!(
             worker.iter().map(|c| c.model.as_deref()).collect::<Vec<_>>(),
-            [None, Some("claude-opus-5-5"), Some("claude-haiku-4-5-20251001")]
+            [None, Some("claude-opus-5-5"), Some("claude-haiku-5-5")]
         );
         let manager = role_model_choices(DefaultModelRole::Manager, None, Some(&catalog()));
         assert_eq!(selected(&manager), ["Default (Opus 5.5)"]);
         assert_eq!(
             manager.iter().map(|c| c.model.as_deref()).collect::<Vec<_>>(),
-            [None, Some("claude-sonnet-5-5"), Some("claude-haiku-4-5-20251001")]
+            [None, Some("claude-sonnet-5-5"), Some("claude-haiku-5-5")]
         );
     }
 
     #[test]
     fn a_stored_choice_selects_its_chip_and_an_unlisted_one_stays_visible() {
-        let chosen = role_model_choices(DefaultModelRole::Worker, Some("claude-haiku-4-5-20251001"), Some(&catalog()));
-        assert_eq!(selected(&chosen), ["Haiku 4.5"]);
+        let chosen = role_model_choices(DefaultModelRole::Worker, Some("claude-haiku-5-5"), Some(&catalog()));
+        assert_eq!(selected(&chosen), ["Haiku 5.5"]);
         // An explicit built-in is the Default.
         let explicit = role_model_choices(DefaultModelRole::Worker, Some("claude-sonnet-5-5"), Some(&catalog()));
         assert_eq!(selected(&explicit), ["Default (Sonnet 5.5)"]);
@@ -439,8 +439,8 @@ mod tests {
             "Effective: Sonnet 5.5 (built-in default)"
         );
         assert_eq!(
-            effective_line(DefaultModelRole::Worker, Some("claude-haiku-4-5-20251001"), &catalog()),
-            "Effective: Haiku 4.5"
+            effective_line(DefaultModelRole::Worker, Some("claude-haiku-5-5"), &catalog()),
+            "Effective: Haiku 5.5"
         );
         assert_eq!(
             effective_line(DefaultModelRole::Manager, Some("claude-retired-1"), &catalog()),

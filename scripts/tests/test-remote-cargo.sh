@@ -35,6 +35,8 @@ EOF
 cat > "$tmp/bin/setsid" <<'EOF'
 #!/bin/sh
 sleep "${FAKE_SETSID_DELAY:-0}"
+if [ -n "${FAKE_RUNNER_LOG:-}" ]; then ln -s / "/tmp/$FAKE_RUNNER_LOG.log"; fi
+if [ -n "${FAKE_RUNNER_CWD:-}" ]; then rmdir "$FAKE_RUNNER_CWD"; fi
 exec perl -e 'use POSIX; POSIX::setsid(); exec @ARGV' "$@"
 EOF
 cat > "$tmp/home/.cargo/bin/cargo" <<'EOF'
@@ -43,6 +45,7 @@ echo "$@" >> "$FAKE_CARGO_DIR/ran"
 case $1 in
 ok) echo "test result: ok. 1 passed" ;;
 fail) echo "error: boom"; exit 3 ;;
+exit-code) exit "$2" ;;
 sleep) sleep 60 & echo $! > "$FAKE_CARGO_DIR/sleep.pid"; wait ;;
 env) echo "INC=${CARGO_INCREMENTAL-} TGT=${CARGO_TARGET_DIR-}" ;;
 jobs) echo "JOBS=${CARGO_BUILD_JOBS-} NT=${NEXTEST_TEST_THREADS-} RT=${RUST_TEST_THREADS-}" ;;
@@ -51,7 +54,8 @@ esac
 EOF
 chmod +x "$tmp"/bin/* "$tmp/home/.cargo/bin/cargo"
 [ -n "${RC_SH:-}" ] && ln -s "$(command -v "$RC_SH")" "$tmp/bin/sh"
-export PATH="$tmp/bin:$PATH" HOME="$tmp/home" FAKE_CARGO_DIR="$tmp"
+export PATH="$tmp/bin:$PATH" HOME="$tmp/home" FAKE_CARGO_DIR="$tmp" \
+    REMOTE_CARGO_QUIET_LOCK="$tmp/initial-quiet.lock"
 
 rc() { ${RC_SH:-sh} "$script" "$@"; }
 pass() { echo "ok   - $1"; }
@@ -78,6 +82,39 @@ check "a name is single-use" 1 "name in use" -- rc start h "$tmp/wt" $tag $tag-o
 check "start launches a failing job" 0 "started" -- rc start h "$tmp/wt" $tag $tag-fail -- cargo fail
 check "wait reports the job's failure" 1 "error: boom" -- rc wait h $tag-fail 20s
 check "unknown job" 2 "unknown job" -- rc wait h $tag-nope 5s
+
+check "start without a slot env" 0 "started" -- rc start h "$tmp/wt" "$tag" "$tag-env-fallback" -- cargo env
+check "missing slot env keeps the fallback target" 0 "TGT=$HOME/Work/mast-target-$tag" -- rc wait h "$tag-env-fallback" 20s
+
+# Real 126/127 exits are ambiguous in POSIX sh and must never be scored.
+for code in 126 127; do
+    check "start a command returning $code" 0 "started" -- rc start h "$tmp/wt" "$tag" "$tag-ambiguous-$code" -- cargo exit-code "$code"
+    check "wait excludes ambiguous $code" 1 "infrastructure ambiguous-exit-$code" -- rc wait h "$tag-ambiguous-$code" 20s
+    printf '%s\n' "$code" > "/tmp/$tag-old-$code.exit"
+    check "legacy status excludes ambiguous $code" 0 "infrastructure ambiguous-exit-$code" -- rc status h "$tag-old-$code"
+done
+export FAKE_RUNNER_CWD="$tmp/vanishing-cwd"
+mkdir "$FAKE_RUNNER_CWD"
+check "start records a vanished cwd" 0 "started" -- rc start h "$FAKE_RUNNER_CWD" "$tag" "$tag-cwd" -- cargo ok
+unset FAKE_RUNNER_CWD
+check "wait reports a cwd failure" 1 "infrastructure cwd" -- rc wait h "$tag-cwd" 20s
+check "status reads a tagged result" 0 "infrastructure cwd" -- rc status h "$tag-cwd"
+check "fence recognises a finished tagged job" 0 "infrastructure cwd" -- rc fence h "$tag-cwd"
+check "stop preserves a tagged result" 0 "already finished: infrastructure cwd" -- rc stop h "$tag-cwd"
+
+mkdir -p "$HOME/Work"
+envf=$HOME/Work/mast-slot-$tag.env
+printf '%s\n' '(' > "$envf"
+check "start with a broken slot env" 0 "started" -- rc start h "$tmp/wt" "$tag" "$tag-env-error" -- cargo ok
+check "wait reports a slot env failure" 1 "infrastructure slot-env" -- rc wait h "$tag-env-error" 20s
+printf 'export PATH="%s"\n' "$tmp/wt" > "$envf"
+check "start with Cargo unavailable" 0 "started" -- rc start h "$tmp/wt" "$tag" "$tag-missing-cargo" -- cargo ok
+check "wait reports missing Cargo" 1 "infrastructure cargo-unavailable" -- rc wait h "$tag-missing-cargo" 20s
+rm -f "$envf"
+export FAKE_RUNNER_LOG=$tag-log-error
+check "start with a log open failure" 0 "started" -- rc start h "$tmp/wt" "$tag" "$tag-log-error" -- cargo ok
+unset FAKE_RUNNER_LOG
+check "wait reports a log open failure" 1 "infrastructure log" -- rc wait h "$tag-log-error" 20s
 
 # stop reaches the whole job, leaves the runner to write the marker, and frees the slot.
 check "start a long job" 0 "started" -- rc start h "$tmp/wt" $tag $tag-long -- cargo sleep
@@ -258,21 +295,25 @@ check "a plain start still runs beside admitted jobs" 0 "started" -- rc start h 
 check "the plain job finishes" 0 "exit 0" -- rc wait h $tag-plain 20s
 for n in ad1 ad2 ad3 ad8 ad9 ad10; do check "stop $n" 0 "stopped" -- rc stop h $tag-$n; done
 
-# Owner policy: slots e and f are the MacBook's, a-d are not.
-check "a start on e without --owner is refused" 1 "reserved for the MacBook" -- $A $W/mast-wt-build-e e $tag-ow1 -- cargo ok
-check "a laptop-owned start on e is refused" 1 "reserved for the MacBook" -- rc start --admit --owner laptop h $W/mast-wt-build-e e $tag-ow2 -- cargo ok
-check "an other-owned start on f is refused" 1 "reserved for the MacBook" -- rc start --admit --owner desk h $W/mast-wt-build-f f $tag-ow3 -- cargo ok
-check "a plain start on e is refused too" 1 "reserved for the MacBook" -- rc start h $W/mast-wt-build-e e $tag-ow4 -- cargo ok
-check "a macbook start on a is refused" 1 "only use slots e and f" -- rc start --admit --owner macbook h $W/mast-wt-build-a a $tag-ow5 -- cargo ok
-check "a macbook start on d is refused" 1 "only use slots e and f" -- rc start --admit --owner macbook h $W/mast-wt-build-d d $tag-ow6 -- cargo ok
-[ ! -e "/tmp/$tag-ow1.pid" ] && [ ! -e "/tmp/$tag-ow5.pid" ] && pass "a refused owner leaves no pid file" || fail "a refused owner left a pid file"
-check "a macbook start on e is admitted" 0 "started $tag-ow7" -- $M $W/mast-wt-build-e e $tag-ow7 -- cargo ok
-check "the macbook job finishes" 0 "exit 0" -- rc wait h $tag-ow7 20s
-[ "$(cat /tmp/$tag-ow7.owner)" = macbook ] && pass "the owner is recorded for a macbook job" || fail "owner file for macbook: $(cat /tmp/$tag-ow7.owner 2>&1)"
-check "a default start records the laptop owner" 0 "started $tag-ow8" -- $A $W/mast-wt-build-a a $tag-ow8 -- cargo ok
-check "the laptop job finishes" 0 "exit 0" -- rc wait h $tag-ow8 20s
-[ "$(cat /tmp/$tag-ow8.owner)" = laptop ] && pass "the default owner is laptop" || fail "owner file for default: $(cat /tmp/$tag-ow8.owner 2>&1)"
-check "a macbook start on an unlisted slot is refused" 1 "only use slots e and f" -- rc start --admit --owner macbook h $W/mast-wt-build-g g $tag-ow9 -- cargo ok
+# Owner policy: the MacBook manages every desktop slot (a-f); any other owner is refused.
+check "a laptop-owned start on a is refused" 1 "only --owner macbook" -- rc start --admit --owner laptop h $W/mast-wt-build-a a $tag-ow2 -- cargo ok
+check "a laptop-owned start on e is refused" 1 "the laptop is retired" -- rc start --admit --owner laptop h $W/mast-wt-build-e e $tag-ow1 -- cargo ok
+check "an other-owned start on f is refused" 1 "only --owner macbook" -- rc start --admit --owner desk h $W/mast-wt-build-f f $tag-ow3 -- cargo ok
+check "an other-owned plain start is refused too" 1 "only --owner macbook" -- rc start --owner desk h $W/mast-wt-build-a a $tag-ow4 -- cargo ok
+[ ! -e "/tmp/$tag-ow1.pid" ] && [ ! -e "/tmp/$tag-ow2.pid" ] && pass "a refused owner leaves no pid file" || fail "a refused owner left a pid file"
+for s in a b c d e f; do
+    check "a macbook start on $s is admitted" 0 "started $tag-ows$s" -- $M $W/mast-wt-build-$s $s $tag-ows$s -- cargo ok
+    check "the macbook job on $s finishes" 0 "exit 0" -- rc wait h $tag-ows$s 20s
+    [ "$(cat /tmp/$tag-ows$s.owner)" = macbook ] && pass "the owner is recorded for a macbook job on $s" || fail "owner file for macbook on $s: $(cat /tmp/$tag-ows$s.owner 2>&1)"
+done
+check "a default start records the macbook owner" 0 "started $tag-ow8" -- $A $W/mast-wt-build-a a $tag-ow8 -- cargo ok
+check "the default job finishes" 0 "exit 0" -- rc wait h $tag-ow8 20s
+[ "$(cat /tmp/$tag-ow8.owner)" = macbook ] && pass "the default owner is macbook" || fail "owner file for default: $(cat /tmp/$tag-ow8.owner 2>&1)"
+check "a default admitted start can use slot e" 0 "started $tag-ow-default-e" -- $A $W/mast-wt-build-e e $tag-ow-default-e -- cargo ok
+check "the default admitted job on e finishes" 0 "exit 0" -- rc wait h $tag-ow-default-e 20s
+check "a default plain start can use slot e" 0 "started $tag-ow-plain-e" -- rc start h $W/mast-wt-build-e e $tag-ow-plain-e -- cargo ok
+check "the default plain job on e finishes" 0 "exit 0" -- rc wait h $tag-ow-plain-e 20s
+check "a macbook start on an unlisted slot is refused" 1 "is not one of" -- rc start --admit --owner macbook h $W/mast-wt-build-g g $tag-ow9 -- cargo ok
 check "--owner needs a value" 2 "Usage" -- rc start --owner
 
 # The conf file: read for --admit and --quiet-window only, and malformed values are refused.
@@ -289,7 +330,7 @@ check "a conf with a failing command refuses the start" 1 "refused: cannot read 
 check "the name of a refused start can be used again" 1 "refused: cannot read" -- $A $W/mast-wt-build-a a $tag-cf6 -- cargo ok
 printf 'export REMOTE_CARGO_MAX_JOBS=3\n' > $tmp/home/Work/mast-remote-cargo.conf
 printf 'false\n' > $W/mast-slot-b.env
-check "a slot env with a failing command refuses the start" 1 "refused: cannot read the slot env" -- $A $W/mast-wt-build-b b $tag-cf7 -- cargo ok
+check "a slot env with a failing command refuses the start" 1 "infrastructure slot-env: cannot read the slot env" -- $A $W/mast-wt-build-b b $tag-cf7 -- cargo ok
 [ ! -e "/tmp/$tag-cf7.pid" ] && pass "a refused start for a failing slot env leaves no pid file" || fail "a failing slot env left a pid file"
 rm -f $W/mast-slot-b.env
 check "a bad conf does not touch a plain start" 0 "started" -- rc start h $W/other zz $tag-cf8 -- cargo ok

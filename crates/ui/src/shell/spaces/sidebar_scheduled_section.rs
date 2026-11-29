@@ -294,6 +294,9 @@ impl Shell {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        if !self.settings.show_scheduled_tasks_in_overview {
+            return None;
+        }
         let order = self.scheduled_task_order(cx);
         let pinned = self.scheduled_pinned_tasks(cx);
         let filter = self.settings.space_filter.clone();

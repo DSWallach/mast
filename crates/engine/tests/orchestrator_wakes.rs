@@ -446,6 +446,86 @@ async fn hand_off_reclaims_a_queued_worker_report() {
     rig.core.shutdown().await;
 }
 
+fn peer_handoff_report(rig: &Rig) -> mast_proto::peer_link::PeerReportItem {
+    let workspace = &rig.core.workspace;
+    workspace.create_space("peer-handoff", &rig.core.device_id, "/tmp", None, false).unwrap();
+    for chat in ["peer-source", "peer-successor"] {
+        workspace.create_chat(chat, Some("peer-handoff"), Some(&rig.core.device_id), None, None).unwrap();
+    }
+    mast_proto::peer_link::PeerReportItem {
+        id: "peer-report-handoff".into(),
+        chat_id: "remote-worker".into(),
+        title: None,
+        parent_chat_id: "peer-source".into(),
+        text: "Peer result around hand-off".into(),
+        created_at_ms: 1,
+        lead_item_id: None,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hand_off_routes_a_peer_report_in_either_order() {
+    for report_before_handoff in [true, false] {
+        let rig = Rig::new().await;
+        let report = peer_handoff_report(&rig);
+        let wakes = &rig.wakes;
+        wakes.note_user_activity("peer-source", Some(true)).await;
+        wakes.note_user_activity("peer-successor", Some(true)).await;
+        if report_before_handoff {
+            wakes.report_from_peer("fedora", &report).await.unwrap();
+            assert_eq!(wakes.status("peer-source").held.len(), 1);
+        }
+        wakes.hand_off_orchestrator("peer-source", "peer-successor", "peer-source").await.unwrap();
+        if !report_before_handoff {
+            wakes.report_from_peer("fedora", &report).await.unwrap();
+        }
+        assert!(wakes.status("peer-source").held.is_empty());
+        assert_eq!(wakes.status("peer-successor").held.len(), 1);
+        wakes.report_from_peer("fedora", &report).await.unwrap();
+        assert_eq!(wakes.status("peer-successor").held.len(), 1);
+        rig.core.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delivered_peer_report_is_deduped_after_hand_off_and_restart() {
+    let rig = Rig::new().await;
+    rig.core.orchestrator_wakes.shutdown();
+    let report = peer_handoff_report(&rig);
+    let wakes = &rig.wakes;
+    wakes.report_from_peer("fedora", &report).await.unwrap();
+    wakes.note_user_activity("peer-successor", Some(true)).await;
+    wakes.deliver_now("peer-source").await;
+    rig.wait_for_prompt(|prompt| prompt.contains(&report.text)).await;
+    assert!(wakes.status("peer-source").held.is_empty());
+
+    for _ in 0..2 {
+        wakes.hand_off_orchestrator("peer-source", "peer-successor", "peer-source").await.unwrap();
+        wakes.report_from_peer("fedora", &report).await.unwrap();
+        assert!(wakes.status("peer-successor").held.is_empty());
+    }
+    rig.core.workspace.set_chat_archived("peer-source", true).unwrap();
+    rig.core.doc_host.flush_all();
+    wakes.flush_receipts().await;
+
+    let tick = rig.clock.clone();
+    let restarted = OrchestratorWakes::new(
+        rig.core.sessions.clone(),
+        rig.core.doc_host.clone(),
+        rig.core.workspace.clone(),
+        Some(rig.store.clone()),
+        Arc::new(move || tick.load(Ordering::SeqCst)),
+    );
+    restarted.note_user_activity("peer-successor", Some(true)).await;
+    restarted.report_from_peer("fedora", &report).await.unwrap();
+    assert!(restarted.status("peer-successor").held.is_empty());
+    let mut new_report = report.clone();
+    new_report.id = "new-peer-report".into();
+    restarted.report_from_peer("fedora", &new_report).await.unwrap();
+    assert_eq!(restarted.status("peer-successor").held.len(), 1);
+    rig.core.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hand_off_retry_finishes_after_registry_write() {
     let rig = Rig::new().await;

@@ -1564,6 +1564,44 @@ impl RegistryDoc {
         (item.space_id == space_id).then(|| item_id.to_owned())
     }
 
+    /// The assigned item and its generation for automatic landing. Rows from
+    /// before assignment generations return `None` for the generation.
+    pub fn automatic_land_assignment(
+        &self,
+        chat_id: &str,
+        space_id: &str,
+    ) -> Option<(String, Option<String>)> {
+        let row = self.overlay_row(KIND_WORK_ITEM_CHAT_ASSIGNMENTS, chat_id)?;
+        if row.fields.get("spaceId").and_then(Value::as_str) != Some(space_id) {
+            return None;
+        }
+        let item_id = row.fields.get("workItemId").and_then(Value::as_str)?;
+        let item = self.live_item(item_id).ok()?;
+        if item.space_id != space_id || item.archived() {
+            return None;
+        }
+        let generation = row.fields.get("generation").and_then(Value::as_str);
+        Some((item_id.to_owned(), generation.map(str::to_owned)))
+    }
+
+    /// The nearest Manager for a completion on the effective item tree.
+    pub fn completion_manager(&self, space: &str, item: &str) -> Option<String> {
+        use mast_proto::StandingRoleKind::Manager;
+
+        if let Some(manager) = self.standing_role_chat(Manager, item) {
+            return Some(manager);
+        }
+        let tree = self.outline_tree(space);
+        let mut cursor = item;
+        for _ in 1..64 {
+            cursor = tree.parent.get(cursor)?.as_deref()?;
+            if let Some(manager) = self.standing_role_chat(Manager, cursor) {
+                return Some(manager);
+            }
+        }
+        None
+    }
+
     /// Read structured task metadata from the current live assignment.
     pub fn chat_task_spec(&self, chat_id: &str, space_id: &str) -> Option<mast_proto::WorkItemTaskSpec> {
         let item_id = self.chat_assigned_work_item(chat_id, space_id)?;

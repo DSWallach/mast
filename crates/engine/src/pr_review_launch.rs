@@ -1630,7 +1630,7 @@ mod default_model_tests {
         mast_proto::PrReviewLaunchDefaults {
             agent: Some("pr-review".into()),
             harness: None,
-            draft_model: Some("claude-haiku-4-5".into()),
+            draft_model: Some("claude-haiku-5-5".into()),
             gate_model: Some("claude-opus-5-5".into()),
         }
     }
@@ -1639,7 +1639,7 @@ mod default_model_tests {
     fn review_config_applies_space_defaults_only_where_the_caller_left_them_open() {
         let defaults = launch_defaults();
         let draft = review_config(None, Some(&defaults), false);
-        assert_eq!(draft.model.as_deref(), Some("claude-haiku-4-5"));
+        assert_eq!(draft.model.as_deref(), Some("claude-haiku-5-5"));
         assert_eq!(
             mast_proto::agent_option(&draft.model_options),
             Some("pr-review")

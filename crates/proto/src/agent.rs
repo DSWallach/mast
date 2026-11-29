@@ -49,7 +49,7 @@ pub const DEFAULT_CLAUDE_MODEL: &str = "claude-opus-5-5";
 pub const DEFAULT_WORKER_CLAUDE_MODEL: &str = "claude-sonnet-5-5";
 
 /// The cheapest Claude Code model on the fallback ladder.
-pub const CHEAPEST_CLAUDE_MODEL: &str = "claude-haiku-4-5-20251001";
+pub const CHEAPEST_CLAUDE_MODEL: &str = "claude-haiku-5-5";
 
 /// The next cheaper Claude Code model after `model` (Opus or Fable to Sonnet,
 /// Sonnet to Haiku). `None` at the bottom of the ladder or for a model that is
@@ -1884,7 +1884,7 @@ pub mod agent_tools {
             tool: tools::RUN_COMMAND,
             required: &[p("command", "shell command line"), p("idempotencyKey", "stable key for this run; repeat it to attach")],
             optional: &[p("cwd", "absolute working directory, default the Chat's")],
-            example: r#"{"idempotencyKey":"suite-1","command":"cargo nextest run -p mast-engine --test engine"}"#,
+            example: r#"{"command":"git status --short","idempotencyKey":"status-1"}"#,
         },
         ToolUsage {
             tool: tools::COMMAND_STATUS,
@@ -1902,7 +1902,7 @@ pub mod agent_tools {
             tool: tools::AWAIT_BACKGROUND,
             required: &[p("reason", "what you are waiting on"), p("maxMinutes", "1-60, how long to hold off auto-continue")],
             optional: &[],
-            example: r#"{"reason":"background cargo build and review subagent","maxMinutes":30}"#,
+            example: r#"{"reason":"Waiting for the build","maxMinutes":5}"#,
         },
         ToolUsage {
             tool: tools::BIND_CHAT_WORKTREE,
