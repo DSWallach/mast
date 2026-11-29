@@ -52,6 +52,40 @@ fn pin_test_shell(
 }
 
 #[gpui::test]
+fn appearance_scheduled_tasks_setting_saves_and_updates_overview(cx: &mut gpui::TestAppContext) {
+    use super::*;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(crate::settings::UiSettings::path(dir.path()), "{}").unwrap();
+    cx.update(|cx| {
+        let settings = crate::settings::UiSettings::load_for_startup(dir.path());
+        crate::settings::init(settings, dir.path(), cx);
+    });
+    let window = pin_test_shell(cx, dir.path());
+    window
+        .update(cx, |shell, window, cx| {
+            shell.settings.space_filter = None;
+            shell.legacy_sessions_for_test = false;
+            shell.state.update(cx, |state, _| {
+                state.chats = vec![scheduled_run("a-run", "a", 10, false, false)];
+            });
+            assert!(shell.sidebar_chat_navigation_order(cx).contains(&"a-run".into()));
+            let _ = shell.settings_outlet(crate::shell::SettingsSection::Appearance, window, cx);
+            shell.appearance_page.clone().unwrap()
+        })
+        .unwrap()
+        .update(cx, |_, cx| {
+            cx.emit(crate::settings::appearance::AppearanceSettingsEvent::ScheduledTasksInOverviewChanged(false));
+        });
+    window
+        .update(cx, |shell, _, cx| {
+            assert!(!shell.sidebar_chat_navigation_order(cx).contains(&"a-run".into()));
+            crate::settings::flush(cx);
+        })
+        .unwrap();
+    assert!(!crate::settings::UiSettings::load_for_startup(dir.path()).show_scheduled_tasks_in_overview);
+}
+
+#[gpui::test]
 fn automatic_group_menus_do_not_toggle_disclosures(cx: &mut gpui::TestAppContext) {
     use super::*;
     struct GroupHost(Entity<Shell>);

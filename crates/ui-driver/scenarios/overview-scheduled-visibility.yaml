@@ -23,7 +23,6 @@ steps:
     caption: The Work Outline remains visible and the Scheduled section is gone.
   - key: "mod-,"
   - click: "#settings-nav-Appearance"
-  - scroll: { at: "#appearance-page", dy: -1000 }
   - click: "#show-scheduled-tasks-in-overview-toggle-off"
   - click: "#settings-back"
   - expect:
