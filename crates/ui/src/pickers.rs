@@ -1376,32 +1376,52 @@ impl Pickers {
     /// selections for existing chats, the remembered picks for the model the
     /// new-chat canvas resolves to (same id [`Self::resolved`] sends).
     fn explicit_options(&self, cx: &App) -> serde_json::Map<String, serde_json::Value> {
-        if let Some(chat) = self.chat_row(cx) {
-            return chat
-                .config
-                .as_ref()
-                .map(|c| c.model_options.clone())
-                .unwrap_or_default();
-        }
         let Some(harness) = self.effective_harness(cx) else {
             return Default::default();
         };
-        let mut options = match self.selected_model(cx) {
-            Some(model) => offered_options(
-                model,
-                self.defaults
-                    .model_options_for(harness, &model.id)
-                    .cloned()
-                    .unwrap_or_default(),
-            ),
-            // Catalog not loaded (or failed): the picks were validated for
-            // this exact model when made, so they are safe to send as-is.
-            None => self
-                .effective_model_id(cx)
+        let chat = self.chat_row(cx);
+        let model = self.selected_model(cx);
+        let mut options = if let Some(chat) = chat {
+            chat.config.as_ref().map(|c| c.model_options.clone()).unwrap_or_default()
+        } else {
+            model.map(|row| row.id.as_str()).or_else(|| self.effective_model_id(cx))
                 .and_then(|id| self.defaults.model_options_for(harness, id))
                 .cloned()
-                .unwrap_or_default(),
+                .unwrap_or_default()
         };
+        if let Some(value) = options.get("contextWindow") {
+            // Offline discovery may still know this exact Claude model. An
+            // unknown discovered model can retain a previously validated size.
+            let offline = if model.is_none() && harness == HarnessId::ClaudeCode {
+                let id = self.effective_model_id(cx);
+                mast_harness::claude::catalog::static_models().into_iter()
+                    .find(|row| Some(row.id.as_str()) == id)
+            } else {
+                None
+            };
+            let known_limit = value.as_str() == Some("default") || mast_proto::context_limit_tokens(&options).is_some();
+            let lenient = model.is_some_and(|row| !row.options.iter().any(|option| option.id == "contextWindow"));
+            let valid = match model.or(offline.as_ref()) {
+                // A discovered row from a stale metadata cache may not
+                // advertise the option; keep a validated size like the
+                // unknown-model case. Known static capabilities stay strict.
+                Some(_) if lenient => known_limit,
+                Some(row) => row.options.iter().any(|option| {
+                    option.id == "contextWindow" && choices_with_legacy(option, &options)
+                        .iter().any(|choice| Some(choice.id.as_str()) == value.as_str())
+                }),
+                None => known_limit,
+            };
+            if !valid {
+                options.remove("contextWindow");
+            }
+        }
+        if chat.is_some() {
+            return options;
+        }
+        if let Some(model) = model {
+            options = offered_options(model, options);
+        }
         if let Some(agent) = self
             .launcher
             .as_ref()

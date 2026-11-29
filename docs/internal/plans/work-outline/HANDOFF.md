@@ -939,7 +939,7 @@ All milestones M0–M4 of the spec, then the follow-ups below. User docs: `docs/
   nextest 2354/2354, UI 2471/0.
 - **Flaky test fixes** (2026-11-05 overnight, `flaky-tests`, Terra; test code only): Devin discovery startup
   deadline 500 ms → 30 s (test now ~94 s by design); device-relay fixture no longer writes the live
-  `~/.zeron/worktrees` (per-engine temp worktree root); Codex override login fake keeps running via /bin/sleep
+  `~/.mast/worktrees` (per-engine temp worktree root); Codex override login fake keeps running via /bin/sleep
   (still quarantined). Each fixed test 20/20 under 16-way concurrent load. Release run: nextest 1682/1682 (first
   clean engine run tonight), UI 2471/0.
 - **Cleanup sweep** (2026-11-05 overnight, `cleanup-sweep`, Terra; no behavior change): obsolete iOS/mobile and
@@ -1220,6 +1220,83 @@ Coordinator tips:
   text, `read_chat` the `originChatId`.
 
 The peon tray (`peon_tray.py`) was retired on 2026-10-20. Zeron's own banners and chimes replace it.
+
+## In flight (snapshot 2026-11-24 evening; coordinator 9ca67830)
+
+- **Installed: release 119** (646da66b5); Mikey to restart. 118 backed up as
+  `~/zeron-dev-app-backups/mast-release118-56e798600`. Release tests vs 56e798600: nextest 2884/2884, UI 2940/0. Soak vs
+  118: CPU 11.8 vs 13.4 %, steady 0.6 vs 5.3 %, footprint 547 vs 696 MB, growth −134 MB.
+  - **UI driver medium and scale worlds** (feature/ui-driver-scale-worlds, Terra, two review rounds): `medium` and
+    `scale` presets, the counts-only WorldShape (private file at the parent repo's `docs/private/ui-driver-shape.json`)
+    and two medium scenarios (Tracker, Overview). Fake PR states come from the sandboxed gh stub through a driver-only
+    engine feature that isn't in the installed graph.
+  - **Privacy incident fixed:** driver runs (since at least 2026-11-23) started the external session importer.
+    Scratch roots in /private/tmp held import cursors pointing at live ~/.claude transcripts, and some held
+    databases. All 79 roots were deleted.
+    - Root cause: MAST_SOAK suppressed auto-adoption but not the importer's repair and stale-sync jobs, and the
+      driver sandbox allowed reads of account stores.
+    - Fix: `MAST_DISABLE_EXTERNAL_IMPORT=1` is required by the driver and gates every importer entry point. The
+      sandbox denies the literal and canonical paths of the account, credential and dev stores. Scratch roots are
+      removed by a Drop guard and by `ui-drive stop` (killpg). The shape extractor uses a 0700 source and deletes it
+      afterwards.
+    - Friction 09227b52. Follow-ups: item f7ea7bce.
+- **Next-gen app plan** (item 018c2b98, planner chat a818f204, plan mast-artifact:35d836f8, sheet mast-artifact:f12640a8,
+  10 open rows): Michael approved the shell prototypes on 2026-11-24. Spec: `prototypes/next-gen/SPEC.md` in the parent repo
+  (untracked, in .git/info/exclude). Items: A Tauri c35ac286, B zgx e7d7bfb7. Measured runs open windows, so they need
+  Michael's go-ahead. Upstream's zgx move is parked under cae8f3ff.
+- **Fork review:** a coworker's fork https://github.com/DSWallach/mast is being reviewed read-only (item a274efde).
+- **Soak script template:** /tmp gets cleared. Recreate `soak-when-quiet.sh` from the 116 snapshot pattern (loop
+  until load < 6, then perf-soak `--real` against /Applications/Mast.app, retry on 'stopping before').
+
+## In flight (snapshot 2026-11-23 afternoon; coordinator 9ca67830)
+
+- **Installed: release 118** (56e798600); Mikey to restart. 117 backed up as
+  `~/zeron-dev-app-backups/mast-release117-3b66d9ad3`. Release tests vs 3b66d9ad3: nextest 2075/2075, UI 2940/0. Soak vs
+  117: CPU 9.8 vs 8.8 % (machine busier; under the 1.5× gate), steady 0.6 vs 0.6 %, footprint 559 vs 602 MB, growth −37 MB.
+  - **Context window fix** (fix/context-window, Terra):
+    - Upstream release 118 removed the selector for native 1M Claude models. Mast v0.3.0 retains the selector
+      and uses the selected limit for the composer indicator and hand-off.
+    - Overview and sidebar meters divide by the recorded window (200k only as the fallback).
+    - The composer's context indicator has its own gated observer, and the hover card reads the same value.
+    - Unresolved: Mikey saw a 36% ring while the card said 183,925 / 1,000,000 (18%). It isn't staleness, and
+      modelUsage picks the main model. Ask for a screenshot of both together if it recurs.
+
+## In flight (snapshot 2026-11-23 11:50; coordinator 9ca67830)
+
+- **Installed: release 117** (3b66d9ad3) at ~11:50; Mikey to restart. 116 backed up as
+  `~/zeron-dev-app-backups/mast-release116-c256f2f12`. Release tests vs c256f2f12: nextest 2867/2867, UI 2938/0; soak
+  vs 116 CPU 6.1 vs 6.0 %, steady 0.6 vs 0.6 %, git/min 161 vs 161, footprint 514 vs 640 MB, growth 58 MB.
+  - **Tracker stage fix** (fix/tracker-stage, Sonnet, four review rounds). Mikey: tickets showed Building while in PR.
+    - Root causes: an expired PR cache entry returned None; a failed gh lookup erased a known PR for 10 min; the UI
+      didn't refetch chat link statuses on PR-cache changes.
+    - Now: fetchers distinguish not-found from transient errors (logged-out gh is an error, never not-found).
+      Transient errors keep the data and its original fetched_at, with backoff, for up to 24 h (merged exempt).
+    - Revisions bump only on a real change and carry the changed URLs and branch keys; only the matching chats expire
+      into an "owed" set that the top-up draws from (max 8 in flight). No polling; replies are batched into one
+      rebuild per 200 ms.
+    - Merged URL entries are never re-queued; branch keys still are, so reused branches update. Pending runs oldest
+      first.
+  - **Go-to-definition** (Terra, three review rounds).
+    - F12, an alternate shortcut and ⌘-click; a picker for several matches; back/forward history; pop-outs reveal
+      same-file definitions locally.
+    - One shared symbol watch per checkout, dropped after 2 min idle; a cold ⌘-click parses on demand.
+    - Installed graph baseline +1 edge: mast-ui → lsp-types (already in the graph via gpui-base).
+  - **Friction from all Spaces** (Terra, three review rounds).
+    - A per-Space grant, default off, set by the human only (`SET_FRICTION_READ_GRANT` is in HUMAN_ONLY_METHODS).
+      `list_friction scope:"allSpaces"`.
+    - Foreign rows are filtered to Mast-qualified tool names (`mcp__mast-agent__…`, `mast-agent.…`), Auto
+      refused-call summaries, or Mast GitHub links. They're stripped to 10 fields, secret-redacted (agent reports are
+      now redacted at write time too) and read-only.
+    - Not fixed (RPC security item 3196df1d): the raw `ListFrictionReports` over the localhost port still takes any
+      space_id.
+- **Release-run gotcha:** run `scripts/run_release_tests.sh <last installed sha>` when you've already pushed; with no
+  arg it diffs against origin and selects nothing.
+- **Parked 2026-11-20:** upstream moved its desktop app off GPUI to zgx (#1499); evaluation item cae8f3ff under Parked.
+- **Worker wakes:** worker reports after a Mast restart can be lost: two workers sat in "Reconnecting n/5" for 2 h
+  (friction 9d648a3a), and a finished round on 11-20 never woke the coordinator. After a restart, check each worker
+  with read_chat. When waiting on a push, poll the branch with `git ls-remote`.
+- **Next:** Wave 4 (container b8ccbcd9); follow-ups (pop-out part 2 cf4d9687, scope-map polish 9b626d42, flaky tests
+  8e9406cb / 82fe9f5f).
 
 ## In flight (snapshot 2026-11-19 20:40; coordinator 9ca67830)
 
@@ -1574,7 +1651,7 @@ The peon tray (`peon_tray.py`) was retired on 2026-10-20. Zeron's own banners an
   - Earlier: the main thread spent ~¾ of its time in Overview (sidebar) prepaint, which is perf follow-up 2694931e (spinner
     ticks invalidating ancestors, unchanged sidebar rows redrawn).
   - Method: find the Mast pid with `ps -Ao pid,command | grep MacOS/mast` (skip ` mcp`), run `sample <pid> 3 -file …`,
-    and count `mast_*` frames; look at the main thread separately. The log is `~/.zeron/logs/mast-headed.log`.
+    and count `mast_*` frames; look at the main thread separately. The log is `~/.mast/logs/mast-headed.log`.
   - Next steps: profile the repos/source_control git fan-out (who calls it, how often, per worktree?), then cap its
     concurrency and cache per worktree with event-driven refresh. Then the sidebar prepaint fix. Add the freeze watchdog
     (17c9d278) so freezes leave a stack.
@@ -2255,7 +2332,7 @@ active-checkout design
 - Session and Mast restarts kill background shells: re-arm watchers, resend children, rerun tests.
 - When you say "right after", queue it in the same step.
 - Never start long runs under `nice`. Children must only kill processes inside their own worktree.
-- Logs: `~/.zeron/logs/mast-headed.log`.
+- Logs: `~/.mast/logs/mast-headed.log`.
 
 ## Known gaps
 
@@ -2351,7 +2428,7 @@ status write-back, a "Waiting for input" group (declined), Tod-style action log 
 - No GUI launches, example binaries, or screen capture; verify UI with headless gpui tests.
 - Never print secrets; never touch `~/.claude` / `~/.codex` config or sessions, or Codex
   computer-use.
-- Never write to live `~/.zeron` stores; inspect with read-only sqlite `.backup` copies.
+- Never write to live `~/.mast` stores; inspect with read-only sqlite `.backup` copies.
 - No real Linear/GitHub API calls in tests. Nothing is ever written to Linear.
 - Never commit to `main` directly; the coordinator fast-forwards it to the integration head after each push.
 - Registry operation ids must be ≤ 64 characters; hash long keys with `derive_id`.
@@ -2366,7 +2443,7 @@ status write-back, a "Waiting for input" group (declined), Tod-style action log 
 
 ## Diagnostics
 
-- Outline key handling: grep `work_outline_keys` in `~/.zeron/logs/mast-headed.log` (zeron-headed.log before the rename).
+- Outline key handling: grep `work_outline_keys` in `~/.mast/logs/mast-headed.log` (zeron-headed.log before the rename).
 - Linear PR attachments: log target `linear`.
 - Pre-settle registry DB backup:
   `~/zeron-dev-app-backups/local-profile-docs-2026-10-12-pre-settle.sqlite3`.

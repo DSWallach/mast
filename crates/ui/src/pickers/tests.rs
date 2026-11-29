@@ -1422,6 +1422,52 @@ fn context_window_option() -> ModelOption {
     }
 }
 
+#[gpui::test]
+fn offline_context_picks_follow_known_capabilities(cx: &mut gpui::TestAppContext) {
+    let state = cx.new(|_| AppState::new());
+    let pickers = cx.new(|cx| Pickers::new(state.clone(), cx));
+    for (model, stored, expected) in [
+        ("claude-opus-5-5", "200k", Some("200k")),
+        ("claude-haiku-4-5", "1m", None),
+        ("discovered-model", "500k", Some("500k")),
+        ("discovered-model", "invalid", None),
+    ] {
+        state.update(cx, |state, cx| {
+            let mut chat = chip_test_chat(Some(model), None);
+            chat.config.as_mut().unwrap().model_options.insert("contextWindow".into(), stored.into());
+            state.apply_chats(vec![chat]);
+            state.select_chat(Some("chat-chip".into()), cx);
+        });
+        pickers.update(cx, |pickers, cx| {
+            pickers.models.clear();
+            let options = pickers.explicit_options(cx);
+            assert_eq!(options.get("contextWindow").and_then(|v| v.as_str()), expected, "{model}");
+        });
+    }
+}
+
+/// A model row from a stale metadata cache may not advertise a context
+/// window option; a worker started at 400K keeps its limit on follow-ups.
+#[gpui::test]
+fn row_without_context_option_keeps_a_digit_only_window(cx: &mut gpui::TestAppContext) {
+    let state = cx.new(|_| AppState::new());
+    let pickers = cx.new(|cx| Pickers::new(state.clone(), cx));
+    let row = bare_model("cache-missing-model", "Cache Missing");
+    for (stored, expected) in [("400k", Some("400k")), ("invalid", None)] {
+        state.update(cx, |state, cx| {
+            let mut chat = chip_test_chat(Some("cache-missing-model"), None);
+            chat.config.as_mut().unwrap().model_options.insert("contextWindow".into(), stored.into());
+            state.apply_chats(vec![chat]);
+            state.select_chat(Some("chat-chip".into()), cx);
+        });
+        pickers.update(cx, |pickers, cx| {
+            pickers.models.insert(HarnessId::ClaudeCode, Loadable::Ready(vec![row.clone()]));
+            let options = pickers.explicit_options(cx);
+            assert_eq!(options.get("contextWindow").and_then(|v| v.as_str()), expected, "{stored}");
+        });
+    }
+}
+
 /// The selector names the window the meter shows: a chat with no stored
 /// choice takes the window the harness reported, and a stored 200K or 1M
 /// stays what the user picked.

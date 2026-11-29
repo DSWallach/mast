@@ -190,7 +190,7 @@ unset FAKE_FLOCK_REAL REMOTE_CARGO_DEVICE_LOCK REMOTE_CARGO_DEVICE_WAIT FAKE_DF_
 # cap, projected disk and memory checks, and exclusion with --device-serial jobs and quiet windows.
 # Lock, slot and conf paths are the test's own, and HOME is the test's home.
 W=$tmp/home/Work
-mkdir -p $W/mast-wt-build-a $W/mast-wt-build-b $W/mast-wt-build-c $W/mast-wt-build-d $W/mast-wt-build-e $W/other
+mkdir -p $W/mast-wt-build-a $W/mast-wt-build-b $W/mast-wt-build-c $W/mast-wt-build-d $W/mast-wt-build-e $W/mast-wt-build-f $W/mast-wt-build-g $W/other
 export FAKE_FLOCK_REAL=1 REMOTE_CARGO_SLOT_PREFIX="$tmp/slot-" REMOTE_CARGO_QUIET_LOCK="$tmp/quiet.lock" \
     REMOTE_CARGO_ADMIT_LOCK="$tmp/admit.lock" REMOTE_CARGO_DEVICE_LOCK="$tmp/device2.lock" \
     REMOTE_CARGO_QUIET_WAIT=2 REMOTE_CARGO_DEVICE_WAIT=2 REMOTE_CARGO_MIN_MEM_KIB=1 REMOTE_CARGO_JOB_MEM_KIB=0
@@ -201,7 +201,7 @@ check "--admit and --device-serial together are a usage error" 2 "Usage" -- rc s
 check "--device-serial twice is a usage error" 2 "Usage" -- rc start --device-serial S --device-serial T h $W/mast-wt-build-a a $tag-both -- cargo ok
 
 # Resource policy: slot allowlist, checkout and cache mapping, incremental only in slot a.
-check "an unlisted slot is refused" 1 "not one of" -- $A $W/mast-wt-build-e e $tag-badslot -- cargo ok
+check "an unlisted slot is refused" 1 "not one of" -- $A $W/mast-wt-build-g g $tag-badslot -- cargo ok
 check "a slot in another slot's checkout is refused" 1 "must run in" -- $A $W/mast-wt-build-a b $tag-baddir -- cargo ok
 check "a slot in an unrelated checkout is refused" 1 "must run in" -- $A $W/other a $tag-baddir2 -- cargo ok
 mkdir -p $tmp/home/Work
@@ -222,11 +222,14 @@ check "a plain start keeps the old slot freedom" 0 "started" -- rc start h $W/ot
 check "that plain job finishes" 0 "exit 0" -- rc wait h $tag-free 20s
 
 # Admission cap, aggregate disk and memory, and the serial rollback.
-check "four admitted jobs start side by side (1)" 0 "started $tag-ad1" -- $A $W/mast-wt-build-a a $tag-ad1 -- cargo sleep
-check "four admitted jobs start side by side (2)" 0 "started $tag-ad2" -- $A $W/mast-wt-build-b b $tag-ad2 -- cargo sleep
-check "four admitted jobs start side by side (3)" 0 "started $tag-ad3" -- $A $W/mast-wt-build-c c $tag-ad3 -- cargo sleep
-check "four admitted jobs start side by side (4)" 0 "started $tag-ad8" -- $A $W/mast-wt-build-d d $tag-ad8 -- cargo sleep
-check "a fifth job is refused at the cap" 1 "limit 4" -- env REMOTE_CARGO_SLOTS="a b c d e" sh "$script" start --admit h $W/mast-wt-build-e e $tag-ad4 -- cargo ok
+M="rc start --admit --owner macbook h"
+check "six admitted jobs start side by side (1)" 0 "started $tag-ad1" -- $A $W/mast-wt-build-a a $tag-ad1 -- cargo sleep
+check "six admitted jobs start side by side (2)" 0 "started $tag-ad2" -- $A $W/mast-wt-build-b b $tag-ad2 -- cargo sleep
+check "six admitted jobs start side by side (3)" 0 "started $tag-ad3" -- $A $W/mast-wt-build-c c $tag-ad3 -- cargo sleep
+check "six admitted jobs start side by side (4)" 0 "started $tag-ad8" -- $A $W/mast-wt-build-d d $tag-ad8 -- cargo sleep
+check "six admitted jobs start side by side (5, slot e)" 0 "started $tag-ad9" -- $M $W/mast-wt-build-e e $tag-ad9 -- cargo sleep
+check "six admitted jobs start side by side (6, slot f)" 0 "started $tag-ad10" -- $M $W/mast-wt-build-f f $tag-ad10 -- cargo sleep
+check "a seventh job is refused at the cap of 6" 1 "limit 6" -- env REMOTE_CARGO_SLOTS="a b c d e f g" sh "$script" start --admit h $W/mast-wt-build-g g $tag-ad4 -- cargo ok
 [ ! -e "/tmp/$tag-ad4.pid" ] && pass "a refused admission leaves no pid file" || fail "a refused admission left its pid file"
 check "an occupied slot is refused" 1 "slot a busy" -- env REMOTE_CARGO_MAX_JOBS=9 sh "$script" start --admit h $W/mast-wt-build-a a $tag-ad5 -- cargo ok
 check "a limit of one refuses a second job" 1 "limit 1" -- env REMOTE_CARGO_MAX_JOBS=1 sh "$script" start --admit h $W/mast-wt-build-b b $tag-ad6 -- cargo ok
@@ -235,7 +238,24 @@ check "a quiet window is refused while admitted jobs run" 1 "refused" -- rc star
 check "a --device-serial start is refused while admitted jobs run" 1 "device SER busy" -- rc start --device-serial SER h $W/other zz $tag-dev0 -- cargo ok
 check "a plain start still runs beside admitted jobs" 0 "started" -- rc start h $W/other zz $tag-plain -- cargo ok
 check "the plain job finishes" 0 "exit 0" -- rc wait h $tag-plain 20s
-for n in ad1 ad2 ad3 ad8; do check "stop $n" 0 "stopped" -- rc stop h $tag-$n; done
+for n in ad1 ad2 ad3 ad8 ad9 ad10; do check "stop $n" 0 "stopped" -- rc stop h $tag-$n; done
+
+# Owner policy: slots e and f are the MacBook's, a-d are not.
+check "a start on e without --owner is refused" 1 "reserved for the MacBook" -- $A $W/mast-wt-build-e e $tag-ow1 -- cargo ok
+check "a laptop-owned start on e is refused" 1 "reserved for the MacBook" -- rc start --admit --owner laptop h $W/mast-wt-build-e e $tag-ow2 -- cargo ok
+check "an other-owned start on f is refused" 1 "reserved for the MacBook" -- rc start --admit --owner desk h $W/mast-wt-build-f f $tag-ow3 -- cargo ok
+check "a plain start on e is refused too" 1 "reserved for the MacBook" -- rc start h $W/mast-wt-build-e e $tag-ow4 -- cargo ok
+check "a macbook start on a is refused" 1 "only use slots e and f" -- rc start --admit --owner macbook h $W/mast-wt-build-a a $tag-ow5 -- cargo ok
+check "a macbook start on d is refused" 1 "only use slots e and f" -- rc start --admit --owner macbook h $W/mast-wt-build-d d $tag-ow6 -- cargo ok
+[ ! -e "/tmp/$tag-ow1.pid" ] && [ ! -e "/tmp/$tag-ow5.pid" ] && pass "a refused owner leaves no pid file" || fail "a refused owner left a pid file"
+check "a macbook start on e is admitted" 0 "started $tag-ow7" -- $M $W/mast-wt-build-e e $tag-ow7 -- cargo ok
+check "the macbook job finishes" 0 "exit 0" -- rc wait h $tag-ow7 20s
+[ "$(cat /tmp/$tag-ow7.owner)" = macbook ] && pass "the owner is recorded for a macbook job" || fail "owner file for macbook: $(cat /tmp/$tag-ow7.owner 2>&1)"
+check "a default start records the laptop owner" 0 "started $tag-ow8" -- $A $W/mast-wt-build-a a $tag-ow8 -- cargo ok
+check "the laptop job finishes" 0 "exit 0" -- rc wait h $tag-ow8 20s
+[ "$(cat /tmp/$tag-ow8.owner)" = laptop ] && pass "the default owner is laptop" || fail "owner file for default: $(cat /tmp/$tag-ow8.owner 2>&1)"
+check "a macbook start on an unlisted slot is refused" 1 "only use slots e and f" -- rc start --admit --owner macbook h $W/mast-wt-build-g g $tag-ow9 -- cargo ok
+check "--owner needs a value" 2 "Usage" -- rc start --owner
 
 # The conf file: read for --admit and --quiet-window only, and malformed values are refused.
 printf 'export REMOTE_CARGO_MAX_JOBS=oops\n' > $tmp/home/Work/mast-remote-cargo.conf

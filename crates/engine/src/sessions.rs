@@ -1240,6 +1240,8 @@ impl SessionsEngine {
 
     /// Serialize an automatic delivery decision with every new dispatch.
     pub(crate) async fn lock_dispatch(&self, chat_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        // Lets a test learn that a caller is about to queue on the lock.
+        self.inner.agent_tokens.manager_status().test_hook("dispatch_lock_wait", chat_id);
         let dispatch_lock = lock(&self.inner.dispatch_locks).entry(chat_id.to_owned())
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))).clone();
         dispatch_lock.lock_owned().await
@@ -1280,17 +1282,25 @@ impl SessionsEngine {
         self.dispatch_inner(chat_id, harness_id, request, Some(message_id), false, Some(error_entry_id), false, None, None).await
     }
 
+    /// Dispatch a queued row under a dispatch lock the caller already holds,
+    /// so a decision made under that lock (an Interrupt send's "is a turn in
+    /// flight?") cannot be overtaken by a revival or another dispatch before
+    /// the dispatch itself runs. The lock is released as soon as the dispatch
+    /// returns, as it was when this took the lock itself.
     pub(crate) async fn dispatch_with_queue(
         &self,
         chat_id: &str,
         harness_id: HarnessId,
         request: RunRequest,
         queued: QueuedSteer,
+        guard: tokio::sync::OwnedMutexGuard<()>,
     ) -> Result<String, EngineError> {
-        let run = self.dispatch_inner(
+        let run = self.dispatch_locked(
             chat_id, harness_id, request, Some(queued.item.id.clone()),
             false, None, false, Some(queued), None,
-        ).await?;
+        ).await;
+        drop(guard);
+        let run = run?;
         self.inner.agent_tokens.manager_status().test_hook("queued_dispatch_return", chat_id);
         Ok(run)
     }
@@ -2429,7 +2439,7 @@ impl SessionsEngine {
     /// Re-dispatch `prompt_text` (the chat's last user message, under its own
     /// id so the transcript never shows a duplicate) on the remembered harness
     /// session. Shared by boot auto-resume and the user's one-click Resume.
-    fn spawn_revival(&self, chat_id: String, user_id: String, prompt_text: String, attempt: u32) {
+    pub(crate) fn spawn_revival(&self, chat_id: String, user_id: String, prompt_text: String, attempt: u32) {
         let sessions = self.clone();
         tokio::spawn(async move {
             let Some(host) = sessions.inner.doc_host() else {

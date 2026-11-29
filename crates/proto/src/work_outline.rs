@@ -579,6 +579,14 @@ pub struct WorkOutlineSpaceSettings {
         skip_serializing_if = "is_default_worker_call_nudge"
     )]
     pub worker_call_nudge: u32,
+    /// Context tokens at which a coordinating chat (Manager, Lead or any chat
+    /// with live workers) hands off, whichever comes first with the 80%/92%
+    /// rule; `0` leaves only the percentage rule.
+    #[serde(
+        default = "default_coordinator_handoff_tokens",
+        skip_serializing_if = "is_default_coordinator_handoff_tokens"
+    )]
+    pub coordinator_handoff_tokens: u64,
     /// Linear integration is on for this Space (default off).
     #[serde(default)]
     pub linear_enabled: bool,
@@ -908,6 +916,16 @@ fn default_worker_call_nudge() -> u32 {
 fn is_default_worker_call_nudge(value: &u32) -> bool {
     *value == DEFAULT_WORKER_CALL_NUDGE
 }
+/// Context tokens at which a coordinating chat hands off when a Space has
+/// not chosen a limit.
+pub const DEFAULT_COORDINATOR_HANDOFF_TOKENS: u64 = 250_000;
+
+fn default_coordinator_handoff_tokens() -> u64 {
+    DEFAULT_COORDINATOR_HANDOFF_TOKENS
+}
+fn is_default_coordinator_handoff_tokens(value: &u64) -> bool {
+    *value == DEFAULT_COORDINATOR_HANDOFF_TOKENS
+}
 fn default_resolve_merged_handoffs() -> bool {
     true
 }
@@ -927,6 +945,7 @@ impl Default for WorkOutlineSpaceSettings {
             manager_default_model: None,
             worker_default_model: None,
             worker_call_nudge: DEFAULT_WORKER_CALL_NUDGE,
+            coordinator_handoff_tokens: DEFAULT_COORDINATOR_HANDOFF_TOKENS,
             linear_enabled: false,
             linear_account_id: None,
             pr_review_sync_work_item_id: None,
@@ -2171,6 +2190,19 @@ pub struct SetWorkerCallNudgeParams {
     pub operation_id: String,
 }
 
+/// Choose the Space's coordinator hand-off limit
+/// (`workOutlineSpaceSettings.coordinatorHandoffTokens`). `tokens`: absent =
+/// Default ([`DEFAULT_COORDINATOR_HANDOFF_TOKENS`]), `0` = percentage rule
+/// only, otherwise a token count. User action only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetCoordinatorHandoffTokensParams {
+    pub space_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<u64>,
+    pub operation_id: String,
+}
+
 /// Which chats a default model applies to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -2365,6 +2397,7 @@ pub enum WorkOutlineMutation {
     SetResolveMergedHandoffs(SetResolveMergedHandoffsParams),
     SetWorkerContextWindow(SetWorkerContextWindowParams),
     SetWorkerCallNudge(SetWorkerCallNudgeParams),
+    SetCoordinatorHandoffTokens(SetCoordinatorHandoffTokensParams),
     SetRoleDefaultModel(SetRoleDefaultModelParams),
     SetWorkerAutomation(SetWorkerAutomationParams),
     SetExternalRunSettings(crate::external_run_state::SetExternalRunSettingsParams),
@@ -2425,6 +2458,7 @@ impl WorkOutlineMutation {
             Self::SetResolveMergedHandoffs(p) => &p.operation_id,
             Self::SetWorkerContextWindow(p) => &p.operation_id,
             Self::SetWorkerCallNudge(p) => &p.operation_id,
+            Self::SetCoordinatorHandoffTokens(p) => &p.operation_id,
             Self::SetRoleDefaultModel(p) => &p.operation_id,
             Self::SetWorkerAutomation(p) => &p.operation_id,
             Self::SetExternalRunSettings(p) => &p.operation_id,
@@ -2482,6 +2516,7 @@ impl WorkOutlineMutation {
             Self::SetResolveMergedHandoffs(_) => "setResolveMergedHandoffs",
             Self::SetWorkerContextWindow(_) => "setWorkerContextWindow",
             Self::SetWorkerCallNudge(_) => "setWorkerCallNudge",
+            Self::SetCoordinatorHandoffTokens(_) => "setCoordinatorHandoffTokens",
             Self::SetRoleDefaultModel(_) => "setRoleDefaultModel",
             Self::SetWorkerAutomation(_) => "setWorkerAutomation",
             Self::SetExternalRunSettings(_) => "setExternalRunSettings",
@@ -3941,6 +3976,22 @@ mod tests {
         let wire = serde_json::to_value(&off).unwrap();
         assert_eq!(wire["workerCallNudge"], 0);
         assert_eq!(serde_json::from_value::<WorkOutlineSpaceSettings>(wire).unwrap(), off);
+    }
+
+    #[test]
+    fn coordinator_handoff_tokens_default_to_250k_and_stay_off_the_wire_until_changed() {
+        let defaults = WorkOutlineSpaceSettings::default();
+        assert_eq!(defaults.coordinator_handoff_tokens, 250_000);
+        assert!(serde_json::to_value(&defaults).unwrap().get("coordinatorHandoffTokens").is_none());
+        let old: WorkOutlineSpaceSettings = serde_json::from_value(json!({ "workerCallNudge": 100 })).unwrap();
+        assert_eq!(old.coordinator_handoff_tokens, 250_000);
+        let off = WorkOutlineSpaceSettings { coordinator_handoff_tokens: 0, ..defaults.clone() };
+        let wire = serde_json::to_value(&off).unwrap();
+        assert_eq!(wire["coordinatorHandoffTokens"], 0);
+        assert_eq!(serde_json::from_value::<WorkOutlineSpaceSettings>(wire).unwrap(), off);
+        let custom = WorkOutlineSpaceSettings { coordinator_handoff_tokens: 400_000, ..defaults };
+        let wire = serde_json::to_value(&custom).unwrap();
+        assert_eq!(serde_json::from_value::<WorkOutlineSpaceSettings>(wire).unwrap(), custom);
     }
 
     #[test]

@@ -70,6 +70,29 @@ fn input_layout_retains_projection_through_edits_ime_and_undo(cx: &mut gpui::Tes
 }
 
 #[gpui::test]
+fn context_indicator_updates_when_usage_changes(cx: &mut gpui::TestAppContext) {
+    let (_dir, handle) = composer_focus_window(cx);
+    let composer = handle.root(cx).unwrap();
+    let state = composer.read_with(cx, |composer, _| composer.state.clone());
+    state.update(cx, |state, cx| {
+        state.selected_chat = Some("chat".into());
+        state.context_usage = Some(mast_proto::ContextUsage { tokens: Some(72_000), window: Some(200_000) });
+        cx.notify();
+    });
+    composer.update(cx, |composer, cx| composer.set_dock_frame(crate::composer_dock::DockFrame::settled(true), cx));
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| { window.draw(cx).clear(); }).unwrap();
+    assert!(cx.update_window(handle.into(), |_, window, _| window.debug_bounds_all().iter().any(|(id, _)| id == "context-usage-36%")).unwrap());
+    state.update(cx, |state, cx| {
+        state.context_usage = Some(mast_proto::ContextUsage { tokens: Some(183_925), window: Some(1_000_000) });
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.update_window(handle.into(), |_, window, _| window.debug_bounds_all().iter().any(|(id, _)| id == "context-usage-18%")).unwrap());
+    assert!(cx.update_window(handle.into(), |_, window, _| !window.debug_bounds_all().iter().any(|(id, _)| id == "context-usage-36%")).unwrap());
+}
+
+#[gpui::test]
 fn plain_cursor_movement_does_not_redraw_composer(cx: &mut gpui::TestAppContext) {
     let (_dir, handle) = composer_focus_window(cx);
     let composer = handle.root(cx).unwrap();
@@ -1108,7 +1131,11 @@ fn enter_on_empty_composer_during_a_live_run_never_interrupts(cx: &mut gpui::Tes
 
 #[gpui::test]
 fn quitting_a_question_stops_the_run_and_keeps_the_draft(cx: &mut gpui::TestAppContext) {
-    let runtime = tokio::runtime::Runtime::new().unwrap();
+    // Keep RpcClient's reader and all GPUI wakeups on the test scheduler's thread.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
     let _guard = runtime.enter();
     let (out, mut server_in) = tokio::sync::mpsc::channel::<String>(16);
     let (_server_out, inbound) = tokio::sync::mpsc::channel::<String>(16);
@@ -1141,9 +1168,12 @@ fn quitting_a_question_stops_the_run_and_keeps_the_draft(cx: &mut gpui::TestAppC
         );
     });
     cx.run_until_parked();
-    let frame = server_in.try_recv().expect("an interrupt was sent");
-    assert!(frame.contains("\"interrupt\""), "{frame}");
-    assert!(!frame.contains("respondInput"), "{frame}");
+    let frames = std::iter::from_fn(|| server_in.try_recv().ok())
+        .map(|frame| serde_json::from_str::<serde_json::Value>(&frame).unwrap())
+        .filter(|frame| frame["method"] == methods::QUEUE_COMMAND)
+        .collect::<Vec<_>>();
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    assert_eq!(frames[0]["params"], interrupt_params("c"));
 }
 
 /// Orchestrator wakes: typing tells the engine at once when the draft

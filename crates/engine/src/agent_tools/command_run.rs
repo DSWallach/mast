@@ -104,6 +104,18 @@ pub fn chat_has_running_command_at(chat_id: &str, now_ms: i64) -> bool {
         .any(|run| run.chat_id == chat_id && now_ms.saturating_sub(run.started_ms) < limit_ms)
 }
 
+/// The commands `chat_id` started on this device that are still running, as
+/// their run ids and log files.
+pub(crate) fn running_commands(device_id: &str, chat_id: &str) -> Vec<(String, PathBuf)> {
+    let mut ids: Vec<String> = lock(live_runs()).iter()
+        .filter(|(_, run)| run.chat_id == chat_id).map(|(id, _)| id.clone()).collect();
+    ids.sort();
+    let Ok(dir) = runs_dir(device_id) else {
+        return ids.into_iter().map(|id| (id, PathBuf::new())).collect();
+    };
+    ids.into_iter().map(|id| { let log = RunPaths::new(&dir, &id).log; (id, log) }).collect()
+}
+
 /// Marks a command as running for `chat_id` until the guard drops, so tests
 /// can exercise the waiting signal without spawning a process.
 #[doc(hidden)]

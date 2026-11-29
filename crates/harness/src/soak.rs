@@ -59,3 +59,16 @@ pub fn preflight() -> Result<(), String> {
         }
     }
 }
+
+/// Driver fixture access requires a kernel denial as well as the soak preflight.
+/// A loopback-only Linux network namespace rejects external routes with ENETUNREACH.
+pub fn driver_preflight() -> Result<(), String> {
+    preflight()?;
+    let target = SocketAddr::from(([192, 0, 2, 1], 443));
+    match TcpStream::connect_timeout(&target, Duration::from_secs(1)) {
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => Ok(()),
+        #[cfg(target_os = "linux")]
+        Err(error) if error.kind() == std::io::ErrorKind::NetworkUnreachable => Ok(()),
+        _ => Err("driver requires an explicit sandbox network denial".into()),
+    }
+}

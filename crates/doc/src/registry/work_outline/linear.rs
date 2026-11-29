@@ -99,6 +99,12 @@ pub(crate) fn decode_space_settings(row: Option<&RegistryRow>) -> WorkOutlineSpa
             .and_then(Value::as_u64)
             .and_then(|v| u32::try_from(v).ok())
             .unwrap_or(mast_proto::work_outline::DEFAULT_WORKER_CALL_NUDGE),
+        // Absent (or null) keeps the default; a stored 0 means the percentage
+        // rule alone.
+        coordinator_handoff_tokens: row
+            .and_then(|r| r.fields.get("coordinatorHandoffTokens"))
+            .and_then(Value::as_u64)
+            .unwrap_or(mast_proto::work_outline::DEFAULT_COORDINATOR_HANDOFF_TOKENS),
         manager_default_model: decode_model(row, "managerDefaultModel"),
         worker_default_model: decode_model(row, "workerDefaultModel"),
         linear_enabled: row
@@ -328,6 +334,44 @@ impl RegistryDoc {
                     BTreeMap::from([
                         ("spaceId".to_owned(), json!(p.space_id)),
                         ("workerCallNudge".to_owned(), json!(p.calls)),
+                        ("updatedAt".to_owned(), json!(now_ms)),
+                        ("v".to_owned(), json!(WORK_OUTLINE_ROW_VERSION)),
+                    ]),
+                )
+            }
+            RowState::Tombstoned => return Err(not_found("This Space's settings were deleted")),
+        };
+        self.commit(vec![planned], &[(super::KIND_SPACES, p.space_id.as_str())])
+    }
+
+    /// Default stores null (so a later change of the default reaches the
+    /// Space), `0` stores 0 (the percentage rule alone).
+    pub fn set_coordinator_handoff_tokens(
+        &mut self,
+        p: &mast_proto::work_outline::SetCoordinatorHandoffTokensParams,
+        now_ms: i64,
+    ) -> Outcome<()> {
+        check_operation_id(&p.operation_id)?;
+        self.require_space(&p.space_id)?;
+        let planned = match self.row_state(KIND_WORK_OUTLINE_SPACE_SETTINGS, &p.space_id) {
+            RowState::Live => Planned::update(
+                KIND_WORK_OUTLINE_SPACE_SETTINGS,
+                &p.space_id,
+                BTreeMap::from([
+                    ("coordinatorHandoffTokens".to_owned(), json!(p.tokens)),
+                    ("updatedAt".to_owned(), json!(now_ms)),
+                ]),
+            ),
+            RowState::Absent => {
+                if p.tokens.is_none() {
+                    return Ok(());
+                }
+                Planned::upsert(
+                    KIND_WORK_OUTLINE_SPACE_SETTINGS,
+                    &p.space_id,
+                    BTreeMap::from([
+                        ("spaceId".to_owned(), json!(p.space_id)),
+                        ("coordinatorHandoffTokens".to_owned(), json!(p.tokens)),
                         ("updatedAt".to_owned(), json!(now_ms)),
                         ("v".to_owned(), json!(WORK_OUTLINE_ROW_VERSION)),
                     ]),

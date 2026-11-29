@@ -296,6 +296,33 @@ fn worker_call_nudge_setter_stores_default_as_null_and_off_as_zero() {
 }
 
 #[test]
+fn coordinator_handoff_setter_stores_default_as_null_and_is_user_only() {
+    use mast_proto::work_outline::SetCoordinatorHandoffTokensParams;
+    let set = |doc: &mut RegistryDoc, tokens: Option<u64>, key: &str| {
+        apply(doc, WorkOutlineMutation::SetCoordinatorHandoffTokens(SetCoordinatorHandoffTokensParams {
+            space_id: SPACE.into(), tokens, operation_id: key.into(),
+        }))
+    };
+    let limit = |doc: &RegistryDoc| snap(doc).space_settings.coordinator_handoff_tokens;
+    let mut doc = doc();
+    set(&mut doc, None, "default-first").unwrap();
+    assert_eq!(limit(&doc), 250_000);
+    set(&mut doc, Some(0), "off").unwrap();
+    assert_eq!(limit(&doc), 0);
+    set(&mut doc, Some(400_000), "count").unwrap();
+    assert_eq!(limit(&doc), 400_000);
+    set(&mut doc, None, "default-again").unwrap();
+    assert_eq!(limit(&doc), 250_000);
+    for kind in [WorkOutlineActorKind::Agent, WorkOutlineActorKind::System] {
+        let refused = apply_as(&mut doc, kind, WorkOutlineMutation::SetCoordinatorHandoffTokens(SetCoordinatorHandoffTokensParams {
+            space_id: SPACE.into(), tokens: Some(0), operation_id: format!("agent-{kind:?}"),
+        }));
+        assert_eq!(refused.unwrap_err().code, WorkOutlineErrorCode::Unauthorized, "{kind:?}");
+    }
+    assert_eq!(limit(&doc), 250_000);
+}
+
+#[test]
 fn role_default_model_setter_stores_empty_as_null_and_is_user_only() {
     use mast_proto::work_outline::{DefaultModelRole, SetRoleDefaultModelParams};
     let set = |doc: &mut RegistryDoc, role, model: Option<&str>, key: &str| {

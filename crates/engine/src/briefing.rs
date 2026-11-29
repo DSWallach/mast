@@ -373,7 +373,7 @@ pub fn select(
 
 /// The artifact as of `revision`: later revisions are dropped, so `current()`
 /// and `current_revision` are that revision.
-fn pinned_to(mut artifact: ArtifactView, revision: u32) -> ArtifactView {
+pub(crate) fn pinned_to(mut artifact: ArtifactView, revision: u32) -> ArtifactView {
     artifact.revisions.retain(|r| r.id <= revision);
     artifact.current_revision = revision;
     artifact
