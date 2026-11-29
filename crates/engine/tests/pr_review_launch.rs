@@ -980,7 +980,7 @@ async fn code_reviews_take_the_space_launch_defaults() {
     let rig = rig().await;
     set_launch_defaults(
         &rig,
-        json!({"agent": "pr-review", "draftModel": "claude-haiku-4-5", "gateModel": "claude-opus-5-5"}),
+        json!({"agent": "pr-review", "draftModel": "claude-haiku-5-5", "gateModel": "claude-opus-5-5"}),
     )
     .await;
 
@@ -989,7 +989,7 @@ async fn code_reviews_take_the_space_launch_defaults() {
     let reply = start(&rig, &draft).await.unwrap();
     let config = chat_config(&rig, &reply.chat_id);
     assert_eq!(config.harness, HarnessId::ClaudeCode);
-    assert_eq!(config.model.as_deref(), Some("claude-haiku-4-5"));
+    assert_eq!(config.model.as_deref(), Some("claude-haiku-5-5"));
     assert_eq!(mast_proto::agent_option(&config.model_options), Some("pr-review"));
 
     // A merge gate never reuses the live draft review: it starts its own
@@ -1044,7 +1044,7 @@ async fn fix_ci_and_unset_defaults_keep_the_launcher_default() {
 
     set_launch_defaults(
         &rig,
-        json!({"agent": "pr-review", "draftModel": "claude-haiku-4-5", "gateModel": "claude-opus-5-5"}),
+        json!({"agent": "pr-review", "draftModel": "claude-haiku-5-5", "gateModel": "claude-opus-5-5"}),
     )
     .await;
     let mut fix = params("defaults-fix-ci", 7, PrReviewAction::FixCi);
@@ -1088,7 +1088,7 @@ async fn branch_reviews_take_the_space_launch_defaults() {
     let rig = rig().await;
     set_launch_defaults(
         &rig,
-        json!({"agent": "pr-review", "draftModel": "claude-haiku-4-5", "gateModel": "claude-opus-5-5"}),
+        json!({"agent": "pr-review", "draftModel": "claude-haiku-5-5", "gateModel": "claude-opus-5-5"}),
     )
     .await;
     let head = git(&rig.flagship, &["rev-parse", "refs/remotes/origin/feature-x"]);
@@ -1122,7 +1122,7 @@ async fn branch_reviews_take_the_space_launch_defaults() {
     p.operation_id = "branch-draft".into();
     p.merge_gate = false;
     let config = chat_config(&rig, &rig.client.start_branch_review(&p).await.unwrap().chat_id);
-    assert_eq!(config.model.as_deref(), Some("claude-haiku-4-5"));
+    assert_eq!(config.model.as_deref(), Some("claude-haiku-5-5"));
 
     p.operation_id = "branch-mock".into();
     p.config = params("x", 7, PrReviewAction::CodeReview).config;
@@ -1130,7 +1130,7 @@ async fn branch_reviews_take_the_space_launch_defaults() {
     assert_eq!(config.harness, HarnessId::Mock);
     assert!(!config.model_options.contains_key(mast_proto::AGENT_OPTION));
 
-    set_launch_defaults(&rig, json!({"gateModel": "claude-haiku-4-5"})).await;
+    set_launch_defaults(&rig, json!({"gateModel": "claude-haiku-5-5"})).await;
     p.operation_id = "branch-gate".into();
     p.config = None;
     p.merge_gate = true;
@@ -1140,7 +1140,7 @@ async fn branch_reviews_take_the_space_launch_defaults() {
     let next = rig.client.start_branch_review(&p).await.unwrap();
     assert_ne!(next.chat_id, reply.chat_id);
     let config = chat_config(&rig, &next.chat_id);
-    assert_eq!(config.model.as_deref(), Some("claude-haiku-4-5"));
+    assert_eq!(config.model.as_deref(), Some("claude-haiku-5-5"));
     assert!(!config.model_options.contains_key(mast_proto::AGENT_OPTION));
 
     // Model a restart that retained the chat and reply but lost the queued Run.

@@ -4730,10 +4730,10 @@ mod tests {
     fn a_manager_workers_take_the_projects_worker_model_but_keep_an_explicit_one() {
         let role = manager_role(Some(mast_proto::StandingRoleModel {
             harness: "claude-code".into(),
-            model: Some("claude-haiku-4-5-20251001".into()),
+            model: Some("claude-haiku-5-5".into()),
         }));
         let filled = manager_worker_config(None, &role, Some(worker_config(None)), false, false).unwrap();
-        assert_eq!(filled.model.as_deref(), Some("claude-haiku-4-5-20251001"));
+        assert_eq!(filled.model.as_deref(), Some("claude-haiku-5-5"));
         let explicit =
             manager_worker_config(None, &role, Some(worker_config(Some("claude-opus-5-5"))), false, false).unwrap();
         assert_eq!(explicit.model.as_deref(), Some("claude-opus-5-5"));
