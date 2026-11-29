@@ -1061,7 +1061,8 @@ mod tests {
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
             output.status.success() && stdout.contains("1 passed"),
-            "{stdout}\n{}",
+            "sandboxed restart regression exited with {}\n{stdout}\n{}",
+            output.status,
             String::from_utf8_lossy(&output.stderr),
         );
     }
@@ -1087,6 +1088,24 @@ mod tests {
         const WAIT: Duration = Duration::from_secs(15);
 
         let scratch = ScratchDirectories::from_env().unwrap();
+        // GPUI can draw while flushing effects inside a single scheduler tick
+        // or input dispatch. Keep a separate deadline for those calls so the
+        // launcher gets a diagnostic even if the UI thread never returns.
+        let (phases, progress) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut phase = "booting the initial fixture";
+            loop {
+                match progress.recv_timeout(Duration::from_secs(60)) {
+                    Ok(next) => phase = next,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        eprintln!("scheduled-pins restart stalled for 60 seconds while {phase}");
+                        std::process::exit(124);
+                    }
+                }
+            }
+        });
+        let checkpoint = |phase| phases.send(phase).unwrap();
         let runtime = serve::new_runtime().unwrap();
         let world = SmallWorld::from_preset("scheduled-pins", 1).unwrap();
         let template = serve::build_template(&scratch, &world, &runtime).unwrap();
@@ -1108,6 +1127,7 @@ mod tests {
         let lock_path = scratch.data().join("engine.lock");
         let lock_inode = std::fs::metadata(&lock_path).unwrap().ino();
         let mut timing = Timing::default();
+        checkpoint("checking the fixture RPC boundary and submitting the initial pins");
         let owner = runner.session().restart_owner();
         for (method, params) in [
             (methods::PROJECT_DOCUMENT_INVENTORY, serde_json::json!({})),
@@ -1380,6 +1400,7 @@ mod tests {
                 ledger_release.send(()).unwrap();
             }
         });
+        checkpoint("draining the gated writers and reopening the first session");
         runner.act(&Action::Restart, &mut timing).unwrap();
         runtime.block_on(gates).unwrap();
         assert!(!owner.same_engine(&runner.session().restart_owner()));
@@ -1403,6 +1424,7 @@ mod tests {
 
         // A real SQLite failure must abort restart with the same lock held.
         // Remove the trigger and retry without discarding the accepted unpin.
+        checkpoint("opening the Morning run in the reopened fixture");
         runner.session().click(MORNING).unwrap();
         runner
             .expect(
@@ -1430,6 +1452,7 @@ mod tests {
             assert_eq!(opening["historyPending"], true);
             watch
         });
+        checkpoint("installing the final-save failure trigger");
         let conn = rusqlite::Connection::open_with_flags(
             store_root.join("docs.sqlite3"),
             rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
@@ -1443,10 +1466,13 @@ mod tests {
             mast_doc::REGISTRY_DOC_ID,
         ))
         .unwrap();
+        checkpoint("unpinning Weekly with the Morning run open");
         toggle_scheduled_pin(&mut runner, WEEKLY);
         let retry_owner = runner.session().restart_owner();
+        checkpoint("restarting with the final-save failure trigger installed");
         let error = runner.act(&Action::Restart, &mut timing).unwrap_err();
         assert!(error.contains("injected registry save failure"), "{error}");
+        checkpoint("waiting for the retained run subscription to close");
         runtime.block_on(async {
             tokio::time::timeout(WAIT, async {
                 while existing_run_watch.recv().await.is_some() {}
@@ -1459,6 +1485,7 @@ mod tests {
         assert_eq!(final_saves.load(Ordering::SeqCst), 2);
         assert_eq!(teardowns.load(Ordering::SeqCst), 2);
         ledger_joins_at_failure.store(ledger_joins.load(Ordering::SeqCst), Ordering::SeqCst);
+        checkpoint("removing the trigger and retrying the final save");
         conn.execute_batch("DROP TRIGGER fail_registry_save")
             .unwrap();
         drop(conn);
@@ -1478,6 +1505,7 @@ mod tests {
                 &timing,
             )
             .unwrap();
+        checkpoint("checking that rejection and deadline leave the session editable");
         let reject_once = AtomicBool::new(true);
         install_pins_restart_hooks(
             store_root,
@@ -1622,6 +1650,7 @@ mod tests {
         assert!(prefs.scheduled_pinned_task_ids.is_empty());
         // Retry the refused restart without another edit. The prior timeout
         // was reported, and the accepted follow-up still needs its reply.
+        checkpoint("restarting after a refused drain and verifying the reopened rows");
         runner.act(&Action::Restart, &mut timing).unwrap();
         assert!(!rejecting_owner.same_engine(&runner.session().restart_owner()));
         assert_eq!(teardowns.load(Ordering::SeqCst), 3);
@@ -1638,6 +1667,7 @@ mod tests {
                 )
                 .unwrap();
         }
+        checkpoint("dropping the fixture");
     }
 
     fn toggle_scheduled_pin(runner: &mut Runner<'_>, row: &str) {

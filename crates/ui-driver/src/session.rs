@@ -282,7 +282,7 @@ impl Session {
             #[cfg(test)]
             if let Some(elapsed) = self.advance_pin_ack_clock.take() {
                 self.cx.advance_clock(elapsed);
-                self.cx.run_until_parked();
+                self.run_ready_ui_tasks();
             }
             if started.elapsed() >= timeout {
                 return Err("timed out waiting for sidebar pin acknowledgements".into());
@@ -336,7 +336,25 @@ impl Session {
     fn pump(&mut self, wall: Duration) {
         std::thread::sleep(wall);
         self.cx.advance_clock(wall);
+        self.run_ready_ui_tasks();
+    }
+
+    #[track_caller]
+    fn run_ready_ui_tasks(&self) {
+        #[cfg(not(test))]
         self.cx.run_until_parked();
+        #[cfg(test)]
+        {
+            // The headless dispatcher normally ticks until idle. A task that keeps
+            // scheduling work can otherwise spin inside one iteration of settle.
+            const MAX_READY_TICKS: usize = 4096;
+            for _ in 0..MAX_READY_TICKS {
+                if !self.cx.background_executor().tick() {
+                    return;
+                }
+            }
+            panic!("headless UI did not park after {MAX_READY_TICKS} scheduler ticks");
+        }
     }
 
     /// Draw once and deliver the next frame. Returns the draw time and how
@@ -345,7 +363,7 @@ impl Session {
     /// scrolls the prompt up and the reply into view, the follow spring) ever
     /// advances.
     fn draw(&mut self) -> (Duration, usize) {
-        self.cx.run_until_parked();
+        self.run_ready_ui_tasks();
         let started = Instant::now();
         let ran = self
             .cx
