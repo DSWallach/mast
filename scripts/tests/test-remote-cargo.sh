@@ -309,6 +309,10 @@ done
 check "a default start records the macbook owner" 0 "started $tag-ow8" -- $A $W/mast-wt-build-a a $tag-ow8 -- cargo ok
 check "the default job finishes" 0 "exit 0" -- rc wait h $tag-ow8 20s
 [ "$(cat /tmp/$tag-ow8.owner)" = macbook ] && pass "the default owner is macbook" || fail "owner file for default: $(cat /tmp/$tag-ow8.owner 2>&1)"
+check "a default admitted start can use slot e" 0 "started $tag-ow-default-e" -- $A $W/mast-wt-build-e e $tag-ow-default-e -- cargo ok
+check "the default admitted job on e finishes" 0 "exit 0" -- rc wait h $tag-ow-default-e 20s
+check "a default plain start can use slot e" 0 "started $tag-ow-plain-e" -- rc start h $W/mast-wt-build-e e $tag-ow-plain-e -- cargo ok
+check "the default plain job on e finishes" 0 "exit 0" -- rc wait h $tag-ow-plain-e 20s
 check "a macbook start on an unlisted slot is refused" 1 "is not one of" -- rc start --admit --owner macbook h $W/mast-wt-build-g g $tag-ow9 -- cargo ok
 check "--owner needs a value" 2 "Usage" -- rc start --owner
 
