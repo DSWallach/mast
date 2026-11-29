@@ -92,6 +92,8 @@ struct Rig {
     gate: Arc<Notify>,
     root: std::path::PathBuf,
     token: String,
+    /// The Manager's run lease: a token is only valid while it is held.
+    _lease: Box<dyn std::any::Any>,
 }
 
 /// A host with a Manager chat that holds the Manager role of the item `w`.
@@ -116,8 +118,9 @@ async fn host(gated: bool) -> (Rig, tempfile::TempDir) {
         json!({"op":"createWorkItem","spaceId":SPACE,"title":"w","operationId":"item-w"})).await.unwrap();
     let item = derive_id("item-w", roles::ITEM);
     core.workspace.adopt_standing_role(StandingRoleKind::Manager, &item, "manager", &[]).unwrap();
-    let token = core.sessions.agent_tokens().mint("manager", "run-manager", SPACE, DEVICE).token().to_owned();
-    (Rig { core, client, runs, gate, root, token }, tmp)
+    let lease = core.sessions.agent_tokens().mint("manager", "run-manager", SPACE, DEVICE);
+    let token = lease.token().to_owned();
+    (Rig { core, client, runs, gate, root, token, _lease: Box::new(lease) }, tmp)
 }
 
 async fn worker(rig: &Rig, operation: &str, parent: Option<&str>, harness: HarnessId) -> String {
@@ -236,7 +239,8 @@ async fn a_swap_can_choose_the_model_and_is_refused_outside_the_callers_scope() 
     assert_eq!((config.harness, config.model.as_deref()), (HarnessId::ClaudeCode, Some("claude-sonnet-5-5")));
 
     // A worker is not an orchestrator.
-    let worker_token = rig.core.sessions.agent_tokens().mint(&mine, "run-mine", SPACE, DEVICE).token().to_owned();
+    let worker_lease = rig.core.sessions.agent_tokens().mint(&mine, "run-mine", SPACE, DEVICE);
+    let worker_token = worker_lease.token().to_owned();
     let refused = rig.client
         .call(mast_proto::agent_tools::TOOL_CALL_METHOD,
             json!({"token": worker_token, "tool": "swap_worker", "arguments": {"chat": stranger, "idempotencyKey": "s-worker"}}))
