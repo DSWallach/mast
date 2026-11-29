@@ -238,7 +238,8 @@ pub mod methods {
     /// `WorkOutlineMutateReply`); only the user reviews. Reads answer from the
     /// local replica: `ListDirectivesParams` → `ListDirectivesReply`,
     /// `GetDirectiveSetParams` → `DirectiveSetReply`,
-    /// `CompareDirectiveSetsParams` → `DirectiveDiff`. Forwardable with
+    /// `CompareDirectiveSetsParams` → `DirectiveDiff`. `ProposeDirective`
+    /// without `scope` targets the Space root. Forwardable with
     /// `targetDeviceId`; failures use `work-outline/<code>: <message>`.
     pub const PROPOSE_DIRECTIVE: &str = "ProposeDirective";
     pub const REVIEW_DIRECTIVES: &str = "ReviewDirectives";

@@ -327,6 +327,13 @@ fn project_sets_hold_space_root_and_own_project_directives() {
 }
 
 #[test]
+fn a_proposal_without_a_scope_targets_the_space_root() {
+    let params: ProposeDirectiveParams =
+        serde_json::from_value(serde_json::json!({"text": "t", "operationId": "op"})).unwrap();
+    assert_eq!(params.scope, DirectiveScope::space_root());
+}
+
+#[test]
 fn excerpts_match_across_whitespace_but_not_when_absent() {
     assert!(contains_excerpt("Instead of a/b/c,\n use  a–f.", "of a/b/c, use a–f"));
     assert!(!contains_excerpt("Instead of a/b/c", "a–f"));

@@ -939,7 +939,9 @@ pub fn diff_sets(
 pub struct ProposeDirectiveParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub space_id: Option<String>,
-    #[serde(default)]
+    /// Absent: the Space root. (A stored row with no scope reads as
+    /// `unknown` instead.)
+    #[serde(default = "DirectiveScope::space_root")]
     pub scope: DirectiveScope,
     #[serde(default)]
     pub kind: DirectiveKind,

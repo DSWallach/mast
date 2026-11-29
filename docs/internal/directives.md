@@ -26,7 +26,9 @@ cascade and the orphan sweep cover them:
 | `directiveSetRevisions` | `derive_id(operationId, "directiveSetRevision")` | `spaceId`, `projectItemId?`, `generation`, `entries [{id, label, textHash, state}]`, `hash`, `approvedBy?`, `approvedAt?`, `holderChatId?`, `createdBy`, `createdAt`. Immutable. |
 
 `kind` is `rule`, `decision` or `preference`. `scope` is `{scope: "spaceRoot"}`
-or `{scope: "workItem", workItemId}` (the item and its descendants), and
+or `{scope: "workItem", workItemId}` (the item and its descendants; a
+`proposeDirective` call without one targets the Space root, while a stored row
+whose scope is missing or unreadable reads as `unknown` and applies nowhere), and
 `projectItemId` is the nearest `isProject` item at or above the scope item.
 `source` is one of:
 
@@ -122,8 +124,10 @@ message relayed "via the manager" therefore counts as the agent's.
 
 The user's words must also state the directive (`conflicts::substantiates`):
 the quote, or the whole message when there is none, must name at least two
-subject words and at least half of the directive's, and every slot letter and
-quantity the directive states. A bare "ok", an unrelated quote or an agent's
+subject words and at least three quarters of the directive's (which needs at
+least two), agree with it on negation ("never", "not", "don't", "no",
+"without", "stop"), and state every slot letter and quantity it states. A bare
+"ok", an unrelated quote, "never X" cited for "always X", or an agent's
 paraphrase with other numbers fails. Nor may a citation widen what the user
 said: a Space-root scope from a chat that has a work item, or replacing a
 directive whose scope is not at or above the new one's, fails too. These are

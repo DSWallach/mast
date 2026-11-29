@@ -183,12 +183,18 @@ pub fn contradicting_quantities(a: &str, b: &str) -> bool {
 /// missing. A bare "ok" or an agent's paraphrase with other numbers fails.
 pub fn substantiates(evidence: &str, directive: &str) -> Result<(), &'static str> {
     let (said, wanted) = (tokens(evidence), tokens(directive));
+    if wanted.len() < 2 {
+        return Err("the directive names too few subject words to verify against the cited words");
+    }
     if said.len() < 2 {
         return Err("the cited words are too short to state this directive");
     }
     let covered = wanted.intersection(&said).count();
-    if covered < 2.min(wanted.len()) || (covered as f64) < wanted.len() as f64 * 0.5 {
+    if covered < 2 || (covered as f64) < wanted.len() as f64 * MIN_COVERAGE {
         return Err("the cited words do not state this directive's text");
+    }
+    if negated(evidence) != negated(directive) {
+        return Err("the cited words and this directive disagree on negation");
     }
     if !letter_slots(directive).is_subset(&letter_slots(evidence)) {
         return Err("the cited words do not state this directive's slots");
@@ -201,6 +207,19 @@ pub fn substantiates(evidence: &str, directive: &str) -> Result<(), &'static str
         return Err("the cited words do not state this directive's quantities");
     }
     Ok(())
+}
+
+/// Share of a directive's subject words the cited words must name.
+const MIN_COVERAGE: f64 = 0.75;
+
+/// Words that turn a statement around. Contractions are split first, so
+/// "don't" counts as "not".
+const NEGATIONS: &[&str] = &["not", "never", "no", "without", "stop", "cannot", "nor", "none", "nothing"];
+
+/// Whether `text` is phrased as a negation ("never push", "don't push").
+fn negated(text: &str) -> bool {
+    let expanded = normalize(text).replace('\u{2019}', "'").replace("n't", " not");
+    words(&expanded).iter().any(|w| NEGATIONS.contains(&w.as_str()))
 }
 
 /// The candidates `text` (with `topic`) may conflict with, best first.
@@ -305,6 +324,14 @@ mod tests {
         assert!(substantiates(said, paraphrase).unwrap_err().contains("quantities"));
         let wider = "Desktop slots a\u{2013}h; heavy cap 2 in a\u{2013}d.";
         assert!(substantiates(said, wider).unwrap_err().contains("slots"));
+        // Opposite polarity: "never" does not state "always", nor "don't" "do".
+        assert!(substantiates("Never push to main directly", "Always push to main directly").unwrap_err().contains("negation"));
+        assert!(substantiates("Don\u{2019}t push branches to main", "Push branches to main").unwrap_err().contains("negation"));
+        assert_eq!(substantiates("Never push branches to main", "Never push branches to main directly"), Ok(()));
+        // A directive with no subject words cannot be verified.
+        assert!(substantiates("Use option A for the item page", "Do it.").unwrap_err().contains("too few"));
+        // Half the words is no longer enough.
+        assert!(substantiates("desktop slots", "desktop slots heavy jobs").unwrap_err().contains("text"));
     }
 
     #[test]
