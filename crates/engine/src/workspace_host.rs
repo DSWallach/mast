@@ -5501,6 +5501,45 @@ mod tests {
         assert!(!reopened_watch.has_changed().unwrap());
     }
 
+    /// A pin is a debounced registry write: quitting must flush it, and a host
+    /// reopened on the same stores must see it. The ui-driver's `restart` step
+    /// relies on this (`Session::shutdown_engine`).
+    #[tokio::test]
+    async fn a_scheduled_pin_survives_shutdown_and_reopen() {
+        use super::*;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(DocsStore::open(dir.path()).unwrap());
+        let config = || WorkspaceHostConfig {
+            device_id: "test-device".into(),
+            device_name: "Test device".into(),
+            platform: "linux".into(),
+            org_id: "test-org".into(),
+            user_id: "test-user".into(),
+            edge: None,
+        };
+        let host = WorkspaceHost::open(store.clone(), config()).unwrap();
+        let pin = |task: &str, pinned: bool| mast_proto::SidebarPinChange::Section {
+            change: mast_proto::SidebarSectionChange::PinScheduled {
+                task_id: task.into(),
+                pinned,
+            },
+        };
+        host.change_sidebar_pin(&pin("weekly", true)).unwrap();
+        host.change_sidebar_pin(&pin("daily", true)).unwrap();
+        host.change_sidebar_pin(&pin("daily", false)).unwrap();
+        // Graceful teardown, as the app's quit handler runs it; no explicit
+        // persist, so only the shutdown flush can have written the pins.
+        host.shutdown();
+        drop(host);
+
+        let reopened = WorkspaceHost::open(store, config()).unwrap();
+        assert_eq!(
+            reopened.sidebar_preferences_snapshot().scheduled_pinned_task_ids,
+            ["weekly"]
+        );
+    }
+
     #[tokio::test]
     async fn a_draft_edited_after_the_attempt_survives_recording_and_the_record_keeps_the_sent_text() {
         use crate::pr_dash::SubmitLedger;

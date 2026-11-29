@@ -717,7 +717,10 @@ impl Runner<'_> {
             Action::Hover(locator) => self.session().hover(locator)?,
             Action::RightClick(locator) => self.session().right_click(locator)?,
             Action::Restart => {
-                self.session = None; // shut the app down before its stores are reopened
+                // Quit as the app does: its engine flushes the debounced
+                // registry snapshot, so a pin made a moment ago is on disk.
+                self.session().shutdown_engine();
+                self.session = None; // then close the window before its stores are reopened
                 let session = serve::reboot_session(
                     self.scratch,
                     &self.template,

@@ -378,6 +378,20 @@ pub fn world_boot_engine(shell: &Entity<crate::shell::Shell>, cx: &mut App) {
     crate::state::AppState::bootstrap(state, boot, cx);
 }
 
+/// Graceful teardown of the engine behind a [`world_shell`], as the app's quit
+/// handler does: drains runs and flushes every snapshot, including the
+/// registry's debounced one. `None` when no engine is attached. Await it
+/// before dropping the shell; a flow that reopens the same data (the driver's
+/// `restart`) otherwise reads whatever the debounce had already written.
+pub fn world_engine_shutdown(
+    shell: &Entity<crate::shell::Shell>,
+    cx: &App,
+) -> Option<impl std::future::Future<Output = ()> + Send + use<>> {
+    let (state, _) = shell.read(cx).fixture_boot_params();
+    let handle = state.read(cx).engine().cloned()?;
+    Some(async move { handle.shutdown().await })
+}
+
 /// Connection, chat count, selection and splash state of a [`world_shell`].
 pub fn world_status(shell: &Entity<crate::shell::Shell>, cx: &App) -> String {
     shell.read(cx).fixture_status(cx)

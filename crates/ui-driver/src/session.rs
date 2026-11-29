@@ -186,6 +186,17 @@ impl Session {
         Ok(session)
     }
 
+    /// Shut the engine down the way quitting the app does, so its debounced
+    /// registry snapshot reaches disk before the same data is reopened.
+    pub fn shutdown_engine(&mut self) {
+        let shutdown = self
+            .cx
+            .update(|cx| mast_ui::snapshot::world_engine_shutdown(&self.shell, cx));
+        if let Some(shutdown) = shutdown {
+            self._runtime.block_on(shutdown);
+        }
+    }
+
     fn engine_ready(&mut self) -> bool {
         self.cx.update(|cx| self.shell.read(cx).fixture_engine_ready(cx))
     }
