@@ -80,3 +80,15 @@ The reviewer cleared `c0e96fe37abb37db74b2a3cbe5ebc0281a433607` against the
 original release base. The targeted suite covered schema upgrade, completion
 replay after restart, revised SHAs, startup recovery of idle workers' pending
 usage, and the real quota-fallback successor chain.
+
+## Decision: token prices and estimated cost (2026-11-29, user decision)
+
+This is a separate milestone, (b2), after (b). It must not hold up landing (a)+(b).
+
+- **Source:** fetch prices from the internet and cache them locally under `~/.mast`, with the fetch time and source URL. Use LiteLLM's public `model_prices_and_context_window.json`, which is machine-readable and covers Anthropic, OpenAI and Google. Map Mast model ids to its keys, with a small override table for ids it lacks. The request is anonymous: no device id, email or project data in headers or the URL, and a generic User-Agent.
+- **Sync:** automatic, once a week, and on first use when no cache exists. A failed fetch keeps the last good cache and records the error. The engine never blocks on a fetch.
+- **Manual:** a "Re-fetch pricing" button in Settings, near accounts and quota, fetches at once and shows the last-synced time, the source and any error. It is backed by an RPC/MCP trigger.
+- **Cost:** estimated cost = input, output, cache-read and cache-write tokens × the cached price at record time. The price snapshot version is stored on the record. Cost stays empty when a model has no price; it is never guessed. Recomputing old records is optional.
+- **Tests:** parsing a JSON fixture (no live fetch), the stale-cache fallback, the weekly schedule, the manual trigger, and an unknown model giving an empty cost.
+
+Ownership: W5-T11 moved to the laptop-side coordinator on 2026-11-29. The MacBook has stopped work on this branch.
