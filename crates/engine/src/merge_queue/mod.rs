@@ -1648,7 +1648,9 @@ fn settle_pin_intent(
     } else {
         match git::tested_pin_oid(repo, &reference)? {
             None => git::pin_before_acceptance(repo, &reference, sha, pin_lock)?,
-            Some(oid) if &oid == sha && git::commit_id(repo, &reference)?.as_ref() == Some(sha) => {}
+            Some(oid) if &oid == sha && git::commit_id(repo, &reference)?.as_ref() == Some(sha) => {
+                git::sync_tested_pin_publication(repo, &reference)?;
+            }
             Some(_) => {
                 return Err(pin_intent_error(
                     "the tested pin does not resolve to the expected commit",

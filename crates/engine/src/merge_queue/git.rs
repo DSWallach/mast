@@ -99,7 +99,7 @@ pub(super) fn pin_before_acceptance(
     if !out.status.success() {
         return Err(failure(&args, &out));
     }
-    sync_ref_publication(dir, reference)?;
+    sync_tested_pin_publication(dir, reference)?;
     if tested_pin_oid(dir, reference)?.as_deref() != Some(sha) {
         return Err(git_error(&args, "the tested pin changed before acceptance"));
     }
@@ -123,13 +123,22 @@ pub(super) fn discard_tested_pin(dir: &Path, reference: &str, sha: &str) -> Resu
         args.extend(["update-ref", "--no-deref", "-d", reference, sha]);
         run(dir, &args)?;
     }
-    sync_ref_publication(dir, reference)
+    sync_ref_publication(dir, reference, true)
+}
+
+/// A surviving intent may be retrying an interrupted publication flush.
+pub(super) fn sync_tested_pin_publication(dir: &Path, reference: &str) -> Result<(), MergeQueueError> {
+    sync_ref_publication(dir, reference, false)
 }
 
 /// Git flushes the ref contents before rename. Flush the directories that
 /// publish those contents, including ancestors a new ref may have created.
 /// `dir` is the canonical common Git directory.
-fn sync_ref_publication(dir: &Path, reference: &str) -> Result<(), MergeQueueError> {
+fn sync_ref_publication(
+    dir: &Path,
+    reference: &str,
+    after_deletion: bool,
+) -> Result<(), MergeQueueError> {
     let args = ["config", "--local", "--get", "extensions.refStorage"];
     let config = output(dir, &args)?;
     let storage = match config.status.code() {
@@ -155,7 +164,7 @@ fn sync_ref_publication(dir: &Path, reference: &str) -> Result<(), MergeQueueErr
             Ok(file) => file
                 .sync_all()
                 .map_err(|e| git_error(&args, format!("sync {}: {e}", folder.display())))?,
-            Err(e) if e.kind() == ErrorKind::NotFound && folder != dir => {}
+            Err(e) if after_deletion && e.kind() == ErrorKind::NotFound && folder != dir => {}
             Err(e) => return Err(git_error(&args, format!("open {}: {e}", folder.display()))),
         }
     }
@@ -351,5 +360,30 @@ mod tests {
     #[test]
     fn nul_lists_drop_empty_fields() {
         assert_eq!(nul_list(b"abc\0x y\0\0"), vec!["abc", "x y"]);
+    }
+
+    #[test]
+    fn pin_creation_preserves_a_ref_published_after_the_missing_read() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path();
+        run(repo, &["init", "-q"]).unwrap();
+        run(repo, &["commit", "--allow-empty", "-qm", "writer"]).unwrap();
+        let writer = run(repo, &["rev-parse", "HEAD"]).unwrap();
+        run(repo, &["commit", "--allow-empty", "-qm", "tested"]).unwrap();
+        let tested = run(repo, &["rev-parse", "HEAD"]).unwrap();
+        let dir = common_dir(repo).unwrap();
+        let lock = File::create(repo.join("queue-pin-lock")).unwrap();
+        lock.lock().unwrap();
+        let reference = "refs/mast/merge-queue/tested";
+
+        // Interleave the external Git writer at the missing-read/write boundary.
+        assert_eq!(tested_pin_oid(&dir, reference).unwrap(), None);
+        run(&dir, &["update-ref", reference, &writer]).unwrap();
+        assert!(pin_before_acceptance(&dir, reference, &tested, &lock).is_err());
+        assert_eq!(tested_pin_oid(&dir, reference).unwrap(), Some(writer));
+
+        run(&dir, &["update-ref", "-d", reference]).unwrap();
+        pin_before_acceptance(&dir, reference, &tested, &lock).unwrap();
+        assert_eq!(tested_pin_oid(&dir, reference).unwrap(), Some(tested));
     }
 }

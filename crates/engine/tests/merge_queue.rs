@@ -1820,6 +1820,17 @@ async fn restart_restores_a_missing_accepted_pin_without_overwriting_a_different
 
     let queue = MergeQueue::open(&queue_dir, f.builds.clone()).unwrap();
     assert_eq!(queue.get(&accepted.id).unwrap(), accepted);
+    let outcome = queue.step(&accepted.repo, &accepted.target_ref).unwrap();
+    let StepOutcome::Waiting { request_id, reason } = outcome else {
+        panic!("the request must wait for a valid tested pin: {outcome:?}");
+    };
+    assert_eq!(request_id, accepted.id);
+    assert!(reason.contains("does not resolve to the expected commit"), "{reason}");
+    let waiting = queue.get(&accepted.id).unwrap();
+    assert_eq!(waiting.state, LandState::Queued);
+    assert_eq!(waiting.reason.as_deref(), Some(reason.as_str()));
+    assert!(waiting.candidate_sha.is_none());
+    assert!(f.builds.list(&ListFilter::default()).unwrap().is_empty());
     assert_eq!(git(&f.repo, &["rev-parse", &reference]), f.base);
     assert!(intent.exists(), "a different OID cannot settle the intent");
     drop(queue);
@@ -1830,7 +1841,7 @@ async fn restart_restores_a_missing_accepted_pin_without_overwriting_a_different
     let queue = MergeQueue::open(&queue_dir, f.builds).unwrap();
     assert_eq!(git(&f.repo, &["rev-parse", &reference]), sha);
     assert!(!intent.exists());
-    assert_eq!(queue.get(&accepted.id).unwrap(), accepted);
+    assert_eq!(queue.get(&accepted.id).unwrap(), waiting);
 }
 
 #[tokio::test]

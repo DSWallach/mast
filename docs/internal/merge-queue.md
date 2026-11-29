@@ -194,9 +194,10 @@ before the authorized SQLite write publishes the request and replay binding.
 Refusal removes the unaccepted pin. A queue-root lock serializes acceptance and
 recovery, including an interrupted Git writer. On reopen the queue matches
 any intent to the request ID, repository and tested SHA. For an unfinished
-request it verifies the pin against the expected commit and restores a
+request it verifies the pin against the expected commit and syncs the ref
+publication directories again before retiring the intent. It restores a
 missing ref if that commit is still available. A different OID or a failed
-read or ref update leaves the intent for another recovery attempt. A lane
+read, ref update, or sync leaves the intent for another recovery attempt. A lane
 whose head still has an intent retries recovery before doing any work on that
 request. If recovery fails, the request displays the reason and waits.
 Abandoned and finished pins are removed only if the ref still points to the
