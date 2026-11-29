@@ -103,6 +103,37 @@ pub enum ProbeError {
     Unavailable(String),
 }
 
+/// What the last usage probe of a provider returned, as a fixed code. The
+/// provider's text, headers and identifiers are never kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ProbeOutcome {
+    Ok,
+    RateLimited,
+    Empty,
+    Partial,
+    NeedsSignIn,
+    Unavailable,
+}
+
+impl ProbeOutcome {
+    fn of<T>(result: &Result<(ProbeReading, T), ProbeError>) -> Self {
+        match result {
+            Ok((reading, _)) if authoritative_fraction(reading).is_some() => ProbeOutcome::Ok,
+            Ok(_) => ProbeOutcome::Empty,
+            Err(ProbeError::NeedsSignIn) => ProbeOutcome::NeedsSignIn,
+            Err(ProbeError::Incomplete) => ProbeOutcome::Partial,
+            Err(ProbeError::Unavailable(reason)) if reason.contains("429") => {
+                ProbeOutcome::RateLimited
+            }
+            Err(ProbeError::Unavailable(reason)) if reason.contains("no usage data") => {
+                ProbeOutcome::Empty
+            }
+            Err(ProbeError::Unavailable(_)) => ProbeOutcome::Unavailable,
+        }
+    }
+}
+
 /// An in-memory proof of which local login a reading used. It is not an
 /// account identifier suitable for persistence or cross-host authority.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -336,7 +367,10 @@ pub struct AccountAdmission {
     pub verdict: AdmissionVerdict,
     pub checked_at: DateTime<Utc>,
     pub polled_at: Option<DateTime<Utc>>,
+    /// The outcome of the probe at `polled_at`, to line up with the menu.
+    pub probe_outcome: Option<ProbeOutcome>,
     pub account_matched: bool,
+    pub estimated_attempt_fraction: f32,
     pub usage_fraction: Option<f32>,
     pub limiting_source: Option<usize>,
     pub limiting_reset_at: Option<DateTime<Utc>>,
@@ -351,6 +385,7 @@ struct ProviderState {
     reading: Option<ProbeReading>,
     account: Option<ProbeAccount>,
     last_polled: Option<DateTime<Utc>>,
+    outcome: Option<ProbeOutcome>,
     needs_sign_in: bool,
     incomplete: bool,
     fallback_fraction: Option<f32>,
@@ -696,8 +731,11 @@ impl QuotaBroker {
                 r.provider != provider || r.pool != pool || now - r.taken_at < max_age
             });
         }
+        let outcome = ProbeOutcome::of(&result);
+        tracing::info!(target: "quota", provider = provider.slug(), ?outcome, "usage probe");
         let entry = state.providers.entry(provider).or_default();
         entry.last_polled = Some(now);
+        entry.outcome = Some(outcome);
         match result {
             Ok((reading, account)) => {
                 entry.reading = Some(reading);
@@ -862,7 +900,9 @@ impl QuotaBroker {
             verdict: AdmissionVerdict::AccountUnverified,
             checked_at: now,
             polled_at: None,
+            probe_outcome: None,
             account_matched: false,
+            estimated_attempt_fraction: cost,
             usage_fraction: None,
             limiting_source: None,
             limiting_reset_at: None,
@@ -879,6 +919,7 @@ impl QuotaBroker {
             return receipt;
         };
         receipt.polled_at = entry.last_polled;
+        receipt.probe_outcome = entry.outcome;
         receipt.account_matched = entry.account == Some(account);
         if entry.needs_sign_in {
             receipt.verdict = AdmissionVerdict::NeedsSignIn;
@@ -936,7 +977,14 @@ impl QuotaBroker {
         eligible: &[Provider],
     ) -> Decision {
         let mut state = self.lock_state();
-        self.decide_locked(&mut state, self.config().policy, pinned, cost, self.clock.now(), eligible)
+        self.decide_locked(
+            &mut state,
+            self.config().policy,
+            pinned,
+            cost,
+            self.clock.now(),
+            eligible,
+        )
     }
 
     pub(crate) fn has_bound_headroom(&self, provider: Provider, cost: f32) -> bool {
@@ -1177,6 +1225,13 @@ impl QuotaBroker {
     }
 
     /// Read-only `quota_status` payload, kept under 550 bytes.
+    /// The last probe's outcome code and when it ran.
+    pub fn probe_outcome(&self, provider: Provider) -> Option<(ProbeOutcome, DateTime<Utc>)> {
+        let state = self.lock_state();
+        let entry = state.providers.get(&provider)?;
+        Some((entry.outcome?, entry.last_polled?))
+    }
+
     pub fn status_payload(&self) -> Value {
         let now = self.clock.now();
         let state = self.lock_state();
@@ -1205,6 +1260,7 @@ impl QuotaBroker {
             if entry.is_some_and(|e| e.needs_sign_in) {
                 obj.insert("signIn".into(), json!(true));
             }
+
             if entry.is_some_and(|e| e.reading.is_none() && e.fallback_fraction.is_some()) {
                 obj.insert("estimated".into(), json!(true));
             }
@@ -2629,5 +2685,47 @@ mod tests {
         }
         // No failover side effect: the balanced cursor is untouched.
         assert_eq!(b.state.lock().unwrap().current, None);
+    }
+
+    #[test]
+    fn probe_outcomes_are_fixed_codes_on_the_receipt() {
+        let (b, clock, readings, _) = rig(None);
+        let cases = [
+            (
+                Err(ProbeError::Unavailable(
+                    "usage service returned 429 Too Many Requests".into(),
+                )),
+                ProbeOutcome::RateLimited,
+            ),
+            (Ok(ProbeReading::default()), ProbeOutcome::Empty),
+            (
+                Err(ProbeError::Unavailable("no usage data returned".into())),
+                ProbeOutcome::Empty,
+            ),
+            (Err(ProbeError::Incomplete), ProbeOutcome::Partial),
+            (
+                Err(ProbeError::Unavailable(
+                    "connect https://example.invalid/x".into(),
+                )),
+                ProbeOutcome::Unavailable,
+            ),
+        ];
+        b.set_orchestration_active(true);
+        for (result, expected) in cases {
+            readings.lock().unwrap().insert(Provider::Codex, result);
+            clock.advance(Duration::from_secs(900));
+            b.poll_due();
+            let (outcome, at) = b.probe_outcome(Provider::Codex).unwrap();
+            assert_eq!((outcome, at), (expected, clock.now()));
+            let text = serde_json::to_string(&outcome).unwrap();
+            assert!(!text.contains("429") && !text.contains("http"), "{text}");
+        }
+        set(&readings, 0.2, 0.3, 0.4);
+        clock.advance(Duration::from_secs(900));
+        b.poll_due();
+        assert_eq!(
+            b.probe_outcome(Provider::Codex).unwrap().0,
+            ProbeOutcome::Ok
+        );
     }
 }

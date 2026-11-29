@@ -124,6 +124,9 @@ fn account(name: &str, session: f32, week: f32) -> UsageAccount {
     UsageAccount {
         note: None,
         hard_cap: None,
+        key: None,
+        default_login: true,
+        stale: None,
         name: name.into(),
         windows: vec![
             UsageWindow {
@@ -147,7 +150,7 @@ fn near_limit_starts_at_eighty_percent_on_either_window() {
     assert!(account("a", 0.10, 0.85).near_limit(), "the weekly window counts");
     assert_eq!(account("a", 0.94, 0.1).level(), UsageLevel::Warn);
     assert_eq!(account("a", 0.1, 0.95).level(), UsageLevel::Critical);
-    assert!(!UsageAccount { name: "x".into(), windows: vec![], note: None, hard_cap: None }.near_limit());
+    assert!(!UsageAccount { name: "x".into(), windows: vec![], note: None, hard_cap: None, key: None, default_login: true, stale: None }.near_limit());
 }
 
 #[test]
@@ -388,7 +391,7 @@ fn nothing_running_has_the_footer_only() {
 fn usage_loads_then_unavailable_accounts_say_so() {
     let loading = texts(&menu(&snapshot(&[]), None, None));
     assert!(loading.iter().any(|l| l == "Usage") && loading.iter().any(|l| l == "Loading\u{2026}"));
-    let empty = [UsageAccount { name: "Default \u{b7} Codex".into(), windows: vec![], note: None, hard_cap: None }];
+    let empty = [UsageAccount { name: "Default \u{b7} Codex".into(), windows: vec![], note: None, hard_cap: None, key: None, default_login: true, stale: None }];
     let lines = texts(&menu(&snapshot(&[]), Some(&empty), None));
     assert!(lines.iter().any(|l| l == "usage unavailable \u{2014} no usage data"));
 }
@@ -516,7 +519,7 @@ fn bars_glyph(bars: GlyphBars) -> Glyph {
 fn one_mini_bar_per_account_with_a_session_window_up_to_four() {
     let usage = [
         account("a", 0.62, 0.4),
-        UsageAccount { name: "no windows".into(), windows: vec![], note: None, hard_cap: None },
+        UsageAccount { name: "no windows".into(), windows: vec![], note: None, hard_cap: None, key: None, default_login: true, stale: None },
         account("b", 0.91, 0.7),
         account("c", 0.18, 0.5),
     ];
@@ -864,4 +867,92 @@ fn opening_builds_from_the_latest_view_and_open_menu_tracks_changes() {
     sync.did_close();
     assert!(!sync.apply(&sync_view(glyph(), "tip", "newest")).rebuild_menu);
     assert!(sync.will_open(false).is_some());
+}
+
+// --- last good usage -----------------------------------------------------------
+
+fn keyed(key: &str, windows: Vec<UsageWindow>) -> UsageAccount {
+    UsageAccount {
+        name: "Default \u{b7} Claude Code".into(),
+        windows,
+        note: None,
+        hard_cap: None,
+        key: Some(key.into()),
+        default_login: true,
+        stale: None,
+    }
+}
+
+fn fold(cache: &mut LastGoodUsage, rows: Vec<UsageAccount>, at: DateTime<Utc>) -> Vec<UsageAccount> {
+    cache.apply(rows, vec![], StaleReason::RefreshFailed, at)
+}
+
+#[test]
+fn last_good_usage_carries_a_failed_list_and_drops_a_signed_out_login() {
+    let good = account("x", 0.28, 0.40).windows;
+    let mut cache = LastGoodUsage::default();
+    let mut managed = keyed("m", good.clone());
+    managed.default_login = false;
+    let shown = fold(&mut cache, vec![keyed("a", good.clone()), managed.clone()], now());
+    // The Default list fails; the managed list still answers.
+    let carried: Vec<_> = shown.iter().filter(|row| row.default_login).cloned().collect();
+    let rows = cache.apply(vec![managed], carried, StaleReason::of_error("429"), now());
+    assert_eq!(rows[0].windows, good);
+    assert_eq!(rows[0].stale.unwrap().reason, StaleReason::RateLimited);
+    assert_eq!(rows[1].stale, None);
+}
+
+#[test]
+fn last_good_usage_fills_empty_and_partial_refreshes_with_a_fixed_reason() {
+    let good = account("x", 0.28, 0.40).windows;
+    let mut cache = LastGoodUsage::default();
+    let sampled = now() - chrono::Duration::minutes(20);
+    assert_eq!(fold(&mut cache, vec![keyed("a", good.clone())], sampled)[0].stale, None);
+
+    let empty = fold(&mut cache, vec![keyed("a", vec![])], now());
+    assert_eq!(empty[0].windows, good);
+    assert_eq!(empty[0].stale, Some(StaleUsage { reason: StaleReason::Empty, sampled_at: sampled }));
+    let lines = texts(&menu(&snapshot(&[]), Some(&empty), None));
+    assert!(lines.iter().any(|l| l == "stale \u{2014} no usage data, from 20m ago"), "{lines:?}");
+
+    let partial = fold(&mut cache, vec![keyed("a", good[..1].to_vec())], now());
+    assert_eq!(partial[0].windows.len(), 2);
+    assert_eq!(partial[0].stale.unwrap().reason, StaleReason::Partial);
+
+    let mut shown = empty.clone();
+    cache.failed(&mut shown, StaleReason::of_error("HTTP 429 Too Many Requests"), now());
+    assert_eq!(shown[0].stale.unwrap().reason, StaleReason::RateLimited);
+    // The failure's text never reaches the menu.
+    let lines = texts(&menu(&snapshot(&[]), Some(&shown), None)).join("\n");
+    assert!(lines.contains("rate limited") && !lines.contains("Too Many"), "{lines}");
+}
+
+#[test]
+fn last_good_usage_expires_at_its_bound_and_never_crosses_logins() {
+    let good = account("x", 0.28, 0.40).windows;
+    let mut cache = LastGoodUsage::default();
+    let sampled = now() - chrono::Duration::seconds(USAGE_LAST_GOOD_MAX_SECS);
+    fold(&mut cache, vec![keyed("a", good.clone())], sampled);
+    // At the bound it still shows; a second later it does not.
+    assert_eq!(fold(&mut cache, vec![keyed("a", vec![])], now())[0].windows, good);
+    let later = now() + chrono::Duration::seconds(1);
+    let shown = fold(&mut cache, vec![keyed("a", vec![])], later);
+    assert!(shown[0].windows.is_empty() && shown[0].stale.is_none());
+    // A displayed stale row ages out on its own, without a refresh.
+    let mut held = keyed("a", good.clone());
+    held.stale = Some(StaleUsage { reason: StaleReason::Empty, sampled_at: sampled - chrono::Duration::seconds(1) });
+    let lines = texts(&menu(&snapshot(&[]), Some(&[held]), None));
+    assert!(lines.iter().any(|l| l == "usage unavailable \u{2014} last reading expired"), "{lines:?}");
+    assert!(!lines.iter().any(|l| l.contains("28%")), "{lines:?}");
+
+    let mut cache = LastGoodUsage::default();
+    fold(&mut cache, vec![keyed("a", good.clone())], now());
+    // A switch drops the old login's sample; switching back does not revive it.
+    assert!(fold(&mut cache, vec![keyed("b", vec![])], now())[0].windows.is_empty());
+    assert!(fold(&mut cache, vec![keyed("a", vec![])], now())[0].windows.is_empty());
+    // A row with no usable login never borrows a sample.
+    fold(&mut cache, vec![keyed("a", good)], now());
+    let mut signed_out = keyed("a", vec![]);
+    signed_out.key = None;
+    assert!(fold(&mut cache, vec![signed_out], now())[0].windows.is_empty());
 }

@@ -185,7 +185,150 @@ pub struct UsageAccount {
     /// The provider's hard cap, drawn as a marker on each usage bar. `None`
     /// until the cap settings are known.
     pub hard_cap: Option<f32>,
+    /// The signed-in login this row reads, for keeping its last good sample.
+    /// `None` when there is no usable login (signed out, API key).
+    pub key: Option<String>,
+    /// From the Default login list, not the managed (per-project) one.
+    pub default_login: bool,
+    /// Set when `windows` is a last good sample rather than this refresh's.
+    pub stale: Option<StaleUsage>,
 }
+
+/// Why a row shows its last good sample, and when that sample was taken.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StaleUsage {
+    pub reason: StaleReason,
+    pub sampled_at: DateTime<Utc>,
+}
+
+/// Fixed reasons only: a refresh error's text never reaches the menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StaleReason {
+    RateLimited,
+    Empty,
+    Partial,
+    RefreshFailed,
+}
+
+impl StaleReason {
+    pub fn label(self) -> &'static str {
+        match self {
+            StaleReason::RateLimited => "rate limited",
+            StaleReason::Empty => "no usage data",
+            StaleReason::Partial => "a window is missing",
+            StaleReason::RefreshFailed => "refresh failed",
+        }
+    }
+
+    /// Classify a failed account-list call without keeping its text.
+    pub fn of_error(error: &str) -> Self {
+        if error.contains("429") || error.to_ascii_lowercase().contains("rate limit") {
+            StaleReason::RateLimited
+        } else {
+            StaleReason::RefreshFailed
+        }
+    }
+}
+
+/// A last good sample is shown, marked stale, for at most this long after
+/// it was taken. Display only: admission never reads it.
+pub const USAGE_LAST_GOOD_MAX_SECS: i64 = 30 * 60;
+
+/// The last complete sample of each signed-in login. A login that drops
+/// out of a successful refresh (switch, sign-out) loses its sample.
+#[derive(Debug, Default)]
+pub struct LastGoodUsage {
+    samples: std::collections::HashMap<String, (Vec<UsageWindow>, DateTime<Utc>)>,
+}
+
+impl LastGoodUsage {
+    fn usable(&self, key: &str, now: DateTime<Utc>) -> Option<&(Vec<UsageWindow>, DateTime<Utc>)> {
+        self.samples
+            .get(key)
+            .filter(|(_, at)| (now - *at).num_seconds() <= USAGE_LAST_GOOD_MAX_SECS)
+    }
+
+    /// Fold a refresh in: complete rows replace their sample; empty or
+    /// partial rows fall back to the same login's sample, if young. `carried`
+    /// are the rows still shown from a list that failed this time.
+    pub fn apply(
+        &mut self,
+        accounts: Vec<UsageAccount>,
+        mut carried: Vec<UsageAccount>,
+        failure: StaleReason,
+        now: DateTime<Utc>,
+    ) -> Vec<UsageAccount> {
+        self.samples.retain(|key, _| {
+            accounts
+                .iter()
+                .chain(&carried)
+                .any(|account| account.key.as_deref() == Some(key))
+        });
+        self.failed(&mut carried, failure, now);
+        let mut out = carried;
+        out.extend(accounts.into_iter().map(|mut account| {
+            let Some(key) = account.key.clone() else {
+                return account;
+            };
+            let missing: Vec<UsageWindow> = self
+                .usable(&key, now)
+                .map(|(windows, _)| {
+                    windows
+                        .iter()
+                        .filter(|old| !account.windows.iter().any(|w| w.label == old.label))
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            if missing.is_empty() {
+                if !account.windows.is_empty() {
+                    self.samples.insert(key, (account.windows.clone(), now));
+                }
+                return account;
+            }
+            let sampled_at = self.samples[&key].1;
+            let reason = if account.windows.is_empty() {
+                StaleReason::Empty
+            } else {
+                StaleReason::Partial
+            };
+            account.windows.extend(missing);
+            account.note = None;
+            account.stale = Some(StaleUsage { reason, sampled_at });
+            account
+        }));
+        out
+    }
+
+    /// The whole refresh failed: rows keep their login's sample, if young,
+    /// marked stale with `reason`; older ones are cleared.
+    pub fn failed(&self, shown: &mut [UsageAccount], reason: StaleReason, now: DateTime<Utc>) {
+        for account in shown {
+            let Some(key) = account.key.as_deref() else {
+                continue;
+            };
+            match self.usable(key, now) {
+                Some((windows, sampled_at)) => {
+                    account.windows = windows.clone();
+                    account.note = None;
+                    account.stale = Some(StaleUsage {
+                        reason,
+                        sampled_at: *sampled_at,
+                    });
+                }
+                None if !account.windows.is_empty() || account.stale.is_some() => {
+                    account.windows.clear();
+                    account.stale = None;
+                    account.note = Some(LAST_READING_EXPIRED.to_owned());
+                }
+                None => {}
+            }
+        }
+    }
+}
+
+/// Shown once a stale sample has aged out.
+pub const LAST_READING_EXPIRED: &str = "last reading expired";
 
 impl UsageAccount {
     /// Any window at or over the warn threshold (80%).
@@ -242,6 +385,8 @@ pub const NO_USAGE_DATA: &str = "no usage data";
 
 fn account_of(
     name: String,
+    default_login: bool,
+    key: Option<String>,
     windows: &[mast_proto::AgentUsageWindow],
     note: Option<String>,
     hard_cap: Option<f32>,
@@ -259,6 +404,9 @@ fn account_of(
         windows,
         note,
         hard_cap,
+        key,
+        default_login,
+        stale: None,
     }
 }
 
@@ -295,10 +443,12 @@ pub fn usage_accounts_with_caps(
             .flat_map(|snapshot| &snapshot.accounts)
             .filter(|account| account.harness == harness && account.active)
         {
-            let note = (account.auth_kind == Some(mast_proto::AgentAuthKind::ApiKey))
-                .then(|| "API key, no plan usage".to_owned());
+            let api_key = account.auth_kind == Some(mast_proto::AgentAuthKind::ApiKey);
+            let note = api_key.then(|| "API key, no plan usage".to_owned());
             out.push(account_of(
                 format!("Default \u{b7} {product}"),
+                true,
+                (!api_key).then(|| format!("{harness:?}/default/{}", account.id)),
                 &account.usage_windows,
                 note,
                 hard_cap(harness),
@@ -316,6 +466,10 @@ pub fn usage_accounts_with_caps(
             };
             out.push(account_of(
                 format!("{} \u{b7} {product}", account.label),
+                false,
+                account
+                    .signed_in
+                    .then(|| format!("{harness:?}/managed/{}", account.id)),
                 &account.usage_windows,
                 note,
                 hard_cap(harness),
@@ -585,6 +739,24 @@ where
             text: head,
             indent: 0,
         });
+        if let Some(stale) = account.stale {
+            let age = (now - stale.sampled_at).num_seconds();
+            if age > USAGE_LAST_GOOD_MAX_SECS {
+                items.push(quiet_line(
+                    &format!("usage unavailable \u{2014} {LAST_READING_EXPIRED}"),
+                    1,
+                ));
+                continue;
+            }
+            items.push(quiet_line(
+                &format!(
+                    "stale \u{2014} {}, from {} ago",
+                    stale.reason.label(),
+                    short_age(age)
+                ),
+                1,
+            ));
+        }
         if account.windows.is_empty() {
             let note = account.note.as_deref().unwrap_or(NO_USAGE_DATA);
             items.push(quiet_line(&format!("usage unavailable \u{2014} {note}"), 1));
@@ -631,6 +803,14 @@ where
         }
     }
     items
+}
+
+fn short_age(secs: i64) -> String {
+    match secs.max(0) {
+        s if s < 60 => format!("{s}s"),
+        s if s < 3600 => format!("{}m", s / 60),
+        s => format!("{}h {}m", s / 3600, s % 3600 / 60),
+    }
 }
 
 /// An open request displayed in the menu bar.
