@@ -192,6 +192,13 @@ impl RegistryDoc {
         let planned = match self.row_state(KIND_WORK_OUTLINE_SPACE_SETTINGS, &p.space_id) {
             RowState::Live => Planned::update(KIND_WORK_OUTLINE_SPACE_SETTINGS, &p.space_id, set),
             RowState::Absent => {
+                // Clearing on a Space that never stored settings changes
+                // nothing, so nothing is written (as the legacy setter did).
+                let noop = stored.is_empty()
+                    && set.iter().all(|(field, value)| field == OPS_FIELD || field == "updatedAt" || value.is_null());
+                if noop {
+                    return Ok(());
+                }
                 set.insert("spaceId".to_owned(), json!(p.space_id));
                 set.insert("v".to_owned(), json!(WORK_OUTLINE_ROW_VERSION));
                 Planned::upsert(KIND_WORK_OUTLINE_SPACE_SETTINGS, &p.space_id, set)
