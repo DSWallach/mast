@@ -144,6 +144,7 @@ fn render_preview(request: Option<&serde_json::Value>) -> anyhow::Result<std::pa
         "changes-rereview",
         "changes-since",
         "details",
+        "details-swarm",
         "artifact",
         "walkthrough",
         "handoff",

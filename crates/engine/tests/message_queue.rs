@@ -35,6 +35,7 @@ struct HeldHarness {
     finish: tokio::sync::broadcast::Sender<()>,
     prompts: Arc<Mutex<Vec<String>>>,
     requests: Mutex<Vec<RunRequest>>,
+    prompt_ready: tokio::sync::Notify,
     /// Park the first turn on a question instead of just hanging, so the chat
     /// sits in `AwaitingInput` rather than `Working`.
     asks: bool,
@@ -58,10 +59,17 @@ impl HeldHarness {
                 finish,
                 prompts: prompts.clone(),
                 requests: Mutex::new(Vec::new()),
+                prompt_ready: tokio::sync::Notify::new(),
                 asks,
             }),
             prompts,
         )
+    }
+
+    async fn wait_for_prompt(&self, text: &str) {
+        while !self.prompts.lock().unwrap().iter().any(|prompt| prompt == text) {
+            self.prompt_ready.notified().await;
+        }
     }
 }
 
@@ -95,6 +103,7 @@ impl Harness for HeldHarness {
         let mut finish = self.finish.subscribe();
         self.prompts.lock().unwrap().push(request.prompt.clone());
         self.requests.lock().unwrap().push(request.clone());
+        self.prompt_ready.notify_one();
         if self.asks {
             // Only the engine can mint a request id it will honour, so the
             // question has to go through controls rather than the stream.
@@ -373,47 +382,35 @@ async fn restart_restores_the_queue_frozen_until_an_explicit_send() {
     let tmp = tempfile::tempdir().unwrap();
     let data_dir = tmp.path().join("data");
     let (before_harness, before_prompts) = HeldHarness::new(SteeringMode::TurnBoundary);
-    let before = assemble_at(&data_dir, before_harness);
+    let before = assemble_at(&data_dir, before_harness.clone());
     create_chat(&before).await;
 
     before
         .doc_host
         .queue_message(CHAT, "opening", Vec::new())
         .expect("queue opening");
-    wait_for(
-        || {
-            before_prompts
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|p| p == "opening")
-        },
-        "the opening turn to start",
-    )
-    .await;
+    before_harness.wait_for_prompt("opening").await;
     let queued_id = before
         .doc_host
         .queue_message(CHAT, "after restart", Vec::new())
         .expect("queue recovered message");
-    wait_for(
-        || queue_texts(&before) == vec!["after restart"],
-        "the follow-up to remain queued",
-    )
-    .await;
+    assert_eq!(queue_texts(&before), vec!["after restart"]);
 
     before.shutdown().await;
+    assert!(
+        !before_prompts.lock().unwrap().iter().any(|prompt| prompt == "after restart"),
+        "shutdown must not dispatch the queued row"
+    );
     drop(before);
 
     let (after_harness, after_prompts) = HeldHarness::new(SteeringMode::TurnBoundary);
-    let after = assemble_at(&data_dir, after_harness);
-    // Observe a drain reaching the paused decision, even if startup already ran.
+    let after = assemble_at(&data_dir, after_harness.clone());
+    // The awaited drain must reach the paused decision even if startup
+    // already drained once. The observer records it synchronously.
     let handle = after.doc_host.open(CHAT).unwrap();
-    let mut paused_drain = handle.test_paused_drain_observer();
+    let paused_drain = handle.test_paused_drain_observer();
     after.doc_host.drain_queue(&handle).await;
-    tokio::time::timeout(Duration::from_secs(30), paused_drain.changed())
-        .await
-        .expect("paused drain decision timed out")
-        .expect("paused drain observer closed");
+    assert!(paused_drain.has_changed().unwrap(), "drain reached the paused queue");
     assert!(
         !after_prompts.lock().unwrap().iter().any(|prompt| prompt == "after restart"),
         "startup must not dispatch the recovered queue row"
@@ -427,17 +424,7 @@ async fn restart_restores_the_queue_frozen_until_an_explicit_send() {
             .await
             .expect("explicit send succeeds")
     );
-    wait_for(
-        || {
-            after_prompts
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|p| p == "after restart")
-        },
-        "the explicit send to thaw the recovered queue",
-    )
-    .await;
+    after_harness.wait_for_prompt("after restart").await;
 
     after.shutdown().await;
 }

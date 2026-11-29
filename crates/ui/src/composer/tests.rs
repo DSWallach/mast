@@ -1108,7 +1108,11 @@ fn enter_on_empty_composer_during_a_live_run_never_interrupts(cx: &mut gpui::Tes
 
 #[gpui::test]
 fn quitting_a_question_stops_the_run_and_keeps_the_draft(cx: &mut gpui::TestAppContext) {
-    let runtime = tokio::runtime::Runtime::new().unwrap();
+    // Keep RpcClient's reader and all GPUI wakeups on the test scheduler's thread.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
     let _guard = runtime.enter();
     let (out, mut server_in) = tokio::sync::mpsc::channel::<String>(16);
     let (_server_out, inbound) = tokio::sync::mpsc::channel::<String>(16);
@@ -1141,9 +1145,12 @@ fn quitting_a_question_stops_the_run_and_keeps_the_draft(cx: &mut gpui::TestAppC
         );
     });
     cx.run_until_parked();
-    let frame = server_in.try_recv().expect("an interrupt was sent");
-    assert!(frame.contains("\"interrupt\""), "{frame}");
-    assert!(!frame.contains("respondInput"), "{frame}");
+    let frames = std::iter::from_fn(|| server_in.try_recv().ok())
+        .map(|frame| serde_json::from_str::<serde_json::Value>(&frame).unwrap())
+        .filter(|frame| frame["method"] == methods::QUEUE_COMMAND)
+        .collect::<Vec<_>>();
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    assert_eq!(frames[0]["params"], interrupt_params("c"));
 }
 
 /// Orchestrator wakes: typing tells the engine at once when the draft
