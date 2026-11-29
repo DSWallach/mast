@@ -12460,8 +12460,8 @@ async fn a_cited_supersession_applies_at_once_and_a_retry_returns_the_same_direc
         "Instead of a/b/c, desktop slots are a\u{2013}f now: heavy cap 2 in a\u{2013}d, 1 in e/f.",
         now_ms(),
     );
-    let args = json!({ "text": SLOTS_A_F, "topic": "cargo.slots", "scope": "spaceRoot",
-                       "sourceMessageId": "u-slots", "idempotencyKey": "slots" });
+    let args = json!({ "text": SLOTS_A_F, "topic": "cargo.slots", "sourceMessageId": "u-slots",
+                       "idempotencyKey": "slots" });
 
     // The conflict comes back first and nothing is recorded.
     let first = tool(&a.rig, &a.orchestrator, "directive_propose", args.clone()).await.unwrap();
@@ -12509,13 +12509,14 @@ async fn a_cited_supersession_applies_at_once_and_a_retry_returns_the_same_direc
         .await
         .unwrap();
     assert!(!directive(&a.rig, &d3).provisional);
-    let set = a
+    let listed = a
         .rig
         .client
-        .call(methods::GET_DIRECTIVE_SET, json!({ "spaceId": SPACE }))
+        .call(methods::LIST_DIRECTIVES, json!({ "spaceId": SPACE, "status": "active" }))
         .await
         .unwrap();
-    assert_eq!(set["current"].as_array().unwrap().len(), 1);
+    let active: Vec<&str> = listed["directives"].as_array().unwrap().iter().map(|d| d["id"].as_str().unwrap()).collect();
+    assert_eq!(active, [d3.as_str()]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -12562,8 +12563,8 @@ async fn a_forged_or_unverifiable_source_is_recorded_as_the_agents_own_proposal(
         &a.rig,
         &a.orchestrator,
         "directive_propose",
-        json!({ "text": "Item page uses option A.", "sourceMessageId": "m-real", "sourceExcerpt": "option A",
-                "coexists": true, "idempotencyKey": "real" }),
+        json!({ "text": "Item page uses option A.", "sourceMessageId": "m-real",
+                "sourceExcerpt": "option A for the item page", "coexists": true, "idempotencyKey": "real" }),
     )
     .await
     .unwrap();
@@ -12634,4 +12635,74 @@ async fn verifiers_get_no_directive_tools_and_workers_record_copies() {
     .unwrap();
     assert_eq!(copy["directiveId"], id.as_str());
     assert_eq!(directive(&a.rig, &id).copies.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_citation_must_state_the_directive_and_may_not_widen_it() {
+    let a = answer_rig().await;
+    let recorded = a
+        .rig
+        .client
+        .call(
+            methods::PROPOSE_DIRECTIVE,
+            json!({ "spaceId": SPACE, "scope": { "scope": "workItem", "workItemId": a.p.planning },
+                    "kind": "rule", "topic": "cargo.slots", "text": PM_007, "operationId": "pm-007" }),
+        )
+        .await
+        .unwrap();
+    let narrow = recorded["directiveId"].as_str().unwrap().to_owned();
+    let at = now_ms();
+    use mast_doc::MessageRole::User;
+    push_message(&a.rig, CHAT, "m-ok", User, "ok", at);
+    push_message(&a.rig, CHAT, "m-mixed", User, "Item page uses option A. Separately, desktop slots are a\u{2013}f with heavy cap 2 in a\u{2013}d, 1 in e/f.", at);
+    let propose = |text: &str, message: &str, extra: Value, key: &str| {
+        let mut args = json!({ "text": text, "sourceMessageId": message, "coexists": true, "idempotencyKey": key });
+        for (k, v) in extra.as_object().unwrap() {
+            args[k] = v.clone();
+        }
+        args
+    };
+    let adverse = [
+        ("bare ok", propose(SLOTS_A_F, "m-ok", json!({}), "bad-ok"), "too short"),
+        ("unrelated excerpt", propose(SLOTS_A_F, "m-mixed", json!({ "sourceExcerpt": "Item page uses option A" }), "bad-excerpt"), "text"),
+        ("paraphrase", propose("Desktop slots a\u{2013}f; heavy cap 3 in a\u{2013}d, 1 in e/f.", "m-mixed", json!({}), "bad-paraphrase"), "quantities"),
+        ("Space root", propose(SLOTS_A_F, "m-mixed", json!({ "scope": "spaceRoot" }), "bad-root"), "Space-root"),
+        // The project rule is wider than the planning rule it would replace.
+        ("wider replacement", propose(SLOTS_A_F, "m-mixed", json!({ "supersedes": [narrow] }), "bad-wider"), "widen"),
+    ];
+    for (case, args, needle) in adverse {
+        let reply = tool(&a.rig, &a.orchestrator, "directive_propose", args).await.unwrap();
+        assert_eq!(reply["status"], "proposed", "{case}: {reply}");
+        assert!(reply["sourceRejected"].as_str().unwrap().contains(needle), "{case}: {reply}");
+    }
+    assert!(directive(&a.rig, &narrow).in_force(), "nothing provisional replaced the approved rule");
+
+    // An excerpt that states the directive is in force at once.
+    let stated = tool(
+        &a.rig,
+        &a.orchestrator,
+        "directive_propose",
+        propose(SLOTS_A_F, "m-mixed", json!({ "sourceExcerpt": "desktop slots are a\u{2013}f with heavy cap 2 in a\u{2013}d, 1 in e/f" }), "good"),
+    )
+    .await
+    .unwrap();
+    assert_eq!((stated["status"].as_str(), stated["provisional"].as_bool()), (Some("active"), Some(true)), "{stated}");
+
+    // The wider replacement waits for the user, and their approval applies it.
+    let pending = tool(&a.rig, &a.orchestrator, "directive_propose", propose(SLOTS_A_F, "m-mixed", json!({ "supersedes": [narrow] }), "bad-wider"))
+        .await
+        .unwrap();
+    let pending = pending["directiveId"].as_str().unwrap().to_owned();
+    a.rig
+        .client
+        .call(
+            methods::REVIEW_DIRECTIVES,
+            json!({ "spaceId": SPACE, "decisions": [{ "directiveId": pending, "action": "approve" }], "operationId": "approve-wider" }),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        directive(&a.rig, &narrow).status,
+        mast_proto::directives::DirectiveStatus::Superseded { ref by, .. } if by == &vec![pending.clone()]
+    ));
 }

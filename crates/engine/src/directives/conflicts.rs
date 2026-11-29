@@ -108,6 +108,7 @@ pub fn tokens(text: &str) -> BTreeSet<String> {
         .into_iter()
         .filter(|w| w.chars().count() >= 3 && w.chars().all(char::is_alphabetic) && !STOPWORDS.contains(&w.as_str()))
         .map(|w| stem(&w))
+        .filter(|w| !STOPWORDS.contains(&w.as_str()))
         .collect()
 }
 
@@ -174,6 +175,32 @@ pub fn contradicting_quantities(a: &str, b: &str) -> bool {
     }
     let (qa, qb) = (quantities(a), quantities(b));
     qa.iter().any(|(word, numbers)| qb.get(word).is_some_and(|other| other != numbers))
+}
+
+/// Whether the user's cited words `evidence` state `directive`: at least two
+/// subject words, at least half of the directive's subject words, and every
+/// slot letter and quantity the directive states. `Err` says what is
+/// missing. A bare "ok" or an agent's paraphrase with other numbers fails.
+pub fn substantiates(evidence: &str, directive: &str) -> Result<(), &'static str> {
+    let (said, wanted) = (tokens(evidence), tokens(directive));
+    if said.len() < 2 {
+        return Err("the cited words are too short to state this directive");
+    }
+    let covered = wanted.intersection(&said).count();
+    if covered < 2.min(wanted.len()) || (covered as f64) < wanted.len() as f64 * 0.5 {
+        return Err("the cited words do not state this directive's text");
+    }
+    if !letter_slots(directive).is_subset(&letter_slots(evidence)) {
+        return Err("the cited words do not state this directive's slots");
+    }
+    let stated = quantities(evidence);
+    let quantities_stated = quantities(directive)
+        .iter()
+        .all(|(word, numbers)| stated.get(word).is_some_and(|said| numbers.is_subset(said)));
+    if !quantities_stated {
+        return Err("the cited words do not state this directive's quantities");
+    }
+    Ok(())
 }
 
 /// The candidates `text` (with `topic`) may conflict with, best first.
@@ -265,6 +292,19 @@ mod tests {
         let ids: Vec<&str> = found.iter().map(|c| c.id.as_str()).collect();
         assert_eq!(ids, vec!["topic", "similar"]);
         assert!(found[1].score >= JACCARD_THRESHOLD);
+    }
+
+    #[test]
+    fn cited_words_must_state_the_directive() {
+        let said = "Instead of a/b/c, desktop slots are a\u{2013}f now: heavy cap 2 in a\u{2013}d, 1 in e/f.";
+        assert_eq!(substantiates(said, SPACE_ROOT_SLOTS), Ok(()));
+        assert!(substantiates("ok", SPACE_ROOT_SLOTS).unwrap_err().contains("too short"));
+        assert!(substantiates("Item page uses option A", SPACE_ROOT_SLOTS).unwrap_err().contains("text"));
+        // A paraphrase with another quantity.
+        let paraphrase = "Desktop slots a\u{2013}f; heavy cap 3 in a\u{2013}d, 1 in e/f.";
+        assert!(substantiates(said, paraphrase).unwrap_err().contains("quantities"));
+        let wider = "Desktop slots a\u{2013}h; heavy cap 2 in a\u{2013}d.";
+        assert!(substantiates(said, wider).unwrap_err().contains("slots"));
     }
 
     #[test]

@@ -24,7 +24,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{AgentToolError, AgentToolsService, CallContext, non_empty, parse_args};
-use crate::directives::conflicts::find_conflicts;
+use crate::directives::conflicts::{find_conflicts, substantiates};
 use crate::directives::ledger::{applies_to, conflict_candidates, matches_status};
 
 #[derive(Deserialize)]
@@ -96,6 +96,39 @@ fn labels(views: &[DirectiveView], ids: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// `Err` when a cited directive would widen what the user said: a Space-root
+/// directive from a chat that has a work item, or one that replaces a rule
+/// whose scope is not at or above its own.
+fn widening(
+    context: &CallContext,
+    views: &[DirectiveView],
+    scope: &DirectiveScope,
+    supersedes: &[String],
+) -> Result<(), String> {
+    let space = &context.grant.space_id;
+    let own_ancestry = match (&scope.scope, &scope.work_item_id) {
+        (mast_proto::directives::DirectiveScopeKind::SpaceRoot, _) => {
+            if context.current_item_id().is_some() {
+                return Err("a Space-root scope widens the cited words beyond this chat's work".into());
+            }
+            None
+        }
+        (_, Some(item)) => Some(context.workspace.item_ancestry(space, item).0),
+        _ => None,
+    };
+    for target in views.iter().filter(|v| supersedes.contains(&v.id)) {
+        let covered = match (&target.scope.scope, &target.scope.work_item_id, &own_ancestry) {
+            (mast_proto::directives::DirectiveScopeKind::SpaceRoot, _, _) => true,
+            (_, Some(item), Some(ancestry)) => ancestry.contains(item),
+            _ => false,
+        };
+        if !covered {
+            return Err(format!("replacing {} would widen it beyond its scope", target.label));
+        }
+    }
+    Ok(())
+}
+
 /// The compact form agents read.
 fn entry(view: &DirectiveView, views: &[DirectiveView]) -> Value {
     let mut entry = json!({
@@ -131,13 +164,15 @@ fn entry(view: &DirectiveView, views: &[DirectiveView]) -> Value {
 
 impl AgentToolsService {
     /// Verify that `message_id` is a message the user typed in `caller`'s
-    /// own chat, containing `excerpt` when one is given. `Err` says why not.
+    /// own chat, containing `excerpt` when one is given. `Ok` carries the
+    /// source and the user's words that must state the directive (the quote,
+    /// else the whole message). `Err` says why not.
     fn verify_cited_message(
         &self,
         caller: &str,
         message_id: &str,
         excerpt: Option<&str>,
-    ) -> Result<DirectiveSource, String> {
+    ) -> Result<(DirectiveSource, String), String> {
         let doc_host = self.doc_host.as_ref().ok_or("this device cannot read the chat to verify the message")?;
         let entries = doc_host
             .open(caller)
@@ -170,19 +205,24 @@ impl AgentToolsService {
         {
             return Err("the cited message was relayed by an agent or Mast, not typed by the user".into());
         }
-        let excerpt = match excerpt.map(str::trim).filter(|e| !e.is_empty()) {
+        let quoted = excerpt.map(str::trim).filter(|e| !e.is_empty());
+        let excerpt = match quoted {
             Some(quoted) if !contains_excerpt(text, quoted) => {
                 return Err("sourceExcerpt is not in the cited message".into());
             }
             Some(quoted) => excerpt_of(quoted, limits::MAX_EXCERPT_CHARS),
             None => excerpt_of(text, limits::MAX_EXCERPT_CHARS),
         };
-        Ok(DirectiveSource::UserMessage {
-            chat_id: caller.to_owned(),
-            message_id: message_id.to_owned(),
-            excerpt,
-            content_hash: text_hash(text),
-        })
+        let evidence = quoted.unwrap_or(text).to_owned();
+        Ok((
+            DirectiveSource::UserMessage {
+                chat_id: caller.to_owned(),
+                message_id: message_id.to_owned(),
+                excerpt,
+                content_hash: text_hash(text),
+            },
+            evidence,
+        ))
     }
 
     pub(super) fn directive_propose(&self, context: &CallContext, arguments: &Value) -> Result<Value, AgentToolError> {
@@ -237,7 +277,13 @@ impl AgentToolsService {
                 message_id.trim(),
                 args.source_excerpt.as_deref(),
             ) {
-                Ok(source) => (Some(source), None),
+                Ok((source, evidence)) => match substantiates(&evidence, &args.text)
+                    .map_err(str::to_owned)
+                    .and_then(|()| widening(context, &views, &scope, &supersedes))
+                {
+                    Ok(()) => (Some(source), None),
+                    Err(reason) => (None, Some(format!("{reason}; the user approves it in the batched review"))),
+                },
                 Err(reason) => (None, Some(reason)),
             },
         };

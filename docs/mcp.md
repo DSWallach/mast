@@ -239,7 +239,10 @@ rejects or retires a directive, so there is no review tool.
   item, else the Space root), `item` or `spaceRoot`. `sourceMessageId` cites the
   user's own message in the caller's chat: the engine checks it is a user-role
   message the human typed (not a relay or a Mast system message) and that it
-  contains `sourceExcerpt` (default: its first 200 characters). A verified
+  contains `sourceExcerpt` (default: its first 200 characters), and that
+  those words state the directive's text, slots and quantities without
+  widening its scope (no Space-root scope from a chat with a work item, no
+  replacing a narrower or unrelated directive). A verified
   directive is in force at once (provisional) and confirms itself after 24
   hours; anything else is the agent's proposal, NOT in force until the user
   approves it, and lapses unreviewed after 7 days. A citation that fails the

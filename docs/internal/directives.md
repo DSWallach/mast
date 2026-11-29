@@ -118,7 +118,16 @@ system message (`is_relayed_or_system_message`, and `message_source::classify`
 must say `Human`), and contain `sourceExcerpt` when one is given
 (whitespace-insensitive). The stored excerpt is that quote, or the message's
 first 200 characters, and `contentHash` is the sha256 of the message text. A
-message relayed "via the manager" therefore counts as the agent's. A failed
+message relayed "via the manager" therefore counts as the agent's.
+
+The user's words must also state the directive (`conflicts::substantiates`):
+the quote, or the whole message when there is none, must name at least two
+subject words and at least half of the directive's, and every slot letter and
+quantity the directive states. A bare "ok", an unrelated quote or an agent's
+paraphrase with other numbers fails. Nor may a citation widen what the user
+said: a Space-root scope from a chat that has a work item, or replacing a
+directive whose scope is not at or above the new one's, fails too. These are
+ambiguous changes, so they go through the user's batched review instead. A failed
 check is not an error: the directive is stored with source `agent`, is not in
 force, and the reply says why (`sourceRejected`). The registry also refuses an
 agent citing another chat's message.
