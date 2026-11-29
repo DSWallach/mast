@@ -90,8 +90,8 @@ impl Shell {
             let snapshot = state.work_outline(&space_id).snapshot()?.clone();
             let pending = required_actions::pending_proposals_from_chat(&snapshot, chat_id);
             let first = pending.first()?;
-            let target = required_actions::proposal_target_item(first)
-                .unwrap_or(crate::work_outline::details_panel::SPACE_ROOT_ITEM_ID)
+            let target = required_actions::proposal_review_target(&snapshot, first)
+                .item_id()
                 .to_owned();
             (space_id, target, pending.len())
         };

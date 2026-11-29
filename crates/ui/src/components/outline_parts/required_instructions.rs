@@ -68,16 +68,17 @@ pub fn outline_required_header(count: usize, color: gpui::Hsla, theme: &Theme) -
                 .child("Required Actions"),
         )
         .when(count > 0, |el| {
+            let count_text = count.to_string();
             el.child(
                 div()
-                    .debug_selector(|| "required-actions-count".into())
+                    .debug_selector(|| format!("required-actions-count-{count_text}"))
                     .flex_none()
                     .text_size(crate::typography::ui_rems(
                         11.0 + super::layout_type_adjustment(theme),
                     ))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(color)
-                    .child(SharedString::from(count.to_string())),
+                    .child(SharedString::from(count_text)),
             )
         })
 }

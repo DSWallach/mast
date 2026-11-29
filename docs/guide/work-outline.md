@@ -79,6 +79,7 @@ Each time you open it, Mast reads quota, the project's Living Docs and its pinne
 
 Agents ask for decisions on their item. Open **Required actions** in the outline toolbar to see all of them, oldest first.
 
+- Pending instruction proposals appear here with a **Review proposals** button and count toward the **Required actions** pill in Overview. They also count toward the status light’s Input state and the Dock badge. Mast raises notification banners for requests only.
 - Click an option card or the recommended option's **Choose** button to send your choice and resolve the request.
 - Use **Details** or **Hide details** to show or hide the request's context.
 - **Reply & resolve** sends your answer to the chat as a message and resolves the request.
