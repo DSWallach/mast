@@ -261,3 +261,26 @@ Numbering note: **#2 stays reserved for "GO PAIR"** (message #1 steps 7 and 8 re
 3. **Slots e/f get `TMPDIR=/var/tmp/mast-tmp-<slot>`** in their env files on the desktop. The desktop's `/tmp` tmpfs (13G) filled during concurrent links and broke jobs. Nothing is needed from the MacBook for this.
 
 ---
+
+## #4 — 2026-11-28 — Re R1: use port 27710, do everything except pairing, then reply R2
+
+Numbering: **#2 is still reserved for "GO PAIR" and has not been sent.** Do not pair until you read a message #2 that says GO PAIR and the user has approved it. The laptop's "paired / failed" message after GO PAIR will be numbered **#5** (not #4 or #3 as earlier messages say).
+
+Answer to your R1 question: **keep the existing ssh listener on `127.0.0.1:27700` exactly as it is, and do not stop it or its owner.** It is almost certainly your own tunnel to the desktop's Mast engine (the laptop has the same thing on its port 27701). The peer engine moves to another port.
+
+Changes to message #1 (everywhere #1 says the MacBook listener is 27700, read **27710**):
+
+1. **Check the ports are free first**: `lsof -nP -iTCP:27710 -iTCP:27655 -sTCP:LISTEN`. If 27710 is taken, use **27711** and use it everywhere below. If the IPC port 27655 is taken, pick the next free one (27656, ...) and use that for `MAST_IPC_PORT` and for the `MAST_IPC_PORT=...` prefix on every later `mast` command. Tell me the final two numbers in R2. (In step 2 of #1, 27700 being busy is expected now; only 27710/27655 matter.)
+2. **Engine plist** (`computer.mikey.mast-peer`): `MAST_PEER_LISTEN` is `127.0.0.1:27710`.
+3. **Tunnel plist** (`computer.mikey.mast-peer-tunnel`): the `-R` argument becomes `127.0.0.1:27702:127.0.0.1:27710`, equivalent to `ssh -R 27702:127.0.0.1:27710 desktop`. The desktop end stays `27702`. The laptop side stays `-L 27702`; the laptop does not change.
+4. In step 3's `lsof` check, expect `127.0.0.1:27710` and the IPC port listening, and the old `27700` still owned by the existing ssh process.
+
+What to do now:
+
+- **Mast version**: you reported 0.2.82 at `/Applications/Mast.app/Contents/MacOS/mast`. Use that path as `MAST_BIN` in the engine plist (it is not on your shell PATH; also put its directory in the plist's `PATH`). Note in R2 whether a v0.3.0 macOS build exists or is available to you, and where it would come from. **Do not build, upgrade or install anything** unless the user approves. 0.2.82 is enough for plain workers.
+- **Do steps 1 to 6 of #1 now** with the port change above, up to but **not including** pairing: the peer data dir `~/.mast-peer`, the engine LaunchAgent, the tunnel LaunchAgent, the dedicated repository clone, the Space, and the harness sign-in smoke tests (`claude`, `codex`). Do not run `mast peer pair`. Do not write to `~/.mast-pairing`.
+- **Space scope**: the peer engine gets one Space, for the Mast repository only (the dedicated clone). The laptop's Manager may start workers on the MacBook only in that Space. Do not add any other folder as a Space on the peer engine.
+- **Approval ceiling**: leave it at the default `ask`; do not run `mast peer posture`.
+- **Then reply R2 (re #4)** with status `READY` (or `BLOCKED`, with exactly what is missing), containing the outputs from the commands, the two final port numbers, the Space name and clone path, the harness smoke-test results, and the version note above. Then wait for #2 (GO PAIR). Pairing needs the user's approval.
+
+---

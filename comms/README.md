@@ -52,13 +52,13 @@ Or the user copies the secret by hand between the two machines. Either way a Mas
 
 ## Laptop side: tunnel unit (DRAFT, not installed, not started)
 
-For the MacBook pairing described in `to-macbook.md` #1. The laptop is the controlling side (A) and the MacBook is the driven side (B). The MacBook's engine listens on its own loopback, and the MacBook keeps a reverse tunnel `desktop:27702 -> MacBook:27700` running. The laptop forwards its own `27702` to that desktop port. The laptop stays on `27701` for the desktop's own pairing; the two tunnels are separate units.
+For the MacBook pairing described in `to-macbook.md` #1. The laptop is the controlling side (A) and the MacBook is the driven side (B). The MacBook's engine listens on its own loopback, and the MacBook keeps a reverse tunnel `desktop:27702 -> MacBook:27710 (changed from 27700 by message #4: the MacBook already has a tunnel on 27700)` running. The laptop forwards its own `27702` to that desktop port. The laptop stays on `27701` for the desktop's own pairing; the two tunnels are separate units.
 
 `~/.config/systemd/user/mast-macbook-tunnel.service`:
 
 ```ini
 [Unit]
-Description=SSH tunnel to the MacBook's Mast peer listener (localhost:27702 -> desktop 127.0.0.1:27702 -> MacBook 127.0.0.1:27700)
+Description=SSH tunnel to the MacBook's Mast peer listener (localhost:27702 -> desktop 127.0.0.1:27702 -> MacBook 127.0.0.1:27710)
 After=network-online.target
 
 [Service]
