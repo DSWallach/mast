@@ -180,6 +180,9 @@ pub(super) struct QueueMessageParams {
     /// The agent chat that sent this note, stamped on the queued row.
     #[serde(default)]
     pub(super) source_chat_id: Option<String>,
+    /// Queue the note as an instruction that waits for the next work.
+    #[serde(default)]
+    pub(super) hold_until_work: bool,
 }
 
 #[derive(Debug, Deserialize)]

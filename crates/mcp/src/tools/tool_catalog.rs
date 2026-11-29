@@ -133,7 +133,9 @@ pub(super) fn catalog() -> Vec<ToolDef> {
                 "text": { "type": "string" },
                 "mode": { "type": "string", "enum": ["auto", "run", "steer", "queue"], "default": "auto" },
                 "wait": { "type": "boolean", "default": false },
-                "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 3600, "default": 600 }
+                "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 3600, "default": 600 },
+                "holdUntilWork": { "type": "boolean", "default": false, "description": "Queue the text as a held instruction: it starts no turn, wakes nobody and is delivered ahead of the recipient's next work. Needs idempotencyKey; not with wait, run or steer. Returns delivery `held`." },
+                "idempotencyKey": idempotency_key_schema()
             })),
         },
         ToolDef {

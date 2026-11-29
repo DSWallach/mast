@@ -685,7 +685,7 @@ pub(crate) fn source_ready(sessions: &SessionsEngine, handle: &crate::doc_host::
     let chat_id = handle.chat_id();
     !sessions.turn_in_flight(chat_id)
         && !sessions.has_queued_steer_recovery(chat_id)
-        && handle.doc().read_queue().is_ok_and(|queue| queue.is_empty())
+        && handle.doc().read_queue().is_ok_and(|queue| queue.iter().all(crate::doc_host::is_held_row))
         && handle.doc().read_commands().is_ok_and(|commands| commands.iter()
             .all(|command| command.status != mast_doc::SessionCommandStatus::Pending))
 }

@@ -297,6 +297,12 @@ struct SendArgs {
     timeout_secs: Option<u64>,
     #[serde(skip)]
     operation_id: Option<String>,
+    /// Queue the note as an instruction that sends nothing and wakes nobody;
+    /// it rides the recipient's next delivery that starts or steers a turn.
+    #[serde(default, alias = "holdUntilWork")]
+    hold_until_work: bool,
+    #[serde(default, alias = "idempotencyKey")]
+    idempotency_key: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -906,6 +912,7 @@ impl Tools {
             let sent = Box::pin(self.send_message(Some(origin), SendArgs {
                 chat: existing_id.to_owned(), text: prompt.to_owned(), mode: Some("deferred_auto".to_owned()),
                 wait: args.wait, timeout_secs: args.timeout_secs, operation_id: Some(operation_id),
+                hold_until_work: false, idempotency_key: None,
             })).await?;
             result["sent"] = sent["sent"].clone();
             if args.wait {
@@ -1721,6 +1728,9 @@ impl Tools {
                     "wait is not supported when messaging your parent chat; the report is queued"
                 );
             }
+            if args.hold_until_work {
+                anyhow::bail!("holdUntilWork does not apply to your parent chat; the report is queued");
+            }
             let sent = self.send_report(origin, text, None).await?;
             return Ok(json!({ "chatId": chat.id, "title": chat.title, "sent": sent }));
         }
@@ -1739,10 +1749,27 @@ impl Tools {
         // waits for the reply is a question, not a note: it keeps the
         // composer's delivery, because a queued row would be answered after
         // the running turn that `wait` returns at.
-        let mode = match args.mode.as_deref().unwrap_or("auto") {
-            "agent_auto" => anyhow::bail!("unknown mode \"agent_auto\"; expected auto, run, steer, or queue"),
-            "auto" if origin.is_some() && !args.wait => "agent_auto",
-            mode => mode,
+        let mut operation_id = args.operation_id.clone();
+        let mode = if args.hold_until_work {
+            // A hold is an instruction, not a question or a redirect, and a
+            // retry must find the row it already left: it needs the caller's
+            // chat and a stable key.
+            if args.wait || matches!(args.mode.as_deref(), Some("run" | "steer")) {
+                anyhow::bail!("holdUntilWork cannot be combined with wait, run or steer");
+            }
+            let Some(origin) = origin else {
+                anyhow::bail!("holdUntilWork is only available to agents Mast started in a chat");
+            };
+            let key = agent_tools::validate_idempotency_key(args.idempotency_key.as_deref())
+                .map_err(anyhow::Error::msg)?;
+            operation_id = Some(agent_tools::operation_id(&origin.chat_id, key));
+            "held"
+        } else {
+            match args.mode.as_deref().unwrap_or("auto") {
+                "agent_auto" => anyhow::bail!("unknown mode \"agent_auto\"; expected auto, run, steer, or queue"),
+                "auto" if origin.is_some() && !args.wait => "agent_auto",
+                mode => mode,
+            }
         };
         let sent_at = now_millis();
         let body = self.attribute(origin, &chat, text).await;
@@ -1751,7 +1778,7 @@ impl Tools {
             "title": chat.title,
         });
         result["sent"] = self
-            .deliver(&chat, space, &harnesses, baseline.as_ref(), body, mode, args.operation_id.as_deref(), origin.map(|o| o.chat_id.as_str()))
+            .deliver(&chat, space, &harnesses, baseline.as_ref(), body, mode, operation_id.as_deref(), origin.map(|o| o.chat_id.as_str()))
             .await?;
         if args.wait {
             result["turn"] = self
@@ -2288,7 +2315,7 @@ impl Tools {
                     short(&chat.id)
                 ),
             },
-            "run" | "steer" | "queue" => mode,
+            "run" | "steer" | "queue" | "held" => mode,
             other => anyhow::bail!("unknown mode {other:?}; expected auto, run, steer, or queue"),
         };
         let message_id = operation_id.map(|op| mast_proto::derive_id(op, mast_proto::roles::MESSAGE));
@@ -2312,6 +2339,12 @@ impl Tools {
                     if let Some(source) = source { params["sourceChatId"] = json!(source); }
                     self.zeron.call(methods::QUEUE_COMMAND, params).await?;
                     command_id
+                }
+                "held" => {
+                    let mut params = json!({"chatId": chat.id, "messageId": message_id, "text": text, "holdUntilWork": true});
+                    if let Some(source) = source { params["sourceChatId"] = json!(source); }
+                    self.zeron.call(methods::QUEUE_MESSAGE, params).await?;
+                    message_id
                 }
                 _ => {
                     let mut params = json!({"chatId": chat.id, "messageId": message_id, "text": text, "holdForTurnEnd": true});
@@ -2346,6 +2379,7 @@ impl Tools {
                     )
                     .await?
             }
+            "held" => anyhow::bail!("holdUntilWork needs an idempotencyKey"),
             _ => self.zeron.queue_message_from(&chat.id, &text, source).await?,
         }};
         Ok(json!({

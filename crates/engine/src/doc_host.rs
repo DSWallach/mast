@@ -353,7 +353,19 @@ const FOREIGN_DELIVERY_CLAIM_GRACE_MS: i64 = 10 * 60 * 1000;
 // values, and each client-supplied lease must match the row's stored ID.
 const STEER_RECOVERY_LEASE_PREFIX: &str = "mast-steer-recovery:";
 
-fn is_held_row(row: &QueuedMessage) -> bool {
+/// Prompt-only line between held notes and a person's own message. Never
+/// written to the transcript.
+const HELD_BOUNDARY_LINE: &str = "[Mast system message, not from the user: the messages above are held instructions from other chats. The user's own message follows.]";
+
+/// Prompt-only line before a held note's header, in Eastern time.
+fn held_since_line(since_ms: i64) -> String {
+    let when = chrono::DateTime::from_timestamp_millis(since_ms)
+        .map(|utc| utc.with_timezone(&chrono_tz::America::New_York).format("%Y-%m-%d %H:%M %Z").to_string())
+        .unwrap_or_else(|| "an unknown time".into());
+    format!("[Mast system message: the next message was held since {when}.]")
+}
+
+pub(crate) fn is_held_row(row: &QueuedMessage) -> bool {
     matches!(row.delivery_gate, Some(QueueDeliveryGate::HeldUntilWork { .. }))
 }
 
@@ -698,6 +710,18 @@ pub struct TranscriptSnapshot {
 }
 
 /// One open chat doc: the `SessionDoc`, its change plumbing, and the room client.
+/// The text a command delivers to the agent, for the commands that start or
+/// steer a turn.
+fn entry_prompt(payload: &SessionCommandPayload) -> Option<&str> {
+    match payload {
+        SessionCommandPayload::Run { request, .. }
+        | SessionCommandPayload::RunWithInstructions { request, .. }
+        | SessionCommandPayload::AutoMessage { request, .. } => Some(&request.prompt),
+        SessionCommandPayload::Steer { prompt, .. } => Some(prompt),
+        _ => None,
+    }
+}
+
 fn command_payload_message_id(payload: &SessionCommandPayload) -> Option<&str> {
     match payload {
         SessionCommandPayload::Run { message_id, .. }
@@ -4007,6 +4031,65 @@ impl DocHost {
         self.queue_message_inner(target, text, attachments, hold_for_turn_end, true, id, source_chat_id)
     }
 
+    /// Queue an instruction-only note from agent chat `source_chat_id`. It
+    /// starts no turn, interrupts nothing and wakes nobody: the row waits,
+    /// gated, for the next delivery that starts or steers a turn here (see
+    /// `take_release_rows`). A retry with the same id finds the row, or the
+    /// transcript entry of a released one, and holds one copy. Follows a
+    /// committed hand-off to the successor. Refused when the chat is archived
+    /// or the held budget is full; the budget is read under the recipient's
+    /// drain lock, at send time only.
+    pub async fn hold_message(
+        &self, chat_id: &str, id: &str, text: &str, source_chat_id: &str,
+    ) -> Result<String, EngineError> {
+        if id.is_empty() || id.len() > 64 {
+            return Err(EngineError::Other("invalid message id".into()));
+        }
+        let handle = self.open(chat_id)?;
+        let _drain = handle.drain_lock.lock().await;
+        let chain = self.committed_handoff_chain(chat_id)?;
+        let target = chain.last().expect("chain has source");
+        let target_handle = self.open(target)?;
+        let _target = if target != chat_id { Some(target_handle.drain_lock.lock().await) } else { None };
+        for chat in &chain {
+            let doc = self.open(chat)?;
+            if doc.doc.read_queue()?.iter().any(|item| item.id == id)
+                || doc.doc.delivery_claims()?.iter().any(|claim| claim.item.id == id)
+                || doc.doc.read_entries()?.iter().any(|entry| entry.id == id)
+            {
+                return Ok(id.to_owned());
+            }
+        }
+        if self.workspace().and_then(|workspace| workspace.chat(target).ok().flatten()).is_some_and(|chat| chat.archived) {
+            return Err(EngineError::Other(format!("chat {target} is archived; a held note is not accepted")));
+        }
+        self.refuse_unstarted_role_chat(target)?;
+        let (rows, bytes) = target_handle.doc.held_totals()?;
+        if rows >= mast_doc::HELD_MAX_ROWS || bytes + text.len() > mast_doc::HELD_MAX_BYTES {
+            return Err(EngineError::Other(format!(
+                "held budget full for {target} ({rows} rows, {bytes} bytes). Send this as actionable work (auto, run or steer), which delivers every held row first."
+            )));
+        }
+        let now = now_ms();
+        {
+            let _ingress = lock(&target_handle.work_ingress);
+            target_handle.doc.push_queued(&QueuedMessage {
+                id: id.to_owned(),
+                text: text.to_owned(),
+                attachments: Vec::new(),
+                hold_for_turn_end: false,
+                issued_by: self.inner.config.device_id.clone(),
+                issued_at: now,
+                edited_at: None,
+                delivery_gate: Some(QueueDeliveryGate::HeldUntilWork { since_ms: now }),
+                source_chat_id: Some(source_chat_id.to_owned()),
+            })?;
+        }
+        target_handle.publish_queue();
+        self.save_snapshot(&target_handle);
+        Ok(id.to_owned())
+    }
+
     /// Queue an orchestrator wake message. It is not a user message: it never
     /// pulls back or interrupts another wake, and its id is registered with
     /// [`crate::orchestrator_wakes::EventTurns`] by the caller.
@@ -5164,7 +5247,27 @@ impl DocHost {
         reset_confirmed: bool,
         send: QueueSend,
     ) -> Result<(), EngineError> {
-        self.dispatch_queued_unsettled(handle, item, pin, reset_confirmed, send).await?;
+        // A user row or an agent note that starts or steers a turn takes the
+        // held notes (and its sender's ordinary ones) with it.
+        let revision = pin.as_ref().map(|pin| pin.revision_id.clone());
+        let fold = self.claim_release_rows(
+            handle, item.source_chat_id.as_deref(), revision.as_deref(), Some(&item.text),
+        );
+        let delivered = self.dispatch_queued_unsettled(handle, item, pin, reset_confirmed, send, &fold).await;
+        if delivered.is_err() {
+            if !fold.is_empty() {
+                if let Err(error) = handle.doc.restore_folded_rows(&fold) {
+                    tracing::warn!(chat = %handle.chat_id, %error, "released rows not restored");
+                }
+                handle.publish_queue();
+            }
+            return delivered;
+        }
+        for row in &fold {
+            if let Err(error) = handle.doc.clear_delivery_claim(&row.id) {
+                tracing::warn!(chat = %handle.chat_id, row = %row.id, %error, "released claim not cleared");
+            }
+        }
         // The message is in the transcript (or deliberately discarded): the
         // claim taken with the row has done its job. A failure here is
         // harmless; the next recovery pass sees the landed message and settles.
@@ -5307,6 +5410,7 @@ impl DocHost {
         pin: Option<InstructionRevisionPin>,
         reset_confirmed: bool,
         send: QueueSend,
+        fold: &[QueuedMessage],
     ) -> Result<(), EngineError> {
         let Some(sessions) = self.sessions() else {
             return Err(EngineError::Other("sessions engine not wired".into()));
@@ -5338,6 +5442,14 @@ impl DocHost {
         // anchor the prompt only once this exact row reaches the transcript.
         let message_id = item.id.clone();
         let prompt = queued_message_prompt(&item.text, &item.attachments);
+        // Released rows land first, each as its own message; the provider gets
+        // one prompt with them ahead of this row's text.
+        let prompt = if fold.is_empty() {
+            prompt
+        } else {
+            self.write_folded_rows(handle, fold);
+            self.fold_prompt(fold, &prompt)
+        };
         if send == QueueSend::Steer {
             match sessions
                 .steer_with_queue(
@@ -6821,16 +6933,21 @@ impl DocHost {
                 instructions,
                 context_reset_confirmed,
             } => {
-                self.execute_run(
-                    sessions,
-                    handle,
-                    entry,
-                    request.clone(),
-                    message_id,
-                    Some((instructions, *context_reset_confirmed)),
-                    None,
-                )
-                .await
+                let folded = self.claim_foldable_rows(handle, entry);
+                let delivered = self
+                    .execute_run_folded(
+                        sessions,
+                        handle,
+                        entry,
+                        request.clone(),
+                        message_id,
+                        Some((instructions, *context_reset_confirmed)),
+                        None,
+                        &folded,
+                    )
+                    .await;
+                self.settle_folded_rows(handle, folded, &delivered);
+                delivered
             }
             SessionCommandPayload::Steer { prompt, message_id } => {
                 let folded = self.claim_foldable_rows(handle, entry);
@@ -6849,7 +6966,12 @@ impl DocHost {
                 delivered
             }
             SessionCommandPayload::AutoMessage { request, message_id, instructions } => {
-                self.deliver_auto_message(sessions, handle, entry, request, message_id, instructions.as_ref()).await
+                let folded = self.claim_foldable_rows(handle, entry);
+                let delivered = self
+                    .deliver_auto_message(sessions, handle, entry, request, message_id, instructions.as_ref(), &folded)
+                    .await;
+                self.settle_folded_rows(handle, folded, &delivered);
+                delivered
             }
             SessionCommandPayload::Interrupt {} => {
                 self.interrupt_and_pause_queue(sessions, handle).await?;
@@ -7074,25 +7196,10 @@ impl DocHost {
     /// Execute a Run (plain or instruction-bearing): attachments, worktree,
     /// claim, config backfill, canonical user message, dispatch. `pinned` is
     /// the command's instruction pin plus the context-reset confirmation.
-    async fn execute_run(
-        &self,
-        sessions: &SessionsEngine,
-        handle: &Arc<ChatDocHandle>,
-        entry: &SessionCommandEntry,
-        request: mast_proto::RunRequest,
-        message_id: &String,
-        pinned: Option<(&InstructionRevisionPin, bool)>,
-        dispatch_guard: Option<&tokio::sync::OwnedMutexGuard<()>>,
-    ) -> Result<(SessionCommandStatus, Option<String>), EngineError> {
-        self.execute_run_folded(
-            sessions, handle, entry, request, message_id, pinned, dispatch_guard, &[],
-        ).await
-    }
-
-    /// [`Self::execute_run`] that also delivers `fold`, queued notes from the
-    /// same sender claimed ahead of this one: each lands in the transcript as
-    /// its own user message, then this message, and the provider gets one
-    /// prompt with the rows first.
+    /// `fold` holds the queued notes claimed ahead of this one (the sender's
+    /// own, and held notes): each lands in the transcript as its own user
+    /// message, then this message, and the provider gets one prompt with the
+    /// rows first.
     #[allow(clippy::too_many_arguments)]
     async fn execute_run_folded(
         &self,
@@ -7608,11 +7715,32 @@ impl DocHost {
         handle: &Arc<ChatDocHandle>,
         entry: &SessionCommandEntry,
     ) -> Vec<QueuedMessage> {
-        let Some(sender) = entry.source_chat_id.as_deref() else {
-            return Vec::new();
+        let revision = match &entry.payload {
+            SessionCommandPayload::RunWithInstructions { instructions, .. } => Some(instructions.revision_id.as_str()),
+            _ => None,
         };
-        match handle.doc.take_foldable_for_delivery(
-            sender, None, &self.inner.config.device_id, now_ms(),
+        self.claim_release_rows(
+            handle, entry.source_chat_id.as_deref(), revision, entry_prompt(&entry.payload),
+        )
+    }
+
+    /// Claim the rows a delivery of `prompt` carries: the sender's ordinary
+    /// notes, and every held note when the delivery is work a person or an
+    /// agent chat sent. A Mast system message (a wake, an auto-continue, the
+    /// hand-off summary) never releases held notes.
+    fn claim_release_rows(
+        &self,
+        handle: &Arc<ChatDocHandle>,
+        sender: Option<&str>,
+        revision: Option<&str>,
+        prompt: Option<&str>,
+    ) -> Vec<QueuedMessage> {
+        let releases = prompt.is_some_and(|text| !text.trim_start().starts_with(mast_proto::SYSTEM_MESSAGE_PREFIX));
+        if sender.is_none() && !releases {
+            return Vec::new();
+        }
+        match handle.doc.take_release_rows(
+            sender, revision, &self.inner.config.device_id, now_ms(), releases,
         ) {
             Ok(rows) => {
                 if !rows.is_empty() {
@@ -7643,10 +7771,18 @@ impl DocHost {
         if fold.is_empty() {
             return note.to_owned();
         }
-        let mut parts: Vec<String> = fold
-            .iter()
-            .map(|row| self.resolve_prompt_attachments(&row.text).to_string())
-            .collect();
+        let mut parts: Vec<String> = Vec::new();
+        for row in fold {
+            // Prompt-only: the provider learns how stale a held note is, the
+            // transcript keeps the row text as written.
+            if let Some(QueueDeliveryGate::HeldUntilWork { since_ms }) = &row.delivery_gate {
+                parts.push(held_since_line(*since_ms));
+            }
+            parts.push(self.resolve_prompt_attachments(&row.text).to_string());
+        }
+        if fold.iter().any(is_held_row) && !mast_proto::is_relayed_or_system_message(note) {
+            parts.push(HELD_BOUNDARY_LINE.to_owned());
+        }
         parts.push(note.to_owned());
         parts.join("\n\n")
     }
@@ -7667,7 +7803,7 @@ impl DocHost {
         }
         let accepted = matches!(delivered,
             Ok((SessionCommandStatus::Applied, resolution))
-                if !resolution.as_deref().is_some_and(|text| text.starts_with("held until")));
+                if !resolution.as_deref().is_some_and(|text| text.starts_with("held until") || text == "queue"));
         if accepted {
             for row in &folded {
                 if let Err(error) = handle.doc.clear_delivery_claim(&row.id) {
@@ -7703,6 +7839,7 @@ impl DocHost {
 
     /// Choose an automatic message's delivery while holding the chat's
     /// delivery lock. A failed steer is held if the turn is still active.
+    #[allow(clippy::too_many_arguments)]
     async fn deliver_auto_message(
         &self,
         sessions: &SessionsEngine,
@@ -7711,6 +7848,7 @@ impl DocHost {
         request: &mast_proto::RunRequest,
         message_id: &str,
         instructions: Option<&InstructionRevisionPin>,
+        fold: &[QueuedMessage],
     ) -> Result<(SessionCommandStatus, Option<String>), EngineError> {
         let chat_id = &handle.chat_id;
         let mut request = request.clone();
@@ -7729,10 +7867,13 @@ impl DocHost {
                 .is_some_and(|live| live.as_ref() == Some(pin)));
             if same_revision && request.attachments.is_empty()
                 && sessions.steers_mid_turn(self.harness_for(chat_id))
-                && matches!(sessions.steer_automatic(chat_id, prompt, Some(message_id.to_owned())).await?, SteerOutcome::Accepted)
             {
-                handle.queue_paused.store(false, Ordering::Release);
-                return Ok((SessionCommandStatus::Applied, Some("steer".into())));
+                self.write_folded_rows(handle, fold);
+                let steer_prompt = self.fold_prompt(fold, prompt);
+                if matches!(sessions.steer_automatic(chat_id, &steer_prompt, Some(message_id.to_owned())).await?, SteerOutcome::Accepted) {
+                    handle.queue_paused.store(false, Ordering::Release);
+                    return Ok((SessionCommandStatus::Applied, Some("steer".into())));
+                }
             }
             if awaiting() {
                 return Ok((SessionCommandStatus::Rejected,
@@ -7757,8 +7898,8 @@ impl DocHost {
         }
         request.prompt = prompt.to_owned();
         request.resume = None;
-        let (status, resolution) = self.execute_run(sessions, handle, entry, request,
-            &message_id.to_owned(), instructions.map(|pin| (pin, false)), Some(&dispatch_guard)).await?;
+        let (status, resolution) = self.execute_run_folded(sessions, handle, entry, request,
+            &message_id.to_owned(), instructions.map(|pin| (pin, false)), Some(&dispatch_guard), fold).await?;
         if status == SessionCommandStatus::Applied {
             let delivery = if resolution.as_deref().is_some_and(|text| text.starts_with("held until")) {
                 "queue"

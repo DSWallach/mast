@@ -2889,7 +2889,17 @@ impl RpcService for EngineRpc {
             }
             methods::QUEUE_MESSAGE => {
                 let p: QueueMessageParams = parse_params(params)?;
-                let id = self.doc_host.queue_user_message(&p.chat_id, p.message_id.as_deref(), &p.text, p.attachments, p.hold_for_turn_end, p.source_chat_id).await
+                let queued = if p.hold_until_work {
+                    match (p.message_id.as_deref(), p.source_chat_id.as_deref()) {
+                        (Some(id), Some(source)) if p.attachments.is_empty() =>
+                            self.doc_host.hold_message(&p.chat_id, id, &p.text, source).await,
+                        _ => Err(crate::EngineError::Other(
+                            "a held note needs a message id, a sending chat and no attachments".into())),
+                    }
+                } else {
+                    self.doc_host.queue_user_message(&p.chat_id, p.message_id.as_deref(), &p.text, p.attachments, p.hold_for_turn_end, p.source_chat_id).await
+                };
+                let id = queued
                     .map_err(|e| {
                         tracing::warn!(chat = %p.chat_id, error = %e, "queue message failed");
                         RpcError::Failed(e.to_string())

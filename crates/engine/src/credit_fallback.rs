@@ -953,7 +953,8 @@ impl CreditFallback {
         // Only what the user typed: Mast's own queued rows (a status nudge) are not theirs.
         let queued: Vec<_> = self.host.open(chat_id).ok().and_then(|handle| handle.doc().read_queue().ok())
             .unwrap_or_default().into_iter()
-            .filter(|message| !message.text.starts_with(mast_proto::SYSTEM_MESSAGE_PREFIX))
+            .filter(|message| !message.text.starts_with(mast_proto::SYSTEM_MESSAGE_PREFIX)
+                && !crate::doc_host::is_held_row(message))
             .collect();
         let mut text = format!(
             "Continue this project. The previous Manager, chat {chat_id}, stopped because its harness ran out of credits or hit a usage limit. \

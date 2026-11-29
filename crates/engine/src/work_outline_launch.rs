@@ -852,7 +852,7 @@ impl WorkItemLaunchService {
             let Ok(guard) = handle.drain_lock.try_lock() else { return Ok(false); };
             if current.as_deref() == rotation_source.as_deref()
                 && (self.sessions.turn_in_flight(handle.chat_id())
-                    || handle.doc().read_queue().ok().is_none_or(|queue| !queue.is_empty())
+                    || handle.doc().read_queue().ok().is_none_or(|queue| !queue.iter().all(crate::doc_host::is_held_row))
                     || handle.doc().read_commands().ok().is_none_or(|commands|
                         commands.iter().any(|command| command.status == mast_doc::SessionCommandStatus::Pending)))
             {
