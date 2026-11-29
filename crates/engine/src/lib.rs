@@ -2279,5 +2279,34 @@ fn replace_empty_device_id(temp_path: &Path, path: &Path) -> std::io::Result<()>
 }
 
 #[cfg(test)]
+mod context_swap_ownership_tests {
+    use super::*;
+
+    /// The swap hook holds the sessions engine and the sessions engine holds
+    /// the hook only weakly. A strong hold in either direction would keep the
+    /// whole engine graph alive after the core is dropped.
+    #[tokio::test]
+    async fn dropping_the_core_drops_the_context_swap_hook() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("device-id"), "dev-a").unwrap();
+        let core = EngineCore::assemble(&data, Arc::new(HarnessRegistry::new()), HarnessId::ClaudeCode, None).unwrap();
+        let hook = Arc::downgrade(core._context_swap.as_ref().expect("a live engine owns its swap hook"));
+        assert!(hook.upgrade().is_some(), "the core keeps the hook alive");
+        core.shutdown().await;
+        drop(core);
+        // Background tasks release their handles as they unwind.
+        for _ in 0..100 {
+            if hook.upgrade().is_none() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("the context-swap hook outlived its EngineCore");
+    }
+}
+
+#[cfg(test)]
 #[path = "../../../test_support/isolation.rs"]
 mod test_isolation;
