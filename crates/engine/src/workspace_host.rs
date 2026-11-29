@@ -924,6 +924,12 @@ impl WorkspaceHost {
         self.read(|doc| doc.hand_off_awaiting_stop(chat_id))
     }
 
+    /// The newest successors of terminal hand-offs whose predecessor is
+    /// confirmed stopped, newest first.
+    pub fn recent_terminal_hand_off_successors(&self, limit: usize) -> Vec<String> {
+        self.read(|doc| doc.recent_terminal_hand_off_successors(limit))
+    }
+
     /// Chats a terminal hand-off ended whose stop is not confirmed yet.
     pub fn hand_off_stops_pending(&self) -> Vec<String> {
         self.read(|doc| doc.hand_off_stops_pending())

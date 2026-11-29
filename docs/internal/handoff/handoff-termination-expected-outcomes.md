@@ -138,9 +138,12 @@ chat, from before the check until the call ends, and the stop is recorded only
 when the run is gone and that count is zero. (A call that only waits, such as
 `wait_for_turn`, `await_background`, `build_wait` and a `send_message` with
 `wait`, is not counted, or it would hold the successor for the length of someone
-else's turn; a launch that a call prepares and the RPC layer then executes, such
-as a child launch, is not covered by the count and is repaired by re-parenting
-below.) The run it belongs to is cancelled, so its result is not delivered and
+else's turn. A launch that a call prepares and the RPC layer then executes (a
+child launch, a Lead launch, a hand-off successor) stays on the count after the
+call returns: the prepare step takes the count before it starts and keeps it,
+keyed by the launch's operation id, until the launch service reports the launch
+ended, or for 30 seconds if nobody ever runs it. This needs no change in
+`rpc.rs`.) The run it belongs to is cancelled, so its result is not delivered and
 the predecessor cannot chain a follow-up call. A call that reaches the check after the commit is
 refused and writes nothing. A blocking call (`wait_for_turn`, `send_message`
 with `wait`) returns an error to the cancelled caller once its run is
@@ -156,7 +159,12 @@ admitted write is
 a hook holds the predecessor's first call after admission, the run ends, the
 stop is still not recorded (the count is 1) and the successor has not started;
 after the call is released the successor starts, and at its first command the
-count was 0.
+count was 0. The same for a launch:
+`a_launch_admitted_before_the_commit_holds_the_stop_and_the_successor_until_it_settles`
+holds a child launch after its call was prepared and before it runs; the call
+has returned yet still counts, the run ends, no stop is recorded and the
+successor waits; after the launch is released the successor starts and its first
+command saw count 0.
 
 ### 3. Queued messages for the predecessor
 
@@ -307,9 +315,14 @@ worktree write already in flight. The rules:
    restart), records the stop, and dispatches the pending first turn once. The
    marker keeps the predecessor from resuming.
 6. After takeover, a successor's first turn whose command is rejected is issued
-   again on the successor (up to three times); the predecessor is never
-   reactivated, whatever happens to the successor. A run that starts and then
-   fails is the successor's own failed turn, shown and retried like any other.
+   again on the successor; the predecessor is never reactivated, whatever
+   happens to the successor. Two drivers, so a restart cannot lose it: the
+   launch task retries up to three times, and the startup sweep re-drives it
+   from the session doc every round (for the 20 newest successors of completed
+   hand-offs: a rejected or expired attempt whose message never landed and that
+   has no newer attempt is issued again; the processed ledger keeps one run per
+   command, so the turn runs once). A run that starts and then fails is the
+   successor's own failed turn, shown and retried like any other.
 7. A replay queues no second first turn and only repeats the idempotent
    confirmation.
 8. Automatic context hand-offs take no in-memory guard (their source is idle at
@@ -327,8 +340,7 @@ A predecessor from before this change (it has the marker but no
 `a_restart_during_the_hold_re_checks_the_predecessor_and_starts_the_successor_once`
 also proves it heals instead of deadlocking. Not done: marking every historical
 predecessor in one batch on the first boot after upgrade (each is confirmed on
-its own, which is idle-fast but is one registry save per chat), and spawning the
-rejected-first-turn retry again after a restart.
+its own, which is idle-fast but is one registry save per chat).
 
 Another device: `only_the_predecessors_host_may_confirm_the_stop_so_another_device_never_releases_the_successor`
 moves the chat's host while the stop is stalled and asserts nothing is recorded,
@@ -388,9 +400,14 @@ and the credit-limit hand-off is checked in
 `credit_fallback::a_codex_credits_error_yields_one_sonnet_successor_through_a_restart`
 (no marker on the stalled chat, the successor is not held).
 
+Retry tests: `a_rejected_first_turn_is_issued_again_on_the_successor_and_runs_once`
+(a hook rejects the successor's first command once; a fresh attempt runs; one
+turn) and `a_restart_during_the_retry_of_a_rejected_first_turn_still_runs_it_once`
+(a hook rejects it and holds the launch task's retry, the engine restarts, and the
+sweep issues it again: one turn).
+
 Still not covered: a harness whose run task itself never settles (the stall hook
-stands in for it); the rejected-command retry of rule 6 has no test of its own;
-an orphaned child of a crashed engine is the process-group watchdog's job
+stands in for it); an orphaned child of a crashed engine is the process-group watchdog's job
 (`harness/src/process.rs`), not re-verified here. A crash between queueing the
 successor's turn and the commit leaves no marker, so no hold: that is the
 existing pending-intent recovery.

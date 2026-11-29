@@ -721,6 +721,25 @@ impl RegistryDoc {
             .then(|| from.to_owned())
     }
 
+    /// The newest successors of terminal hand-offs whose predecessor is
+    /// confirmed stopped (the takeover is complete), newest first.
+    pub fn recent_terminal_hand_off_successors(&self, limit: usize) -> Vec<String> {
+        let mut found: Vec<(i64, String)> = self
+            .read_chats()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|chat| {
+                let row = self.overlay_row(KIND_CHATS, &chat.id)?;
+                let provenance = row.fields.get("orchestratorHandOff")?;
+                let from = provenance.get("fromChatId")?.as_str()?;
+                (self.superseded_by(from).as_deref() == Some(chat.id.as_str()) && self.hand_off_stopped(from))
+                    .then(|| (provenance.get("at").and_then(Value::as_i64).unwrap_or_default(), chat.id))
+            })
+            .collect();
+        found.sort_by(|a, b| b.cmp(a));
+        found.into_iter().take(limit).map(|(_, id)| id).collect()
+    }
+
     /// Chats a terminal hand-off ended whose stop is not confirmed yet.
     pub fn hand_off_stops_pending(&self) -> Vec<String> {
         self.read_chats()

@@ -297,7 +297,15 @@ pub struct AgentTokens {
     /// handed-off chat counts as stopped only when this is zero, since such a
     /// call runs in the engine's handler, apart from the chat's run.
     in_flight: Mutex<HashMap<String, usize>>,
+    /// Launches a call prepared that the RPC layer has yet to execute, by
+    /// operation id: each keeps its call on the count above until the launch
+    /// ends, or until [`PREPARED_LAUNCH_TTL`] passes (abandoned).
+    prepared: Mutex<HashMap<String, (std::time::Instant, InFlightCall)>>,
 }
+
+/// How long a prepared launch holds its calling chat's count when it is never
+/// executed. The RPC layer executes it right after preparing it.
+const PREPARED_LAUNCH_TTL: Duration = Duration::from_secs(30);
 
 /// One admitted agent tool call; dropping it (the call ended, or was refused)
 /// takes it off the count.
@@ -329,9 +337,23 @@ impl AgentTokens {
         InFlightCall { tokens: self.clone(), chat: chat.to_owned() }
     }
 
-    /// How many tool calls of `chat` are running right now.
+    /// How many tool calls of `chat` are running right now, counting launches
+    /// a call prepared and nobody has executed or abandoned yet.
     pub fn calls_in_flight(&self, chat: &str) -> usize {
+        // Abandoned launches drop off the count here (their guards release it).
+        lock(&self.prepared).retain(|_, (prepared_at, _)| prepared_at.elapsed() < PREPARED_LAUNCH_TTL);
         lock(&self.in_flight).get(chat).copied().unwrap_or(0)
+    }
+
+    /// Keep `chat`'s call on the count for the launch `key` (its operation id)
+    /// that the RPC layer is about to execute.
+    pub(crate) fn hold_prepared(&self, key: &str, call: InFlightCall) {
+        lock(&self.prepared).insert(key.to_owned(), (std::time::Instant::now(), call));
+    }
+
+    /// The launch `key` was executed (or failed): its call leaves the count.
+    pub(crate) fn release_prepared(&self, key: &str) {
+        lock(&self.prepared).remove(key);
     }
 
     /// The admin grant store (shared by every RPC surface of this engine).
@@ -4057,8 +4079,20 @@ impl AgentToolsService {
         ).map_err(AgentToolError::invalid)
     }
 
+    /// Authorize and shape an engine-internal child launch, and keep the call on its chat's in-flight count until it is executed.
+    pub fn prepare_child_launch(&self, params: &AgentToolCallParams) -> Result<ChildLaunch, AgentToolError> {
+        // Counted from before the call is prepared until its launch ends, with
+        // no gap in between: the launch runs in the RPC layer after this returns.
+        let call = self.tokens.authenticate(&params.token).ok().map(|grant| self.tokens.begin_call(&grant.chat_id));
+        let prepared = self.prepare_child_launch_inner(params)?;
+        if let Some(call) = call {
+            self.tokens.hold_prepared(&prepared.launch.operation_id, call);
+        }
+        Ok(prepared)
+    }
+
     /// Authorize and shape an engine-internal child launch.
-    pub fn prepare_child_launch(
+    fn prepare_child_launch_inner(
         &self,
         params: &AgentToolCallParams,
     ) -> Result<ChildLaunch, AgentToolError> {
@@ -4161,10 +4195,22 @@ impl AgentToolsService {
         })
     }
 
+    /// Authorize a Manager's Lead launch on a paired device, counted like a child launch.
+    pub fn prepare_peer_lead(&self, params: &AgentToolCallParams) -> Result<PeerLeadLaunch, AgentToolError> {
+        // Counted from before the call is prepared until its launch ends, with
+        // no gap in between: the launch runs in the RPC layer after this returns.
+        let call = self.tokens.authenticate(&params.token).ok().map(|grant| self.tokens.begin_call(&grant.chat_id));
+        let prepared = self.prepare_peer_lead_inner(params)?;
+        if let Some(call) = call {
+            self.tokens.hold_prepared(&prepared.launch.operation_id, call);
+        }
+        Ok(prepared)
+    }
+
     /// Authorize a Manager's request to start a Lead on a paired device. The
     /// launch is for the caller's own item or a descendant, parented to the
     /// caller; the engine then admits it (see `RpcService::launch_peer_lead`).
-    pub fn prepare_peer_lead(&self, params: &AgentToolCallParams) -> Result<PeerLeadLaunch, AgentToolError> {
+    fn prepare_peer_lead_inner(&self, params: &AgentToolCallParams) -> Result<PeerLeadLaunch, AgentToolError> {
         let context = self.call_context(params)?;
         let operation_id = context.operation_id(&params.arguments)?;
         let args: LaunchPeerLeadArgs = parse_args(&params.arguments)?;
@@ -4259,13 +4305,25 @@ impl AgentToolsService {
         Ok(Some(source.id))
     }
 
+    /// Authorize a successor launch, counted like a child launch.
+    pub fn prepare_orchestrator_successor(&self, params: &AgentToolCallParams) -> Result<OrchestratorSuccessor, AgentToolError> {
+        // Counted from before the call is prepared until its launch ends, with
+        // no gap in between: the launch runs in the RPC layer after this returns.
+        let call = self.tokens.authenticate(&params.token).ok().map(|grant| self.tokens.begin_call(&grant.chat_id));
+        let prepared = self.prepare_orchestrator_successor_inner(params)?;
+        if let Some(call) = call {
+            self.tokens.hold_prepared(&prepared.launch.operation_id, call);
+        }
+        Ok(prepared)
+    }
+
     /// Authorize a successor launch. By default the caller hands itself off,
     /// with its own item and configuration. With `sourceChat` a coordinator or
     /// Manager hands off one of its own children, or a chat on an item in its
     /// subtree or project, that cannot run a turn (a worker at its usage
     /// limit): the successor takes the source's item, configuration and
     /// permission ceiling, never the caller's.
-    pub fn prepare_orchestrator_successor(
+    fn prepare_orchestrator_successor_inner(
         &self,
         params: &AgentToolCallParams,
     ) -> Result<OrchestratorSuccessor, AgentToolError> {

@@ -8620,3 +8620,134 @@ async fn a_mast_write_admitted_before_the_commit_is_settled_before_the_stop_is_r
     rig.mock.release();
     rig.core.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_launch_admitted_before_the_commit_holds_the_stop_and_the_successor_until_it_settles() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let rig = rig().await;
+    let source = chat_mid_turn(&rig, "launcher").await;
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "launcher-key", SPACE, &rig.core.device_id);
+    let hold = Arc::new(AtomicBool::new(true));
+    let entered = Arc::new(AtomicBool::new(false));
+    let held_launch = Arc::new(std::sync::Mutex::new(None::<String>));
+    let successor_slot = Arc::new(std::sync::Mutex::new(None::<String>));
+    let sampled = Arc::new(std::sync::Mutex::new(None::<usize>));
+    let tokens = rig.core.sessions.agent_tokens();
+    let (held, seen_entered, first_launch, successor_of, sample, counted, ended) = (
+        hold.clone(), entered.clone(), held_launch.clone(), successor_slot.clone(), sampled.clone(), tokens.clone(), source.clone());
+    tokens.manager_status().set_test_hook(Some(Arc::new(move |event, key| match event {
+        // The first launch (the child's) is held after its call was prepared and before it runs.
+        "launch_hold" => {
+            let mut slot = first_launch.lock().unwrap();
+            match slot.as_deref() {
+                None => {
+                    *slot = Some(key.to_owned());
+                    seen_entered.store(true, SeqCst);
+                    held.load(SeqCst)
+                }
+                Some(first) if first == key => held.load(SeqCst),
+                Some(_) => false,
+            }
+        }
+        // How many of the predecessor's calls still counted when the successor's first command executed.
+        "command_execute" if successor_of.lock().unwrap().as_deref() == Some(key) => {
+            sample.lock().unwrap().get_or_insert(counted.calls_in_flight(&ended));
+            false
+        }
+        _ => false,
+    })));
+    let child_launch = call_tool(&rig, lease.token(), "chat_launch_child_for_item", json!({
+        "idempotencyKey": "child-key", "workItemId": rig.item, "prompt": "child go",
+        "config": { "harness": "mock", "model": null, "reasoning": null,
+                    "modelOptions": {}, "sandbox": "workspace-write", "autoApprove": false },
+    }));
+    let orchestrate = async {
+        wait_for(|| entered.load(SeqCst), "the child launch to be prepared and held").await;
+        // The call has returned from preparing, yet it still counts: its launch has not run.
+        assert_eq!(rig.core.sessions.agent_tokens().calls_in_flight(&source), 1);
+        let successor = hand_off_by_tool(&rig, lease.token(), "Continue launcher", "launcher-key").await;
+        *successor_slot.lock().unwrap() = Some(successor.clone());
+        wait_for(|| !rig.core.sessions.turn_in_flight(&source), "the predecessor's turn to end").await;
+        // The run is over but a launch it admitted has not run: no stop is recorded, the successor waits.
+        assert_eq!(rig.core.workspace.hand_off_awaiting_stop(&successor).as_deref(), Some(source.as_str()));
+        assert_eq!(mock_turns_with(&rig.mock, "Continue launcher"), 0);
+        hold.store(false, SeqCst);
+        wait_for(|| mock_turns_with(&rig.mock, "Continue launcher") == 1, "the successor once the launch settled").await;
+        successor
+    };
+    let (child, _successor) = tokio::join!(child_launch, orchestrate);
+    // The launch ran (or failed) before the successor acted.
+    let _ = child;
+    assert_eq!(*sampled.lock().unwrap(), Some(0), "an admitted launch was still pending when the successor acted");
+    rig.mock.release();
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rejected_first_turn_is_issued_again_on_the_successor_and_runs_once() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let rig = rig().await;
+    let source = launch(&rig, &params(&rig, "reject", "Start")).await.unwrap().chat_id;
+    settle(&rig, &source).await;
+    // The first command of any chat but the predecessor is rejected, once.
+    let reject_once = Arc::new(AtomicBool::new(true));
+    let ended = source.clone();
+    rig.core.sessions.agent_tokens().manager_status().set_test_hook(Some(Arc::new(move |event, chat| {
+        event == "reject_command" && chat != ended && reject_once.swap(false, SeqCst)
+    })));
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "reject-key", SPACE, &rig.core.device_id);
+    let successor = hand_off_by_tool(&rig, lease.token(), "Continue reject", "reject-key").await;
+    wait_for(|| mock_turns_with(&rig.mock, "Continue reject") == 1, "the successor's turn after the retry").await;
+    let attempts = commands(&rig, &successor);
+    assert!(attempts.iter().any(|c| c.status == SessionCommandStatus::Rejected), "the first attempt was rejected: {attempts:?}");
+    assert!(attempts.iter().any(|c| c.status == SessionCommandStatus::Applied), "a fresh attempt ran: {attempts:?}");
+    assert_eq!(mock_turns_with(&rig.mock, "Continue reject"), 1, "it ran once");
+    assert!(!rig.core.sessions.turn_in_flight(&source));
+    assert_eq!(mock_turns_with(&rig.mock, "reject-busy"), 0);
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_during_the_retry_of_a_rejected_first_turn_still_runs_it_once() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let rig = rig().await;
+    let source = launch(&rig, &params(&rig, "redrive", "Start")).await.unwrap().chat_id;
+    settle(&rig, &source).await;
+    // The first command of any chat but the predecessor is rejected, and the launch task's
+    // retry never goes through (as if the engine stopped right after the rejection).
+    let reject_once = Arc::new(AtomicBool::new(true));
+    let ended = source.clone();
+    rig.core.sessions.agent_tokens().manager_status().set_test_hook(Some(Arc::new(move |event, chat| match event {
+        "reject_command" => chat != ended && reject_once.swap(false, SeqCst),
+        "retry_first_turn_stall" => chat != ended,
+        _ => false,
+    })));
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "redrive-key", SPACE, &rig.core.device_id);
+    let successor = hand_off_by_tool(&rig, lease.token(), "Continue redrive", "redrive-key").await;
+    wait_for(|| commands(&rig, &successor).iter().any(|c| c.status == SessionCommandStatus::Rejected), "the first attempt to be rejected").await;
+    assert_eq!(mock_turns_with(&rig.mock, "Continue redrive"), 0, "nothing ran before the restart");
+    drop(lease);
+    let Rig { _tmp, core, mock, client, root, .. } = rig;
+    drop(client);
+    core.shutdown().await;
+    drop(core);
+    let registry = HarnessRegistry::new();
+    registry.register(Arc::new(mock.clone()));
+    let restarted = EngineCore::assemble(&root.join("data"), Arc::new(registry), HarnessId::Mock, None).unwrap();
+    let rounds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = rounds.clone();
+    restarted.sessions.agent_tokens().manager_status().set_test_hook(Some(Arc::new(move |event, _| {
+        if event == "handoff_sweep_round" {
+            counted.fetch_add(1, SeqCst);
+        }
+        false
+    })));
+    // The startup sweep issues the rejected first turn again, from the session doc.
+    wait_for(|| mock_turns_with(&mock, "Continue redrive") == 1, "the successor's first turn after the restart").await;
+    wait_for(|| rounds.load(SeqCst) >= 1, "a round of the startup sweep to finish").await;
+    assert_eq!(mock_turns_with(&mock, "Continue redrive"), 1, "it ran exactly once");
+    let attempts = restarted.doc_host.open(&successor).unwrap().doc().read_commands().unwrap();
+    assert!(attempts.iter().any(|c| c.status == SessionCommandStatus::Applied), "{attempts:?}");
+    assert!(!restarted.sessions.turn_in_flight(&source));
+    restarted.shutdown().await;
+}

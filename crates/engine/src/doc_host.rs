@@ -3513,11 +3513,44 @@ impl DocHost {
             if !rejected {
                 return;
             }
+            // Test seam: hold the retry, as a restart before it would.
+            while self.test_hook("retry_first_turn_stall", chat_id) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
             if let Err(error) = self.retry_delivery(chat_id) {
                 tracing::warn!(chat = %chat_id, %error, "could not retry a hand-off successor's first turn");
                 return;
             }
             tokio::time::sleep(std::time::Duration::from_secs(attempt)).await;
+        }
+    }
+
+    /// The same retry, driven from what the session doc says instead of from
+    /// the launch task that a restart would have lost: a hand-off successor
+    /// with an attempt that was rejected or expired and whose message never
+    /// landed gets it issued again. A message that landed is left alone, and
+    /// the processed ledger keeps one run per command, so the first turn runs
+    /// once however many times this is called.
+    pub(crate) fn redrive_undelivered_first_turn(&self, chat_id: &str) {
+        let Ok(handle) = self.open(chat_id) else { return };
+        let (Ok(commands), Ok(entries)) = (handle.doc.read_commands(), handle.doc.read_entries()) else { return };
+        let undelivered = commands.iter().any(|command| {
+            let message = match &command.payload {
+                SessionCommandPayload::Run { message_id, .. }
+                | SessionCommandPayload::RunWithInstructions { message_id, .. } => message_id.as_str(),
+                _ => return false,
+            };
+            matches!(command.status, SessionCommandStatus::Rejected | SessionCommandStatus::Expired)
+                && command.resolution.as_deref() != Some(Self::UNAUTHORIZED_FIRST_MESSAGE)
+                && !entries.iter().any(|entry| entry.id == message)
+                // The latest attempt for the message speaks for it: a fresh one is not dead.
+                && !commands.iter().any(|other| other.id != command.id
+                    && other.issued_at > command.issued_at
+                    && matches!(&other.payload, SessionCommandPayload::Run { message_id, .. }
+                        | SessionCommandPayload::RunWithInstructions { message_id, .. } if message_id == message))
+        });
+        if undelivered && let Err(error) = self.retry_delivery(chat_id) {
+            tracing::warn!(chat = %chat_id, %error, "could not re-drive a hand-off successor's first turn");
         }
     }
 
@@ -3569,6 +3602,7 @@ impl DocHost {
         const ROUNDS: usize = 5;
         const RECENT: usize = 3;
         const MAX_ENDED: usize = 50;
+        const RECENT_SUCCESSORS: usize = 20;
         let host = self.clone();
         self.spawn_worker(async move {
             let mut opened: HashSet<String> = HashSet::new();
@@ -3601,6 +3635,13 @@ impl DocHost {
                     if let Ok(handle) = host.open(&chat) {
                         opened.insert(chat);
                         host.drain_queue(&handle).await;
+                    }
+                }
+                // A successor whose first turn was rejected before a restart is issued
+                // again from the session doc: the launch task that would have is gone.
+                for successor in workspace.recent_terminal_hand_off_successors(RECENT_SUCCESSORS) {
+                    if host.is_host(&successor) {
+                        host.redrive_undelivered_first_turn(&successor);
                     }
                 }
                 // Test seam: a round of the sweep finished.
@@ -6638,6 +6679,16 @@ impl DocHost {
                 continue;
             }
             lock(&self.inner.revision_wait_started).remove(&entry.id);
+            // Test seam: reject this command as a start that failed would.
+            if self.test_hook("reject_command", &handle.chat_id) {
+                if let Err(err) = self.inner.store.mark_processed(&entry.id) {
+                    tracing::error!(chat = %handle.chat_id, error = %err,
+                        "processed-ledger write failed; halting drain");
+                    return;
+                }
+                self.resolve_command(handle, &entry.id, SessionCommandStatus::Rejected, Some("injected rejection"));
+                continue;
+            }
             // In-flight claim: guards the dead-command sweep (an id in
             // `executing` is alive, not crashed) and serializes racing
             // drains on the same entry.
