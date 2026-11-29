@@ -7349,11 +7349,23 @@ async fn a_coordinating_chat_hands_off_at_the_absolute_limit_from_its_status_wit
             rig.core.doc_host.open(&source).unwrap().doc().read_queue(), rig.core.doc_host.open(&source).unwrap().doc().context_usage());
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    // The status request is held wherever it lands (its own turn, or steered into
+    // the running one) by the pattern, and the limit turn by its `[hold]`, so no
+    // pattern is swapped while a turn is starting.
+    rig.mock.hold_matching(Some("for the Coordinator status"));
+    continue_chat(&rig, &source, "abs-turn", "abs-turn [hold]").await.unwrap();
+    wait_for(|| rig.core.sessions.turn_in_flight(&source), "the limit turn to start").await;
+    // 250k of a 1M window is 25%: only the absolute limit has fired.
+    rig.core.doc_host.open(&source).unwrap().doc().update_context_usage(Some(250_000), Some(1_000_000)).unwrap();
+    rig.mock.release();
+    wait_for(|| coordinator_nudges(&rig.mock) == 1, "the status request").await;
+    // Published after the request, before its turn ends: newer than the request.
     publish_coordinator_status(&rig, &source, "abs-status", "Updated: now\n\n## Goal\ncoordinator-status-evidence\n").await;
     rig.mock.hold_matching(None);
     rig.mock.release();
     wait_for(|| rig.core.workspace.chat(&source).unwrap().unwrap().archived, "the predecessor to be archived").await;
     wait_for(|| rig.mock.turns().iter().any(|turn| turn.prompt.contains("coordinator-status-evidence")), "the successor's first turn").await;
+    wait_for(|| rig.mock.turns().iter().any(|turn| turn.prompt.contains("coordinator-status-evidence")), "the successor to start from the status").await;
     let successor = rig.core.workspace.chat(&worker).unwrap().unwrap().parent_chat_id.unwrap();
     assert_ne!(successor, source, "the worker now reports to the successor");
     assert_eq!(coordinator_nudges(&rig.mock), 1);
