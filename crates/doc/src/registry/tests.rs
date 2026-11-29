@@ -419,12 +419,16 @@ fn a_worker_left_under_an_archived_predecessor_moves_with_the_next_hand_off() {
     let mut doc = chain_doc(&[("a", None, false), ("b", None, false), ("c", None, false)]);
     doc.hand_off_chat_children("a", "b", "a", 1).unwrap();
     doc.set_chat_archived("a", true).unwrap();
-    let mut stale = chat("stale", "dev-a");
-    stale.space_id = Some("space".into());
-    stale.parent_chat_id = Some("a".into());
-    doc.upsert_chat(&stale).unwrap();
-    assert_eq!(doc.hand_off_chat_children("b", "c", "b", 2).unwrap(), (vec!["stale".into()], false));
+    for (id, archived) in [("stale", false), ("stale-archived", true)] {
+        let mut stale = chat(id, "dev-a");
+        stale.space_id = Some("space".into());
+        stale.parent_chat_id = Some("a".into());
+        stale.archived = archived;
+        doc.upsert_chat(&stale).unwrap();
+    }
+    assert_eq!(doc.hand_off_chat_children("b", "c", "b", 2).unwrap(), (vec!["stale".into(), "stale-archived".into()], false));
     assert_eq!(parent_of(&doc, "stale").as_deref(), Some("c"));
+    assert_eq!(parent_of(&doc, "stale-archived").as_deref(), Some("c"));
 }
 
 #[test]

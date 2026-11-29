@@ -784,6 +784,17 @@ impl OrchestratorWakes {
                 } else {
                     handle.doc().recent_message_ids(50).into_iter().map(|id| (id, None)).collect()
                 };
+                // A hand-off can finish before a delivered peer wake is
+                // pruned from this chat's receipts. Recover its stable ID
+                // from the transcript even if this predecessor is archived.
+                let confirmed_peer_reports: Vec<_> = saved.orchestrators[&chat].iter()
+                    .filter(|entry| entry.event.key.starts_with("peerrep:")
+                        && entry.message_id.as_ref().is_some_and(|id| transcript.contains_key(id)))
+                    .map(|entry| entry.event.id.clone())
+                    .collect();
+                for id in confirmed_peer_reports {
+                    saved.remember_completed(&chat, &id);
+                }
                 // A disabled or archived Manager can already have received the
                 // report. Reconcile its transcript before discarding stale wakes.
                 let mut changed = false;
@@ -933,8 +944,18 @@ impl OrchestratorWakes {
                     }
                 }
             }
+            let now = clock();
+            // Restore receipts at the recipient and along the current peer
+            // route. Some receipts were pruned under the predecessor after
+            // its hand-off finished, leaving no copy under the successor.
             for (chat, ids) in &saved.completed_ids {
-                for id in ids { state.core.remember_delivered_id(chat, id, clock()); }
+                let recipient = hand_off_destination(&state.handed_off_to, chat);
+                if recipient != chat.as_str() {
+                    for id in ids { state.core.remember_delivered_id(recipient, id, now); }
+                }
+            }
+            for (chat, ids) in &saved.completed_ids {
+                for id in ids { state.core.remember_delivered_id(chat, id, now); }
             }
             let result = std::thread::scope(|scope| scope.spawn(|| saved.write(&path)).join());
             match result {
@@ -2538,13 +2559,7 @@ impl OrchestratorWakes {
             // Resolve the route and record the report under the hand-off lock.
             // Otherwise a report can reach the old parent after its wakes moved.
             let mut state = lock(&self.inner.state);
-            let mut parent = report.parent_chat_id.clone();
-            for _ in 0..state.handed_off_to.len() {
-                match state.handed_off_to.get(&parent) {
-                    Some(next) => parent = next.clone(),
-                    None => break,
-                }
-            }
+            let parent = hand_off_destination(&state.handed_off_to, &report.parent_chat_id).to_owned();
             // A read error is retried (nothing is acknowledged); only a missing chat drops the report.
             let Some(parent_chat) = self.inner.workspace.chat(&parent).map_err(|e| format!("could not read the parent chat: {e}"))? else {
                 return Ok(PeerReportOutcome::Dropped("the parent chat no longer exists"));
@@ -3443,19 +3458,18 @@ fn make_event(
     }
 }
 
+fn hand_off_destination<'a>(routes: &'a HashMap<String, String>, mut chat: &'a str) -> &'a str {
+    for _ in 0..routes.len() {
+        let Some(successor) = routes.get(chat) else { break };
+        chat = successor;
+    }
+    chat
+}
+
 /// Orchestrators told about `worker`: its parent chat, and the chats whose
 /// project worker destination contains the worker's item.
 fn parents_of(state: &State, worker: &str) -> Vec<String> {
-    let redirect = |candidate: &str| {
-        let mut current = candidate;
-        for _ in 0..state.handed_off_to.len() {
-            match state.handed_off_to.get(current) {
-                Some(next) => current = next,
-                None => break,
-            }
-        }
-        current.to_owned()
-    };
+    let redirect = |candidate: &str| hand_off_destination(&state.handed_off_to, candidate).to_owned();
     let live = |id: &str| state.chats.get(id).is_some_and(|chat| !chat.archived);
     if let Some(parent) = state.chats.get(worker).and_then(|chat| chat.parent.as_deref()) {
         let parent = redirect(parent);

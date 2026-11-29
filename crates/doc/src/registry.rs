@@ -1600,11 +1600,43 @@ impl RegistryDoc {
     /// directly, and those whose recorded parent chain reaches `from` through
     /// archived hand-off predecessors. Never `except`.
     fn hand_off_children(&self, from: &str, except: &str) -> Vec<String> {
-        self.read_chats().unwrap_or_default().into_iter()
+        let chats = self.read_chats().unwrap_or_default();
+        let mut parents = HashSet::from([from]);
+        if chats.iter().any(|chat| chat.id == from && !chat.archived) {
+            let chat_ids: HashSet<&str> = chats.iter().map(|chat| chat.id.as_str()).collect();
+            let mut successors = HashMap::new();
+            self.visit_rows(KIND_CHATS, |row| {
+                if let Some(&id) = chat_ids.get(row.id.as_str())
+                    && let Some(provenance) = row.fields.get("orchestratorHandOff")
+                    && let Some(predecessor) = provenance.get("fromChatId").and_then(Value::as_str)
+                {
+                    let at = provenance.get("at").and_then(Value::as_i64).unwrap_or_default();
+                    let candidate = (at, id);
+                    let latest = successors.entry(predecessor.to_owned()).or_insert(candidate);
+                    *latest = (*latest).max(candidate);
+                }
+            });
+            // Work backward from the live source. A live predecessor stops
+            // the chain, even if it has recorded a hand-off of its own.
+            let mut predecessors: HashMap<&str, Vec<&str>> = HashMap::new();
+            for chat in chats.iter().filter(|chat| chat.archived) {
+                if let Some(&(_, successor)) = successors.get(&chat.id) {
+                    predecessors.entry(successor).or_default().push(&chat.id);
+                }
+            }
+            let mut pending = vec![from];
+            while let Some(parent) = pending.pop() {
+                for &predecessor in predecessors.get(parent).into_iter().flatten() {
+                    if parents.insert(predecessor) {
+                        pending.push(predecessor);
+                    }
+                }
+            }
+        }
+        chats.iter()
             .filter(|chat| chat.id != except
-                && (chat.parent_chat_id.as_deref() == Some(from)
-                    || self.live_parent(&chat.id).as_deref() == Some(from)))
-            .map(|chat| chat.id)
+                && chat.parent_chat_id.as_deref().is_some_and(|parent| parents.contains(parent)))
+            .map(|chat| chat.id.clone())
             .collect()
     }
 
