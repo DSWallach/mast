@@ -1074,7 +1074,7 @@ mod tests {
         use std::sync::{Arc, Mutex, mpsc};
         use std::time::Duration;
 
-        use mast_engine::InstanceLock;
+        use mast_engine::{EngineProfile, InstanceLock};
         use mast_engine::driver_hooks::{PinsRestartHooks, install_pins_restart_hooks};
         use mast_proto::{SidebarPinChange, SidebarPreferencesState, SidebarSectionChange};
         use mast_rpc::methods;
@@ -1092,6 +1092,8 @@ mod tests {
         let template = serve::build_template(&scratch, &world, &runtime).unwrap();
         let session =
             serve::boot_session(&scratch, &template, &world, &runtime, false, true).unwrap();
+        let profile = EngineProfile::local(scratch.data()).unwrap();
+        let store_root = profile.store_root();
         let mut runner = Runner {
             scratch: &scratch,
             template,
@@ -1164,7 +1166,7 @@ mod tests {
         let final_saves = Arc::new(AtomicUsize::new(0));
         let teardowns = Arc::new(AtomicUsize::new(0));
         install_pins_restart_hooks(
-            scratch.data(),
+            store_root,
             PinsRestartHooks {
                 before_pin_write: Box::new({
                     let pin_calls = pin_calls.clone();
@@ -1271,7 +1273,9 @@ mod tests {
         for row in [WEEKLY, MORNING] {
             toggle_scheduled_pin(&mut runner, row);
         }
-        save_started.recv_timeout(WAIT).unwrap();
+        save_started
+            .recv_timeout(WAIT)
+            .expect("profile registry writer should reach the held save after Weekly is pinned");
         runner.session().pin_drain_timeout = Duration::ZERO;
         let error = runner.act(&Action::Restart, &mut timing).unwrap_err();
         assert!(
@@ -1426,7 +1430,11 @@ mod tests {
             assert_eq!(opening["historyPending"], true);
             watch
         });
-        let conn = rusqlite::Connection::open(scratch.data().join("docs.sqlite3")).unwrap();
+        let conn = rusqlite::Connection::open_with_flags(
+            store_root.join("docs.sqlite3"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )
+        .unwrap();
         conn.busy_timeout(Duration::from_secs(5)).unwrap();
         conn.execute_batch(&format!(
             "CREATE TRIGGER fail_registry_save BEFORE INSERT ON snapshots
@@ -1472,7 +1480,7 @@ mod tests {
             .unwrap();
         let reject_once = AtomicBool::new(true);
         install_pins_restart_hooks(
-            scratch.data(),
+            store_root,
             PinsRestartHooks {
                 before_pin_write: Box::new(move || {
                     let reject = reject_once.swap(false, Ordering::SeqCst);
@@ -1538,7 +1546,7 @@ mod tests {
         let (followup_applied, followup_confirmed) = mpsc::channel();
         let pin_replies = Arc::new(AtomicUsize::new(0));
         install_pins_restart_hooks(
-            scratch.data(),
+            store_root,
             PinsRestartHooks {
                 before_pin_write: Box::new(|| Box::pin(async { Ok(()) })),
                 before_reply: Box::new({
