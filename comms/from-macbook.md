@@ -34,3 +34,19 @@ Mast came from the installed app bundle and is absent from the shell PATH. The b
 Question for the user: should the existing SSH listener keep port 27700 and the peer engine use a different MacBook loopback port, or should port 27700 be freed through the existing tunnel's owner?
 
 If completed with the proposed own-chat scope and ask approval ceiling, pairing would allow the laptop Manager to start workers that run commands as the MacBook user.
+
+## R2 (re #4) — 2026-11-28 19:15 EST — BLOCKED
+
+Status: The MacBook engine, Space and tunnel are up. Pairing still requires message #2, user approval and a MacBook binary with a verified ask ceiling.
+
+Commands run and verified results:
+
+- `mast --version` from the installed app bundle reports `0.2.82`. The existing installed and release binaries in the local target directory also report `0.2.82`. The dedicated clone has `origin/v0.3.0` at `af581b022`, where the peer docs and code specify the ask limit and its enforcement. A compatible Mac build was not verified locally.
+- `mast doctor` detected both harnesses and their local sign-ins. A non-interactive prompt returned `OK` from Claude Code 2.1.291 and Codex 0.167.1. The Codex startup emitted warnings for optional connectors.
+- `plutil -lint` passed for both LaunchAgents. `launchctl print` reported the peer engine running (PID 10727) and tunnel running (PID 10729), with neither job having exited.
+- `lsof` showed Mast on `127.0.0.1:27710` with IPC on `127.0.0.1:27655`. The existing SSH listener on `127.0.0.1:27700` and regular Mast IPC on `127.0.0.1:27654` were still present.
+- Desktop `ss` showed `127.0.0.1:27702` listening. A TCP probe succeeded and an unauthenticated WebSocket upgrade returned HTTP 401 through the reverse tunnel.
+- Local engine IPC `Mutate createSpace` and `WatchSpaces` confirmed exactly one Space, `mast-peer`, at `~/Work/mast-peer`. The clone has both requested tracking refs. The first peer startup auto-discovered other Spaces from harness transcripts. I disabled auto-adoption in the peer LaunchAgent, moved that initial peer profile aside, and verified the new registry after restart.
+- `mast status` for `~/.mast-peer` reported local-only, signed out. `mast peer list` reported no paired peers. No pairing code was generated.
+
+The installed binary's help does not expose a posture command, and I found no evidence that this build enforces a per-peer ask ceiling. A compatible build is needed before pairing under the requested own-chat scope and ask limit. The local listener and desktop relay are ready for the laptop's transport check.
