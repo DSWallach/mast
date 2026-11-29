@@ -2069,6 +2069,8 @@ async fn hand_off_orchestrator_starts_successor_with_workers_and_actions() {
     rig.client.call(methods::MUTATE, json!({"op":"createChat", "chatId":"handoff-worker", "spaceId":SPACE,
         "deviceId":rig.core.device_id, "parentChatId":CHAT})).await.unwrap();
     assign_chat(&rig, "handoff-worker-assignment", "handoff-worker", &item).await;
+    rig.core.doc_host.queue_command("handoff-worker", run_command("Worker already running", &rig.space_path)).unwrap();
+    wait_for(|| rig.harness.requests.lock().unwrap().iter().any(|r| r.prompt == "Worker already running"), "running worker").await;
     let tokens = rig.core.sessions.agent_tokens();
     let worker = tokens.mint("handoff-worker", "worker-run", SPACE, &rig.core.device_id);
     tool(&rig, worker.token(), "work_outline_create_user_action_request", json!({
@@ -2080,8 +2082,23 @@ async fn hand_off_orchestrator_starts_successor_with_workers_and_actions() {
         .personal_assistant()
         .set(&rig.core.workspace.chat(CHAT).unwrap().unwrap());
     let args = json!({"summary":"Continue the release", "idempotencyKey":"handoff-one", "harness":"mock", "model":"mock-1", "reasoning":"medium", "archive":true});
-    let reply = tool(&rig, lease.token(), "hand_off_orchestrator", args.clone()).await.unwrap();
+    let wakes = &rig.core.orchestrator_wakes;
+    wakes.note_user_activity(CHAT, Some(true)).await;
+    let (reply, report) = tokio::join!(
+        tool(&rig, lease.token(), "hand_off_orchestrator", args.clone()),
+        rig.client.call(methods::REPORT_TO_PARENT, json!({
+            "chatId": "handoff-worker", "text": "Worker report during the hand-off",
+        })),
+    );
+    report.unwrap();
+    let reply = reply.unwrap();
     let successor = reply["chatId"].as_str().unwrap();
+    assert!(rig.core.sessions.turn_in_flight("handoff-worker"));
+    let report_count = |chat| wakes.status(chat).held.iter()
+        .filter(|event| event.summary.contains("Worker report during the hand-off"))
+        .count();
+    assert_eq!(report_count(CHAT), 0);
+    assert_eq!(report_count(successor), 1);
     assert_eq!(tokens.admin().live(CHAT), Some(grant));
     assert!(tokens.admin().live(successor).is_none());
     assert_eq!(tokens.personal_assistant().get(), Some(assistant));
@@ -2091,6 +2108,7 @@ async fn hand_off_orchestrator_starts_successor_with_workers_and_actions() {
     assert_eq!(config.reasoning, Some(ReasoningLevel::Medium));
     let retry = tool(&rig, lease.token(), "hand_off_orchestrator", args).await.unwrap();
     assert_eq!(retry["chatId"], successor);
+    assert_eq!(report_count(successor), 1);
     assert!(tool(&rig, lease.token(), "hand_off_orchestrator", json!({
         "summary":"Changed summary", "idempotencyKey":"handoff-one"
     })).await.is_err());
