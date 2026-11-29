@@ -135,11 +135,16 @@ impl Overview {
                 .into_any_element(),
         ];
         // Required Actions: always reachable; the count uses the attention token.
-        use crate::work_outline::required_actions::{
-            open_request_count, pending_instruction_proposals,
-        };
+        use crate::work_outline::required_actions::{RequestScope, needs_you_count};
+        use crate::work_outline::required_actions_view::pending_native_inputs;
         let spaces = self.required_action_spaces(cx);
-        let open = open_request_count(&spaces) + pending_instruction_proposals(&spaces).count();
+        let native = pending_native_inputs(
+            self.state.read(cx),
+            &spaces,
+            &self.outline_chats,
+            &RequestScope::Global,
+        );
+        let open = needs_you_count(&spaces, native.len());
         let label = if open > 0 {
             format!("Required actions ({open})")
         } else {

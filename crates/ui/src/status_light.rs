@@ -125,7 +125,7 @@ pub fn app_light(
 }
 
 /// The aggregate for the live app state: staleness-checked indicators of the
-/// non-archived chats and every unresolved Required Action the UI has loaded.
+/// non-archived chats, unresolved Required Actions, and pending instruction proposals.
 pub(crate) fn summarize_state(
     state: &crate::state::AppState,
     now: chrono::DateTime<chrono::Utc>,
@@ -140,6 +140,15 @@ pub(crate) fn summarize_state(
                 .iter()
                 .filter(|request| request.is_unresolved())
                 .map(|request| (request.effective_kind(), request.priority))
+                .chain(
+                    snapshot
+                        .instruction_proposals
+                        .iter()
+                        .filter(|proposal| {
+                            crate::work_outline::required_actions::is_pending(proposal)
+                        })
+                        .map(|_| (UserActionKind::Review, None)),
+                )
                 .collect::<Vec<_>>()
         })
         .collect();
@@ -341,6 +350,34 @@ mod tests {
 
     fn light(indicators: &[Indicator], requests: &[&str]) -> LightSummary {
         app_light(indicators.iter().copied(), requests.iter().map(|text| (mast_proto::work_outline_user_actions::classify_legacy_request(text, None), None)))
+    }
+
+    #[test]
+    fn pending_instruction_proposals_light_the_badge() {
+        use crate::work_outline::required_actions::fixture;
+
+        let mut state = crate::state::AppState::new();
+        state.spaces.push(
+            serde_json::from_value(serde_json::json!({
+                "id": "s1",
+                "deviceId": "d",
+                "path": "/work/alpha",
+                "createdAt": "2026-01-01T00:00:00Z"
+            }))
+            .unwrap(),
+        );
+        let mut snapshot = fixture::snapshot("s1");
+        snapshot.user_action_requests.clear();
+        state.set_work_outline_for_test(snapshot);
+
+        let summary = summarize_state(&state, chrono::Utc::now());
+        assert_eq!(
+            summary,
+            LightSummary {
+                light: AppLight::Input,
+                badge: 2
+            }
+        );
     }
 
     #[test]

@@ -57,7 +57,7 @@ use crate::theme::Theme;
 const REPLY_PROBES: usize = 6;
 const REPLY_PROBE_DELAY: Duration = Duration::from_millis(500);
 
-struct NativeInputRow {
+pub(crate) struct NativeInputRow {
     space_id: String,
     chat_id: String,
     title: String,
@@ -143,6 +143,70 @@ fn live_native_input<'a>(
 ) -> Option<&'a mast_proto::AwaitingInput> {
     let chat = state.chats.iter().find(|chat| chat.id == chat_id)?;
     mast_proto::view::live_awaiting_input(chat, &state.sessions, now)
+}
+
+pub(crate) fn pending_native_inputs(
+    state: &AppState,
+    spaces: &[SpaceSnapshot],
+    chats: &[OutlineChat],
+    scope: &RequestScope,
+) -> Vec<NativeInputRow> {
+    let now = chrono::Utc::now();
+    let mut pending = Vec::new();
+    let mut seen = HashSet::new();
+    for session in &state.sessions {
+        if mast_proto::view::effective_indicator(Some(session), now) != Indicator::AwaitingInput {
+            continue;
+        }
+        if !seen.insert(session.chat_id.as_str()) {
+            continue;
+        }
+        let Some(input) = live_native_input(state, &session.chat_id, now)
+            .filter(|input| !input.questions.is_empty())
+        else {
+            continue;
+        };
+        let Some(chat) = chats.iter().find(|chat| chat.id == session.chat_id) else {
+            continue;
+        };
+        let Some(space_id) = &chat.space_id else {
+            continue;
+        };
+        let snapshot = spaces
+            .iter()
+            .find(|space| &space.space_id == space_id)
+            .map(|space| &space.snapshot);
+        let item = snapshot
+            .and_then(|snapshot| crate::chat_work_context::assigned_item(snapshot, &chat.id));
+        let in_scope = match scope {
+            RequestScope::Global => true,
+            RequestScope::Space(space) => space == space_id,
+            RequestScope::Subtree {
+                space_id: space,
+                item_id,
+            } => {
+                space == space_id
+                    && item.zip(snapshot).is_some_and(|(item, snapshot)| {
+                        item == item_id.as_str()
+                            || super::model::descendants(snapshot, item_id).contains(item)
+                    })
+            }
+        };
+        if !in_scope {
+            continue;
+        }
+        pending.push(NativeInputRow {
+            space_id: space_id.clone(),
+            chat_id: chat.id.clone(),
+            title: chat.title.clone(),
+            item: item
+                .zip(snapshot)
+                .and_then(|(item, snapshot)| snapshot.item(item))
+                .map(|item| item.title.clone()),
+            input: input.clone(),
+        });
+    }
+    pending
 }
 
 fn native_answer_supported(state: &AppState, chat_id: &str) -> bool {
@@ -1170,43 +1234,6 @@ impl RequiredActionsList {
     // ----------------------------------------------------------------------
     // Rendering
     // ----------------------------------------------------------------------
-
-    fn pending_native_inputs(&self, cx: &gpui::App) -> Vec<NativeInputRow> {
-        let state = self.state.read(cx);
-        let now = chrono::Utc::now();
-        let mut pending = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        for session in &state.sessions {
-            if mast_proto::view::effective_indicator(Some(session), now) != Indicator::AwaitingInput {
-                continue;
-            }
-            if !seen.insert(session.chat_id.as_str()) {
-                continue;
-            }
-            let Some(input) = live_native_input(state, &session.chat_id, now) else { continue; };
-            let Some(chat) = self.chats.iter().find(|chat| chat.id == session.chat_id) else { continue; };
-            let Some(space_id) = &chat.space_id else { continue; };
-            let snapshot = self.spaces.iter().find(|space| &space.space_id == space_id).map(|space| &space.snapshot);
-            let item = snapshot.and_then(|snapshot| crate::chat_work_context::assigned_item(snapshot, &chat.id));
-            let in_scope = match &self.scope {
-                RequestScope::Global => true,
-                RequestScope::Space(space) => space == space_id,
-                RequestScope::Subtree { space_id: space, item_id } => space == space_id
-                    && item.zip(snapshot).is_some_and(|(item, snapshot)| {
-                        item == item_id.as_str() || super::model::descendants(snapshot, item_id).contains(item)
-                    }),
-            };
-            if !in_scope { continue; }
-            pending.push(NativeInputRow {
-                space_id: space_id.clone(),
-                chat_id: chat.id.clone(),
-                title: chat.title.clone(),
-                item: item.zip(snapshot).and_then(|(item, snapshot)| snapshot.item(item)).map(|item| item.title.clone()),
-                input: input.clone(),
-            });
-        }
-        pending
-    }
 
     fn open_native_answer(&mut self, chat_id: String, mut input: mast_proto::AwaitingInput, window: &mut Window, cx: &mut Context<Self>) {
         for question in &mut input.questions {
@@ -2327,23 +2354,14 @@ impl RequiredActionsList {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        use mast_proto::work_outline_user_actions::{ProposalAction, ProposalTargetScope};
+        use mast_proto::work_outline_user_actions::ProposalAction;
+        use required_actions::ProposalReviewTarget;
 
-        let item_id = if proposal.target.scope == ProposalTargetScope::ChildTemplate {
-            proposal
-                .target
-                .container_work_item_id
-                .as_deref()
-                .or_else(|| required_actions::proposal_target_item(proposal))
-        } else {
-            required_actions::proposal_target_item(proposal)
-        };
-        let item_id = item_id.filter(|id| !id.is_empty());
-        let item = item_id.and_then(|id| space.snapshot.item(id));
-        let scope_label = match (item_id, item) {
-            (_, Some(item)) => item.title.as_str(),
-            (Some(_), None) => "Unknown item",
-            (None, None) => "Space instructions",
+        let review_target = required_actions::proposal_review_target(&space.snapshot, proposal);
+        let scope_label = match &review_target {
+            ProposalReviewTarget::Item(item) => item.title.as_str(),
+            ProposalReviewTarget::MissingItem => "Unknown item",
+            ProposalReviewTarget::SpaceRoot => "Space instructions",
         };
         let target = format!("{} · {scope_label}", space.label);
         let action = match proposal.action {
@@ -2358,7 +2376,7 @@ impl RequiredActionsList {
         };
         let preview = preview.lines().map(str::trim).find(|line| !line.is_empty());
         let space_id = space.space_id.clone();
-        let item_id = item.map(|item| item.id.clone()).unwrap_or_default();
+        let item_id = review_target.item_id().to_owned();
         let selector = format!("required-actions-proposal-{}", proposal.id);
         let review = format!("required-actions-proposal-review-{}", proposal.id);
         crate::components::outline_approval_card(selector, theme)
@@ -2398,6 +2416,7 @@ impl RequiredActionsList {
     fn render_body(
         &mut self,
         rows: RequiredActionRows,
+        pending: Vec<NativeInputRow>,
         theme: &Theme,
         window: &Window,
         cx: &mut Context<Self>,
@@ -2405,12 +2424,12 @@ impl RequiredActionsList {
         let now = chrono::Utc::now();
         let history_count = rows.resolved.len();
         let mut body = div().flex().flex_col().gap(px(2.0));
-        let pending = self.pending_native_inputs(cx);
-        let has_proposals = self.global
-            && required_actions::pending_instruction_proposals(&self.spaces)
-                .next()
-                .is_some();
-        if rows.open.is_empty() && pending.is_empty() && !has_proposals {
+        let proposal_count = if self.global {
+            required_actions::pending_instruction_proposals(&self.spaces).count()
+        } else {
+            0
+        };
+        if rows.open.is_empty() && pending.is_empty() && proposal_count == 0 {
             body = body.child(
                 div()
                     .debug_selector(|| "required-actions-empty".into())
@@ -2419,6 +2438,9 @@ impl RequiredActionsList {
                     .text_color(theme.text_faint)
                     .child("Nothing needs you right now"),
             );
+        }
+        if self.global && !pending.is_empty() {
+            body = body.child(group_heading(ActionGroup::Native, pending.len(), theme));
         }
         for row in pending {
             let Some(question) = row.input.questions.first() else { continue; };
@@ -2532,6 +2554,9 @@ impl RequiredActionsList {
         if let Some(id) = &self.selected_request
             && let Some(index) = open_rows.iter().position(|row| &row.request_id == id) {
                 let selected = open_rows.remove(index);
+                if self.global {
+                    body = body.child(group_heading(ActionGroup::Selected, 1, theme));
+                }
                 body = body.child(self.render_row(selected, now, theme, window, cx));
             }
         let counts: Vec<usize> = NeedsGroup::ALL
@@ -2545,11 +2570,12 @@ impl RequiredActionsList {
                     .iter()
                     .position(|g| *g == row.group)
                     .unwrap_or(0)];
-                body = body.child(group_heading(row.group, count, theme));
+                body = body.child(group_heading(ActionGroup::Request(row.group), count, theme));
             }
             body = body.child(self.render_row(row, now, theme, window, cx));
         }
-        if has_proposals {
+        if proposal_count > 0 {
+            body = body.child(group_heading(ActionGroup::Proposals, proposal_count, theme));
             for (space, proposal) in required_actions::pending_instruction_proposals(&self.spaces) {
                 body = body.child(Self::render_instruction_proposal(
                     space, proposal, theme, cx,
@@ -2695,29 +2721,45 @@ fn rows_in_group(rows: &[RequiredActionRow], group: NeedsGroup) -> usize {
     rows.iter().filter(|row| row.group == group).count()
 }
 
+enum ActionGroup {
+    Native,
+    Selected,
+    Request(NeedsGroup),
+    Proposals,
+}
+
 /// "Blocking · 2" over a run of rows.
-fn group_heading(group: NeedsGroup, count: usize, theme: &Theme) -> gpui::Div {
-    let color = match group {
-        NeedsGroup::Blocking => chips::attention_color(theme),
-        NeedsGroup::ReadyToMerge => theme.success,
-        NeedsGroup::Fyi => theme.text_muted,
+fn group_heading(group: ActionGroup, count: usize, theme: &Theme) -> gpui::Div {
+    let attention = chips::attention_color(theme);
+    let (label, color) = match group {
+        ActionGroup::Native => ("Awaiting input", attention),
+        ActionGroup::Selected => ("Selected request", attention),
+        ActionGroup::Request(group) => (
+            group.label(),
+            match group {
+                NeedsGroup::Blocking => attention,
+                NeedsGroup::ReadyToMerge => theme.success,
+                NeedsGroup::Fyi => theme.text_muted,
+            },
+        ),
+        ActionGroup::Proposals => ("Proposed instructions", attention),
     };
-    crate::components::outline_needs_heading(group.label(), count, color, theme)
+    crate::components::outline_needs_heading(label, count, color, theme)
 }
 
 impl Render for RequiredActionsList {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(cx).clone();
         let rows = self.rows();
+        let pending =
+            pending_native_inputs(self.state.read(cx), &self.spaces, &self.chats, &self.scope);
         if !self.global {
             return div()
                 .id("required-actions-list")
                 .debug_selector(|| "required-actions-list".into())
-                .child(self.render_body(rows, &theme, window, cx));
+                .child(self.render_body(rows, pending, &theme, window, cx));
         }
-        let count = rows.open.len()
-            + self.pending_native_inputs(cx).len()
-            + required_actions::pending_instruction_proposals(&self.spaces).count();
+        let count = required_actions::needs_you_count(&self.spaces, pending.len());
         let close = crate::components::outline_required_close(&theme)
             .on_click(cx.listener(|_, _, _, cx| cx.emit(RequiredActionsEvent::Close)));
         crate::components::outline_required_panel(&theme)
@@ -2740,7 +2782,7 @@ impl Render for RequiredActionsList {
             .child(
                 crate::components::outline_required_body(&theme)
                     .track_scroll(&self.scroll)
-                    .child(self.render_body(rows, &theme, window, cx)),
+                    .child(self.render_body(rows, pending, &theme, window, cx)),
             )
     }
 }

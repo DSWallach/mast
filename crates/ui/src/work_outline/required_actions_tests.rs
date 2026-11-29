@@ -492,6 +492,77 @@ fn needs_you_shows_pending_instruction_proposals_and_opens_review(cx: &mut gpui:
 }
 
 #[gpui::test]
+fn needs_you_pill_and_header_count_the_same_visible_actions(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut snapshot = m4::snapshot("s1");
+    snapshot
+        .user_action_requests
+        .retain(|request| [m4::R_UI, m4::R_UI_DUP].contains(&request.id.as_str()));
+    snapshot.user_action_requests[0].priority = Some(mast_proto::UserActionPriority::Fyi);
+    snapshot
+        .instruction_proposals
+        .retain(|proposal| proposal.id == m4::P_ROOT);
+    let (overview, _, vcx) = m4_overview(cx, dir.path(), snapshot, proposal_reply);
+    let state = overview.read_with(vcx, |o, _| o.state.clone());
+    state.update(vcx, |state, cx| {
+        state.sessions = vec![mast_proto::Session {
+            chat_id: CHAT_UI.into(),
+            device_id: "d".into(),
+            status: mast_proto::SessionStatus::AwaitingInput,
+            started_at: None,
+            updated_at: chrono::Utc::now(),
+            last_completed_turn: None,
+            last_turn_tool_failures: None,
+            todo_progress: None,
+            awaiting_input: Some(mast_proto::AwaitingInput {
+                request_id: "native-approval".into(),
+                questions: vec![mast_proto::UserInputQuestion {
+                    id: "question".into(),
+                    header: "Approve command".into(),
+                    question: "Allow this command?".into(),
+                    options: vec!["Yes".into(), "No".into()],
+                    multi_select: false,
+                    allow_custom: false,
+                    approval_scope: Some(mast_proto::ApprovalScope::Visible),
+                    command_approval: None,
+                    permission: None,
+                }],
+            }),
+        }];
+        cx.notify();
+    });
+    draw(vcx);
+
+    click(vcx, "outline-required-actions-Required actions (3)".into());
+    assert!(vcx.debug_bounds("required-actions-count-3").is_some());
+    for heading in ["Awaiting input", "FYI", "Proposed instructions"] {
+        assert!(
+            row_bounds(vcx, format!("required-actions-group-count-{heading}-1")).is_some(),
+            "{heading} should count one card"
+        );
+    }
+    let id = mast_proto::derive_id("native-approval", "question");
+    assert!(row_bounds(vcx, format!("approval-card-{id}")).is_some());
+    let fyi = row_bounds(vcx, format!("required-actions-row-{}", m4::R_UI)).unwrap();
+    assert!(row_bounds(vcx, format!("required-actions-row-{}", m4::R_UI_DUP)).is_none());
+    let heading = vcx
+        .debug_bounds("required-actions-group-Proposed instructions")
+        .unwrap();
+    let proposal = row_bounds(vcx, format!("required-actions-proposal-{}", m4::P_ROOT)).unwrap();
+    assert!(fyi.top() < heading.top() && heading.top() < proposal.top());
+
+    let list = overview.read_with(vcx, |o, _| o.required_actions_panel().unwrap());
+    list.update(vcx, |list, cx| list.select_request(m4::R_UI.into(), cx));
+    draw(vcx);
+    assert!(vcx.debug_bounds("required-actions-count-3").is_some());
+    assert!(
+        vcx.debug_bounds("required-actions-group-count-Selected request-1")
+            .is_some()
+    );
+    assert!(vcx.debug_bounds("required-actions-group-FYI").is_none());
+}
+
+#[gpui::test]
 fn needs_you_routes_template_and_missing_instruction_proposals(cx: &mut gpui::TestAppContext) {
     use crate::work_outline::details_panel::SPACE_ROOT_ITEM_ID;
     use mast_proto::work_outline_user_actions::ProposalTargetScope;
