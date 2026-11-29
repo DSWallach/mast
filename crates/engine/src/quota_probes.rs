@@ -25,10 +25,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::agent_accounts::{lock, AgentAccounts};
-use crate::quota_admission::{SubmissionAttempt, SubmissionQuota, claim_submission};
+use crate::quota_admission::{AccountRoute, SubmissionAttempt, SubmissionQuota, claim_submission};
 use crate::quota_broker::{
-    BrokerConfig, Clock, Decision, LocalUsageFallback, ProbeAccount, ProbeError, ProbeReading,
-    Provider, QuotaBroker, Source, SystemClock, UsageProbe,
+    AdmissionVerdict, BrokerConfig, Clock, Decision, LocalUsageFallback, ProbeAccount, ProbeError,
+    ProbeReading, Provider, QuotaBroker, Source, SystemClock, UsageProbe,
 };
 use crate::quota_settings::{self, QuotaSettings};
 use crate::token_usage::TokenUsage;
@@ -307,6 +307,9 @@ struct Inner {
     managed: Arc<OnceLock<crate::managed_accounts::ManagedAccounts>>,
     #[cfg(test)]
     test_accounts: Mutex<Option<[ProbeAccount; 3]>>,
+    /// Scripted login checks for managed accounts, by account id.
+    #[cfg(test)]
+    test_managed: Mutex<std::collections::BTreeMap<String, Result<ProbeAccount, ProbeError>>>,
 }
 
 /// An engine builds one RPC surface per transport (in-app, relay, peers), so
@@ -557,6 +560,8 @@ pub(crate) struct TurnGate {
     accounts: AgentAccounts,
     store_root: PathBuf,
     store: Arc<mast_sync::DocsStore>,
+    /// Per-project accounts, when wired; the pin and the login are read here.
+    managed: Option<crate::managed_accounts::ManagedAccounts>,
 }
 
 pub(crate) struct TurnPermit {
@@ -572,11 +577,118 @@ impl TurnPermit {
 }
 
 impl TurnGate {
+    /// The source a submission is judged on and the login behind it. A
+    /// managed login is verified from its own home; the Default login from
+    /// the live sign-in. When `chat_id` is given the chat's pin is read again
+    /// here, so a pin that changed after the run resolved it holds instead of
+    /// spending on the wrong login. A warm run keeps its pool, not its token
+    /// generation: a live CLI refreshes tokens mid-run.
+    async fn route(
+        &self,
+        provider: Provider,
+        chat_id: Option<&str>,
+        account_id: Option<&str>,
+        warm_account: Option<ProbeAccount>,
+    ) -> AccountRoute {
+        let harness_id = harness(provider);
+        let source = account_id.map_or(Source::Default, |id| Source::Managed(id.to_owned()));
+        let login = match (account_id, &self.managed) {
+            (None, _) => Some("Default login".to_owned()),
+            (Some(id), Some(managed)) => {
+                Some(managed.label_of(id).unwrap_or_else(|| "a removed login".into()))
+            }
+            (Some(_), None) => None,
+        };
+        let held = |because: AdmissionVerdict| AccountRoute {
+            source: source.clone(),
+            account: None,
+            unverified_because: Some(because),
+            login: login.clone(),
+        };
+        if let (Some(chat_id), Some(managed)) = (chat_id, &self.managed) {
+            let pinned = managed
+                .chat_pin(chat_id, harness_id)
+                .filter(|pin| !pin.is_empty());
+            if pinned.as_deref() != account_id {
+                return held(AdmissionVerdict::PinCleared);
+            }
+        }
+        let verified = match account_id {
+            None => self
+                .service
+                .default_account(&self.accounts, provider)
+                .await
+                .ok_or(ProbeError::Unavailable("the account could not be verified".into())),
+            Some(id) => self.managed_account(harness_id, id).await,
+        };
+        let account = match verified {
+            Ok(account) => account,
+            Err(ProbeError::AccountRemoved) => return held(AdmissionVerdict::AccountRemoved),
+            Err(ProbeError::KeychainUnreadable) => {
+                return held(AdmissionVerdict::KeychainUnreadable);
+            }
+            Err(ProbeError::NeedsSignIn) => return held(AdmissionVerdict::NeedsSignIn),
+            Err(_) => {
+                return AccountRoute {
+                    source,
+                    account: None,
+                    unverified_because: None,
+                    login,
+                };
+            }
+        };
+        if warm_account.is_some_and(|original| !account.same_pool(&original)) {
+            return held(AdmissionVerdict::AccountMismatch);
+        }
+        AccountRoute {
+            source,
+            account: Some(account),
+            unverified_because: None,
+            login,
+        }
+    }
+
+    async fn managed_account(
+        &self,
+        harness_id: HarnessId,
+        account_id: &str,
+    ) -> Result<ProbeAccount, ProbeError> {
+        #[cfg(test)]
+        if let Some(scripted) = lock(&self.service.0.test_managed).get(account_id) {
+            return scripted.clone();
+        }
+        let managed = self.managed.as_ref().ok_or_else(|| {
+            ProbeError::Unavailable("per-project accounts are not available".into())
+        })?;
+        self.accounts
+            .quota_managed_account(managed, harness_id, account_id)
+            .await
+    }
+
+    /// One re-poll of the source when its last reading came from another
+    /// login, so a login change is read before the claim decides.
+    async fn repoll_if_changed(
+        &self,
+        broker: &Arc<QuotaBroker>,
+        provider: Provider,
+        route: &AccountRoute,
+    ) {
+        let Some(account) = route.account else { return };
+        if !broker.account_changed(provider, &route.source, account) {
+            return;
+        }
+        let (polling, source) = (broker.clone(), route.source.clone());
+        let _ =
+            tokio::task::spawn_blocking(move || polling.poll_source_now(provider, &source)).await;
+    }
+
+    /// Admit a provider submission on its own source. `account_id` is the
+    /// managed login the chat resolved to (`None` is the Default login).
     pub(crate) async fn claim(
         &self,
         attempt: SubmissionAttempt<'_>,
         harness_id: HarnessId,
-        managed: bool,
+        account_id: Option<&str>,
         warm_account: Option<ProbeAccount>,
         usage: Option<TokenUsage>,
     ) -> Result<Option<TurnPermit>, EngineError> {
@@ -592,22 +704,27 @@ impl TurnGate {
         let Ok(broker) = self.service.broker(&self.accounts, usage, &self.store_root) else {
             return self.hold_unavailable(&attempt, harness_id, Some(provider));
         };
-        if self.service.poll_for_dispatch(&broker, None).await.is_err() {
+        let source = account_id.map_or(Source::Default, |id| Source::Managed(id.to_owned()));
+        if self
+            .service
+            .poll_for_dispatch(&broker, Some((provider, &source)))
+            .await
+            .is_err()
+        {
             return self.hold_unavailable(&attempt, harness_id, Some(provider));
         }
-        let account = if managed {
-            None
-        } else {
-            self.service.default_account(&self.accounts, provider).await
-                .filter(|account| warm_account.is_none_or(|original| *account == original))
-        };
-        match claim_submission(&broker, &self.store, &attempt, provider, account, LAUNCH_COST)? {
+        let route = self
+            .route(provider, Some(attempt.chat_id), account_id, warm_account)
+            .await;
+        self.repoll_if_changed(&broker, provider, &route).await;
+        match claim_submission(&broker, &self.store, &attempt, provider, &route, LAUNCH_COST)? {
             SubmissionQuota::Proceed { reservation } => {
-                let account = account.expect("broker reserves only for a verified account");
+                let account = route
+                    .account
+                    .expect("broker reserves only for a verified account");
                 Ok(Some(TurnPermit { broker, reservation, account }))
             }
             SubmissionQuota::Hold(admission) => {
-                use crate::quota_broker::AdmissionVerdict;
                 let reason = match admission.verdict {
                     AdmissionVerdict::AccountUnverified => "the account could not be verified",
                     AdmissionVerdict::AccountMismatch => "the reading belongs to a different login",
@@ -622,10 +739,17 @@ impl TurnGate {
                     AdmissionVerdict::AccountRemoved => "the chat's login was removed",
                     AdmissionVerdict::PinCleared => "the chat's login changed",
                 };
+                let recovery = admission.verdict.recovery().map(|step| {
+                    format!(
+                        " Login: {}. {step}",
+                        route.login.as_deref().unwrap_or("unknown")
+                    )
+                });
                 Err(EngineError::QuotaHeld(format!(
-                    "Provider request held for {}. {} cap: {reason}. The queued turn will stay on its assigned route.",
+                    "Provider request held for {}. {} cap: {reason}.{} The queued turn will stay on its assigned route.",
                     provider.harness_id(),
                     format_args!("{:.0}%", admission.cap * 100.0),
+                    recovery.unwrap_or_default(),
                 )))
             }
             SubmissionQuota::AlreadyClaimed => Err(EngineError::QuotaAlreadyClaimed),
@@ -638,7 +762,7 @@ impl TurnGate {
     pub(crate) async fn admit_optional(
         &self,
         harness_id: HarnessId,
-        managed: bool,
+        account_id: Option<&str>,
         usage: Option<TokenUsage>,
     ) -> Result<Option<TurnPermit>, String> {
         if harness_id == HarnessId::Mock {
@@ -647,16 +771,25 @@ impl TurnGate {
         let provider = provider_of(harness_id)
             .ok_or_else(|| format!("the route {harness_id:?} has no verified quota authority"))?;
         let broker = self.service.broker(&self.accounts, usage, &self.store_root)?;
-        if self.service.poll_for_dispatch(&broker, None).await.is_err() {
+        let source = account_id.map_or(Source::Default, |id| Source::Managed(id.to_owned()));
+        if self
+            .service
+            .poll_for_dispatch(&broker, Some((provider, &source)))
+            .await
+            .is_err()
+        {
             return Err("no quota reading is available".into());
         }
-        let account = if managed {
-            None
-        } else {
-            self.service.default_account(&self.accounts, provider).await
-        };
-        let checked = broker.dispatch_on_account(provider, account, LAUNCH_COST);
-        match (checked.reservation, account) {
+        let route = self.route(provider, None, account_id, None).await;
+        self.repoll_if_changed(&broker, provider, &route).await;
+        let checked = broker.dispatch_on_source(
+            provider,
+            &route.source,
+            route.account,
+            route.unverified_because,
+            LAUNCH_COST,
+        );
+        match (checked.reservation, route.account) {
             (Some(reservation), Some(account)) => Ok(Some(TurnPermit { broker, reservation, account })),
             (Some(reservation), None) => {
                 broker.release(reservation);
@@ -736,6 +869,9 @@ pub(crate) fn wire_launch_quota(
     workspace: &crate::workspace_host::WorkspaceHost,
 ) {
     let store = doc_host.quota_store();
+    if let Some(managed) = sessions.managed_accounts() {
+        let _ = service.0.managed.set(managed);
+    }
     service.set_activity(sessions.quota_activity(store.clone()));
     let _ = service.0.wake_held.set(doc_host.quota_waker());
     sessions.set_turn_quota(TurnGate {
@@ -743,6 +879,7 @@ pub(crate) fn wire_launch_quota(
         accounts: accounts.clone(),
         store_root: workspace.store_root().to_path_buf(),
         store,
+        managed: sessions.managed_accounts(),
     });
     launch.set_quota_gate(Arc::new(LaunchGate {
         service: service.clone(),

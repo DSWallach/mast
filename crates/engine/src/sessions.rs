@@ -686,7 +686,7 @@ impl SessionsEngine {
     /// completed exchange the run task fires it for still-untitled chats.
     pub fn set_titles(&self, titles: crate::titles::TitleGenerator) {
         let sessions = Arc::downgrade(&self.inner);
-        titles.set_quota(Arc::new(move |harness: HarnessId, managed: bool| {
+        titles.set_quota(Arc::new(move |harness: HarnessId, account_id: Option<String>| {
             let sessions = sessions.clone();
             futures::FutureExt::boxed(async move {
                 let Some(inner) = sessions.upgrade() else {
@@ -694,7 +694,7 @@ impl SessionsEngine {
                 };
                 let usage = inner.token_usage.get().cloned();
                 match inner.turn_quota.get() {
-                    Some(gate) => gate.admit_optional(harness, managed, usage).await,
+                    Some(gate) => gate.admit_optional(harness, account_id.as_deref(), usage).await,
                     None => Ok(None),
                 }
             })
@@ -731,6 +731,10 @@ impl SessionsEngine {
                 "per-project accounts are not available here".into(),
             )),
         }
+    }
+
+    pub(crate) fn managed_accounts(&self) -> Option<crate::managed_accounts::ManagedAccounts> {
+        self.inner.managed_accounts.get().cloned()
     }
 
     pub(crate) fn chat_account_pin(&self, chat_id: &str, harness: HarnessId) -> Option<String> {
@@ -1569,7 +1573,9 @@ impl SessionsEngine {
                             command_id: command_id.as_deref(),
                         },
                         harness_id,
-                        self.chat_account_pin(chat_id, harness_id).is_some_and(|pin| !pin.is_empty()),
+                        self.chat_account_pin(chat_id, harness_id)
+                            .filter(|pin| !pin.is_empty())
+                            .as_deref(),
                         warm_account,
                         self.token_usage(),
                     ).await?
@@ -1617,7 +1623,7 @@ impl SessionsEngine {
         } else {
             None
         };
-        let harness = self.inner.harness_for_chat_account(chat_id, harness_id)?;
+        let (harness, quota_account) = self.inner.harness_for_chat_account(chat_id, harness_id)?;
         let handle = self.doc_handle(chat_id)?;
         let user_id = message_id.unwrap_or_else(new_id);
         if queued.is_none() && self.inner.queue_owns_user_message(chat_id, handle.doc(), &user_id) {
@@ -1703,9 +1709,8 @@ impl SessionsEngine {
         let run_id = new_id();
         let (quota_start, admission_result) = if let Some(quota) = quota {
             let (tx, rx) = oneshot::channel();
-            let managed = self.chat_account_pin(chat_id, harness_id).is_some_and(|pin| !pin.is_empty());
             (Some(PendingTurnAdmission {
-                gate: quota.clone(), command_id, managed, queued: queued.is_some(),
+                gate: quota.clone(), command_id, account_id: quota_account, queued: queued.is_some(),
                 queued_prompt: queued.as_ref().map(|_| shown_prompt.clone()), result: tx,
             }), Some(rx))
         } else {
@@ -3501,9 +3506,9 @@ impl Inner {
         &self,
         chat_id: &str,
         harness_id: HarnessId,
-    ) -> Result<Arc<dyn Harness>, EngineError> {
+    ) -> Result<(Arc<dyn Harness>, Option<String>), EngineError> {
         let Some(accounts) = self.managed_accounts.get() else {
-            return Ok(self.registry.resolve(harness_id)?);
+            return Ok((self.registry.resolve(harness_id)?, None));
         };
         let chat = self.workspace().and_then(|ws| ws.chat(chat_id).ok().flatten());
         // A follow-up chat starts on the account of the run it follows up on,
@@ -3527,9 +3532,10 @@ impl Inner {
             harness_id,
             has_prior_session,
         )?;
-        Ok(self
+        let harness = self
             .registry
-            .resolve_for_home(harness_id, account.as_ref().map(|a| a.home.as_path()))?)
+            .resolve_for_home(harness_id, account.as_ref().map(|a| a.home.as_path()))?;
+        Ok((harness, account.map(|account| account.id)))
     }
 
     fn checked_resume_for(&self, chat_id: &str, cwd: &str) -> Result<Option<String>, EngineError> {
@@ -4263,7 +4269,8 @@ struct RunResumeState {
 struct PendingTurnAdmission {
     gate: TurnGate,
     command_id: Option<String>,
-    managed: bool,
+    /// The managed login the run resolved to; `None` is the Default login.
+    account_id: Option<String>,
     queued: bool,
     queued_prompt: Option<String>,
     result: oneshot::Sender<Result<(), EngineError>>,
@@ -4556,7 +4563,7 @@ async fn drive_run(
                     command_id,
                 },
                 harness_id,
-                start.managed,
+                start.account_id.as_deref(),
                 None,
                 inner.token_usage.get().cloned(),
             ).await;

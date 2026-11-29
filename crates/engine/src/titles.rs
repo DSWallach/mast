@@ -67,7 +67,10 @@ pub(crate) fn branch_rename_blocked(
 /// Optional-work admission for a title run: `Ok(None)` runs without a
 /// permit (no gate, or a non-billable route); `Err` defers titling.
 pub(crate) type TitleQuota = Arc<
-    dyn Fn(HarnessId, bool) -> futures::future::BoxFuture<'static, Result<Option<TurnPermit>, String>>
+    dyn Fn(
+            HarnessId,
+            Option<String>,
+        ) -> futures::future::BoxFuture<'static, Result<Option<TurnPermit>, String>>
         + Send
         + Sync,
 >;
@@ -255,8 +258,13 @@ impl TitleGenerator {
         let Some((harness_id, pinned_home)) = self.title_route(chat_id, harness_id) else {
             return Ok(None);
         };
+        let account_id = self
+            .inner
+            .managed_accounts
+            .get()
+            .and_then(|accounts| accounts.pinned_account(chat_id, harness_id));
         let permit = match self.inner.quota.get() {
-            Some(quota) => quota(harness_id, pinned_home.is_some())
+            Some(quota) => quota(harness_id, account_id)
                 .await
                 .map_err(|reason| EngineError::Other(format!("title generation deferred: {reason}")))?,
             None => None,
@@ -872,8 +880,8 @@ mod tests {
         let held = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let asked = Arc::new(Mutex::new(Vec::new()));
         let (gate, seen) = (held.clone(), asked.clone());
-        generator.set_quota(Arc::new(move |harness: HarnessId, managed: bool| {
-            seen.lock().unwrap().push((harness, managed));
+        generator.set_quota(Arc::new(move |harness: HarnessId, account: Option<String>| {
+            seen.lock().unwrap().push((harness, account));
             let held = gate.load(std::sync::atomic::Ordering::SeqCst);
             futures::FutureExt::boxed(async move {
                 if held { Err("Capped".to_owned()) } else { Ok(None) }
@@ -895,6 +903,6 @@ mod tests {
         assert_eq!(title.as_deref(), Some("Fix Login Flow"));
         assert_eq!(recorder.0.lock().unwrap().len(), 1);
         // The configured title harness is what gets admitted, on Default.
-        assert_eq!(*asked.lock().unwrap(), [(HarnessId::ClaudeCode, false), (HarnessId::ClaudeCode, false)]);
+        assert_eq!(*asked.lock().unwrap(), [(HarnessId::ClaudeCode, None), (HarnessId::ClaudeCode, None)]);
     }
 }

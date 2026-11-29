@@ -818,6 +818,13 @@ impl ManagedAccounts {
 
     /// The home a chat is already pinned to (no side effects): for work that
     /// belongs to the chat but runs outside its dispatch, such as titles.
+    pub fn pinned_account(&self, chat_id: &str, harness: HarnessId) -> Option<String> {
+        let store = lock(&self.store);
+        let pinned = store.chat_pins.get(&key(chat_id, harness))?;
+        (!pinned.is_empty() && store.accounts.iter().any(|a| &a.id == pinned))
+            .then(|| pinned.clone())
+    }
+
     pub fn pinned_home(&self, chat_id: &str, harness: HarnessId) -> Option<PathBuf> {
         let store = lock(&self.store);
         let pinned = store.chat_pins.get(&key(chat_id, harness))?;

@@ -831,13 +831,17 @@ impl QuotaBroker {
     /// Start tracking a managed source so polling reads it. Claims call this;
     /// a source that stops being claimed ages out of the poll set.
     pub(crate) fn register_source(&self, provider: Provider, source: &Source) {
+        if *source == Source::Default {
+            return;
+        }
         let now = self.clock.now();
         let mut state = self.lock_state();
         state.entry_mut(provider, source).last_claimed = Some(now);
     }
 
-    /// Whether a source's last reading came from this verified account.
-    pub(crate) fn matches_source_account(
+    /// Whether a source's last reading came from a different login than
+    /// `account`: the cue for one re-poll before a claim decides.
+    pub(crate) fn account_changed(
         &self,
         provider: Provider,
         source: &Source,
@@ -846,7 +850,7 @@ impl QuotaBroker {
         self.lock_state()
             .entry(provider, source)
             .and_then(|entry| entry.account)
-            == Some(account)
+            .is_some_and(|read| read != account)
     }
 
     /// Whether the source's last probe found its login's token expired.
