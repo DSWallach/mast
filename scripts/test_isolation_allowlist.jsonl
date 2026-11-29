@@ -368,6 +368,7 @@
 {"path": "crates/mcp/src/tools.rs", "line": "self.zeron.spaces(),", "occurrence": 2, "reason": "Shared-source path or unit test reference; tests initialize an isolated home before execution."}
 {"path": "crates/mcp/src/tools.rs", "line": "self.zeron.sessions(),", "occurrence": 1, "reason": "Shared-source path or unit test reference; tests initialize an isolated home before execution."}
 {"path": "crates/mcp/src/tools.rs", "line": "self.zeron.transcript(&chat.id)", "occurrence": 1, "reason": "Shared-source path or unit test reference; tests initialize an isolated home before execution."}
+{"path": "crates/mcp/src/tools.rs", "line": "&& self.zeron.agent_tool(", "occurrence": 1, "reason": "RPC client field name; not a filesystem reference."}
 {"path": "crates/mcp/src/tools.rs", "line": "let outline = self.zeron.agent_tool(agent_tool_names::READ_SUBTREE,", "occurrence": 1, "reason": "RPC client field name; not a filesystem reference."}
 {"path": "crates/mcp/src/tools.rs", "line": "let (chats, sessions) = tokio::try_join!(self.zeron.chats(), self.zeron.sessions())?;", "occurrence": 1, "reason": "RPC client field name; not a filesystem reference."}
 {"path": "crates/mcp/src/tools.rs", "line": "let sessions = self.zeron.sessions().await?;", "occurrence": 1, "reason": "RPC client field name; not a filesystem reference."}
