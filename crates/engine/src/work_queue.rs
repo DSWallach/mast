@@ -132,7 +132,11 @@ pub struct WorkQueueDispatcher {
     /// Ticks when the PR cache stores results, to re-evaluate held items.
     pr_revision: Option<tokio::sync::watch::Receiver<crate::pr_ticket_cache::PrCacheUpdate>>,
     held_recheck: std::time::Duration,
+    /// Whether the merge queue landed an item (see [`Self::with_merge_queue`]).
+    landed: Option<LandedSource>,
 }
+
+type LandedSource = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 /// Facts of a linked pull request from the PR cache. A lookup that came back
 /// empty for a URL that is linked cannot mean "no such PR", so it stays
@@ -257,6 +261,7 @@ impl WorkQueueDispatcher {
             chat_activity: None,
             pr_revision: None,
             held_recheck: HELD_RECHECK,
+            landed: None,
         }
     }
 
@@ -273,6 +278,25 @@ impl WorkQueueDispatcher {
         self.pr_revision = Some(cache.watch_pr_revision());
         self.pr_facts = Some(Arc::new(move |url, lookup| cached_pr_facts(&cache, url, lookup)));
         self
+    }
+
+    /// Count an item the engine's merge queue landed as landed, so an item that
+    /// waits on it with `QueueCompletion::Landed` is offered without a pull
+    /// request. A landing needs no registry write, so the held recheck clock
+    /// (which already covers `NotLanded` waits) is what notices it.
+    pub fn with_merge_queue(self, queue: crate::merge_queue::MergeQueue) -> Self {
+        self.with_landed_source(move |item| matches!(queue.landed(item), Ok(Some(_))))
+    }
+
+    /// [`Self::with_merge_queue`] over any source (tests).
+    #[doc(hidden)]
+    pub fn with_landed_source(mut self, source: impl Fn(&str) -> bool + Send + Sync + 'static) -> Self {
+        self.landed = Some(Arc::new(source));
+        self
+    }
+
+    fn queue_landed(&self, item: &str) -> bool {
+        self.landed.as_ref().is_some_and(|landed| landed(item))
     }
 
     /// Read linked pull requests from `source` (tests).
@@ -443,11 +467,12 @@ impl WorkQueueDispatcher {
                 // Only projects `evaluate_project` fetches for can be waiting on
                 // an answer; a paused or archived one never asks for it.
                 let fetched = !project.queue_paused && project.archived_at.is_none();
-                let queue = snapshot.work_queue(
+                let queue = snapshot.work_queue_with_landed(
                     &project.id,
                     now,
                     &|url| self.pr_facts(url, PrLookup::Peek),
                     &|chat| self.chat_activity(chat),
+                    &|item| self.queue_landed(item),
                 );
                 (fetched, queue)
             })
@@ -570,11 +595,12 @@ impl WorkQueueDispatcher {
         if project.queue_paused {
             return;
         }
-        let Some(entry) = snapshot.next_queue_offer(
+        let Some(entry) = snapshot.next_queue_offer_with_landed(
             &project.id,
             now,
             &|url| self.pr_facts(url, PrLookup::Fetch),
             &|chat| self.chat_activity(chat),
+            &|item| self.queue_landed(item),
         ) else {
             return;
         };

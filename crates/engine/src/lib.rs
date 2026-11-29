@@ -920,15 +920,19 @@ impl EngineCore {
             peer_outbound::spawn(data_dir.to_path_buf(), orchestrator_wakes.clone(), peer_outbound_cancel.clone());
         }
         if !soak {
-        work_queue::WorkQueueDispatcher::new(
+        let mut work_queue_dispatcher = work_queue::WorkQueueDispatcher::new(
             workspace.clone(),
             work_item_launch.clone(),
             orchestrator_wakes.clone(),
             Some(data_dir.join("work-queue-offers.json")),
         )
         .with_dispatch_records(review_dispatch.clone())
-        .with_pr_ticket_cache(pr_ticket_cache.clone())
-        .spawn_watcher(work_queue_cancel.clone());
+        .with_pr_ticket_cache(pr_ticket_cache.clone());
+        // An item the merge queue landed releases the items waiting on it.
+        if let Some(queue) = &merge_queue {
+            work_queue_dispatcher = work_queue_dispatcher.with_merge_queue(queue.clone());
+        }
+        work_queue_dispatcher.spawn_watcher(work_queue_cancel.clone());
         }
         // Automatic Manager status reminders are disabled until their delivery
         // can be fenced against role handoff and older hosts.

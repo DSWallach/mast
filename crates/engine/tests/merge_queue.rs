@@ -7,12 +7,16 @@ use mast_engine::build_jobs::{
     BuildJobs, BuildJobsConfig, DiskProbe, Executor, ExitRecord, HostProfile, Job, ListFilter,
     NewJob, Probe, StartCtx, StartError, Started, StopError,
 };
+use mast_engine::merge_queue::completion::{LandPlan, LandPlanResolver, land_for_completion};
+use mast_engine::merge_queue::terminal::{
+    InfraKind, RoutingProvenance, TerminalOutcome, TerminalResult, TerminalSink,
+};
 use mast_engine::merge_queue::{
     BuildOwner, BuildSpec, DocDelta, LandRequest, LandState, MergeQueue, NewLandRequest,
     ReviewVerdict, StepOutcome,
 };
-use mast_engine::review_dispatch::{ReviewerCandidate, select_reviewer};
-use mast_proto::HarnessId;
+use mast_engine::review_dispatch::{CompletionEvent, ReviewerCandidate, select_reviewer};
+use mast_proto::{HarnessId, ReasoningLevel};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -178,7 +182,15 @@ impl Fixture {
                 space_id: "space".into(),
                 device_id: "device".into(),
             },
+            routing: Some(routing(false)),
         }
+    }
+
+    /// Record every terminal result from now on.
+    fn sink(&self) -> Arc<RecordingSink> {
+        let sink = Arc::new(RecordingSink::default());
+        self.queue.set_terminal_sink(sink.clone());
+        sink
     }
 
     /// Run the merge queue and the build queue until neither moves.
@@ -212,6 +224,48 @@ impl Fixture {
         assert_eq!(worktrees.matches("worktree ").count(), 1, "{worktrees}");
         assert_eq!(git(&self.repo, &["for-each-ref", "refs/mast"]), "");
         assert_eq!(git(&self.repo, &["status", "--porcelain"]), "");
+    }
+}
+
+fn routing(experiment_pinned: bool) -> RoutingProvenance {
+    RoutingProvenance {
+        harness: HarnessId::ClaudeCode,
+        model: Some("claude-sonnet-5-5".into()),
+        effort: Some(ReasoningLevel::High),
+        experiment_pinned,
+    }
+}
+
+/// Keeps every terminal result, and fails the test on a second result for one
+/// attempt: the queue promises exactly one per terminal transition.
+#[derive(Default)]
+struct RecordingSink {
+    results: Mutex<Vec<TerminalResult>>,
+}
+
+impl TerminalSink for RecordingSink {
+    fn record(&self, result: &TerminalResult) {
+        let mut results = self.results.lock().unwrap();
+        assert!(
+            results
+                .iter()
+                .all(|seen| seen.attempt_id != result.attempt_id),
+            "a second terminal result for attempt {}: {result:?}",
+            result.attempt_id
+        );
+        results.push(result.clone());
+    }
+}
+
+impl RecordingSink {
+    fn all(&self) -> Vec<TerminalResult> {
+        self.results.lock().unwrap().clone()
+    }
+
+    fn only(&self) -> TerminalResult {
+        let all = self.all();
+        assert_eq!(all.len(), 1, "{all:?}");
+        all.into_iter().next().unwrap()
     }
 }
 
@@ -993,7 +1047,8 @@ fn landing_mcp_tool_code_without_docs_mcp_owes_the_doc() {
         .update("proj", |ledger| {
             seed_rows(&mut ledger.rows, default_seed_rules(), "item", |path| {
                 let spec = format!("{}:{path}", f.base);
-                try_git(&f.repo, &["cat-file", "-e", &spec]).then(|| git(&f.repo, &["rev-parse", &spec]))
+                try_git(&f.repo, &["cat-file", "-e", &spec])
+                    .then(|| git(&f.repo, &["rev-parse", &spec]))
             });
         })
         .unwrap();
@@ -1020,4 +1075,377 @@ fn landing_mcp_tool_code_without_docs_mcp_owes_the_doc() {
     let row = docs(&store);
     assert_eq!(row.drift_status, DocDriftStatus::OwedUpdate);
     assert_eq!(row.owed_since_commit, landed.candidate_sha);
+}
+
+// ---- the typed terminal result (W3-T5b) ------------------------------------
+
+/// The signed-in reviewers: the implementer's own family first, then another.
+fn cross_family_choice() -> mast_engine::review_dispatch::ReviewerChoice {
+    select_reviewer(
+        HarnessId::ClaudeCode,
+        None,
+        &[
+            ReviewerCandidate {
+                harness: HarnessId::ClaudeCode,
+                model: None,
+            },
+            ReviewerCandidate {
+                harness: HarnessId::Codex,
+                model: Some("gpt-6.1-terra".into()),
+            },
+        ],
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_cross_family_reviewed_landing_reports_one_typed_result() {
+    let f = Fixture::new(&[]);
+    let sink = f.sink();
+    git(&f.repo, &["update-ref", LEAD_REF, &f.base]);
+    let sha = f.branch("one", &[("one.txt", "1\n")]);
+    let request = f.queue.submit(f.request("item-1", &sha, None)).unwrap();
+    // The implementer is on Claude, so the reviewer is not.
+    let choice = cross_family_choice();
+    assert!(choice.is_cross_family());
+    assert_eq!(choice.harness, HarnessId::Codex);
+    assert_ne!(choice.family, choice.implementer_family);
+    f.queue.assign_reviewer(&request.id, choice).unwrap();
+    *f.builder.exit.lock().unwrap() = Some(0);
+    f.drive();
+    assert!(
+        sink.all().is_empty(),
+        "nothing is terminal before the verdict"
+    );
+    f.queue.record_verdict(&request.id, approve(&sha)).unwrap();
+    f.drive();
+    f.drive();
+
+    let landed = f.state(&request);
+    assert_eq!(landed.state, LandState::Landed);
+    let result = sink.only();
+    assert_eq!(result.attempt_id, request.id);
+    assert_eq!(result.implementing_chat_id, "chat");
+    assert_eq!(result.work_item_id, "item-1");
+    assert_eq!(result.project_id, "proj");
+    assert_eq!(result.tested_sha, sha);
+    assert_eq!(result.landed_sha, landed.candidate_sha);
+    assert_eq!(result.outcome, TerminalOutcome::Landed);
+    assert_eq!(result.routing, Some(routing(false)));
+    let reviewer = result.reviewer.clone().expect("the reviewer is carried");
+    assert_eq!(
+        (
+            reviewer.harness,
+            reviewer.model.as_deref(),
+            reviewer.cross_family
+        ),
+        (HarnessId::Codex, Some("gpt-6.1-terra"), true)
+    );
+    assert_eq!(reviewer.chat_id.as_deref(), Some("reviewer"));
+    assert!(result.scoreable());
+    // Nothing more arrives for an ended request.
+    f.drive();
+    assert!(f.queue.cancel(&request.id, "late").is_err());
+    assert_eq!(sink.all().len(), 1);
+}
+
+#[test]
+fn a_same_family_fallback_is_marked_and_a_rejection_still_counts() {
+    let f = Fixture::new(&[]);
+    let sink = f.sink();
+    git(&f.repo, &["update-ref", LEAD_REF, &f.base]);
+    let sha = f.branch("one", &[("one.txt", "1\n")]);
+    let request = f.queue.submit(f.request("item-1", &sha, None)).unwrap();
+    // Only the implementer's own family is signed in.
+    let choice = select_reviewer(
+        HarnessId::ClaudeCode,
+        None,
+        &[ReviewerCandidate {
+            harness: HarnessId::ClaudeCode,
+            model: None,
+        }],
+    )
+    .unwrap();
+    assert!(!choice.is_cross_family());
+    f.queue.assign_reviewer(&request.id, choice).unwrap();
+    *f.builder.exit.lock().unwrap() = Some(0);
+    f.drive();
+    let mut verdict = approve(&sha);
+    verdict.approved = false;
+    verdict.summary = "drops data".into();
+    f.queue.record_verdict(&request.id, verdict).unwrap();
+    f.drive();
+
+    let result = sink.only();
+    assert_eq!(result.outcome, TerminalOutcome::ReviewRejected);
+    assert_eq!(result.landed_sha, None);
+    assert!(result.reason.as_deref().unwrap().contains("drops data"));
+    let reviewer = result.reviewer.clone().unwrap();
+    assert!(!reviewer.cross_family);
+    assert_eq!(reviewer.harness, HarnessId::ClaudeCode);
+    assert!(result.scoreable(), "a rejection on the merits counts");
+}
+
+#[test]
+fn a_requeued_land_and_its_retry_report_one_result() {
+    let f = Fixture::new(&[]);
+    let sink = f.sink();
+    git(&f.repo, &["update-ref", LEAD_REF, &f.base]);
+    let sha = f.branch("one", &[("one.txt", "1\n")]);
+    let other = f.branch("other", &[("other.txt", "2\n")]);
+    let request = f.queue.submit(f.request("item-1", &sha, None)).unwrap();
+    *f.builder.exit.lock().unwrap() = Some(0);
+    f.drive();
+    // The target moves after the build: the request is merged and built again.
+    git(&f.repo, &["update-ref", LEAD_REF, &other]);
+    f.queue.record_verdict(&request.id, approve(&sha)).unwrap();
+    f.queue.tick();
+    assert_eq!(f.state(&request).state, LandState::Queued);
+    assert!(sink.all().is_empty(), "a requeue is not terminal");
+    f.drive();
+    f.drive();
+    assert_eq!(f.state(&request).state, LandState::Landed);
+    let result = sink.only();
+    assert_eq!(result.attempt_id, request.id);
+    assert_eq!(result.outcome, TerminalOutcome::Landed);
+}
+
+#[test]
+fn a_failed_attempt_and_its_resubmission_are_two_attempts_with_one_result_each() {
+    let f = Fixture::new(&[]);
+    let sink = f.sink();
+    git(&f.repo, &["update-ref", LEAD_REF, &f.base]);
+    let sha = f.branch("one", &[("one.txt", "1\n")]);
+    let first = f.queue.submit(f.request("item-1", &sha, None)).unwrap();
+    f.drive();
+    *f.builder.exit.lock().unwrap() = Some(101);
+    f.drive();
+    assert_eq!(f.state(&first).state, LandState::Failed);
+    let failed = sink.only();
+    assert_eq!(failed.outcome, TerminalOutcome::GateFailed);
+    assert!(failed.reason.as_deref().unwrap().contains("exit 101"));
+    assert!(failed.scoreable(), "the change failed its own tests");
+
+    // The same commit again, this time passing: a new attempt.
+    let retry = f.queue.submit(f.request("item-1", &sha, None)).unwrap();
+    assert_ne!(retry.id, first.id);
+    *f.builder.exit.lock().unwrap() = Some(0);
+    f.drive();
+    f.queue.record_verdict(&retry.id, approve(&sha)).unwrap();
+    f.drive();
+    f.drive();
+    assert_eq!(f.state(&retry).state, LandState::Landed);
+    let all = sink.all();
+    assert_eq!(all.len(), 2, "one outcome per attempt: {all:?}");
+    assert_eq!(
+        all.iter()
+            .map(|r| (r.attempt_id.as_str(), r.outcome))
+            .collect::<Vec<_>>(),
+        [
+            (first.id.as_str(), TerminalOutcome::GateFailed),
+            (retry.id.as_str(), TerminalOutcome::Landed)
+        ]
+    );
+}
+
+#[test]
+fn an_experiment_pinned_attempt_is_reported_but_not_scoreable() {
+    let f = Fixture::new(&[]);
+    let sink = f.sink();
+    git(&f.repo, &["update-ref", LEAD_REF, &f.base]);
+    let sha = f.branch("one", &[("one.txt", "1\n")]);
+    let mut new = f.request("item-1", &sha, None);
+    new.routing = Some(routing(true));
+    let request = f.queue.submit(new).unwrap();
+    *f.builder.exit.lock().unwrap() = Some(0);
+    f.drive();
+    f.queue.record_verdict(&request.id, approve(&sha)).unwrap();
+    f.drive();
+    f.drive();
+    let result = sink.only();
+    assert_eq!(result.outcome, TerminalOutcome::Landed);
+    assert!(result.routing.as_ref().unwrap().experiment_pinned);
+    assert!(!result.scoreable());
+}
+
+#[test]
+fn infrastructure_conflict_cancel_and_unattributed_results_are_not_scoreable() {
+    let f = Fixture::new(&[]);
+    let sink = f.sink();
+    git(&f.repo, &["update-ref", LEAD_REF, &f.base]);
+    let a = f.branch("a", &[("a1.txt", "1\n")]);
+    let b = f.branch("b", &[("b1.txt", "1\n")]);
+    let c = f.branch("c", &[("c1.txt", "1\n")]);
+
+    // A build job that is cancelled says nothing about the change.
+    let infra = f.queue.submit(f.request("item-a", &a, None)).unwrap();
+    f.drive();
+    let job = f.state(&infra).build_job_id.unwrap();
+    f.builds.cancel(&job, None).unwrap();
+    f.drive();
+    assert_eq!(f.state(&infra).state, LandState::Failed);
+
+    // A withdrawn request.
+    let withdrawn = f.queue.submit(f.request("item-b", &b, None)).unwrap();
+    f.queue.cancel(&withdrawn.id, "not needed").unwrap();
+
+    // No routing: nobody to attribute it to.
+    let mut anonymous = f.request("item-c", &c, None);
+    anonymous.routing = None;
+    let unrouted = f.queue.submit(anonymous).unwrap();
+    f.queue.cancel(&unrouted.id, "not needed").unwrap();
+
+    let all = sink.all();
+    assert_eq!(all.len(), 3, "{all:?}");
+    assert_eq!(all[0].outcome, TerminalOutcome::Infra(InfraKind::BuildHost));
+    assert_eq!(all[1].outcome, TerminalOutcome::Cancelled);
+    assert_eq!(all[2].routing, None);
+    assert!(all.iter().all(|result| !result.scoreable()), "{all:?}");
+}
+
+#[test]
+fn a_conflict_found_on_submit_is_reported_once_and_is_not_scoreable() {
+    let f = Fixture::new(&[]);
+    let sink = f.sink();
+    let theirs = f.branch("theirs", &[("a.txt", "theirs\n")]);
+    let ours = f.branch("ours", &[("a.txt", "ours\n")]);
+    git(&f.repo, &["update-ref", LEAD_REF, &ours]);
+    let request = f.queue.submit(f.request("item-1", &theirs, None)).unwrap();
+    assert_eq!(request.state, LandState::Conflicted);
+    // A conflicted request may be tried again: a new attempt, a new result.
+    let again = f.queue.submit(f.request("item-1", &theirs, None)).unwrap();
+    assert_ne!(again.id, request.id);
+    let all = sink.all();
+    assert_eq!(all.len(), 2);
+    assert!(
+        all.iter()
+            .all(|r| r.outcome == TerminalOutcome::Conflicted && !r.scoreable())
+    );
+}
+
+#[test]
+fn a_crash_before_the_store_write_reports_the_landing_once() {
+    let f = Fixture::new(&[]);
+    let sink = f.sink();
+    let ready = {
+        // As `ready_to_land`, with the sink installed first.
+        git(&f.repo, &["update-ref", LEAD_REF, &f.base]);
+        let sha = f.branch("one", &[("one.txt", "1\n")]);
+        let request = f.queue.submit(f.request("item-1", &sha, None)).unwrap();
+        *f.builder.exit.lock().unwrap() = Some(0);
+        f.drive();
+        f.queue.record_verdict(&request.id, approve(&sha)).unwrap();
+        f.state(&request)
+    };
+    let candidate = ready.candidate_sha.clone().unwrap();
+    git(&f.repo, &["update-ref", LEAD_REF, &candidate]);
+    assert!(sink.all().is_empty());
+    // The next step finds the merge commit in the target and records the land.
+    f.queue.cancel(&ready.id, "too late").unwrap();
+    f.drive();
+    let result = sink.only();
+    assert_eq!(result.outcome, TerminalOutcome::Landed);
+    assert_eq!(result.landed_sha.as_deref(), Some(candidate.as_str()));
+}
+
+// ---- the completion hook -----------------------------------------------------
+
+struct FakeResolver {
+    repo: PathBuf,
+    base: String,
+    with_plan: bool,
+}
+
+impl LandPlanResolver for FakeResolver {
+    fn resolve(&self, event: &CompletionEvent) -> Result<Option<LandPlan>, String> {
+        Ok(self.with_plan.then(|| LandPlan {
+            repo: self.repo.clone(),
+            project_id: "proj".into(),
+            branch: format!("work/{}", event.work_item_id),
+            base_ref: self.base.clone(),
+            target_ref: LEAD.into(),
+            changelog_fragment: None,
+            doc_deltas: Vec::new(),
+            build: BuildSpec {
+                argv: vec!["true".into()],
+                timeout_secs: None,
+                awaiting_approval: false,
+            },
+            owner: BuildOwner {
+                chat_id: event.worker_chat_id.clone(),
+                space_id: "space".into(),
+                device_id: "device".into(),
+            },
+            routing: Some(routing(false)),
+            reviewer: Some(cross_family_choice()),
+        }))
+    }
+}
+
+fn completion_event(item: &str, worker: &str, sha: &str) -> CompletionEvent {
+    CompletionEvent {
+        worker_chat_id: worker.into(),
+        work_item_id: item.into(),
+        manager_chat_id: "manager".into(),
+        tested_sha: sha.into(),
+        evidence: "nextest: 12 passed".into(),
+        reviewer_chat_id: Some("reviewer-chat".into()),
+    }
+}
+
+#[test]
+fn a_completion_becomes_one_land_request_with_the_planned_reviewer() {
+    let f = Fixture::new(&[]);
+    let sink = f.sink();
+    git(&f.repo, &["update-ref", LEAD_REF, &f.base]);
+    let sha = f.branch("one", &[("one.txt", "1\n")]);
+    let resolver = FakeResolver {
+        repo: f.repo.clone(),
+        base: f.base.clone(),
+        with_plan: true,
+    };
+    let event = completion_event("item-1", "worker-7", &sha[..10]);
+    let request = land_for_completion(&f.queue, &resolver, &event)
+        .unwrap()
+        .unwrap();
+    assert_eq!(request.state, LandState::Queued);
+    assert_eq!(request.work_item_id, "item-1");
+    assert_eq!(request.tested_sha, sha);
+    assert_eq!(request.owner.chat_id, "worker-7");
+    assert!(request.reviewer.as_ref().unwrap().is_cross_family());
+
+    // The same completion again (a replayed report) is the same request.
+    let again = land_for_completion(&f.queue, &resolver, &event)
+        .unwrap()
+        .unwrap();
+    assert_eq!(again.id, request.id);
+    assert_eq!(f.queue.list().unwrap().len(), 1);
+
+    // It lands through the usual steps, and the result names the worker.
+    *f.builder.exit.lock().unwrap() = Some(0);
+    f.drive();
+    f.queue.record_verdict(&request.id, approve(&sha)).unwrap();
+    f.drive();
+    f.drive();
+    let result = sink.only();
+    assert_eq!(result.implementing_chat_id, "worker-7");
+    assert_eq!(result.outcome, TerminalOutcome::Landed);
+    assert!(f.queue.landed("item-1").unwrap().is_some());
+}
+
+#[test]
+fn a_completion_without_a_plan_submits_nothing() {
+    let f = Fixture::new(&[]);
+    let sha = f.branch("one", &[("one.txt", "1\n")]);
+    let resolver = FakeResolver {
+        repo: f.repo.clone(),
+        base: f.base.clone(),
+        with_plan: false,
+    };
+    let event = completion_event("item-1", "worker-7", &sha);
+    assert_eq!(
+        land_for_completion(&f.queue, &resolver, &event).unwrap(),
+        None
+    );
+    assert!(f.queue.list().unwrap().is_empty());
 }

@@ -27,16 +27,20 @@
 //! progress is possible and returns; it never sleeps. Calls block on git and
 //! SQLite, so async callers use `spawn_blocking`. One engine owns a queue.
 //!
-//! [`MergeQueue::landed`] is the "landed" signal that later ends
-//! `QueueWaitReason::NotLanded`. Nothing is wired to agent tools yet.
+//! [`MergeQueue::landed`] is the "landed" signal that ends
+//! `QueueWaitReason::NotLanded` (the work queue reads it). Every terminal
+//! transition also hands a typed [`terminal::TerminalResult`] to the installed
+//! [`terminal::TerminalSink`]: see [`terminal`] for the contract.
 //!
 //! Trust: the caller supplies `build.argv` already validated against the
 //! approval rules (or sets `awaiting_approval`), and is the one that decides
 //! whose verdict to record.
 
 pub mod changelog;
+pub mod completion;
 mod git;
 mod store;
+pub mod terminal;
 
 use crate::build_jobs::{BuildJobError, BuildJobs, JobState, NewJob};
 use crate::review_dispatch::ReviewerChoice;
@@ -44,6 +48,10 @@ use serde::{Deserialize, Serialize};
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
+};
+use terminal::{
+    InfraKind, ReviewerProvenance, RoutingProvenance, SLOW_SINK, TerminalOutcome, TerminalResult,
+    TerminalSink,
 };
 
 /// Times a request is re-merged because the target moved before it fails.
@@ -124,6 +132,9 @@ pub struct NewLandRequest {
     pub doc_deltas: Vec<DocDelta>,
     pub build: BuildSpec,
     pub owner: BuildOwner,
+    /// Which model did the work, for the [`TerminalResult`]. `None` leaves the
+    /// result unattributed (and so not scoreable).
+    pub routing: Option<RoutingProvenance>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -207,6 +218,9 @@ pub struct LandRequest {
     pub doc_deltas: Vec<DocDelta>,
     pub build: BuildSpec,
     pub owner: BuildOwner,
+    /// Which model did the work; see [`NewLandRequest::routing`].
+    #[serde(default)]
+    pub routing: Option<RoutingProvenance>,
     /// The target ref has been seen to exist, so it is never created again.
     #[serde(default)]
     pub target_existed: bool,
@@ -281,6 +295,8 @@ struct Inner {
     changes: Mutex<()>,
     /// Called after each landing is saved.
     land_hook: Mutex<Option<LandHook>>,
+    /// Called once per terminal transition; see [`terminal`].
+    terminal_sink: Mutex<Option<Arc<dyn TerminalSink>>>,
 }
 
 /// Runs after a landing is recorded, under the queue's change lock: keep it
@@ -356,13 +372,73 @@ impl MergeQueue {
                 builds,
                 changes: Mutex::new(()),
                 land_hook: Mutex::new(None),
+                terminal_sink: Mutex::new(None),
             }),
         })
     }
 
     /// Run `hook` after every landing from now on (replacing any earlier one).
     pub fn set_land_hook(&self, hook: LandHook) {
-        *self.inner.land_hook.lock().unwrap_or_else(|e| e.into_inner()) = Some(hook);
+        *self
+            .inner
+            .land_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(hook);
+    }
+
+    /// Send every terminal result from now on to `sink` (replacing any earlier
+    /// one). The sink runs under the change lock: see [`terminal`].
+    pub fn set_terminal_sink(&self, sink: Arc<dyn TerminalSink>) {
+        *self
+            .inner
+            .terminal_sink
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(sink);
+    }
+
+    /// Report the end of `request`'s attempt. Call exactly once, where its
+    /// state becomes terminal.
+    fn emit_terminal(
+        &self,
+        request: &LandRequest,
+        outcome: TerminalOutcome,
+        landed_sha: Option<String>,
+    ) {
+        let sink = self
+            .inner
+            .terminal_sink
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let Some(sink) = sink else { return };
+        let reviewer = request.reviewer.as_ref().map(|choice| ReviewerProvenance {
+            harness: choice.harness,
+            model: choice.model.clone(),
+            effort: None,
+            cross_family: choice.is_cross_family(),
+            chat_id: request.verdict.as_ref().map(|v| v.reviewer_chat_id.clone()),
+        });
+        let result = TerminalResult {
+            attempt_id: request.id.clone(),
+            implementing_chat_id: request.owner.chat_id.clone(),
+            work_item_id: request.work_item_id.clone(),
+            project_id: request.project_id.clone(),
+            tested_sha: request.tested_sha.clone(),
+            landed_sha,
+            outcome,
+            reason: request.reason.clone(),
+            routing: request.routing.clone(),
+            reviewer,
+        };
+        let started = std::time::Instant::now();
+        sink.record(&result);
+        if started.elapsed() > SLOW_SINK {
+            tracing::warn!(
+                attempt = %result.attempt_id,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "merge queue: the terminal sink is slow; it runs under the queue's lock"
+            );
+        }
     }
 
     fn changes(&self) -> MutexGuard<'_, ()> {
@@ -455,6 +531,7 @@ impl MergeQueue {
             doc_deltas: new.doc_deltas,
             build: new.build,
             owner: new.owner,
+            routing: new.routing,
             target_existed: !creates,
             state: if check.is_clean() {
                 LandState::Queued
@@ -487,6 +564,9 @@ impl MergeQueue {
             )?;
         }
         self.inner.store.insert(&mut request)?;
+        if request.state == LandState::Conflicted {
+            self.emit_terminal(&request, TerminalOutcome::Conflicted, None);
+        }
         Ok(request)
     }
 
@@ -566,6 +646,7 @@ impl MergeQueue {
                 &mut request,
                 LandState::Rejected,
                 format!("review rejected: {summary}"),
+                TerminalOutcome::ReviewRejected,
             )?;
         }
         Ok(request)
@@ -585,6 +666,7 @@ impl MergeQueue {
             &mut request,
             LandState::Cancelled,
             cut(reason, MAX_NOTE_BYTES),
+            TerminalOutcome::Cancelled,
         )?;
         Ok(request)
     }
@@ -609,6 +691,7 @@ impl MergeQueue {
             &mut request,
             LandState::Cancelled,
             cut(&reason, MAX_NOTE_BYTES),
+            TerminalOutcome::Cancelled,
         )?;
         Ok(request)
     }
@@ -704,16 +787,18 @@ impl MergeQueue {
         })
     }
 
-    /// End a request without landing it.
+    /// End a request without landing it, and report how.
     fn finish(
         &self,
         request: &mut LandRequest,
         state: LandState,
         reason: String,
+        outcome: TerminalOutcome,
     ) -> Result<StepOutcome, MergeQueueError> {
         request.state = state;
         request.reason = Some(reason);
         self.save(request)?;
+        self.emit_terminal(request, outcome, None);
         self.clean_up(request);
         Ok(Self::advanced(request))
     }
@@ -728,7 +813,8 @@ impl MergeQueue {
         request.attempts += 1;
         if request.attempts >= MAX_ATTEMPTS {
             let reason = format!("gave up after {} attempts: {why}", request.attempts);
-            return self.finish(request, LandState::Failed, reason);
+            let outcome = TerminalOutcome::Infra(InfraKind::Contention);
+            return self.finish(request, LandState::Failed, reason, outcome);
         }
         self.remove_worktree(request);
         request.state = LandState::Queued;
@@ -885,7 +971,8 @@ impl MergeQueue {
                 if let Err(error) = self.ensure_worktree(request, &candidate) {
                     self.cancel_build(request);
                     let reason = format!("could not restore the merge: {error}");
-                    return self.finish(request, LandState::Failed, reason);
+                    let outcome = TerminalOutcome::Infra(InfraKind::Git);
+                    return self.finish(request, LandState::Failed, reason, outcome);
                 }
                 return self.enqueue_build(request, &candidate);
             }
@@ -909,10 +996,13 @@ impl MergeQueue {
         }
         match self.merge_candidate(request) {
             Ok(None) => {}
-            Ok(Some((state, reason))) => return self.finish(request, state, reason),
+            Ok(Some((state, reason, outcome))) => {
+                return self.finish(request, state, reason, outcome);
+            }
             Err(error) => {
                 let reason = format!("could not prepare the merge: {error}");
-                return self.finish(request, LandState::Failed, reason);
+                let outcome = TerminalOutcome::Infra(InfraKind::Git);
+                return self.finish(request, LandState::Failed, reason, outcome);
             }
         }
         let candidate = request
@@ -947,7 +1037,8 @@ impl MergeQueue {
             }
             Err(error) => {
                 let reason = format!("the build was refused: {error}");
-                self.finish(request, LandState::Failed, reason)
+                let outcome = TerminalOutcome::Infra(InfraKind::BuildHost);
+                self.finish(request, LandState::Failed, reason, outcome)
             }
         }
     }
@@ -998,7 +1089,7 @@ impl MergeQueue {
     fn merge_candidate(
         &self,
         request: &mut LandRequest,
-    ) -> Result<Option<(LandState, String)>, MergeQueueError> {
+    ) -> Result<Option<(LandState, String, TerminalOutcome)>, MergeQueueError> {
         let repo = PathBuf::from(&request.repo);
         let (target, creates) = self.target_for(&repo, request)?;
         request.target_existed |= !creates;
@@ -1010,12 +1101,18 @@ impl MergeQueue {
             paths,
         });
         if let Some(reason) = reason {
-            return Ok(Some((LandState::Conflicted, reason)));
+            return Ok(Some((
+                LandState::Conflicted,
+                reason,
+                TerminalOutcome::Conflicted,
+            )));
         }
         if git::is_ancestor(&repo, &request.tested_sha, &target)? {
+            // Nothing to land, and nothing wrong with the work.
             return Ok(Some((
                 LandState::Failed,
                 "the tested commit is already in the target".into(),
+                TerminalOutcome::Cancelled,
             )));
         }
         // A crash may have left an earlier attempt's worktree behind.
@@ -1039,7 +1136,11 @@ impl MergeQueue {
                 target_sha: target,
                 paths,
             });
-            return Ok(Some((LandState::Conflicted, reason)));
+            return Ok(Some((
+                LandState::Conflicted,
+                reason,
+                TerminalOutcome::Conflicted,
+            )));
         }
         for path in changelog::fold(
             &worktree,
@@ -1072,12 +1173,14 @@ impl MergeQueue {
                 request,
                 LandState::Failed,
                 "the build job is unknown".into(),
+                TerminalOutcome::Infra(InfraKind::Store),
             );
         };
         let job = match self.inner.builds.get(&job_id) {
             Ok(job) => job,
             Err(error @ BuildJobError::NotFound(_)) => {
-                return self.finish(request, LandState::Failed, error.to_string());
+                let outcome = TerminalOutcome::Infra(InfraKind::BuildHost);
+                return self.finish(request, LandState::Failed, error.to_string(), outcome);
             }
             Err(error) => return self.wait(request, error.to_string()),
         };
@@ -1095,7 +1198,14 @@ impl MergeQueue {
             if let Some(why) = &job.reason {
                 reason.push_str(&format!(": {why}"));
             }
-            return self.finish(request, LandState::Failed, reason);
+            // A failed run is the change failing its tests. A timeout, a lost
+            // host or a cancelled job says nothing about the change.
+            let outcome = if job.state == JobState::Failed {
+                TerminalOutcome::GateFailed
+            } else {
+                TerminalOutcome::Infra(InfraKind::BuildHost)
+            };
+            return self.finish(request, LandState::Failed, reason, outcome);
         }
         // The merge commit stays pinned; the files are no longer needed.
         self.remove_worktree(request);
@@ -1145,7 +1255,17 @@ impl MergeQueue {
             landed_at: request.updated_at,
         };
         self.inner.store.save_landed(request, &landing)?;
-        let hook = self.inner.land_hook.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        self.emit_terminal(
+            request,
+            TerminalOutcome::Landed,
+            Some(landing.landed_sha.clone()),
+        );
+        let hook = self
+            .inner
+            .land_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         if let Some(hook) = hook {
             hook(request, &landing);
         }
@@ -1168,6 +1288,7 @@ impl MergeQueue {
                 request,
                 LandState::Failed,
                 "the merge commit is unknown".into(),
+                TerminalOutcome::Infra(InfraKind::Store),
             );
         };
         let repo = PathBuf::from(&request.repo);

@@ -4314,6 +4314,59 @@ async fn a_dependent_is_offered_once_after_its_prerequisites_pull_request_merges
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_dependent_is_offered_once_after_the_merge_queue_lands_its_prerequisite() {
+    use mast_engine::work_queue::WorkQueueDispatcher;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let rig = rig().await;
+    mark_project(&rig).await;
+    launch(&rig, &manager_params(&rig, "mq-manager", "Plan")).await.unwrap();
+    // The implementation is not queued and has no pull request. The review
+    // needs it landed, and only the merge queue can say so.
+    let implementation = create_child(&rig, "mq-impl", "Implementation").await;
+    let review = create_child(&rig, "mq-review", "Review").await;
+    queue_item(&rig, "mq-q", &review).await;
+    let client = &rig.client;
+    let mutate = |body: serde_json::Value| async move { client.call(methods::WORK_OUTLINE_MUTATE, body).await.unwrap() };
+    mutate(json!({ "op": "setQueuePosition", "workItemId": implementation,
+        "change": { "type": "setCompletion", "completion": "landed" }, "operationId": "mq-landed" })).await;
+    mutate(json!({ "op": "setQueuePosition", "workItemId": review,
+        "change": { "type": "setPrerequisites", "workItemIds": [implementation] }, "operationId": "mq-requires" })).await;
+    let snapshot_now = || {
+        mast_doc::materialize_work_outline(SPACE, &rig.core.workspace.work_outline_inputs(SPACE))
+    };
+    let store = rig.root.join("merge-queue-offers-test.json");
+    let landed = Arc::new(AtomicBool::new(false));
+    let build = || {
+        let landed = landed.clone();
+        let target = implementation.clone();
+        WorkQueueDispatcher::new(
+            rig.core.workspace.clone(),
+            service(&rig),
+            rig.core.orchestrator_wakes.clone(),
+            None,
+        )
+        .with_dispatch_records(records_at(&rig, Some(store.clone())))
+        .with_landed_source(move |id| id == target && landed.load(Ordering::SeqCst))
+    };
+    let remembered = || std::fs::read_to_string(&store).unwrap_or_default();
+
+    let dispatcher = build();
+    dispatcher.evaluate(&snapshot_now()).await;
+    assert_eq!(dispatcher.offers_made(), 0);
+    assert!(!remembered().contains(&review), "{}", remembered());
+    // A landing writes nothing to the registry, so the Space is on the recheck clock.
+    assert_eq!(dispatcher.held_spaces(), 1);
+
+    // The merge queue lands it. The next pass offers the review, once.
+    landed.store(true, Ordering::SeqCst);
+    dispatcher.evaluate(&snapshot_now()).await;
+    dispatcher.evaluate(&snapshot_now()).await;
+    assert_eq!(dispatcher.offers_made(), 1);
+    assert!(remembered().contains(&review), "{}", remembered());
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_dependent_keeps_its_offer_when_a_reported_prerequisite_goes_cold() {
     use mast_engine::work_queue::WorkQueueDispatcher;
     use mast_proto::work_status::PullRequestFacts;
@@ -5733,6 +5786,42 @@ async fn a_report_without_a_manager_or_with_a_bad_commit_starts_nothing() {
     let dispatcher = ReviewDispatcher::new(rig.core.workspace.clone(), service(&rig), None);
     assert_eq!(dispatcher.dispatch(&worker, &completion("abcdef1")).await.unwrap(), None);
     assert!(dispatcher.dispatch(&worker, &completion("nothex!")).await.is_err());
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_completion_hook_sees_each_dispatch_of_a_manager_project() {
+    use mast_engine::review_dispatch::{CompletionEvent, ReviewDispatcher};
+    use mast_proto::DispatchState;
+    use std::sync::Mutex;
+    let rig = rig().await;
+    let (manager, item, worker) = manager_with_worker(&rig, "ch").await;
+    let dispatcher = ReviewDispatcher::new(rig.core.workspace.clone(), service(&rig), None);
+    let events: Arc<Mutex<Vec<CompletionEvent>>> = Arc::default();
+    let seen = events.clone();
+    dispatcher.set_completion_hook(Arc::new(move |event| seen.lock().unwrap().push(event.clone())));
+
+    dispatcher.dispatch(&worker, &completion("ABCDEF1")).await.unwrap().unwrap();
+    let DispatchState::Started { chat_id: reviewer } = dispatcher.records_for_item(&item)[0].state.clone() else {
+        panic!("the review started")
+    };
+    // A replay reports the same event again, so a hook must be idempotent.
+    dispatcher.dispatch(&worker, &completion("abcdef1")).await.unwrap().unwrap();
+    let expected = CompletionEvent {
+        worker_chat_id: worker.clone(),
+        work_item_id: item.clone(),
+        manager_chat_id: manager.clone(),
+        tested_sha: "abcdef1".into(),
+        evidence: "nextest: 120 passed".into(),
+        reviewer_chat_id: Some(reviewer.clone()),
+    };
+    assert_eq!(*events.lock().unwrap(), vec![expected.clone(), expected]);
+
+    // A bad commit is an error before any event, and the reviewer reporting
+    // back completes nothing of its own.
+    assert!(dispatcher.dispatch(&worker, &completion("nothex!")).await.is_err());
+    assert_eq!(dispatcher.dispatch(&reviewer, &completion("abcdef1")).await.unwrap(), None);
+    assert_eq!(events.lock().unwrap().len(), 2);
     rig.core.shutdown().await;
 }
 
