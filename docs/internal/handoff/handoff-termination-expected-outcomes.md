@@ -118,8 +118,8 @@ needs no interruption.
 Test: `explicit_hand_off_ends_the_predecessors_running_turn`. It uses a fake
 harness that starts a real child process and asserts the child is gone. A second
 case in the body uses a fake harness that ignores cancel, and asserts the
-successor's first turn still starts and the commit is not delayed past the
-bounded interrupt wait.
+hand-off reply returns and the successor's first turn starts without waiting
+for the interrupt's settle wait (about 5 seconds).
 
 ### 2. A tool call already in flight
 
@@ -163,8 +163,11 @@ Expected: the replay passes the superseded check only when its operation id
 derives the recorded successor. It returns that successor and creates no second
 chat, no second first turn and no second set of moved workers. It re-asserts
 termination, so a hand-off that committed but never ended the turn is finished
-by the replay. A different operation id from a superseded chat is refused. A
-replay for a hand-off that never committed completes it.
+by the replay. The existing "an archived chat cannot hand off orchestration"
+check in `prepare_orchestrator_successor` gets the same exception, so a replay
+of a role-less chat's own hand-off is not refused there. A different operation
+id from a superseded chat is refused. A replay for a hand-off that never
+committed completes it.
 
 Test: `replaying_a_hand_off_returns_the_same_successor_and_still_ends_the_predecessor`.
 
@@ -216,6 +219,19 @@ happens. A Stop never un-terminates the predecessor, never resumes it and never
 leaves its queue paused with rows stuck on it.
 
 Test: `a_user_stop_racing_the_hand_off_leaves_one_terminal_turn_and_a_committed_hand_off`.
+
+### Not terminal: hand-offs that archive nothing
+
+A dialog hand-off with archive declined, and a credit-limit hand-off.
+
+Expected: neither writes the marker. For the dialog case the running turn is
+ended once at the commit; for the credit-limit case nothing is ended (its
+source has no turn in flight). Afterwards the source's tool calls succeed, a
+message sent to it is queued and run on it, and a new run on it starts, so a
+stalled chat can still run once its limit resets.
+
+Test: `a_hand_off_that_archives_nothing_never_refuses_or_blocks_its_source`.
+It covers both hand-offs and fails if either chat is marked superseded.
 
 ## End-to-end proof
 
