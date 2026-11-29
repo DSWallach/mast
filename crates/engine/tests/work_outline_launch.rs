@@ -4346,7 +4346,7 @@ async fn a_dependent_is_offered_once_after_the_merge_queue_lands_its_prerequisit
             None,
         )
         .with_dispatch_records(records_at(&rig, Some(store.clone())))
-        .with_landed_source(move |id| id == target && landed.load(Ordering::SeqCst))
+        .with_landed_source(move |id, _project| id == target && landed.load(Ordering::SeqCst))
     };
     let remembered = || std::fs::read_to_string(&store).unwrap_or_default();
 

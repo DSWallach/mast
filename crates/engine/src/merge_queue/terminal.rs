@@ -16,10 +16,13 @@
 //!   was saved) emits once, when the landing is recorded. Submitting the same
 //!   commit again after a failure, conflict or cancellation is a new request,
 //!   so a new attempt with a new [`TerminalResult::attempt_id`].
-//! - Called **under the queue's change lock**. [`TerminalSink::record`] must be
-//!   cheap and must not block: no file, database or network I/O, no waiting on
-//!   another lock, and never a call back into the queue. Hand the result to a
-//!   channel ([`ChannelSink`]) and write the ledger from the receiving task.
+//! - Called **after the queue's change lock is released**, on the thread of the
+//!   call that made the transition (`submit`, `record_verdict`, `cancel`,
+//!   `force_cancel` or `tick`), before that call returns. A sink may call back
+//!   into the queue without deadlocking, but it still delays that caller, so
+//!   [`TerminalSink::record`] must be cheap and must not block: no file,
+//!   database or network I/O and no waiting on other locks. Hand the result to
+//!   a channel ([`ChannelSink`]) and write the ledger from the receiving task.
 //!   The queue logs a warning when a call takes longer than [`SLOW_SINK`].
 //! - It cannot fail the land. The land, or the failure, has already been saved.
 //! - [`TerminalResult::attempt_id`] is the idempotency key. A sink that
@@ -93,8 +96,11 @@ pub enum TerminalOutcome {
     Conflicted,
     /// Failed for a reason outside the model's work.
     Infra(InfraKind),
-    /// Withdrawn before it ended, or made moot (its commit is already in the
-    /// target).
+    /// Withdrawn before it ended, or made moot: the request ends in
+    /// [`LandState::Failed`](super::LandState::Failed) with the reason "the
+    /// tested commit is already in the target", yet its outcome is `Cancelled`,
+    /// because there was nothing left to land and nothing wrong with the work.
+    /// A sink tells the two apart by `reason`.
     Cancelled,
 }
 
@@ -152,7 +158,8 @@ impl TerminalResult {
 }
 
 /// Where terminal results go. See the [module contract](self): `record` runs
-/// under the queue's change lock, so it must be cheap and non-blocking.
+/// after the queue's change lock is released (on the thread that made the
+/// change), so it must be cheap and non-blocking.
 pub trait TerminalSink: Send + Sync {
     fn record(&self, result: &TerminalResult);
 }

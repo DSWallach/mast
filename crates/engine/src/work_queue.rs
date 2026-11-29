@@ -55,6 +55,8 @@ pub(crate) enum PrLookup {
 enum Wake {
     Outline,
     Pr(bool),
+    /// The merge queue landed something (`false`: its channel closed).
+    Landing(bool),
     Recheck,
 }
 
@@ -134,9 +136,12 @@ pub struct WorkQueueDispatcher {
     held_recheck: std::time::Duration,
     /// Whether the merge queue landed an item (see [`Self::with_merge_queue`]).
     landed: Option<LandedSource>,
+    /// Ticks when the merge queue lands something, to look at held Spaces now.
+    landings: Option<tokio::sync::watch::Receiver<u64>>,
 }
 
-type LandedSource = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+/// Whether an item landed for the queue of a project, by item id and project id.
+type LandedSource = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
 
 /// Facts of a linked pull request from the PR cache. A lookup that came back
 /// empty for a URL that is linked cannot mean "no such PR", so it stays
@@ -262,6 +267,7 @@ impl WorkQueueDispatcher {
             pr_revision: None,
             held_recheck: HELD_RECHECK,
             landed: None,
+            landings: None,
         }
     }
 
@@ -282,21 +288,35 @@ impl WorkQueueDispatcher {
 
     /// Count an item the engine's merge queue landed as landed, so an item that
     /// waits on it with `QueueCompletion::Landed` is offered without a pull
-    /// request. A landing needs no registry write, so the held recheck clock
-    /// (which already covers `NotLanded` waits) is what notices it.
-    pub fn with_merge_queue(self, queue: crate::merge_queue::MergeQueue) -> Self {
-        self.with_landed_source(move |item| matches!(queue.landed(item), Ok(Some(_))))
+    /// request. Only a landing on `main` or on one of the project's own
+    /// integration branches counts (`merge_queue::lands_for_project`). A landing
+    /// writes nothing to the registry, so the queue's landing signal wakes the
+    /// watcher for the held Spaces at once; the held recheck clock is the
+    /// fallback.
+    pub fn with_merge_queue(mut self, queue: crate::merge_queue::MergeQueue) -> Self {
+        self.landings = Some(queue.watch_landings());
+        // One indexed store read per call, which a pass makes once per queued
+        // item and prerequisite: not worth a cache that could go stale.
+        self.with_landed_source(move |item, project| match queue.landed_for_project(item, project) {
+            Ok(landed) => landed,
+            Err(error) => {
+                // Unreadable is not the same as not landed: say so. The item
+                // stays unreleased until a later pass can read the store.
+                tracing::warn!(%error, item, project, "work queue: could not read the merge queue's landings");
+                false
+            }
+        })
     }
 
-    /// [`Self::with_merge_queue`] over any source (tests).
+    /// [`Self::with_merge_queue`] over any source of `(item, project)` (tests).
     #[doc(hidden)]
-    pub fn with_landed_source(mut self, source: impl Fn(&str) -> bool + Send + Sync + 'static) -> Self {
+    pub fn with_landed_source(mut self, source: impl Fn(&str, &str) -> bool + Send + Sync + 'static) -> Self {
         self.landed = Some(Arc::new(source));
         self
     }
 
-    fn queue_landed(&self, item: &str) -> bool {
-        self.landed.as_ref().is_some_and(|landed| landed(item))
+    fn queue_landed(&self, item: &str, project: &str) -> bool {
+        self.landed.as_ref().is_some_and(|landed| landed(item, project))
     }
 
     /// Read linked pull requests from `source` (tests).
@@ -357,6 +377,7 @@ impl WorkQueueDispatcher {
         tokio::spawn(async move {
             let mut changes = this.workspace.watch_changes();
             let mut pr_revision = this.pr_revision.clone();
+            let mut landings = this.landings.clone();
             let mut markers: HashMap<String, (u64, u64, bool)> = HashMap::new();
             let mut recheck_clock = HeldRecheck::new(this.held_recheck);
             loop {
@@ -406,6 +427,12 @@ impl WorkQueueDispatcher {
                         None => std::future::pending().await,
                     }
                 };
+                let landed = async {
+                    match landings.as_mut() {
+                        Some(landings) => landings.changed().await.is_ok(),
+                        None => std::future::pending().await,
+                    }
+                };
                 let deadline = recheck_clock.deadline;
                 let recheck = async move {
                     match deadline {
@@ -422,15 +449,17 @@ impl WorkQueueDispatcher {
                         Wake::Outline
                     }
                     alive = pr_changed => Wake::Pr(alive),
+                    alive = landed => Wake::Landing(alive),
                     _ = recheck => Wake::Recheck,
                 };
                 recheck_clock.on_wake(&wake);
                 match wake {
                     Wake::Outline => {}
                     Wake::Pr(false) => pr_revision = None,
+                    Wake::Landing(false) => landings = None,
                     // The outline did not change, but a held Space is looked
                     // at again; Spaces with nothing held are left alone.
-                    Wake::Pr(true) | Wake::Recheck => {
+                    Wake::Pr(true) | Wake::Landing(true) | Wake::Recheck => {
                         for space in lock(&this.state).held_spaces.iter() {
                             markers.remove(space);
                         }
@@ -472,7 +501,7 @@ impl WorkQueueDispatcher {
                     now,
                     &|url| self.pr_facts(url, PrLookup::Peek),
                     &|chat| self.chat_activity(chat),
-                    &|item| self.queue_landed(item),
+                    &|item| self.queue_landed(item, &project.id),
                 );
                 (fetched, queue)
             })
@@ -600,7 +629,7 @@ impl WorkQueueDispatcher {
             now,
             &|url| self.pr_facts(url, PrLookup::Fetch),
             &|chat| self.chat_activity(chat),
-            &|item| self.queue_landed(item),
+            &|item| self.queue_landed(item, &project.id),
         ) else {
             return;
         };
