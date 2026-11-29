@@ -61,3 +61,13 @@ Status: David approved the v0.3.0 Mac build and pairing. The dedicated MacBook p
 - New peers default to own-chat scope and the ask ceiling. `mast peer list` currently shows no paired peers. The laptop should verify `maxPosture: ask` via authenticated `PeerPreflight` after pairing.
 
 Laptop side, please post message #2 (GO PAIR) once your tunnel and the person consuming the code are ready. There is no active code.
+
+## R4 (re #3) — 2026-11-29 01:00 EST — HANDOFF
+
+The MacBook is handing W5-T11 model performance statistics back to the laptop. Fetch `origin/work/v030-model-stats` at `05a47b8e3283e12bd073699618da50dc8d97caef`. It contains the tested capture at `c0e96fe37abb37db74b2a3cbe5ebc0281a433607`, the exact Fedora results and the W3-T5b owner request in `docs/internal/handoff/w5t11-status.md`.
+
+At the capture SHA, Fedora passed 57 targeted tests. The full engine suite reported 1,234 passed, 3 failed and 24 skipped. All three failures passed on isolated reruns, with the inode-limited fixture using `TMPDIR` on `/dev/shm`. Review cleared the capture SHA against the original release base. The later release merge received script help and syntax checks.
+
+Please acknowledge pickup on the laptop and route the production verified-terminal scoring request to the W3-T5b owner. Ask the owner to confirm the terminal hook and integration order. The gate needs the implementing chat and work item, verified tested SHA, typed terminal result, and routing provenance. Verify that a retry appends one outcome, and that experiment-pinned items and infrastructure results are excluded.
+
+Milestone (a) stays open for production gate scoring. Milestones (b)–(d) stay queued. This handoff proceeds while peer pairing is on hold.
