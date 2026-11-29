@@ -54,6 +54,11 @@ Each call is a single plain command, for example `scripts/remote-cargo.sh start 
 
 How the desktop host is reached over Tailscale, how its ssh key and GitHub sync were set up, and what to check when it fails: [docs/internal/desktop-build-host.md](../internal/desktop-build-host.md).
 
+The remote wrapper reports detected setup failures as `infrastructure <reason>`
+via status, fence, wait and stop. Shell exits 126 and 127 are ambiguous across
+wrapper launches and Cargo processes, so they are reported as infrastructure
+and excluded from model outcomes, including for older numeric markers.
+
 `sh scripts/tests/test-remote-cargo.sh` tests the script on one machine with a fake `ssh`, `df`, `flock`, `setsid` and `cargo` (the device-lock, `--admit` and `--quiet-window` tests use the real `flock` and lock paths of their own; `RC_SH=bash` or `RC_SH=dash` runs the remote script under that shell); it needs `perl`.
 
 ## Agent process lifetime

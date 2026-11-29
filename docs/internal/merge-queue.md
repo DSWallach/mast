@@ -172,17 +172,31 @@ pub enum TerminalOutcome {
 
 ## Completion hook
 
-`ReviewDispatcher::set_completion_hook(hook)` runs `hook(&CompletionEvent)` after
-every `dispatch` of a worker's `report_to_parent` completion that belongs to a
-project run by a Manager (replays included, so a hook is idempotent; a reviewer
-reporting back and a worker outside a Manager's project produce no event).
-`merge_queue::completion::completion_hook(queue, resolver)` is the hook that
-submits: a `LandPlanResolver` turns the event into a `LandPlan` (repository,
-target ref, build argv, owner, routing, reviewer) or `None`. The hook submits it
-on a blocking task and saves the reviewer with the request. SQLite binds the
-completion's dispatch operation to that request, including terminal requests.
-A replay returns the bound request across restarts, even after an explicit new
-attempt. `land_for_completion` is the same thing synchronously.
+`ReviewDispatcher::set_completion_hook(hook)` runs `hook(&CompletionEvent)` for
+eligible `report_to_parent` completions from the original implementing worker.
+An eligible replay may invoke the hook again. Blocked dispatches still report
+to the parent. Reviewer reports and replays from another worker do not invoke
+the hook.
+
+`merge_queue::completion::completion_hook(workspace, queue, resolver)` runs
+`land_for_completion` on a blocking task. A bound replay returns the saved
+attempt and skips the resolver. For an unbound operation, the resolver can
+supply a plan with repository, target ref, build command, owner, routing and
+reviewer. Before automatic insertion or binding, the owning engine rechecks
+local authority, the live worker assignment and generation, and the current
+Manager. The lock order is queue changes → registry → SQLite. Resolution,
+Git and callback delivery are outside the registry lock. The automatic
+submission pins the tested commit after the authorized insert while the queue
+lock still excludes a step. A refusal leaves no pin.
+
+V1 did not record dispatch operation bindings. For an unbound legacy
+completion, the policy is to use the oldest attempt for the canonical
+repository, target ref, item and full tested SHA. If the inputs or recorded
+owner disagree, or if the same item and SHA have history on another lane,
+automatic landing refuses the operation. Binding leaves the original request
+and evidence intact. An explicit submit can still start a new attempt after
+failure, conflict or cancellation, including an intentional attempt on a
+different lane.
 
 ## Follow-ups
 
@@ -191,7 +205,7 @@ attempt. `land_for_completion` is the same thing synchronously.
   rules, the implementer's resolved model and effort and whether it is
   experiment-pinned, and the reviewer from `select_reviewer` over
   `signed_in_reviewers`. Install it with
-  `review_dispatch.set_completion_hook(completion_hook(queue, resolver))`
+  `review_dispatch.set_completion_hook(completion_hook(workspace, queue, resolver))`
   and drive `MergeQueue::tick` from an engine task.
 - Feed the reviewer's verdict (from `review_publish`) to `record_verdict`.
 - Make the UI, `work_queue_read` and the health probe use

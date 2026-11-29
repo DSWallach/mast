@@ -5816,9 +5816,15 @@ async fn the_completion_hook_sees_each_dispatch_of_a_manager_project() {
     };
     // A replay reports the same event again, so a hook must be idempotent.
     dispatcher.dispatch(&worker, &completion("abcdef1")).await.unwrap().unwrap();
+    let snapshot = mast_doc::materialize_work_outline(
+        SPACE, &rig.core.workspace.work_outline_inputs(SPACE),
+    );
     let expected = CompletionEvent {
         worker_chat_id: worker.clone(),
         work_item_id: item.clone(),
+        space_id: SPACE.into(),
+        assignment_generation: snapshot.assignments.iter()
+            .find(|assignment| assignment.chat_id == worker).unwrap().generation.clone(),
         manager_chat_id: manager.clone(),
         tested_sha: "abcdef1".into(),
         evidence: "nextest: 120 passed".into(),
@@ -5852,6 +5858,53 @@ async fn the_completion_hook_sees_each_dispatch_of_a_manager_project() {
     assert_eq!(seen[2].worker_chat_id, worker);
     assert_eq!(seen[2].tested_sha, "fedcba9");
     drop(seen);
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn blocked_fresh_and_replayed_reviews_report_to_the_parent_without_a_land_hook() {
+    use mast_proto::DispatchState;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let rig = rig().await;
+    let (manager, item, worker) = manager_with_worker(&rig, "blocked-hook").await;
+    rig.core.orchestrator_wakes.note_user_activity(&manager, Some(true)).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    rig.core.review_dispatch.set_completion_hook(Arc::new(move |_| {
+        seen.fetch_add(1, Ordering::SeqCst);
+    }));
+
+    let started_sha = "abcdef1";
+    let claimed_sha = "abcdef2";
+    let fresh_sha = "abcdef3";
+    report_completion(&rig, &worker, started_sha).await;
+    rig.core.test_inject_work_item_launch_fault(LaunchStep::Assigned);
+    report_completion(&rig, &worker, claimed_sha).await;
+    let started = dispatch_state(&rig, &item, started_sha);
+    assert!(matches!(started, DispatchState::Started { .. }));
+    assert_eq!(dispatch_state(&rig, &item, claimed_sha), DispatchState::Claimed);
+    assert!(rig.core.workspace.chat(&reviewer_of(&item, claimed_sha)).unwrap().is_some());
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    rig.core.workspace.connect_registry_url("ws://127.0.0.1:9/never");
+    let before = all_chats(&rig);
+    for sha in [started_sha, claimed_sha, fresh_sha] {
+        let reply = rig.client.call(methods::REPORT_TO_PARENT, json!({
+            "chatId": worker, "text": format!("completion {sha}"), "completion": completion(sha)
+        })).await.unwrap();
+        let line = dispatch_line(&reply);
+        assert!(line.contains("blocked (user)") && line.contains("authoritative engine"), "{line}");
+        let held = rig.core.orchestrator_wakes.status(&manager).held;
+        assert!(held.iter().filter_map(|wake| wake.report.as_deref()).any(|report| {
+            report.contains(&line) && report.contains(&format!("completion {sha}"))
+        }));
+    }
+    assert_eq!(all_chats(&rig), before);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(dispatch_state(&rig, &item, started_sha), started);
+    assert_eq!(dispatch_state(&rig, &item, claimed_sha), DispatchState::Claimed);
+    assert!(matches!(dispatch_state(&rig, &item, fresh_sha), DispatchState::Blocked { .. }));
     rig.core.shutdown().await;
 }
 

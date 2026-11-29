@@ -27,7 +27,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use mast_proto::{
     ChatConfig, CreateChatForWorkItemParams, DispatchKind, DispatchRecord, DispatchState,
-    HarnessId, ReportCompletion, SandboxLevel, StandingRoleKind, WorkItemPrompt,
+    HarnessId, ReportCompletion, SandboxLevel, WorkItemPrompt,
     dispatch_operation_id, resolve_model,
 };
 use serde::{Deserialize, Serialize};
@@ -53,6 +53,9 @@ pub struct ReviewDispatcher {
 pub struct CompletionEvent {
     pub worker_chat_id: String,
     pub work_item_id: String,
+    pub space_id: String,
+    /// The live worker assignment at dispatch, if it has a generation.
+    pub assignment_generation: Option<String>,
     /// The Manager of the item's project.
     pub manager_chat_id: String,
     /// The full-length or abbreviated commit the worker reported, normalized.
@@ -63,8 +66,8 @@ pub struct CompletionEvent {
     pub reviewer_chat_id: Option<String>,
 }
 
-/// Runs after each dispatch of a completion that belongs to a project run by a
-/// Manager, repeats and replays included, so it must be idempotent. It runs
+/// Runs after an eligible dispatch by the original implementing worker,
+/// replays included, so it must be idempotent. It runs
 /// inline on the report path: do any slow work on another task.
 pub type CompletionHook = Arc<dyn Fn(&CompletionEvent) + Send + Sync>;
 
@@ -269,22 +272,14 @@ impl ReviewDispatcher {
         worker_chat_id: &str,
         completion: &ReportCompletion,
     ) -> Result<Option<String>, String> {
-        let Some((line, record)) = self.dispatch_review(worker_chat_id, completion).await? else {
+        let Some((line, event)) = self.dispatch_review(worker_chat_id, completion).await? else {
             return Ok(None);
         };
         let hook = lock(&self.completion_hook).clone();
-        if let Some(hook) = hook {
-            hook(&CompletionEvent {
-                worker_chat_id: record.worker_chat_id,
-                work_item_id: record.work_item_id,
-                manager_chat_id: record.manager_chat_id,
-                tested_sha: record.commit_sha,
-                evidence: record.evidence,
-                reviewer_chat_id: match record.state {
-                    DispatchState::Started { chat_id } => Some(chat_id),
-                    _ => None,
-                },
-            });
+        if let (Some(hook), Some(event)) = (hook, event)
+            && self.workspace.commit_automatic_land(&event, || Ok(())).is_ok()
+        {
+            hook(&event);
         }
         Ok(Some(line))
     }
@@ -293,7 +288,7 @@ impl ReviewDispatcher {
         &self,
         worker_chat_id: &str,
         completion: &ReportCompletion,
-    ) -> Result<Option<(String, DispatchRecord)>, String> {
+    ) -> Result<Option<(String, Option<CompletionEvent>)>, String> {
         let completion = completion.normalized()?;
         let worker = self
             .workspace
@@ -301,15 +296,34 @@ impl ReviewDispatcher {
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("unknown chat {worker_chat_id}"))?;
         let space = worker.space_id.clone().ok_or("worker is not in a Space")?;
-        let item = self
+        let (item, assignment_generation) = self
             .workspace
-            .chat_assigned_work_item(worker_chat_id, &space)
+            .automatic_land_assignment(worker_chat_id, &space)
             .ok_or("worker is not assigned to a work item, so there is nothing to review")?;
-        let Some(manager) = self.manager_of(&space, &item) else {
+        let Some(manager) = self.workspace.completion_manager(&space, &item) else {
             return Ok(None);
         };
         let operation_id = dispatch_operation_id(DispatchKind::Review, &item, &completion.tested_sha);
 
+        let blocked = self.blocker(&worker, &manager);
+        let report = |line, record: DispatchRecord| {
+            let event = (record.worker_chat_id == worker_chat_id
+                && !matches!(record.state, DispatchState::Blocked { .. }))
+            .then(|| CompletionEvent {
+                worker_chat_id: record.worker_chat_id,
+                work_item_id: record.work_item_id,
+                space_id: space.clone(),
+                assignment_generation: assignment_generation.clone(),
+                manager_chat_id: record.manager_chat_id,
+                tested_sha: record.commit_sha,
+                evidence: record.evidence,
+                reviewer_chat_id: match record.state {
+                    DispatchState::Started { chat_id } => Some(chat_id),
+                    _ => None,
+                },
+            });
+            Some((line, event))
+        };
         let (launch, claimed) = {
             let mut records = lock(&self.records);
             // Check the reporting chat against every review, including a
@@ -333,7 +347,10 @@ impl ReviewDispatcher {
             }
             let replay = match records.get(&operation_id) {
                 Some(record) if matches!(record.state, DispatchState::Started { .. }) => {
-                    return Ok(Some((started_line(record), record.clone())));
+                    if let Some(line) = replay_blocked_line(&blocked, &manager, record) {
+                        return Ok(Some((line, None)));
+                    }
+                    return Ok(report(started_line(record), record.clone()));
                 }
                 // Only a half-made chat needs its original launch back, because
                 // the launch inputs include the parent. With no chat yet,
@@ -342,6 +359,9 @@ impl ReviewDispatcher {
                     if matches!(record.state, DispatchState::Claimed)
                         && matches!(self.workspace.chat(&mast_proto::work_outline::derive_id(&operation_id, mast_proto::work_outline::roles::CHAT)), Ok(Some(_))) =>
                 {
+                    if let Some(line) = replay_blocked_line(&blocked, &manager, record) {
+                        return Ok(Some((line, None)));
+                    }
                     Some((record.launch.clone(), record.clone()))
                 }
                 // Absent, blocked earlier, or claimed with no chat: look at the blockers again.
@@ -350,7 +370,6 @@ impl ReviewDispatcher {
             match replay {
                 Some(replay) => replay,
                 None => {
-                    let blocked = self.blocker(&worker, &manager);
                     let launch = blocked
                         .is_none()
                         .then(|| review_launch(&item, &completion, &manager, &operation_id));
@@ -395,7 +414,7 @@ impl ReviewDispatcher {
             }
         };
         let Some(launch) = launch else {
-            return Ok(Some((blocked_line(&claimed), claimed)));
+            return Ok(Some((blocked_line(&claimed), None)));
         };
         match self.launch.create_chat_for_work_item(&launch).await {
             Ok(reply) => {
@@ -406,15 +425,15 @@ impl ReviewDispatcher {
                 if let Some(error) = unsaved {
                     line.push_str(&format!(" The record was not saved ({error}); a restart may start it again."));
                 }
-                Ok(Some((line, record)))
+                Ok(report(line, record))
             }
-            Err(error) => Ok(Some((
+            Err(error) => Ok(report(
                 format!(
                     "Review not started yet ({}). It is retried when this report is delivered again.",
                     error.message
                 ),
                 claimed,
-            ))),
+            )),
         }
     }
 
@@ -480,19 +499,6 @@ impl ReviewDispatcher {
         Ok(SpecAuditDispatch { operation_id, chat_id: reply.chat_id, choice, replayed: false })
     }
 
-    /// The Manager of the project `item` is in.
-    fn manager_of(&self, space: &str, item: &str) -> Option<String> {
-        let mut cursor = Some(item.to_owned());
-        for _ in 0..64 {
-            let id = cursor?;
-            if let Some(manager) = self.workspace.standing_role_chat(StandingRoleKind::Manager, &id) {
-                return Some(manager);
-            }
-            cursor = self.workspace.effective_work_item_parent(space, &id);
-        }
-        None
-    }
-
     /// Why a dispatch must not start now, and who can resolve it.
     fn blocker(&self, worker: &mast_proto::Chat, manager: &str) -> Option<(String, String)> {
         if !self.workspace.is_local_authority() {
@@ -510,7 +516,7 @@ impl ReviewDispatcher {
             .ok()
             .flatten()
             .is_some_and(|chat| !chat.archived && chat.device_id == here);
-        if worker.device_id != here || !manager_here {
+        if worker.archived || worker.device_id != here || !manager_here {
             return Some((
                 "The worker and the Manager must both run on the device that dispatches.".into(),
                 "user".into(),
@@ -867,6 +873,20 @@ fn started_line(record: &DispatchRecord) -> String {
         "Review dispatched: reviewer chat {chat_id} on commit {} (operation {}).",
         record.commit_sha, record.operation_id
     )
+}
+
+fn replay_blocked_line(
+    blocked: &Option<(String, String)>,
+    manager: &str,
+    record: &DispatchRecord,
+) -> Option<String> {
+    if let Some((reason, owner)) = blocked {
+        return Some(format!("Review blocked ({owner}): {reason}"));
+    }
+    (record.manager_chat_id != manager).then(|| {
+        "Review blocked (user): The Manager changed since this review was dispatched."
+            .into()
+    })
 }
 
 fn blocked_line(record: &DispatchRecord) -> String {

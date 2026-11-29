@@ -16,7 +16,9 @@ use mast_engine::merge_queue::{
     ReviewVerdict, StepOutcome,
 };
 use mast_engine::review_dispatch::{CompletionEvent, ReviewerCandidate, select_reviewer};
-use mast_proto::{HarnessId, ReasoningLevel};
+use mast_engine::workspace_host::{WorkspaceHost, WorkspaceHostConfig};
+use mast_proto::{HarnessId, ReasoningLevel, StandingRoleKind, WorkOutlineActor, WorkOutlineMutation};
+use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -1390,19 +1392,75 @@ impl LandPlanResolver for FakeResolver {
     }
 }
 
-fn completion_event(item: &str, worker: &str, sha: &str) -> CompletionEvent {
-    CompletionEvent {
+fn outline(workspace: &WorkspaceHost, mutation: Value) -> mast_proto::WorkOutlineMutateReply {
+    let mutation: WorkOutlineMutation = serde_json::from_value(mutation).unwrap();
+    let actor = WorkOutlineActor {
+        kind: mast_proto::WorkOutlineActorKind::User,
+        device_id: "device".into(),
+        ..Default::default()
+    };
+    workspace.work_outline_mutate(&mutation, &actor, &[]).unwrap()
+}
+
+fn completion_event(f: &Fixture, worker: &str, sha: &str) -> (WorkspaceHost, CompletionEvent) {
+    let workspace = WorkspaceHost::open(
+        Arc::new(mast_sync::DocsStore::open(&f.root.join("registry")).unwrap()),
+        WorkspaceHostConfig {
+            device_id: "device".into(),
+            device_name: "Test".into(),
+            platform: std::env::consts::OS.into(),
+            org_id: "org".into(),
+            user_id: "user".into(),
+            edge: None,
+        },
+    )
+    .unwrap();
+    workspace.create_space("space", "device", f.repo.to_str().unwrap(), None, true).unwrap();
+    for chat in [worker, "manager", "next-manager"] {
+        workspace.create_chat(chat, Some("space"), Some("device"), None, None).unwrap();
+    }
+    let item = outline(&workspace, json!({
+        "op": "createWorkItem", "spaceId": "space", "operationId": "create-item", "title": "Item"
+    }))
+    .work_item_id
+    .unwrap();
+    outline(&workspace, json!({
+        "op": "updateWorkItem", "workItemId": item, "operationId": "mark-project",
+        "changes": {"isProject": true}
+    }));
+    workspace.adopt_standing_role(StandingRoleKind::Manager, &item, "manager", &[]).unwrap();
+    assign_completion_worker(&workspace, &item, worker, "first-assignment");
+    let snapshot = mast_doc::materialize_work_outline(
+        "space", &workspace.work_outline_inputs("space"),
+    );
+    let generation = snapshot.assignments.iter().find(|row| row.chat_id == worker)
+        .unwrap().generation.clone();
+    assert!(generation.is_some());
+    (workspace, CompletionEvent {
         worker_chat_id: worker.into(),
-        work_item_id: item.into(),
+        work_item_id: item,
+        space_id: "space".into(),
+        assignment_generation: generation,
         manager_chat_id: "manager".into(),
         tested_sha: sha.into(),
         evidence: "nextest: 12 passed".into(),
         reviewer_chat_id: Some("reviewer-chat".into()),
-    }
+    })
 }
 
-#[test]
-fn a_completion_becomes_one_land_request_with_the_planned_reviewer() {
+fn assign_completion_worker(workspace: &WorkspaceHost, item: &str, worker: &str, op: &str) {
+    outline(workspace, json!({
+        "op": "assignChatToWorkItem", "workItemId": item, "chatId": worker, "operationId": op
+    }));
+}
+
+fn completion_bindings(f: &Fixture) -> i64 {
+    let db = rusqlite::Connection::open(f.root.join("queue/merge-queue.sqlite3")).unwrap();
+    db.query_row("SELECT count(*) FROM completion_attempts", [], |row| row.get(0)).unwrap()
+}
+
+#[tokio::test]
+async fn a_completion_becomes_one_land_request_with_the_planned_reviewer() {
     let f = Fixture::new(&[]);
     let sink = f.sink();
     git(&f.repo, &["update-ref", LEAD_REF, &f.base]);
@@ -1412,18 +1470,18 @@ fn a_completion_becomes_one_land_request_with_the_planned_reviewer() {
         base: f.base.clone(),
         with_plan: true,
     };
-    let event = completion_event("item-1", "worker-7", &sha[..10]);
-    let request = land_for_completion(&f.queue, &resolver, &event)
+    let (workspace, event) = completion_event(&f, "worker-7", &sha[..10]);
+    let request = land_for_completion(&workspace, &f.queue, &resolver, &event)
         .unwrap()
         .unwrap();
     assert_eq!(request.state, LandState::Queued);
-    assert_eq!(request.work_item_id, "item-1");
+    assert_eq!(request.work_item_id, event.work_item_id);
     assert_eq!(request.tested_sha, sha);
     assert_eq!(request.owner.chat_id, "worker-7");
     assert!(request.reviewer.as_ref().unwrap().is_cross_family());
 
     // The same completion again (a replayed report) is the same request.
-    let again = land_for_completion(&f.queue, &resolver, &event)
+    let again = land_for_completion(&workspace, &f.queue, &resolver, &event)
         .unwrap()
         .unwrap();
     assert_eq!(again.id, request.id);
@@ -1438,11 +1496,11 @@ fn a_completion_becomes_one_land_request_with_the_planned_reviewer() {
     let result = sink.only();
     assert_eq!(result.implementing_chat_id, "worker-7");
     assert_eq!(result.outcome, TerminalOutcome::Landed);
-    assert!(f.queue.landed("item-1").unwrap().is_some());
+    assert!(f.queue.landed(&event.work_item_id).unwrap().is_some());
 }
 
-#[test]
-fn terminal_completion_replays_keep_the_original_attempt_across_reopen_and_explicit_retry() {
+#[tokio::test]
+async fn terminal_completion_replays_keep_the_original_attempt_across_reopen_and_explicit_retry() {
     for terminal in [
         LandState::Failed,
         LandState::Conflicted,
@@ -1464,8 +1522,8 @@ fn terminal_completion_replays_keep_the_original_attempt_across_reopen_and_expli
             base: f.base.clone(),
             with_plan: true,
         };
-        let event = completion_event("item-1", "worker", &sha);
-        let first = land_for_completion(&f.queue, &resolver, &event)
+        let (workspace, event) = completion_event(&f, "worker", &sha);
+        let first = land_for_completion(&workspace, &f.queue, &resolver, &event)
             .unwrap()
             .unwrap();
         match terminal {
@@ -1485,7 +1543,7 @@ fn terminal_completion_replays_keep_the_original_attempt_across_reopen_and_expli
         let queue = MergeQueue::open(&f.root.join("queue"), f.builds.clone()).unwrap();
         queue.set_terminal_sink(sink.clone());
         let replay = || {
-            land_for_completion(&queue, &resolver, &event)
+            land_for_completion(&workspace, &queue, &resolver, &event)
                 .unwrap()
                 .unwrap()
         };
@@ -1495,7 +1553,7 @@ fn terminal_completion_replays_keep_the_original_attempt_across_reopen_and_expli
         // A caller can explicitly retry the same change. A late copy of the
         // old report still resolves to the original attempt.
         git(&f.repo, &["update-ref", LEAD_REF, &f.base]);
-        let mut new = f.request("item-1", &sha, None);
+        let mut new = f.request(&event.work_item_id, &sha, None);
         new.doc_deltas.clear();
         let retry = queue.submit(new).unwrap();
         assert_ne!(retry.id, first.id);
@@ -1506,14 +1564,18 @@ fn terminal_completion_replays_keep_the_original_attempt_across_reopen_and_expli
     }
 }
 
-#[test]
-fn a_completion_adopts_its_terminal_request_from_a_v1_store() {
+#[tokio::test]
+async fn a_legacy_completion_after_an_explicit_retry_binds_to_the_oldest_attempt() {
     let f = Fixture::new(&[]);
     let sha = f.branch("worker", &[("worker.txt", "worker\n")]);
-    let mut new = f.request("item-1", &sha, None);
+    let (workspace, event) = completion_event(&f, "worker", &sha[..12]);
+    let mut new = f.request(&event.work_item_id, &sha, None);
     new.doc_deltas.clear();
-    let original = f.queue.submit(new).unwrap();
-    f.queue.cancel(&original.id, "withdrawn").unwrap();
+    new.owner.chat_id = event.worker_chat_id.clone();
+    // The legacy row did not record model provenance.
+    new.routing = None;
+    let original = f.queue.submit(new.clone()).unwrap();
+    let original = f.queue.cancel(&original.id, "withdrawn").unwrap();
     let db = rusqlite::Connection::open(f.root.join("queue/merge-queue.sqlite3")).unwrap();
     db.execute_batch("DROP TABLE completion_attempts; PRAGMA user_version=1;")
         .unwrap();
@@ -1522,31 +1584,127 @@ fn a_completion_adopts_its_terminal_request_from_a_v1_store() {
     let queue = MergeQueue::open(&f.root.join("queue"), f.builds.clone()).unwrap();
     let sink = Arc::new(RecordingSink::default());
     queue.set_terminal_sink(sink.clone());
+    new.branch = "manual-retry".into();
+    new.build.argv.push("different".into());
+    new.owner.chat_id = "retry-worker".into();
+    let retry = queue.submit(new).unwrap();
+
     let resolver = FakeResolver {
         repo: f.repo.clone(),
         base: f.base.clone(),
         with_plan: true,
     };
-    let event = completion_event("item-1", "worker", &sha);
-    let adopted = land_for_completion(&queue, &resolver, &event)
-        .unwrap()
-        .unwrap();
-    assert_eq!(adopted.id, original.id);
-    assert_eq!(adopted.state, LandState::Cancelled);
+    let adopted = land_for_completion(&workspace, &queue, &resolver, &event)
+        .unwrap().unwrap();
+    assert_eq!(adopted, original, "adoption cannot replace legacy evidence");
+    assert_eq!(queue.list().unwrap(), [original.clone(), retry]);
+    assert_eq!(completion_bindings(&f), 1);
     assert!(sink.all().is_empty());
 
-    let different = f.branch("changed", &[("worker.txt", "changed\n")]);
-    let event = completion_event("item-1", "worker", &different);
-    let new = land_for_completion(&queue, &resolver, &event)
-        .unwrap()
-        .unwrap();
-    assert_ne!(new.id, original.id);
-    assert_eq!(new.state, LandState::Queued);
-    assert_eq!(queue.list().unwrap().len(), 2);
+    let must_not_resolve = ChangingResolver(resolver, || panic!("bound replay ran the resolver"));
+    let replay = land_for_completion(&workspace, &queue, &must_not_resolve, &event)
+        .unwrap().unwrap();
+    assert_eq!(replay, original, "bound replay bypasses the resolver");
 }
 
-#[test]
-fn a_completion_without_a_plan_submits_nothing() {
+#[tokio::test]
+async fn an_unbound_legacy_completion_refuses_an_owner_mismatch_or_lane_drift() {
+    for different_lane in [false, true] {
+        let f = Fixture::new(&[]);
+        let sha = f.branch("worker", &[("worker.txt", "worker\n")]);
+        let (workspace, event) = completion_event(&f, "worker", &sha);
+        let mut new = f.request(&event.work_item_id, &sha, None);
+        new.doc_deltas.clear();
+        new.owner.chat_id = if different_lane { "worker" } else { "another-worker" }.into();
+        if different_lane {
+            new.target_ref = "mast/int/proj/another-lead".into();
+        }
+        let original = f.queue.submit(new.clone()).unwrap();
+        let original = f.queue.cancel(&original.id, "withdrawn").unwrap();
+        let resolver = FakeResolver { repo: f.repo.clone(), base: f.base.clone(), with_plan: true };
+        let refuse = |expected| {
+            let error = land_for_completion(&workspace, &f.queue, &resolver, &event).unwrap_err();
+            assert!(error.contains(expected), "{error}");
+            assert_eq!(completion_bindings(&f), 0);
+        };
+        let expected = if different_lane { "legacy origin" } else { "different inputs" };
+        refuse(expected);
+        assert_eq!(f.queue.list().unwrap(), [original.clone()]);
+        // The original still wins over a later matching manual attempt, and a
+        // manual attempt on the resolved lane cannot disambiguate older history.
+        new.owner.chat_id = "worker".into();
+        new.target_ref = LEAD.into();
+        let later = f.queue.submit(new).unwrap();
+        refuse(expected);
+        assert_eq!(f.queue.list().unwrap(), [original, later]);
+    }
+}
+
+struct ChangingResolver<F>(FakeResolver, F);
+
+impl<F: Fn() + Send + Sync> LandPlanResolver for ChangingResolver<F> {
+    fn resolve(&self, event: &CompletionEvent) -> Result<Option<LandPlan>, String> {
+        let plan = self.0.resolve(event)?;
+        (self.1)();
+        Ok(plan)
+    }
+}
+
+#[tokio::test]
+async fn automatic_landing_rechecks_live_authority_before_insert_or_legacy_bind() {
+    for legacy in [false, true] {
+        for change in ["authority", "assignment", "Manager"] {
+            let f = Fixture::new(&[]);
+            let sha = if !legacy && change == "Manager" {
+                let target = f.branch("target", &[("a.txt", "target\n")]);
+                git(&f.repo, &["update-ref", LEAD_REF, &target]);
+                f.branch("worker", &[("a.txt", "worker\n")])
+            } else {
+                f.branch("worker", &[("worker.txt", "worker\n")])
+            };
+            let (workspace, event) = completion_event(&f, "worker", &sha);
+            if legacy {
+                let mut new = f.request(&event.work_item_id, &sha, None);
+                new.doc_deltas.clear();
+                new.owner.chat_id = "worker".into();
+                let row = f.queue.submit(new).unwrap();
+                f.queue.cancel(&row.id, "withdrawn").unwrap();
+            }
+            let before = f.queue.list().unwrap();
+            let sink = f.sink();
+            let resolver = ChangingResolver(
+                FakeResolver { repo: f.repo.clone(), base: f.base.clone(), with_plan: true },
+                || match change {
+                    "authority" => workspace.connect_registry_url("ws://127.0.0.1:9/never"),
+                    "assignment" => {
+                        outline(&workspace, json!({
+                            "op": "removeChatFromWorkItem", "chatId": event.worker_chat_id,
+                            "operationId": "remove-assignment"
+                        }));
+                        assign_completion_worker(&workspace, &event.work_item_id,
+                            &event.worker_chat_id, "replacement-assignment");
+                    }
+                    "Manager" => {
+                        let rotated = workspace.rotate_standing_role_for_chat("manager", "next-manager")
+                            .unwrap().unwrap();
+                        assert_eq!(rotated.current_chat_id.as_deref(), Some("next-manager"));
+                    }
+                    _ => unreachable!(),
+                },
+            );
+            let error = land_for_completion(&workspace, &f.queue, &resolver, &event).unwrap_err();
+            let expected = if change == "authority" { "authoritative" } else { change };
+            assert!(error.contains(expected), "{error}");
+            assert_eq!(f.queue.list().unwrap(), before);
+            assert_eq!(completion_bindings(&f), 0);
+            assert!(sink.all().is_empty());
+            assert!(git(&f.repo, &["for-each-ref", "refs/mast/merge-queue"]).is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_completion_without_a_plan_submits_nothing() {
     let f = Fixture::new(&[]);
     let sha = f.branch("one", &[("one.txt", "1\n")]);
     let resolver = FakeResolver {
@@ -1554,9 +1712,9 @@ fn a_completion_without_a_plan_submits_nothing() {
         base: f.base.clone(),
         with_plan: false,
     };
-    let event = completion_event("item-1", "worker-7", &sha);
+    let (workspace, event) = completion_event(&f, "worker-7", &sha);
     assert_eq!(
-        land_for_completion(&f.queue, &resolver, &event).unwrap(),
+        land_for_completion(&workspace, &f.queue, &resolver, &event).unwrap(),
         None
     );
     assert!(f.queue.list().unwrap().is_empty());

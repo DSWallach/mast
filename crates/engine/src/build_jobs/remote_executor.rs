@@ -28,8 +28,9 @@
 //! start is lost, `remote-cargo.sh fence <name>` settles it atomically on the host through the
 //! job's claim file: `fenced` means the job has not run and now never will, even if the start
 //! command is still on its way, so it is safe to queue the job again; `started` or `exit N`
-//! means the host owns a job under that name, which is adopted. While the host cannot be
-//! reached the job stays `running` without a pid, and every later probe fences first.
+//! or `infrastructure <reason>` means the host owns a job under that name, which is adopted.
+//! While the host cannot be reached the job stays `running` without a pid, and every later probe
+//! fences first.
 //!
 //! The job itself is `scripts/remote-cargo.sh start ... -- cargo ...`; `status`, `wait` and
 //! `stop` follow it. The start option comes from [`StartMode`]: the three-slot desktop uses
@@ -214,6 +215,44 @@ enum Fence {
     Unknown(String),
 }
 
+enum RemoteResult {
+    Exit(i32),
+    Infrastructure(String),
+}
+
+fn remote_result(text: &str) -> Option<RemoteResult> {
+    let ambiguous = |code| {
+        RemoteResult::Infrastructure(format!(
+            "remote Cargo exit {code} is ambiguous: the shell cannot distinguish an exec failure from a process exit"
+        ))
+    };
+    if let Some(code) = text
+        .strip_prefix("exit ")
+        .and_then(|code| code.trim().parse::<i32>().ok())
+    {
+        return Some(match code {
+            126 | 127 => ambiguous(code),
+            _ => RemoteResult::Exit(code),
+        });
+    }
+    let reason = text.strip_prefix("infrastructure ")?;
+    Some(match reason {
+        "ambiguous-exit-126" => ambiguous(126),
+        "ambiguous-exit-127" => ambiguous(127),
+        "slot-env" => RemoteResult::Infrastructure(
+            "remote wrapper could not load the slot environment".into(),
+        ),
+        "cwd" => RemoteResult::Infrastructure(
+            "remote wrapper could not enter the build directory".into(),
+        ),
+        "log" => RemoteResult::Infrastructure("remote wrapper could not open the build log".into()),
+        "cargo-unavailable" => {
+            RemoteResult::Infrastructure("remote wrapper could not find Cargo on PATH".into())
+        }
+        _ => RemoteResult::Infrastructure(format!("remote wrapper setup failed: {reason}")),
+    })
+}
+
 pub struct RemoteExecutor {
     transport: Arc<dyn RemoteTransport>,
     /// Host profile id -> ssh alias for the profiles this executor serves.
@@ -322,6 +361,7 @@ impl Executor for RemoteExecutor {
             1 if text.contains("name in use") => {
                 self.confirm_start(&remote.ssh, &name, "the job name is already in use")
             }
+            1 if text.starts_with("infrastructure ") => Err(StartError::Failed(text)),
             1 if is_slot_refusal(&text) => Err(StartError::Busy(text)),
             1 if is_transient_refusal(&text) => Err(StartError::HostBusy(text)),
             _ => Err(StartError::Failed(first_line(&text, &out.stderr))),
@@ -359,11 +399,8 @@ impl Executor for RemoteExecutor {
                 pid,
             };
         }
-        if let Some(code) = text
-            .strip_prefix("exit ")
-            .and_then(|c| c.trim().parse::<i32>().ok())
-        {
-            return Probe::Exited(self.collect(job, &host, &name, code));
+        if let Some(result) = remote_result(text) {
+            return Probe::Exited(self.collect(job, &host, &name, result));
         }
         match text {
             "died" => Probe::Gone("the job died on the host without an exit marker".into()),
@@ -407,7 +444,7 @@ impl RemoteExecutor {
         match self.cargo(vec![s("fence"), ssh.to_string(), name.to_string()]) {
             Ok(out) if out.code == 0 => match out.stdout.trim() {
                 "fenced" => Fence::NeverRuns,
-                text if text == "started" || text.starts_with("exit ") => Fence::Started,
+                text if text == "started" || remote_result(text).is_some() => Fence::Started,
                 text => Fence::Unknown(format!("unexpected fence output {text:?}")),
             },
             Ok(out) => Fence::Unknown(first_line(&out.stdout, &out.stderr)),
@@ -456,7 +493,7 @@ impl RemoteExecutor {
     }
 
     /// Fetch the trimmed report and the log tail of a finished remote job into the local log.
-    fn collect(&self, job: &Job, host: &str, name: &str, code: i32) -> ExitRecord {
+    fn collect(&self, job: &Job, host: &str, name: &str, result: RemoteResult) -> ExitRecord {
         let report = self
             .cargo(vec![s("wait"), host.to_string(), name.to_string(), s("1s")])
             .ok()
@@ -469,9 +506,14 @@ impl RemoteExecutor {
         ) {
             let _ = std::fs::write(&job.log_path, log.stdout);
         }
+        let (exit_code, spawn_error) = match result {
+            RemoteResult::Exit(code) => (Some(code), None),
+            RemoteResult::Infrastructure(reason) => (None, Some(reason)),
+        };
         ExitRecord {
             version: 1,
-            exit_code: Some(code),
+            exit_code,
+            spawn_error,
             summary: report,
             ..Default::default()
         }

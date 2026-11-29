@@ -572,7 +572,7 @@ impl MergeQueue {
     fn submit_attempt(
         &self,
         new: NewLandRequest,
-        completion_op: Option<&str>,
+        completion: Option<&completion::CompletionSubmission<'_>>,
         reviewer: Option<ReviewerChoice>,
     ) -> Result<LandRequest, MergeQueueError> {
         if !safe_id(&new.work_item_id) {
@@ -612,43 +612,48 @@ impl MergeQueue {
         let repo_key = repo.to_string_lossy().into_owned();
 
         let mut changes = self.changes();
-        if let Some(operation_id) = completion_op
-            && let Some(existing) = self.inner.store.for_completion(operation_id)?
-        {
-            return Ok(existing);
-        }
-        if let Some(mut existing) =
+        let existing = if let Some(completion) = completion {
+            // Another report could have bound this operation during resolution.
+            if let Some(bound) = self.inner.store.for_completion(completion.operation_id)? {
+                return completion.commit(|| Ok(bound));
+            }
+            self.inner.store.completion_origin(
+                &repo_key, &target_ref, &new.work_item_id, &tested,
+            )?
+        } else {
             self.inner
                 .store
                 .latest_matching(&repo_key, &target_ref, &new.work_item_id, &tested)?
-            && (completion_op.is_some()
-                || !matches!(
-                    existing.state,
-                    LandState::Conflicted | LandState::Failed | LandState::Cancelled
-                ))
-        {
-            let same = existing.project_id == new.project_id
+                .filter(|request| {
+                    !matches!(
+                        request.state,
+                        LandState::Conflicted | LandState::Failed | LandState::Cancelled
+                    )
+                })
+        };
+        if let Some(existing) = existing {
+            let same_inputs = existing.project_id == new.project_id
                 && existing.branch == new.branch
                 && existing.base_ref == new.base_ref
                 && existing.changelog_fragment == fragment
                 && existing.doc_deltas == new.doc_deltas
                 && existing.build == new.build;
-            if !same {
+            let same_owner = completion.is_none()
+                || (existing.owner == new.owner
+                    && existing.routing.as_ref().is_none_or(|routing| {
+                        new.routing.as_ref() == Some(routing)
+                    }));
+            if !same_inputs || !same_owner {
                 return Err(invalid(format!(
                     "land request {} ({}) already covers this commit with different inputs",
                     existing.id,
                     existing.state.as_str()
                 )));
             }
-            if let Some(operation_id) = completion_op {
-                if existing.reviewer.is_none()
-                    && reviewer.is_some()
-                    && !existing.state.is_terminal()
-                {
-                    existing.reviewer = reviewer;
-                    existing.updated_at = now_ms();
-                }
-                self.inner.store.adopt_completion(operation_id, &existing)?;
+            if let Some(completion) = completion {
+                completion.commit(|| {
+                    self.inner.store.adopt_completion(completion.operation_id, &existing.id)
+                })?;
             }
             return Ok(existing);
         }
@@ -695,18 +700,29 @@ impl MergeQueue {
             created_at: now,
             updated_at: now,
         };
-        if request.state == LandState::Queued {
-            // Keep the tested commit alive even if its branch is deleted.
-            git::run(
-                &repo,
-                &[
-                    "update-ref",
-                    &pin(&request.id, "tested"),
-                    &request.tested_sha,
-                ],
-            )?;
+        if let Some(completion) = completion {
+            completion.commit(|| {
+                self.inner.store.insert(&mut request, Some(completion.operation_id))
+            })?;
+            // Start the pin only after the authorized write. A refusal cannot
+            // leave a ref behind, and the queue lock still excludes a step.
+            if request.state == LandState::Queued
+                && let Err(error) = pin_tested_commit(&repo, &request)
+            {
+                self.finish(
+                    &mut changes,
+                    &mut request,
+                    LandState::Failed,
+                    format!("could not pin the tested commit: {error}"),
+                    TerminalOutcome::Infra(InfraKind::Git),
+                )?;
+            }
+        } else {
+            if request.state == LandState::Queued {
+                pin_tested_commit(&repo, &request)?;
+            }
+            self.inner.store.insert(&mut request, None)?;
         }
-        self.inner.store.insert(&mut request, completion_op)?;
         if request.state == LandState::Conflicted {
             self.emit_terminal(&mut changes, &request, TerminalOutcome::Conflicted, None);
         }
@@ -1372,14 +1388,18 @@ impl MergeQueue {
         if job.state != JobState::Succeeded {
             let mut reason = format!("build job {job_id} ended {}", job.state.as_str());
             if let Some(code) = job.exit_code {
-                reason.push_str(&format!(" (exit {code})"));
+                if matches!(code, 126 | 127) {
+                    reason.push_str(&format!(" (exit {code}, ambiguous shell launch status)"));
+                } else {
+                    reason.push_str(&format!(" (exit {code})"));
+                }
             }
             if let Some(why) = &job.reason {
                 reason.push_str(&format!(": {why}"));
             }
             // The change failed its tests only when its build ran and exited
             // with a code the engine did not ask for. A job that never started
-            // (no code, or the shell reports 126/127 for a launch refusal),
+            // (no code, or an older executor recorded ambiguous shell codes 126/127),
             // one the engine stopped, a timeout, a lost host or a cancel
             // say nothing about whether the change passed its tests.
             let build_failed = job.state == JobState::Failed
@@ -1520,6 +1540,12 @@ impl MergeQueue {
             }
         }
     }
+}
+
+/// Keep the tested commit alive even if its branch is deleted.
+fn pin_tested_commit(repo: &Path, request: &LandRequest) -> Result<(), MergeQueueError> {
+    git::run(repo, &["update-ref", &pin(&request.id, "tested"), &request.tested_sha])?;
+    Ok(())
 }
 
 fn pin(request_id: &str, name: &str) -> String {

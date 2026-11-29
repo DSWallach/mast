@@ -148,22 +148,13 @@ impl Store {
         .transpose()
     }
 
-    /// Adopt an existing request and, if needed, its reviewer in one write.
+    /// Bind a legacy operation without changing any evidence on its request.
     pub fn adopt_completion(
         &self,
         operation_id: &str,
-        request: &LandRequest,
+        request_id: &str,
     ) -> Result<(), MergeQueueError> {
-        let data = serde_json::to_string(request).map_err(store_error)?;
-        self.with(|c| {
-            let tx = c.transaction()?;
-            tx.execute(
-                "UPDATE requests SET data=?2 WHERE id=?1",
-                params![request.id, data],
-            )?;
-            Self::bind_completion(&tx, operation_id, &request.id)?;
-            tx.commit()
-        })
+        self.with(|c| Self::bind_completion(c, operation_id, request_id))
     }
 
     fn bind_completion(
@@ -276,6 +267,35 @@ impl Store {
                 &[repo, target_ref, work_item_id, tested_sha],
             )?
             .pop())
+    }
+
+    /// V1 recorded attempts in queue order. With history on more than one
+    /// lane, it cannot prove which lane the original completion chose.
+    pub fn completion_origin(
+        &self,
+        repo: &str,
+        target_ref: &str,
+        work_item_id: &str,
+        tested_sha: &str,
+    ) -> Result<Option<LandRequest>, MergeQueueError> {
+        let row = self.with(|c| {
+            c.query_row(
+                "SELECT data, EXISTS (
+                    SELECT 1 FROM requests
+                     WHERE work_item_id=?3 AND tested_sha=?4 AND (repo<>?1 OR target_ref<>?2)
+                 ) FROM requests WHERE work_item_id=?3 AND tested_sha=?4 ORDER BY seq LIMIT 1",
+                params![repo, target_ref, work_item_id, tested_sha],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
+            )
+            .optional()
+        })?;
+        match row {
+            Some((_, true)) => Err(MergeQueueError::Invalid(
+                "automatic landing cannot establish a legacy origin on the resolved lane".into(),
+            )),
+            Some((data, false)) => decode(data).map(Some),
+            None => Ok(None),
+        }
     }
 
     /// The request a lane works on now: the active one, else the oldest queued.

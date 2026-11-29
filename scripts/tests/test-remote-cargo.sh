@@ -35,6 +35,8 @@ EOF
 cat > "$tmp/bin/setsid" <<'EOF'
 #!/bin/sh
 sleep "${FAKE_SETSID_DELAY:-0}"
+if [ -n "${FAKE_RUNNER_LOG:-}" ]; then ln -s / "/tmp/$FAKE_RUNNER_LOG.log"; fi
+if [ -n "${FAKE_RUNNER_CWD:-}" ]; then rmdir "$FAKE_RUNNER_CWD"; fi
 exec perl -e 'use POSIX; POSIX::setsid(); exec @ARGV' "$@"
 EOF
 cat > "$tmp/home/.cargo/bin/cargo" <<'EOF'
@@ -43,6 +45,7 @@ echo "$@" >> "$FAKE_CARGO_DIR/ran"
 case $1 in
 ok) echo "test result: ok. 1 passed" ;;
 fail) echo "error: boom"; exit 3 ;;
+exit-code) exit "$2" ;;
 sleep) sleep 60 & echo $! > "$FAKE_CARGO_DIR/sleep.pid"; wait ;;
 env) echo "INC=${CARGO_INCREMENTAL-} TGT=${CARGO_TARGET_DIR-}" ;;
 jobs) echo "JOBS=${CARGO_BUILD_JOBS-} NT=${NEXTEST_TEST_THREADS-} RT=${RUST_TEST_THREADS-}" ;;
@@ -51,7 +54,8 @@ esac
 EOF
 chmod +x "$tmp"/bin/* "$tmp/home/.cargo/bin/cargo"
 [ -n "${RC_SH:-}" ] && ln -s "$(command -v "$RC_SH")" "$tmp/bin/sh"
-export PATH="$tmp/bin:$PATH" HOME="$tmp/home" FAKE_CARGO_DIR="$tmp"
+export PATH="$tmp/bin:$PATH" HOME="$tmp/home" FAKE_CARGO_DIR="$tmp" \
+    REMOTE_CARGO_QUIET_LOCK="$tmp/initial-quiet.lock"
 
 rc() { ${RC_SH:-sh} "$script" "$@"; }
 pass() { echo "ok   - $1"; }
@@ -78,6 +82,39 @@ check "a name is single-use" 1 "name in use" -- rc start h "$tmp/wt" $tag $tag-o
 check "start launches a failing job" 0 "started" -- rc start h "$tmp/wt" $tag $tag-fail -- cargo fail
 check "wait reports the job's failure" 1 "error: boom" -- rc wait h $tag-fail 20s
 check "unknown job" 2 "unknown job" -- rc wait h $tag-nope 5s
+
+check "start without a slot env" 0 "started" -- rc start h "$tmp/wt" "$tag" "$tag-env-fallback" -- cargo env
+check "missing slot env keeps the fallback target" 0 "TGT=$HOME/Work/mast-target-$tag" -- rc wait h "$tag-env-fallback" 20s
+
+# Real 126/127 exits are ambiguous in POSIX sh and must never be scored.
+for code in 126 127; do
+    check "start a command returning $code" 0 "started" -- rc start h "$tmp/wt" "$tag" "$tag-ambiguous-$code" -- cargo exit-code "$code"
+    check "wait excludes ambiguous $code" 1 "infrastructure ambiguous-exit-$code" -- rc wait h "$tag-ambiguous-$code" 20s
+    printf '%s\n' "$code" > "/tmp/$tag-old-$code.exit"
+    check "legacy status excludes ambiguous $code" 0 "infrastructure ambiguous-exit-$code" -- rc status h "$tag-old-$code"
+done
+export FAKE_RUNNER_CWD="$tmp/vanishing-cwd"
+mkdir "$FAKE_RUNNER_CWD"
+check "start records a vanished cwd" 0 "started" -- rc start h "$FAKE_RUNNER_CWD" "$tag" "$tag-cwd" -- cargo ok
+unset FAKE_RUNNER_CWD
+check "wait reports a cwd failure" 1 "infrastructure cwd" -- rc wait h "$tag-cwd" 20s
+check "status reads a tagged result" 0 "infrastructure cwd" -- rc status h "$tag-cwd"
+check "fence recognises a finished tagged job" 0 "infrastructure cwd" -- rc fence h "$tag-cwd"
+check "stop preserves a tagged result" 0 "already finished: infrastructure cwd" -- rc stop h "$tag-cwd"
+
+mkdir -p "$HOME/Work"
+envf=$HOME/Work/mast-slot-$tag.env
+printf '%s\n' '(' > "$envf"
+check "start with a broken slot env" 0 "started" -- rc start h "$tmp/wt" "$tag" "$tag-env-error" -- cargo ok
+check "wait reports a slot env failure" 1 "infrastructure slot-env" -- rc wait h "$tag-env-error" 20s
+printf 'export PATH="%s"\n' "$tmp/wt" > "$envf"
+check "start with Cargo unavailable" 0 "started" -- rc start h "$tmp/wt" "$tag" "$tag-missing-cargo" -- cargo ok
+check "wait reports missing Cargo" 1 "infrastructure cargo-unavailable" -- rc wait h "$tag-missing-cargo" 20s
+rm -f "$envf"
+export FAKE_RUNNER_LOG=$tag-log-error
+check "start with a log open failure" 0 "started" -- rc start h "$tmp/wt" "$tag" "$tag-log-error" -- cargo ok
+unset FAKE_RUNNER_LOG
+check "wait reports a log open failure" 1 "infrastructure log" -- rc wait h "$tag-log-error" 20s
 
 # stop reaches the whole job, leaves the runner to write the marker, and frees the slot.
 check "start a long job" 0 "started" -- rc start h "$tmp/wt" $tag $tag-long -- cargo sleep

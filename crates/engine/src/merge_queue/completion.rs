@@ -18,10 +18,11 @@
 //! attempt without changing that binding.
 
 use super::{
-    BuildOwner, BuildSpec, DocDelta, LandRequest, MergeQueue, NewLandRequest,
+    BuildOwner, BuildSpec, DocDelta, LandRequest, MergeQueue, MergeQueueError, NewLandRequest,
     terminal::RoutingProvenance,
 };
 use crate::review_dispatch::{CompletionEvent, CompletionHook, ReviewerChoice};
+use crate::workspace_host::WorkspaceHost;
 use mast_proto::{DispatchKind, dispatch_operation_id};
 use std::{path::PathBuf, sync::Arc};
 
@@ -52,26 +53,54 @@ pub trait LandPlanResolver: Send + Sync {
     fn resolve(&self, event: &CompletionEvent) -> Result<Option<LandPlan>, String>;
 }
 
+pub(super) struct CompletionSubmission<'a> {
+    pub operation_id: &'a str,
+    pub workspace: &'a WorkspaceHost,
+    pub event: &'a CompletionEvent,
+}
+
+impl CompletionSubmission<'_> {
+    pub fn commit<R>(
+        &self,
+        write: impl FnOnce() -> Result<R, MergeQueueError>,
+    ) -> Result<R, MergeQueueError> {
+        self.workspace.commit_automatic_land(self.event, write)
+    }
+}
+
 /// Submit the land request for `event`, if the resolver has a plan. Returns the
 /// request as it stands (a replay returns the earlier one).
 pub fn land_for_completion(
+    workspace: &WorkspaceHost,
     queue: &MergeQueue,
     resolver: &dyn LandPlanResolver,
     event: &CompletionEvent,
 ) -> Result<Option<LandRequest>, String> {
     let operation_id =
         dispatch_operation_id(DispatchKind::Review, &event.work_item_id, &event.tested_sha);
-    if let Some(request) = queue
-        .inner
-        .store
-        .for_completion(&operation_id)
-        .map_err(|error| error.to_string())?
+    let submission = CompletionSubmission {
+        operation_id: &operation_id,
+        workspace,
+        event,
+    };
     {
-        return Ok(Some(request));
+        let _changes = queue.changes();
+        if let Some(request) = submission
+            .commit(|| queue.inner.store.for_completion(&operation_id))
+            .map_err(|error| error.to_string())?
+        {
+            return Ok(Some(request));
+        }
     }
     let Some(plan) = resolver.resolve(event)? else {
         return Ok(None);
     };
+    if plan.owner.chat_id != event.worker_chat_id
+        || plan.owner.space_id != event.space_id
+        || plan.owner.device_id != workspace.device_id()
+    {
+        return Err("the land plan owner is not the implementing worker on this engine".into());
+    }
     queue
         .submit_attempt(
             NewLandRequest {
@@ -88,7 +117,7 @@ pub fn land_for_completion(
                 owner: plan.owner,
                 routing: plan.routing,
             },
-            Some(&operation_id),
+            Some(&submission),
             plan.reviewer,
         )
         .map(Some)
@@ -98,10 +127,19 @@ pub fn land_for_completion(
 /// The [`CompletionHook`] that submits through `resolver`. Submitting runs git
 /// and SQLite, so it goes to a blocking task when called inside a runtime. A
 /// failure is logged: the report it rides on is not affected.
-pub fn completion_hook(queue: MergeQueue, resolver: Arc<dyn LandPlanResolver>) -> CompletionHook {
+pub fn completion_hook(
+    workspace: WorkspaceHost,
+    queue: MergeQueue,
+    resolver: Arc<dyn LandPlanResolver>,
+) -> CompletionHook {
     Arc::new(move |event| {
-        let (queue, resolver, event) = (queue.clone(), resolver.clone(), event.clone());
-        let run = move || match land_for_completion(&queue, resolver.as_ref(), &event) {
+        let (workspace, queue, resolver, event) = (
+            workspace.clone(),
+            queue.clone(),
+            resolver.clone(),
+            event.clone(),
+        );
+        let run = move || match land_for_completion(&workspace, &queue, resolver.as_ref(), &event) {
             Ok(Some(request)) => tracing::debug!(
                 item = %event.work_item_id, request = %request.id, state = request.state.as_str(),
                 "merge queue: land request recorded"
