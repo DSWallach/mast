@@ -45,7 +45,28 @@ pub struct ReviewDispatcher {
     launch: WorkItemLaunchService,
     store: Option<Arc<RecordFile>>,
     records: Arc<Mutex<BTreeMap<String, DispatchRecord>>>,
+    completion_hook: Arc<Mutex<Option<CompletionHook>>>,
 }
+
+/// A worker's tested commit, as [`ReviewDispatcher::dispatch`] saw it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletionEvent {
+    pub worker_chat_id: String,
+    pub work_item_id: String,
+    /// The Manager of the item's project.
+    pub manager_chat_id: String,
+    /// The full-length or abbreviated commit the worker reported, normalized.
+    pub tested_sha: String,
+    pub evidence: String,
+    /// The review chat, once one was started (it is not when dispatch is
+    /// blocked).
+    pub reviewer_chat_id: Option<String>,
+}
+
+/// Runs after each dispatch of a completion that belongs to a project run by a
+/// Manager, repeats and replays included, so it must be idempotent. It runs
+/// inline on the report path: do any slow work on another task.
+pub type CompletionHook = Arc<dyn Fn(&CompletionEvent) + Send + Sync>;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
@@ -136,7 +157,20 @@ impl ReviewDispatcher {
             Some((file, records)) => (Some(Arc::new(file)), records),
             None => (None, BTreeMap::new()),
         };
-        Self { workspace, launch, store, records: Arc::new(Mutex::new(records)) }
+        Self {
+            workspace,
+            launch,
+            store,
+            records: Arc::new(Mutex::new(records)),
+            completion_hook: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Call `hook` after every completion dispatch from now on (replacing any
+    /// earlier hook). The merge queue's submit hangs here: see
+    /// [`crate::merge_queue::completion`].
+    pub fn set_completion_hook(&self, hook: CompletionHook) {
+        *lock(&self.completion_hook) = Some(hook);
     }
 
     /// Every dispatch recorded for `work_item_id`, oldest first.
@@ -231,6 +265,49 @@ impl ReviewDispatcher {
     /// parent should read. `Ok(None)` when the worker is not in a project run
     /// by a Manager (an ordinary report).
     pub async fn dispatch(
+        &self,
+        worker_chat_id: &str,
+        completion: &ReportCompletion,
+    ) -> Result<Option<String>, String> {
+        let line = self.dispatch_review(worker_chat_id, completion).await?;
+        // A reviewer's own report, a worker outside a Manager's project and a
+        // chat that is not assigned all leave no record, so no event.
+        let hook = lock(&self.completion_hook).clone();
+        if let Some(hook) = hook
+            && let Some(event) = self.completion_event(worker_chat_id, completion)
+        {
+            hook(&event);
+        }
+        Ok(line)
+    }
+
+    /// The event for a completion whose review record exists.
+    fn completion_event(&self, worker_chat_id: &str, completion: &ReportCompletion) -> Option<CompletionEvent> {
+        let completion = completion.normalized().ok()?;
+        let worker = self.workspace.chat(worker_chat_id).ok()??;
+        let space = worker.space_id.clone()?;
+        let item = self.workspace.chat_assigned_work_item(worker_chat_id, &space)?;
+        let operation_id = dispatch_operation_id(DispatchKind::Review, &item, &completion.tested_sha);
+        let records = lock(&self.records);
+        let record = records.get(&operation_id)?;
+        // A reviewer reporting back is not completing work of its own.
+        if matches!(&record.state, DispatchState::Started { chat_id } if chat_id == worker_chat_id) {
+            return None;
+        }
+        Some(CompletionEvent {
+            worker_chat_id: worker_chat_id.to_owned(),
+            work_item_id: item,
+            manager_chat_id: record.manager_chat_id.clone(),
+            tested_sha: completion.tested_sha,
+            evidence: completion.evidence,
+            reviewer_chat_id: match &record.state {
+                DispatchState::Started { chat_id } => Some(chat_id.clone()),
+                _ => None,
+            },
+        })
+    }
+
+    async fn dispatch_review(
         &self,
         worker_chat_id: &str,
         completion: &ReportCompletion,

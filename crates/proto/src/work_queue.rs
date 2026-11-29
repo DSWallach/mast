@@ -111,6 +111,11 @@ pub struct QueueEntry {
 /// answered returns the default, whose `state_known` is false.
 pub type PullRequestLookup<'a> = &'a dyn Fn(&str) -> PullRequestFacts;
 
+/// Whether the engine's merge queue has landed a work item's change on a target
+/// ref (`MergeQueue::landed`). It is a third way an item lands, beside a merged
+/// pull request and a person completing it. An archived item never has landed.
+pub type LandedLookup<'a> = &'a dyn Fn(&str) -> bool;
+
 /// What a caller knows about one chat attached to a queued item. The default
 /// is a chat that has done nothing: not a worker, not working, never active.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -213,6 +218,7 @@ fn queue_entry(
     now_ms: i64,
     pull_requests: PullRequestLookup<'_>,
     chat_lookup: ChatLookup<'_>,
+    queue_landed: LandedLookup<'_>,
 ) -> QueueFacts {
     let completed = item.status == WorkItemStatus::Completed;
     let flags = ItemFlags {
@@ -257,12 +263,12 @@ fn queue_entry(
     };
     // Landed is stricter than done: a final handback, a passing test run, or an
     // agent marking the item completed does not land work. Only a merge of every
-    // linked pull request, or a person completing the item, does, and an
-    // archived item never has.
+    // linked pull request, a person completing the item, or the merge queue
+    // landing it does, and an archived item never has.
     let completed_by_person = completed
         && item.completed_by.as_ref().is_some_and(|actor| actor.kind == WorkOutlineActorKind::User);
     let merged = !prs.is_empty() && prs.iter().all(|pr| pr.merged);
-    let landed = !flags.archived && (completed_by_person || merged);
+    let landed = !flags.archived && (completed_by_person || merged || queue_landed(&item.id));
     let entry = QueueEntry {
         work_item_id: item.id.clone(),
         title: item.title.clone(),
@@ -355,6 +361,20 @@ impl WorkOutlineSnapshot {
         pull_requests: PullRequestLookup<'_>,
         chats: ChatLookup<'_>,
     ) -> Vec<QueueEntry> {
+        self.work_queue_with_landed(project_id, now_ms, pull_requests, chats, &|_| false)
+    }
+
+    /// [`Self::work_queue`] that also counts an item the merge queue landed as
+    /// landed, so the items that wait on it with `QueueCompletion::Landed` are
+    /// released without a pull request.
+    pub fn work_queue_with_landed(
+        &self,
+        project_id: &str,
+        now_ms: i64,
+        pull_requests: PullRequestLookup<'_>,
+        chats: ChatLookup<'_>,
+        queue_landed: LandedLookup<'_>,
+    ) -> Vec<QueueEntry> {
         let mut queued: Vec<&WorkItemView> = self
             .items
             .iter()
@@ -385,7 +405,7 @@ impl WorkOutlineSnapshot {
         }
         let mut facts = |item: &WorkItemView| {
             let urls = urls.get(item.id.as_str()).map_or(&[][..], Vec::as_slice);
-            queue_entry(self, item, urls, now_ms, pull_requests, chats)
+            queue_entry(self, item, urls, now_ms, pull_requests, chats, queue_landed)
         };
         queued
             .into_iter()
@@ -422,7 +442,19 @@ impl WorkOutlineSnapshot {
         pull_requests: PullRequestLookup<'_>,
         chats: ChatLookup<'_>,
     ) -> Option<QueueEntry> {
-        let queue = self.work_queue(project_id, now_ms, pull_requests, chats);
+        self.next_queue_offer_with_landed(project_id, now_ms, pull_requests, chats, &|_| false)
+    }
+
+    /// [`Self::next_queue_offer`] over [`Self::work_queue_with_landed`].
+    pub fn next_queue_offer_with_landed(
+        &self,
+        project_id: &str,
+        now_ms: i64,
+        pull_requests: PullRequestLookup<'_>,
+        chats: ChatLookup<'_>,
+        queue_landed: LandedLookup<'_>,
+    ) -> Option<QueueEntry> {
+        let queue = self.work_queue_with_landed(project_id, now_ms, pull_requests, chats, queue_landed);
         let running = queue
             .iter()
             .filter(|entry| entry.state == QueueEntryState::Running)
@@ -696,6 +728,37 @@ mod activity_tests {
 
     fn actor(kind: crate::WorkOutlineActorKind) -> crate::WorkOutlineActor {
         crate::WorkOutlineActor { kind, ..Default::default() }
+    }
+
+    #[test]
+    fn a_merge_queue_landing_releases_the_items_waiting_on_it() {
+        use QueueEntryState::{Ready, Waiting};
+        let items: &[(&str, &str, &[&str], &str)] =
+            &[("a", "", &[], "landed"), ("b", "a1", &["a"], "reported")];
+        let mut snapshot = dependent_queue(items, &[]);
+        // A worker marked `a` completed and reported; nothing has landed it.
+        let a = snapshot.items.iter_mut().find(|item| item.id == "a").unwrap();
+        a.status = WorkItemStatus::Completed;
+        a.completed_by = Some(actor(crate::WorkOutlineActorKind::Agent));
+        let wait_of_b = |queue_landed: &dyn Fn(&str) -> bool, snapshot: &WorkOutlineSnapshot| {
+            let queue =
+                snapshot.work_queue_with_landed("p", 0, &merged(&[]), &no_chats, queue_landed);
+            let b = queue.iter().find(|entry| entry.work_item_id == "b").unwrap();
+            (b.state, b.waiting_on.first().map(|wait| wait.reason))
+        };
+        assert_eq!(wait_of_b(&|_| false, &snapshot), (Waiting, Some(QueueWaitReason::NotLanded)));
+        // Landing another item changes nothing for `b`.
+        assert_eq!(wait_of_b(&|id| id == "b", &snapshot), (Waiting, Some(QueueWaitReason::NotLanded)));
+        assert_eq!(wait_of_b(&|id| id == "a", &snapshot), (Ready, None));
+        let offer =
+            snapshot.next_queue_offer_with_landed("p", 0, &merged(&[]), &no_chats, &|id| id == "a");
+        assert_eq!(offer.map(|entry| entry.work_item_id), Some("b".to_owned()));
+        // The plain methods ignore the merge queue.
+        assert_eq!(snapshot.next_queue_offer("p", 0, &merged(&[]), &no_chats), None);
+        // An archived prerequisite never lands, whatever the merge queue says.
+        let a = snapshot.items.iter_mut().find(|item| item.id == "a").unwrap();
+        a.archived_at = Some(1);
+        assert_eq!(wait_of_b(&|id| id == "a", &snapshot), (Waiting, Some(QueueWaitReason::Archived)));
     }
 
     #[test]
