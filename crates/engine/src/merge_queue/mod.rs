@@ -46,6 +46,7 @@ use crate::build_jobs::{BuildJobError, BuildJobs, JobState, NewJob};
 use crate::review_dispatch::ReviewerChoice;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::VecDeque,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
 };
@@ -292,16 +293,19 @@ struct Inner {
     store: store::Store,
     builds: BuildJobs,
     /// Serializes every change, so a verdict or a cancel never races a step.
-    changes: Mutex<()>,
+    changes: Mutex<Changes>,
     /// Called after each landing is saved.
     land_hook: Mutex<Option<LandHook>>,
     /// Called once per terminal transition; see [`terminal`].
     terminal_sink: Mutex<Option<Arc<dyn TerminalSink>>>,
-    /// Results and landings saved under the change lock, delivered to the sink
-    /// and the hook once it is released (see [`ChangeGuard`]).
-    pending: Mutex<Vec<Pending>>,
     /// Counts landings, so a watcher wakes on each one.
     landings: tokio::sync::watch::Sender<u64>,
+}
+
+#[derive(Default)]
+struct Changes {
+    pending: VecDeque<Pending>,
+    draining: bool,
 }
 
 /// A notification waiting for the change lock to be released.
@@ -310,27 +314,33 @@ enum Pending {
     Landed(Box<(LandRequest, LandedRecord)>),
 }
 
-/// The change lock. Dropping it releases the lock first and then delivers
-/// whatever the change saved to the terminal sink and the land hook, so
-/// neither runs under the lock and either may call back into the queue.
+/// The change lock also protects the notification FIFO. A drainer can only
+/// take a notification after the mutation that queued it releases this lock.
 struct ChangeGuard<'a> {
     queue: &'a MergeQueue,
-    lock: Option<MutexGuard<'a, ()>>,
+    lock: Option<MutexGuard<'a, Changes>>,
+}
+
+impl ChangeGuard<'_> {
+    fn push(&mut self, item: Pending) {
+        self.lock.as_mut().unwrap().pending.push_back(item);
+    }
 }
 
 impl Drop for ChangeGuard<'_> {
     fn drop(&mut self) {
-        self.lock.take();
-        // An unwinding thread leaves them for the next change.
-        if !std::thread::panicking() {
-            self.queue.deliver();
+        let mut changes = self.lock.take().unwrap();
+        if changes.draining || changes.pending.is_empty() || std::thread::panicking() {
+            return;
         }
+        changes.draining = true;
+        drop(changes);
+        self.queue.deliver();
     }
 }
 
-/// Runs after a landing is recorded, once the queue's change lock is released
-/// and before the call that made the landing returns, on that call's thread:
-/// keep it short. It may call back into the queue. A hook cannot fail the land.
+/// Runs after a landing is recorded and its change lock is released, in commit
+/// order. It may call back into the queue. A hook cannot fail the land.
 pub type LandHook = Arc<dyn Fn(&LandRequest, &LandedRecord) + Send + Sync>;
 
 fn now_ms() -> i64 {
@@ -413,10 +423,9 @@ impl MergeQueue {
                 root,
                 store,
                 builds,
-                changes: Mutex::new(()),
+                changes: Mutex::new(Changes::default()),
                 land_hook: Mutex::new(None),
                 terminal_sink: Mutex::new(None),
-                pending: Mutex::new(Vec::new()),
                 landings: tokio::sync::watch::channel(0).0,
             }),
         })
@@ -451,6 +460,7 @@ impl MergeQueue {
     /// state becomes terminal.
     fn emit_terminal(
         &self,
+        changes: &mut ChangeGuard<'_>,
         request: &LandRequest,
         outcome: TerminalOutcome,
         landed_sha: Option<String>,
@@ -483,54 +493,64 @@ impl MergeQueue {
             routing: request.routing.clone(),
             reviewer,
         };
-        self.pending().push(Pending::Terminal(result));
+        changes.push(Pending::Terminal(result));
     }
 
-    fn pending(&self) -> MutexGuard<'_, Vec<Pending>> {
-        self.inner.pending.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// Hand what the last change saved to the sink and the hook. Called with
-    /// the change lock released. Each item is taken off the list before it is
-    /// delivered, so it is delivered once, and a sink that changes the queue
-    /// delivers its own results in turn.
+    /// Only the elected drainer calls callbacks. Concurrent and reentrant
+    /// mutations append to its FIFO and return without waiting for delivery.
     fn deliver(&self) {
-        let pending = std::mem::take(&mut *self.pending());
-        if pending.is_empty() {
-            return;
-        }
-        let sink = self
-            .inner
-            .terminal_sink
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let hook = self
-            .inner
-            .land_hook
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        for item in pending {
-            match item {
-                Pending::Terminal(result) => {
-                    let Some(sink) = &sink else { continue };
-                    let started = std::time::Instant::now();
-                    sink.record(&result);
-                    if started.elapsed() > SLOW_SINK {
-                        tracing::warn!(
-                            attempt = %result.attempt_id,
-                            elapsed_ms = started.elapsed().as_millis() as u64,
-                            "merge queue: the terminal sink is slow; it delays the call that made the change"
-                        );
+        loop {
+            let item = {
+                let mut changes = self.inner.changes.lock().unwrap_or_else(|e| e.into_inner());
+                match changes.pending.pop_front() {
+                    Some(item) => item,
+                    None => {
+                        changes.draining = false;
+                        return;
                     }
                 }
-                Pending::Landed(landing) => {
-                    if let Some(hook) = &hook {
-                        hook(&landing.0, &landing.1);
+            };
+            // A callback panic must not strand later notifications or prevent
+            // the landing watcher from seeing a committed landing.
+            let delivered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                || match &item {
+                    Pending::Terminal(result) => {
+                        let sink = self
+                            .inner
+                            .terminal_sink
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
+                        if let Some(sink) = sink {
+                            let started = std::time::Instant::now();
+                            sink.record(result);
+                            if started.elapsed() > SLOW_SINK {
+                                tracing::warn!(
+                                    attempt = %result.attempt_id,
+                                    elapsed_ms = started.elapsed().as_millis() as u64,
+                                    "merge queue: the terminal sink is slow; it delays notification delivery"
+                                );
+                            }
+                        }
                     }
-                    self.inner.landings.send_modify(|count| *count += 1);
-                }
+                    Pending::Landed(landing) => {
+                        let hook = self
+                            .inner
+                            .land_hook
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
+                        if let Some(hook) = hook {
+                            hook(&landing.0, &landing.1);
+                        }
+                    }
+                },
+            ));
+            if delivered.is_err() {
+                tracing::error!("merge queue: a notification callback panicked");
+            }
+            if matches!(item, Pending::Landed(_)) {
+                self.inner.landings.send_modify(|count| *count += 1);
             }
         }
     }
@@ -546,6 +566,15 @@ impl MergeQueue {
     /// unfinished, landed or rejected request returns that request; one that
     /// conflicted, failed or was cancelled may be submitted again.
     pub fn submit(&self, new: NewLandRequest) -> Result<LandRequest, MergeQueueError> {
+        self.submit_attempt(new, None, None)
+    }
+
+    fn submit_attempt(
+        &self,
+        new: NewLandRequest,
+        completion_op: Option<&str>,
+        reviewer: Option<ReviewerChoice>,
+    ) -> Result<LandRequest, MergeQueueError> {
         if !safe_id(&new.work_item_id) {
             return Err(invalid("workItemId must be letters, digits, '-' or '_'"));
         }
@@ -582,15 +611,21 @@ impl MergeQueue {
         }
         let repo_key = repo.to_string_lossy().into_owned();
 
-        let _changes = self.changes();
-        if let Some(existing) =
+        let mut changes = self.changes();
+        if let Some(operation_id) = completion_op
+            && let Some(existing) = self.inner.store.for_completion(operation_id)?
+        {
+            return Ok(existing);
+        }
+        if let Some(mut existing) =
             self.inner
                 .store
                 .latest_matching(&repo_key, &target_ref, &new.work_item_id, &tested)?
-            && !matches!(
-                existing.state,
-                LandState::Conflicted | LandState::Failed | LandState::Cancelled
-            )
+            && (completion_op.is_some()
+                || !matches!(
+                    existing.state,
+                    LandState::Conflicted | LandState::Failed | LandState::Cancelled
+                ))
         {
             let same = existing.project_id == new.project_id
                 && existing.branch == new.branch
@@ -605,6 +640,16 @@ impl MergeQueue {
                     existing.state.as_str()
                 )));
             }
+            if let Some(operation_id) = completion_op {
+                if existing.reviewer.is_none()
+                    && reviewer.is_some()
+                    && !existing.state.is_terminal()
+                {
+                    existing.reviewer = reviewer;
+                    existing.updated_at = now_ms();
+                }
+                self.inner.store.adopt_completion(operation_id, &existing)?;
+            }
             return Ok(existing);
         }
         let existed = self.inner.store.has_landed(&repo_key, &target_ref)?;
@@ -614,6 +659,7 @@ impl MergeQueue {
             target_sha,
         };
         let now = now_ms();
+        let reviewer = if check.is_clean() { reviewer } else { None };
         let mut request = LandRequest {
             id: crate::new_id(),
             seq: 0,
@@ -643,7 +689,7 @@ impl MergeQueue {
             build_job_id: None,
             generation: 0,
             discarding: false,
-            reviewer: None,
+            reviewer,
             verdict: None,
             attempts: 0,
             created_at: now,
@@ -660,9 +706,9 @@ impl MergeQueue {
                 ],
             )?;
         }
-        self.inner.store.insert(&mut request)?;
+        self.inner.store.insert(&mut request, completion_op)?;
         if request.state == LandState::Conflicted {
-            self.emit_terminal(&request, TerminalOutcome::Conflicted, None);
+            self.emit_terminal(&mut changes, &request, TerminalOutcome::Conflicted, None);
         }
         Ok(request)
     }
@@ -728,9 +774,9 @@ impl MergeQueue {
         id: &str,
         mut verdict: ReviewVerdict,
     ) -> Result<LandRequest, MergeQueueError> {
-        let _changes = self.changes();
+        let mut changes = self.changes();
         let mut request = self.open_request(id)?;
-        if self.recover_landed(&mut request)? {
+        if self.recover_landed(&mut changes, &mut request)? {
             return Err(invalid(format!("land request {id} already landed")));
         }
         let reviewed = verdict.reviewed_sha.trim().to_ascii_lowercase();
@@ -755,6 +801,7 @@ impl MergeQueue {
         } else {
             self.cancel_build(&mut request);
             self.finish(
+                &mut changes,
                 &mut request,
                 LandState::Rejected,
                 format!("review rejected: {summary}"),
@@ -767,14 +814,15 @@ impl MergeQueue {
     /// Withdraw an unfinished request, freeing its lane. A request whose merge
     /// commit is already in the target is recorded as landed instead.
     pub fn cancel(&self, id: &str, reason: &str) -> Result<LandRequest, MergeQueueError> {
-        let _changes = self.changes();
+        let mut changes = self.changes();
         let mut request = self.open_request(id)?;
         // A crash may have left the ref advanced and the row not yet updated.
-        if self.recover_landed(&mut request)? {
+        if self.recover_landed(&mut changes, &mut request)? {
             return Ok(request);
         }
         self.cancel_build(&mut request);
         self.finish(
+            &mut changes,
             &mut request,
             LandState::Cancelled,
             cut(reason, MAX_NOTE_BYTES),
@@ -788,9 +836,9 @@ impl MergeQueue {
     /// checked, the request is cancelled and its reason says so. Any other
     /// error, such as one saving a landing that was found, is returned.
     pub fn force_cancel(&self, id: &str, reason: &str) -> Result<LandRequest, MergeQueueError> {
-        let _changes = self.changes();
+        let mut changes = self.changes();
         let mut request = self.open_request(id)?;
-        let reason = match self.recover_landed(&mut request) {
+        let reason = match self.recover_landed(&mut changes, &mut request) {
             Ok(true) => return Ok(request),
             Ok(false) => reason.to_owned(),
             Err(error @ MergeQueueError::Git(_)) => {
@@ -800,6 +848,7 @@ impl MergeQueue {
         };
         self.cancel_build(&mut request);
         self.finish(
+            &mut changes,
             &mut request,
             LandState::Cancelled,
             cut(&reason, MAX_NOTE_BYTES),
@@ -848,14 +897,14 @@ impl MergeQueue {
     /// Make at most one transition on the lane of `target_ref` in `repo` (the
     /// repository key stored on a request).
     pub fn step(&self, repo: &str, target_ref: &str) -> Result<StepOutcome, MergeQueueError> {
-        let _changes = self.changes();
+        let mut changes = self.changes();
         let Some(mut request) = self.inner.store.lane_head(repo, target_ref)? else {
             return Ok(StepOutcome::Idle);
         };
         match request.state {
-            LandState::Queued => self.prepare(&mut request),
-            LandState::Building => self.check_build(&mut request),
-            LandState::AwaitingReview => self.try_land(&mut request),
+            LandState::Queued => self.prepare(&mut changes, &mut request),
+            LandState::Building => self.check_build(&mut changes, &mut request),
+            LandState::AwaitingReview => self.try_land(&mut changes, &mut request),
             _ => Ok(StepOutcome::Idle),
         }
     }
@@ -902,6 +951,7 @@ impl MergeQueue {
     /// End a request without landing it, and report how.
     fn finish(
         &self,
+        changes: &mut ChangeGuard<'_>,
         request: &mut LandRequest,
         state: LandState,
         reason: String,
@@ -910,7 +960,7 @@ impl MergeQueue {
         request.state = state;
         request.reason = Some(reason);
         self.save(request)?;
-        self.emit_terminal(request, outcome, None);
+        self.emit_terminal(changes, request, outcome, None);
         self.clean_up(request);
         Ok(Self::advanced(request))
     }
@@ -918,6 +968,7 @@ impl MergeQueue {
     /// Send a request whose target moved back to the queue, in its old place.
     fn requeue(
         &self,
+        changes: &mut ChangeGuard<'_>,
         request: &mut LandRequest,
         why: String,
     ) -> Result<StepOutcome, MergeQueueError> {
@@ -926,7 +977,7 @@ impl MergeQueue {
         if request.attempts >= MAX_ATTEMPTS {
             let reason = format!("gave up after {} attempts: {why}", request.attempts);
             let outcome = TerminalOutcome::Infra(InfraKind::Contention);
-            return self.finish(request, LandState::Failed, reason, outcome);
+            return self.finish(changes, request, LandState::Failed, reason, outcome);
         }
         self.remove_worktree(request);
         request.state = LandState::Queued;
@@ -1067,7 +1118,11 @@ impl MergeQueue {
         }
     }
 
-    fn prepare(&self, request: &mut LandRequest) -> Result<StepOutcome, MergeQueueError> {
+    fn prepare(
+        &self,
+        changes: &mut ChangeGuard<'_>,
+        request: &mut LandRequest,
+    ) -> Result<StepOutcome, MergeQueueError> {
         // A merge commit saved by an earlier try (a full build queue, or a
         // crash around the enqueue) is used again while the target is where it
         // was.
@@ -1084,9 +1139,9 @@ impl MergeQueue {
                     self.cancel_build(request);
                     let reason = format!("could not restore the merge: {error}");
                     let outcome = TerminalOutcome::Infra(InfraKind::Git);
-                    return self.finish(request, LandState::Failed, reason, outcome);
+                    return self.finish(changes, request, LandState::Failed, reason, outcome);
                 }
-                return self.enqueue_build(request, &candidate);
+                return self.enqueue_build(changes, request, &candidate);
             }
             // The old build must have stopped before its folder is used again.
             if let Err(error) = self.adopt_job(request) {
@@ -1109,12 +1164,12 @@ impl MergeQueue {
         match self.merge_candidate(request) {
             Ok(None) => {}
             Ok(Some((state, reason, outcome))) => {
-                return self.finish(request, state, reason, outcome);
+                return self.finish(changes, request, state, reason, outcome);
             }
             Err(error) => {
                 let reason = format!("could not prepare the merge: {error}");
                 let outcome = TerminalOutcome::Infra(InfraKind::Git);
-                return self.finish(request, LandState::Failed, reason, outcome);
+                return self.finish(changes, request, LandState::Failed, reason, outcome);
             }
         }
         let candidate = request
@@ -1123,11 +1178,12 @@ impl MergeQueue {
             .ok_or_else(|| invalid("the merge produced no commit"))?;
         // Saved before the enqueue, so a crash after it finds the same job.
         self.save(request)?;
-        self.enqueue_build(request, &candidate)
+        self.enqueue_build(changes, request, &candidate)
     }
 
     fn enqueue_build(
         &self,
+        changes: &mut ChangeGuard<'_>,
         request: &mut LandRequest,
         candidate: &str,
     ) -> Result<StepOutcome, MergeQueueError> {
@@ -1150,7 +1206,7 @@ impl MergeQueue {
             Err(error) => {
                 let reason = format!("the build was refused: {error}");
                 let outcome = TerminalOutcome::Infra(InfraKind::BuildHost);
-                self.finish(request, LandState::Failed, reason, outcome)
+                self.finish(changes, request, LandState::Failed, reason, outcome)
             }
         }
     }
@@ -1279,9 +1335,14 @@ impl MergeQueue {
         Ok(None)
     }
 
-    fn check_build(&self, request: &mut LandRequest) -> Result<StepOutcome, MergeQueueError> {
+    fn check_build(
+        &self,
+        changes: &mut ChangeGuard<'_>,
+        request: &mut LandRequest,
+    ) -> Result<StepOutcome, MergeQueueError> {
         let Some(job_id) = request.build_job_id.clone() else {
             return self.finish(
+                changes,
                 request,
                 LandState::Failed,
                 "the build job is unknown".into(),
@@ -1292,7 +1353,13 @@ impl MergeQueue {
             Ok(job) => job,
             Err(error @ BuildJobError::NotFound(_)) => {
                 let outcome = TerminalOutcome::Infra(InfraKind::BuildHost);
-                return self.finish(request, LandState::Failed, error.to_string(), outcome);
+                return self.finish(
+                    changes,
+                    request,
+                    LandState::Failed,
+                    error.to_string(),
+                    outcome,
+                );
             }
             Err(error) => return self.wait(request, error.to_string()),
         };
@@ -1312,18 +1379,18 @@ impl MergeQueue {
             }
             // The change failed its tests only when its build ran and exited
             // with a code the engine did not ask for. A job that never started
-            // (no exit code: the commit is not on the host, a spawn failure), one
-            // the supervisor stopped (the disk-abort gate; it exits with a signal
-            // code too), a timeout, a lost host or a cancel say nothing about it.
+            // (no code, or the shell reports 126/127 for a launch refusal),
+            // one the engine stopped, a timeout, a lost host or a cancel
+            // say nothing about whether the change passed its tests.
             let build_failed = job.state == JobState::Failed
-                && job.exit_code.is_some()
+                && job.exit_code.is_some_and(|code| !matches!(code, 126 | 127))
                 && job.stop_reason.is_none();
             let outcome = if build_failed {
                 TerminalOutcome::GateFailed
             } else {
                 TerminalOutcome::Infra(InfraKind::BuildHost)
             };
-            return self.finish(request, LandState::Failed, reason, outcome);
+            return self.finish(changes, request, LandState::Failed, reason, outcome);
         }
         // The merge commit stays pinned; the files are no longer needed.
         self.remove_worktree(request);
@@ -1335,7 +1402,11 @@ impl MergeQueue {
 
     /// Finish a request whose ref already holds its merge commit (a crash
     /// between the ref update and the store write).
-    fn recover_landed(&self, request: &mut LandRequest) -> Result<bool, MergeQueueError> {
+    fn recover_landed(
+        &self,
+        changes: &mut ChangeGuard<'_>,
+        request: &mut LandRequest,
+    ) -> Result<bool, MergeQueueError> {
         if request.state != LandState::AwaitingReview || !approved(request) {
             return Ok(false);
         }
@@ -1348,13 +1419,14 @@ impl MergeQueue {
             None => false,
         };
         if contains {
-            self.mark_landed(request, candidate)?;
+            self.mark_landed(changes, request, candidate)?;
         }
         Ok(contains)
     }
 
     fn mark_landed(
         &self,
+        changes: &mut ChangeGuard<'_>,
         request: &mut LandRequest,
         landed_sha: String,
     ) -> Result<(), MergeQueueError> {
@@ -1374,21 +1446,25 @@ impl MergeQueue {
         };
         self.inner.store.save_landed(request, &landing)?;
         self.emit_terminal(
+            changes,
             request,
             TerminalOutcome::Landed,
             Some(landing.landed_sha.clone()),
         );
-        self.pending()
-            .push(Pending::Landed(Box::new((request.clone(), landing))));
+        changes.push(Pending::Landed(Box::new((request.clone(), landing))));
         self.clean_up(request);
         Ok(())
     }
 
-    fn try_land(&self, request: &mut LandRequest) -> Result<StepOutcome, MergeQueueError> {
+    fn try_land(
+        &self,
+        changes: &mut ChangeGuard<'_>,
+        request: &mut LandRequest,
+    ) -> Result<StepOutcome, MergeQueueError> {
         if !approved(request) {
             return self.wait(request, "waiting for a review verdict".into());
         }
-        if self.recover_landed(request)? {
+        if self.recover_landed(changes, request)? {
             return Ok(Self::advanced(request));
         }
         let (Some(candidate), Some(expected)) = (
@@ -1396,6 +1472,7 @@ impl MergeQueue {
             request.expected_target.clone(),
         ) else {
             return self.finish(
+                changes,
                 request,
                 LandState::Failed,
                 "the merge commit is unknown".into(),
@@ -1420,7 +1497,7 @@ impl MergeQueue {
         let log = format!("mast merge-queue: land {}", request.work_item_id);
         match git::compare_and_swap(&repo, &request.target_ref, &candidate, old, &log)? {
             Ok(()) => {
-                self.mark_landed(request, candidate)?;
+                self.mark_landed(changes, request, candidate)?;
                 Ok(Self::advanced(request))
             }
             Err(refusal) => {
@@ -1438,7 +1515,7 @@ impl MergeQueue {
                         request.target_ref,
                         now.as_deref().unwrap_or("nothing")
                     );
-                    self.requeue(request, why)
+                    self.requeue(changes, request, why)
                 }
             }
         }

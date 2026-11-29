@@ -3,7 +3,7 @@
 //! [`ReviewDispatcher::dispatch`](crate::review_dispatch::ReviewDispatcher::dispatch)
 //! reports each completion that belongs to a project run by a Manager as a
 //! [`CompletionEvent`]. [`completion_hook`] turns it into a
-//! [`MergeQueue::submit`], and assigns the reviewer chosen for it, through a
+//! land request with the reviewer chosen for it, through a
 //! [`LandPlanResolver`].
 //!
 //! The resolver is the one piece that knows where a project lands: the
@@ -13,14 +13,16 @@
 //! supplies that yet, so no resolver is installed and no land is submitted
 //! until one is.
 //!
-//! Replays are safe: a repeated completion submits the same request, which
-//! [`MergeQueue::submit`] answers with the one it already has.
+//! A completion's dispatch operation is bound to its original request even
+//! after terminal failure. An explicit `MergeQueue::submit` can make a new
+//! attempt without changing that binding.
 
 use super::{
     BuildOwner, BuildSpec, DocDelta, LandRequest, MergeQueue, NewLandRequest,
     terminal::RoutingProvenance,
 };
 use crate::review_dispatch::{CompletionEvent, CompletionHook, ReviewerChoice};
+use mast_proto::{DispatchKind, dispatch_operation_id};
 use std::{path::PathBuf, sync::Arc};
 
 /// Where and how one completed work item lands.
@@ -57,35 +59,40 @@ pub fn land_for_completion(
     resolver: &dyn LandPlanResolver,
     event: &CompletionEvent,
 ) -> Result<Option<LandRequest>, String> {
+    let operation_id =
+        dispatch_operation_id(DispatchKind::Review, &event.work_item_id, &event.tested_sha);
+    if let Some(request) = queue
+        .inner
+        .store
+        .for_completion(&operation_id)
+        .map_err(|error| error.to_string())?
+    {
+        return Ok(Some(request));
+    }
     let Some(plan) = resolver.resolve(event)? else {
         return Ok(None);
     };
-    let reviewer = plan.reviewer;
-    let mut request = queue
-        .submit(NewLandRequest {
-            repo: plan.repo,
-            project_id: plan.project_id,
-            work_item_id: event.work_item_id.clone(),
-            branch: plan.branch,
-            tested_sha: event.tested_sha.clone(),
-            base_ref: plan.base_ref,
-            target_ref: plan.target_ref,
-            changelog_fragment: plan.changelog_fragment,
-            doc_deltas: plan.doc_deltas,
-            build: plan.build,
-            owner: plan.owner,
-            routing: plan.routing,
-        })
-        .map_err(|error| error.to_string())?;
-    if let Some(choice) = reviewer
-        && request.reviewer.is_none()
-        && !request.state.is_terminal()
-    {
-        request = queue
-            .assign_reviewer(&request.id, choice)
-            .map_err(|error| error.to_string())?;
-    }
-    Ok(Some(request))
+    queue
+        .submit_attempt(
+            NewLandRequest {
+                repo: plan.repo,
+                project_id: plan.project_id,
+                work_item_id: event.work_item_id.clone(),
+                branch: plan.branch,
+                tested_sha: event.tested_sha.clone(),
+                base_ref: plan.base_ref,
+                target_ref: plan.target_ref,
+                changelog_fragment: plan.changelog_fragment,
+                doc_deltas: plan.doc_deltas,
+                build: plan.build,
+                owner: plan.owner,
+                routing: plan.routing,
+            },
+            Some(&operation_id),
+            plan.reviewer,
+        )
+        .map(Some)
+        .map_err(|error| error.to_string())
 }
 
 /// The [`CompletionHook`] that submits through `resolver`. Submitting runs git

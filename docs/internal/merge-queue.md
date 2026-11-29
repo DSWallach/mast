@@ -84,8 +84,9 @@ queue's project's own integration branches (`mast/int/<project>/<lead>`,
 item never counts. A store error is logged and reads as not landed for that
 pass. Each landing ticks `MergeQueue::watch_landings()`, which wakes the
 dispatcher to look at its held Spaces at once; the held recheck clock stays as
-the fallback. The lookup is one store read per queued item and prerequisite per
-pass, deliberately uncached. The UI, `work_queue_read` and the health probe still call the plain
+the fallback. Each project pass reads landing facts once per item and uses the
+same queue entries to choose an offer and decide whether to keep the Space held.
+The UI, `work_queue_read` and the health probe still call the plain
 `work_queue` and do not see merge-queue landings: a follow-up.
 
 ## Cross-family reviewers
@@ -129,20 +130,17 @@ pub enum TerminalOutcome {
 - **When.** At the transition into a terminal `LandState`: `mark_landed` (also for a
   landing found after a crash), and `finish` (failed, conflicted, rejected,
   cancelled). A `Conflicted` found by `submit` reports at submit. A requeue after the
-  target moved is not terminal and reports nothing. Resubmitting a failed,
-  conflicted or cancelled commit is a new request, so a new attempt and a new
-  `attempt_id`. Repeating a submit of an unfinished, landed or rejected request
-  returns the existing one and reports nothing.
-- **After the change lock.** The queue saves the change, drops its lock, and
-  only then calls the sink (and the land hook), on the thread of the call that
-  made the change (`submit`, `record_verdict`, `cancel`, `force_cancel`,
-  `tick`), before that call returns. Each result is taken off a pending list
-  before it is delivered, so it is delivered once, and a sink that calls back
-  into the queue (even `submit`) cannot deadlock; what that call saves is
-  delivered in turn. `record` still delays its caller, so keep it cheap and
-  non-blocking: no file, database or network I/O, no waiting on other locks.
-  The queue logs a warning above 50 ms (`SLOW_SINK`). Use `ChannelSink` (an
-  unbounded `tokio` channel send) and write the ledger from the receiver.
+  target moved is not terminal and reports nothing. An explicit submit of a
+  failed, conflicted or cancelled commit creates a new request and a new
+  `attempt_id`. An automatic replay keeps the original attempt. Repeating a
+  submit of an unfinished, landed or rejected request returns the existing one.
+- **After the change lock.** Each committed transition appends its callbacks
+  under the change lock. One caller drains them in commit order after releasing
+  that lock. A concurrent or reentrant change can return while the active caller
+  still has its callbacks queued. Each callback is removed before invocation.
+  Keep `record` cheap and non-blocking. The queue logs a warning above 50 ms
+  (`SLOW_SINK`). Use `ChannelSink` (an unbounded `tokio` channel send) and write
+  the ledger from the receiver.
 - **Not durable.** The call is in memory after the request is saved. A result is
   lost if the engine stops in between and is not replayed. A persisting sink
   dedupes on `attempt_id` and may reconcile against `MergeQueue::list()`
@@ -161,11 +159,10 @@ pub enum TerminalOutcome {
   `ReviewRejected` → `SubstantiveReviewReject`, the excluded kinds →
   `Attribution::Excluded`. No second outcome taxonomy lives here.
 - **`GateFailed` vs `Infra`.** A failed build job is `GateFailed` only when it
-  ran and exited with a code the engine did not ask for (`exit_code` set and no
-  `stop_reason`). A job that never started (no exit code: the commit is not on
-  the build host, a spawn failure), one stopped by the engine (the disk-abort
-  gate, which also leaves an exit code), a timeout, a lost host and a cancelled
-  job are `Infra(BuildHost)`.
+  ran and exited with a code the engine did not ask for. Shell launch failure
+  codes 126 and 127 (including missing Cargo), a job that never started, a job
+  stopped by the engine, a timeout, a lost host and a cancelled job are
+  `Infra(BuildHost)`.
 - **Routing.** The submitter supplies `NewLandRequest::routing` (additive,
   stored on the request with `serde(default)`). `ReviewerProvenance` is built
   from the request's `ReviewerChoice` (`cross_family` = `is_cross_family()`) and
@@ -181,9 +178,11 @@ project run by a Manager (replays included, so a hook is idempotent; a reviewer
 reporting back and a worker outside a Manager's project produce no event).
 `merge_queue::completion::completion_hook(queue, resolver)` is the hook that
 submits: a `LandPlanResolver` turns the event into a `LandPlan` (repository,
-target ref, build argv, owner, routing, reviewer) or `None`; the hook submits it
-on a blocking task and assigns the reviewer. `land_for_completion` is the same
-thing synchronously.
+target ref, build argv, owner, routing, reviewer) or `None`. The hook submits it
+on a blocking task and saves the reviewer with the request. SQLite binds the
+completion's dispatch operation to that request, including terminal requests.
+A replay returns the bound request across restarts, even after an explicit new
+attempt. `land_for_completion` is the same thing synchronously.
 
 ## Follow-ups
 

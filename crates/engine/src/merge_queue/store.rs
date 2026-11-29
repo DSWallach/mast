@@ -1,11 +1,12 @@
 //! SQLite store for `merge-queue.sqlite3`. The pattern (user_version, WAL,
 //! `synchronous=FULL`, refuse a newer version) follows `build_jobs/store.rs`.
 //!
-//! # Schema (version 1)
+//! # Schema (version 2)
 //!
 //! ```text
 //! requests(seq PK AUTOINCREMENT, id UNIQUE, repo, target_ref, work_item_id, tested_sha, state,
 //!          data JSON)                              -- the whole LandRequest
+//! completion_attempts(operation_id PK, request_id)
 //! landings(request_id PK, work_item_id, landed_at, data JSON)   -- the whole LandedRecord
 //! ```
 //!
@@ -19,7 +20,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::de::DeserializeOwned;
 use std::{path::Path, sync::Mutex};
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 fn store_error(error: impl std::fmt::Display) -> MergeQueueError {
     MergeQueueError::Store(error.to_string())
@@ -72,7 +73,9 @@ impl Store {
                    request_id TEXT PRIMARY KEY, work_item_id TEXT NOT NULL,
                    landed_at INTEGER NOT NULL, data TEXT NOT NULL);
                  CREATE INDEX IF NOT EXISTS landings_item ON landings(work_item_id, landed_at);
-                 PRAGMA user_version=1;",
+                 CREATE TABLE IF NOT EXISTS completion_attempts(
+                   operation_id TEXT PRIMARY KEY, request_id TEXT NOT NULL);
+                 PRAGMA user_version=2;",
             )
             .map_err(store_error)?;
             tx.commit().map_err(store_error)?;
@@ -91,7 +94,11 @@ impl Store {
     }
 
     /// Insert a new request and give it its queue position.
-    pub fn insert(&self, request: &mut LandRequest) -> Result<(), MergeQueueError> {
+    pub fn insert(
+        &self,
+        request: &mut LandRequest,
+        completion_op: Option<&str>,
+    ) -> Result<(), MergeQueueError> {
         let mut value = serde_json::to_value(&*request).map_err(store_error)?;
         let seq = self.with(|c| {
             let tx = c.transaction()?;
@@ -113,10 +120,61 @@ impl Store {
                 "UPDATE requests SET data=?2 WHERE seq=?1",
                 params![seq, value.to_string()],
             )?;
+            if let Some(operation_id) = completion_op {
+                Self::bind_completion(&tx, operation_id, &request.id)?;
+            }
             tx.commit()?;
             Ok(seq)
         })?;
         request.seq = seq;
+        Ok(())
+    }
+
+    pub fn for_completion(
+        &self,
+        operation_id: &str,
+    ) -> Result<Option<LandRequest>, MergeQueueError> {
+        self.with(|c| {
+            c.query_row(
+                "SELECT requests.data FROM completion_attempts
+                   JOIN requests ON requests.id=completion_attempts.request_id
+                   WHERE completion_attempts.operation_id=?1",
+                [operation_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+        })?
+        .map(decode)
+        .transpose()
+    }
+
+    /// Adopt an existing request and, if needed, its reviewer in one write.
+    pub fn adopt_completion(
+        &self,
+        operation_id: &str,
+        request: &LandRequest,
+    ) -> Result<(), MergeQueueError> {
+        let data = serde_json::to_string(request).map_err(store_error)?;
+        self.with(|c| {
+            let tx = c.transaction()?;
+            tx.execute(
+                "UPDATE requests SET data=?2 WHERE id=?1",
+                params![request.id, data],
+            )?;
+            Self::bind_completion(&tx, operation_id, &request.id)?;
+            tx.commit()
+        })
+    }
+
+    fn bind_completion(
+        c: &Connection,
+        operation_id: &str,
+        request_id: &str,
+    ) -> rusqlite::Result<()> {
+        c.execute(
+            "INSERT INTO completion_attempts(operation_id, request_id) VALUES(?1,?2)",
+            [operation_id, request_id],
+        )?;
         Ok(())
     }
 

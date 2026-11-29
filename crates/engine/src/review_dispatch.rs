@@ -166,7 +166,7 @@ impl ReviewDispatcher {
         }
     }
 
-    /// Call `hook` after every completion dispatch from now on (replacing any
+    /// Call `hook` after every eligible worker completion dispatch (replacing any
     /// earlier hook). The merge queue's submit hangs here: see
     /// [`crate::merge_queue::completion`].
     pub fn set_completion_hook(&self, hook: CompletionHook) {
@@ -269,49 +269,31 @@ impl ReviewDispatcher {
         worker_chat_id: &str,
         completion: &ReportCompletion,
     ) -> Result<Option<String>, String> {
-        let line = self.dispatch_review(worker_chat_id, completion).await?;
-        // A reviewer's own report, a worker outside a Manager's project and a
-        // chat that is not assigned all leave no record, so no event.
+        let Some((line, record)) = self.dispatch_review(worker_chat_id, completion).await? else {
+            return Ok(None);
+        };
         let hook = lock(&self.completion_hook).clone();
-        if let Some(hook) = hook
-            && let Some(event) = self.completion_event(worker_chat_id, completion)
-        {
-            hook(&event);
+        if let Some(hook) = hook {
+            hook(&CompletionEvent {
+                worker_chat_id: record.worker_chat_id,
+                work_item_id: record.work_item_id,
+                manager_chat_id: record.manager_chat_id,
+                tested_sha: record.commit_sha,
+                evidence: record.evidence,
+                reviewer_chat_id: match record.state {
+                    DispatchState::Started { chat_id } => Some(chat_id),
+                    _ => None,
+                },
+            });
         }
-        Ok(line)
-    }
-
-    /// The event for a completion whose review record exists.
-    fn completion_event(&self, worker_chat_id: &str, completion: &ReportCompletion) -> Option<CompletionEvent> {
-        let completion = completion.normalized().ok()?;
-        let worker = self.workspace.chat(worker_chat_id).ok()??;
-        let space = worker.space_id.clone()?;
-        let item = self.workspace.chat_assigned_work_item(worker_chat_id, &space)?;
-        let operation_id = dispatch_operation_id(DispatchKind::Review, &item, &completion.tested_sha);
-        let records = lock(&self.records);
-        let record = records.get(&operation_id)?;
-        // A reviewer reporting back is not completing work of its own.
-        if matches!(&record.state, DispatchState::Started { chat_id } if chat_id == worker_chat_id) {
-            return None;
-        }
-        Some(CompletionEvent {
-            worker_chat_id: worker_chat_id.to_owned(),
-            work_item_id: item,
-            manager_chat_id: record.manager_chat_id.clone(),
-            tested_sha: completion.tested_sha,
-            evidence: completion.evidence,
-            reviewer_chat_id: match &record.state {
-                DispatchState::Started { chat_id } => Some(chat_id.clone()),
-                _ => None,
-            },
-        })
+        Ok(Some(line))
     }
 
     async fn dispatch_review(
         &self,
         worker_chat_id: &str,
         completion: &ReportCompletion,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<Option<(String, DispatchRecord)>, String> {
         let completion = completion.normalized()?;
         let worker = self
             .workspace
@@ -326,20 +308,32 @@ impl ReviewDispatcher {
         let Some(manager) = self.manager_of(&space, &item) else {
             return Ok(None);
         };
-        // A reviewer reporting back is not asking for another review.
-        if lock(&self.records).values().any(|record| {
-            record.kind == DispatchKind::Review
-                && matches!(&record.state, DispatchState::Started { chat_id } if chat_id == worker_chat_id)
-        }) {
-            return Ok(None);
-        }
         let operation_id = dispatch_operation_id(DispatchKind::Review, &item, &completion.tested_sha);
 
-        let launch = {
+        let (launch, claimed) = {
             let mut records = lock(&self.records);
+            // Check the reporting chat against every review, including a
+            // half-made reviewer whose launch has yet to finish recording.
+            if records.values().any(|record| {
+                if record.kind != DispatchKind::Review {
+                    return false;
+                }
+                match &record.state {
+                    DispatchState::Started { chat_id } => chat_id == worker_chat_id,
+                    DispatchState::Claimed if record.launch.is_some() => {
+                        mast_proto::work_outline::derive_id(
+                            &record.operation_id,
+                            mast_proto::work_outline::roles::CHAT,
+                        ) == worker_chat_id
+                    }
+                    _ => false,
+                }
+            }) {
+                return Ok(None);
+            }
             let replay = match records.get(&operation_id) {
                 Some(record) if matches!(record.state, DispatchState::Started { .. }) => {
-                    return Ok(Some(started_line(record)));
+                    return Ok(Some((started_line(record), record.clone())));
                 }
                 // Only a half-made chat needs its original launch back, because
                 // the launch inputs include the parent. With no chat yet,
@@ -348,18 +342,21 @@ impl ReviewDispatcher {
                     if matches!(record.state, DispatchState::Claimed)
                         && matches!(self.workspace.chat(&mast_proto::work_outline::derive_id(&operation_id, mast_proto::work_outline::roles::CHAT)), Ok(Some(_))) =>
                 {
-                    Some(record.launch.clone())
+                    Some((record.launch.clone(), record.clone()))
                 }
                 // Absent, blocked earlier, or claimed with no chat: look at the blockers again.
                 _ => None,
             };
             match replay {
-                Some(launch) => launch,
+                Some(replay) => replay,
                 None => {
                     let blocked = self.blocker(&worker, &manager);
                     let launch = blocked
                         .is_none()
                         .then(|| review_launch(&item, &completion, &manager, &operation_id));
+                    let earlier = records.get(&operation_id);
+                    // Launch blockers can change on a replay. The operation's
+                    // implementing chat and evidence still belong to its first report.
                     let record = DispatchRecord {
                         queue_key: None,
                         boot_id: String::new(),
@@ -369,9 +366,15 @@ impl ReviewDispatcher {
                         work_item_id: item.clone(),
                         commit_sha: completion.tested_sha.clone(),
                         operation_id: operation_id.clone(),
-                        worker_chat_id: worker_chat_id.to_owned(),
+                        worker_chat_id: earlier.map_or_else(
+                            || worker_chat_id.to_owned(),
+                            |record| record.worker_chat_id.clone(),
+                        ),
                         manager_chat_id: manager.clone(),
-                        evidence: completion.evidence.clone(),
+                        evidence: earlier.map_or_else(
+                            || completion.evidence.clone(),
+                            |record| record.evidence.clone(),
+                        ),
                         launch: launch.clone(),
                         state: match blocked {
                             Some((reason, owner)) => DispatchState::Blocked { reason, owner },
@@ -379,7 +382,7 @@ impl ReviewDispatcher {
                         },
                         updated_at: now_ms(),
                     };
-                    let previous = records.insert(operation_id.clone(), record);
+                    let previous = records.insert(operation_id.clone(), record.clone());
                     if let Err(error) = self.save(&records) {
                         match previous {
                             Some(previous) => records.insert(operation_id.clone(), previous),
@@ -387,27 +390,30 @@ impl ReviewDispatcher {
                         };
                         return Err(error);
                     }
-                    launch
+                    (launch, record)
                 }
             }
         };
         let Some(launch) = launch else {
-            let records = lock(&self.records);
-            return Ok(records.get(&operation_id).map(blocked_line));
+            return Ok(Some((blocked_line(&claimed), claimed)));
         };
         match self.launch.create_chat_for_work_item(&launch).await {
             Ok(reply) => {
                 let (record, unsaved) =
                     self.set_state(&operation_id, DispatchState::Started { chat_id: reply.chat_id });
-                let mut line = record.as_ref().map(started_line).unwrap_or_default();
+                let record = record.unwrap_or(claimed);
+                let mut line = started_line(&record);
                 if let Some(error) = unsaved {
                     line.push_str(&format!(" The record was not saved ({error}); a restart may start it again."));
                 }
-                Ok(Some(line))
+                Ok(Some((line, record)))
             }
-            Err(error) => Ok(Some(format!(
-                "Review not started yet ({}). It is retried when this report is delivered again.",
-                error.message
+            Err(error) => Ok(Some((
+                format!(
+                    "Review not started yet ({}). It is retried when this report is delivered again.",
+                    error.message
+                ),
+                claimed,
             ))),
         }
     }

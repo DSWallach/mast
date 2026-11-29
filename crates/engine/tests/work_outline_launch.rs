@@ -4314,7 +4314,7 @@ async fn a_dependent_is_offered_once_after_its_prerequisites_pull_request_merges
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_dependent_is_offered_once_after_the_merge_queue_lands_its_prerequisite() {
+async fn a_landing_during_queue_evaluation_wakes_and_offers_the_dependent_once() {
     use mast_engine::work_queue::WorkQueueDispatcher;
     use std::sync::atomic::{AtomicBool, Ordering};
     let rig = rig().await;
@@ -4335,34 +4335,43 @@ async fn a_dependent_is_offered_once_after_the_merge_queue_lands_its_prerequisit
         mast_doc::materialize_work_outline(SPACE, &rig.core.workspace.work_outline_inputs(SPACE))
     };
     let store = rig.root.join("merge-queue-offers-test.json");
-    let landed = Arc::new(AtomicBool::new(false));
-    let build = || {
-        let landed = landed.clone();
-        let target = implementation.clone();
-        WorkQueueDispatcher::new(
-            rig.core.workspace.clone(),
-            service(&rig),
-            rig.core.orchestrator_wakes.clone(),
-            None,
-        )
-        .with_dispatch_records(records_at(&rig, Some(store.clone())))
-        .with_landed_source(move |id, _project| id == target && landed.load(Ordering::SeqCst))
-    };
-    let remembered = || std::fs::read_to_string(&store).unwrap_or_default();
+    let (landings, revision) = tokio::sync::watch::channel(0);
+    let landed = AtomicBool::new(false);
+    let dispatcher = WorkQueueDispatcher::new(
+        rig.core.workspace.clone(),
+        service(&rig),
+        rig.core.orchestrator_wakes.clone(),
+        None,
+    )
+    .with_dispatch_records(records_at(&rig, Some(store.clone())))
+    .with_held_recheck(Duration::from_secs(3600))
+    .with_landed_source(revision, move |id, _project| {
+        if id != implementation {
+            return false;
+        }
+        // The first lookup sees the old state and commits a landing before the
+        // pass can decide whether the Space is held. The pending wake must
+        // reevaluate the Space even though the registry marker is unchanged.
+        let previously_landed = landed.swap(true, Ordering::SeqCst);
+        if !previously_landed {
+            landings.send_replace(1);
+        }
+        previously_landed
+    });
 
-    let dispatcher = build();
-    dispatcher.evaluate(&snapshot_now()).await;
-    assert_eq!(dispatcher.offers_made(), 0);
-    assert!(!remembered().contains(&review), "{}", remembered());
-    // A landing writes nothing to the registry, so the Space is on the recheck clock.
-    assert_eq!(dispatcher.held_spaces(), 1);
-
-    // The merge queue lands it. The next pass offers the review, once.
-    landed.store(true, Ordering::SeqCst);
-    dispatcher.evaluate(&snapshot_now()).await;
-    dispatcher.evaluate(&snapshot_now()).await;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    dispatcher.spawn_watcher(cancel.clone());
+    wait_for(
+        || dispatcher.offers_made() == 1,
+        "the landing wake to offer the dependent",
+    )
+    .await;
+    let snapshot = snapshot_now();
+    dispatcher.evaluate(&snapshot).await;
     assert_eq!(dispatcher.offers_made(), 1);
-    assert!(remembered().contains(&review), "{}", remembered());
+    let remembered = std::fs::read_to_string(&store).unwrap();
+    assert!(remembered.contains(&review), "{remembered}");
+    cancel.cancel();
     rig.core.shutdown().await;
 }
 
@@ -5822,6 +5831,27 @@ async fn the_completion_hook_sees_each_dispatch_of_a_manager_project() {
     assert!(dispatcher.dispatch(&worker, &completion("nothex!")).await.is_err());
     assert_eq!(dispatcher.dispatch(&reviewer, &completion("abcdef1")).await.unwrap(), None);
     assert_eq!(events.lock().unwrap().len(), 2);
+
+    // Start a second review, then have the first reviewer report the second
+    // commit. The second commit's record belongs to the worker; its presence
+    // cannot turn this reviewer's skipped dispatch into a worker completion.
+    dispatcher
+        .dispatch(&worker, &completion("fedcba9"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        dispatcher
+            .dispatch(&reviewer, &completion("fedcba9"))
+            .await
+            .unwrap(),
+        None
+    );
+    let seen = events.lock().unwrap();
+    assert_eq!(seen.len(), 3);
+    assert_eq!(seen[2].worker_chat_id, worker);
+    assert_eq!(seen[2].tested_sha, "fedcba9");
+    drop(seen);
     rig.core.shutdown().await;
 }
 

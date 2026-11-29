@@ -1442,6 +1442,110 @@ fn a_completion_becomes_one_land_request_with_the_planned_reviewer() {
 }
 
 #[test]
+fn terminal_completion_replays_keep_the_original_attempt_across_reopen_and_explicit_retry() {
+    for terminal in [
+        LandState::Failed,
+        LandState::Conflicted,
+        LandState::Cancelled,
+    ] {
+        let f = Fixture::new(&[]);
+        let sink = f.sink();
+        let files = if terminal == LandState::Conflicted {
+            let target = f.branch("target", &[("a.txt", "target\n")]);
+            git(&f.repo, &["update-ref", LEAD_REF, &target]);
+            [("a.txt", "worker\n")]
+        } else {
+            git(&f.repo, &["update-ref", LEAD_REF, &f.base]);
+            [("worker.txt", "worker\n")]
+        };
+        let sha = f.branch("worker", &files);
+        let resolver = FakeResolver {
+            repo: f.repo.clone(),
+            base: f.base.clone(),
+            with_plan: true,
+        };
+        let event = completion_event("item-1", "worker", &sha);
+        let first = land_for_completion(&f.queue, &resolver, &event)
+            .unwrap()
+            .unwrap();
+        match terminal {
+            LandState::Failed => {
+                *f.builder.exit.lock().unwrap() = Some(101);
+                f.drive();
+            }
+            LandState::Cancelled => {
+                f.queue.cancel(&first.id, "withdrawn").unwrap();
+            }
+            LandState::Conflicted => {}
+            _ => unreachable!(),
+        }
+        assert_eq!(f.state(&first).state, terminal);
+        assert_eq!(sink.only().attempt_id, first.id);
+
+        let queue = MergeQueue::open(&f.root.join("queue"), f.builds.clone()).unwrap();
+        queue.set_terminal_sink(sink.clone());
+        let replay = || {
+            land_for_completion(&queue, &resolver, &event)
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(replay().id, first.id);
+        assert_eq!(queue.list().unwrap().len(), 1);
+
+        // A caller can explicitly retry the same change. A late copy of the
+        // old report still resolves to the original attempt.
+        git(&f.repo, &["update-ref", LEAD_REF, &f.base]);
+        let mut new = f.request("item-1", &sha, None);
+        new.doc_deltas.clear();
+        let retry = queue.submit(new).unwrap();
+        assert_ne!(retry.id, first.id);
+        assert_eq!(retry.state, LandState::Queued);
+        assert_eq!(replay().id, first.id);
+        assert_eq!(queue.list().unwrap().len(), 2);
+        assert_eq!(sink.only().attempt_id, first.id);
+    }
+}
+
+#[test]
+fn a_completion_adopts_its_terminal_request_from_a_v1_store() {
+    let f = Fixture::new(&[]);
+    let sha = f.branch("worker", &[("worker.txt", "worker\n")]);
+    let mut new = f.request("item-1", &sha, None);
+    new.doc_deltas.clear();
+    let original = f.queue.submit(new).unwrap();
+    f.queue.cancel(&original.id, "withdrawn").unwrap();
+    let db = rusqlite::Connection::open(f.root.join("queue/merge-queue.sqlite3")).unwrap();
+    db.execute_batch("DROP TABLE completion_attempts; PRAGMA user_version=1;")
+        .unwrap();
+    drop(db);
+
+    let queue = MergeQueue::open(&f.root.join("queue"), f.builds.clone()).unwrap();
+    let sink = Arc::new(RecordingSink::default());
+    queue.set_terminal_sink(sink.clone());
+    let resolver = FakeResolver {
+        repo: f.repo.clone(),
+        base: f.base.clone(),
+        with_plan: true,
+    };
+    let event = completion_event("item-1", "worker", &sha);
+    let adopted = land_for_completion(&queue, &resolver, &event)
+        .unwrap()
+        .unwrap();
+    assert_eq!(adopted.id, original.id);
+    assert_eq!(adopted.state, LandState::Cancelled);
+    assert!(sink.all().is_empty());
+
+    let different = f.branch("changed", &[("worker.txt", "changed\n")]);
+    let event = completion_event("item-1", "worker", &different);
+    let new = land_for_completion(&queue, &resolver, &event)
+        .unwrap()
+        .unwrap();
+    assert_ne!(new.id, original.id);
+    assert_eq!(new.state, LandState::Queued);
+    assert_eq!(queue.list().unwrap().len(), 2);
+}
+
+#[test]
 fn a_completion_without_a_plan_submits_nothing() {
     let f = Fixture::new(&[]);
     let sha = f.branch("one", &[("one.txt", "1\n")]);
@@ -1501,6 +1605,33 @@ fn a_build_that_could_not_start_or_was_aborted_by_the_host_is_not_the_changes_fa
     }
 }
 
+#[test]
+fn shell_launch_refusals_do_not_count_against_the_model() {
+    let f = Fixture::new(&[]);
+    let sink = f.sink();
+    git(&f.repo, &["update-ref", LEAD_REF, &f.base]);
+    let sha = f.branch("worker", &[("worker.txt", "worker\n")]);
+    for code in [126, 127] {
+        *f.builder.exit.lock().unwrap() = Some(code);
+        let request = f.queue.submit(f.request("item-1", &sha, None)).unwrap();
+        f.drive();
+        assert_eq!(f.state(&request).state, LandState::Failed);
+    }
+    let results = sink.all();
+    assert_eq!(results.len(), 2);
+    for (result, code) in results.iter().zip([126, 127]) {
+        assert_eq!(result.outcome, TerminalOutcome::Infra(InfraKind::BuildHost));
+        assert!(!result.scoreable());
+        assert!(
+            result
+                .reason
+                .as_deref()
+                .unwrap()
+                .contains(&format!("exit {code}"))
+        );
+    }
+}
+
 // ---- delivery outside the lock ------------------------------------------------
 
 /// A sink that uses the queue it reports on, which needs the change lock.
@@ -1513,9 +1644,9 @@ struct ReentrantSink {
 impl TerminalSink for ReentrantSink {
     fn record(&self, result: &TerminalResult) {
         self.seen.lock().unwrap().push(result.clone());
-        // Each of these takes the change lock.
         assert!(!self.queue.list().unwrap().is_empty());
-        if let Some(extra) = self.extra.lock().unwrap().take() {
+        let extra = self.extra.lock().unwrap().take();
+        if let Some(extra) = extra {
             self.queue.submit(extra).unwrap();
         }
     }
@@ -1585,6 +1716,134 @@ fn a_sink_and_a_land_hook_may_use_the_queue_and_still_hear_each_attempt_once() {
     // Each landing ticked the watch.
     assert!(landings.has_changed().unwrap());
     assert_eq!(*landings.borrow_and_update(), 1);
+}
+
+struct CallbackSink<F>(F);
+
+impl<F: Fn(&TerminalResult) + Send + Sync> TerminalSink for CallbackSink<F> {
+    fn record(&self, result: &TerminalResult) {
+        (self.0)(result);
+    }
+}
+
+#[test]
+fn concurrent_landings_drain_in_commit_order_even_when_a_hook_reenters() {
+    use mast_engine::living_docs::land::merge_queue_hook;
+    use mast_engine::living_docs::{DocDriftStatus, LivingDocStore, default_seed_rules, seed_rows};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let f = Fixture::new(&[
+        ("docs/mcp.md", "# MCP\n"),
+        ("crates/mcp/src/tools/echo.rs", "// echo\n"),
+    ]);
+    let store = Arc::new(LivingDocStore::open(&f.root.join("docs")).unwrap());
+    store
+        .update("proj", |ledger| {
+            seed_rows(&mut ledger.rows, default_seed_rules(), "item", |path| {
+                let spec = format!("{}:{path}", f.base);
+                try_git(&f.repo, &["cat-file", "-e", &spec])
+                    .then(|| git(&f.repo, &["rev-parse", &spec]))
+            });
+        })
+        .unwrap();
+
+    git(&f.repo, &["update-ref", LEAD_REF, &f.base]);
+    let code = f.branch("code", &[("crates/mcp/src/tools/echo.rs", "// echo 2\n")]);
+    let doc = f.branch("doc", &[("docs/mcp.md", "# MCP\nUpdated\n")]);
+    let first = f.queue.submit(f.request("code", &code, None)).unwrap();
+    let second = f.queue.submit(f.request("doc", &doc, None)).unwrap();
+    let third = f.queue.submit(f.request("withdrawn", &doc, None)).unwrap();
+    *f.builder.exit.lock().unwrap() = Some(0);
+    f.drive();
+    f.queue.record_verdict(&first.id, approve(&code)).unwrap();
+    f.queue.record_verdict(&second.id, approve(&doc)).unwrap();
+
+    let trace = Arc::new(Mutex::new(Vec::new()));
+    let (entered, started) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let resume = Mutex::new(resume);
+    let seen = trace.clone();
+    f.queue
+        .set_terminal_sink(Arc::new(CallbackSink(move |result: &TerminalResult| {
+            seen.lock()
+                .unwrap()
+                .push((result.work_item_id.clone(), "terminal"));
+            if result.work_item_id == "code" {
+                entered.send(()).unwrap();
+                resume
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(20))
+                    .unwrap();
+            }
+        })));
+    let seen = trace.clone();
+    let queue = f.queue.clone();
+    let apply_docs = merge_queue_hook(store.clone());
+    f.queue.set_land_hook(Arc::new(move |request, landed| {
+        apply_docs(request, landed);
+        seen.lock()
+            .unwrap()
+            .push((request.work_item_id.clone(), "land"));
+        if request.work_item_id == "code" {
+            queue
+                .cancel(&third.id, "withdrawn during the callback")
+                .unwrap();
+        }
+    }));
+    let mut landings = f.queue.watch_landings();
+
+    let queue = f.queue.clone();
+    let (done, delivered) = mpsc::channel();
+    let first_thread = std::thread::spawn(move || {
+        queue.step(&first.repo, LEAD_REF).unwrap();
+        done.send(()).unwrap();
+    });
+    started
+        .recv_timeout(Duration::from_secs(10))
+        .expect("first terminal callback entered");
+
+    let queue = f.queue.clone();
+    let builds = f.builds.clone();
+    let (done, committed) = mpsc::channel();
+    let second_thread = std::thread::spawn(move || {
+        queue.step(&second.repo, LEAD_REF).unwrap(); // prepare
+        builds.tick();
+        builds.tick();
+        queue.step(&second.repo, LEAD_REF).unwrap(); // build result
+        queue.step(&second.repo, LEAD_REF).unwrap(); // land
+        done.send(queue.get(&second.id).unwrap().state).unwrap();
+    });
+    let second_state = committed.recv_timeout(Duration::from_secs(10));
+    let while_first_blocked = trace.lock().unwrap().clone();
+    release.send(()).unwrap();
+    delivered
+        .recv_timeout(Duration::from_secs(10))
+        .expect("ordered drain finished");
+    first_thread.join().unwrap();
+    second_thread.join().unwrap();
+
+    assert_eq!(second_state.unwrap(), LandState::Landed);
+    assert_eq!(while_first_blocked, [("code".to_owned(), "terminal")]);
+    assert_eq!(
+        *trace.lock().unwrap(),
+        [
+            ("code".to_owned(), "terminal"),
+            ("code".to_owned(), "land"),
+            ("doc".to_owned(), "terminal"),
+            ("doc".to_owned(), "land"),
+            ("withdrawn".to_owned(), "terminal"),
+        ]
+    );
+    assert_eq!(*landings.borrow_and_update(), 2);
+    let ledger = store.ledger("proj");
+    let doc = ledger
+        .rows
+        .iter()
+        .find(|row| row.doc_id == "repo:docs/mcp.md")
+        .unwrap();
+    assert_eq!(doc.drift_status, DocDriftStatus::Fresh);
 }
 
 #[test]

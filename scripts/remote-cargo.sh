@@ -267,7 +267,9 @@ PATH=$HOME/.cargo/bin:$PATH
         : "${CARGO_BUILD_JOBS:=6}" "${NEXTEST_TEST_THREADS:=6}" "${RUST_TEST_THREADS:=6}"
         export CARGO_BUILD_JOBS NEXTEST_TEST_THREADS RUST_TEST_THREADS
     fi
-    cd "$dir" && exec "$@"
+    # Reserve the shell launch failure codes for setup/exec refusals.
+    cd "$dir" || exit 126
+    exec "$@"
 ) 8>&- 6>&- > "/tmp/$name.log" 2>&1
 rc=$?
 echo "$rc" > "/tmp/$name.exit.tmp" && mv "/tmp/$name.exit.tmp" "/tmp/$name.exit"

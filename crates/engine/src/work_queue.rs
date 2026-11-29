@@ -51,6 +51,22 @@ pub(crate) enum PrLookup {
     Peek,
 }
 
+/// Select from the entries this pass will also use to track held work.
+fn next_offer(queue: &[QueueEntry]) -> Option<&QueueEntry> {
+    use mast_proto::QueueEntryState as State;
+    let running = queue
+        .iter()
+        .filter(|entry| entry.state == State::Running)
+        .count();
+    if running >= mast_proto::work_queue::QUEUE_MAX_ACTIVE {
+        return None;
+    }
+    queue
+        .iter()
+        .find(|entry| entry.state == State::Ready)
+        .filter(|entry| !entry.facts_pending)
+}
+
 /// Why the watcher woke up.
 enum Wake {
     Outline,
@@ -293,11 +309,8 @@ impl WorkQueueDispatcher {
     /// writes nothing to the registry, so the queue's landing signal wakes the
     /// watcher for the held Spaces at once; the held recheck clock is the
     /// fallback.
-    pub fn with_merge_queue(mut self, queue: crate::merge_queue::MergeQueue) -> Self {
-        self.landings = Some(queue.watch_landings());
-        // One indexed store read per call, which a pass makes once per queued
-        // item and prerequisite: not worth a cache that could go stale.
-        self.with_landed_source(move |item, project| match queue.landed_for_project(item, project) {
+    pub fn with_merge_queue(self, queue: crate::merge_queue::MergeQueue) -> Self {
+        self.with_landed_source(queue.watch_landings(), move |item, project| match queue.landed_for_project(item, project) {
             Ok(landed) => landed,
             Err(error) => {
                 // Unreadable is not the same as not landed: say so. The item
@@ -310,7 +323,12 @@ impl WorkQueueDispatcher {
 
     /// [`Self::with_merge_queue`] over any source of `(item, project)` (tests).
     #[doc(hidden)]
-    pub fn with_landed_source(mut self, source: impl Fn(&str, &str) -> bool + Send + Sync + 'static) -> Self {
+    pub fn with_landed_source(
+        mut self,
+        landings: tokio::sync::watch::Receiver<u64>,
+        source: impl Fn(&str, &str) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.landings = Some(landings);
         self.landed = Some(Arc::new(source));
         self
     }
@@ -478,44 +496,53 @@ impl WorkQueueDispatcher {
             return;
         }
         let now = now_ms();
-        for project in snapshot
-            .items
-            .iter()
-            .filter(|item| item.is_project && item.archived_at.is_none())
-        {
-            self.evaluate_project(snapshot, project, now).await;
+        let mut queues = Vec::new();
+        for project in snapshot.items.iter().filter(|item| item.is_project) {
+            // Paused and archived projects still participate in record
+            // retirement, but never start PR lookups or make offers.
+            let active = !project.queue_paused && project.archived_at.is_none();
+            let lookup = if active {
+                PrLookup::Fetch
+            } else {
+                PrLookup::Peek
+            };
+            // Use the same entries for the offer and the held decision. A
+            // landing during this pass must either count in both decisions or
+            // leave the Space held for its pending landing wake.
+            let landings = std::cell::RefCell::new(HashMap::new());
+            let queue = snapshot.work_queue_with_landed(
+                &project.id,
+                now,
+                &|url| self.pr_facts(url, lookup),
+                &|chat| self.chat_activity(chat),
+                &|item| {
+                    if self.landed.is_none() {
+                        return false;
+                    }
+                    let mut landings = landings.borrow_mut();
+                    if let Some(&landed) = landings.get(item) {
+                        return landed;
+                    }
+                    let landed = self.queue_landed(item, &project.id);
+                    landings.insert(item.to_owned(), landed);
+                    landed
+                },
+            );
+            if active && let Some(entry) = next_offer(&queue) {
+                self.offer(snapshot, project, entry.clone()).await;
+            }
+            queues.push((active, queue));
         }
-        // An item that stopped being ready may be offered again if it returns.
-        // This pass only reads the cache: it must not queue fetches for the
-        // history of paused or archived projects.
-        let queues: Vec<(bool, Vec<QueueEntry>)> = snapshot
-            .items
-            .iter()
-            .filter(|item| item.is_project)
-            .map(|project| {
-                // Only projects `evaluate_project` fetches for can be waiting on
-                // an answer; a paused or archived one never asks for it.
-                let fetched = !project.queue_paused && project.archived_at.is_none();
-                let queue = snapshot.work_queue_with_landed(
-                    &project.id,
-                    now,
-                    &|url| self.pr_facts(url, PrLookup::Peek),
-                    &|chat| self.chat_activity(chat),
-                    &|item| self.queue_landed(item, &project.id),
-                );
-                (fetched, queue)
-            })
-            .collect();
         // A Space is looked at again on the recheck clock while an entry in it
         // depends on something that can change without a registry write: a
         // pull request still waiting for an answer, or a running worker whose
         // idle window is about to run out.
-        let held = queues.iter().any(|(fetched, queue)| {
-            *fetched
+        let held = queues.iter().any(|(active, queue)| {
+            *active
                 && queue.iter().any(|entry| {
                     entry.facts_pending
                         || entry.state == mast_proto::QueueEntryState::Running
-                        // A wait a merge or a completion can end without a registry write.
+                        // A merge or a completion can end this wait without a registry write.
                         || (entry.state == mast_proto::QueueEntryState::Waiting
                             && entry.waiting_on.iter().any(|wait| {
                                 matches!(
@@ -620,19 +647,12 @@ impl WorkQueueDispatcher {
             .cloned()
     }
 
-    async fn evaluate_project(&self, snapshot: &WorkOutlineSnapshot, project: &WorkItemView, now: i64) {
-        if project.queue_paused {
-            return;
-        }
-        let Some(entry) = snapshot.next_queue_offer_with_landed(
-            &project.id,
-            now,
-            &|url| self.pr_facts(url, PrLookup::Fetch),
-            &|chat| self.chat_activity(chat),
-            &|item| self.queue_landed(item, &project.id),
-        ) else {
-            return;
-        };
+    async fn offer(
+        &self,
+        snapshot: &WorkOutlineSnapshot,
+        project: &WorkItemView,
+        entry: QueueEntry,
+    ) {
         let item = entry.work_item_id.clone();
         let key = snapshot
             .item(&item)

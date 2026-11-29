@@ -13,17 +13,17 @@
 //!   state: a landing, a failed build, a conflict, a rejection or a
 //!   cancellation. A requeue (the target moved) is not terminal and emits
 //!   nothing. A crash recovered by the next step (the ref moved before the row
-//!   was saved) emits once, when the landing is recorded. Submitting the same
-//!   commit again after a failure, conflict or cancellation is a new request,
-//!   so a new attempt with a new [`TerminalResult::attempt_id`].
-//! - Called **after the queue's change lock is released**, on the thread of the
-//!   call that made the transition (`submit`, `record_verdict`, `cancel`,
-//!   `force_cancel` or `tick`), before that call returns. A sink may call back
-//!   into the queue without deadlocking, but it still delays that caller, so
-//!   [`TerminalSink::record`] must be cheap and must not block: no file,
-//!   database or network I/O and no waiting on other locks. Hand the result to
-//!   a channel ([`ChannelSink`]) and write the ledger from the receiving task.
-//!   The queue logs a warning when a call takes longer than [`SLOW_SINK`].
+//!   was saved) emits once, when the landing is recorded. An explicit submit
+//!   after failure, conflict or cancellation creates a new attempt with a new
+//!   [`TerminalResult::attempt_id`]. A worker completion replay keeps the
+//!   original attempt.
+//! - Called in commit order **after the queue's change lock is released**.
+//!   One caller drains the FIFO. If a drain is already active, a concurrent
+//!   or reentrant caller queues its result and can return before delivery.
+//!   [`TerminalSink::record`] runs inline on the draining thread and must be
+//!   cheap and non-blocking. Hand the result to a channel ([`ChannelSink`])
+//!   and write the ledger from the receiving task. The queue logs a warning
+//!   when a call takes longer than [`SLOW_SINK`].
 //! - It cannot fail the land. The land, or the failure, has already been saved.
 //! - [`TerminalResult::attempt_id`] is the idempotency key. A sink that
 //!   persists results must treat a repeat of the same id as a no-op, because
@@ -158,8 +158,8 @@ impl TerminalResult {
 }
 
 /// Where terminal results go. See the [module contract](self): `record` runs
-/// after the queue's change lock is released (on the thread that made the
-/// change), so it must be cheap and non-blocking.
+/// in commit order after the queue's change lock is released, on the
+/// draining caller's thread. Keep it cheap and non-blocking.
 pub trait TerminalSink: Send + Sync {
     fn record(&self, result: &TerminalResult);
 }
