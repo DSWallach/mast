@@ -587,7 +587,7 @@ impl WorkItemLaunchService {
             return Ok(None);
         }
         let existing = self.workspace.chat(chat_id).map_err(engine_error)?;
-        let allow_reroute = existing.is_none();
+        let allow_reroute = existing.is_none() && p.account_id.is_none();
         let mut resumed = None;
         if let Some(chat) = existing {
             // A registry row can survive a failure before the first command

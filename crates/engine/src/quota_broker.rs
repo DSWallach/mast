@@ -795,7 +795,7 @@ impl QuotaBroker {
     pub fn decide(&self, policy: ProviderQuotaPolicy, pinned: Provider) -> Decision {
         let now = self.clock.now();
         let mut state = self.lock_state();
-        self.decide_locked(&mut state, policy, pinned, 0.0, now)
+        self.decide_locked(&mut state, policy, pinned, 0.0, now, &Provider::ALL)
     }
 
     /// Decide and, on dispatch, reserve `cost` under one lock, so a burst of
@@ -807,7 +807,8 @@ impl QuotaBroker {
         pinned: Provider,
         cost: f32,
     ) -> (Decision, Option<u64>) {
-        let (decision, reservation, _) = self.dispatch_with_policy(Some(policy), pinned, cost);
+        let (decision, reservation, _) =
+            self.dispatch_with_policy(Some(policy), pinned, cost, &Provider::ALL);
         (decision, reservation)
     }
 
@@ -816,8 +817,9 @@ impl QuotaBroker {
         &self,
         pinned: Provider,
         cost: f32,
+        eligible: &[Provider],
     ) -> (Decision, Option<u64>, BrokerConfig) {
-        self.dispatch_with_policy(None, pinned, cost)
+        self.dispatch_with_policy(None, pinned, cost, eligible)
     }
 
     /// Admit a submission on its resolved route. A persisted chat already
@@ -910,6 +912,7 @@ impl QuotaBroker {
         policy: Option<ProviderQuotaPolicy>,
         pinned: Provider,
         cost: f32,
+        eligible: &[Provider],
     ) -> (Decision, Option<u64>, BrokerConfig) {
         let mut state = self.lock_state();
         let now = self.clock.now();
@@ -920,6 +923,7 @@ impl QuotaBroker {
             pinned,
             cost,
             now,
+            eligible,
         );
         let id = match decision {
             Decision::Dispatch(provider) => {
@@ -937,6 +941,7 @@ impl QuotaBroker {
         pinned: Provider,
         cost: f32,
         now: DateTime<Utc>,
+        eligible: &[Provider],
     ) -> Decision {
         match policy {
             ProviderQuotaPolicy::PinnedFreeze => self.decide_exact(
@@ -949,7 +954,9 @@ impl QuotaBroker {
                 cost,
                 now,
             ),
-            ProviderQuotaPolicy::BalancedFailover => self.decide_balanced(state, cost, now),
+            ProviderQuotaPolicy::BalancedFailover => {
+                self.decide_balanced(state, cost, now, eligible)
+            }
         }
     }
 
@@ -971,17 +978,25 @@ impl QuotaBroker {
         }
     }
 
-    fn decide_balanced(&self, state: &mut State, cost: f32, now: DateTime<Utc>) -> Decision {
+    fn decide_balanced(
+        &self,
+        state: &mut State,
+        cost: f32,
+        now: DateTime<Utc>,
+        eligible: &[Provider],
+    ) -> Decision {
         let cfg = self.config();
-        let mut headroom: Vec<(Provider, f32)> = Provider::ALL
-            .into_iter()
+        let mut headroom: Vec<(Provider, f32)> = eligible
+            .iter()
+            .copied()
             .filter_map(|p| self.dispatchable(state, p, now).map(|f| (p, f)))
             .filter(|(p, f)| fits(*f, cost, cfg.hard_cap_for(*p)))
             .map(|(p, f)| (p, cfg.hard_cap_for(p) - f))
             .collect();
         if headroom.is_empty() {
-            let resume_at = Provider::ALL
-                .into_iter()
+            let resume_at = eligible
+                .iter()
+                .copied()
                 .filter_map(|p| self.room_again_at(state, p, cost, now))
                 .min();
             return Decision::PauseAll { resume_at };
@@ -1773,7 +1788,7 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let pinned = || b.dispatch_configured(Provider::ClaudeCode, 0.0);
+        let pinned = || b.dispatch_configured(Provider::ClaudeCode, 0.0, &Provider::ALL);
         assert!(matches!(pinned(), (Decision::Freeze { .. }, None, _)));
         assert_eq!(b.status_payload()["hard"].as_f64(), Some(0.85));
 
@@ -1819,6 +1834,25 @@ mod tests {
         assert_eq!(decision, Decision::Dispatch(Provider::ClaudeCode));
         assert!(reservation.is_some());
         assert!(matches!(submit(), (Decision::Freeze { .. }, None, _)));
+    }
+
+    #[test]
+    fn balanced_launch_never_reserves_an_ineligible_fallback() {
+        let (broker, _, readings, _) = rig(None);
+        let requested = Provider::ClaudeCode;
+        set(&readings, 0.01, 0.93, 0.45);
+        broker.set_orchestration_active(true);
+        broker.poll_due();
+
+        let (held, reservation, _) = broker.dispatch_configured(requested, 0.02, &[requested]);
+        assert!(matches!(held, Decision::PauseAll { .. }));
+        assert!(reservation.is_none());
+
+        let (admitted, reservation, _) =
+            broker.dispatch_configured(requested, 0.02, &[requested, Provider::Codex]);
+        assert_eq!(admitted, Decision::Dispatch(Provider::Codex));
+        assert!(reservation.is_some());
+        assert_eq!(broker.effective_fraction(Provider::Antigravity), Some(0.01));
     }
 
     #[test]
