@@ -819,7 +819,7 @@ impl Shell {
                     RequiredActionsEvent::OpenItem { space_id, item_id } => {
                         this.open_work_item_in_overview(space_id.clone(), item_id.clone(), cx)
                     }
-                    RequiredActionsEvent::Close => {}
+                    RequiredActionsEvent::OpenProposals { .. } | RequiredActionsEvent::Close => {}
                 });
                 self.item_needs = Some(ItemNeeds {
                     key,

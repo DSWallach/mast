@@ -527,7 +527,7 @@ async fn external_run_tools_record_update_end_and_list_runs_within_the_agents_su
     let lease = rig.core.sessions.agent_tokens().mint(CHAT, "run-1", SPACE, &rig.core.device_id);
     let token = lease.token().to_owned();
     let call = |name: &'static str, args: Value| tool(&rig, &token, name, args);
-    call("work_outline_associate_current_chat", json!({ "workItemId": root, "idempotencyKey": "assoc" }))
+    call("work_outline_associate_current_chat", json!({ "workItemId": root }))
         .await
         .unwrap();
 
@@ -2069,6 +2069,8 @@ async fn hand_off_orchestrator_starts_successor_with_workers_and_actions() {
     rig.client.call(methods::MUTATE, json!({"op":"createChat", "chatId":"handoff-worker", "spaceId":SPACE,
         "deviceId":rig.core.device_id, "parentChatId":CHAT})).await.unwrap();
     assign_chat(&rig, "handoff-worker-assignment", "handoff-worker", &item).await;
+    rig.core.doc_host.queue_command("handoff-worker", run_command("Worker already running", &rig.space_path)).unwrap();
+    wait_for(|| rig.harness.requests.lock().unwrap().iter().any(|r| r.prompt == "Worker already running"), "running worker").await;
     let tokens = rig.core.sessions.agent_tokens();
     let worker = tokens.mint("handoff-worker", "worker-run", SPACE, &rig.core.device_id);
     tool(&rig, worker.token(), "work_outline_create_user_action_request", json!({
@@ -2080,8 +2082,23 @@ async fn hand_off_orchestrator_starts_successor_with_workers_and_actions() {
         .personal_assistant()
         .set(&rig.core.workspace.chat(CHAT).unwrap().unwrap());
     let args = json!({"summary":"Continue the release", "idempotencyKey":"handoff-one", "harness":"mock", "model":"mock-1", "reasoning":"medium", "archive":true});
-    let reply = tool(&rig, lease.token(), "hand_off_orchestrator", args.clone()).await.unwrap();
+    let wakes = &rig.core.orchestrator_wakes;
+    wakes.note_user_activity(CHAT, Some(true)).await;
+    let (reply, report) = tokio::join!(
+        tool(&rig, lease.token(), "hand_off_orchestrator", args.clone()),
+        rig.client.call(methods::REPORT_TO_PARENT, json!({
+            "chatId": "handoff-worker", "text": "Worker report during the hand-off",
+        })),
+    );
+    report.unwrap();
+    let reply = reply.unwrap();
     let successor = reply["chatId"].as_str().unwrap();
+    assert!(rig.core.sessions.turn_in_flight("handoff-worker"));
+    let report_count = |chat| wakes.status(chat).held.iter()
+        .filter(|event| event.summary.contains("Worker report during the hand-off"))
+        .count();
+    assert_eq!(report_count(CHAT), 0);
+    assert_eq!(report_count(successor), 1);
     assert_eq!(tokens.admin().live(CHAT), Some(grant));
     assert!(tokens.admin().live(successor).is_none());
     assert_eq!(tokens.personal_assistant().get(), Some(assistant));
@@ -2091,6 +2108,7 @@ async fn hand_off_orchestrator_starts_successor_with_workers_and_actions() {
     assert_eq!(config.reasoning, Some(ReasoningLevel::Medium));
     let retry = tool(&rig, lease.token(), "hand_off_orchestrator", args).await.unwrap();
     assert_eq!(retry["chatId"], successor);
+    assert_eq!(report_count(successor), 1);
     assert!(tool(&rig, lease.token(), "hand_off_orchestrator", json!({
         "summary":"Changed summary", "idempotencyKey":"handoff-one"
     })).await.is_err());
@@ -5102,6 +5120,72 @@ async fn an_admin_turn_is_audited_as_one_entry_and_undone_in_one_step() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn tool_created_space_instruction_proposals_publish_pending_and_reviewed_states() {
+    use mast_proto::{InstructionProposalStatus, InstructionProposalTarget};
+
+    let rig = rig().await;
+    let item = create_item(&rig, "proposal-item", "Build capacity", None).await;
+    assign_chat(&rig, "proposal-chat", CHAT, &item).await;
+    let lease =
+        rig.core
+            .sessions
+            .agent_tokens()
+            .mint(CHAT, "proposal-run", SPACE, &rig.core.device_id);
+    for (key, status, mut review) in [
+        (
+            "accept",
+            InstructionProposalStatus::Approved,
+            json!({
+                "op":"approveWorkItemInstructionProposal", "approvedText":"Build on Fedora."
+            }),
+        ),
+        (
+            "reject",
+            InstructionProposalStatus::Rejected,
+            json!({
+                "op":"rejectWorkItemInstructionProposal"
+            }),
+        ),
+    ] {
+        let args = json!({
+            "target":"spaceRoot", "text":"Build on Fedora.", "idempotencyKey":key
+        });
+        let proposal = tool(
+            &rig,
+            lease.token(),
+            "work_outline_propose_instruction",
+            args.clone(),
+        )
+        .await
+        .unwrap();
+        let retry = tool(
+            &rig,
+            lease.token(),
+            "work_outline_propose_instruction",
+            args,
+        )
+        .await
+        .unwrap();
+        assert_eq!(proposal["proposalId"], retry["proposalId"]);
+        let id = proposal["proposalId"].as_str().unwrap();
+        let pending = snapshot(&rig);
+        let row = pending.instruction_proposal(id).unwrap();
+        assert_eq!(row.target, InstructionProposalTarget::space_root());
+        assert_eq!(row.status, InstructionProposalStatus::Pending);
+        review["proposalId"] = json!(id);
+        review["operationId"] = json!(format!("review-{key}"));
+        rig.client
+            .call(methods::WORK_OUTLINE_MUTATE, review)
+            .await
+            .unwrap();
+        assert_eq!(
+            snapshot(&rig).instruction_proposal(id).unwrap().status,
+            status
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn child_template_proposal_resolves_an_unlinked_direct_child() {
     let rig = rig().await;
     let container = create_item(&rig, "proposal-container", "Projects", None).await;
@@ -7218,6 +7302,52 @@ async fn project_orchestrator_can_dismiss_friction() {
     let id = row["report"]["id"].as_str().unwrap();
     let result = tool(&rig, lease.token(), "dismiss_friction", json!({"id":id,"reason":"Fixed in branch"})).await.unwrap();
     assert_eq!(result["report"]["status"], "dismissed");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn assistant_management_errors_list_valid_methods_and_variants() {
+    let rig = rig().await;
+    rig.client
+        .call(methods::SET_PERSONAL_ASSISTANT, json!({"chatId":CHAT}))
+        .await
+        .unwrap();
+    let lease =
+        rig.core
+            .sessions
+            .agent_tokens()
+            .mint(CHAT, "manage-errors", SPACE, &rig.core.device_id);
+    let name = mast_proto::mast_management::TOOL;
+    let unknown_method = tool(&rig, lease.token(), name, json!({"method":"unknown"}))
+        .await
+        .unwrap_err();
+    assert!(
+        unknown_method.contains("Valid methods:"),
+        "{unknown_method}"
+    );
+    assert!(
+        unknown_method.contains("WorkOutlineMutate"),
+        "{unknown_method}"
+    );
+    let unknown_op = tool(
+        &rig,
+        lease.token(),
+        name,
+        json!({
+            "method":"WorkOutlineMutate", "params":{"op":"unknown"}
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        unknown_op.contains("mast_manage WorkOutlineMutate: unknown variant"),
+        "{unknown_op}"
+    );
+    assert!(unknown_op.contains("Valid variants:"), "{unknown_op}");
+    assert!(unknown_op.contains("createWorkItem"), "{unknown_op}");
+    assert!(
+        unknown_op.contains("applyContainerTemplate"),
+        "{unknown_op}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -10227,6 +10357,48 @@ async fn a_running_command_marks_the_chat_waiting_until_it_exits_and_its_wake_st
     wait_for(|| wake_count(&rig, CHAT, &id) == 1, "the exit wake").await;
     // The chat counts as waiting until the wake is delivered, then stops.
     wait_for(|| !mast_engine::agent_tools::chat_has_running_command(CHAT), "the mute to end after the wake").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn command_and_background_errors_name_the_missing_field_and_show_a_full_call() {
+    let rig = rig().await;
+    let lease =
+        rig.core
+            .sessions
+            .agent_tokens()
+            .mint(CHAT, "bad-tool-args", SPACE, &rig.core.device_id);
+    for (name, arguments, missing, example) in [
+        (
+            "await_background",
+            json!({"maxMinutes":5}),
+            "missing field `reason`",
+            r#"{"reason":"Waiting for the build","maxMinutes":5}"#,
+        ),
+        (
+            "await_background",
+            json!({"reason":"Waiting for the build"}),
+            "missing field `maxMinutes`",
+            r#"{"reason":"Waiting for the build","maxMinutes":5}"#,
+        ),
+        (
+            "run_command",
+            json!({"idempotencyKey":"status-1"}),
+            "missing field `command`",
+            r#"{"command":"git status --short","idempotencyKey":"status-1"}"#,
+        ),
+        (
+            "run_command",
+            json!({"command":"git status --short"}),
+            "idempotencyKey is required",
+            r#"{"command":"git status --short","idempotencyKey":"status-1"}"#,
+        ),
+    ] {
+        let err = tool(&rig, lease.token(), name, arguments)
+            .await
+            .unwrap_err();
+        assert!(err.contains(missing), "{err}");
+        assert!(err.contains(example), "{err}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

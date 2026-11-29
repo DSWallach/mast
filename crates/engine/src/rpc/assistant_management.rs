@@ -43,8 +43,15 @@ impl EngineRpc {
             return Ok(catalog);
         };
         if catalog.get(&method).is_none() {
+            let methods = catalog
+                .as_object()
+                .ok_or_else(|| RpcError::Failed("Management catalog is unavailable".into()))?
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(", ");
             return Err(RpcError::Failed(format!(
-                "Unsupported management method {method}; call mast_manage with {{}} for available operations"
+                "Unsupported management method {method}. Valid methods: {methods}. Call mast_manage with {{}} for examples."
             )));
         }
         if !args.params.is_object() {
@@ -55,7 +62,23 @@ impl EngineRpc {
         // Reuse the desktop handlers: revision checks, validation, persistence,
         // watch publication and device routing stay in one place. The catalog
         // never includes AgentToolCall, authentication or privilege grants.
-        let reply = Box::pin(self.handle(&method, args.params)).await?;
+        let reply = Box::pin(self.handle(&method, args.params))
+            .await
+            .map_err(|error| {
+                match error {
+                    RpcError::BadParams(message) if message.starts_with("unknown variant ") => {
+                        // Serde supplies the wire names for the enum that failed to parse.
+                        let detail = match message.split_once(", expected ") {
+                            Some((received, valid)) => {
+                                format!("{received}. Valid variants: {valid}")
+                            }
+                            None => message,
+                        };
+                        RpcError::BadParams(format!("mast_manage {method}: {detail}"))
+                    }
+                    other => other,
+                }
+            })?;
         let view = args.view.unwrap_or_default();
         let value = match reply {
             RpcReply::Value(value) => value,

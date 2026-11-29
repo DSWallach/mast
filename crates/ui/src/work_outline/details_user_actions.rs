@@ -68,7 +68,7 @@ impl WorkItemDetails {
                     item_id: item_id.clone(),
                 })
             }
-            RequiredActionsEvent::Close => {}
+            RequiredActionsEvent::OpenProposals { .. } | RequiredActionsEvent::Close => {}
         });
         (list, events)
     }
