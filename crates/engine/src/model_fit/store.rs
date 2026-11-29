@@ -38,7 +38,7 @@ const DEMOTED_MODELS_TO_RAISE_FLOOR: u32 = 2;
 /// Clean canary passes in a row that lower a floor by one tier.
 pub const CANARY_PASSES_TO_DEESCALATE: u32 = 2;
 
-const SCHEMA_VERSION: i64 = 2;
+pub(super) const SCHEMA_VERSION: i64 = 3;
 
 /// A model as launched: the harness and its model id.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -186,6 +186,9 @@ impl ModelFitLedger {
         }
         if version < 2 {
             tx.execute_batch(super::runs::SCHEMA).map_err(fail)?;
+        }
+        if version < 3 {
+            tx.execute_batch(super::capture::SCHEMA).map_err(fail)?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)
                 .map_err(fail)?;
         }
@@ -270,6 +273,18 @@ pub(super) fn record_in(
     outcome: &Outcome,
     now_ms: i64,
 ) -> rusqlite::Result<Recorded> {
+    record_in_with_build(
+        tx, class, outcome, now_ms, &crate::merge_queue::terminal::BuildProvenance::current(),
+    )
+}
+
+pub(super) fn record_in_with_build(
+    tx: &Transaction<'_>,
+    class: &str,
+    outcome: &Outcome,
+    now_ms: i64,
+    build: &crate::merge_queue::terminal::BuildProvenance,
+) -> rusqlite::Result<Recorded> {
     let mut recorded = Recorded {
         attribution: Attribution::Success,
         duplicate: false,
@@ -312,8 +327,8 @@ pub(super) fn record_in(
     );
     tx.execute(
         "INSERT INTO model_outcomes(outcome_id,at,task_id,task_class,harness,model,version,tier,result,
-           attribution,canary,peak_context_tokens,context_window_tokens)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+           attribution,canary,peak_context_tokens,context_window_tokens,build,build_revision)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
         params![
             outcome.outcome_id,
             now_ms,
@@ -328,6 +343,8 @@ pub(super) fn record_in(
             outcome.canary,
             outcome.peak_context_tokens.map(sql_count),
             outcome.context_window_tokens.map(sql_count),
+            build.build,
+            build.build_revision,
         ],
     )?;
 
@@ -689,7 +706,7 @@ pub(super) fn tier_number(tier: ModelTier) -> i64 {
     }
 }
 
-fn tier_from(number: i64) -> ModelTier {
+pub(super) fn tier_from(number: i64) -> ModelTier {
     match number {
         ..=1 => ModelTier::Small,
         2 => ModelTier::Medium,

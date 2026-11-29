@@ -97,11 +97,15 @@ fn run_records_upgrade_v1_and_keep_its_outcomes_and_floors() {
     drop(old);
     let db = rusqlite::Connection::open(root.path().join("model-fit.sqlite3")).unwrap();
     // Restore the v1 schema while keeping the fixture's real v1-format rows.
-    db.execute_batch("DROP VIEW model_fit_runs; DROP TABLE run_usage_snapshots; DROP TABLE run_observations; DROP TABLE run_records; PRAGMA user_version=1;")
+    db.execute_batch("DROP VIEW model_fit_runs; DROP TABLE run_usage_snapshots; DROP TABLE run_observations; DROP TABLE run_records; DROP TABLE run_terminal_attempts; ALTER TABLE model_outcomes DROP COLUMN build; ALTER TABLE model_outcomes DROP COLUMN build_revision; PRAGMA user_version=1;")
         .unwrap();
     let upgraded = ModelFitLedger::open(root.path()).unwrap();
     assert_eq!(upgraded.outcome_count().unwrap(), 4);
     assert_eq!(upgraded.floor(&class()).unwrap(), previous_floor);
+    let stats = read_model_stats(root.path()).unwrap();
+    assert!(stats.outcomes.iter().all(|outcome| {
+        outcome["build"] == "unknown" && outcome["build_revision"] == "unknown"
+    }));
     let report = run("worker", AttemptEnd::Reported("abcdef0".into()));
     assert!(upgraded.record_run(&report).unwrap());
     assert_eq!(upgraded.outcome_count().unwrap(), 4);
@@ -128,22 +132,47 @@ fn run_records_upgrade_v1_and_keep_its_outcomes_and_floors() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))
             .unwrap(),
-        2
+        3
     );
 }
 
 #[test]
-fn refuses_a_v3_model_fit_database() {
+fn refuses_a_v4_model_fit_database() {
     let (root, ledger) = ledger();
     drop(ledger);
     let db = rusqlite::Connection::open(root.path().join("model-fit.sqlite3")).unwrap();
-    db.pragma_update(None, "user_version", 3).unwrap();
+    db.pragma_update(None, "user_version", 4).unwrap();
     assert!(ModelFitLedger::open(root.path()).is_err());
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))
             .unwrap(),
-        3
+        4
     );
+}
+
+#[test]
+fn run_records_upgrade_v2_preserves_runs_and_marks_unknown_build() {
+    let (root, old) = ledger();
+    old.record_run(&run("worker", AttemptEnd::Reported("0123456".into()))).unwrap();
+    drop(old);
+    let db = rusqlite::Connection::open(root.path().join("model-fit.sqlite3")).unwrap();
+    db.execute_batch(
+        "DROP TABLE run_terminal_attempts;
+         ALTER TABLE model_outcomes DROP COLUMN build;
+         ALTER TABLE model_outcomes DROP COLUMN build_revision;
+         ALTER TABLE run_records DROP COLUMN build;
+         ALTER TABLE run_records DROP COLUMN build_revision;
+         PRAGMA user_version=2;",
+    ).unwrap();
+    let before = read_model_stats(root.path()).unwrap();
+    assert_eq!(before.runs[0]["tested_sha"], "0123456");
+    assert_eq!(before.runs[0]["build"], "unknown");
+    assert_eq!(before.runs[0]["build_revision"], "unknown");
+    assert_eq!(db.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0)).unwrap(), 2);
+    let upgraded = ModelFitLedger::open(root.path()).unwrap();
+    let after = read_model_stats(root.path()).unwrap();
+    assert_eq!(before.runs, after.runs);
+    assert!(!upgraded.record_run(&run("worker", AttemptEnd::Reported("0123456".into()))).unwrap());
 }
 
 #[test]

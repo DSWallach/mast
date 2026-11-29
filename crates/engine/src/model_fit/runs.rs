@@ -137,6 +137,7 @@ pub enum AttemptEnd {
     Reported(String),
     Interrupted(Option<TaskResult>),
     VerifiedGate(TaskResult),
+    TerminalObserved,
 }
 
 impl AttemptEnd {
@@ -145,12 +146,13 @@ impl AttemptEnd {
             Self::Reported(_) => "report",
             Self::Interrupted(_) => "interrupted",
             Self::VerifiedGate(_) => "gate",
+            Self::TerminalObserved => "terminal",
         }
     }
 
     fn result(&self) -> Option<TaskResult> {
         match self {
-            Self::Reported(_) => None,
+            Self::Reported(_) | Self::TerminalObserved => None,
             Self::Interrupted(result) => *result,
             Self::VerifiedGate(result) => Some(*result),
         }
@@ -194,6 +196,14 @@ impl ModelFitLedger {
     /// Append the attempt and its observation in the same transaction.
     /// Each kind of observation has its own replay identity.
     pub fn record_run(&self, run: &RunRecord) -> Result<bool, EngineError> {
+        self.record_run_with_build(run, &crate::merge_queue::terminal::BuildProvenance::current())
+    }
+
+    fn record_run_with_build(
+        &self,
+        run: &RunRecord,
+        build: &crate::merge_queue::terminal::BuildProvenance,
+    ) -> Result<bool, EngineError> {
         let class = class_key(&run.task_class)?;
         self.write(|tx| {
             let kind = run.end.kind();
@@ -211,9 +221,9 @@ impl ModelFitLedger {
                 "INSERT INTO run_records(
                     record_id,kind,work_item_id,chat_id,parent_chat_id,at_start,at_end,
                     task_class,harness,model,version,effort,context_window_tokens,tier,
-                    input,output,cache_read,cache_write,reasoning,wall_ms,turns,tool_calls,experiment_pinned)
+                    input,output,cache_read,cache_write,reasoning,wall_ms,turns,tool_calls,experiment_pinned,build,build_revision)
                  VALUES(?1,'task',?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,
-                    ?14,?15,?16,?17,?18,?19,?20,?21,?22)
+                    ?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24)
                  ON CONFLICT(record_id) DO NOTHING",
                 params![
                     run.record_id, run.work_item_id, run.chat_id, run.parent_chat_id,
@@ -224,7 +234,7 @@ impl ModelFitLedger {
                     run.at_end.saturating_sub(run.at_start).max(0),
                     run.usage.map(|usage| sql_count(usage.turns)),
                     run.usage.map(|usage| sql_count(usage.tool_calls)),
-                    run.experiment_pinned,
+                    run.experiment_pinned, build.build, build.build_revision,
                 ],
             )?;
             let pinned: bool = tx.query_row(
@@ -315,7 +325,7 @@ pub(crate) fn settle_task_usage(
     })
 }
 
-fn attempt_id(chat_id: &str) -> String {
+pub(super) fn attempt_id(chat_id: &str) -> String {
     mast_proto::derive_id(chat_id, "model-fit-attempt")
 }
 
@@ -328,6 +338,19 @@ pub(crate) fn capture_task_run(
     at_end: i64,
     end: AttemptEnd,
     link: Option<RunLink>,
+) -> Result<bool, EngineError> {
+    capture_task_run_with_build(ledger, workspace, usage, chat_id, at_end, end, link, None)
+}
+
+pub(super) fn capture_task_run_with_build(
+    ledger: &ModelFitLedger,
+    workspace: &crate::WorkspaceHost,
+    usage: Option<&crate::token_usage::TokenUsage>,
+    chat_id: &str,
+    at_end: i64,
+    end: AttemptEnd,
+    link: Option<RunLink>,
+    terminal: Option<(&str, &crate::merge_queue::terminal::BuildProvenance)>,
 ) -> Result<bool, EngineError> {
     let Some(chat) = workspace.chat(chat_id)? else {
         return Ok(false);
@@ -344,7 +367,13 @@ pub(crate) fn capture_task_run(
     let Some(config) = workspace.chat_config(chat_id) else {
         return Ok(false);
     };
-    let spec = workspace.chat_task_spec(chat_id, space).unwrap_or_default();
+    let spec = workspace.chat_task_spec(chat_id, space);
+    if let Some((expected_item, _)) = terminal
+        && (expected_item != work_item_id || spec.is_none())
+    {
+        return Ok(false);
+    }
+    let spec = spec.unwrap_or_default();
     let at_start = chat.created_at.timestamp_millis();
     let usage = usage
         .map(|usage| usage.attempt_usage(chat_id, at_start, at_end.saturating_add(1)))
@@ -379,6 +408,10 @@ pub(crate) fn capture_task_run(
         experiment_pinned: spec.experiment_pinned,
         link,
     };
-    ledger.record_run(&run)?;
+    if let Some((_, build)) = terminal {
+        ledger.record_run_with_build(&run, build)?;
+    } else {
+        ledger.record_run(&run)?;
+    }
     Ok(usage.is_none())
 }

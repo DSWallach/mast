@@ -2376,3 +2376,92 @@ fn a_landing_counts_only_for_the_project_whose_branch_it_reached() {
     assert!(!f.queue.landed_for_project("item-1", "other").unwrap());
     assert!(!f.queue.landed_for_project("item-2", "proj").unwrap());
 }
+
+#[tokio::test]
+async fn model_fit_recovers_landed_review_pins_and_infrastructure_from_the_queue() {
+    use mast_engine::artifacts::ArtifactsService;
+    use mast_engine::model_fit::{AttemptEnd, ModelFitLedger, RunRecord, read_model_stats};
+
+    let f = Fixture::new(&[]);
+    git(&f.repo, &["update-ref", LEAD_REF, &f.base]);
+    let sha = f.branch("worker", &[("worker.txt", "1\n")]);
+    let resolver = FakeResolver { repo: f.repo.clone(), base: f.base.clone(), with_plan: true };
+    let (workspace, event) = completion_event(&f, "worker", &sha);
+    let ledger = ModelFitLedger::open(&f.root).unwrap();
+    let run = RunRecord {
+        record_id: mast_proto::derive_id("worker", "model-fit-attempt"),
+        work_item_id: event.work_item_id.clone(),
+        chat_id: "worker".into(),
+        parent_chat_id: Some("manager".into()),
+        at_start: 1,
+        at_end: 2,
+        task_class: mast_proto::TaskClass::default(),
+        harness: "claudeCode".into(),
+        model: Some("claude-sonnet-5-5".into()),
+        version: None,
+        effort: None,
+        tier: None,
+        context_window_tokens: None,
+        peak_context_tokens: None,
+        usage: None,
+        end: AttemptEnd::Reported(sha.clone()),
+        canary: false,
+        experiment_pinned: false,
+        link: None,
+    };
+    ledger.record_run(&run).unwrap();
+    let request = land_for_completion(&workspace, &f.queue, &resolver, &event).unwrap().unwrap();
+    *f.builder.exit.lock().unwrap() = Some(0);
+    f.drive();
+    for _ in 0..2 {
+        f.queue.record_verdict(&request.id, approve(&sha)).unwrap();
+    }
+    f.drive();
+    assert_eq!(f.state(&request).state, LandState::Landed);
+
+    let next_sha = f.branch("pinned", &[("pinned.txt", "2\n")]);
+    let mut pinned_request = f.request("pinned-item", &next_sha, None);
+    pinned_request.routing = Some(routing(true));
+    let pinned = f.queue.submit(pinned_request).unwrap();
+    f.drive();
+    f.queue.record_verdict(&pinned.id, approve(&next_sha)).unwrap();
+    f.drive();
+    assert_eq!(f.state(&pinned).state, LandState::Landed);
+
+    let infra_sha = f.branch("infra", &[("infra.txt", "3\n")]);
+    let infra = f.queue.submit(f.request("infra-item", &infra_sha, None)).unwrap();
+    *f.builder.start_error.lock().unwrap() = Some("host refused to start".into());
+    f.drive();
+    assert_eq!(f.state(&infra).state, LandState::Failed);
+
+    // Simulate stopping after queue commits with no ledger receiver. Reopen
+    // twice to exercise both crash recovery and duplicate observation replay.
+    assert!(read_model_stats(&f.root).unwrap().terminal_attempts.is_empty());
+    drop(ledger);
+    for _ in 0..2 {
+        let queue = MergeQueue::open(&f.root.join("queue"), f.builds.clone()).unwrap();
+        let ledger = ModelFitLedger::open(&f.root).unwrap();
+        let recorder = ledger.observe_merge_queue(
+            &queue, workspace.clone(), ArtifactsService::new(workspace.clone()), None,
+        ).unwrap();
+        assert_eq!(land_for_completion(&workspace, &queue, &resolver, &event).unwrap().unwrap().id, request.id);
+        drop(queue);
+        recorder.await.unwrap();
+    }
+    let stats = read_model_stats(&f.root).unwrap();
+    assert_eq!(stats.outcomes.len(), 1);
+    assert_eq!(stats.outcomes[0]["attribution"], "success");
+    assert_eq!(stats.terminal_attempts.len(), 3);
+    let terminal = |id: &str| stats.terminal_attempts.iter().find(|row| row.attempt_id == id).unwrap();
+    assert_eq!(terminal(&request.id).landed_sha.as_deref(), Some(f.queue.landed(&event.work_item_id).unwrap().unwrap().landed_sha.as_str()));
+    assert_eq!(terminal(&request.id).accepted, Some(true));
+    assert_eq!(terminal(&pinned.id).experiment_pinned, Some(true));
+    assert_eq!(terminal(&pinned.id).attribution, "excluded");
+    assert_eq!(terminal(&infra.id).terminal_outcome, "infra");
+    assert_eq!(terminal(&infra.id).attribution, "excluded");
+    let reviews: Vec<_> = stats.runs.iter().filter(|row| row["kind"] == "review" && row["work_item_id"] == event.work_item_id).collect();
+    assert_eq!(reviews.len(), 1);
+    assert_eq!(reviews[0]["approved"], true);
+    assert_eq!(reviews[0]["cross_family"], true);
+    assert!(reviews[0]["findings_high"].is_null());
+}

@@ -20,8 +20,16 @@ Update this file in every push to `work/v030-model-stats`. See the
   across 3,244 turns. Eleven turns have unknown build. The desktop
   derivative preserves 765 measurements across 480 turns, all from
   0.2.82. Both sources report unknown revision throughout.
-- The rebased range passes `git diff --check`. Cargo verification on
-  this range awaits a Fedora GO.
+- The coordinator agreed the first release covers milestones (a) and (b)
+  plus read-only `mast stats --format json`. The schema upgrade retains old
+  outcomes and task runs. The merge queue commits terminal observations and
+  review verdicts before the ledger writer sees them. Startup reconciles
+  committed observations by attempt and verdicts by attempt, reviewer chat,
+  and reviewed SHA. Pinned and infrastructure attempts stay visible without
+  updating model scores. Unavailable provenance stays unknown and unavailable
+  cost stays null.
+- The range passes `git diff --check`. Cargo verification awaits a Fedora GO.
+  E2 supplies the production resolver and verdict caller.
 
 ## Prior handoff and verification
 
