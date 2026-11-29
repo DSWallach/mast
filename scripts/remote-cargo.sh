@@ -21,9 +21,10 @@ and the job. It writes ~/Work/mast-slot-<slot>.env (CARGO_TARGET_DIR ~/<target d
 fence: settle a start whose answer was lost. Prints "fenced" when the job has not started and now never
 will, "started" when its runner claimed it, "exit <code>" for a process result, or "infrastructure <reason>"
 for a wrapper failure or ambiguous shell exit. The name stays used either way.
---owner <name> (default laptop): who the job is for, recorded in /tmp/<name>.owner. Slots e and f are reserved for
-the MacBook: a start there needs --owner macbook, and --owner macbook is refused on any other slot. At most one
-heavy MacBook job across e+f, and two heavy jobs across a-d, is policy: the script does not classify jobs.
+--owner <name> (default macbook): who the job is for, recorded in /tmp/<name>.owner. The MacBook manages every
+desktop slot (a-f), so only --owner macbook is accepted; any other owner, including the retired laptop, is
+refused. At most three heavy jobs across a-f at once, with load under 24 and 12 GB available, is policy: the
+script does not classify jobs.
 --admit: concurrent slots. Only slots a b c d e f, each in ~/Work/mast-wt-build-<slot> with CARGO_TARGET_DIR
 ~/Work/mast-target-<slot>, and CARGO_INCREMENTAL=0 except in slot a, and CARGO_BUILD_JOBS, NEXTEST_TEST_THREADS and RUST_TEST_THREADS default to 6 (a-d: 4 slots x 6 = 24 cores) when the slot env sets none. Refuses when REMOTE_CARGO_MAX_JOBS (6)
 jobs already run, when free disk after reserving 10 GiB per running job is under 15 GiB, or when
@@ -133,11 +134,8 @@ if [ -e "$f.log" ] || [ -e "$f.exit" ] || [ -e "$f.claim" ]; then echo "name in 
 for helper in flock setsid nohup sh mv; do
     command -v "$helper" >/dev/null 2>&1 || fail "infrastructure missing launcher helper: $helper"
 done
-# Slots e and f belong to the MacBook; every other slot refuses it.
-case $slot in
-(e | f) [ "$owner" = macbook ] || fail "refused: slot $slot is reserved for the MacBook, start it with --owner macbook (got $owner)" ;;
-(*) [ "$owner" != macbook ] || fail "refused: --owner macbook may only use slots e and f, not slot $slot" ;;
-esac
+# The MacBook manages every desktop slot (a-f). The laptop is retired and no other owner is accepted.
+[ "$owner" = macbook ] || fail "refused: only --owner macbook may start jobs on this host, the laptop is retired (got $owner)"
 if [ "$mode" != - ]; then
     # Resource policy for the concurrent slots: a known slot, its own checkout, its own cache.
     max=$(conf REMOTE_CARGO_MAX_JOBS 6) || fail "$confbad"; num REMOTE_CARGO_MAX_JOBS "$max"
@@ -432,7 +430,7 @@ shift
 # device lock and checks no free space, as before.
 device=-
 mode=-
-owner=laptop
+owner=macbook
 repo=- sha=- target=- incr=-
 while [ "$cmd" = start ]; do
     case ${1-} in
