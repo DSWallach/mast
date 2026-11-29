@@ -200,46 +200,47 @@ fn manager_slot_flow_adopts_a_chat_shows_its_settings_and_hands_it_off(cx: &mut 
         Ok(serde_json::json!({}))
     };
     let (overview, calls, vcx) = instruction_overview(cx, dir.path(), snapshot.clone(), reply);
-    let details = open_details(&overview, vcx, HOUSEKEEPING);
-    let chats = vec![crate::work_outline::model::tests::chat("c1", Some("s1"))];
-    let set = |vcx: &mut gpui::VisualTestContext, snapshot: &WorkOutlineSnapshot, chats: &[crate::work_outline::model::OutlineChat]| {
-        let (snapshot, chats) = (std::sync::Arc::new(snapshot.clone()), std::sync::Arc::new(chats.to_vec()));
-        details.update(vcx, |details, _| details.set_data(Some(snapshot), chats));
+    let _details = open_details(&overview, vcx, HOUSEKEEPING);
+    // The overview feeds the panel its chats and snapshot on every draw, so the
+    // flow changes those, as the app does when a watch frame arrives.
+    let set = |vcx: &mut gpui::VisualTestContext, snapshot: &WorkOutlineSnapshot| {
+        overview.update(vcx, |o, cx| o.set_outline_loads(fixture_loads(Some(snapshot.clone())), cx));
         draw(vcx);
     };
-    let click = |vcx: &mut gpui::VisualTestContext, selector: &'static str| {
-        let at = vcx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector} is drawn")).center();
+    let click = |vcx: &mut gpui::VisualTestContext, selector: String| {
+        let at = row_bounds(vcx, selector.clone()).unwrap_or_else(|| panic!("{selector} is drawn")).center();
         vcx.simulate_click(at, gpui::Modifiers::default());
         vcx.run_until_parked();
         draw(vcx);
     };
-    set(vcx, &snapshot, &chats);
+    let chat = CHAT_LOOSE_A;
+    set(vcx, &snapshot);
     // Vacant: settings show their defaults, there is no Hand Off.
-    assert!(vcx.debug_bounds("project-manager-read-only").is_some() && vcx.debug_bounds("project-manager-worker-model").is_some());
-    assert!(vcx.debug_bounds("project-manager-hand-off").is_none());
-    click(vcx, "project-manager-use-existing");
-    click(vcx, "project-manager-adopt:c1");
+    assert!(row_bounds(vcx, "project-manager-read-only".into()).is_some() && row_bounds(vcx, "project-manager-worker-model".into()).is_some());
+    assert!(row_bounds(vcx, "project-manager-hand-off".into()).is_none());
+    click(vcx, "project-manager-use-existing".into());
+    click(vcx, format!("project-manager-adopt:{chat}"));
     let sent = calls.lock().unwrap().clone();
     assert_eq!(sent.len(), 1, "{sent:?}");
-    assert_eq!((sent[0]["projectItemId"].as_str(), sent[0]["chatId"].as_str()), (Some(HOUSEKEEPING), Some("c1")));
+    assert_eq!((sent[0]["projectItemId"].as_str(), sent[0]["chatId"].as_str()), (Some(HOUSEKEEPING), Some(chat)));
     // The watch frame then carries the holder: Hand Off replaces Use Existing Chat.
     snapshot.standing_roles.push(mast_proto::StandingRole {
         id: "r".into(),
         role: mast_proto::StandingRoleKind::Manager,
         scope_item_id: HOUSEKEEPING.into(),
-        current_chat_id: Some("c1".into()),
-        chain: vec!["c1".into()],
+        current_chat_id: Some(chat.into()),
+        chain: vec![chat.into()],
         fallback_chain: Vec::new(),
         state: mast_proto::StandingRoleState::Idle,
         worker_model: None,
         read_only: None,
     });
-    set(vcx, &snapshot, &chats);
-    assert!(vcx.debug_bounds("project-manager-use-existing").is_none());
-    click(vcx, "project-manager-hand-off");
+    set(vcx, &snapshot);
+    assert!(row_bounds(vcx, "project-manager-use-existing".into()).is_none());
+    click(vcx, "project-manager-hand-off".into());
     assert_eq!(calls.lock().unwrap().len(), 1, "asking for confirmation sends nothing");
-    click(vcx, "project-manager-hand-off-confirm");
+    click(vcx, "project-manager-hand-off-confirm".into());
     let sent = calls.lock().unwrap().clone();
     assert_eq!(sent.len(), 2, "{sent:?}");
-    assert_eq!((sent[1]["chatId"].as_str(), sent[1]["archive"].as_bool()), (Some("c1"), Some(true)));
+    assert_eq!((sent[1]["chatId"].as_str(), sent[1]["archive"].as_bool()), (Some(chat), Some(true)));
 }
