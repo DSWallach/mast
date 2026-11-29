@@ -236,3 +236,5 @@ mod provenance_budget;
 mod review_since;
 #[path = "../soak_seed.rs"]
 mod soak_seed;
+#[path = "../test_dir_cleanup.rs"]
+mod test_dir_cleanup;
