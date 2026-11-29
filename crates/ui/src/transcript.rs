@@ -2266,10 +2266,8 @@ impl Transcript {
         self.user_hold_task = None;
     }
 
-    /// Arm a long-press toggle instead of using double-click. Releasing before
-    /// the threshold preserves an ordinary click/selection gesture; moving
-    /// cancels the timer so drag selection never unexpectedly toggles the
-    /// message.
+    /// Arm a long-press toggle for an unclaimed press. Releasing or moving
+    /// cancels it.
     fn arm_user_hold(
         &mut self,
         row_id: SharedString,

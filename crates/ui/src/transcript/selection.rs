@@ -31,7 +31,7 @@ impl Transcript {
     ) {
         // Text listeners claim the drag before it bubbles here. Stop following
         // immediately: a stream commit can otherwise virtualize the anchor
-        // before the first mouse move. Keep the user bubble's long-press timer.
+        // before the first mouse move.
         if !crate::markdown::selection::is_dragging() {
             // A press in a gap, padding or beside a short line may anchor at
             // the nearest text once the pointer travels; a click does nothing.
@@ -70,6 +70,7 @@ impl Transcript {
         if !render::begin_drag_near(origin) {
             return false;
         }
+        self.cancel_user_hold();
         self.release_viewport_for_selection();
         true
     }

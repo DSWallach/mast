@@ -2687,6 +2687,62 @@ fn user_rows_and_echo_versions() {
     ));
 }
 
+#[gpui::test]
+fn holding_pasted_user_text_before_dragging_keeps_the_message_folded(
+    cx: &mut gpui::TestAppContext,
+) {
+    let _selection = crate::markdown::selection::test_state_lock();
+    let dir = tempfile::tempdir().unwrap();
+    cx.update(|cx| {
+        gpui_base::init(cx);
+        cx.set_global(Theme::light());
+        cx.set_reduce_motion(true);
+        crate::settings::init(Default::default(), dir.path(), cx);
+    });
+    let first_line = "Pasted transcript starts here.";
+    let text = format!("{first_line}\n{}", "Another transcript line.\n".repeat(12));
+    let mut entry = assistant(
+        "pasted",
+        MessageStatus::Complete,
+        vec![text_part("text", &text)],
+    );
+    entry.role = MessageRole::User;
+    entry.status = None;
+    let state = cx.new(|_| AppState::new());
+    let (transcript, cx) = cx.add_window_view(|_, cx| Transcript::new(state, cx));
+    transcript.update(cx, |this, cx| {
+        this.rows = rows_for_entry(&entry, false, &mut parse);
+        this.list.reset(this.rows.len());
+        this.rail_enabled = false;
+        cx.notify();
+    });
+    cx.simulate_resize(gpui::size(px(1000.0), px(800.0)));
+    cx.update(|window, cx| {
+        window.refresh();
+        window.draw(cx).clear();
+    });
+
+    let bounds = render::selection_test_bounds("pasted:u");
+    let start = gpui::point(bounds.left() + px(1.0), bounds.top() + px(8.0));
+    let end = gpui::point(bounds.right() - px(1.0), start.y);
+    let modifiers = gpui::Modifiers::default();
+    cx.simulate_mouse_down(start, MouseButton::Left, modifiers);
+    let anchored = crate::markdown::selection::drag_anchor("pasted:u").is_some();
+    cx.executor().advance_clock(Duration::from_millis(400));
+    let opened = transcript.read_with(cx, |this, _| {
+        this.user_folds.get("pasted").and_then(|fold| fold.open) == Some(true)
+    });
+    cx.simulate_mouse_move(end, Some(MouseButton::Left), modifiers);
+    cx.simulate_mouse_up(end, MouseButton::Left, modifiers);
+    let selected = crate::markdown::selection::selected_text();
+    crate::markdown::selection::end_active_drag();
+    crate::markdown::selection::clear_if_owner("pasted:u");
+
+    assert!(anchored, "the press must start on selectable text");
+    assert!(!opened, "the fold must survive a pause before dragging");
+    assert_eq!(selected.as_deref(), Some(first_line));
+}
+
 // Exercise the real Transcript handlers with GPUI's Linux headless
 // platform; no renderer, display server, or test-only dependency needed.
 #[cfg(target_os = "linux")]
