@@ -18,6 +18,7 @@ use crate::constants::COMMAND_DEFAULT_TTL_MS;
 #[serde(rename_all = "camelCase")]
 pub enum SessionCommandKind {
     Run,
+    RetryProviderTurn,
     Steer,
     AutoMessage,
     Interrupt,
@@ -47,6 +48,15 @@ pub enum SessionCommandPayload {
         request: RunRequest,
         /// Client-minted message id for the optimistic user entry (dedup key).
         message_id: String,
+    },
+    /// Host-owned retry of the existing user entry. Older hosts skip this
+    /// kind rather than treating the retry as an ordinary new instruction.
+    #[serde(rename_all = "camelCase")]
+    RetryProviderTurn {
+        request: RunRequest,
+        message_id: String,
+        error_entry_id: Option<String>,
+        force_fresh: bool,
     },
     #[serde(rename_all = "camelCase")]
     Steer {
@@ -119,6 +129,7 @@ impl SessionCommandPayload {
     pub fn kind(&self) -> SessionCommandKind {
         match self {
             SessionCommandPayload::Run { .. } => SessionCommandKind::Run,
+            SessionCommandPayload::RetryProviderTurn { .. } => SessionCommandKind::RetryProviderTurn,
             SessionCommandPayload::Steer { .. } => SessionCommandKind::Steer,
             SessionCommandPayload::AutoMessage { .. } => SessionCommandKind::AutoMessage,
             SessionCommandPayload::Interrupt {} => SessionCommandKind::Interrupt,

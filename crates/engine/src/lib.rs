@@ -177,8 +177,8 @@ pub enum EngineError {
     Io(#[from] std::io::Error),
     #[error("{0}")]
     Other(String),
-    #[error("Waiting for a fresh provider quota reading with room under the configured cap")]
-    QuotaHeld,
+    #[error("{0}")]
+    QuotaHeld(String),
     #[error("Waiting for the active provider turn to finish")]
     ProviderTurnBusy,
     #[error("This provider submission has already been claimed")]

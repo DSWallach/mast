@@ -536,17 +536,14 @@ impl TurnGate {
             return Err(EngineError::QuotaAlreadyClaimed);
         }
         let Some(provider) = provider_of(harness_id) else {
-            let receipt = serde_json::json!({"harness": harness_id, "verdict": "authority_unavailable"});
-            self.store.save_quota_hold(&mast_sync::QuotaAttemptRecord {
-                attempt_id: attempt.attempt_id,
-                operation_id: attempt.operation_id,
-                chat_id: attempt.chat_id,
-                receipt: &receipt.to_string(),
-            })?;
-            return Err(EngineError::QuotaHeld);
+            return self.hold_unavailable(&attempt, harness_id, None);
         };
-        let broker = self.service.broker(&self.accounts, usage, &self.store_root).map_err(EngineError::Other)?;
-        self.service.poll_for_dispatch(&broker).await?;
+        let Ok(broker) = self.service.broker(&self.accounts, usage, &self.store_root) else {
+            return self.hold_unavailable(&attempt, harness_id, Some(provider));
+        };
+        if self.service.poll_for_dispatch(&broker).await.is_err() {
+            return self.hold_unavailable(&attempt, harness_id, Some(provider));
+        }
         let account = if managed {
             None
         } else {
@@ -558,9 +555,50 @@ impl TurnGate {
                 let account = account.expect("broker reserves only for a verified account");
                 Ok(Some(TurnPermit { broker, reservation, account }))
             }
-            SubmissionQuota::Hold(_) => Err(EngineError::QuotaHeld),
+            SubmissionQuota::Hold(admission) => {
+                use crate::quota_broker::AdmissionVerdict;
+                let reason = match admission.verdict {
+                    AdmissionVerdict::AccountUnverified => "the account could not be verified",
+                    AdmissionVerdict::AccountMismatch => "the reading belongs to a different login",
+                    AdmissionVerdict::NeedsSignIn => "sign-in is required",
+                    AdmissionVerdict::ReadingMissing => "no quota reading is available",
+                    AdmissionVerdict::ReadingIncomplete => "the quota reading lacks a required window",
+                    AdmissionVerdict::ReadingStale => "the quota reading is stale",
+                    AdmissionVerdict::Capped => "the next request would exceed the effective cap",
+                    AdmissionVerdict::Reserved => "the submission could not be reserved",
+                };
+                Err(EngineError::QuotaHeld(format!(
+                    "Provider request held for {}. {} cap: {reason}. The queued turn will stay on its assigned route.",
+                    provider.harness_id(),
+                    format_args!("{:.0}%", admission.cap * 100.0),
+                )))
+            }
             SubmissionQuota::AlreadyClaimed => Err(EngineError::QuotaAlreadyClaimed),
         }
+    }
+
+    fn hold_unavailable(
+        &self, attempt: &SubmissionAttempt<'_>, harness: HarnessId, provider: Option<Provider>,
+    ) -> Result<Option<TurnPermit>, EngineError> {
+        let receipt = serde_json::json!({
+            "provider": provider.map(Provider::slug),
+            "harness": harness,
+            "verdict": "authority_unavailable",
+        });
+        let operation = self.store.quota_operation(attempt.chat_id, attempt.operation_id)?;
+        let held = self.store.save_quota_hold(&mast_sync::QuotaAttemptRecord {
+            attempt_id: attempt.attempt_id,
+            operation_id: operation.as_deref().unwrap_or(attempt.operation_id),
+            chat_id: attempt.chat_id,
+            receipt: &receipt.to_string(),
+        })?;
+        Err(if held {
+            EngineError::QuotaHeld(format!(
+                "Provider request held. The route {harness:?} has no verified quota authority.",
+            ))
+        } else {
+            EngineError::QuotaAlreadyClaimed
+        })
     }
 }
 

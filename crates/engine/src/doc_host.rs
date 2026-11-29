@@ -974,6 +974,13 @@ impl ChatDocHandle {
         })
     }
 
+    fn note_quota_hold(&self, attempt_id: &str, reason: &str) {
+        let notice = format!("provider-quota-hold:{attempt_id}");
+        if let Err(error) = self.write_system_notice(&notice, reason, now_ms()) {
+            tracing::warn!(chat = %self.chat_id, %error, "could not record quota hold notice");
+        }
+    }
+
     /// Recovery sweep: stamp this device's abandoned `streaming` entries `aborted`, appending
     /// `note` as a visible error part so the transcript says WHY the turn
     /// ended (zeron folded "Run interrupted by backend restart" the same
@@ -5058,7 +5065,10 @@ impl DocHost {
                 // queue as before.
                 let gated = restore_queued(handle, 0, &item, pin.as_ref(), confirmed, Some(&err));
                 self.settle_restore(handle, &item.id);
-                if !gated && !matches!(err, EngineError::QuotaHeld | EngineError::ProviderTurnBusy) {
+                if let EngineError::QuotaHeld(reason) = &err {
+                    handle.note_quota_hold(&item.id, reason);
+                }
+                if !gated && !matches!(err, EngineError::QuotaHeld(_) | EngineError::ProviderTurnBusy) {
                     handle.queue_paused.store(true, Ordering::Release);
                 }
                 return;
@@ -6187,6 +6197,7 @@ impl DocHost {
                 | SessionCommandPayload::RunWithInstructions { .. }
                 | SessionCommandPayload::Steer { .. }
                 | SessionCommandPayload::RespondInput { .. }
+                | SessionCommandPayload::RetryProviderTurn { .. }
         )
     }
 
@@ -6320,7 +6331,9 @@ impl DocHost {
                 return;
             };
             let messages = handle.doc.read_entries().unwrap_or_default();
-            let current_turn_id = messages.last().map(|m| m.id.clone());
+            let current_turn_id = messages.iter().rev()
+                .find(|message| !message.id.starts_with("provider-quota-hold:"))
+                .map(|message| message.id.clone());
             let turn_is_past = |turn_id: &str| messages.iter().any(|m| m.id == turn_id);
             let mut disposition = evaluate_command(
                 &entry,
@@ -6424,6 +6437,7 @@ impl DocHost {
                         | SessionCommandPayload::Steer { .. }
                         | SessionCommandPayload::AutoMessage { .. }
                         | SessionCommandPayload::RespondInput { .. }
+                        | SessionCommandPayload::RetryProviderTurn { .. }
                 );
             // In-flight claim: guards the dead-command sweep (an id in
             // `executing` is alive, not crashed) and serializes racing
@@ -6459,9 +6473,12 @@ impl DocHost {
                     } else {
                         delivery.await
                     };
-                    if submitted_through_quota && matches!(outcome, Err(EngineError::QuotaHeld | EngineError::ProviderTurnBusy)) {
+                    if submitted_through_quota && matches!(outcome, Err(EngineError::QuotaHeld(_) | EngineError::ProviderTurnBusy)) {
                         // The receipt is durable, and the command keeps its id,
                         // queue position and owner. Only safe controls can pass it.
+                        if let Err(EngineError::QuotaHeld(reason)) = &outcome {
+                            handle.note_quota_hold(&entry.id, reason);
+                        }
                         lock(&self.inner.executing).remove(&entry.id);
                         skipped.insert(entry.id);
                         quota_blocks_delivery = true;
@@ -6492,7 +6509,8 @@ impl DocHost {
         let refs: Vec<String> = match &entry.payload {
             SessionCommandPayload::Run { request, .. }
             | SessionCommandPayload::RunWithInstructions { request, .. }
-            | SessionCommandPayload::AutoMessage { request, .. } => request
+            | SessionCommandPayload::AutoMessage { request, .. }
+            | SessionCommandPayload::RetryProviderTurn { request, .. } => request
                 .attachments
                 .iter()
                 .filter(|p| crate::uploads::is_pending_ref(p))
@@ -6685,7 +6703,8 @@ impl DocHost {
         let _delivery = if matches!(&entry.payload,
             SessionCommandPayload::Run { .. } | SessionCommandPayload::RunWithInstructions { .. }
             | SessionCommandPayload::Steer { .. } | SessionCommandPayload::AutoMessage { .. }
-            | SessionCommandPayload::RespondInput { .. } | SessionCommandPayload::RespondLiveInput { .. }) {
+            | SessionCommandPayload::RespondInput { .. } | SessionCommandPayload::RespondLiveInput { .. }
+            | SessionCommandPayload::RetryProviderTurn { .. }) {
             Some(handle.delivery_lock.lock().await)
         } else { None };
         if matches!(
@@ -6714,6 +6733,31 @@ impl DocHost {
             } => {
                 self.execute_run(sessions, handle, entry, request.clone(), message_id, None, None)
                     .await
+            }
+            SessionCommandPayload::RetryProviderTurn {
+                request, message_id, error_entry_id, force_fresh,
+            } => {
+                if entry.issued_by != self.inner.config.device_id {
+                    return Ok((SessionCommandStatus::Rejected, Some("The hosting device changed before the retry ran".into())));
+                }
+                let harness = self.harness_for_request(chat_id, request);
+                let mut request = request.clone();
+                self.resolve_request_attachments(&mut request);
+                if let Some(error_entry_id) = error_entry_id {
+                    self.dispatch_retry_with_source_context(
+                        sessions, chat_id, harness, request, message_id.clone(), error_entry_id.clone(),
+                    ).await?;
+                } else {
+                    self.restrict_manager_request(chat_id, &mut request);
+                    if let Some(validated) = self.validate_bound_dispatch(chat_id).await? {
+                        pin_bound_request(chat_id, &validated, &mut request)?;
+                    }
+                    self.stamp_dispatch_source(chat_id, &request).await;
+                    sessions.dispatch_provider_startup_retry(
+                        chat_id, harness, request, message_id.clone(), *force_fresh,
+                    ).await?;
+                }
+                Ok((SessionCommandStatus::Applied, None))
             }
             SessionCommandPayload::RunWithInstructions {
                 request,

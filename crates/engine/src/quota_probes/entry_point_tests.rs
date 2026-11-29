@@ -107,8 +107,19 @@ impl Harness for RecordingHarness {
             return Err(HarnessError::NotInstalled("fixture".into()));
         }
         let hold = request.prompt.contains("quota fixture hold first");
-        lock(&self.submissions.prompts).push((self.id, request.prompt));
+        let fail_once = {
+            let mut prompts = lock(&self.submissions.prompts);
+            let fail = request.prompt.contains("quota fixture manual retry")
+                && !prompts
+                    .iter()
+                    .any(|(_, sent)| sent.contains("quota fixture manual retry"));
+            prompts.push((self.id, request.prompt));
+            fail
+        };
         self.submissions.changed.notify_one();
+        if fail_once {
+            return Err(HarnessError::Protocol("synthetic startup error".into()));
+        }
         let submissions = self.submissions.clone();
         Ok(futures::stream::once(async move {
             if hold {
@@ -279,13 +290,17 @@ impl Fixture {
     }
 
     async fn wait_for_start(&self, prompt: &str) {
+        self.wait_for_starts(prompt, 1).await;
+    }
+
+    async fn wait_for_starts(&self, prompt: &str, count: usize) {
         tokio::time::timeout(Duration::from_secs(10), async {
-            while self.starts(prompt).is_empty() {
+            while self.starts(prompt).len() < count {
                 self.submissions.changed.notified().await;
             }
         })
         .await
-        .unwrap_or_else(|_| panic!("no fake harness submission for {prompt:?}"));
+        .unwrap_or_else(|_| panic!("fewer than {count} fake harness submissions for {prompt:?}"));
     }
 
     async fn wait_for_first_completion(&self, chat: &str) {
@@ -315,6 +330,23 @@ impl Fixture {
         serde_json::from_str(&receipt).unwrap()
     }
 
+    async fn wait_for_verdict(&self, attempt: &str, verdict: &str) -> Value {
+        let store = self.core.doc_host.quota_store();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(receipt) = store.quota_receipt(attempt).unwrap() {
+                    let receipt: Value = serde_json::from_str(&receipt).unwrap();
+                    if receipt["admission"]["verdict"] == verdict {
+                        return receipt;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("attempt {attempt:?} did not reach {verdict:?}"))
+    }
+
     fn reservation_fraction(&self) -> f64 {
         self.broker.status_payload()["providers"]["claude"]["inflight"]
             .as_f64()
@@ -332,9 +364,10 @@ async fn create_worker_holds_failed_empty_and_reset_expired_readings() {
     fixture.drain(&reply.chat_id).await;
     let status = fixture.broker.status_payload();
     assert_eq!(status["providers"]["claude"]["estimated"], true);
-    let receipt = fixture.receipt(&reply.command_id);
+    let receipt = fixture
+        .wait_for_verdict(&reply.command_id, "reading_missing")
+        .await;
     assert_eq!(receipt["provider"], "claude");
-    assert_eq!(receipt["admission"]["verdict"], "reading_missing");
     assert!(receipt["admission"]["usage_fraction"].is_null());
     assert!(receipt["admission"]["reservation"].is_null());
     assert_eq!(fixture.reservation_fraction(), 0.0);
@@ -350,10 +383,9 @@ async fn create_worker_holds_failed_empty_and_reset_expired_readings() {
     fixture.clock.advance(Duration::from_secs(90));
     fixture.poll();
     fixture.drain(&reply.chat_id).await;
-    assert_eq!(
-        fixture.receipt(&reply.command_id)["admission"]["verdict"],
-        "reading_incomplete"
-    );
+    fixture
+        .wait_for_verdict(&reply.command_id, "reading_incomplete")
+        .await;
     assert_eq!(fixture.reservation_fraction(), 0.0);
 
     // A capped reading remains authoritative until it reaches its reset.
@@ -751,5 +783,175 @@ async fn worker_start_releases_reserved_capacity_after_a_known_pre_send_failure(
         .unwrap();
     fixture.wait_for_start(replacement).await;
     assert_eq!(fixture.reservation_fraction(), 0.02);
+    fixture.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn manual_retry_is_held_once_and_resumes_with_the_original_user_message() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    fixture.reading(Provider::ClaudeCode, 0.30);
+    let mut states = fixture.core.sessions.watch_sessions();
+    let prompt = "quota fixture manual retry";
+    let original = fixture
+        .create(&Fixture::args("retry-original", prompt))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if states.borrow_and_update().iter().any(|session| {
+                session.chat_id == original.chat_id
+                    && session.status == mast_proto::SessionStatus::Errored
+            }) {
+                break;
+            }
+            states.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("the synthetic failure settles");
+    let handle = fixture.core.doc_host.open(&original.chat_id).unwrap();
+    let error = handle
+        .doc()
+        .read_entries()
+        .unwrap()
+        .into_iter()
+        .rev()
+        .find(|entry| {
+            entry
+                .parts
+                .iter()
+                .any(|part| matches!(part, mast_doc::MessagePart::Error { .. }))
+        })
+        .expect("the failed turn has an error entry");
+
+    fixture.reading(Provider::ClaudeCode, 0.85);
+    fixture.clock.advance(Duration::from_secs(90));
+    fixture.poll();
+    let reply = fixture
+        .client
+        .call(
+            methods::RETRY_ERRORED_TURN,
+            json!({"chatId":original.chat_id,"errorEntryId":error.id}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply["retried"], true);
+    let commands = fixture.drain(&original.chat_id).await;
+    let retry = commands.iter().find(|command| matches!(
+        &command.payload, mast_doc::SessionCommandPayload::RetryProviderTurn { message_id, .. }
+            if message_id == &original.message_id
+    )).unwrap();
+    assert_eq!(retry.status, SessionCommandStatus::Pending);
+    fixture.wait_for_verdict(&retry.id, "capped").await;
+    assert_eq!(fixture.starts(prompt), [HarnessId::ClaudeCode]);
+    assert_eq!(fixture.broker.reservations_issued(), 1);
+
+    fixture.reading(Provider::ClaudeCode, 0.30);
+    fixture.clock.advance(Duration::from_secs(90));
+    fixture.poll();
+    fixture.wait_for_starts(prompt, 2).await;
+    assert_eq!(
+        fixture.starts(prompt),
+        [HarnessId::ClaudeCode, HarnessId::ClaudeCode]
+    );
+    assert_eq!(fixture.broker.reservations_issued(), 2);
+    let messages = handle.doc().read_entries().unwrap();
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|entry| entry.id == original.message_id)
+            .count(),
+        1
+    );
+    fixture.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn direct_branch_review_uses_the_same_quota_hold_and_resumes_once() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    let repo = fixture._dir.path().join("repo");
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .current_dir(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr),
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    git(&["init", "--quiet"]);
+    git(&[
+        "-c",
+        "user.email=quota-fixture@example.invalid",
+        "-c",
+        "user.name=Quota Fixture",
+        "-c",
+        "commit.gpgSign=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "commit",
+        "--allow-empty",
+        "--message=fixture",
+    ]);
+    let head = git(&["rev-parse", "HEAD"]);
+    fixture.reading(Provider::ClaudeCode, 0.85);
+    fixture.poll();
+    let operation = "branch-review-quota";
+    let args = json!({
+        "spaceId": "quota-space",
+        "target": { "kind": "branch", "checkoutPath": repo, "baseSha": head, "headSha": head },
+        "config": Fixture::args("unused", "unused")["config"],
+        "operationId": operation,
+    });
+    let reply: mast_proto::StartBranchReviewReply = serde_json::from_value(
+        fixture
+            .client
+            .call(methods::START_BRANCH_REVIEW, args.clone())
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let attempt = derive_id(operation, "branch-review:command");
+    fixture.drain(&reply.chat_id).await;
+    let receipt = fixture.wait_for_verdict(&attempt, "capped").await;
+    assert_eq!(receipt["provider"], "claude");
+    assert_eq!(receipt["admission"]["account_matched"], true);
+    assert!(receipt["admission"]["reservation"].is_null());
+    assert!(fixture.starts(&reply.prompt).is_empty());
+
+    fixture.drain(&reply.chat_id).await;
+    fixture.drain(&reply.chat_id).await;
+    let notices = fixture
+        .core
+        .doc_host
+        .open(&reply.chat_id)
+        .unwrap()
+        .doc()
+        .read_entries()
+        .unwrap();
+    assert_eq!(
+        notices
+            .iter()
+            .filter(|entry| entry.id == format!("provider-quota-hold:{attempt}"))
+            .count(),
+        1
+    );
+
+    fixture.reading(Provider::ClaudeCode, 0.30);
+    fixture.clock.advance(Duration::from_secs(90));
+    fixture.poll();
+    fixture.wait_for_start(&reply.prompt).await;
+    let replay = fixture
+        .client
+        .call(methods::START_BRANCH_REVIEW, args)
+        .await
+        .unwrap();
+    assert_eq!(replay["chatId"], reply.chat_id);
+    assert_eq!(fixture.starts(&reply.prompt), [HarnessId::ClaudeCode]);
+    assert_eq!(fixture.broker.reservations_issued(), 1);
     fixture.core.shutdown().await;
 }

@@ -1363,10 +1363,49 @@ impl SessionsEngine {
         &'a self, chat_id: &'a str, run_id: &'a str, harness_id: HarnessId,
         request: RunRequest, message_id: String, force_fresh: bool,
     ) -> futures::future::BoxFuture<'a, Result<String, EngineError>> {
-        Box::pin(self.dispatch_inner(
-            chat_id, harness_id, request, Some(message_id), true,
-            None, force_fresh, None, Some(run_id),
-        ))
+        Box::pin(async move {
+            if self.has_turn_quota() && harness_id != HarnessId::Mock {
+                let guard = self.lock_dispatch(chat_id).await;
+                if !self.inner.is_retired_run(chat_id, run_id) {
+                    return Ok(run_id.to_owned());
+                }
+                let command_id = mast_proto::derive_id(run_id, "provider-startup-retry");
+                self.queue_provider_retry(chat_id, &command_id, request, message_id, None, force_fresh)?;
+                self.set_status(chat_id, SessionStatus::Idle, false);
+                drop(guard);
+                return Ok(command_id);
+            }
+            self.dispatch_inner(
+                chat_id, harness_id, request, Some(message_id), true,
+                None, force_fresh, None, Some(run_id),
+            ).await
+        })
+    }
+
+    fn queue_provider_retry(
+        &self, chat_id: &str, command_id: &str, request: RunRequest,
+        message_id: String, error_entry_id: Option<String>, force_fresh: bool,
+    ) -> Result<(), EngineError> {
+        let host = self.inner.doc_host()
+            .ok_or_else(|| EngineError::Other("Chat store unavailable".into()))?;
+        host.queue_command_with_id(chat_id, command_id, mast_doc::SessionCommandPayload::RetryProviderTurn {
+            request, message_id, error_entry_id, force_fresh,
+        })?;
+        host.persist_chat_now(chat_id)
+    }
+
+    pub(crate) async fn dispatch_provider_startup_retry(
+        &self, chat_id: &str, harness_id: HarnessId, request: RunRequest,
+        message_id: String, force_fresh: bool,
+    ) -> Result<String, EngineError> {
+        let _guard = self.lock_dispatch(chat_id).await;
+        if self.has_live_run(chat_id) {
+            return Err(EngineError::ProviderTurnBusy);
+        }
+        if self.last_user_prompt(chat_id).is_none_or(|(id, _)| id != message_id) {
+            return Err(EngineError::Other("The interrupted turn is no longer available to retry".into()));
+        }
+        self.dispatch_locked(chat_id, harness_id, request, Some(message_id), true, None, force_fresh, None, None).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2734,7 +2773,12 @@ impl SessionsEngine {
         let Some(host) = self.inner.doc_host() else { return Ok(false); };
         let Some(request) = self.revival_request(&host, chat_id, &prompt) else { return Ok(false); };
         let harness = host.harness_for_request(chat_id, &request);
-        host.dispatch_retry_with_source_context(self, chat_id, harness, request, user.id.clone(), error_entry_id.to_owned()).await?;
+        if self.has_turn_quota() && harness != HarnessId::Mock {
+            let id = mast_proto::derive_id(&format!("{chat_id}:{error_entry_id}"), "provider-manual-retry");
+            self.queue_provider_retry(chat_id, &id, request, user.id.clone(), Some(error_entry_id.to_owned()), false)?;
+        } else {
+            host.dispatch_retry_with_source_context(self, chat_id, harness, request, user.id.clone(), error_entry_id.to_owned()).await?;
+        }
         Ok(true)
     }
 

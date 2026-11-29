@@ -895,7 +895,7 @@ impl QuotaBroker {
             receipt.verdict = AdmissionVerdict::ReadingMissing;
             return receipt;
         };
-        if entry.account != Some(account) {
+        if !receipt.account_matched {
             receipt.verdict = AdmissionVerdict::AccountMismatch;
             return receipt;
         }
