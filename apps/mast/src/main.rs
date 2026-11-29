@@ -4,6 +4,7 @@
 
 #![allow(clippy::disallowed_methods)] // TODO(post-mortem P3): route direct spawns (1 non-test sites) through mast_harness::command / git_command
 mod agent_tool_cli;
+mod analytics_cli;
 mod auth_cli;
 mod build_supervise_cli;
 mod daemon;
@@ -38,6 +39,11 @@ enum Command {
     Logout,
     /// Show workspace mode, optional auth, and engine status.
     Status,
+    /// Export local work and usage evidence for offline comparison.
+    Analytics {
+        #[command(subcommand)]
+        command: analytics_cli::AnalyticsCommand,
+    },
     /// Check local prerequisites without changing them.
     Doctor {
         /// Emit machine-readable JSON.
@@ -308,6 +314,7 @@ fn main() -> anyhow::Result<()> {
             let runtime = tokio::runtime::Runtime::new()?;
             runtime.block_on(auth_cli::status(engine_config_from_env()))
         }
+        Some(Command::Analytics { command }) => analytics_cli::run(command),
         Some(Command::Doctor { json }) => {
             let runtime = tokio::runtime::Runtime::new()?;
             let port = mast_proto::env::var("MAST_IPC_PORT")

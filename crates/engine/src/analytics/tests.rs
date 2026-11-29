@@ -192,6 +192,7 @@ fn report_matches_evidenced_landing_and_keeps_colliding_local_ids_apart() {
     let a = root.path().join("one");
     let b = root.path().join("two");
     let c = root.path().join("three");
+    let d = root.path().join("four");
     let shared = evidence("W5-T13", "work/task", SHA_A);
     let mut one = snapshot(shared.clone(), 5, "0.2.82");
     one.outcomes.push(OutcomeProjection {
@@ -212,6 +213,13 @@ fn report_matches_evidenced_landing_and_keeps_colliding_local_ids_apart() {
         quota: None,
         cost_usd_micros: None,
     });
+    let mut new_outcome = one.outcomes[0].clone();
+    new_outcome.build = build("0.3.0");
+    new_outcome.accepted = Some(true);
+    new_outcome.landed = None;
+    let mut newer = snapshot(shared.clone(), 11, "0.3.0");
+    newer.outcomes.push(new_outcome);
+    write(&d, "fourth-host", newer);
     write(&a, "first-host", one);
     let mut two = snapshot(shared, 7, "0.2.82");
     two.work_items[0].id = "second-host-item".into();
@@ -225,14 +233,27 @@ fn report_matches_evidenced_landing_and_keeps_colliding_local_ids_apart() {
         snapshot(evidence("W5-T13", "work/task", SHA_B), 28, "0.2.82"),
     );
 
-    let report = report::compare_bundles(&[c, a, b]).unwrap();
+    let report = report::compare_bundles(&[c.clone(), a.clone(), d.clone(), b.clone()]).unwrap();
+    let reordered = report::compare_bundles(&[a, b, c, d]).unwrap();
+    assert_eq!(
+        serde_json::to_vec(&report).unwrap(),
+        serde_json::to_vec(&reordered).unwrap()
+    );
+    assert_eq!(report.cohorts.len(), 2);
     let cohort = &report.cohorts[0];
-    assert_eq!(report.cohorts.len(), 1);
+    assert_eq!(cohort.version, "0.2.82");
     assert_eq!(cohort.completed_tasks, 2);
     assert_eq!(cohort.metrics["input_output_tokens"].samples, [12, 28]);
     assert_eq!(cohort.metrics["input_output_tokens"].median, 20.0);
     assert_eq!(cohort.metrics["review_rounds"].samples, [0]);
     assert_eq!(cohort.metrics["landed"].samples, [1]);
+    assert!(!cohort.metrics.contains_key("accepted"));
+    let newer = &report.cohorts[1];
+    assert_eq!(newer.version, "0.3.0");
+    assert_eq!(newer.completed_tasks, 1);
+    assert_eq!(newer.metrics["input_output_tokens"].samples, [11]);
+    assert_eq!(newer.metrics["accepted"].samples, [1]);
+    assert!(!newer.metrics.contains_key("landed"));
     assert!(report.gaps.iter().any(|gap| {
         gap.kind == GapKind::MissingOutcome
             && gap

@@ -1,10 +1,11 @@
 # Offline analytics bundle, schema v1
 
-The planned CLI exports one bundle per instance with
+The CLI exports one bundle per instance with
 `mast analytics export --output <dir>`.
 Use `--profile-dir <dir>` to select an existing local profile snapshot. Mast
-takes the installation identity from the configured data directory. W5-T11
-provides the outcome projection and dispatches
+takes the installation identity from the configured data directory and
+requires the snapshot to belong to the same installation. W5-T11 will
+supply ledger outcomes to the export and connect
 `mast stats --bundle <dir> [--bundle <dir> ...]` to the comparison report.
 An export without the outcome projection records that gap in the bundle.
 A comparison describes observed work. The controlled v0.3.0 release benchmark has
