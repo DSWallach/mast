@@ -336,6 +336,7 @@ pub struct AccountAdmission {
     pub verdict: AdmissionVerdict,
     pub checked_at: DateTime<Utc>,
     pub polled_at: Option<DateTime<Utc>>,
+    pub account_matched: bool,
     pub usage_fraction: Option<f32>,
     pub limiting_source: Option<usize>,
     pub limiting_reset_at: Option<DateTime<Utc>>,
@@ -861,6 +862,7 @@ impl QuotaBroker {
             verdict: AdmissionVerdict::AccountUnverified,
             checked_at: now,
             polled_at: None,
+            account_matched: false,
             usage_fraction: None,
             limiting_source: None,
             limiting_reset_at: None,
@@ -877,6 +879,7 @@ impl QuotaBroker {
             return receipt;
         };
         receipt.polled_at = entry.last_polled;
+        receipt.account_matched = entry.account == Some(account);
         if entry.needs_sign_in {
             receipt.verdict = AdmissionVerdict::NeedsSignIn;
             return receipt;

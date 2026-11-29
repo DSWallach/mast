@@ -3008,7 +3008,7 @@ No active workers.");
             message_id: message_id.clone(),
         };
         self.doc_host.quota_store()
-            .bind_quota_operation(&p.chat_id, &message_id, op)
+            .bind_quota_operation(&p.chat_id, &message_id, &p.operation_id)
             .map_err(|error| engine_error(error.into()))?;
         self.doc_host
             .queue_command_with_id(&p.chat_id, &command_id, payload)
