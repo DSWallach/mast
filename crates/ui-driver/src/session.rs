@@ -512,6 +512,12 @@ impl Session {
             .map_err(|e| e.to_string())
     }
 
+    /// Let the restart regression distinguish dispatch from the following settle.
+    #[cfg(test)]
+    pub(crate) fn dispatch_test_click(&mut self, locator: &str) -> Result<(), String> {
+        self.pointer(locator, &[MouseButton::Left])
+    }
+
     /// Resolve against the current frame, so an ambiguous locator fails here
     /// before any input is sent.
     pub fn click(&mut self, locator: &str) -> Result<Timing, String> {

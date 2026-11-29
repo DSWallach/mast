@@ -1042,6 +1042,9 @@ pub fn scenario_files(dir: &Path) -> Vec<PathBuf> {
 mod tests {
     use super::*;
 
+    const PINS_RESTART_BREADCRUMBS: &str = "scheduled-pins-restart-phases.log";
+    const PIN_MENU_ACTION: &str = "#chat-menu-pin";
+
     #[test]
     #[ignore = "requires an available host sandbox"]
     fn scheduled_pins_restart_drains_writes_and_retries_failed_save() {
@@ -1061,15 +1064,18 @@ mod tests {
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
             output.status.success() && stdout.contains("1 passed"),
-            "sandboxed restart regression exited with {}\n{stdout}\n{}",
+            "sandboxed restart regression exited with {}\n{stdout}\n{}\nRestart phases:\n{}",
             output.status,
             String::from_utf8_lossy(&output.stderr),
+            std::fs::read_to_string(scratch.root().join(PINS_RESTART_BREADCRUMBS))
+                .unwrap_or_else(|error| format!("unable to read restart phases: {error}")),
         );
     }
 
     #[test]
     #[ignore = "started by the sandboxed restart regression launcher"]
     fn scheduled_pins_restart_inside_sandbox() {
+        use std::io::Write as _;
         use std::os::unix::fs::MetadataExt;
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use std::sync::{Arc, Mutex, mpsc};
@@ -1088,6 +1094,8 @@ mod tests {
         const WAIT: Duration = Duration::from_secs(15);
 
         let scratch = ScratchDirectories::from_env().unwrap();
+        let mut breadcrumbs =
+            std::fs::File::create(scratch.root().join(PINS_RESTART_BREADCRUMBS)).unwrap();
         // GPUI can draw while flushing effects inside a single scheduler tick
         // or input dispatch. Keep a separate deadline for those calls so the
         // launcher gets a diagnostic even if the UI thread never returns.
@@ -1105,7 +1113,12 @@ mod tests {
                 }
             }
         });
-        let checkpoint = |phase| phases.send(phase).unwrap();
+        let mut checkpoint = |phase| {
+            writeln!(breadcrumbs, "{phase}").unwrap();
+            breadcrumbs.sync_data().unwrap();
+            phases.send(phase).unwrap();
+        };
+        checkpoint("booting the initial fixture");
         let runtime = serve::new_runtime().unwrap();
         let world = SmallWorld::from_preset("scheduled-pins", 1).unwrap();
         let template = serve::build_template(&scratch, &world, &runtime).unwrap();
@@ -1466,11 +1479,17 @@ mod tests {
             mast_doc::REGISTRY_DOC_ID,
         ))
         .unwrap();
-        checkpoint("unpinning Weekly with the Morning run open");
-        toggle_scheduled_pin(&mut runner, WEEKLY);
+        checkpoint("opening the Weekly pin menu with the Morning run open");
+        open_scheduled_pin_menu(&mut runner, WEEKLY);
+        checkpoint("dispatching the Weekly unpin click");
+        runner.session().dispatch_test_click(PIN_MENU_ACTION).unwrap();
+        checkpoint("drawing and settling after the Weekly unpin click");
+        runner.session().settle();
+        checkpoint("finished settling after the Weekly unpin click");
         let retry_owner = runner.session().restart_owner();
-        checkpoint("restarting with the final-save failure trigger installed");
+        checkpoint("entering checked shutdown with the final-save failure trigger installed");
         let error = runner.act(&Action::Restart, &mut timing).unwrap_err();
+        checkpoint("checked shutdown returned an error");
         assert!(error.contains("injected registry save failure"), "{error}");
         checkpoint("waiting for the retained run subscription to close");
         runtime.block_on(async {
@@ -1480,6 +1499,7 @@ mod tests {
             .await
             .expect("old run subscription should close");
         });
+        checkpoint("received EOF on the retained run subscription");
         assert!(retry_owner.same_engine(&runner.session().restart_owner()));
         assert!(InstanceLock::holder(scratch.data()).is_some());
         assert_eq!(final_saves.load(Ordering::SeqCst), 2);
@@ -1671,14 +1691,21 @@ mod tests {
     }
 
     fn toggle_scheduled_pin(runner: &mut Runner<'_>, row: &str) {
-        const PIN: &str = "#chat-menu-pin";
+        open_scheduled_pin_menu(runner, row);
+        runner
+            .session()
+            .click(PIN_MENU_ACTION)
+            .unwrap_or_else(|error| panic!("toggling the pin for {row}: {error}"));
+    }
+
+    fn open_scheduled_pin_menu(runner: &mut Runner<'_>, row: &str) {
         let timing = Timing::default();
         // The exiting popup still consumes mouse-down. Wait for it to
         // unmount before sending the next right-click to the sidebar.
         runner
             .expect(
                 &Expect {
-                    not_visible: Some(PIN.into()),
+                    not_visible: Some(PIN_MENU_ACTION.into()),
                     ..Expect::default()
                 },
                 &timing,
@@ -1691,16 +1718,12 @@ mod tests {
         runner
             .expect(
                 &Expect {
-                    visible: Some(PIN.into()),
+                    visible: Some(PIN_MENU_ACTION.into()),
                     ..Expect::default()
                 },
                 &timing,
             )
             .unwrap_or_else(|error| panic!("opening the pin menu for {row}: {error}"));
-        runner
-            .session()
-            .click(PIN)
-            .unwrap_or_else(|error| panic!("toggling the pin for {row}: {error}"));
     }
 
     fn collapse_scheduled_with_pins_visible(runner: &mut Runner<'_>) {
