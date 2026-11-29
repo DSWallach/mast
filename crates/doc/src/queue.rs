@@ -136,6 +136,7 @@ const QUEUED_INSTRUCTIONS_KEY: &str = "instructions";
 /// Row-map key: the user confirmed a context reset for this row's revision
 /// (kept on the row so the confirmation survives the Turn boundary).
 const QUEUED_CONTEXT_RESET_CONFIRMED_KEY: &str = "contextResetConfirmed";
+const QUEUE_RELEASES_KEY: &str = "queueReleases";
 
 fn is_false(value: &bool) -> bool {
     !*value
@@ -1002,6 +1003,23 @@ impl SessionDoc {
         Ok(true)
     }
 
+    /// Record that a person's own message may release held rows when it is
+    /// delivered. Kept beside the queue, keyed by row id, so it survives a
+    /// take, a restore, a move and a restart. A row with no record (a wake, a
+    /// context row, or any row written before this existed) never releases.
+    pub fn mark_queue_row_releases_held(&self, id: &str) -> Result<(), DocError> {
+        self.doc().get_map(QUEUE_RELEASES_KEY).insert(id, true)?;
+        self.doc().commit();
+        Ok(())
+    }
+
+    pub fn queue_row_releases_held(&self, id: &str) -> bool {
+        matches!(
+            self.doc().get_map(QUEUE_RELEASES_KEY).get(id),
+            Some(loro::ValueOrContainer::Value(loro::LoroValue::Bool(true)))
+        )
+    }
+
     /// Remove and return the head — the host's turn-end flush.
     pub fn take_queue_head(&self) -> Result<Option<QueuedMessage>, DocError> {
         let Some(head) = self.read_queue()?.into_iter().next() else {
@@ -1254,6 +1272,24 @@ mod tests {
 
     fn doc() -> SessionDoc {
         SessionDoc::init("chat-1").unwrap()
+    }
+
+    #[test]
+    fn a_release_mark_survives_a_take_a_restore_and_a_reload_and_a_row_without_one_has_none() {
+        let doc = doc();
+        doc.push_queued(&item("user-row", "typed")).unwrap();
+        doc.push_queued(&item("wake-row", "2 build jobs finished")).unwrap();
+        doc.mark_queue_row_releases_held("user-row").unwrap();
+        assert!(doc.queue_row_releases_held("user-row"));
+        assert!(!doc.queue_row_releases_held("wake-row"));
+        let taken = doc.take_queued("user-row").unwrap().unwrap();
+        assert!(doc.queue_row_releases_held("user-row"), "a claimed row keeps its mark");
+        doc.push_queued(&taken).unwrap();
+        let loaded = loro::LoroDoc::new();
+        loaded.import(&doc.export_snapshot().unwrap()).unwrap();
+        let reloaded = SessionDoc::from_doc(loaded);
+        assert!(reloaded.queue_row_releases_held("user-row"));
+        assert!(!reloaded.queue_row_releases_held("wake-row"));
     }
 
     fn item(id: &str, text: &str) -> QueuedMessage {
