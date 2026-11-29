@@ -12,6 +12,7 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use mast_engine::{EngineCore, HarnessRegistry};
+use mast_engine::agent_tools::AgentTokenLease;
 use mast_harness::{Harness, HarnessError, RunControls};
 use mast_proto::{
     AgentEvent, ChatConfig, CreateChatForWorkItemParams, CreateChatForWorkItemReply, DoneStatus, HarnessId,
@@ -23,6 +24,7 @@ use tokio::sync::Notify;
 
 const DEVICE: &str = "dev-a";
 const SPACE: &str = "space-1";
+const MANAGED_ITEM_OP: &str = "item-w";
 const OPUS: &str = "claude-opus-5-5";
 
 type Runs = Arc<Mutex<Vec<(HarnessId, Option<String>, String)>>>;
@@ -91,9 +93,8 @@ struct Rig {
     runs: Runs,
     gate: Arc<Notify>,
     root: std::path::PathBuf,
-    token: String,
     /// The Manager's run lease: a token is only valid while it is held.
-    _lease: Box<dyn std::any::Any>,
+    manager_token: AgentTokenLease,
 }
 
 /// A host with a Manager chat that holds the Manager role of the item `w`.
@@ -113,19 +114,30 @@ async fn host(gated: bool) -> (Rig, tempfile::TempDir) {
     let core = EngineCore::assemble(&data, Arc::new(registry), HarnessId::ClaudeCode, None).unwrap();
     let client = mast_rpc::memory_client(core.rpc_service());
     client.call(methods::MUTATE, json!({"op":"createSpace","spaceId":SPACE,"deviceId":DEVICE,"path":repo})).await.unwrap();
-    client.call(methods::MUTATE, json!({"op":"createChat","chatId":"manager","spaceId":SPACE,"deviceId":DEVICE})).await.unwrap();
+    // Seed the Manager without an automatic work item so its role defines its scope.
+    core.workspace.create_chat("manager", Some(SPACE), Some(&core.device_id), None, None).unwrap();
     client.call(methods::WORK_OUTLINE_MUTATE,
-        json!({"op":"createWorkItem","spaceId":SPACE,"title":"w","operationId":"item-w"})).await.unwrap();
-    let item = derive_id("item-w", roles::ITEM);
+        json!({"op":"createWorkItem","spaceId":SPACE,"title":"w","operationId":MANAGED_ITEM_OP})).await.unwrap();
+    let item = derive_id(MANAGED_ITEM_OP, roles::ITEM);
     core.workspace.adopt_standing_role(StandingRoleKind::Manager, &item, "manager", &[]).unwrap();
-    let lease = core.sessions.agent_tokens().mint("manager", "run-manager", SPACE, DEVICE);
-    let token = lease.token().to_owned();
-    (Rig { core, client, runs, gate, root, token, _lease: Box::new(lease) }, tmp)
+    let manager_token = core.sessions.agent_tokens().mint("manager", "run-manager", SPACE, &core.device_id);
+    let origin = client
+        .call(
+            mast_proto::agent_tools::AUTHENTICATE_METHOD,
+            json!({"token": manager_token.token()}),
+        )
+        .await
+        .expect("the Manager's run token authenticates");
+    assert_eq!(origin["chatId"], "manager");
+    assert_eq!(origin["managerScopeItemId"], item.as_str());
+    (Rig { core, client, runs, gate, root, manager_token }, tmp)
 }
 
-async fn worker(rig: &Rig, operation: &str, parent: Option<&str>, harness: HarnessId) -> String {
+async fn worker(
+    rig: &Rig, item_op: &str, operation: &str, parent: Option<&str>, harness: HarnessId,
+) -> String {
     let request = CreateChatForWorkItemParams {
-        work_item_id: derive_id("item-w", roles::ITEM),
+        work_item_id: derive_id(item_op, roles::ITEM),
         initial_prompt: WorkItemPrompt { text: "do the task".into(), attachments: Vec::new() },
         config: Some(ChatConfig {
             approval_rules: false,
@@ -152,7 +164,7 @@ async fn worker(rig: &Rig, operation: &str, parent: Option<&str>, harness: Harne
 
 async fn swap(rig: &Rig, arguments: Value) -> Result<Value, String> {
     rig.client
-        .call(mast_proto::agent_tools::TOOL_CALL_METHOD, json!({"token": rig.token, "tool": "swap_worker", "arguments": arguments}))
+        .call(mast_proto::agent_tools::TOOL_CALL_METHOD, json!({"token": rig.manager_token.token(), "tool": "swap_worker", "arguments": arguments}))
         .await
         .map_err(|error| error.to_string())
 }
@@ -185,7 +197,7 @@ fn swapped_runs(rig: &Rig) -> Vec<(HarnessId, String)> {
 async fn a_swap_saves_the_checkout_and_continues_on_the_other_harness_exactly_once() {
     let (rig, _tmp) = host(false).await;
     std::fs::write(rig.root.join("repo/unsaved.txt"), "unsaved\n").unwrap();
-    let chat = worker(&rig, "launch-w", Some("manager"), HarnessId::ClaudeCode).await;
+    let chat = worker(&rig, MANAGED_ITEM_OP, "launch-w", Some("manager"), HarnessId::ClaudeCode).await;
     until("the worker's first turn", || rig.runs.lock().unwrap().len() == 1).await;
     settle().await;
 
@@ -221,14 +233,16 @@ async fn a_swap_saves_the_checkout_and_continues_on_the_other_harness_exactly_on
 #[tokio::test(flavor = "multi_thread")]
 async fn a_swap_can_choose_the_model_and_is_refused_outside_the_callers_scope() {
     let (rig, _tmp) = host(false).await;
-    let mine = worker(&rig, "launch-mine", Some("manager"), HarnessId::ClaudeCode).await;
-    let stranger = worker(&rig, "launch-stranger", None, HarnessId::ClaudeCode).await;
+    let mine = worker(&rig, MANAGED_ITEM_OP, "launch-mine", Some("manager"), HarnessId::ClaudeCode).await;
+    let other_item_op = "item-unmanaged";
+    rig.client.call(methods::WORK_OUTLINE_MUTATE,
+        json!({"op":"createWorkItem","spaceId":SPACE,"title":"Unmanaged","operationId":other_item_op})).await.unwrap();
+    let stranger = worker(&rig, other_item_op, "launch-stranger", None, HarnessId::ClaudeCode).await;
     until("both first turns", || rig.runs.lock().unwrap().len() == 2).await;
     settle().await;
 
-    // No parent, and not the Manager's own: a chat on the item is in the
-    // Manager's scope, so only the standing-role and parent checks apply.
-    assert!(swap(&rig, json!({"chat": stranger, "idempotencyKey": "s-stranger"})).await.is_err());
+    let refused = swap(&rig, json!({"chat": stranger, "idempotencyKey": "s-stranger"})).await.unwrap_err();
+    assert!(refused.contains("work-outline/unauthorized"), "{refused}");
     assert!(swap(&rig, json!({"chat": "manager", "idempotencyKey": "s-self"})).await.is_err());
     assert!(swap(&rig, json!({"chat": mine, "harness": "codex", "accountId": "a:b", "idempotencyKey": "s-bad"})).await.is_err());
     assert!(swap(&rig, json!({"chat": mine, "when": "later", "idempotencyKey": "s-when"})).await.is_err());
@@ -239,19 +253,18 @@ async fn a_swap_can_choose_the_model_and_is_refused_outside_the_callers_scope() 
     assert_eq!((config.harness, config.model.as_deref()), (HarnessId::ClaudeCode, Some("claude-sonnet-5-5")));
 
     // A worker is not an orchestrator.
-    let worker_lease = rig.core.sessions.agent_tokens().mint(&mine, "run-mine", SPACE, DEVICE);
-    let worker_token = worker_lease.token().to_owned();
+    let worker_lease = rig.core.sessions.agent_tokens().mint(&mine, "run-mine", SPACE, &rig.core.device_id);
     let refused = rig.client
         .call(mast_proto::agent_tools::TOOL_CALL_METHOD,
-            json!({"token": worker_token, "tool": "swap_worker", "arguments": {"chat": stranger, "idempotencyKey": "s-worker"}}))
-        .await;
-    assert!(refused.is_err());
+            json!({"token": worker_lease.token(), "tool": "swap_worker", "arguments": {"chat": stranger, "idempotencyKey": "s-worker"}}))
+        .await.unwrap_err().to_string();
+    assert!(refused.contains("agent-tools/forbidden"), "{refused}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_swap_waits_for_the_turn_to_end_unless_asked_to_interrupt() {
     let (rig, _tmp) = host(true).await;
-    let chat = worker(&rig, "launch-w", Some("manager"), HarnessId::ClaudeCode).await;
+    let chat = worker(&rig, MANAGED_ITEM_OP, "launch-w", Some("manager"), HarnessId::ClaudeCode).await;
     until("the running turn", || rig.core.sessions.turn_in_flight(&chat)).await;
 
     let scheduled = swap(&rig, json!({"chat": chat, "harness": "codex", "idempotencyKey": "after"})).await.unwrap();
@@ -269,7 +282,7 @@ async fn a_swap_waits_for_the_turn_to_end_unless_asked_to_interrupt() {
 #[tokio::test(flavor = "multi_thread")]
 async fn when_now_interrupts_the_running_turn_first() {
     let (rig, _tmp) = host(true).await;
-    let chat = worker(&rig, "launch-w", Some("manager"), HarnessId::ClaudeCode).await;
+    let chat = worker(&rig, MANAGED_ITEM_OP, "launch-w", Some("manager"), HarnessId::ClaudeCode).await;
     until("the running turn", || rig.core.sessions.turn_in_flight(&chat)).await;
 
     let reply = swap(&rig, json!({"chat": chat, "harness": "codex", "when": "now", "idempotencyKey": "now"})).await.unwrap();
@@ -284,14 +297,14 @@ async fn the_drain_moves_a_worker_at_its_turn_boundary_only_when_a_provider_has_
     // Claude at its cap and Codex over its own: nowhere to go, so nothing moves.
     mast_engine::quota_probes::set_test_reading(HarnessId::ClaudeCode, Some((0.9, 0.7)));
     mast_engine::quota_probes::set_test_reading(HarnessId::Codex, Some((0.8, 0.7)));
-    let stuck = worker(&rig, "launch-stuck", Some("manager"), HarnessId::ClaudeCode).await;
+    let stuck = worker(&rig, MANAGED_ITEM_OP, "launch-stuck", Some("manager"), HarnessId::ClaudeCode).await;
     until("the first turn", || rig.runs.lock().unwrap().len() == 1).await;
     settle().await;
     assert_eq!(children_of_manager(&rig), vec![stuck.clone()], "no provider has room");
 
     // Codex has room now; the next turn boundary drains the worker.
     mast_engine::quota_probes::set_test_reading(HarnessId::Codex, Some((0.1, 0.7)));
-    let moved = worker(&rig, "launch-moved", Some("manager"), HarnessId::ClaudeCode).await;
+    let moved = worker(&rig, MANAGED_ITEM_OP, "launch-moved", Some("manager"), HarnessId::ClaudeCode).await;
     until("the drain's successor", || children_of_manager(&rig).len() == 3).await;
     settle().await;
     assert_eq!(children_of_manager(&rig).len(), 3, "one successor");
