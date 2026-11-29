@@ -6626,6 +6626,8 @@ impl DocHost {
                 skipped.insert(entry.id.clone());
                 continue;
             }
+            // Test seam: a command is about to execute (its turn starts after this).
+            self.test_hook("command_execute", &handle.chat_id);
             // Mark BEFORE executing: a crash mid-execution must never double-run a
             // command whose side effect may already have happened.
             if let Err(err) = self.inner.store.mark_processed(&entry.id) {

@@ -8408,6 +8408,47 @@ fn log_len(log: &Path) -> u64 {
     std::fs::metadata(log).map(|meta| meta.len()).unwrap_or(0)
 }
 
+/// The pid of the stubborn fixture, which leads its own process group.
+fn stubborn_pgid(log: &Path) -> i32 {
+    std::fs::read_to_string(format!("{}.pid", log.display())).unwrap().trim().parse::<i32>().unwrap()
+}
+
+/// Processes of group `pgid` that still exist and are not zombies. A zombie has exited and only
+/// waits to be reaped, so it cannot write; anything else listed is running.
+fn live_group_members(pgid: i32) -> Vec<String> {
+    let listing = Command::new("ps").args(["-A", "-o", "pid=,pgid=,stat="]).output().unwrap();
+    String::from_utf8_lossy(&listing.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let (pid, group, stat) = (fields.next()?, fields.next()?, fields.next()?);
+            (group.parse::<i32>().ok()? == pgid && !stat.starts_with('Z')).then(|| format!("{pid} ({stat})"))
+        })
+        .collect()
+}
+
+/// The world at the moment the first command of any chat other than `source` began to execute
+/// (the successor's first turn starts right after it).
+struct FirstAction {
+    live_members: Vec<String>,
+    log_len: u64,
+}
+
+fn watch_first_action(rig: &Rig, source: &str, log: &Path) -> Arc<std::sync::Mutex<Option<FirstAction>>> {
+    let seen = Arc::new(std::sync::Mutex::new(None));
+    let (record, ended, log) = (seen.clone(), source.to_owned(), log.to_path_buf());
+    rig.core.sessions.agent_tokens().manager_status().set_test_hook(Some(Arc::new(move |event, chat| {
+        if event == "command_execute" && chat != ended {
+            let mut slot = record.lock().unwrap();
+            if slot.is_none() {
+                *slot = Some(FirstAction { live_members: live_group_members(stubborn_pgid(&log)), log_len: log_len(&log) });
+            }
+        }
+        false
+    })));
+    seen
+}
+
 /// The stubborn predecessor: a Claude chat whose process is writing to `log`.
 async fn stubborn_predecessor(rig: &Rig, log: &Path) -> String {
     let mut request = params(rig, "stubborn", &format!("scenario:stubborn file={}", log.display()));
@@ -8427,6 +8468,9 @@ async fn a_process_that_ignores_the_interrupt_is_killed_with_its_group_before_th
     let (rig, _account) = stubborn_rig(Duration::from_millis(200), Duration::from_millis(300)).await;
     let log = rig.root.join("stubborn.log");
     let source = stubborn_predecessor(&rig, &log).await;
+    let pgid = stubborn_pgid(&log);
+    assert!(!live_group_members(pgid).is_empty(), "the writer is running before the hand-off");
+    let first_action = watch_first_action(&rig, &source, &log);
     let lease = rig.core.sessions.agent_tokens().mint(&source, "stubborn-key", SPACE, &rig.core.device_id);
     let reply = call_tool(&rig, lease.token(), "hand_off_orchestrator",
         json!({ "summary": "Continue stubborn", "idempotencyKey": "stubborn-key", "harness": "mock" })).await.unwrap();
@@ -8434,10 +8478,13 @@ async fn a_process_that_ignores_the_interrupt_is_killed_with_its_group_before_th
     wait_for(|| mock_turns_with(&rig.mock, "Continue stubborn") == 1, "the successor to start once the process group was killed").await;
     assert!(!rig.core.sessions.turn_in_flight(&source));
     assert!(rig.core.workspace.hand_off_awaiting_stop(&successor).is_none());
-    // No write after the fence, and the successor started exactly once.
-    let fenced_at = log_len(&log);
+    // The successor's first action came after the writer was gone: at that moment no process of
+    // its group was running (a zombie only waits to be reaped), and the file stopped growing there.
+    let action = first_action.lock().unwrap().take().expect("the successor's first command was observed");
+    assert!(action.live_members.is_empty(), "the writer's group was still running when the successor acted: {:?}", action.live_members);
+    assert!(live_group_members(pgid).is_empty(), "the group is gone: {:?}", live_group_members(pgid));
     tokio::time::sleep(Duration::from_millis(400)).await;
-    assert_eq!(log_len(&log), fenced_at, "the process kept writing after the fence");
+    assert_eq!(log_len(&log), action.log_len, "the file kept growing after the successor acted");
     assert_eq!(mock_turns_with(&rig.mock, "Continue stubborn"), 1);
     rig.core.shutdown().await;
 }
@@ -8452,6 +8499,8 @@ async fn a_live_process_that_ignores_the_interrupt_keeps_the_successor_held_unti
     let (rig, _account) = stubborn_rig(Duration::from_secs(60), Duration::from_secs(60)).await;
     let log = rig.root.join("stubborn.log");
     let source = stubborn_predecessor(&rig, &log).await;
+    let pgid = stubborn_pgid(&log);
+    let first_action = watch_first_action(&rig, &source, &log);
     let lease = rig.core.sessions.agent_tokens().mint(&source, "stubborn-key", SPACE, &rig.core.device_id);
     let reply = call_tool(&rig, lease.token(), "hand_off_orchestrator",
         json!({ "summary": "Continue stubborn", "idempotencyKey": "stubborn-key", "harness": "mock" })).await.unwrap();
@@ -8461,19 +8510,23 @@ async fn a_live_process_that_ignores_the_interrupt_keeps_the_successor_held_unti
     let committed_at = log_len(&log);
     wait_for(|| log_len(&log) > committed_at + 12, "the process to keep writing after the commit").await;
     assert!(rig.core.sessions.turn_in_flight(&source));
+    assert!(!live_group_members(pgid).is_empty(), "the writer is still running");
+    assert!(first_action.lock().unwrap().is_none(), "no command of the successor has executed");
     assert_eq!(mock_turns_with(&rig.mock, "Continue stubborn"), 0, "the successor is held while the process lives");
     assert_eq!(rig.core.workspace.hand_off_awaiting_stop(&successor).as_deref(), Some(source.as_str()));
     let refused = call_tool(&rig, lease.token(), "work_outline_read_current", json!({})).await.unwrap_err();
     assert!(refused.contains("handed off"), "{refused}");
-    // Fence it: SIGKILL to the group the fixture leads.
-    let pid: i32 = std::fs::read_to_string(format!("{}.pid", log.display())).unwrap().trim().parse().unwrap();
-    let killed = Command::new("kill").args(["-KILL", "--", &format!("-{pid}")]).status().unwrap();
+    // Fence it: SIGKILL to the group the fixture leads. Sending the signal proves nothing by
+    // itself; what is checked below is that the group is gone and the file stopped growing.
+    let killed = Command::new("kill").args(["-KILL", "--", &format!("-{pgid}")]).status().unwrap();
     assert!(killed.success());
     wait_for(|| mock_turns_with(&rig.mock, "Continue stubborn") == 1, "the successor to start once the group was fenced").await;
     assert!(!rig.core.sessions.turn_in_flight(&source));
-    let fenced_at = log_len(&log);
+    let action = first_action.lock().unwrap().take().expect("the successor's first command was observed");
+    assert!(action.live_members.is_empty(), "the writer's group was still running when the successor acted: {:?}", action.live_members);
+    assert!(live_group_members(pgid).is_empty(), "the group is gone: {:?}", live_group_members(pgid));
     tokio::time::sleep(Duration::from_millis(400)).await;
-    assert_eq!(log_len(&log), fenced_at, "the process kept writing after the fence");
+    assert_eq!(log_len(&log), action.log_len, "the file kept growing after the successor acted");
     assert_eq!(mock_turns_with(&rig.mock, "Continue stubborn"), 1, "exactly once");
     rig.core.shutdown().await;
 }
