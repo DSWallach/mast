@@ -545,6 +545,7 @@ impl SessionDoc {
             self.record_recovered_steer_edit(id, receipt)?;
         }
         queue.delete(index, 1)?;
+        self.doc().get_map(QUEUE_RELEASES_KEY).delete(id)?;
         self.doc().commit();
         Ok(true)
     }
@@ -674,8 +675,20 @@ impl SessionDoc {
     /// `false` when there was none.
     pub fn clear_delivery_claim(&self, id: &str) -> Result<bool, DocError> {
         let _queue = self.queue_mutation.lock().unwrap_or_else(|e| e.into_inner());
+        // The delivery has landed: the row's release mark has done its job, and
+        // a row taken without a claim has none to clear. A claim also settles
+        // when the row goes back in the queue, and then the mark must stay.
+        let releases = self.doc().get_map(QUEUE_RELEASES_KEY);
+        let queued = index_of(&self.doc().get_movable_list("queue"), id).is_some();
+        let marked = !queued && releases.get(id).is_some();
+        if marked {
+            releases.delete(id)?;
+        }
         let claims = self.doc().get_map(DELIVERY_CLAIMS_KEY);
         if claims.get(id).is_none() {
+            if marked {
+                self.doc().commit();
+            }
             return Ok(false);
         }
         claims.delete(id)?;
@@ -840,6 +853,23 @@ impl SessionDoc {
         instructions: Option<&mast_proto::InstructionRevisionPin>,
     ) -> Result<(), DocError> {
         self.push_queued_with_instructions_using(item, instructions, || Ok(()))
+    }
+
+    /// [`Self::push_queued_with_instructions`] that, when `releases_held` is
+    /// set, records the row's release mark in the same commit as the row, so a
+    /// crash or a racing drain can never see a person's row unmarked.
+    pub fn push_queued_marked(
+        &self,
+        item: &QueuedMessage,
+        instructions: Option<&mast_proto::InstructionRevisionPin>,
+        releases_held: bool,
+    ) -> Result<(), DocError> {
+        self.push_queued_with_instructions_using(item, instructions, || {
+            if releases_held {
+                self.doc().get_map(QUEUE_RELEASES_KEY).insert(&item.id, true)?;
+            }
+            Ok(())
+        })
     }
 
     fn push_queued_with_instructions_using(
@@ -1317,6 +1347,48 @@ mod tests {
         let reloaded = SessionDoc::from_doc(loaded);
         assert!(reloaded.queue_row_releases_held("user-row"));
         assert!(!reloaded.queue_row_releases_held("wake-row"));
+    }
+
+    #[test]
+    fn a_marked_push_writes_the_mark_with_the_row_and_landing_deletes_it() {
+        let doc = doc();
+        doc.push_queued_marked(&item("user-row", "typed"), None, true).unwrap();
+        doc.push_queued_marked(&item("wake-row", "2 build jobs finished"), None, false).unwrap();
+        assert!(doc.queue_row_releases_held("user-row"));
+        assert!(!doc.queue_row_releases_held("wake-row"));
+
+        let taken = doc.take_queued_for_delivery_claimed("user-row", "device-a", 2_000).unwrap();
+        assert!(taken.is_some());
+        assert!(doc.queue_row_releases_held("user-row"), "a claimed row keeps its mark until it lands");
+        assert!(doc.clear_delivery_claim("user-row").unwrap());
+        assert!(!doc.queue_row_releases_held("user-row"), "landing settles the claim and the mark");
+    }
+
+    #[test]
+    fn removing_a_row_deletes_its_mark() {
+        let doc = doc();
+        doc.push_queued_marked(&item("user-row", "typed"), None, true).unwrap();
+        assert!(doc.remove_queued("user-row").unwrap());
+        assert!(!doc.queue_row_releases_held("user-row"));
+        assert!(ids(&doc).is_empty());
+    }
+
+    #[test]
+    fn a_restored_row_keeps_its_mark_until_it_finally_lands() {
+        let doc = doc();
+        doc.push_queued_marked(&item("user-row", "typed"), None, true).unwrap();
+        let taken = doc.take_queued_for_delivery_claimed("user-row", "device-a", 2_000).unwrap().unwrap();
+        doc.restore_folded_rows(&[taken]).unwrap();
+        assert_eq!(ids(&doc), ["user-row"]);
+        assert!(doc.queue_row_releases_held("user-row"), "a restore keeps the mark");
+
+        assert!(!doc.clear_delivery_claim("user-row").unwrap(), "settling a requeued row keeps its mark");
+        assert!(doc.queue_row_releases_held("user-row"));
+
+        let again = doc.take_queued_for_delivery_claimed("user-row", "device-a", 3_000).unwrap();
+        assert!(again.is_some());
+        assert!(doc.clear_delivery_claim("user-row").unwrap());
+        assert!(!doc.queue_row_releases_held("user-row"));
     }
 
     fn item(id: &str, text: &str) -> QueuedMessage {

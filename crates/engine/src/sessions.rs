@@ -42,6 +42,11 @@ use mast_proto::{
 use crate::agent_tools::{AgentTokenLease, AgentTokens, AgentToolsLaunch};
 use crate::doc_host::{ChatDocHandle, DocHost};
 use crate::quota_admission::{DELIVERY_COMMAND, SubmissionAttempt};
+
+/// Id prefix of the Run command that replays a chat's last user prompt after a
+/// restart or a Resume. A revival is never new work from its sender, so it must
+/// not release or fold held notes.
+pub(crate) const REVIVAL_COMMAND_PREFIX: &str = "revival-";
 use crate::quota_probes::{Activity, TurnGate};
 use crate::registry::{HarnessDescriptor, HarnessRegistry};
 use crate::run_journal::RunJournal;
@@ -2605,7 +2610,10 @@ impl SessionsEngine {
             };
             let harness_id = host.harness_for_request(&chat_id, &request);
             if sessions.has_turn_quota() && harness_id != HarnessId::Mock {
-                let command_id = mast_proto::derive_id(&format!("{chat_id}:{user_id}:{attempt}"), "provider-revival");
+                let command_id = format!(
+                    "{REVIVAL_COMMAND_PREFIX}{}",
+                    mast_proto::derive_id(&format!("{chat_id}:{user_id}:{attempt}"), "provider-revival"),
+                );
                 let payload = mast_doc::SessionCommandPayload::Run { request, message_id: user_id };
                 if let Err(error) = host.queue_command_with_id(&chat_id, &command_id, payload)
                     .and_then(|_| host.persist_chat_now(&chat_id))

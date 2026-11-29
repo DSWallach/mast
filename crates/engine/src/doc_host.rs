@@ -46,7 +46,7 @@ use crate::instruction_registry::InstructionRegistry;
 use crate::project_actions::{
     ProjectActionSetupHandoff, ProjectActionsStore, launch_project_setup_action,
 };
-use crate::sessions::{SessionsEngine, SteerOutcome};
+use crate::sessions::{REVIVAL_COMMAND_PREFIX, SessionsEngine, SteerOutcome};
 use crate::workspace_host::WorkspaceHost;
 use crate::{EngineError, Terminals, new_id, now_ms};
 
@@ -738,6 +738,12 @@ fn note_message_id(entry: &SessionCommandEntry) -> Option<&str> {
         SessionCommandPayload::AutoMessage { message_id, .. } => Some(message_id.as_str()),
         _ => None,
     })
+}
+
+/// Whether `entry` is the Run that replays a chat's last prompt after a
+/// restart or a Resume. Decided by the command id, never by the replayed text.
+fn is_revival_command(entry: &SessionCommandEntry) -> bool {
+    entry.id.starts_with(REVIVAL_COMMAND_PREFIX)
 }
 
 /// What [`DocHost::forward_queue_to_successor`] decided about a chat's queue.
@@ -4177,7 +4183,7 @@ impl DocHost {
         let person_typed = from_user && source_chat_id.is_none();
         {
             let _ingress = lock(&handle.work_ingress);
-            handle.doc.push_queued_with_instructions(
+            handle.doc.push_queued_marked(
                 &QueuedMessage {
                     id: id.clone(),
                     text: text.to_string(),
@@ -4190,10 +4196,8 @@ impl DocHost {
                     source_chat_id,
                 },
                 instructions.as_ref(),
+                person_typed,
             )?;
-            if person_typed {
-                handle.doc.mark_queue_row_releases_held(&id)?;
-            }
         }
         handle.publish_queue();
         // Only a user message revives a chat; system wake messages must not.
@@ -7726,6 +7730,9 @@ impl DocHost {
         handle: &Arc<ChatDocHandle>,
         entry: &SessionCommandEntry,
     ) -> Vec<QueuedMessage> {
+        if is_revival_command(entry) {
+            return Vec::new();
+        }
         let revision = match &entry.payload {
             SessionCommandPayload::RunWithInstructions { instructions, .. } => Some(instructions.revision_id.as_str()),
             _ => None,
@@ -7801,6 +7808,15 @@ impl DocHost {
                 continuation_of: None,
             })
             .collect();
+        if let Some(anchor) = anchor {
+            let anchored = handle
+                .doc
+                .read_entries()
+                .is_ok_and(|existing| existing.iter().any(|entry| entry.id == anchor));
+            if !anchored {
+                tracing::warn!(chat = %handle.chat_id, anchor, "folded rows anchor not in the transcript; appending");
+            }
+        }
         if let Err(error) = handle.doc.insert_messages_before(anchor.unwrap_or_default(), &entries) {
             tracing::warn!(chat = %handle.chat_id, %error, "folded rows write failed");
         }
@@ -7923,21 +7939,21 @@ impl DocHost {
                     Some("chat is waiting for an answer; use respond_to_input".into())));
             }
             if sessions.turn_in_flight(chat_id) {
+                let releases = entry.source_chat_id.is_none()
+                    && !is_revival_command(entry)
+                    && !prompt.trim_start().starts_with(mast_proto::SYSTEM_MESSAGE_PREFIX);
                 let queued = sessions.unless_awaiting_input(chat_id, ||
-                    handle.doc.push_queued_with_instructions(&QueuedMessage {
+                    handle.doc.push_queued_marked(&QueuedMessage {
                         id: message_id.to_owned(), text: prompt.to_owned(), attachments: request.attachments.clone(),
                         hold_for_turn_end: true, issued_by: entry.issued_by.clone(),
                         issued_at: entry.issued_at, edited_at: None, delivery_gate: None,
                         source_chat_id: entry.source_chat_id.clone(),
-                    }, instructions));
+                    }, instructions, releases));
                 let Some(queued) = queued else {
                     return Ok((SessionCommandStatus::Rejected,
                         Some("chat is waiting for an answer; use respond_to_input".into())));
                 };
                 queued?;
-                if entry.source_chat_id.is_none() && !prompt.trim_start().starts_with(mast_proto::SYSTEM_MESSAGE_PREFIX) {
-                    handle.doc.mark_queue_row_releases_held(message_id)?;
-                }
                 handle.publish_queue();
                 return Ok((SessionCommandStatus::Applied, Some("queue".into())));
             }
@@ -7988,20 +8004,21 @@ impl DocHost {
         }
         let handle = self.open(chat_id)?;
         let id = message_id.map(str::to_string).unwrap_or_else(new_id);
-        handle.doc.push_queued(&QueuedMessage {
-            id: id.clone(),
-            text: prompt.to_string(),
-            attachments: Vec::new(),
-            hold_for_turn_end: false,
-            issued_by: self.inner.config.device_id.clone(),
-            issued_at: now_ms(),
-            edited_at: None,
-            delivery_gate: None,
-            source_chat_id: None,
-        })?;
-        if !prompt.trim_start().starts_with(mast_proto::SYSTEM_MESSAGE_PREFIX) {
-            handle.doc.mark_queue_row_releases_held(&id)?;
-        }
+        handle.doc.push_queued_marked(
+            &QueuedMessage {
+                id,
+                text: prompt.to_string(),
+                attachments: Vec::new(),
+                hold_for_turn_end: false,
+                issued_by: self.inner.config.device_id.clone(),
+                issued_at: now_ms(),
+                edited_at: None,
+                delivery_gate: None,
+                source_chat_id: None,
+            },
+            None,
+            !prompt.trim_start().starts_with(mast_proto::SYSTEM_MESSAGE_PREFIX),
+        )?;
         handle.publish_queue();
         Ok(true)
     }
@@ -9097,6 +9114,42 @@ mod held_release_decision_tests {
             assert!(claimed.is_empty(), "{id} must not release held rows after a restart");
         }
         let claimed = second.claim_release_rows(&handle, None, None, Some(&typed), Some("typed"), true);
+        assert_eq!(claimed.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(), ["held-one"]);
+        second.shutdown_workers().await;
+    }
+
+    /// A revival Run replays the last user prompt after a restart or a Resume. When a prefix-less
+    /// build wake started that turn, the replayed text has no system prefix, so only the command
+    /// id can tell it from new work: it releases and folds nothing, while the same text under an
+    /// ordinary command id does release the held note.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_revival_after_restart_does_not_release_held_notes() {
+        let dir = tempfile::tempdir().unwrap();
+        let wake_text = "2 build jobs finished";
+        let first = host(dir.path());
+        first.open("chat").unwrap();
+        first.hold_message("chat", "held-one", "keep tests small", "mgr").await.unwrap();
+        first.shutdown_workers().await;
+        drop(first);
+
+        let second = host(dir.path());
+        let handle = second.open("chat").unwrap();
+        let command = |id: &str| SessionCommandEntry {
+            id: id.into(),
+            payload: SessionCommandPayload::Steer { prompt: wake_text.into(), message_id: Some("replayed-user".into()) },
+            issued_by: "writer".into(),
+            issued_at: now_ms(),
+            based_on: None,
+            expires_at: None,
+            status: SessionCommandStatus::Pending,
+            resolution: None,
+            source_chat_id: None,
+        };
+        let revival = command(&format!("{REVIVAL_COMMAND_PREFIX}{}", mast_proto::derive_id("chat:replayed-user:1", "provider-revival")));
+        assert!(second.claim_foldable_rows(&handle, &revival).is_empty());
+        assert_eq!(handle.doc.read_queue().unwrap().len(), 1, "the held note stays queued");
+
+        let claimed = second.claim_foldable_rows(&handle, &command("ordinary-command"));
         assert_eq!(claimed.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(), ["held-one"]);
         second.shutdown_workers().await;
     }
