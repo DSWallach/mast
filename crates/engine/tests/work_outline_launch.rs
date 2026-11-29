@@ -6292,9 +6292,9 @@ async fn a_resumed_review_is_claimed_again_so_its_reviewer_never_dispatches_anot
 }
 
 /// A report that overlaps a resumed launch leaves that launch's record alone.
-/// The resume is held after it registers as running and before it makes its
-/// chat; the worker, now archived, reports again; then the resume goes on and
-/// fails after queuing its reviewer's first turn.
+/// The resume is held by the launch guard after it registers as running and
+/// before it makes its chat; the worker, now archived, reports again; then the
+/// resume goes on and fails after queuing its reviewer's first turn.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_overlapping_report_never_blocks_a_resumed_review_or_hides_its_reviewer() {
     use mast_proto::DispatchState;
@@ -6306,13 +6306,14 @@ async fn an_overlapping_report_never_blocks_a_resumed_review_or_hides_its_review
 
     rig.core.test_inject_work_item_launch_fault(LaunchStep::TurnQueued);
     let dispatcher = rig.core.review_dispatch.clone();
-    let pause = dispatcher.pause_next_launch();
+    let op = mast_proto::dispatch_operation_id(mast_proto::DispatchKind::Review, &item, "abcdef4");
+    let launch_guard = rig.core.test_work_item_launch_guard().await;
     let resume = {
         let dispatcher = dispatcher.clone();
         let worker = worker.clone();
         tokio::spawn(async move { dispatcher.dispatch(&worker, &completion("abcdef4")).await })
     };
-    pause.reached().await;
+    wait_for(|| dispatcher.test_is_launching(&op), "the resume to register and wait at the launch guard").await;
     let record = |dispatcher: &mast_engine::review_dispatch::ReviewDispatcher| {
         dispatcher.records_for_item(&item).into_iter().find(|record| record.commit_sha == "abcdef4").unwrap()
     };
@@ -6326,7 +6327,7 @@ async fn an_overlapping_report_never_blocks_a_resumed_review_or_hides_its_review
     assert_eq!(record(&dispatcher), held, "the running launch keeps its record");
 
     // The resume goes on and fails after its reviewer's first turn is queued.
-    pause.release();
+    drop(launch_guard);
     let line = resume.await.unwrap().unwrap().unwrap();
     assert!(line.contains("not started yet"), "{line}");
     let reviewer = reviewer_of(&item, "abcdef4");
