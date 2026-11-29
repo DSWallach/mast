@@ -66,7 +66,8 @@ fn appearance_scheduled_tasks_setting_saves_and_updates_overview(cx: &mut gpui::
             shell.settings.space_filter = None;
             shell.legacy_sessions_for_test = false;
             shell.state.update(cx, |state, _| {
-                state.chats = vec![scheduled_run("a-run", "a", 10, false, false)];
+                // An archived Background run has a Scheduled row only.
+                state.chats = vec![scheduled_run("a-run", "a", 10, true, true)];
             });
             assert!(shell.sidebar_chat_navigation_order(cx).contains(&"a-run".into()));
             let _ = shell.settings_outlet(crate::shell::SettingsSection::Appearance, window, cx);
@@ -78,6 +79,7 @@ fn appearance_scheduled_tasks_setting_saves_and_updates_overview(cx: &mut gpui::
         });
     window
         .update(cx, |shell, _, cx| {
+            assert!(!shell.settings.show_scheduled_tasks_in_overview);
             assert!(!shell.sidebar_chat_navigation_order(cx).contains(&"a-run".into()));
             crate::settings::flush(cx);
         })
