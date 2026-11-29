@@ -347,12 +347,14 @@ fn golden_entries() -> Vec<InstructionRevisionEntry> {
 }
 
 const GOLDEN_V1_HASH: &str = "fbbb44856129484f1a38c2affc91f11a793e8f08702b15c01e7e2293593a53d7";
+/// What a revision stores: the digest of the bytes with the preamble from
+/// before the ladder. A host that predates the ladder verifies exactly this.
 const GOLDEN_V1_ENVELOPE_SHA256: &str =
-    "f09703f54cdc69d1eccadb718bd22ccc7c44586a2d871358417453b3cb24b17b";
-/// The digest of the same entries rendered before the precedence ladder
-/// existed. Revisions pinned with it must keep verifying and re-rendering.
-const GOLDEN_V1_PRE_LADDER_ENVELOPE_SHA256: &str =
     "ea8312a8dad272061518ef17087c1a67bb692b43e1f6c4cb07ac1f8bb5f51c02";
+/// What is delivered for a ladder revision: the digest of the new preamble's
+/// bytes.
+const GOLDEN_V1_DELIVERY_SHA256: &str =
+    "f09703f54cdc69d1eccadb718bd22ccc7c44586a2d871358417453b3cb24b17b";
 
 #[test]
 fn render_v1_golden() {
@@ -377,7 +379,7 @@ fn render_v1_golden() {
         &GOLDEN_V1_HASH[..12]
     );
     assert_eq!(rendered, expected);
-    assert_eq!(envelope_sha256(&rendered), GOLDEN_V1_ENVELOPE_SHA256);
+    assert_eq!(envelope_sha256(&rendered), GOLDEN_V1_DELIVERY_SHA256);
     // The preamble states the precedence rule of contract 5.8 verbatim.
     assert!(ENVELOPE_V1_PREAMBLE.contains(
         "supplement, and never override, repository instruction files (such as CLAUDE.md or \
@@ -414,22 +416,16 @@ fn the_envelope_preamble_carries_the_precedence_ladder() {
 #[test]
 fn a_revision_pinned_before_the_ladder_re_renders_byte_for_byte() {
     let fresh = build_revision_body(golden_entries()).unwrap();
-    let fresh_rendered = InstructionEnvelope::from_revision("fresh", &fresh)
-        .unwrap()
-        .rendered;
-    assert!(fresh_rendered.contains("5. History:"));
-    assert_eq!(fresh.envelope_sha256, GOLDEN_V1_ENVELOPE_SHA256);
-
+    let hash = canonical_revision_hash(&fresh.entries, 1);
     for (tag, closing) in [
         (ENVELOPE_TAG, "</mast_work_outline_instructions>\n"),
         (LEGACY_ENVELOPE_TAG, "</zeron_work_outline_instructions>\n"),
     ] {
-        let hash = canonical_revision_hash(&fresh.entries, 1);
         let stored = render_v1_envelope(&fresh.entries, &hash, tag, ENVELOPE_V1_PREAMBLE_LEGACY);
         assert!(!stored.contains("5. History:"));
         let mut pinned = fresh.clone();
+        pinned.ladder = false;
         pinned.envelope_sha256 = envelope_sha256(&stored);
-        assert_ne!(pinned.envelope_sha256, fresh.envelope_sha256);
 
         verify_revision_body(&pinned).unwrap();
         let envelope = InstructionEnvelope::from_revision("pinned", &pinned).unwrap();
@@ -438,19 +434,6 @@ fn a_revision_pinned_before_the_ladder_re_renders_byte_for_byte() {
         assert!(envelope.rendered.ends_with(closing));
     }
 
-    // The mast-tag pre-ladder bytes are the ones the frozen digest names.
-    let hash = canonical_revision_hash(&fresh.entries, 1);
-    let mast_old = render_v1_envelope(
-        &fresh.entries,
-        &hash,
-        ENVELOPE_TAG,
-        ENVELOPE_V1_PREAMBLE_LEGACY,
-    );
-    assert_eq!(
-        envelope_sha256(&mast_old),
-        GOLDEN_V1_PRE_LADDER_ENVELOPE_SHA256
-    );
-
     // A digest that names neither rendering is still refused.
     let mut tampered = fresh;
     tampered.envelope_sha256 = "0".repeat(64);
@@ -458,6 +441,41 @@ fn a_revision_pinned_before_the_ladder_re_renders_byte_for_byte() {
         verify_revision_body(&tampered),
         Err(IntegrityError::EnvelopeMismatch { .. })
     ));
+}
+
+#[test]
+fn a_fresh_revision_keeps_its_v1_digest_and_a_v1_host_accepts_it() {
+    let fresh = build_revision_body(golden_entries()).unwrap();
+    // The stored digest and hash are exactly what the build before the ladder wrote.
+    assert_eq!(fresh.hash, GOLDEN_V1_HASH);
+    assert_eq!(fresh.envelope_sha256, GOLDEN_V1_ENVELOPE_SHA256);
+    assert_eq!(fresh.envelope_version, 1);
+    verify_revision_body(&fresh).unwrap();
+
+    // This host delivers the ladder under its own digest.
+    let delivered = InstructionEnvelope::from_revision("fresh", &fresh).unwrap();
+    assert!(delivered.rendered.contains("5. History:"));
+    assert_eq!(delivered.envelope_sha256, GOLDEN_V1_DELIVERY_SHA256);
+    assert_ne!(delivered.envelope_sha256, fresh.envelope_sha256);
+
+    // A host from before the ladder reads the synced body without the new
+    // field, verifies it against the stored digest, and delivers the bytes
+    // that digest names.
+    let mut wire = serde_json::to_value(&fresh).unwrap();
+    assert_eq!(wire["ladder"], json!(true));
+    wire.as_object_mut().unwrap().remove("ladder");
+    let v1_peer: InstructionRevisionBody = serde_json::from_value(wire).unwrap();
+    assert!(!v1_peer.ladder);
+    verify_revision_body(&v1_peer).unwrap();
+    let seen = InstructionEnvelope::from_revision("synced", &v1_peer).unwrap();
+    assert_eq!(seen.envelope_sha256, GOLDEN_V1_ENVELOPE_SHA256);
+    assert!(!seen.rendered.contains("5. History:"));
+    assert_eq!(envelope_sha256(&seen.rendered), GOLDEN_V1_ENVELOPE_SHA256);
+
+    // A revision stored before the ladder serializes without the field.
+    let mut before = fresh;
+    before.ladder = false;
+    assert!(serde_json::to_value(&before).unwrap().get("ladder").is_none());
 }
 
 #[test]
@@ -484,6 +502,7 @@ fn pre_rename_revision_preserves_its_pinned_envelope_bytes() {
     let mut body = build_revision_body(golden_entries()).unwrap();
     body.envelope_sha256 =
         "869eb599b613298ec3363ae57e38c9d417040b51ec137268134df00b59ecccb4".into();
+    body.ladder = false;
 
     verify_revision_body(&body).unwrap();
     let envelope = InstructionEnvelope::from_revision("pre-rename", &body).unwrap();
@@ -699,7 +718,9 @@ fn envelope_from_revision_verifies_and_pins() {
     let body = build_revision_body(golden_entries()).unwrap();
     let envelope = InstructionEnvelope::from_revision("rev-1", &body).unwrap();
     assert_eq!(envelope.revision_hash, GOLDEN_V1_HASH);
-    assert_eq!(envelope.envelope_sha256, GOLDEN_V1_ENVELOPE_SHA256);
+    // A ladder revision stores the v1 digest and is delivered with its own.
+    assert_eq!(body.envelope_sha256, GOLDEN_V1_ENVELOPE_SHA256);
+    assert_eq!(envelope.envelope_sha256, GOLDEN_V1_DELIVERY_SHA256);
     assert_eq!(
         envelope_sha256(&envelope.rendered),
         envelope.envelope_sha256
@@ -950,6 +971,7 @@ fn revision_wire_names_are_pinned() {
         envelope_version: 1,
         envelope_sha256: "e".into(),
         hash: "h".into(),
+        ladder: false,
     };
     let body_json = json!({
         "entries":[{"instructionId":"i","sourceKind":"workItem","scopeId":"w","scopeTitle":"W",

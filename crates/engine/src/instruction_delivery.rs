@@ -97,7 +97,7 @@ pub fn resolve_pin(
         Err(err) => return integrity_failure(&err.to_string()),
     };
     if envelope_sha256(&envelope.rendered) != envelope.envelope_sha256
-        || envelope.envelope_sha256 != view.body.envelope_sha256
+        || (!view.body.ladder && envelope.envelope_sha256 != view.body.envelope_sha256)
     {
         return integrity_failure(
             "the rendered instructions do not match the revision's envelope hash",
@@ -457,7 +457,9 @@ mod tests {
             .insert("rev".into(), view("rev", b.clone()));
         match resolve_pin(Some(&registry), &pin) {
             PinResolution::Ready(envelope) => {
-                assert_eq!(envelope.envelope_sha256, b.envelope_sha256);
+                assert!(b.ladder);
+                assert_eq!(envelope.envelope_sha256, envelope_sha256(&envelope.rendered));
+                assert_ne!(envelope.envelope_sha256, b.envelope_sha256);
                 assert!(envelope.rendered.contains("Be terse"));
                 assert!(
                     envelope

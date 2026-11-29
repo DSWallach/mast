@@ -501,6 +501,13 @@ pub struct InstructionRevisionBody {
     /// [`canonical_revision_hash`] of `(entries, envelopeVersion)`.
     #[serde(default)]
     pub hash: String,
+    /// Set when the building host delivers [`ENVELOPE_V1_PREAMBLE`] (the
+    /// precedence ladder). `envelope_sha256` still names the bytes with the
+    /// earlier preamble, so a host that predates the ladder verifies the
+    /// revision unchanged; the ladder form is rendered only at delivery.
+    /// Absent on older revisions, which render exactly as stored.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ladder: bool,
 }
 
 /// Reader integrity of a revision. Lenient: unknown reads as `corrupt`
@@ -691,12 +698,27 @@ impl InstructionEnvelope {
         revision_id: impl Into<String>,
         body: &InstructionRevisionBody,
     ) -> Result<Self, IntegrityError> {
-        let rendered = verified_revision_envelope(body)?;
+        let stored = verified_revision_envelope(body)?;
+        // A ladder revision is delivered with the new preamble, and its
+        // envelope digest names those delivered bytes. The stored digest is
+        // already verified against the v1 bytes above.
+        let (rendered, digest) = if body.ladder {
+            let rendered = render_v1_envelope(
+                &body.entries,
+                &body.hash,
+                ENVELOPE_TAG,
+                ENVELOPE_V1_PREAMBLE,
+            );
+            let digest = envelope_sha256(&rendered);
+            (rendered, digest)
+        } else {
+            (stored, body.envelope_sha256.clone())
+        };
         Ok(Self {
             revision_id: revision_id.into(),
             revision_hash: body.hash.clone(),
             envelope_version: body.envelope_version,
-            envelope_sha256: body.envelope_sha256.clone(),
+            envelope_sha256: digest,
             rendered,
         })
     }
@@ -1053,9 +1075,9 @@ they conflict, those take precedence. Sections run from the broadest scope to th
 and later, more specific instructions take precedence over earlier ones. This block replaces any \
 earlier Work Outline instructions.";
 
-/// The v1 preamble rendered into new revisions (contract 5.8, plus the
-/// precedence ladder). The envelope version and the revision hash do not
-/// cover it; only `envelope_sha256` does.
+/// The v1 preamble delivered for revisions built with the precedence ladder
+/// (contract 5.8, plus the ladder). A revision's stored `envelope_sha256`
+/// does not cover it; see [`InstructionRevisionBody::ladder`].
 pub const ENVELOPE_V1_PREAMBLE: &str = "These are Work Outline instructions for this Chat, set by \
 the user in Zeron. They supplement, and never override, repository instruction files (such as \
 CLAUDE.md or AGENTS.md), the user's global instructions, skills, and runtime safety rules; where \
@@ -1207,13 +1229,16 @@ pub fn build_revision_body(
         )));
     }
     let version = INSTRUCTION_ENVELOPE_VERSION;
-    let rendered = render_instruction_envelope(version, &entries)
-        .map_err(|e| WorkOutlineError::new(WorkOutlineErrorCode::Invalid, e.to_string()))?;
+    // The stored digest names the earlier preamble's bytes, so a host that
+    // predates the ladder still verifies the synced revision.
+    let hash = canonical_revision_hash(&entries, version);
+    let stored = render_v1_envelope(&entries, &hash, ENVELOPE_TAG, ENVELOPE_V1_PREAMBLE_LEGACY);
     let body = InstructionRevisionBody {
-        hash: canonical_revision_hash(&entries, version),
-        envelope_sha256: envelope_sha256(&rendered),
+        hash,
+        envelope_sha256: envelope_sha256(&stored),
         envelope_version: version,
         entries,
+        ladder: true,
     };
     let units = serde_json::to_string(&body)
         .unwrap_or_default()
@@ -1259,23 +1284,23 @@ fn verified_revision_envelope(body: &InstructionRevisionBody) -> Result<String, 
         &body.entries,
         &computed,
         ENVELOPE_TAG,
-        ENVELOPE_V1_PREAMBLE,
+        ENVELOPE_V1_PREAMBLE_LEGACY,
     );
     let digest = envelope_sha256(&rendered);
     if digest == body.envelope_sha256 {
         return Ok(rendered);
     }
     // Published revisions are immutable. Keep delivering the bytes their
-    // stored digests identify, including revisions already pinned to a Run:
-    // the legacy tag and the preamble from before the precedence ladder.
-    for (tag, preamble) in [
-        (ENVELOPE_TAG, ENVELOPE_V1_PREAMBLE_LEGACY),
-        (LEGACY_ENVELOPE_TAG, ENVELOPE_V1_PREAMBLE_LEGACY),
-    ] {
-        let older = render_v1_envelope(&body.entries, &computed, tag, preamble);
-        if envelope_sha256(&older) == body.envelope_sha256 {
-            return Ok(older);
-        }
+    // stored digests identify, including revisions already pinned to a Run
+    // before the rename.
+    let legacy = render_v1_envelope(
+        &body.entries,
+        &computed,
+        LEGACY_ENVELOPE_TAG,
+        ENVELOPE_V1_PREAMBLE_LEGACY,
+    );
+    if envelope_sha256(&legacy) == body.envelope_sha256 {
+        return Ok(legacy);
     }
     Err(IntegrityError::EnvelopeMismatch {
         stored: body.envelope_sha256.clone(),
