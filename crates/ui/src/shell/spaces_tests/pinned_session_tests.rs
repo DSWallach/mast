@@ -62,7 +62,7 @@ fn appearance_scheduled_tasks_setting_saves_and_updates_overview(cx: &mut gpui::
     });
     let window = pin_test_shell(cx, dir.path());
     window
-        .update(cx, |shell, window, cx| {
+        .update(cx, |shell, _, cx| {
             shell.settings.space_filter = None;
             shell.legacy_sessions_for_test = false;
             shell.state.update(cx, |state, _| {
@@ -70,20 +70,19 @@ fn appearance_scheduled_tasks_setting_saves_and_updates_overview(cx: &mut gpui::
                 state.chats = vec![scheduled_run("a-run", "a", 10, true, true)];
             });
             assert!(shell.sidebar_chat_navigation_order(cx).contains(&"a-run".into()));
-            let _ = shell.settings_outlet(crate::shell::SettingsSection::Appearance, window, cx);
-            shell.appearance_page.clone().unwrap()
+            shell.open_settings(crate::shell::SettingsSection::Appearance, cx);
         })
-        .unwrap()
-        .update(cx, |_, cx| {
-            cx.emit(crate::settings::appearance::AppearanceSettingsEvent::ScheduledTasksInOverviewChanged(false));
-        });
+        .unwrap();
+    cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear()).unwrap();
+    let appearance = window.update(cx, |shell, _, _| shell.appearance_page.clone().unwrap()).unwrap();
+    appearance.update(cx, |_, cx| {
+        cx.emit(crate::settings::appearance::AppearanceSettingsEvent::ScheduledTasksInOverviewChanged(false));
+    });
     window
         .update(cx, |shell, _, cx| {
             assert!(!shell.settings.show_scheduled_tasks_in_overview);
             assert!(!shell.sidebar_chat_navigation_order(cx).contains(&"a-run".into()));
             crate::settings::flush(cx);
-            shell.appearance_settings_sub = None;
-            shell.appearance_page = None;
         })
         .unwrap();
     assert!(!crate::settings::UiSettings::load_for_startup(dir.path()).show_scheduled_tasks_in_overview);
