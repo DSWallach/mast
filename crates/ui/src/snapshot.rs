@@ -902,7 +902,7 @@ enum DetailsPreview {
 /// The Work Outline fixture on a project whose Manager has handed off once,
 /// with the Manager section expanded: holder, settings, Hand Off confirmation
 /// and holder history.
-pub fn tracker_expanded_fixture(data_dir: PathBuf, cx: &mut App) -> Entity<impl Render + use<>> {
+pub fn manager_details_fixture(data_dir: PathBuf, cx: &mut App) -> Entity<impl Render + use<>> {
     outline_fixture_with(data_dir, DetailsPreview::Tracker, cx)
 }
 
