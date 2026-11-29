@@ -58,6 +58,7 @@ use mast_proto::{
     ScopedUsageWindow, UsageWindowScope,
 };
 
+use crate::managed_accounts::ManagedAccounts;
 use crate::quota_broker::{ProbeAccount, ProbeError};
 use crate::repos::home_dir;
 use crate::{EngineError, new_id, now_ms};
@@ -92,6 +93,8 @@ const CLAUDE_SHARED_CREDENTIAL_KEYS: &[&str] = &[
 const USAGE_TTL: Duration = Duration::from_secs(60);
 /// Shown when a usage endpoint rejects a token. Managed tokens are never
 /// refreshed here: only the CLI refreshes its own home.
+/// Most token generations whose verified pool is remembered.
+const QUOTA_ACCOUNT_CACHE: usize = 64;
 const TOKEN_REJECTED: &str = "token expired \u{2014} start a chat on this account to refresh it";
 /// An abandoned login flow (dialog dismissed without Cancel) is reaped past this.
 const FLOW_TTL: Duration = Duration::from_secs(15 * 60);
@@ -330,7 +333,9 @@ struct Inner {
     usage_notes: Mutex<HashMap<String, String>>,
     /// Usage endpoints; tests point these at a local fake.
     usage_urls: Mutex<(String, String)>,
-    claude_quota_account: Mutex<Option<([u8; 32], ProbeAccount)>>,
+    /// Profile-verified pool per token generation, so the Default login and
+    /// each managed login keep their own entry. Bounded by [`QUOTA_ACCOUNT_CACHE`].
+    claude_quota_account: Mutex<HashMap<[u8; 32], ProbeAccount>>,
     /// Slots with a token refresh in flight — a second refresh of the same
     /// (commonly single-use) refresh token would revoke the family.
     inflight_refreshes: Mutex<std::collections::HashSet<String>>,
@@ -413,7 +418,7 @@ impl AgentAccounts {
                 usage_cache: Mutex::new(HashMap::new()),
                 usage_notes: Mutex::new(HashMap::new()),
                 usage_urls: Mutex::new(usage_urls),
-                claude_quota_account: Mutex::new(None),
+                claude_quota_account: Mutex::new(HashMap::new()),
                 inflight_refreshes: Mutex::new(std::collections::HashSet::new()),
                 last_active: Mutex::new(None),
             }),
@@ -1671,15 +1676,7 @@ impl AgentAccounts {
         harness: HarnessId,
     ) -> Result<(Vec<ScopedUsageWindow>, Option<ProbeAccount>), ProbeError> {
         let refreshable = std::cell::Cell::new(false);
-        let rejected = |reason: String| {
-            if reason != TOKEN_REJECTED {
-                ProbeError::Unavailable(reason)
-            } else if refreshable.get() {
-                ProbeError::Unavailable("the access token expired; the CLI will refresh it".into())
-            } else {
-                ProbeError::NeedsSignIn
-            }
-        };
+        let rejected = |reason: String| rejection(reason, refreshable.get());
         let unavailable = || ProbeError::Unavailable("no usage data returned".into());
         let (usage, account) = match harness {
             HarnessId::ClaudeCode => {
@@ -1736,6 +1733,95 @@ impl AgentAccounts {
         Ok((usage.windows, account))
     }
 
+    /// One usage probe of a managed (per-project) login, read from that
+    /// login's own home through [`ManagedAccounts::credentials_checked`]. As
+    /// with [`Self::quota_probe`] it is read-only: it never refreshes a token
+    /// (the CLI owns the single-use refresh token in that home), saves nothing,
+    /// and bypasses the display caches so the reading is current. A rejected
+    /// token that still has a refresh token is `TokenExpired`, never a generic
+    /// outage. Pool identity comes from the login's own OAuth profile.
+    pub(crate) async fn quota_probe_managed(
+        &self,
+        managed: &ManagedAccounts,
+        harness: HarnessId,
+        account_id: &str,
+    ) -> Result<(Vec<ScopedUsageWindow>, Option<ProbeAccount>), ProbeError> {
+        let (found, credentials) = managed.credentials_checked(account_id).map_err(gap_error)?;
+        if found != harness {
+            return Err(ProbeError::Unavailable(
+                "the account belongs to another harness".into(),
+            ));
+        }
+        let (usage, account) = match harness {
+            HarnessId::ClaudeCode => {
+                let oauth = credentials.get("claudeAiOauth");
+                let token = oauth
+                    .and_then(|oauth| str_field(oauth, "accessToken"))
+                    .ok_or(ProbeError::NeedsSignIn)?;
+                let refreshable = oauth
+                    .and_then(|oauth| str_field(oauth, "refreshToken"))
+                    .is_some();
+                let usage = self
+                    .claude_usage_request(&token)
+                    .await
+                    .map_err(|reason| rejection(reason, refreshable))?
+                    .ok_or_else(|| ProbeError::Unavailable("no usage data returned".into()))?;
+                (usage, self.claude_probe_account(&token).await)
+            }
+            HarnessId::Codex => {
+                let refreshable = credentials
+                    .get("tokens")
+                    .and_then(|tokens| str_field(tokens, "refresh_token"))
+                    .is_some();
+                let usage = self
+                    .codex_probe(&credentials)
+                    .await
+                    .map_err(|reason| rejection(reason, refreshable))?;
+                let account = if lock(&self.inner.usage_urls).1 == CODEX_USAGE_URL {
+                    codex_probe_account(&credentials)
+                } else {
+                    None
+                };
+                (usage, account)
+            }
+            _ => return Err(ProbeError::Unavailable("no usage data returned".into())),
+        };
+        if !quota_windows_complete(harness, &usage) {
+            return Err(ProbeError::Incomplete);
+        }
+        Ok((usage.windows, account))
+    }
+
+    /// The pool and token generation a managed login's next run would use,
+    /// without refreshing anything. Claude may ask the OAuth profile (a
+    /// read-only request, cached per token generation); Codex reads auth.json.
+    pub(crate) async fn quota_managed_account(
+        &self,
+        managed: &ManagedAccounts,
+        harness: HarnessId,
+        account_id: &str,
+    ) -> Result<ProbeAccount, ProbeError> {
+        let (found, credentials) = managed.credentials_checked(account_id).map_err(gap_error)?;
+        let unverified = || ProbeError::Unavailable("the account could not be verified".into());
+        if found != harness {
+            return Err(unverified());
+        }
+        match harness {
+            HarnessId::ClaudeCode => {
+                let token = credentials
+                    .pointer("/claudeAiOauth/accessToken")
+                    .and_then(|token| token.as_str())
+                    .filter(|token| !token.is_empty())
+                    .ok_or(ProbeError::NeedsSignIn)?;
+                self.claude_probe_account(token)
+                    .await
+                    .ok_or_else(unverified)
+            }
+            HarnessId::Codex => codex_probe_account(&credentials).ok_or_else(unverified),
+            _ => Err(unverified()),
+        }
+    }
+
     /// Provider pool and credential generation a new Default run would
     /// use. Overrides need a separately verified provider route.
     pub(crate) async fn quota_default_account(&self, harness: HarnessId) -> Option<ProbeAccount> {
@@ -1784,10 +1870,8 @@ impl AgentAccounts {
             return None;
         }
         let generation = quota_login_generation(access_token);
-        if let Some((cached, account)) = *lock(&self.inner.claude_quota_account)
-            && cached == generation
-        {
-            return Some(account);
+        if let Some(account) = lock(&self.inner.claude_quota_account).get(&generation) {
+            return Some(*account);
         }
         let profile: serde_json::Value = self
             .inner
@@ -1804,7 +1888,11 @@ impl AgentAccounts {
             .await
             .ok()?;
         let account = claude_profile_quota_account(&profile, generation)?;
-        *lock(&self.inner.claude_quota_account) = Some((generation, account));
+        let mut cache = lock(&self.inner.claude_quota_account);
+        if cache.len() >= QUOTA_ACCOUNT_CACHE {
+            cache.clear();
+        }
+        cache.insert(generation, account);
         Some(account)
     }
 
@@ -2106,6 +2194,26 @@ impl AgentAccounts {
             tracing::warn!(slot = %slot.id, error = %err, "refreshed slot write failed");
         }
         Some(access_token)
+    }
+}
+
+/// A probe's rejected-token reason as a broker error. A token the CLI can
+/// still refresh is a confirmed expiry, kept apart from a generic outage;
+/// one with no refresh token needs a new sign-in.
+fn rejection(reason: String, refreshable: bool) -> ProbeError {
+    if reason != TOKEN_REJECTED {
+        ProbeError::Unavailable(reason)
+    } else if refreshable {
+        ProbeError::TokenExpired
+    } else {
+        ProbeError::NeedsSignIn
+    }
+}
+
+fn gap_error(gap: crate::managed_accounts::CredentialsGap) -> ProbeError {
+    match gap {
+        crate::managed_accounts::CredentialsGap::Removed => ProbeError::AccountRemoved,
+        crate::managed_accounts::CredentialsGap::Unreadable(_) => ProbeError::KeychainUnreadable,
     }
 }
 

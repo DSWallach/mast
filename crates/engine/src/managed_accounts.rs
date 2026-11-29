@@ -368,6 +368,15 @@ pub struct ManagedAccounts {
     logins: Arc<Mutex<BTreeMap<String, Login>>>,
 }
 
+/// Why a managed login's sign-in could not be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CredentialsGap {
+    /// No such account: it was removed.
+    Removed,
+    /// The account exists but its secret is not readable. Never the secret.
+    Unreadable(String),
+}
+
 /// What a chat's run resolved to.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedAccount {
@@ -482,12 +491,25 @@ impl ManagedAccounts {
         &self,
         account_id: &str,
     ) -> Result<(HarnessId, serde_json::Value), String> {
+        self.credentials_checked(account_id)
+            .map_err(|gap| match gap {
+                CredentialsGap::Removed => "unknown account".to_string(),
+                CredentialsGap::Unreadable(reason) => reason,
+            })
+    }
+
+    /// [`Self::credentials_or_reason`] with the failure typed, so quota
+    /// admission can tell a removed login from an unreadable one.
+    pub fn credentials_checked(
+        &self,
+        account_id: &str,
+    ) -> Result<(HarnessId, serde_json::Value), CredentialsGap> {
         let harness = lock(&self.store)
             .accounts
             .iter()
             .find(|a| a.id == account_id)
             .map(|a| a.harness)
-            .ok_or_else(|| "unknown account".to_string())?;
+            .ok_or(CredentialsGap::Removed)?;
         let home = self.home_of(harness, account_id);
         let value = match harness {
             HarnessId::ClaudeCode => {
@@ -500,9 +522,9 @@ impl ManagedAccounts {
                     Some(value) => value,
                     None => {
                         tracing::debug!(target: "usage", account = account_id, "no Keychain item or .credentials.json readable for the managed Claude home");
-                        return Err(
+                        return Err(CredentialsGap::Unreadable(
                             "sign-in not readable (Keychain item missing or access denied)".into(),
-                        );
+                        ));
                     }
                 }
             }
@@ -510,12 +532,30 @@ impl ManagedAccounts {
                 Some(value) => value,
                 None => {
                     tracing::debug!(target: "usage", account = account_id, "no auth.json in the managed Codex home");
-                    return Err("sign-in not readable (no auth.json in the account's home)".into());
+                    return Err(CredentialsGap::Unreadable(
+                        "sign-in not readable (no auth.json in the account's home)".into(),
+                    ));
                 }
             },
-            _ => return Err("usage is not available for this harness".into()),
+            _ => {
+                return Err(CredentialsGap::Unreadable(
+                    "usage is not available for this harness".into(),
+                ));
+            }
         };
         Ok((harness, value))
+    }
+
+    /// The label the person gave a login, for a receipt. A label that is an
+    /// email address (the default when none is typed) is replaced.
+    pub fn label_of(&self, account_id: &str) -> Option<String> {
+        let store = lock(&self.store);
+        let label = &store.accounts.iter().find(|a| a.id == account_id)?.label;
+        Some(if label.contains('@') {
+            "an unnamed login".to_string()
+        } else {
+            label.clone()
+        })
     }
 
     fn view_by_id(&self, id: &str) -> Option<ManagedAccount> {
