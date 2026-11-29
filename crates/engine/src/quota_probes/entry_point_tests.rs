@@ -1,5 +1,7 @@
 //! Script usage readings while exercising the engine's normal create/continue RPCs.
 
+use std::collections::BTreeMap;
+
 use async_trait::async_trait;
 use futures::StreamExt;
 use futures::stream::BoxStream;
@@ -28,16 +30,24 @@ impl Clock for SharedClock {
 }
 
 type Readings = Arc<Mutex<[Result<ProbeReading, ProbeError>; 3]>>;
+/// What a managed login's probe returns, by account id.
+type ManagedScript = Arc<Mutex<BTreeMap<String, Result<(ProbeReading, ProbeAccount), ProbeError>>>>;
+/// The login each provider's Default probe reports.
+type ProbeAccounts = Arc<Mutex<[ProbeAccount; 3]>>;
 
 fn fixture_account(index: usize) -> ProbeAccount {
     ProbeAccount::new([index as u8 + 1; 32], [index as u8 + 4; 32])
 }
 
-struct ScriptedProbe(Readings);
+struct ScriptedProbe {
+    readings: Readings,
+    managed: ManagedScript,
+    accounts: ProbeAccounts,
+}
 
 impl UsageProbe for ScriptedProbe {
     fn probe(&self, provider: Provider) -> Result<ProbeReading, ProbeError> {
-        lock(&self.0)[provider as usize].clone()
+        lock(&self.readings)[provider as usize].clone()
     }
 
     fn probe_bound(
@@ -45,7 +55,22 @@ impl UsageProbe for ScriptedProbe {
         provider: Provider,
     ) -> Result<(ProbeReading, Option<ProbeAccount>), ProbeError> {
         self.probe(provider)
-            .map(|reading| (reading, Some(fixture_account(provider as usize))))
+            .map(|reading| (reading, Some(lock(&self.accounts)[provider as usize])))
+    }
+
+    fn probe_source(
+        &self,
+        provider: Provider,
+        source: &Source,
+    ) -> Result<(ProbeReading, Option<ProbeAccount>), ProbeError> {
+        match source {
+            Source::Default => self.probe_bound(provider),
+            Source::Managed(id) => lock(&self.managed)
+                .get(id)
+                .cloned()
+                .unwrap_or_else(|| Err(ProbeError::Unavailable("fixture: unscripted login".into())))
+                .map(|(reading, account)| (reading, Some(account))),
+        }
     }
 }
 
@@ -143,6 +168,9 @@ struct Fixture {
     broker: Arc<QuotaBroker>,
     clock: Arc<MockClock>,
     readings: Readings,
+    managed_script: ManagedScript,
+    probe_accounts: ProbeAccounts,
+    data_dir: std::path::PathBuf,
     submissions: Arc<Submissions>,
     _dir: tempfile::TempDir,
 }
@@ -176,13 +204,20 @@ impl Fixture {
             Err(ProbeError::Unavailable("fixture: no reading".into()))
         })));
         let clock = Arc::new(MockClock::new(Utc::now()));
+        let managed_script = ManagedScript::default();
+        let probe_accounts: ProbeAccounts =
+            Arc::new(Mutex::new(std::array::from_fn(fixture_account)));
         let mut config = BrokerConfig::default();
         settings.apply_to(&mut config);
         let broker = Arc::new(
             QuotaBroker::new(
                 config,
                 Box::new(SharedClock(clock.clone())),
-                Box::new(ScriptedProbe(readings.clone())),
+                Box::new(ScriptedProbe {
+                    readings: readings.clone(),
+                    managed: managed_script.clone(),
+                    accounts: probe_accounts.clone(),
+                }),
                 Box::new(Estimate),
             )
             .unwrap(),
@@ -211,8 +246,79 @@ impl Fixture {
             broker,
             clock,
             readings,
+            managed_script,
+            probe_accounts,
+            data_dir: data,
             submissions,
             _dir: dir,
+        }
+    }
+
+    /// A managed login on this host. The probe and the gate both see
+    /// `account`; script either one afterwards to model a change.
+    fn managed_account(&self, label: &str, pool: u8) -> (String, ProbeAccount) {
+        let id = self
+            .core
+            .managed_accounts
+            .create(HarnessId::ClaudeCode, label)
+            .unwrap()
+            .id;
+        let account = ProbeAccount::new([pool; 32], [pool + 100; 32]);
+        lock(&self._quota.0.test_managed).insert(id.clone(), Ok(account));
+        (id, account)
+    }
+
+    fn managed_reading(&self, id: &str, account: ProbeAccount, used: f32) {
+        let reading = ProbeReading {
+            windows: vec![ScopedUsageWindow {
+                label: "Session".into(),
+                used_fraction: used,
+                ..Default::default()
+            }],
+            credit_budget_fraction: None,
+        };
+        lock(&self.managed_script).insert(id.into(), Ok((reading, account)));
+    }
+
+    /// The Default login the next claim verifies; the probe is unchanged.
+    fn gate_sees_default(&self, account: ProbeAccount) {
+        *lock(&self._quota.0.test_accounts) = Some([account; 3]);
+    }
+
+    /// The Default login the next probe reads; the gate is unchanged.
+    fn probe_reads_default(&self, account: ProbeAccount) {
+        *lock(&self.probe_accounts) = [account; 3];
+    }
+
+    /// Create a chat and run its create command to the gate.
+    async fn submit(
+        &self,
+        operation: &str,
+        prompt: &str,
+        account: Option<&str>,
+    ) -> CreateChatForWorkItemReply {
+        let reply = self
+            .create(&Self::args_on(operation, prompt, account))
+            .await
+            .unwrap();
+        self.drain(&reply.chat_id).await;
+        reply
+    }
+
+    fn gate(&self) -> TurnGate {
+        let root = self._dir.path();
+        TurnGate {
+            service: self._quota.clone(),
+            accounts: AgentAccounts::new(crate::agent_accounts::AgentAccountsConfig {
+                data_dir: root.join("gate-data"),
+                claude_config_dir: root.join("gate-claude"),
+                claude_config_file: root.join("gate-claude/.claude.json"),
+                codex_home: root.join("gate-codex"),
+                cursor_sdk_auth_file: root.join("gate-cursor.json"),
+            }),
+            store_root: self.core.workspace.store_root().to_path_buf(),
+            store: self.core.doc_host.quota_store(),
+            managed: Some(self.core.managed_accounts.clone()),
         }
     }
 
@@ -242,6 +348,10 @@ impl Fixture {
     }
 
     fn args(operation: &str, prompt: &str) -> Value {
+        Self::args_on(operation, prompt, None)
+    }
+
+    fn args_on(operation: &str, prompt: &str, account_id: Option<&str>) -> Value {
         serde_json::to_value(CreateChatForWorkItemParams {
             work_item_id: derive_id("quota-item", roles::ITEM),
             initial_prompt: WorkItemPrompt {
@@ -262,7 +372,7 @@ impl Fixture {
             operation_id: operation.into(),
             parent_chat_id: Some("quota-parent".into()),
             target_device_id: None,
-            account_id: None,
+            account_id: account_id.map(str::to_owned),
             standing_role: None,
         })
         .unwrap()
@@ -947,5 +1057,317 @@ async fn direct_branch_review_uses_the_same_quota_hold_and_resumes_once() {
     assert_eq!(replay["chatId"], reply.chat_id);
     assert_eq!(fixture.starts(&reply.prompt), [HarnessId::ClaudeCode]);
     assert_eq!(fixture.broker.reservations_issued(), 1);
+    fixture.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn different_logins_on_one_host_keep_separate_budgets() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    let (id, account) = fixture.managed_account("Work", 9);
+    fixture.reading(Provider::ClaudeCode, 0.84);
+    fixture.managed_reading(&id, account, 0.30);
+    let default_prompt = "quota fixture default login turn";
+    let managed_prompt = "quota fixture managed login turn";
+
+    let held = fixture.submit("default-login", default_prompt, None).await;
+    let started = fixture
+        .submit("managed-login", managed_prompt, Some(&id))
+        .await;
+    fixture.wait_for_start(managed_prompt).await;
+
+    let receipt = fixture.wait_for_verdict(&held.command_id, "capped").await;
+    assert_eq!(receipt["source"], "default");
+    assert!(fixture.starts(default_prompt).is_empty());
+    let receipt = fixture.receipt(&started.command_id);
+    assert_eq!(receipt["admission"]["verdict"], "reserved");
+    assert_eq!(receipt["source"], format!("managed:{id}"));
+    assert_eq!(receipt["login"], "Work");
+    assert_eq!(fixture.broker.reservations_issued(), 1);
+    assert_eq!(
+        fixture.reservation_fraction(),
+        0.0,
+        "the managed turn reserved against its own pool, not the Default login's"
+    );
+    fixture.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_account_switch_needs_a_fresh_reading_and_leaves_old_reservations_behind() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    fixture.reading(Provider::ClaudeCode, 0.82);
+    let before = "quota fixture before the switch";
+    fixture.submit("before-switch", before, None).await;
+    fixture.wait_for_start(before).await;
+    assert_eq!(fixture.reservation_fraction(), 0.02);
+
+    // The login changes. The last reading still belongs to the old one.
+    let new_login = ProbeAccount::new([40; 32], [41; 32]);
+    fixture.gate_sees_default(new_login);
+    let after = "quota fixture after the switch";
+    let held = fixture.submit("after-switch", after, None).await;
+    fixture
+        .wait_for_verdict(&held.command_id, "account_mismatch")
+        .await;
+    assert!(fixture.starts(after).is_empty());
+
+    // A fresh reading from the new login admits it, once, and the old
+    // login's reservation does not count against the new pool.
+    fixture.probe_reads_default(new_login);
+    fixture.clock.advance(Duration::from_secs(90));
+    fixture.poll();
+    fixture.wait_for_start(after).await;
+    assert_eq!(fixture.starts(after), [HarnessId::ClaudeCode]);
+    assert_eq!(fixture.reservation_fraction(), 0.02);
+    fixture.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_saved_disconnected_peer_does_not_change_local_admission() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    crate::peer_outbound::save_links(
+        &fixture.data_dir,
+        &crate::peer_outbound::Links {
+            peers: vec![crate::peer_outbound::SavedPeer {
+                name: "offline".into(),
+                url: "http://127.0.0.1:9".into(),
+                token: "unused".into(),
+            }],
+        },
+    )
+    .unwrap();
+    fixture.reading(Provider::ClaudeCode, 0.30);
+    let prompt = "quota fixture with a saved peer";
+    let reply = fixture.submit("saved-peer", prompt, None).await;
+    fixture.wait_for_start(prompt).await;
+    assert_eq!(fixture.starts(prompt), [HarnessId::ClaudeCode]);
+    assert_eq!(
+        fixture.receipt(&reply.command_id)["admission"]["verdict"],
+        "reserved"
+    );
+    assert_eq!(fixture.broker.reservations_issued(), 1);
+    fixture.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn work_issued_from_another_device_is_admitted_once_by_the_local_gate() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    fixture.reading(Provider::ClaudeCode, 0.85);
+    let prompt = "quota fixture issued remotely";
+    let args = Fixture::args("remote-issued", prompt);
+    // The create arrives as a relayed command and runs here, under this
+    // host's own reading.
+    let reply = fixture.create(&args).await.unwrap();
+    fixture.drain(&reply.chat_id).await;
+    fixture.wait_for_verdict(&reply.command_id, "capped").await;
+    assert!(fixture.starts(prompt).is_empty());
+    assert_eq!(fixture.broker.reservations_issued(), 0);
+
+    fixture.reading(Provider::ClaudeCode, 0.30);
+    fixture.clock.advance(Duration::from_secs(90));
+    fixture.poll();
+    fixture.wait_for_start(prompt).await;
+    for _ in 0..2 {
+        fixture.create(&args).await.unwrap();
+        fixture.drain(&reply.chat_id).await;
+    }
+    assert_eq!(fixture.starts(prompt), [HarnessId::ClaudeCode]);
+    assert_eq!(fixture.broker.reservations_issued(), 1);
+    fixture.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_unverifiable_managed_login_holds_without_starting() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    let (id, account) = fixture.managed_account("Work", 9);
+    fixture.managed_reading(&id, account, 0.10);
+    lock(&fixture._quota.0.test_managed).insert(
+        id.clone(),
+        Err(ProbeError::Unavailable("could not verify".into())),
+    );
+    let prompt = "quota fixture unverifiable login";
+    let held = fixture.submit("unverifiable", prompt, Some(&id)).await;
+    let receipt = fixture
+        .wait_for_verdict(&held.command_id, "account_unverified")
+        .await;
+    assert_eq!(receipt["login"], "Work");
+    assert!(fixture.starts(prompt).is_empty());
+    assert_eq!(fixture.broker.reservations_issued(), 0);
+    fixture.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_expired_token_holds_with_its_own_reason_and_wakes_after_a_fresh_probe() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    let (id, account) = fixture.managed_account("Work", 9);
+    lock(&fixture.managed_script).insert(id.clone(), Err(ProbeError::TokenExpired));
+    let prompt = "quota fixture expired token";
+    let held = fixture.submit("expired-token", prompt, Some(&id)).await;
+    let receipt = fixture
+        .wait_for_verdict(&held.command_id, "token_expired")
+        .await;
+    assert_eq!(receipt["login"], "Work");
+    assert_eq!(receipt["source"], format!("managed:{id}"));
+    assert_eq!(receipt["admission"]["probe_outcome"], "tokenExpired");
+    assert!(
+        receipt["recovery"]
+            .as_str()
+            .is_some_and(|step| step.contains("Sign in"))
+    );
+    let text = receipt.to_string();
+    assert!(
+        !text.contains('@') && !text.to_lowercase().contains("accesstoken"),
+        "{text}"
+    );
+    assert!(fixture.starts(prompt).is_empty());
+    assert_eq!(fixture.broker.reservations_issued(), 0);
+
+    // The login is signed in again; the next successful probe wakes the hold.
+    fixture.managed_reading(&id, account, 0.30);
+    fixture.clock.advance(Duration::from_secs(90));
+    fixture.poll();
+    fixture.wait_for_start(prompt).await;
+    assert_eq!(fixture.starts(prompt), [HarnessId::ClaudeCode]);
+    assert_eq!(fixture.broker.reservations_issued(), 1);
+    fixture.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_warm_steer_after_a_mid_run_token_refresh_admits_on_the_same_pool_only() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    fixture.reading(Provider::ClaudeCode, 0.30);
+    let before = ProbeAccount::new([7; 32], [1; 32]);
+    fixture.gate_sees_default(before);
+    fixture.probe_reads_default(before);
+    let gate = fixture.gate();
+    fn attempt(id: &str) -> SubmissionAttempt<'_> {
+        SubmissionAttempt {
+            attempt_id: id,
+            operation_id: id,
+            chat_id: "warm-chat",
+            command_id: None,
+        }
+    }
+    let started = gate
+        .claim(attempt("warm-1"), HarnessId::ClaudeCode, None, None, None)
+        .await
+        .unwrap()
+        .expect("the first turn is admitted");
+    assert!(started.account == before);
+    started.release();
+
+    // The running CLI refreshed its token: same pool, new generation.
+    let after = ProbeAccount::new([7; 32], [2; 32]);
+    fixture.gate_sees_default(after);
+    fixture.probe_reads_default(after);
+    let steer = gate
+        .claim(
+            attempt("warm-2"),
+            HarnessId::ClaudeCode,
+            None,
+            Some(before),
+            None,
+        )
+        .await
+        .unwrap()
+        .expect("a warm steer on the same pool is admitted");
+    assert!(steer.account == after);
+    steer.release();
+
+    // A different pool is not the run's login.
+    fixture.gate_sees_default(ProbeAccount::new([8; 32], [3; 32]));
+    let held = gate
+        .claim(
+            attempt("warm-3"),
+            HarnessId::ClaudeCode,
+            None,
+            Some(before),
+            None,
+        )
+        .await;
+    assert!(matches!(held, Err(EngineError::QuotaHeld(_))));
+    assert_eq!(
+        fixture.receipt("warm-3")["admission"]["verdict"],
+        "account_mismatch"
+    );
+    fixture.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_re_login_to_a_new_pool_wakes_the_hold() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    let (id, old) = fixture.managed_account("Work", 9);
+    fixture.managed_reading(&id, old, 0.30);
+    let first = "quota fixture before the re-login";
+    fixture.submit("before-relogin", first, Some(&id)).await;
+    fixture.wait_for_start(first).await;
+
+    // The login now belongs to another account; its probe still reports the old one.
+    let new = ProbeAccount::new([10; 32], [110; 32]);
+    lock(&fixture._quota.0.test_managed).insert(id.clone(), Ok(new));
+    let prompt = "quota fixture after the re-login";
+    let held = fixture.submit("after-relogin", prompt, Some(&id)).await;
+    fixture
+        .wait_for_verdict(&held.command_id, "account_mismatch")
+        .await;
+    assert!(fixture.starts(prompt).is_empty());
+
+    fixture.managed_reading(&id, new, 0.30);
+    fixture.clock.advance(Duration::from_secs(90));
+    fixture.poll();
+    fixture.wait_for_start(prompt).await;
+    assert_eq!(fixture.starts(prompt), [HarnessId::ClaudeCode]);
+    fixture.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_keychain_error_or_a_removed_account_holds_with_its_own_reason() {
+    for (script, verdict) in [
+        (ProbeError::KeychainUnreadable, "keychain_unreadable"),
+        (ProbeError::AccountRemoved, "account_removed"),
+    ] {
+        let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+        let (id, account) = fixture.managed_account("Work", 9);
+        fixture.managed_reading(&id, account, 0.10);
+        lock(&fixture._quota.0.test_managed).insert(id.clone(), Err(script));
+        let prompt = format!("quota fixture {verdict}");
+        let held = fixture.submit(verdict, &prompt, Some(&id)).await;
+        let receipt = fixture.wait_for_verdict(&held.command_id, verdict).await;
+        assert_eq!(receipt["login"], "Work");
+        assert!(receipt["recovery"].as_str().is_some());
+        assert!(fixture.starts(&prompt).is_empty());
+        assert_eq!(fixture.broker.reservations_issued(), 0);
+        fixture.core.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn a_changed_pin_holds_and_names_the_login() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    let (id, account) = fixture.managed_account("Work", 9);
+    fixture.managed_reading(&id, account, 0.10);
+    let held = fixture
+        .gate()
+        .claim(
+            SubmissionAttempt {
+                attempt_id: "pin-1",
+                operation_id: "pin-1",
+                chat_id: "unpinned-chat",
+                command_id: None,
+            },
+            HarnessId::ClaudeCode,
+            Some(&id),
+            None,
+            None,
+        )
+        .await;
+    let Err(EngineError::QuotaHeld(message)) = held else {
+        panic!("the claim must hold");
+    };
+    assert!(message.contains("Work"), "{message}");
+    assert_eq!(
+        fixture.receipt("pin-1")["admission"]["verdict"],
+        "pin_cleared"
+    );
+    assert_eq!(fixture.broker.reservations_issued(), 0);
     fixture.core.shutdown().await;
 }

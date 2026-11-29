@@ -2984,6 +2984,56 @@ mod tests {
     }
 
     #[test]
+    fn managed_sources_poll_separately_and_age_out_when_unclaimed() {
+        struct PerSource;
+        impl UsageProbe for PerSource {
+            fn probe(&self, _: Provider) -> Result<ProbeReading, ProbeError> {
+                Err(ProbeError::Unavailable("none".into()))
+            }
+
+            fn probe_source(
+                &self,
+                _: Provider,
+                _: &Source,
+            ) -> Result<(ProbeReading, Option<ProbeAccount>), ProbeError> {
+                Ok((
+                    ProbeReading {
+                        windows: vec![ScopedUsageWindow {
+                            used_fraction: 0.1,
+                            ..Default::default()
+                        }],
+                        credit_budget_fraction: None,
+                    },
+                    Some(ProbeAccount::new([1; 32], [2; 32])),
+                ))
+            }
+        }
+        let clock = Arc::new(MockClock::new(Utc::now()));
+        let b = QuotaBroker::new(
+            BrokerConfig::default(),
+            Box::new(SharedClock(clock.clone())),
+            Box::new(PerSource),
+            Box::new(FakeFallback(None)),
+        )
+        .unwrap();
+        b.set_orchestration_active(true);
+        let managed = Source::Managed("work".into());
+        b.register_source(Provider::ClaudeCode, &managed);
+        let polled = b.poll_due_sources();
+        assert_eq!(polled.len(), 4, "three Default logins and the managed one");
+        assert!(polled.contains(&(Provider::ClaudeCode, managed.clone())));
+        assert!(b.has_bound_headroom(Provider::ClaudeCode, &managed, 0.02));
+
+        clock.advance(Duration::from_secs(90 * (IDLE_SOURCE_INTERVALS as u64 + 1)));
+        let polled = b.poll_due_sources();
+        assert!(
+            !polled.iter().any(|(_, source)| *source == managed),
+            "an unclaimed managed source stops being polled"
+        );
+        assert!(!b.has_bound_headroom(Provider::ClaudeCode, &managed, 0.02));
+    }
+
+    #[test]
     fn probe_outcomes_are_fixed_codes_on_the_receipt() {
         let (b, clock, readings, _) = rig(None);
         let cases = [

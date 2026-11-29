@@ -1273,3 +1273,41 @@ mod home_env_tests {
         assert!(accounts.create(HarnessId::Antigravity, "x").is_err());
     }
 }
+
+#[cfg(test)]
+mod credentials_gap_tests {
+    use super::*;
+
+    #[test]
+    fn a_removed_account_and_an_unreadable_one_are_told_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let accounts = ManagedAccounts::new(ManagedAccountsConfig::new(
+            dir.path(),
+            dir.path().join(".claude"),
+            dir.path().join(".codex"),
+        ));
+        assert_eq!(
+            accounts.credentials_checked("never-created"),
+            Err(CredentialsGap::Removed)
+        );
+        // A Codex home with no auth.json is unreadable, and says nothing of
+        // the secret.
+        let account = accounts.create(HarnessId::Codex, "Work").unwrap();
+        assert!(matches!(
+            accounts.credentials_checked(&account.id),
+            Err(CredentialsGap::Unreadable(_))
+        ));
+        assert_eq!(accounts.label_of(&account.id).as_deref(), Some("Work"));
+        let mail = accounts.create(HarnessId::Codex, "someone@example.com").unwrap();
+        assert_eq!(
+            accounts.label_of(&mail.id).as_deref(),
+            Some("an unnamed login")
+        );
+        accounts.remove(&account.id).unwrap();
+        assert_eq!(
+            accounts.credentials_checked(&account.id),
+            Err(CredentialsGap::Removed)
+        );
+        assert_eq!(accounts.label_of(&account.id), None);
+    }
+}
