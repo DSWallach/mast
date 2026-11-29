@@ -798,6 +798,19 @@ fn outline_with_requests(space: &str) -> mast_proto::WorkOutlineSnapshot {
             read_only: None,
         });
     }
+    if std::env::var_os("MAST_PREVIEW_INSTRUCTION_PROPOSALS").is_some() {
+        snapshot.instruction_proposals.push(
+            serde_json::from_value(serde_json::json!({
+                "id": "preview-space-instruction",
+                "spaceId": space,
+                "target": {"scope": "spaceRoot"},
+                "text": "Run release builds on the Fedora desktop.",
+                "sourceRef": {"chatId": "fixture-chat"},
+                "status": "pending"
+            }))
+            .expect("instruction proposal fixture"),
+        );
+    }
     // The queue preview leaves the requests out so its section fits the cell.
     let option_card = std::env::var_os("MAST_PREVIEW_REQUEST_OPTIONS").is_some();
     let requests: &[(&str, &str)] = if option_card || std::env::var_os("MAST_PREVIEW_QUEUE").is_some() {

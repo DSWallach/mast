@@ -612,6 +612,9 @@ so the model's limit applies.
   first, with its item, its originating Chat, and its age. Click **Open** to go to
   the Chat. The same list appears in Work Item Details (the item and its
   descendants) and in the Space root's details (the whole Space).
+- Pending instruction proposals also appear in the Overview list and count
+  toward the **Required actions** pill. Click **Review proposals** to open
+  the review. Mast raises notification banners for requests only.
 - A choice request shows each option and its consequences. Click a card
   or the recommended option's **Choose** button to send the choice and
   resolve the request after the Chat accepts it.

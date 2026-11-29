@@ -565,13 +565,14 @@ pub(crate) fn space_totals(snapshot: &WorkOutlineSnapshot) -> Option<StatusTotal
     status_totals(&rollup)
 }
 
-/// Unresolved requests across `spaces` (the global count).
-pub(crate) fn open_request_count(spaces: &[SpaceSnapshot]) -> usize {
-    spaces
+/// The global Needs You total: canonical open requests, visible native inputs, and pending proposals.
+pub(crate) fn needs_you_count(spaces: &[SpaceSnapshot], native: usize) -> usize {
+    let requests = spaces
         .iter()
         .flat_map(|space| space.snapshot.user_action_requests.iter())
         .filter(|request| request.is_unresolved())
-        .count()
+        .count();
+    requests + native + pending_instruction_proposals(spaces).count()
 }
 
 // --------------------------------------------------------------------------
@@ -584,6 +585,44 @@ pub(crate) fn proposal_target_item(proposal: &WorkItemInstructionProposalView) -
     match proposal.target.scope {
         ProposalTargetScope::WorkItem | ProposalTargetScope::ChildTemplate => proposal.target.work_item_id.as_deref(),
         _ => None,
+    }
+}
+
+pub(crate) enum ProposalReviewTarget<'a> {
+    SpaceRoot,
+    Item(&'a mast_proto::WorkItemView),
+    MissingItem,
+}
+
+impl ProposalReviewTarget<'_> {
+    pub(crate) fn item_id(&self) -> &str {
+        match self {
+            Self::Item(item) => &item.id,
+            Self::SpaceRoot | Self::MissingItem => super::details_panel::SPACE_ROOT_ITEM_ID,
+        }
+    }
+}
+
+/// Open a child-template proposal on its container. Missing items fall back to the Space root.
+pub(crate) fn proposal_review_target<'a>(
+    snapshot: &'a WorkOutlineSnapshot,
+    proposal: &WorkItemInstructionProposalView,
+) -> ProposalReviewTarget<'a> {
+    let item_id = if proposal.target.scope == ProposalTargetScope::ChildTemplate {
+        proposal
+            .target
+            .container_work_item_id
+            .as_deref()
+            .or_else(|| proposal_target_item(proposal))
+    } else {
+        proposal_target_item(proposal)
+    };
+    match item_id.filter(|id| !id.is_empty()) {
+        Some(id) => snapshot.item(id).map_or(
+            ProposalReviewTarget::MissingItem,
+            ProposalReviewTarget::Item,
+        ),
+        None => ProposalReviewTarget::SpaceRoot,
     }
 }
 
@@ -611,6 +650,17 @@ pub(crate) fn proposals_for<'a>(
             }
             _ => false,
         })
+}
+
+/// Pending instruction proposals from all Spaces in Needs You.
+pub(crate) fn pending_instruction_proposals(
+    spaces: &[SpaceSnapshot],
+) -> impl Iterator<Item = (&SpaceSnapshot, &WorkItemInstructionProposalView)> {
+    spaces.iter().flat_map(|space| {
+        proposals_for(&space.snapshot, None)
+            .filter(|proposal| is_pending(proposal))
+            .map(move |proposal| (space, proposal))
+    })
 }
 
 /// Pending proposals targeting `item_id` (`None` = the whole Space).
@@ -1210,7 +1260,7 @@ mod tests {
                 .open
                 .is_empty()
         );
-        assert_eq!(open_request_count(&spaces), 2);
+        assert_eq!(needs_you_count(&spaces, 1), 5);
     }
 
     #[test]

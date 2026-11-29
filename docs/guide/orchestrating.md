@@ -46,7 +46,7 @@ One race remains. `gh codespace ssh` starts a box that is not running. The watch
 2. Each worker makes its own branch and git worktree, calls `bind_chat_worktree` so the Changes pane shows that worktree, does the work, pushes the branch and marks its item completed.
 3. The worker raises a Required Action titled **Ready to merge: <branch>**. The detail says what changed, which tests ran and what to try.
 4. The coordinator sees the action, merges the branch, and resolves the action.
-5. Meanwhile the status light and Dock badge show you which chats are working and which need you. A **Ready to merge** action counts as ready, not as needing you.
+5. Meanwhile the status light and Dock badge show you which chats are working and which need you. A **Ready to merge** action counts as ready, not as needing you. Pending instruction proposals count toward the status light’s Input state and the Dock badge.
 
 The merge step belongs to one chat. Say so in the instructions on the coordinator's item.
 
