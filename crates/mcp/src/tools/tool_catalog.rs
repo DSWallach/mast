@@ -877,7 +877,7 @@ pub(super) fn directive_catalog() -> Vec<ToolDef> {
     vec![
         ToolDef {
             name: agent_tool_names::DIRECTIVE_PROPOSE,
-            description: "Record a rule, decision or preference the user stated so it outlives this chat. Cite their message (sourceMessageId); name what it replaces (supersedes). Conflicts come back to resolve.",
+            description: "Record a rule, decision or preference the user stated. Cite their message (sourceMessageId); list what it replaces (supersedes).",
             input_schema: json!({"type":"object","properties":{
                 "text":{"type":"string"},
                 "kind":{"type":"string","enum":["rule","decision","preference"]},
@@ -887,8 +887,6 @@ pub(super) fn directive_catalog() -> Vec<ToolDef> {
                 "sourceExcerpt":{"type":"string"},
                 "supersedes":{"type":"array","items":{"type":"string"}},
                 "coexists":{"type":"boolean"},
-                "expiresWhen":{"type":"object"},
-                "rationale":{"type":"string"},
                 "idempotencyKey":{"type":"string"}
             },"required":["text","idempotencyKey"]}),
         },
@@ -922,7 +920,7 @@ pub(crate) enum ToolCatalogProfile {
     Compact,
 }
 
-const WORKER_TOOLS: [&str; 28] = mast_proto::context_slice::WORKER_TOOL_NAMES;
+const WORKER_TOOLS: [&str; 26] = mast_proto::context_slice::WORKER_TOOL_NAMES;
 
 pub(crate) fn worker_catalog(role: Option<AgentRoleProfile>) -> bool {
     role == Some(AgentRoleProfile::Worker)

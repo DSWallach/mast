@@ -477,7 +477,7 @@ mod catalog_tests {
         }
         let response = request("tools/list", json!({})).await;
         let listed = response["result"]["tools"].as_array().unwrap();
-        assert_eq!(listed.len(), 28);
+        assert_eq!(listed.len(), 26);
         assert!(listed.iter().any(|tool| tool["name"] == "context_read_slice"));
         assert!(listed.iter().any(|tool| tool["name"] == "directive_propose"));
         let bind = listed
@@ -570,13 +570,15 @@ mod catalog_tests {
         assert!(bytes < 550, "{bytes} bytes");
     }
 
-    #[test]
-    fn directive_tools_are_in_role_catalogs_but_not_the_verifiers() {
+    #[tokio::test]
+    async fn directive_tools_are_in_role_catalogs_but_not_the_verifiers() {
         use AgentRoleProfile::*;
         for name in mast_proto::agent_tools::tools::DIRECTIVES {
+            // Workers only propose; the Worker catalog has a token budget.
+            let worker = name == mast_proto::agent_tools::tools::DIRECTIVE_PROPOSE;
             for (role, visible) in [
                 (None, true),
-                (Some(Worker), true),
+                (Some(Worker), worker),
                 (Some(Lead), true),
                 (Some(Manager), true),
                 (Some(Admin), true),

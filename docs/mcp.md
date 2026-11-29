@@ -191,8 +191,7 @@ The queue is off until `<engine data dir>/build-queue.json` enables it and descr
 The tool catalog a chat sees depends on its live role. A Worker sees a short list
 (its own reads, `report_to_parent`, `send_message`, user action requests, artifact
 publishing, `review_publish`, friction, the `build_*` tools, `run_command`,
-`command_status`, `await_background`, and the directive tools `directive_propose`,
-`directive_list` and `directive_record_copy`). A Verifier (a reviewer or spec auditor)
+`command_status`, `await_background`, and `directive_propose`). A Verifier (a reviewer or spec auditor)
 sees a read-and-review list: chat and plan reads, `report_to_parent`,
 `review_get`, `review_publish`, friction, `bind_chat_worktree`,
 `command_status`, `await_background`, and `build_list`, `build_status` and
@@ -226,8 +225,10 @@ authorization of a call.
 
 Directives are the rules, decisions and preferences the user states, stored
 once with an id (`D-n`), a source and a status (the model is in
-`docs/internal/directives.md`). Workers, Leads, Managers and coordinators get
-three tools; the Verifier catalog does not. Only the user approves, edits,
+`docs/internal/directives.md`). Leads, Managers and coordinators get three
+tools; Workers get `directive_propose` only (their catalog has a token budget),
+and the Verifier catalog gets none. `sourceExcerpt`, `expiresWhen` and
+`rationale` are accepted but left out of the listed schema to keep it small. Only the user approves, edits,
 rejects or retires a directive, so there is no review tool.
 
 - `directive_propose {text, idempotencyKey, kind?, topic?, scope?,
