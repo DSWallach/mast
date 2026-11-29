@@ -577,6 +577,40 @@ impl TurnGate {
         }
     }
 
+    /// Admission for optional provider work such as title generation. A
+    /// refusal is only a deferral: nothing is persisted, so it never keeps a
+    /// hold open or wakes a queue. The caller releases the permit when done.
+    pub(crate) async fn admit_optional(
+        &self,
+        harness_id: HarnessId,
+        managed: bool,
+        usage: Option<TokenUsage>,
+    ) -> Result<Option<TurnPermit>, String> {
+        if harness_id == HarnessId::Mock {
+            return Ok(None);
+        }
+        let provider = provider_of(harness_id)
+            .ok_or_else(|| format!("the route {harness_id:?} has no verified quota authority"))?;
+        let broker = self.service.broker(&self.accounts, usage, &self.store_root)?;
+        if self.service.poll_for_dispatch(&broker).await.is_err() {
+            return Err("no quota reading is available".into());
+        }
+        let account = if managed {
+            None
+        } else {
+            self.service.default_account(&self.accounts, provider).await
+        };
+        let checked = broker.dispatch_on_account(provider, account, LAUNCH_COST);
+        match (checked.reservation, account) {
+            (Some(reservation), Some(account)) => Ok(Some(TurnPermit { broker, reservation, account })),
+            (Some(reservation), None) => {
+                broker.release(reservation);
+                Err("the account could not be verified".into())
+            }
+            (None, _) => Err(format!("{:?}", checked.verdict)),
+        }
+    }
+
     fn hold_unavailable(
         &self, attempt: &SubmissionAttempt<'_>, harness: HarnessId, provider: Option<Provider>,
     ) -> Result<Option<TurnPermit>, EngineError> {

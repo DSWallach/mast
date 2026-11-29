@@ -14,6 +14,7 @@ use mast_proto::{
 };
 
 use crate::EngineError;
+use crate::quota_probes::TurnPermit;
 use crate::pr_ticket_cache::extract_ticket_id;
 use crate::registry::HarnessRegistry;
 use crate::repos::Repos;
@@ -45,6 +46,8 @@ struct Inner {
     /// Titles run on the chat's pinned account when the title harness is the
     /// chat's own; otherwise on Default.
     managed_accounts: std::sync::OnceLock<crate::managed_accounts::ManagedAccounts>,
+    /// Quota admission for the title run, when the engine gates provider work.
+    quota: std::sync::OnceLock<TitleQuota>,
 }
 
 #[derive(Clone)]
@@ -61,6 +64,14 @@ pub(crate) fn branch_rename_blocked(
     workspace.chat_execution_binding_state(chat_id).is_bound()
 }
 
+/// Optional-work admission for a title run: `Ok(None)` runs without a
+/// permit (no gate, or a non-billable route); `Err` defers titling.
+pub(crate) type TitleQuota = Arc<
+    dyn Fn(HarnessId, bool) -> futures::future::BoxFuture<'static, Result<Option<TurnPermit>, String>>
+        + Send
+        + Sync,
+>;
+
 impl TitleGenerator {
     pub fn set_token_usage(&self, usage: crate::token_usage::TokenUsage) { let _ = self.inner.token_usage.set(usage); }
     pub fn new(workspace: WorkspaceHost, registry: Arc<HarnessRegistry>, repos: Repos) -> Self {
@@ -72,8 +83,13 @@ impl TitleGenerator {
                 in_flight: Mutex::new(HashSet::new()),
                 token_usage: std::sync::OnceLock::new(),
                 managed_accounts: std::sync::OnceLock::new(),
+                quota: std::sync::OnceLock::new(),
             }),
         }
+    }
+
+    pub(crate) fn set_quota(&self, quota: TitleQuota) {
+        let _ = self.inner.quota.set(quota);
     }
 
     pub fn set_managed_accounts(&self, accounts: crate::managed_accounts::ManagedAccounts) {
@@ -125,9 +141,11 @@ impl TitleGenerator {
         }
 
         let context = self.title_context(chat_id, &chat);
+        // A quota deferral leaves the chat untitled; the next completed
+        // exchange tries again.
         let generated = self
             .run_title_model(chat_id, harness_id, prompt, cwd, &context)
-            .await;
+            .await?;
         // Fallback still uses the request's concrete words rather than a generic
         // label, then the same structured context formatter as model output.
         let candidate = generated
@@ -233,7 +251,28 @@ impl TitleGenerator {
         prompt: &str,
         _cwd: &str,
         context: &TitleContext,
-    ) -> Option<String> {
+    ) -> Result<Option<String>, EngineError> {
+        let Some((harness_id, pinned_home)) = self.title_route(chat_id, harness_id) else {
+            return Ok(None);
+        };
+        let permit = match self.inner.quota.get() {
+            Some(quota) => quota(harness_id, pinned_home.is_some())
+                .await
+                .map_err(|reason| EngineError::Other(format!("title generation deferred: {reason}")))?,
+            None => None,
+        };
+        let title = self
+            .run_title_on(chat_id, harness_id, pinned_home, prompt, context)
+            .await;
+        // The title's spend shows in the next reading; the reservation only
+        // has to cover the run itself.
+        if let Some(permit) = permit {
+            permit.release();
+        }
+        Ok(title)
+    }
+
+    fn title_route(&self, chat_id: &str, harness_id: HarnessId) -> Option<(HarnessId, Option<std::path::PathBuf>)> {
         let settings = self.inner.registry.title_settings();
         let enabled = self.inner.registry.enabled_set();
         let harness_id = settings.harness.or_else(|| {
@@ -249,13 +288,25 @@ impl TitleGenerator {
         if !mast_harness::supports_titles(harness_id) {
             return None;
         }
-        // No repository instructions, files, or active coding-session context.
-        let scratch = tempfile::tempdir().ok()?;
         let pinned_home = self
             .inner
             .managed_accounts
             .get()
             .and_then(|accounts| accounts.pinned_home(chat_id, harness_id));
+        Some((harness_id, pinned_home))
+    }
+
+    async fn run_title_on(
+        &self,
+        chat_id: &str,
+        harness_id: HarnessId,
+        pinned_home: Option<std::path::PathBuf>,
+        prompt: &str,
+        context: &TitleContext,
+    ) -> Option<String> {
+        let settings = self.inner.registry.title_settings();
+        // No repository instructions, files, or active coding-session context.
+        let scratch = tempfile::tempdir().ok()?;
         let harness = match self
             .inner
             .registry
@@ -697,6 +748,7 @@ mod tests {
                     },
                 )
                 .await
+                .unwrap()
                 .as_deref(),
             Some("Fix Login Flow")
         );
@@ -800,5 +852,49 @@ mod tests {
             repository_from_pull_request_url("https://github.com/openai/zeron/pull/123"),
             Some("zeron".into())
         );
+    }
+
+    #[tokio::test]
+    async fn a_quota_deferral_skips_the_title_run_and_leaves_the_chat_untitled() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(HarnessRegistry::new());
+        let recorder = Arc::new(RecordingTitleHarness(Default::default()));
+        registry.register(recorder.clone());
+        let core = crate::EngineCore::assemble(dir.path(), registry.clone(), HarnessId::Mock, None)
+            .unwrap();
+        registry
+            .set_title_settings(crate::registry::TitleSettings {
+                harness: Some(HarnessId::ClaudeCode),
+                model: Some("chosen-title-model".into()),
+            })
+            .unwrap();
+        let generator = TitleGenerator::new(core.workspace.clone(), registry, core.repos.clone());
+        let held = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let (gate, seen) = (held.clone(), asked.clone());
+        generator.set_quota(Arc::new(move |harness: HarnessId, managed: bool| {
+            seen.lock().unwrap().push((harness, managed));
+            let held = gate.load(std::sync::atomic::Ordering::SeqCst);
+            futures::FutureExt::boxed(async move {
+                if held { Err("Capped".to_owned()) } else { Ok(None) }
+            })
+        }));
+        let context = TitleContext { repository: None, ticket: None, pull_request: None };
+        let cwd = dir.path().to_string_lossy();
+        let deferred = generator
+            .run_title_model("chat-1", HarnessId::Codex, "Fix the login flow", &cwd, &context)
+            .await;
+        assert!(deferred.is_err_and(|error| error.to_string().contains("deferred")));
+        assert!(recorder.0.lock().unwrap().is_empty(), "a held title must not reach the provider");
+
+        held.store(false, std::sync::atomic::Ordering::SeqCst);
+        let title = generator
+            .run_title_model("chat-1", HarnessId::Codex, "Fix the login flow", &cwd, &context)
+            .await
+            .unwrap();
+        assert_eq!(title.as_deref(), Some("Fix Login Flow"));
+        assert_eq!(recorder.0.lock().unwrap().len(), 1);
+        // The configured title harness is what gets admitted, on Default.
+        assert_eq!(*asked.lock().unwrap(), [(HarnessId::ClaudeCode, false), (HarnessId::ClaudeCode, false)]);
     }
 }

@@ -685,6 +685,20 @@ impl SessionsEngine {
     /// Wire the chat auto-titler (called once at engine assembly). After each
     /// completed exchange the run task fires it for still-untitled chats.
     pub fn set_titles(&self, titles: crate::titles::TitleGenerator) {
+        let sessions = Arc::downgrade(&self.inner);
+        titles.set_quota(Arc::new(move |harness: HarnessId, managed: bool| {
+            let sessions = sessions.clone();
+            futures::FutureExt::boxed(async move {
+                let Some(inner) = sessions.upgrade() else {
+                    return Err("the engine stopped".into());
+                };
+                let usage = inner.token_usage.get().cloned();
+                match inner.turn_quota.get() {
+                    Some(gate) => gate.admit_optional(harness, managed, usage).await,
+                    None => Ok(None),
+                }
+            })
+        }));
         let _ = self.inner.titles.set(titles);
     }
 
