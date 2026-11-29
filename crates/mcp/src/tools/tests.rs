@@ -25,6 +25,7 @@ struct World {
     beta_sandbox: Option<&'static str>,
     beta_auto_approve: bool,
     alpha_sandbox: Option<&'static str>,
+    alpha_parent: Option<&'static str>,
     /// When set, the agent's project has this worker destination.
     destination: Option<&'static str>,
     /// When set, chat-beta-2 (the agent) was started by this chat.
@@ -122,6 +123,9 @@ impl RpcService for World {
                 chats[0]["config"]["autoApprove"] = json!(self.alpha_auto_approve);
                 if let Some(sandbox) = self.alpha_sandbox {
                     chats[0]["config"]["sandbox"] = json!(sandbox);
+                }
+                if let Some(parent) = self.alpha_parent {
+                    chats[0]["parentChatId"] = json!(parent);
                 }
                 if let Some(parent) = self.beta_parent {
                     chats[1]["parentChatId"] = json!(parent);
@@ -1764,6 +1768,34 @@ async fn create_chat_refuses_unavailable_posture_before_claiming_or_launching() 
     assert_eq!(created[0]["config"]["autoApprove"], false);
     assert_eq!(created[1]["config"]["sandbox"], "read-only");
     assert_eq!(created[1]["config"]["autoApprove"], true);
+}
+
+#[tokio::test]
+async fn create_chat_reuses_a_writable_auto_worker_from_a_read_only_auto_caller() {
+    let world = Arc::new(World {
+        beta_sandbox: Some("read-only"),
+        beta_auto_approve: true,
+        alpha_auto_approve: true,
+        alpha_sandbox: Some("workspace-write"),
+        alpha_parent: Some("chat-beta-2"),
+        running_now: true,
+        reuse_candidates: true,
+        honor_reuse_claim: true,
+        project_chats: vec!["chat-alpha-1"],
+        ..World::default()
+    });
+    let reply = tools(world.clone(), Some(BETA_TOKEN)).call("create_chat", json!({
+        "idempotencyKey": "reprompt-auto-worker", "workItemId": "item-leaf",
+        "prompt": "Resume the work", "autoApprove": true,
+    })).await.unwrap();
+    assert_eq!(reply["chatId"], "chat-alpha-1");
+    assert_eq!(reply["reusedExisting"], true);
+    assert!(world.agent_calls(agent_tool_names::LAUNCH_CHILD_CHAT).is_empty());
+    assert!(world.created.lock().unwrap().is_empty());
+    let writes = world.writes_of(methods::QUEUE_COMMAND);
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0]["command"]["request"]["sandbox"], "workspace-write");
+    assert_eq!(writes[0]["command"]["request"]["autoApprove"], true);
 }
 
 #[tokio::test]

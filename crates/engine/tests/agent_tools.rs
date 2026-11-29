@@ -2231,9 +2231,42 @@ async fn launching_for_an_item_with_a_stopped_worker_continues_it_as_a_hand_off(
     assert!(!rig.core.workspace.chat("cont-old").unwrap().unwrap().archived);
     assert!(rig.core.workspace.handed_off_to("cont-old").is_none());
 
-    let reply = tool(&rig, &token, "chat_launch_child_for_item", unqualified(key)).await.unwrap();
     let workspace = &rig.core.workspace;
+    let original_parent_config = workspace.chat_config(CHAT).unwrap_or_else(|| {
+        serde_json::from_value(launch_args(key, &task, "workspace-write")["config"].clone()).unwrap()
+    });
+    let parent_config = mast_proto::ChatConfig {
+        sandbox: mast_proto::SandboxLevel::ReadOnly,
+        auto_approve: true,
+        ..original_parent_config.clone()
+    };
+    let worker_config = mast_proto::ChatConfig {
+        harness: mast_proto::HarnessId::Mock,
+        sandbox: mast_proto::SandboxLevel::WorkspaceWrite,
+        auto_approve: true,
+        ..original_parent_config.clone()
+    };
+    workspace.set_chat_config(CHAT, &parent_config).unwrap();
+    workspace.set_chat_config("cont-old", &worker_config).unwrap();
+    let inherited_auto = |key: &str| {
+        let mut args = unqualified(key);
+        args["config"]["sandbox"] = json!("read-only");
+        args["config"]["autoApprove"] = json!(true);
+        args["autoApproveRequested"] = json!(true);
+        args
+    };
+    let mut fresh = inherited_auto("cont-fresh");
+    fresh["separate"] = json!(true);
+    let error = tool(&rig, &token, "chat_launch_child_for_item", fresh).await.unwrap_err();
+    assert!(error.contains("omit autoApprove to reuse or continue"), "{error}");
+    let fresh_id = mast_proto::derive_id(&mast_proto::agent_tools::operation_id(CHAT, "cont-fresh"), mast_proto::roles::CHAT);
+    assert!(workspace.chat(&fresh_id).unwrap().is_none());
+
+    let reply = tool(&rig, &token, "chat_launch_child_for_item", inherited_auto(key)).await.unwrap();
     let successor = reply["chatId"].as_str().unwrap().to_owned();
+    let config = workspace.chat_config(&successor).unwrap();
+    assert_eq!(config.sandbox, mast_proto::SandboxLevel::WorkspaceWrite);
+    assert!(config.auto_approve);
     // Same assignment, same coordinator, predecessor archived once the successor started.
     assert_eq!(workspace.chat_assigned_work_item(&successor, SPACE).as_deref(), Some(task.as_str()));
     assert_eq!(workspace.chat(&successor).unwrap().unwrap().parent_chat_id.as_deref(), Some(CHAT));
@@ -2241,8 +2274,9 @@ async fn launching_for_an_item_with_a_stopped_worker_continues_it_as_a_hand_off(
     assert_eq!(workspace.handed_off_to("cont-old").as_deref(), Some(successor.as_str()));
     assert_eq!(workspace.chat(&successor).unwrap().unwrap().title.as_deref(), Some("Old worker (continued)"));
     // A retry with the same key returns the same successor, not a third chat.
-    let retry = tool(&rig, &token, "chat_launch_child_for_item", unqualified(key)).await.unwrap();
+    let retry = tool(&rig, &token, "chat_launch_child_for_item", inherited_auto(key)).await.unwrap();
     assert_eq!(retry["chatId"], successor);
+    workspace.set_chat_config(CHAT, &original_parent_config).unwrap();
     // A caller that names a model chose a new worker: nothing is continued.
     let named = tool(&rig, &token, "chat_launch_child_for_item", launch_args("cont-named", &task, "workspace-write")).await.unwrap();
     assert_ne!(named["chatId"], json!(successor));

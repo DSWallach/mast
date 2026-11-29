@@ -3980,6 +3980,14 @@ impl AgentToolsService {
         params: &AgentToolCallParams,
     ) -> Result<mast_doc::registry::final_handback::FinalHandbackIntent, AgentToolError> {
         let context = self.call_context(params)?;
+        if let Some(item) = context.current_item_id()
+            && lock(&self.review_dispatch).as_ref()
+                .is_some_and(|dispatch| dispatch.is_reviewer_for(&item, &context.grant.chat_id))
+        {
+            return Err(WorkOutlineError::unauthorized(
+                "A dispatched reviewer cannot hand back the item it reviews. Report your findings without finalHandback.",
+            ).into());
+        }
         let operation_id = context.operation_id(&params.arguments)?;
         let args: FinalHandbackArgs = parse_args(&params.arguments)?;
         let report = args.report.trim();

@@ -5779,6 +5779,35 @@ async fn dispatched_reviewer_cannot_complete_or_reopen_the_reviewed_item() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn dispatched_reviewer_cannot_hand_back_the_reviewed_item() {
+    use mast_proto::agent_tools::{TOOL_CALL_METHOD, operation_id, tools};
+
+    let rig = rig().await;
+    let (_, item, worker) = manager_with_worker(&rig, "review-handback").await;
+    report_completion(&rig, &worker, "abcdef2").await;
+    let operation = mast_proto::dispatch_operation_id(mast_proto::DispatchKind::Review, &item, "abcdef2");
+    let reviewer = derive_id(&operation, roles::CHAT);
+    let tokens = rig.core.sessions.agent_tokens();
+    let lease = tokens.mint(&reviewer, "review-handback", SPACE, &rig.core.device_id);
+    let call = |tool, arguments| rig.client.call(TOOL_CALL_METHOD, json!({
+        "token": lease.token(), "tool": tool, "arguments": arguments,
+    }));
+    let current = call(tools::READ_CURRENT, json!({})).await.unwrap();
+    assert_eq!(current["workItem"]["id"], item);
+    let generation = current["assignmentGeneration"].as_str().unwrap();
+    let key = "reviewer-handback";
+    let error = call(tools::FINAL_HANDBACK, json!({
+        "expectedGeneration": generation, "idempotencyKey": key, "report": "Review findings",
+    })).await.unwrap_err();
+    assert!(error.to_string().contains("A dispatched reviewer cannot hand back"), "{error}");
+    assert!(rig.core.workspace.registry_row(
+        mast_doc::registry::final_handback::KIND_FINAL_HANDBACKS, &operation_id(&reviewer, key),
+    ).is_none());
+    assert!(!rig.core.workspace.chat(&reviewer).unwrap().unwrap().archived);
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_review_whose_launch_failed_resumes_as_the_same_chat() {
     use mast_engine::review_dispatch::ReviewDispatcher;
     use mast_proto::DispatchState;

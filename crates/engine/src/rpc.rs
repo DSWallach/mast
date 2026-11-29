@@ -193,10 +193,21 @@ impl EngineRpc {
         if launch.standing_role == Some(mast_proto::StandingRoleKind::Lead) {
             self.refresh_peer_leads_for_local().await;
         }
-        let Some(source) = continues else {
-            return self.launch.create_chat_for_work_item(&launch).await;
-        };
-        let Some(source_chat) = self.workspace.chat(&source).ok().flatten() else {
+        let source = continues.and_then(|id| {
+            self.workspace.chat(&id).ok().flatten().map(|chat| (id, chat))
+        });
+        let Some((source, source_chat)) = source else {
+            if launch.standing_role.is_none()
+                && requested_auto == Some(true)
+                && requested_sandbox.is_none()
+                && launch.config.as_ref().is_some_and(|config| config.sandbox == mast_proto::SandboxLevel::ReadOnly)
+            {
+                return Err(mast_proto::work_outline::WorkOutlineError::new(
+                    mast_proto::work_outline::WorkOutlineErrorCode::Invalid,
+                    "autoApprove refused: the child would inherit this chat's read-only sandbox. \
+                     Request sandbox read-only explicitly for a read-only child, or omit autoApprove to reuse or continue the item's existing worker",
+                ));
+            }
             return self.launch.create_chat_for_work_item(&launch).await;
         };
         let source_config = source_chat.config.as_ref();

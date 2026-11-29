@@ -1026,10 +1026,17 @@ impl Tools {
         if lead_requested && requested_sandbox.is_some_and(|level| level != SandboxLevel::ReadOnly) {
             anyhow::bail!("sandbox refused: a Lead always runs read-only; request read-only or omit sandbox");
         }
-        if auto_approve && requested_sandbox.is_none() && sandbox == SandboxLevel::ReadOnly && !lead_requested {
+        let may_reuse = !args.new_chat && !lead_requested
+            && args.work_item_id.as_deref().is_some_and(|item| !item.trim().is_empty());
+        // An item worker can reuse a live chat or continue a stopped one with
+        // its stored configuration. The engine checks the sandbox on a fresh
+        // item launch if neither path applies.
+        if !may_reuse && auto_approve && requested_sandbox.is_none()
+            && sandbox == SandboxLevel::ReadOnly && !lead_requested
+        {
             anyhow::bail!(
                 "autoApprove refused: the child would inherit this chat's read-only sandbox. \
-                 Request sandbox read-only explicitly for a read-only child, or have a writable Auto chat start the worker"
+                 Request sandbox read-only explicitly for a read-only child, or omit autoApprove to reuse or continue the item's existing worker"
             );
         }
         // Preflight a pinned harness before claiming the operation or creating
@@ -1037,6 +1044,7 @@ impl Tools {
         // the final harness, which a role default or quota failover can change.
         let launch_sandbox = if lead_requested { SandboxLevel::ReadOnly } else { sandbox };
         if launch_sandbox == SandboxLevel::ReadOnly
+            && !may_reuse
             && args.harness.is_some()
             && !mast_harness::capabilities(harness).read_only
         {
