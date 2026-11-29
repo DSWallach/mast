@@ -608,7 +608,7 @@ impl QuotaBroker {
     pub fn decide(&self, policy: ProviderQuotaPolicy, pinned: Provider) -> Decision {
         let now = self.clock.now();
         let mut state = self.lock_state();
-        self.decide_locked(&mut state, policy, pinned, 0.0, now)
+        self.decide_locked(&mut state, policy, pinned, 0.0, now, |_| true)
     }
 
     /// Decide and, on dispatch, reserve `cost` under one lock, so a burst of
@@ -622,9 +622,19 @@ impl QuotaBroker {
         pinned: Provider,
         cost: f32,
     ) -> (Decision, Option<u64>) {
+        self.dispatch_where(policy, pinned, cost, |_| true)
+    }
+
+    pub(crate) fn dispatch_where(
+        &self,
+        policy: ProviderQuotaPolicy,
+        pinned: Provider,
+        cost: f32,
+        allowed: impl Fn(Provider) -> bool,
+    ) -> (Decision, Option<u64>) {
         let now = self.clock.now();
         let mut state = self.lock_state();
-        let decision = self.decide_locked(&mut state, policy, pinned, cost, now);
+        let decision = self.decide_locked(&mut state, policy, pinned, cost, now, allowed);
         let id = match decision {
             Decision::Dispatch(provider) => {
                 Some(Self::reserve_locked(&mut state, provider, cost, now))
@@ -641,10 +651,11 @@ impl QuotaBroker {
         pinned: Provider,
         cost: f32,
         now: DateTime<Utc>,
+        allowed: impl Fn(Provider) -> bool,
     ) -> Decision {
         match policy {
             ProviderQuotaPolicy::PinnedFreeze => match self.dispatchable(state, pinned, now) {
-                Some(fraction) if fits(fraction, cost, self.config().pinned_cap_for(pinned)) => {
+                Some(fraction) if allowed(pinned) && fits(fraction, cost, self.config().pinned_cap_for(pinned)) => {
                     Decision::Dispatch(pinned)
                 }
                 _ => Decision::Freeze {
@@ -652,14 +663,17 @@ impl QuotaBroker {
                     fraction: state.effective(pinned),
                 },
             },
-            ProviderQuotaPolicy::BalancedFailover => self.decide_balanced(state, cost, now),
+            ProviderQuotaPolicy::BalancedFailover => self.decide_balanced(state, cost, now, allowed),
         }
     }
 
-    fn decide_balanced(&self, state: &mut State, cost: f32, now: DateTime<Utc>) -> Decision {
+    fn decide_balanced(
+        &self, state: &mut State, cost: f32, now: DateTime<Utc>, allowed: impl Fn(Provider) -> bool,
+    ) -> Decision {
         let cfg = self.config();
         let mut headroom: Vec<(Provider, f32)> = Provider::ALL
             .into_iter()
+            .filter(|p| allowed(*p))
             .filter_map(|p| self.dispatchable(state, p, now).map(|f| (p, f)))
             .filter(|(p, f)| fits(*f, cost, cfg.hard_cap_for(*p)))
             .map(|(p, f)| (p, cfg.hard_cap_for(p) - f))
@@ -667,6 +681,7 @@ impl QuotaBroker {
         if headroom.is_empty() {
             let resume_at = Provider::ALL
                 .into_iter()
+                .filter(|p| allowed(*p))
                 .filter_map(|p| self.room_again_at(state, p, cost, now))
                 .min();
             return Decision::PauseAll { resume_at };

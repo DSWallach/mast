@@ -2328,6 +2328,27 @@ async fn agent_create_chat_in_a_project_starts_the_worker_under_its_destination(
 }
 
 #[tokio::test]
+async fn create_chat_passes_read_only_preflight_to_worker_destination() {
+    let world = Arc::new(World {
+        beta_sandbox: Some("read-only"),
+        destination: Some("item-tickets"),
+        ..World::default()
+    });
+    tools(world.clone(), Some(BETA_TOKEN))
+        .call("create_chat", json!({ "idempotencyKey": "read-only-worker", "prompt": "go" }))
+        .await
+        .unwrap();
+    let creates = world.agent_calls(agent_tool_names::CREATE_CHILD);
+    assert_eq!(creates.len(), 1);
+    let launch = world.agent_calls(agent_tool_names::LAUNCH_CHILD_CHAT);
+    assert_eq!(creates[0]["arguments"]["readOnlyWorker"], json!({
+        "harness": launch[0]["arguments"]["config"]["harness"],
+        "useManagerDefault": true,
+    }));
+    assert_eq!(launch[0]["arguments"]["config"]["sandbox"], "read-only");
+}
+
+#[tokio::test]
 async fn create_chat_standing_role_lead_reaches_the_launch_and_needs_an_item() {
     let world = Arc::new(World::default());
     let tools = tools(world.clone(), Some(BETA_TOKEN));

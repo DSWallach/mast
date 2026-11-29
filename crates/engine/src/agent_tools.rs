@@ -598,6 +598,16 @@ struct CreateChildArgs {
     placement: Option<WorkOutlinePlacement>,
     #[serde(default)]
     linear_issue: Option<String>,
+    // A launch preflight, not part of the work item's contents or identity.
+    #[serde(skip_serializing)]
+    read_only_worker: Option<ReadOnlyWorkerPreflight>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReadOnlyWorkerPreflight {
+    harness: mast_proto::HarnessId,
+    use_manager_default: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -853,12 +863,7 @@ fn manager_worker_config(
     harness_omitted: bool,
     model_omitted: bool,
 ) -> Option<mast_proto::ChatConfig> {
-    let default = role
-        .worker_model
-        .clone()
-        .unwrap_or_else(mast_proto::default_manager_worker_model);
-    let default_harness: Option<mast_proto::HarnessId> =
-        serde_json::from_value(Value::String(default.harness.clone())).ok();
+    let (default, default_harness) = manager_worker_model(role);
     match config {
         Some(mut config) => {
             let model_empty = config.model.as_deref().is_none_or(|m| m.trim().is_empty());
@@ -882,6 +887,14 @@ fn manager_worker_config(
             approval_rules: caller.is_some_and(|c| c.approval_rules),
         }),
     }
+}
+
+fn manager_worker_model(
+    role: &mast_proto::StandingRole,
+) -> (mast_proto::StandingRoleModel, Option<mast_proto::HarnessId>) {
+    let model = role.worker_model.clone().unwrap_or_else(mast_proto::default_manager_worker_model);
+    let harness = serde_json::from_value(Value::String(model.harness.clone())).ok();
+    (model, harness)
 }
 
 fn check_child_auto_approve(
@@ -2376,6 +2389,22 @@ impl AgentToolsService {
     ) -> Result<Value, AgentToolError> {
         let args: CreateChildArgs = parse_args(arguments)?;
         let operation_id = context.operation_id(arguments)?;
+        if let Some(worker) = &args.read_only_worker {
+            let mut harness = worker.harness;
+            if worker.use_manager_default
+                && let Some(role) = self.workspace.standing_role_of_chat(&context.grant.chat_id)
+                    .filter(|role| role.role == mast_proto::StandingRoleKind::Manager)
+                && let (_, Some(default)) = manager_worker_model(&role)
+            {
+                harness = default;
+            }
+            if !mast_harness::capabilities(harness).read_only {
+                return Err(WorkOutlineError::new(
+                    mast_proto::work_outline::WorkOutlineErrorCode::Capability,
+                    format!("{harness:?} cannot enforce the read-only sandbox; choose Claude Code or Codex"),
+                ).into());
+            }
+        }
         let reference = args
             .linear_issue
             .as_deref()

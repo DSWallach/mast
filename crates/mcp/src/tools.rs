@@ -1248,6 +1248,11 @@ impl Tools {
                         json!({
                             "title": title,
                             "parentWorkItemId": destination,
+                            "readOnlyWorker": (launch_sandbox == SandboxLevel::ReadOnly).then(|| json!({
+                                "harness": harness,
+                                "useManagerDefault": args.harness.is_none()
+                                    && args.model.as_deref().is_none_or(|model| model.trim().is_empty()),
+                            })),
                             "idempotencyKey": format!(
                                 "wd-{}",
                                 mast_proto::derive_id(key, "mcp-create-chat-item")

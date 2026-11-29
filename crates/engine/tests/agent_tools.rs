@@ -9251,6 +9251,34 @@ async fn a_manager_that_is_also_the_personal_assistant_cannot_turn_off_its_own_r
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn read_only_worker_destination_checks_manager_default_before_creating_item() {
+    let (rig, p) = manager_rig().await;
+    let (_lease, token) = mint_token(&rig, CHAT);
+    let set = |harness: &str, op: &str| rig.client.call(methods::WORK_OUTLINE_MUTATE, json!({
+        "op": "setManagerWorkerModel", "workItemId": p.project,
+        "workerModel": { "harness": harness, "model": "model-a" }, "operationId": op,
+    }));
+    let create = json!({
+        "idempotencyKey": "read-only-worker", "title": "Read-only worker",
+        "parentWorkItemId": p.tickets,
+        "readOnlyWorker": { "harness": "mock", "useManagerDefault": true },
+    });
+    set("antigravity", "wm-unsupported").await.unwrap();
+    let before = snapshot(&rig).items.len();
+    let refused = tool(&rig, &token, "work_outline_create_child", create.clone())
+        .await.unwrap_err();
+    assert!(refused.contains("Antigravity cannot enforce the read-only sandbox"), "{refused}");
+    assert_eq!(snapshot(&rig).items.len(), before);
+
+    set("mock", "wm-supported").await.unwrap();
+    let created = tool(&rig, &token, "work_outline_create_child", create)
+        .await.unwrap();
+    let after = snapshot(&rig);
+    assert!(after.item(created["workItemId"].as_str().unwrap()).is_some());
+    assert_eq!(after.items.len(), before + 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_projects_worker_model_applies_to_the_managers_next_worker_and_survives_a_hand_off() {
     let (rig, p) = manager_rig().await;
     let (_lease, token) = mint_token(&rig, CHAT);

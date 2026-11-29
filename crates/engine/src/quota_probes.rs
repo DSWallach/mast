@@ -423,6 +423,7 @@ impl QuotaService {
         usage: Option<TokenUsage>,
         store_root: PathBuf,
         pinned: HarnessId,
+        read_only: bool,
     ) -> (LaunchQuota, Option<LaunchReservation>) {
         let Some(pinned) = provider_of(pinned) else {
             return (LaunchQuota::Proceed, None);
@@ -440,7 +441,7 @@ impl QuotaService {
             return (LaunchQuota::Proceed, None);
         }
         let policy = quota_settings::load(&store_root).policy;
-        let (quota, id) = launch_decision_reserved(&broker, policy, pinned);
+        let (quota, id) = launch_decision_reserved(&broker, policy, pinned, read_only);
         let reservation = id.map(|id| LaunchReservation::new(move || broker.release(id)));
         (quota, reservation)
     }
@@ -456,13 +457,14 @@ struct LaunchGate {
 
 #[async_trait::async_trait]
 impl crate::work_outline_launch::LaunchQuotaGate for LaunchGate {
-    async fn admit(&self, harness: HarnessId) -> (LaunchQuota, Option<LaunchReservation>) {
+    async fn admit(&self, harness: HarnessId, read_only: bool) -> (LaunchQuota, Option<LaunchReservation>) {
         self.service
             .admit_launch(
                 &self.accounts,
                 self.sessions.token_usage(),
                 self.store_root.clone(),
                 harness,
+                read_only,
             )
             .await
     }
@@ -545,7 +547,7 @@ fn launch_decision(
     policy: mast_proto::ProviderQuotaPolicy,
     pinned: Provider,
 ) -> LaunchQuota {
-    launch_decision_reserved(broker, policy, pinned).0
+    launch_decision_reserved(broker, policy, pinned, false).0
 }
 
 /// [`LaunchQuota`] with the id of the reservation the decision took, if any.
@@ -553,6 +555,7 @@ fn launch_decision_reserved(
     broker: &QuotaBroker,
     policy: mast_proto::ProviderQuotaPolicy,
     pinned: Provider,
+    read_only: bool,
 ) -> (LaunchQuota, Option<u64>) {
     // Unknown usage (no reading, no estimate, or not signed in) is not over a
     // cap: launch rather than block every worker for a provider with no
@@ -562,7 +565,13 @@ fn launch_decision_reserved(
         return (LaunchQuota::Proceed, Some(id));
     }
     let cfg = broker.config();
-    let (decision, reservation) = broker.dispatch(policy, pinned, LAUNCH_COST);
+    let (decision, reservation) = if read_only {
+        broker.dispatch_where(policy, pinned, LAUNCH_COST, |provider| {
+            mast_harness::capabilities(harness(provider)).read_only
+        })
+    } else {
+        broker.dispatch(policy, pinned, LAUNCH_COST)
+    };
     let quota = match decision {
         Decision::Dispatch(provider) if provider == pinned => LaunchQuota::Proceed,
         Decision::Dispatch(provider) => LaunchQuota::Reroute(harness(provider)),
@@ -925,6 +934,20 @@ mod tests {
             launch_decision(&none, ProviderQuotaPolicy::BalancedFailover, Provider::Codex),
             LaunchQuota::Refuse(_)
         ));
+    }
+
+    #[test]
+    fn read_only_quota_failover_skips_unsupported_harnesses() {
+        let usage = [Some(0.1), Some(0.9), Some(0.5)];
+        let policy = ProviderQuotaPolicy::BalancedFailover;
+        assert_eq!(
+            launch_decision(&polled(usage), policy, Provider::ClaudeCode),
+            LaunchQuota::Reroute(HarnessId::Antigravity),
+        );
+        assert_eq!(
+            launch_decision_reserved(&polled(usage), policy, Provider::ClaudeCode, true).0,
+            LaunchQuota::Reroute(HarnessId::Codex),
+        );
     }
 
     #[test]

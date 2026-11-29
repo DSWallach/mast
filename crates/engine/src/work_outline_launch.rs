@@ -508,6 +508,7 @@ pub(crate) trait LaunchQuotaGate: Send + Sync {
     async fn admit(
         &self,
         harness: mast_proto::HarnessId,
+        read_only: bool,
     ) -> (crate::quota_probes::LaunchQuota, Option<crate::quota_probes::LaunchReservation>);
 }
 
@@ -586,7 +587,7 @@ impl WorkItemLaunchService {
         if p.parent_chat_id.is_none() || p.standing_role.is_some() {
             return Ok(None);
         }
-        let (quota, reservation) = gate.admit(config.harness).await;
+        let (quota, reservation) = gate.admit(config.harness, config.sandbox == SandboxLevel::ReadOnly).await;
         ticket.reservation = reservation;
         match quota {
             crate::quota_probes::LaunchQuota::Proceed => Ok(None),
@@ -3566,7 +3567,7 @@ mod launch_quota_tests {
 
     #[async_trait]
     impl LaunchQuotaGate for FakeGate {
-        async fn admit(&self, _: HarnessId) -> (LaunchQuota, Option<LaunchReservation>) {
+        async fn admit(&self, _: HarnessId, _: bool) -> (LaunchQuota, Option<LaunchReservation>) {
             self.admissions.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let (quota, id) = self.script.lock().unwrap().pop_front().expect("one scripted answer per admission");
             let released = self.released.clone();
