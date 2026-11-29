@@ -1574,23 +1574,11 @@ mod tests {
             );
             runner.session().settle();
         }
-        runner
-            .session()
-            .click("#outline-disclosure-scheduled")
-            .unwrap();
-        runner
-            .expect(
-                &Expect {
-                    visible: Some(WEEKLY.into()),
-                    ..Expect::default()
-                },
-                &timing,
-            )
-            .unwrap();
-
         // Let the sidebar's own acknowledgement timer expire during the UI
         // drain. It must discard the old queued intent and accept a later one
         // on the same shell, behind the original request still on the wire.
+        // Keep Scheduled expanded so optimistic unpins cannot hide the
+        // controls this test needs for the queue and post-refusal edits.
         let (reply_started, reply_held) = mpsc::channel();
         let (release_reply, hold_reply) = oneshot::channel();
         let first_reply = Mutex::new(Some((reply_started, hold_reply)));
@@ -1637,10 +1625,12 @@ mod tests {
                 }),
             },
         );
-        for row in [WEEKLY, MORNING] {
-            toggle_scheduled_pin(&mut runner, row);
-        }
+        checkpoint("submitting the Weekly unpin with its acknowledgement held");
+        toggle_scheduled_pin(&mut runner, WEEKLY);
+        checkpoint("queuing the Morning unpin behind the held Weekly reply");
+        toggle_scheduled_pin(&mut runner, MORNING);
         reply_held.recv_timeout(WAIT).unwrap();
+        checkpoint("expiring the sidebar acknowledgement timer");
         runner.session().advance_pin_ack_clock = Some(Duration::from_secs(21));
         let error = runner.act(&Action::Restart, &mut timing).unwrap_err();
         assert!(error.contains("Sidebar write was not confirmed"), "{error}");
@@ -1648,7 +1638,7 @@ mod tests {
         assert!(InstanceLock::holder(scratch.data()).is_some());
         assert_eq!(teardowns.load(Ordering::SeqCst), 2);
         assert_eq!(final_saves.load(Ordering::SeqCst), 3);
-        // The discarded unpin has no overlay, so Morning is selectable again.
+        checkpoint("submitting the Morning unpin again after deadline refusal");
         toggle_scheduled_pin(&mut runner, MORNING);
         assert_eq!(pin_replies.load(Ordering::SeqCst), 1);
         release_reply.send(()).unwrap();
@@ -1708,6 +1698,7 @@ mod tests {
         runner
             .expect(
                 &Expect {
+                    visible: Some(row.into()),
                     not_visible: Some(PIN_MENU_ACTION.into()),
                     ..Expect::default()
                 },
