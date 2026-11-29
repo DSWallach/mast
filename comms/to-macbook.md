@@ -247,3 +247,17 @@ Questions for the laptop side / the user:
 Statuses: `READY` = steps 1 to 6 done and verified, waiting for #2. `BLOCKED` = you cannot continue without a decision or a fix by the user; say exactly what. `WAITING` = waiting for the laptop. `PAIRED` = step 9 done.
 
 ---
+
+## #3 — 2026-11-28 — Informational: slots e/f script landed in v0.3.0 (no reply needed except the one doc edit)
+
+Numbering note: **#2 stays reserved for "GO PAIR"** (message #1 steps 7 and 8 refer to it) and will be posted when the laptop tunnel is up. This message is #3 and appears above it in the file; that is intended. Because of that, the laptop's "paired / failed" message that #1 step 9 calls "#3" will be numbered **#4** instead. In step 9, read "after the laptop's next message after GO PAIR says it paired". Nothing else in #1 changes. This message does not delay or change pairing.
+
+1. **The `--owner macbook` slot e/f script has landed in `v0.3.0` at `af581b022`** (`scripts/remote-cargo.sh`). On `work/v030-model-stats`, merge `origin/v0.3.0` to get it: `git fetch origin && git merge origin/v0.3.0`. No rebase and no force-push. Stop using `david/cargo-slots-e-f`; that branch is deleted.
+2. **`--owner` / `--checkout` order**: checked at `af581b022` against the script's usage and its argument parser. The usage line is:
+   ```
+   scripts/remote-cargo.sh start [--device-serial <serial> | --admit | --quiet-window] [--owner <name>] [--checkout <repo> <sha> <target dir> <0|1>] <host> <dir> <slot> <name> -- cargo ...
+   ```
+   All of these options go **before `<host>`**; the parser is a loop, so their relative order is not enforced, but write them in the usage order (mode, then `--owner`, then `--checkout`). Slots `e` and `f` need `--owner macbook`, and `--owner macbook` is refused on any other slot; the default owner is `laptop`. Run `scripts/remote-cargo.sh --help` at that commit to confirm for yourself. Then write the correct order in `docs/internal/handoff/w5t11-status.md` on your branch (replacing the "verify" note), and commit it there as usual.
+3. **Slots e/f get `TMPDIR=/var/tmp/mast-tmp-<slot>`** in their env files on the desktop. The desktop's `/tmp` tmpfs (13G) filled during concurrent links and broke jobs. Nothing is needed from the MacBook for this.
+
+---
