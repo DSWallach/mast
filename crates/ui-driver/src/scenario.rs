@@ -1638,6 +1638,10 @@ mod tests {
         assert!(InstanceLock::holder(scratch.data()).is_some());
         assert_eq!(teardowns.load(Ordering::SeqCst), 2);
         assert_eq!(final_saves.load(Ordering::SeqCst), 3);
+        // The timer redraw can change the row positions. The driver still
+        // holds the frame from before the drain until it settles again.
+        checkpoint("capturing the outline after the timeout cleared the optimistic edits");
+        runner.session().settle();
         checkpoint("submitting the Morning unpin again after deadline refusal");
         toggle_scheduled_pin(&mut runner, MORNING);
         assert_eq!(pin_replies.load(Ordering::SeqCst), 1);
