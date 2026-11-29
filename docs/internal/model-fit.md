@@ -110,7 +110,9 @@ infrastructure failure, which changes nothing.
   unrecognized values count as other.
 - `run_observations`: separate completion, interruption and verified gate
   observations. Completion reports deduplicate by tested SHA. A later distinct
-  SHA becomes the current completion for that run.
+  SHA becomes the current completion for that run. Hand-offs deduplicate by
+  source and successor chat. They keep the original completion operation ID
+  when recorded and leave usage on the source run.
 - `run_usage_snapshots`: final totals for attempts captured during an active turn.
 - `model_fit_runs`: joins those records and resolves predecessor links even
   if the successor reported first. Timing and token totals cover the window
@@ -122,7 +124,8 @@ infrastructure failure, which changes nothing.
 
 Schema v2 adds run storage. Schema v3 adds terminal attempts and `build` and
 `build_revision` provenance. Schema v4 adds terminal metering evidence.
-Upgrades preserve existing outcomes, receipts and floors. Older rows have
+Schema v5 gives hand-offs a separate observation keyed by successor and
+rebuilds the run view. Upgrades preserve existing outcomes, receipts and floors. Older rows have
 gaps in the new evidence. Missing provenance is `unknown`. Build revision
 identifies the Mast build that observed the event. The tested and landing
 SHAs identify commits in the project's repository.

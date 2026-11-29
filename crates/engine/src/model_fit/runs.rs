@@ -68,6 +68,14 @@ pub(super) const SCHEMA: &str = "
     );
 ";
 
+pub(super) const HANDOFF_SCHEMA: &str = "
+    ALTER TABLE run_observations ADD COLUMN handoff_operation_id TEXT;
+    UPDATE run_observations
+       SET kind='handoff', observation_key=successor_chat_id
+     WHERE kind='interrupted' AND link_kind='handoff' AND successor_chat_id IS NOT NULL;
+    DROP VIEW IF EXISTS model_fit_runs;
+";
+
 pub(super) const RUNS_VIEW: &str = "
     CREATE VIEW model_fit_runs AS
         SELECT run.record_id,run.kind,run.work_item_id,run.chat_id,run.parent_chat_id,
@@ -89,7 +97,8 @@ pub(super) const RUNS_VIEW: &str = "
              ORDER BY report.rowid DESC LIMIT 1) AS tested_sha,
             COALESCE(gate.outcome, interrupted.outcome) AS outcome,
             COALESCE(gate.attribution, interrupted.attribution) AS attribution,
-            interrupted.successor_chat_id, interrupted.link_kind,
+            COALESCE(handoff.successor_chat_id, interrupted.successor_chat_id) AS successor_chat_id,
+            COALESCE(handoff.link_kind, interrupted.link_kind) AS link_kind,
             (SELECT link.record_id FROM run_observations link
              WHERE link.successor_chat_id=run.chat_id ORDER BY link.at,link.record_id LIMIT 1)
              AS predecessor_record_id
@@ -101,7 +110,12 @@ pub(super) const RUNS_VIEW: &str = "
             ORDER BY newest.at DESC,newest.rowid DESC LIMIT 1
         )
         LEFT JOIN run_observations interrupted
-            ON interrupted.record_id=run.record_id AND interrupted.kind='interrupted';
+            ON interrupted.record_id=run.record_id AND interrupted.kind='interrupted'
+        LEFT JOIN run_observations handoff ON handoff.rowid=(
+            SELECT newest.rowid FROM run_observations newest
+            WHERE newest.record_id=run.record_id AND newest.kind='handoff'
+            ORDER BY newest.at DESC,newest.rowid DESC LIMIT 1
+        );
 ";
 
 /// Provider totals on this device. Optional counts preserve missing measurements.
@@ -165,10 +179,17 @@ impl AttemptEnd {
         }
     }
 
-    fn observation_key(&self) -> &str {
-        match self {
-            Self::VerifiedGate { attempt_id, .. } => attempt_id,
-            _ => self.tested_sha().unwrap_or_default(),
+    fn observation_identity<'a>(&'a self, link: Option<&'a RunLink>) -> (&'static str, &'a str) {
+        match (self, link) {
+            (
+                Self::Interrupted(_),
+                Some(RunLink {
+                    kind: RunLinkKind::Handoff,
+                    successor_chat_id,
+                }),
+            ) => ("handoff", successor_chat_id),
+            (Self::VerifiedGate { attempt_id, .. }, _) => (self.kind(), attempt_id),
+            _ => (self.kind(), self.tested_sha().unwrap_or_default()),
         }
     }
 
@@ -206,28 +227,40 @@ pub struct RunRecord {
     pub link: Option<RunLink>,
 }
 
+fn observation_exists(
+    db: &rusqlite::Connection,
+    record_id: &str,
+    kind: &str,
+    key: &str,
+) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM run_observations WHERE record_id=?1 AND kind=?2 AND observation_key=?3)",
+        params![record_id, kind, key],
+        |row| row.get(0),
+    )
+}
+
 impl ModelFitLedger {
     /// Append the attempt and its observation in the same transaction.
     /// Each kind of observation has its own replay identity.
     pub fn record_run(&self, run: &RunRecord) -> Result<bool, EngineError> {
-        self.record_run_with_build(run, &crate::merge_queue::terminal::BuildProvenance::current())
+        self.record_run_with_build(
+            run,
+            &crate::merge_queue::terminal::BuildProvenance::current(),
+            None,
+        )
     }
 
     fn record_run_with_build(
         &self,
         run: &RunRecord,
         build: &crate::merge_queue::terminal::BuildProvenance,
+        handoff_operation_id: Option<&str>,
     ) -> Result<bool, EngineError> {
         let class = class_key(&run.task_class)?;
         self.write(|tx| {
-            let kind = run.end.kind();
-            let observation_key = run.end.observation_key();
-            let already_recorded: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM run_observations WHERE record_id=?1 AND kind=?2 AND observation_key=?3)",
-                params![run.record_id, kind, observation_key],
-                |row| row.get(0),
-            )?;
-            if already_recorded {
+            let (kind, observation_key) = run.end.observation_identity(run.link.as_ref());
+            if observation_exists(tx, &run.record_id, kind, observation_key)? {
                 return Ok(false);
             }
             let usage = run.usage.unwrap_or_default();
@@ -282,13 +315,13 @@ impl ModelFitLedger {
                 )),
             };
             tx.execute(
-                "INSERT INTO run_observations(record_id,kind,observation_key,at,tested_sha,outcome,attribution,successor_chat_id,link_kind)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                "INSERT INTO run_observations(record_id,kind,observation_key,at,tested_sha,outcome,attribution,successor_chat_id,link_kind,handoff_operation_id)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
                 params![
                     run.record_id, kind, observation_key, run.at_end, run.end.tested_sha(),
                     result.map(TaskResult::as_str), attribution.map(|value| value.as_str()),
                     run.link.as_ref().map(|link| link.successor_chat_id.as_str()),
-                    run.link.as_ref().map(|link| link.kind.as_str()),
+                    run.link.as_ref().map(|link| link.kind.as_str()), handoff_operation_id,
                 ],
             )?;
             Ok(true)
@@ -370,6 +403,33 @@ pub(super) fn capture_task_run_with_build(
     link: Option<RunLink>,
     terminal: Option<(&str, &crate::merge_queue::terminal::BuildProvenance)>,
 ) -> Result<bool, EngineError> {
+    let record_id = attempt_id(chat_id);
+    let (kind, key) = end.observation_identity(link.as_ref());
+    let handoff_operation_id = if kind == "handoff" {
+        if ledger.read(|db| observation_exists(db, &record_id, kind, key))? {
+            return Ok(false);
+        }
+        // The completion carries the original operation even when a retry
+        // supplies a different one. A launch without that evidence has a gap.
+        workspace
+            .registry_row(mast_doc::KIND_CHATS, key)
+            .filter(|row| {
+                workspace.hand_off_recorded(chat_id, key)
+                    && row
+                        .fields
+                        .get("userHandOffCompleted")
+                        .and_then(|v| v.as_bool())
+                        == Some(true)
+            })
+            .and_then(|row| {
+                row.fields
+                    .get("userHandOffOperationId")?
+                    .as_str()
+                    .map(str::to_owned)
+            })
+    } else {
+        None
+    };
     let Some(chat) = workspace.chat(chat_id)? else {
         return Ok(false);
     };
@@ -406,7 +466,7 @@ pub(super) fn capture_task_run_with_build(
         .and_then(|level| serde_json::to_value(level).ok())
         .and_then(|level| level.as_str().map(str::to_owned));
     let run = RunRecord {
-        record_id: attempt_id(chat_id),
+        record_id,
         work_item_id,
         chat_id: chat_id.to_owned(),
         parent_chat_id: chat.parent_chat_id,
@@ -432,10 +492,10 @@ pub(super) fn capture_task_run_with_build(
         experiment_pinned: spec.experiment_pinned,
         link,
     };
-    if let Some((_, build)) = terminal {
-        ledger.record_run_with_build(&run, build)?;
-    } else {
-        ledger.record_run(&run)?;
-    }
+    let build = terminal.map_or_else(
+        crate::merge_queue::terminal::BuildProvenance::current,
+        |(_, build)| build.clone(),
+    );
+    ledger.record_run_with_build(&run, &build, handoff_operation_id.as_deref())?;
     Ok(usage.is_none())
 }

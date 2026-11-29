@@ -2814,6 +2814,21 @@ async fn model_fit_distinguishes_stale_refs_withdrawal_and_recovered_landing() {
             assert!(terminal.metering.landing_receipt.is_none(), "{case}");
             assert!(terminal.scored_outcome_id.is_none(), "{case}");
         }
+        if case == "missing_ref" {
+            assert_eq!(
+                terminal.metering.infrastructure_failure,
+                Some(InfraKind::Git)
+            );
+        }
+        if case == "stale" {
+            assert!(
+                terminal
+                    .metering
+                    .target_requeues
+                    .is_some_and(|count| count > 0)
+            );
+            assert_eq!(terminal.accepted, Some(true));
+        }
         if case == "old_candidate" {
             assert!(terminal.metering.acceptance_receipt.is_none());
         } else {

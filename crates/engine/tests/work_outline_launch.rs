@@ -3314,6 +3314,144 @@ async fn manager_first_start_hands_off_to_one_successor_without_archiving() {
     rig.core.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn model_fit_records_one_handoff_for_same_successor_across_replay_and_restart() {
+    let rig = rig().await;
+    mark_project(&rig).await;
+    let source = launch(&rig, &manager_params(&rig, "metered-manager", "Manage"))
+        .await
+        .unwrap()
+        .chat_id;
+    settle(&rig, &source).await;
+
+    let org = std::env::var("MAST_ORG_ID").unwrap_or_else(|_| "dev-org".into());
+    let user = std::env::var("MAST_USER_ID").unwrap_or_else(|_| "dev-user".into());
+    let profile = mast_engine::EngineProfile::development(&rig.root.join("data"), &org, &user);
+    let store = profile.store_root();
+    let source_started = rig
+        .core
+        .workspace
+        .chat(&source)
+        .unwrap()
+        .unwrap()
+        .created_at
+        .timestamp_millis();
+    let usage = rusqlite::Connection::open(store.join("token-usage.sqlite3")).unwrap();
+    usage.busy_timeout(Duration::from_secs(2)).unwrap();
+    usage
+        .execute(
+            "INSERT INTO turns(id,chat,activity,configuration,at,status)
+         VALUES('metered-handoff-turn',?1,'main','{}',?2,'completed')",
+            rusqlite::params![source, source_started],
+        )
+        .unwrap();
+    usage
+        .execute(
+            "INSERT INTO measurements(turn_id,source,model,role,scope,input,output)
+         VALUES('metered-handoff-turn','synthetic','mock','main','turn',300,100)",
+            [],
+        )
+        .unwrap();
+    drop(usage);
+
+    let db = rusqlite::Connection::open(store.join("model-fit.sqlite3")).unwrap();
+    db.busy_timeout(Duration::from_secs(2)).unwrap();
+    let snapshots =
+        || serde_json::to_value(mast_engine::model_fit::read_model_stats(store).unwrap()).unwrap();
+    let params = |operation| {
+        json!({
+            "chatId": source, "summary": "Continue managing", "archive": false, "operationId": operation,
+        })
+    };
+    let initial_operation = "metered-handoff";
+    let replay_operation = "metered-handoff-retry";
+    let successor = derive_id(initial_operation, roles::CHAT);
+
+    rig.core
+        .test_inject_work_item_launch_fault(LaunchStep::RegistryPersisted);
+    let failed = rig
+        .client
+        .call(methods::HAND_OFF_ORCHESTRATOR, params(initial_operation))
+        .await;
+    assert!(
+        failed
+            .unwrap_err()
+            .to_string()
+            .contains("injected fault after RegistryPersisted")
+    );
+    assert!(snapshots()["runs"].as_array().unwrap().is_empty());
+
+    let reply = rig
+        .client
+        .call(methods::HAND_OFF_ORCHESTRATOR, params(replay_operation))
+        .await
+        .unwrap();
+    assert_eq!(reply["chatId"], successor);
+    settle(&rig, &successor).await;
+    let first = snapshots();
+    let [run] = first["runs"].as_array().unwrap().as_slice() else {
+        panic!("expected one run for the hand-off");
+    };
+    assert_eq!(run["chat_id"], source);
+    assert_eq!(run["successor_chat_id"], successor);
+    assert_eq!(run["link_kind"], "handoff");
+    assert_eq!(run["handoff_operation_id"], initial_operation);
+    assert!(run["input"].as_u64().unwrap_or_default() >= 300);
+    assert!(run["output"].as_u64().unwrap_or_default() >= 100);
+    assert!(run["estimated_cost_usd_micros"].is_null());
+    assert!(first["outcomes"].as_array().unwrap().is_empty());
+
+    for operation in [initial_operation, replay_operation] {
+        let replay = rig
+            .client
+            .call(methods::HAND_OFF_ORCHESTRATOR, params(operation))
+            .await
+            .unwrap();
+        assert_eq!(replay["chatId"], successor);
+    }
+    assert_eq!(snapshots(), first);
+
+    let Rig {
+        _tmp,
+        core,
+        mock,
+        client,
+        root,
+        ..
+    } = rig;
+    drop(client);
+    core.shutdown().await;
+    drop(core);
+    let registry = HarnessRegistry::new();
+    registry.register(Arc::new(mock));
+    let restarted = EngineCore::assemble(
+        &root.join("data"),
+        Arc::new(registry),
+        HarnessId::Mock,
+        None,
+    )
+    .unwrap();
+    let client = mast_rpc::memory_client(restarted.rpc_service());
+    for operation in [initial_operation, replay_operation] {
+        let replay = client
+            .call(methods::HAND_OFF_ORCHESTRATOR, params(operation))
+            .await
+            .unwrap();
+        assert_eq!(replay["chatId"], successor);
+    }
+    assert_eq!(snapshots(), first);
+    assert_eq!(
+        db.query_row(
+            "SELECT COUNT(*) FROM run_observations WHERE kind='handoff'",
+            [],
+            |row| row.get::<_, u32>(0),
+        )
+        .unwrap(),
+        1
+    );
+    restarted.shutdown().await;
+}
+
 // ---------------------------------------------------------------------------
 // Messages that reach a handed-off Manager after its hand-off
 // ---------------------------------------------------------------------------

@@ -130,6 +130,13 @@ pub fn read_model_stats(root: &Path) -> Result<ModelStats, EngineError> {
         ("'unknown'", "'unknown'")
     };
     let runs = if version >= 2 {
+        let handoff_operation = if version >= 5 {
+            "(SELECT handoff_operation_id FROM run_observations handoff
+              WHERE handoff.kind='handoff' AND handoff.record_id=r.record_id
+                AND handoff.observation_key=v.successor_chat_id)"
+        } else {
+            "NULL"
+        };
         json_rows(&tx, &format!(
             "SELECT json_object(
                 'record_id',r.record_id,'kind',r.kind,'work_item_id',r.work_item_id,'chat_id',r.chat_id,
@@ -146,7 +153,9 @@ pub fn read_model_stats(root: &Path) -> Result<ModelStats, EngineError> {
                 'task_role',CASE WHEN r.kind='review' THEN 'reviewer'
                                  ELSE COALESCE(json_extract(r.task_class,'$.role'),'unknown') END,
                 'context_window_tokens',r.context_window_tokens,'wall_ms',r.wall_ms,
-                'observed_at_ms',r.at_end,'price_rate_date','unknown')
+                'observed_at_ms',r.at_end,'price_rate_date','unknown',
+                'successor_chat_id',v.successor_chat_id,'link_kind',v.link_kind,
+                'handoff_operation_id',CASE WHEN v.link_kind='handoff' THEN COALESCE({handoff_operation},'unknown') END)
              FROM run_records r JOIN model_fit_runs v USING(record_id)
              ORDER BY r.at_end,r.record_id"
         ))?
