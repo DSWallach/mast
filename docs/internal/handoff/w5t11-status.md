@@ -4,9 +4,9 @@ Update this file in every push to `work/v030-model-stats`. See the
 [laptop handoff plan](w5t11-model-stats-macbook.md).
 
 - **Milestone:** (a) run-record schema and task capture stays open for production gate scoring. Milestones (b) through (d) stay queued.
-- **Last synced v0.3.0 SHA:** `e6469146528639eb900b01bfb26b0ebcf0323def`, the original release base. Observed release tip `bb1d1ad292655e008ba47a7d23c78c94062ee143` has no changed paths in common with the candidate since that base. The release integration remains with the Manager.
-- **Shared candidate and tested SHA:** `c0e96fe37abb37db74b2a3cbe5ebc0281a433607`.
-- **Builds:** Fedora desktop slot e completed verification. No W5-T11 jobs are running. Slot f and the MacBook were unused for builds. The script came separately from `origin/david/cargo-slots-e-f` at `94ca40a612afa7ce90c0b8a2f4a1dbae353f0744`.
+- **Last synced v0.3.0 SHA:** `af581b02227de8992f5eb30adf702043a5823c98`, merged by the Manager at `208aaa45aa5ae50d4dd9f7787acffc7144bf1122`.
+- **Tested code and review SHA:** `c0e96fe37abb37db74b2a3cbe5ebc0281a433607`. The test results below cover that candidate and the original baseline. The release merge received script help and syntax checks only.
+- **Builds:** Fedora desktop slot e completed verification. No W5-T11 jobs are running. Slot f and the MacBook were unused for builds.
 - **Proto and RPC changes:** None.
 - **Capture hooks:** Completion in `orchestrator_wakes.rs`, successors in `credit_fallback.rs`, `context_usage.rs`, `work_outline_launch.rs`, and `automatic_manager_handoff.rs`. The engine opens the ledger at assembly, and `token_usage/query.rs` supplies attempt totals.
 - **READY TO MERGE:** Pending production gate scoring.
@@ -28,15 +28,39 @@ an infrastructure result is excluded.
 
 The price table is still undecided. The ledger leaves estimated cost empty.
 
+## Desktop build command
+
+Use `scripts/remote-cargo.sh` from this branch. Homebrew Bash 5.3 printed the
+usage with `bash scripts/remote-cargo.sh --help` (exit 2) and passed
+`bash -n scripts/remote-cargo.sh`. Before starting, check the recorded jobs for
+both reserved slots and confirm that the desktop meets the build limits in the
+[laptop handoff plan](w5t11-model-stats-macbook.md#desktop-slots-e-and-f-macbook-only).
+
+Use `--admit` for normal concurrent admission and `--quiet-window` when a
+job requires an idle host. Start on `desktop` with `--owner macbook` and slot
+`e` or `f`. Run one heavy job across those slots at a time. Use `--checkout`
+to select an exact SHA under the slot lock, with paths relative to the remote
+home and `0` for one-off, non-incremental verification. Set `tested_sha` and a unique `job_name` before running:
+
+```sh
+bash scripts/remote-cargo.sh start --admit --owner macbook \
+  --checkout Work/mast "$tested_sha" Work/mast-target-e 0 \
+  desktop Work/mast-wt-build-e e "$job_name" -- \
+  cargo nextest run -p mast-engine --lib model_fit
+```
+
+For slot f, use `Work/mast-target-f`, `Work/mast-wt-build-f`, and `f`.
+
 ## Fedora verification
 
 All jobs used the exact branch revision named below. Logs are on the Fedora
-desktop under `/tmp/<job>.log`.
+desktop under `/tmp/<job>.log`. These earlier runs used the separately
+extracted script at `94ca40a612afa7ce90c0b8a2f4a1dbae353f0744`.
 
 | Revision | Job | Result |
 | --- | --- | --- |
 | `be3d72cc16bd3f372d2c785f8ff151058ad2efda` | `w5t11-a-baseline-be3d72cc` | `cargo nextest run -p mast-engine --lib model_fit`, 50 passed. |
-| `c0e96fe37abb37db74b2a3cbe5ebc0281a433607` | `w5t11-a-final-c0e96fe3` | `cargo nextest run -p mast-engine --lib --test engine -E 'test(model_fit) \\| test(an_account_switch_pins_the_successor_to_that_account_through_a_retry) \\| test(a_completed_lead_report_digests_as_done)'`, 57 passed. |
+| `c0e96fe37abb37db74b2a3cbe5ebc0281a433607` | `w5t11-a-final-c0e96fe3` | `cargo nextest run -p mast-engine --lib --test engine -E 'test(model_fit) \| test(an_account_switch_pins_the_successor_to_that_account_through_a_retry) \| test(a_completed_lead_report_digests_as_done)'`, 57 passed. |
 | Same | `w5t11-a-engine-c0e96fe3` | `cargo nextest run -p mast-engine --test engine`, 1,234 passed, 3 failed, 24 skipped. |
 | Same | `w5t11-a-rerun-c0e96fe3` | Three failures rerun serially, two passed and one hit `ENOSPC` again. |
 | Same | `w5t11-a-workspace-isolated-c0e96fe3` | The remaining test passed with `TMPDIR` set to a disposable directory on `/dev/shm`. The rerun preserved test-home isolation. |
