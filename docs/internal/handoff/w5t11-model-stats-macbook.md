@@ -274,36 +274,43 @@ The user's rules for the MacBook (2026-11-28):
 - `EngineRpc::handle` changes need `cargo nextest run --workspace` (heavy).
 - Never prune target directories without the user's approval.
 
-`--owner` support and slots e/f are being added on branch
-`david/cargo-slots-e-f` (not on origin yet when this was written: verify).
-Until that branch lands in v0.3.0, merge it into `work/v030-model-stats`
-(`git fetch origin && git merge origin/david/cargo-slots-e-f`), or run
-`scripts/remote-cargo.sh` from a checkout of that branch. Record which you did in
-the status file.
+Use the in-tree `scripts/remote-cargo.sh` from the synced work branch.
+On the MacBook, use compatible Bash such as Homebrew Bash. Run
+`bash scripts/remote-cargo.sh --help` to see the current options.
 
 How to run a job:
 
-1. Push your commit to the branch (the slot checkout comes from GitHub).
-2. Check the host: `ssh desktop 'uptime; free -g; df -h /home; cat /tmp/remote-cargo-slot-e.job /tmp/remote-cargo-slot-f.job'`.
-   Confirm load < 24, at least 12 GB available, and no other heavy job in e or f.
-3. Start, moving the slot worktree to the tested SHA under the slot lock:
-   `scripts/remote-cargo.sh start --admit --owner macbook --checkout Work/mast <sha> Work/mast-target-e 0 desktop ~/Work/mast-wt-build-e e w5t11-a-1 -- cargo nextest run -p mast-engine model_fit`
-   The base form is `scripts/remote-cargo.sh start --admit --owner macbook desktop ~/Work/mast-wt-build-<e|f> <e|f> <name> -- cargo …`.
-   With `--checkout`, `<repo>` and `<target dir>` are relative to `$HOME`, and the
-   last `0` turns incremental off. Where `--checkout` goes relative to `--owner`
-   follows the usage text at the top of the script on `david/cargo-slots-e-f`
-   (verify). Names are single-use.
-4. Wait with `scripts/remote-cargo.sh wait desktop w5t11-a-1 40` (through Mast
-   `run_command` if you are in a Mast chat). `scripts/remote-cargo.sh status
-   desktop <name>` reports one job. Record the result in the status file.
+1. Make the exact test commit available in `Work/mast` on the Fedora desktop.
+   The Manager handles publication to the shared branch.
+2. Check `ssh desktop 'uptime; free -g; df -h /home'` and inspect the e/f
+   `/tmp/remote-cargo-slot-<slot>.job` files. Check any recorded job with
+   `bash scripts/remote-cargo.sh status desktop <job>`. Confirm load < 24,
+   at least 12 GB available, and no other heavy job across the two slots.
+3. Use `--admit` for standard concurrent admission, or `--quiet-window` for
+   an exclusive job on an idle host. Start with `--owner macbook` on `desktop`.
+   Set `tested_sha` and a unique `job_name` before running this slot-e command.
+
+   ```sh
+   bash scripts/remote-cargo.sh start --admit --owner macbook \
+     --checkout Work/mast "$tested_sha" Work/mast-target-e 0 \
+     desktop Work/mast-wt-build-e e "$job_name" -- \
+     cargo nextest run -p mast-engine --lib model_fit
+   ```
+
+   With `--checkout`, the paths above are relative to the remote home, and
+   `0` disables incremental builds. For slot f, change the target, worktree,
+   and slot arguments together. Job names are single-use.
+4. Wait with `bash scripts/remote-cargo.sh wait desktop <job> 40` through
+   Mast `run_command` when available. Record the result and tested SHA in
+   the status file.
 
 Prefer narrow targets (`-p mast-engine`, a test filter).
 
 Reaching the desktop: it is the tailnet host `desktop` (plain sshd as `david`).
 See `docs/internal/desktop-build-host.md` and, for Mast peer pairing over an SSH
 tunnel, `docs/internal/peer-link.md`. The MacBook needs Tailscale up and an ssh
-key the desktop accepts (verify; it was set up for the laptop). If `ssh desktop
-true` fails, ask the user, and use the local build below meanwhile.
+key the desktop accepts. If `ssh desktop true` fails, follow the current Mast
+build-host rules. A MacBook build needs David’s go-ahead for that run.
 
 ### Local builds on the MacBook
 
@@ -337,9 +344,8 @@ build. Before a local build, check `df -h .` with the same disk thresholds.
 1. `git clone https://github.com/DSWallach/mast.git` (or `git fetch origin` in
    an existing clone), then `git checkout work/v030-model-stats`.
 2. `git merge origin/v0.3.0` if v0.3.0 has moved; push.
-3. `ssh desktop 'uptime; df -h /home'`. If it fails, ask the user; use the one
-   local build meanwhile. Merge `origin/david/cargo-slots-e-f` (or check it out
-   separately) for `--owner` and slots e/f until it lands in v0.3.0.
+3. Check the desktop and slot occupancy as described above. Verify the in-tree
+   script with `bash scripts/remote-cargo.sh --help`.
 4. Read this document and `docs/internal/model-fit.md`. Skim `model_fit/store.rs`
    and `failure.rs`.
 5. Fill in the status file (milestone (a) started, synced SHA, any questions,
