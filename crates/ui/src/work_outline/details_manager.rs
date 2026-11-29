@@ -273,6 +273,8 @@ pub(crate) fn preview_snapshot(mut snapshot: WorkOutlineSnapshot) -> WorkOutline
     if let Some(item) = snapshot.items.iter_mut().find(|item| item.id == LAUNCH) {
         item.is_project = true;
     }
+    // The Required actions list would push the Manager section off the sheet.
+    snapshot.user_action_requests.clear();
     snapshot.standing_roles = vec![StandingRole {
         id: mast_proto::standing_role_id(StandingRoleKind::Manager, LAUNCH),
         role: StandingRoleKind::Manager,
