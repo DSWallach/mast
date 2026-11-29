@@ -62,6 +62,8 @@ pub struct Session {
     header: String,
     // Keeps the tokio runtime alive for the engine.
     _runtime: Arc<tokio::runtime::Runtime>,
+    #[cfg(test)]
+    pub(crate) drain_pending: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 fn init_app(
@@ -175,6 +177,8 @@ impl Session {
             frame: Frame::default(),
             header: header_prefix,
             _runtime: runtime,
+            #[cfg(test)]
+            drain_pending: None,
         };
         session.draw();
         session.draw();
@@ -186,15 +190,25 @@ impl Session {
         Ok(session)
     }
 
-    /// Shut the engine down the way quitting the app does, so its debounced
-    /// registry snapshot reaches disk before the same data is reopened.
-    pub fn shutdown_engine(&mut self) {
-        let shutdown = self
-            .cx
-            .update(|cx| mast_ui::snapshot::world_engine_shutdown(&self.shell, cx));
-        if let Some(shutdown) = shutdown {
-            self._runtime.block_on(shutdown);
+    /// Keep the UI executor running as queued writes finish and the engine flushes.
+    pub fn shutdown_engine(&mut self) -> Result<(), String> {
+        let started = Instant::now();
+        while self.cx.update(|cx| mast_ui::snapshot::world_pin_writes_pending(&self.shell, cx))? {
+            #[cfg(test)]
+            if let Some(pending) = self.drain_pending.take() {
+                let _ = pending.send(());
+            }
+            if started.elapsed() >= Duration::from_secs(20) {
+                return Err("timed out waiting for sidebar pin acknowledgements".into());
+            }
+            self.pump(Duration::from_millis(20));
         }
+        let shutdown = self.cx.update(|cx| mast_ui::snapshot::world_engine_shutdown(&self.shell, cx))?;
+        let task = self._runtime.spawn(shutdown);
+        while !task.is_finished() {
+            self.pump(Duration::from_millis(20));
+        }
+        self._runtime.block_on(task).map_err(|error| error.to_string())?
     }
 
     fn engine_ready(&mut self) -> bool {

@@ -232,6 +232,9 @@ struct WorkspaceHostInner {
     /// so `publish_lists` re-reads only the kinds that changed.
     published_generations: Mutex<PublishedGenerations>,
     sidebar_preferences_tx: watch::Sender<SidebarPreferencesState>,
+    sidebar_pins_closed: Mutex<bool>,
+    writer_cancel: tokio_util::sync::CancellationToken,
+    writer_task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     room: Mutex<Option<Arc<RegistryClient>>>,
     /// Bumped on every registry change (local mutation or applied server
     /// frame) — drives republish + the snapshot debounce in `workspace_task`.
@@ -503,6 +506,9 @@ impl WorkspaceHost {
                 spaces_tx,
                 published_generations: Mutex::new(PublishedGenerations::default()),
                 sidebar_preferences_tx,
+                sidebar_pins_closed: Mutex::new(false),
+                writer_cancel: tokio_util::sync::CancellationToken::new(),
+                writer_task: tokio::sync::Mutex::new(None),
                 room: Mutex::new(None),
                 changed_tx,
                 presence_seen: Mutex::new(std::collections::HashMap::new()),
@@ -522,7 +528,10 @@ impl WorkspaceHost {
         #[cfg(feature = "startup-bench")]
         eprintln!("BENCH phase | registry_save | ms={:.3}", save_started.elapsed().as_secs_f64() * 1000.0);
         host.join_room();
-        tokio::spawn(workspace_task(Arc::downgrade(&host.inner), changed_rx));
+        let weak = Arc::downgrade(&host.inner);
+        let cancel = host.inner.writer_cancel.clone();
+        let task = tokio::spawn(workspace_task(weak, changed_rx, cancel));
+        *host.inner.writer_task.try_lock().expect("new writer handle") = Some(task);
         if host.inner.config.edge.is_some() {
             tokio::spawn(relay_probe_task(Arc::downgrade(&host.inner)));
         }
@@ -1531,6 +1540,10 @@ impl WorkspaceHost {
         &self,
         change: &mast_proto::SidebarPinChange,
     ) -> Result<(), EngineError> {
+        let closed = lock(&self.inner.sidebar_pins_closed);
+        if *closed {
+            return Err(EngineError::Other("Sidebar pin writes are closed for shutdown".into()));
+        }
         let synced = self.sync_status().is_some_and(|status| status.synced);
         self.mutate(|doc| {
             if self.edge_expected() && !synced && doc.sidebar_preferences().is_none() {
@@ -3994,15 +4007,45 @@ impl WorkspaceHost {
         self.inner.persist_snapshot()
     }
 
-    /// Shutdown: stamp our `lastSeenAt` (the only periodic-ish row write besides
-    /// boot) and flush the snapshot.
-    pub fn shutdown(&self) {
+    /// Wait for an admitted pin mutation and reject any that arrive after it.
+    pub(crate) fn close_sidebar_pin_writes(&self) {
+        *lock(&self.inner.sidebar_pins_closed) = true;
+    }
+
+    /// Stop the background writer, including a blocking save it already started,
+    /// before writing the final snapshot. A failed final save can be retried.
+    async fn stop_snapshot_writer(&self) {
+        let mut writer = self.inner.writer_task.lock().await;
+        self.inner.writer_cancel.cancel();
+        if let Some(task) = writer.as_mut() {
+            #[cfg(feature = "ui-driver-hooks")]
+            if let Some(hooks) = crate::driver_hooks::pins_restart_hooks(self.inner.store.root()) {
+                (hooks.writer_stopping)();
+            }
+            if let Err(error) = task.await {
+                tracing::warn!(%error, "registry snapshot task failed");
+            }
+            *writer = None;
+        }
+    }
+
+    #[cfg(feature = "ui-driver-hooks")]
+    pub(crate) async fn driver_hold_sidebar_pin_reply(&self) {
+        if let Some(hooks) = crate::driver_hooks::pins_restart_hooks(self.inner.store.root()) {
+            (hooks.before_reply)().await;
+        }
+    }
+
+    /// Stop debounced writes, stamp the device's last-seen time, and persist.
+    pub async fn shutdown(&self) -> Result<(), EngineError> {
+        self.close_sidebar_pin_writes();
+        self.stop_snapshot_writer().await;
         let now = Utc::now();
         let device_id = self.inner.config.device_id.clone();
         if let Err(err) = self.mutate(|doc| doc.set_device_last_seen(&device_id, now)) {
             tracing::warn!(error = %err, "device lastSeenAt stamp failed");
         }
-        self.inner.save_snapshot();
+        self.inner.persist_snapshot()
     }
 }
 
@@ -4684,15 +4727,20 @@ async fn relay_probe_task(weak: Weak<WorkspaceHostInner>) {
 /// server frames) by re-publishing the watch channels and debouncing snapshots,
 /// and refreshes presence every [`PRESENCE_INTERVAL_MS`]. Holds only a weak
 /// handle so a dropped host tears the task down.
-async fn workspace_task(weak: Weak<WorkspaceHostInner>, mut changed_rx: watch::Receiver<u64>) {
+async fn workspace_task(
+    weak: Weak<WorkspaceHostInner>,
+    mut changed_rx: watch::Receiver<u64>,
+    cancel: tokio_util::sync::CancellationToken,
+) {
     let mut presence =
         tokio::time::interval(std::time::Duration::from_millis(PRESENCE_INTERVAL_MS));
     presence.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     presence.tick().await; // consume the immediate first tick
     let mut save_deadline: Option<tokio::time::Instant> = None;
-    loop {
+    while !cancel.is_cancelled() {
         let sleep_until = save_deadline.unwrap_or_else(tokio::time::Instant::now);
         tokio::select! {
+            _ = cancel.cancelled() => break,
             changed = changed_rx.changed() => {
                 if changed.is_err() {
                     break; // host (and its change sender) is gone
@@ -4709,7 +4757,16 @@ async fn workspace_task(weak: Weak<WorkspaceHostInner>, mut changed_rx: watch::R
             _ = tokio::time::sleep_until(sleep_until), if save_deadline.is_some() => {
                 save_deadline = None;
                 let Some(inner) = weak.upgrade() else { break };
-                if let Err(error) = tokio::task::spawn_blocking(move || inner.save_snapshot()).await {
+                if let Err(error) = tokio::task::spawn_blocking(move || {
+                    #[cfg(feature = "ui-driver-hooks")]
+                    if let Some(hooks) = crate::driver_hooks::pins_restart_hooks(inner.store.root()) {
+                        let pins = lock(&inner.reg).sidebar_preferences()
+                            .map(|prefs| prefs.scheduled_pinned_task_ids)
+                            .unwrap_or_default();
+                        (hooks.before_debounced_save)(&pins);
+                    }
+                    inner.save_snapshot();
+                }).await {
                     tracing::warn!(%error, "registry snapshot worker failed");
                 }
             }
@@ -5530,7 +5587,7 @@ mod tests {
         host.change_sidebar_pin(&pin("daily", false)).unwrap();
         // Graceful teardown, as the app's quit handler runs it; no explicit
         // persist, so only the shutdown flush can have written the pins.
-        host.shutdown();
+        host.shutdown().await.unwrap();
         drop(host);
 
         let reopened = WorkspaceHost::open(store, config()).unwrap();

@@ -71,3 +71,29 @@ pub(crate) fn fake_usage() -> Option<FakeUsage> {
         None
     }
 }
+
+/// Gates used by the isolated scheduled-pins restart regression.
+#[cfg(feature = "ui-driver-hooks")]
+pub struct PinsRestartHooks {
+    pub before_reply: Box<
+        dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync,
+    >,
+    pub before_debounced_save: Box<dyn Fn(&[String]) + Send + Sync>,
+    pub writer_stopping: Box<dyn Fn() + Send + Sync>,
+}
+
+#[cfg(feature = "ui-driver-hooks")]
+static PINS_RESTART: std::sync::Mutex<Option<(std::path::PathBuf, std::sync::Arc<PinsRestartHooks>)>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(feature = "ui-driver-hooks")]
+pub fn install_pins_restart_hooks(data: &std::path::Path, hooks: PinsRestartHooks) {
+    *PINS_RESTART.lock().unwrap() = Some((data.to_owned(), std::sync::Arc::new(hooks)));
+}
+
+#[cfg(feature = "ui-driver-hooks")]
+pub(crate) fn pins_restart_hooks(data: &std::path::Path) -> Option<std::sync::Arc<PinsRestartHooks>> {
+    let hooks = PINS_RESTART.lock().unwrap();
+    let (path, hooks) = hooks.as_ref()?;
+    (path == data).then(|| hooks.clone())
+}

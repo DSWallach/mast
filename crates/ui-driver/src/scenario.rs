@@ -717,10 +717,8 @@ impl Runner<'_> {
             Action::Hover(locator) => self.session().hover(locator)?,
             Action::RightClick(locator) => self.session().right_click(locator)?,
             Action::Restart => {
-                // Quit as the app does: its engine flushes the debounced
-                // registry snapshot, so a pin made a moment ago is on disk.
-                self.session().shutdown_engine();
-                self.session = None; // then close the window before its stores are reopened
+                self.session().shutdown_engine().map_err(|error| format!("restart: {error}"))?;
+                self.session = None;
                 let session = serve::reboot_session(
                     self.scratch,
                     &self.template,
@@ -1040,6 +1038,179 @@ pub fn scenario_files(dir: &Path) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires an available host sandbox"]
+    fn scheduled_pins_restart_drains_writes_and_retries_failed_save() {
+        let home = std::env::var_os("MAST_TEST_ORIGINAL_HOME").expect("original account home");
+        let home = Path::new(&home);
+        let scratch = ScratchDirectories::create(home).unwrap();
+        let args = [
+            "scenario::tests::scheduled_pins_restart_inside_sandbox",
+            "--ignored",
+            "--exact",
+            "--nocapture",
+        ]
+        .map(std::ffi::OsStr::new);
+        let output = scratch
+            .run_isolated(home, &std::env::current_exe().unwrap(), &args)
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+
+    #[test]
+    #[ignore = "started by the sandboxed restart regression launcher"]
+    fn scheduled_pins_restart_inside_sandbox() {
+        use std::sync::{Arc, Mutex, mpsc};
+        use std::time::Duration;
+
+        use mast_engine::InstanceLock;
+        use mast_engine::driver_hooks::{PinsRestartHooks, install_pins_restart_hooks};
+        use tokio::sync::oneshot;
+
+        const WEEKLY: &str = "#outline-row-scheduled-fixture-task-1-0";
+        const MORNING: &str = "#outline-row-scheduled-fixture-task-1-1";
+        const WAIT: Duration = Duration::from_secs(15);
+
+        let scratch = ScratchDirectories::from_env().unwrap();
+        let runtime = serve::new_runtime().unwrap();
+        let world = SmallWorld::from_preset("scheduled-pins", 1).unwrap();
+        let template = runtime.block_on(Template::build(&scratch, &world)).unwrap();
+        let session =
+            serve::boot_session(&scratch, &template, &world, &runtime, false, true).unwrap();
+        let mut runner = Runner {
+            scratch: &scratch,
+            template,
+            world,
+            runtime: runtime.clone(),
+            render: false,
+            session: Some(session),
+            out: scratch.root().to_path_buf(),
+            report: Report::default(),
+        };
+
+        let (reply_release, reply_gate) = oneshot::channel();
+        let reply_gate = Mutex::new(Some(reply_gate));
+        let (save_waiting, save_started) = mpsc::channel();
+        let (save_release, save_gate) = mpsc::channel();
+        let save_gate = Mutex::new(Some(save_gate));
+        let (stopping, writer_stopping) = oneshot::channel();
+        let stopping = Mutex::new(Some(stopping));
+        install_pins_restart_hooks(
+            scratch.data(),
+            PinsRestartHooks {
+                before_reply: Box::new(move || {
+                    let gate = reply_gate.lock().unwrap().take();
+                    Box::pin(async move {
+                        if let Some(gate) = gate {
+                            tokio::time::timeout(WAIT, gate).await.unwrap().unwrap();
+                        }
+                    })
+                }),
+                before_debounced_save: Box::new(move |pins| {
+                    if pins.iter().any(|pin| pin == "fixture-task-1-0")
+                        && let Some(gate) = save_gate.lock().unwrap().take()
+                    {
+                        save_waiting.send(()).unwrap();
+                        gate.recv_timeout(WAIT).unwrap();
+                    }
+                }),
+                writer_stopping: Box::new(move || {
+                    if let Some(stopping) = stopping.lock().unwrap().take() {
+                        let _ = stopping.send(());
+                    }
+                }),
+            },
+        );
+
+        // Queue Morning behind Weekly's held reply, then wait for the first
+        // engine's debounced SQLite save to be in flight.
+        for row in [WEEKLY, MORNING] {
+            runner.session().right_click(row).unwrap();
+            runner.session().click("#chat-menu-pin").unwrap();
+        }
+        save_started.recv_timeout(WAIT).unwrap();
+        let (drain_pending, drain_started) = oneshot::channel();
+        runner.session().drain_pending = Some(drain_pending);
+        let path = scratch.data().to_owned();
+        let gates = runtime.spawn(async move {
+            tokio::time::timeout(WAIT, drain_started)
+                .await
+                .unwrap()
+                .unwrap();
+            reply_release.send(()).unwrap();
+            tokio::time::timeout(WAIT, writer_stopping)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(InstanceLock::holder(&path).is_some());
+            save_release.send(()).unwrap();
+        });
+        let mut timing = Timing::default();
+        runner.act(&Action::Restart, &mut timing).unwrap();
+        runtime.block_on(gates).unwrap();
+        collapse_scheduled_with_pins_visible(&mut runner);
+        for row in [WEEKLY, MORNING] {
+            runner
+                .expect(
+                    &Expect {
+                        visible: Some(row.into()),
+                        ..Expect::default()
+                    },
+                    &timing,
+                )
+                .unwrap();
+        }
+
+        // A real SQLite failure must abort restart with the same lock held.
+        // Remove the trigger and retry without discarding the accepted unpin.
+        let conn = rusqlite::Connection::open(scratch.data().join("docs.sqlite3")).unwrap();
+        conn.busy_timeout(Duration::from_secs(5)).unwrap();
+        conn.execute_batch(&format!(
+            "CREATE TRIGGER fail_registry_save BEFORE INSERT ON snapshots
+             WHEN NEW.doc_id = '{}'
+             BEGIN SELECT RAISE(FAIL, 'injected registry save failure'); END;",
+            mast_doc::REGISTRY_DOC_ID,
+        ))
+        .unwrap();
+        runner.session().right_click(WEEKLY).unwrap();
+        runner.session().click("#chat-menu-pin").unwrap();
+        let error = runner.act(&Action::Restart, &mut timing).unwrap_err();
+        assert!(error.contains("injected registry save failure"), "{error}");
+        assert!(runner.session.is_some());
+        assert!(InstanceLock::holder(scratch.data()).is_some());
+        conn.execute_batch("DROP TRIGGER fail_registry_save")
+            .unwrap();
+        drop(conn);
+        runner.act(&Action::Restart, &mut timing).unwrap();
+        collapse_scheduled_with_pins_visible(&mut runner);
+        runner
+            .expect(
+                &Expect {
+                    visible: Some(MORNING.into()),
+                    not_visible: Some(WEEKLY.into()),
+                    ..Expect::default()
+                },
+                &timing,
+            )
+            .unwrap();
+        runner.session().shutdown_engine().unwrap();
+    }
+
+    fn collapse_scheduled_with_pins_visible(runner: &mut Runner<'_>) {
+        let session = runner.session();
+        session.key("mod-,").unwrap();
+        session.click("#settings-nav-Appearance").unwrap();
+        session.scroll("#appearance-page", 0.0, -1000.0).unwrap();
+        session.click("#pinned-always-visible-toggle-off").unwrap();
+        session.click("#settings-back").unwrap();
+        session.click("#outline-disclosure-scheduled").unwrap();
+    }
 
     #[test]
     fn scale_requires_a_shape() {

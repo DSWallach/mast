@@ -180,7 +180,6 @@ pub fn new_runtime() -> Result<Arc<tokio::runtime::Runtime>, String> {
     ))
 }
 
-/// Restore the template into the scratch data dir and open the app on it.
 /// Boot the app again on the stores as the last session left them. Unlike
 /// `boot_session`, it does not restore the template, so what the flow changed
 /// (a pin, a setting) must survive on disk.
@@ -191,23 +190,19 @@ pub fn reboot_session(
     runtime: &Arc<tokio::runtime::Runtime>,
     render: bool,
 ) -> Result<Session, String> {
-    // The caller shut the closed app's engine down (`Session::shutdown_engine`)
-    // so its snapshots are on disk. Unlinking the lock file still gives the
-    // next engine a fresh lock, as `Template::restore` does for a reset, in
-    // case the old engine's handle outlives its window.
-    let _ = std::fs::remove_file(scratch.data().join("engine.lock"));
     let rows = runtime.block_on(async {
         let core = crate::materialize::open_core(scratch.data())?;
         let rows = crate::materialize::load_rows(world, &core, false);
         if world.preset == SmallWorld::BUILDS {
             crate::materialize::attach_build_queue(scratch.data(), world, &core)?;
         }
-        core.shutdown().await;
+        core.shutdown_checked().await.map_err(|error| error.to_string())?;
         rows
     })?;
     Session::open(scratch.data(), template.header(), rows, runtime.clone(), render, true)
 }
 
+/// Restore the template into the scratch data dir and open the app on it.
 pub fn boot_session(
     scratch: &ScratchDirectories,
     template: &Template,

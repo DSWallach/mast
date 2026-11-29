@@ -40,7 +40,7 @@ trait EngineBackend: Send + Sync {
     fn client(&self) -> &RpcClient;
     fn mode(&self) -> EngineMode;
     /// Graceful teardown (drains runs / flushes docs for the in-process engine).
-    async fn shutdown(&self);
+    async fn shutdown(&self, retain_on_error: bool) -> anyhow::Result<()>;
 }
 
 /// Embedded engine: owns the [`EngineCore`] and an in-memory RPC loop.
@@ -62,7 +62,7 @@ impl EngineBackend for InProcessEngine {
     fn mode(&self) -> EngineMode {
         EngineMode::InProcess
     }
-    async fn shutdown(&self) {
+    async fn shutdown(&self, retain_on_error: bool) -> anyhow::Result<()> {
         self.boot_task.abort();
         // Stop accepting first: a viewport must not connect midway through the
         // drain and queue work against stores that are closing.
@@ -73,10 +73,16 @@ impl EngineBackend for InProcessEngine {
             // listener is closed before bootstrap reports an assembly failure.
             let _ = ipc.await;
         }
-        if let Some(runtime) = self.runtime.lock().await.take() {
-            runtime.shutdown().await;
-        }
         self.refresh_task.abort();
+        let mut runtime = self.runtime.lock().await;
+        let Some(engine) = runtime.as_ref() else {
+            return Ok(());
+        };
+        let result = engine.shutdown_checked().await;
+        if result.is_ok() || !retain_on_error {
+            *runtime = None;
+        }
+        result.map_err(Into::into)
     }
 }
 
@@ -168,11 +174,12 @@ impl EngineBackend for RemoteEngine {
             url: self.url.clone(),
         }
     }
-    async fn shutdown(&self) {
+    async fn shutdown(&self, _retain_on_error: bool) -> anyhow::Result<()> {
         // The daemon outlives this viewport; only stop our readiness probe.
         if let Some(task) = self.lifecycle_task.lock().await.take() {
             task.abort();
         }
+        Ok(())
     }
 }
 
@@ -459,7 +466,17 @@ impl EngineHandle {
     }
 
     pub async fn shutdown(&self) {
-        self.inner.shutdown().await;
+        if let Err(error) = self.inner.shutdown(false).await {
+            tracing::warn!(%error, "engine shutdown failed");
+        }
+    }
+
+    #[cfg(feature = "snapshot")]
+    pub(crate) async fn shutdown_for_restart(&self) -> Result<(), String> {
+        if self.mode() != EngineMode::InProcess {
+            return Err("the driver does not own the engine".into());
+        }
+        self.inner.shutdown(true).await.map_err(|error| error.to_string())
     }
 }
 

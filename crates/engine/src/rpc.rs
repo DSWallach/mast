@@ -4746,6 +4746,8 @@ impl RpcService for EngineRpc {
                 let sidebar_pins = matches!(&p, MutateParams::ChangeSidebarPin { .. });
                 self.mutate(p).await?;
                 if sidebar_pins {
+                    #[cfg(feature = "ui-driver-hooks")]
+                    self.workspace.driver_hold_sidebar_pin_reply().await;
                     return RpcReply::value(&serde_json::json!({
                         "ok": true, "sidebarPreferences": self.workspace.sidebar_preferences_snapshot(),
                     }));

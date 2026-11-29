@@ -67,7 +67,20 @@ impl Shell {
             .is_some_and(|pending| !self.pin_write_is_current(pending, cx))
         {
             self.sidebar_pin_write = None;
+            #[cfg(feature = "snapshot")]
+            {
+                self.sidebar_pin_restart_error =
+                    Some("Engine changed while sidebar writes were pending".into());
+            }
         }
+    }
+
+    #[cfg(feature = "snapshot")]
+    pub(crate) fn fixture_pin_writes_pending(&self) -> Result<bool, String> {
+        if let Some(error) = &self.sidebar_pin_restart_error {
+            return Err(error.to_string());
+        }
+        Ok(self.sidebar_pin_write.is_some())
     }
 
     pub(super) fn queue_sidebar_pin_write(
@@ -93,6 +106,10 @@ impl Shell {
             pending.queue.push_back(change);
             cx.notify();
             return true;
+        }
+        #[cfg(feature = "snapshot")]
+        {
+            self.sidebar_pin_restart_error = None;
         }
         self.sidebar_pin_write_generation += 1;
         let id = self.sidebar_pin_write_generation;
@@ -185,7 +202,12 @@ impl Shell {
                 });
             }
             Err(error) => {
-                self.set_pin_write_notice(format!("Couldn't save sidebar changes: {error}").into());
+                let notice: SharedString = format!("Couldn't save sidebar changes: {error}").into();
+                #[cfg(feature = "snapshot")]
+                {
+                    self.sidebar_pin_restart_error = Some(notice.clone());
+                }
+                self.set_pin_write_notice(notice);
             }
         }
         if let Some(profile) = imported_profile {
@@ -215,6 +237,10 @@ impl Shell {
             let pending = self.sidebar_pin_write.as_mut().unwrap();
             pending.queue.clear();
             pending.unconfirmed = true;
+            #[cfg(feature = "snapshot")]
+            {
+                self.sidebar_pin_restart_error = Some("Sidebar write was not confirmed".into());
+            }
             self.set_pin_write_notice("Couldn't confirm sidebar changes. Queued edits were cancelled; waiting for the engine before allowing more changes.".into());
             cx.notify();
         }
