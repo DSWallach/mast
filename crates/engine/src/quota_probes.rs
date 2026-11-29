@@ -417,12 +417,12 @@ impl QuotaService {
         usage: Option<TokenUsage>,
         store_root: PathBuf,
         pinned: HarnessId,
-    ) -> LaunchQuota {
+    ) -> (LaunchQuota, Option<u64>) {
         let Some(pinned) = provider_of(pinned) else {
-            return LaunchQuota::Proceed;
+            return (LaunchQuota::Proceed, None);
         };
         let Ok(broker) = self.broker(accounts, usage, &store_root) else {
-            return LaunchQuota::Proceed;
+            return (LaunchQuota::Proceed, None);
         };
         *lock(&self.0.last_dispatch) = Some(Instant::now());
         broker.set_orchestration_active(true);
@@ -431,10 +431,24 @@ impl QuotaService {
             .await
             .is_err()
         {
-            return LaunchQuota::Proceed;
+            return (LaunchQuota::Proceed, None);
         }
         let policy = quota_settings::load(&store_root).policy;
-        launch_decision(&broker, policy, pinned)
+        launch_decision_reserved(&broker, policy, pinned)
+    }
+
+    /// Give back the reservation of a launch that did not start (a no-op once
+    /// it has aged out or been dropped by a poll).
+    pub(crate) fn release_launch(
+        &self,
+        accounts: &AgentAccounts,
+        usage: Option<TokenUsage>,
+        store_root: PathBuf,
+        reservation: u64,
+    ) {
+        if let Ok(broker) = self.broker(accounts, usage, &store_root) {
+            broker.release(reservation);
+        }
     }
 }
 
@@ -448,7 +462,7 @@ struct LaunchGate {
 
 #[async_trait::async_trait]
 impl crate::work_outline_launch::LaunchQuotaGate for LaunchGate {
-    async fn admit(&self, harness: HarnessId) -> LaunchQuota {
+    async fn admit(&self, harness: HarnessId) -> (LaunchQuota, Option<u64>) {
         self.service
             .admit_launch(
                 &self.accounts,
@@ -457,6 +471,15 @@ impl crate::work_outline_launch::LaunchQuotaGate for LaunchGate {
                 harness,
             )
             .await
+    }
+
+    fn release(&self, reservation: u64) {
+        self.service.release_launch(
+            &self.accounts,
+            self.sessions.token_usage(),
+            self.store_root.clone(),
+            reservation,
+        );
     }
 }
 
@@ -516,21 +539,31 @@ fn pct(fraction: f32) -> String {
     format!("{:.0}%", fraction * 100.0)
 }
 
+#[cfg(test)]
 fn launch_decision(
     broker: &QuotaBroker,
     policy: mast_proto::ProviderQuotaPolicy,
     pinned: Provider,
 ) -> LaunchQuota {
+    launch_decision_reserved(broker, policy, pinned).0
+}
+
+/// [`LaunchQuota`] with the id of the reservation the decision took, if any.
+fn launch_decision_reserved(
+    broker: &QuotaBroker,
+    policy: mast_proto::ProviderQuotaPolicy,
+    pinned: Provider,
+) -> (LaunchQuota, Option<u64>) {
     // Unknown usage (no reading, no estimate, or not signed in) is not over a
     // cap: launch rather than block every worker for a provider with no
     // quota windows. The reservation still counts.
     if broker.effective_fraction(pinned).is_none() {
-        broker.reserve(pinned, LAUNCH_COST);
-        return LaunchQuota::Proceed;
+        let id = broker.reserve(pinned, LAUNCH_COST);
+        return (LaunchQuota::Proceed, Some(id));
     }
     let cfg = broker.config();
-    let (decision, _) = broker.dispatch(policy, pinned, LAUNCH_COST);
-    match decision {
+    let (decision, reservation) = broker.dispatch(policy, pinned, LAUNCH_COST);
+    let quota = match decision {
         Decision::Dispatch(provider) if provider == pinned => LaunchQuota::Proceed,
         Decision::Dispatch(provider) => LaunchQuota::Reroute(harness(provider)),
         Decision::Freeze { provider, fraction } => LaunchQuota::Refuse(format!(
@@ -551,7 +584,8 @@ fn launch_decision(
                 at.format("%H:%M UTC")
             )),
         )),
-    }
+    };
+    (quota, reservation)
 }
 
 #[cfg(test)]

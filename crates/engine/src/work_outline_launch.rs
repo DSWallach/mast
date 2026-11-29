@@ -504,7 +504,30 @@ pub struct WorkItemLaunchService {
 /// Asks the quota broker whether a worker may start on a harness.
 #[async_trait::async_trait]
 pub(crate) trait LaunchQuotaGate: Send + Sync {
-    async fn admit(&self, harness: mast_proto::HarnessId) -> crate::quota_probes::LaunchQuota;
+    /// The broker's decision, with the id of the reservation it took for the
+    /// launch (if any).
+    async fn admit(&self, harness: mast_proto::HarnessId) -> (crate::quota_probes::LaunchQuota, Option<u64>);
+    /// Give back a reservation whose launch did not start.
+    fn release(&self, reservation: u64);
+}
+
+/// What a launch attempt holds from the quota broker: a reservation to give
+/// back if the launch fails, and the provider move to report if it succeeds.
+#[derive(Default)]
+struct QuotaTicket {
+    reservation: Option<(Arc<dyn LaunchQuotaGate>, u64)>,
+    rerouted: Option<(mast_proto::HarnessId, mast_proto::HarnessId)>,
+}
+
+impl QuotaTicket {
+    /// A failed launch frees its share at once, so a retry under the same
+    /// operation id does not count twice and the next worker is not refused
+    /// for a launch that never ran.
+    fn release(&mut self) {
+        if let Some((gate, id)) = self.reservation.take() {
+            gate.release(id);
+        }
+    }
 }
 
 /// A standing-role chat created provisionally: its marker, and whether it
@@ -555,6 +578,7 @@ impl WorkItemLaunchService {
         p: &CreateChatForWorkItemParams,
         chat_id: &str,
         settings: &mast_proto::work_outline::WorkOutlineSpaceSettings,
+        ticket: &mut QuotaTicket,
     ) -> Result<Option<CreateChatForWorkItemParams>, WorkOutlineError> {
         let (Some(gate), Some(config)) = (self.quota.get(), p.config.as_ref()) else {
             return Ok(None);
@@ -562,13 +586,16 @@ impl WorkItemLaunchService {
         if p.parent_chat_id.is_none() || p.standing_role.is_some() {
             return Ok(None);
         }
-        match gate.admit(config.harness).await {
+        let (quota, reservation) = gate.admit(config.harness).await;
+        ticket.reservation = reservation.map(|id| (gate.clone(), id));
+        match quota {
             crate::quota_probes::LaunchQuota::Proceed => Ok(None),
             crate::quota_probes::LaunchQuota::Refuse(why) => {
                 Err(error(WorkOutlineErrorCode::LimitExceeded, why))
             }
             crate::quota_probes::LaunchQuota::Reroute(harness) => {
                 tracing::info!(target: "usage", from = ?config.harness, to = ?harness, "quota failover");
+                ticket.rerouted = Some((config.harness, harness));
                 let mut moved = p.clone();
                 if let Some(config) = moved.config.as_mut() {
                     // Model ids and options mean nothing on another harness.
@@ -1308,6 +1335,22 @@ No active workers.");
         automatic: Option<&AutomaticHandoff>,
         scheduled: Option<(&mast_proto::ScheduledTaskDraft, Option<&str>)>,
     ) -> Result<CreateChatForWorkItemReply, WorkOutlineError> {
+        let mut ticket = QuotaTicket::default();
+        let result = self.launch_chat_for_work_item_attempt(p, hand_off, automatic, scheduled, &mut ticket).await;
+        if result.is_err() {
+            ticket.release();
+        }
+        result
+    }
+
+    async fn launch_chat_for_work_item_attempt(
+        &self,
+        p: &CreateChatForWorkItemParams,
+        hand_off: Option<(&crate::orchestrator_wakes::OrchestratorWakes, &str, HandOffOrigin<'_>, &str)>,
+        automatic: Option<&AutomaticHandoff>,
+        scheduled: Option<(&mast_proto::ScheduledTaskDraft, Option<&str>)>,
+        ticket: &mut QuotaTicket,
+    ) -> Result<CreateChatForWorkItemReply, WorkOutlineError> {
         if crate::work_outline::writes_disabled() {
             return Err(error(
                 WorkOutlineErrorCode::WritesDisabled,
@@ -1389,7 +1432,7 @@ No active workers.");
         };
         let quota_moved;
         let p = if hand_off.is_none() && automatic.is_none() && scheduled.is_none() {
-            match self.quota_checked(p, &chat_id, &snapshot.space_settings).await? {
+            match self.quota_checked(p, &chat_id, &snapshot.space_settings, ticket).await? {
                 Some(moved) => {
                     quota_moved = moved;
                     &quota_moved
@@ -1996,6 +2039,13 @@ No active workers.");
                 }
             }
         }
+        // A launch the broker moved to another provider says so.
+        let detail = match (ticket.rerouted, detail) {
+            (Some((from, to)), None) => Some(format!(
+                "Quota: {from:?} was over its cap, so this worker started on {to:?} (balanced failover)."
+            )),
+            (_, detail) => detail,
+        };
         Ok(CreateChatForWorkItemReply {
             chat_id,
             message_id,
@@ -3445,6 +3495,136 @@ mod credit_successor_tests {
         assert_eq!(fresh.model.as_deref(), Some(DEFAULT_WORKER_CLAUDE_MODEL));
         assert_eq!(fresh.reasoning, None);
         assert!(fresh.model_options.is_empty(), "{:?}", fresh.model_options);
+        core.shutdown().await;
+    }
+}
+
+#[cfg(test)]
+mod launch_quota_tests {
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+
+    use async_trait::async_trait;
+    use futures::StreamExt;
+    use futures::stream::BoxStream;
+    use mast_harness::{Harness, HarnessError, RunControls};
+    use mast_proto::{AgentEvent, DoneStatus, HarnessId, Model, ReasoningLevel};
+    use serde_json::json;
+
+    use super::*;
+    use crate::quota_probes::LaunchQuota;
+    use crate::{EngineCore, HarnessRegistry};
+
+    struct Idle(HarnessId);
+
+    #[async_trait]
+    impl Harness for Idle {
+        fn id(&self) -> HarnessId { self.0 }
+        fn display_name(&self) -> &str { "Idle" }
+        fn reasoning_levels(&self) -> &[ReasoningLevel] { &[ReasoningLevel::Medium] }
+        fn deterministic_turn_end(&self) -> bool { true }
+        async fn models(&self) -> Result<Vec<Model>, HarnessError> { Ok(Vec::new()) }
+        async fn run(
+            &self, _request: RunRequest, _controls: RunControls,
+        ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
+            let done = AgentEvent::Done { status: DoneStatus::Completed, result: None, error: None, session_id: None };
+            Ok(futures::stream::iter([Ok(done)]).boxed())
+        }
+    }
+
+    /// Answers each admission from a script and records the releases.
+    #[derive(Default)]
+    struct FakeGate {
+        script: Mutex<VecDeque<(LaunchQuota, Option<u64>)>>,
+        released: Mutex<Vec<u64>>,
+    }
+
+    #[async_trait]
+    impl LaunchQuotaGate for FakeGate {
+        async fn admit(&self, _: HarnessId) -> (LaunchQuota, Option<u64>) {
+            self.script.lock().unwrap().pop_front().expect("one scripted answer per admission")
+        }
+        fn release(&self, reservation: u64) {
+            self.released.lock().unwrap().push(reservation);
+        }
+    }
+
+    fn params(operation: &str, harness: HarnessId) -> CreateChatForWorkItemParams {
+        CreateChatForWorkItemParams {
+            work_item_id: derive_id("item-w", roles::ITEM),
+            initial_prompt: WorkItemPrompt { text: "do the task".into(), attachments: Vec::new() },
+            config: Some(ChatConfig {
+                approval_rules: false,
+                harness,
+                model: None,
+                reasoning: None,
+                model_options: Default::default(),
+                sandbox: SandboxLevel::WorkspaceWrite,
+                auto_approve: false,
+            }),
+            execution_override: None,
+            worktree_choice: None,
+            operation_id: operation.into(),
+            parent_chat_id: Some("manager".into()),
+            target_device_id: None,
+            account_id: None,
+            standing_role: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn the_quota_gate_refuses_reroutes_and_gives_back_a_failed_launch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let (repo, data) = (root.join("repo"), root.join("data"));
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("device-id"), "dev-a").unwrap();
+        let registry = HarnessRegistry::new();
+        for id in [HarnessId::ClaudeCode, HarnessId::Codex] {
+            registry.register(Arc::new(Idle(id)));
+        }
+        let core = EngineCore::assemble(&data, Arc::new(registry), HarnessId::ClaudeCode, None).unwrap();
+        // Installed before the RPC surface is built, so the engine's own gate loses.
+        let gate = Arc::new(FakeGate::default());
+        core.work_item_launch.set_quota_gate(gate.clone());
+        let client = mast_rpc::memory_client(core.rpc_service());
+        for params in [
+            json!({"op":"createSpace","spaceId":"space-1","deviceId":"dev-a","path":repo}),
+            json!({"op":"createChat","chatId":"manager","spaceId":"space-1","deviceId":"dev-a"}),
+        ] {
+            client.call(mast_rpc::methods::MUTATE, params).await.unwrap();
+        }
+        client.call(mast_rpc::methods::WORK_OUTLINE_MUTATE,
+            json!({"op":"createWorkItem","spaceId":"space-1","title":"w","operationId":"item-w"})).await.unwrap();
+        let launch = &core.work_item_launch;
+        let script = |answers: Vec<(LaunchQuota, Option<u64>)>| *gate.script.lock().unwrap() = answers.into();
+
+        // Refused: nothing is created, nothing was reserved, and the same
+        // operation id launches once the broker has room.
+        script(vec![(LaunchQuota::Refuse("no room".into()), None), (LaunchQuota::Proceed, Some(1))]);
+        let refused = launch.create_chat_for_work_item(&params("quota-refuse", HarnessId::ClaudeCode)).await.unwrap_err();
+        assert_eq!(refused.code, WorkOutlineErrorCode::LimitExceeded);
+        assert!(refused.message.contains("no room"), "{refused:?}");
+        assert!(core.workspace.chat(&derive_id("quota-refuse", roles::CHAT)).unwrap().is_none());
+        let retried = launch.create_chat_for_work_item(&params("quota-refuse", HarnessId::ClaudeCode)).await.unwrap();
+        assert!(core.workspace.chat(&retried.chat_id).unwrap().is_some());
+        assert!(gate.released.lock().unwrap().is_empty(), "a launch that started keeps its reservation");
+
+        // Rerouted: the chat runs on the other harness and the reply says so.
+        script(vec![(LaunchQuota::Reroute(HarnessId::Codex), Some(2))]);
+        let moved = launch.create_chat_for_work_item(&params("quota-reroute", HarnessId::ClaudeCode)).await.unwrap();
+        assert_eq!(core.workspace.chat_config(&moved.chat_id).unwrap().harness, HarnessId::Codex);
+        assert!(moved.detail.as_deref().is_some_and(|detail| detail.contains("balanced failover")), "{:?}", moved.detail);
+
+        // A launch that fails after the broker said yes gives its share back;
+        // the retry under the same operation id reserves again and starts.
+        script(vec![(LaunchQuota::Proceed, Some(3)), (LaunchQuota::Proceed, Some(4))]);
+        core.test_inject_work_item_launch_fault(LaunchStep::ChatCreated);
+        launch.create_chat_for_work_item(&params("quota-fail", HarnessId::ClaudeCode)).await.unwrap_err();
+        assert_eq!(*gate.released.lock().unwrap(), vec![3]);
+        launch.create_chat_for_work_item(&params("quota-fail", HarnessId::ClaudeCode)).await.unwrap();
+        assert_eq!(*gate.released.lock().unwrap(), vec![3], "the retry that started keeps its reservation");
         core.shutdown().await;
     }
 }
