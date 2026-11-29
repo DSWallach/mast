@@ -417,7 +417,9 @@ mod tests {
         );
         assert_eq!(run(&reviewer, Some(both.clone())).0.model.as_deref(), Some("r"));
         assert_eq!(run(&worker(HarnessId::ClaudeCode), Some(both)).0.model.as_deref(), Some("w"), "never reaches a worker");
-        assert_eq!(run(&reviewer, None).0.model, None, "no snapshot, no defaults");
+        // With no snapshot no role default applies; a Claude Code launch still
+        // carries the harness's built-in model, as it did before role defaults.
+        assert_eq!(run(&reviewer, None).0.model.as_deref(), Some("claude-opus-5-5"), "no snapshot, no role defaults");
     }
 
     #[test]
