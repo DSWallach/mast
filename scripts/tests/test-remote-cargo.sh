@@ -326,7 +326,7 @@ check "a conf with a failing command refuses the start" 1 "refused: cannot read 
 check "the name of a refused start can be used again" 1 "refused: cannot read" -- $A $W/mast-wt-build-a a $tag-cf6 -- cargo ok
 printf 'export REMOTE_CARGO_MAX_JOBS=3\n' > $tmp/home/Work/mast-remote-cargo.conf
 printf 'false\n' > $W/mast-slot-b.env
-check "a slot env with a failing command refuses the start" 1 "refused: cannot read the slot env" -- $A $W/mast-wt-build-b b $tag-cf7 -- cargo ok
+check "a slot env with a failing command refuses the start" 1 "infrastructure slot-env: cannot read the slot env" -- $A $W/mast-wt-build-b b $tag-cf7 -- cargo ok
 [ ! -e "/tmp/$tag-cf7.pid" ] && pass "a refused start for a failing slot env leaves no pid file" || fail "a failing slot env left a pid file"
 rm -f $W/mast-slot-b.env
 check "a bad conf does not touch a plain start" 0 "started" -- rc start h $W/other zz $tag-cf8 -- cargo ok
