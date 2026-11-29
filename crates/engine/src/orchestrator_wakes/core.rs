@@ -20,6 +20,7 @@ pub const DEDUPE_TTL_MS: i64 = 10 * 60_000;
 pub const ROUTINE_STOP_MAX_HOLD_MS: i64 = 30 * 60_000;
 /// Recent events remembered per orchestrator for the "unseen" marks.
 const LOG_CAP: usize = 50;
+const DELIVERED_ID_CAP: usize = 500;
 
 /// One worker event.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -195,7 +196,7 @@ impl WakeCore {
     pub fn remember_delivered_id(&mut self, orch: &str, id: &str, now: i64) {
         let ids = &mut self.orchs.entry(orch.to_owned()).or_default().delivered_ids;
         ids.insert(id.to_owned(), now);
-        if ids.len() > 500 && let Some(oldest) = ids.iter().min_by_key(|(_, at)| *at).map(|(id, _)| id.clone()) {
+        if ids.len() > DELIVERED_ID_CAP && let Some(oldest) = ids.iter().min_by_key(|(_, at)| *at).map(|(id, _)| id.clone()) {
             ids.remove(&oldest);
         }
     }
@@ -253,8 +254,8 @@ impl WakeCore {
         }
     }
 
-    /// Transfer undelivered events without reapplying settings or deduplication.
-    /// The caller serializes this with delivery and copies settings separately.
+    /// Transfer held events and copy the delivery dedupe history. The caller
+    /// serializes this with delivery and copies settings separately.
     pub fn transfer_held(&mut self, from: &str, to: &str) {
         if from == to {
             return;
@@ -264,10 +265,22 @@ impl WakeCore {
         };
         let held = std::mem::take(&mut source.held);
         let window_start = source.window_start_ms.take();
-        if held.is_empty() {
-            return;
-        }
+        let delivered_ids = source.delivered_ids.clone();
+        let delivered_keys = source.delivered_keys.clone();
         let destination = self.orchs.entry(to.to_owned()).or_default();
+        for (id, at) in delivered_ids {
+            let recorded = destination.delivered_ids.entry(id).or_insert(at);
+            *recorded = (*recorded).max(at);
+        }
+        for (key, at) in delivered_keys {
+            let recorded = destination.delivered_keys.entry(key).or_insert(at);
+            *recorded = (*recorded).max(at);
+        }
+        if destination.delivered_ids.len() > DELIVERED_ID_CAP {
+            let mut by_delivery: Vec<_> = destination.delivered_ids.drain().collect();
+            by_delivery.sort_unstable_by(|(id_a, at_a), (id_b, at_b)| (at_b, id_b).cmp(&(at_a, id_a)));
+            destination.delivered_ids.extend(by_delivery.into_iter().take(DELIVERED_ID_CAP));
+        }
         for event in held {
             if !destination.held.iter().any(|existing| existing.id == event.id) {
                 push_log(destination, event.clone(), false);
@@ -486,7 +499,7 @@ impl WakeCore {
         for event in &batch.events {
             o.delivered_keys.insert(event.key.clone(), now);
             o.delivered_ids.insert(event.id.clone(), now);
-            if o.delivered_ids.len() > 500 && let Some(oldest) = o.delivered_ids.iter().min_by_key(|(_, at)| *at).map(|(id, _)| id.clone()) {
+            if o.delivered_ids.len() > DELIVERED_ID_CAP && let Some(oldest) = o.delivered_ids.iter().min_by_key(|(_, at)| *at).map(|(id, _)| id.clone()) {
                 o.delivered_ids.remove(&oldest);
             }
             if let Some(entry) = o.log.iter_mut().find(|l| l.event.id == event.id) {
@@ -670,6 +683,25 @@ mod tests {
             core.decide("destination", 50_000, IDLE, false),
             Decision::Deliver(Batch { events: vec![report] })
         );
+    }
+
+    #[test]
+    fn hand_off_copies_delivered_ids_and_keys_without_refreshing_key_expiry() {
+        let mut core = WakeCore::new();
+        let now = 1_000;
+        let report = event(&mut core, "worker", WakeEventKind::WorkerReport, "report", now);
+        assert!(core.record("source", report.clone(), now));
+        core.delivered("source", &Batch { events: vec![report.clone()] }, now);
+        core.transfer_held("source", "destination");
+        core.transfer_held("source", "destination");
+
+        let mut same_id = report.clone();
+        same_id.key = "other-key".into();
+        assert!(!core.record("destination", same_id, now + 1));
+        let mut same_key = report;
+        same_key.id = "other-id".into();
+        assert!(!core.record("destination", same_key.clone(), now + 1));
+        assert!(core.record("destination", same_key, now + DEDUPE_TTL_MS));
     }
 
     #[test]

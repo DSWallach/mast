@@ -1300,12 +1300,13 @@ impl WorkItemLaunchService {
         let mut appendix = String::from("
 
 [Mast: reparented workers and their open Required Actions]");
-        if workers.is_empty() {
-            appendix.push_str("
-No active workers.");
-        }
+        let mut has_active_workers = false;
         for worker in workers {
             let chat = self.workspace.chat(&worker).map_err(engine_error)?;
+            if chat.as_ref().is_some_and(|chat| chat.archived) {
+                continue;
+            }
+            has_active_workers = true;
             let title = chat.as_ref().and_then(|chat| chat.title.as_deref()).unwrap_or("Untitled");
             let status = sessions.iter().find(|session| session.chat_id == worker)
                 .map(|session| format!("{:?}", session.status)).unwrap_or_else(|| "Unknown".into());
@@ -1317,6 +1318,10 @@ No active workers.");
                 appendix.push_str(&format!("
   - Required Action {}: {}", action.id, action.text));
             }
+        }
+        if !has_active_workers {
+            appendix.push_str("
+No active workers.");
         }
         Ok(appendix)
     }
