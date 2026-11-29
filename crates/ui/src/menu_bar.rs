@@ -425,6 +425,7 @@ impl Styled {
 pub enum MenuAction {
     OpenChat(String),
     OpenRequest { space_id: String, request_id: String },
+    OpenInstructionProposals { space_id: String, item_id: String },
     DecideRequest { space_id: String, request_id: String, decision: RequestDecision },
     DismissAllRequests(Vec<String>),
     OpenMast,
@@ -645,6 +646,15 @@ pub(crate) struct RequestPreview {
     pub actions: Vec<(String, RequestDecision)>,
 }
 
+/// A pending instruction proposal displayed in the menu bar.
+pub(crate) struct ProposalPreview {
+    pub space_id: String,
+    pub item_id: String,
+    pub text: String,
+    pub origin: String,
+    pub created_at: i64,
+}
+
 pub(crate) fn request_actions(
     kind: mast_proto::work_outline_user_actions::UserActionKind,
     options: &[mast_proto::work_outline_user_actions::RequestOption],
@@ -664,13 +674,20 @@ pub(crate) fn request_actions(
     }
 }
 
-/// Insert requests in priority and age order ahead of the chat sections.
-pub(crate) fn insert_requests(view: &mut MenuView, mut requests: Vec<RequestPreview>, now: DateTime<Utc>) {
+/// Insert requests in priority and age order, followed by pending instruction proposals.
+pub(crate) fn insert_requests(
+    view: &mut MenuView,
+    mut requests: Vec<RequestPreview>,
+    mut proposals: Vec<ProposalPreview>,
+    now: DateTime<Utc>,
+) {
     use mast_proto::work_outline_user_actions::UserActionKind;
-    if requests.is_empty() { return; }
+    if requests.is_empty() && proposals.is_empty() {
+        return;
+    }
     requests.sort_by(|a, b| (a.group, a.created_at, &a.request_id).cmp(&(b.group, b.created_at, &b.request_id)));
-    let request_ids = requests.iter().map(|request| request.request_id.clone()).collect();
-    let mut items = vec![Item::Section(format!("Requests · {}", requests.len()))];
+    let request_ids: Vec<_> = requests.iter().map(|request| request.request_id.clone()).collect();
+    let mut items = vec![Item::Section(format!("Requests · {}", requests.len() + proposals.len()))];
     for request in requests {
         let label = match request.kind {
             UserActionKind::Ask => "Ask", UserActionKind::Review => "Review",
@@ -690,10 +707,41 @@ pub(crate) fn insert_requests(view: &mut MenuView, mut requests: Vec<RequestPrev
             });
         }
     }
-    items.push(Item::Action {
-        action: MenuAction::DismissAllRequests(request_ids),
-        label: "Dismiss all".into(),
+    let has_proposals = !proposals.is_empty();
+    proposals.sort_by(|a, b| {
+        (a.created_at, &a.space_id, &a.item_id, &a.text, &a.origin)
+            .cmp(&(b.created_at, &b.space_id, &b.item_id, &b.text, &b.origin))
     });
+    for proposal in proposals {
+        let age = crate::work_outline::required_actions::age_label(proposal.created_at, now);
+        let text = proposal
+            .text
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or_default();
+        items.push(Item::Action {
+            action: MenuAction::OpenInstructionProposals {
+                space_id: proposal.space_id,
+                item_id: proposal.item_id,
+            },
+            label: format!(
+                "Review instruction proposal · {text} · {age} · {}",
+                proposal.origin
+            ),
+        });
+    }
+    if !request_ids.is_empty() {
+        items.push(Item::Action {
+            action: MenuAction::DismissAllRequests(request_ids),
+            label: if has_proposals {
+                "Dismiss all requests"
+            } else {
+                "Dismiss all"
+            }
+            .into(),
+        });
+    }
     view.items.splice(1..1, items);
 }
 

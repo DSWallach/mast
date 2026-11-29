@@ -252,7 +252,11 @@ pub fn outline_needs_heading(
             color
         })
         .child(SharedString::from(displayed))
-        .child(SharedString::from(format!("· {count}")))
+        .child(
+            div()
+                .debug_selector(|| format!("required-actions-group-count-{label}-{count}"))
+                .child(SharedString::from(format!("· {count}"))),
+        )
 }
 
 /// Command approval card in Needs-you.
