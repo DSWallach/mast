@@ -353,6 +353,10 @@ const FOREIGN_DELIVERY_CLAIM_GRACE_MS: i64 = 10 * 60 * 1000;
 // values, and each client-supplied lease must match the row's stored ID.
 const STEER_RECOVERY_LEASE_PREFIX: &str = "mast-steer-recovery:";
 
+fn is_held_row(row: &QueuedMessage) -> bool {
+    matches!(row.delivery_gate, Some(QueueDeliveryGate::HeldUntilWork { .. }))
+}
+
 fn is_steer_recovery_lease(lease_id: &str) -> bool {
     lease_id.starts_with(STEER_RECOVERY_LEASE_PREFIX)
 }
@@ -3255,6 +3259,21 @@ impl DocHost {
                 moved.push(row.id);
                 continue;
             }
+            // A held note goes on as a held note with its own id: a gated push
+            // that neither revives nor interrupts the successor.
+            if is_held_row(&row) {
+                if !reached.contains(&row.id) {
+                    if let Err(error) = target_handle.doc.push_queued(&row) {
+                        tracing::warn!(chat = %source, %error, "a held message could not be forwarded to the successor yet");
+                        outcome = QueueForward::Retry;
+                        continue;
+                    }
+                    target_handle.publish_queue();
+                }
+                needs_save = true;
+                moved.push(row.id);
+                continue;
+            }
             if row.delivery_gate.is_some() {
                 let notice = mast_proto::derive_id(&format!("{source}:{}", row.id), "handoff-queue-held");
                 let text = format!(
@@ -4233,6 +4252,11 @@ impl DocHost {
         else {
             return Ok(BeginQueueEditOutcome::Missing);
         };
+        // A held note is removed or released, never edited in place: an edit
+        // would replace the gate and turn it into an ordinary note.
+        if is_held_row(&item) {
+            return Ok(BeginQueueEditOutcome::Missing);
+        }
         if let Some(QueueDeliveryGate::Editing {
             owner_device_id,
             expires_at_ms,
@@ -4433,7 +4457,11 @@ impl DocHost {
                     base_text_hash,
                     ..
                 }) => (previous_lease_id, base_text_hash),
-                Some(QueueDeliveryGate::InstructionContextResetRequired { .. }) | None => {
+                Some(
+                    QueueDeliveryGate::InstructionContextResetRequired { .. }
+                    | QueueDeliveryGate::HeldUntilWork { .. },
+                )
+                | None => {
                     return Ok(FinishQueueEditOutcome::Lost);
                 }
             };
@@ -4980,6 +5008,9 @@ impl DocHost {
         loop {
             let head = match handle.doc.read_queue() {
                 Ok(rows) => {
+                    // Held notes wait for work: they never revive a chat and
+                    // never block the rows behind them.
+                    let rows: Vec<_> = rows.into_iter().filter(|row| !is_held_row(row)).collect();
                     if rows.iter().any(|row| !row.text.starts_with(mast_proto::SYSTEM_MESSAGE_PREFIX)) {
                         self.restore_final_archived_worker(&handle.chat_id);
                     }
@@ -5030,7 +5061,8 @@ impl DocHost {
                     QueueDeliveryGate::ReviewRequired { .. }
                     | QueueDeliveryGate::InstructionContextResetRequired { .. },
                 ) => return,
-                None => {}
+                // Filtered out of the head selection above.
+                Some(QueueDeliveryGate::HeldUntilWork { .. }) | None => {}
             }
             // A row that reached a handed-off chat after the forward above
             // read its queue waits for the next forward, never runs here.
@@ -6202,7 +6234,7 @@ impl DocHost {
     }
 
     pub(crate) fn session_doc_has_queued_turn(doc: &SessionDoc) -> Result<bool, EngineError> {
-        Ok(!doc.read_queue()?.is_empty()
+        Ok(doc.read_queue()?.iter().any(|row| !is_held_row(row))
             || doc.read_commands()?.iter().any(Self::pending_worker_command))
     }
 
