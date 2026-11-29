@@ -102,10 +102,36 @@ pub enum ProbeError {
     Unavailable(String),
 }
 
+/// An in-memory proof of which local login a reading used. It is not an
+/// account identifier suitable for persistence or cross-host authority.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ProbeAccount {
+    pool: [u8; 32],
+    login_generation: [u8; 32],
+}
+
+impl ProbeAccount {
+    pub fn new(pool: [u8; 32], login_generation: [u8; 32]) -> Self {
+        Self {
+            pool,
+            login_generation,
+        }
+    }
+}
+
 /// Read-only provider usage probe. Implementations must never refresh or
 /// rotate OAuth tokens.
 pub trait UsageProbe: Send + Sync {
     fn probe(&self, provider: Provider) -> Result<ProbeReading, ProbeError>;
+
+    /// Display-only probes may leave the account unverified. That reading
+    /// cannot authorize a submission that names a verified login.
+    fn probe_bound(
+        &self,
+        provider: Provider,
+    ) -> Result<(ProbeReading, Option<ProbeAccount>), ProbeError> {
+        self.probe(provider).map(|reading| (reading, None))
+    }
 }
 
 /// Local fallback (token-usage.sqlite3) used when a probe fails: the used
@@ -289,9 +315,10 @@ pub enum AutomaticTransferQuota {
     ConsiderDestination,
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct ProviderState {
     reading: Option<ProbeReading>,
+    account: Option<ProbeAccount>,
     last_polled: Option<DateTime<Utc>>,
     needs_sign_in: bool,
     fallback_fraction: Option<f32>,
@@ -299,9 +326,10 @@ struct ProviderState {
     wrr: f32,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 struct Reservation {
     provider: Provider,
+    pool: Option<[u8; 32]>,
     fraction: f32,
     taken_at: DateTime<Utc>,
 }
@@ -319,12 +347,22 @@ struct State {
 }
 
 impl State {
-    fn inflight(&self, provider: Provider) -> f32 {
+    fn pool(&self, provider: Provider) -> Option<[u8; 32]> {
+        self.providers
+            .get(&provider)
+            .and_then(|entry| entry.account)
+            .map(|account| account.pool)
+    }
+
+    fn reservations_for(&self, provider: Provider) -> impl Iterator<Item = &Reservation> {
+        let pool = self.pool(provider);
         self.reservations
             .values()
-            .filter(|r| r.provider == provider)
-            .map(|r| r.fraction)
-            .sum()
+            .filter(move |r| r.provider == provider && r.pool == pool)
+    }
+
+    fn inflight(&self, provider: Provider) -> f32 {
+        self.reservations_for(provider).map(|r| r.fraction).sum()
     }
 
     /// Used fraction including reservations; `None` when unknown.
@@ -569,7 +607,7 @@ impl QuotaBroker {
     /// it and returns without waiting. The lock is not held while probing, so
     /// reads see the last data, and each result as soon as it arrives.
     ///
-    /// A usable probe drops that provider's reservations that are at least
+    /// A usable probe drops reservations for its quota pool that are at least
     /// one poll interval old: the reading has had time to include their usage,
     /// so keeping them would count it twice. Younger ones are kept. A failed
     /// or unusable probe keeps them. The reservation TTL bounds how long
@@ -610,25 +648,28 @@ impl QuotaBroker {
             broker: self,
             provider,
         };
-        let result = self.probe.probe(provider);
+        let result = self.probe.probe_bound(provider);
         let fallback = match result {
             Ok(_) => None,
             Err(_) => self.fallback.local_fraction(provider),
         };
         let mut state = self.lock_state();
-        if result.as_ref().is_ok_and(|reading| {
-            authoritative_fraction(reading).is_some() && !reset_passed(reading, self.clock.now())
-        }) {
+        if let Ok((reading, account)) = &result
+            && authoritative_fraction(reading).is_some()
+            && !reset_passed(reading, self.clock.now())
+        {
             let max_age = self.interval(provider);
-            state
-                .reservations
-                .retain(|_, r| r.provider != provider || now - r.taken_at < max_age);
+            let pool = account.map(|account| account.pool);
+            state.reservations.retain(|_, r| {
+                r.provider != provider || r.pool != pool || now - r.taken_at < max_age
+            });
         }
         let entry = state.providers.entry(provider).or_default();
         entry.last_polled = Some(now);
         match result {
-            Ok(reading) => {
+            Ok((reading, account)) => {
                 entry.reading = Some(reading);
+                entry.account = account;
                 entry.needs_sign_in = false;
                 entry.fallback_fraction = None;
             }
@@ -656,10 +697,12 @@ impl QuotaBroker {
     ) -> u64 {
         state.next_reservation += 1;
         let id = state.next_reservation;
+        let pool = state.pool(provider);
         state.reservations.insert(
             id,
             Reservation {
                 provider,
+                pool,
                 fraction,
                 taken_at: now,
             },
@@ -758,6 +801,34 @@ impl QuotaBroker {
         let reservation = matches!(decision, Decision::Dispatch(_))
             .then(|| Self::reserve_locked(&mut state, provider, cost, now));
         (decision, reservation, config)
+    }
+
+    /// Reserve only if the reading came from the verified login this
+    /// submission will use. Credential rotation can invalidate a reading
+    /// while keeping its pool's outstanding reservations in force.
+    pub fn dispatch_on_account(
+        &self,
+        provider: Provider,
+        account: Option<ProbeAccount>,
+        cost: f32,
+    ) -> Option<u64> {
+        let account = account?;
+        let mut state = self.lock_state();
+        let now = self.clock.now();
+        let config = self.config();
+        if state
+            .providers
+            .get(&provider)
+            .and_then(|entry| entry.account)
+            != Some(account)
+            || !matches!(
+                self.decide_exact(&state, config, provider, cost, now),
+                Decision::Dispatch(_)
+            )
+        {
+            return None;
+        }
+        Some(Self::reserve_locked(&mut state, provider, cost, now))
     }
 
     fn dispatch_with_policy(
@@ -904,9 +975,7 @@ impl QuotaBroker {
             .map(|(f, reset)| (f, reset.filter(|at| *at > now).unwrap_or(next_poll)))
             .collect();
         let reserved: Vec<(f32, DateTime<Utc>)> = state
-            .reservations
-            .values()
-            .filter(|r| r.provider == provider)
+            .reservations_for(provider)
             .map(|r| {
                 // The first successful poll at that age, or the TTL if sooner.
                 let aged_out = (r.taken_at + interval).max(next_poll);
@@ -1038,6 +1107,27 @@ mod tests {
                 .get(&p)
                 .cloned()
                 .unwrap_or(Err(ProbeError::Unavailable("none".into())))
+        }
+    }
+
+    type BoundReading = Arc<Mutex<(ProbeReading, Option<ProbeAccount>)>>;
+
+    struct BoundClaudeProbe(BoundReading);
+
+    impl UsageProbe for BoundClaudeProbe {
+        fn probe(&self, provider: Provider) -> Result<ProbeReading, ProbeError> {
+            self.probe_bound(provider).map(|(reading, _)| reading)
+        }
+
+        fn probe_bound(
+            &self,
+            provider: Provider,
+        ) -> Result<(ProbeReading, Option<ProbeAccount>), ProbeError> {
+            if provider == Provider::ClaudeCode {
+                Ok(self.0.lock().unwrap().clone())
+            } else {
+                Err(ProbeError::Unavailable("none".into()))
+            }
         }
     }
     struct FakeFallback(Option<f32>);
@@ -1655,6 +1745,56 @@ mod tests {
         assert_eq!(decision, Decision::Dispatch(Provider::ClaudeCode));
         assert!(reservation.is_some());
         assert!(matches!(submit(), (Decision::Freeze { .. }, None, _)));
+    }
+
+    #[test]
+    fn account_bound_admission_requires_current_login_and_counts_only_its_pool() {
+        let clock = Arc::new(MockClock::new(Utc::now()));
+        let now = clock.now();
+        let sample = |reset_seconds| ProbeReading {
+            windows: vec![window(
+                0.82,
+                Some(now + chrono::TimeDelta::seconds(reset_seconds)),
+            )],
+            credit_budget_fraction: None,
+        };
+        let first_login = ProbeAccount::new([1; 32], [2; 32]);
+        let rotated_login = ProbeAccount::new([1; 32], [3; 32]);
+        let other_pool = ProbeAccount::new([4; 32], [5; 32]);
+        let samples = Arc::new(Mutex::new((sample(30), Some(first_login))));
+        let broker = QuotaBroker::new(
+            BrokerConfig::default(),
+            Box::new(SharedClock(clock.clone())),
+            Box::new(BoundClaudeProbe(samples.clone())),
+            Box::new(FakeFallback(None)),
+        )
+        .unwrap();
+        let admit = |account| broker.dispatch_on_account(Provider::ClaudeCode, account, 0.02);
+        broker.set_orchestration_active(true);
+        broker.poll_due();
+        assert!(admit(None).is_none());
+        assert!(admit(Some(rotated_login)).is_none());
+        let first = admit(Some(first_login)).unwrap();
+
+        clock.advance(Duration::from_secs(30));
+        assert!(admit(Some(first_login)).is_none());
+        *samples.lock().unwrap() = (sample(45), Some(rotated_login));
+        broker.poll_due();
+        assert!(admit(Some(first_login)).is_none());
+        assert!(admit(Some(rotated_login)).is_none());
+
+        clock.advance(Duration::from_secs(15));
+        *samples.lock().unwrap() = (sample(75), Some(other_pool));
+        broker.poll_due();
+        assert!(admit(Some(other_pool)).is_some());
+        assert!(admit(Some(rotated_login)).is_none());
+
+        clock.advance(Duration::from_secs(30));
+        *samples.lock().unwrap() = (sample(90), Some(rotated_login));
+        broker.poll_due();
+        assert!(admit(Some(rotated_login)).is_none());
+        broker.release(first);
+        assert!(admit(Some(rotated_login)).is_some());
     }
 
     #[test]
