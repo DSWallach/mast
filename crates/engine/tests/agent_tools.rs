@@ -11139,7 +11139,7 @@ async fn the_ledger_records_a_prompt_and_its_answer_while_friction_capture_is_of
     *rig.harness.questions.lock().unwrap() = vec![token_question("approval")];
     rig.core.sessions.set_auto_capture_friction(false);
     let mut signals = rig.core.sessions.watch_worker_signals();
-    rig.core.doc_host.queue_command(CHAT, run_command("test", &rig.space_path)).unwrap();
+    rig.core.doc_host.queue_command(CHAT, rules_run(&rig, false)).unwrap();
     let input = loop {
         if let mast_engine::sessions::WorkerSignal::Input { input, .. } = tokio::time::timeout(Duration::from_secs(10), signals.recv()).await.unwrap().unwrap() { break input; }
     };
@@ -11175,7 +11175,7 @@ async fn a_live_worker_denial_settles_the_existing_ledger_request() {
     let rig = rig().await;
     *rig.harness.questions.lock().unwrap() = vec![token_question("approval")];
     let mut signals = rig.core.sessions.watch_worker_signals();
-    rig.core.doc_host.queue_command(CHAT, run_command("test", &rig.space_path)).unwrap();
+    rig.core.doc_host.queue_command(CHAT, rules_run(&rig, false)).unwrap();
     let input = loop {
         let signal = tokio::time::timeout(Duration::from_secs(10), signals.recv()).await.unwrap().unwrap();
         if let mast_engine::sessions::WorkerSignal::Input { input, .. } = signal {
@@ -11223,7 +11223,7 @@ async fn an_interrupt_settles_a_pending_request_as_cancelled() {
     let rig = rig().await;
     *rig.harness.questions.lock().unwrap() = vec![token_question("approval")];
     let mut signals = rig.core.sessions.watch_worker_signals();
-    rig.core.doc_host.queue_command(CHAT, run_command("test", &rig.space_path)).unwrap();
+    rig.core.doc_host.queue_command(CHAT, rules_run(&rig, false)).unwrap();
     loop {
         if let mast_engine::sessions::WorkerSignal::Input { .. } = tokio::time::timeout(Duration::from_secs(10), signals.recv()).await.unwrap().unwrap() { break; }
     }
