@@ -1778,6 +1778,93 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pin_recovery_retries_failed_publication_with_the_ref_already_present() {
+        use crate::build_jobs::{BuildJobsConfig, HostProfile, ListFilter};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let repo = root.join("repo");
+        fs::create_dir(&repo).unwrap();
+        git::run(&repo, &["init", "-q", "-b", "main"]).unwrap();
+        git::run(&repo, &["commit", "--allow-empty", "-qm", "base"]).unwrap();
+        let base = git::run(&repo, &["rev-parse", "HEAD"]).unwrap();
+        git::run(&repo, &["checkout", "-qb", "worker"]).unwrap();
+        fs::write(repo.join("worker.txt"), "tested change\n").unwrap();
+        git::run(&repo, &["add", "worker.txt"]).unwrap();
+        git::run(&repo, &["commit", "-qm", "worker"]).unwrap();
+        let tested = git::run(&repo, &["rev-parse", "HEAD"]).unwrap();
+        git::run(&repo, &["checkout", "-q", "main"]).unwrap();
+
+        let builds = BuildJobs::builder(BuildJobsConfig::new(
+            root.join("builds"),
+            vec![HostProfile::local(root.to_path_buf())],
+        ))
+        .open()
+        .unwrap();
+        let queue_dir = root.join("queue");
+        let queue = MergeQueue::open(&queue_dir, builds.clone()).unwrap();
+        let accepted = queue
+            .submit(NewLandRequest {
+                repo: repo.clone(),
+                project_id: "proj".into(),
+                work_item_id: "item".into(),
+                branch: "worker".into(),
+                tested_sha: tested.clone(),
+                base_ref: base,
+                target_ref: "mast/int/proj/lead".into(),
+                changelog_fragment: None,
+                doc_deltas: Vec::new(),
+                build: BuildSpec {
+                    argv: vec!["true".into()],
+                    timeout_secs: None,
+                    awaiting_approval: false,
+                },
+                owner: BuildOwner {
+                    chat_id: "chat".into(),
+                    space_id: "space".into(),
+                    device_id: "device".into(),
+                },
+                routing: None,
+            })
+            .unwrap();
+        let intent = record_pin_intent(&queue.inner.root, &accepted).unwrap();
+        let reference = pin(&accepted.id, "tested");
+        let git_dir = Path::new(&accepted.repo);
+        git::run(git_dir, &["update-ref", "-d", &reference, &tested]).unwrap();
+        assert_eq!(git::tested_pin_oid(git_dir, &reference).unwrap(), None);
+        drop(queue);
+
+        // Recovery creates the ref, then the publication flush fails. On the
+        // next step the ref already exists and the flush must still succeed.
+        git::FAIL_PIN_DIRECTORY_SYNC.set(true);
+        let queue = MergeQueue::open(&queue_dir, builds.clone()).unwrap();
+        assert_eq!(
+            git::tested_pin_oid(git_dir, &reference).unwrap(),
+            Some(tested.clone())
+        );
+        assert!(intent.exists());
+        let outcome = queue.step(&accepted.repo, &accepted.target_ref).unwrap();
+        let StepOutcome::Waiting { request_id, reason } = outcome else {
+            panic!("the request must wait for the publication sync: {outcome:?}");
+        };
+        assert_eq!(request_id, accepted.id);
+        assert!(reason.contains("injected pin directory sync failure"), "{reason}");
+        assert!(intent.exists());
+        assert!(builds.list(&ListFilter::default()).unwrap().is_empty());
+
+        git::FAIL_PIN_DIRECTORY_SYNC.set(false);
+        assert_eq!(
+            queue.step(&accepted.repo, &accepted.target_ref).unwrap(),
+            StepOutcome::Advanced {
+                request_id: accepted.id,
+                state: LandState::Building,
+            },
+        );
+        assert!(!intent.exists());
+        assert_eq!(git::tested_pin_oid(git_dir, &reference).unwrap(), Some(tested));
+    }
+
+    #[test]
     fn only_main_and_integration_branches_may_be_targets() {
         for (given, full) in [
             ("main", "refs/heads/main"),

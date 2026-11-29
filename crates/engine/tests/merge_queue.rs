@@ -1944,6 +1944,12 @@ async fn an_invalid_tested_pin_intent_holds_the_lane_but_allows_withdrawal() {
         json!({"repo": accepted.repo, "tested_sha": sha}).to_string(),
     )
     .unwrap();
+    let outcome = queue.step(&accepted.repo, &accepted.target_ref).unwrap();
+    let StepOutcome::Waiting { request_id, reason } = outcome else {
+        panic!("the moved pin must hold the request before withdrawal: {outcome:?}");
+    };
+    assert_eq!(request_id, accepted.id);
+    assert!(reason.contains("does not resolve to the expected commit"), "{reason}");
     let withdrawn = queue.cancel(&accepted.id, "withdrawn").unwrap();
     assert_eq!(withdrawn.state, LandState::Cancelled);
     assert_eq!(git(&f.repo, &["rev-parse", &reference]), f.base);

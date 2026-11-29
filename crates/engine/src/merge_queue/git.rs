@@ -17,6 +17,12 @@ const AUTHOR_NAME: &str = "Mast MergeQueue";
 const AUTHOR_EMAIL: &str = "merge-queue@mast.invalid";
 const DURABLE_REF_ARGS: &[&str] = &["-c", "core.fsync=reference", "-c", "core.fsyncMethod=fsync"];
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static FAIL_PIN_DIRECTORY_SYNC: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
 fn git_error(args: &[&str], detail: impl std::fmt::Display) -> MergeQueueError {
     MergeQueueError::Git(format!("git {}: {detail}", args.join(" ")))
 }
@@ -161,9 +167,14 @@ fn sync_ref_publication(
     {
         // A ref deletion can also remove its now-empty parent directories.
         match File::open(folder) {
-            Ok(file) => file
-                .sync_all()
-                .map_err(|e| git_error(&args, format!("sync {}: {e}", folder.display())))?,
+            Ok(file) => {
+                #[cfg(test)]
+                if FAIL_PIN_DIRECTORY_SYNC.get() {
+                    return Err(git_error(&args, "injected pin directory sync failure"));
+                }
+                file.sync_all()
+                    .map_err(|e| git_error(&args, format!("sync {}: {e}", folder.display())))?;
+            }
             Err(e) if after_deletion && e.kind() == ErrorKind::NotFound && folder != dir => {}
             Err(e) => return Err(git_error(&args, format!("open {}: {e}", folder.display()))),
         }
