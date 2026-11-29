@@ -1084,10 +1084,7 @@ impl MergeQueue {
         let repo = Path::new(&request.repo);
         // A blocked request can be withdrawn while its tested pin belongs to
         // another writer. Delete only the pin that still has our tested OID.
-        let _ = git::run(
-            repo,
-            &["update-ref", "--no-deref", "-d", &pin(&request.id, "tested"), &request.tested_sha],
-        );
+        let _ = git::discard_tested_pin(repo, &pin(&request.id, "tested"), &request.tested_sha);
         let _ = git::run(repo, &["update-ref", "-d", &pin(&request.id, "candidate")]);
     }
 
