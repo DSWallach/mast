@@ -170,14 +170,7 @@ fn capture_unrecorded(
     }
     for review in reviews {
         let record_id = review_record_id(attempt, review);
-        let exists = ledger.read(|db| {
-            db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM run_records WHERE record_id=?1)",
-                [&record_id],
-                |row| row.get::<_, bool>(0),
-            )
-        })?;
-        if !exists {
+        if !ledger.read(|db| review_exists(db, &record_id))? {
             record_review(&record_id, review)?;
         }
     }
@@ -188,6 +181,14 @@ fn terminal_exists(db: &Connection, attempt: &str) -> rusqlite::Result<bool> {
     db.query_row(
         "SELECT EXISTS(SELECT 1 FROM run_terminal_attempts WHERE attempt_id=?1)",
         [attempt],
+        |row| row.get(0),
+    )
+}
+
+fn review_exists(db: &Connection, record_id: &str) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM run_records WHERE record_id=?1)",
+        [record_id],
         |row| row.get(0),
     )
 }
@@ -227,11 +228,8 @@ fn terminal_metering(
         at_ms: request.updated_at,
     });
     TerminalMetering {
-        operation_id: request.completion_operation_id.clone().into(),
-        device_id: Some(&request.owner.device_id)
-            .filter(|id| !id.is_empty())
-            .cloned()
-            .into(),
+        operation_id: marker.operation_id.clone().into(),
+        device_id: marker.device_id.clone().into(),
         task_role: class.map(|class| class.role).into(),
         context_window_tokens,
         acceptance_receipt,
@@ -458,6 +456,9 @@ impl ModelFitLedger {
             .and_then(wire_name);
         let implementer_id = attempt_id(&request.owner.chat_id);
         self.write(|tx| {
+            if review_exists(tx, record_id)? {
+                return Ok(());
+            }
             let class: Option<String> = tx.query_row(
                 "SELECT task_class FROM run_records WHERE record_id=?1 AND work_item_id=?2",
                 params![implementer_id, request.work_item_id], |row| row.get(0),
@@ -507,6 +508,8 @@ mod tests {
             outcome: TerminalOutcome::GateFailed,
             landed_sha: None,
             build: BuildProvenance::current(),
+            operation_id: None,
+            device_id: None,
         };
         let reviews = [SavedVerdict {
             reviewed_sha: "commit".into(),

@@ -140,6 +140,10 @@ pub(crate) struct SavedTerminal {
     pub outcome: TerminalOutcome,
     pub landed_sha: Option<String>,
     pub build: BuildProvenance,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

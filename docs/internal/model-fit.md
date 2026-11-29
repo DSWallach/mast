@@ -146,8 +146,9 @@ records), `terminal_attempts`, and `outcomes`. An absent ledger returns
 returns the same report, including usage totals and outcome IDs.
 
 Runs expose the recorded task-class role, context window, elapsed milliseconds
-and observation time. Terminal metering carries the owning device and, when
-the completion created the attempt, its operation ID. A later binding to an
+and observation time. The terminal marker saves the owning device and, when
+the completion created the attempt, its operation ID. An older terminal marker
+without these fields leaves them `unknown`. A later binding to an
 existing attempt leaves the original evidence intact. Package identity remains
 `unknown` until the producer supplies it. Elapsed values and receipt times
 are in milliseconds. Cost remains null and the rate date stays `unknown`

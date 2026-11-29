@@ -2439,11 +2439,54 @@ async fn model_fit_recovers_landed_review_pins_and_infrastructure_from_the_queue
         .unwrap();
     f.queue.cancel(&infra_retry.id, "withdrawn").unwrap();
 
-    // Simulate stopping after queue commits with no ledger receiver. Reopen
-    // twice to exercise both crash recovery and duplicate observation replay.
-    assert!(read_model_stats(&f.root).unwrap().terminal_attempts.is_empty());
+    // Give the queued receipts a historical revision so recovery must use
+    // the saved marker even when the process running the replay has changed.
+    let queue_db = rusqlite::Connection::open(f.root.join("queue/merge-queue.sqlite3")).unwrap();
+    assert_eq!(
+        queue_db
+            .execute(
+                "UPDATE requests SET data=json_set(data,
+                '$.terminal.build.build_revision','saved-terminal-revision',
+                '$.savedVerdicts[0].build.build_revision','saved-review-revision')
+             WHERE id=?1",
+                [&request.id],
+            )
+            .unwrap(),
+        1,
+    );
+    drop(queue_db);
+
+    assert!(
+        read_model_stats(&f.root)
+            .unwrap()
+            .terminal_attempts
+            .is_empty()
+    );
     drop(ledger);
-    for _ in 0..2 {
+    let ledger_db = rusqlite::Connection::open(f.root.join("model-fit.sqlite3")).unwrap();
+    let mut first_snapshot = None;
+    for missing in [None, Some("review"), Some("terminal"), None] {
+        match missing {
+            Some("review") => assert_eq!(
+                ledger_db
+                    .execute(
+                        "DELETE FROM run_records WHERE kind='review' AND work_item_id=?1",
+                        [&event.work_item_id],
+                    )
+                    .unwrap(),
+                1
+            ),
+            Some("terminal") => assert_eq!(
+                ledger_db
+                    .execute(
+                        "DELETE FROM run_terminal_attempts WHERE attempt_id=?1",
+                        [&request.id],
+                    )
+                    .unwrap(),
+                1
+            ),
+            _ => {}
+        }
         let queue = MergeQueue::open(&f.root.join("queue"), f.builds.clone()).unwrap();
         let ledger = ModelFitLedger::open(&f.root).unwrap();
         let recorder = ledger.observe_merge_queue(
@@ -2452,6 +2495,12 @@ async fn model_fit_recovers_landed_review_pins_and_infrastructure_from_the_queue
         assert_eq!(land_for_completion(&workspace, &queue, &resolver, &event).unwrap().unwrap().id, request.id);
         drop(queue);
         recorder.await.unwrap();
+
+        let snapshot = serde_json::to_vec(&read_model_stats(&f.root).unwrap()).unwrap();
+        match &first_snapshot {
+            Some(first) => assert_eq!(&snapshot, first, "replay with missing {missing:?}"),
+            None => first_snapshot = Some(snapshot),
+        }
     }
     let stats = read_model_stats(&f.root).unwrap();
     assert_eq!(stats.outcomes.len(), 1);
@@ -2479,6 +2528,10 @@ async fn model_fit_recovers_landed_review_pins_and_infrastructure_from_the_queue
         )
     );
     assert_eq!(terminal(&request.id).accepted, Some(true));
+    assert_eq!(
+        terminal(&request.id).build_revision,
+        "saved-terminal-revision"
+    );
     let metering = &terminal(&request.id).metering;
     use mast_engine::model_fit::Metered;
     assert_eq!(
@@ -2527,6 +2580,7 @@ async fn model_fit_recovers_landed_review_pins_and_infrastructure_from_the_queue
     assert_eq!(reviews.len(), 1);
     assert_eq!(reviews[0]["record_id"], acceptance.review_record_id);
     assert_eq!(reviews[0]["approved"], true);
+    assert_eq!(reviews[0]["build_revision"], "saved-review-revision");
     assert_eq!(reviews[0]["cross_family"], true);
     assert!(reviews[0]["findings_high"].is_null());
 }

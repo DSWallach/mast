@@ -301,6 +301,10 @@ impl LandRequest {
             outcome,
             landed_sha,
             build: BuildProvenance::current(),
+            operation_id: self.completion_operation_id.clone(),
+            device_id: Some(&self.owner.device_id)
+                .filter(|id| !id.is_empty())
+                .cloned(),
         });
     }
 
