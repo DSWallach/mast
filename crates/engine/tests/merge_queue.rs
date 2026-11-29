@@ -1282,6 +1282,8 @@ fn infrastructure_conflict_cancel_and_unattributed_results_are_not_scoreable() {
     f.drive();
     let job = f.state(&infra).build_job_id.unwrap();
     f.builds.cancel(&job, None).unwrap();
+    // The cancelled job ends once its process has exited.
+    *f.builder.exit.lock().unwrap() = Some(1);
     f.drive();
     assert_eq!(f.state(&infra).state, LandState::Failed);
 
