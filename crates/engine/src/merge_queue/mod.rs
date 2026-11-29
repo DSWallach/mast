@@ -716,14 +716,17 @@ impl MergeQueue {
                 // Git outside the registry lock and publish the accepted row
                 // and binding only once the tested commit has a ref.
                 let intent = record_pin_intent(&self.inner.root, &request)?;
+                let pin_lock = pin_lock.as_ref().expect("automatic submission holds the pin lock");
                 let accepted = git::pin_before_acceptance(
                     &repo,
                     &pin(&request.id, "tested"),
                     &request.tested_sha,
-                    pin_lock.as_ref().expect("automatic submission holds the pin lock"),
+                    pin_lock,
                 )
                 .and_then(|()| accept(&mut request));
-                if let Err(error) = settle_pin_intent(&self.inner.store, &request.id, &intent) {
+                if let Err(error) =
+                    settle_pin_intent(&self.inner.store, &request.id, &intent, pin_lock)
+                {
                     tracing::warn!(request = %request.id, %error, "merge queue: will recover tested pin intent on reopen");
                 }
                 accepted?;
@@ -1602,7 +1605,12 @@ fn record_pin_intent(
     Ok(path)
 }
 
-fn settle_pin_intent(store: &store::Store, id: &str, path: &Path) -> Result<(), MergeQueueError> {
+fn settle_pin_intent(
+    store: &store::Store,
+    id: &str,
+    path: &Path,
+    pin_lock: &fs::File,
+) -> Result<(), MergeQueueError> {
     let bytes = fs::read(path).map_err(pin_intent_error)?;
     let intent: TestedPinIntent = serde_json::from_slice(&bytes).map_err(pin_intent_error)?;
     let repo = Path::new(&intent.repo);
@@ -1618,14 +1626,26 @@ fn settle_pin_intent(store: &store::Store, id: &str, path: &Path) -> Result<(), 
     {
         return Err(pin_intent_error("intent does not match the stored request"));
     }
+    let reference = pin(id, "tested");
+    let sha = &intent.tested_sha;
     if request.is_none_or(|request| request.state.is_terminal()) {
-        git::discard_tested_pin(repo, &pin(id, "tested"), &intent.tested_sha)?;
+        git::discard_tested_pin(repo, &reference, sha)?;
+    } else {
+        match git::tested_pin_oid(repo, &reference)? {
+            None => git::pin_before_acceptance(repo, &reference, sha, pin_lock)?,
+            Some(oid) if &oid == sha && git::commit_id(repo, &reference)?.as_ref() == Some(sha) => {}
+            Some(_) => {
+                return Err(pin_intent_error(
+                    "the tested pin does not resolve to the expected commit",
+                ));
+            }
+        }
     }
     fs::remove_file(path).map_err(pin_intent_error)
 }
 
 fn recover_pin_intents(root: &Path, store: &store::Store) -> Result<(), MergeQueueError> {
-    let _pin_lock = lock_pin_intents(root)?;
+    let pin_lock = lock_pin_intents(root)?;
     let entries = fs::read_dir(root).map_err(|error| MergeQueueError::Store(error.to_string()))?;
     for entry in entries {
         let entry = entry.map_err(|error| MergeQueueError::Store(error.to_string()))?;
@@ -1637,7 +1657,7 @@ fn recover_pin_intents(root: &Path, store: &store::Store) -> Result<(), MergeQue
             continue;
         };
         if uuid::Uuid::parse_str(id).is_ok()
-            && let Err(error) = settle_pin_intent(store, id, &entry.path())
+            && let Err(error) = settle_pin_intent(store, id, &entry.path(), &pin_lock)
         {
             tracing::warn!(request = id, %error, "merge queue: could not recover tested pin intent");
         }

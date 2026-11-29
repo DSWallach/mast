@@ -1793,6 +1793,46 @@ async fn restart_recovers_tested_pins_on_both_sides_of_automatic_acceptance() {
     assert_eq!(replay, Some(accepted));
 }
 
+#[tokio::test]
+async fn restart_restores_a_missing_accepted_pin_without_overwriting_a_different_oid() {
+    let f = Fixture::new(&[]);
+    let sha = f.branch("worker", &[("worker.txt", "worker\n")]);
+    let resolver = FakeResolver {
+        repo: f.repo.clone(),
+        base: f.base.clone(),
+        with_plan: true,
+    };
+    let (workspace, event) = completion_event(&f, "worker", &sha);
+    let accepted = land_for_completion(&workspace, &f.queue, &resolver, &event)
+        .unwrap()
+        .unwrap();
+    let queue_dir = f.root.join("queue");
+    let reference = format!("refs/mast/merge-queue/{}/tested", accepted.id);
+    let intent = queue_dir.join(format!("tested-pin-intent-{}", accepted.id));
+    std::fs::write(
+        &intent,
+        json!({"repo": accepted.repo, "tested_sha": sha}).to_string(),
+    )
+    .unwrap();
+    git(&f.repo, &["branch", "-D", "worker"]);
+    git(&f.repo, &["update-ref", &reference, &f.base, &sha]);
+    drop(f.queue);
+
+    let queue = MergeQueue::open(&queue_dir, f.builds.clone()).unwrap();
+    assert_eq!(queue.get(&accepted.id).unwrap(), accepted);
+    assert_eq!(git(&f.repo, &["rev-parse", &reference]), f.base);
+    assert!(intent.exists(), "a different OID cannot settle the intent");
+    drop(queue);
+
+    // Simulate the accepted row and intent surviving without the ref.
+    git(&f.repo, &["update-ref", "-d", &reference, &f.base]);
+    assert!(!git(&f.repo, &["rev-list", "--all"]).lines().any(|oid| oid == sha));
+    let queue = MergeQueue::open(&queue_dir, f.builds).unwrap();
+    assert_eq!(git(&f.repo, &["rev-parse", &reference]), sha);
+    assert!(!intent.exists());
+    assert_eq!(queue.get(&accepted.id).unwrap(), accepted);
+}
+
 #[test]
 fn pin_recovery_retries_git_cleanup_and_leaves_moved_refs_alone() {
     let f = Fixture::new(&[]);

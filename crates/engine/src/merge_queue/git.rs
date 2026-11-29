@@ -8,12 +8,14 @@
 use super::MergeQueueError;
 use std::{
     fs::File,
+    io::ErrorKind,
     path::{Path, PathBuf},
     process::{Output, Stdio},
 };
 
 const AUTHOR_NAME: &str = "Mast MergeQueue";
 const AUTHOR_EMAIL: &str = "merge-queue@mast.invalid";
+const DURABLE_REF_ARGS: &[&str] = &["-c", "core.fsync=reference", "-c", "core.fsyncMethod=fsync"];
 
 fn git_error(args: &[&str], detail: impl std::fmt::Display) -> MergeQueueError {
     MergeQueueError::Git(format!("git {}: {detail}", args.join(" ")))
@@ -81,34 +83,81 @@ pub(super) fn run(dir: &Path, args: &[&str]) -> Result<String, MergeQueueError> 
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
-/// Hold the queue's pin lock if the engine exits while Git writes the ref.
-/// This argv form of update-ref does not read its inherited stdin.
+/// Create a durable pin before SQLite can accept a request. Git inherits the
+/// queue's pin lock and does not read stdin in this form of update-ref.
 pub(super) fn pin_before_acceptance(
     dir: &Path,
     reference: &str,
     sha: &str,
     pin_lock: &File,
 ) -> Result<(), MergeQueueError> {
-    let args = ["update-ref", reference, sha];
+    let absent = "0".repeat(sha.len());
+    let mut args = DURABLE_REF_ARGS.to_vec();
+    args.extend(["update-ref", "--no-deref", reference, sha, &absent]);
     let locked_file = pin_lock.try_clone().map_err(|e| git_error(&args, e))?;
     let out = output_with_stdin(dir, &args, Stdio::from(locked_file))?;
     if !out.status.success() {
         return Err(failure(&args, &out));
     }
+    sync_ref_publication(dir, reference)?;
+    if tested_pin_oid(dir, reference)?.as_deref() != Some(sha) {
+        return Err(git_error(&args, "the tested pin changed before acceptance"));
+    }
     Ok(())
+}
+
+pub(super) fn tested_pin_oid(dir: &Path, reference: &str) -> Result<Option<String>, MergeQueueError> {
+    let args = ["rev-parse", "--verify", "--quiet", "--end-of-options", reference];
+    let out = output(dir, &args)?;
+    match out.status.code() {
+        Some(0) => Ok(Some(String::from_utf8_lossy(&out.stdout).trim().to_owned())),
+        Some(1) if out.stderr.is_empty() => Ok(None),
+        _ => Err(failure(&args, &out)),
+    }
 }
 
 /// Discard the intended pin if the ref still points to the tested object.
 pub(super) fn discard_tested_pin(dir: &Path, reference: &str, sha: &str) -> Result<(), MergeQueueError> {
-    let args = ["rev-parse", "--verify", "--quiet", "--end-of-options", reference];
-    let out = output(dir, &args)?;
-    match out.status.code() {
-        Some(0) if String::from_utf8_lossy(&out.stdout).trim() == sha => {
-            run(dir, &["update-ref", "--no-deref", "-d", reference, sha])?;
+    if tested_pin_oid(dir, reference)?.as_deref() == Some(sha) {
+        let mut args = DURABLE_REF_ARGS.to_vec();
+        args.extend(["update-ref", "--no-deref", "-d", reference, sha]);
+        run(dir, &args)?;
+    }
+    sync_ref_publication(dir, reference)
+}
+
+/// Git flushes the ref contents before rename. Flush the directories that
+/// publish those contents, including ancestors a new ref may have created.
+/// `dir` is the canonical common Git directory.
+fn sync_ref_publication(dir: &Path, reference: &str) -> Result<(), MergeQueueError> {
+    let args = ["config", "--local", "--get", "extensions.refStorage"];
+    let config = output(dir, &args)?;
+    let storage = match config.status.code() {
+        Some(0) => String::from_utf8_lossy(&config.stdout).trim().to_owned(),
+        Some(1) if config.stderr.is_empty() => "files".into(),
+        _ => return Err(failure(&args, &config)),
+    };
+    let publication = match storage.as_str() {
+        "files" => {
+            let mut folder = dir.join(reference);
+            folder.pop();
+            folder
         }
-        Some(0) => {}
-        Some(1) if out.stderr.is_empty() => {}
-        _ => return Err(failure(&args, &out)),
+        "reftable" => dir.join("reftable"),
+        _ => return Err(git_error(&args, format!("unsupported ref storage {storage:?}"))),
+    };
+    for folder in publication
+        .ancestors()
+        .take_while(|path| path.starts_with(dir))
+    {
+        // A ref deletion can also remove its now-empty parent directories.
+        match File::open(folder) {
+            Ok(file) => file
+                .sync_all()
+                .map_err(|e| git_error(&args, format!("sync {}: {e}", folder.display())))?,
+            Err(e) if e.kind() == ErrorKind::NotFound && folder != dir => {}
+            Err(e) => return Err(git_error(&args, format!("open {}: {e}", folder.display()))),
+        }
     }
     Ok(())
 }

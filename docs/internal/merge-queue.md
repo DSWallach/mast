@@ -188,14 +188,16 @@ reviewer. Before automatic insertion or binding, the owning engine rechecks
 local authority, the live worker assignment and generation, and the current
 Manager. The lock order is queue changes → registry → SQLite. Resolution,
 Git and callback delivery are outside the registry lock. Automatic acceptance
-first records a durable tested-pin intent and pins the commit. Only then can
-the authorized SQLite write publish the request and replay binding. Refusal
-removes the unaccepted pin. A queue-root lock serializes acceptance and
+first records a durable tested-pin intent. It hardens the Git ref with full
+fsync, flushes the ref publication directories, and checks the tested OID
+before the authorized SQLite write publishes the request and replay binding.
+Refusal removes the unaccepted pin. A queue-root lock serializes acceptance and
 recovery, including an interrupted Git writer. On reopen the queue matches
-any intent to the request ID, repository and tested SHA. It keeps an
-unfinished request's pin and removes an abandoned or finished pin only if
-the ref still points to that SHA. A failed read or ref update leaves the
-intent for a later reopen.
+any intent to the request ID, repository and tested SHA. For an unfinished
+request it verifies the pin against the expected commit and restores a
+missing ref if that commit is still available. A different OID or a failed
+read or ref update leaves the intent for a later reopen. Abandoned and
+finished pins are removed only if the ref still points to the intended SHA.
 
 V1 did not record dispatch operation bindings. For an unbound legacy
 completion, the policy is to use the oldest attempt for the canonical
