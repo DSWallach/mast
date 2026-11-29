@@ -18,6 +18,7 @@ use mast_sync::DocsStore;
 pub mod admin;
 pub mod agent_accounts;
 pub mod agent_tools;
+pub mod analytics;
 pub mod approval_commands;
 pub mod archivable;
 pub mod human_only;
