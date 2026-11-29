@@ -74,6 +74,9 @@ struct Estimator {
     /// pinned for the life of the service.
     totals: Mutex<Option<Arc<dyn TokenTotals>>>,
     anchors: Mutex<[Option<Anchor>; 3]>,
+    /// Serializes file writes, so `anchors` is never held across disk I/O and
+    /// the file always ends with the newest state.
+    saving: Mutex<()>,
     /// Where the anchors survive a restart; `None` keeps them in memory only.
     path: Option<PathBuf>,
 }
@@ -87,6 +90,7 @@ impl Estimator {
             clock,
             totals: Mutex::new(None),
             anchors: Mutex::new(anchors),
+            saving: Mutex::new(()),
             path,
         }
     }
@@ -95,8 +99,11 @@ impl Estimator {
         lock(&self.totals).clone()
     }
 
-    fn save(&self, anchors: &[Option<Anchor>; 3]) {
+    /// Write the current anchors. Takes the anchors lock only to copy them.
+    fn save(&self) {
         let Some(path) = &self.path else { return };
+        let _saving = lock(&self.saving);
+        let anchors = *lock(&self.anchors);
         let rows: Vec<Option<(f32, i64, u64)>> = anchors
             .iter()
             .map(|a| a.map(|a| (a.fraction, a.at.timestamp_millis(), a.tokens)))
@@ -127,13 +134,12 @@ impl Estimator {
         let tokens = self
             .totals()
             .and_then(|t| t.total_since(provider, at - Self::window()));
-        let mut anchors = lock(&self.anchors);
-        anchors[provider as usize] = fraction.zip(tokens).map(|(fraction, tokens)| Anchor {
+        lock(&self.anchors)[provider as usize] = fraction.zip(tokens).map(|(fraction, tokens)| Anchor {
             fraction,
             at,
             tokens,
         });
-        self.save(&anchors);
+        self.save();
     }
 
     /// `None` (unknown) without a good probe in the last five hours, or when
