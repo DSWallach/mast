@@ -142,8 +142,8 @@ async fn a_worker_without_a_model_starts_on_the_worker_default_and_a_replay_keep
 
     // The setting reaches the next worker only; a replay of the first launch
     // after the change keeps the model it started on.
-    set_model(&rig, "set-worker", "worker", Some("claude-haiku-4-5-20251001")).await;
-    assert_eq!(launch(&rig, "w2", Some("manager"), None).await, "claude-haiku-4-5-20251001");
+    set_model(&rig, "set-worker", "worker", Some("claude-haiku-5-5")).await;
+    assert_eq!(launch(&rig, "w2", Some("manager"), None).await, "claude-haiku-5-5");
     assert_eq!(launch_item(&rig, "w1", "w1", Some("manager"), None).await, "claude-sonnet-5-5");
 
     // Clearing it returns to the built-in.
@@ -172,7 +172,7 @@ async fn a_retry_after_a_crash_keeps_the_model_the_first_attempt_chose() {
             .is_err()
     );
     // The Space default changes between the attempts.
-    set_model(&rig, "set-worker", "worker", Some("claude-haiku-4-5-20251001")).await;
+    set_model(&rig, "set-worker", "worker", Some("claude-haiku-5-5")).await;
     let reply: CreateChatForWorkItemReply = serde_json::from_value(
         rig.client
             .call(methods::CREATE_CHAT_FOR_WORK_ITEM, serde_json::to_value(&request).unwrap())

@@ -26,7 +26,7 @@ const DEVICE: &str = "dev-a";
 const SPACE: &str = "space-1";
 const OPUS: &str = "claude-opus-5-5";
 const SONNET: &str = "claude-sonnet-5-5";
-const HAIKU: &str = "claude-haiku-4-5-20251001";
+const HAIKU: &str = "claude-haiku-5-5";
 
 type Runs = Arc<Mutex<Vec<(HarnessId, Option<String>, String)>>>;
 

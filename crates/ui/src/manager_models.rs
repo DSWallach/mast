@@ -306,7 +306,7 @@ mod tests {
         vec![
             model("claude-sonnet-5-5", "Sonnet 5.5"),
             model("claude-opus-5-5", "Opus 5.5"),
-            model("claude-haiku-4-5-20251001", "Haiku 4.5"),
+            model("claude-haiku-5-5", "Haiku 5.5"),
         ]
     }
 
@@ -376,7 +376,7 @@ mod tests {
                 "Default (Sonnet 5.5)",
                 "Claude Code default",
                 "Opus 5.5",
-                "Haiku 4.5"
+                "Haiku 5.5"
             ]
         );
     }
@@ -504,7 +504,7 @@ mod tests {
                 "Claude Code",
                 "Claude Code Sonnet 5.5",
                 "Claude Code Opus 5.5",
-                "Claude Code Haiku 4.5"
+                "Claude Code Haiku 5.5"
             ],
             "the harness default stays beside the listed models"
         );

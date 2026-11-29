@@ -3345,11 +3345,11 @@ mod default_model_tests {
     #[test]
     fn configured_role_defaults_apply_and_an_explicit_model_wins() {
         let settings = WorkOutlineSpaceSettings {
-            worker_default_model: Some("claude-haiku-4-5-20251001".into()),
+            worker_default_model: Some("claude-haiku-5-5".into()),
             manager_default_model: Some("claude-sonnet-5-5".into()),
             ..Default::default()
         };
-        assert_eq!(model_of(&worker(HarnessId::ClaudeCode, &[]), &settings).as_deref(), Some("claude-haiku-4-5-20251001"));
+        assert_eq!(model_of(&worker(HarnessId::ClaudeCode, &[]), &settings).as_deref(), Some("claude-haiku-5-5"));
         let mut manager = worker(HarnessId::ClaudeCode, &[]);
         manager.standing_role = Some(mast_proto::StandingRoleKind::Manager);
         assert_eq!(model_of(&manager, &settings).as_deref(), Some("claude-sonnet-5-5"));

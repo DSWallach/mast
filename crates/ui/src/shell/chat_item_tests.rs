@@ -899,7 +899,7 @@ fn manager_catalog_fixture(params: &serde_json::Value) -> Result<serde_json::Val
         Some("claude-code") => Ok(catalog_json(&[
             ("claude-sonnet-5-5", "Sonnet 5.5"),
             ("claude-opus-5-5", "Opus 5.5"),
-            ("claude-haiku-4-5-20251001", "Haiku 4.5"),
+            ("claude-haiku-5-5", "Haiku 5.5"),
         ])),
         Some("codex") => Ok(catalog_json(&[("gpt-5-codex", "GPT-5 Codex"), ("gpt-5-mini", "GPT-5 Mini")])),
         _ => Err(mast_rpc::RpcError::Failed("harness is not installed".into())),
@@ -1181,7 +1181,7 @@ fn the_worker_model_picker_lists_each_harnesss_own_models(cx: &mut TestAppContex
         "chat-item-manager-worker-model:Default (Sonnet 5.5)",
         "chat-item-manager-worker-model:Claude Code default",
         "chat-item-manager-worker-model:Opus 5.5",
-        "chat-item-manager-worker-model:Haiku 4.5",
+        "chat-item-manager-worker-model:Haiku 5.5",
         "chat-item-manager-worker-harness:Claude Code",
         "chat-item-manager-worker-harness:Codex",
     ] {

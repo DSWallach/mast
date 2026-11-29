@@ -172,7 +172,7 @@ async fn worker_as(
         config: Some(ChatConfig {
             approval_rules: false,
             harness: HarnessId::ClaudeCode,
-            model: Some("claude-haiku-4-5-20251001".into()),
+            model: Some("claude-haiku-5-5".into()),
             reasoning: None,
             model_options: Default::default(),
             sandbox: SandboxLevel::WorkspaceWrite,
