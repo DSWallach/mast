@@ -1650,6 +1650,44 @@ impl ArtifactsService {
         })
     }
 
+    /// The last immutable review revision for this chat and SHA available
+    /// when the verdict was saved. Later publishes cannot change its yield.
+    pub(crate) fn review_at_verdict(
+        &self,
+        space_id: &str,
+        chat_id: &str,
+        reviewed_sha: &str,
+        at: i64,
+    ) -> Option<mast_proto::ReviewSidecar> {
+        let artifacts = self.workspace().artifacts_of_space(space_id);
+        let mut revisions: Vec<_> = artifacts.iter()
+            .filter(|artifact| {
+                artifact.kind == ArtifactKind::Review
+                    && artifact.chat_id.as_deref() == Some(chat_id)
+            })
+            .flat_map(|artifact| artifact.revisions.iter()
+                .filter(|revision| revision.at > 0 && revision.at <= at)
+                .map(move |revision| (artifact, revision)))
+            .collect();
+        revisions.sort_by(|(left, l), (right, r)| (r.at, r.id, &right.id).cmp(&(l.at, l.id, &left.id)));
+        revisions.into_iter().find_map(|(artifact, revision)| {
+            if revision.hash.len() != 64 || !revision.hash.bytes().all(|c| c.is_ascii_hexdigit()) {
+                return None;
+            }
+            let bytes = std::fs::read(self.snapshot_path(&artifact.id, &revision.hash)).ok()?;
+            if content_hash(&bytes) != revision.hash {
+                return None;
+            }
+            let review: mast_proto::ReviewSidecar = serde_json::from_slice(&bytes).ok()?;
+            let head = match &review.target {
+                Some(mast_proto::ReviewTarget::Branch { head_sha, .. }
+                   | mast_proto::ReviewTarget::PullRequest { head_sha, .. }) => head_sha,
+                None => &review.pr.head_sha,
+            };
+            head.eq_ignore_ascii_case(reviewed_sha).then_some(review)
+        })
+    }
+
     /// The stamp for a Manager status revision: only when an agent chat that is
     /// the current holder of the Manager role of the item publishes the status
     /// role. `None` for any other writer or role.

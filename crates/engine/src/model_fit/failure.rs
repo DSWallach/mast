@@ -57,6 +57,15 @@ pub enum TaskResult {
     Failed(FailureKind),
 }
 
+impl TaskResult {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::CleanPass => "clean_pass",
+            Self::Failed(kind) => kind.as_str(),
+        }
+    }
+}
+
 /// How the ledger treats a result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Attribution {
