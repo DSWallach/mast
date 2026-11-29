@@ -1,4 +1,6 @@
-# Batching §4.3 expected outcomes (rev 3)
+# Batching §4.3 expected outcomes (rev 4)
+
+Rev 4 adds the held instruction-only notes outcomes (H1 to H16) at the end. They belong to proposal §4.8, a separate slice after §4.3 and after quota slice 1. The §4.3 outcomes 1 to 8 are unchanged.
 
 Scope: when an agent note is delivered by steer or run, unread queued rows from the same sending chat to the same target chat are delivered ahead of it, oldest first, in one delivery. Rows from other senders and rows the user typed stay queued. Drain, dispatch and restore batching (§4.1, 4.2, 4.5) is out of scope.
 
@@ -50,5 +52,43 @@ Line numbers in this note are at 337928362 and shift after the rebase.
 - the cap overtake test: rows past 8 rows or 24,000 bytes stay queued and follow the note
 - one test per outcome 1 to 7
 - `quota_hold_on_a_folded_steer_restores_rows_and_refolds_once` for outcome 8
+
+## Held instruction-only notes (proposal §4.8)
+
+Design the outcomes assume: `send_message` takes an optional `holdUntilWork`, which requires an `operationId` and is rejected with `wait` or an explicit `run` or `steer`. The row carries a new gate kind `HeldUntilWork` and the sender's `source_chat_id`. The drain skips held rows. Release takes every held row for the recipient from all senders, plus the actionable sender's ordinary eligible rows under §4.3, together in queue order, then the note. Held rows have their own budget of 32 rows and 96,000 bytes, enforced loudly at send time. Release uses the §4.3 claim, transcript-id and quota-hold rules.
+
+H1. **Zero-turn broadcast to idle chats.** A manager sends a held note to several idle sub-chats. No turn starts in any of them, no provider admission is requested, and each sender call returns `delivery: "held"`. Test: `a_broadcast_of_held_instructions_to_idle_chats_starts_no_turns`.
+
+H2. **Held instructions survive a turn end.** A worker finishes a turn while holding rows. The end-of-turn drain does not dispatch them, does not wake the worker and does not block a queued actionable note or a user row behind them. Test: `held_instructions_survive_a_turn_end_without_waking`.
+
+H3. **Instruction-only updates do not flush.** A second and third held note only add rows, in order, and release nothing. Test: `further_held_notes_do_not_flush_earlier_ones`.
+
+H4. **First actionable work carries every held row in order.** A Run or Steer for the recipient delivers all held rows oldest first, then the note, in one provider prompt, as separate transcript user messages with their own ids, in the same turn. Test: `held_instructions_ride_the_next_actionable_delivery_in_order`.
+
+H5. **Several senders.** Held rows from managers A and B, and ordinary rows from A, with an actionable note from A. One delivery takes all held rows and A's ordinary rows together by queue position, then the note. Each row keeps its own header. B's ordinary rows and user rows stay in place. Test: `held_release_orders_rows_from_several_senders_by_queue_position`.
+
+H6. **Backlog over the fold caps.** More than 8 rows and more than 24,000 bytes of held text, but within the held budget, all reach the first actionable turn in order. Nothing is dropped, nothing wakes for the overflow and the fold caps do not apply to held rows. A hold past the held budget is refused to the sender, never silently dropped. Tests: `a_held_backlog_over_the_fold_caps_reaches_the_first_actionable_turn`, `a_hold_beyond_the_held_budget_is_refused_not_dropped`.
+
+H7. **Crash midway through releasing an over-cap backlog.** Before the commit, recovery restores every claimed row at the head in order and unclaimed rows stay held, so the retry folds the full backlog. After the commit, every id is in the transcript and recovery restores nothing. A torn write clears rows with a landed id and restores the others behind ReviewRequired with a notice, never auto-resent. Test: `a_crash_midway_through_releasing_an_over_cap_backlog_loses_and_replays_nothing`.
+
+H8. **Restart while held.** Held rows are document state, so they survive an engine restart still held, unsent and in order. Test: `held_rows_survive_an_engine_restart_unsent`.
+
+H9. **Restart mid-release, crash after provider accept.** Every folded row's id is in the transcript, so recovery clears the claims and restores nothing. No row is replayed. Test: `a_crash_after_provider_accept_clears_held_claims_and_restores_nothing`.
+
+H10. **Lost reply, automatic and manual retry.** A retry of a hold with the same operation id finds the existing row and holds one copy. A retry of the release is the replay case of outcome 1. A hold sent without an operation id is rejected. Tests: `a_retried_hold_with_the_same_operation_id_holds_one_row`, `a_hold_without_an_operation_id_is_rejected`.
+
+H11. **Hand-off.** A successor takes each held row exactly once, as a held row with its own id and the gate preserved, not wrapped in the "answer it now" text. A crash, a retry or a second sweep does not duplicate it. Test: `a_successor_takes_each_held_row_exactly_once`.
+
+H12. **Old peer without the flag.** A row without the gate decodes and delivers as an ordinary note. The new gate kind round-trips on a new host, and an old reader fails closed as ReviewRequired and delivers nothing. Tests: `a_row_without_the_hold_gate_is_an_ordinary_note`, `the_held_gate_round_trips_and_an_unknown_gate_is_never_delivered`.
+
+H13. **Cancel of a held row.** A cancel racing a release is serialized by `queue_mutation`. The cancelled row is never delivered, and a released row cannot be cancelled afterwards. Test: `cancelling_a_held_row_while_it_is_released_resolves_once`.
+
+H14. **Immediate path for actionable commands.** With held rows present, an actionable Run or Steer still dispatches at once and is not delayed by the held rows. Test: `actionable_commands_dispatch_immediately_with_held_rows_present`.
+
+H15. **Quota hold on a release.** If the delivery is held or fails before the provider accepts, every claimed held row returns to the head in order with no transcript entries, and the next attempt folds again once. Test: `held_release_under_a_quota_hold_restores_and_refolds_once`.
+
+H16. **Validation.** A hold combined with `wait`, `run` or `steer` is rejected. A user-typed message releases held rows (pending David's answer to the product question in §4.8). Tests: `a_hold_with_wait_or_an_explicit_mode_is_rejected`, `a_user_typed_message_releases_held_rows`.
+
+Scope: about 170 non-test lines, in its own slice after §4.3. It needs `doc_host.rs` hunks in `drain_queue` head selection, the release in `execute` and the hand-off forwarding, so it follows quota slice 1.
 
 `rpc.rs` and `wire_parameters.rs` change, so the integrated SHA runs the full workspace nextest gate.
