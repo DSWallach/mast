@@ -77,6 +77,10 @@ Commits: `984ab60a4` (code and doc sweep), `da4d86790` (perf-baseline doc), and 
 | W5-T5: document rebuilding the perf "before" build `7356a92e5` | applied (da4d86790), `docs/internal/performance/perf-baseline.md`. |
 | W5-T5: should SWR `peek` return the `Arc`? | wontfix (da4d86790 documents why: callers move `entry.value` out, so each would clone anyway; the 0.16 to 0.91 ms is the allocator-bound clone made after the lock, and total reader stall is lower in every size). |
 
+## Budgets to watch
+
+- The Verifier tool catalog is at 2494/2500 tokens, so the next tool or description addition must trim or raise the budget (`role_catalogs_fit_their_token_budgets`).
+
 ## Remnants noticed (for the final-gate audit, not changed here)
 
 - `crates/harness`: MCP/ACP identity strings `zeron` / `zeron-native` / `zeron-probe` in `acp/mod.rs`,
