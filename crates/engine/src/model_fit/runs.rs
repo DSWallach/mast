@@ -418,7 +418,13 @@ pub(super) fn capture_task_run_with_build(
         version: None,
         effort,
         tier: None,
-        context_window_tokens: None,
+        // A replay cannot recover the window from mutable chat settings.
+        context_window_tokens: terminal
+            .is_none()
+            .then(|| config.model_options.get("contextWindow"))
+            .flatten()
+            .and_then(|value| value.as_u64().or_else(|| value.as_str()?.parse().ok()))
+            .filter(|tokens| *tokens > 0),
         peak_context_tokens: None,
         usage,
         end,

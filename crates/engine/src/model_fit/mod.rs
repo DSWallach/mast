@@ -35,7 +35,10 @@ pub use router::{
 };
 pub use runs::{AttemptEnd, RunLink, RunLinkKind, RunRecord, RunUsage};
 pub(crate) use runs::{capture_task_run, pending_task_usage, settle_task_usage};
-pub use stats::{ModelStats, OutcomeProjection, read_model_stats};
+pub use stats::{
+    AcceptanceReceipt, LandingReceipt, Metered, ModelStats, OutcomeProjection, RetryEvidence,
+    TerminalMetering, Unknown, read_model_stats,
+};
 pub use store::{
     CANARY_PASSES_TO_DEESCALATE, DEMOTE_CONSECUTIVE, DEMOTE_FAIL_RATE, DEMOTE_MIN_TRIALS,
     DEMOTION_BASE_MS, DEMOTION_MAX_MS, EWMA_ALPHA, FitState, FloorState, HALF_LIFE_MS,

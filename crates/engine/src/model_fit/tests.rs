@@ -132,21 +132,21 @@ fn run_records_upgrade_v1_and_keep_its_outcomes_and_floors() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))
             .unwrap(),
-        3
+        4
     );
 }
 
 #[test]
-fn refuses_a_v4_model_fit_database() {
+fn refuses_a_v5_model_fit_database() {
     let (root, ledger) = ledger();
     drop(ledger);
     let db = rusqlite::Connection::open(root.path().join("model-fit.sqlite3")).unwrap();
-    db.pragma_update(None, "user_version", 4).unwrap();
+    db.pragma_update(None, "user_version", 5).unwrap();
     assert!(ModelFitLedger::open(root.path()).is_err());
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))
             .unwrap(),
-        4
+        5
     );
 }
 
@@ -172,7 +172,51 @@ fn run_records_upgrade_v2_preserves_runs_and_marks_unknown_build() {
     let upgraded = ModelFitLedger::open(root.path()).unwrap();
     let after = read_model_stats(root.path()).unwrap();
     assert_eq!(before.runs, after.runs);
-    assert!(!upgraded.record_run(&run("worker", AttemptEnd::Reported("0123456".into()))).unwrap());
+    assert!(
+        !upgraded
+            .record_run(&run("worker", AttemptEnd::Reported("0123456".into())))
+            .unwrap()
+    );
+}
+
+#[test]
+fn terminal_metering_upgrade_v3_preserves_receipts_and_builds() {
+    let (root, old) = ledger();
+    drop(old);
+    let db = rusqlite::Connection::open(root.path().join("model-fit.sqlite3")).unwrap();
+    db.execute_batch(
+        "ALTER TABLE run_terminal_attempts DROP COLUMN metering;
+         INSERT INTO run_terminal_attempts(
+            attempt_id,work_item_id,chat_id,project_id,space_id,at,branch,tested_sha,landed_sha,
+            accepted,terminal_outcome,attribution,build,build_revision
+         ) VALUES('attempt','item','chat','project','space',1,'branch','tested','landed',
+                  1,'landed','success','0.3.0','original');
+         PRAGMA user_version=3;",
+    )
+    .unwrap();
+    let before = serde_json::to_value(read_model_stats(root.path()).unwrap()).unwrap();
+    let row = &before["terminal_attempts"][0];
+    assert_eq!(row["accepted"], true);
+    assert_eq!(row["landed_sha"], "landed");
+    assert_eq!(row["build_revision"], "original");
+    assert_eq!(row["metering"]["operation_id"], "unknown");
+    assert_eq!(row["metering"]["task_role"], "unknown");
+    assert!(row["metering"]["landing_receipt"].is_null());
+    assert_eq!(
+        db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+            .unwrap(),
+        3
+    );
+
+    let upgraded = ModelFitLedger::open(root.path()).unwrap();
+    let after = serde_json::to_value(read_model_stats(root.path()).unwrap()).unwrap();
+    assert_eq!(before, after);
+    assert_eq!(
+        db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+            .unwrap(),
+        4
+    );
+    assert_eq!(upgraded.outcome_count().unwrap(), 0);
 }
 
 #[test]

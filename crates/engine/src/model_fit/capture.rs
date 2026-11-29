@@ -1,6 +1,7 @@
 //! Durable projection of the merge queue's terminal results and review verdicts.
 
 use super::runs::{attempt_id, capture_task_run_with_build, gate_outcome_id};
+use super::stats::{AcceptanceReceipt, LandingReceipt, RetryEvidence, TerminalMetering};
 use super::store::{record_in_with_build, sql_count, tier_from};
 use super::{
     AttemptEnd, Attribution, FailureKind, ModelFitLedger, ModelKey, ModelTier, Outcome, TaskResult,
@@ -43,6 +44,9 @@ pub(super) const SCHEMA: &str = "
     );
     CREATE INDEX run_terminal_attempts_by_run ON run_terminal_attempts(record_id);
 ";
+
+pub(super) const METERING_SCHEMA: &str =
+    "ALTER TABLE run_terminal_attempts ADD COLUMN metering TEXT;";
 
 fn install(
     queue: &MergeQueue,
@@ -193,6 +197,58 @@ fn review_record_id(attempt: &str, review: &SavedVerdict) -> String {
     mast_proto::derive_id(&chat_key, &review.reviewed_sha)
 }
 
+fn terminal_metering(
+    request: &LandRequest,
+    marker: &SavedTerminal,
+    class: Option<TaskClass>,
+    context_window_tokens: Option<u64>,
+) -> TerminalMetering {
+    // A review of a discarded candidate is still a review observation, but
+    // only the active approval can be the receipt for this terminal attempt.
+    let acceptance_receipt = request
+        .verdict
+        .as_ref()
+        .filter(|v| v.approved)
+        .and_then(|v| {
+            let review = request.saved_verdicts.iter().find(|review| {
+                review.approved
+                    && review.reviewer_chat_id == v.reviewer_chat_id
+                    && review.reviewed_sha == v.reviewed_sha
+            })?;
+            Some(AcceptanceReceipt {
+                review_record_id: review_record_id(&request.id, review),
+                reviewed_sha: review.reviewed_sha.clone(),
+                at_ms: review.at,
+            })
+        });
+    let landing_receipt = marker.landed_sha.as_ref().map(|sha| LandingReceipt {
+        sha: sha.clone(),
+        target_ref: request.target_ref.clone(),
+        at_ms: request.updated_at,
+    });
+    TerminalMetering {
+        operation_id: request.completion_operation_id.clone().into(),
+        device_id: Some(&request.owner.device_id)
+            .filter(|id| !id.is_empty())
+            .cloned()
+            .into(),
+        task_role: class.map(|class| class.role).into(),
+        context_window_tokens,
+        acceptance_receipt,
+        landing_receipt,
+        retry: request.retry.as_ref().map(|retry| RetryEvidence {
+            previous_attempt_id: retry.attempt_id.clone(),
+            cause: retry.cause,
+        }),
+        target_requeues: Some(request.attempts),
+        infrastructure_failure: match marker.outcome {
+            TerminalOutcome::Infra(kind) => Some(kind),
+            _ => None,
+        },
+        ..TerminalMetering::default()
+    }
+}
+
 fn reviewer_class(task_class: Option<&str>) -> String {
     let class = task_class
         .and_then(|class| serde_json::from_str::<TaskClass>(class).ok())
@@ -313,24 +369,24 @@ impl ModelFitLedger {
             if terminal_exists(tx, &request.id)? {
                 return Ok(());
             }
-            let run: Option<(String, String, Option<i64>, Option<String>, bool)> = tx.query_row(
-                "SELECT record_id,task_class,tier,version,experiment_pinned FROM run_records
+            let run: Option<(String, String, Option<i64>, Option<String>, bool, Option<u64>)> = tx.query_row(
+                "SELECT record_id,task_class,tier,version,experiment_pinned,context_window_tokens FROM run_records
                  WHERE record_id=?1 AND work_item_id=?2 AND kind='task'",
                 params![attempt_id(&request.owner.chat_id), request.work_item_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
             ).optional()?;
             let routing = terminal.routing.as_ref();
             let harness = routing.and_then(|routing| wire_name(routing.harness));
             let model = routing.and_then(|routing| routing.model.as_deref()).filter(|id| !id.is_empty());
             let effort = routing.and_then(|routing| routing.effort).and_then(wire_name);
             let experiment_pinned = match (&run, routing) {
-                (Some((_, _, _, _, true)), _) => Some(true),
+                (Some((_, _, _, _, true, _)), _) => Some(true),
                 (_, routing) => routing.map(|routing| routing.experiment_pinned),
             };
             let mut attribution = Attribution::Excluded;
             let mut scored_outcome_id = None;
             if terminal.scoreable() && experiment_pinned != Some(true)
-                && let (Some((_, class, saved_tier, version, _)), Some(routing), Some(harness), Some(model), Some(result)) =
+                && let (Some((_, class, saved_tier, version, _, _)), Some(routing), Some(harness), Some(model), Some(result)) =
                     (&run, routing, &harness, model, scored_result(terminal.outcome))
                 && let Some(tier) = saved_tier.map(tier_from).or_else(|| known_tier(routing.harness, model))
                 && let Ok(task_class) = serde_json::from_str::<TaskClass>(class)
@@ -346,16 +402,21 @@ impl ModelFitLedger {
                 attribution = record_in_with_build(tx, class, &outcome, request.updated_at, &marker.build)?.attribution;
                 scored_outcome_id = Some(outcome.outcome_id);
             }
+            let class = run.as_ref().and_then(|run| serde_json::from_str::<TaskClass>(&run.1).ok());
+            let metering = terminal_metering(request, marker, class, run.as_ref().and_then(|run| run.5));
+            let metering = serde_json::to_string(&metering).map_err(|error| {
+                rusqlite::Error::ToSqlConversionFailure(Box::new(error))
+            })?;
             tx.execute(
                 "INSERT INTO run_terminal_attempts(
                     attempt_id,record_id,work_item_id,chat_id,project_id,space_id,at,branch,tested_sha,landed_sha,accepted,
-                    terminal_outcome,attribution,scored_outcome_id,harness,model,effort,experiment_pinned,build,build_revision
-                 ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",
+                    terminal_outcome,attribution,scored_outcome_id,harness,model,effort,experiment_pinned,build,build_revision,metering
+                 ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)",
                 params![request.id, run.as_ref().map(|run| &run.0), request.work_item_id, request.owner.chat_id,
                     request.project_id, request.owner.space_id, request.updated_at, request.branch, request.tested_sha,
                     terminal.landed_sha, request.verdict.as_ref().map(|verdict| verdict.approved),
                     terminal_kind(terminal.outcome), attribution.as_str(), scored_outcome_id,
-                    harness, model, effort, experiment_pinned, marker.build.build, marker.build.build_revision],
+                    harness, model, effort, experiment_pinned, marker.build.build, marker.build.build_revision, metering],
             )?;
             // Approval can be projected before its implementing run is captured.
             if let Some((implementer_id, class, ..)) = &run {
@@ -411,13 +472,7 @@ impl ModelFitLedger {
                     build,build_revision,input,output,cache_read,cache_write,reasoning,turns,tool_calls
                 ) VALUES(?1,'review',?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?8,?9,?14,?15,?16,
                     ?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29)
-                ON CONFLICT(record_id) DO UPDATE SET
-                    implementer_record_id=COALESCE(run_records.implementer_record_id,excluded.implementer_record_id),
-                    task_class=CASE WHEN run_records.task_class='null' THEN excluded.task_class ELSE run_records.task_class END,
-                    findings_high=COALESCE(run_records.findings_high,excluded.findings_high),
-                    findings_medium=COALESCE(run_records.findings_medium,excluded.findings_medium),
-                    findings_low=COALESCE(run_records.findings_low,excluded.findings_low),
-                    findings_other=COALESCE(run_records.findings_other,excluded.findings_other)",
+                ON CONFLICT(record_id) DO NOTHING",
                 params![
                     record_id, request.work_item_id, review.reviewer_chat_id, at_start.unwrap_or(review.at),
                     review.at, serialized, harness.as_deref().unwrap_or("unknown"), model, effort,
@@ -448,7 +503,6 @@ mod tests {
         use crate::merge_queue::terminal::BuildProvenance;
         use std::cell::Cell;
 
-        let root = tempfile::tempdir().unwrap();
         let terminal = SavedTerminal {
             outcome: TerminalOutcome::GateFailed,
             landed_sha: None,
@@ -462,17 +516,18 @@ mod tests {
             reviewer: None,
             build: BuildProvenance::current(),
         }];
-        let task_usage_reads = Cell::new(0);
-        let snapshot_reads = Cell::new(0);
-        let review_usage_reads = Cell::new(0);
-
-        for _ in 0..2 {
-            let ledger = ModelFitLedger::open(root.path()).unwrap();
-            capture_unrecorded(
+        for (terminal_first, review_first) in [(false, false), (true, false), (false, true)] {
+            let root = tempfile::tempdir().unwrap();
+            let task_usage_reads = Cell::new(0);
+            let snapshot_reads = Cell::new(0);
+            let review_usage_reads = Cell::new(0);
+            let replay = |have_terminal: bool, have_review: bool| {
+                let ledger = ModelFitLedger::open(root.path()).unwrap();
+                capture_unrecorded(
                 &ledger,
                 "attempt",
-                Some(&terminal),
-                &reviews,
+                have_terminal.then_some(&terminal),
+                if have_review { &reviews } else { &[] },
                 |_| {
                     task_usage_reads.set(task_usage_reads.get() + 1);
                     ledger.write(|tx| {
@@ -503,14 +558,27 @@ mod tests {
                 },
             )
             .unwrap();
-            assert_eq!(
+            };
+            let counts = || {
                 (
                     task_usage_reads.get(),
                     snapshot_reads.get(),
-                    review_usage_reads.get()
-                ),
-                (1, 1, 1)
+                    review_usage_reads.get(),
+                )
+            };
+            replay(terminal_first, review_first);
+            assert_eq!(
+                counts(),
+                (
+                    usize::from(terminal_first),
+                    usize::from(review_first),
+                    usize::from(review_first)
+                )
             );
+            for _ in 0..2 {
+                replay(true, true);
+                assert_eq!(counts(), (1, 1, 1));
+            }
         }
     }
 

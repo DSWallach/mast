@@ -121,9 +121,11 @@ infrastructure failure, which changes nothing.
   gets a separate attempt and can earn its own outcome.
 
 Schema v2 adds run storage. Schema v3 adds terminal attempts and `build` and
-`build_revision` provenance. Both upgrades preserve existing outcomes and floors.
-Missing provenance is `unknown`. Build revision identifies the Mast build
-that observed the event and is separate from the change's tested or landing SHA.
+`build_revision` provenance. Schema v4 adds terminal metering evidence.
+Upgrades preserve existing outcomes, receipts and floors. Older rows have
+gaps in the new evidence. Missing provenance is `unknown`. Build revision
+identifies the Mast build that observed the event. The tested and landing
+SHAs identify commits in the project's repository.
 
 Task runs are captured on completion reports, credit or context successors,
 and orchestration hand-offs. The merge queue saves terminal transitions and
@@ -140,7 +142,30 @@ when that turn settles. Cost is null when no estimate is available.
 `mast stats --format json` reads the active profile's ledger without upgrading
 it. The report includes `ledger_available`, `runs` (task runs and review
 records), `terminal_attempts`, and `outcomes`. An absent ledger returns
-`ledger_available: false` with empty arrays.
+`ledger_available: false` with empty arrays. Reading a frozen ledger twice
+returns the same report, including usage totals and outcome IDs.
+
+Runs expose the recorded task-class role, context window, elapsed milliseconds
+and observation time. Terminal metering carries the owning device and, when
+the completion created the attempt, its operation ID. A later binding to an
+existing attempt leaves the original evidence intact. Package identity remains
+`unknown` until the producer supplies it. Elapsed values and receipt times
+are in milliseconds. Cost remains null and the rate date stays `unknown`
+until dated pricing is available.
+
+The acceptance receipt references the active approved review and its exact
+reviewed SHA. A rebuild can reuse approval of the tested commit. A review of
+a discarded candidate remains in the review records. Landing has its own
+receipt with the target ref, full landing SHA and recorded time. A cancelled
+attempt can retain its acceptance. When the queue verifies that the candidate
+already reached the target, it records a landing. A force-cancel with an
+unreadable repository stays cancelled and unscored after the repository
+becomes accessible again.
+
+An explicit same-commit resubmission can identify a prior gate failure or
+infrastructure failure by its typed terminal outcome. The gate failure
+identifies a tested rerun. Code repair needs independent evidence. Automatic
+target requeues are counted separately.
 
 A database written by a newer schema version is refused.
 

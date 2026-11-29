@@ -104,6 +104,20 @@ pub enum TerminalOutcome {
     Cancelled,
 }
 
+/// Why an explicit resubmission of the same tested commit was possible.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RetryCause {
+    GateFailure,
+    Infrastructure,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SavedRetry {
+    pub attempt_id: String,
+    pub cause: RetryCause,
+}
+
 /// Mast build that observed an event. This is distinct from the tested
 /// revision and from the harness or model version.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
