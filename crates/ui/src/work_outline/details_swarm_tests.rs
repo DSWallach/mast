@@ -102,6 +102,17 @@ fn matrix_rows_come_from_a_plan_with_requirements_only() {
 }
 
 #[test]
+fn living_docs_are_read_from_the_projects_owner_device() {
+    let remote = living_docs_params("space-1", "proj-1", Some("owner-device"));
+    assert_eq!(remote["targetDeviceId"], "owner-device");
+    assert_eq!(remote["spaceId"], "space-1");
+    assert_eq!(remote["projectId"], "proj-1");
+    // No known owner (or an empty id) reads locally: the field is null, never "".
+    assert!(living_docs_params("space-1", "proj-1", None)["targetDeviceId"].is_null());
+    assert!(living_docs_params("space-1", "proj-1", Some(""))["targetDeviceId"].is_null());
+}
+
+#[test]
 fn docs_say_why_they_are_empty_and_never_read_as_all_clear() {
     let doc = |status| LivingDocRow { doc_id: "repo:a.md".into(), drift_status: status, ..LivingDocRow::default() };
     assert_eq!(docs_lines(&Load::Idle), ["Reading Living Docs\u{2026}"]);
