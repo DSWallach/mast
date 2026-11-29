@@ -6,7 +6,7 @@
 //! command-run dirs, scratch dirs, `tempfile`) lands somewhere this process
 //! owns. Both directories are removed by an `atexit` handler. A process that is
 //! killed or aborts skips that handler, so later runs sweep stale directories
-//! left by dead pids (see `sweep_stale_test_dirs`).
+//! left by dead pids (see `cleanup::sweep_stale`; bounded per pass).
 
 #[cfg(unix)]
 mod cleanup {
@@ -21,6 +21,11 @@ mod cleanup {
     /// At most one sweep per this interval, so a nextest run (one process per
     /// test) does not list `/tmp` once per test.
     const SWEEP_INTERVAL: Duration = Duration::from_secs(10 * 60);
+    /// One pass stops after this long (or this many removals), so a backlog of
+    /// tens of thousands of stale directories never stalls a test's start. A
+    /// pass that stops early clears the stamp, so the next process continues.
+    const SWEEP_BUDGET: Duration = Duration::from_millis(150);
+    const SWEEP_MAX_REMOVALS: usize = 1000;
 
     static OWNED: OnceLock<Vec<PathBuf>> = OnceLock::new();
 
@@ -80,7 +85,14 @@ mod cleanup {
         let Ok(entries) = std::fs::read_dir(root) else {
             return;
         };
+        let started = std::time::Instant::now();
+        let mut removed = 0;
         for entry in entries.flatten() {
+            if started.elapsed() >= SWEEP_BUDGET || removed >= SWEEP_MAX_REMOVALS {
+                // More may remain: let the next process continue right away.
+                let _ = std::fs::remove_file(&stamp);
+                return;
+            }
             let name = entry.file_name();
             let Some((pid, nanos)) = name.to_str().and_then(parse) else {
                 continue;
@@ -101,7 +113,9 @@ mod cleanup {
             {
                 continue;
             }
-            let _ = std::fs::remove_dir_all(&path);
+            if std::fs::remove_dir_all(&path).is_ok() {
+                removed += 1;
+            }
         }
     }
 }
