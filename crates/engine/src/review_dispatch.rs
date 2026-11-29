@@ -187,6 +187,21 @@ impl ReviewDispatcher {
         records
     }
 
+    pub(crate) fn is_reviewer_for(&self, work_item_id: &str, chat_id: &str) -> bool {
+        lock(&self.records).values().any(|record| {
+            record.kind == DispatchKind::Review
+                && record.work_item_id == work_item_id
+                && match &record.state {
+                    DispatchState::Started { chat_id: reviewer } => reviewer == chat_id,
+                    // The first turn can run before dispatch records Started,
+                    // including after recovery from a partly completed launch.
+                    DispatchState::Claimed =>
+                        mast_proto::derive_id(&record.operation_id, mast_proto::roles::CHAT) == chat_id,
+                    DispatchState::Blocked { .. } => false,
+                }
+        })
+    }
+
     /// The worker record of a queued item, if it was ever offered.
     pub(crate) fn worker_record(&self, item_id: &str) -> Option<DispatchRecord> {
         lock(&self.records)
@@ -847,7 +862,9 @@ fn review_launch(
     let text = format!(
         "Review commit {sha} of work item {item}. A worker tested it and reported this evidence:\n\n\
          {evidence}\n\n\
-         Review that exact commit, not a later one. Report findings with report_to_parent, ending \
+         Use {sha} as the review head. Find the intended integration base from the work item or PR, \
+         confirm it with the Manager if unclear, and inspect the full diff with `git diff <base>...{sha}`. \
+         A tip-only diff misses earlier commits in the range. Report findings with report_to_parent, ending \
          with the commit you reviewed and a clear verdict.\n\n{flow_review}",
         sha = completion.tested_sha,
         evidence = completion.evidence,

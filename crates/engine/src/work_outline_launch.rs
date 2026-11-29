@@ -1601,11 +1601,19 @@ No active workers.");
                         .standing_role(mast_proto::StandingRoleKind::Manager, &p.work_item_id)
                         .as_ref(),
                 ));
-        if manager_read_only && !mast_harness::capabilities(harness).read_only {
-            return Err(error(
-                WorkOutlineErrorCode::Invalid,
-                format!("{harness:?} has no read-only mode, which a Manager or Lead needs; use Claude Code or Codex"),
-            ));
+        if !mast_harness::capabilities(harness).read_only {
+            if manager_read_only {
+                return Err(error(
+                    WorkOutlineErrorCode::Invalid,
+                    format!("{harness:?} has no read-only mode, which a Manager or Lead needs; use Claude Code or Codex"),
+                ));
+            }
+            if p.config.as_ref().is_some_and(|config| config.sandbox == SandboxLevel::ReadOnly) {
+                return Err(error(
+                    WorkOutlineErrorCode::Capability,
+                    format!("{harness:?} cannot enforce the read-only sandbox; use Claude Code or Codex"),
+                ));
+            }
         }
         // A Manager's stacked envelope (role plus the project's instructions)
         // must fit the revision budget and the harness before anything is

@@ -777,6 +777,10 @@ struct LaunchChildArgs {
     harness_omitted: bool,
     #[serde(default)]
     model_omitted: bool,
+    #[serde(default)]
+    sandbox_requested: bool,
+    #[serde(default)]
+    auto_approve_requested: bool,
     /// An explicit separate (reviewer or parallel) assignment: skip the
     /// continuation of the item's existing worker.
     #[serde(default)]
@@ -1174,6 +1178,7 @@ pub struct AgentToolsService {
     diff_sync: Mutex<Option<crate::diff_sync::CheckoutDiffSync>>,
     /// PR state for the finished-worker rule.
     pr_ticket_cache: Mutex<Option<crate::pr_ticket_cache::PrTicketCache>>,
+    review_dispatch: Mutex<Option<crate::review_dispatch::ReviewDispatcher>>,
     external_runs: Mutex<Option<crate::external_runs::ExternalRuns>>,
     codespaces: Arc<Mutex<codespace::Launches>>,
     health_branches: crate::work_outline_health::DefaultBranchCache,
@@ -1203,6 +1208,7 @@ impl AgentToolsService {
             artifacts: Mutex::new(None),
             scheduled_task_names: Mutex::new(None),
             pr_ticket_cache: Mutex::new(None),
+            review_dispatch: Mutex::new(None),
             external_runs: Mutex::new(None),
             codespaces: Arc::default(),
             health_branches: crate::work_outline_health::DefaultBranchCache::default(),
@@ -1217,6 +1223,10 @@ impl AgentToolsService {
 
     pub fn set_build_jobs(&self, jobs: crate::build_jobs::BuildJobs) {
         *lock(&self.build_jobs) = Ok(jobs);
+    }
+
+    pub(crate) fn set_review_dispatch(&self, dispatch: crate::review_dispatch::ReviewDispatcher) {
+        *lock(&self.review_dispatch) = Some(dispatch);
     }
 
     pub(crate) fn set_build_queue_unavailable(&self, reason: String) {
@@ -1701,7 +1711,7 @@ impl AgentToolsService {
             | tools::WORKFLOW_PACK_RECEIPTS => self.workflow_pack_tool(context, tool, arguments),
             tools::QUEUE_CHILD_CHAT_TURN => self.queue_child_chat_turn(context, arguments),
             tools::CLAIM_CHILD_CHAT => self.claim_child_chat(context, arguments),
-            tools::PROJECT_SCOPE_CHATS => Ok(self.project_scope_chats(context)),
+            tools::PROJECT_SCOPE_CHATS => Ok(self.project_scope_chats(context, arguments)),
             tools::CHAT_ARCHIVE_INFO => self.chat_archive_info(context, arguments),
             tools::CHAT_ARCHIVE => self.chat_archive(context, arguments),
             tools::REVIEW_GET => {
@@ -2658,6 +2668,14 @@ impl AgentToolsService {
             Some(id) => self.resolve_work_item_id(context, &id)?,
             None => context.require_item("changing status")?,
         };
+        if lock(&self.review_dispatch).as_ref()
+            .is_some_and(|dispatch| dispatch.is_reviewer_for(&target, &context.grant.chat_id))
+        {
+            return Err(WorkOutlineError::unauthorized(
+                "A dispatched reviewer cannot change the status of the item it reviews. \
+                 Report your findings to the parent chat with report_to_parent.",
+            ).into());
+        }
         if context.admin_space.is_none() {
             let own_item = context.require_item("changing status")?;
             let snapshot = self.work_outline.snapshot(&context.grant.space_id);
@@ -3230,7 +3248,23 @@ impl AgentToolsService {
     /// leaves the request open; a replay of the same key never delivers twice.
     /// `chat_project_scope_chats`: the Chats on items inside the caller's
     /// project, or the caller's own item subtree when outside a project.
-    fn project_scope_chats(&self, context: &CallContext) -> Value {
+    fn project_scope_chats(&self, context: &CallContext, arguments: &Value) -> Value {
+        // Message reach also includes children and administrative scope. The
+        // Auto exception needs an actual shared project, including when two
+        // independently managed projects happen to share a Space.
+        if let Some(target) = arguments["sameProjectAsChatId"].as_str() {
+            let Some(caller_item) = context.current_item_id() else {
+                return json!({ "sameProject": false });
+            };
+            let space = &context.grant.space_id;
+            let target_item = self.workspace.chat_assigned_work_item(target, space);
+            let snapshot = self.work_outline.snapshot(space);
+            let caller_project = snapshot.project_root(&caller_item).map(|item| &item.id);
+            let target_project = target_item.as_deref()
+                .and_then(|item| snapshot.project_root(item))
+                .map(|item| &item.id);
+            return json!({ "sameProject": caller_project.is_some() && caller_project == target_project });
+        }
         // A Lead sees its own subtree, never the whole project: the chats on
         // items inside its item, and every chat below it in the chat tree.
         let lead = self.catalog_role(context) == Some(mast_proto::AgentRoleProfile::Lead);
@@ -4037,6 +4071,15 @@ impl AgentToolsService {
         if args.standing_role.is_some_and(|role| role != mast_proto::StandingRoleKind::Lead) {
             return Err(AgentToolError::invalid("a child can only be started as a lead"));
         }
+        let requested_sandbox = config.as_ref().filter(|_| args.sandbox_requested).map(|c| c.sandbox);
+        let requested_auto = config.as_ref().filter(|_| args.auto_approve_requested).map(|c| c.auto_approve);
+        if args.standing_role == Some(mast_proto::StandingRoleKind::Lead)
+            && requested_sandbox.is_some_and(|level| level != SandboxLevel::ReadOnly)
+        {
+            return Err(AgentToolError::invalid(
+                "sandbox refused: a Lead always runs read-only; request read-only or omit sandbox",
+            ));
+        }
         let continues = if args.separate || args.standing_role.is_some() || !(args.harness_omitted && args.model_omitted) {
             None
         } else {
@@ -4059,6 +4102,8 @@ impl AgentToolsService {
                 standing_role: args.standing_role,
             },
             continues,
+            requested_sandbox,
+            requested_auto,
         })
     }
 
@@ -4302,6 +4347,8 @@ pub struct ChildLaunch {
     /// The caller's existing worker on the item that this launch continues as
     /// a hand-off, unless the caller asked for a separate assignment.
     pub continues: Option<String>,
+    pub requested_sandbox: Option<SandboxLevel>,
+    pub requested_auto: Option<bool>,
 }
 
 /// An authorized `hand_off_orchestrator` launch.

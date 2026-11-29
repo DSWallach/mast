@@ -2171,6 +2171,32 @@ async fn a_coordinator_hands_off_a_stalled_child_through_source_chat() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_auto_note_targets_the_same_nearest_project() {
+    let rig = rig().await;
+    let project = create_item(&rig, "note-project", "Project", None).await;
+    let sibling = create_item(&rig, "note-sibling", "Sibling", Some(&project)).await;
+    let mark_project = |item: &str, key: &str| {
+        rig.client.call(methods::WORK_OUTLINE_MUTATE, json!({
+            "op": "updateWorkItem", "workItemId": item, "changes": { "isProject": true },
+            "operationId": key,
+        }))
+    };
+    mark_project(&project, "note-mark-project").await.unwrap();
+    assign_chat(&rig, "note-caller-assignment", CHAT, &project).await;
+    assign_chat(&rig, "note-target-assignment", OTHER_CHAT, &sibling).await;
+
+    let lease = rig.core.sessions.agent_tokens().mint(CHAT, "note-scope", SPACE, &rig.core.device_id);
+    let check = || tool(
+        &rig, lease.token(), mast_proto::agent_tools::tools::PROJECT_SCOPE_CHATS,
+        json!({ "sameProjectAsChatId": OTHER_CHAT }),
+    );
+    assert_eq!(check().await.unwrap()["sameProject"], true);
+    mark_project(&sibling, "note-mark-nested-project").await.unwrap();
+    assert_eq!(check().await.unwrap()["sameProject"], false);
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn launching_for_an_item_with_a_stopped_worker_continues_it_as_a_hand_off() {
     let rig = rig().await;
     let root = create_item(&rig, "cont-root", "Coordinator", None).await;
@@ -2197,6 +2223,14 @@ async fn launching_for_an_item_with_a_stopped_worker_continues_it_as_a_hand_off(
         args["modelOmitted"] = json!(true);
         args
     };
+    let mut mismatched = unqualified("cont-mismatch");
+    mismatched["config"]["sandbox"] = json!("read-only");
+    mismatched["sandboxRequested"] = json!(true);
+    let error = tool(&rig, &token, "chat_launch_child_for_item", mismatched).await.unwrap_err();
+    assert!(error.contains("sandbox or Auto mode differs"), "{error}");
+    assert!(!rig.core.workspace.chat("cont-old").unwrap().unwrap().archived);
+    assert!(rig.core.workspace.handed_off_to("cont-old").is_none());
+
     let reply = tool(&rig, &token, "chat_launch_child_for_item", unqualified(key)).await.unwrap();
     let workspace = &rig.core.workspace;
     let successor = reply["chatId"].as_str().unwrap().to_owned();

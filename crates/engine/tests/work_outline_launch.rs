@@ -5695,6 +5695,7 @@ async fn a_completion_report_starts_one_review_across_duplicates_restart_and_ano
     wait_for(|| turns_with(&rig, "Review commit abcdef1234").len() == 1, "the reviewer's first turn").await;
     let turn = &turns_with(&rig, "Review commit abcdef1234")[0];
     assert!(turn.prompt.contains("nextest: 120 passed"), "the evidence reaches the reviewer");
+    assert!(turn.prompt.contains("git diff <base>...abcdef1234"), "the review covers the full range");
 
     // The record is queryable by item.
     let records = rig.core.review_dispatch.records_for_item(&item);
@@ -5737,6 +5738,38 @@ async fn a_completion_report_starts_one_review_across_duplicates_restart_and_ano
     assert_eq!(all_chats(&rig), after_first + 1, "only the worker chat was added");
     restarted.dispatch(&second_worker, &completion("7654321")).await.unwrap();
     assert_eq!(restarted.records_for_item(&item).len(), 2, "a new commit is a new review");
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dispatched_reviewer_cannot_complete_or_reopen_the_reviewed_item() {
+    use mast_proto::agent_tools::{TOOL_CALL_METHOD, tools::SET_STATUS};
+    use mast_proto::work_outline::WorkItemStatus;
+
+    let rig = rig().await;
+    let (_, item, worker) = manager_with_worker(&rig, "review-status").await;
+    let reply = report_completion(&rig, &worker, "abcdef1").await;
+    assert!(reply["reviewDispatch"].as_str().unwrap().contains("Review dispatched"));
+    let operation = mast_proto::dispatch_operation_id(mast_proto::DispatchKind::Review, &item, "abcdef1");
+    let reviewer = derive_id(&operation, roles::CHAT);
+    let tokens = rig.core.sessions.agent_tokens();
+    let reviewer_token = tokens.mint(&reviewer, "review-status", SPACE, &rig.core.device_id);
+    let worker_token = tokens.mint(&worker, "worker-status", SPACE, &rig.core.device_id);
+    let set_status = |token: &str, arguments| {
+        rig.client.call(TOOL_CALL_METHOD, json!({ "token": token, "tool": SET_STATUS, "arguments": arguments }))
+    };
+
+    set_status(worker_token.token(), json!({ "status": "active", "idempotencyKey": "activate" })).await.unwrap();
+    let error = set_status(reviewer_token.token(), json!({ "status": "completed" })).await.unwrap_err();
+    assert!(error.to_string().contains("A dispatched reviewer cannot change the status"), "{error}");
+    assert_eq!(outline(&rig).item(&item).unwrap().status, WorkItemStatus::Active);
+
+    set_status(worker_token.token(), json!({ "status": "completed", "idempotencyKey": "complete" })).await.unwrap();
+    let error = set_status(reviewer_token.token(), json!({ "workItemId": &item[..8], "status": "active" })).await.unwrap_err();
+    assert!(error.to_string().contains("A dispatched reviewer cannot change the status"), "{error}");
+    assert_eq!(outline(&rig).item(&item).unwrap().status, WorkItemStatus::Completed);
+    set_status(worker_token.token(), json!({ "status": "active", "idempotencyKey": "reopen" })).await.unwrap();
+    assert_eq!(outline(&rig).item(&item).unwrap().status, WorkItemStatus::Active);
     rig.core.shutdown().await;
 }
 
@@ -6993,6 +7026,27 @@ impl mast_harness::Harness for NoReadOnlyHarness {
     ) -> Result<futures::stream::BoxStream<'static, Result<mast_proto::AgentEvent, mast_harness::HarnessError>>, mast_harness::HarnessError> {
         self.0.run(request, controls).await
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_launch_refuses_an_unsupported_read_only_sandbox_before_creating_a_chat() {
+    let mock = InstructionMockHarness::default();
+    let rig = rig_with_extra(mock.clone(), true, Some(Arc::new(NoReadOnlyHarness(mock)))).await;
+    let mut request = params(&rig, "worker-read-only", "Read the work item");
+    let config = request.config.as_mut().unwrap();
+    config.harness = HarnessId::Antigravity;
+    config.sandbox = SandboxLevel::ReadOnly;
+    config.auto_approve = false;
+
+    let error = launch(&rig, &request).await.unwrap_err();
+    assert_eq!(error.code, WorkOutlineErrorCode::Capability);
+    assert!(error.message.contains("cannot enforce the read-only sandbox"), "{error:?}");
+    let target = derive_id(&request.operation_id, roles::CHAT);
+    assert!(rig.core.workspace.chat(&target).unwrap().is_none());
+
+    request.config.as_mut().unwrap().harness = HarnessId::Mock;
+    assert_eq!(launch(&rig, &request).await.unwrap().chat_id, target);
+    rig.core.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

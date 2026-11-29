@@ -235,7 +235,7 @@ struct CreateChatArgs {
     #[serde(default, alias = "contextWindow")]
     context_window: Option<Value>,
     #[serde(default, alias = "autoApprove")]
-    auto_approve: bool,
+    auto_approve: Option<bool>,
     title: Option<String>,
     branch: Option<String>,
     cwd: Option<String>,
@@ -288,6 +288,7 @@ struct ReadChatArgs {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SendArgs {
     chat: String,
     text: String,
@@ -893,6 +894,7 @@ impl Tools {
     ) -> anyhow::Result<Value> {
         let existing_id = claim["reuseChatId"].as_str().expect("claimed chat id");
         let chat = self.reach_chat(Some(origin), existing_id, Reach::MessageScope).await?;
+        check_existing_posture(&chat, args)?;
         let sessions = self.zeron.sessions().await?;
         let (status, _) = status_of(session_for(&sessions, &chat).as_ref());
         let mut result = json!({"chatId": chat.id, "status": status, "workItemId": work_item_id,
@@ -1009,7 +1011,8 @@ impl Tools {
         };
         // Auto (full access, never asks) is never wider than the parent: only
         // a chat that is itself on Auto may start an Auto child.
-        if args.auto_approve
+        let auto_approve = args.auto_approve.unwrap_or(false);
+        if auto_approve
             && let Some(caller) = &caller
             && !caller.config.as_ref().is_some_and(|c| c.auto_approve)
         {
@@ -1017,6 +1020,28 @@ impl Tools {
                 "autoApprove refused: a child chat can only be Auto when the calling chat is \
                  on Auto (never wider than its parent); set this chat's approval to Auto, or \
                  omit autoApprove to start the child on Ask"
+            );
+        }
+        let lead_requested = args.standing_role.as_deref().map(str::trim) == Some("lead");
+        if lead_requested && requested_sandbox.is_some_and(|level| level != SandboxLevel::ReadOnly) {
+            anyhow::bail!("sandbox refused: a Lead always runs read-only; request read-only or omit sandbox");
+        }
+        if auto_approve && requested_sandbox.is_none() && sandbox == SandboxLevel::ReadOnly && !lead_requested {
+            anyhow::bail!(
+                "autoApprove refused: the child would inherit this chat's read-only sandbox. \
+                 Request sandbox read-only explicitly for a read-only child, or have a writable Auto chat start the worker"
+            );
+        }
+        // Preflight a pinned harness before claiming the operation or creating
+        // an item for the worker. For item launches the engine also checks
+        // the final harness, which a role default or quota failover can change.
+        let launch_sandbox = if lead_requested { SandboxLevel::ReadOnly } else { sandbox };
+        if launch_sandbox == SandboxLevel::ReadOnly
+            && args.harness.is_some()
+            && !mast_harness::capabilities(harness).read_only
+        {
+            anyhow::bail!(
+                "sandbox refused: {harness:?} cannot enforce read-only; choose Claude Code or Codex"
             );
         }
         // Never leave the model empty: the harness CLI would fall back to its
@@ -1069,7 +1094,7 @@ impl Tools {
             sandbox,
             // Ask unless requested, and then only under an Auto parent
             // (checked above; the engine re-checks it).
-            auto_approve: args.auto_approve,
+            auto_approve,
         };
 
         if let Some(peer) = args.peer.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
@@ -1292,6 +1317,13 @@ impl Tools {
         {
             anyhow::bail!("workItemId needs a prompt when starting a new chat");
         }
+        if work_item_id.is_none() && launch_sandbox == SandboxLevel::ReadOnly
+            && !mast_harness::capabilities(harness).read_only
+        {
+            anyhow::bail!(
+                "sandbox refused: {harness:?} cannot enforce read-only; choose Claude Code or Codex"
+            );
+        }
 
         let (chat_id, replayed) = match (origin, agent_key.as_deref()) {
             (Some(origin), Some(key)) => {
@@ -1346,6 +1378,9 @@ impl Tools {
                 {
                     anyhow::bail!("idempotency_key names a chat this chat did not create");
                 }
+                if let Some(existing) = &existing {
+                    check_existing_posture(existing, &args)?;
+                }
                 (chat_id, existing.is_some())
             }
             _ => (uuid::Uuid::new_v4().to_string(), false),
@@ -1388,6 +1423,8 @@ impl Tools {
                             // item's existing worker as a hand-off.
                             "separate": args.new_chat || lead,
                             "standingRole": lead.then_some("lead"),
+                            "sandboxRequested": requested_sandbox.is_some(),
+                            "autoApproveRequested": args.auto_approve.is_some(),
                             // The engine authorizes it against this chat's own pin.
                             "accountId": pins.account_id,
                         }),
@@ -1703,9 +1740,21 @@ impl Tools {
             if chat.config.as_ref().is_some_and(|c| c.auto_approve)
                 && !caller.config.as_ref().is_some_and(|c| c.auto_approve)
             {
-                anyhow::bail!(
-                    "target chat uses auto-approval but your chat does not; messaging it is refused"
-                );
+                let plain_note = !args.wait && args.operation_id.is_none()
+                    && matches!(args.mode.as_deref(), None | Some("auto" | "queue"));
+                let same_project = plain_note
+                    && caller.space_id.is_some()
+                    && caller.space_id == chat.space_id
+                    && self.zeron.agent_tool(
+                        agent_tool_names::PROJECT_SCOPE_CHATS,
+                        json!({ "sameProjectAsChatId": chat.id }),
+                    ).await.is_ok_and(|reply| reply["sameProject"] == true);
+                if !same_project {
+                    anyhow::bail!(
+                        "target chat uses auto-approval but your chat does not; only plain notes \
+                         within the same project can cross this approval boundary. Use report_to_parent for a parent report."
+                    );
+                }
             }
         }
         if let Some(origin) = origin
@@ -2456,6 +2505,29 @@ fn admin_reaches(origin: &AgentOrigin, chat: &Chat) -> bool {
         .admin_space_id
         .as_deref()
         .is_some_and(|space| chat.space_id.as_deref() == Some(space))
+}
+
+fn check_existing_posture(chat: &Chat, args: &CreateChatArgs) -> anyhow::Result<()> {
+    let config = chat.config.as_ref();
+    if let Some(raw) = args.sandbox.as_deref() {
+        let requested: SandboxLevel = parse_enum("sandbox", raw).map_err(anyhow::Error::msg)?;
+        let actual = config.map_or(SandboxLevel::WorkspaceWrite, |c| c.sandbox);
+        if requested != actual {
+            anyhow::bail!(
+                "sandbox refused: existing chat uses {}; pass newChat with a fresh key to start a separate chat",
+                sandbox_name(actual)
+            );
+        }
+    }
+    if let Some(requested) = args.auto_approve
+        && requested != config.is_some_and(|c| c.auto_approve)
+    {
+        anyhow::bail!(
+            "autoApprove refused: existing chat has a different approval mode; \
+             pass newChat with a fresh key to start a separate chat"
+        );
+    }
+    Ok(())
 }
 
 /// Permissiveness order of sandbox levels.
