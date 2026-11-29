@@ -189,9 +189,12 @@ fn user_messages(core: &EngineCore) -> Vec<String> {
         .ok()
         .and_then(|h| h.doc().read_entries().ok())
         .unwrap_or_default();
-    entries
-        .iter()
-        .filter(|e| e.role == MessageRole::User)
+    // Released rows are written once their delivery is accepted, each with the
+    // time it was queued, so the transcript reads in send order, not write order.
+    let mut users: Vec<&SessionMessageEntry> = entries.iter().filter(|e| e.role == MessageRole::User).collect();
+    users.sort_by_key(|e| e.created_at);
+    users
+        .into_iter()
         .map(|e| {
             e.parts
                 .iter()
@@ -203,6 +206,19 @@ fn user_messages(core: &EngineCore) -> Vec<String> {
                 .join("")
         })
         .collect()
+}
+
+/// The transcript's user messages, in send order, once every released row has landed. A
+/// released row is written after its delivery is accepted, a moment after the note itself.
+async fn expect_user_messages<S: Into<String>>(core: &EngineCore, expected: impl IntoIterator<Item = S>) {
+    let expected: Vec<String> = expected.into_iter().map(Into::into).collect();
+    for _ in 0..200 {
+        if user_messages(core) == expected {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(user_messages(core), expected);
 }
 
 fn user_message_id(core: &EngineCore, text: &str) -> Option<String> {
@@ -649,11 +665,13 @@ async fn a_steer_from_a_sender_delivers_its_queued_notes_first() {
             .await.unwrap();
     }
     assert_eq!(queue_texts(&core), vec!["note a", "other", "note b"]);
+    // The steer must be stamped later than the notes it takes along.
+    tokio::time::sleep(Duration::from_millis(3)).await;
     core.doc_host.queue_command_from_sender(CHAT, "steer-fold",
         SessionCommandPayload::Steer { prompt: "now".into(), message_id: Some("steer-fold-message".into()) },
         Vec::new(), Some("mgr".into())).unwrap();
     wait_for(|| user_message_id(&core, "now").is_some(), "folded steer").await;
-    assert_eq!(user_messages(&core), vec!["opening", "note a", "note b", "now"]);
+    expect_user_messages(&core, ["opening", "note a", "note b", "now"]).await;
     assert_eq!(queue_texts(&core), vec!["other"]);
     let _ = harness.finish.send(());
     core.shutdown().await;
@@ -2203,7 +2221,10 @@ fn held_ids(core: &EngineCore) -> Vec<String> {
 }
 
 async fn hold_in(core: &EngineCore, chat: &str, id: &str, text: &str) -> Result<String, String> {
-    core.doc_host.hold_message(chat, id, text, "mgr").await.map_err(|error| error.to_string())
+    let held = core.doc_host.hold_message(chat, id, text, "mgr").await.map_err(|error| error.to_string());
+    // A later note must carry a later timestamp: the transcript is read in time order.
+    tokio::time::sleep(Duration::from_millis(3)).await;
+    held
 }
 
 async fn hold(core: &EngineCore, id: &str, text: &str) -> Result<String, String> {
@@ -2300,7 +2321,7 @@ async fn held_instructions_survive_a_turn_end_without_waking() {
     wait_for(|| prompts.lock().unwrap().len() == 2, "the user note's turn").await;
     assert_in_order(&prompts.lock().unwrap()[1], &["held one", "user note"]);
     assert!(held_ids(&core).is_empty());
-    assert_eq!(user_messages(&core), vec!["opening", "held one", "user note"]);
+    expect_user_messages(&core, ["opening", "held one", "user note"]).await;
     let _ = harness.finish.send(());
     core.shutdown().await;
 }
@@ -2332,7 +2353,7 @@ async fn held_instructions_ride_the_next_actionable_delivery_in_order() {
     wait_for(|| prompts.lock().unwrap().len() == 1, "the run").await;
     let prompt = prompts.lock().unwrap()[0].clone();
     assert_in_order(&prompt, &["was held since", "held a", "was held since", "held b", "The user's own message follows.", "go"]);
-    assert_eq!(user_messages(&core), vec!["held a", "held b", "go"]);
+    expect_user_messages(&core, ["held a", "held b", "go"]).await;
     assert_eq!(user_message_id(&core, "held a").as_deref(), Some("h1"));
     assert_eq!(user_message_id(&core, "held b").as_deref(), Some("h2"));
     assert!(held_ids(&core).is_empty());
@@ -2359,7 +2380,7 @@ async fn a_held_backlog_over_the_fold_caps_reaches_the_first_actionable_turn() {
     assert_in_order(&prompt, &parts);
     let mut expected = texts.clone();
     expected.push("go".into());
-    assert_eq!(user_messages(&core), expected);
+    expect_user_messages(&core, expected).await;
     assert!(held_ids(&core).is_empty());
     let _ = harness.finish.send(());
     core.shutdown().await;
@@ -2407,7 +2428,7 @@ async fn a_release_takes_every_held_row_even_past_the_budget() {
     send_run(&core, "run-go", "go", Some("mgr"));
     wait_for(|| prompts.lock().unwrap().len() == 1, "the run").await;
     assert!(held_ids(&core).is_empty());
-    assert_eq!(user_messages(&core).len(), 33, "every held row and the note");
+    wait_for(|| user_messages(&core).len() == 33, "every held row and the note").await;
     let _ = harness.finish.send(());
     core.shutdown().await;
 }
@@ -2446,6 +2467,43 @@ async fn a_crash_midway_through_releasing_an_over_cap_backlog_restores_unlanded_
     assert_eq!(user_messages(&after).iter().filter(|m| m.as_str() == "held one").count(), 1);
     assert!(after_prompts.lock().unwrap().is_empty(), "nothing is auto-resent");
     drop(prompts);
+    after.shutdown().await;
+}
+
+/// A crash after the take and before the provider accepts: the folded rows were never written
+/// to the transcript, so recovery restores every one of them behind review.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_crash_before_accept_restores_folded_rows_behind_review() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    let (harness, prompts) = HeldHarness::new(SteeringMode::TurnBoundary);
+    let before = assemble_at(&data_dir, harness.clone());
+    create_chat(&before).await;
+    hold(&before, "h1", "held one").await.unwrap();
+    hold(&before, "h2", "held two").await.unwrap();
+    crash_after_take(&before, true);
+    before.doc_host.queue_message(CHAT, "typed", Vec::new()).unwrap();
+    let handle = before.doc_host.open(CHAT).unwrap();
+    wait_for(|| handle.doc().read_queue().unwrap().is_empty(), "the rows to be taken").await;
+    assert_eq!(handle.doc().delivery_claims().unwrap().len(), 3, "the take left a durable claim per row");
+    assert!(user_messages(&before).is_empty(), "nothing is written before the provider accepts");
+    assert!(prompts.lock().unwrap().is_empty());
+    before.shutdown().await;
+    crash_after_take(&before, false);
+    drop(before);
+
+    let (after_harness, after_prompts) = HeldHarness::new(SteeringMode::TurnBoundary);
+    let after = assemble_at(&data_dir, after_harness.clone());
+    let handle = after.doc_host.open(CHAT).unwrap();
+    for _ in 0..3 {
+        after.doc_host.drain_queue(&handle).await;
+    }
+    let rows = handle.doc().read_queue().unwrap();
+    assert_eq!(rows.iter().map(|row| row.text.as_str()).collect::<Vec<_>>(), ["held one", "held two", "typed"]);
+    assert!(rows.iter().all(|row| matches!(row.delivery_gate, Some(QueueDeliveryGate::ReviewRequired { .. }))));
+    assert!(handle.doc().delivery_claims().unwrap().is_empty());
+    assert!(user_messages(&after).is_empty());
+    assert!(after_prompts.lock().unwrap().is_empty(), "nothing is auto-resent");
     after.shutdown().await;
 }
 
@@ -2524,6 +2582,8 @@ async fn a_retried_hold_with_the_same_operation_id_holds_one_row() {
     // A retry after the release finds the transcript entry and holds nothing.
     hold(&core, "h1", "held one").await.unwrap();
     assert!(held_ids(&core).is_empty());
+    wait_for(|| user_messages(&core).iter().filter(|m| m.as_str() == "held one").count() == 1, "the released row").await;
+    settle(&core).await;
     assert_eq!(user_messages(&core).iter().filter(|m| m.as_str() == "held one").count(), 1);
     let _ = harness.finish.send(());
     core.shutdown().await;
@@ -2567,6 +2627,7 @@ async fn cancelling_a_held_row_while_it_is_released_resolves_once() {
     });
     wait_for(|| prompts.lock().unwrap().len() == 1, "the run").await;
     let removed = matches!(removed, Ok(true));
+    settle(&core).await;
     let delivered = user_messages(&core).iter().any(|m| m == "held one");
     assert_ne!(removed, delivered, "exactly one side wins: removed={removed} delivered={delivered}");
     assert!(!matches!(core.doc_host.remove_queued_message(CHAT, "h1").await, Ok(true)));
@@ -2585,7 +2646,7 @@ async fn actionable_commands_dispatch_immediately_with_held_rows_present() {
     hold(&core, "h2", "held two").await.unwrap();
     send_steer(&core, "steer-now", "now", Some("mgr"));
     wait_for(|| user_message_id(&core, "now").is_some(), "the steer").await;
-    assert_eq!(user_messages(&core), vec!["held one", "go", "held two", "now"]);
+    expect_user_messages(&core, ["held one", "go", "held two", "now"]).await;
     assert!(held_ids(&core).is_empty());
     let _ = harness.finish.send(());
     core.shutdown().await;
@@ -2605,11 +2666,12 @@ async fn a_failed_held_release_restores_rows_with_the_held_gate() {
     assert!(handle.doc().delivery_claims().unwrap().is_empty());
     assert_eq!(held_ids(&core), vec!["h1", "h2"], "the held rows are back, still gated");
     assert!(prompts.lock().unwrap().is_empty());
+    assert!(user_messages(&core).is_empty(), "a failed release writes no transcript entries");
     create_chat(&core).await;
     assert!(core.doc_host.send_queued_now(CHAT, &id).await.unwrap());
     wait_for(|| prompts.lock().unwrap().len() == 1, "the retry").await;
     assert_in_order(&prompts.lock().unwrap()[0], &["held one", "held two", "typed"]);
-    assert_eq!(user_messages(&core), vec!["held one", "held two", "typed"], "refolded once");
+    expect_user_messages(&core, ["held one", "held two", "typed"]).await;
     let _ = harness.finish.send(());
     core.shutdown().await;
 }
@@ -2674,7 +2736,7 @@ async fn a_stale_held_row_is_delivered_as_written_and_a_later_note_follows_it() 
     wait_for(|| prompts.lock().unwrap().len() == 1, "the run").await;
     let prompt = prompts.lock().unwrap()[0].clone();
     assert_in_order(&prompt, &["was held since", "use the old branch", "was held since", "correction: use main", "go"]);
-    assert_eq!(user_messages(&core), vec!["use the old branch", "correction: use main", "go"]);
+    expect_user_messages(&core, ["use the old branch", "correction: use main", "go"]).await;
     assert!(user_messages(&core).iter().all(|m| !m.contains("held since")));
     let _ = harness.finish.send(());
     core.shutdown().await;
@@ -2716,7 +2778,7 @@ async fn a_user_typed_message_releases_held_rows() {
     core.doc_host.queue_message(CHAT, "typed by a person", Vec::new()).unwrap();
     wait_for(|| prompts.lock().unwrap().len() == 1, "the user's turn").await;
     assert_in_order(&prompts.lock().unwrap()[0], &["held one", "held two", "typed by a person"]);
-    assert_eq!(user_messages(&core), vec!["held one", "held two", "typed by a person"]);
+    expect_user_messages(&core, ["held one", "held two", "typed by a person"]).await;
     assert!(held_ids(&core).is_empty());
     let _ = harness.finish.send(());
     core.shutdown().await;
@@ -2732,8 +2794,8 @@ async fn a_user_message_that_releases_held_rows_keeps_its_authorship() {
     wait_for(|| prompts.lock().unwrap().len() == 1, "the user's turn").await;
     let prompt = prompts.lock().unwrap()[0].clone();
     assert_in_order(&prompt, &[relay.as_str(), "The user's own message follows.", "typed by a person"]);
+    expect_user_messages(&core, [relay.clone(), "typed by a person".to_owned()]).await;
     let messages = user_messages(&core);
-    assert_eq!(messages, vec![relay.clone(), "typed by a person".to_owned()]);
     assert!(mast_proto::is_relayed_or_system_message(&messages[0]));
     assert!(!mast_proto::is_relayed_or_system_message(&messages[1]));
     assert!(messages.iter().all(|m| !m.contains("The user's own message follows.") && !m.contains("held since")));
@@ -2753,7 +2815,7 @@ async fn a_user_steer_releases_held_rows_into_the_running_turn() {
     let id = core.doc_host.queue_message_with_id(CHAT, "warm-row", "warm steer", Vec::new(), true).await.unwrap();
     assert!(core.doc_host.steer_queued_now(CHAT, &id).await.unwrap());
     wait_for(|| user_message_id(&core, "warm steer").is_some(), "the steer").await;
-    assert_eq!(user_messages(&core), vec!["opening", "held one", "warm steer"]);
+    expect_user_messages(&core, ["opening", "held one", "warm steer"]).await;
     assert_eq!(queue_texts(&core), vec!["other"], "other rows stay single deliveries");
     let _ = harness.finish.send(());
     core.shutdown().await;
@@ -2768,12 +2830,13 @@ async fn rows_past_the_fold_cap_stay_queued_and_follow_the_note() {
     for i in 0..10 {
         core.doc_host.queue_user_message(CHAT, None, &format!("n{i}"), Vec::new(), true, Some("mgr".into())).await.unwrap();
     }
+    tokio::time::sleep(Duration::from_millis(3)).await;
     send_steer(&core, "steer-fold", "now", Some("mgr"));
     wait_for(|| user_message_id(&core, "now").is_some(), "the folded steer").await;
     let mut expected = vec!["opening".to_owned()];
     expected.extend((0..8).map(|i| format!("n{i}")));
     expected.push("now".into());
-    assert_eq!(user_messages(&core), expected);
+    expect_user_messages(&core, expected).await;
     assert_eq!(queue_texts(&core), vec!["n8", "n9"]);
     let _ = harness.finish.send(());
     core.shutdown().await;
@@ -2786,11 +2849,12 @@ async fn a_replayed_steer_folds_nothing_a_second_time() {
     core.doc_host.queue_message(CHAT, "opening", Vec::new()).unwrap();
     wait_for(|| prompts.lock().unwrap().len() == 1, "opening turn").await;
     core.doc_host.queue_user_message(CHAT, None, "note a", Vec::new(), true, Some("mgr".into())).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(3)).await;
     send_steer(&core, "steer-once", "now", Some("mgr"));
     wait_for(|| user_message_id(&core, "now").is_some(), "the steer").await;
     send_steer(&core, "steer-once", "now", Some("mgr"));
     settle(&core).await;
-    assert_eq!(user_messages(&core), vec!["opening", "note a", "now"]);
+    expect_user_messages(&core, ["opening", "note a", "now"]).await;
     assert!(queue_texts(&core).is_empty());
     let _ = harness.finish.send(());
     core.shutdown().await;
@@ -2817,12 +2881,14 @@ async fn a_second_steer_folds_only_rows_still_queued() {
     core.doc_host.queue_message(CHAT, "opening", Vec::new()).unwrap();
     wait_for(|| prompts.lock().unwrap().len() == 1, "opening turn").await;
     core.doc_host.queue_user_message(CHAT, None, "n1", Vec::new(), true, Some("mgr".into())).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(3)).await;
     send_steer(&core, "steer-a", "first", Some("mgr"));
     wait_for(|| user_message_id(&core, "first").is_some(), "the first steer").await;
     core.doc_host.queue_user_message(CHAT, None, "n2", Vec::new(), true, Some("mgr".into())).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(3)).await;
     send_steer(&core, "steer-b", "second", Some("mgr"));
     wait_for(|| user_message_id(&core, "second").is_some(), "the second steer").await;
-    assert_eq!(user_messages(&core), vec!["opening", "n1", "first", "n2", "second"]);
+    expect_user_messages(&core, ["opening", "n1", "first", "n2", "second"]).await;
     let _ = harness.finish.send(());
     core.shutdown().await;
 }
@@ -2839,6 +2905,7 @@ async fn a_cancel_racing_a_fold_resolves_once_and_an_empty_fold_delivers_the_not
     });
     wait_for(|| user_message_id(&core, "now").is_some(), "the steer").await;
     let removed = matches!(removed, Ok(true));
+    settle(&core).await;
     let delivered = user_messages(&core).iter().any(|m| m == "n1");
     assert_ne!(removed, delivered, "removed={removed} delivered={delivered}");
     send_steer(&core, "steer-alone", "alone", Some("mgr"));

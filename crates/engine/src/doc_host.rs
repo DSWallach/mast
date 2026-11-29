@@ -267,6 +267,11 @@ struct DocHostInner {
     /// Orchestrator wake messages in flight (user-first: a user message
     /// pulls or interrupts them, see `yield_event_turn_to_user`).
     event_turns: Arc<crate::orchestrator_wakes::EventTurns>,
+    /// Ids of queue rows Mast wrote itself (build, command and external-run
+    /// wakes, orchestrator wakes, context rows). Such a row never releases
+    /// held notes, whatever its text says. In memory: a row queued before a
+    /// restart falls back to the system-message text check.
+    system_rows: Mutex<HashSet<String>>,
     config: DocHostConfig,
     /// Set-once (first wins), cleared by `shutdown_workers`: sessions and
     /// doc-host reference each other through Arcs, so a retired runtime's
@@ -1139,6 +1144,7 @@ impl DocHost {
                 store,
                 config,
                 event_turns: Arc::new(crate::orchestrator_wakes::EventTurns::default()),
+                system_rows: Mutex::new(HashSet::new()),
                 sessions: Mutex::new(None),
                 workspace: OnceLock::new(),
                 repos: OnceLock::new(),
@@ -4099,7 +4105,11 @@ impl DocHost {
         text: &str,
         message_id: &str,
     ) -> Result<String, EngineError> {
+        lock(&self.inner.system_rows).insert(message_id.to_owned());
         self.queue_message_inner(chat_id, text, Vec::new(), false, false, Some(message_id), None)
+            .inspect_err(|_| {
+                lock(&self.inner.system_rows).remove(message_id);
+            })
     }
 
     /// Thin build-queue wake entry point (W3-T1): a batched `build_jobs` completion message,
@@ -4121,7 +4131,11 @@ impl DocHost {
         if self.sessions().is_some_and(|sessions| sessions.agent_tokens().manager_status().test_hook("queue", chat_id)) {
             return Err(EngineError::Other("injected context queue failure".into()));
         }
+        lock(&self.inner.system_rows).insert(id.to_owned());
         self.queue_message_inner(chat_id, text, Vec::new(), true, false, Some(id), None)
+            .inspect_err(|_| {
+                lock(&self.inner.system_rows).remove(id);
+            })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5251,7 +5265,7 @@ impl DocHost {
         // held notes (and its sender's ordinary ones) with it.
         let revision = pin.as_ref().map(|pin| pin.revision_id.clone());
         let fold = self.claim_release_rows(
-            handle, item.source_chat_id.as_deref(), revision.as_deref(), Some(&item.text),
+            handle, item.source_chat_id.as_deref(), revision.as_deref(), Some(&item.id), Some(&item.text),
         );
         let delivered = self.dispatch_queued_unsettled(handle, item, pin, reset_confirmed, send, &fold).await;
         if delivered.is_err() {
@@ -5263,11 +5277,16 @@ impl DocHost {
             }
             return delivered;
         }
+        // Accepted: the released rows land now, each as its own message, and
+        // only then are their claims cleared. A crash in between leaves claims
+        // with no transcript entry, which recovery restores behind review.
+        self.write_folded_rows(handle, &fold);
         for row in &fold {
             if let Err(error) = handle.doc.clear_delivery_claim(&row.id) {
                 tracing::warn!(chat = %handle.chat_id, row = %row.id, %error, "released claim not cleared");
             }
         }
+        lock(&self.inner.system_rows).remove(&item.id);
         // The message is in the transcript (or deliberately discarded): the
         // claim taken with the row has done its job. A failure here is
         // harmless; the next recovery pass sees the landed message and settles.
@@ -5442,14 +5461,10 @@ impl DocHost {
         // anchor the prompt only once this exact row reaches the transcript.
         let message_id = item.id.clone();
         let prompt = queued_message_prompt(&item.text, &item.attachments);
-        // Released rows land first, each as its own message; the provider gets
-        // one prompt with them ahead of this row's text.
-        let prompt = if fold.is_empty() {
-            prompt
-        } else {
-            self.write_folded_rows(handle, fold);
-            self.fold_prompt(fold, &prompt)
-        };
+        // The provider gets one prompt with the released rows ahead of this
+        // row's text. They reach the transcript only once the caller sees the
+        // delivery accepted.
+        let prompt = self.fold_prompt(fold, &prompt);
         if send == QueueSend::Steer {
             match sessions
                 .steer_with_queue(
@@ -7448,7 +7463,6 @@ impl DocHost {
         // host got around to draining a queued command. Idempotent by
         // id, so the dispatch path's own execution-time write dedupes
         // to a no-op.
-        self.write_folded_rows(handle, fold);
         if let Err(err) =
             handle.write_user_message(message_id, &request.prompt, entry.issued_at.min(now_ms()))
         {
@@ -7668,7 +7682,6 @@ impl DocHost {
         } else {
             None
         };
-        self.write_folded_rows(handle, fold);
         if let Some(message_id) = message_id.as_deref()
             && let Err(err) =
                 handle.write_user_message(message_id, &prompt, issued_at.min(now_ms()))
@@ -7719,8 +7732,12 @@ impl DocHost {
             SessionCommandPayload::RunWithInstructions { instructions, .. } => Some(instructions.revision_id.as_str()),
             _ => None,
         };
+        let message_id = command_payload_message_id(&entry.payload).or(match &entry.payload {
+            SessionCommandPayload::AutoMessage { message_id, .. } => Some(message_id.as_str()),
+            _ => None,
+        });
         self.claim_release_rows(
-            handle, entry.source_chat_id.as_deref(), revision, entry_prompt(&entry.payload),
+            handle, entry.source_chat_id.as_deref(), revision, message_id, entry_prompt(&entry.payload),
         )
     }
 
@@ -7733,9 +7750,18 @@ impl DocHost {
         handle: &Arc<ChatDocHandle>,
         sender: Option<&str>,
         revision: Option<&str>,
+        message_id: Option<&str>,
         prompt: Option<&str>,
     ) -> Vec<QueuedMessage> {
-        let releases = prompt.is_some_and(|text| !text.trim_start().starts_with(mast_proto::SYSTEM_MESSAGE_PREFIX));
+        // Decided by what the row is, not by how its text starts: a wake or
+        // context row Mast queued, or an orchestrator event, is never work
+        // from a person or an agent chat. The text check only covers rows
+        // written before this process started.
+        let from_mast = message_id.is_some_and(|id| {
+            lock(&self.inner.system_rows).contains(id) || self.inner.event_turns.is_event_message(id)
+        });
+        let releases = !from_mast
+            && prompt.is_some_and(|text| !text.trim_start().starts_with(mast_proto::SYSTEM_MESSAGE_PREFIX));
         if sender.is_none() && !releases {
             return Vec::new();
         }
@@ -7805,6 +7831,9 @@ impl DocHost {
             Ok((SessionCommandStatus::Applied, resolution))
                 if !resolution.as_deref().is_some_and(|text| text.starts_with("held until") || text == "queue"));
         if accepted {
+            // Written only now that the provider took the delivery, then the
+            // claims go; a crash between the two is recovered behind review.
+            self.write_folded_rows(handle, &folded);
             for row in &folded {
                 if let Err(error) = handle.doc.clear_delivery_claim(&row.id) {
                     tracing::warn!(chat = %handle.chat_id, row = %row.id, %error, "folded claim not cleared");
@@ -7868,7 +7897,6 @@ impl DocHost {
             if same_revision && request.attachments.is_empty()
                 && sessions.steers_mid_turn(self.harness_for(chat_id))
             {
-                self.write_folded_rows(handle, fold);
                 let steer_prompt = self.fold_prompt(fold, prompt);
                 if matches!(sessions.steer_automatic(chat_id, &steer_prompt, Some(message_id.to_owned())).await?, SteerOutcome::Accepted) {
                     handle.queue_paused.store(false, Ordering::Release);
@@ -9005,6 +9033,47 @@ mod publication_eviction_tests {
         );
         assert_eq!(store.pending_chat_updates("evicted").unwrap(), before);
         drop(reopened);
+        host.shutdown_workers().await;
+    }
+}
+
+#[cfg(test)]
+mod held_release_decision_tests {
+    use super::*;
+
+    fn host(dir: &std::path::Path) -> DocHost {
+        DocHost::new(
+            Arc::new(DocsStore::open(dir).unwrap()),
+            DocHostConfig { device_id: "writer".into(), default_harness: HarnessId::Codex, edge: None },
+        )
+    }
+
+    /// H21: a wake or context row Mast queued never releases held rows, whatever its text says;
+    /// a row nobody registered as Mast's own, carrying ordinary text, does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn only_rows_not_queued_by_mast_release_held_notes() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = host(dir.path());
+        let handle = host.open("chat").unwrap();
+        for (name, queue) in [
+            ("build wake", 0),
+            ("event", 1),
+            ("context", 2),
+        ] {
+            let id = format!("{name}-row");
+            let text = "2 build jobs finished";
+            let _ = match queue {
+                0 => host.queue_build_job_wake("chat", text, &id),
+                1 => host.queue_event_message("chat", text, &id),
+                _ => host.queue_context_message("chat", &id, text),
+            };
+            host.hold_message("chat", &format!("held-{name}"), "keep tests small", "mgr").await.unwrap();
+            let claimed = host.claim_release_rows(&handle, None, None, Some(&id), Some(text));
+            assert!(claimed.is_empty(), "{name} must not release held rows");
+        }
+        host.hold_message("chat", "held-user", "keep tests small", "mgr").await.unwrap();
+        let claimed = host.claim_release_rows(&handle, None, None, Some("typed-by-a-person"), Some("typed"));
+        assert!(!claimed.is_empty(), "a person's message releases held rows");
         host.shutdown_workers().await;
     }
 }
