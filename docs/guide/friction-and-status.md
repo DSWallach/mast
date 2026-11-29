@@ -8,7 +8,7 @@ Open the Space root's details and find **Friction**. Agents can report obstacles
 
 Enable the menu bar item in settings. Its lamp reflects chat status and its menu shows account usage and reset times, chats needing you, and interrupted chats. Select a chat to open it; use **Resume all** for interrupted work. When a newer build is installed, the menu also offers **Restart when idle**. It includes **Open Mast** and **Quit**.
 
-With **Needs you** enabled for the menu bar, **Dismiss all** beneath **Requests** dismisses the Required Actions listed in that menu. It uses the same dismissal as each request's card and opens Needs you so any delivery errors are visible. Requests arriving afterward stay open; waiting or failed chat notifications are unchanged.
+With **Needs you** enabled for the menu bar, **Requests** lists Required Actions and pending instruction proposals. Select a proposal to open its review destination. The **Dismiss all** button reads **Dismiss all requests** when proposals are present. It uses the same dismissal as each listed request's card and opens Needs you so any delivery errors are visible. The button dismisses only those Required Actions. Pending proposals and requests that arrive afterward stay open. Waiting or failed chat notifications are unchanged.
 
 ## Watch the build queue
 

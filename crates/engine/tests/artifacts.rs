@@ -3026,6 +3026,22 @@ async fn inline_status_publishing_is_only_for_the_manager_and_a_valid_document()
         .await
         .unwrap_err();
     assert!(bad.contains("level-two headings"), "{bad}");
+    assert!(
+        bad.contains(&mast_proto::MANAGER_STATUS_SECTIONS.join(" | ")),
+        "{bad}"
+    );
+    let (guidance, example) = bad.split_once("Example status document:\n").expect(&bad);
+    assert!(
+        guidance.contains("Fill each section from the current record"),
+        "{bad}"
+    );
+    assert!(
+        guidance.contains("`None` only where a section is genuinely empty"),
+        "{bad}"
+    );
+    assert!(example.starts_with("Updated: <date and time>"), "{bad}");
+    assert!(!example.lines().any(|line| line == "None"), "{bad}");
+    mast_proto::validate_manager_status(example).expect("the example has the required structure");
     // Nothing was recorded by any refusal.
     assert!(
         rig.core

@@ -4868,7 +4868,12 @@ impl Shell {
                     })).expect("native request fixture"));
                 }
             });
-            self.ensure_overview_page(cx).update(cx, |overview, cx| overview.open_required_actions(cx));
+        }
+        if std::env::var_os("MAST_PREVIEW_NATIVE_REQUESTS").is_some()
+            || std::env::var_os("MAST_PREVIEW_INSTRUCTION_PROPOSALS").is_some()
+        {
+            self.ensure_overview_page(cx)
+                .update(cx, |overview, cx| overview.open_required_actions(cx));
         }
         if pinned_variant.as_deref() == Some("overview")
             && let Some(key) = self.active_sidebar_pin_profile_key(cx)
