@@ -6254,8 +6254,10 @@ async fn a_resumed_review_is_claimed_again_so_its_reviewer_never_dispatches_anot
     let line = dispatch_line(&report_completion(&rig, &worker, "abcdef2").await);
     assert!(line.contains("not started yet"), "{line}");
 
+    // A report to an archived parent is refused before dispatch, so the
+    // blocked attempt goes to the engine's dispatcher directly.
     rig.core.workspace.set_chat_archived(&manager, true).unwrap();
-    let line = dispatch_line(&report_completion(&rig, &worker, "abcdef2").await);
+    let line = rig.core.review_dispatch.dispatch(&worker, &completion("abcdef2")).await.unwrap().unwrap();
     assert!(line.contains("blocked"), "{line}");
     assert!(matches!(dispatch_state(&rig, &item, "abcdef2"), DispatchState::Blocked { .. }));
     rig.core.workspace.set_chat_archived(&manager, false).unwrap();
