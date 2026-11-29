@@ -798,6 +798,11 @@ impl CreditFallback {
             self.mark(&created);
         }
         self.settle_stalled(chat_id, base, &successor);
+        use crate::model_fit::{AttemptEnd, FailureKind, RunLink, RunLinkKind, TaskResult};
+        self.wakes.capture_model_fit_attempt(
+            chat_id, AttemptEnd::Interrupted(Some(TaskResult::Failed(FailureKind::QuotaOrRateLimit))),
+            Some(RunLink { kind: RunLinkKind::CreditFallback, successor_chat_id: successor.clone() }),
+        ).await;
         let login = if same_harness { " with another account" } else { "" };
         Ok(Some(format!(
             "Credit fallback: chat {chat_id} hit {}; continued as chat {successor} on {}{login}. The stalled chat is kept.",

@@ -401,6 +401,35 @@ async fn an_account_switch_pins_the_successor_to_that_account_through_a_retry() 
     assert_eq!(children_of_manager(&second).len(), 2, "one successor");
     assert!(children_of_manager(&second).contains(&successor));
     assert_eq!(pin(&second).as_deref(), Some(chosen.as_str()), "not the project's default account");
+
+    let chats = second.core.workspace.read_chats().unwrap();
+    second.core.orchestrator_wakes.ingest_chats(&chats).await;
+    second.client.call(methods::REPORT_TO_PARENT, json!({
+        "chatId": successor,
+        "text": "Successor finished.",
+        "completion": { "testedSha": "abcdef1", "evidence": "Tests passed." }
+    })).await.unwrap();
+
+    let org = std::env::var("MAST_ORG_ID").unwrap_or_else(|_| "dev-org".into());
+    let user = std::env::var("MAST_USER_ID").unwrap_or_else(|_| "dev-user".into());
+    let profile = mast_engine::EngineProfile::development(&root.join("data"), &org, &user);
+    let db = rusqlite::Connection::open(profile.store_root().join("model-fit.sqlite3")).unwrap();
+    let (stored_successor, attribution): (String, String) = db.query_row(
+        "SELECT successor_chat_id, attribution FROM model_fit_runs WHERE chat_id=?1",
+        [&stalled],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    assert_eq!(stored_successor, successor);
+    assert_eq!(attribution, "excluded");
+    let linked: (String, String) = db.query_row(
+        "SELECT source.chat_id, target.tested_sha FROM model_fit_runs target
+         JOIN model_fit_runs source ON source.record_id=target.predecessor_record_id
+         WHERE target.chat_id=?1",
+        [&successor],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    assert_eq!(linked, (stalled, "abcdef1".into()));
+    assert_eq!(db.query_row("SELECT COUNT(*) FROM model_outcomes", [], |row| row.get::<_, u32>(0)).unwrap(), 0);
 }
 
 fn record_holds(rig: &Rig, chat: &str, step: &str) -> bool {

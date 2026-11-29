@@ -678,6 +678,8 @@ struct Inner {
     /// Where a report goes when its worker was started by a paired peer that
     /// named a parent chat on its own device (set once, when the peer listener starts).
     remote_reports: std::sync::OnceLock<Arc<dyn crate::peer_link::RemoteReportSink>>,
+    model_fit: std::sync::OnceLock<crate::model_fit::ModelFitLedger>,
+    pending_model_fit_usage: Mutex<HashSet<String>>,
 }
 
 /// What became of a report a paired device collected (see [`OrchestratorWakes::report_from_peer`]).
@@ -983,6 +985,8 @@ impl OrchestratorWakes {
                 store,
                 cancel: tokio_util::sync::CancellationToken::new(),
                 remote_reports: std::sync::OnceLock::new(),
+                model_fit: std::sync::OnceLock::new(),
+                pending_model_fit_usage: Mutex::new(HashSet::new()),
             }),
         }
     }
@@ -992,6 +996,72 @@ impl OrchestratorWakes {
     pub fn set_remote_reports(&self, sink: Arc<dyn crate::peer_link::RemoteReportSink>) {
         self.inner.workspace.set_peer_leads(sink.clone());
         let _ = self.inner.remote_reports.set(sink);
+    }
+
+    pub(crate) fn set_model_fit(&self, ledger: crate::model_fit::ModelFitLedger) {
+        match crate::model_fit::pending_task_usage(&ledger) {
+            Ok(chats) => lock(&self.inner.pending_model_fit_usage).extend(chats),
+            Err(error) => tracing::warn!(%error, "could not recover pending model-fit token totals"),
+        }
+        let _ = self.inner.model_fit.set(ledger);
+    }
+
+    pub(crate) async fn capture_model_fit_attempt(
+        &self,
+        chat_id: &str,
+        end: crate::model_fit::AttemptEnd,
+        link: Option<crate::model_fit::RunLink>,
+    ) {
+        let Some(ledger) = self.inner.model_fit.get().cloned() else {
+            return;
+        };
+        let workspace = self.inner.workspace.clone();
+        let usage = (!self.inner.sessions.turn_in_flight(chat_id))
+            .then(|| self.inner.sessions.token_usage()).flatten();
+        let id = chat_id.to_owned();
+        let at_end = self.now();
+        match tokio::task::spawn_blocking(move || {
+            crate::model_fit::capture_task_run(&ledger, &workspace, usage.as_ref(), &id, at_end, end, link)
+        }).await {
+            Ok(Ok(true)) => {
+                lock(&self.inner.pending_model_fit_usage).insert(chat_id.to_owned());
+            }
+            Ok(Ok(false)) => {}
+            Ok(Err(error)) => tracing::warn!(%error, %chat_id, "could not record a model-fit attempt"),
+            Err(error) => tracing::warn!(%error, %chat_id, "model-fit attempt recorder failed"),
+        }
+        // The turn can settle while the blocking write is in progress.
+        if !self.inner.sessions.turn_in_flight(chat_id) {
+            self.settle_model_fit_usage(chat_id).await;
+        }
+    }
+
+    async fn recover_model_fit_usage(&self) {
+        let pending: Vec<_> = lock(&self.inner.pending_model_fit_usage).iter().cloned().collect();
+        for chat_id in pending {
+            if !self.inner.sessions.turn_in_flight(&chat_id) {
+                self.settle_model_fit_usage(&chat_id).await;
+            }
+        }
+    }
+
+    async fn settle_model_fit_usage(&self, chat_id: &str) {
+        let (Some(ledger), Some(usage)) = (self.inner.model_fit.get().cloned(), self.inner.sessions.token_usage()) else {
+            return;
+        };
+        if !lock(&self.inner.pending_model_fit_usage).remove(chat_id) {
+            return;
+        }
+        let id = chat_id.to_owned();
+        let result = tokio::task::spawn_blocking(move || crate::model_fit::settle_task_usage(&ledger, &usage, &id)).await;
+        if !matches!(result, Ok(Ok(()))) {
+            lock(&self.inner.pending_model_fit_usage).insert(chat_id.to_owned());
+        }
+        match result {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!(%error, %chat_id, "could not settle model-fit token totals"),
+            Err(error) => tracing::warn!(%error, %chat_id, "model-fit usage recorder failed"),
+        }
     }
 
     /// The paired device and chat `chat_id` reports to when its parent lives
@@ -1098,6 +1168,8 @@ impl OrchestratorWakes {
         let this = self.clone();
         tokio::spawn(async move {
             let mut rx = this.inner.sessions.watch_sessions();
+            // An already-finished chat may have no live session on restart.
+            this.recover_model_fit_usage().await;
             loop {
                 let sessions = rx.borrow_and_update().clone();
                 this.ingest_sessions(&sessions).await;
@@ -1926,6 +1998,7 @@ impl OrchestratorWakes {
         // Turn starts and finished turns, for the autonomous scope check.
         let mut turns_started = Vec::new();
         let mut turns_ended = Vec::new();
+        let mut usage_settled = Vec::new();
         // Recovery may read a journal once; never do that under the wake lock.
         let limited_sessions: HashSet<String> = sessions.iter()
             .filter(|session| session.status == SessionStatus::Errored)
@@ -1972,6 +2045,9 @@ impl OrchestratorWakes {
                 if !in_flight && prev.is_some_and(is_in_flight) {
                     crate::tool_watch::chat_turn_boundary(&session.chat_id);
                 }
+                if !in_flight && lock(&self.inner.pending_model_fit_usage).contains(&session.chat_id) {
+                    usage_settled.push(&session.chat_id);
+                }
                 if !seeded {
                     continue;
                 }
@@ -2016,6 +2092,9 @@ impl OrchestratorWakes {
         }
         for chat in turns_ended {
             self.check_scope(&chat, true).await;
+        }
+        for chat in usage_settled {
+            self.settle_model_fit_usage(chat).await;
         }
         for chat in turns_started {
             self.note_turn_head(&chat).await;
@@ -2424,22 +2503,30 @@ impl OrchestratorWakes {
         completion: Option<&mast_proto::ReportCompletion>,
     ) -> Result<mast_proto::ReportToParentResult, String> {
         let digest = self.worker_digest(from, completion.is_some()).await;
+        let normalized_completion = completion.and_then(|completion| completion.normalized().ok());
         if let Some(sink) = self.inner.remote_reports.get().cloned() {
             let title = self.inner.workspace.chat(from).ok().flatten().and_then(|chat| chat.title);
             let text = match &digest {
                 Some(digest) => format!("{}\n{digest}", text.trim_end()),
                 None => text.to_owned(),
             };
-            let from = from.to_owned();
+            let worker_id = from.to_owned();
             let done = completion.is_some();
-            let routed = tokio::task::spawn_blocking(move || sink.report_status(&from, title.as_deref(), &text, done))
+            let routed = tokio::task::spawn_blocking(move || sink.report_status(&worker_id, title.as_deref(), &text, done))
                 .await
                 .map_err(|error| format!("remote report worker failed: {error}"))?;
             if let Some(result) = routed {
+                if result.is_ok() && let Some(completion) = normalized_completion {
+                    self.capture_model_fit_attempt(from, crate::model_fit::AttemptEnd::Reported(completion.tested_sha), None).await;
+                }
                 return result;
             }
         }
-        self.report_to_parent_inner(from, text, None, digest, completion.is_some()).await
+        let result = self.report_to_parent_inner(from, text, None, digest, completion.is_some()).await;
+        if result.is_ok() && let Some(completion) = normalized_completion {
+            self.capture_model_fit_attempt(from, crate::model_fit::AttemptEnd::Reported(completion.tested_sha), None).await;
+        }
+        result
     }
 
     /// The lines added under a worker's report (see [`Self::report_to_parent_with`]).

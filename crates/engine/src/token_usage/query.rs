@@ -44,6 +44,45 @@ pub struct ChatDigestTokens {
 }
 
 impl TokenUsage {
+    /// Token observations whose turn started in the attempt's half-open time range.
+    pub(crate) fn attempt_usage(
+        &self,
+        chat_id: &str,
+        start_ms: i64,
+        end_ms: i64,
+    ) -> Result<crate::model_fit::RunUsage, EngineError> {
+        self.flush()?;
+        let db = Connection::open_with_flags(
+            self.1.as_ref(),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .map_err(fail)?;
+        db.busy_timeout(std::time::Duration::from_secs(2)).map_err(fail)?;
+        db.query_row(
+            &format!(
+                "SELECT SUM(m.input), SUM(m.output), SUM(m.cache_read), SUM(m.cache_write),
+                    SUM(m.reasoning),
+                    (SELECT COUNT(*) FROM turns WHERE chat=?6 AND at>=?2 AND at<?3),
+                    (SELECT COUNT(*) FROM diagnostics d JOIN turns turn ON turn.id=d.turn_id
+                     WHERE turn.chat=?6 AND turn.at>=?2 AND turn.at<?3 AND d.category='toolCall')
+                 {FILTER} AND t.chat=?6"
+            ),
+            params![None::<String>, start_ms, end_ms, None::<String>, None::<String>, chat_id],
+            |row| {
+                Ok(crate::model_fit::RunUsage {
+                    input: row.get(0)?,
+                    output: row.get(1)?,
+                    cache_read: row.get(2)?,
+                    cache_write: row.get(3)?,
+                    reasoning: row.get(4)?,
+                    turns: row.get(5)?,
+                    tool_calls: row.get(6)?,
+                })
+            },
+        )
+        .map_err(fail)
+    }
+
     /// Recorded provider input/output across the calling chat's turns on
     /// this device. Uses the ledger's supersession rules, including reported
     /// child usage, and excludes resume baselines and diagnostic estimates.

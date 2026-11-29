@@ -930,8 +930,16 @@ impl WorkItemLaunchService {
         source: &str,
         origin: HandOffOrigin<'_>,
     ) -> Result<CreateChatForWorkItemReply, WorkOutlineError> {
-        let _gate = self.gate.lock().await;
-        self.create_orchestrator_successor_locked(p, wakes, source, origin, None, true).await
+        let reply = {
+            let _gate = self.gate.lock().await;
+            self.create_orchestrator_successor_locked(p, wakes, source, origin, None, true).await?
+        };
+        use crate::model_fit::{AttemptEnd, RunLink, RunLinkKind};
+        if reply.state != WorkItemLaunchState::Rejected {
+            wakes.capture_model_fit_attempt(source, AttemptEnd::Interrupted(None),
+                Some(RunLink { kind: RunLinkKind::Handoff, successor_chat_id: reply.chat_id.clone() })).await;
+        }
+        Ok(reply)
     }
 
     async fn create_orchestrator_successor_locked(
