@@ -409,6 +409,56 @@ fn rollup_totals_render_and_clear_when_the_last_request_resolves(cx: &mut gpui::
     assert!(!ui.needs_user_action());
 }
 
+#[gpui::test]
+fn needs_you_shows_pending_instruction_proposals_and_opens_review(cx: &mut gpui::TestAppContext) {
+    use mast_proto::InstructionProposalStatus;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut snapshot = m4::snapshot("s1");
+    snapshot.user_action_requests.clear();
+    let (overview, _, vcx) = m4_overview(cx, dir.path(), snapshot.clone(), proposal_reply);
+
+    click(vcx, "outline-required-actions".into());
+    for proposal_id in [m4::P_ROOT, m4::P_UI] {
+        assert!(row_bounds(vcx, format!("required-actions-proposal-{proposal_id}")).is_some());
+    }
+    assert!(vcx.debug_bounds("required-actions-empty").is_none());
+    assert!(vcx.debug_bounds("required-actions-count").is_some());
+    assert!(row_bounds(vcx, format!("required-actions-proposal-{}", m4::P_API)).is_none());
+
+    click(
+        vcx,
+        format!("required-actions-proposal-review-{}", m4::P_ROOT),
+    );
+    let details = overview.read_with(vcx, |o, _| o.work_item_details.clone().unwrap());
+    details.read_with(vcx, |d, _| {
+        assert_eq!(
+            d.item_id,
+            crate::work_outline::details_panel::SPACE_ROOT_ITEM_ID
+        );
+        assert!(d.proposals_open);
+    });
+    assert!(row_bounds(vcx, format!("work-item-proposal-{}", m4::P_ROOT)).is_some());
+
+    // The next outline snapshot contains both reviewed outcomes.
+    for proposal in &mut snapshot.instruction_proposals {
+        if proposal.id == m4::P_ROOT {
+            proposal.status = InstructionProposalStatus::Rejected;
+        } else if proposal.id == m4::P_UI {
+            proposal.status = InstructionProposalStatus::Approved;
+        }
+    }
+    overview.update(vcx, |o, cx| {
+        o.set_outline_loads(fixture_loads(Some(snapshot)), cx)
+    });
+    open_global(&overview, vcx);
+    for proposal_id in [m4::P_ROOT, m4::P_UI] {
+        assert!(row_bounds(vcx, format!("required-actions-proposal-{proposal_id}")).is_none());
+    }
+    assert!(vcx.debug_bounds("required-actions-empty").is_some());
+    assert!(vcx.debug_bounds("required-actions-count").is_none());
+}
+
 fn proposals_snapshot() -> WorkOutlineSnapshot {
     let mut snapshot = m4::snapshot("s1");
     // Open rows show their detail, which would push the proposals out of the test window.

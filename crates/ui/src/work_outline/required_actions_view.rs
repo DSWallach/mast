@@ -334,6 +334,8 @@ pub(crate) enum RequiredActionsEvent {
     OpenChat(String),
     /// Open the request's work item in details.
     OpenItem { space_id: String, item_id: String },
+    /// Review proposals in the owning item's or Space's details.
+    OpenProposals { space_id: String, item_id: String },
     /// The global surface's close button.
     Close,
 }
@@ -2319,7 +2321,70 @@ impl RequiredActionsList {
         )
     }
 
-    /// The list body: open rows, then the collapsed history.
+    fn render_instruction_proposal(
+        space: &SpaceSnapshot,
+        proposal: &mast_proto::WorkItemInstructionProposalView,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        use mast_proto::work_outline_user_actions::{ProposalAction, ProposalTargetScope};
+
+        let item_id = if proposal.target.scope == ProposalTargetScope::ChildTemplate {
+            proposal
+                .target
+                .container_work_item_id
+                .as_deref()
+                .or_else(|| required_actions::proposal_target_item(proposal))
+        } else {
+            required_actions::proposal_target_item(proposal)
+        };
+        let item = item_id.and_then(|id| space.snapshot.item(id));
+        let target = item.map_or_else(
+            || format!("{} · Space instructions", space.label),
+            |item| format!("{} · {}", space.label, item.title),
+        );
+        let action = match proposal.action {
+            ProposalAction::Add => "Add instruction",
+            ProposalAction::Edit => "Edit instruction",
+            ProposalAction::Remove => "Remove instruction",
+        };
+        let preview = if proposal.action == ProposalAction::Remove {
+            proposal.base_text.as_deref().unwrap_or_default()
+        } else {
+            &proposal.text
+        };
+        let preview = preview.lines().map(str::trim).find(|line| !line.is_empty());
+        let space_id = space.space_id.clone();
+        let item_id = item.map(|item| item.id.clone()).unwrap_or_default();
+        let selector = format!("required-actions-proposal-{}", proposal.id);
+        let review = format!("required-actions-proposal-review-{}", proposal.id);
+        crate::components::outline_approval_card(selector, theme)
+            .child(div().text_color(theme.text).child(action))
+            .child(div().text_color(theme.text_muted).child(target))
+            .children(preview.map(|line| {
+                div()
+                    .truncate()
+                    .text_color(theme.text)
+                    .child(line.to_owned())
+            }))
+            .child(
+                Self::button(
+                    SharedString::from(review.clone()),
+                    "Review proposals",
+                    true,
+                    theme,
+                )
+                .debug_selector(move || review.clone())
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    cx.emit(RequiredActionsEvent::OpenProposals {
+                        space_id: space_id.clone(),
+                        item_id: item_id.clone(),
+                    });
+                })),
+            )
+    }
+
+    /// The list body: open rows and proposals, then the collapsed history.
     fn render_body(
         &mut self,
         rows: RequiredActionRows,
@@ -2331,7 +2396,11 @@ impl RequiredActionsList {
         let history_count = rows.resolved.len();
         let mut body = div().flex().flex_col().gap(px(2.0));
         let pending = self.pending_native_inputs(cx);
-        if rows.open.is_empty() && pending.is_empty() {
+        let has_proposals = self.global
+            && required_actions::pending_instruction_proposals(&self.spaces)
+                .next()
+                .is_some();
+        if rows.open.is_empty() && pending.is_empty() && !has_proposals {
             body = body.child(
                 div()
                     .debug_selector(|| "required-actions-empty".into())
@@ -2469,6 +2538,13 @@ impl RequiredActionsList {
                 body = body.child(group_heading(row.group, count, theme));
             }
             body = body.child(self.render_row(row, now, theme, window, cx));
+        }
+        if has_proposals {
+            for (space, proposal) in required_actions::pending_instruction_proposals(&self.spaces) {
+                body = body.child(Self::render_instruction_proposal(
+                    space, proposal, theme, cx,
+                ));
+            }
         }
         if let Some(replied) = self
             .replied
@@ -2629,7 +2705,9 @@ impl Render for RequiredActionsList {
                 .debug_selector(|| "required-actions-list".into())
                 .child(self.render_body(rows, &theme, window, cx));
         }
-        let count = rows.open.len() + self.pending_native_inputs(cx).len();
+        let count = rows.open.len()
+            + self.pending_native_inputs(cx).len()
+            + required_actions::pending_instruction_proposals(&self.spaces).count();
         let close = crate::components::outline_required_close(&theme)
             .on_click(cx.listener(|_, _, _, cx| cx.emit(RequiredActionsEvent::Close)));
         crate::components::outline_required_panel(&theme)

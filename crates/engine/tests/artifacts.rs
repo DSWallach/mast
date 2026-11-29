@@ -3026,6 +3026,12 @@ async fn inline_status_publishing_is_only_for_the_manager_and_a_valid_document()
         .await
         .unwrap_err();
     assert!(bad.contains("level-two headings"), "{bad}");
+    assert!(
+        bad.contains(&mast_proto::MANAGER_STATUS_SECTIONS.join(" | ")),
+        "{bad}"
+    );
+    let (_, example) = bad.split_once("Example status document:\n").expect(&bad);
+    mast_proto::validate_manager_status(example).expect("the error shows a complete document");
     // Nothing was recorded by any refusal.
     assert!(
         rig.core

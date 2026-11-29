@@ -58,8 +58,10 @@ pub fn validate_manager_status(content: &str) -> Result<(), String> {
         .collect();
     let expected = MANAGER_STATUS_SECTIONS;
     if headings != expected {
+        let sections = expected.map(|heading| format!("## {heading}\nNone"));
+        let example = format!("Updated: 2026-11-29 09:30\n\n{}", sections.join("\n\n"));
         return Err(format!(
-            "the status document needs exactly these level-two headings, in order: {}. Found: {}",
+            "the status document needs exactly these level-two headings, in order: {}. Found: {}.\nExample status document:\n{example}",
             expected.join(" | "),
             if headings.is_empty() {
                 "none".to_owned()

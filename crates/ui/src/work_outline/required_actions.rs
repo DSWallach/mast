@@ -613,6 +613,17 @@ pub(crate) fn proposals_for<'a>(
         })
 }
 
+/// Pending instruction proposals from all Spaces in Needs You.
+pub(crate) fn pending_instruction_proposals(
+    spaces: &[SpaceSnapshot],
+) -> impl Iterator<Item = (&SpaceSnapshot, &WorkItemInstructionProposalView)> {
+    spaces.iter().flat_map(|space| {
+        proposals_for(&space.snapshot, None)
+            .filter(|proposal| is_pending(proposal))
+            .map(move |proposal| (space, proposal))
+    })
+}
+
 /// Pending proposals targeting `item_id` (`None` = the whole Space).
 pub(crate) fn pending_proposal_count(
     snapshot: &WorkOutlineSnapshot,

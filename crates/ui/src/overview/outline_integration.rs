@@ -135,9 +135,11 @@ impl Overview {
                 .into_any_element(),
         ];
         // Required Actions: always reachable; the count uses the attention token.
-        let open = crate::work_outline::required_actions::open_request_count(
-            &self.required_action_spaces(cx),
-        );
+        use crate::work_outline::required_actions::{
+            open_request_count, pending_instruction_proposals,
+        };
+        let spaces = self.required_action_spaces(cx);
+        let open = open_request_count(&spaces) + pending_instruction_proposals(&spaces).count();
         out.push(
             pill(
                 "outline-required-actions",
@@ -1193,6 +1195,9 @@ impl Overview {
                 }
                 RequiredActionsEvent::OpenItem { space_id, item_id } => {
                     this.open_work_item_details(space_id.clone(), item_id.clone(), cx);
+                }
+                RequiredActionsEvent::OpenProposals { space_id, item_id } => {
+                    this.open_proposals(space_id.clone(), item_id.clone(), cx);
                 }
             });
             self.required_actions_panel = Some(list);
