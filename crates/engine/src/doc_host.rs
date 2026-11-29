@@ -127,6 +127,29 @@ const EVICT_MIN_IDLE_MS: i64 = 30_000;
 /// the link suspect; attempts retry on this backoff, cut short by the online
 /// bus / system wake.
 const TRANSFER_CHUNK_B64: usize = 60_000;
+/// How long a hand-off waits for the predecessor's turn to end before its
+/// successor starts anyway (the interrupt's own settle wait is about 5 s).
+const END_TURN_BOUND: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// Keeps a chat's pending commands from running; dropping it releases them.
+pub(crate) struct FirstDispatchHold {
+    host: DocHost,
+    chat: String,
+}
+
+impl Drop for FirstDispatchHold {
+    fn drop(&mut self) {
+        lock(&self.host.inner.first_dispatch_holds).remove(&self.chat);
+        let host = self.host.clone();
+        let chat = std::mem::take(&mut self.chat);
+        self.host.spawn_worker(async move {
+            if let Ok(handle) = host.open(&chat) {
+                host.drain_commands(&handle).await;
+            }
+        });
+    }
+}
+
 const TRANSFER_CHUNK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const TRANSFER_COMMIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 const TRANSFER_BACKOFF_BASE: std::time::Duration = std::time::Duration::from_secs(2);
@@ -324,6 +347,11 @@ struct DocHostInner {
     /// terminalizes the latter as Rejected instead of leaving a forever-
     /// Pending entry no retry could ever reach (2026-08-19 swallowed-send).
     executing: Mutex<HashSet<String>>,
+    /// Chats whose pending commands wait, in memory only: a hand-off's
+    /// successor does not start its first turn until the predecessor's has
+    /// ended. A restart drops it, which is why the commit already protects the
+    /// predecessor.
+    first_dispatch_holds: Mutex<HashSet<String>>,
     /// Peer links (engine assembly, edge runtimes only) — the transport that
     /// pushes queued attachment bytes to a remote host.
     links: OnceLock<Arc<mast_rpc::LinkCache>>,
@@ -1098,6 +1126,7 @@ impl DocHost {
                 transfers: watch::channel(Vec::new()).0,
                 connectivity_grace: Mutex::new(DegradeGrace::default()),
                 executing: Mutex::new(HashSet::new()),
+                first_dispatch_holds: Mutex::new(HashSet::new()),
                 links: OnceLock::new(),
                 instruction_registry: Mutex::new(None),
                 revision_wait: Mutex::new(RevisionWait::default()),
@@ -3320,6 +3349,39 @@ impl DocHost {
             workspace.repair_stale_parent_chats();
         }
         self.forward_handed_off_queue_soon(chat_id);
+    }
+
+    /// Keep `chat_id`'s pending commands from running until the returned guard
+    /// is dropped, which also runs the chat's drain. Taken for a hand-off's
+    /// successor before its first turn is queued.
+    pub(crate) fn hold_first_dispatch(&self, chat_id: &str) -> FirstDispatchHold {
+        lock(&self.inner.first_dispatch_holds).insert(chat_id.to_owned());
+        FirstDispatchHold { host: self.clone(), chat: chat_id.to_owned() }
+    }
+
+    /// [`Self::end_handed_off_turn`], waited for up to [`END_TURN_BOUND`]. When
+    /// the bound passes the chat stays marked and refused, the caller goes on
+    /// (the successor starts), and the ending keeps being tried in the
+    /// background.
+    pub(crate) async fn end_handed_off_turn_bounded(&self, chat_id: &str) {
+        let bound = if self.test_hook("handoff_short_bound", chat_id) {
+            std::time::Duration::from_millis(150)
+        } else {
+            END_TURN_BOUND
+        };
+        let ended = tokio::time::timeout(bound, async {
+            // Test seam: an interrupt that does not acknowledge.
+            while self.test_hook("handoff_interrupt_stall", chat_id) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            self.end_handed_off_turn(chat_id).await;
+        })
+        .await
+        .is_ok();
+        if !ended {
+            tracing::warn!(chat = %chat_id, "ending a handed-off chat's turn is taking long; its successor starts anyway");
+            self.end_handed_off_turn_soon(chat_id);
+        }
     }
 
     /// [`Self::end_handed_off_turn`] detached from the caller: the hand-off's
@@ -6240,6 +6302,11 @@ impl DocHost {
             return;
         }
         if !self.is_host(&handle.chat_id) {
+            return;
+        }
+        // A hand-off's successor waits for the predecessor's turn to end; the
+        // hold's release runs this drain again.
+        if lock(&self.inner.first_dispatch_holds).contains(&handle.chat_id) {
             return;
         }
         // Entries this pass decided to leave alone (processed dedupe hits).

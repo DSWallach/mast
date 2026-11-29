@@ -2009,6 +2009,12 @@ No active workers.");
         if let Some(intent) = automatic {
             self.check_automatic_handoff(intent, &chat_id)?;
         }
+        // A hand-off's successor does not start its first turn until the
+        // predecessor's has ended (released below, after the commit). An
+        // automatic hand-off needs none: its source is idle.
+        let mut first_dispatch_hold = hand_off
+            .filter(|_| automatic.is_none())
+            .map(|_| self.doc_host.hold_first_dispatch(&chat_id));
         self.ensure_turn_queued(&chat_id, &command_id, &message_id, payload)?;
         self.checkpoint(LaunchStep::TurnQueued)?;
 
@@ -2069,23 +2075,43 @@ No active workers.");
             if automatic.is_some() && source_is_assistant {
                 self.doc_host.kick_drains();
             }
+            let to_assistant = self.workspace.standing_role_of_chat(&chat_id)
+                .is_some_and(|role| role.role == mast_proto::StandingRoleKind::Assistant);
             if automatic.is_none() {
-                wakes.finish_orchestrator_hand_off(&chat_id);
-                wakes.evaluate(&chat_id, false).await;
-                if self.workspace.standing_role_of_chat(&chat_id)
-                    .is_some_and(|role| role.role == mast_proto::StandingRoleKind::Assistant)
-                {
-                    self.doc_host.kick_drains();
+                if state != WorkItemLaunchState::Rejected && self.workspace.superseded_by(source).is_some() {
+                    // The order is: commit (done), end the predecessor's turn,
+                    // then let the successor start and its wakes flow. The
+                    // ending is detached because the hand-off's own tool call
+                    // may belong to the chat being ended, and it is bounded:
+                    // past the bound the successor starts anyway while the
+                    // predecessor stays marked and refused. A replay lands
+                    // here too and finishes a hand-off that committed but did
+                    // not get this far.
+                    let host = self.doc_host.clone();
+                    let wakes = wakes.clone();
+                    let (ended, successor) = (source.to_owned(), chat_id.clone());
+                    let hold = first_dispatch_hold.take();
+                    self.doc_host.spawn_worker(async move {
+                        host.end_handed_off_turn_bounded(&ended).await;
+                        drop(hold);
+                        wakes.finish_orchestrator_hand_off(&successor);
+                        wakes.evaluate(&successor, false).await;
+                        if to_assistant {
+                            host.kick_drains();
+                        }
+                    });
+                } else {
+                    wakes.finish_orchestrator_hand_off(&chat_id);
+                    wakes.evaluate(&chat_id, false).await;
+                    if to_assistant {
+                        self.doc_host.kick_drains();
+                    }
                 }
             }
-            // Last, and detached: a chat a terminal hand-off ended stops
-            // running now, after the successor and everything it owns are in
-            // place. A replay lands here too and finishes a hand-off that
-            // committed but did not get this far.
-            if state != WorkItemLaunchState::Rejected && self.workspace.superseded_by(source).is_some() {
-                self.doc_host.end_handed_off_turn_soon(source);
-            }
         }
+        // Nothing left to wait for (no hand-off, one that archived nothing, or
+        // one that failed): the successor's turn may run.
+        drop(first_dispatch_hold);
         // A launch the broker moved to another provider says so.
         let detail = match ticket.rerouted {
             Some((from, to)) => {

@@ -8159,3 +8159,106 @@ async fn after_takeover_only_the_successor_can_act_for_a_delegated_hand_off() {
     rig.mock.release();
     rig.core.shutdown().await;
 }
+
+/// Stall (and optionally shorten the bound of) the interrupt that ends `source` after its hand-off.
+/// `entered` turns true once the hand-off has committed and reached that interrupt.
+fn stall_the_interrupt(
+    rig: &Rig,
+    source: &str,
+    short_bound: bool,
+) -> (Arc<std::sync::atomic::AtomicBool>, Arc<std::sync::atomic::AtomicBool>) {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let stall = Arc::new(AtomicBool::new(true));
+    let entered = Arc::new(AtomicBool::new(false));
+    let (hook_stall, hook_entered, ended) = (stall.clone(), entered.clone(), source.to_owned());
+    rig.core.sessions.agent_tokens().manager_status().set_test_hook(Some(Arc::new(move |event, chat| {
+        if chat != ended {
+            return false;
+        }
+        match event {
+            "handoff_interrupt_stall" => {
+                hook_entered.store(true, SeqCst);
+                hook_stall.load(SeqCst)
+            }
+            "handoff_short_bound" => short_bound,
+            _ => false,
+        }
+    })));
+    (stall, entered)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_predecessors_turn_has_ended_before_the_successors_first_turn_starts() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let rig = rig().await;
+    let source = chat_mid_turn(&rig, "gate").await;
+    let (stall, entered) = stall_the_interrupt(&rig, &source, false);
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "gate-key", SPACE, &rig.core.device_id);
+    let successor = hand_off_by_tool(&rig, lease.token(), "Continue gate", "gate-key").await;
+    wait_for(|| entered.load(SeqCst), "the hand-off to reach the interrupt of the predecessor").await;
+    // Committed, but the predecessor still runs and the successor has not started: its
+    // first turn is queued and waits, whatever else happens.
+    assert_eq!(rig.core.workspace.superseded_by(&source).as_deref(), Some(successor.as_str()));
+    assert!(rig.core.sessions.turn_in_flight(&source));
+    let waiting = commands(&rig, &successor);
+    assert!(waiting.iter().any(|c| c.status == SessionCommandStatus::Pending), "{waiting:?}");
+    assert_eq!(mock_turns_with(&rig.mock, "Continue gate"), 0);
+    // The interrupt goes through: the predecessor ends, and only then does the successor run.
+    stall.store(false, SeqCst);
+    wait_for(|| mock_turns_with(&rig.mock, "Continue gate") == 1, "the successor's first turn").await;
+    assert!(!rig.core.sessions.turn_in_flight(&source), "the predecessor ended before the successor started");
+    assert_eq!(mock_turns_with(&rig.mock, "gate-busy"), 1);
+    rig.mock.release();
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupt_that_does_not_acknowledge_times_out_and_the_successor_still_starts() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let rig = rig().await;
+    let source = chat_mid_turn(&rig, "timeout").await;
+    let (stall, _entered) = stall_the_interrupt(&rig, &source, true);
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "timeout-key", SPACE, &rig.core.device_id);
+    let successor = hand_off_by_tool(&rig, lease.token(), "Continue timeout", "timeout-key").await;
+    // The stall is never released: only the bound lets the successor through.
+    wait_for(|| mock_turns_with(&rig.mock, "Continue timeout") == 1, "the successor to start after the bound").await;
+    assert!(stall.load(SeqCst));
+    assert_eq!(rig.core.workspace.superseded_by(&source).as_deref(), Some(successor.as_str()));
+    // Marked, so every call and turn of the predecessor is refused meanwhile.
+    let refused = call_tool(&rig, lease.token(), "work_outline_read_current", json!({})).await.unwrap_err();
+    assert!(refused.contains("handed off"), "{refused}");
+    // Its ending keeps being tried in the background and lands.
+    wait_for(|| !rig.core.sessions.turn_in_flight(&source), "the predecessor's turn to end").await;
+    assert_eq!(mock_turns_with(&rig.mock, "Continue timeout"), 1);
+    rig.mock.release();
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_between_commit_and_dispatch_starts_the_successor_once_and_keeps_the_predecessor_ended() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let rig = rig().await;
+    let source = chat_mid_turn(&rig, "gaterestart").await;
+    let (_stall, entered) = stall_the_interrupt(&rig, &source, false);
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "gaterestart-key", SPACE, &rig.core.device_id);
+    let successor = hand_off_by_tool(&rig, lease.token(), "Continue gaterestart", "gaterestart-key").await;
+    wait_for(|| entered.load(SeqCst), "the hand-off to reach the interrupt of the predecessor").await;
+    assert_eq!(mock_turns_with(&rig.mock, "Continue gaterestart"), 0, "the successor is waiting");
+    drop(lease);
+    let Rig { _tmp, core, mock, client, root, .. } = rig;
+    drop(client);
+    core.shutdown().await;
+    drop(core);
+    let registry = HarnessRegistry::new();
+    registry.register(Arc::new(mock.clone()));
+    let restarted = EngineCore::assemble(&root.join("data"), Arc::new(registry), HarnessId::Mock, None).unwrap();
+    wait_for(|| mock_turns_with(&mock, "Continue gaterestart") == 1, "the successor's first turn after the restart").await;
+    // The startup sweep runs after a couple of seconds: by then nothing was resumed or dispatched twice.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(mock_turns_with(&mock, "Continue gaterestart"), 1, "dispatched exactly once");
+    assert_eq!(restarted.workspace.superseded_by(&source).as_deref(), Some(successor.as_str()));
+    assert!(!restarted.sessions.turn_in_flight(&source), "the predecessor stayed ended");
+    assert_eq!(mock_turns_with(&mock, "gaterestart-busy"), 1);
+    mock.release();
+    restarted.shutdown().await;
+}

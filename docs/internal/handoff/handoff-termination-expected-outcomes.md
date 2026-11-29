@@ -261,6 +261,50 @@ successor and no run starts on the predecessor, and the successor's own token is
 accepted for the same calls. It runs once for a delegated hand-off and once for
 the agent's own hand-off of a chat with no role.
 
+## Ordering: the predecessor ends before the successor starts (added after the first implementation)
+
+The release coordinator ruled that no overlap is acceptable: after takeover only
+the successor may act, so both chats must never run task work at once. The
+order for a terminal hand-off launched by a user, the tool or a delegated call
+is: commit the hand-off, end the predecessor's running turn, then let the
+successor's first turn start.
+
+- The successor's first turn is still queued before the commit (so recovery can
+  find it), but its chat is held: `drain_commands` runs nothing for it while a
+  hold is in memory. The hold is released by a guard, so every exit path of the
+  launch (an error, a rejected successor, a replay) releases it.
+- After the commit, a detached task ends the predecessor's turn (the same
+  interrupt a user's Stop uses) and waits for it, bounded by 8 seconds. When
+  the bound passes, the successor starts anyway, the predecessor stays marked
+  (every call and turn refused) and its ending keeps being tried in the
+  background. The successor's wakes (`finish_orchestrator_hand_off`, evaluate)
+  also wait for the same point.
+- A restart or crash between the commit and the dispatch drops the in-memory
+  hold. The pending first turn then dispatches on startup exactly once (its
+  command id is derived from the operation, and the ledger marks it before it
+  runs). The marker keeps the predecessor from resuming, and the startup sweep
+  ends anything left of it.
+- A replay never queues or dispatches a second first turn (landed commands are
+  left alone); it only repeats the idempotent ending.
+- Automatic context hand-offs take no hold: their source is idle at a quiet
+  point. A hand-off that archives nothing holds the successor only until the
+  commit step finishes.
+- Trade-off: the item also says to preserve the original if the successor's
+  startup fails. Failures that can be seen before the commit (agent not
+  installed, a rejected launch, a failed save) keep the original, since nothing
+  commits. A failure only discovered once the held first turn runs comes after
+  the predecessor was ended and is not undone; the successor reports it like
+  any failed turn.
+
+Tests (same file as above):
+`the_predecessors_turn_has_ended_before_the_successors_first_turn_starts`
+(a gate on the interrupt, no sleeps: while it is stalled the predecessor still
+runs, the successor's command is pending and no successor turn exists; after
+release the predecessor has ended before the successor's turn appears),
+`an_interrupt_that_does_not_acknowledge_times_out_and_the_successor_still_starts`
+and
+`a_restart_between_commit_and_dispatch_starts_the_successor_once_and_keeps_the_predecessor_ended`.
+
 ## Not in scope
 
 - Commands the predecessor started with `run_command` keep running. Their exit
