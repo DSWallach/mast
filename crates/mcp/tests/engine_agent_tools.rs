@@ -356,6 +356,168 @@ async fn agent_created_child_chats_are_idempotent_and_inherit_the_work_item() {
     let _: Value = current;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn hand_off_orchestrator_preserves_worker_access_and_exposes_successor_settings() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    let project = root.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let registry = HarnessRegistry::new();
+    registry.register(Arc::new(FakeClaude));
+    let core = EngineCore::assemble(
+        &root.join("data"),
+        Arc::new(registry),
+        HarnessId::ClaudeCode,
+        None,
+    )
+    .unwrap();
+    let admin = mast_rpc::memory_client(core.rpc_service());
+    admin
+        .call(
+            methods::MUTATE,
+            json!({
+                "op": "createSpace", "spaceId": SPACE, "deviceId": core.device_id, "path": project,
+            }),
+        )
+        .await
+        .unwrap();
+    admin
+        .call(
+            methods::MUTATE,
+            json!({
+                "op": "createChat", "chatId": PARENT, "spaceId": SPACE, "deviceId": core.device_id,
+                "config": { "harness": "claude-code", "sandbox": "workspace-write" },
+            }),
+        )
+        .await
+        .unwrap();
+    admin.call(methods::WORK_OUTLINE_MUTATE, json!({
+        "op": "createWorkItem", "spaceId": SPACE, "title": "Feature", "operationId": "handoff-item",
+    })).await.unwrap();
+    admin.call(methods::WORK_OUTLINE_MUTATE, json!({
+        "op": "assignChatToWorkItem", "chatId": PARENT, "workItemId": derive_id("handoff-item", roles::ITEM),
+        "operationId": "handoff-assignment",
+    })).await.unwrap();
+
+    // These workers have no session or item to give the successor another path to them.
+    for id in ["idle-worker", "archived-worker"] {
+        core.workspace
+            .create_chat_with_parent(
+                id,
+                Some(SPACE),
+                Some(&core.device_id),
+                None,
+                None,
+                Some(PARENT.into()),
+            )
+            .unwrap();
+    }
+    assert!(
+        core.workspace
+            .set_chat_archived("archived-worker", true)
+            .unwrap()
+    );
+    let mint = |chat| {
+        core.sessions
+            .agent_tokens()
+            .mint(chat, "test-run", SPACE, &core.device_id)
+    };
+    let tools_for = |token: &str| {
+        Tools::new(Arc::new(Mast::with_client(
+            mast_rpc::memory_client(core.rpc_service()),
+            Some(token.to_owned()),
+        )))
+    };
+    let lease = mint(PARENT);
+    let tools = tools_for(lease.token());
+
+    let args = json!({
+        "summary": "Continue", "idempotencyKey": "handoff-auto",
+        "contextWindow": "500k", "autoApprove": true,
+    });
+    let err = tools
+        .call("hand_off_orchestrator", args.clone())
+        .await
+        .unwrap_err();
+    assert!(err.contains("autoApprove refused"), "{err}");
+    assert_eq!(core.workspace.read_chats().unwrap().len(), 3);
+    assert!(
+        core.workspace
+            .set_chat_auto_approve(PARENT, true, false)
+            .unwrap()
+    );
+    let reply = tools
+        .call("hand_off_orchestrator", args.clone())
+        .await
+        .unwrap();
+    let successor = reply["chatId"].as_str().unwrap();
+    assert_eq!(
+        tools.call("hand_off_orchestrator", args).await.unwrap()["chatId"],
+        successor
+    );
+    assert_eq!(core.workspace.read_chats().unwrap().len(), 4);
+
+    let successor_lease = mint(successor);
+    let successor_tools = tools_for(successor_lease.token());
+    let summary = successor_tools
+        .call("get_chat", json!({ "chat": successor }))
+        .await
+        .unwrap();
+    assert_eq!(summary["contextWindow"], "500k");
+    assert_eq!(summary["autoApprove"], true);
+    let listed = successor_tools
+        .call("list_chats", json!({ "include_archived": true }))
+        .await
+        .unwrap();
+    let chats = listed["chats"].as_array().unwrap();
+    let listed_successor = chats.iter().find(|chat| chat["id"] == successor).unwrap();
+    assert_eq!(listed_successor["contextWindow"], "500k");
+    assert_eq!(listed_successor["autoApprove"], true);
+    for id in ["idle-worker", "archived-worker"] {
+        assert!(chats.iter().any(|chat| chat["id"] == id));
+        let worker = successor_tools
+            .call("get_chat", json!({ "chat": id }))
+            .await
+            .unwrap();
+        assert_eq!(worker["parentChatId"], successor);
+        assert_eq!(worker["archived"], id == "archived-worker");
+        assert_eq!(worker["autoApprove"], false);
+        assert_eq!(worker["contextWindow"], Value::Null);
+    }
+    let sent = successor_tools
+        .call(
+            "send_message",
+            json!({
+                "chat": "idle-worker", "text": "Follow up", "mode": "queue",
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sent["chatId"], "idle-worker");
+    assert!(
+        tools
+            .call("get_chat", json!({ "chat": "idle-worker" }))
+            .await
+            .is_err()
+    );
+
+    let downgraded = successor_tools
+        .call(
+            "hand_off_orchestrator",
+            json!({
+                "summary": "Continue on Ask", "idempotencyKey": "handoff-ask", "autoApprove": false,
+            }),
+        )
+        .await
+        .unwrap();
+    let ask = core
+        .workspace
+        .chat_config(downgraded["chatId"].as_str().unwrap())
+        .unwrap();
+    assert!(!ask.auto_approve);
+    core.shutdown().await;
+}
+
 async fn check_create_linked_item(core: &EngineCore, tools: &Tools) -> String {
     let linked = tools.call("work_outline_create_child", json!({
         "title": "Implement feature", "linearIssue": "ENG-123", "idempotencyKey": "create-linked"

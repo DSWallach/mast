@@ -295,21 +295,25 @@ check "a plain start still runs beside admitted jobs" 0 "started" -- rc start h 
 check "the plain job finishes" 0 "exit 0" -- rc wait h $tag-plain 20s
 for n in ad1 ad2 ad3 ad8 ad9 ad10; do check "stop $n" 0 "stopped" -- rc stop h $tag-$n; done
 
-# Owner policy: slots e and f are the MacBook's, a-d are not.
-check "a start on e without --owner is refused" 1 "reserved for the MacBook" -- $A $W/mast-wt-build-e e $tag-ow1 -- cargo ok
-check "a laptop-owned start on e is refused" 1 "reserved for the MacBook" -- rc start --admit --owner laptop h $W/mast-wt-build-e e $tag-ow2 -- cargo ok
-check "an other-owned start on f is refused" 1 "reserved for the MacBook" -- rc start --admit --owner desk h $W/mast-wt-build-f f $tag-ow3 -- cargo ok
-check "a plain start on e is refused too" 1 "reserved for the MacBook" -- rc start h $W/mast-wt-build-e e $tag-ow4 -- cargo ok
-check "a macbook start on a is refused" 1 "only use slots e and f" -- rc start --admit --owner macbook h $W/mast-wt-build-a a $tag-ow5 -- cargo ok
-check "a macbook start on d is refused" 1 "only use slots e and f" -- rc start --admit --owner macbook h $W/mast-wt-build-d d $tag-ow6 -- cargo ok
-[ ! -e "/tmp/$tag-ow1.pid" ] && [ ! -e "/tmp/$tag-ow5.pid" ] && pass "a refused owner leaves no pid file" || fail "a refused owner left a pid file"
-check "a macbook start on e is admitted" 0 "started $tag-ow7" -- $M $W/mast-wt-build-e e $tag-ow7 -- cargo ok
-check "the macbook job finishes" 0 "exit 0" -- rc wait h $tag-ow7 20s
-[ "$(cat /tmp/$tag-ow7.owner)" = macbook ] && pass "the owner is recorded for a macbook job" || fail "owner file for macbook: $(cat /tmp/$tag-ow7.owner 2>&1)"
-check "a default start records the laptop owner" 0 "started $tag-ow8" -- $A $W/mast-wt-build-a a $tag-ow8 -- cargo ok
-check "the laptop job finishes" 0 "exit 0" -- rc wait h $tag-ow8 20s
-[ "$(cat /tmp/$tag-ow8.owner)" = laptop ] && pass "the default owner is laptop" || fail "owner file for default: $(cat /tmp/$tag-ow8.owner 2>&1)"
-check "a macbook start on an unlisted slot is refused" 1 "only use slots e and f" -- rc start --admit --owner macbook h $W/mast-wt-build-g g $tag-ow9 -- cargo ok
+# Owner policy: the MacBook manages every desktop slot (a-f); any other owner is refused.
+check "a laptop-owned start on a is refused" 1 "only --owner macbook" -- rc start --admit --owner laptop h $W/mast-wt-build-a a $tag-ow2 -- cargo ok
+check "a laptop-owned start on e is refused" 1 "the laptop is retired" -- rc start --admit --owner laptop h $W/mast-wt-build-e e $tag-ow1 -- cargo ok
+check "an other-owned start on f is refused" 1 "only --owner macbook" -- rc start --admit --owner desk h $W/mast-wt-build-f f $tag-ow3 -- cargo ok
+check "an other-owned plain start is refused too" 1 "only --owner macbook" -- rc start --owner desk h $W/mast-wt-build-a a $tag-ow4 -- cargo ok
+[ ! -e "/tmp/$tag-ow1.pid" ] && [ ! -e "/tmp/$tag-ow2.pid" ] && pass "a refused owner leaves no pid file" || fail "a refused owner left a pid file"
+for s in a b c d e f; do
+    check "a macbook start on $s is admitted" 0 "started $tag-ows$s" -- $M $W/mast-wt-build-$s $s $tag-ows$s -- cargo ok
+    check "the macbook job on $s finishes" 0 "exit 0" -- rc wait h $tag-ows$s 20s
+    [ "$(cat /tmp/$tag-ows$s.owner)" = macbook ] && pass "the owner is recorded for a macbook job on $s" || fail "owner file for macbook on $s: $(cat /tmp/$tag-ows$s.owner 2>&1)"
+done
+check "a default start records the macbook owner" 0 "started $tag-ow8" -- $A $W/mast-wt-build-a a $tag-ow8 -- cargo ok
+check "the default job finishes" 0 "exit 0" -- rc wait h $tag-ow8 20s
+[ "$(cat /tmp/$tag-ow8.owner)" = macbook ] && pass "the default owner is macbook" || fail "owner file for default: $(cat /tmp/$tag-ow8.owner 2>&1)"
+check "a default admitted start can use slot e" 0 "started $tag-ow-default-e" -- $A $W/mast-wt-build-e e $tag-ow-default-e -- cargo ok
+check "the default admitted job on e finishes" 0 "exit 0" -- rc wait h $tag-ow-default-e 20s
+check "a default plain start can use slot e" 0 "started $tag-ow-plain-e" -- rc start h $W/mast-wt-build-e e $tag-ow-plain-e -- cargo ok
+check "the default plain job on e finishes" 0 "exit 0" -- rc wait h $tag-ow-plain-e 20s
+check "a macbook start on an unlisted slot is refused" 1 "is not one of" -- rc start --admit --owner macbook h $W/mast-wt-build-g g $tag-ow9 -- cargo ok
 check "--owner needs a value" 2 "Usage" -- rc start --owner
 
 # The conf file: read for --admit and --quiet-window only, and malformed values are refused.
