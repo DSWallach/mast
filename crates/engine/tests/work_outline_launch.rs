@@ -6144,8 +6144,9 @@ fn dispatch_line(reply: &Value) -> String {
     reply["reviewDispatch"].as_str().expect("a dispatch line").to_owned()
 }
 
-/// A review claimed but never given a chat starts over: the retry looks at the
-/// Manager and the blockers again instead of replaying a stale launch.
+/// A review claimed but never given a chat is finished by its retry: the retry
+/// checks the Manager and the blockers again, and replays the claimed launch
+/// once nothing blocks it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_claimed_review_with_no_chat_starts_over_on_retry() {
     use mast_proto::DispatchState;
@@ -6183,6 +6184,39 @@ async fn a_claimed_review_with_no_chat_starts_over_on_retry() {
     assert!(line.contains("blocked (user)"), "{line}");
     assert!(matches!(dispatch_state(&rig, &item, "1234567"), DispatchState::Blocked { .. }));
     assert_eq!(all_chats(&rig), chats, "nothing starts");
+    rig.core.shutdown().await;
+}
+
+/// A blocked claim that resumes is Claimed again before its launch runs, so a
+/// reviewer whose launch failed after queuing its first turn is still known
+/// as a reviewer and its own report dispatches nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resumed_review_is_claimed_again_so_its_reviewer_never_dispatches_another() {
+    use mast_proto::DispatchState;
+    let rig = rig().await;
+    let (manager, item, worker) = manager_with_worker(&rig, "rr").await;
+    rig.core.test_inject_work_item_launch_fault(LaunchStep::Validated);
+    let line = dispatch_line(&report_completion(&rig, &worker, "abcdef2").await);
+    assert!(line.contains("not started yet"), "{line}");
+
+    rig.core.workspace.set_chat_archived(&manager, true).unwrap();
+    let line = dispatch_line(&report_completion(&rig, &worker, "abcdef2").await);
+    assert!(line.contains("blocked"), "{line}");
+    assert!(matches!(dispatch_state(&rig, &item, "abcdef2"), DispatchState::Blocked { .. }));
+    rig.core.workspace.set_chat_archived(&manager, false).unwrap();
+
+    // The resumed launch fails after its first turn is queued.
+    rig.core.test_inject_work_item_launch_fault(LaunchStep::TurnQueued);
+    let line = dispatch_line(&report_completion(&rig, &worker, "abcdef2").await);
+    assert!(line.contains("not started yet"), "{line}");
+    assert_eq!(dispatch_state(&rig, &item, "abcdef2"), DispatchState::Claimed);
+    let reviewer = reviewer_of(&item, "abcdef2");
+    assert!(rig.core.workspace.chat(&reviewer).unwrap().is_some(), "the reviewer chat exists");
+
+    let chats = all_chats(&rig);
+    let reply = report_completion(&rig, &reviewer, "abcdef3").await;
+    assert!(reply["reviewDispatch"].is_null(), "a reviewer's report dispatches nothing: {reply}");
+    assert_eq!(all_chats(&rig), chats);
     rig.core.shutdown().await;
 }
 

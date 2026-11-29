@@ -442,7 +442,21 @@ impl ReviewDispatcher {
                         }
                         return Ok(Some((blocked_line(&held), None)));
                     }
-                    Some((record.launch.clone(), record))
+                    // Claimed again before the launch runs, so a reviewer it
+                    // makes is known as one even if the launch then fails.
+                    let mut resumed = record;
+                    if !matches!(resumed.state, DispatchState::Claimed) {
+                        resumed.state = DispatchState::Claimed;
+                        resumed.updated_at = now_ms();
+                        let previous = records.insert(operation_id.clone(), resumed.clone());
+                        if let Err(error) = self.save(&records) {
+                            if let Some(previous) = previous {
+                                records.insert(operation_id.clone(), previous);
+                            }
+                            return Err(error);
+                        }
+                    }
+                    Some((resumed.launch.clone(), resumed))
                 }
                 // Absent, blocked earlier, or claimed with no chat: look at the blockers again.
                 _ => None,

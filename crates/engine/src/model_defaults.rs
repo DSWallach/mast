@@ -49,6 +49,14 @@ pub(crate) fn hand_off_successor_role(
     if workspace.ledger_holds(&key("standing")) {
         return None;
     }
+    // An operation an older build already claimed recorded no role and hashed
+    // its inputs without one: its retry keeps the role absent, so it replays.
+    if workspace.ledger_holds(&crate::work_outline_launch::ledger_launch_key(operation_id)) {
+        if let Err(error) = workspace.ledger_mark(&key("standing")) {
+            tracing::warn!(operation = %operation_id, %error, "could not record the hand-off's launch role");
+        }
+        return None;
+    }
     let holds = holds_standing_role(workspace, source, operation_id);
     if let Err(error) = workspace.ledger_mark(&key(if holds { "standing" } else { "coordinator" })) {
         tracing::warn!(operation = %operation_id, %error, "could not record the hand-off's launch role");

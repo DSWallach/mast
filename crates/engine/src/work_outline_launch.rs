@@ -323,7 +323,7 @@ fn worker_branch_names_include_the_issue_and_title() {
 }
 
 /// Ledger key: this device accepted `operationId` for a launch.
-fn ledger_launch_key(operation_id: &str) -> String {
+pub(crate) fn ledger_launch_key(operation_id: &str) -> String {
     format!(
         "{}launch:{operation_id}",
         crate::work_outline::LEDGER_KEY_PREFIX
@@ -3444,6 +3444,41 @@ mod launch_quota_tests {
         let again = launch.create_chat_for_work_item(&params("quota-refuse", HarnessId::ClaudeCode)).await.unwrap();
         assert_eq!(again.chat_id, retried.chat_id);
         assert_eq!(gate.admissions.load(std::sync::atomic::Ordering::SeqCst), admitted, "a replay is never refused");
+        core.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_hand_off_claimed_by_an_older_build_keeps_no_launch_role_on_retry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let (repo, data) = (root.join("repo"), root.join("data"));
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("device-id"), "dev-a").unwrap();
+        let registry = HarnessRegistry::new();
+        registry.register(Arc::new(Idle(HarnessId::ClaudeCode)));
+        let core = EngineCore::assemble(&data, Arc::new(registry), HarnessId::ClaudeCode, None).unwrap();
+        let client = mast_rpc::memory_client(core.rpc_service());
+        for params in [
+            json!({"op":"createSpace","spaceId":"space-1","deviceId":"dev-a","path":repo}),
+            json!({"op":"createChat","chatId":"roleless","spaceId":"space-1","deviceId":"dev-a"}),
+        ] {
+            client.call(mast_rpc::methods::MUTATE, params).await.unwrap();
+        }
+        let source = core.workspace.chat("roleless").unwrap().unwrap();
+        let role = |op: &str| crate::model_defaults::hand_off_successor_role(&core.workspace, &source, op);
+
+        // An older build claimed this operation: it hashed no launch role, so
+        // every retry here keeps it absent and replays.
+        core.workspace.ledger_mark(&ledger_launch_key("legacy-handoff")).unwrap();
+        assert_eq!(role("legacy-handoff"), None);
+        assert_eq!(role("legacy-handoff"), None, "the choice is recorded and kept");
+
+        // An operation first seen on this build names the coordinator role,
+        // and keeps it after its claim.
+        assert_eq!(role("new-handoff"), Some(mast_proto::LaunchRole::Coordinator));
+        core.workspace.ledger_mark(&ledger_launch_key("new-handoff")).unwrap();
+        assert_eq!(role("new-handoff"), Some(mast_proto::LaunchRole::Coordinator));
         core.shutdown().await;
     }
 }
