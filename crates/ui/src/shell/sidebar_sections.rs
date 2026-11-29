@@ -34,7 +34,7 @@ impl Shell {
             && self.optimistic_sidebar_pins(cx).is_some()
             && let Some(pending) = &self.sidebar_pin_write
         {
-            for change in &pending.queue {
+            for change in pending.optimistic_edits() {
                 change.project_sections(&mut sections);
             }
         }

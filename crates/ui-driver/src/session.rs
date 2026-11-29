@@ -74,6 +74,8 @@ pub struct Session {
     pub(crate) cancel_shutdown_wait: Option<CancelShutdownWait>,
     #[cfg(test)]
     pub(crate) pin_drain_timeout: Duration,
+    #[cfg(test)]
+    pub(crate) advance_pin_ack_clock: Option<Duration>,
 }
 
 fn init_app(
@@ -194,6 +196,8 @@ impl Session {
             cancel_shutdown_wait: None,
             #[cfg(test)]
             pin_drain_timeout: Duration::from_secs(20),
+            #[cfg(test)]
+            advance_pin_ack_clock: None,
         };
         session.draw();
         session.draw();
@@ -274,6 +278,11 @@ impl Session {
             #[cfg(test)]
             if let Some(pending) = self.drain_pending.take() {
                 let _ = pending.send(());
+            }
+            #[cfg(test)]
+            if let Some(elapsed) = self.advance_pin_ack_clock.take() {
+                self.cx.advance_clock(elapsed);
+                self.cx.run_until_parked();
             }
             if started.elapsed() >= timeout {
                 return Err("timed out waiting for sidebar pin acknowledgements".into());

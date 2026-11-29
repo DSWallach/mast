@@ -1076,7 +1076,8 @@ mod tests {
 
         use mast_engine::InstanceLock;
         use mast_engine::driver_hooks::{PinsRestartHooks, install_pins_restart_hooks};
-        use mast_proto::{SidebarPinChange, SidebarSectionChange};
+        use mast_proto::{SidebarPinChange, SidebarPreferencesState, SidebarSectionChange};
+        use mast_rpc::methods;
         use tokio::sync::oneshot;
 
         use crate::session::CancelShutdownWait;
@@ -1106,6 +1107,29 @@ mod tests {
         let lock_inode = std::fs::metadata(&lock_path).unwrap().ino();
         let mut timing = Timing::default();
         let owner = runner.session().restart_owner();
+        for (method, params) in [
+            (methods::PROJECT_DOCUMENT_INVENTORY, serde_json::json!({})),
+            (methods::WATCH_ARTIFACT_RENDER_REQUESTS, serde_json::json!({})),
+            (methods::MUTATE, serde_json::json!({"op": "deleteChat"})),
+            (
+                methods::MUTATE,
+                serde_json::json!({
+                    "op": "changeSidebarPin",
+                    "change": SidebarPinChange::Unpin { session_id: "unrelated".into() },
+                }),
+            ),
+            (methods::SCHEDULED_TASKS, serde_json::json!({"action": "runNow"})),
+        ] {
+            let error = runtime
+                .block_on(owner.rpc().call(method, params))
+                .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("outside the scheduled-pins fixture RPC boundary"),
+                "{error}"
+            );
+        }
         let (reply_release, reply_gate) = oneshot::channel();
         let reply_gate = Mutex::new(Some(reply_gate));
         let (admitted, admitted_started) = oneshot::channel();
@@ -1318,6 +1342,16 @@ mod tests {
 
         // A real SQLite failure must abort restart with the same lock held.
         // Remove the trigger and retry without discarding the accepted unpin.
+        runner.session().click(MORNING).unwrap();
+        runner
+            .expect(
+                &Expect {
+                    visible: Some("#transcript-region".into()),
+                    ..Expect::default()
+                },
+                &timing,
+            )
+            .unwrap();
         let conn = rusqlite::Connection::open(scratch.data().join("docs.sqlite3")).unwrap();
         conn.busy_timeout(Duration::from_secs(5)).unwrap();
         conn.execute_batch(&format!(
@@ -1413,6 +1447,82 @@ mod tests {
                 &timing,
             )
             .unwrap();
+
+        // Let the sidebar's own acknowledgement timer expire during the UI
+        // drain. It must discard the old queued intent and accept a later one
+        // on the same shell, behind the original request still on the wire.
+        let (reply_started, reply_held) = mpsc::channel();
+        let (release_reply, hold_reply) = oneshot::channel();
+        let first_reply = Mutex::new(Some((reply_started, hold_reply)));
+        let (followup_applied, followup_confirmed) = mpsc::channel();
+        let pin_replies = Arc::new(AtomicUsize::new(0));
+        install_pins_restart_hooks(
+            scratch.data(),
+            PinsRestartHooks {
+                before_pin_write: Box::new(|| Box::pin(async { Ok(()) })),
+                before_reply: Box::new({
+                    let pin_replies = pin_replies.clone();
+                    move || {
+                        let first = first_reply.lock().unwrap().take();
+                        pin_replies.fetch_add(1, Ordering::SeqCst);
+                        let followup_applied = followup_applied.clone();
+                        Box::pin(async move {
+                            if let Some((started, release)) = first {
+                                started.send(()).unwrap();
+                                tokio::time::timeout(WAIT, release).await.unwrap().unwrap();
+                            } else {
+                                followup_applied.send(()).unwrap();
+                            }
+                            Ok(())
+                        })
+                    }
+                }),
+                before_debounced_save: Box::new(|_| {}),
+                after_debounced_save: Box::new(|_| {}),
+                ingress_waiting: Box::new(|| {}),
+                teardown_started: Box::new(|| {
+                    panic!("UI acknowledgement timeout must skip teardown")
+                }),
+                writer_waiting: Box::new(|| {}),
+                before_final_save: Box::new(|| {
+                    panic!("UI acknowledgement timeout must skip final save")
+                }),
+            },
+        );
+        for row in [WEEKLY, MORNING] {
+            runner.session().right_click(row).unwrap();
+            runner.session().click("#chat-menu-pin").unwrap();
+        }
+        reply_held.recv_timeout(WAIT).unwrap();
+        runner.session().advance_pin_ack_clock = Some(Duration::from_secs(21));
+        let error = runner.act(&Action::Restart, &mut timing).unwrap_err();
+        assert!(error.contains("Sidebar write was not confirmed"), "{error}");
+        assert!(rejecting_owner.same_engine(&runner.session().restart_owner()));
+        assert!(InstanceLock::holder(scratch.data()).is_some());
+        // The discarded unpin has no overlay, so Morning is selectable again.
+        runner.session().right_click(MORNING).unwrap();
+        runner.session().click("#chat-menu-pin").unwrap();
+        assert_eq!(pin_replies.load(Ordering::SeqCst), 1);
+        release_reply.send(()).unwrap();
+        let started = std::time::Instant::now();
+        while followup_confirmed.try_recv().is_err() {
+            assert!(started.elapsed() < WAIT, "new edit did not reach the engine");
+            runner.session().settle();
+        }
+        assert_eq!(pin_replies.load(Ordering::SeqCst), 2);
+        let prefs: SidebarPreferencesState = runtime.block_on(async {
+            let mut watch = rejecting_owner
+                .rpc()
+                .subscribe(methods::WATCH_SIDEBAR_PREFERENCES, serde_json::json!({}))
+                .await
+                .unwrap();
+            let frame = tokio::time::timeout(WAIT, watch.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            serde_json::from_value(frame).unwrap()
+        });
+        assert!(prefs.scheduled_pinned_task_ids.is_empty());
     }
 
     fn collapse_scheduled_with_pins_visible(runner: &mut Runner<'_>) {

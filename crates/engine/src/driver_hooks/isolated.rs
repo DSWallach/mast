@@ -17,6 +17,12 @@ pub struct DriverRuntime {
 
 impl DriverRuntime {
     pub fn acquire(data: &Path) -> Result<Self, EngineError> {
+        // Soak assembly leaves the scheduler and build-queue pass disabled.
+        if !mast_harness::soak::enabled() {
+            return Err(EngineError::Other(
+                "isolated driver runtime requires soak mode".into(),
+            ));
+        }
         let lock = InstanceLock::acquire(data)?;
         let runtime = Builder::new_multi_thread()
             .worker_threads(2)

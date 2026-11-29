@@ -88,7 +88,7 @@ impl Shell {
         if self.optimistic_sidebar_pins(cx).is_some()
             && let Some(pending) = &self.sidebar_pin_write
         {
-            for change in &pending.queue {
+            for change in pending.optimistic_edits() {
                 change.project_scheduled_order(&mut order);
             }
         }
@@ -106,7 +106,7 @@ impl Shell {
         if self.optimistic_sidebar_pins(cx).is_some()
             && let Some(pending) = &self.sidebar_pin_write
         {
-            for change in &pending.queue {
+            for change in pending.optimistic_edits() {
                 change.project_scheduled_pins(&mut pinned);
             }
         }

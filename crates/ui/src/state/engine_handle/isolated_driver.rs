@@ -3,16 +3,17 @@
 
 use std::future::{Future, poll_fn};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
 
+use futures::StreamExt;
 use mast_engine::{EngineProfile, driver_hooks::DriverRuntime};
-use tokio::sync::RwLock;
+use mast_proto::{SidebarPinChange, SidebarSectionChange};
+use tokio::sync::{RwLock, mpsc, watch};
 
 use super::*;
 
 #[derive(Default)]
 struct Admission {
-    closed: AtomicBool,
+    closed: watch::Sender<bool>,
     active: Arc<RwLock<()>>,
 }
 
@@ -21,22 +22,87 @@ struct DriverRpc {
     service: Arc<dyn RpcService>,
 }
 
+fn fixture_method(method: &str, params: &serde_json::Value) -> bool {
+    match method {
+        // Attachment, outline, and the existing run's transcript and queue.
+        methods::AUTH_STATUS
+        | methods::LOCAL_DEVICE
+        | methods::WATCH_CHATS
+        | methods::WATCH_SESSIONS
+        | methods::WATCH_SIDEBAR_PREFERENCES
+        | methods::WATCH_DEVICES
+        | methods::WATCH_CONNECTIVITY
+        | methods::WATCH_TRANSFERS
+        | methods::WATCH_CHAT_DIFF_TARGETS
+        | methods::WATCH_SPACES
+        | methods::WATCH_WORK_OUTLINE
+        | methods::WATCH_DOC_MESSAGES
+        | methods::WATCH_QUEUE => true,
+        methods::SCHEDULED_TASKS => params.get("action").and_then(|v| v.as_str()) == Some("list"),
+        methods::MUTATE => match params.get("op").and_then(|v| v.as_str()) {
+            Some("markChatSeen") => true,
+            Some("changeSidebarPin") => matches!(
+                params.get("change").cloned().map(serde_json::from_value),
+                Some(Ok(SidebarPinChange::Section {
+                    change: SidebarSectionChange::PinScheduled { .. },
+                }))
+            ),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 #[async_trait]
 impl RpcService for DriverRpc {
     async fn handle(&self, method: &str, params: serde_json::Value) -> Result<RpcReply, RpcError> {
-        if self.admission.closed.load(Ordering::Acquire) {
+        let mut closed = self.admission.closed.subscribe();
+        if *closed.borrow() {
             return Err(RpcError::Closed);
         }
+        if !fixture_method(method, &params) {
+            return Err(RpcError::Failed(format!(
+                "{method} is outside the scheduled-pins fixture RPC boundary"
+            )));
+        }
         let entered = self.admission.active.clone().read_owned().await;
-        if self.admission.closed.load(Ordering::Acquire) {
+        if *closed.borrow_and_update() {
             return Err(RpcError::Closed);
         }
         let method = method.to_owned();
         let service = self.service.clone();
         // Cancelling a reply task must not release an admitted operation.
         tokio::spawn(async move {
-            let _entered = entered;
-            service.handle(&method, params).await
+            let reply = service.handle(&method, params).await?;
+            let RpcReply::Stream(mut stream) = reply else {
+                return Ok(reply);
+            };
+            let (send, receive) = mpsc::channel(1);
+            // Own the engine subscription separately from the wire stream, so
+            // closing can drop and join it even if the client stops reading.
+            tokio::spawn(async move {
+                let _entered = entered;
+                tokio::select! {
+                    biased;
+                    _ = closed.changed() => {}
+                    _ = send.closed() => {}
+                    _ = async {
+                        while let Some(item) = stream.next().await {
+                            if send.send(item).await.is_err() {
+                                break;
+                            }
+                        }
+                    } => {}
+                }
+                drop(stream);
+            });
+            Ok(RpcReply::Stream(
+                futures::stream::unfold(receive, |mut receive| async move {
+                    let item = receive.recv().await?;
+                    Some((item, receive))
+                })
+                .boxed(),
+            ))
         })
         .await
         .map_err(|error| RpcError::Failed(error.to_string()))?
@@ -111,7 +177,7 @@ impl DriverEngine {
             .map_err(|_| anyhow::anyhow!("driver teardown panicked"))?;
         if let Life::Running { executor, engine } = &mut *life {
             // Refuse new calls immediately, then wait for the admitted work.
-            self.admission.closed.store(true, Ordering::Release);
+            self.admission.closed.send_replace(true);
             executor.block_on(async {
                 let mut fence = std::pin::pin!(self.admission.active.write());
                 let mut reported = false;
