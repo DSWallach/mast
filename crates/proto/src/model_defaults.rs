@@ -66,21 +66,15 @@ impl LaunchRole {
 }
 
 /// One field of a role's default. Absent on the wire means `Inherit`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub enum FieldSetting<T> {
     /// Take the next level up.
+    #[default]
     Inherit,
     /// Let the router choose (read-only until the router lands).
     Auto,
     Value(T),
-}
-
-// Not derived: a derive would require `T: Default`.
-impl<T> Default for FieldSetting<T> {
-    fn default() -> Self {
-        Self::Inherit
-    }
 }
 
 impl<T> FieldSetting<T> {
