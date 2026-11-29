@@ -173,12 +173,6 @@ pub(crate) fn continued_line(workspace: &WorkspaceHost, successor: &str) -> Stri
     format!("Continued in [{}](mast://chat/{successor}).", title.replace(['[', ']'], ""))
 }
 
-/// The successor `chat` handed its work to, if any: a recorded hand-off, else
-/// a credit-fallback successor.
-pub(crate) fn successor_of(workspace: &WorkspaceHost, chat: &str) -> Option<String> {
-    workspace.handed_off_to(chat).or_else(|| crate::credit_fallback::successor_of(workspace, chat))
-}
-
 /// Settle everything `stalled` left behind now that `successor` carries its
 /// work: status, requests. The caller writes the transcript notice, once.
 /// Returns whether the status changed.
@@ -190,24 +184,60 @@ pub(crate) fn settle(workspace: &WorkspaceHost, sessions: &SessionsEngine, stall
 }
 
 /// One pass at start: settle the chats whose work already moved on and clear
-/// the requests that outlived their chat. Safe to run on every start.
+/// the requests that outlived their chat. Safe to run on every start. It reads
+/// the chat list once and each Space's requests once, so its cost grows with
+/// the registry, not with its square: it must not slow a large registry's boot.
 pub(crate) fn reconcile(workspace: &WorkspaceHost, sessions: &SessionsEngine) {
+    use std::collections::HashMap;
     let Ok(chats) = workspace.read_chats() else { return };
     let device = workspace.device_id().to_owned();
+    // Each chat's live successor, from the hand-off lineage the chats carry.
+    let by_id: HashMap<&str, &mast_proto::Chat> = chats.iter().map(|chat| (chat.id.as_str(), chat)).collect();
+    let mut successors: HashMap<&str, &mast_proto::Chat> = HashMap::new();
     for chat in &chats {
-        let successor = successor_of(workspace, &chat.id).filter(|id| chats.iter().any(|known| known.id == *id));
-        match successor {
-            Some(successor) => {
-                if chat.device_id == device {
-                    sessions.settle_continued(&chat.id);
-                }
-                repoint_requests(workspace, &chat.id, &successor);
-                resolve_credit_requests(workspace, &chat.id, &format!("Continued in chat {successor}"));
+        let Some(from) = chat.hand_off_from.as_deref() else { continue };
+        let better = successors.get(from).is_none_or(|known| known.archived && !chat.archived);
+        if better {
+            successors.insert(from, chat);
+        }
+    }
+    let mut moved: HashMap<&str, &str> = HashMap::new();
+    for chat in chats.iter().filter(|chat| chat.device_id == device) {
+        let errored = workspace.session(&chat.id).is_some_and(|session| session.status == mast_proto::SessionStatus::Errored);
+        let successor = successors.get(chat.id.as_str()).map(|next| next.id.clone())
+            .or_else(|| errored.then(|| crate::credit_fallback::successor_of(workspace, &chat.id)).flatten())
+            .filter(|id| by_id.contains_key(id.as_str()));
+        if let Some(successor) = successor {
+            sessions.settle_continued(&chat.id);
+            moved.insert(chat.id.as_str(), by_id[successor.as_str()].id.as_str());
+        }
+    }
+    for chat in &chats {
+        if let Some(next) = successors.get(chat.id.as_str()) {
+            moved.entry(chat.id.as_str()).or_insert(next.id.as_str());
+        }
+    }
+    let mut spaces: Vec<&str> = chats.iter().filter_map(|chat| chat.space_id.as_deref()).collect();
+    spaces.sort_unstable();
+    spaces.dedup();
+    for space_id in spaces {
+        for request in open_requests(workspace, space_id) {
+            if follows_the_work(&request)
+                && let Some(to) = moved.get(request.chat_id.as_str())
+                && by_id.get(*to).is_some_and(|next| !next.archived && next.space_id.as_deref() == Some(space_id))
+            {
+                repoint(workspace, &request, &request.chat_id, to);
+            } else if request.origin_kind == UserActionOriginKind::System
+                && (request.text == ESCALATION_TEXT || request.text == STUCK_TEXT)
+                && let Some(chat) = chats.iter().find(|chat| {
+                    request.info.as_deref().is_some_and(|info| info.contains(chat.id.as_str()))
+                        && (moved.contains_key(chat.id.as_str())
+                            || (chat.archived && crate::credit_fallback::has_record(workspace, &chat.id)))
+                })
+            {
+                let note = if chat.archived { "The chat was archived" } else { "The chat's work continued in a successor" };
+                resolve(workspace, &request, note);
             }
-            None if chat.archived && crate::credit_fallback::has_record(workspace, &chat.id) => {
-                resolve_credit_requests(workspace, &chat.id, "The chat was archived");
-            }
-            None => {}
         }
     }
 }
