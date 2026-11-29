@@ -278,6 +278,17 @@ pub enum Decision {
     },
 }
 
+/// The source side of an automatic worker transfer. Both the boundary
+/// watcher and the durable transfer claimant need to check this under the
+/// chat's dispatch lock. A caller still has to check its destination.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutomaticTransferQuota {
+    KeepOwner,
+    WaitForReading,
+    WaitForReset { reset_at: DateTime<Utc> },
+    ConsiderDestination,
+}
+
 #[derive(Debug, Default)]
 struct ProviderState {
     reading: Option<ProbeReading>,
@@ -664,6 +675,44 @@ impl QuotaBroker {
     /// Used fraction including in-flight reservations; `None` when unknown.
     pub fn effective_fraction(&self, provider: Provider) -> Option<f32> {
         self.lock_state().effective(provider)
+    }
+
+    /// An automatic transfer waits when all blocking windows reset within
+    /// `short_wait`. A wait hint never authorizes the next turn. Only a new
+    /// dispatch decision on a fresh observation can do that.
+    pub fn automatic_transfer_quota(
+        &self,
+        provider: Provider,
+        short_wait: chrono::TimeDelta,
+    ) -> AutomaticTransferQuota {
+        let state = self.lock_state();
+        let now = self.clock.now();
+        let config = self.config();
+        if config.policy == ProviderQuotaPolicy::PinnedFreeze {
+            return AutomaticTransferQuota::KeepOwner;
+        }
+        let Some(reading) = state.providers.get(&provider).and_then(|entry| {
+            self.dispatchable(&state, provider, now)?;
+            entry.reading.as_ref()
+        }) else {
+            return AutomaticTransferQuota::WaitForReading;
+        };
+        let cap = config.cap_for(config.policy, provider);
+        let mut blocking_resets = reading_sources(reading)
+            .filter_map(|(used, reset)| (used >= cap).then_some(reset))
+            .peekable();
+        if blocking_resets.peek().is_none() {
+            return AutomaticTransferQuota::KeepOwner;
+        }
+        let reset_at = blocking_resets.try_fold(now, |latest, reset| {
+            reset
+                .filter(|next| *next > now && *next - now <= short_wait)
+                .map(|next| latest.max(next))
+        });
+        match reset_at {
+            Some(reset_at) => AutomaticTransferQuota::WaitForReset { reset_at },
+            None => AutomaticTransferQuota::ConsiderDestination,
+        }
     }
 
     /// Choose where the next unit of work runs, without reserving anything.
@@ -1606,6 +1655,93 @@ mod tests {
         assert_eq!(decision, Decision::Dispatch(Provider::ClaudeCode));
         assert!(reservation.is_some());
         assert!(matches!(submit(), (Decision::Freeze { .. }, None, _)));
+    }
+
+    #[test]
+    fn automatic_transfer_waits_for_all_short_resets_and_a_fresh_reading() {
+        let (b, clock, readings, _) = rig(None);
+        let source = Provider::ClaudeCode;
+        let short_wait = chrono::TimeDelta::seconds(60);
+        let now = clock.now();
+        let session_reset = now + chrono::TimeDelta::seconds(15);
+        let week_reset = now + chrono::TimeDelta::seconds(30);
+        let decision = || b.automatic_transfer_quota(source, short_wait);
+        assert_eq!(decision(), AutomaticTransferQuota::WaitForReading);
+
+        put(
+            &readings,
+            source,
+            vec![
+                window(0.91, Some(session_reset)),
+                window(0.87, Some(week_reset)),
+            ],
+            None,
+        );
+        b.set_orchestration_active(true);
+        b.poll_due();
+        assert_eq!(
+            decision(),
+            AutomaticTransferQuota::WaitForReset {
+                reset_at: week_reset
+            }
+        );
+
+        clock.advance(Duration::from_secs(30));
+        assert_eq!(decision(), AutomaticTransferQuota::WaitForReading);
+        assert!(b.dispatch_exact_configured(source, 0.02).1.is_none());
+        put(
+            &readings,
+            source,
+            vec![
+                window(0.20, Some(now + chrono::TimeDelta::hours(5))),
+                window(0.11, Some(now + chrono::TimeDelta::days(7))),
+            ],
+            None,
+        );
+        b.poll_due();
+        assert_eq!(decision(), AutomaticTransferQuota::KeepOwner);
+        assert!(b.dispatch_exact_configured(source, 0.02).1.is_some());
+    }
+
+    #[test]
+    fn automatic_transfer_does_not_move_pinned_or_reservation_only_work() {
+        let (b, clock, readings, _) = rig(None);
+        let source = Provider::ClaudeCode;
+        let now = clock.now();
+        let short_wait = chrono::TimeDelta::seconds(60);
+        let decision = || b.automatic_transfer_quota(source, short_wait);
+        put(
+            &readings,
+            source,
+            vec![
+                window(0.93, Some(now + chrono::TimeDelta::seconds(15))),
+                window(0.89, Some(now + chrono::TimeDelta::days(1))),
+            ],
+            None,
+        );
+        b.set_orchestration_active(true);
+        b.poll_due();
+        assert_eq!(decision(), AutomaticTransferQuota::ConsiderDestination);
+        b.set_config(BrokerConfig {
+            policy: ProviderQuotaPolicy::PinnedFreeze,
+            ..b.config()
+        })
+        .unwrap();
+        assert_eq!(decision(), AutomaticTransferQuota::KeepOwner);
+
+        b.set_config(BrokerConfig::default()).unwrap();
+        clock.advance(Duration::from_secs(90));
+        put(
+            &readings,
+            source,
+            vec![window(0.82, Some(now + chrono::TimeDelta::days(1)))],
+            None,
+        );
+        b.poll_due();
+        let reserve = b.reserve(source, 0.04);
+        assert!(b.dispatch_exact_configured(source, 0.02).1.is_none());
+        assert_eq!(decision(), AutomaticTransferQuota::KeepOwner);
+        b.release(reserve);
     }
 
     #[test]
