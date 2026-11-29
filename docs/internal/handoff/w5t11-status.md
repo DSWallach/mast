@@ -4,6 +4,7 @@ Update this file in every push to `work/v030-model-stats`. See the
 [laptop handoff plan](w5t11-model-stats-macbook.md).
 
 - **Milestone:** (a) run-record schema and task capture stays open for production gate scoring. Milestones (b) through (d) stay queued.
+- **Ownership:** The MacBook stopped at `05a47b8e3283e12bd073699618da50dc8d97caef` after updating the desktop runner instructions. The Fedora laptop now owns W5-T11, starting with the pending verified terminal gate integration for milestone (a).
 - **Last synced v0.3.0 SHA:** `af581b02227de8992f5eb30adf702043a5823c98`, merged by the Manager at `208aaa45aa5ae50d4dd9f7787acffc7144bf1122`.
 - **Tested code and review SHA:** `c0e96fe37abb37db74b2a3cbe5ebc0281a433607`. The test results below cover that candidate and the original baseline. The release merge received script help and syntax checks only.
 - **Builds:** Fedora desktop slot e completed verification. No W5-T11 jobs are running. Slot f and the MacBook were unused for builds.
