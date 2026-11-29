@@ -199,9 +199,9 @@ publication directories again before retiring the intent. It restores a
 missing ref if that commit is still available. A different OID or a failed
 read, ref update, or sync leaves the intent for another recovery attempt. A lane
 whose head still has an intent retries recovery before doing any work on that
-request. If recovery fails, the request displays the reason and waits.
-Abandoned and finished pins are removed only if the ref still points to the
-intended SHA.
+request. If checking or recovering the intent fails, the request displays the
+reason and waits. Explicit withdrawal remains available. Cleanup removes a
+tested pin only if its ref still points to the intended SHA.
 
 V1 did not record dispatch operation bindings. For an unbound legacy
 completion, the policy is to use the oldest attempt for the canonical

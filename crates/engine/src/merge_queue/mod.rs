@@ -933,16 +933,8 @@ impl MergeQueue {
         let Some(mut request) = self.inner.store.lane_head(repo, target_ref)? else {
             return Ok(StepOutcome::Idle);
         };
-        let intent = tested_pin_intent_path(&self.inner.root, &request.id);
-        if intent.try_exists().map_err(pin_intent_error)? {
-            let pin_lock = lock_pin_intents(&self.inner.root)?;
-            // Opening the same queue can settle the intent while we wait.
-            if intent.try_exists().map_err(pin_intent_error)?
-                && let Err(error) =
-                    settle_pin_intent(&self.inner.store, &request.id, &intent, &pin_lock)
-            {
-                return self.wait(&mut request, format!("tested pin recovery blocked: {error}"));
-            }
+        if let Err(error) = retry_pin_intent(&self.inner.root, &self.inner.store, &request.id) {
+            return self.wait(&mut request, format!("tested pin recovery blocked: {error}"));
         }
         match request.state {
             LandState::Queued => self.prepare(&mut changes, &mut request),
@@ -1090,9 +1082,13 @@ impl MergeQueue {
             self.remove_worktree(request);
         }
         let repo = Path::new(&request.repo);
-        for name in ["tested", "candidate"] {
-            let _ = git::run(repo, &["update-ref", "-d", &pin(&request.id, name)]);
-        }
+        // A blocked request can be withdrawn while its tested pin belongs to
+        // another writer. Delete only the pin that still has our tested OID.
+        let _ = git::run(
+            repo,
+            &["update-ref", "--no-deref", "-d", &pin(&request.id, "tested"), &request.tested_sha],
+        );
+        let _ = git::run(repo, &["update-ref", "-d", &pin(&request.id, "candidate")]);
     }
 
     /// The build of the request's merge commit. Replaying the same operation
@@ -1600,6 +1596,24 @@ fn tested_pin_intent_path(root: &Path, id: &str) -> PathBuf {
     root.join(format!("{PIN_INTENT_PREFIX}{id}"))
 }
 
+fn pin_intent_exists(path: &Path) -> Result<bool, MergeQueueError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => Ok(true),
+        Ok(_) => Err(pin_intent_error("expected a regular file")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(pin_intent_error(error)),
+    }
+}
+
+fn retry_pin_intent(root: &Path, store: &store::Store, id: &str) -> Result<(), MergeQueueError> {
+    let path = tested_pin_intent_path(root, id);
+    if pin_intent_exists(&path)? {
+        let lock = lock_pin_intents(root)?;
+        settle_pin_intent(store, id, &path, &lock)?;
+    }
+    Ok(())
+}
+
 /// Publish the recovery intent before writing any Git ref.
 fn record_pin_intent(
     root: &Path,
@@ -1626,6 +1640,10 @@ fn settle_pin_intent(
     path: &Path,
     pin_lock: &fs::File,
 ) -> Result<(), MergeQueueError> {
+    // Another opener can settle the intent before we acquire the root lock.
+    if !pin_intent_exists(path)? {
+        return Ok(());
+    }
     let bytes = fs::read(path).map_err(pin_intent_error)?;
     let intent: TestedPinIntent = serde_json::from_slice(&bytes).map_err(pin_intent_error)?;
     let repo = Path::new(&intent.repo);

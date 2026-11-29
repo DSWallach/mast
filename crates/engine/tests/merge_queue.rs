@@ -1907,6 +1907,55 @@ async fn restart_waits_for_an_unavailable_tested_commit_before_advancing() {
     assert!(!intent.exists());
 }
 
+#[tokio::test]
+async fn an_invalid_tested_pin_intent_holds_the_lane_but_allows_withdrawal() {
+    let f = Fixture::new(&[]);
+    let sha = f.branch("worker", &[("worker.txt", "worker\n")]);
+    let resolver = FakeResolver {
+        repo: f.repo.clone(),
+        base: f.base.clone(),
+        with_plan: true,
+    };
+    let (workspace, event) = completion_event(&f, "worker", &sha);
+    let accepted = land_for_completion(&workspace, &f.queue, &resolver, &event)
+        .unwrap()
+        .unwrap();
+    let queue_dir = f.root.join("queue");
+    let reference = format!("refs/mast/merge-queue/{}/tested", accepted.id);
+    let intent = queue_dir.join(format!("tested-pin-intent-{}", accepted.id));
+    std::fs::create_dir(&intent).unwrap();
+    git(&f.repo, &["update-ref", &reference, &f.base, &sha]);
+    drop(f.queue);
+
+    let queue = MergeQueue::open(&queue_dir, f.builds.clone()).unwrap();
+    let outcomes = queue.tick();
+    let [StepOutcome::Waiting { request_id, reason }] = outcomes.as_slice() else {
+        panic!("the request must wait when the intent cannot be read: {outcomes:?}");
+    };
+    assert_eq!(request_id, &accepted.id);
+    assert!(reason.contains("expected a regular file"), "{reason}");
+    assert_eq!(queue.get(&accepted.id).unwrap().state, LandState::Queued);
+    assert!(f.builds.list(&ListFilter::default()).unwrap().is_empty());
+
+    // A readable intent now lets restart reconcile the withdrawal.
+    std::fs::remove_dir(&intent).unwrap();
+    std::fs::write(
+        &intent,
+        json!({"repo": accepted.repo, "tested_sha": sha}).to_string(),
+    )
+    .unwrap();
+    let withdrawn = queue.cancel(&accepted.id, "withdrawn").unwrap();
+    assert_eq!(withdrawn.state, LandState::Cancelled);
+    assert_eq!(git(&f.repo, &["rev-parse", &reference]), f.base);
+    assert!(queue.tick().is_empty());
+    drop(queue);
+
+    let queue = MergeQueue::open(&queue_dir, f.builds).unwrap();
+    assert_eq!(queue.get(&accepted.id).unwrap(), withdrawn);
+    assert!(!intent.exists());
+    assert_eq!(git(&f.repo, &["rev-parse", &reference]), f.base);
+}
+
 #[test]
 fn pin_recovery_retries_git_cleanup_and_leaves_moved_refs_alone() {
     let f = Fixture::new(&[]);
