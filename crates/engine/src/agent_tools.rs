@@ -293,11 +293,45 @@ pub struct AgentTokens {
     /// Per manager chat: whether the turn in flight owes a status revision.
     manager_status: crate::manager_status::StatusTracker,
     pub(crate) pending_handoffs: crate::handoff_roles::PendingHandoffs,
+    /// Agent tool calls admitted and not yet finished, per calling chat. A
+    /// handed-off chat counts as stopped only when this is zero, since such a
+    /// call runs in the engine's handler, apart from the chat's run.
+    in_flight: Mutex<HashMap<String, usize>>,
+}
+
+/// One admitted agent tool call; dropping it (the call ended, or was refused)
+/// takes it off the count.
+pub(crate) struct InFlightCall {
+    tokens: Arc<AgentTokens>,
+    chat: String,
+}
+
+impl Drop for InFlightCall {
+    fn drop(&mut self) {
+        let mut calls = lock(&self.tokens.in_flight);
+        if let Some(count) = calls.get_mut(&self.chat) {
+            *count -= 1;
+            if *count == 0 {
+                calls.remove(&self.chat);
+            }
+        }
+    }
 }
 
 impl AgentTokens {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    /// Count one tool call of `chat` until the returned guard drops.
+    pub(crate) fn begin_call(self: &Arc<Self>, chat: &str) -> InFlightCall {
+        *lock(&self.in_flight).entry(chat.to_owned()).or_insert(0) += 1;
+        InFlightCall { tokens: self.clone(), chat: chat.to_owned() }
+    }
+
+    /// How many tool calls of `chat` are running right now.
+    pub fn calls_in_flight(&self, chat: &str) -> usize {
+        lock(&self.in_flight).get(chat).copied().unwrap_or(0)
     }
 
     /// The admin grant store (shared by every RPC surface of this engine).
@@ -1000,6 +1034,8 @@ struct CallContext<'a> {
     /// The Manager status revision the call being run inserted, if it did.
     publish_receipt: std::cell::Cell<Option<u32>>,
     admin_committed: std::cell::Cell<bool>,
+    /// Keeps the call on the chat's in-flight count while it runs.
+    _in_flight: Option<InFlightCall>,
 }
 
 impl CallContext<'_> {
@@ -1537,9 +1573,18 @@ impl AgentToolsService {
         if chat.space_id.as_deref() != Some(grant.space_id.as_str()) {
             return Err(AgentToolError::unauthenticated());
         }
+        // Counted before the check: a call that passes it before a hand-off
+        // commits is on the count from then until it ends, so the stop of the
+        // handed-off chat waits for it. A call that blocks for a long time
+        // without writing is not counted, or it would hold the successor.
+        let in_flight = call
+            .filter(|call| !Self::waits_without_writing(call))
+            .map(|_| self.tokens.begin_call(&grant.chat_id));
         // Every call, read or write, passes here: a chat a hand-off ended is
         // refused, whatever it was granted before the hand-off.
         self.refuse_superseded(&grant.chat_id, call)?;
+        // Test seam: an admitted call that can be held while a hand-off commits.
+        self.tokens.manager_status().test_hook("agent_call_admitted", &grant.chat_id);
         let admin_space = self
             .tokens
             .admin()
@@ -1569,7 +1614,17 @@ impl AgentToolsService {
             chat_has_parent: chat.parent_chat_id.is_some(),
             publish_receipt: std::cell::Cell::new(None),
             admin_committed: std::cell::Cell::new(false),
+            _in_flight: in_flight,
         })
+    }
+
+    /// Tools that block for the length of someone else's turn or a timer and
+    /// write nothing themselves (a `send_message` with `wait` has already
+    /// written when it starts waiting).
+    fn waits_without_writing(call: &AgentToolCallParams) -> bool {
+        let tool: &str = &call.tool;
+        matches!(tool, "wait_for_turn" | "await_background" | "build_wait")
+            || (tool == "send_message" && call.arguments.get("wait").and_then(Value::as_bool) == Some(true))
     }
 
     /// Refuse a chat that a terminal hand-off ended. The only call let through

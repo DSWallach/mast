@@ -910,6 +910,13 @@ impl WorkspaceHost {
         self.read(|doc| doc.superseded_by(chat_id))
     }
 
+    /// Whether this device is the chat's host: its row exists and names this
+    /// device. Unlike [`Self::is_host`], an unknown chat or an unreadable row is
+    /// not ours, so nothing is confirmed on a guess.
+    pub fn hosted_here(&self, chat_id: &str) -> bool {
+        matches!(self.read(|doc| doc.chat(chat_id)), Ok(Some(chat)) if chat.device_id == self.inner.config.device_id)
+    }
+
     /// The predecessor `chat_id` waits on, when it is the successor of a
     /// hand-off whose predecessor is not yet confirmed stopped (its turns wait;
     /// durable across restarts).

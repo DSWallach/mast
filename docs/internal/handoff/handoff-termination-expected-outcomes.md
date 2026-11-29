@@ -132,9 +132,16 @@ a real process group instead of the mock.
 
 A Mast tool call from the predecessor is running at the commit point.
 
-Expected: a call that passed the check before the commit may finish. The run it
-belongs to is cancelled, so its result is not delivered and the predecessor
-cannot chain a follow-up call. A call that reaches the check after the commit is
+Expected: a call that passed the check before the commit may finish, but the
+successor does not start until it has: admitted calls are counted per calling
+chat, from before the check until the call ends, and the stop is recorded only
+when the run is gone and that count is zero. (A call that only waits, such as
+`wait_for_turn`, `await_background`, `build_wait` and a `send_message` with
+`wait`, is not counted, or it would hold the successor for the length of someone
+else's turn; a launch that a call prepares and the RPC layer then executes, such
+as a child launch, is not covered by the count and is repaired by re-parenting
+below.) The run it belongs to is cancelled, so its result is not delivered and
+the predecessor cannot chain a follow-up call. A call that reaches the check after the commit is
 refused and writes nothing. A blocking call (`wait_for_turn`, `send_message`
 with `wait`) returns an error to the cancelled caller once its run is
 cancelled, and any `send_message` not admitted before the commit is never
@@ -143,7 +150,13 @@ delivered. A child launched by a call admitted before the commit (for example
 moves it to the successor, so the successor owns every worker.
 
 Test: `a_call_admitted_before_the_commit_finishes_and_one_after_is_refused`.
-It also asserts the late child is re-parented to the successor.
+It also asserts the late child is re-parented to the successor. The fence on an
+admitted write is
+`a_mast_write_admitted_before_the_commit_is_settled_before_the_stop_is_recorded_and_the_successor_starts`:
+a hook holds the predecessor's first call after admission, the run ends, the
+stop is still not recorded (the count is 1) and the successor has not started;
+after the call is released the successor starts, and at its first command the
+count was 0.
 
 ### 3. Queued messages for the predecessor
 
@@ -276,10 +289,15 @@ worktree write already in flight. The rules:
    read from registry rows only, so it survives a restart.
 3. After the commit a detached loop ends the predecessor's turn and checks that
    its run is gone (the interrupt reports only after the harness tore the turn
-   down; a chat not hosted here has nothing running). It retries with a growing
+   down) and that no Mast tool call it admitted is still running. Only the
+   chat's host runs this loop: its row must exist and name this device, so
+   another device, an unknown chat and an unreadable row are never asked and
+   never record a stop (a host change while it waits ends the loop). It retries with a growing
    pause (250 ms doubling to 10 s) until that holds, with no timeout. Then it
    records `handedOffStopped` on the predecessor and runs the successor's
-   drain. The successor's wakes follow the same point.
+   drain. The successor's wakes follow the same point. The notice the successor gets
+   after five failed attempts says how to unblock it: stop that chat's agent
+   process or its running tool, or restart Mast, which ends its turn.
 4. Every path that ends a chat (the tool, the dialog, a standing-role rotation,
    an automatic hand-off, recovery) is covered, because the held successor's own
    drain asks for the stop when it finds the wait in the registry. The startup
@@ -303,6 +321,28 @@ worktree write already in flight. The rules:
    the previous chat to stop, and every attempt is logged. The escalation to
    killing the process group is the harness's own (see The fence below); the
    engine has no handle on the group, so it adds no second kill.
+
+A predecessor from before this change (it has the marker but no
+`handedOffStopped`) is the same registry state as a restart during the hold, so
+`a_restart_during_the_hold_re_checks_the_predecessor_and_starts_the_successor_once`
+also proves it heals instead of deadlocking. Not done: marking every historical
+predecessor in one batch on the first boot after upgrade (each is confirmed on
+its own, which is idle-fast but is one registry save per chat), and spawning the
+rejected-first-turn retry again after a restart.
+
+Another device: `only_the_predecessors_host_may_confirm_the_stop_so_another_device_never_releases_the_successor`
+moves the chat's host while the stop is stalled and asserts nothing is recorded,
+the predecessor is untouched and the successor stays held.
+
+Ordering and hold tests (same file as above):
+`the_predecessors_turn_has_ended_before_the_successors_first_turn_starts` (a gate
+on the shutdown, no sleeps; it also queues a row for the held successor),
+`a_hand_off_whose_predecessor_cannot_be_stopped_keeps_the_successor_held_past_any_timeout`,
+`the_shutdown_of_the_predecessor_is_retried_until_it_takes_effect`,
+`a_restart_during_the_hold_re_checks_the_predecessor_and_starts_the_successor_once`,
+`a_successor_failure_before_takeover_leaves_the_original_usable` and
+`a_successor_first_turn_failure_after_takeover_stays_on_the_successor_and_the_predecessor_stays_ended`
+(a run that fails at start, `[fail-before-start]`).
 
 The fence. A harness run ends only when its child is reaped. On interrupt the
 harness sends its protocol interrupt, then SIGTERM to the child's process group

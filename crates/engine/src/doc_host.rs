@@ -3397,12 +3397,21 @@ impl DocHost {
         });
     }
 
-    /// Whether a handed-off chat's turn is gone: it is not hosted here (nothing
-    /// of it runs on this device) or its run has settled, which the interrupt
-    /// only reports after the harness tore the turn down.
+    /// Whether this device hosts the chat, strictly: its row exists and names
+    /// this device. Only the host can know the chat has stopped, so another
+    /// device, an unknown chat and a row that cannot be read are never asked.
+    fn hosts_handed_off_chat(&self, chat_id: &str) -> bool {
+        self.workspace().is_some_and(|workspace| workspace.hosted_here(chat_id))
+    }
+
+    /// Whether a handed-off chat is gone: its run has settled (the interrupt
+    /// reports only after the harness tore the turn down) and no Mast tool call
+    /// it admitted is still running, since such a call runs in the engine's
+    /// handler apart from the run and can still write.
     fn handed_off_chat_stopped(&self, chat_id: &str) -> bool {
-        !self.is_host(chat_id)
-            || self.sessions().is_some_and(|sessions| !sessions.turn_in_flight(chat_id))
+        self.sessions().is_some_and(|sessions| {
+            !sessions.turn_in_flight(chat_id) && sessions.agent_tokens().calls_in_flight(chat_id) == 0
+        })
     }
 
     /// End a handed-off chat's turn and keep trying, with a growing pause, until
@@ -3411,6 +3420,11 @@ impl DocHost {
     /// stop a tool call or write already in flight, so the successor waits for
     /// the stop however long it takes. One loop runs per chat.
     pub(crate) async fn confirm_handed_off_stopped(&self, chat_id: &str) {
+        // Only the predecessor's host confirms or records its stop: another
+        // device's sweep must not release the successor on a guess.
+        if !self.hosts_handed_off_chat(chat_id) {
+            return;
+        }
         if !lock(&self.inner.stopping).insert(chat_id.to_owned()) {
             // Another loop owns the confirmation: return once it is done.
             while lock(&self.inner.stopping).contains(chat_id) {
@@ -3425,6 +3439,11 @@ impl DocHost {
         };
         let mut failed = 0u32;
         loop {
+            // The host can change while this waits (a sync, a host move).
+            if !self.hosts_handed_off_chat(chat_id) {
+                lock(&self.inner.stopping).remove(chat_id);
+                return;
+            }
             // Test seam: an interrupt that does not take effect.
             if !self.test_hook("handoff_interrupt_stall", chat_id) {
                 self.end_handed_off_turn(chat_id).await;
@@ -3454,7 +3473,7 @@ impl DocHost {
             {
                 let id = mast_proto::derive_id(&format!("{chat_id}:{successor}"), "handoff-stop-wait");
                 let text = format!(
-                    "[Mast system message: the previous chat ({chat_id}) was handed off to this one but has not stopped yet, so this chat's first turn is waiting. Mast keeps trying to stop it and starts this chat once it has.]");
+                    "[Mast system message: the previous chat ({chat_id}) was handed off to this one but has not stopped yet, so this chat's first turn is waiting. Mast keeps trying to stop it and starts this chat once it has. To unblock it sooner, stop that chat's agent process (or its running tool), or restart Mast, which ends its turn.]");
                 if let Err(error) = handle.write_system_notice(&id, &text, now_ms()) {
                     tracing::warn!(chat = %chat_id, %error, "could not tell the successor it is waiting");
                 }

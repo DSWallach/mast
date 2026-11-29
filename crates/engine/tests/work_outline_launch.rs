@@ -8530,3 +8530,83 @@ async fn a_live_process_that_ignores_the_interrupt_keeps_the_successor_held_unti
     assert_eq!(mock_turns_with(&rig.mock, "Continue stubborn"), 1, "exactly once");
     rig.core.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_predecessors_host_may_confirm_the_stop_so_another_device_never_releases_the_successor() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let rig = rig().await;
+    let source = chat_mid_turn(&rig, "elsewhere").await;
+    let (stall, attempts) = stall_the_interrupt(&rig, &source, None);
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "elsewhere-key", SPACE, &rig.core.device_id);
+    let successor = hand_off_by_tool(&rig, lease.token(), "Continue elsewhere", "elsewhere-key").await;
+    wait_for(|| attempts.load(SeqCst) > 0, "the hand-off to reach the interrupt of the predecessor").await;
+    // The chat's host is another device now (a sync, a host move): this device must not confirm.
+    rig.client.call(methods::MUTATE, json!({ "op": "setChatHost", "chatId": source, "deviceId": "dev-elsewhere" })).await.unwrap();
+    stall.store(false, SeqCst);
+    // The confirmation notices it no longer hosts the chat and leaves it alone: the attempts stop.
+    let mut last = usize::MAX;
+    wait_for(|| {
+        let now = attempts.load(SeqCst);
+        let settled = now == last;
+        last = now;
+        settled
+    }, "the confirmation to stop attempting").await;
+    assert!(rig.core.sessions.turn_in_flight(&source), "this device did not end a chat it does not host");
+    assert_eq!(mock_turns_with(&rig.mock, "Continue elsewhere"), 0, "the successor stays held");
+    assert_eq!(rig.core.workspace.hand_off_awaiting_stop(&successor).as_deref(), Some(source.as_str()), "no stop was recorded");
+    rig.mock.release();
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mast_write_admitted_before_the_commit_is_settled_before_the_stop_is_recorded_and_the_successor_starts() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let rig = rig().await;
+    let source = chat_mid_turn(&rig, "writer").await;
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "writer-key", SPACE, &rig.core.device_id);
+    let hold = Arc::new(AtomicBool::new(true));
+    let entered = Arc::new(AtomicBool::new(false));
+    let first = Arc::new(AtomicBool::new(true));
+    let sampled = Arc::new(std::sync::Mutex::new(None::<usize>));
+    let tokens = rig.core.sessions.agent_tokens();
+    let (held, seen_entered, is_first, sample, counted, ended) =
+        (hold.clone(), entered.clone(), first.clone(), sampled.clone(), tokens.clone(), source.clone());
+    tokens.manager_status().set_test_hook(Some(Arc::new(move |event, chat| {
+        match event {
+            // The first call of the predecessor is held after it was admitted.
+            "agent_call_admitted" if chat == ended && is_first.swap(false, SeqCst) => {
+                seen_entered.store(true, SeqCst);
+                while held.load(SeqCst) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            // How many of the predecessor's calls still ran when the successor's first command executed.
+            "command_execute" if chat != ended => {
+                sample.lock().unwrap().get_or_insert(counted.calls_in_flight(&ended));
+            }
+            _ => {}
+        }
+        false
+    })));
+    let held_write = call_tool(&rig, lease.token(), "work_outline_create_child",
+        json!({ "title": "Held write", "idempotencyKey": "held-write" }));
+    let orchestrate = async {
+        wait_for(|| entered.load(SeqCst), "the write to be admitted").await;
+        let successor = hand_off_by_tool(&rig, lease.token(), "Continue writer", "writer-key").await;
+        wait_for(|| !rig.core.sessions.turn_in_flight(&source), "the predecessor's turn to end").await;
+        // The run is over but the admitted write has not finished: the stop is not recorded and
+        // the successor is held.
+        assert_eq!(rig.core.sessions.agent_tokens().calls_in_flight(&source), 1);
+        assert_eq!(rig.core.workspace.hand_off_awaiting_stop(&successor).as_deref(), Some(source.as_str()));
+        assert_eq!(mock_turns_with(&rig.mock, "Continue writer"), 0);
+        hold.store(false, SeqCst);
+        wait_for(|| mock_turns_with(&rig.mock, "Continue writer") == 1, "the successor once the write settled").await;
+        successor
+    };
+    let (write, _successor) = tokio::join!(held_write, orchestrate);
+    // The write either landed or was refused by its own checks; it had ended before the successor acted.
+    let _ = write;
+    assert_eq!(*sampled.lock().unwrap(), Some(0), "an admitted call was still running when the successor acted");
+    rig.mock.release();
+    rig.core.shutdown().await;
+}
