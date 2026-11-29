@@ -555,7 +555,6 @@ fn empty_revision_body() -> InstructionRevisionBody {
         envelope_version: 0,
         envelope_sha256: String::new(),
         hash: String::new(),
-        ladder: false,
     }
 }
 

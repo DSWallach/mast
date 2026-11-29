@@ -96,9 +96,9 @@ pub fn resolve_pin(
         Ok(envelope) => envelope,
         Err(err) => return integrity_failure(&err.to_string()),
     };
-    if envelope_sha256(&envelope.rendered) != envelope.envelope_sha256
-        || (!view.body.ladder && envelope.envelope_sha256 != view.body.envelope_sha256)
-    {
+    // `from_revision` verified the stored digest; the delivered digest also
+    // covers the host's precedence ladder.
+    if envelope_sha256(&envelope.rendered) != envelope.envelope_sha256 {
         return integrity_failure(
             "the rendered instructions do not match the revision's envelope hash",
         );
@@ -457,10 +457,10 @@ mod tests {
             .insert("rev".into(), view("rev", b.clone()));
         match resolve_pin(Some(&registry), &pin) {
             PinResolution::Ready(envelope) => {
-                assert!(b.ladder);
                 assert_eq!(envelope.envelope_sha256, envelope_sha256(&envelope.rendered));
                 assert_ne!(envelope.envelope_sha256, b.envelope_sha256);
                 assert!(envelope.rendered.contains("Be terse"));
+                assert!(envelope.rendered.ends_with(mast_proto::PRECEDENCE_LADDER_GUIDANCE));
                 assert!(
                     envelope
                         .rendered
