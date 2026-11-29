@@ -789,10 +789,10 @@ fn driver_shutdown_drains_token_usage_with_live_clones() {
     store.begin("a", "run", &request(), "Conversation");
     store.observe("a", &measurement("first", "model", "request", 10, 2));
 
-    store.join_driver_writer();
+    store.join_driver_writer(|| {});
     assert_eq!(retained.snapshot(&Default::default()).unwrap().total, 12);
     retained.observe("a", &measurement("late", "model", "request", 100, 0));
-    retained.join_driver_writer();
+    retained.join_driver_writer(|| {});
     assert_eq!(retained.snapshot(&Default::default()).unwrap().total, 12);
 }
 

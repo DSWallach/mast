@@ -82,6 +82,8 @@ pub struct PinsRestartHooks {
     pub teardown_started: Box<dyn Fn() + Send + Sync>,
     pub writer_waiting: Box<dyn Fn() + Send + Sync>,
     pub ingress_waiting: Box<dyn Fn() + Send + Sync>,
+    pub ledger_job: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    pub ledger_joining: Option<Box<dyn Fn() + Send + Sync>>,
     pub before_final_save: Box<dyn Fn() + Send + Sync>,
 }
 

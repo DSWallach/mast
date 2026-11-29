@@ -1153,6 +1153,14 @@ mod tests {
         let stopping = Mutex::new(Some(stopping));
         let writer_started = Arc::new(AtomicBool::new(false));
         let writer_finished = Arc::new(AtomicBool::new(false));
+        let (ledger_start, ledger_started) = oneshot::channel();
+        let (ledger_release, ledger_gate) = mpsc::channel();
+        let ledger_job = Mutex::new(Some((ledger_start, ledger_gate)));
+        let (ledger_join, ledger_joining) = oneshot::channel();
+        let ledger_join = Mutex::new(Some(ledger_join));
+        let ledger_finished = Arc::new(AtomicBool::new(false));
+        let ledger_joins = Arc::new(AtomicUsize::new(0));
+        let ledger_joins_at_failure = Arc::new(AtomicUsize::new(0));
         let final_saves = Arc::new(AtomicUsize::new(0));
         let teardowns = Arc::new(AtomicUsize::new(0));
         install_pins_restart_hooks(
@@ -1218,12 +1226,41 @@ mod tests {
                         let _ = waiting.send(());
                     }
                 }),
+                ledger_job: Some(Arc::new({
+                    let ledger_finished = ledger_finished.clone();
+                    move || {
+                        if let Some((started, release)) = ledger_job.lock().unwrap().take() {
+                            let _ = started.send(());
+                            release.recv_timeout(WAIT).unwrap();
+                            ledger_finished.store(true, Ordering::SeqCst);
+                        }
+                    }
+                })),
+                ledger_joining: Some(Box::new({
+                    let ledger_joins = ledger_joins.clone();
+                    move || {
+                        ledger_joins.fetch_add(1, Ordering::SeqCst);
+                        if let Some(joining) = ledger_join.lock().unwrap().take() {
+                            let _ = joining.send(());
+                        }
+                    }
+                })),
                 before_final_save: Box::new({
                     let writer_finished = writer_finished.clone();
+                    let ledger_finished = ledger_finished.clone();
+                    let ledger_joins = ledger_joins.clone();
+                    let ledger_joins_at_failure = ledger_joins_at_failure.clone();
                     let final_saves = final_saves.clone();
                     move || {
                         assert!(writer_finished.load(Ordering::SeqCst));
-                        final_saves.fetch_add(1, Ordering::SeqCst);
+                        assert!(ledger_finished.load(Ordering::SeqCst));
+                        if final_saves.fetch_add(1, Ordering::SeqCst) == 2 {
+                            assert_eq!(
+                                ledger_joins.load(Ordering::SeqCst),
+                                ledger_joins_at_failure.load(Ordering::SeqCst),
+                                "save retry must skip the ledger join",
+                            );
+                        }
                     }
                 }),
             },
@@ -1292,6 +1329,7 @@ mod tests {
         let gates = runtime.spawn({
             let owner = owner.clone();
             let writer_finished = writer_finished.clone();
+            let ledger_finished = ledger_finished.clone();
             let final_saves = final_saves.clone();
             async move {
                 tokio::time::timeout(WAIT, drain_started)
@@ -1325,6 +1363,19 @@ mod tests {
                 assert_eq!(final_saves.load(Ordering::SeqCst), 0);
                 assert!(InstanceLock::holder(&path).is_some());
                 save_release.send(()).unwrap();
+                tokio::time::timeout(WAIT, ledger_started)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                tokio::time::timeout(WAIT, ledger_joining)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(writer_finished.load(Ordering::SeqCst));
+                assert!(!ledger_finished.load(Ordering::SeqCst));
+                assert_eq!(final_saves.load(Ordering::SeqCst), 0);
+                assert!(InstanceLock::holder(&path).is_some());
+                ledger_release.send(()).unwrap();
             }
         });
         runner.act(&Action::Restart, &mut timing).unwrap();
@@ -1402,6 +1453,7 @@ mod tests {
         assert!(InstanceLock::holder(scratch.data()).is_some());
         assert_eq!(final_saves.load(Ordering::SeqCst), 2);
         assert_eq!(teardowns.load(Ordering::SeqCst), 2);
+        ledger_joins_at_failure.store(ledger_joins.load(Ordering::SeqCst), Ordering::SeqCst);
         conn.execute_batch("DROP TRIGGER fail_registry_save")
             .unwrap();
         drop(conn);
@@ -1439,6 +1491,8 @@ mod tests {
                 before_debounced_save: Box::new(|_| {}),
                 after_debounced_save: Box::new(|| {}),
                 ingress_waiting: Box::new(|| {}),
+                ledger_job: None,
+                ledger_joining: None,
                 teardown_started: Box::new(|| panic!("refusal must skip teardown")),
                 writer_waiting: Box::new(|| {}),
                 before_final_save: Box::new(|| panic!("refusal must skip final save")),
@@ -1512,6 +1566,8 @@ mod tests {
                 before_debounced_save: Box::new(|_| {}),
                 after_debounced_save: Box::new(|_| {}),
                 ingress_waiting: Box::new(|| {}),
+                ledger_job: None,
+                ledger_joining: None,
                 teardown_started: Box::new({
                     let teardowns = teardowns.clone();
                     move || {

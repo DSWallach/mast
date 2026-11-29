@@ -51,6 +51,11 @@ impl DriverRuntime {
         let core = engine.core();
         if let Some(hooks) = pins_restart_hooks(&core.workspace.store_root()) {
             (hooks.teardown_started)();
+            if let Some(job) = hooks.ledger_job.clone()
+                && let Some(usage) = core.sessions.token_usage()
+            {
+                usage.queue_driver_job(move || job());
+            }
         }
         self.block_on(async { engine.disconnect_edge() });
         self.drain(core);
@@ -73,7 +78,13 @@ impl DriverRuntime {
         // The runtime's producers are gone. Drain already accepted ledger
         // jobs even if the store and sessions retain clones of the writer.
         if let Some(usage) = core.sessions.token_usage() {
-            usage.join_driver_writer();
+            usage.join_driver_writer(|| {
+                if let Some(hooks) = pins_restart_hooks(&core.workspace.store_root())
+                    && let Some(joining) = &hooks.ledger_joining
+                {
+                    joining();
+                }
+            });
         }
     }
 

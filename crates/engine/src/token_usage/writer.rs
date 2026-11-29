@@ -38,13 +38,14 @@ impl Writer {
         self.dropped.load(Ordering::Relaxed)
     }
 
-    fn close(&self) {
+    fn close(&self, before_join: impl FnOnce()) {
         let mut worker = self
             .worker
             .write()
             .unwrap_or_else(|error| error.into_inner());
         if let Some(Worker { sender, thread }) = worker.take() {
             drop(sender);
+            before_join();
             let _ = thread.join();
         }
     }
@@ -52,7 +53,7 @@ impl Writer {
 
 impl Drop for Writer {
     fn drop(&mut self) {
-        self.close();
+        self.close(|| {});
     }
 }
 
@@ -100,9 +101,14 @@ impl TokenUsage {
     }
 
     #[cfg(feature = "ui-driver-hooks")]
-    pub(crate) fn join_driver_writer(&self) {
+    pub(crate) fn join_driver_writer(&self, before_join: impl FnOnce()) {
         if let Some(writer) = &self.2 {
-            writer.close();
+            writer.close(before_join);
         }
+    }
+
+    #[cfg(feature = "ui-driver-hooks")]
+    pub(crate) fn queue_driver_job(&self, job: impl FnOnce() + Send + 'static) {
+        self.dispatch(move |_| job());
     }
 }
