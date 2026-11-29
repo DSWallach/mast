@@ -14,7 +14,7 @@
 //! gate ([`QuotaLaunchGate`]) is what dispatches worker launches through the
 //! broker.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
@@ -28,7 +28,7 @@ use crate::agent_accounts::{lock, AgentAccounts};
 use crate::quota_admission::{SubmissionAttempt, SubmissionQuota, claim_submission};
 use crate::quota_broker::{
     BrokerConfig, Clock, Decision, LocalUsageFallback, ProbeAccount, ProbeError, ProbeReading,
-    Provider, QuotaBroker, SystemClock, UsageProbe,
+    Provider, QuotaBroker, Source, SystemClock, UsageProbe,
 };
 use crate::quota_settings::{self, QuotaSettings};
 use crate::token_usage::TokenUsage;
@@ -184,6 +184,9 @@ struct LiveProbe {
     /// The runtime of the latest caller; see [`Inner::runtime`].
     runtime: Arc<Mutex<Option<tokio::runtime::Handle>>>,
     estimator: Arc<Estimator>,
+    /// Set when the engine wires per-project accounts; without it a managed
+    /// source cannot be probed and holds.
+    managed: Arc<OnceLock<crate::managed_accounts::ManagedAccounts>>,
 }
 
 impl UsageProbe for LiveProbe {
@@ -204,6 +207,36 @@ impl UsageProbe for LiveProbe {
         };
         self.estimator.record(provider, &reading);
         Ok((reading, account))
+    }
+
+    /// A managed login is read from its own home, never refreshed, and does
+    /// not feed the Default login's estimate.
+    fn probe_source(
+        &self,
+        provider: Provider,
+        source: &Source,
+    ) -> Result<(ProbeReading, Option<ProbeAccount>), ProbeError> {
+        let Source::Managed(account_id) = source else {
+            return self.probe_bound(provider);
+        };
+        let managed = self.managed.get().ok_or_else(|| {
+            ProbeError::Unavailable("per-project accounts are not available".into())
+        })?;
+        let runtime = lock(&self.runtime)
+            .clone()
+            .ok_or_else(|| ProbeError::Unavailable("no runtime".into()))?;
+        let (windows, account) = runtime.block_on(self.accounts.quota_probe_managed(
+            managed,
+            harness(provider),
+            account_id,
+        ))?;
+        Ok((
+            ProbeReading {
+                windows,
+                credit_budget_fraction: None,
+            },
+            account,
+        ))
     }
 }
 
@@ -270,8 +303,10 @@ struct Inner {
     activity: OnceLock<Activity>,
     wake_held: OnceLock<WakeHeld>,
     last_dispatch: Mutex<Option<Instant>>,
+    /// Per-project accounts, shared with the probe.
+    managed: Arc<OnceLock<crate::managed_accounts::ManagedAccounts>>,
     #[cfg(test)]
-    test_accounts: OnceLock<[ProbeAccount; 3]>,
+    test_accounts: Mutex<Option<[ProbeAccount; 3]>>,
 }
 
 /// An engine builds one RPC surface per transport (in-app, relay, peers), so
@@ -334,6 +369,7 @@ impl QuotaService {
             accounts: accounts.clone(),
             runtime: self.0.runtime.clone(),
             estimator: estimator.clone(),
+            managed: self.0.managed.clone(),
         };
         let broker = QuotaBroker::new(
             config,
@@ -379,7 +415,7 @@ impl QuotaService {
                     let active = activity() || service.dispatched_recently();
                     // Going idle -> active makes every provider due at once.
                     broker.set_orchestration_active(active);
-                    let polled = broker.poll_due();
+                    let polled = broker.poll_due_sources();
                     service.notify_fresh_headroom(&broker, polled);
                 })
                 .await;
@@ -387,10 +423,16 @@ impl QuotaService {
         });
     }
 
-    fn notify_fresh_headroom(&self, broker: &QuotaBroker, polled: Vec<Provider>) {
+    /// Wake held work on a provider once any of its sources has a fresh,
+    /// account-bound reading with room. Wakes are provider-scoped; the woken
+    /// claim decides again against its own source.
+    fn notify_fresh_headroom(&self, broker: &QuotaBroker, polled: Vec<(Provider, Source)>) {
         if let Some(wake) = self.0.wake_held.get() {
-            for provider in polled {
-                if broker.has_bound_headroom(provider, LAUNCH_COST) {
+            let mut woken = BTreeSet::new();
+            for (provider, source) in polled {
+                if broker.has_bound_headroom(provider, &source, LAUNCH_COST)
+                    && woken.insert(provider)
+                {
                     wake(Some(provider.slug()));
                 }
             }
@@ -403,17 +445,26 @@ impl QuotaService {
         provider: Provider,
     ) -> Option<ProbeAccount> {
         #[cfg(test)]
-        if let Some(accounts) = self.0.test_accounts.get() {
+        if let Some(accounts) = *lock(&self.0.test_accounts) {
             return Some(accounts[provider as usize]);
         }
         accounts.quota_default_account(harness(provider)).await
     }
 
-    async fn poll_for_dispatch(&self, broker: &Arc<QuotaBroker>) -> Result<(), EngineError> {
+    /// Poll what is due. A claim names its source, which is registered first
+    /// so the poll (and the background loop after it) reads that login too.
+    async fn poll_for_dispatch(
+        &self,
+        broker: &Arc<QuotaBroker>,
+        source: Option<(Provider, &Source)>,
+    ) -> Result<(), EngineError> {
         *lock(&self.0.last_dispatch) = Some(Instant::now());
         broker.set_orchestration_active(true);
+        if let Some((provider, source)) = source {
+            broker.register_source(provider, source);
+        }
         let polling = broker.clone();
-        let polled = tokio::task::spawn_blocking(move || polling.poll_due())
+        let polled = tokio::task::spawn_blocking(move || polling.poll_due_sources())
             .await
             .map_err(|error| EngineError::Other(format!("quota poll: {error}")))?;
         self.notify_fresh_headroom(broker, polled);
@@ -482,7 +533,7 @@ impl QuotaService {
         let Ok(broker) = self.broker(accounts, usage, &store_root) else {
             return (LaunchQuota::Proceed, None);
         };
-        if self.poll_for_dispatch(&broker).await.is_err() {
+        if self.poll_for_dispatch(&broker, None).await.is_err() {
             return (LaunchQuota::Proceed, None);
         }
         let mut matched = Vec::new();
@@ -541,7 +592,7 @@ impl TurnGate {
         let Ok(broker) = self.service.broker(&self.accounts, usage, &self.store_root) else {
             return self.hold_unavailable(&attempt, harness_id, Some(provider));
         };
-        if self.service.poll_for_dispatch(&broker).await.is_err() {
+        if self.service.poll_for_dispatch(&broker, None).await.is_err() {
             return self.hold_unavailable(&attempt, harness_id, Some(provider));
         }
         let account = if managed {
@@ -566,6 +617,10 @@ impl TurnGate {
                     AdmissionVerdict::ReadingStale => "the quota reading is stale",
                     AdmissionVerdict::Capped => "the next request would exceed the effective cap",
                     AdmissionVerdict::Reserved => "the submission could not be reserved",
+                    AdmissionVerdict::TokenExpired => "the login's access token expired",
+                    AdmissionVerdict::KeychainUnreadable => "the login's Keychain item could not be read",
+                    AdmissionVerdict::AccountRemoved => "the chat's login was removed",
+                    AdmissionVerdict::PinCleared => "the chat's login changed",
                 };
                 Err(EngineError::QuotaHeld(format!(
                     "Provider request held for {}. {} cap: {reason}. The queued turn will stay on its assigned route.",
@@ -592,7 +647,7 @@ impl TurnGate {
         let provider = provider_of(harness_id)
             .ok_or_else(|| format!("the route {harness_id:?} has no verified quota authority"))?;
         let broker = self.service.broker(&self.accounts, usage, &self.store_root)?;
-        if self.service.poll_for_dispatch(&broker).await.is_err() {
+        if self.service.poll_for_dispatch(&broker, None).await.is_err() {
             return Err("no quota reading is available".into());
         }
         let account = if managed {

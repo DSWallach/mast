@@ -15,7 +15,7 @@
 //! Admission requires a current, authoritative reading. A local estimate is
 //! available for display after a failed probe and cannot authorize work.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::Duration;
 
@@ -101,6 +101,14 @@ pub enum ProbeError {
     NeedsSignIn,
     Incomplete,
     Unavailable(String),
+    /// The provider rejected an access token that still has a refresh token.
+    /// Only a started turn would refresh it, so this is held as its own
+    /// reason rather than as a generic outage.
+    TokenExpired,
+    /// A managed login exists but its secret could not be read.
+    KeychainUnreadable,
+    /// The managed login was removed.
+    AccountRemoved,
 }
 
 /// What the last usage probe of a provider returned, as a fixed code. The
@@ -114,6 +122,9 @@ pub enum ProbeOutcome {
     Partial,
     NeedsSignIn,
     Unavailable,
+    TokenExpired,
+    KeychainUnreadable,
+    AccountRemoved,
 }
 
 impl ProbeOutcome {
@@ -123,6 +134,9 @@ impl ProbeOutcome {
             Ok(_) => ProbeOutcome::Empty,
             Err(ProbeError::NeedsSignIn) => ProbeOutcome::NeedsSignIn,
             Err(ProbeError::Incomplete) => ProbeOutcome::Partial,
+            Err(ProbeError::TokenExpired) => ProbeOutcome::TokenExpired,
+            Err(ProbeError::KeychainUnreadable) => ProbeOutcome::KeychainUnreadable,
+            Err(ProbeError::AccountRemoved) => ProbeOutcome::AccountRemoved,
             Err(ProbeError::Unavailable(reason)) if reason.contains("429") => {
                 ProbeOutcome::RateLimited
             }
@@ -149,6 +163,31 @@ impl ProbeAccount {
             login_generation,
         }
     }
+
+    /// Whether both belong to one quota pool, whatever their token generation.
+    /// A running CLI can refresh its token, which changes the generation only.
+    pub fn same_pool(&self, other: &ProbeAccount) -> bool {
+        self.pool == other.pool
+    }
+}
+
+/// Whose provider usage a reading describes on this host: the live Default
+/// login, or one managed (per-project) login. A pool is only known after a
+/// probe, so polling is keyed by source; reservations are keyed by pool.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Source {
+    Default,
+    Managed(String),
+}
+
+impl Source {
+    /// `default` or `managed:<id>`; what holds record. Never a pool hash.
+    pub fn key(&self) -> String {
+        match self {
+            Source::Default => "default".into(),
+            Source::Managed(id) => format!("managed:{id}"),
+        }
+    }
 }
 
 /// Read-only provider usage probe. Implementations must never refresh or
@@ -163,6 +202,22 @@ pub trait UsageProbe: Send + Sync {
         provider: Provider,
     ) -> Result<(ProbeReading, Option<ProbeAccount>), ProbeError> {
         self.probe(provider).map(|reading| (reading, None))
+    }
+
+    /// Probe one source. The Default login is [`Self::probe_bound`]; a
+    /// managed login needs a probe that reads its own home, so the default
+    /// fails closed.
+    fn probe_source(
+        &self,
+        provider: Provider,
+        source: &Source,
+    ) -> Result<(ProbeReading, Option<ProbeAccount>), ProbeError> {
+        match source {
+            Source::Default => self.probe_bound(provider),
+            Source::Managed(_) => Err(ProbeError::Unavailable(
+                "managed logins cannot be probed here".into(),
+            )),
+        }
     }
 }
 
@@ -358,6 +413,33 @@ pub enum AdmissionVerdict {
     ReadingStale,
     Capped,
     Reserved,
+    /// The provider rejected the login's access token. Not a generic outage.
+    TokenExpired,
+    KeychainUnreadable,
+    AccountRemoved,
+    /// The chat's login pin changed after the run resolved it.
+    PinCleared,
+}
+
+impl AdmissionVerdict {
+    /// The recovery step a receipt names for a verdict that needs one.
+    pub fn recovery(self) -> Option<&'static str> {
+        match self {
+            AdmissionVerdict::TokenExpired => Some(
+                "Sign in to this login again in Settings; held work resumes after the next successful usage check.",
+            ),
+            AdmissionVerdict::KeychainUnreadable => {
+                Some("Allow Mast to read this login's Keychain item, or sign in to it again.")
+            }
+            AdmissionVerdict::AccountRemoved => {
+                Some("Start a new chat on another login; this chat's login was removed.")
+            }
+            AdmissionVerdict::PinCleared => {
+                Some("The chat's login changed while the message was queued; send it again.")
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Redacted facts from the same decision that updates reservations. The
@@ -391,7 +473,14 @@ struct ProviderState {
     fallback_fraction: Option<f32>,
     /// Smooth weighted round-robin credit.
     wrr: f32,
+    /// When a claim last used this source; a managed source that stays idle
+    /// for [`IDLE_SOURCE_INTERVALS`] poll intervals stops being polled.
+    last_claimed: Option<DateTime<Utc>>,
 }
+
+/// A managed source nobody has claimed for this many poll intervals is
+/// dropped. The startup drain re-claims held work, which registers it again.
+const IDLE_SOURCE_INTERVALS: i32 = 20;
 
 #[derive(Clone, Copy)]
 struct Reservation {
@@ -404,32 +493,64 @@ struct Reservation {
 #[derive(Default)]
 struct State {
     active: bool,
+    /// The Default login's reading per provider.
     providers: BTreeMap<Provider, ProviderState>,
+    /// Managed logins' readings, registered at their first claim.
+    managed: BTreeMap<(Provider, String), ProviderState>,
     /// Dispatched work that probes may not reflect yet.
     reservations: BTreeMap<u64, Reservation>,
     next_reservation: u64,
     current: Option<Provider>,
-    /// Providers with a probe in flight, indexed by `Provider as usize`.
-    polling: [bool; 3],
+    /// Sources with a probe in flight.
+    polling: BTreeSet<(Provider, Source)>,
 }
 
 impl State {
-    fn pool(&self, provider: Provider) -> Option<[u8; 32]> {
-        self.providers
-            .get(&provider)
+    fn entry(&self, provider: Provider, source: &Source) -> Option<&ProviderState> {
+        match source {
+            Source::Default => self.providers.get(&provider),
+            Source::Managed(id) => self.managed.get(&(provider, id.clone())),
+        }
+    }
+
+    fn entry_mut(&mut self, provider: Provider, source: &Source) -> &mut ProviderState {
+        match source {
+            Source::Default => self.providers.entry(provider).or_default(),
+            Source::Managed(id) => self.managed.entry((provider, id.clone())).or_default(),
+        }
+    }
+
+    fn pool_of(&self, provider: Provider, source: &Source) -> Option<[u8; 32]> {
+        self.entry(provider, source)
             .and_then(|entry| entry.account)
             .map(|account| account.pool)
     }
 
-    fn reservations_for(&self, provider: Provider) -> impl Iterator<Item = &Reservation> {
-        let pool = self.pool(provider);
+    fn reservations_in(
+        &self,
+        provider: Provider,
+        source: &Source,
+    ) -> impl Iterator<Item = &Reservation> {
+        let pool = self.pool_of(provider, source);
         self.reservations
             .values()
             .filter(move |r| r.provider == provider && r.pool == pool)
     }
 
+    fn reservations_for(&self, provider: Provider) -> impl Iterator<Item = &Reservation> {
+        self.reservations_in(provider, &Source::Default)
+    }
+
+    /// Reserved share of the source's own pool. A managed login on the same
+    /// account as Default shares the pool, so shares its reservations too.
+    fn inflight_in(&self, provider: Provider, source: &Source) -> f32 {
+        self.reservations_in(provider, source)
+            .map(|r| r.fraction)
+            .sum()
+    }
+
     fn inflight(&self, provider: Provider) -> f32 {
-        self.reservations_for(provider).map(|r| r.fraction).sum()
+        self.inflight_in(provider, &Source::Default)
     }
 
     /// Used fraction including reservations; `None` when unknown.
@@ -437,12 +558,17 @@ impl State {
         let used = self.providers.get(&provider).and_then(used_fraction)?;
         Some(used + self.inflight(provider))
     }
+
+    fn effective_in(&self, provider: Provider, source: &Source) -> Option<f32> {
+        let used = self.entry(provider, source).and_then(used_fraction)?;
+        Some(used + self.inflight_in(provider, source))
+    }
 }
 
-/// Clears a provider's in-flight mark, also when its probe panics.
+/// Clears a source's in-flight mark, also when its probe panics.
 struct Flight<'a> {
     broker: &'a QuotaBroker,
-    provider: Provider,
+    key: (Provider, Source),
 }
 
 impl Drop for Flight<'_> {
@@ -452,7 +578,7 @@ impl Drop for Flight<'_> {
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        state.polling[self.provider as usize] = false;
+        state.polling.remove(&self.key);
     }
 }
 
@@ -528,6 +654,16 @@ fn reset_passed(reading: &ProbeReading, now: DateTime<Utc>) -> bool {
         .any(|window| window.resets_at.is_some_and(|at| at <= now))
 }
 
+/// The hold reason a probe failure names, when it names one.
+fn failure_verdict(outcome: Option<ProbeOutcome>) -> Option<AdmissionVerdict> {
+    match outcome? {
+        ProbeOutcome::TokenExpired => Some(AdmissionVerdict::TokenExpired),
+        ProbeOutcome::KeychainUnreadable => Some(AdmissionVerdict::KeychainUnreadable),
+        ProbeOutcome::AccountRemoved => Some(AdmissionVerdict::AccountRemoved),
+        _ => None,
+    }
+}
+
 /// Two decimals, widened to f64 first so `0.85` does not print as
 /// `0.8500000238418579`.
 fn percent(fraction: f32) -> Value {
@@ -593,10 +729,15 @@ impl QuotaBroker {
     /// every provider due and its old reading stale, so nothing is dispatched
     /// until `poll_due` has read it again.
     pub fn set_orchestration_active(&self, active: bool) {
-        let mut state = self.lock_state();
+        let mut guard = self.lock_state();
+        let state = &mut *guard;
         if active && !state.active {
-            for provider in state.providers.values_mut() {
-                provider.last_polled = None;
+            for entry in state
+                .providers
+                .values_mut()
+                .chain(state.managed.values_mut())
+            {
+                entry.last_polled = None;
             }
         }
         state.active = active;
@@ -618,8 +759,19 @@ impl QuotaBroker {
 
     /// A cached reading expires on age or when one of its windows resets.
     fn is_stale(&self, state: &State, provider: Provider, now: DateTime<Utc>) -> bool {
+        self.is_stale_in(state, provider, &Source::Default, now)
+    }
+
+    /// Each source's reading ages on its own.
+    fn is_stale_in(
+        &self,
+        state: &State,
+        provider: Provider,
+        source: &Source,
+        now: DateTime<Utc>,
+    ) -> bool {
         let max_age = self.interval(provider) * STALE_AFTER_INTERVALS;
-        state.providers.get(&provider).is_none_or(|entry| {
+        state.entry(provider, source).is_none_or(|entry| {
             entry.last_polled.is_none_or(|at| now - at > max_age)
                 || entry
                     .reading
@@ -658,19 +810,61 @@ impl QuotaBroker {
     /// The usage new work is judged on. Fallback estimates remain visible in
     /// status, but only a fresh provider reading can authorize spend.
     fn dispatchable(&self, state: &State, provider: Provider, now: DateTime<Utc>) -> Option<f32> {
-        let entry = state.providers.get(&provider)?;
-        if entry.needs_sign_in || self.is_stale(state, provider, now) {
+        self.dispatchable_in(state, provider, &Source::Default, now)
+    }
+
+    fn dispatchable_in(
+        &self,
+        state: &State,
+        provider: Provider,
+        source: &Source,
+        now: DateTime<Utc>,
+    ) -> Option<f32> {
+        let entry = state.entry(provider, source)?;
+        if entry.needs_sign_in || self.is_stale_in(state, provider, source, now) {
             return None;
         }
         let used = authoritative_fraction(entry.reading.as_ref()?)?;
-        Some(used + state.inflight(provider))
+        Some(used + state.inflight_in(provider, source))
+    }
+
+    /// Start tracking a managed source so polling reads it. Claims call this;
+    /// a source that stops being claimed ages out of the poll set.
+    pub(crate) fn register_source(&self, provider: Provider, source: &Source) {
+        let now = self.clock.now();
+        let mut state = self.lock_state();
+        state.entry_mut(provider, source).last_claimed = Some(now);
+    }
+
+    /// Whether a source's last reading came from this verified account.
+    pub(crate) fn matches_source_account(
+        &self,
+        provider: Provider,
+        source: &Source,
+        account: ProbeAccount,
+    ) -> bool {
+        self.lock_state()
+            .entry(provider, source)
+            .and_then(|entry| entry.account)
+            == Some(account)
+    }
+
+    /// Whether the source's last probe found its login's token expired.
+    #[cfg(test)]
+    pub(crate) fn source_outcome(
+        &self,
+        provider: Provider,
+        source: &Source,
+    ) -> Option<ProbeOutcome> {
+        self.lock_state().entry(provider, source)?.outcome
     }
 
     /// Poll every provider due by interval or window reset, in parallel, and block
-    /// until those probes finish. Returns the providers polled. A no-op while
+    /// until those probes finish. Returns the Default-login providers polled;
+    /// [`Self::poll_due_sources`] also covers managed logins. A no-op while
     /// orchestration is inactive.
     ///
-    /// Each provider has at most one probe in flight: a concurrent call skips
+    /// Each source has at most one probe in flight: a concurrent call skips
     /// it and returns without waiting. The lock is not held while probing, so
     /// reads see the last data, and each result as soon as it arrives.
     ///
@@ -680,45 +874,82 @@ impl QuotaBroker {
     /// or unusable probe keeps them. The reservation TTL bounds how long
     /// unreleased work can hold headroom while probes keep failing.
     pub fn poll_due(&self) -> Vec<Provider> {
+        self.poll_due_sources()
+            .into_iter()
+            .filter(|(_, source)| *source == Source::Default)
+            .map(|(provider, _)| provider)
+            .collect()
+    }
+
+    /// [`Self::poll_due`] for every source: the Default login of each
+    /// provider and each registered managed login. Returns what it polled.
+    /// A managed source nobody has claimed for a while is dropped first.
+    pub fn poll_due_sources(&self) -> Vec<(Provider, Source)> {
         let now = self.clock.now();
-        let due: Vec<Provider> = {
+        let due: Vec<(Provider, Source)> = {
             let mut state = self.lock_state();
             if !state.active {
                 return Vec::new();
             }
-            let due: Vec<Provider> = Provider::ALL
+            let idle = self.interval(Provider::ClaudeCode) * IDLE_SOURCE_INTERVALS;
+            state
+                .managed
+                .retain(|_, entry| entry.last_claimed.is_none_or(|at| now - at <= idle));
+            let mut due: Vec<(Provider, Source)> = Provider::ALL
                 .into_iter()
-                .filter(|p| !state.polling[*p as usize])
-                .filter(|p| {
+                .map(|p| (p, Source::Default))
+                .filter(|key| !state.polling.contains(key))
+                .filter(|(p, _)| {
                     state
                         .providers
                         .get(p)
                         .is_none_or(|entry| self.next_poll_at(entry, *p, now) <= now)
                 })
                 .collect();
-            for provider in &due {
-                state.polling[*provider as usize] = true;
+            for ((provider, id), entry) in &state.managed {
+                let key = (*provider, Source::Managed(id.clone()));
+                if !state.polling.contains(&key) && self.next_poll_at(entry, *provider, now) <= now
+                {
+                    due.push(key);
+                }
+            }
+            for key in &due {
+                state.polling.insert(key.clone());
             }
             due
         };
         std::thread::scope(|scope| {
-            for provider in &due {
-                scope.spawn(move || self.poll_one(*provider, now));
+            for (provider, source) in &due {
+                scope.spawn(move || self.poll_one(*provider, source, now));
             }
         });
         due
     }
 
-    /// Probe one provider outside the lock and apply its result at once.
-    fn poll_one(&self, provider: Provider, now: DateTime<Utc>) {
+    /// Probe one source now, whether or not it is due, unless a probe of it is
+    /// already in flight. A claim that sees a login change uses this once.
+    pub(crate) fn poll_source_now(&self, provider: Provider, source: &Source) {
+        let now = self.clock.now();
+        {
+            let mut state = self.lock_state();
+            if !state.active || !state.polling.insert((provider, source.clone())) {
+                return;
+            }
+        }
+        self.poll_one(provider, source, now);
+    }
+
+    /// Probe one source outside the lock and apply its result at once.
+    fn poll_one(&self, provider: Provider, source: &Source, now: DateTime<Utc>) {
         let _flight = Flight {
             broker: self,
-            provider,
+            key: (provider, source.clone()),
         };
-        let result = self.probe.probe_bound(provider);
-        let fallback = match result {
-            Ok(_) => None,
-            Err(_) => self.fallback.local_fraction(provider),
+        let result = self.probe.probe_source(provider, source);
+        // Only the Default login has a local ledger to estimate from.
+        let fallback = match (&result, source) {
+            (Err(_), Source::Default) => self.fallback.local_fraction(provider),
+            _ => None,
         };
         let mut state = self.lock_state();
         if let Ok((reading, account)) = &result
@@ -732,8 +963,8 @@ impl QuotaBroker {
             });
         }
         let outcome = ProbeOutcome::of(&result);
-        tracing::info!(target: "quota", provider = provider.slug(), ?outcome, "usage probe");
-        let entry = state.providers.entry(provider).or_default();
+        tracing::info!(target: "quota", provider = provider.slug(), source = %source.key(), ?outcome, "usage probe");
+        let entry = state.entry_mut(provider, source);
         entry.last_polled = Some(now);
         entry.outcome = Some(outcome);
         match result {
@@ -758,18 +989,19 @@ impl QuotaBroker {
     pub fn reserve(&self, provider: Provider, fraction: f32) -> u64 {
         let now = self.clock.now();
         let mut state = self.lock_state();
-        Self::reserve_locked(&mut state, provider, fraction, now)
+        Self::reserve_locked(&mut state, provider, &Source::Default, fraction, now)
     }
 
     fn reserve_locked(
         state: &mut State,
         provider: Provider,
+        source: &Source,
         fraction: f32,
         now: DateTime<Utc>,
     ) -> u64 {
         state.next_reservation += 1;
         let id = state.next_reservation;
-        let pool = state.pool(provider);
+        let pool = state.pool_of(provider, source);
         state.reservations.insert(
             id,
             Reservation {
@@ -880,7 +1112,7 @@ impl QuotaBroker {
         let config = self.config();
         let decision = self.decide_exact(&state, config, provider, cost, now);
         let reservation = matches!(decision, Decision::Dispatch(_))
-            .then(|| Self::reserve_locked(&mut state, provider, cost, now));
+            .then(|| Self::reserve_locked(&mut state, provider, &Source::Default, cost, now));
         (decision, reservation, config)
     }
 
@@ -891,6 +1123,21 @@ impl QuotaBroker {
         &self,
         provider: Provider,
         account: Option<ProbeAccount>,
+        cost: f32,
+    ) -> AccountAdmission {
+        self.dispatch_on_source(provider, &Source::Default, account, None, cost)
+    }
+
+    /// [`Self::dispatch_on_account`] against one source's own reading.
+    /// `unverified_because` names why `account` is `None` when the caller
+    /// knows (a removed login, an unreadable Keychain, a changed pin);
+    /// otherwise the source's last probe failure, if it names one, is used.
+    pub fn dispatch_on_source(
+        &self,
+        provider: Provider,
+        source: &Source,
+        account: Option<ProbeAccount>,
+        unverified_because: Option<AdmissionVerdict>,
         cost: f32,
     ) -> AccountAdmission {
         let mut state = self.lock_state();
@@ -911,10 +1158,19 @@ impl QuotaBroker {
             cap: config.cap_for(config.policy, provider),
             reservation: None,
         };
+        let entry = state.entry(provider, source);
+        let failure = entry.and_then(|entry| failure_verdict(entry.outcome));
         let Some(account) = account else {
+            if let Some(entry) = entry {
+                receipt.polled_at = entry.last_polled;
+                receipt.probe_outcome = entry.outcome;
+            }
+            if let Some(verdict) = unverified_because.or(failure) {
+                receipt.verdict = verdict;
+            }
             return receipt;
         };
-        let Some(entry) = state.providers.get(&provider) else {
+        let Some(entry) = entry else {
             receipt.verdict = AdmissionVerdict::ReadingMissing;
             return receipt;
         };
@@ -925,11 +1181,15 @@ impl QuotaBroker {
             receipt.verdict = AdmissionVerdict::NeedsSignIn;
             return receipt;
         }
+        if let Some(verdict) = failure {
+            receipt.verdict = verdict;
+            return receipt;
+        }
         if entry.incomplete {
             receipt.verdict = AdmissionVerdict::ReadingIncomplete;
             return receipt;
         }
-        let pending = state.inflight(provider);
+        let pending = state.inflight_in(provider, source);
         receipt.pending_fraction = Some(pending);
         let Some(reading) = entry.reading.as_ref() else {
             receipt.verdict = AdmissionVerdict::ReadingMissing;
@@ -951,11 +1211,13 @@ impl QuotaBroker {
             receipt.limiting_source = Some(ordinal);
             receipt.limiting_reset_at = reset_at;
         }
-        if self.is_stale(&state, provider, now) {
+        if self.is_stale_in(&state, provider, source, now) {
             receipt.verdict = AdmissionVerdict::ReadingStale;
         } else if fits(used + pending, cost, receipt.cap) {
             receipt.verdict = AdmissionVerdict::Reserved;
-            receipt.reservation = Some(Self::reserve_locked(&mut state, provider, cost, now));
+            receipt.reservation = Some(Self::reserve_locked(
+                &mut state, provider, source, cost, now,
+            ));
         } else {
             receipt.verdict = AdmissionVerdict::Capped;
         }
@@ -987,11 +1249,25 @@ impl QuotaBroker {
         )
     }
 
-    pub(crate) fn has_bound_headroom(&self, provider: Provider, cost: f32) -> bool {
+    /// Whether a source holds a fresh, account-bound reading with room for
+    /// `cost`: the signal that held work on its provider may try again.
+    pub(crate) fn has_bound_headroom(
+        &self,
+        provider: Provider,
+        source: &Source,
+        cost: f32,
+    ) -> bool {
         let state = self.lock_state();
-        state.pool(provider).is_some()
+        state.pool_of(provider, source).is_some()
             && matches!(
-                self.decide_exact(&state, self.config(), provider, cost, self.clock.now()),
+                self.decide_exact_in(
+                    &state,
+                    self.config(),
+                    provider,
+                    source,
+                    cost,
+                    self.clock.now()
+                ),
                 Decision::Dispatch(_)
             )
     }
@@ -1015,9 +1291,13 @@ impl QuotaBroker {
             eligible,
         );
         let id = match decision {
-            Decision::Dispatch(provider) => {
-                Some(Self::reserve_locked(&mut state, provider, cost, now))
-            }
+            Decision::Dispatch(provider) => Some(Self::reserve_locked(
+                &mut state,
+                provider,
+                &Source::Default,
+                cost,
+                now,
+            )),
             _ => None,
         };
         (decision, id, config)
@@ -1057,12 +1337,24 @@ impl QuotaBroker {
         cost: f32,
         now: DateTime<Utc>,
     ) -> Decision {
+        self.decide_exact_in(state, config, provider, &Source::Default, cost, now)
+    }
+
+    fn decide_exact_in(
+        &self,
+        state: &State,
+        config: BrokerConfig,
+        provider: Provider,
+        source: &Source,
+        cost: f32,
+        now: DateTime<Utc>,
+    ) -> Decision {
         let cap = config.cap_for(config.policy, provider);
-        match self.dispatchable(state, provider, now) {
+        match self.dispatchable_in(state, provider, source, now) {
             Some(fraction) if fits(fraction, cost, cap) => Decision::Dispatch(provider),
             _ => Decision::Freeze {
                 provider,
-                fraction: state.effective(provider),
+                fraction: state.effective_in(provider, source),
             },
         }
     }
@@ -1214,7 +1506,7 @@ impl QuotaBroker {
                         .unwrap_or_default(),
                     estimated: entry.and_then(|e| e.fallback_fraction),
                     needs_sign_in: entry.is_some_and(|e| e.needs_sign_in),
-                    pending: state.polling[p as usize]
+                    pending: state.polling.contains(&(p, Source::Default))
                         && entry
                             .is_none_or(|e| e.reading.is_none() && e.fallback_fraction.is_none())
                         && !entry.is_some_and(|e| e.needs_sign_in),

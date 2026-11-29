@@ -189,13 +189,7 @@ impl Fixture {
         );
         let quota = QuotaService::shared(&store);
         *lock(&quota.0.broker) = Some((settings, broker.clone()));
-        assert!(
-            quota
-                .0
-                .test_accounts
-                .set(std::array::from_fn(fixture_account))
-                .is_ok()
-        );
+        *lock(&quota.0.test_accounts) = Some(std::array::from_fn(fixture_account));
         let client = mast_rpc::memory_client(core.rpc_service());
         for args in [
             json!({"op":"createSpace","spaceId":"quota-space","deviceId":"fixture-device","path":repo}),
@@ -243,7 +237,7 @@ impl Fixture {
 
     fn poll(&self) {
         self.broker.set_orchestration_active(true);
-        let polled = self.broker.poll_due();
+        let polled = self.broker.poll_due_sources();
         self._quota.notify_fresh_headroom(&self.broker, polled);
     }
 
