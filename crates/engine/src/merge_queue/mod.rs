@@ -47,6 +47,8 @@ use crate::review_dispatch::ReviewerChoice;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::VecDeque,
+    fs,
+    io::Write,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
 };
@@ -64,6 +66,7 @@ const MAX_NOTE_BYTES: usize = 4096;
 /// Transitions one lane may make in one [`MergeQueue::tick`].
 const MAX_STEPS_PER_TICK: usize = 8;
 const SCRATCH_DIR: &str = "merge-queue-worktrees";
+const PIN_INTENT_PREFIX: &str = "tested-pin-intent-";
 const REF_PREFIX: &str = "refs/mast/merge-queue";
 
 #[derive(Debug, thiserror::Error)]
@@ -418,6 +421,7 @@ impl MergeQueue {
         let root =
             std::fs::canonicalize(root).map_err(|e| MergeQueueError::Store(e.to_string()))?;
         let store = store::Store::open(&root)?;
+        recover_pin_intents(&root, &store)?;
         Ok(Self {
             inner: Arc::new(Inner {
                 root,
@@ -701,21 +705,27 @@ impl MergeQueue {
             updated_at: now,
         };
         if let Some(completion) = completion {
-            completion.commit(|| {
-                self.inner.store.insert(&mut request, Some(completion.operation_id))
-            })?;
-            // Start the pin only after the authorized write. A refusal cannot
-            // leave a ref behind, and the queue lock still excludes a step.
-            if request.state == LandState::Queued
-                && let Err(error) = pin_tested_commit(&repo, &request)
-            {
-                self.finish(
-                    &mut changes,
-                    &mut request,
-                    LandState::Failed,
-                    format!("could not pin the tested commit: {error}"),
-                    TerminalOutcome::Infra(InfraKind::Git),
-                )?;
+            let accept = |request: &mut LandRequest| {
+                completion.commit(|| self.inner.store.insert(request, Some(completion.operation_id)))
+            };
+            if request.state == LandState::Queued {
+                // The intent survives an exit before the request does. Keep
+                // Git outside the registry lock and publish the accepted row
+                // and binding only once the tested commit has a ref.
+                let (intent, file) = record_pin_intent(&self.inner.root, &request)?;
+                let accepted = git::pin_before_acceptance(
+                    &repo,
+                    &pin(&request.id, "tested"),
+                    &request.tested_sha,
+                    &file,
+                )
+                .and_then(|()| accept(&mut request));
+                if let Err(error) = settle_pin_intent(&self.inner.store, &request.id, &intent) {
+                    tracing::warn!(request = %request.id, %error, "merge queue: will recover tested pin intent on reopen");
+                }
+                accepted?;
+            } else {
+                accept(&mut request)?;
             }
         } else {
             if request.state == LandState::Queued {
@@ -1387,8 +1397,11 @@ impl MergeQueue {
         }
         if job.state != JobState::Succeeded {
             let mut reason = format!("build job {job_id} ended {}", job.state.as_str());
+            let ambiguous = job.exit_code.is_some_and(|code| {
+                matches!(code, 126 | 127) && !self.inner.builds.confirmed_local_exit(&job, code)
+            });
             if let Some(code) = job.exit_code {
-                if matches!(code, 126 | 127) {
+                if ambiguous {
                     reason.push_str(&format!(" (exit {code}, ambiguous shell launch status)"));
                 } else {
                     reason.push_str(&format!(" (exit {code})"));
@@ -1403,7 +1416,8 @@ impl MergeQueue {
             // one the engine stopped, a timeout, a lost host or a cancel
             // say nothing about whether the change passed its tests.
             let build_failed = job.state == JobState::Failed
-                && job.exit_code.is_some_and(|code| !matches!(code, 126 | 127))
+                && job.exit_code.is_some()
+                && !ambiguous
                 && job.stop_reason.is_none();
             let outcome = if build_failed {
                 TerminalOutcome::GateFailed
@@ -1540,6 +1554,71 @@ impl MergeQueue {
             }
         }
     }
+}
+
+/// Publish the recovery intent before writing any Git ref. One engine owns
+/// this queue directory, and its change lock serializes automatic submits.
+fn record_pin_intent(
+    root: &Path,
+    request: &LandRequest,
+) -> Result<(PathBuf, fs::File), MergeQueueError> {
+    let write = || -> std::io::Result<_> {
+        let path = root.join(format!("{PIN_INTENT_PREFIX}{}", request.id));
+        let mut file = tempfile::NamedTempFile::new_in(root)?;
+        file.as_file().lock()?;
+        file.write_all(request.repo.as_bytes())?;
+        file.as_file().sync_all()?;
+        let file = file.persist_noclobber(&path).map_err(|error| error.error)?;
+        fs::File::open(root)?.sync_all()?;
+        Ok((path, file))
+    };
+    write().map_err(|error| MergeQueueError::Store(format!("tested pin intent: {error}")))
+}
+
+fn settle_pin_intent(store: &store::Store, id: &str, path: &Path) -> Result<(), MergeQueueError> {
+    let io_error = |error| MergeQueueError::Store(format!("tested pin intent: {error}"));
+    if store.get(id)?.is_none() {
+        let repo = fs::read_to_string(path).map_err(io_error)?;
+        // This ref belongs to the unaccepted request's private namespace.
+        // Deleting the name is idempotent, including when pinning never ran.
+        git::run(
+            Path::new(&repo),
+            &["update-ref", "--no-deref", "-d", &pin(id, "tested")],
+        )?;
+    }
+    fs::remove_file(path).map_err(io_error)
+}
+
+fn recover_pin_intents(root: &Path, store: &store::Store) -> Result<(), MergeQueueError> {
+    let settle = |id: &str, path: &Path| {
+        let _locked_file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .and_then(|file| {
+                file.lock()?;
+                Ok(file)
+            })
+            .map_err(|error| MergeQueueError::Store(format!("tested pin intent: {error}")))?;
+        settle_pin_intent(store, id, path)
+    };
+    let entries = fs::read_dir(root).map_err(|error| MergeQueueError::Store(error.to_string()))?;
+    for entry in entries {
+        let entry = entry.map_err(|error| MergeQueueError::Store(error.to_string()))?;
+        let name = entry.file_name();
+        let Some(id) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(PIN_INTENT_PREFIX))
+        else {
+            continue;
+        };
+        if uuid::Uuid::parse_str(id).is_ok()
+            && let Err(error) = settle(id, &entry.path())
+        {
+            tracing::warn!(request = id, %error, "merge queue: could not recover tested pin intent");
+        }
+    }
+    Ok(())
 }
 
 /// Keep the tested commit alive even if its branch is deleted.

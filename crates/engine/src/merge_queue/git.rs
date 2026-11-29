@@ -7,8 +7,9 @@
 
 use super::MergeQueueError;
 use std::{
+    fs::File,
     path::{Path, PathBuf},
-    process::Output,
+    process::{Output, Stdio},
 };
 
 const AUTHOR_NAME: &str = "Mast MergeQueue";
@@ -20,9 +21,14 @@ fn git_error(args: &[&str], detail: impl std::fmt::Display) -> MergeQueueError {
 
 /// Run git in `dir` and return its output whatever the exit status.
 pub(super) fn output(dir: &Path, args: &[&str]) -> Result<Output, MergeQueueError> {
+    output_with_stdin(dir, args, Stdio::null())
+}
+
+fn output_with_stdin(dir: &Path, args: &[&str], stdin: Stdio) -> Result<Output, MergeQueueError> {
     let mut command = mast_harness::git_command();
     command
         .current_dir(dir)
+        .stdin(stdin)
         .args([
             "-c",
             "core.hooksPath=/dev/null",
@@ -73,6 +79,23 @@ pub(super) fn run(dir: &Path, args: &[&str]) -> Result<String, MergeQueueError> 
         return Err(failure(args, &out));
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+/// Keep the intent locked if the engine exits while Git is still writing the
+/// ref. This argv form of update-ref does not read its inherited stdin.
+pub(super) fn pin_before_acceptance(
+    dir: &Path,
+    reference: &str,
+    sha: &str,
+    intent: &File,
+) -> Result<(), MergeQueueError> {
+    let args = ["update-ref", reference, sha];
+    let locked_file = intent.try_clone().map_err(|e| git_error(&args, e))?;
+    let out = output_with_stdin(dir, &args, Stdio::from(locked_file))?;
+    if !out.status.success() {
+        return Err(failure(&args, &out));
+    }
+    Ok(())
 }
 
 fn nul_list(bytes: &[u8]) -> Vec<String> {

@@ -4,8 +4,8 @@
 #![allow(clippy::disallowed_methods)] // test repositories are built with plain `git`
 
 use mast_engine::build_jobs::{
-    BuildJobs, BuildJobsConfig, DiskProbe, Executor, ExitRecord, HostProfile, Job, ListFilter,
-    NewJob, Probe, StartCtx, StartError, Started, StopError,
+    BuildJobs, BuildJobsConfig, DiskProbe, Executor, ExitRecord, HostKind, HostProfile, Job,
+    JobState, ListFilter, NewJob, Probe, StartCtx, StartError, Started, StopError,
 };
 use mast_engine::merge_queue::completion::{LandPlan, LandPlanResolver, land_for_completion};
 use mast_engine::merge_queue::terminal::{
@@ -54,6 +54,7 @@ impl Executor for Builder {
         self.trees.lock().unwrap().push((cwd, changelog));
         Ok(Started {
             pid: Some(1),
+            pgid: matches!(ctx.host.kind, HostKind::Local { .. }).then_some(1),
             ..Started::default()
         })
     }
@@ -121,12 +122,14 @@ struct Fixture {
 }
 
 fn open(root: &Path, builder: &Arc<Builder>) -> (BuildJobs, MergeQueue) {
-    let config = BuildJobsConfig::new(
-        root.join("builds"),
-        vec![HostProfile::local(root.to_path_buf())],
-    );
+    open_with_host(root, builder, HostProfile::local(root.to_path_buf()))
+}
+
+fn open_with_host(root: &Path, builder: &Arc<Builder>, host: HostProfile) -> (BuildJobs, MergeQueue) {
+    let host_id = host.id.clone();
+    let config = BuildJobsConfig::new(root.join("builds"), vec![host]);
     let builds = BuildJobs::builder(config)
-        .executor("local", builder.clone())
+        .executor(&host_id, builder.clone())
         .disk(builder.clone())
         .open()
         .unwrap();
@@ -136,6 +139,10 @@ fn open(root: &Path, builder: &Arc<Builder>) -> (BuildJobs, MergeQueue) {
 
 impl Fixture {
     fn new(files: &[(&str, &str)]) -> Self {
+        Self::on_host(files, |root| HostProfile::local(root.to_path_buf()))
+    }
+
+    fn on_host(files: &[(&str, &str)], host: impl FnOnce(&Path) -> HostProfile) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let repo = temp.path().join("repo");
         let root = temp.path().join("engine");
@@ -146,7 +153,7 @@ impl Fixture {
         all.extend_from_slice(files);
         let base = commit(&repo, &all, "base");
         let builder = Arc::new(Builder::default());
-        let (builds, queue) = open(&root, &builder);
+        let (builds, queue) = open_with_host(&root, &builder, host(&root));
         Self {
             _temp: temp,
             repo,
@@ -1720,6 +1727,65 @@ async fn a_completion_without_a_plan_submits_nothing() {
     assert!(f.queue.list().unwrap().is_empty());
 }
 
+#[tokio::test]
+async fn a_completion_cannot_be_accepted_when_the_tested_pin_fails() {
+    let f = Fixture::new(&[]);
+    let sha = f.branch("worker", &[("worker.txt", "worker\n")]);
+    let (workspace, event) = completion_event(&f, "worker", &sha);
+    let resolver = FakeResolver {
+        repo: f.repo.clone(),
+        base: f.base.clone(),
+        with_plan: true,
+    };
+    // A ref at the namespace root prevents Git from publishing any tested pin below it.
+    git(&f.repo, &["update-ref", "refs/mast/merge-queue", &f.base]);
+    let error = land_for_completion(&workspace, &f.queue, &resolver, &event).unwrap_err();
+    assert!(error.contains("update-ref"), "{error}");
+    assert!(f.queue.list().unwrap().is_empty());
+    assert_eq!(completion_bindings(&f), 0);
+}
+
+#[tokio::test]
+async fn restart_recovers_tested_pins_on_both_sides_of_automatic_acceptance() {
+    let f = Fixture::new(&[]);
+    let accepted_sha = f.branch("accepted", &[("accepted.txt", "accepted\n")]);
+    let abandoned_sha = f.branch("abandoned", &[("abandoned.txt", "abandoned\n")]);
+    let resolver = FakeResolver {
+        repo: f.repo.clone(),
+        base: f.base.clone(),
+        with_plan: true,
+    };
+    let (workspace, event) = completion_event(&f, "worker", &accepted_sha);
+    let accepted = land_for_completion(&workspace, &f.queue, &resolver, &event)
+        .unwrap()
+        .unwrap();
+    assert_eq!(accepted.state, LandState::Queued);
+
+    // Recreate the disk states immediately before and after the accepted
+    // row and replay binding commit, with intent retirement interrupted.
+    let queue_dir = f.root.join("queue");
+    let abandoned_id = "ba6cb42a-ae05-4e29-a85d-5d70429655d1";
+    let abandoned_ref = format!("refs/mast/merge-queue/{abandoned_id}/tested");
+    let accepted_ref = format!("refs/mast/merge-queue/{}/tested", accepted.id);
+    let intent = |id: &str| queue_dir.join(format!("tested-pin-intent-{id}"));
+    std::fs::write(intent(&accepted.id), accepted.repo.as_bytes()).unwrap();
+    std::fs::write(intent(abandoned_id), accepted.repo.as_bytes()).unwrap();
+    git(&f.repo, &["update-ref", &abandoned_ref, &abandoned_sha]);
+    git(&f.repo, &["branch", "-D", "accepted", "abandoned"]);
+    drop(f.queue);
+
+    let queue = MergeQueue::open(&queue_dir, f.builds).unwrap();
+    assert_eq!(queue.list().unwrap(), [accepted.clone()]);
+    assert_eq!(git(&f.repo, &["rev-parse", &accepted_ref]), accepted_sha);
+    let reachable = git(&f.repo, &["rev-list", "--all"]);
+    assert!(reachable.lines().any(|sha| sha == accepted_sha));
+    assert!(!reachable.lines().any(|sha| sha == abandoned_sha));
+    assert!(!intent(&accepted.id).exists() && !intent(abandoned_id).exists());
+    let must_not_resolve = ChangingResolver(resolver, || panic!("bound replay ran the resolver"));
+    let replay = land_for_completion(&workspace, &queue, &must_not_resolve, &event).unwrap();
+    assert_eq!(replay, Some(accepted));
+}
+
 #[test]
 fn a_build_that_could_not_start_or_was_aborted_by_the_host_is_not_the_changes_fault() {
     let f = Fixture::new(&[]);
@@ -1764,29 +1830,65 @@ fn a_build_that_could_not_start_or_was_aborted_by_the_host_is_not_the_changes_fa
 }
 
 #[test]
-fn shell_launch_refusals_do_not_count_against_the_model() {
-    let f = Fixture::new(&[]);
-    let sink = f.sink();
-    git(&f.repo, &["update-ref", LEAD_REF, &f.base]);
-    let sha = f.branch("worker", &[("worker.txt", "worker\n")]);
-    for code in [126, 127] {
-        *f.builder.exit.lock().unwrap() = Some(code);
-        let request = f.queue.submit(f.request("item-1", &sha, None)).unwrap();
-        f.drive();
-        assert_eq!(f.state(&request).state, LandState::Failed);
-    }
-    let results = sink.all();
-    assert_eq!(results.len(), 2);
-    for (result, code) in results.iter().zip([126, 127]) {
-        assert_eq!(result.outcome, TerminalOutcome::Infra(InfraKind::BuildHost));
-        assert!(!result.scoreable());
-        assert!(
-            result
-                .reason
-                .as_deref()
-                .unwrap()
-                .contains(&format!("exit {code}"))
-        );
+fn legacy_remote_shell_exits_are_ambiguous_and_local_child_exits_count() {
+    for remote in [false, true] {
+        let f = Fixture::on_host(&[], |root| {
+            if remote {
+                HostProfile::desktop("test-desktop")
+            } else {
+                HostProfile::local(root.to_path_buf())
+            }
+        });
+        let sink = f.sink();
+        git(&f.repo, &["update-ref", LEAD_REF, &f.base]);
+        let sha = f.branch("worker", &[("worker.txt", "worker\n")]);
+        for code in [126, 127] {
+            let request = f.queue.submit(f.request("item-1", &sha, None)).unwrap();
+            f.queue.tick();
+            *f.builder.exit.lock().unwrap() = Some(code);
+            f.builds.tick();
+            f.builds.tick();
+            let building = f.state(&request);
+            let job = f
+                .builds
+                .get(building.build_job_id.as_deref().unwrap())
+                .unwrap();
+            assert_eq!(job.exit_code, Some(code));
+            assert_eq!(job.state, JobState::Failed);
+            if !remote && code == 127 {
+                // The local child exited after the engine stopped before
+                // recording the supervisor's process group.
+                let db = rusqlite::Connection::open(f.root.join("builds/build-jobs.sqlite3"))
+                    .unwrap();
+                db.execute("UPDATE jobs SET pgid=NULL WHERE id=?1", [&job.id])
+                    .unwrap();
+                let exit = ExitRecord {
+                    version: 1,
+                    exit_code: Some(code),
+                    ..ExitRecord::default()
+                };
+                let path = f.builds.config().jobs_dir().join(format!("{}.exit", job.id));
+                std::fs::write(path, serde_json::to_vec(&exit).unwrap()).unwrap();
+            }
+
+            // Read the stored result after reopening, with no remote marker transport.
+            let queue = MergeQueue::open(&f.root.join("queue"), f.builds.clone()).unwrap();
+            queue.set_terminal_sink(sink.clone());
+            queue.tick();
+            assert_eq!(queue.get(&request.id).unwrap().state, LandState::Failed);
+            let result = sink.all().pop().unwrap();
+            let reason = result.reason.as_deref().unwrap();
+            let expected = if remote {
+                TerminalOutcome::Infra(InfraKind::BuildHost)
+            } else {
+                TerminalOutcome::GateFailed
+            };
+            assert_eq!(result.outcome, expected);
+            assert_eq!(result.scoreable(), !remote);
+            assert!(reason.contains(&format!("exit {code}")));
+            assert_eq!(reason.contains("ambiguous"), remote);
+        }
+        assert_eq!(sink.all().len(), 2);
     }
 }
 

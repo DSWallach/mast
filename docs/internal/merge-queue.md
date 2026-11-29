@@ -159,9 +159,11 @@ pub enum TerminalOutcome {
   `ReviewRejected` → `SubstantiveReviewReject`, the excluded kinds →
   `Attribution::Excluded`. No second outcome taxonomy lives here.
 - **`GateFailed` vs `Infra`.** A failed build job is `GateFailed` only when it
-  ran and exited with a code the engine did not ask for. Shell launch failure
-  codes 126 and 127 (including missing Cargo), a job that never started, a job
-  stopped by the engine, a timeout, a lost host and a cancelled job are
+  ran and exited with a code the engine did not ask for. A confirmed local
+  child exit can count at any nonzero code. Legacy remote codes 126 and 127
+  are ambiguous, and the remote wrapper reports setup failures such as
+  missing Cargo as infrastructure. A job that never started, a job stopped
+  by the engine, a timeout, a lost host and a cancelled job are also
   `Infra(BuildHost)`.
 - **Routing.** The submitter supplies `NewLandRequest::routing` (additive,
   stored on the request with `serde(default)`). `ReviewerProvenance` is built
@@ -185,9 +187,12 @@ supply a plan with repository, target ref, build command, owner, routing and
 reviewer. Before automatic insertion or binding, the owning engine rechecks
 local authority, the live worker assignment and generation, and the current
 Manager. The lock order is queue changes → registry → SQLite. Resolution,
-Git and callback delivery are outside the registry lock. The automatic
-submission pins the tested commit after the authorized insert while the queue
-lock still excludes a step. A refusal leaves no pin.
+Git and callback delivery are outside the registry lock. Automatic acceptance
+first records a durable tested-pin intent and pins the commit. Only then can
+the authorized SQLite write publish the request and replay binding. Refusal
+removes the unaccepted pin. On reopen the queue waits for any surviving Git
+writer and settles a remaining intent against the request row. An accepted
+request keeps its pin even if the worker branch is removed.
 
 V1 did not record dispatch operation bindings. For an unbound legacy
 completion, the policy is to use the oldest attempt for the canonical
