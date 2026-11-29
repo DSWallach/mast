@@ -615,6 +615,8 @@ impl Server {
     /// Spawn `opencode serve` on a free loopback port with a per-run Basic
     /// password, and wait for a generation-bearing health answer (which
     /// also resolves [`Protocol`]).
+    // Production spawns through `spawn_scrubbed`; only the unix spawn tests call this.
+    #[cfg(all(test, unix))]
     async fn spawn(
         exe: &std::path::Path,
         cwd: Option<&str>,
@@ -625,7 +627,7 @@ impl Server {
         Self::spawn_scrubbed(exe, cwd, startup, scheduled, tools, false).await
     }
 
-    /// [`Self::spawn`]; `scrub_env` rebuilds the child's environment from the
+    /// `Self::spawn`; `scrub_env` rebuilds the child's environment from the
     /// worker allowlist (see `account_home::scrub_worker_env`).
     async fn spawn_scrubbed(
         exe: &std::path::Path,
