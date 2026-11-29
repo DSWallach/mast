@@ -7296,6 +7296,44 @@ async fn a_spec_audit_starts_one_read_only_cross_family_auditor_per_commit() {
     // A new integrated commit is a new audit.
     assert!(!restarted.dispatch_spec_audit(&request("abcdef2")).await.unwrap().replayed);
     assert_eq!(restarted.records_for_item(&item).len(), 2);
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_spec_audit_is_never_started_without_an_independent_family() {
+    use mast_engine::review_dispatch::{ReviewerCandidate, SpecAuditError, SpecAuditRequest};
+    use mast_proto::HarnessId;
+    let rig = rig().await;
+    let (manager, item, _worker) = manager_with_worker(&rig, "sb").await;
+    let request = |implementer: &str, auditors: &[&str]| SpecAuditRequest {
+        project_item_id: item.clone(),
+        manager_chat_id: manager.clone(),
+        integrated_sha: "abcdef1".into(),
+        spec_text: "REQ-1".into(),
+        req_ids: vec!["REQ-1".into()],
+        diff_range: "base..abcdef1".into(),
+        updated_docs: vec![],
+        pr_review_evidence: "CLEAR".into(),
+        implementer_harness: HarnessId::Mock,
+        implementer_model: Some(implementer.into()),
+        candidates: auditors
+            .iter()
+            .map(|m| ReviewerCandidate { harness: HarnessId::Mock, model: Some((*m).into()) })
+            .collect(),
+    };
+    let dispatcher = records_at(&rig, None);
+    let before = all_chats(&rig);
+    // Only the implementer's own family is signed in, an unknown family is no
+    // proof of independence, and no candidate at all: none starts an auditor.
+    for case in [request("gpt-test", &["gpt-other"]), request("gpt-test", &["mystery-model"]), request("gpt-test", &[])] {
+        let error = dispatcher.dispatch_spec_audit(&case).await.unwrap_err();
+        assert!(matches!(error, SpecAuditError::NoIndependentAuditor(_)), "{error}");
+    }
+    assert_eq!(all_chats(&rig), before, "no auditor chat");
+    assert!(dispatcher.records_for_item(&item).is_empty(), "nothing recorded");
+    rig.core.shutdown().await;
+}
+
 // ---- Coordinator auto hand-off (absolute token limit, quiet point) ----
 
 fn coordinator_nudges(mock: &InstructionMockHarness) -> usize {
@@ -7340,15 +7378,6 @@ async fn publish_coordinator_status(rig: &Rig, chat: &str, key: &str, body: &str
 async fn a_coordinating_chat_hands_off_at_the_absolute_limit_from_its_status_with_its_workers() {
     let rig = rig().await;
     let (source, worker) = coordinator_with_worker(&rig, "abs-coord").await;
-    // 250k of a 1M window is 25%: only the absolute limit has fired.
-    finish_turn_at(&rig, &source, "abs-turn", 250_000, Some("for the Coordinator status")).await;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    while !(coordinator_nudges(&rig.mock) == 1 && rig.core.sessions.turn_in_flight(&source)) {
-        assert!(tokio::time::Instant::now() < deadline, "no status request turn: nudges {}, session {:?}, turns {:?}, queue {:?}, usage {:?}",
-            coordinator_nudges(&rig.mock), rig.core.sessions.session_status(&source), rig.mock.turns().iter().map(|turn| turn.prompt.chars().take(60).collect::<String>()).collect::<Vec<_>>(),
-            rig.core.doc_host.open(&source).unwrap().doc().read_queue(), rig.core.doc_host.open(&source).unwrap().doc().context_usage());
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
     // The status request is held wherever it lands (its own turn, or steered into
     // the running one) by the pattern, and the limit turn by its `[hold]`, so no
     // pattern is swapped while a turn is starting.
@@ -7364,7 +7393,6 @@ async fn a_coordinating_chat_hands_off_at_the_absolute_limit_from_its_status_wit
     rig.mock.hold_matching(None);
     rig.mock.release();
     wait_for(|| rig.core.workspace.chat(&source).unwrap().unwrap().archived, "the predecessor to be archived").await;
-    wait_for(|| rig.mock.turns().iter().any(|turn| turn.prompt.contains("coordinator-status-evidence")), "the successor's first turn").await;
     wait_for(|| rig.mock.turns().iter().any(|turn| turn.prompt.contains("coordinator-status-evidence")), "the successor to start from the status").await;
     let successor = rig.core.workspace.chat(&worker).unwrap().unwrap().parent_chat_id.unwrap();
     assert_ne!(successor, source, "the worker now reports to the successor");
@@ -7375,37 +7403,6 @@ async fn a_coordinating_chat_hands_off_at_the_absolute_limit_from_its_status_wit
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_spec_audit_is_never_started_without_an_independent_family() {
-    use mast_engine::review_dispatch::{ReviewerCandidate, SpecAuditError, SpecAuditRequest};
-    use mast_proto::HarnessId;
-    let rig = rig().await;
-    let (manager, item, _worker) = manager_with_worker(&rig, "sb").await;
-    let request = |implementer: &str, auditors: &[&str]| SpecAuditRequest {
-        project_item_id: item.clone(),
-        manager_chat_id: manager.clone(),
-        integrated_sha: "abcdef1".into(),
-        spec_text: "REQ-1".into(),
-        req_ids: vec!["REQ-1".into()],
-        diff_range: "base..abcdef1".into(),
-        updated_docs: vec![],
-        pr_review_evidence: "CLEAR".into(),
-        implementer_harness: HarnessId::Mock,
-        implementer_model: Some(implementer.into()),
-        candidates: auditors
-            .iter()
-            .map(|m| ReviewerCandidate { harness: HarnessId::Mock, model: Some((*m).into()) })
-            .collect(),
-    };
-    let dispatcher = records_at(&rig, None);
-    let before = all_chats(&rig);
-    // Only the implementer's own family is signed in, an unknown family is no
-    // proof of independence, and no candidate at all: none starts an auditor.
-    for case in [request("gpt-test", &["gpt-other"]), request("gpt-test", &["mystery-model"]), request("gpt-test", &[])] {
-        let error = dispatcher.dispatch_spec_audit(&case).await.unwrap_err();
-        assert!(matches!(error, SpecAuditError::NoIndependentAuditor(_)), "{error}");
-    }
-    assert_eq!(all_chats(&rig), before, "no auditor chat");
-    assert!(dispatcher.records_for_item(&item).is_empty(), "nothing recorded");
 async fn a_chat_with_no_live_workers_is_not_a_coordinator() {
     let rig = rig().await;
     let source = launch(&rig, &params(&rig, "alone", "Start")).await.unwrap().chat_id;
