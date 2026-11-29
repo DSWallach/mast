@@ -2657,6 +2657,11 @@ impl Shell {
                                 this.schedule_save(cx);
                                 cx.notify();
                             }
+                            AppearanceSettingsEvent::ScheduledTasksInOverviewChanged(value) => {
+                                this.settings.show_scheduled_tasks_in_overview = value;
+                                this.schedule_save(cx);
+                                cx.notify();
+                            }
                             AppearanceSettingsEvent::TeamTabVisibilityChanged(value) => {
                                 this.settings.team_tab_visibility = value;
                                 if value == crate::settings::TeamTabVisibility::Hide

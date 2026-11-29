@@ -4314,6 +4314,68 @@ async fn a_dependent_is_offered_once_after_its_prerequisites_pull_request_merges
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_landing_during_queue_evaluation_wakes_and_offers_the_dependent_once() {
+    use mast_engine::work_queue::WorkQueueDispatcher;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let rig = rig().await;
+    mark_project(&rig).await;
+    launch(&rig, &manager_params(&rig, "mq-manager", "Plan")).await.unwrap();
+    // The implementation is not queued and has no pull request. The review
+    // needs it landed, and only the merge queue can say so.
+    let implementation = create_child(&rig, "mq-impl", "Implementation").await;
+    let review = create_child(&rig, "mq-review", "Review").await;
+    queue_item(&rig, "mq-q", &review).await;
+    let client = &rig.client;
+    let mutate = |body: serde_json::Value| async move { client.call(methods::WORK_OUTLINE_MUTATE, body).await.unwrap() };
+    mutate(json!({ "op": "setQueuePosition", "workItemId": implementation,
+        "change": { "type": "setCompletion", "completion": "landed" }, "operationId": "mq-landed" })).await;
+    mutate(json!({ "op": "setQueuePosition", "workItemId": review,
+        "change": { "type": "setPrerequisites", "workItemIds": [implementation] }, "operationId": "mq-requires" })).await;
+    let snapshot_now = || {
+        mast_doc::materialize_work_outline(SPACE, &rig.core.workspace.work_outline_inputs(SPACE))
+    };
+    let store = rig.root.join("merge-queue-offers-test.json");
+    let (landings, revision) = tokio::sync::watch::channel(0);
+    let landed = AtomicBool::new(false);
+    let dispatcher = WorkQueueDispatcher::new(
+        rig.core.workspace.clone(),
+        service(&rig),
+        rig.core.orchestrator_wakes.clone(),
+        None,
+    )
+    .with_dispatch_records(records_at(&rig, Some(store.clone())))
+    .with_held_recheck(Duration::from_secs(3600))
+    .with_landed_source(revision, move |id, _project| {
+        if id != implementation {
+            return false;
+        }
+        // The first lookup sees the old state and commits a landing before the
+        // pass can decide whether the Space is held. The pending wake must
+        // reevaluate the Space even though the registry marker is unchanged.
+        let previously_landed = landed.swap(true, Ordering::SeqCst);
+        if !previously_landed {
+            landings.send_replace(1);
+        }
+        previously_landed
+    });
+
+    let cancel = tokio_util::sync::CancellationToken::new();
+    dispatcher.spawn_watcher(cancel.clone());
+    wait_for(
+        || dispatcher.offers_made() == 1,
+        "the landing wake to offer the dependent",
+    )
+    .await;
+    let snapshot = snapshot_now();
+    dispatcher.evaluate(&snapshot).await;
+    assert_eq!(dispatcher.offers_made(), 1);
+    let remembered = std::fs::read_to_string(&store).unwrap();
+    assert!(remembered.contains(&review), "{remembered}");
+    cancel.cancel();
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_dependent_keeps_its_offer_when_a_reported_prerequisite_goes_cold() {
     use mast_engine::work_queue::WorkQueueDispatcher;
     use mast_proto::work_status::PullRequestFacts;
@@ -5733,6 +5795,116 @@ async fn a_report_without_a_manager_or_with_a_bad_commit_starts_nothing() {
     let dispatcher = ReviewDispatcher::new(rig.core.workspace.clone(), service(&rig), None);
     assert_eq!(dispatcher.dispatch(&worker, &completion("abcdef1")).await.unwrap(), None);
     assert!(dispatcher.dispatch(&worker, &completion("nothex!")).await.is_err());
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_completion_hook_sees_each_dispatch_of_a_manager_project() {
+    use mast_engine::review_dispatch::{CompletionEvent, ReviewDispatcher};
+    use mast_proto::DispatchState;
+    use std::sync::Mutex;
+    let rig = rig().await;
+    let (manager, item, worker) = manager_with_worker(&rig, "ch").await;
+    let dispatcher = ReviewDispatcher::new(rig.core.workspace.clone(), service(&rig), None);
+    let events: Arc<Mutex<Vec<CompletionEvent>>> = Arc::default();
+    let seen = events.clone();
+    dispatcher.set_completion_hook(Arc::new(move |event| seen.lock().unwrap().push(event.clone())));
+
+    dispatcher.dispatch(&worker, &completion("ABCDEF1")).await.unwrap().unwrap();
+    let DispatchState::Started { chat_id: reviewer } = dispatcher.records_for_item(&item)[0].state.clone() else {
+        panic!("the review started")
+    };
+    // A replay reports the same event again, so a hook must be idempotent.
+    dispatcher.dispatch(&worker, &completion("abcdef1")).await.unwrap().unwrap();
+    let snapshot = mast_doc::materialize_work_outline(
+        SPACE, &rig.core.workspace.work_outline_inputs(SPACE),
+    );
+    let expected = CompletionEvent {
+        worker_chat_id: worker.clone(),
+        work_item_id: item.clone(),
+        space_id: SPACE.into(),
+        assignment_generation: snapshot.assignments.iter()
+            .find(|assignment| assignment.chat_id == worker).unwrap().generation.clone(),
+        manager_chat_id: manager.clone(),
+        tested_sha: "abcdef1".into(),
+        evidence: "nextest: 120 passed".into(),
+        reviewer_chat_id: Some(reviewer.clone()),
+    };
+    assert_eq!(*events.lock().unwrap(), vec![expected.clone(), expected]);
+
+    // A bad commit is an error before any event, and the reviewer reporting
+    // back completes nothing of its own.
+    assert!(dispatcher.dispatch(&worker, &completion("nothex!")).await.is_err());
+    assert_eq!(dispatcher.dispatch(&reviewer, &completion("abcdef1")).await.unwrap(), None);
+    assert_eq!(events.lock().unwrap().len(), 2);
+
+    // Start a second review, then have the first reviewer report the second
+    // commit. The second commit's record belongs to the worker; its presence
+    // cannot turn this reviewer's skipped dispatch into a worker completion.
+    dispatcher
+        .dispatch(&worker, &completion("fedcba9"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        dispatcher
+            .dispatch(&reviewer, &completion("fedcba9"))
+            .await
+            .unwrap(),
+        None
+    );
+    let seen = events.lock().unwrap();
+    assert_eq!(seen.len(), 3);
+    assert_eq!(seen[2].worker_chat_id, worker);
+    assert_eq!(seen[2].tested_sha, "fedcba9");
+    drop(seen);
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn blocked_fresh_and_replayed_reviews_report_to_the_parent_without_a_land_hook() {
+    use mast_proto::DispatchState;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let rig = rig().await;
+    let (manager, item, worker) = manager_with_worker(&rig, "blocked-hook").await;
+    rig.core.orchestrator_wakes.note_user_activity(&manager, Some(true)).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    rig.core.review_dispatch.set_completion_hook(Arc::new(move |_| {
+        seen.fetch_add(1, Ordering::SeqCst);
+    }));
+
+    let started_sha = "abcdef1";
+    let claimed_sha = "abcdef2";
+    let fresh_sha = "abcdef3";
+    report_completion(&rig, &worker, started_sha).await;
+    rig.core.test_inject_work_item_launch_fault(LaunchStep::Assigned);
+    report_completion(&rig, &worker, claimed_sha).await;
+    let started = dispatch_state(&rig, &item, started_sha);
+    assert!(matches!(started, DispatchState::Started { .. }));
+    assert_eq!(dispatch_state(&rig, &item, claimed_sha), DispatchState::Claimed);
+    assert!(rig.core.workspace.chat(&reviewer_of(&item, claimed_sha)).unwrap().is_some());
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    rig.core.workspace.connect_registry_url("ws://127.0.0.1:9/never");
+    let before = all_chats(&rig);
+    for sha in [started_sha, claimed_sha, fresh_sha] {
+        let reply = rig.client.call(methods::REPORT_TO_PARENT, json!({
+            "chatId": worker, "text": format!("completion {sha}"), "completion": completion(sha)
+        })).await.unwrap();
+        let line = dispatch_line(&reply);
+        assert!(line.contains("blocked (user)") && line.contains("authoritative engine"), "{line}");
+        let held = rig.core.orchestrator_wakes.status(&manager).held;
+        assert!(held.iter().filter_map(|wake| wake.report.as_deref()).any(|report| {
+            report.contains(&line) && report.contains(&format!("completion {sha}"))
+        }));
+    }
+    assert_eq!(all_chats(&rig), before);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(dispatch_state(&rig, &item, started_sha), started);
+    assert_eq!(dispatch_state(&rig, &item, claimed_sha), DispatchState::Claimed);
+    assert!(matches!(dispatch_state(&rig, &item, fresh_sha), DispatchState::Blocked { .. }));
     rig.core.shutdown().await;
 }
 

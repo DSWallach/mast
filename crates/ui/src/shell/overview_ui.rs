@@ -91,6 +91,12 @@ impl Shell {
         self.ensure_overview_navigation(cx);
         let page = self.ensure_overview_page(cx);
         let outline = page.update(cx, |page, cx| page.sidebar_outline_for_navigation(cx));
+        let scheduled = self
+            .settings
+            .show_scheduled_tasks_in_overview
+            .then(|| self.scheduled_visible_chat_ids(cx))
+            .into_iter()
+            .flatten();
         let mut seen = std::collections::HashSet::new();
         outline
             .read(cx)
@@ -103,7 +109,7 @@ impl Shell {
                     .map(|row| row.chat.id.clone())
                     .or_else(|| row.manager().and_then(|row| row.chat_id.clone()))
             })
-            .chain(self.scheduled_visible_chat_ids(cx))
+            .chain(scheduled)
             .filter(|id| seen.insert(id.clone()))
             .collect()
     }

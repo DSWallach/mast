@@ -101,6 +101,72 @@ fn matrix_rows_come_from_a_plan_with_requirements_only() {
     assert_eq!(matrix_rows(&value.to_string()), None);
 }
 
+#[gpui::test]
+fn opening_details_swarm_requests_living_docs_from_the_owner_device(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::AppContext;
+    use std::sync::Arc;
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _guard = runtime.enter();
+
+    for owner in [Some("owner-device"), None, Some("")] {
+        let (out, mut requests) = tokio::sync::mpsc::channel::<String>(16);
+        let (_replies, inbound) = tokio::sync::mpsc::channel::<String>(16);
+        let state = cx.new(|_| crate::state::AppState::new());
+        state.update(cx, |state, _| {
+            state.set_test_engine(crate::state::EngineHandle::from_test_client(
+                mast_rpc::RpcClient::new(out, inbound),
+            ));
+        });
+
+        let mut snapshot = fixture_snapshot("space-1");
+        snapshot.execution_space = owner.map(|device_id| mast_proto::ExecutionSpace {
+            space_id: "space-1".into(),
+            device_id: device_id.into(),
+            ..Default::default()
+        });
+        let details = cx.new(|cx| {
+            let mut details = WorkItemDetails::new(
+                state,
+                gpui::WeakEntity::new_invalid(),
+                "space-1".into(),
+                LAUNCH.into(),
+                cx,
+            );
+            details.set_data(Some(Arc::new(snapshot)), Arc::default());
+            details
+        });
+        let mut living_docs_requests = || {
+            let mut params = Vec::new();
+            while let Ok(frame) = requests.try_recv() {
+                let request: serde_json::Value = serde_json::from_str(&frame).unwrap();
+                if request["method"] == mast_rpc::methods::GET_LIVING_DOCS {
+                    params.push(request["params"].clone());
+                }
+            }
+            params
+        };
+
+        cx.run_until_parked();
+        assert!(living_docs_requests().is_empty(), "closed Swarm must do no reads");
+        details.update(cx, |details, cx| details.toggle_swarm(cx));
+        cx.run_until_parked();
+        assert_eq!(
+            living_docs_requests(),
+            [serde_json::json!({
+                "spaceId": "space-1",
+                "projectId": LAUNCH,
+                "targetDeviceId": owner.filter(|id| !id.is_empty()),
+            })]
+        );
+    }
+}
+
 #[test]
 fn docs_say_why_they_are_empty_and_never_read_as_all_clear() {
     let doc = |status| LivingDocRow { doc_id: "repo:a.md".into(), drift_status: status, ..LivingDocRow::default() };

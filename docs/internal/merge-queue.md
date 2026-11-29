@@ -1,7 +1,10 @@
 # Merge queue and cross-family reviewers
 
 Code: `crates/engine/src/merge_queue/`, `crates/engine/src/review_dispatch.rs`.
-It is an engine library; no agent tool, RPC or UI calls it yet.
+The engine opens one queue (`spec_orchestrator::open_merge_queue`) with the
+living-docs land hook, the work queue reads its landed signal, and the
+completion and terminal-result seams below are in place. No agent tool, RPC or
+UI submits to it yet, and no `LandPlanResolver` is installed.
 
 ## A land
 
@@ -69,7 +72,22 @@ It is an engine library; no agent tool, RPC or UI calls it yet.
 
 `MergeQueue::landed(workItemId)` returns the newest `LandedRecord`;
 `landings` returns all of them. Each names its target ref: a land on a lead
-branch is not a land on `main`. `QueueWaitReason::NotLanded` does not read it yet.
+branch is not a land on `main`.
+
+The work queue reads it: `WorkQueueDispatcher::with_merge_queue` passes
+`MergeQueue::landed_for_project(item, project)` to
+`WorkOutlineSnapshot::work_queue_with_landed` / `next_queue_offer_with_landed`
+(proto `work_queue.rs`; the plain methods keep today's rule). For an item whose
+`queueCompletion` is `landed`, only a landing on `main` or on one of the
+queue's project's own integration branches (`mast/int/<project>/<lead>`,
+`lands_for_project`) counts; another project's branch does not, and an archived
+item never counts. A store error is logged and reads as not landed for that
+pass. Each landing ticks `MergeQueue::watch_landings()`, which wakes the
+dispatcher to look at its held Spaces at once; the held recheck clock stays as
+the fallback. Each project pass reads landing facts once per item and uses the
+same queue entries to choose an offer and decide whether to keep the Space held.
+The UI, `work_queue_read` and the health probe still call the plain
+`work_queue` and do not see merge-queue landings: a follow-up.
 
 ## Cross-family reviewers
 
@@ -81,13 +99,135 @@ family is unknown. `signed_in_reviewers` offers the harnesses whose local sign-i
 can be checked (Claude Code, Codex, Antigravity).
 `MergeQueue::assign_reviewer` keeps the choice on the land request.
 
+## Terminal result (hook contract for W5-T11)
+
+Module `merge_queue::terminal`. Every land request ends in exactly one
+`TerminalResult`, handed to the sink installed with
+`MergeQueue::set_terminal_sink(Arc<dyn TerminalSink>)`:
+
+```rust
+pub trait TerminalSink: Send + Sync {
+    fn record(&self, result: &TerminalResult);
+}
+pub struct TerminalResult {
+    pub attempt_id: String,            // LandRequest.id: unique per attempt, the idempotency key
+    pub implementing_chat_id: String,  // the build owner = the chat that did the work
+    pub work_item_id: String,
+    pub project_id: String,
+    pub tested_sha: String,            // full id the build and review covered
+    pub landed_sha: Option<String>,    // Landed only
+    pub outcome: TerminalOutcome,
+    pub reason: Option<String>,
+    pub routing: Option<RoutingProvenance>,   // harness, model, effort, experiment_pinned
+    pub reviewer: Option<ReviewerProvenance>, // harness, model, effort (None for now), cross_family, chat_id
+}
+pub enum TerminalOutcome {
+    Landed, ReviewRejected, GateFailed, Conflicted,
+    Infra(InfraKind /* BuildHost | Git | Store | Contention */), Cancelled,
+}
+```
+
+- **When.** At the transition into a terminal `LandState`: `mark_landed` (also for a
+  landing found after a crash), and `finish` (failed, conflicted, rejected,
+  cancelled). A `Conflicted` found by `submit` reports at submit. A requeue after the
+  target moved is not terminal and reports nothing. An explicit submit of a
+  failed, conflicted or cancelled commit creates a new request and a new
+  `attempt_id`. An automatic replay keeps the original attempt. Repeating a
+  submit of an unfinished, landed or rejected request returns the existing one.
+- **After the change lock.** Each committed transition appends its callbacks
+  under the change lock. One caller drains them in commit order after releasing
+  that lock. A concurrent or reentrant change can return while the active caller
+  still has its callbacks queued. Each callback is removed before invocation.
+  Keep `record` cheap and non-blocking. The queue logs a warning above 50 ms
+  (`SLOW_SINK`). Use `ChannelSink` (an unbounded `tokio` channel send) and write
+  the ledger from the receiver.
+- **Not durable.** The call is in memory after the request is saved. A result is
+  lost if the engine stops in between and is not replayed. A persisting sink
+  dedupes on `attempt_id` and may reconcile against `MergeQueue::list()`
+  (terminal requests carry state and reason).
+- **`scoreable()`** is the queue's advice on what counts against or for a model:
+  `Landed` (passed build and review), `GateFailed` (its change failed its own
+  tests) and `ReviewRejected` (a reviewer rejected it on the merits) count;
+  `Infra` (not the model's doing), `Conflicted` (depends on what landed first),
+  `Cancelled` (withdrawn, or already in the target: that case ends the request
+  in state `Failed` with the reason "the tested commit is already in the
+  target", and `reason` tells it from a withdrawal), `routing.experiment_pinned`
+  (model fixed by hand) and a missing `routing` (cannot be attributed) do not.
+  An excluded result is still delivered, so a sink can write a run record
+  without an outcome row. Mapping onto `model_fit::failure::TaskResult` is the
+  sink's: `Landed` → `CleanPass`, `GateFailed` → `GateCompileOrTestFail`,
+  `ReviewRejected` → `SubstantiveReviewReject`, the excluded kinds →
+  `Attribution::Excluded`. No second outcome taxonomy lives here.
+- **`GateFailed` vs `Infra`.** A failed build job is `GateFailed` only when it
+  ran and exited with a code the engine did not ask for. A confirmed local
+  child exit can count at any nonzero code. Legacy remote codes 126 and 127
+  are ambiguous, and the remote wrapper reports setup failures such as
+  missing Cargo as infrastructure. A job that never started, a job stopped
+  by the engine, a timeout, a lost host and a cancelled job are also
+  `Infra(BuildHost)`.
+- **Routing.** The submitter supplies `NewLandRequest::routing` (additive,
+  stored on the request with `serde(default)`). `ReviewerProvenance` is built
+  from the request's `ReviewerChoice` (`cross_family` = `is_cross_family()`) and
+  the verdict's `reviewer_chat_id`.
+- **Not here.** No ledger, no review-record persistence (W5-T11 owns both), and
+  no change to `ReviewVerdict` / `ReviewerChoice`.
+
+## Completion hook
+
+`ReviewDispatcher::set_completion_hook(hook)` runs `hook(&CompletionEvent)` for
+eligible `report_to_parent` completions from the original implementing worker.
+An eligible replay may invoke the hook again. Blocked dispatches still report
+to the parent. Reviewer reports and replays from another worker do not invoke
+the hook.
+
+`merge_queue::completion::completion_hook(workspace, queue, resolver)` runs
+`land_for_completion` on a blocking task. A bound replay returns the saved
+attempt and skips the resolver. For an unbound operation, the resolver can
+supply a plan with repository, target ref, build command, owner, routing and
+reviewer. Before automatic insertion or binding, the owning engine rechecks
+local authority, the live worker assignment and generation, and the current
+Manager. The lock order is queue changes → registry → SQLite. Resolution,
+Git and callback delivery are outside the registry lock. Automatic acceptance
+first records a durable tested-pin intent. It hardens the Git ref with full
+fsync, flushes the ref publication directories, and checks the tested OID
+before the authorized SQLite write publishes the request and replay binding.
+Refusal removes the unaccepted pin. A queue-root lock serializes acceptance and
+recovery, including an interrupted Git writer. On reopen the queue matches
+any intent to the request ID, repository and tested SHA. For an unfinished
+request it verifies the pin against the expected commit and syncs the ref
+publication directories again before retiring the intent. It restores a
+missing ref if that commit is still available. A different OID or a failed
+read, ref update, or sync leaves the intent for another recovery attempt. A lane
+whose head still has an intent retries recovery before doing any work on that
+request. If checking or recovering the intent fails, the request displays the
+reason and waits. Explicit withdrawal remains available. Cleanup removes a
+tested pin only if its ref still points to the intended SHA.
+
+V1 did not record dispatch operation bindings. For an unbound legacy
+completion, the policy is to use the oldest attempt for the canonical
+repository, target ref, item and full tested SHA. If the inputs or recorded
+owner disagree, or if the same item and SHA have history on another lane,
+automatic landing refuses the operation. Binding leaves the original request
+and evidence intact. An explicit submit can still start a new attempt after
+failure, conflict or cancellation, including an intentional attempt on a
+different lane.
+
 ## Follow-ups
 
-- Call `submit` from `report_to_parent`, validating the build command against the
-  approval rules, and drive `tick` from an engine task.
+- A real `LandPlanResolver`: where a project lands (repository, `main` or the
+  Lead's integration branch), the build command checked against the approval
+  rules, the implementer's resolved model and effort and whether it is
+  experiment-pinned, and the reviewer from `select_reviewer` over
+  `signed_in_reviewers`. Install it with
+  `review_dispatch.set_completion_hook(completion_hook(workspace, queue, resolver))`
+  and drive `MergeQueue::tick` from an engine task.
+- Feed the reviewer's verdict (from `review_publish`) to `record_verdict`.
+- Make the UI, `work_queue_read` and the health probe use
+  `work_queue_with_landed`.
+- `ReviewerProvenance::effort` stays `None` until `ReviewerChoice` carries one.
+
 - Apply `ReviewerChoice::config` in `ReviewDispatcher::dispatch`, and record the
   reviewer's verdict with `record_verdict`.
-- Let the work queue read the landed signal.
 - Decide who owns queue build jobs before wiring `submit`: a job belongs to the
   request's owner chat, and archiving that chat cancels its queued and
   awaiting-approval jobs, which fails the land.

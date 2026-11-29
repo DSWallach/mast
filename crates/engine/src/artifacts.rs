@@ -3846,7 +3846,7 @@ impl ArtifactsService {
 
     // ── marker fallback ─────────────────────────────────────────────────────
 
-    /// Register files an assistant message links with `mast-artifact:<path>` 
+    /// Register files an assistant message links with `mast-artifact:<path>`
     /// (and Codex `visualize` references) once per (chat, path). Best effort:
     /// failures are logged. Runs on a blocking thread when a runtime exists.
     pub fn note_assistant_text(&self, chat_id: &str, text: &str) {

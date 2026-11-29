@@ -1,11 +1,12 @@
 //! SQLite store for `merge-queue.sqlite3`. The pattern (user_version, WAL,
 //! `synchronous=FULL`, refuse a newer version) follows `build_jobs/store.rs`.
 //!
-//! # Schema (version 1)
+//! # Schema (version 2)
 //!
 //! ```text
 //! requests(seq PK AUTOINCREMENT, id UNIQUE, repo, target_ref, work_item_id, tested_sha, state,
 //!          data JSON)                              -- the whole LandRequest
+//! completion_attempts(operation_id PK, request_id)
 //! landings(request_id PK, work_item_id, landed_at, data JSON)   -- the whole LandedRecord
 //! ```
 //!
@@ -19,7 +20,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::de::DeserializeOwned;
 use std::{path::Path, sync::Mutex};
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 fn store_error(error: impl std::fmt::Display) -> MergeQueueError {
     MergeQueueError::Store(error.to_string())
@@ -72,7 +73,9 @@ impl Store {
                    request_id TEXT PRIMARY KEY, work_item_id TEXT NOT NULL,
                    landed_at INTEGER NOT NULL, data TEXT NOT NULL);
                  CREATE INDEX IF NOT EXISTS landings_item ON landings(work_item_id, landed_at);
-                 PRAGMA user_version=1;",
+                 CREATE TABLE IF NOT EXISTS completion_attempts(
+                   operation_id TEXT PRIMARY KEY, request_id TEXT NOT NULL);
+                 PRAGMA user_version=2;",
             )
             .map_err(store_error)?;
             tx.commit().map_err(store_error)?;
@@ -91,7 +94,11 @@ impl Store {
     }
 
     /// Insert a new request and give it its queue position.
-    pub fn insert(&self, request: &mut LandRequest) -> Result<(), MergeQueueError> {
+    pub fn insert(
+        &self,
+        request: &mut LandRequest,
+        completion_op: Option<&str>,
+    ) -> Result<(), MergeQueueError> {
         let mut value = serde_json::to_value(&*request).map_err(store_error)?;
         let seq = self.with(|c| {
             let tx = c.transaction()?;
@@ -113,10 +120,52 @@ impl Store {
                 "UPDATE requests SET data=?2 WHERE seq=?1",
                 params![seq, value.to_string()],
             )?;
+            if let Some(operation_id) = completion_op {
+                Self::bind_completion(&tx, operation_id, &request.id)?;
+            }
             tx.commit()?;
             Ok(seq)
         })?;
         request.seq = seq;
+        Ok(())
+    }
+
+    pub fn for_completion(
+        &self,
+        operation_id: &str,
+    ) -> Result<Option<LandRequest>, MergeQueueError> {
+        self.with(|c| {
+            c.query_row(
+                "SELECT requests.data FROM completion_attempts
+                   JOIN requests ON requests.id=completion_attempts.request_id
+                   WHERE completion_attempts.operation_id=?1",
+                [operation_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+        })?
+        .map(decode)
+        .transpose()
+    }
+
+    /// Bind a legacy operation without changing any evidence on its request.
+    pub fn adopt_completion(
+        &self,
+        operation_id: &str,
+        request_id: &str,
+    ) -> Result<(), MergeQueueError> {
+        self.with(|c| Self::bind_completion(c, operation_id, request_id))
+    }
+
+    fn bind_completion(
+        c: &Connection,
+        operation_id: &str,
+        request_id: &str,
+    ) -> rusqlite::Result<()> {
+        c.execute(
+            "INSERT INTO completion_attempts(operation_id, request_id) VALUES(?1,?2)",
+            [operation_id, request_id],
+        )?;
         Ok(())
     }
 
@@ -218,6 +267,35 @@ impl Store {
                 &[repo, target_ref, work_item_id, tested_sha],
             )?
             .pop())
+    }
+
+    /// V1 recorded attempts in queue order. With history on more than one
+    /// lane, it cannot prove which lane the original completion chose.
+    pub fn completion_origin(
+        &self,
+        repo: &str,
+        target_ref: &str,
+        work_item_id: &str,
+        tested_sha: &str,
+    ) -> Result<Option<LandRequest>, MergeQueueError> {
+        let row = self.with(|c| {
+            c.query_row(
+                "SELECT data, EXISTS (
+                    SELECT 1 FROM requests
+                     WHERE work_item_id=?3 AND tested_sha=?4 AND (repo<>?1 OR target_ref<>?2)
+                 ) FROM requests WHERE work_item_id=?3 AND tested_sha=?4 ORDER BY seq LIMIT 1",
+                params![repo, target_ref, work_item_id, tested_sha],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
+            )
+            .optional()
+        })?;
+        match row {
+            Some((_, true)) => Err(MergeQueueError::Invalid(
+                "automatic landing cannot establish a legacy origin on the resolved lane".into(),
+            )),
+            Some((data, false)) => decode(data).map(Some),
+            None => Ok(None),
+        }
     }
 
     /// The request a lane works on now: the active one, else the oldest queued.

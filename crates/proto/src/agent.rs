@@ -49,7 +49,7 @@ pub const DEFAULT_CLAUDE_MODEL: &str = "claude-opus-5-5";
 pub const DEFAULT_WORKER_CLAUDE_MODEL: &str = "claude-sonnet-5-5";
 
 /// The cheapest Claude Code model on the fallback ladder.
-pub const CHEAPEST_CLAUDE_MODEL: &str = "claude-haiku-4-5-20251001";
+pub const CHEAPEST_CLAUDE_MODEL: &str = "claude-haiku-5-5";
 
 /// The next cheaper Claude Code model after `model` (Opus or Fable to Sonnet,
 /// Sonnet to Haiku). `None` at the bottom of the ladder or for a model that is

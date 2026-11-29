@@ -1310,12 +1310,13 @@ impl WorkItemLaunchService {
         let mut appendix = String::from("
 
 [Mast: reparented workers and their open Required Actions]");
-        if workers.is_empty() {
-            appendix.push_str("
-No active workers.");
-        }
+        let mut has_active_workers = false;
         for worker in workers {
             let chat = self.workspace.chat(&worker).map_err(engine_error)?;
+            if chat.as_ref().is_some_and(|chat| chat.archived) {
+                continue;
+            }
+            has_active_workers = true;
             let title = chat.as_ref().and_then(|chat| chat.title.as_deref()).unwrap_or("Untitled");
             let status = sessions.iter().find(|session| session.chat_id == worker)
                 .map(|session| format!("{:?}", session.status)).unwrap_or_else(|| "Unknown".into());
@@ -1327,6 +1328,10 @@ No active workers.");
                 appendix.push_str(&format!("
   - Required Action {}: {}", action.id, action.text));
             }
+        }
+        if !has_active_workers {
+            appendix.push_str("
+No active workers.");
         }
         Ok(appendix)
     }
@@ -3363,11 +3368,11 @@ mod default_model_tests {
     #[test]
     fn configured_role_defaults_apply_and_an_explicit_model_wins() {
         let settings = WorkOutlineSpaceSettings {
-            worker_default_model: Some("claude-haiku-4-5-20251001".into()),
+            worker_default_model: Some("claude-haiku-5-5".into()),
             manager_default_model: Some("claude-sonnet-5-5".into()),
             ..Default::default()
         };
-        assert_eq!(model_of(&worker(HarnessId::ClaudeCode, &[]), &settings).as_deref(), Some("claude-haiku-4-5-20251001"));
+        assert_eq!(model_of(&worker(HarnessId::ClaudeCode, &[]), &settings).as_deref(), Some("claude-haiku-5-5"));
         let mut manager = worker(HarnessId::ClaudeCode, &[]);
         manager.standing_role = Some(mast_proto::StandingRoleKind::Manager);
         assert_eq!(model_of(&manager, &settings).as_deref(), Some("claude-sonnet-5-5"));

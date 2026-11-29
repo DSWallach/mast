@@ -310,7 +310,7 @@ impl Executor for LocalExecutor {
     }
 }
 
-fn read_exit(path: &Path) -> Option<Probe> {
+pub(super) fn read_exit(path: &Path) -> Option<Probe> {
     let bytes = std::fs::read(path).ok()?;
     match serde_json::from_slice::<ExitRecord>(&bytes) {
         Ok(record) if record.version == EXIT_FILE_VERSION => Some(Probe::Exited(record)),

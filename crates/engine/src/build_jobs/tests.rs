@@ -1162,6 +1162,34 @@ fn remote_probe_maps_every_script_status() {
 }
 
 #[test]
+fn remote_wrapper_and_ambiguous_outcomes_fail_without_a_cargo_exit() {
+    for (status, reason) in [
+        ("infrastructure slot-env", "slot environment"),
+        ("infrastructure log", "build log"),
+        ("infrastructure cwd", "build directory"),
+        ("infrastructure cargo-unavailable", "Cargo on PATH"),
+        ("exit 126", "exit 126 is ambiguous"),
+        ("exit 127", "exit 127 is ambiguous"),
+        ("infrastructure ambiguous-exit-126", "exit 126 is ambiguous"),
+        ("infrastructure ambiguous-exit-127", "exit 127 is ambiguous"),
+    ] {
+        let (_dir, jobs, transport, _) = remote_fixture(desktop(3));
+        // Adopt a finished job after a lost start answer, including tagged fences.
+        transport.reply("start", 255, "");
+        transport.reply("fence", 0, status);
+        transport.reply("status", 0, status);
+        transport.reply("wait", 1, status);
+        let queued = jobs.enqueue(job("chat", "A", "t")).unwrap().job;
+        jobs.tick();
+        assert!(jobs.get(&queued.id).unwrap().pid.is_some());
+        jobs.tick();
+        let failed = jobs.get(&queued.id).unwrap();
+        assert_eq!((failed.state, failed.exit_code), (JobState::Failed, None));
+        assert!(failed.reason.as_deref().unwrap().contains(reason), "{failed:?}");
+    }
+}
+
+#[test]
 fn remote_died_and_unknown_jobs_are_lost() {
     for (status, expected) in [
         ("died", "without an exit marker"),

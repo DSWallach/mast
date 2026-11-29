@@ -269,6 +269,18 @@ pub(crate) fn matrix_lines(matrix: &MatrixState) -> (String, Vec<String>) {
     }
 }
 
+/// Parameters for `GET_LIVING_DOCS`. `targetDeviceId` names the device that
+/// owns the project so a remote project is read there; it is null (read
+/// locally) when the owner is unknown or empty.
+pub(super) fn living_docs_params(
+    space_id: &str,
+    project_id: &str,
+    owner_device_id: Option<&str>,
+) -> serde_json::Value {
+    let owner = owner_device_id.filter(|id| !id.is_empty());
+    serde_json::json!({"spaceId": space_id, "projectId": project_id, "targetDeviceId": owner})
+}
+
 impl WorkItemDetails {
     /// Open or close the Swarm section. Opening reads quota, the project's
     /// Living Docs and its pinned plan again; a closed section reads nothing.
@@ -330,9 +342,8 @@ impl WorkItemDetails {
             .snapshot
             .as_ref()
             .and_then(|snapshot| snapshot.execution_space.as_ref())
-            .map(|space| space.device_id.clone())
-            .filter(|id| !id.is_empty());
-        let params = serde_json::json!({"spaceId": self.space_id, "projectId": self.item_id, "targetDeviceId": owner});
+            .map(|space| space.device_id.as_str());
+        let params = living_docs_params(&self.space_id, &self.item_id, owner);
         self.swarm.docs = Load::Loading;
         let project = self.item_id.clone();
         cx.spawn(async move |this, cx| {

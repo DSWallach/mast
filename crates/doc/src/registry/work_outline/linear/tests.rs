@@ -339,8 +339,8 @@ fn role_default_model_setter_stores_empty_as_null_and_is_user_only() {
     let before = doc.batches_written();
     set(&mut doc, DefaultModelRole::Worker, None, "noop").unwrap();
     assert_eq!(doc.batches_written(), before, "clearing an unset role writes nothing");
-    set(&mut doc, DefaultModelRole::Worker, Some(" claude-haiku-4-5-20251001 "), "w").unwrap();
-    assert_eq!(models(&doc), (None, Some("claude-haiku-4-5-20251001".into())));
+    set(&mut doc, DefaultModelRole::Worker, Some(" claude-haiku-5-5 "), "w").unwrap();
+    assert_eq!(models(&doc), (None, Some("claude-haiku-5-5".into())));
     set(&mut doc, DefaultModelRole::Manager, Some("claude-sonnet-5-5"), "m").unwrap();
     set(&mut doc, DefaultModelRole::Worker, Some("  "), "clear").unwrap();
     assert_eq!(models(&doc), (Some("claude-sonnet-5-5".into()), None));

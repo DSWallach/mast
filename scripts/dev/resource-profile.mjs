@@ -39,9 +39,9 @@ execFileSync('git', ['init', '-q', cwd]);
 mkdirSync(`${output}/ui`);
 writeFileSync(`${output}/ui/composer-defaults.json`, JSON.stringify({
   harness, modelByHarness: { [harness]: {
-    id: harness === 'mock' ? 'fable-5' : 'claude-haiku-4-5', label: harness === 'mock' ? 'Fable 5' : 'Haiku',
+    id: harness === 'mock' ? 'fable-5' : 'claude-haiku-5-5', label: harness === 'mock' ? 'Fable 5' : 'Haiku',
   } },
-  modelLabels: { 'claude-haiku-4-5': 'Haiku' }, reasoning: null,
+  modelLabels: { 'claude-haiku-5-5': 'Haiku' }, reasoning: null,
 }));
 const server = createServer();
 await new Promise(r => server.listen(0, '127.0.0.1', r));
@@ -147,7 +147,7 @@ try {
   const spaceId = randomUUID(), chatId = randomUUID();
   await call('Mutate', { op: 'createSpace', spaceId, deviceId, path: cwd });
   await call('Mutate', { op: 'createChat', chatId, spaceId,
-    config: { harness, model: harness === 'mock' ? 'fable-5' : 'claude-haiku-4-5', reasoning: null, sandbox: 'workspace-write' } });
+    config: { harness, model: harness === 'mock' ? 'fable-5' : 'claude-haiku-5-5', reasoning: null, sandbox: 'workspace-write' } });
   await call('Mutate', { op: 'renameChat', chatId, title: 'Resource profile' });
   const backgroundChats = Number(process.env.MAST_PROFILE_BACKGROUND_CHATS ?? 0);
   if (!Number.isSafeInteger(backgroundChats) || backgroundChats < 0) throw Error('Invalid background chat count');

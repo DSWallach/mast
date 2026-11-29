@@ -1729,7 +1729,7 @@ mod tests {
         assert!(check_agent_option(&plain_request()).is_ok());
 
         let mut request = plain_request();
-        request.model = Some("claude-haiku-4-5".into());
+        request.model = Some("claude-haiku-5-5".into());
         request
             .model_options
             .insert(mast_proto::AGENT_OPTION.into(), json!(" pr-review "));
@@ -1737,7 +1737,7 @@ mod tests {
         let args = argv(&harness, &request);
         let at = args.iter().position(|a| a == "--agent").expect("--agent");
         assert_eq!(args[at + 1], "pr-review");
-        assert_eq!(model_arg(&args), Some("claude-haiku-4-5"));
+        assert_eq!(model_arg(&args), Some("claude-haiku-5-5"));
 
         for bad in ["--dangerously-skip-permissions", "a b", "x;rm"] {
             request

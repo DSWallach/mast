@@ -254,7 +254,8 @@ pub(crate) mod watchdog {
     use super::{Command, Stdio};
     use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 
-    /// `$1` = owner pid, `$2` = group id (= leader pid), `$3` = poll seconds.
+    /// `$1` = owner pid, `$2` = group id (= leader pid), `$3` = poll seconds,
+    /// `$4` = OS.
     /// The owner is whoever spawned us, so "owner alive" means our parent is
     /// still `$1`: a recycled pid cannot fool that, and reparenting (to init
     /// or a subreaper) shows the owner is gone.
@@ -266,19 +267,40 @@ owner_alive() {
     p=$(ps -o ppid= -p $$ 2>/dev/null | tr -d ' ')
     if [ -n "$p" ]; then [ "$p" = "$owner" ]; else kill -0 "$owner" 2>/dev/null; fi
 }
-trap 'kill -s KILL -- -"$2"' USR2
+kill_group() {
+    if [ "$2" = macos ]; then
+        # Darwin can kill an in-group caller before signalling the remaining
+        # members. Job control puts the sender in its own group while this
+        # shell stays in the target group to keep its id reserved.
+        set -m
+        # Skip the signal if the shell has already been killed and reaped.
+        (kill -0 "$$" && kill -s KILL -- -"$1") &
+        wait "$!"
+    else
+        kill -s KILL -- -"$1"
+    fi
+}
+trap 'kill_group "$2" "$4"' USR2
 while owner_alive; do
     sleep "$3" &
     wait $!
 done
-kill -s KILL -- -"$2" 2>/dev/null
+kill_group "$2" "$4" 2>/dev/null
 exit 0
 "#;
 
     pub(crate) fn command(owner: u32, group: i32, poll: &str) -> Command {
         let mut command = Command::new("/bin/sh");
         command
-            .args(["-c", SCRIPT, "mast-watchdog", owner.to_string().as_str(), group.to_string().as_str(), poll])
+            .args([
+                "-c",
+                SCRIPT,
+                "mast-watchdog",
+                owner.to_string().as_str(),
+                group.to_string().as_str(),
+                poll,
+                std::env::consts::OS,
+            ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -526,9 +548,19 @@ mod tests {
             .unwrap();
         let (leader, grandchild) = pids_of(&line);
 
-        let _watchdog = watchdog::command(dead_owner, group, "1").spawn().unwrap();
+        let mut watchdog = watchdog::command(dead_owner, group, "1").spawn().unwrap();
         let gone = all_gone(&[leader, grandchild], death_deadline()).await;
-        let _ = victim.wait().await;
+        if !gone {
+            // SAFETY: the fixture leader has not been reaped, so the id still
+            // belongs to the private group created by this test.
+            unsafe { libc::kill(-group, libc::SIGKILL) };
+        }
+        tokio::time::timeout(Duration::from_secs(1), async {
+            victim.wait().await.unwrap();
+            watchdog.wait().await.unwrap();
+        })
+        .await
+        .expect("watchdog fixture processes did not exit after cleanup");
         assert!(gone, "watchdog left the group of a dead owner running");
     }
 

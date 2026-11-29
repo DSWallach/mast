@@ -266,7 +266,7 @@ fn claude_catalog() -> serde_json::Value {
     serde_json::json!([
         {"id": "claude-opus-5-5", "label": "Opus 5.5"},
         {"id": "claude-sonnet-5-5", "label": "Sonnet 5.5"},
-        {"id": "claude-haiku-4-5-20251001", "label": "Haiku 4.5"},
+        {"id": "claude-haiku-5-5", "label": "Haiku 5.5"},
     ])
 }
 
@@ -306,7 +306,7 @@ fn role_default_model_control_sends_catalog_choices_per_role(cx: &mut gpui::Test
     assert!(vcx.debug_bounds("role-model-worker-claude-sonnet-5-5").is_none());
 
     for (id, role, model) in [
-        ("role-model-worker-claude-haiku-4-5-20251001", "worker", Some("claude-haiku-4-5-20251001")),
+        ("role-model-worker-claude-haiku-5-5", "worker", Some("claude-haiku-5-5")),
         ("role-model-manager-default", "manager", None),
     ] {
         press(vcx, id.into());
@@ -333,8 +333,8 @@ fn role_default_model_offers_the_normalized_catalog(cx: &mut gpui::TestAppContex
     let raw = serde_json::json!([
         {"id": "default", "label": "Default"},
         {"id": "claude-opus-5-5", "label": "Opus 5.5"},
-        {"id": "claude-haiku-4-5-20251001", "label": "Haiku 4.5"},
-        {"id": "claude-haiku-4-5-20251001[1m]", "label": "Haiku 4.5 (1M context)"},
+        {"id": "claude-haiku-5-5", "label": "Haiku 5.5"},
+        {"id": "claude-haiku-5-5[1m]", "label": "Haiku 5.5 (1M context)"},
     ]);
     let (overview, calls, vcx) = pr_overview(cx, dir.path(), sync_snapshot(None), model_list_reply(Ok(raw)));
     open_details(&overview, vcx, "");
@@ -342,12 +342,12 @@ fn role_default_model_offers_the_normalized_catalog(cx: &mut gpui::TestAppContex
     draw(vcx);
     vcx.run_until_parked();
     draw(vcx);
-    assert!(vcx.debug_bounds("role-model-worker-claude-haiku-4-5-20251001").is_some());
-    assert!(vcx.debug_bounds("role-model-worker-claude-haiku-4-5-20251001[1m]").is_none(), "the 1M twin folds into its base");
-    press(vcx, "role-model-manager-claude-haiku-4-5-20251001".into());
+    assert!(vcx.debug_bounds("role-model-worker-claude-haiku-5-5").is_some());
+    assert!(vcx.debug_bounds("role-model-worker-claude-haiku-5-5[1m]").is_none(), "the 1M twin folds into its base");
+    press(vcx, "role-model-manager-claude-haiku-5-5".into());
     let sent = role_model_calls(&calls);
     assert_eq!(sent.len(), 1);
-    assert_eq!(sent[0]["model"], "claude-haiku-4-5-20251001");
+    assert_eq!(sent[0]["model"], "claude-haiku-5-5");
 }
 
 /// A second choice made while the first is still in flight waits for it, so a
@@ -379,7 +379,7 @@ fn role_default_model_ignores_choices_while_a_save_is_in_flight(cx: &mut gpui::T
     vcx.run_until_parked();
     draw(vcx);
 
-    press(vcx, "role-model-worker-claude-haiku-4-5-20251001".into());
+    press(vcx, "role-model-worker-claude-haiku-5-5".into());
     assert!(vcx.debug_bounds("role-model-saving").is_some());
     press(vcx, "role-model-manager-claude-sonnet-5-5".into());
     assert_eq!(role_model_calls(&calls).len(), 1, "the second choice waits for the first");
@@ -410,7 +410,7 @@ fn role_default_model_refuses_an_id_the_catalog_does_not_list(cx: &mut gpui::Tes
     assert!(role_model_calls(&calls).is_empty(), "nothing is sent for an unlisted id");
     assert!(vcx.debug_bounds("role-model-error").is_some(), "the refusal is shown");
     // A listed choice clears the message and goes through.
-    press(vcx, "role-model-worker-claude-haiku-4-5-20251001".into());
+    press(vcx, "role-model-worker-claude-haiku-5-5".into());
     assert_eq!(role_model_calls(&calls).len(), 1);
     assert!(vcx.debug_bounds("role-model-error").is_none());
 }
@@ -427,7 +427,7 @@ fn role_default_model_without_a_catalog_offers_only_the_default_and_the_stored_i
     vcx.run_until_parked();
     draw(vcx);
     assert!(vcx.debug_bounds("role-model-catalog-error").is_some());
-    assert!(vcx.debug_bounds("role-model-worker-claude-haiku-4-5-20251001").is_none(), "no catalog, no model chips");
+    assert!(vcx.debug_bounds("role-model-worker-claude-haiku-5-5").is_none(), "no catalog, no model chips");
     // The stored id the catalog cannot vouch for stays visible and clearable.
     assert!(vcx.debug_bounds("role-model-worker-claude-retired-1").is_some());
     assert!(vcx.debug_bounds("role-model-worker-default").is_some());
