@@ -10635,6 +10635,22 @@ async fn a_wake_follows_a_recorded_coordinator_hand_off_to_the_successor_once() 
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_wake_follows_a_recorded_hand_off_even_when_the_predecessor_was_purged() {
+    let rig = rig().await;
+    configure_command_chat(&rig, CHAT, command_config(true, false, SandboxLevel::WorkspaceWrite));
+    let lease = rig.core.sessions.agent_tokens().mint(CHAT, "run-coordinator-purged", SPACE, &rig.core.device_id);
+    let key = unique_key("coordinator-purged");
+    tool(&rig, lease.token(), "run_command", json!({ "idempotencyKey": key, "command": "sleep 1; echo built" })).await.unwrap();
+    let successor = "chat-coordinator-purged";
+    rig.core.workspace.create_chat(successor, Some(SPACE), None, None, None).unwrap();
+    rig.core.workspace.hand_off_chat_children(CHAT, successor, CHAT, 1).unwrap();
+    rig.core.workspace.delete_chat(CHAT).unwrap();
+    assert!(rig.core.workspace.chat(CHAT).unwrap().is_none());
+    let id = wake_message_id(CHAT, &key);
+    wait_for(|| wake_count(&rig, successor, &id) == 1, "the wake at the successor").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_wake_never_revives_an_archived_successor_of_a_recorded_hand_off() {
     let rig = rig().await;
     configure_command_chat(&rig, CHAT, command_config(true, false, SandboxLevel::WorkspaceWrite));

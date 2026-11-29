@@ -423,7 +423,7 @@ impl QuotaService {
         usage: Option<TokenUsage>,
         store_root: PathBuf,
         pinned: HarnessId,
-    ) -> (LaunchQuota, Option<u64>) {
+    ) -> (LaunchQuota, Option<LaunchReservation>) {
         let Some(pinned) = provider_of(pinned) else {
             return (LaunchQuota::Proceed, None);
         };
@@ -440,21 +440,9 @@ impl QuotaService {
             return (LaunchQuota::Proceed, None);
         }
         let policy = quota_settings::load(&store_root).policy;
-        launch_decision_reserved(&broker, policy, pinned)
-    }
-
-    /// Give back the reservation of a launch that did not start (a no-op once
-    /// it has aged out or been dropped by a poll).
-    pub(crate) fn release_launch(
-        &self,
-        accounts: &AgentAccounts,
-        usage: Option<TokenUsage>,
-        store_root: PathBuf,
-        reservation: u64,
-    ) {
-        if let Ok(broker) = self.broker(accounts, usage, &store_root) {
-            broker.release(reservation);
-        }
+        let (quota, id) = launch_decision_reserved(&broker, policy, pinned);
+        let reservation = id.map(|id| LaunchReservation::new(move || broker.release(id)));
+        (quota, reservation)
     }
 }
 
@@ -468,7 +456,7 @@ struct LaunchGate {
 
 #[async_trait::async_trait]
 impl crate::work_outline_launch::LaunchQuotaGate for LaunchGate {
-    async fn admit(&self, harness: HarnessId) -> (LaunchQuota, Option<u64>) {
+    async fn admit(&self, harness: HarnessId) -> (LaunchQuota, Option<LaunchReservation>) {
         self.service
             .admit_launch(
                 &self.accounts,
@@ -479,14 +467,6 @@ impl crate::work_outline_launch::LaunchQuotaGate for LaunchGate {
             .await
     }
 
-    fn release(&self, reservation: u64) {
-        self.service.release_launch(
-            &self.accounts,
-            self.sessions.token_usage(),
-            self.store_root.clone(),
-            reservation,
-        );
-    }
 }
 
 /// Dispatch worker launches through the broker, and poll in the background
@@ -519,6 +499,21 @@ pub(crate) fn wire_launch_quota(
         sessions: sessions.clone(),
         store_root: workspace.store_root().to_path_buf(),
     }));
+}
+
+/// The share of a provider a launch holds until it starts. Dropping it keeps
+/// the reservation (it ages out or the next poll replaces it); [`Self::release`]
+/// gives it back at once.
+pub(crate) struct LaunchReservation(Box<dyn FnOnce() + Send + Sync>);
+
+impl LaunchReservation {
+    pub(crate) fn new(release: impl FnOnce() + Send + Sync + 'static) -> Self {
+        Self(Box::new(release))
+    }
+
+    pub(crate) fn release(self) {
+        (self.0)();
+    }
 }
 
 /// What a worker launch may do, per the broker.

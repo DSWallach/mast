@@ -504,18 +504,18 @@ pub struct WorkItemLaunchService {
 /// Asks the quota broker whether a worker may start on a harness.
 #[async_trait::async_trait]
 pub(crate) trait LaunchQuotaGate: Send + Sync {
-    /// The broker's decision, with the id of the reservation it took for the
-    /// launch (if any).
-    async fn admit(&self, harness: mast_proto::HarnessId) -> (crate::quota_probes::LaunchQuota, Option<u64>);
-    /// Give back a reservation whose launch did not start.
-    fn release(&self, reservation: u64);
+    /// The broker's decision, with the reservation it took for the launch (if any).
+    async fn admit(
+        &self,
+        harness: mast_proto::HarnessId,
+    ) -> (crate::quota_probes::LaunchQuota, Option<crate::quota_probes::LaunchReservation>);
 }
 
 /// What a launch attempt holds from the quota broker: a reservation to give
 /// back if the launch fails, and the provider move to report if it succeeds.
 #[derive(Default)]
 struct QuotaTicket {
-    reservation: Option<(Arc<dyn LaunchQuotaGate>, u64)>,
+    reservation: Option<crate::quota_probes::LaunchReservation>,
     rerouted: Option<(mast_proto::HarnessId, mast_proto::HarnessId)>,
 }
 
@@ -524,8 +524,8 @@ impl QuotaTicket {
     /// operation id does not count twice and the next worker is not refused
     /// for a launch that never ran.
     fn release(&mut self) {
-        if let Some((gate, id)) = self.reservation.take() {
-            gate.release(id);
+        if let Some(reservation) = self.reservation.take() {
+            reservation.release();
         }
     }
 }
@@ -587,7 +587,7 @@ impl WorkItemLaunchService {
             return Ok(None);
         }
         let (quota, reservation) = gate.admit(config.harness).await;
-        ticket.reservation = reservation.map(|id| (gate.clone(), id));
+        ticket.reservation = reservation;
         match quota {
             crate::quota_probes::LaunchQuota::Proceed => Ok(None),
             crate::quota_probes::LaunchQuota::Refuse(why) => {
@@ -1337,6 +1337,9 @@ No active workers.");
     ) -> Result<CreateChatForWorkItemReply, WorkOutlineError> {
         let mut ticket = QuotaTicket::default();
         let result = self.launch_chat_for_work_item_attempt(p, hand_off, automatic, scheduled, &mut ticket).await;
+        // Any error gives the share back, even one after the chat exists: the
+        // retry replays without admission, and the broker's next poll reads
+        // the real usage in place of the reservation.
         if result.is_err() {
             ticket.release();
         }
@@ -1430,8 +1433,12 @@ No active workers.");
             }
             None => p,
         };
+        // A replay of an operation whose chat already exists was admitted the
+        // first time: it takes no second reservation and is never refused or
+        // moved to another provider after the fact.
+        let replay = self.workspace.chat(&chat_id).ok().flatten().is_some();
         let quota_moved;
-        let p = if hand_off.is_none() && automatic.is_none() && scheduled.is_none() {
+        let p = if hand_off.is_none() && automatic.is_none() && scheduled.is_none() && !replay {
             match self.quota_checked(p, &chat_id, &snapshot.space_settings, ticket).await? {
                 Some(moved) => {
                     quota_moved = moved;
@@ -2040,11 +2047,15 @@ No active workers.");
             }
         }
         // A launch the broker moved to another provider says so.
-        let detail = match (ticket.rerouted, detail) {
-            (Some((from, to)), None) => Some(format!(
-                "Quota: {from:?} was over its cap, so this worker started on {to:?} (balanced failover)."
-            )),
-            (_, detail) => detail,
+        let detail = match ticket.rerouted {
+            Some((from, to)) => {
+                let note = format!("Quota: {from:?} was over its cap, so this worker started on {to:?} (balanced failover).");
+                Some(match detail {
+                    Some(existing) => format!("{existing} {note}"),
+                    None => note,
+                })
+            }
+            None => detail,
         };
         Ok(CreateChatForWorkItemReply {
             chat_id,
@@ -3512,7 +3523,7 @@ mod launch_quota_tests {
     use serde_json::json;
 
     use super::*;
-    use crate::quota_probes::LaunchQuota;
+    use crate::quota_probes::{LaunchQuota, LaunchReservation};
     use crate::{EngineCore, HarnessRegistry};
 
     struct Idle(HarnessId);
@@ -3536,16 +3547,17 @@ mod launch_quota_tests {
     #[derive(Default)]
     struct FakeGate {
         script: Mutex<VecDeque<(LaunchQuota, Option<u64>)>>,
-        released: Mutex<Vec<u64>>,
+        released: Arc<Mutex<Vec<u64>>>,
+        admissions: std::sync::atomic::AtomicUsize,
     }
 
     #[async_trait]
     impl LaunchQuotaGate for FakeGate {
-        async fn admit(&self, _: HarnessId) -> (LaunchQuota, Option<u64>) {
-            self.script.lock().unwrap().pop_front().expect("one scripted answer per admission")
-        }
-        fn release(&self, reservation: u64) {
-            self.released.lock().unwrap().push(reservation);
+        async fn admit(&self, _: HarnessId) -> (LaunchQuota, Option<LaunchReservation>) {
+            self.admissions.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let (quota, id) = self.script.lock().unwrap().pop_front().expect("one scripted answer per admission");
+            let released = self.released.clone();
+            (quota, id.map(|id| LaunchReservation::new(move || released.lock().unwrap().push(id))))
         }
     }
 
@@ -3618,13 +3630,26 @@ mod launch_quota_tests {
         assert!(moved.detail.as_deref().is_some_and(|detail| detail.contains("balanced failover")), "{:?}", moved.detail);
 
         // A launch that fails after the broker said yes gives its share back;
-        // the retry under the same operation id reserves again and starts.
-        script(vec![(LaunchQuota::Proceed, Some(3)), (LaunchQuota::Proceed, Some(4))]);
+        // the retry under the same operation id replays without a new admission.
+        script(vec![(LaunchQuota::Proceed, Some(3))]);
         core.test_inject_work_item_launch_fault(LaunchStep::ChatCreated);
         launch.create_chat_for_work_item(&params("quota-fail", HarnessId::ClaudeCode)).await.unwrap_err();
         assert_eq!(*gate.released.lock().unwrap(), vec![3]);
+        let admitted = gate.admissions.load(std::sync::atomic::Ordering::SeqCst);
         launch.create_chat_for_work_item(&params("quota-fail", HarnessId::ClaudeCode)).await.unwrap();
-        assert_eq!(*gate.released.lock().unwrap(), vec![3], "the retry that started keeps its reservation");
+        assert_eq!(gate.admissions.load(std::sync::atomic::Ordering::SeqCst), admitted, "the replay is not admitted again");
+        assert_eq!(*gate.released.lock().unwrap(), vec![3]);
+
+        // Replaying an operation that already started takes no second
+        // reservation, and neither refuses nor moves the chat it made.
+        let admitted = gate.admissions.load(std::sync::atomic::Ordering::SeqCst);
+        let replayed = launch.create_chat_for_work_item(&params("quota-reroute", HarnessId::ClaudeCode)).await.unwrap();
+        assert_eq!(replayed.chat_id, moved.chat_id);
+        assert_eq!(gate.admissions.load(std::sync::atomic::Ordering::SeqCst), admitted, "no second admission");
+        assert_eq!(core.workspace.chat_config(&moved.chat_id).unwrap().harness, HarnessId::Codex, "not moved again");
+        let again = launch.create_chat_for_work_item(&params("quota-refuse", HarnessId::ClaudeCode)).await.unwrap();
+        assert_eq!(again.chat_id, retried.chat_id);
+        assert_eq!(gate.admissions.load(std::sync::atomic::Ordering::SeqCst), admitted, "a replay is never refused");
         core.shutdown().await;
     }
 }

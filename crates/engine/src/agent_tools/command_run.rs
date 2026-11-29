@@ -891,7 +891,8 @@ impl AgentToolsService {
             // A chat handed off without a standing role (a coordinator) leaves
             // a recorded hand-off on its successor, not a role link: an
             // archived chat's wake follows that record to the live end.
-            let relayed = if handed_over || chat.as_ref().is_none_or(|chat| !chat.archived) {
+            // (A purged predecessor has no row at all and relays the same way.)
+            let relayed = if handed_over || chat.as_ref().is_some_and(|chat| !chat.archived) {
                 None
             } else {
                 recorded_hand_off_end(&workspace, &chat_id)
