@@ -789,7 +789,7 @@ fn tool_file_paths_keep_workspace_activity_only() {
 }
 
 #[tokio::test]
-async fn get_living_docs_answers_a_projects_rows_and_rejects_a_missing_project() {
+async fn get_living_docs_answers_an_empty_list_for_an_unseeded_project_and_rejects_a_missing_project_id() {
     use super::*;
     use serde_json::json;
     let dir = tempfile::tempdir().unwrap();
