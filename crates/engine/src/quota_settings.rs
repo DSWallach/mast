@@ -30,8 +30,8 @@ pub struct QuotaSettings {
     pub freeze_cap: f32,
     /// Per-provider hard caps, keyed by harness id (`claude-code`, `codex`,
     /// `antigravity`). A provider without an entry uses `hard_cap`. Each entry
-    /// stays inside [`PROVIDER_HARD_CAP_RANGE`] and between the soft and freeze
-    /// caps. Absent in older files, which load as an empty map.
+    /// stays inside [`PROVIDER_HARD_CAP_RANGE`] and above the soft cap. Absent
+    /// in older files, which load as an empty map.
     #[serde(default)]
     pub provider_hard_caps: BTreeMap<String, f32>,
 }
@@ -286,7 +286,7 @@ mod tests {
         assert_eq!(old.hard_cap_for("codex"), 0.7);
         assert_eq!(custom().hard_cap_for("codex"), 0.75);
         assert_eq!(custom().hard_cap_for("claude-code"), 0.70);
-        for bad in [0.49, 0.96, 0.60, 0.80, f32::NAN] {
+        for bad in [0.49, 0.96, 0.60, f32::NAN] {
             let settings = QuotaSettings {
                 provider_hard_caps: BTreeMap::from([("codex".to_owned(), bad)]),
                 ..custom()
@@ -297,6 +297,14 @@ mod tests {
                 Err(SaveError::Invalid(_))
             ));
         }
+        let equal_to_freeze = QuotaSettings {
+            provider_hard_caps: BTreeMap::from([("codex".to_owned(), custom().freeze_cap)]),
+            ..custom()
+        };
+        save(dir.path(), &equal_to_freeze).unwrap();
+        let reloaded = load(dir.path());
+        assert_eq!(reloaded, equal_to_freeze);
+        assert_eq!(reloaded.effective_cap_for("codex"), 0.80);
     }
 
     #[test]

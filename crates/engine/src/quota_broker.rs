@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use mast_proto::{ProviderQuotaPolicy, ScopedUsageWindow};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::quota_probes::{ProviderHeadroom, QuotaHeadroom};
 
@@ -1535,9 +1535,9 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        clock.advance(Duration::from_secs(90));
+        clock.advance(b.config().agy_poll_interval);
         set(&readings, 0.90, 0.81, 0.90);
-        b.poll_due();
+        assert_eq!(b.poll_due(), Provider::ALL);
         assert!(matches!(pinned(), (Decision::Freeze { .. }, None, _)));
         assert_eq!(b.status_payload()["hard"].as_f64(), Some(0.80));
         assert_eq!(balanced(&b), Decision::Dispatch(Provider::ClaudeCode));
