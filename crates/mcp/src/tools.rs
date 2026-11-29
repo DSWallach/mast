@@ -1361,6 +1361,17 @@ impl Tools {
                 }
                 if args.new_chat { inputs["newChat"] = json!(true); }
                 if lead { inputs["standingRole"] = json!("lead"); }
+                if work_item_id.is_some() && !args.new_chat && !lead {
+                    // Old reuse hashes conflated omitted and explicit false.
+                    // Require a new key rather than replay an ambiguous claim.
+                    inputs["reusePostureVersion"] = json!(1);
+                    if let Some(sandbox) = requested_sandbox {
+                        inputs["requestedSandbox"] = json!(sandbox);
+                    }
+                    if let Some(auto) = args.auto_approve {
+                        inputs["requestedAutoApprove"] = json!(auto);
+                    }
+                }
                 let inputs_hash =
                     mast_proto::derive_id(&inputs.to_string(), "mcp-create-chat-inputs");
                 let claim = self.zeron
@@ -1369,7 +1380,9 @@ impl Tools {
                         json!({ "idempotencyKey": key, "inputsHash": inputs_hash,
                             "reuseChatId": candidate.as_ref().map(|c| &c.0.id),
                             "deliveryMode": candidate.as_ref().map(|c| &c.1),
-                            "harness": harness, "accountId": pins.account_id }),
+                            "harness": harness, "accountId": pins.account_id,
+                            "requestedSandbox": requested_sandbox,
+                            "requestedAutoApprove": args.auto_approve }),
                     )
                     .await?;
                 let operation_id = agent_tools::operation_id(&origin.chat_id, key);

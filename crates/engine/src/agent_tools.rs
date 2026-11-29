@@ -1091,6 +1091,8 @@ struct ClaimChildArgs {
     /// The managed account the caller named; authorized by the engine.
     #[serde(default)]
     account_id: Option<String>,
+    requested_sandbox: Option<SandboxLevel>,
+    requested_auto_approve: Option<bool>,
 }
 
 /// Ledger keys binding a `create_chat` operation to its inputs (the same
@@ -3795,9 +3797,30 @@ impl AgentToolsService {
                 .and_then(|suffix| suffix.rsplit_once(':'))
                 .map(|(chat, mode)| (chat.to_owned(), mode.to_owned()))))
         };
+        let validate_posture = |chat_id: &str| -> Result<(), AgentToolError> {
+            if args.requested_sandbox.is_none() && args.requested_auto_approve.is_none() {
+                return Ok(());
+            }
+            let chat = self.workspace.chat(chat_id).ok().flatten()
+                .ok_or_else(|| AgentToolError::invalid("the existing chat is unavailable"))?;
+            let config = chat.config.as_ref();
+            let sandbox = config.map_or(SandboxLevel::WorkspaceWrite, |config| config.sandbox);
+            let auto = config.is_some_and(|config| config.auto_approve);
+            if args.requested_sandbox.is_some_and(|requested| requested != sandbox)
+                || args.requested_auto_approve.is_some_and(|requested| requested != auto)
+            {
+                return Err(AgentToolError::invalid(
+                    "The existing worker's sandbox or Auto mode differs from the request. Pass newChat with a fresh key to start a separate chat.",
+                ));
+            }
+            Ok(())
+        };
         if self.workspace.ledger_holds(&operation_key) {
             if self.workspace.ledger_holds(&inputs_key) {
                 let selected = selection()?;
+                if let Some((chat, _)) = &selected {
+                    validate_posture(chat)?;
+                }
                 return Ok(json!({ "replayed": true, "reuseChatId": selected.as_ref().map(|v| &v.0), "deliveryMode": selected.as_ref().map(|v| &v.1) }));
             }
             return Err(WorkOutlineError::new(
@@ -3810,12 +3833,16 @@ impl AgentToolsService {
         // Inputs first: a crash between the two marks leaves the operation
         // unclaimed, and the retry claims both.
         let selected = match selection()? {
-            Some(selected) => Some(selected),
+            Some(selected) => {
+                validate_posture(&selected.0)?;
+                Some(selected)
+            },
             None => match (args.reuse_chat_id.as_deref(), args.delivery_mode.as_deref()) {
                 (Some(chat_id), Some(mode)) if matches!(mode, "run" | "steer" | "queue" | "awaitingInput") => {
                     if chat_id.contains(':') || chat_id.is_empty() || chat_id.len() > 64 {
                         return Err(AgentToolError::invalid("invalid reuse chat id"));
                     }
+                    validate_posture(chat_id)?;
                     let key = format!("{selection_prefix}{chat_id}:{mode}");
                     self.workspace.ledger_mark(&key).map_err(ledger)?;
                     Some((chat_id.to_owned(), mode.to_owned()))

@@ -2155,6 +2155,35 @@ async fn hand_off_orchestrator_tool_reads_an_integer_window_and_refuses_a_bad_on
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn reuse_posture_mismatch_leaves_the_child_claim_unwritten() {
+    let rig = rig().await;
+    let mut config: mast_proto::ChatConfig = serde_json::from_value(
+        launch_args("unused", "unused", "workspace-write")["config"].clone(),
+    ).unwrap();
+    config.auto_approve = true;
+    rig.core.workspace.set_chat_config(OTHER_CHAT, &config).unwrap();
+    let (_lease, token) = mint_token(&rig, CHAT);
+
+    let claim = json!({
+        "idempotencyKey": "posture-claim", "inputsHash": "abcd",
+        "reuseChatId": OTHER_CHAT, "deliveryMode": "queue", "requestedAutoApprove": false,
+    });
+    let error = tool(&rig, &token, "chat_claim_child", claim.clone()).await.unwrap_err();
+    assert!(error.contains("Auto mode differs"), "{error}");
+
+    // A different fingerprint can still claim this key because refusal made no writes.
+    let mut matching = claim;
+    matching["inputsHash"] = json!("1234");
+    matching["requestedAutoApprove"] = json!(true);
+    let reply = tool(&rig, &token, "chat_claim_child", matching.clone()).await.unwrap();
+    assert_eq!(reply["reuseChatId"], OTHER_CHAT);
+    assert_eq!(reply["replayed"], false);
+    let replay = tool(&rig, &token, "chat_claim_child", matching).await.unwrap();
+    assert_eq!(replay["replayed"], true);
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_coordinator_hands_off_a_stalled_child_through_source_chat() {
     let rig = rig().await;
     let root = create_item(&rig, "stalled-root", "Coordinator", None).await;

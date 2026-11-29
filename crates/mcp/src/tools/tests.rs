@@ -1827,6 +1827,27 @@ async fn create_chat_refuses_reuse_when_the_existing_posture_differs() {
 }
 
 #[tokio::test]
+async fn create_chat_claim_distinguishes_omitted_and_explicit_posture() {
+    let world = Arc::new(World {
+        working: true,
+        reuse_candidates: true,
+        honor_reuse_claim: true,
+        project_chats: vec!["chat-alpha-1"],
+        ..World::default()
+    });
+    let tools = tools(world.clone(), Some(BETA_TOKEN));
+    for (field, value) in [("autoApprove", json!(false)), ("sandbox", json!("workspace-write"))] {
+        let omitted = json!({ "idempotencyKey": field, "workItemId": "item-leaf", "prompt": "Continue" });
+        let mut explicit = omitted.clone();
+        explicit[field] = value;
+        tools.call("create_chat", explicit).await.unwrap();
+        let error = tools.call("create_chat", omitted).await.unwrap_err();
+        assert!(error.contains("different inputs"), "{error}");
+    }
+    assert_eq!(world.writes_of(methods::QUEUE_COMMAND).len(), 2);
+}
+
+#[tokio::test]
 async fn read_only_worker_can_message_wider_parent() {
     let world = Arc::new(World {
         beta_sandbox: Some("read-only"),
