@@ -192,13 +192,15 @@ impl DriverEngine {
         })
     }
 
-    fn close(&self) -> anyhow::Result<()> {
+    fn close(&self, progress: impl Fn(&'static str)) -> anyhow::Result<()> {
+        progress("acquiring the checked shutdown owner");
         let mut life = self
             .life
             .lock()
             .map_err(|_| anyhow::anyhow!("driver teardown panicked"))?;
         if let Life::Running { executor, engine } = &mut *life {
             // Refuse new calls immediately, then wait for the admitted work.
+            progress("closing and draining fixture RPC ingress");
             self.admission.closed.send_replace(true);
             executor.block_on(async {
                 let mut fence = std::pin::pin!(self.admission.active.write());
@@ -213,8 +215,11 @@ impl DriverEngine {
                 })
                 .await;
             });
+            progress("draining engine workers and joining the registry writer");
             executor.drain_session(engine);
+            progress("joining the isolated runtime and ledger writer");
             executor.quiesce_store(engine.core());
+            progress("closing pending client RPC calls and streams");
             self.client.finish_transport_shutdown();
             let Life::Running { executor, engine } = std::mem::replace(&mut *life, Life::Stopped)
             else {
@@ -224,17 +229,27 @@ impl DriverEngine {
         }
         if let Life::Quiesced { executor, engine } = &*life {
             // A failed save retains this phase and the original instance lock.
-            executor.persist_session(engine.core())?;
+            progress("entering checked persistence");
+            let persisted = executor.persist_session(engine.core());
+            progress(if persisted.is_ok() {
+                "checked persistence succeeded"
+            } else {
+                "checked persistence returned an error"
+            });
+            persisted?;
             *life = Life::Stopped;
         }
         Ok(())
     }
 
-    pub(super) async fn shutdown_checked(self: &Arc<Self>) -> anyhow::Result<()> {
+    pub(super) async fn shutdown_checked(
+        self: &Arc<Self>,
+        progress: impl Fn(&'static str) + Send + 'static,
+    ) -> anyhow::Result<()> {
         let owner = self.clone();
         // Once dispatched, blocking work owns the joins and store even when
         // its waiter is cancelled. A second call serializes on the same phase.
-        tokio::task::spawn_blocking(move || owner.close()).await?
+        tokio::task::spawn_blocking(move || owner.close(progress)).await?
     }
 }
 

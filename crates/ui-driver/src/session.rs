@@ -57,6 +57,9 @@ pub(crate) struct CancelShutdownWait {
     pub second_started: tokio::sync::oneshot::Sender<()>,
 }
 
+#[cfg(test)]
+type ShutdownProgress = Arc<dyn Fn(&'static str) + Send + Sync>;
+
 pub struct Session {
     // Field order matters: the shell handle must drop before the context, or
     // gpui reports it as a leaked handle.
@@ -76,6 +79,8 @@ pub struct Session {
     pub(crate) pin_drain_timeout: Duration,
     #[cfg(test)]
     pub(crate) advance_pin_ack_clock: Option<Duration>,
+    #[cfg(test)]
+    pub(crate) shutdown_progress: Option<ShutdownProgress>,
 }
 
 fn init_app(
@@ -198,6 +203,8 @@ impl Session {
             pin_drain_timeout: Duration::from_secs(20),
             #[cfg(test)]
             advance_pin_ack_clock: None,
+            #[cfg(test)]
+            shutdown_progress: None,
         };
         session.draw();
         session.draw();
@@ -213,16 +220,29 @@ impl Session {
         Ok(session)
     }
 
-    /// Keep the UI executor running as queued writes finish and the engine flushes.
+    /// Pump the UI until pin writes are acknowledged, then wait on the engine.
     pub fn shutdown_engine(&mut self) -> Result<(), String> {
+        #[cfg(test)]
+        let shutdown_progress = self.shutdown_progress.clone();
+        let progress = move |phase: &'static str| {
+            #[cfg(test)]
+            if let Some(report) = &shutdown_progress {
+                report(phase);
+            }
+            #[cfg(not(test))]
+            let _ = phase;
+        };
+        progress("freezing fixture pin submission");
         let restart = self
             .cx
             .update(|cx| mast_ui::snapshot::world_begin_restart(&self.shell, cx))?;
+        progress("draining sidebar pin acknowledgements");
         if let Err(error) = self.drain_pin_writes(&restart) {
             self.cx
                 .update(|cx| mast_ui::snapshot::world_cancel_restart(&self.shell, cx));
             return Err(error);
         }
+        progress("pin acknowledgements drained; dispatching owned shutdown");
         #[cfg(test)]
         let cancel_wait = self.cancel_shutdown_wait.take();
         let task = self._runtime.spawn(async move {
@@ -252,11 +272,10 @@ impl Session {
                 })
                 .await;
             }
-            restart.shutdown().await
+            restart.shutdown_with_progress(progress).await
         });
-        while !task.is_finished() {
-            self.pump(Duration::from_millis(20));
-        }
+        // Closing RPC streams can wake foreground redraws. Once the writes
+        // are acknowledged, shutdown needs only the owned Tokio task.
         self._runtime
             .block_on(task)
             .map_err(|error| error.to_string())?

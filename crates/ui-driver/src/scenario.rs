@@ -1094,8 +1094,9 @@ mod tests {
         const WAIT: Duration = Duration::from_secs(15);
 
         let scratch = ScratchDirectories::from_env().unwrap();
-        let mut breadcrumbs =
-            std::fs::File::create(scratch.root().join(PINS_RESTART_BREADCRUMBS)).unwrap();
+        let breadcrumbs = Mutex::new(
+            std::fs::File::create(scratch.root().join(PINS_RESTART_BREADCRUMBS)).unwrap(),
+        );
         // GPUI can draw while flushing effects inside a single scheduler tick
         // or input dispatch. Keep a separate deadline for those calls so the
         // launcher gets a diagnostic even if the UI thread never returns.
@@ -1113,11 +1114,12 @@ mod tests {
                 }
             }
         });
-        let mut checkpoint = |phase| {
+        let checkpoint = Arc::new(move |phase: &'static str| {
+            let mut breadcrumbs = breadcrumbs.lock().unwrap();
             writeln!(breadcrumbs, "{phase}").unwrap();
             breadcrumbs.sync_data().unwrap();
             phases.send(phase).unwrap();
-        };
+        });
         checkpoint("booting the initial fixture");
         let runtime = serve::new_runtime().unwrap();
         let world = SmallWorld::from_preset("scheduled-pins", 1).unwrap();
@@ -1487,6 +1489,7 @@ mod tests {
         runner.session().settle();
         checkpoint("finished settling after the Weekly unpin click");
         let retry_owner = runner.session().restart_owner();
+        runner.session().shutdown_progress = Some(checkpoint.clone());
         checkpoint("entering checked shutdown with the final-save failure trigger installed");
         let error = runner.act(&Action::Restart, &mut timing).unwrap_err();
         checkpoint("checked shutdown returned an error");

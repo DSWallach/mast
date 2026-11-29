@@ -459,7 +459,14 @@ impl WorldRestart {
     }
 
     pub async fn shutdown(self) -> Result<(), String> {
-        self.0.shutdown_for_restart().await
+        self.shutdown_with_progress(|_| {}).await
+    }
+
+    pub async fn shutdown_with_progress(
+        self,
+        progress: impl Fn(&'static str) + Send + 'static,
+    ) -> Result<(), String> {
+        self.0.shutdown_for_restart(progress).await
     }
 }
 

@@ -201,11 +201,14 @@ impl EngineHandle {
     }
 
     #[cfg(feature = "ui-driver")]
-    pub(crate) async fn shutdown_for_restart(&self) -> Result<(), String> {
+    pub(crate) async fn shutdown_for_restart(
+        &self,
+        progress: impl Fn(&'static str) + Send + 'static,
+    ) -> Result<(), String> {
         self.driver
             .as_ref()
             .ok_or("the driver has no isolated engine owner to restart")?
-            .shutdown_checked()
+            .shutdown_checked(progress)
             .await
             .map_err(|error| error.to_string())
     }
