@@ -477,8 +477,9 @@ mod catalog_tests {
         }
         let response = request("tools/list", json!({})).await;
         let listed = response["result"]["tools"].as_array().unwrap();
-        assert_eq!(listed.len(), 25);
+        assert_eq!(listed.len(), 28);
         assert!(listed.iter().any(|tool| tool["name"] == "context_read_slice"));
+        assert!(listed.iter().any(|tool| tool["name"] == "directive_propose"));
         let bind = listed
             .iter()
             .find(|tool| tool["name"] == "bind_chat_worktree")
@@ -567,6 +568,32 @@ mod catalog_tests {
         .to_string()
         .len();
         assert!(bytes < 550, "{bytes} bytes");
+    }
+
+    #[test]
+    fn directive_tools_are_in_role_catalogs_but_not_the_verifiers() {
+        use AgentRoleProfile::*;
+        for name in mast_proto::agent_tools::tools::DIRECTIVES {
+            for (role, visible) in [
+                (None, true),
+                (Some(Worker), true),
+                (Some(Lead), true),
+                (Some(Manager), true),
+                (Some(Admin), true),
+                (Some(Verifier), false),
+            ] {
+                assert_eq!(tool_visible(role, name), visible, "{name} for {role:?}");
+            }
+        }
+        // The Verifier catalog is unchanged by the ledger.
+        assert_eq!(mast_proto::context_slice::VERIFIER_TOOL_NAMES.len(), 17);
+        let tools = Tools::new(Arc::new(Mast::with_client(
+            memory_client(Arc::new(CatalogEngine::default())),
+            Some("fixture-token".into()),
+        )));
+        for tool in tools.list().into_iter().filter(|t| mast_proto::agent_tools::tools::DIRECTIVES.contains(&t.name)) {
+            assert!(tool.description.len() <= 200, "{} description grew", tool.name);
+        }
     }
 
     #[test]

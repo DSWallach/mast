@@ -232,6 +232,20 @@ pub mod methods {
     /// so — like `WorkOutlineMutate` — handled locally and NOT forwardable.
     /// Failures use the same `work-outline/<code>: <message>` strings.
     pub const WORK_OUTLINE_QUERY: &str = "WorkOutlineQuery";
+    /// The directive ledger (`directive-ledger-v1`). Writes are the local
+    /// user's registry writes (`mast_proto::directives::ProposeDirectiveParams`,
+    /// `ReviewDirectivesParams`, `RecordDirectiveCopyParams` →
+    /// `WorkOutlineMutateReply`); only the user reviews. Reads answer from the
+    /// local replica: `ListDirectivesParams` → `ListDirectivesReply`,
+    /// `GetDirectiveSetParams` → `DirectiveSetReply`,
+    /// `CompareDirectiveSetsParams` → `DirectiveDiff`. Forwardable with
+    /// `targetDeviceId`; failures use `work-outline/<code>: <message>`.
+    pub const PROPOSE_DIRECTIVE: &str = "ProposeDirective";
+    pub const REVIEW_DIRECTIVES: &str = "ReviewDirectives";
+    pub const LIST_DIRECTIVES: &str = "ListDirectives";
+    pub const GET_DIRECTIVE_SET: &str = "GetDirectiveSet";
+    pub const COMPARE_DIRECTIVE_SETS: &str = "CompareDirectiveSets";
+    pub const RECORD_DIRECTIVE_COPY: &str = "RecordDirectiveCopy";
     /// Validate a Work Outline execution configuration on the Space's owning
     /// device: `mast_proto::ValidateExecutionConfigurationParams` (`{scope}`
     /// | `{chatId}` | `{resolved}`, `hostCapabilities`) →

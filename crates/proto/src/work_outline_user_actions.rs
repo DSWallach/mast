@@ -603,6 +603,10 @@ pub struct WorkItemInstructionProposalView {
     /// Why (optional, short; all actions).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rationale: Option<String>,
+    /// An earlier pending proposal this one replaces: approving this one
+    /// rejects that one in the same batch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersedes_proposal_id: Option<String>,
     /// The effective review: when the approval instruction exists this is an
     /// approval (synthesized from the instruction when a concurrent reject
     /// won the register).
@@ -638,7 +642,16 @@ pub struct ProposeWorkItemInstructionParams {
     pub instruction_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rationale: Option<String>,
+    /// A pending proposal in the same Space that this one replaces.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersedes_proposal_id: Option<String>,
     pub operation_id: String,
+}
+
+/// The rejection reason written on a proposal another approved proposal
+/// replaced.
+pub fn superseded_proposal_reason(by_proposal_id: &str) -> String {
+    format!("Superseded by proposal {by_proposal_id}")
 }
 
 impl WorkItemInstructionProposalView {

@@ -122,6 +122,7 @@ fn proposal_view_field_names_are_pinned() {
         base_text: Some("Always lint".into()),
         base_updated_at: 5,
         rationale: Some("clearer".into()),
+        supersedes_proposal_id: None,
         review: Some(InstructionProposalReview {
             state: ProposalReviewState::Approved,
             by: agent(),
@@ -228,6 +229,7 @@ fn mutation_field_names_are_pinned() {
             action: ProposalAction::Add,
             instruction_id: None,
             rationale: None,
+            supersedes_proposal_id: None,
             operation_id: "op-3".into(),
         }),
         json!({
@@ -424,6 +426,7 @@ fn modification_proposals_round_trip_and_old_rows_read_as_add() {
             action: ProposalAction::Remove,
             instruction_id: Some("i-1".into()),
             rationale: Some("obsolete".into()),
+            supersedes_proposal_id: None,
             operation_id: "op-5".into(),
         }),
         json!({

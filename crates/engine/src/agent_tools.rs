@@ -55,6 +55,7 @@ mod archive;
 mod await_background;
 pub use await_background::{clear_awaiting_background, declare_awaiting_background, is_awaiting_background};
 mod codespace;
+mod directive_tools;
 pub(crate) use codespace::is_codespace_approval_key;
 pub(crate) mod command_run;
 mod external_run_observed;
@@ -725,6 +726,9 @@ struct ProposeInstructionArgs {
     message_id: Option<String>,
     #[serde(default)]
     tool_call_id: Option<String>,
+    /// A pending proposal this one replaces.
+    #[serde(default)]
+    supersedes_proposal_id: Option<String>,
 }
 
 /// Only the prompt and attachments come from the caller; every other Run
@@ -1698,6 +1702,9 @@ impl AgentToolsService {
             }
             tools::APPLY_CONTAINER_TEMPLATE => self.apply_container_template(context, arguments),
             tools::PROPOSE_INSTRUCTION => self.propose_instruction(context, arguments),
+            tools::DIRECTIVE_PROPOSE => self.directive_propose(context, arguments),
+            tools::DIRECTIVE_LIST => self.directive_list(context, arguments),
+            tools::DIRECTIVE_RECORD_COPY => self.directive_record_copy(context, arguments),
             tools::PROPOSE_APPROVAL_RULE => self.propose_approval_rule(context, arguments),
             tools::ADMIN => self.admin(context, arguments),
             tools::WORKFLOW_PACK_EXPORT
@@ -3653,6 +3660,7 @@ impl AgentToolsService {
                 action,
                 instruction_id: instruction_id.clone(),
                 rationale: non_empty(args.rationale),
+                supersedes_proposal_id: non_empty(args.supersedes_proposal_id),
                 operation_id,
             });
         let reply = self.apply(context, &mutation)?;

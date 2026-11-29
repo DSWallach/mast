@@ -44,6 +44,7 @@ use sha2::{Digest, Sha256};
 use super::*;
 
 pub mod container_templates;
+pub mod directives;
 pub mod execution;
 pub mod instructions;
 pub mod linear;
@@ -69,6 +70,7 @@ pub use execution::{KIND_CHAT_EXECUTION_BINDINGS, KIND_EXECUTION_CONFIGURATIONS}
 pub use linear::KIND_WORK_OUTLINE_SPACE_SETTINGS;
 pub use templates::KIND_WORK_ITEM_TEMPLATES;
 pub use user_actions::{KIND_USER_ACTION_REQUESTS, KIND_WORK_ITEM_INSTRUCTION_PROPOSALS};
+pub use directives::{KIND_DIRECTIVES, KIND_DIRECTIVE_COPIES, KIND_DIRECTIVE_SET_REVISIONS};
 
 /// Every outline kind this build writes: the `delete_space` cascade and the
 /// orphan sweep cover exactly these. Later milestones append their kinds.
@@ -92,6 +94,9 @@ pub const WORK_OUTLINE_KINDS: &[&str] = &[
     // Planning artifacts carry `spaceId` too: the Space cascade and the
     // orphan sweep cover them.
     mast_proto::artifacts::KIND_ARTIFACTS,
+    KIND_DIRECTIVES,
+    KIND_DIRECTIVE_COPIES,
+    KIND_DIRECTIVE_SET_REVISIONS,
 ];
 
 /// Additive schema version stamped on every outline row (`v`).
@@ -856,6 +861,22 @@ impl RegistryDoc {
                 "Only a user may change the coordinator hand-off limit",
             ));
         }
+        if matches!(mutation, WorkOutlineMutation::ReviewDirectives(_))
+            && actor.kind != WorkOutlineActorKind::User
+        {
+            return Err(WorkOutlineError::unauthorized(
+                "Only the user can review directives",
+            ));
+        }
+        if matches!(
+            mutation,
+            WorkOutlineMutation::RecordDirectiveSetRevision(_) | WorkOutlineMutation::ExpireDirective(_)
+        ) && actor.kind == WorkOutlineActorKind::Agent
+        {
+            return Err(WorkOutlineError::unauthorized(
+                "Agents cannot expire directives or record directive sets",
+            ));
+        }
         if actor.kind == WorkOutlineActorKind::Agent {
             let chat_id = actor.chat_id.as_deref().ok_or_else(|| {
                 WorkOutlineError::unauthorized("Agent changes need an originating Chat")
@@ -1084,6 +1105,37 @@ impl RegistryDoc {
             WorkOutlineMutation::ApplyContainerTemplate(p) => self
                 .apply_container_template(p, actor, now_ms)
                 .map(|_| empty),
+            WorkOutlineMutation::ProposeDirective(p) => {
+                let id = self.propose_directive(p, actor, now_ms)?;
+                Ok(WorkOutlineMutateReply {
+                    directive_id: Some(id),
+                    ..Default::default()
+                })
+            }
+            WorkOutlineMutation::ReviewDirectives(p) => {
+                self.review_directives(p, actor, now_ms).map(|_| empty)
+            }
+            WorkOutlineMutation::RecordDirectiveCopy(p) => {
+                let id = self.record_directive_copy(p, actor, now_ms)?;
+                Ok(WorkOutlineMutateReply {
+                    directive_copy_id: Some(id),
+                    ..Default::default()
+                })
+            }
+            WorkOutlineMutation::RecordDirectiveSetRevision(p) => {
+                let id = self.record_directive_set_revision(p, actor, now_ms)?;
+                Ok(WorkOutlineMutateReply {
+                    directive_set_revision_id: Some(id),
+                    ..Default::default()
+                })
+            }
+            WorkOutlineMutation::ExpireDirective(p) => {
+                let id = self.expire_directive(p, actor, now_ms)?;
+                Ok(WorkOutlineMutateReply {
+                    directive_id: Some(id),
+                    ..Default::default()
+                })
+            }
         }
     }
 

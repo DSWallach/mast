@@ -150,6 +150,10 @@ pub mod capabilities {
     /// Clients send the mutation only to hosts that advertise it: an older
     /// host would drop it.
     pub const ROLE_MODEL_DEFAULTS_V1: &str = "role-model-defaults-v1";
+    /// The host reads and writes the directive ledger (`directives`,
+    /// `directiveCopies`, `directiveSetRevisions`; the directive
+    /// `WorkOutlineMutate` ops and the `*Directive*` RPCs).
+    pub const DIRECTIVE_LEDGER_V1: &str = "directive-ledger-v1";
 
     /// Per-harness token: `work-outline-instruction-envelope-v1/<harness>`,
     /// where `<harness>` is the harness id's wire spelling (`claude-code`,
@@ -203,6 +207,7 @@ pub mod capabilities {
         LEAD_TIER_V1,
         MANAGER_ADOPT_V1,
         ROLE_MODEL_DEFAULTS_V1,
+        DIRECTIVE_LEDGER_V1,
     ];
 
     pub fn current() -> Vec<String> {

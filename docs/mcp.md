@@ -191,7 +191,8 @@ The queue is off until `<engine data dir>/build-queue.json` enables it and descr
 The tool catalog a chat sees depends on its live role. A Worker sees a short list
 (its own reads, `report_to_parent`, `send_message`, user action requests, artifact
 publishing, `review_publish`, friction, the `build_*` tools, `run_command`,
-`command_status`, `await_background`). A Verifier (a reviewer or spec auditor)
+`command_status`, `await_background`, and the directive tools `directive_propose`,
+`directive_list` and `directive_record_copy`). A Verifier (a reviewer or spec auditor)
 sees a read-and-review list: chat and plan reads, `report_to_parent`,
 `review_get`, `review_publish`, friction, `bind_chat_worktree`,
 `command_status`, `await_background`, and `build_list`, `build_status` and
@@ -220,6 +221,54 @@ with no role sees the ordinary catalog. The role is re-read from the engine on
 each listing, so a hand-off or an archived scope changes what a chat sees without
 a restart. Schemas are compact, and visibility never replaces the engine's own
 authorization of a call.
+
+### Directive ledger tools
+
+Directives are the rules, decisions and preferences the user states, stored
+once with an id (`D-n`), a source and a status (the model is in
+`docs/internal/directives.md`). Workers, Leads, Managers and coordinators get
+three tools; the Verifier catalog does not. Only the user approves, edits,
+rejects or retires a directive, so there is no review tool.
+
+- `directive_propose {text, idempotencyKey, kind?, topic?, scope?,
+  sourceMessageId?, sourceExcerpt?, supersedes?, coexists?, expiresWhen?,
+  rationale?}` records one. `kind` is `rule` (default), `decision` or
+  `preference`; `topic` is a lowercase slug such as `cargo.slots`; `scope` is
+  `project` (default: the nearest project above the caller's item, else the
+  item, else the Space root), `item` or `spaceRoot`. `sourceMessageId` cites the
+  user's own message in the caller's chat: the engine checks it is a user-role
+  message the human typed (not a relay or a Mast system message) and that it
+  contains `sourceExcerpt` (default: its first 200 characters). A verified
+  directive is in force at once (provisional) and confirms itself after 24
+  hours; anything else is the agent's proposal, NOT in force until the user
+  approves it, and lapses unreviewed after 7 days. A citation that fails the
+  check is not an error: the reply carries `sourceRejected` with the reason.
+  `supersedes` names the directives (ids or labels) it replaces; they retire
+  while it is in force. When the text conflicts with a current directive or a
+  live instruction (same topic, token Jaccard of at least 0.35, or the same
+  subject with contradicting quantities) and neither `supersedes` nor
+  `coexists: true` is given, nothing is recorded and the reply is `{status:
+  "needsDecision", conflicts: [{id, label?, kind, text, topic?, score,
+  reasons}]}`. Otherwise it replies `{directiveId, label, status, provisional,
+  supersedes, note, sourceRejected?, conflicts?}`. A `supersedes` cycle is
+  refused. `expiresWhen` is `{kind: "itemCompleted", workItemId}`, `{kind:
+  "at", at}` or `{kind: "commitLanded", sha}`.
+- `directive_list {status?, topic?, workItemId?}` returns the directives that
+  apply to the item (default: the caller's), Space-root ones included, as
+  `{inForce, proposedNotInForce, retiredCount}`; `status: "retired"` lists
+  `retired` instead of the count, and `status: "all"` adds `rejected`.
+- `directive_record_copy {directiveId, kind, locator, idempotencyKey, hash?}`
+  records where the directive's text was copied (`instruction`, `claudeMemory`,
+  `artifact`, `repoDoc` or `chatPacket`) so the copy can be retired when the
+  directive is.
+
+`work_outline_propose_instruction` also takes `supersedesProposalId`: a pending
+instruction proposal in the same Space that the new one replaces. Approving the
+new proposal rejects the old one in the same write ("Superseded by proposal
+…"), so it leaves Needs You without a separate dismissal.
+
+`directive_propose` and `directive_record_copy` count as state-changing for the
+Manager status nudge.
 
 `quota_status {}` returns this device's cached account quota windows and any
 token totals recorded for the calling chat. It also carries `broker`, the quota
