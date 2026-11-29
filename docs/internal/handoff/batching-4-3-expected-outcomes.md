@@ -1,6 +1,6 @@
 # Batching §4.3 expected outcomes (rev 6)
 
-Rev 5 adds the held instruction-only notes outcomes (H1 to H21) at the end. They belong to proposal §4.8, a separate slice after §4.3 and after quota slice 1. The §4.3 outcomes 1 to 8 are unchanged.
+Rev 6 adds the held instruction-only notes outcomes (H1 to H21) at the end. They belong to proposal §4.8, a separate slice after §4.3 and after quota slice 1. The §4.3 outcomes 1 to 8 are unchanged.
 
 Scope: when an agent note is delivered by steer or run, unread queued rows from the same sending chat to the same target chat are delivered ahead of it, oldest first, in one delivery. Rows from other senders and rows the user typed stay queued. Drain, dispatch and restore batching (§4.1, 4.2, 4.5) is out of scope.
 
@@ -105,7 +105,7 @@ H16. **Validation.** A hold combined with `wait`, `run` or `steer` is rejected. 
 
 H17. **Archived or finished chat.** A hold sent to an archived or finished chat is refused at send. Rows already held when a chat is archived stay visibly held. They are never delivered or lost unless the chat is unarchived and given work. Tests: `a_hold_to_an_archived_chat_is_refused`, `rows_held_when_a_chat_is_archived_stay_held_until_it_is_unarchived_and_given_work`.
 
-H18. **Stale held row.** A held row is delivered as written, after its header and a held-since time. The held-since time is a prompt-only line before each held row, like the boundary line, and is never written to the transcript. A sender corrects it with a later held note, which goes out after it. Agents cannot withdraw a queued row; only the user can, through the UI. Test: `a_stale_held_row_is_delivered_as_written_and_a_later_note_follows_it` (asserts the held-since line is in the provider prompt and not in the transcript).
+H18. **Stale held row.** A held row is delivered as written, after its header and a held-since time. The held-since time is a prompt-only line just before each held row's header, like the boundary line, and is never written to the transcript. A sender corrects it with a later held note, which goes out after it. Agents cannot withdraw a queued row; only the user can, through the UI. Test: `a_stale_held_row_is_delivered_as_written_and_a_later_note_follows_it` (asserts the held-since line is in the provider prompt and not in the transcript).
 
 H21. **System turns never release.** An auto-continue, a Worker-updates wake, an event or context row, a build row, the hand-off summary Run and the checkpoint leave held rows held. Test: `a_system_wake_or_auto_continue_does_not_release_held_rows`.
 
