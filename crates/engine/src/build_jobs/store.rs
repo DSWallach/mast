@@ -215,6 +215,8 @@ impl Store {
                 tx.execute_batch("ALTER TABLE approved_builds ADD COLUMN branch TEXT NOT NULL DEFAULT ''")
                     .map_err(store_error)?;
             }
+            // The suite hash once covered the whole spec; re-hash stored ones once, never block.
+            approved::rehash_suites(&tx).map_err(store_error)?;
             tx.commit().map_err(store_error)?;
             Ok(Self(Arc::new(Mutex::new(c))))
         })

@@ -92,7 +92,10 @@ generation. Generation goes up by one only for an explicit retry (R10). All
 tables are additive, in the build-jobs SQLite store, with a schema-version bump
 (`SCHEMA_VERSION` 1 to 2, `store.rs:15`; a newer database is already refused at
 open, `store.rs:133`). Nothing is added to `DispatchRecord` or to any
-`crates/proto` type.
+`crates/proto` wire type. Store version 2 has not shipped, so there is no
+migration: a development database made by an earlier commit is repaired on open
+(`branch` is added if missing, and every stored suite and approval is re-hashed
+once with the current argv, host and timeout hash and never blocked for it).
 
 - `frozen_suites(item PRIMARY KEY, suite_id, argv_hash, spec_json, frozen_by,
   frozen_at)`. The coordinator's frozen spec (P1). One current suite per item.

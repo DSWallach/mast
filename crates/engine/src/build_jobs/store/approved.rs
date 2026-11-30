@@ -79,6 +79,39 @@ fn latest_for_k(
     .optional()
 }
 
+/// Give every stored suite and approval the hash its own command, host and timeout now have.
+/// A database made by an earlier, unreleased commit hashed more of the spec (its directory and
+/// branch as well), and comparing such a hash with a new one would block a pending approval for a
+/// change nobody made. This runs on every open and changes nothing once the hashes agree. A row
+/// whose new hash would collide with another row of the same commit, suite and generation is left
+/// as it was.
+pub(super) fn rehash_suites(c: &Connection) -> rusqlite::Result<usize> {
+    let mut changed = 0;
+    let suites: Vec<(String, String, String)> = {
+        let mut stmt = c.prepare("SELECT item, spec_json, argv_hash FROM frozen_suites")?;
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?
+    };
+    for (item, spec_json, stored) in suites {
+        let Ok(spec) = serde_json::from_str::<FrozenSpec>(&spec_json) else { continue };
+        let fresh = spec.hash();
+        if fresh != stored {
+            changed += c.execute("UPDATE frozen_suites SET argv_hash=?2 WHERE item=?1", params![item, fresh])?;
+        }
+    }
+    let rows: Vec<(String, String, String)> = {
+        let mut stmt = c.prepare("SELECT id, spec_json, argv_hash FROM approved_builds WHERE spec_json IS NOT NULL")?;
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?
+    };
+    for (id, spec_json, stored) in rows {
+        let Ok(spec) = serde_json::from_str::<FrozenSpec>(&spec_json) else { continue };
+        let fresh = spec.hash();
+        if fresh != stored {
+            changed += c.execute("UPDATE OR IGNORE approved_builds SET argv_hash=?2 WHERE id=?1", params![id, fresh])?;
+        }
+    }
+    Ok(changed)
+}
+
 /// The owner a job linked to `row_id` is created for, when the row is still waiting for its job.
 pub(super) fn link_target(c: &Connection, row_id: &str) -> Result<String, BuildJobError> {
     let row: Option<(String, String, Option<String>, String, String, String)> = c

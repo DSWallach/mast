@@ -3342,3 +3342,28 @@ fn a_sweep_racing_a_withdraw_never_leaves_a_live_job_behind_a_withdrawn_request(
         assert!(all_jobs(&fx).iter().all(|job| job.state == JobState::Cancelled), "round {round}");
     }
 }
+
+#[test]
+fn a_store_from_before_the_hash_change_is_re_hashed_once_on_open_and_blocks_nothing() {
+    let (fx, host) = (Fixture::new(desktop(2)), FakeHost::default());
+    fx.jobs.freeze_suite(&frozen()).unwrap();
+    let intake = approve(&fx, &bind(SHA_A, "d1", 100), Some("rule-1"));
+    let want = frozen_spec().hash();
+    // An earlier commit hashed the whole spec, so its stored hashes are not the current ones.
+    let db = rusqlite::Connection::open(fx._dir.path().join("build-jobs.sqlite3")).unwrap();
+    db.execute("UPDATE frozen_suites SET argv_hash='old-whole-spec-hash'", []).unwrap();
+    db.execute("UPDATE approved_builds SET argv_hash='old-whole-spec-hash'", []).unwrap();
+    drop(db);
+    let restarted = reopened(&fx);
+    assert_eq!(restarted.frozen_suite("item").unwrap().unwrap().argv_hash, want);
+    let row = restarted.approved_build(&intake.row.as_ref().unwrap().id).unwrap().unwrap();
+    assert_eq!((row.argv_hash.as_str(), row.state), (want.as_str(), ApprovedState::Pending));
+    // The approval is built, not blocked for a change nobody made.
+    restarted.sweep_approved(&host);
+    assert_eq!(all_jobs(&fx).len(), 1);
+    let row = restarted.approved_build(&row.id).unwrap().unwrap();
+    assert_eq!(row.state, ApprovedState::Enqueued);
+    // Opening again changes nothing.
+    let again = reopened(&fx);
+    assert_eq!(again.frozen_suite("item").unwrap().unwrap().argv_hash, want);
+}
