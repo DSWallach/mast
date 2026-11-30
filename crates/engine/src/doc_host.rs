@@ -6943,6 +6943,19 @@ impl DocHost {
         Ok(Some(InstructionRevisionPin { revision_id, revision_hash: revision.body.hash }))
     }
 
+    /// Queue the directive update message as the live refresh would for a
+    /// chat that cannot take a revision in place. For tests of the message
+    /// path, which needs a harness that is not the in-place mock.
+    #[doc(hidden)]
+    pub fn queue_directive_update_for_test(
+        &self,
+        chat_id: &str,
+        work_item_id: &str,
+        key: &str,
+    ) -> Result<(), EngineError> {
+        self.queue_directive_update_message(chat_id, work_item_id, key)
+    }
+
     /// Queue the "directive update" system message for a chat that cannot take
     /// the new revision in place. Once per chat and delivery key: a process
     /// remembers what it queued, and after a restart one durable check of the

@@ -296,3 +296,48 @@ fn an_explicitly_expired_in_force_directive_is_retired_with_its_reason() {
     assert_eq!(block.keys.retired_count, 1);
     assert!(block.text.contains("D-1 \"until the freeze\" → expired (freeze over)."), "{}", block.text);
 }
+
+#[test]
+fn a_retired_line_whose_replacement_row_is_missing_still_renders() {
+    // The replacement was purged from the registry: the view list no longer
+    // has it. The old wording shows with a generic pointer, never as in force.
+    let views = resolve(&c2_records(), 100);
+    let without_replacement: Vec<DirectiveView> =
+        views.iter().filter(|view| view.id != "d3").cloned().collect();
+    let block = render_directive_block(&without_replacement, None, &options()).unwrap();
+    assert!(block.text.contains("D-7 \"One job per slot a/b/c, cap 3 total\" \u{2192} a newer directive."), "{}", block.text);
+    assert!(!block.text.contains("In force:\nD-7"), "{}", block.text);
+}
+
+#[test]
+fn purging_a_retired_directive_changes_the_delivery_key_once() {
+    let views = resolve(&retired_chain(3), 10_000);
+    let before = directive_keys(&views, None);
+    let purged: Vec<DirectiveView> = views.iter().filter(|view| view.id != "d1").cloned().collect();
+    let after = directive_keys(&purged, None);
+    assert_eq!(after.retired_count, before.retired_count - 1);
+    assert_ne!(after.delivery_key, before.delivery_key);
+    // Nothing further changes it.
+    assert_eq!(directive_keys(&purged, None), after);
+}
+
+#[test]
+fn an_unknown_retired_since_shows_the_most_recent_retirements() {
+    let views = resolve(&retired_chain(12), 10_000);
+    let block = render_directive_block(&views, None, &BlockOptions { retired_since_ms: None, ..options() }).unwrap();
+    assert_eq!(block.text.matches(" \u{2192} ").count(), BLOCK_MAX_RETIRED);
+    // Most recent first: the last retirement is listed, the very first is not.
+    assert!(block.text.contains("\"rule number 11\""), "{}", block.text);
+    assert!(!block.text.contains("\"rule number 1\""), "{}", block.text);
+}
+
+#[test]
+fn a_time_expired_directive_is_listed_by_its_expiry_time() {
+    let mut rule = approved(record("d1", 1, 0, DirectiveKind::Rule, "until the freeze"), 5, None);
+    rule.expires_when = Some(DirectiveExpiry::At { at: 500 });
+    let views = resolve(&[rule], 1_000);
+    let inside = render_directive_block(&views, None, &BlockOptions { retired_since_ms: Some(400), ..options() }).unwrap();
+    assert!(inside.text.contains("\"until the freeze\""), "{}", inside.text);
+    let outside = render_directive_block(&views, None, &BlockOptions { retired_since_ms: Some(600), ..options() });
+    assert!(outside.is_none_or(|block| !block.text.contains("\"until the freeze\"")));
+}

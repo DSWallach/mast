@@ -8593,3 +8593,84 @@ async fn a_hand_off_orchestrator_successor_gets_the_directive_list_once_across_a
     assert!(!prompt.contains("Item page uses option A."), "the seed stays as first delivered");
     rig.core.shutdown().await;
 }
+
+fn directive_update_turns(rig: &Rig, needle: &str) -> usize {
+    rig.mock.turns().iter().filter(|turn| turn.prompt.contains(needle)).count()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_directive_update_message_is_queued_once_per_chat_and_key() {
+    let rig = rig().await;
+    mark_project(&rig).await;
+    let (_old, new) = seed_slot_supersession(&rig).await;
+    let chat = launch(&rig, &params(&rig, "dir-message", "Start")).await.unwrap().chat_id;
+    settle(&rig, &chat).await;
+    let host = &rig.core.doc_host;
+    host.queue_directive_update_for_test(&chat, &rig.item, "key-one").unwrap();
+    host.queue_directive_update_for_test(&chat, &rig.item, "key-one").unwrap();
+    wait_for(|| directive_update_turns(&rig, "directive update key-one") == 1, "the update message").await;
+    settle(&rig, &chat).await;
+    assert_eq!(directive_update_turns(&rig, "directive update key-one"), 1, "a repeat is a no-op");
+    let text = rig.mock.turns().iter().find(|turn| turn.prompt.contains("directive update key-one")).unwrap().prompt.clone();
+    assert!(text.contains(&new.label) && text.contains("replaces every earlier list"), "{text}");
+    // A different key is a new update.
+    host.queue_directive_update_for_test(&chat, &rig.item, "key-two").unwrap();
+    wait_for(|| directive_update_turns(&rig, "directive update key-two") == 1, "the second update").await;
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_set_that_became_empty_sends_a_message_saying_so() {
+    let rig = rig().await;
+    mark_project(&rig).await;
+    let chat = launch(&rig, &params(&rig, "dir-empty", "Start")).await.unwrap().chat_id;
+    settle(&rig, &chat).await;
+    // An empty key stands for "no directives now".
+    rig.core.doc_host.queue_directive_update_for_test(&chat, &rig.item, "").unwrap();
+    wait_for(|| directive_update_turns(&rig, "The directive list is now empty") == 1, "the empty-set message").await;
+    rig.core.doc_host.queue_directive_update_for_test(&chat, &rig.item, "").unwrap();
+    settle(&rig, &chat).await;
+    assert_eq!(directive_update_turns(&rig, "The directive list is now empty"), 1);
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_set_over_the_revision_limit_records_nothing_and_keeps_the_hand_off_going() {
+    let rig = rig().await;
+    mark_project(&rig).await;
+    for n in 0..61 {
+        rig.client.call(
+            methods::PROPOSE_DIRECTIVE,
+            json!({ "spaceId": SPACE, "scope": { "scope": "spaceRoot" }, "kind": "rule",
+                    "topic": format!("topic.{n}"), "text": format!("Rule number {n} stands."), "operationId": format!("bulk-{n}") }),
+        ).await.unwrap();
+    }
+    let now = chrono::Utc::now().timestamp_millis();
+    let handed = mast_engine::directives::render::handoff_directives(&rig.core.workspace, SPACE, &rig.item, None, now).expect("a block");
+    assert_eq!(handed.revision_id, None, "over 60 entries nothing is recorded");
+    assert!(rig.core.workspace.directive_set_revisions(SPACE).is_empty());
+    assert!(handed.overflow.rules_over_budget);
+    assert!(handed.text.contains("directive_list"), "{}", handed.text);
+    for n in 0..61 {
+        assert!(handed.text.contains(&format!("Rule number {n} stands.")), "rule {n} is never dropped");
+    }
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_marker_word_in_the_last_user_message_nudges_a_manager_once() {
+    let rig = rig().await;
+    mark_project(&rig).await;
+    let source = launch(&rig, &manager_params(&rig, "dir-marker", "Start managing")).await.unwrap().chat_id;
+    wait_for(|| manager_chat(&rig).as_deref() == Some(source.as_str()), "Manager role").await;
+    settle(&rig, &source).await;
+    continue_chat(&rig, &source, "marker-1", "From now on, run the targeted tests first").await.unwrap();
+    wait_for(|| directive_update_turns(&rig, "directive check]") == 1, "the nudge").await;
+    settle(&rig, &source).await;
+    assert_eq!(directive_update_turns(&rig, "directive check]"), 1, "once per user message");
+    // A message without a marker word is not nudged.
+    continue_chat(&rig, &source, "marker-2", "Thanks, looks good").await.unwrap();
+    settle(&rig, &source).await;
+    assert_eq!(directive_update_turns(&rig, "directive check]"), 1);
+    rig.core.shutdown().await;
+}

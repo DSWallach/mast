@@ -57,6 +57,14 @@ pub(crate) fn nudge_if_due(host: &DocHost, chat_id: &str) {
         return;
     }
     let id = marker_nudge_message_id(chat_id, &message_id);
+    // A process remembers what it nudged, so a delivered row that no longer
+    // shows in the queue, commands or transcript cannot be nudged twice.
+    static NUDGED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    let nudged = NUDGED.get_or_init(Default::default);
+    if nudged.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(&id) {
+        return;
+    }
     match host.message_id_seen(chat_id, &id) {
         Ok(false) => {}
         Ok(true) => return,
@@ -65,7 +73,10 @@ pub(crate) fn nudge_if_due(host: &DocHost, chat_id: &str) {
             return;
         }
     }
-    if let Err(error) = host.queue_context_message(chat_id, &id, &marker_nudge_text()) {
-        tracing::warn!(chat = %chat_id, %error, "directive nudge not queued");
+    match host.queue_context_message(chat_id, &id, &marker_nudge_text()) {
+        Ok(_) => {
+            nudged.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(id);
+        }
+        Err(error) => tracing::warn!(chat = %chat_id, %error, "directive nudge not queued"),
     }
 }
