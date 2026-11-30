@@ -1132,7 +1132,10 @@ impl RpcService for EndedPairing {
                 let removed = self.ledger.ack(&self.peer_id, &key(params)?);
                 Ok(RpcReply::Value(serde_json::json!({ "removed": removed })))
             }
-            other => Err(RpcError::Failed(format!("{other} needs a paired device; this pairing is revoked"))),
+            other => Err(RpcError::Failed(match self.ledger.pairing_state(&self.peer_id) {
+                Some(crate::peer_ledger::PairingState::Revoking) => format!("pairing-revoking: {other} is refused; this pairing is being revoked"),
+                _ => format!("pairing-revoked: {other} is refused; this pairing is revoked"),
+            })),
         }
     }
 }
