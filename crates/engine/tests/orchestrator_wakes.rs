@@ -2234,6 +2234,39 @@ async fn reports_racing_a_user_turn_are_delivered_exactly_once() {
     rig.core.shutdown().await;
 }
 
+/// A user send pulls a queued wake row back before it runs. Nothing calls
+/// `evaluate` afterwards: the session updates of the user's turn alone put
+/// the report back out once that turn ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_report_pulled_back_by_a_user_send_goes_out_after_that_turn() {
+    let rig = Rig::new().await;
+    let handle = rig.core.doc_host.open(ORCH).unwrap();
+    rig.wakes.report_to_parent("w1", "pulled back report").await.unwrap();
+    rig.advance(WAKE_WINDOW_MS);
+    {
+        // Hold the drain so the wake row is still queued when the user sends.
+        let _drain = handle.test_queue_drain_guard().await;
+        rig.wakes.evaluate(ORCH, false).await;
+        let queue = handle.doc().read_queue().unwrap();
+        assert!(queue.iter().any(|row| row.text.contains("pulled back report")), "{queue:?}");
+        rig.core.doc_host.queue_message(ORCH, "user message", Vec::new()).unwrap();
+        let queue = handle.doc().read_queue().unwrap();
+        assert_eq!(queue.iter().map(|row| row.text.as_str()).collect::<Vec<_>>(), vec!["user message"]);
+    }
+    assert!(rig.wakes.status(ORCH).held.is_empty(), "pulled-back events wait outside the core");
+    rig.wait_for_prompt(|prompt| prompt == "user message").await;
+    rig.wakes.ingest_sessions(&[session(ORCH, SessionStatus::Working)]).await;
+    assert!(rig.wake_prompts().is_empty());
+    let _ = rig.finish.send(());
+    rig.wait_for(|| !rig.core.sessions.turn_in_flight(ORCH), "the user's turn to end").await;
+    rig.wakes.ingest_sessions(&[session(ORCH, SessionStatus::Idle)]).await;
+    rig.wait_for(|| rig.wake_prompts().iter().any(|p| p.contains("pulled back report")), "the pulled-back report").await;
+    rig.settle().await;
+    assert_eq!(rig.wake_prompts().iter().filter(|p| p.contains("pulled back report")).count(), 1);
+    let _ = rig.finish.send(());
+    rig.core.shutdown().await;
+}
+
 /// Reviewer → worker → Manager: the reviewer's report wakes only the worker,
 /// the worker's report reaches the Manager despite a forgotten draft, and
 /// neither is told twice or to the wrong chat.

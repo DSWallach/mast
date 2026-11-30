@@ -553,6 +553,11 @@ impl EventTurns {
         lock(&self.cancelled).remove(chat_id).unwrap_or_default()
     }
 
+    /// Chats with pulled-back events waiting for `evaluate` to restore them.
+    pub fn cancelled_chats(&self) -> Vec<String> {
+        lock(&self.cancelled).keys().cloned().collect()
+    }
+
     pub fn mark_dispatched(&self, chat_id: &str) {
         if let Some(turn) = lock(&self.turns).get_mut(chat_id) {
             turn.dispatched = true;
@@ -3211,9 +3216,12 @@ impl OrchestratorWakes {
             }
         }
         // Orchestrators that recorded something, plus any holding events
-        // whose blocker (a running turn) may just have ended.
+        // whose blocker (a running turn) may just have ended, plus any whose
+        // queued wake a user send pulled back: those events sit outside the
+        // core until `evaluate` restores them.
         let mut targets: HashSet<String> = recorded;
         targets.extend(lock(&self.inner.state).core.orchestrators_with_held());
+        targets.extend(self.inner.event_turns.cancelled_chats());
         for orch in targets {
             self.evaluate(&orch, false).await;
         }
