@@ -52,6 +52,10 @@ Quota is decided on the host that runs the work, from that host's own readings a
 
 A turn that is held says why, names the login by its label (never an email address or a token) and gives the next step. **Token expired** means the provider rejected the login's access token. Mast never refreshes a token itself, so sign in to that login again; held work resumes after the next successful usage check. Other reasons: the Keychain item for the login can't be read, the chat's login was removed, or the chat's login changed while its message waited.
 
+A held turn also leaves a notice in its chat with the same reason, so the transcript shows why nothing started. The message stays queued in its place and keeps its order: later messages in that chat wait behind it, and only stop, cancel and the controls that do not start a provider turn pass it. Mast keeps reading the held login's usage while anything is held, even when nothing else is running, and starts the turn once a fresh reading for that provider has room under the cap. Removing the queued message, cancelling the command, archiving the chat or moving it to another device drops the hold, and Mast stops reading that login for it.
+
+Chats on Cursor, Grok, Devin, Hermes, Pi and opencode have no quota reading to enforce, so their turns start without a quota check, and each such turn is marked in the chat: "Quota is not tracked for …". Claude Code, Codex and Antigravity are always checked. A reading that fails, errors or can't be verified never counts as "not tracked": those turns are held.
+
 ### Set the mode and caps
 
 Open **Settings → Accounts** and find **Quota caps**, below the accounts. Caps are how much of a plan dispatched work may use; the rest stays free for your interactive chats.
