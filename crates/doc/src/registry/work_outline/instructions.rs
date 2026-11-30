@@ -432,7 +432,7 @@ impl RegistryDoc {
             Some(error) => Err(format!(
                 "{action} would put \"{}\" over the instruction budget: {error}. \
                  Shorten its instructions (or those it inherits), then try again.",
-                item.title
+                item.title.as_deref().unwrap_or("Untitled")
             )),
         }
     }
