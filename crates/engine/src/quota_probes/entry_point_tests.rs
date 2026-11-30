@@ -171,12 +171,21 @@ struct Fixture {
     managed_script: ManagedScript,
     probe_accounts: ProbeAccounts,
     data_dir: std::path::PathBuf,
+    repo: std::path::PathBuf,
     submissions: Arc<Submissions>,
     _dir: tempfile::TempDir,
 }
 
 impl Fixture {
     async fn new(policy: ProviderQuotaPolicy) -> Self {
+        Self::with_saved_peers(policy, &[]).await
+    }
+
+    /// `peers` are saved before the engine starts, as `mast peer add` leaves them.
+    async fn with_saved_peers(
+        policy: ProviderQuotaPolicy,
+        peers: &[crate::peer_outbound::SavedPeer],
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
         let data = root.join("engine");
@@ -184,6 +193,15 @@ impl Fixture {
         std::fs::create_dir_all(&data).unwrap();
         std::fs::create_dir_all(&repo).unwrap();
         std::fs::write(data.join("device-id"), "fixture-device").unwrap();
+        if !peers.is_empty() {
+            crate::peer_outbound::save_links(
+                &data,
+                &crate::peer_outbound::Links {
+                    peers: peers.to_vec(),
+                },
+            )
+            .unwrap();
+        }
         let registry = HarnessRegistry::new();
         let submissions = Arc::new(Submissions::default());
         for id in [HarnessId::ClaudeCode, HarnessId::Codex] {
@@ -265,6 +283,7 @@ impl Fixture {
             managed_script,
             probe_accounts,
             data_dir: data,
+            repo,
             submissions,
             _dir: dir,
         }
@@ -392,6 +411,51 @@ impl Fixture {
             standing_role: None,
         })
         .unwrap()
+    }
+
+    /// A `Run` another device issued for a chat on this host.
+    fn relayed_run(&self, id: &str, prompt: &str) -> mast_doc::SessionCommandEntry {
+        mast_doc::SessionCommandEntry {
+            id: id.into(),
+            payload: mast_doc::SessionCommandPayload::Run {
+                request: RunRequest {
+                    scheduled_task: None,
+                    scheduled_notion_writes: None,
+                    approval_rules: false,
+                    prompt: prompt.into(),
+                    harness: Some(HarnessId::ClaudeCode),
+                    model: None,
+                    reasoning: None,
+                    model_options: Default::default(),
+                    cwd: self.repo.to_string_lossy().into_owned(),
+                    sandbox: SandboxLevel::WorkspaceWrite,
+                    auto_approve: false,
+                    attachments: Vec::new(),
+                    worktree: None,
+                    resume: None,
+                    fork_from: None,
+                    instructions: None,
+                },
+                message_id: format!("{id}-message"),
+            },
+            issued_by: "other-device".into(),
+            issued_at: crate::now_ms(),
+            based_on: None,
+            expires_at: None,
+            status: SessionCommandStatus::Pending,
+            resolution: None,
+        }
+    }
+
+    /// Deliver a command through the host side of `RELAY_COMMAND`.
+    async fn relay(&self, chat: &str, entry: &mast_doc::SessionCommandEntry) -> Value {
+        self.client
+            .call(
+                methods::RELAY_COMMAND,
+                json!({"chatId": chat, "entry": entry}),
+            )
+            .await
+            .unwrap()
     }
 
     async fn create(&self, args: &Value) -> Result<CreateChatForWorkItemReply, String> {
@@ -1139,18 +1203,29 @@ async fn an_account_switch_needs_a_fresh_reading_and_leaves_old_reservations_beh
 
 #[tokio::test]
 async fn a_saved_disconnected_peer_does_not_change_local_admission() {
-    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
-    crate::peer_outbound::save_links(
-        &fixture.data_dir,
-        &crate::peer_outbound::Links {
-            peers: vec![crate::peer_outbound::SavedPeer {
-                name: "offline".into(),
-                url: "http://127.0.0.1:9".into(),
-                token: "unused".into(),
-            }],
-        },
+    let fixture = Fixture::with_saved_peers(
+        ProviderQuotaPolicy::PinnedFreeze,
+        &[crate::peer_outbound::SavedPeer {
+            name: "offline".into(),
+            url: "ws://127.0.0.1:9".into(),
+            token: "unused".into(),
+        }],
     )
-    .unwrap();
+    .await;
+    // The engine started with the peer saved, and its peer loop dials it.
+    let peer_state = || {
+        crate::peer_outbound::load_status(&fixture.data_dir)
+            .get("offline")
+            .map(|status| status.state.clone())
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while peer_state().as_deref() != Some("unreachable") {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the saved peer is dialed and found unreachable");
+
     fixture.reading(Provider::ClaudeCode, 0.30);
     let prompt = "quota fixture with a saved peer";
     let reply = fixture.submit("saved-peer", prompt, None).await;
@@ -1161,33 +1236,51 @@ async fn a_saved_disconnected_peer_does_not_change_local_admission() {
         "reserved"
     );
     assert_eq!(fixture.broker.reservations_issued(), 1);
+    assert_eq!(peer_state().as_deref(), Some("unreachable"));
     fixture.core.shutdown().await;
 }
 
 #[tokio::test]
-async fn work_issued_from_another_device_is_admitted_once_by_the_local_gate() {
+async fn work_relayed_from_another_device_is_held_and_admitted_once_by_the_local_gate() {
     let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
-    fixture.reading(Provider::ClaudeCode, 0.85);
-    let prompt = "quota fixture issued remotely";
-    let args = Fixture::args("remote-issued", prompt);
-    // The create arrives as a relayed command and runs here, under this
-    // host's own reading.
-    let reply = fixture.create(&args).await.unwrap();
-    fixture.drain(&reply.chat_id).await;
-    fixture.wait_for_verdict(&reply.command_id, "capped").await;
-    assert!(fixture.starts(prompt).is_empty());
-    assert_eq!(fixture.broker.reservations_issued(), 0);
+    fixture.reading(Provider::ClaudeCode, 0.30);
+    let base = "quota fixture relay base";
+    let chat = fixture
+        .create(&Fixture::args("relay-base", base))
+        .await
+        .unwrap()
+        .chat_id;
+    fixture.wait_for_start(base).await;
+    fixture.wait_for_first_completion(&chat).await;
+    assert_eq!(fixture.broker.reservations_issued(), 1);
 
+    // Another device sends a turn for this chat over the relay. It runs here,
+    // under this host's own reading, which is capped.
+    fixture.reading(Provider::ClaudeCode, 0.90);
+    fixture.clock.advance(Duration::from_secs(90));
+    fixture.poll();
+    let prompt = "quota fixture issued by another device";
+    let entry = fixture.relayed_run("relayed-run", prompt);
+    let reply = fixture.relay(&chat, &entry).await;
+    assert_eq!(reply["outcome"], "held");
+    let receipt = fixture.wait_for_verdict("relayed-run", "capped").await;
+    assert_eq!(receipt["source"], "default");
+    assert!(fixture.starts(prompt).is_empty());
+    assert_eq!(fixture.broker.reservations_issued(), 1);
+
+    // The sender retries the same entry. It stays held; it is not a duplicate.
+    assert_eq!(fixture.relay(&chat, &entry).await["outcome"], "held");
+    assert_eq!(fixture.broker.reservations_issued(), 1);
+
+    // Headroom returns: the held turn starts once under the local gate.
     fixture.reading(Provider::ClaudeCode, 0.30);
     fixture.clock.advance(Duration::from_secs(90));
     fixture.poll();
     fixture.wait_for_start(prompt).await;
-    for _ in 0..2 {
-        fixture.create(&args).await.unwrap();
-        fixture.drain(&reply.chat_id).await;
-    }
+    assert_eq!(fixture.relay(&chat, &entry).await["outcome"], "duplicate");
+    fixture.drain(&chat).await;
     assert_eq!(fixture.starts(prompt), [HarnessId::ClaudeCode]);
-    assert_eq!(fixture.broker.reservations_issued(), 1);
+    assert_eq!(fixture.broker.reservations_issued(), 2);
     fixture.core.shutdown().await;
 }
 
