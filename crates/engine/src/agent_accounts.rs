@@ -1826,6 +1826,10 @@ impl AgentAccounts {
                     .await
                     .map_err(|reason| rejection(reason, refreshable))?
                     .ok_or_else(|| ProbeError::Unavailable("no usage data returned".into()))?;
+                // A rate-limited token's last good reading is not a current one.
+                if let Some(age) = usage.stale_for {
+                    return Err(ProbeError::Unavailable(stale_note(age)));
+                }
                 (usage, self.claude_probe_account(&token).await)
             }
             HarnessId::Codex => {
