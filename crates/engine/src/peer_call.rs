@@ -31,8 +31,10 @@ const UNRECORDED: &[&str] = &[wire::PEER_GIT_PUT, wire::PEER_GIT_BUNDLE, crate::
 /// Reads, answered with the first frame of the watch (or the one reply).
 const SNAPSHOTS: &[&str] = &[
     "WatchChats", "WatchSessions", "WatchSpaces", "WatchDevices", "WatchDocMessages", "WatchWorkOutline", "ListHarnesses", "ListModels",
+    // The unary reads the branch tools make (a spec gap-fill, like PeerPreflight).
+    "LocalDevice", "EngineInfo", wire::PEER_GIT_READ, wire::PEER_COMMAND_STATUS,
 ];
-const UNARY_SNAPSHOTS: &[&str] = &["ListHarnesses", "ListModels"];
+const UNARY_SNAPSHOTS: &[&str] = &["ListHarnesses", "ListModels", "LocalDevice", "EngineInfo", wire::PEER_GIT_READ, wire::PEER_COMMAND_STATUS];
 
 /// How long the engine waits for a keyed call's reply before it starts asking.
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(120);

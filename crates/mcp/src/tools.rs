@@ -438,6 +438,67 @@ fn summarize_chat(chat: &Chat, spaces: &[Space], sessions: &[Session]) -> Value 
     })
 }
 
+/// The tools that take a `peer` argument: with it they run against that paired
+/// device, through this server's own engine.
+const PEER_ROUTED_TOOLS: [&str; 16] = [
+    "list_devices", "list_projects", "list_harnesses", "list_models", "list_chats", "get_chat", "create_chat",
+    "read_chat", "send_message", "report_to_parent", "wait_for_turn", "interrupt_chat", "respond_to_input",
+    "archive_chat", "peer_push_branch", "peer_fetch_branch",
+];
+
+/// The routed tools that write on the paired device. A direct registration of the
+/// device does not offer them.
+const PEER_WRITE_TOOLS: [&str; 7] = [
+    "create_chat", "send_message", "report_to_parent", "interrupt_chat", "respond_to_input", "archive_chat",
+    "peer_push_branch",
+];
+
+/// The `peer` argument of a routed tool, removed from `args`. A Lead's `create_chat`
+/// keeps its own `peer`: it names where the Lead runs, and the engine launches it.
+fn take_peer_argument(name: &str, args: &mut Value) -> Result<Option<String>, String> {
+    if !PEER_ROUTED_TOOLS.contains(&name) {
+        return Ok(None);
+    }
+    let Some(object) = args.as_object_mut() else {
+        return Ok(None);
+    };
+    if name == "create_chat" && object.get("standingRole").and_then(Value::as_str) == Some("lead") {
+        return Ok(None);
+    }
+    match object.get("peer") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(peer)) if !peer.trim().is_empty() => {
+            let peer = peer.trim().to_owned();
+            object.remove("peer");
+            Ok(Some(peer))
+        }
+        Some(_) => Err("peer must be the saved name of a paired device".into()),
+    }
+}
+
+fn add_peer_property(def: &mut ToolDef) {
+    let Some(properties) = def.input_schema.get_mut("properties").and_then(Value::as_object_mut) else {
+        return;
+    };
+    properties.entry("peer").or_insert_with(|| {
+        json!({
+            "type": "string",
+            "description": "Run this on the paired device with this saved name, through this engine. Writes there are recorded here until the device answers for them, and a chat that was handed off is refused."
+        })
+    });
+}
+
+/// A direct registration's tool text, with where its writes went.
+fn with_peer_route_note(name: &'static str, description: &'static str) -> &'static str {
+    static NOTED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<&'static str, &'static str>>> =
+        std::sync::OnceLock::new();
+    let mut noted = NOTED.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    *noted.entry(name).or_insert_with(|| {
+        let text = format!("{description} Peer writes go through the `peer` argument of the `mast-agent` server; this registration only reads.");
+        Box::leak(text.into_boxed_str())
+    })
+}
+
 /// Add `archivable` and `reason` to a chat summary when the engine rated it.
 fn with_archivable(
     mut summary: Value,
@@ -470,8 +531,19 @@ impl Tools {
     /// engine injected this server with a token.
     pub fn list(&self) -> Vec<ToolDef> {
         let mut defs = catalog();
-        if self.zeron.is_peer() {
+        if self.zeron.is_direct_peer() {
+            // A direct registration of a paired device reads there and writes nothing:
+            // the peer refuses its writes, so they are not offered.
+            defs.retain(|def| !PEER_WRITE_TOOLS.contains(&def.name));
+            defs.extend(peer_catalog().into_iter().filter(|def| def.name == "peer_fetch_branch"));
+            for def in &mut defs {
+                def.description = with_peer_route_note(def.name, def.description);
+            }
+        } else if self.zeron.has_token() {
             defs.extend(peer_catalog());
+            for def in defs.iter_mut().filter(|def| PEER_ROUTED_TOOLS.contains(&def.name)) {
+                add_peer_property(def);
+            }
         }
         if self.zeron.has_token() {
             defs.extend(work_outline_catalog());
@@ -556,7 +628,16 @@ impl Tools {
         })
     }
 
-    async fn call_normalized(&self, name: &str, args: Value) -> Result<Value, String> {
+    async fn call_normalized(&self, name: &str, mut args: Value) -> Result<Value, String> {
+        // `peer` runs the tool against a paired device through this server's own
+        // engine: the Run token is checked there, and a write is recorded there.
+        if let Some(peer) = take_peer_argument(name, &mut args)? {
+            let view = Mast::peer_view(self.zeron.clone(), &peer).map_err(|e| e.to_string())?;
+            return Box::pin(Tools::new(Arc::new(view)).call_normalized(name, args)).await;
+        }
+        if matches!(name, "peer_push_branch" | "peer_fetch_branch") && self.zeron.has_token() && !self.zeron.is_peer() {
+            return Err(format!("{name} needs `peer`: the saved name of the paired device"));
+        }
         // `AgentToolCall` authenticates the token itself: one round trip.
         if is_engine_agent_tool(name) {
             return self

@@ -130,7 +130,23 @@ pub struct Mast {
     /// Bearer for a paired peer's listener; `None` for the local engine.
     bearer: Option<String>,
     rpc: Mutex<Option<Arc<RpcClient>>>,
+    /// A view of a paired device that runs through the local engine: every call
+    /// goes out as that engine's `peer_call` with the Run token, so a handed-off
+    /// chat is refused there and a write is recorded until the peer answers.
+    via: Option<PeerVia>,
 }
+
+struct PeerVia {
+    peer: String,
+    local: Arc<Mast>,
+}
+
+/// The peer's capability probe before a bundle is sent; the engine's `peer_call`
+/// sends it as it is (it has no effect to settle).
+const PEER_PREFLIGHT: &str = "PeerPreflight";
+
+/// How often a watch opened through a peer view asks the peer again.
+const VIA_POLL: Duration = Duration::from_secs(2);
 
 impl Mast {
     /// Lazy dialer: nothing connects until the first tool call, so `zeron
@@ -142,6 +158,7 @@ impl Mast {
             admission: None,
             bearer: None,
             rpc: Mutex::new(None),
+            via: None,
         }
     }
 
@@ -154,7 +171,25 @@ impl Mast {
             admission: None,
             bearer: Some(bearer),
             rpc: Mutex::new(None),
+            via: None,
         }
+    }
+
+    /// The paired device `peer`, reached through this server's own engine: its
+    /// reads and writes go out as `peer_call`, authenticated by the Run token
+    /// this server holds, which never leaves it.
+    pub fn peer_view(local: Arc<Mast>, peer: &str) -> anyhow::Result<Mast> {
+        if !local.has_token() || local.is_peer() {
+            bail!("`peer` is available to agents Mast started in a project's chat, through the mast-agent server");
+        }
+        Ok(Self {
+            url: String::new(),
+            token: None,
+            admission: None,
+            bearer: None,
+            rpc: Mutex::new(None),
+            via: Some(PeerVia { peer: peer.to_owned(), local }),
+        })
     }
 
     /// Let a paired-device server admit its mutations at the local engine
@@ -208,6 +243,7 @@ impl Mast {
             admission: None,
             bearer: None,
             rpc: Mutex::new(Some(Arc::new(client))),
+            via: None,
         }
     }
 
@@ -220,6 +256,12 @@ impl Mast {
 
     /// Whether this server proxies a paired device's engine (`MAST_PEER_URL`).
     pub fn is_peer(&self) -> bool {
+        self.bearer.is_some() || self.via.is_some()
+    }
+
+    /// Whether this server is a direct registration of a paired device: it
+    /// reads there and writes nothing.
+    pub fn is_direct_peer(&self) -> bool {
         self.bearer.is_some()
     }
 
@@ -292,6 +334,9 @@ impl Mast {
     /// Unary call with one reconnect on a closed socket (the engine
     /// restarted underneath a long-lived agent session).
     pub async fn call(&self, method: &str, params: Value) -> anyhow::Result<Value> {
+        if let Some(via) = &self.via {
+            return Self::call_via(via, method, params).await;
+        }
         // A write made for an agent runs inside the engine's counted, hand-off
         // checked `agent_rpc`, so a predecessor's late write is refused and an
         // admitted one is finished before its successor starts.
@@ -312,6 +357,18 @@ impl Mast {
             return result;
         }
         self.call_direct(method, params).await
+    }
+
+    /// One call to the paired device, sent by the local engine as `peer_call`.
+    /// The peer's writes are recorded there until the peer has answered for
+    /// them; everything else is a read.
+    async fn call_via(via: &PeerVia, method: &str, params: Value) -> anyhow::Result<Value> {
+        let snapshot = !PEER_WRITES.contains(&method) && method != PEER_PREFLIGHT;
+        Box::pin(via.local.agent_tool(
+            agent_tools::tools::PEER_CALL,
+            json!({ "peer": via.peer, "method": method, "params": params, "snapshot": snapshot }),
+        ))
+        .await
     }
 
     async fn call_direct(&self, method: &str, params: Value) -> anyhow::Result<Value> {
@@ -335,6 +392,9 @@ impl Mast {
         method: &str,
         params: Value,
     ) -> anyhow::Result<mpsc::Receiver<Value>> {
+        if let Some(via) = &self.via {
+            return Ok(Self::poll_via(via, method, params).await?);
+        }
         let client = self.client().await?;
         match client.subscribe(method, params.clone()).await {
             Err(RpcError::Closed) => {
@@ -349,8 +409,42 @@ impl Mast {
         }
     }
 
+    /// A watch through a peer view: the engine can only return a watch's first
+    /// frame, so each item here is a fresh snapshot, asked again every
+    /// [`VIA_POLL`] until the receiver is dropped.
+    async fn poll_via(via: &PeerVia, method: &str, params: Value) -> anyhow::Result<mpsc::Receiver<Value>> {
+        let first = Self::call_via(via, method, params.clone()).await?;
+        let (tx, rx) = mpsc::channel(1);
+        let (peer, local, method) = (via.peer.clone(), via.local.clone(), method.to_owned());
+        tokio::spawn(async move {
+            let via = PeerVia { peer, local };
+            if tx.send(first).await.is_err() {
+                return;
+            }
+            loop {
+                tokio::select! {
+                    _ = tx.closed() => return,
+                    _ = tokio::time::sleep(VIA_POLL) => {}
+                }
+                match Self::call_via(&via, &method, params.clone()).await {
+                    Ok(item) => {
+                        if tx.send(item).await.is_err() {
+                            return;
+                        }
+                    }
+                    // The watch ends; the caller resubscribes or times out.
+                    Err(_) => return,
+                }
+            }
+        });
+        Ok(rx)
+    }
+
     /// First item of a watch stream, then cancel it.
     pub async fn snapshot(&self, method: &str, params: Value) -> anyhow::Result<Value> {
+        if let Some(via) = &self.via {
+            return Self::call_via(via, method, params).await;
+        }
         let mut rx = self.subscribe(method, params).await?;
         match tokio::time::timeout(SNAPSHOT_TIMEOUT, rx.recv()).await {
             Ok(Some(item)) => Ok(item),
