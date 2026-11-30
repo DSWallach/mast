@@ -285,14 +285,19 @@ impl Shell {
                 .debug_selector(|| "tracker-queue-paused".into()),
             );
             if let Some(note) = &queue.pause {
-                // Wraps rather than truncating: the reason can be a sentence long
-                // and this is the only place in the Tracker that shows it.
+                // Two lines at most so an unbroken 500-character reason cannot
+                // stretch the row; hovering shows the whole note.
+                let text = SharedString::from(crate::queue_activity::pause_note_text(note));
+                let tip = text.clone();
                 section = section.child(
                     div()
+                        .id("tracker-queue-pause-note")
                         .min_w_0()
+                        .line_clamp(2)
                         .text_size(crate::typography::ui_rems(10.5))
                         .text_color(theme.text_muted)
-                        .child(SharedString::from(crate::queue_activity::pause_note_text(note)))
+                        .child(text)
+                        .tooltip(move |_, cx| cx.new(|_| SurfaceTabTooltip { text: tip.clone() }).into())
                         .debug_selector(|| "tracker-queue-pause-note".into()),
                 );
             }
