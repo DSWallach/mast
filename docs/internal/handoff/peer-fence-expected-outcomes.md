@@ -125,8 +125,9 @@ out of scope.
 ## Cases for the new path, one named test each
 
 Each test runs twice, once with a chat configured for Claude Code and once for Codex
-on engine A, through `Tools::call_value`. They use (a Mac-like engine A and a peer B on a loopback listener, as in
-`crates/mcp/tests/peer_worker_handoff.rs`) and use gated hooks, not sleeps.
+on engine A, through `Tools::call_value`. They use two real engines (a Mac-like
+engine A and a peer B on a loopback listener, as in
+`crates/mcp/tests/peer_worker_handoff.rs`) and gated hooks, not sleeps.
 
 1. **Stale reference.** A predecessor's `peer_call` sent before the commit and
    arriving after it is refused by A: nothing reaches B. A `peer_call` naming a
