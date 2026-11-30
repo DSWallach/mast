@@ -3435,6 +3435,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_managed_probe_never_serves_a_stale_rate_limited_reading_as_current() {
+        let home = tempfile::tempdir().unwrap();
+        let reply = Arc::new(Mutex::new((200, USAGE_OK, 0)));
+        let (accounts, _) = gated_accounts(home.path(), reply.clone()).await;
+        let managed = ManagedAccounts::new(crate::managed_accounts::ManagedAccountsConfig::new(
+            home.path(),
+            home.path().join(".claude"),
+            home.path().join(".codex"),
+        ));
+        let id = managed.create(HarnessId::ClaudeCode, "Work").unwrap().id;
+        let login = managed.home_of(HarnessId::ClaudeCode, &id);
+        std::fs::create_dir_all(&login).unwrap();
+        std::fs::write(
+            login.join(".credentials.json"),
+            r#"{"claudeAiOauth":{"accessToken":"managed-token","refreshToken":"r"}}"#,
+        )
+        .unwrap();
+
+        // A good read fills the token's gate; the probe's own result is not the point.
+        let _ = accounts
+            .quota_probe_managed(&managed, HarnessId::ClaudeCode, &id)
+            .await;
+        *lock(&reply) = (429, USAGE_LIMITED, 0);
+        age_reading(&accounts, "managed-token", CLAUDE_USAGE_MIN_GAP);
+        let probed = accounts
+            .quota_probe_managed(&managed, HarnessId::ClaudeCode, &id)
+            .await;
+        assert!(matches!(probed, Err(ProbeError::Unavailable(_))));
+    }
+
+    #[tokio::test]
     async fn a_huge_retry_after_is_capped_at_the_longest_back_off() {
         let home = tempfile::tempdir().unwrap();
         let reply = Arc::new(Mutex::new((429, USAGE_LIMITED, 86_400)));

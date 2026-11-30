@@ -1782,3 +1782,81 @@ async fn a_keychain_denial_on_the_default_login_holds_with_its_own_reason() {
     assert_eq!(fixture.broker.reservations_issued(), 0);
     fixture.core.shutdown().await;
 }
+
+fn notices(fixture: &Fixture, chat: &str, id: &str) -> Vec<String> {
+    let handle = fixture.core.doc_host.open(chat).unwrap();
+    handle
+        .doc()
+        .read_entries()
+        .unwrap()
+        .into_iter()
+        .filter(|entry| entry.id == id)
+        .flat_map(|entry| entry.parts)
+        .filter_map(|part| match part {
+            mast_doc::MessagePart::Text { text, .. } => Some(text),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn an_exempt_harness_turn_writes_one_untracked_notice_into_the_transcript() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    fixture.core.registry.register(Arc::new(RecordingHarness {
+        id: HarnessId::Pi,
+        submissions: fixture.submissions.clone(),
+    }));
+    let prompt = "quota fixture untracked notice";
+    let mut args = Fixture::args("untracked-notice", prompt);
+    args["config"]["harness"] = json!("pi");
+    let reply = fixture.create(&args).await.unwrap();
+    fixture.drain(&reply.chat_id).await;
+    fixture.wait_for_start(prompt).await;
+    assert_eq!(fixture.starts(prompt), [HarnessId::Pi]);
+    let notice = format!("provider-untracked:{}", reply.command_id);
+    assert_eq!(
+        notices(&fixture, &reply.chat_id, &notice),
+        ["Quota is not tracked for Pi; this turn started without a quota check."]
+    );
+    assert_eq!(
+        fixture.receipt(&reply.command_id)["verdict"],
+        "provider_untracked"
+    );
+
+    // A replay neither starts the turn again nor writes a second notice.
+    fixture.drain(&reply.chat_id).await;
+    assert_eq!(notices(&fixture, &reply.chat_id, &notice).len(), 1);
+    assert_eq!(fixture.starts(prompt).len(), 1);
+    fixture.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_unverifiable_claude_or_codex_login_holds_and_is_never_untracked() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    let gate = fixture.gate();
+    *lock(&fixture._quota.0.test_default_error) = Some(ProbeError::Unavailable(
+        "fixture: the account could not be verified".into(),
+    ));
+    for (index, (harness_id, provider)) in [
+        (HarnessId::ClaudeCode, Provider::ClaudeCode),
+        (HarnessId::Codex, Provider::Codex),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        fixture.reading(provider, 0.10);
+        let attempt = format!("unverifiable-{index}");
+        let held = gate
+            .claim(plain_attempt(&attempt), harness_id, None, None, None)
+            .await;
+        assert!(
+            matches!(held, Err(EngineError::QuotaHeld(_))),
+            "{harness_id:?}"
+        );
+        let receipt = fixture.receipt(&attempt);
+        assert_ne!(receipt["verdict"], "provider_untracked");
+        assert!(held_attempts(&fixture));
+    }
+    assert_eq!(fixture.broker.reservations_issued(), 0);
+    fixture.core.shutdown().await;
+}
