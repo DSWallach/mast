@@ -1002,6 +1002,183 @@ enum DetailsPreview {
     Swarm,
     /// A project's Manager section with Hand Off asking for confirmation.
     Tracker,
+    /// A project with the Queue, Manager and Models sections open.
+    Project,
+    /// The Space root with only Models open, all seven roles.
+    ModelsSpace,
+    /// A project with only Models open and the Worker editor open.
+    ModelsEditor,
+    /// A project with every section closed, so only the summary chips show.
+    Collapsed,
+}
+
+impl DetailsPreview {
+    /// The previews that show the project the Manager preview is built on.
+    fn on_project(self) -> bool {
+        matches!(self, Self::Tracker | Self::Project | Self::ModelsEditor | Self::Collapsed)
+    }
+
+    /// The previews of the Models section, whose host must accept model defaults.
+    fn models(self) -> bool {
+        matches!(self, Self::Project | Self::ModelsSpace | Self::ModelsEditor | Self::Collapsed)
+    }
+
+    /// Which sections open: the page kind and the section ids, every other one closed.
+    fn open_sections(self) -> Option<(crate::work_outline::section_state::DetailKind, &'static [&'static str])> {
+        use crate::work_outline::section_state::DetailKind::{Project, SpaceRoot};
+        match self {
+            Self::Project => Some((Project, &["queue", "manager", "models"])),
+            Self::ModelsSpace => Some((SpaceRoot, &["models"])),
+            Self::ModelsEditor => Some((Project, &["models"])),
+            Self::Collapsed => Some((Project, &[])),
+            Self::Plain | Self::Swarm | Self::Tracker => None,
+        }
+    }
+
+    fn scene(self) -> &'static str {
+        match self {
+            Self::Plain => "plain",
+            Self::Swarm => "swarm",
+            Self::Tracker => "tracker",
+            Self::Project => "project",
+            Self::ModelsSpace => "models-space",
+            Self::ModelsEditor => "models-editor",
+            Self::Collapsed => "collapsed",
+        }
+    }
+}
+
+/// A project with the Manager chip, its Queue and per-role model defaults at the Space and the
+/// project, with Queue, Manager and Models open.
+pub fn project_details_fixture(data_dir: PathBuf, cx: &mut App) -> Entity<impl Render + use<>> {
+    outline_fixture_with(data_dir, DetailsPreview::Project, cx)
+}
+
+/// The Space root with Models open: all seven roles and where each value comes from.
+pub fn models_space_fixture(data_dir: PathBuf, cx: &mut App) -> Entity<impl Render + use<>> {
+    outline_fixture_with(data_dir, DetailsPreview::ModelsSpace, cx)
+}
+
+/// A project's Models section with the Worker model editor open on a loaded Claude Code catalog.
+pub fn models_editor_fixture(data_dir: PathBuf, cx: &mut App) -> Entity<impl Render + use<>> {
+    outline_fixture_with(data_dir, DetailsPreview::ModelsEditor, cx)
+}
+
+/// A project with every section closed.
+pub fn collapsed_details_fixture(data_dir: PathBuf, cx: &mut App) -> Entity<impl Render + use<>> {
+    outline_fixture_with(data_dir, DetailsPreview::Collapsed, cx)
+}
+
+/// A Space and its device that accepts model defaults. Without them the Models section reads
+/// "This Space's host cannot store model defaults yet" and its chips are not editable.
+fn model_defaults_host(state: &mut crate::state::AppState, space: &str) {
+    state.spaces = vec![serde_json::from_value(serde_json::json!({
+        "id": space, "deviceId": "local", "path": "/fixture/project", "createdAt": "2026-09-08T00:00:00Z"
+    })).unwrap()];
+    state.devices = vec![serde_json::from_value(serde_json::json!({
+        "id": "local", "name": "This Mac", "platform": "macos",
+        "capabilities": [mast_proto::capabilities::ROLE_MODEL_DEFAULTS_V1]
+    })).unwrap()];
+}
+
+/// Model defaults for the Models previews: the Space sets five roles, the project (when given)
+/// sets the Worker model and the Reviewer effort, so every source badge but "This item" shows.
+fn model_defaults_snapshot(mut snapshot: mast_proto::WorkOutlineSnapshot, project: Option<&str>) -> mast_proto::WorkOutlineSnapshot {
+    use mast_proto::{FieldSetting, LaunchRole, ReasoningLevel, RoleModelSetting, StandingRoleModel};
+    let model = |harness: &str, id: &str| {
+        FieldSetting::Value(StandingRoleModel { harness: harness.into(), model: Some(id.into()) })
+    };
+    {
+        let space = &mut snapshot.space_settings.role_model_defaults;
+        space.set(LaunchRole::Worker, RoleModelSetting {
+            model: model("claude-code", "claude-opus-5-5"),
+            effort: FieldSetting::Value(ReasoningLevel::High),
+            ..Default::default()
+        });
+        space.set(LaunchRole::Reviewer, RoleModelSetting {
+            model: model("codex", "gpt-6.2-sol"),
+            effort: FieldSetting::Value(ReasoningLevel::High),
+            ..Default::default()
+        });
+        space.set(LaunchRole::Verifier, RoleModelSetting {
+            effort: FieldSetting::Value(ReasoningLevel::Low),
+            ..Default::default()
+        });
+        space.set(LaunchRole::Lead, RoleModelSetting { model: model("claude-code", "claude-fable-5-1"), ..Default::default() });
+        space.set(LaunchRole::Assistant, RoleModelSetting {
+            model: model("claude-code", "claude-sonnet-5"),
+            effort: FieldSetting::Value(ReasoningLevel::Medium),
+            ..Default::default()
+        });
+    }
+    if let Some(item) = project.and_then(|id| snapshot.items.iter_mut().find(|item| item.id == id)) {
+        item.model_defaults.set(LaunchRole::Worker, RoleModelSetting {
+            model: model("claude-code", "claude-sonnet-5"),
+            ..Default::default()
+        });
+        item.model_defaults.set(LaunchRole::Reviewer, RoleModelSetting {
+            effort: FieldSetting::Value(ReasoningLevel::Low),
+            ..Default::default()
+        });
+    }
+    snapshot
+}
+
+/// The Manager preview's project, queued and with model defaults.
+fn project_details_snapshot(space: &str) -> mast_proto::WorkOutlineSnapshot {
+    use crate::work_outline::store::fixture_ids;
+    let mut snapshot = crate::work_outline::details_panel::manager_preview_snapshot(outline_with_requests(space));
+    for (id, key) in [(fixture_ids::API, "a0"), (fixture_ids::UI, "a1"), (fixture_ids::API_AUTH, "a2")] {
+        if let Some(item) = snapshot.items.iter_mut().find(|item| item.id == id) {
+            item.queue_order_key = Some(key.into());
+        }
+    }
+    model_defaults_snapshot(snapshot, Some(fixture_ids::LAUNCH))
+}
+
+/// Write which sections are open so the panel loads them as the user's own choice: it reads
+/// `overview-details-sections.json` from the state's data directory, and nothing in the details
+/// module is reachable from here to collapse them.
+fn preseed_detail_sections(dir: &std::path::Path, kind: crate::work_outline::section_state::DetailKind, open: &[&str]) {
+    use crate::work_outline::section_state::{apply_choice, registry};
+    let mut set = std::collections::BTreeSet::new();
+    for spec in registry(kind) {
+        apply_choice(&mut set, kind, spec.id, open.contains(&spec.id));
+    }
+    if let Err(error) = crate::overview_positions::save_string_set_unique(dir, crate::overview_positions::DETAILS_SECTIONS_FILE, &set) {
+        tracing::warn!(%error, "preseeding the details sections failed");
+    }
+}
+
+/// The Tracker docked at its narrow width: the `tracker-expanded` fixture without the takeover.
+/// The window is narrowed by the preview (see `ui_preview/render.rs`), which narrows the pane.
+pub fn tracker_docked_narrow_fixture(data_dir: PathBuf, cx: &mut App) -> Entity<crate::shell::Shell> {
+    let shell = chat_fixture(data_dir, cx);
+    shell.update(cx, |shell, cx| shell.fixture_snapshot_team(cx));
+    shell
+}
+
+/// Start Chat opened on an item whose Space has a Worker default: the picker is seeded from it and
+/// the dialog names where it came from.
+pub fn start_chat_prefill_fixture(data_dir: PathBuf, cx: &mut App) -> Entity<crate::shell::Shell> {
+    let shell = chat_fixture_with(
+        data_dir,
+        |state, _| {
+            use mast_proto::{FieldSetting, LaunchRole, ReasoningLevel, RoleModelSetting, StandingRoleModel};
+            let mut snapshot = outline_with_requests("fixture-space");
+            snapshot.space_settings.role_model_defaults.set(LaunchRole::Worker, RoleModelSetting {
+                model: FieldSetting::Value(StandingRoleModel { harness: "claude-code".into(), model: Some("claude-opus-5-5".into()) }),
+                effort: FieldSetting::Value(ReasoningLevel::High),
+                ..Default::default()
+            });
+            state.set_work_outline_for_test(snapshot);
+        },
+        cx,
+    );
+    shell.update(cx, |shell, cx| {
+        let _ = shell.open_start_chat("fixture-space", crate::work_outline::store::fixture_ids::API, cx);
+    });
+    shell
 }
 
 /// The Work Outline fixture on a project whose Manager has handed off once,
