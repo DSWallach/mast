@@ -2119,6 +2119,11 @@ pub struct CreateInstructionRevisionParams {
     /// selection without adopting unrelated drift. Needs `role`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_revision_id: Option<String>,
+    /// Build an envelope version 2 revision carrying the project's directive
+    /// block when its set has directives (IS-T2). Set only for a host that
+    /// advertises `directive-ledger-v1`; otherwise the revision is version 1.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub directives: bool,
 }
 
 /// `applyInstructionRevision`: select a revision for a Chat (an immutable

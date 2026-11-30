@@ -753,6 +753,7 @@ impl Shell {
                 operation_id: revision_op,
                 role,
                 base_revision_id: None,
+                directives: false,
             });
         cx.notify();
         let chat_id = chat_id.to_owned();

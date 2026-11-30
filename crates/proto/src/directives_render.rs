@@ -20,7 +20,8 @@
 use std::collections::BTreeSet;
 
 use crate::directives::{
-    DirectiveKind, DirectiveStatus, DirectiveView, in_project_set, text_hash,
+    DirectiveKind, DirectiveRevEntry, DirectiveStatus, DirectiveView, current_entries,
+    in_project_set, text_hash,
 };
 
 /// Tag of the block.
@@ -87,14 +88,17 @@ pub fn directive_keys(views: &[DirectiveView], project_item_id: Option<&str>) ->
 /// directives (in force and provisional merged) and the proposed ones, by id
 /// and text hash.
 pub fn directive_mint_key(views: &[DirectiveView], project_item_id: Option<&str>) -> String {
-    let mut lines: Vec<String> = project_views(views, project_item_id)
-        .filter_map(|v| {
-            let class = match v.status {
-                DirectiveStatus::Active => "active",
-                DirectiveStatus::Proposed => "proposed",
-                _ => return None,
-            };
-            Some(format!("{}:{}:{class}\n", v.id, text_hash(&v.text)))
+    mint_key_of_entries(&current_entries(views, project_item_id))
+}
+
+/// [`directive_mint_key`] of a stored set revision's entries, so a hand-off
+/// compares the current set with the latest revision without the ledger.
+pub fn mint_key_of_entries(entries: &[DirectiveRevEntry]) -> String {
+    let mut lines: Vec<String> = entries
+        .iter()
+        .map(|entry| {
+            let class = if entry.state.in_force() { "active" } else { "proposed" };
+            format!("{}:{}:{class}\n", entry.id, entry.text_hash)
         })
         .collect();
     lines.sort();

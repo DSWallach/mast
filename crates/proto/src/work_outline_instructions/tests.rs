@@ -1226,6 +1226,7 @@ fn instruction_mutation_wire_names_are_pinned() {
                 operation_id: "op".into(),
                 role: None,
                 base_revision_id: None,
+                directives: false,
             }),
             json!({"op":"createInstructionRevision","workItemId":"w","operationId":"op"}),
         ),

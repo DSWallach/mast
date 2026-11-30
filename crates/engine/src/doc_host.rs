@@ -3680,7 +3680,15 @@ impl DocHost {
                     )?,
                     None => None,
                 };
-                match upgraded.or_else(|| self.selected_instruction_revision(chat_id)) {
+                let refreshed = if upgraded.is_none() {
+                    self.refresh_directive_revision(chat_id, &message_id).unwrap_or_else(|error| {
+                        tracing::warn!(chat = %chat_id, %error, "directive update not delivered");
+                        None
+                    })
+                } else {
+                    None
+                };
+                match upgraded.or(refreshed).or_else(|| self.selected_instruction_revision(chat_id)) {
                     Some(instructions) => SessionCommandPayload::RunWithInstructions {
                         request, message_id, instructions, context_reset_confirmed: false,
                     },
@@ -3979,6 +3987,23 @@ impl DocHost {
         from_user: bool,
         message_id: Option<&str>,
     ) -> Result<String, EngineError> {
+        self.queue_message_core(chat_id, text, attachments, hold_for_turn_end, from_user, message_id, true)
+    }
+
+    /// [`Self::queue_message_inner`]. `refresh_directives` brings the chat's
+    /// selected instruction revision up to date with the directive ledger
+    /// first (IS-T2); the directive update message itself is queued without
+    /// it, so it cannot ask for itself again.
+    fn queue_message_core(
+        &self,
+        chat_id: &str,
+        text: &str,
+        attachments: Vec<String>,
+        hold_for_turn_end: bool,
+        from_user: bool,
+        message_id: Option<&str>,
+        refresh_directives: bool,
+    ) -> Result<String, EngineError> {
         self.preflight_manager_host(chat_id)?;
         if from_user {
             self.refuse_unstarted_role_chat(chat_id)?;
@@ -3998,7 +4023,17 @@ impl DocHost {
         } else {
             None
         };
-        let instructions = upgraded.or_else(|| self.selected_instruction_revision(chat_id));
+        // A changed directive list reaches the chat with its next message. A
+        // failure leaves the send as it was: the next message tries again.
+        let refreshed = if refresh_directives && upgraded.is_none() {
+            self.refresh_directive_revision(chat_id, &id).unwrap_or_else(|error| {
+                tracing::warn!(chat = %chat_id, %error, "directive update not delivered");
+                None
+            })
+        } else {
+            None
+        };
+        let instructions = upgraded.or(refreshed).or_else(|| self.selected_instruction_revision(chat_id));
         // A pinned row needs a host that can deliver it (an older host would
         // ignore the pin and run the row without instructions).
         if instructions.is_some() {
@@ -6788,6 +6823,138 @@ impl DocHost {
         }
     }
 
+    /// Whether the device hosting `chat_id` reads envelope version 2: this
+    /// device, or a peer that advertises `directive-ledger-v1`. An unknown
+    /// peer does not.
+    fn host_reads_directive_envelope(&self, chat_id: &str) -> bool {
+        let Some(host_id) = self.remote_host_for(chat_id) else { return true };
+        self.workspace()
+            .and_then(|workspace| workspace.read_devices().ok())
+            .is_some_and(|devices| {
+                devices
+                    .iter()
+                    .find(|device| device.id == host_id)
+                    .is_some_and(|device| device.supports(mast_proto::capabilities::DIRECTIVE_LEDGER_V1))
+            })
+    }
+
+    /// Whether message `id` is already queued, a command or a transcript
+    /// entry of the chat: the durable record that a directive update was
+    /// delivered by message.
+    pub(crate) fn message_id_seen(&self, chat_id: &str, id: &str) -> Result<bool, EngineError> {
+        let handle = self.open(chat_id)?;
+        if handle.doc.has_queued_id(id) {
+            return Ok(true);
+        }
+        if handle.doc.read_commands().is_ok_and(|commands| commands.iter().any(|command| command.id == id)) {
+            return Ok(true);
+        }
+        Ok(handle.doc.read_entries().is_ok_and(|entries| entries.iter().any(|entry| entry.id == id)))
+    }
+
+    /// Live delivery of a changed directive list (IS-T2, design §7.3). When the
+    /// chat's selected revision carries an older directive delivery key, a
+    /// new revision is made from the selected one (so instruction edits made
+    /// since stay unapplied drift) and applied at this message's turn
+    /// boundary: Claude replaces it in place. A harness that cannot replace in
+    /// place (Codex, Cursor) or a host that does not read version 2 gets a
+    /// system message instead of a forced context reset; its derived id makes
+    /// a repeat a no-op. `Ok(None)` when nothing changed.
+    fn refresh_directive_revision(
+        &self,
+        chat_id: &str,
+        message_id: &str,
+    ) -> Result<Option<InstructionRevisionPin>, EngineError> {
+        use mast_doc::work_outline::instructions::DirectiveRefresh;
+        use mast_proto::{
+            ApplyInstructionRevisionParams, CreateInstructionRevisionParams,
+            InstructionApplicationReason, InstructionTurnBoundary, WorkOutlineActor,
+            WorkOutlineActorKind, WorkOutlineMutation, derive_id, roles,
+        };
+        let Some(workspace) = self.workspace() else { return Ok(None) };
+        if crate::work_outline::writes_disabled() {
+            return Ok(None);
+        }
+        let DirectiveRefresh::Needed { work_item_id, base_revision_id, role, to_delivery_key, .. } =
+            workspace.directive_refresh(chat_id, now_ms())
+        else {
+            return Ok(None);
+        };
+        let key = to_delivery_key.clone().unwrap_or_default();
+        let harness = self.harness_for(chat_id);
+        let in_place = self.host_reads_directive_envelope(chat_id)
+            && mast_harness::declared_replace_strategy(harness)
+                != Some(mast_harness::InstructionReplaceStrategy::FreshSession);
+        if !in_place {
+            if to_delivery_key.is_some() {
+                self.queue_directive_update_message(chat_id, &work_item_id, &key)?;
+            }
+            return Ok(None);
+        }
+        self.preflight_instruction_host(chat_id, harness)?;
+        let actor = WorkOutlineActor {
+            kind: WorkOutlineActorKind::User,
+            device_id: self.inner.config.device_id.clone(),
+            chat_id: None,
+            message_id: None,
+        };
+        let revision_op = derive_id(&format!("directive refresh {chat_id} {key}"), roles::REVISION);
+        let apply_op = derive_id(&format!("directive refresh apply {chat_id} {key} {message_id}"), roles::APPLICATION);
+        let revision_id = workspace
+            .work_outline_mutate(
+                &WorkOutlineMutation::CreateInstructionRevision(CreateInstructionRevisionParams {
+                    work_item_id,
+                    operation_id: revision_op,
+                    role,
+                    base_revision_id: Some(base_revision_id),
+                    directives: true,
+                }),
+                &actor,
+                &[],
+            )
+            .and_then(|reply| reply.into_revision_id())
+            .map_err(|error| EngineError::Other(format!("Could not update directives: {}", error.message)))?;
+        workspace
+            .work_outline_mutate(
+                &WorkOutlineMutation::ApplyInstructionRevision(ApplyInstructionRevisionParams {
+                    chat_id: chat_id.to_owned(),
+                    revision_id: revision_id.clone(),
+                    reason: InstructionApplicationReason::Explicit,
+                    turn_boundary: Some(InstructionTurnBoundary { message_id: Some(message_id.to_owned()) }),
+                    operation_id: apply_op,
+                }),
+                &actor,
+                &[],
+            )
+            .map_err(|error| EngineError::Other(format!("Could not update directives: {}", error.message)))?;
+        let revision = workspace.instruction_revision(&revision_id).ok_or_else(|| {
+            EngineError::Other("The directive instruction revision is unavailable".into())
+        })?;
+        Ok(Some(InstructionRevisionPin { revision_id, revision_hash: revision.body.hash }))
+    }
+
+    /// Queue the "directive update" system message for a chat that cannot take
+    /// the new revision in place. Once per chat and delivery key.
+    fn queue_directive_update_message(
+        &self,
+        chat_id: &str,
+        work_item_id: &str,
+        key: &str,
+    ) -> Result<(), EngineError> {
+        let Some(workspace) = self.workspace() else { return Ok(()) };
+        let id = crate::directives::render::directive_update_message_id(chat_id, key);
+        if self.message_id_seen(chat_id, &id)? {
+            return Ok(());
+        }
+        let Some(space) = workspace.chat(chat_id)?.and_then(|chat| chat.space_id) else { return Ok(()) };
+        let Some(block) = crate::directives::render::current_block_text(workspace, &space, work_item_id, now_ms()) else {
+            return Ok(());
+        };
+        let text = crate::directives::render::directive_update_message(&block, key);
+        self.queue_message_core(chat_id, &text, Vec::new(), true, false, Some(&id), false)?;
+        Ok(())
+    }
+
     /// Add a Manager's role to a chat that predates it: the next plain send
     /// of a Manager chat whose selected revision lacks the role gets a new
     /// revision of that selection plus the role, applied at this message's
@@ -6853,6 +7020,7 @@ impl DocHost {
                         // No selection stays empty: the project's newer text
                         // is unapplied drift, not part of this upgrade.
                         base_revision_id: Some(base_revision_id.unwrap_or_default()),
+                        directives: false,
                     }),
                     &actor,
                     &[],

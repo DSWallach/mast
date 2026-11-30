@@ -2,8 +2,11 @@
 //! `docs/internal/directives.md`). Rows and their status rules live in the
 //! registry (`mast_doc::registry::work_outline::directives`) and the shared
 //! resolver in `mast_proto::directives`; this module holds the engine-side
-//! reads, the conflict matcher and the set diff.
+//! reads, the conflict matcher, the set diff and (IS-T2) what a hand-off adds
+//! for the successor.
 
 pub mod conflicts;
 pub mod diff;
 pub mod ledger;
+pub(crate) mod nudge;
+pub mod render;

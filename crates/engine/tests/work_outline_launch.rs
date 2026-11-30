@@ -8260,3 +8260,130 @@ async fn only_the_manager_of_an_enclosing_project_may_adopt_for_a_descendant() {
     assert!(ask(Actor::User, &child, &target).unwrap().replayed);
     rig.core.shutdown().await;
 }
+
+// ---- directive hand-off enforcement (IS-T2, case C2/C8) --------------------------
+
+const PM_007_RULE: &str = "One job per slot a/b/c, cap 3 total.";
+const SLOT_RULE: &str = "Desktop slots a\u{2013}f; heavy cap 2 in a\u{2013}d, 1 in e/f.";
+
+/// PM-007's wording is a rule David approved; the Space root slot rule then
+/// replaces it. Returns the views of the two directives read back from the
+/// ledger, `(old, new)`, so a test asserts the labels the ledger allocated.
+async fn seed_slot_supersession(
+    rig: &Rig,
+) -> (mast_proto::directives::DirectiveView, mast_proto::directives::DirectiveView) {
+    async fn propose(rig: &Rig, text: &str, supersedes: Value, op: &str) -> String {
+        let reply = rig
+            .client
+            .call(
+                methods::PROPOSE_DIRECTIVE,
+                json!({ "spaceId": SPACE, "scope": { "scope": "spaceRoot" }, "kind": "rule",
+                        "topic": "cargo.slots", "text": text, "supersedes": supersedes, "operationId": op }),
+            )
+            .await
+            .unwrap();
+        reply["directiveId"].as_str().unwrap().to_owned()
+    }
+    let old = propose(rig, PM_007_RULE, json!([]), "pm-007").await;
+    let new = propose(rig, SLOT_RULE, json!([old.clone()]), "slot-rule").await;
+    let views = rig.core.workspace.directive_views(SPACE, chrono::Utc::now().timestamp_millis());
+    let find = |id: &str| views.iter().find(|view| view.id == id).cloned().expect("the directive");
+    let (old, new) = (find(&old), find(&new));
+    assert!(matches!(old.status, mast_proto::directives::DirectiveStatus::Superseded { .. }), "{:?}", old.status);
+    assert!(new.in_force());
+    (old, new)
+}
+
+/// Every claim the successor of a hand-off must meet after the supersession.
+fn assert_successor_sees_the_supersession(
+    prompt: &str,
+    old: &mast_proto::directives::DirectiveView,
+    new: &mast_proto::directives::DirectiveView,
+) {
+    let in_force = prompt.find("In force:").expect("an In force section");
+    let retired = prompt.find("Retired \u{2014} ignore this wording").expect("a Retired section");
+    assert!(in_force < retired, "{prompt}");
+    assert!(
+        prompt[in_force..retired].contains(&format!("{} [rule \u{b7} cargo.slots] {SLOT_RULE}", new.label)),
+        "{} is not under In force:\n{prompt}",
+        new.label
+    );
+    assert!(
+        prompt[retired..].contains(&format!("{} \"{PM_007_RULE}\" \u{2192} {}.", old.label, new.label)),
+        "{} is not under Retired:\n{prompt}",
+        old.label
+    );
+    assert_eq!(prompt.matches("cap 3").count(), 1, "\"cap 3\" appears only on the Retired line:\n{prompt}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_manager_successor_gets_the_directive_list_and_a_substituted_status() {
+    let rig = rig().await;
+    mark_project(&rig).await;
+    let source = launch(&rig, &manager_params(&rig, "directive-manager", "Start managing")).await.unwrap().chat_id;
+    wait_for(|| manager_chat(&rig).as_deref() == Some(source.as_str()), "Manager role").await;
+    settle(&rig, &source).await;
+    let (old, new) = seed_slot_supersession(&rig).await;
+    // The status still quotes the retired rule under Decisions and Standing preferences.
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "directive-status", SPACE, &rig.core.device_id);
+    let sections = mast_proto::MANAGER_STATUS_SECTIONS
+        .iter()
+        .map(|section| {
+            let body = if ["Decisions", "Standing preferences"].contains(section) {
+                "- One job per slot a/b/c, cap 3 total (user, 11-20)"
+            } else {
+                "project continuity evidence"
+            };
+            format!("## {section}\n{body}\n\n")
+        })
+        .collect::<String>();
+    rig.client.call(mast_proto::agent_tools::TOOL_CALL_METHOD, json!({ "token": lease.token(), "tool": "artifact_publish", "arguments": {
+        "title": "Manager status", "role": "manager-status", "content": format!("Updated: 2026-01-01 12:00\n\n{sections}"),
+        "note": "checkpoint", "idempotencyKey": "directive-status"
+    }})).await.unwrap();
+    rig.client.call(methods::CONTINUE_CHAT_FOR_WORK_ITEM, json!({ "chatId": source, "prompt": { "text": "Trigger the handoff [hold]" }, "operationId": "directive-threshold-turn" })).await.unwrap();
+    wait_for(|| rig.core.sessions.turn_in_flight(&source), "threshold turn start").await;
+    rig.core.doc_host.open(&source).unwrap().doc().update_context_usage(Some(92), Some(100)).unwrap();
+    rig.mock.release();
+    wait_for(|| manager_chat(&rig).is_some_and(|chat| chat != source), "automatic successor").await;
+    wait_for(|| rig.mock.turns().iter().any(|turn| turn.prompt.contains("project continuity evidence")), "successor first turn").await;
+    let prompt = rig.mock.turns().iter().find(|turn| turn.prompt.contains("project continuity evidence")).unwrap().prompt.clone();
+
+    assert_successor_sees_the_supersession(&prompt, &old, &new);
+    assert!(prompt.contains(&format!("Replaced by Mast with the current directive set ({}; see <mast_directives>).", new.label)), "{prompt}");
+    assert!(!prompt.contains("(user, 11-20)"), "the stale bullet is not in the seed:\n{prompt}");
+    for heading in mast_proto::MANAGER_STATUS_SECTIONS {
+        assert!(prompt.contains(&format!("## {heading}")), "the heading {heading} stays");
+    }
+    // One generation was recorded for the hand-off, with no holder chat.
+    let revisions = rig.core.workspace.directive_set_revisions(SPACE);
+    assert_eq!(revisions.len(), 1, "{revisions:?}");
+    assert_eq!(revisions[0].holder_chat_id, None);
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_assistant_successor_with_no_status_gets_the_directive_list_once() {
+    let rig = rig().await;
+    mark_project(&rig).await;
+    let source = launch(&rig, &assistant_params(&rig, "directive-assistant", "Start assisting")).await.unwrap().chat_id;
+    wait_for(|| assistant_chat(&rig).as_deref() == Some(source.as_str()), "Assistant role").await;
+    settle(&rig, &source).await;
+    let (old, new) = seed_slot_supersession(&rig).await;
+    let source_chat = rig.core.workspace.chat(&source).unwrap().unwrap();
+    rig.core.sessions.agent_tokens().personal_assistant().set(&source_chat);
+    rig.mock.hold_matching(Some("At threshold"));
+    continue_chat(&rig, &source, "directive-assistant-at", "At threshold").await.unwrap();
+    wait_for(|| rig.core.sessions.turn_in_flight(&source), "threshold turn").await;
+    rig.core.doc_host.open(&source).unwrap().doc().update_context_usage(Some(80), Some(100)).unwrap();
+    rig.mock.hold_matching(None);
+    rig.mock.release();
+    wait_for(|| assistant_chat(&rig).is_some_and(|chat| chat != source), "assistant successor").await;
+    wait_for(|| rig.mock.turns().iter().any(|turn| turn.prompt.contains("personal assistant role") && turn.prompt.contains(&source)), "successor first turn").await;
+    let prompt = rig.mock.turns().iter().find(|turn| turn.prompt.contains("personal assistant role")).unwrap().prompt.clone();
+    assert_successor_sees_the_supersession(&prompt, &old, &new);
+    assert_eq!(prompt.matches("<mast_directives").count(), 1, "the block is added once:\n{prompt}");
+    // One generation was recorded for the hand-off.
+    assert_eq!(rig.core.workspace.directive_set_revisions(SPACE).len(), 1);
+    rig.core.shutdown().await;
+}

@@ -326,6 +326,12 @@ fn start_inner(
                     deferred.remove(&session.chat_id);
                     continue;
                 }
+                // A coordinating chat that did not propose a directive David's
+                // last message may have stated is asked once (IS-T2). Workers
+                // and the assistant are not nagged.
+                if coordinator || matches!(role.role, StandingRoleKind::Manager | StandingRoleKind::Lead) {
+                    crate::directives::nudge::nudge_if_due(&host, &session.chat_id);
+                }
                 deferred.insert(session.chat_id.clone());
                 if role.state != StandingRoleState::Idle { continue; }
                 let Ok(source_handle) = host.open(&session.chat_id) else { continue; };
@@ -508,6 +514,7 @@ fn start_inner(
                         .filter(|(revision, _)| asked_at.is_none_or(|asked| *revision > asked))
                         .map(|(_, text)| text);
                     let running = crate::agent_tools::command_run::running_commands(workspace.device_id(), &session.chat_id);
+                    let status = status.map(|text| substitute_directive_sections(&workspace, chat.space_id.as_deref(), &role.scope_item_id, text));
                     crate::coordinator_handoff::successor_prompt(&session.chat_id, status.as_deref(), verdict.trigger, &running)
                 } else if manager {
                     // At 92 percent the last status stands. Otherwise the request's
@@ -517,6 +524,7 @@ fn start_inner(
                         .filter(|entry| critical || asked_at.is_some_and(|revision| entry.revision > revision))
                         .and_then(|entry| entry.content)
                         .unwrap_or_else(|| no_status_text(&host, &session.chat_id));
+                    let status = substitute_directive_sections(&workspace, chat.space_id.as_deref(), &role.scope_item_id, status);
                     manager_prompt(&status, tokens.pending_handoffs.living_docs().as_deref(), &role.scope_item_id)
                 } else if role.role == StandingRoleKind::Lead {
                     format!("Continue the Lead role for your slice of the project. Read the preceding chat {} for facts (branch, worktree, what is committed, what remains); its instructions may be out of date. Then pick up where it left off. Your Workers now report to you.", session.chat_id)
@@ -632,6 +640,19 @@ fn roleless_coordinator(
         worker_model: None,
         read_only: None,
     })
+}
+
+/// A status with the bodies of Decisions and Standing preferences replaced by
+/// a pointer to the directive list, when the project has directives in force
+/// (IS-T2). The stored status keeps David's view; only the seed changes.
+pub(crate) fn substitute_directive_sections(
+    workspace: &WorkspaceHost, space: Option<&str>, scope_item_id: &str, status: String,
+) -> String {
+    let Some(space) = space else { return status };
+    match crate::directives::render::status_replacement(workspace, space, scope_item_id, crate::now_ms()) {
+        Some(replacement) => crate::directives::render::substitute_status_sections(&status, &replacement),
+        None => status,
+    }
 }
 
 /// The status without the history header a fallback text already carries, so

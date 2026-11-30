@@ -963,6 +963,16 @@ impl WorkspaceHost {
         self.read(|doc| doc.manager_role_upgrade(chat_id))
     }
 
+    /// Whether `chat_id`'s selected instruction revision is behind the
+    /// directive ledger as of `now_ms`.
+    pub fn directive_refresh(
+        &self,
+        chat_id: &str,
+        now_ms: i64,
+    ) -> mast_doc::work_outline::instructions::DirectiveRefresh {
+        self.read(|doc| doc.directive_refresh(chat_id, now_ms))
+    }
+
     pub fn chat_is_manager(&self, chat_id: &str) -> bool {
         self.read(|doc| doc.chat_is_manager(chat_id))
     }

@@ -258,7 +258,13 @@ pub struct LeadContextPacket {
     /// Budget carved from the Manager's; the Lead carves its Workers' from this.
     pub budget: crate::ItemBudget,
     /// Free text from the Manager (decisions, contracts the slice depends on).
+    /// History, not instructions: the directive list governs.
     pub brief: String,
+    /// The directive set revision the packet was cut against. The hosting
+    /// engine resolves it and waits for it to sync rather than using another
+    /// revision (IS-T2). Absent when the project has no directives.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub directive_revision_id: Option<String>,
 }
 
 impl LeadContextPacket {
@@ -275,7 +281,13 @@ impl LeadContextPacket {
             self.budget.max_turns.map_or("unspecified".into(), |n| n.to_string()),
         );
         let cap = MAX_LEAD_CONTEXT_TOKENS as usize * 4;
+        let head_len = head.len();
         let room = cap.saturating_sub(head.len() + "Brief: ".len());
+        let head = match &self.directive_revision_id {
+            Some(revision) => format!("{head}Directive revision: {revision}\n"),
+            None => head,
+        };
+        let room = room.saturating_sub(head.len() - head_len);
         let out = format!("{head}Brief: {}", clip(&self.brief, room));
         clip(&out, cap)
     }
@@ -454,6 +466,30 @@ mod tests {
         assert_eq!(digest.status, LeadDigestStatus::InProgress);
         let packet: LeadContextPacket = serde_json::from_str("{}").unwrap();
         assert!(packet.owned_paths.is_empty());
+        assert_eq!(packet.directive_revision_id, None);
+    }
+
+    #[test]
+    fn a_lead_packet_names_its_directive_revision_on_one_line() {
+        let plain = LeadContextPacket { brief: "b".into(), ..LeadContextPacket::default() };
+        assert!(!plain.render().contains("Directive revision"));
+        assert!(serde_json::to_value(&plain).unwrap().get("directiveRevisionId").is_none());
+        let pinned = LeadContextPacket {
+            brief: "b".into(),
+            directive_revision_id: Some("rev-1".into()),
+            ..LeadContextPacket::default()
+        };
+        assert_eq!(pinned.render().matches("Directive revision: rev-1\n").count(), 1);
+        let json = serde_json::to_value(&pinned).unwrap();
+        assert_eq!(json["directiveRevisionId"], "rev-1");
+        assert_eq!(serde_json::from_value::<LeadContextPacket>(json).unwrap(), pinned);
+        // The cap still holds with the extra line.
+        let long = LeadContextPacket {
+            brief: "word ".repeat(5000),
+            directive_revision_id: Some("rev-1".into()),
+            ..LeadContextPacket::default()
+        };
+        assert!(approx_tokens(&long.render()) <= MAX_LEAD_CONTEXT_TOKENS);
     }
 }
 
