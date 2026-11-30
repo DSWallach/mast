@@ -390,7 +390,12 @@ fn start_inner(
                     cached_limit(&workspace, &mut space_limits, space),
                 );
                 let mut verdict = crate::coordinator_handoff::judge(measured, absolute);
-                if crate::coordinator_handoff::compacted_past_warn(measured, current) {
+                // A compaction after the status request leaves nothing to wait
+                // for: hand off now. On the first crossing the compaction made
+                // room, so the status is asked for first.
+                if crate::coordinator_handoff::compacted_past_warn(measured, current)
+                    && (!writes_status || checkpoints.contains_key(&session.chat_id))
+                {
                     verdict.critical = true;
                 }
                 // Only a chat with a hand-off or a status request due is held to

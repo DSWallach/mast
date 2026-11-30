@@ -1,0 +1,1 @@
+- Automatic hand-off: a coordinating chat's context is judged at the most its harness session has reported, so a Claude chat that compacts mid-turn at its chosen window (about 87 percent of it) no longer compacts forever without handing off. A chat that compacts after its status request is handed off at once.

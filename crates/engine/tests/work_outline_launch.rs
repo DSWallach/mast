@@ -2505,8 +2505,10 @@ async fn manager_checkpoint_is_dropped_when_context_falls_below_the_threshold() 
     let rig = rig().await;
     let (source, evaluations) = manager_asked_for_status(&rig, "falling-checkpoint").await;
 
-    // A reset or compaction: a newer status no longer hands the Manager off.
-    rig.core.doc_host.open(&source).unwrap().doc().update_context_usage(Some(40), Some(100)).unwrap();
+    // A fresh harness session: a newer status no longer hands the Manager off.
+    let doc = rig.core.doc_host.open(&source).unwrap();
+    doc.doc().clear_context_usage().unwrap();
+    doc.doc().update_context_usage(Some(40), Some(100)).unwrap();
     publish_manager_status(&rig.core, &rig.client, &source, "falling-checkpoint-status").await;
     let judged = evaluations.count();
     continue_chat(&rig, &source, "falling-low", "Work at low usage").await.unwrap();
@@ -2521,6 +2523,19 @@ async fn manager_checkpoint_is_dropped_when_context_falls_below_the_threshold() 
     continue_chat(&rig, &source, "falling-high", "Work at high usage").await.unwrap();
     wait_for(|| status_nudges(&rig.mock) == 2, "second status request after the context fell").await;
     assert_eq!(manager_chat(&rig).as_deref(), Some(source.as_str()));
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_manager_the_harness_compacted_after_the_status_request_hands_off_without_one() {
+    let rig = rig().await;
+    let (source, _) = manager_asked_for_status(&rig, "compacted-checkpoint").await;
+
+    // The CLI compacted mid-turn: usage falls, the session's peak stays.
+    rig.core.doc_host.open(&source).unwrap().doc().update_context_usage(Some(20), Some(100)).unwrap();
+    continue_chat(&rig, &source, "compacted-low", "Work after compaction").await.unwrap();
+    wait_for(|| manager_chat(&rig).is_some_and(|chat| chat != source), "successor after the compaction").await;
+    assert_eq!(status_nudges(&rig.mock), 1, "no second status request");
     rig.core.shutdown().await;
 }
 
