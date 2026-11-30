@@ -1621,3 +1621,123 @@ async fn a_claude_or_codex_probe_error_still_holds_and_a_title_is_deferred() {
     assert_eq!(fixture.broker.reservations_issued(), 0);
     fixture.core.shutdown().await;
 }
+
+fn held_attempts(fixture: &Fixture) -> bool {
+    fixture
+        .core
+        .doc_host
+        .quota_store()
+        .has_held_quota_attempts()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_cancelled_command_drops_its_hold_and_stops_polling_and_redrain() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    let prompt = "quota fixture cancelled while held";
+    let held = fixture.submit("cancel-held", prompt, None).await;
+    fixture
+        .wait_for_verdict(&held.command_id, "reading_missing")
+        .await;
+    assert!(held_attempts(&fixture));
+    let store = fixture.core.doc_host.quota_store();
+    assert_eq!(store.quota_held_sources().unwrap().len(), 1);
+
+    let handle = fixture.core.doc_host.open(&held.chat_id).unwrap();
+    handle
+        .doc()
+        .set_command_status(&held.command_id, SessionCommandStatus::Cancelled, None)
+        .unwrap();
+    // The polling loop's own activity check is what drops it.
+    let activity = fixture.core.sessions.quota_activity(store.clone());
+    assert!(
+        !activity(),
+        "a cancelled hold no longer keeps polling alive"
+    );
+    assert!(!held_attempts(&fixture));
+    assert!(store.quota_held_sources().unwrap().is_empty());
+    assert!(store.quota_held_chats(None).unwrap().is_empty());
+
+    // Headroom arrives: nothing is left to wake or start.
+    fixture.reading(Provider::ClaudeCode, 0.10);
+    fixture.poll();
+    fixture.drain(&held.chat_id).await;
+    assert!(fixture.starts(prompt).is_empty());
+    assert_eq!(fixture.broker.reservations_issued(), 0);
+    fixture.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn archiving_a_chat_drops_its_holds() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    let held = fixture
+        .submit("archive-held", "quota fixture archived while held", None)
+        .await;
+    fixture
+        .wait_for_verdict(&held.command_id, "reading_missing")
+        .await;
+    assert!(held_attempts(&fixture));
+
+    fixture
+        .core
+        .workspace
+        .set_chat_archived(&held.chat_id, true)
+        .unwrap();
+    let store = fixture.core.doc_host.quota_store();
+    assert!(!fixture.core.sessions.quota_activity(store)());
+    assert!(!held_attempts(&fixture));
+    fixture.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_resolved_command_drops_its_hold() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    let held = fixture
+        .submit("resolve-held", "quota fixture rejected while held", None)
+        .await;
+    fixture
+        .wait_for_verdict(&held.command_id, "reading_missing")
+        .await;
+    assert!(held_attempts(&fixture));
+    let handle = fixture.core.doc_host.open(&held.chat_id).unwrap();
+    fixture.core.doc_host.resolve_command(
+        &handle,
+        &held.command_id,
+        SessionCommandStatus::Rejected,
+        Some("replaced"),
+    );
+    assert!(!held_attempts(&fixture));
+    fixture.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_attempt_id_reused_for_another_chat_is_a_mismatch_not_a_replay() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    let gate = fixture.gate();
+    let attempt = |chat_id| SubmissionAttempt {
+        attempt_id: "reused-attempt",
+        operation_id: "reused-operation",
+        chat_id,
+        command_id: None,
+    };
+    // No reading yet: the first claim holds, and the hold belongs to chat one.
+    let first = gate
+        .claim(attempt("chat-one"), HarnessId::ClaudeCode, None, None, None)
+        .await;
+    assert!(matches!(first, Err(EngineError::QuotaHeld(_))));
+    let held = gate
+        .claim(attempt("chat-two"), HarnessId::ClaudeCode, None, None, None)
+        .await;
+    assert!(matches!(held, Err(EngineError::QuotaMismatch)));
+
+    // The same mismatch on the claim path releases what it reserved.
+    fixture.reading(Provider::ClaudeCode, 0.10);
+    fixture.poll();
+    let claimed = gate
+        .claim(attempt("chat-two"), HarnessId::ClaudeCode, None, None, None)
+        .await;
+    assert!(matches!(claimed, Err(EngineError::QuotaMismatch)));
+    assert_eq!(fixture.reservation_fraction(), 0.0);
+    assert!(fixture.starts("").is_empty());
+    fixture.core.shutdown().await;
+}

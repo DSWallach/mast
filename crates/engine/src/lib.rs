@@ -186,6 +186,10 @@ pub enum EngineError {
     ProviderTurnBusy,
     #[error("This provider submission has already been claimed")]
     QuotaAlreadyClaimed,
+    /// The submission's attempt id belongs to another operation or chat. The
+    /// command is refused, never treated as a claimed replay.
+    #[error("This provider submission does not match the operation or chat it was recorded for")]
+    QuotaMismatch,
     /// A typed Work Outline instruction-delivery refusal. Its display is the
     /// wire form (`instruction-delivery/{json}`), so RPC failures carry the
     /// typed outcome; command resolutions use `message` and store the

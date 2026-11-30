@@ -841,7 +841,7 @@ impl TurnGate {
         let operation = self
             .store
             .quota_operation(attempt.chat_id, attempt.operation_id)?;
-        let claimed = self.store.claim_quota_attempt(
+        let claimed = self.store.claim_quota_attempt_checked(
             &mast_sync::QuotaAttemptRecord {
                 attempt_id: attempt.attempt_id,
                 operation_id: operation.as_deref().unwrap_or(attempt.operation_id),
@@ -850,10 +850,10 @@ impl TurnGate {
             },
             attempt.command_id,
         )?;
-        if claimed {
-            Ok(None)
-        } else {
-            Err(EngineError::QuotaAlreadyClaimed)
+        match claimed {
+            mast_sync::QuotaWrite::Written => Ok(None),
+            mast_sync::QuotaWrite::AlreadyClaimed => Err(EngineError::QuotaAlreadyClaimed),
+            mast_sync::QuotaWrite::Mismatch => Err(EngineError::QuotaMismatch),
         }
     }
 
@@ -866,18 +866,18 @@ impl TurnGate {
             "verdict": "authority_unavailable",
         });
         let operation = self.store.quota_operation(attempt.chat_id, attempt.operation_id)?;
-        let held = self.store.save_quota_hold(&mast_sync::QuotaAttemptRecord {
+        let held = self.store.save_quota_hold_checked(&mast_sync::QuotaAttemptRecord {
             attempt_id: attempt.attempt_id,
             operation_id: operation.as_deref().unwrap_or(attempt.operation_id),
             chat_id: attempt.chat_id,
             receipt: &receipt.to_string(),
         })?;
-        Err(if held {
-            EngineError::QuotaHeld(format!(
+        Err(match held {
+            mast_sync::QuotaWrite::Written => EngineError::QuotaHeld(format!(
                 "Provider request held. The route {harness:?} has no verified quota authority.",
-            ))
-        } else {
-            EngineError::QuotaAlreadyClaimed
+            )),
+            mast_sync::QuotaWrite::AlreadyClaimed => EngineError::QuotaAlreadyClaimed,
+            mast_sync::QuotaWrite::Mismatch => EngineError::QuotaMismatch,
         })
     }
 }

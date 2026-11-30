@@ -1083,6 +1083,50 @@ impl DocHost {
         self.inner.store.clone()
     }
 
+    /// A held attempt is only a promise to retry its command or queued message.
+    /// Drop it when that is gone: the command resolved, was cancelled or
+    /// replaced, or the chat was archived or left this host.
+    fn discard_quota_hold(&self, attempt_id: &str) {
+        if let Err(error) = self.inner.store.discard_quota_hold(attempt_id) {
+            tracing::warn!(attempt = %attempt_id, %error, "could not drop a finished quota hold");
+        }
+    }
+
+    /// Drop held attempts that can no longer be retried. Blocking.
+    pub(crate) fn discard_stale_quota_holds(&self) {
+        let Ok(held) = self.inner.store.quota_held_attempts() else {
+            return;
+        };
+        let mut chats: HashMap<String, Vec<String>> = HashMap::new();
+        for (attempt_id, chat_id) in held {
+            chats.entry(chat_id).or_default().push(attempt_id);
+        }
+        for (chat_id, attempts) in chats {
+            let archived = self
+                .workspace()
+                .and_then(|workspace| workspace.chat(&chat_id).ok().flatten())
+                .is_some_and(|chat| chat.archived);
+            if archived || !self.is_host(&chat_id) {
+                if let Err(error) = self.inner.store.discard_quota_holds_for_chat(&chat_id) {
+                    tracing::warn!(chat = %chat_id, %error, "could not drop an archived chat's quota holds");
+                }
+                continue;
+            }
+            let Ok(commands) = self
+                .open(&chat_id)
+                .and_then(|handle| Ok(handle.doc.read_commands()?))
+            else {
+                continue;
+            };
+            for command in commands {
+                if command.status != SessionCommandStatus::Pending && attempts.contains(&command.id)
+                {
+                    self.discard_quota_hold(&command.id);
+                }
+            }
+        }
+    }
+
     /// The quota service outlives individual RPC surfaces. Keep only a weak
     /// host reference so a retired engine can drop its graph.
     pub(crate) fn quota_waker(&self) -> crate::quota_probes::WakeHeld {
@@ -1090,6 +1134,7 @@ impl DocHost {
         Arc::new(move |provider| {
             let Some(inner) = host.upgrade() else { return };
             let host = Self { inner };
+            host.discard_stale_quota_holds();
             let Ok(chats) = host.inner.store.quota_held_chats(provider) else { return };
             for chat_id in chats {
                 let draining = host.clone();
@@ -4177,6 +4222,7 @@ impl DocHost {
             self.persist_recovered_steer_disposition(&handle)?;
         }
         if removed || discarded {
+            self.discard_quota_hold(id);
             handle.publish_queue();
             self.forget_side_absorb_row(chat_id, id);
             if handback {
@@ -4829,6 +4875,7 @@ impl DocHost {
         let taken = self.with_queue_row_available(chat_id, id, || Ok(handle.doc.take_queued(id)?))?;
         match taken {
             Some(_) => {
+                self.discard_quota_hold(id);
                 handle.publish_queue();
                 Ok(true)
             }
@@ -4846,6 +4893,7 @@ impl DocHost {
         let handle = self.open(chat_id)?;
         let removed = handle.doc.remove_queued(id)?;
         if removed {
+            self.discard_quota_hold(id);
             handle.publish_queue();
         }
         Ok(removed)
@@ -6762,7 +6810,7 @@ impl DocHost {
     }
 
     /// Host-only outcome write (ledger rule 2).
-    fn resolve_command(
+    pub(crate) fn resolve_command(
         &self,
         handle: &ChatDocHandle,
         command_id: &str,
@@ -6780,6 +6828,7 @@ impl DocHost {
                 "command outcome write failed"
             );
         }
+        self.discard_quota_hold(command_id);
     }
 
     async fn execute(

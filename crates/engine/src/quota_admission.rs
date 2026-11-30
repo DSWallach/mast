@@ -2,7 +2,7 @@
 //! callers leave held work in the original queue and pass its delivery id
 //! so admission and the existing crash/replay claim are committed together.
 
-use mast_sync::{DocsStore, QuotaAttemptRecord, QuotaAttemptState};
+use mast_sync::{DocsStore, QuotaAttemptRecord, QuotaAttemptState, QuotaWrite};
 use serde::Serialize;
 
 use crate::EngineError;
@@ -85,7 +85,7 @@ pub fn claim_submission(
         route.unverified_because,
         estimated_share,
     );
-    let write = || -> Result<bool, EngineError> {
+    let write = || -> Result<QuotaWrite, EngineError> {
         let receipt = serde_json::to_string(&Receipt {
             provider: provider.slug(),
             source: route.source.key(),
@@ -101,21 +101,25 @@ pub fn claim_submission(
             receipt: &receipt,
         };
         if checked.reservation.is_some() {
-            Ok(store.claim_quota_attempt(&record, attempt.command_id)?)
+            Ok(store.claim_quota_attempt_checked(&record, attempt.command_id)?)
         } else {
-            Ok(store.save_quota_hold(&record)?)
+            Ok(store.save_quota_hold_checked(&record)?)
         }
     };
     let written = write();
     match (written, checked.reservation) {
-        (Ok(true), Some(reservation)) => Ok(SubmissionQuota::Proceed { reservation }),
-        (Ok(true), None) => Ok(SubmissionQuota::Hold(checked)),
-        (other, reservation) => {
+        (Ok(QuotaWrite::Written), Some(reservation)) => {
+            Ok(SubmissionQuota::Proceed { reservation })
+        }
+        (Ok(QuotaWrite::Written), None) => Ok(SubmissionQuota::Hold(checked)),
+        (refused, reservation) => {
             if let Some(reservation) = reservation {
                 broker.release(reservation);
             }
-            other?;
-            Ok(SubmissionQuota::AlreadyClaimed)
+            match refused? {
+                QuotaWrite::Mismatch => Err(EngineError::QuotaMismatch),
+                _ => Ok(SubmissionQuota::AlreadyClaimed),
+            }
         }
     }
 }

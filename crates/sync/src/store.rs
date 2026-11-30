@@ -90,6 +90,15 @@ pub struct QuotaAttemptRecord<'a> {
     pub receipt: &'a str,
 }
 
+/// What a quota write did. A refusal is either a replay of an attempt that was
+/// already claimed, or an attempt id reused for another operation or chat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuotaWrite {
+    Written,
+    AlreadyClaimed,
+    Mismatch,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuotaAttemptState {
     Held,
@@ -504,7 +513,10 @@ impl DocsStore {
     }
 
     /// Find a single durable claim in a bounded key range.
-    pub fn processed_command_with_prefix(&self, prefix: &str) -> Result<Option<String>, StoreError> {
+    pub fn processed_command_with_prefix(
+        &self,
+        prefix: &str,
+    ) -> Result<Option<String>, StoreError> {
         store_blocking(|| {
             let upper = format!("{prefix}\u{10ffff}");
             self.conn().query_row(
@@ -599,21 +611,37 @@ impl DocsStore {
         })
     }
 
-    pub fn quota_operation(&self, chat_id: &str, message_id: &str) -> Result<Option<String>, StoreError> {
+    pub fn quota_operation(
+        &self,
+        chat_id: &str,
+        message_id: &str,
+    ) -> Result<Option<String>, StoreError> {
         store_blocking(|| {
-            self.conn().query_row(
-                "SELECT operation_id FROM quota_operations WHERE chat_id=?1 AND message_id=?2",
-                params![chat_id, message_id],
-                |row| row.get(0),
-            ).optional().map_err(StoreError::from)
+            self.conn()
+                .query_row(
+                    "SELECT operation_id FROM quota_operations WHERE chat_id=?1 AND message_id=?2",
+                    params![chat_id, message_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(StoreError::from)
         })
     }
 
     /// Persist a hold without consuming the original delivery command. A
     /// claim or identity mismatch wins over a late hold.
     pub fn save_quota_hold(&self, attempt: &QuotaAttemptRecord<'_>) -> Result<bool, StoreError> {
+        Ok(self.save_quota_hold_checked(attempt)? == QuotaWrite::Written)
+    }
+
+    /// [`Self::save_quota_hold`], saying why a hold was refused.
+    pub fn save_quota_hold_checked(
+        &self,
+        attempt: &QuotaAttemptRecord<'_>,
+    ) -> Result<QuotaWrite, StoreError> {
         store_blocking(|| {
-            let changed = self.conn().execute(
+            let conn = self.conn();
+            let changed = conn.execute(
                 "INSERT INTO quota_attempts (attempt_id, operation_id, chat_id, claimed, receipt)
                  VALUES (?1, ?2, ?3, 0, ?4)
                  ON CONFLICT(attempt_id) DO UPDATE SET receipt=excluded.receipt
@@ -627,7 +655,67 @@ impl DocsStore {
                     attempt.receipt
                 ],
             )?;
-            Ok(changed == 1)
+            if changed == 1 {
+                return Ok(QuotaWrite::Written);
+            }
+            Self::quota_refusal(&conn, attempt)
+        })
+    }
+
+    /// Why a write left the row alone: the attempt id belongs to another
+    /// operation or chat, or it is this attempt, already claimed.
+    fn quota_refusal(
+        conn: &Connection,
+        attempt: &QuotaAttemptRecord<'_>,
+    ) -> Result<QuotaWrite, StoreError> {
+        let row = conn
+            .query_row(
+                "SELECT operation_id, chat_id FROM quota_attempts WHERE attempt_id=?1",
+                [attempt.attempt_id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        Ok(match row {
+            Some((operation, chat))
+                if operation != attempt.operation_id || chat != attempt.chat_id =>
+            {
+                QuotaWrite::Mismatch
+            }
+            _ => QuotaWrite::AlreadyClaimed,
+        })
+    }
+
+    /// Drop a held attempt whose command or queued message is gone. A claimed
+    /// attempt is the record of a started submission and is never removed.
+    pub fn discard_quota_hold(&self, attempt_id: &str) -> Result<bool, StoreError> {
+        store_blocking(|| {
+            let removed = self.conn().execute(
+                "DELETE FROM quota_attempts WHERE attempt_id=?1 AND claimed=0",
+                [attempt_id],
+            )?;
+            Ok(removed > 0)
+        })
+    }
+
+    /// `(attempt id, chat id)` of every held attempt.
+    pub fn quota_held_attempts(&self) -> Result<Vec<(String, String)>, StoreError> {
+        store_blocking(|| {
+            let conn = self.conn();
+            let mut stmt =
+                conn.prepare("SELECT attempt_id, chat_id FROM quota_attempts WHERE claimed=0")?;
+            Ok(stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<Result<_, _>>()?)
+        })
+    }
+
+    /// Drop every held attempt of a chat that was archived or left this host.
+    pub fn discard_quota_holds_for_chat(&self, chat_id: &str) -> Result<usize, StoreError> {
+        store_blocking(|| {
+            Ok(self.conn().execute(
+                "DELETE FROM quota_attempts WHERE chat_id=?1 AND claimed=0",
+                [chat_id],
+            )?)
         })
     }
 
@@ -655,11 +743,13 @@ impl DocsStore {
 
     pub fn has_held_quota_attempts(&self) -> Result<bool, StoreError> {
         store_blocking(|| {
-            self.conn().query_row(
-                "SELECT EXISTS (SELECT 1 FROM quota_attempts WHERE claimed=0)",
-                [],
-                |row| row.get(0),
-            ).map_err(StoreError::from)
+            self.conn()
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM quota_attempts WHERE claimed=0)",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(StoreError::from)
         })
     }
 
@@ -672,7 +762,9 @@ impl DocsStore {
                 "SELECT DISTINCT chat_id FROM quota_attempts WHERE claimed=0
                  AND (?1 IS NULL OR CASE WHEN json_valid(receipt) THEN json_extract(receipt, '$.provider') END=?1)",
             )?;
-            Ok(stmt.query_map([provider], |row| row.get(0))?.collect::<Result<_, _>>()?)
+            Ok(stmt
+                .query_map([provider], |row| row.get(0))?
+                .collect::<Result<_, _>>()?)
         })
     }
 
@@ -696,11 +788,14 @@ impl DocsStore {
 
     pub fn quota_receipt(&self, attempt_id: &str) -> Result<Option<String>, StoreError> {
         store_blocking(|| {
-            self.conn().query_row(
-                "SELECT receipt FROM quota_attempts WHERE attempt_id=?1",
-                [attempt_id],
-                |row| row.get(0),
-            ).optional().map_err(StoreError::from)
+            self.conn()
+                .query_row(
+                    "SELECT receipt FROM quota_attempts WHERE attempt_id=?1",
+                    [attempt_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(StoreError::from)
         })
     }
 
@@ -711,6 +806,15 @@ impl DocsStore {
         attempt: &QuotaAttemptRecord<'_>,
         command_id: Option<&str>,
     ) -> Result<bool, StoreError> {
+        Ok(self.claim_quota_attempt_checked(attempt, command_id)? == QuotaWrite::Written)
+    }
+
+    /// [`Self::claim_quota_attempt`], saying why a claim was refused.
+    pub fn claim_quota_attempt_checked(
+        &self,
+        attempt: &QuotaAttemptRecord<'_>,
+        command_id: Option<&str>,
+    ) -> Result<QuotaWrite, StoreError> {
         store_blocking(|| {
             let mut conn = self.conn();
             let tx = conn.transaction()?;
@@ -729,7 +833,7 @@ impl DocsStore {
                 ],
             )?;
             if changed == 0 {
-                return Ok(false);
+                return Self::quota_refusal(&tx, attempt);
             }
             if let Some(command_id) = command_id {
                 let marked = tx.execute(
@@ -738,11 +842,11 @@ impl DocsStore {
                     params![command_id, now_ms()],
                 )?;
                 if marked == 0 {
-                    return Ok(false);
+                    return Ok(QuotaWrite::AlreadyClaimed);
                 }
             }
             tx.commit()?;
-            Ok(true)
+            Ok(QuotaWrite::Written)
         })
     }
 
@@ -881,6 +985,98 @@ mod tests {
                 .claim_quota_attempt(&retry, Some("retry-command"))
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn a_refused_quota_write_says_whether_it_was_a_replay_or_a_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DocsStore::open(dir.path()).unwrap();
+        let held = QuotaAttemptRecord {
+            attempt_id: "attempt-1",
+            operation_id: "operation",
+            chat_id: "owner",
+            receipt: "held",
+        };
+        assert_eq!(
+            store.save_quota_hold_checked(&held).unwrap(),
+            QuotaWrite::Written
+        );
+        let other_chat = QuotaAttemptRecord {
+            chat_id: "another",
+            ..held
+        };
+        let other_operation = QuotaAttemptRecord {
+            operation_id: "another",
+            ..held
+        };
+        for refused in [&other_chat, &other_operation] {
+            assert_eq!(
+                store.save_quota_hold_checked(refused).unwrap(),
+                QuotaWrite::Mismatch
+            );
+            assert_eq!(
+                store.claim_quota_attempt_checked(refused, None).unwrap(),
+                QuotaWrite::Mismatch
+            );
+        }
+        assert_eq!(
+            store
+                .claim_quota_attempt_checked(&held, Some("command"))
+                .unwrap(),
+            QuotaWrite::Written
+        );
+        // The same identity after a claim is a replay, not a mismatch.
+        assert_eq!(
+            store.save_quota_hold_checked(&held).unwrap(),
+            QuotaWrite::AlreadyClaimed
+        );
+        assert_eq!(
+            store
+                .claim_quota_attempt_checked(&held, Some("command"))
+                .unwrap(),
+            QuotaWrite::AlreadyClaimed
+        );
+        // A mismatch against a claimed attempt is still a mismatch.
+        assert_eq!(
+            store.save_quota_hold_checked(&other_chat).unwrap(),
+            QuotaWrite::Mismatch
+        );
+    }
+
+    #[test]
+    fn discarding_held_attempts_never_touches_a_claimed_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DocsStore::open(dir.path()).unwrap();
+        let record = |attempt_id, chat_id| QuotaAttemptRecord {
+            attempt_id,
+            operation_id: "operation",
+            chat_id,
+            receipt: "held",
+        };
+        for (attempt, chat) in [("a", "one"), ("b", "one"), ("c", "two"), ("claimed", "one")] {
+            assert!(store.save_quota_hold(&record(attempt, chat)).unwrap());
+        }
+        assert!(
+            store
+                .claim_quota_attempt(&record("claimed", "one"), None)
+                .unwrap()
+        );
+        assert!(store.has_held_quota_attempts().unwrap());
+
+        assert!(store.discard_quota_hold("a").unwrap());
+        assert!(!store.discard_quota_hold("a").unwrap());
+        assert!(!store.discard_quota_hold("claimed").unwrap());
+        assert_eq!(store.discard_quota_holds_for_chat("one").unwrap(), 1);
+        assert_eq!(
+            store.quota_attempt_state("claimed").unwrap(),
+            Some(QuotaAttemptState::Claimed)
+        );
+        assert_eq!(
+            store.quota_held_chats(None).unwrap(),
+            vec!["two".to_owned()]
+        );
+        assert_eq!(store.discard_quota_holds_for_chat("two").unwrap(), 1);
+        assert!(!store.has_held_quota_attempts().unwrap());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

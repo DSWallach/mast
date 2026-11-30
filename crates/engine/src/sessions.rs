@@ -1326,6 +1326,10 @@ impl SessionsEngine {
     pub(crate) fn quota_activity(&self, store: Arc<mast_sync::DocsStore>) -> Activity {
         let sessions = Arc::downgrade(&self.inner);
         Arc::new(move || {
+            // A hold whose command or chat is gone must not keep polling alive.
+            if let Some(host) = sessions.upgrade().and_then(|sessions| sessions.doc_host()) {
+                host.discard_stale_quota_holds();
+            }
             store.has_held_quota_attempts().unwrap_or(false)
                 || sessions.upgrade().is_some_and(|sessions| !lock(&sessions.runs).is_empty())
         })
