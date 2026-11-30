@@ -1075,6 +1075,72 @@ impl ChatDocHandle {
     }
 }
 
+/// Which unreadable queue delivery claims were already warned about, per chat.
+/// Bounded by the live unreadable claims: [`Self::newly_reported`] drops a
+/// chat's entries for claims that are gone, so a settled or removed claim is
+/// forgotten while a claim that is still there is never reported twice.
+#[derive(Default)]
+struct UnreadableClaimReports {
+    by_chat: HashMap<String, HashSet<String>>,
+}
+
+impl UnreadableClaimReports {
+    /// The ids in `current` (this chat's live unreadable claims) not yet
+    /// reported, now marked reported; everything else for the chat is pruned.
+    fn newly_reported(&mut self, chat: &str, current: &[String]) -> Vec<String> {
+        if current.is_empty() {
+            self.by_chat.remove(chat);
+            return Vec::new();
+        }
+        let seen = self.by_chat.entry(chat.to_owned()).or_default();
+        seen.retain(|id| current.contains(id));
+        current.iter().filter(|id| seen.insert((*id).clone())).cloned().collect()
+    }
+
+    #[cfg(test)]
+    fn tracked(&self) -> usize {
+        self.by_chat.values().map(HashSet::len).sum()
+    }
+}
+
+#[cfg(test)]
+mod unreadable_claim_report_tests {
+    use super::UnreadableClaimReports;
+
+    fn ids(list: &[&str]) -> Vec<String> {
+        list.iter().map(|id| id.to_string()).collect()
+    }
+
+    #[test]
+    fn a_live_claim_is_reported_once_however_many_passes_see_it() {
+        let mut reports = UnreadableClaimReports::default();
+        assert_eq!(reports.newly_reported("c", &ids(&["a", "b"])), ids(&["a", "b"]));
+        for _ in 0..5 {
+            assert!(reports.newly_reported("c", &ids(&["a", "b"])).is_empty());
+        }
+        assert_eq!(reports.newly_reported("c", &ids(&["a", "b", "z"])), ids(&["z"]), "a new claim is reported");
+        assert!(reports.newly_reported("c", &ids(&["a", "b", "z"])).is_empty());
+    }
+
+    #[test]
+    fn settled_claims_are_pruned_and_other_chats_are_independent() {
+        let mut reports = UnreadableClaimReports::default();
+        reports.newly_reported("c1", &ids(&["a", "b"]));
+        reports.newly_reported("c2", &ids(&["a"]));
+        assert_eq!(reports.tracked(), 3);
+        // "b" is gone from c1; "a" stays live and is not reported again.
+        assert!(reports.newly_reported("c1", &ids(&["a"])).is_empty());
+        assert_eq!(reports.tracked(), 2);
+        // A chat with no unreadable claims drops out entirely.
+        assert!(reports.newly_reported("c1", &[]).is_empty());
+        assert_eq!(reports.tracked(), 1);
+        // A claim that went away and came back is a new record: reported again.
+        assert_eq!(reports.newly_reported("c1", &ids(&["a"])), ids(&["a"]));
+        // c2 was untouched throughout.
+        assert!(reports.newly_reported("c2", &ids(&["a"])).is_empty());
+    }
+}
+
 impl DocHost {
     pub fn new(store: Arc<DocsStore>, config: DocHostConfig) -> Self {
         Self {
@@ -5098,13 +5164,14 @@ impl DocHost {
     fn recover_interrupted_deliveries(&self, handle: &ChatDocHandle) {
         // A claim this build cannot read back is reported and left alone: it
         // may belong to another device or build, and its payload is not logged.
-        // Warned once per process and claim: the claim stays, so every drain
-        // would otherwise repeat it.
-        static REPORTED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-        for id in handle.doc.unreadable_delivery_claim_ids() {
-            if lock(REPORTED.get_or_init(Default::default)).insert(format!("{}:{id}", handle.chat_id)) {
-                tracing::warn!(chat = %handle.chat_id, message = %id, "skipping a queue delivery claim that could not be read");
-            }
+        // Warned once per process and live claim: the claim stays, so every
+        // drain would otherwise repeat it. The set is pruned to the claims
+        // still present on each pass, so it holds only live records.
+        static REPORTED: OnceLock<Mutex<UnreadableClaimReports>> = OnceLock::new();
+        let unreadable = handle.doc.unreadable_delivery_claim_ids();
+        let fresh = lock(REPORTED.get_or_init(Default::default)).newly_reported(&handle.chat_id, &unreadable);
+        for id in fresh {
+            tracing::warn!(chat = %handle.chat_id, message = %id, "skipping a queue delivery claim that could not be read");
         }
         let claims = match handle.doc.delivery_claims() {
             Ok(claims) if !claims.is_empty() => claims,

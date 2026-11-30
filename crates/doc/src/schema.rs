@@ -407,14 +407,54 @@ impl SessionDoc {
     }
 
     /// [`Self::push_message`] without the commit, for a caller that commits
-    /// the message together with another change.
+    /// the message together with another change. Atomic on failure: a partly
+    /// written entry is removed again, so the caller's pending changes never
+    /// carry half a message into the next commit.
     pub(crate) fn push_message_uncommitted(&self, entry: &SessionMessageEntry) -> Result<(), DocError> {
         let messages = self.doc.get_list("messages");
-        let map = messages.push_container(LoroMap::new())?;
-        write_entry_scalar_fields(&map, entry)?;
-        let parts = map.insert_container("parts", LoroList::new())?;
-        for part in &entry.parts {
-            push_part(&parts, part)?;
+        let written = (|| -> Result<(), DocError> {
+            let map = messages.push_container(LoroMap::new())?;
+            write_entry_scalar_fields(&map, entry)?;
+            #[cfg(test)]
+            fault::hit(fault::Point::PushMessagePartial)?;
+            let parts = map.insert_container("parts", LoroList::new())?;
+            for part in &entry.parts {
+                push_part(&parts, part)?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = written {
+            return Err(match self.remove_uncommitted_message(&entry.id) {
+                Ok(()) => error,
+                Err(rollback) => DocError::Schema(format!(
+                    "writing message {} failed ({error}) and so did removing the partial entry ({rollback})",
+                    entry.id
+                )),
+            });
+        }
+        Ok(())
+    }
+
+    /// Delete the entries with this id (found by id, not position, so a
+    /// concurrent append cannot shift the target). Used to undo an uncommitted
+    /// [`Self::push_message_uncommitted`].
+    pub(crate) fn remove_uncommitted_message(&self, id: &str) -> Result<(), DocError> {
+        let messages = self.doc.get_list("messages");
+        let id_of = |index: usize| match messages.get(index) {
+            Some(loro::ValueOrContainer::Container(loro::Container::Map(map))) => match map.get("id") {
+                Some(loro::ValueOrContainer::Value(LoroValue::String(s))) => Some(Some(s.to_string())),
+                _ => Some(None),
+            },
+            _ => None,
+        };
+        // Newest first. An entry whose id was never written is the partial
+        // push itself, when it is the last one.
+        for index in (0..messages.len()).rev() {
+            match id_of(index) {
+                Some(Some(found)) if found == id => return Ok(messages.delete(index, 1)?),
+                Some(None) if index + 1 == messages.len() => return Ok(messages.delete(index, 1)?),
+                _ => {}
+            }
         }
         Ok(())
     }
@@ -2533,5 +2573,33 @@ mod context_usage_tests {
         rebuilt.clear_context_usage().unwrap();
         assert_eq!(rebuilt.context_peak(), None);
         assert_eq!(rebuilt.context_usage_at_peak(), None);
+    }
+}
+
+/// Test-only fault injection for the uncommitted write paths.
+#[cfg(test)]
+pub(crate) mod fault {
+    use std::cell::Cell;
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(crate) enum Point {
+        PushMessagePartial,
+        QueueRowWrite,
+        ClaimSettle,
+    }
+
+    thread_local!(static ARMED: Cell<Option<Point>> = const { Cell::new(None) });
+
+    /// Fail the next pass through `point` (once).
+    pub(crate) fn arm(point: Point) {
+        ARMED.with(|armed| armed.set(Some(point)));
+    }
+
+    pub(crate) fn hit(point: Point) -> Result<(), crate::DocError> {
+        if ARMED.with(|armed| armed.get()) == Some(point) {
+            ARMED.with(|armed| armed.set(None));
+            return Err(crate::DocError::Schema(format!("injected fault at {point:?}")));
+        }
+        Ok(())
     }
 }
