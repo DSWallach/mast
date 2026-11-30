@@ -1,0 +1,433 @@
+//! Which item-details sections are open, remembered per (item kind, section id).
+//!
+//! The registry below is the list of sections each kind shows, with the
+//! default each had before the redesign (a block that was visible and not
+//! collapsible opens by default; a collapsible one keeps its default). The
+//! user's choice is stored per device in `overview-details-sections.json` as
+//! `open:<kind>:<id>` / `closed:<kind>:<id>` entries, so a later change of a
+//! default never flips a choice the user made.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use crate::overview_positions::{self, DETAILS_SECTIONS_FILE};
+
+/// The most entries the file keeps. Past it, entries no registry lists go
+/// first, then the lexicographically last ones.
+const MAX_ENTRIES: usize = 512;
+
+/// The kind of item a details panel shows. A section a user collapses stays
+/// collapsed on every item of the same kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum DetailKind {
+    SpaceRoot,
+    Project,
+    Item,
+}
+
+impl DetailKind {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::SpaceRoot => "space-root",
+            Self::Project => "project",
+            Self::Item => "item",
+        }
+    }
+
+    pub(crate) fn of(is_space_root: bool, is_project: bool) -> Self {
+        if is_space_root {
+            Self::SpaceRoot
+        } else if is_project {
+            Self::Project
+        } else {
+            Self::Item
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SectionGroup {
+    Work,
+    Models,
+    Context,
+    Project,
+    SpaceRoot,
+}
+
+/// One section of a kind's page: its stable id, its group and its default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SectionSpec {
+    pub(crate) id: &'static str,
+    pub(crate) group: SectionGroup,
+    pub(crate) default_open: bool,
+}
+
+const fn spec(id: &'static str, group: SectionGroup, default_open: bool) -> SectionSpec {
+    SectionSpec { id, group, default_open }
+}
+
+use SectionGroup::{Context, Models, Project, SpaceRoot, Work};
+
+/// Sections of a plain item.
+const ITEM_SECTIONS: &[SectionSpec] = &[
+    spec("required-actions", Work, false),
+    spec("chats", Work, true),
+    spec("items", Work, true),
+    spec("queue", Work, true),
+    spec("waiting", Work, true),
+    spec("models", Models, true),
+    spec("description", Context, false),
+    spec("instructions", Context, false),
+    spec("proposals", Context, false),
+    spec("effective", Context, false),
+    spec("artifacts", Context, true),
+    spec("documentation", Context, true),
+    spec("references", Context, false),
+    spec("integrations", Context, true),
+    spec("project", Project, true),
+    spec("execution", Project, false),
+    spec("container-template", Project, true),
+];
+
+/// Sections of a project: a plain item's, plus the project-only ones.
+const PROJECT_SECTIONS: &[SectionSpec] = &[
+    spec("required-actions", Work, false),
+    spec("chats", Work, true),
+    spec("items", Work, true),
+    spec("queue", Work, true),
+    spec("swarm", Work, false),
+    spec("waiting", Work, true),
+    spec("models", Models, true),
+    spec("description", Context, false),
+    spec("instructions", Context, false),
+    spec("proposals", Context, false),
+    spec("effective", Context, false),
+    spec("artifacts", Context, true),
+    spec("documentation", Context, true),
+    spec("references", Context, false),
+    spec("integrations", Context, true),
+    spec("project", Project, true),
+    spec("manager", Project, true),
+    spec("execution", Project, false),
+    spec("container-template", Project, true),
+    spec("resync", Project, true),
+];
+
+/// Sections of the Space root.
+const SPACE_ROOT_SECTIONS: &[SectionSpec] = &[
+    spec("approval-rules", SpaceRoot, true),
+    spec("required-actions", SpaceRoot, false),
+    spec("friction", SpaceRoot, true),
+    spec("instructions", SpaceRoot, true),
+    spec("proposals", SpaceRoot, false),
+    spec("execution", SpaceRoot, false),
+    spec("templates", SpaceRoot, true),
+    spec("linear", SpaceRoot, true),
+    spec("pr-sync", SpaceRoot, true),
+    spec("pr-prompts", SpaceRoot, true),
+    spec("worker-automation", SpaceRoot, true),
+    spec("worker-context-window", SpaceRoot, true),
+    spec("worker-call-nudge", SpaceRoot, true),
+    spec("models", SpaceRoot, true),
+    spec("review-launch", SpaceRoot, true),
+];
+
+/// Every section a kind shows.
+pub(crate) fn registry(kind: DetailKind) -> &'static [SectionSpec] {
+    match kind {
+        DetailKind::SpaceRoot => SPACE_ROOT_SECTIONS,
+        DetailKind::Project => PROJECT_SECTIONS,
+        DetailKind::Item => ITEM_SECTIONS,
+    }
+}
+
+/// The default of `id` for `kind`; a section the registry does not list is closed.
+pub(crate) fn default_open(kind: DetailKind, id: &str) -> bool {
+    registry(kind).iter().find(|spec| spec.id == id).is_some_and(|spec| spec.default_open)
+}
+
+fn in_any_registry(id: &str) -> bool {
+    [DetailKind::SpaceRoot, DetailKind::Project, DetailKind::Item]
+        .into_iter()
+        .any(|kind| registry(kind).iter().any(|spec| spec.id == id))
+}
+
+fn entry(open: bool, kind: DetailKind, id: &str) -> String {
+    format!("{}:{}:{id}", if open { "open" } else { "closed" }, kind.as_str())
+}
+
+/// Record a choice: the opposite entry is removed, so a section has one.
+pub(crate) fn apply_choice(set: &mut BTreeSet<String>, kind: DetailKind, id: &str, open: bool) {
+    set.remove(&entry(!open, kind, id));
+    set.insert(entry(open, kind, id));
+}
+
+/// The stored choice. If both entries exist (two writers), `open` wins, so a
+/// conflicting entry never hides a section.
+pub(crate) fn read_choice(set: &BTreeSet<String>, kind: DetailKind, id: &str) -> Option<bool> {
+    if set.contains(&entry(true, kind, id)) {
+        Some(true)
+    } else if set.contains(&entry(false, kind, id)) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// The id of an `open:<kind>:<id>` / `closed:<kind>:<id>` entry.
+fn entry_id(entry: &str) -> Option<&str> {
+    let mut parts = entry.splitn(3, ':');
+    matches!(parts.next(), Some("open" | "closed")).then_some(())?;
+    parts.next()?;
+    parts.next()
+}
+
+/// Keep the file bounded: entries no registry lists go first, then the
+/// lexicographically last.
+pub(crate) fn cap_entries(set: &mut BTreeSet<String>) {
+    while set.len() > MAX_ENTRIES {
+        let unknown = set.iter().rev().find(|e| entry_id(e).is_none_or(|id| !in_any_registry(id))).cloned();
+        match unknown.or_else(|| set.iter().next_back().cloned()) {
+            Some(last) => {
+                set.remove(&last);
+            }
+            None => break,
+        }
+    }
+}
+
+/// Read-modify-write the file: the change is applied to what is on disk now,
+/// so another window's entries for other sections survive.
+fn update_file(dir: &Path, change: impl FnOnce(&mut BTreeSet<String>)) {
+    let mut set = overview_positions::load_string_set(dir, DETAILS_SECTIONS_FILE);
+    change(&mut set);
+    cap_entries(&mut set);
+    if let Err(error) = overview_positions::save_string_set_unique(dir, DETAILS_SECTIONS_FILE, &set) {
+        tracing::warn!(%error, file = DETAILS_SECTIONS_FILE, "saving the details section state failed");
+    }
+}
+
+/// The open state of every section, loaded from the file once the engine data
+/// dir exists. A toggle made before that is held and flushed when it does.
+#[derive(Default)]
+pub(crate) struct SectionStore {
+    entries: BTreeSet<String>,
+    loaded: bool,
+    /// Choices made before the file could be read, flushed on load.
+    pending: BTreeMap<(DetailKind, String), bool>,
+}
+
+impl SectionStore {
+    /// Read the file once `data_dir` is known, then flush any early toggles.
+    pub(crate) fn ensure_loaded(&mut self, data_dir: Option<&Path>) {
+        if self.loaded {
+            return;
+        }
+        let Some(dir) = data_dir else { return };
+        self.loaded = true;
+        let pending = std::mem::take(&mut self.pending);
+        let mut entries = overview_positions::load_string_set(dir, DETAILS_SECTIONS_FILE);
+        for ((kind, id), open) in &pending {
+            apply_choice(&mut entries, *kind, id, *open);
+        }
+        self.entries = entries;
+        if !pending.is_empty() {
+            update_file(dir, |set| {
+                for ((kind, id), open) in &pending {
+                    apply_choice(set, *kind, id, *open);
+                }
+            });
+        }
+    }
+
+    /// The user's stored choice, if any.
+    pub(crate) fn choice(&self, kind: DetailKind, id: &str) -> Option<bool> {
+        read_choice(&self.entries, kind, id)
+    }
+
+    /// Whether the section is open: forced open, else the user's choice, else its default.
+    pub(crate) fn is_open(&self, kind: DetailKind, id: &str, forced_open: bool) -> bool {
+        forced_open || self.choice(kind, id).unwrap_or_else(|| default_open(kind, id))
+    }
+
+    /// Record a user toggle and persist it.
+    pub(crate) fn set(&mut self, kind: DetailKind, id: &str, open: bool, data_dir: Option<&Path>) {
+        apply_choice(&mut self.entries, kind, id, open);
+        match (self.loaded, data_dir) {
+            (true, Some(dir)) => update_file(dir, |set| apply_choice(set, kind, id, open)),
+            _ => {
+                self.pending.insert((kind, id.to_owned()), open);
+            }
+        }
+    }
+
+    /// Expand all or Collapse all: an explicit entry for every section of the kind.
+    pub(crate) fn set_all(&mut self, kind: DetailKind, open: bool, data_dir: Option<&Path>) {
+        for spec in registry(kind) {
+            apply_choice(&mut self.entries, kind, spec.id, open);
+        }
+        match (self.loaded, data_dir) {
+            (true, Some(dir)) => update_file(dir, |set| {
+                for spec in registry(kind) {
+                    apply_choice(set, kind, spec.id, open);
+                }
+            }),
+            _ => {
+                for spec in registry(kind) {
+                    self.pending.insert((kind, spec.id.to_owned()), open);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KINDS: [DetailKind; 3] = [DetailKind::SpaceRoot, DetailKind::Project, DetailKind::Item];
+
+    fn loaded(dir: &Path) -> SectionStore {
+        let mut store = SectionStore::default();
+        store.ensure_loaded(Some(dir));
+        store
+    }
+
+    #[test]
+    fn section_registry_lists_each_block_once_per_kind() {
+        for kind in KINDS {
+            let ids: Vec<&str> = registry(kind).iter().map(|spec| spec.id).collect();
+            let unique: BTreeSet<&str> = ids.iter().copied().collect();
+            assert_eq!(ids.len(), unique.len(), "{kind:?} lists an id twice");
+        }
+        assert_eq!(registry(DetailKind::SpaceRoot).len(), 15);
+        assert!(registry(DetailKind::Project).iter().any(|s| s.id == "manager"));
+        assert!(!registry(DetailKind::Item).iter().any(|s| matches!(s.id, "manager" | "swarm" | "resync")));
+    }
+
+    #[test]
+    fn section_defaults_match_pre_change_visibility() {
+        for closed in ["description", "references", "execution", "effective", "proposals", "swarm"] {
+            assert!(!default_open(DetailKind::Project, closed), "{closed} was collapsed");
+        }
+        for open in ["chats", "items", "queue", "waiting", "project", "manager", "container-template", "models"] {
+            assert!(default_open(DetailKind::Project, open), "{open} was visible");
+        }
+        assert!(!default_open(DetailKind::Item, "instructions"));
+        assert!(default_open(DetailKind::SpaceRoot, "instructions"));
+        assert!(!default_open(DetailKind::Item, "no-such-section"));
+    }
+
+    #[test]
+    fn a_toggle_persists_per_kind_and_applies_to_every_item_of_that_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = loaded(dir.path());
+        assert!(store.is_open(DetailKind::Project, "chats", false));
+        store.set(DetailKind::Project, "chats", false, Some(dir.path()));
+        assert!(!store.is_open(DetailKind::Project, "chats", false));
+        assert!(store.is_open(DetailKind::Item, "chats", false), "another kind is unaffected");
+    }
+
+    #[test]
+    fn open_state_survives_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        loaded(dir.path()).set(DetailKind::Item, "description", true, Some(dir.path()));
+        let fresh = loaded(dir.path());
+        assert_eq!(fresh.choice(DetailKind::Item, "description"), Some(true));
+        assert!(fresh.is_open(DetailKind::Item, "description", false));
+    }
+
+    #[test]
+    fn a_forced_open_for_a_draft_never_writes_the_preference() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = loaded(dir.path());
+        assert!(store.is_open(DetailKind::Item, "description", true));
+        assert_eq!(store.choice(DetailKind::Item, "description"), None);
+        assert!(overview_positions::load_string_set(dir.path(), DETAILS_SECTIONS_FILE).is_empty());
+    }
+
+    #[test]
+    fn a_toggle_removes_the_opposite_entry_and_open_wins_a_conflict() {
+        let mut set = BTreeSet::new();
+        apply_choice(&mut set, DetailKind::Item, "queue", false);
+        apply_choice(&mut set, DetailKind::Item, "queue", true);
+        assert_eq!(set.len(), 1);
+        assert_eq!(read_choice(&set, DetailKind::Item, "queue"), Some(true));
+        set.insert(entry(false, DetailKind::Item, "queue"));
+        assert_eq!(read_choice(&set, DetailKind::Item, "queue"), Some(true), "open wins a conflict");
+    }
+
+    #[test]
+    fn unknown_and_retired_ids_and_prefixes_are_ignored_and_kept_until_the_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(DETAILS_SECTIONS_FILE);
+        std::fs::write(&file, r#"["open:item:retired-section","future:item:x","open:project:chats"]"#).unwrap();
+        let mut store = loaded(dir.path());
+        assert!(!default_open(DetailKind::Item, "retired-section"));
+        assert_eq!(store.choice(DetailKind::Project, "chats"), Some(true));
+        store.set(DetailKind::Item, "queue", false, Some(dir.path()));
+        let kept = overview_positions::load_string_set(dir.path(), DETAILS_SECTIONS_FILE);
+        assert!(kept.contains("open:item:retired-section") && kept.contains("future:item:x"));
+
+        let mut big: BTreeSet<String> = (0..600).map(|n| format!("open:item:gone-{n:04}")).collect();
+        apply_choice(&mut big, DetailKind::Item, "chats", true);
+        cap_entries(&mut big);
+        assert_eq!(big.len(), MAX_ENTRIES);
+        assert!(big.contains("open:item:chats"), "a registry entry outlives unknown ones");
+    }
+
+    #[test]
+    fn a_missing_or_corrupt_file_reads_as_defaults_and_a_failed_save_keeps_session_state() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(DETAILS_SECTIONS_FILE), b"[nope").unwrap();
+        let mut store = loaded(dir.path());
+        assert!(store.is_open(DetailKind::Item, "chats", false));
+        // A data dir that cannot be written: a file stands where the dir should be.
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, b"x").unwrap();
+        store.set(DetailKind::Item, "chats", false, Some(&blocker));
+        assert!(!store.is_open(DetailKind::Item, "chats", false), "the session still honours it");
+    }
+
+    #[test]
+    fn a_toggle_before_the_data_dir_exists_wins_over_the_file_and_is_flushed_when_it_appears() {
+        let dir = tempfile::tempdir().unwrap();
+        loaded(dir.path()).set(DetailKind::Item, "queue", true, Some(dir.path()));
+        let mut store = SectionStore::default();
+        store.ensure_loaded(None);
+        store.set(DetailKind::Item, "queue", false, None);
+        assert!(!store.is_open(DetailKind::Item, "queue", false));
+        store.ensure_loaded(Some(dir.path()));
+        assert!(!store.is_open(DetailKind::Item, "queue", false), "the early toggle wins");
+        let on_disk = overview_positions::load_string_set(dir.path(), DETAILS_SECTIONS_FILE);
+        assert_eq!(read_choice(&on_disk, DetailKind::Item, "queue"), Some(false), "and was flushed");
+    }
+
+    #[test]
+    fn two_stores_toggling_different_sections_both_persist() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = loaded(dir.path());
+        let mut b = loaded(dir.path());
+        a.set(DetailKind::Item, "chats", false, Some(dir.path()));
+        b.set(DetailKind::Item, "items", false, Some(dir.path()));
+        let on_disk = overview_positions::load_string_set(dir.path(), DETAILS_SECTIONS_FILE);
+        assert_eq!(read_choice(&on_disk, DetailKind::Item, "chats"), Some(false));
+        assert_eq!(read_choice(&on_disk, DetailKind::Item, "items"), Some(false));
+    }
+
+    #[test]
+    fn expand_all_and_collapse_all_set_every_section_of_the_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = loaded(dir.path());
+        store.set_all(DetailKind::Project, false, Some(dir.path()));
+        for spec in registry(DetailKind::Project) {
+            assert_eq!(store.choice(DetailKind::Project, spec.id), Some(false), "{}", spec.id);
+        }
+        store.set_all(DetailKind::Project, true, Some(dir.path()));
+        let fresh = loaded(dir.path());
+        for spec in registry(DetailKind::Project) {
+            assert!(fresh.is_open(DetailKind::Project, spec.id, false), "{}", spec.id);
+        }
+        assert_eq!(fresh.choice(DetailKind::Item, "chats"), None, "another kind is untouched");
+    }
+}

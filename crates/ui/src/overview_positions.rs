@@ -36,6 +36,10 @@ pub const OUTLINE_SPACE_ORDER_FILE: &str = "overview-outline-space-order.json";
 /// unaffected).
 pub const OUTLINE_HIDDEN_SPACES_FILE: &str = "overview-outline-hidden-spaces.json";
 
+/// Open and closed item-details sections, per item kind
+/// (`open:<kind>:<id>` / `closed:<kind>:<id>`). See `work_outline::section_state`.
+pub const DETAILS_SECTIONS_FILE: &str = "overview-details-sections.json";
+
 /// Load a JSON string array from `{data_dir}/{file_name}`. Absent or corrupt
 /// degrades to empty.
 pub fn load_string_set(data_dir: &Path, file_name: &str) -> BTreeSet<String> {
@@ -54,6 +58,25 @@ pub fn load_string_set(data_dir: &Path, file_name: &str) -> BTreeSet<String> {
 /// Atomic write of a string set as a sorted JSON array.
 pub fn save_string_set(data_dir: &Path, file_name: &str, set: &BTreeSet<String>) -> io::Result<()> {
     write_json_atomic(data_dir, &data_dir.join(file_name), set)
+}
+
+/// [`save_string_set`] with a temp file name that is unique per process and
+/// call, so two writers of one file never interleave bytes in one temp file.
+pub fn save_string_set_unique(data_dir: &Path, file_name: &str, set: &BTreeSet<String>) -> io::Result<()> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    std::fs::create_dir_all(data_dir)?;
+    let dest = data_dir.join(file_name);
+    let tmp = data_dir.join(format!(
+        "{file_name}.{}.{}.tmp",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let json = mast_proto::stable_json::to_vec_pretty_sorted(set)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    std::fs::write(&tmp, json)?;
+    std::fs::rename(&tmp, &dest).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
 }
 
 /// Load an ordered JSON string array from `{data_dir}/{file_name}`.
