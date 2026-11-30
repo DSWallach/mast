@@ -913,6 +913,38 @@ pub(super) fn directive_catalog() -> Vec<ToolDef> {
     ]
 }
 
+/// Approved-build recovery. The verdict tool is listed to Workers (a reviewer has that profile)
+/// and refused by the engine for anyone but the reviewer Mast started; the control tool is for
+/// Managers. Neither is in the Verifier catalog.
+pub(super) fn approved_build_catalog() -> Vec<ToolDef> {
+    vec![
+        ToolDef {
+            name: agent_tool_names::APPROVED_BUILD_VERDICT,
+            description: "Reviewers: record your verdict on the 40-hex commit you reviewed, so an approval starts its build even after a restart.",
+            input_schema: json!({"type":"object","properties":{
+                "sha":{"type":"string"},
+                "approved":{"type":"boolean"},
+                "summary":{"type":"string"},
+                "idempotencyKey":{"type":"string"}
+            },"required":["sha","approved"]}),
+        },
+        ToolDef {
+            name: agent_tool_names::APPROVED_BUILD_CONTROL,
+            description: "Managers: freeze the suite approved builds run for an item, or retry a finished build.",
+            input_schema: json!({"type":"object","properties":{
+                "action":{"type":"string","enum":["freeze","retry"]},
+                "item":{"type":"string"},
+                "suiteId":{"type":"string"},
+                "argv":{"type":"array","items":{"type":"string"}},
+                "host":{"type":"string"},
+                "timeoutSecs":{"type":"integer"},
+                "sha":{"type":"string"},
+                "idempotencyKey":{"type":"string"}
+            },"required":["action","item","suiteId","idempotencyKey"]}),
+        },
+    ]
+}
+
 #[derive(Clone, Copy, Default)]
 pub(crate) enum ToolCatalogProfile {
     #[default]
@@ -920,7 +952,7 @@ pub(crate) enum ToolCatalogProfile {
     Compact,
 }
 
-const WORKER_TOOLS: [&str; 26] = mast_proto::context_slice::WORKER_TOOL_NAMES;
+const WORKER_TOOLS: [&str; 27] = mast_proto::context_slice::WORKER_TOOL_NAMES;
 
 pub(crate) fn worker_catalog(role: Option<AgentRoleProfile>) -> bool {
     role == Some(AgentRoleProfile::Worker)

@@ -1066,6 +1066,29 @@ impl EngineCore {
     #[cfg(test)]
     pub fn start_external_runs(&self) {}
 
+    /// Start the approved-build sweep: every few seconds it turns an approving review verdict
+    /// into its one build job, whatever happened to the notification (matrix R2 to R14). It
+    /// needs no chat, so a restart or a lost wake only delays it.
+    #[cfg(not(test))]
+    pub fn start_approved_build_sweep(&self) {
+        let Ok(jobs) = &self.build_queue else { return };
+        let (tools, jobs, cancel) =
+            (self.rpc_service().agent_tools().clone(), jobs.clone(), self.work_queue_cancel.clone());
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
+                }
+                let (tools, jobs) = (tools.clone(), jobs.clone());
+                let _ = tokio::task::spawn_blocking(move || tools.sweep_approved_builds(&jobs)).await;
+            }
+        });
+    }
+
+    #[cfg(test)]
+    pub fn start_approved_build_sweep(&self) {}
+
     /// Attach the auth service (before building the RPC service / relays).
     pub fn set_auth(&self, auth: Auth) {
         *self
@@ -1674,6 +1697,7 @@ impl Engine {
         core.previews.start(projects, preview_signaling).await;
         if !mast_harness::soak::enabled() {
             core.start_external_runs();
+            core.start_approved_build_sweep();
         }
         // Mast is built from source; do not poll the upstream release feed.
         tracing::info!(device_id = %core.device_id, "engine core assembled");

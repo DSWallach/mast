@@ -12,8 +12,19 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-const SCHEMA_VERSION: i64 = 1;
+mod approved;
+
+const SCHEMA_VERSION: i64 = 2;
 const MAX_WAKE_ATTEMPTS: i64 = 20;
+
+/// What the approved-build sweep adds to an insert: the row it links to in the same transaction,
+/// and whether a running twin may be adopted (an approved build is one exact commit on a remote
+/// host, so a running job with the same coalescing key is the same build).
+#[derive(Default, Clone, Copy)]
+pub struct InsertExtras<'a> {
+    pub link_row: Option<&'a str>,
+    pub adopt_running: bool,
+}
 
 const COLUMNS: &str = "id, seq, chat_id, run_id, space_id, device_id, host, lane, worktree_key, cwd, branch, head_sha, \
     argv, env, label, integration, start_free_gib, timeout_secs, lease_id, state, reason, slot, created_at, started_at, \
@@ -162,12 +173,33 @@ impl Store {
                    job_id TEXT NOT NULL, chat_id TEXT NOT NULL, wake INTEGER NOT NULL,
                    wake_state TEXT NOT NULL DEFAULT 'none', wake_attempts INTEGER NOT NULL DEFAULT 0, wake_next_at INTEGER NOT NULL DEFAULT 0,
                    PRIMARY KEY(job_id, chat_id));
+                 CREATE TABLE IF NOT EXISTS frozen_suites(
+                   item TEXT PRIMARY KEY, space_id TEXT NOT NULL, suite_id TEXT NOT NULL, argv_hash TEXT NOT NULL,
+                   spec_json TEXT NOT NULL, frozen_by TEXT NOT NULL, frozen_at INTEGER NOT NULL);
+                 CREATE TABLE IF NOT EXISTS approved_builds(
+                   id TEXT PRIMARY KEY, item TEXT NOT NULL, space_id TEXT NOT NULL, sha TEXT NOT NULL,
+                   suite_id TEXT NOT NULL, argv_hash TEXT NOT NULL, generation INTEGER NOT NULL DEFAULT 0,
+                   spec_json TEXT, repo_dir TEXT NOT NULL, decided_by TEXT, rule_id TEXT,
+                   needs_card INTEGER NOT NULL DEFAULT 0, owner_chat TEXT NOT NULL, wake_target TEXT NOT NULL,
+                   job_id TEXT, state TEXT NOT NULL, reason TEXT, order_started_at INTEGER NOT NULL,
+                   order_op TEXT NOT NULL, flagged TEXT, cancelled_by_withdraw INTEGER NOT NULL DEFAULT 0,
+                   created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+                   UNIQUE(item, sha, suite_id, argv_hash, generation));
+                 CREATE INDEX IF NOT EXISTS approved_builds_item ON approved_builds(item, suite_id);
+                 CREATE TABLE IF NOT EXISTS approved_build_approvers(
+                   row_id TEXT NOT NULL, dispatch_op_id TEXT NOT NULL, reviewer_chat TEXT NOT NULL,
+                   dispatch_started_at INTEGER NOT NULL, PRIMARY KEY(row_id, dispatch_op_id));
+                 CREATE TABLE IF NOT EXISTS dispatch_verdicts(
+                   dispatch_op_id TEXT PRIMARY KEY, outcome TEXT NOT NULL, row_id TEXT, at INTEGER NOT NULL);
+                 CREATE TABLE IF NOT EXISTS approval_refusals(
+                   id INTEGER PRIMARY KEY AUTOINCREMENT, caller_chat TEXT NOT NULL, at INTEGER NOT NULL,
+                   reason TEXT NOT NULL, detail TEXT NOT NULL);
                  CREATE INDEX IF NOT EXISTS waiters_pending ON waiters(wake_state, chat_id);
                  CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
                  CREATE TABLE IF NOT EXISTS quiet_windows(
                    host TEXT PRIMARY KEY, lease_id TEXT NOT NULL, owner TEXT NOT NULL,
                    requested_at INTEGER NOT NULL, granted_at INTEGER, expires_at INTEGER NOT NULL);
-                 PRAGMA user_version=1;",
+                 PRAGMA user_version=2;",
             )
             .map_err(store_error)?;
             tx.commit().map_err(store_error)?;
@@ -196,11 +228,18 @@ impl Store {
         now: i64,
         per_chat_limit: usize,
         per_space_limit: usize,
+        extras: &InsertExtras<'_>,
     ) -> Result<Enqueued, BuildJobError> {
         let hash = input_hash(new, host);
         blocking(|| {
             let mut c = self.0.lock().map_err(store_error)?;
             let tx = c.transaction().map_err(store_error)?;
+            // An approved build is owned by whoever owns its row now, read in this transaction.
+            let owner = match extras.link_row {
+                Some(row_id) => Some(approved::link_target(&tx, row_id)?),
+                None => None,
+            };
+            let chat_id = owner.unwrap_or_else(|| new.chat_id.clone());
             // Idempotent retry: the same key and command returns the same job.
             let prior: Option<(String, String)> = tx
                 .query_row(
@@ -218,6 +257,11 @@ impl Store {
                     .map_err(store_error)?
                     .ok_or_else(|| BuildJobError::NotFound(job_id))?;
                 let position = position_of(&tx, &job).map_err(store_error)?;
+                // A replay links the job, in whatever state it is in, and creates nothing.
+                if let Some(row_id) = extras.link_row {
+                    approved::link_job(&tx, row_id, &job.id, now)?;
+                    tx.commit().map_err(store_error)?;
+                }
                 return Ok(Enqueued {
                     job,
                     position,
@@ -228,7 +272,7 @@ impl Store {
             let chat_active: i64 = tx
                 .query_row(
                     "SELECT COUNT(*) FROM waiters w JOIN jobs j ON j.id=w.job_id WHERE w.chat_id=?1 AND j.state IN ('awaiting_approval','queued','running')",
-                    [&new.chat_id],
+                    [&chat_id],
                     |r| r.get(0),
                 )
                 .map_err(store_error)?;
@@ -253,10 +297,13 @@ impl Store {
             let env = serde_json::to_string(&new.env).map_err(store_error)?;
             // Coalescing: an identical *queued* job of the same Space gains this chat as a waiter.
             // An identical running job does not, because the tree may have changed since it started.
+            let twin_states = if extras.adopt_running { "('queued','running')" } else { "('queued')" };
             let twin: Option<String> = tx
                 .query_row(
-                    "SELECT id FROM jobs WHERE host=?1 AND state='queued' AND worktree_key=?2 AND cwd=?3 AND argv=?4 AND env=?5 \
-                       AND IFNULL(head_sha,'')=?6 AND integration=?7 AND IFNULL(lease_id,'')=?8 AND space_id=?9 ORDER BY seq LIMIT 1",
+                    &format!(
+                        "SELECT id FROM jobs WHERE host=?1 AND state IN {twin_states} AND worktree_key=?2 AND cwd=?3 AND argv=?4 AND env=?5 \
+                           AND IFNULL(head_sha,'')=?6 AND integration=?7 AND IFNULL(lease_id,'')=?8 AND space_id=?9 ORDER BY seq LIMIT 1"
+                    ),
                     params![
                         host,
                         new.worktree_key,
@@ -272,7 +319,7 @@ impl Store {
                 )
                 .optional()
                 .map_err(store_error)?;
-            let (job_id, coalesced) = match twin.filter(|_| !new.awaiting_approval) {
+            let (job_id, coalesced) = match twin.filter(|_| extras.adopt_running || !new.awaiting_approval) {
                 Some(twin) => (twin, true),
                 None => {
                     let seq: i64 = tx
@@ -290,7 +337,7 @@ impl Store {
                         params![
                             id,
                             seq,
-                            new.chat_id,
+                            chat_id,
                             new.run_id,
                             new.space_id,
                             new.device_id,
@@ -318,7 +365,7 @@ impl Store {
             tx.execute(
                 "INSERT INTO waiters(job_id, chat_id, wake) VALUES(?1,?2,?3) \
                  ON CONFLICT(job_id, chat_id) DO UPDATE SET wake=MAX(wake, excluded.wake)",
-                params![job_id, new.chat_id, new.wake as i64],
+                params![job_id, chat_id, new.wake as i64],
             )
             .map_err(store_error)?;
             tx.execute(
@@ -326,6 +373,9 @@ impl Store {
                 params![new.op_id, job_id, hash],
             )
             .map_err(store_error)?;
+            if let Some(row_id) = extras.link_row {
+                approved::link_job(&tx, row_id, &job_id, now)?;
+            }
             let job = get_job(&tx, &job_id)
                 .map_err(store_error)?
                 .ok_or_else(|| BuildJobError::NotFound(job_id))?;

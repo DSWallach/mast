@@ -781,6 +781,7 @@ impl EngineRpc {
     }
 
     pub(crate) fn with_review_dispatch(mut self, dispatch: crate::review_dispatch::ReviewDispatcher) -> Self {
+        self.agent_tools.set_review_dispatch(dispatch.clone());
         self.review_dispatch = Some(dispatch);
         self
     }

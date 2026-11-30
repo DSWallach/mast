@@ -477,7 +477,7 @@ mod catalog_tests {
         }
         let response = request("tools/list", json!({})).await;
         let listed = response["result"]["tools"].as_array().unwrap();
-        assert_eq!(listed.len(), 26);
+        assert_eq!(listed.len(), 27);
         assert!(listed.iter().any(|tool| tool["name"] == "context_read_slice"));
         assert!(listed.iter().any(|tool| tool["name"] == "directive_propose"));
         let bind = listed

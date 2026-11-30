@@ -85,6 +85,7 @@
 //! backoff (`wake_next_at`: 1 s, 2 s, 4 s ... capped at 60 s) and given up as `failed` after
 //! 20 attempts.
 
+pub mod approved;
 mod recovery;
 mod remote_executor;
 mod runner;
@@ -648,6 +649,15 @@ impl BuildJobs {
 
     /// Queue a job (or return the job an idempotent retry or an identical queued job already has).
     pub fn enqueue(&self, new: NewJob) -> Result<Enqueued, BuildJobError> {
+        self.enqueue_with(new, &store::InsertExtras::default())
+    }
+
+    /// [`Self::enqueue`] with what the approved-build sweep adds (see [`store::InsertExtras`]).
+    pub(crate) fn enqueue_with(
+        &self,
+        new: NewJob,
+        extras: &store::InsertExtras<'_>,
+    ) -> Result<Enqueued, BuildJobError> {
         let host = new
             .host
             .clone()
@@ -691,6 +701,7 @@ impl BuildJobs {
             self.now(),
             self.inner.cfg.per_chat_limit,
             self.inner.cfg.per_space_limit,
+            extras,
         )?;
         self.inner.notify.notify_one();
         Ok(out)

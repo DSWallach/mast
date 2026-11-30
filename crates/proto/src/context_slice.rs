@@ -27,7 +27,7 @@ If your role changes, request tools/list again for the current catalog.";
 
 /// The tools a Worker's catalog lists, in catalog order. `mast-mcp` serves the
 /// schemas; the context packet names them.
-pub const WORKER_TOOL_NAMES: [&str; 26] = [
+pub const WORKER_TOOL_NAMES: [&str; 27] = [
     "whoami",
     "get_chat",
     "read_chat",
@@ -54,6 +54,9 @@ pub const WORKER_TOOL_NAMES: [&str; 26] = [
     tools::COMMAND_STATUS,
     tools::AWAIT_BACKGROUND,
     tools::DIRECTIVE_PROPOSE,
+    // A reviewer has the Worker profile, so this is its verdict tool. The engine refuses any
+    // caller that is not the reviewer Mast started for the item and commit.
+    tools::APPROVED_BUILD_VERDICT,
 ];
 
 /// Verifiers (reviewers and auditors) read and review: they publish a review, follow command
