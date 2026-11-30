@@ -1088,14 +1088,16 @@ mod tests {
         let typed = 1_000_000;
         core.note_user_activity(ORCH, typed, Some(true));
         let first = typed + 4 * 60_000;
-        assert!(core.record(ORCH, report(&mut core, "w1", "rep:w1", first), first));
+        let e = report(&mut core, "w1", "rep:w1", first);
+        assert!(core.record(ORCH, e, first));
         let decision = core.decide(ORCH, first + WAKE_WINDOW_MS, IDLE, false);
         assert_eq!(decision, Decision::WaitUntil { at_ms: typed + DRAFT_STALE_MS, reason: WakeHoldReason::Draft });
         let status = core.status(ORCH, first + WAKE_WINDOW_MS, IDLE);
         assert_eq!((status.hold_reason, status.next_delivery_at_ms),
             (Some(WakeHoldReason::Draft), Some(typed + DRAFT_STALE_MS)));
         let second = typed + DRAFT_STALE_MS - 1;
-        assert!(core.record(ORCH, report(&mut core, "w2", "rep:w2", second), second));
+        let e = report(&mut core, "w2", "rep:w2", second);
+        assert!(core.record(ORCH, e, second));
         let Decision::Deliver(batch) = core.decide(ORCH, typed + DRAFT_STALE_MS, IDLE, false) else {
             panic!("a stale draft must not hold");
         };
@@ -1112,7 +1114,8 @@ mod tests {
         for draft in [true, false] {
             let mut core = WakeCore::new();
             let start = 1_000_000;
-            assert!(core.record(ORCH, report(&mut core, "w1", "rep", start), start));
+            let e = report(&mut core, "w1", "rep", start);
+            assert!(core.record(ORCH, e, start));
             let mut now = start;
             while now < start + USER_HOLD_MAX_MS {
                 core.note_user_activity(ORCH, now, draft.then_some(true));
@@ -1135,7 +1138,8 @@ mod tests {
     fn user_present_then_leaving_delivers_once() {
         let mut core = WakeCore::new();
         let t = 1_000_000;
-        assert!(core.record(ORCH, report(&mut core, "w1", "rep", t), t));
+        let e = report(&mut core, "w1", "rep", t);
+        assert!(core.record(ORCH, e, t));
         core.note_user_activity(ORCH, t + 1_000, Some(true));
         assert_timed(&core.decide(ORCH, t + 2_000, IDLE, false));
         core.note_user_activity(ORCH, t + 3_000, Some(false));
@@ -1169,8 +1173,10 @@ mod tests {
         let mut core = WakeCore::new();
         let t = 1_000_000;
         let busy = Ctx { busy: true, queue_nonempty: false };
-        assert!(core.record(ORCH, report(&mut core, "w1", "a", t), t));
-        assert!(core.record(ORCH, report(&mut core, "w2", "b", t + 60_000), t + 60_000));
+        let e = report(&mut core, "w1", "a", t);
+        assert!(core.record(ORCH, e, t));
+        let e = report(&mut core, "w2", "b", t + 60_000);
+        assert!(core.record(ORCH, e, t + 60_000));
         assert_eq!(core.decide(ORCH, t + 2 * USER_HOLD_MAX_MS, busy, false), Decision::Hold(WakeHoldReason::Busy));
         let idle_at = t + 2 * USER_HOLD_MAX_MS;
         core.note_user_activity(ORCH, idle_at, Some(true));
@@ -1212,7 +1218,8 @@ mod tests {
     fn control_an_unattended_idle_parent_gets_reports_after_the_window() {
         let mut core = WakeCore::new();
         let t = 1_000_000;
-        assert!(core.record(ORCH, report(&mut core, "w1", "rep", t), t));
+        let e = report(&mut core, "w1", "rep", t);
+        assert!(core.record(ORCH, e, t));
         assert_eq!(core.decide(ORCH, t + 1, IDLE, false),
             Decision::WaitUntil { at_ms: t + WAKE_WINDOW_MS, reason: WakeHoldReason::Window });
         assert!(matches!(core.decide(ORCH, t + WAKE_WINDOW_MS, IDLE, false), Decision::Deliver(_)));
