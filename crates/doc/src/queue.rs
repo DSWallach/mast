@@ -725,7 +725,11 @@ impl SessionDoc {
             if let Err(error) = row {
                 // Never leave a half-written row to be committed by the next
                 // change; the claim stays, and the retry finds the notice.
-                let _ = queue.delete(0, 1);
+                if let Err(rollback) = queue.delete(0, 1) {
+                    return Err(DocError::Schema(format!(
+                        "restoring an interrupted delivery failed ({error}) and so did removing its half-written row ({rollback})"
+                    )));
+                }
                 return Err(error);
             }
             inserted = true;

@@ -5098,8 +5098,13 @@ impl DocHost {
     fn recover_interrupted_deliveries(&self, handle: &ChatDocHandle) {
         // A claim this build cannot read back is reported and left alone: it
         // may belong to another device or build, and its payload is not logged.
+        // Warned once per process and claim: the claim stays, so every drain
+        // would otherwise repeat it.
+        static REPORTED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
         for id in handle.doc.unreadable_delivery_claim_ids() {
-            tracing::warn!(chat = %handle.chat_id, message = %id, "skipping a queue delivery claim that could not be read");
+            if lock(REPORTED.get_or_init(Default::default)).insert(format!("{}:{id}", handle.chat_id)) {
+                tracing::warn!(chat = %handle.chat_id, message = %id, "skipping a queue delivery claim that could not be read");
+            }
         }
         let claims = match handle.doc.delivery_claims() {
             Ok(claims) if !claims.is_empty() => claims,

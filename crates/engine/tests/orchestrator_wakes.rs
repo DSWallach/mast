@@ -809,9 +809,10 @@ impl Rig {
     }
 
     /// Whether an auto-continue nudge was issued to `chat`. The decision has
-    /// finished when `ingest_sessions` returns, so any nudge is queued by now;
-    /// delivering the queue first puts it in the transcript, with nothing to
-    /// guess a wait for.
+    /// finished when `ingest_sessions` returns, so any nudge is queued by now
+    /// (`continue_worker` is awaited there, and `continue_worker_ready` calls
+    /// `queue_event_message` before returning); delivering the queue first
+    /// puts it in the transcript, with nothing to guess a wait for.
     async fn nudge_issued(&self, chat: &str) -> bool {
         let handle = self.core.doc_host.open(chat).unwrap();
         self.core.doc_host.drain_queue(&handle).await;
