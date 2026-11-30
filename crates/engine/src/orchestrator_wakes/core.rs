@@ -1309,7 +1309,7 @@ mod tests {
         let mut core = WakeCore::new();
         let a = advisory(&mut core, "peer:fedora", "down:1", 0);
         let b = advisory(&mut core, "peer:other", "down:1", 1);
-        let r = raised(&mut core, "peer:fedora", "real", 2);
+        let r = raised(&mut core, "w1", "real", 2);
         core.record(ORCH, a, 0);
         core.record(ORCH, b, 1);
         core.record(ORCH, r, 2);
