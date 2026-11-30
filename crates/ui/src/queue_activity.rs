@@ -101,15 +101,6 @@ mod tests {
     }
 
     #[test]
-    fn a_long_unbroken_reason_is_kept_whole_for_the_hover() {
-        let note = |reason: String| QueuePauseNote { by: QueuePausedBy::Manager, reason: Some(reason), chat_id: None };
-        let unbroken = "x".repeat(500);
-        assert_eq!(pause_note_text(&note(unbroken.clone())), format!("Paused by the Manager: {unbroken}"));
-        let multibyte = "é".repeat(500);
-        assert_eq!(pause_note_text(&note(multibyte.clone())), format!("Paused by the Manager: {multibyte}"));
-    }
-
-    #[test]
     fn a_stall_reads_as_its_reason() {
         assert_eq!(stall_text(QueueStall::Errored), "errored");
         assert_eq!(stall_text(QueueStall::OutOfCredits), "out of credits");

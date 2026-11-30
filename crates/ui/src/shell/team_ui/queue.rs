@@ -294,6 +294,7 @@ impl Shell {
                         .id("tracker-queue-pause-note")
                         .min_w_0()
                         .line_clamp(2)
+                        .text_ellipsis()
                         .text_size(crate::typography::ui_rems(10.5))
                         .text_color(theme.text_muted)
                         .child(text)
