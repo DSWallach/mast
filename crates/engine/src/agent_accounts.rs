@@ -3439,11 +3439,25 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let reply = Arc::new(Mutex::new((200, USAGE_OK, 0)));
         let (accounts, _) = gated_accounts(home.path(), reply.clone()).await;
-        let managed = ManagedAccounts::new(crate::managed_accounts::ManagedAccountsConfig::new(
+        // Never the real Keychain: the credentials come from the home's file.
+        #[derive(Debug)]
+        struct NoKeychain;
+        impl crate::managed_accounts::HomeCredentialStore for NoKeychain {
+            fn available(&self) -> bool {
+                false
+            }
+            fn put(&self, _service: &str, _secret: &str) -> Result<(), EngineError> {
+                Ok(())
+            }
+            fn delete(&self, _service: &str) {}
+        }
+        let mut config = crate::managed_accounts::ManagedAccountsConfig::new(
             home.path(),
-            home.path().join(".claude"),
-            home.path().join(".codex"),
-        ));
+            home.path().join("default-claude"),
+            home.path().join("default-codex"),
+        );
+        config.credential_store = Arc::new(NoKeychain);
+        let managed = ManagedAccounts::new(config);
         let id = managed.create(HarnessId::ClaudeCode, "Work").unwrap().id;
         let login = managed.home_of(HarnessId::ClaudeCode, &id);
         std::fs::create_dir_all(&login).unwrap();
