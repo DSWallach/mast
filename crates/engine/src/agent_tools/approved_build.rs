@@ -243,6 +243,12 @@ impl AgentToolsService {
                 "only the Manager of this item's project can freeze a suite or retry a build",
             ));
         }
+        if !["freeze", "retry", "withdraw"].contains(&args.action.as_str()) {
+            return Err(AgentToolError::invalid(format!(
+                "unknown action {}; use freeze, retry or withdraw",
+                args.action
+            )));
+        }
         let suite_id = args.suite_id.trim().to_owned();
         // A withdraw names the commit only: it covers every suite the request was bound to.
         if args.action != "withdraw"

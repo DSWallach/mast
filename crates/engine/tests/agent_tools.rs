@@ -12706,3 +12706,187 @@ async fn a_citation_must_state_the_directive_and_may_not_widen_it() {
         mast_proto::directives::DirectiveStatus::Superseded { ref by, .. } if by == &vec![pending.clone()]
     ));
 }
+
+// Approved-build recovery tools (docs/internal/approved-build-recovery-matrix.md) ----------------
+
+const REVIEWER: &str = "chat-ab-reviewer";
+
+struct ApprovedRig {
+    rig: Rig,
+    item: String,
+    sha: String,
+    manager: String,
+    reviewer: String,
+    other: String,
+    jobs: mast_engine::build_jobs::BuildJobs,
+    _dirs: (tempfile::TempDir, tempfile::TempDir),
+    _leases: Vec<mast_engine::agent_tools::AgentTokenLease>,
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-C"])
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+/// A Manager (`CHAT`), a worker, a reviewer on the same item with a Started dispatch record, a
+/// real repository with one commit, and a build queue on a fake remote host.
+async fn approved_rig(with_queue: bool) -> ApprovedRig {
+    let (rig, item) = role_rig("ab").await;
+    let repo = tempfile::tempdir().unwrap();
+    git(repo.path(), &["init", "-q"]);
+    git(repo.path(), &["commit", "-q", "--allow-empty", "-m", "first"]);
+    let sha = git(repo.path(), &["rev-parse", "HEAD"]);
+    let repo_dir = std::fs::canonicalize(repo.path()).unwrap().to_string_lossy().into_owned();
+    rig.client
+        .call(methods::MUTATE, json!({"op":"createChat", "chatId":REVIEWER, "spaceId":SPACE,
+            "deviceId":rig.core.device_id, "parentChatId":CHAT}))
+        .await
+        .unwrap();
+    assign_chat(&rig, "ab-reviewer-assignment", REVIEWER, &item).await;
+    for chat in [CHAT, REVIEWER] {
+        rig.core.workspace.set_chat_cwd(chat, &repo_dir).unwrap();
+    }
+    let queue_dir = tempfile::tempdir().unwrap();
+    let jobs = mast_engine::build_jobs::BuildJobs::builder(mast_engine::build_jobs::BuildJobsConfig::new(
+        queue_dir.path().to_path_buf(),
+        vec![mast_engine::build_jobs::HostProfile::desktop("fakehost")],
+    ))
+    .open()
+    .unwrap();
+    if with_queue {
+        rig.service.set_build_jobs(jobs.clone());
+    }
+    let tokens = rig.core.sessions.agent_tokens();
+    let leases: Vec<_> = [(CHAT, "run-m"), (REVIEWER, "run-r"), (OTHER_CHAT, "run-o")]
+        .into_iter()
+        .map(|(chat, run)| tokens.mint(chat, run, SPACE, &rig.core.device_id))
+        .collect();
+    let (manager, reviewer, other) =
+        (leases[0].token().to_owned(), leases[1].token().to_owned(), leases[2].token().to_owned());
+    rig.core.review_dispatch.test_put_record(mast_proto::DispatchRecord {
+        kind: mast_proto::DispatchKind::Review,
+        work_item_id: item.clone(),
+        commit_sha: sha.clone(),
+        operation_id: "review-op-1".into(),
+        worker_chat_id: "ab-worker".into(),
+        manager_chat_id: CHAT.into(),
+        evidence: String::new(),
+        queue_key: None,
+        attempt: 0,
+        boot_id: String::new(),
+        start_path: false,
+        launch: None,
+        reviewer: None,
+        state: mast_proto::DispatchState::Started { chat_id: REVIEWER.into() },
+        updated_at: 1,
+    });
+    ApprovedRig { rig, item, sha, manager, reviewer, other, jobs, _dirs: (repo, queue_dir), _leases: leases }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_verdict_tool_binds_to_the_reviewer_and_the_control_tool_to_the_manager() {
+    let a = approved_rig(true).await;
+    // Anyone but the reviewer Mast started is refused, and a refusal is audited, not recorded.
+    let stranger = tool(&a.rig, &a.other, "approved_build_verdict", json!({"sha": a.sha, "approved": true})).await.unwrap();
+    assert_eq!(stranger["outcome"], "refused", "{stranger}");
+    let short = tool(&a.rig, &a.reviewer, "approved_build_verdict", json!({"sha": a.sha[..12], "approved": true})).await.unwrap();
+    assert_eq!((short["outcome"].as_str(), short["reason"].as_str()), (Some("refused"), Some("not a full commit id")));
+    let manager_as_reviewer = tool(&a.rig, &a.manager, "approved_build_verdict", json!({"sha": a.sha, "approved": true})).await.unwrap();
+    assert_eq!(manager_as_reviewer["reason"], "not the reviewer", "{manager_as_reviewer}");
+    assert!(a.jobs.approved_builds_for_item(&a.item).unwrap().is_empty(), "no refusal took a slot");
+
+    // The reviewer's approval with no frozen suite is kept, blocked, until the Manager freezes one.
+    let first = tool(&a.rig, &a.reviewer, "approved_build_verdict", json!({"sha": a.sha, "approved": true})).await.unwrap();
+    assert_eq!(first["outcome"], "recorded", "{first}");
+    assert_eq!(first["build"]["state"], "blocked");
+    assert_eq!(first["build"]["reason"], "no frozen suite");
+
+    // Only the item's Manager freezes a suite.
+    let freeze = json!({"action": "freeze", "item": a.item, "suiteId": "full", "argv": ["cargo", "test"], "idempotencyKey": "freeze-1"});
+    for token in [&a.reviewer, &a.other] {
+        let err = tool(&a.rig, token, "approved_build_control", freeze.clone()).await.unwrap_err();
+        assert!(err.contains("only the Manager"), "{err}");
+    }
+    let frozen = tool(&a.rig, &a.manager, "approved_build_control", freeze).await.unwrap();
+    assert_eq!(frozen["frozen"], true, "{frozen}");
+
+    // The sweep binds the blocked row to the suite and builds it once, behind one approval card.
+    let tools = a.rig.service.agent_tools().clone();
+    for _ in 0..3 {
+        tools.sweep_approved_builds(&a.jobs);
+    }
+    let rows = a.jobs.approved_builds_for_item(&a.item).unwrap();
+    assert_eq!(rows.len(), 1);
+    let jobs = a.jobs.list(&Default::default()).unwrap();
+    assert_eq!(jobs.len(), 1, "{jobs:?}");
+    assert_eq!(jobs[0].head_sha.as_deref(), Some(a.sha.as_str()));
+    let key = format!("build:{}", jobs[0].id);
+    let cards = snapshot(&a.rig).user_action_requests.iter().filter(|r| r.dedupe_key.as_deref() == Some(key.as_str())).count();
+    assert_eq!(cards, 1, "one card, raised under the Manager chat");
+
+    // The same verdict again is the first result, not a second build.
+    let again = tool(&a.rig, &a.reviewer, "approved_build_verdict", json!({"sha": a.sha, "approved": true})).await.unwrap();
+    assert_eq!(again["replay"], true, "{again}");
+    assert_eq!(a.jobs.list(&Default::default()).unwrap().len(), 1);
+
+    // The Manager calls off a request with no job; with a job it withdraws nothing.
+    let withdrawn = tool(&a.rig, &a.manager, "approved_build_control", json!({"action": "withdraw", "item": a.item, "sha": a.sha, "idempotencyKey": "w-1"})).await.unwrap();
+    assert_eq!(withdrawn["withdrawn"], 0, "{withdrawn}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_approved_build_tools_accept_old_shapes_and_extra_fields_and_refuse_unknown_actions() {
+    let a = approved_rig(true).await;
+    // An old-shape payload (the required fields only) and a newer caller's extra fields both work.
+    let plain = tool(&a.rig, &a.reviewer, "approved_build_verdict", json!({"sha": a.sha, "approved": true})).await.unwrap();
+    let extra = tool(
+        &a.rig,
+        &a.reviewer,
+        "approved_build_verdict",
+        json!({"sha": a.sha, "approved": true, "summary": "looks right", "idempotencyKey": "k", "fromTheFuture": {"x": 1}}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(plain["outcome"], "recorded");
+    assert_eq!((extra["outcome"].as_str(), extra["replay"].as_bool()), (Some("recorded"), Some(true)));
+    let control = tool(
+        &a.rig,
+        &a.manager,
+        "approved_build_control",
+        json!({"action": "freeze", "item": a.item, "suiteId": "full", "argv": ["cargo", "test"], "idempotencyKey": "f", "fromTheFuture": true}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(control["frozen"], true, "{control}");
+    // A caller from a newer engine asking for an action this one lacks gets an error and no effect.
+    let unknown = tool(&a.rig, &a.manager, "approved_build_control", json!({"action": "reshuffle", "item": a.item, "idempotencyKey": "r"})).await.unwrap_err();
+    assert!(unknown.contains("unknown action"), "{unknown}");
+    // A payload that lacks a required field is an argument error, never a half-recorded verdict.
+    let missing = tool(&a.rig, &a.reviewer, "approved_build_verdict", json!({"sha": a.sha})).await.unwrap_err();
+    assert!(missing.contains("invalid arguments"), "{missing}");
+    // An engine that lacks a tool answers it with an error, which a reviewer's prompt allows for.
+    let absent = tool(&a.rig, &a.reviewer, "approved_build_from_the_future", json!({})).await.unwrap_err();
+    assert!(absent.contains("agent-tools/unsupported"), "{absent}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn both_approved_build_tools_say_so_when_the_engine_has_no_build_queue() {
+    let a = approved_rig(false).await;
+    let verdict = tool(&a.rig, &a.reviewer, "approved_build_verdict", json!({"sha": a.sha, "approved": true})).await.unwrap_err();
+    assert!(verdict.contains("build queue is unavailable"), "{verdict}");
+    let control = tool(
+        &a.rig,
+        &a.manager,
+        "approved_build_control",
+        json!({"action": "freeze", "item": a.item, "suiteId": "full", "argv": ["cargo", "test"], "idempotencyKey": "f"}),
+    )
+    .await
+    .unwrap_err();
+    assert!(control.contains("build queue is unavailable"), "{control}");
+}
