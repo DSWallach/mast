@@ -2535,7 +2535,16 @@ async fn a_manager_the_harness_compacted_after_the_status_request_hands_off_with
     rig.core.doc_host.open(&source).unwrap().doc().update_context_usage(Some(20), Some(100)).unwrap();
     continue_chat(&rig, &source, "compacted-low", "Work after compaction").await.unwrap();
     wait_for(|| manager_chat(&rig).is_some_and(|chat| chat != source), "successor after the compaction").await;
-    assert_eq!(status_nudges(&rig.mock), 1, "no second status request");
+    // With no status published, the successor's prompt quotes the source's
+    // transcript, request included: count only what the source's session was asked.
+    let turns = rig.mock.turns();
+    let runs = rig.mock.runs();
+    let session = runs.iter().find(|run| run.prompt.contains("Start managing")).map(|run| run.session_id.clone()).unwrap();
+    let asked = turns.iter()
+        .filter(|turn| runs[turn.run_index].session_id == session)
+        .filter(|turn| turn.prompt.contains("Your last turn changed state"))
+        .count();
+    assert_eq!(asked, 1, "no second status request");
     rig.core.shutdown().await;
 }
 
