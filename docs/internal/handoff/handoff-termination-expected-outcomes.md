@@ -441,6 +441,35 @@ where the mutation runs:
   `call_release` is deliberately allowed for a handed-off chat: the call it
   guards was admitted before the hand-off.
 
+Which engine owns the check and the count, per path:
+
+- Local server, engine call on this device: the check and the count are one step
+  in `AgentTools::context` (`begin_call` first, then `refuse_superseded`), on the
+  engine that owns the chat, and the count is held until the call's reply.
+- Local server, send or launch to a chat on another device: admitted and counted
+  here, where the predecessor's grant lives, and held until the forwarded call is
+  answered. The peer does not check; it never needs to, because the stale party
+  is stopped here.
+- Paired-device server (`peer_push_branch`, the native tools against a peer):
+  admitted and counted at the local engine by lease before the tool starts; the
+  peer is not asked.
+
+Identity comes from the Run token, which the owning engine resolves to the grant;
+mast-mcp is never trusted to say who it is. Calls that carry no token (the UI,
+user RPCs, a human running the MCP server by hand) behave exactly as before, and
+the successor's own token passes. An older `mast-mcp` that sends these writes
+without the token is indistinguishable from a user call and is not refused; nobody
+runs old builds (see the project note on old versions), and the hand-off only
+needs the current build, which wraps them.
+
+The `rpc.rs` change, for the workspace gate: a new branch in the
+`TOOL_CALL_METHOD` arm of `EngineRpc::handle` for the `agent_rpc` tool
+(`self.agent_rpc(p).await`), and two new functions beside `launch_peer_lead`:
+`agent_rpc` (the boxed-future wrapper) and `agent_rpc_inner` (admit, test seam,
+dispatch through `handle`, drop the count). Nothing else in `rpc.rs` changed.
+The lease tools (`call_admit`, `call_release`) are handled in
+`AgentToolsService::call`, not in `rpc.rs`.
+
 Limits of the lease: it expires after 2 minutes if its server never releases it
 (the server died with its run), so a dead server delays the successor by at most
 that long, and a push that outlives the lease is no longer fenced. A request the
