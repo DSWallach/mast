@@ -2,163 +2,202 @@
 
 Retire directive copies everywhere, plus the import scanner (Rev 7 §9.8, §9.9 E2; design §5.3 and §9). This is the expected-outcomes record the reviewer agrees before any durable code lands. Re-review checks each changed path against these rows, not only the latest diff.
 
-Base: `origin/v0.3.0` at `06ca62ae4` (IS-T1 landed). Status: **proposed, awaiting reviewer AGREED.** No production code exists yet.
+Base: `origin/v0.3.0` at `06ca62ae4` (IS-T1 landed). Status: **revision 2, awaiting re-review.** It answers the reviewer's 16 changes at `4217575df` and the coordinator's calls on Q1–Q5. No production code exists yet.
 
 ## 1. What exists and what IS-T4 adds
 
-IS-T1 gives the ledger: rows `directives`, `directiveCopies`, `directiveSetRevisions`, status derived at read time by `resolve_directives`, and `recordDirectiveCopy`. Three facts shape this task:
+IS-T1 gives the ledger: rows `directives`, `directiveCopies`, `directiveSetRevisions`, status derived at read time by `resolve_directives`, and `recordDirectiveCopy`. Four facts shape this task:
 
-- **Status has no writer.** A directive turns `Superseded` or `Expired` because every device runs the resolver on synced rows. Nothing fires when that happens. Retirement therefore has to be **level-triggered**: a sweep that compares "retired directives with unretired copies" and acts on the difference. An edge-triggered hook on approval would lose the case where the reply, the host or the sync was missing at that moment.
-- **`DirectiveCopy.retired_at` is read but never written.** IS-T4 adds the write: a new op `retireDirectiveCopy` on `WorkOutlineMutate`.
+- **Status has no writer.** A directive turns `Superseded` or `Expired` because every device runs the resolver on synced rows. Nothing fires when that happens. Retirement is therefore **level-triggered**: a reconcile compares each copy's desired state with its recorded state and acts on the difference. An edge-triggered hook on approval would lose the case where the reply, the host or the sync was missing at that moment.
+- **`DirectiveCopy.retired_at` is read but never written.** IS-T4 adds the write: a state-based `retireDirectiveCopy` op on `WorkOutlineMutate` and one additive `retirement` object on the copy row (D9).
 - **A copy row is agent-supplied text.** `locator` (512 chars) and `deviceId` come from `directive_record_copy`, and the row syncs to every peer. It is a request, never an authority to touch a file.
+- **The resolver can read a never-approved directive as `Expired`.** An agent-only proposal with `expiresWhen: At{at: 1}` resolves `Expired`, and `is_retired()` is then true. The reconcile must not trust `is_retired()` alone (D1).
 
 IS-T4 adds:
 
 | Piece | Where (planned) |
 |---|---|
-| Copy retirement: sweep, per-kind retirers, `retireDirectiveCopy` op | `crates/engine/src/directives/retire.rs` (new), `crates/doc/src/registry/work_outline/directives.rs`, `crates/proto/src/directives.rs` (additive) |
-| Memory writer, behind an allowlist | `retire.rs`, home resolved through `repos::home_dir()` |
-| `OwedUpdate` rows for artifacts, repo docs and stash files | `crates/engine/src/living_docs/{store.rs,summary.rs}` |
-| Instruction edit and remove proposals in the same review | `retire.rs`, `reviewDirectives` batch (doc registry) |
-| Live-chat notices | `retire.rs`, delivery through the IS-T2 key (see §6) |
-| Peer retirement on reconnect | `crates/engine/src/peer_outbound.rs` and the sweep trigger on peer connect |
+| Copy reconcile (retire and restore), per-kind writers, `retireDirectiveCopy` op, `retirement` object | `crates/engine/src/directives/retire.rs` (new), `crates/doc/src/registry/work_outline/directives.rs`, `crates/proto/src/directives.rs` (additive) |
+| Memory writer behind an allowlist, home root injected | `retire.rs` |
+| `OwedUpdate` rows and their clearers for artifacts, repo docs and files | `crates/engine/src/living_docs/{store.rs,summary.rs,mod.rs}`, `crates/proto/src/project_document_inventory.rs` (additive `key`) |
+| Instruction edit and remove proposals paired with the review | `retire.rs`, a pairing helper in `review_directives` (D10) |
+| Live-chat notice payload | `retire.rs`, delivered through IS-T2's entry point (§6) |
+| Local hook that triggers the reconcile on peer connect | one call site, candidate `peer_link.rs`. **No RPC, no peer forward, no `rpc.rs` or `peer_outbound.rs` change.** |
 | Import scanner | `crates/engine/src/directives/import.rs` (new) |
+| Per-copy state and `conflictPairs` on `ListDirectivesReply` | `crates/proto/src/directives.rs` (additive), read side only |
 
 ## 2. Design decisions this matrix assumes
 
-The reviewer may disagree with any of these. They are listed so a disagreement is a one-line change here, not a rework.
-
-- **D1. Level-triggered sweep.** One function, `retire_pending(host)`, finds copies where the directive is retired (`Superseded`/`Expired`), the copy's `deviceId` is this host (or the kind is host-independent), and `retiredAt` is unset. It runs after a local ledger change, on startup, on peer connect and after a synced batch applies. Running it twice does the same thing as running it once.
-- **D2. The file write comes first, `retiredAt` second.** `retiredAt` means "the owning host confirmed the copy is retired". A crash between the two leaves a retired file with no `retiredAt`. The next sweep sees the marker in the file (D3), skips the rewrite and writes `retiredAt`.
-- **D3. The banner is the idempotency marker and is reversible.** The memory writer adds `metadata.status: superseded`, `metadata.supersededBy: <label>`, `metadata.retiredIndexLine: <original MEMORY.md line>` to the frontmatter, and one first body line `SUPERSEDED <date> by <label>: <new text>`. It never deletes content. Detecting the marker for the same `supersededBy` means "already done". Stripping exactly what was added restores the file, which covers a provisional supersession that David then rejects.
-- **D4. Only the owning host writes files, and only inside the allowlist.** A copy is retired by the engine whose device id equals `copy.deviceId`. The allowlist is computed by that engine, never read from the row: `<home>/.claude/projects/*/memory/*.md` (regular files, no symlinks, canonical path under the allowed root, `MEMORY.md` edited only for the single index line). Refused copies are marked refused with a reason, shown on the card data, and never retried silently.
-- **D5. Living-docs rows are local to the engine that writes them.** The store is per-engine and not synced, so the `OwedUpdate` row is written by the engine that hosts the project (the engine whose hand-off prompts read that ledger). See open question Q2.
-- **D6. Notices go to live chats whose delivered revision is older than the retiring directive**, once per `(directive, chat)`. Delivery reuses IS-T2's mechanism and key, not a second one (§6).
-- **D7. Import writes only `proposed` rows** (and `active` for Work Outline instructions per design §5.3's scanner list). It never retires anything and never touches a file.
+- **D1. One level-triggered `reconcile_copy`, ever-in-force only.**
+  - **Function.** `reconcile_copy(copy)` resolves the directive's status fresh, compares desired and actual state (file marker, index line, row), applies one step, re-resolves before writing the row, and loops to a bounded fixpoint (at most 4 steps per copy per pass). Retire and restore are the same function, so they cannot interleave.
+  - **Ever in force.** The desired state is "retired" only when the directive was ever in force: an `approval` is recorded, or the source is a verified `userMessage`, or the directive is `Superseded` by an in-force source (the C2 case: an imported, never-approved PM-007 that a user-cited directive replaces). An agent-only directive that resolves `Expired` (`expiresWhen: At`) or `Rejected (unreviewed)` never touches a copy. This is the filter IS-T2 adopted.
+  - **Relatedness.** A file is touched only if it relates to the directive: `copy.hash` equals the file's current sha256, or the §5.2 token matcher scores the file body against the directive's text at or above its existing threshold (0.35). Otherwise the copy is `refused: unrelated`. A forged locator therefore cannot get an unrelated memory file bannered.
+  - **Triggers.** Local ledger change, startup, peer connect and a synced batch applying. Triggers are single-flight and coalesced per Space, so a reconnect storm runs one pass. A pass handles at most 64 copies and resumes on the next trigger.
+  - **Clock margin.** An `At` expiry counts for the reconcile only once it is 10 minutes past on the local clock. The resolver's own status is unchanged. Residual skew between devices larger than that margin is accepted; the effect is a retirement or restore a few minutes late on one device, which the next trigger corrects, and it is never a flap because both directions use the same margin.
+- **D2. `retirement` is written last.** It means "the owning host confirmed every step". "Done" for a memory copy is: marker present **and** index line rewritten. Any prefix of the steps is finished or undone by the next reconcile, never repeated.
+- **D3. The banner is the idempotency marker, and retire and restore are one operation.**
+  - **Marker.** The writer adds frontmatter `metadata.status: superseded`, `metadata.supersededById: <directive id>`, `metadata.supersededBy: <label, for people>`, `metadata.retiredIndexLine: <original MEMORY.md line, or empty>` and `metadata.retiredFrom: <sha256 of the pre-retire file>`. It adds one first body line `SUPERSEDED <date> by <label>: <new text>`. It never deletes content. Comparison uses `supersededById`, never the label, because a label can change on a cross-peer collision (`D-n.xxxx`).
+  - **Terminal replacement.** The banner names the terminal replacement. Follow `by` links until a directive that is not `Superseded`. With several `by` links or a diamond, take the earliest-created terminal for the id and list all terminals sorted in the text. If the terminal is `Expired` or explicitly retired, the old rule is **not** restored (links count whenever the source's base was approved or provisional), and the banner reads `superseded by D-9 (expired)`. A changed terminal rewrites the one banner line in place; there is never a second banner.
+  - **Retire order (file, index, row).** (1) Write the file with the marker, which now holds the only copy of the original index line. (2) Rewrite the `MEMORY.md` index line. (3) Write `retirement`. A crash after (1) leaves a marker with an unrewritten index, and the reconcile finishes (2) and (3). A crash after (2) finishes (3). The original line is in the marker before the index changes, so no crash loses it.
+  - **Index line form.** The retired line keeps the original link and replaces the hook: `- [Desktop build capacity](desktop-build-capacity.md) — 4 slots (a–d)` becomes `- [Desktop build capacity](desktop-build-capacity.md) — SUPERSEDED by D-3`. A line with no ` — ` hook gets ` — SUPERSEDED by D-3` appended. A file with no index line stores an empty `retiredIndexLine` and nothing is rewritten.
+  - **Restore order (index, file, row).** (1) Restore the index line from `retiredIndexLine`. (2) Strip the marker and banner line. (3) Clear `retirement`. A crash after (1) leaves a marker whose index is already restored, and the reconcile finishes (2) and (3).
+  - **Restore is conservative.** It strips only a marker and banner that still match what the writer produced. If either was edited afterwards it leaves the file alone and records `editedSinceRetire`. It never guesses.
+  - **Restore can run at any time.** A user-cited source can be rejected even after the 24 hour auto-confirm, because auto-confirm writes no approval and a rejection is still accepted. The reconcile therefore has no "too late to restore" state.
+  - **Race-free.** Each file's reconcile runs under a per-path mutex. `MEMORY.md` has a per-directory mutex, because two retirements in one directory read-modify-write it. The reconcile reads ledger state inside the lock, so a decision made before a rejection cannot be applied after it. Writes are temp file plus rename and only if the file's hash equals the hash read. A mismatch re-reads and decides once more, then leaves the copy pending as `changedDuringWrite`.
+- **D4. Only the owning host writes files, only inside an engine-computed allowlist.**
+  - **Who.** The engine whose device id equals `copy.deviceId`. A peer never writes another host's file.
+  - **Default roots.** `<home>/.claude/projects/<key>/memory/` for project keys **bound to the Space**: the keys derived from the Space's project folders and their worktrees by the same encoding the external-import scanner uses. It is never `projects/*`, so another project's private notes are neither rewritten nor read by the import scanner (which uses the same scope).
+  - **Setting (Q1, in scope).** One engine setting adds directories. Its roots go through the same canonical checks as the defaults and are re-checked at write time. A path never comes from a row, a tool argument or a peer.
+  - **Home.** The home root is injected into `retire.rs`. A root of `/` (the fallback when HOME is unset) is refused.
+  - **Refusals.** A refused copy records `refused` with a reason and is retried only when the row, the directive state or the allowlist setting changes.
+- **D5. Each `OwedUpdate` row is written by the engine that hosts the doc (Q2),** idempotent on `(directive id, doc id)`. The store is per engine and not synced, so a doc on another device gets its row from that device's reconcile. A Space-root directive writes to the ledger of the project that owns the doc (`owner_scope_item_id`), or for an untracked doc the project of the chat that recorded the copy. The state a doc copy shows is `owed`, never `retired`, because the doc still holds the stale text until someone updates it.
+- **D6. Notices (Q5).** IS-T4 defines the notice payload text and sends nothing itself. After IS-T2 lands it hands IS-T2's live-delivery entry point one message per (chat, revision) that carries every retirement in that revision. IS-T2 owns the delivery key. IS-T4 lands after IS-T2.
+- **D7. Import writes only `proposed` rows.** Per design §9.2, everything imports as `proposed`, Work Outline instructions included (source `instruction {instructionId}`), because the unchanged resolver reads a row as in force only with a recorded user approval or a verified `userMessage` source, and only the user can approve.
+  - **Import epoch.** A row's id derives from `(source locator, content hash, epoch)`. The epoch starts at 0. Re-import after the 7-day unreviewed expiry bumps the epoch **only** for rows that read `Rejected (unreviewed)`, never for a row with a recorded `rejection`, and writes a new row at epoch n+1. Parameters are deterministic so the same id always has the same `inputsHash`.
+  - **Conflict pairs** are computed from the rows at read time (the §5.2 matcher over imported and existing rows and live instructions) and returned on `ListDirectivesReply`. Nothing stores them.
+  - **Residual.** An accepted `instruction`-source row duplicates a live instruction (design §3.3 wants a rule stored once). IS-T3's card shows such a row as "already an instruction"; IS-T4 does not deduplicate.
+- **D8. Doc ids for files outside the repository are `file:<deviceId>:<absolute path>` (Q3).** One build/parse helper splits once after the device id, so a path with colons or a `C:\` path parses. Neither `repo:` (`strip_prefix`) nor `artifact:` (`starts_with`) matches. `file:` rows are inert to land and drift: `check_drift` excludes them so their id is never passed to `read_doc`. They never clear on their own, so P3 defines the clearers.
+- **D9. One additive `retirement` object per copy.** `retirement {at, byDeviceId, outcome, reason, opId}` is a single last-writer-wins value, so the outcome and its time are never torn. `outcome` is a lenient enum: `retired`, `owed`, `refused`, `missing`, `unrelated`, `changedDuringWrite`, `editedSinceRetire`, `orphanedDevice`, `dismissed`, `unsupportedKind`. The existing `retiredAt` is set in the same upsert when the outcome is `retired` and cleared when restored. A new capability flag, `directive-retire-v1`, lets a view show "peer cannot retire" for a peer without it. A copy whose device is unknown or unpaired reads `orphanedDevice`, and the user can dismiss it, which writes `dismissed`.
+- **D10. Authorization and the review pairing.**
+  - `retireDirectiveCopy` is state-based: it re-resolves the directive's status at apply time and refuses unless the directive is retired and ever in force. It is accepted only from a system actor whose `device_id` equals `copy.device_id`. Agents and users cannot call it. `record_directive_copy` and the agent authorization helper do not check `device_id`; that is acceptable only because of the allowlist and relatedness checks (D1, D4).
+  - IS-T1 and IS-T3 already share `review_directives`. IS-T4 adds only a pairing helper there that commits the paired instruction proposal in the same batch.
 
 ## 3. Acceptance cases (from the item description)
 
 | # | Case | Expected result | Test (planned) |
 |---|---|---|---|
-| A1 | Temp HOME holds the C2 and C4 memory files plus an unregistered neighbour. Retire D-7 (C2) and the C4 directive. | Only the two registered files change. The neighbour and `MEMORY.md` lines of other files are byte-identical. Each rewritten file has the D3 marker and its index line is rewritten as the design says. | `directives::retire` unit test with a `tempfile` HOME (see test-home isolation audit). |
-| A2 | A copy whose locator is outside `<home>/.claude/projects/*/memory/` (absolute path elsewhere, `..` escape, symlink inside the dir pointing out, a directory, `MEMORY.md` as body target). | Refused. Nothing written. The copy shows `refused: <reason>`. The sweep does not retry it until the row changes. | Same module; one case per escape. |
-| A3 | A copy on the MacBook while the MacBook is offline, then reconnect. | The retiring directive is visible on the desktop at once. The card data reports "pending on MacBook". On reconnect and after the batch syncs, the MacBook sweep retires the file and writes `retiredAt`; the card reports retired. | Engine test with two registries and a simulated peer link. |
-| A4 | An artifact or repo doc copy of a retired directive. | One `OwedUpdate` row with a `DocDeltaRef` "D-n supersedes D-m: replace '…' with '…'". The next `manager_prompt` and hand-off summary list it through `render_handoff_section`. | `living_docs` + `automatic_manager_handoff` prompt test. |
-| A5 | Import today's Manager status (fixture: 5 Decisions + 4 Standing preferences bullets). | Exactly 9 `proposed` directives, none in force. "Recent user requests" and "Open questions" are not imported (they are facts). The PM-007 ("One job per slot a/b/c, cap 3 total") against the Space root slot rule conflict pair is flagged as "which holds?" with both texts and both locators. | `directives::import` test over fixtures committed under `crates/engine/tests/fixtures/directives/`. |
-| A6 | Import twice, and import after a partial first run. | The second run adds no rows and no pairs. A partial run finishes the missing ones only. Row ids derive from `(locator, content hash)`, not from a counter. | Same module. |
+| A1 | An injected temp home holds the C2 and C4 memory files (with their bound-key directory) plus an unregistered neighbour. Retire D-7 (C2) and the C4 directive. | Only the two registered files change. The neighbour and every other `MEMORY.md` line are byte-identical. Each rewritten file has the D3 marker. The rewritten index line is exactly `- [Desktop build capacity](desktop-build-capacity.md) — SUPERSEDED by D-3` for the C2 fixture. | `directives::retire` unit test. |
+| A2 | A copy whose locator is outside the allowlist: absolute path elsewhere, `..` escape, a symlink inside the dir pointing out, a directory, `MEMORY.md` as the body target, another project key's memory dir, a non-UTF-8 or BOM or CRLF file. | Refused. Nothing written. The copy shows `refused` with a reason. Not retried until the row, the directive state or the setting changes. | Same module; one case per escape. |
+| A3 | A copy on the MacBook while it is offline, then reconnect. | The retiring directive is visible on the desktop at once. The data reports the copy as pending on the MacBook. On reconnect the MacBook's local reconcile retires the file and writes `retirement`; the data then reports retired. | Engine test with two registries and a simulated connect hook (no RPC). |
+| A4 | An artifact or repo doc copy of a retired directive. | One `OwedUpdate` row with a `DocDeltaRef` keyed `directive:<id>` and summary "D-n supersedes D-m: replace '…' with '…'". The next `manager_prompt` hand-off section lists it. The copy state is `owed`. | `living_docs` plus `automatic_manager_handoff` prompt test. |
+| A5 | Import today's Manager status (fixture: 5 Decisions and 4 Standing preferences bullets). | Exactly 9 `proposed` directives, none in force. "Recent user requests" and "Open questions" are not imported. The PM-007 ("One job per slot a/b/c, cap 3 total") against the Space root slot rule pair is returned in `conflictPairs` with both texts and both locators, computed from the rows. | `directives::import` test over fixtures under `crates/engine/tests/fixtures/directives/`. |
+| A6 | Import twice, after a partial run, and after the 7-day expiry. | The second run adds no rows. A partial run finishes only the missing ones. After expiry, rows reading `Rejected (unreviewed)` are re-imported at epoch 1; a row the user rejected is not; a row still proposed is not. | Same module. |
+| A7 | An agent-only directive with `expiresWhen: At{at: 1}` and an agent-recorded `claudeMemory` copy of a real file. | It resolves `Expired`, yet the file and `MEMORY.md` are untouched and the copy shows `refused` (not ever in force). | `directives::retire`. |
 
 ## 4. Standing checks per durable path
 
-Rev 7 §9.8 and §9.9 E2 require, for every durable authorization or peer path: a lost reply, a retry, a restart, a delayed sync, a distinct operation id, a stale or missing ref and competing cancellation. "Path" means one writer plus the rows it changes.
+Rev 7 §9.8 and §9.9 E2 require, for every durable authorization or peer path: a lost reply, a retry, a restart, a delayed sync, a distinct operation id, a stale or missing ref and competing cancellation. "Path" means one writer plus the rows it changes. There is no stored operation-id memory in today's update ops, so "the same id with different inputs is a conflict" is **dropped** for the retire op; state comparison replaces it.
 
-### P1. Memory-file retirement (owning host, local)
-
-| Check | Expected outcome |
-|---|---|
-| Lost reply | The sweep wrote the file and `retiredAt`, but the caller never saw the reply. A repeat sees the D3 marker and `retiredAt`, writes nothing, returns the same result. |
-| Retry, same op id | `retireDirectiveCopy` with a known `operationId` and the same inputs returns the first result. The same id with different inputs is `operationConflict`. |
-| Restart | After a crash between file write and `retiredAt` (D2): the next sweep finds the marker, skips the rewrite, writes `retiredAt`. After a crash mid-write: the write is temp file plus rename, so the file is old or new, never half. A leftover temp file is ignored by the allowlist (not `.md` in place) and removed by the next attempt. |
-| Delayed sync | The copy row or the retiring directive arrives late. Nothing happens until both are present and the status resolves to retired. A copy row that arrives after its directive was already retired is retired by the next sweep (level-triggered). |
-| Distinct op id | Two different `operationId`s for the same copy: the second finds `retiredAt` set and is a no-op that returns the existing state. It does not write a second banner or a second row. |
-| Stale ref | Locator file missing: copy marked `missing`, no error loop, no creation of the file. File content changed since `copy.hash` was recorded: the banner is still added (the hash only identifies the version the agent saw), but the write re-reads and compares just before the rename; a concurrent edit makes the attempt retry once, then leave the copy pending with `changed-during-write`. Directive id unknown or archived: the copy is ignored. |
-| Cancellation | The directive is un-retired before the sweep runs (a rejected provisional supersession puts the old directive back in force): nothing is written. After the sweep already ran: the reversal strips exactly the D3 additions and restores the index line from `metadata.retiredIndexLine`, then clears `retiredAt`. A directive re-superseded afterwards retires again from clean. |
-| Authorization | Only the engine that owns `copy.deviceId` writes. A forged or peer-supplied locator is checked against the allowlist on that engine at write time, not at record time. `directive_record_copy` stays unchanged for agents. `retireDirectiveCopy` is system-only (agents and users cannot call it directly), and the sweep never runs for a copy whose device is another host. |
-
-### P2. Peer retirement on reconnect
+### P1. Memory-file retirement and restore (owning host, local)
 
 | Check | Expected outcome |
 |---|---|
-| Lost reply | The MacBook retired the file but its `retiredAt` write was not acknowledged to the desktop. The desktop keeps showing "pending on MacBook" until the `retiredAt` row syncs. It never marks the copy retired from the peer's reply alone. |
-| Retry | A reconnect storm runs the sweep many times. One banner, one `retiredAt`. |
-| Restart | The desktop restarts while the MacBook is offline: the pending state is recomputed from rows, so it survives. The MacBook restarts mid-sweep: P1 restart rules apply. |
-| Delayed sync | The MacBook comes back after 7 days. Retirement uses the status at that moment, not the status when the copy was recorded. A directive that was superseded and then un-superseded while the MacBook was offline retires nothing. |
-| Distinct op id | The desktop and MacBook each derive an op id from `(copyId, retiring directive id)`, so concurrent attempts converge on one id and one row. |
-| Stale ref | The MacBook has no such file, or a different HOME layout: `missing`, shown as such, not "pending" forever. A peer on an older build with no `retireDirectiveCopy` op: the card says "not retried, peer does not support it" and the memory file still carries the IS-T2 retired-wording line as the fallback. |
-| Cancellation | Peer unpaired while pending: the card keeps "pending on MacBook" with the reason, and does not retire from the desktop. |
+| Lost reply | The reconcile wrote everything and the row, but the caller never saw the reply. A repeat finds the marker, the rewritten index line and `retirement`, writes nothing and returns the same state. |
+| Retry | A retry of `retireDirectiveCopy` compares state: if the copy is already retired for the same terminal id, it is a no-op. |
+| Restart | After (1) the file write: the next reconcile finishes the index line and the row. After (2): it finishes the row. A crash mid-write leaves the file old or new, never half (temp file plus rename). A leftover temp file is removed by the next attempt. A restart mid-restore resumes from the same ordered steps. |
+| Delayed sync | The copy row or the retiring directive arrives late. Nothing happens until both are present and the directive resolves retired and ever in force. A copy that arrives after its directive was retired is handled by the next reconcile. |
+| Distinct op id | A second op id for the same copy and terminal id finds `retirement` already set and is a no-op that returns the existing state. The no-op is keyed on `(copy, terminal retiring id)`, not on "`retiredAt` is set", so a changed terminal is a real update. |
+| Stale ref | Missing file: `missing`, no error loop, the file is never created. File content changed since `copy.hash`: allowed if it still relates (D1), with the compare-before-rename guard. Unrelated: `refused: unrelated`. Directive unknown or archived: the copy is ignored. An unknown copy kind from a newer peer: `unsupportedKind`, left alone. |
+| Cancellation | Un-retired before the reconcile runs (a rejected provisional supersession): nothing is written. After it ran: the same function restores in the D3 order. Restore works after the 24 hour auto-confirm. A late replay of the old retire op after a reversal does **not** re-retire, because the op re-resolves state and refuses (test). A directive re-superseded afterwards retires again from clean. |
+| Authorization | Only the owning device's system actor writes (D10). The locator is checked against the allowlist at write time on that engine. Agents and users cannot call the op. |
+| Filesystem safety | See §5. |
+
+### P2. Peer retirement on reconnect (no RPC)
+
+Each host reconciles its own copies locally. There is no forward, so nothing here changes `rpc.rs` or `peer_outbound.rs`.
+
+| Check | Expected outcome |
+|---|---|
+| Lost reply | There is no reply to lose. The MacBook's `retirement` row syncs when it syncs. The desktop shows "pending on MacBook" until then and never marks the copy retired from anything but that row. |
+| Retry | A reconnect storm coalesces to one pass (D1). One banner, one `retirement`. |
+| Restart | The desktop restarts while the MacBook is offline: pending is recomputed from rows. The MacBook restarts mid-reconcile: P1 restart rules apply. |
+| Delayed sync | The MacBook returns after 7 days and uses the status at that moment. A directive superseded and then un-superseded while it was offline retires nothing. |
+| Distinct op id | Not applicable: no op crosses devices. The row converges by last-writer-wins on the one `retirement` value. |
+| Stale ref | A different home layout or missing file: `missing`, shown as such, not "pending" forever. A peer without `directive-retire-v1`: the data says "peer cannot retire" and the IS-T2 retired-wording line is the fallback. A device that is unpaired or unknown: `orphanedDevice`, which the user can dismiss. |
+| Cancellation | Peer unpaired while pending: the copy reads `orphanedDevice`, and the desktop never retires it. |
 
 ### P3. Living-docs `OwedUpdate` rows
 
+`DocDeltaRef` gains an additive `key` field (`directive:<directive id>`), because it holds only `{workItemId, summary}` today and "idempotent on (directive, doc id)" needs a key.
+
 | Check | Expected outcome |
 |---|---|
-| Lost reply, retry, distinct op id | The row is keyed by `(docId, retiring directive id)`. A repeat adds no second `DocDeltaRef`. Distinct op ids for the same key produce one row. |
-| Restart | The store persists atomically (existing `write`). A restart mid-update loses nothing already written and re-adding is a no-op. |
-| Delayed sync | The row is written by the project's host engine (D5). If the retiring directive syncs late, the row appears late; the next hand-off prompt after that lists it. A hand-off that ran earlier is covered by IS-T2's "Retired" section, not by this row. |
-| Stale ref | The doc is not tracked (a stash file or repo doc with no row): a row is created with a stable `doc_id` (`repo:<path>` or `file:<path>`, see Q3). A tracked doc that already carries the new wording is `Fresh` and gets no row (matched by the replacement text or by an `on_artifact_published` hash change after the retirement). |
-| Cancellation | The supersession is reversed: the pending delta is removed, and a doc already updated to the new wording gets an inverse delta ("D-m is back in force"). |
+| Lost reply, retry, distinct op id | The row is keyed `(doc id)`, and the delta `(key)`. A repeat adds no second delta. Any op id for the same key yields one delta. |
+| Restart | The store writes atomically. A restart mid-update loses nothing already written, and re-adding is a no-op. |
+| Delayed sync | The row is written by the doc's host engine (D5). If the retiring directive syncs late, the row appears late and the next hand-off prompt lists it. An earlier hand-off is covered by IS-T2's "Retired" section. |
+| Stale ref | Untracked doc: a row is created (`repo:<path>`, `artifact:<id>`, or `file:<deviceId>:<path>`). A doc that already holds the new wording and not the stale text gets no delta. |
+| Who clears a delta | `apply_land` and `on_artifact_published` clear drift but never `pending_deltas`, and nothing writes or clears deltas today, so a delta would stay in every hand-off. IS-T4 adds a `clear_delta(project, doc id, key)` store operation, called by: (a) the reconcile, which re-hashes the doc and clears the delta when the hash changed and the stale wording is gone; (b) reversal of the supersession; (c) a user dismissal, which IS-T3 wires to a button. |
+| Cancellation | The supersession is reversed: the delta is cleared by key. A doc already updated to the new wording gets an inverse delta ("D-m is back in force"). |
+| Caps | At most 32 copies per directive. The hand-off section shows the first rows and "N more". `render_handoff_section` stays bounded. |
 
 ### P4. Live-chat notices
 
-| Check | Expected outcome |
-|---|---|
-| Lost reply | Delivery is keyed `(directive id, chat id)` (the IS-T2 delivery key, see §6). A re-send after an unconfirmed send is deduplicated by the key. |
-| Retry, restart | Restart replays the unconfirmed keys once. A chat that already received the notice gets none. |
-| Delayed sync | A chat on a peer gets the notice when its host sees the retirement. A chat that handed off since gets IS-T2's hand-off diff instead, and the notice is skipped for chats whose delivered revision is already at or past the retiring directive. |
-| Distinct op id | Not applicable to the key; a distinct id for the same `(directive, chat)` is a no-op. |
-| Stale ref | Chat archived, deleted, out of the directive's scope, or no longer running: no notice, no error. |
-| Cancellation | If the supersession is reversed before delivery, the pending notice is dropped. If after, a second notice states the reversal ("D-m is back in force"). |
-| Format | `[Mast directive update rN] D-m is replaced by D-n` per design §5.3. It states a replacement, never a command. |
-
-### P5. Instruction edit and remove proposals in the same review
+IS-T2's design (§7.3) already sends "[Mast directive update rN]" on every new revision. IS-T4 must not duplicate it.
 
 | Check | Expected outcome |
 |---|---|
-| Lost reply, retry | The proposal id derives from `(retiring directive, instruction id)`. A repeat finds it and returns it. |
+| Content | IS-T4 supplies payload text for the retirements in a revision: `D-m is replaced by D-n`, plus owed docs and pending peers. It states a replacement, never a command. |
+| One message | One message per (chat, revision) carrying all retirements. A test sends exactly one per chat per revision across several retirements. |
+| Lost reply, retry, restart | IS-T2's key deduplicates. A chat that already received the revision gets nothing. |
+| Delayed sync | A peer-hosted chat gets the message when its host sees the revision. A chat whose delivered revision is already at or past it gets none. |
+| Stale ref | Chat archived, deleted, out of scope or not running: no message, no error. |
+| Cancellation | A reversal is just the next revision with the old directive back, so it arrives in the next one message. |
+
+### P5. Instruction edit and remove proposals paired with the review
+
+| Check | Expected outcome |
+|---|---|
+| Lost reply, retry | The proposal id derives from `(retiring directive id, instruction id, base_text hash)`. Two peers with different base text therefore get different ids and cannot collide on `inputsHash`. A repeat finds it. |
 | Restart | The proposal and the directive review commit in one registry batch, so a crash leaves both or neither. |
 | Delayed sync | An approval on one device and a reject on another converge to approved, as for directives. |
-| Distinct op id | Same key, second op id: no second proposal. |
-| Stale ref | `base_text` no longer matches the instruction (`is_stale_against`): the proposal is shown stale and not applied. The retirement is re-proposed against the current text on the next sweep, once. An archived instruction needs no proposal. |
-| Cancellation | The supersession is rejected: the paired pending proposal is rejected in the same batch ("Superseded by …" semantics already exist for `supersedesProposalId`). An already applied edit is not reverted silently; it is reported. |
-| Authorization | Agents and the system may propose. Only the user approves, and the approval goes through `reviewDirectives` (user only, checked before the agent or admin policy). |
+| Distinct op id | Same `(retiring id, instruction id, base_text hash)`: no second proposal. |
+| Stale ref | `base_text` no longer matches (`is_stale_against`): shown stale, not applied. One new proposal against the current text on the next reconcile. An archived instruction needs none. |
+| 24 hour auto-confirm | **Proposed for the reviewer to judge.** Auto-confirm cannot approve an instruction proposal (only a user approves). So the paired proposal stays pending, and until the user approves it the instruction text and the retired directive are both visible to successors. IS-T4 makes that explicit: the pair carries one `owed` state, the retirement payload (D6) names the instruction as "still holds the old wording, awaiting approval", and IS-T3's card keeps the pair as one item with the instruction's old wording listed under Retired. IS-T4 does not add an automatic approval, does not change proposal expiry, and does not touch the precedence ladder. |
+| Cancellation | Supersession rejected: the paired pending proposal is rejected in the same batch. An already applied edit is not silently reverted; it is reported. |
+| Authorization | Agents and the system may propose. Only the user approves, through `reviewDirectives` (checked before agent or admin policy). |
 
 ### P6. Import scanner
 
 | Check | Expected outcome |
 |---|---|
-| Lost reply, retry, distinct op id | Row ids derive from `(source locator, content hash)`, so a retry or a second run with a new op id finds the existing rows. |
-| Restart | A crash mid-import leaves a prefix of the rows. A rerun completes it. |
-| Delayed sync | A peer's import and the local import of the same source produce the same ids and merge. A source that changed between the two produces a new row for the new hash and leaves the old one. |
-| Stale ref | A status that was rewritten after the scan: the older rows stay `proposed` and expire at 7 days. The scanner never edits or removes a directive. |
-| Cancellation | Cancelling mid-run keeps the rows written so far. Nothing is promoted without David. Imported rows are not in force until accepted (design §9.2). |
-| Safety | The scanner reads only: Work Outline instructions, Manager and Coordinator status, project-memory artifacts, and Claude memory `feedback` and `project` notes inside the D4 allowlist. It reads no other files. |
+| Lost reply, retry, distinct op id | Row ids derive from `(locator, content hash, epoch)`, so a retry or a second run with a new op id finds the existing rows. Parameters are deterministic, so `inputsHash` never conflicts for a same-id import. |
+| Restart | A crash mid-import leaves a prefix. A rerun completes it. |
+| Delayed sync | A peer's import and the local import of the same source produce the same ids and merge. A changed source produces a new row for the new hash and leaves the old. |
+| Stale ref | A status rewritten after the scan: older rows stay `proposed` and read rejected-unreviewed at 7 days. The scanner never edits or removes a directive. |
+| Re-import after expiry | See D7 and A6: epoch bump only for `Rejected (unreviewed)`, never for user-rejected rows. |
+| Cancellation | Cancelling mid-run keeps the rows written. Nothing is promoted without David (design §9.2). |
+| Safety | Reads only: Work Outline instructions, Manager and Coordinator status, project-memory artifacts, and Claude memory `feedback` and `project` notes inside the D4 allowlist. It reads no other files. |
 
-## 5. Edge cases cutting across paths
+## 5. Filesystem safety (memory writer)
 
-- **Provisional then rejected.** A user-cited supersession retires copies at once (design §5.3). If David rejects it, the old directive is back in force. P1, P3, P4 and P5 each have a reversal row above. This is the main reason retirement is reversible.
-- **Chains.** D-9 supersedes D-7, then D-12 supersedes D-9. The D-7 copy shows "SUPERSEDED by D-9", and the sweep updates it to D-12 only if D-9 is itself retired (marker comparison on `supersededBy`, one rewrite of the banner line, never two banners).
-- **Expiry.** `Expired` directives retire copies the same way, with "EXPIRED <date>: <reason>" instead of a replacement.
-- **Same-host and Space scope.** A copy retires only for directives of the same Space.
-- **Size.** The banner's text is capped at the 400-character directive limit. Files over 256 KiB are refused.
-- **Unknown enums.** An unknown copy kind from a newer peer reads as `unknown` and is left alone with a "unsupported kind" note.
+- Canonicalize the root and the file. Require the parent to be a directory named `memory` under an allowed root.
+- Create the temp file with `O_EXCL|O_NOFOLLOW` in the same directory. Re-canonicalize the parent just before the rename.
+- Name temp files without a `.md` suffix and clean up only that exact name pattern.
+- Edit frontmatter textually, not with a parse-and-reserialize. Refuse a file with a BOM, CRLF or non-UTF-8 content. A file with no frontmatter gets a new minimal block containing only the marker keys.
+- Preserve the file mode. Refuse files over 256 KiB and symlinks.
+- Edit `MEMORY.md` only for the single index line, under the per-directory mutex.
+- Reversal handles an edited file by stripping only additions that still match, otherwise `editedSinceRetire`.
 
 ## 6. Overlap with other items
 
 | With | Boundary |
 |---|---|
-| **IS-T2** (owner `04bb4122`: hand-off diff and delivery key) | IS-T2 owns the delivery key and the hand-off "Retired" section. IS-T4 calls it; it does not define a second key. If IS-T2 has not landed when IS-T4 is ready, IS-T4 ships notices behind a small `NoticeSink` trait with the IS-T1 `(directive, chat)` shape and no delivery of its own, and the coordinator picks the wiring order. IS-T4 does not touch `automatic_manager_handoff.rs` prompt text; the `OwedUpdate` row reaches the prompt through the existing `render_handoff_section`. |
-| **IS-T3** (UI) | IS-T4 exposes data only: per-copy state (`pending`, `retired`, `refused`, `missing`, `pending on <device>`) and conflict pairs on a view struct. The card, "pending on MacBook" rendering and "which holds?" UI are IS-T3's. IS-T4 adds no UI file. The proposal-lifecycle and Needs You rendering stay IS-T1/IS-T3's. |
-| **IS-T1** | Additive proto and registry changes only (`retireDirectiveCopy`, copy state). No change to `resolve_directives` semantics. |
-| **P1/P2/P4 shared agent, RPC and catalog code** | A new RPC or MCP tool is avoided where possible. If a peer forward needs a thin `rpc.rs` arm, the workspace nextest applies (§8). |
+| **IS-T2** (owner `04bb4122`: hand-off diff and delivery key) | IS-T2 owns the delivery key, the "[Mast directive update rN]" message and the hand-off "Retired" section. IS-T4 supplies the retirement payload text, one message per (chat, revision), and calls IS-T2's entry point after it lands. There is no fallback sink in IS-T4. IS-T4 does not touch `automatic_manager_handoff.rs` prompt text; owed rows reach the prompt through `render_handoff_section`. |
+| **IS-T3** (UI) | IS-T4 exposes data only, as typed enums, not strings: per-copy state (with device id) and `conflictPairs`, as additive fields on `ListDirectivesReply`, so no new RPC. The cards, the "pending on MacBook" rendering, "which holds?" and the "Import N directives" card are IS-T3's. IS-T4 adds no UI file. |
+| **IS-T1** | Additive proto and registry changes only. No change to `resolve_directives`. Both tasks share `review_directives`; IS-T4 adds only the pairing helper. |
+| **Shared agent, RPC and catalog code** | None changed. No MCP tool, no RPC, no `rpc.rs` or `EngineRpc::handle` change. If implementation finds one is needed, work stops and this matrix is revised first, because Rev 7 then requires the workspace nextest. |
 
-## 7. Open questions for the coordinator
+## 7. Resolved questions
 
-None of these are David's unless the coordinator says so.
+The coordinator answered these; none are David's.
 
-- **Q1. Allowlist beyond `~/.claude/projects/*/memory`.** Some setups point Claude's auto-memory elsewhere (David's own memory lives in a custom directory). Proposal: default allowlist only, plus an explicit engine setting that adds directories, never a path from a row. Is the setting in scope, or does IS-T4 ship the default only?
-- **Q2. Which engine writes `OwedUpdate` rows.** Living-docs state is per engine. Proposal: the engine hosting the project's Manager. If the project spans devices, rows may need to be written on both. Confirm the host rule.
-- **Q3. Doc id for files outside the repo and artifacts.** `repo:<path>` exists. Stash files need a new prefix (`file:<absolute path>`). Confirm, since `LivingDocRow` doc ids are matched by prefix elsewhere (`ARTIFACT_PREFIX`).
-- **Q4. Reversible retirement on a provisional supersession (D3).** The spec says retire "on approval (or provisional activation)". The matrix keeps that and makes it reversible. The alternative is to retire files only after confirmation. Confirm D3.
-- **Q5. Notice wiring order** with IS-T2 (§6).
+- **Q1.** In scope: a default allowlist plus one engine setting that adds directories, never a path from a row (D4).
+- **Q2.** The engine that hosts the doc writes the `OwedUpdate` row, idempotent on `(directive, doc id)` (D5).
+- **Q3.** `file:<deviceId>:<absolute path>`, with no prefix-matcher collision, an explicit clear, and a split after the device id (D8, P3).
+- **Q4.** D3 stands: retire on approval or provisional activation, reversibly.
+- **Q5.** IS-T4 defines the payload and wires to IS-T2's live delivery after IS-T2 lands. IS-T4 lands after IS-T2 (D6).
+
+Open for the reviewer's judgement: the 24 hour auto-confirm's effect on the paired instruction proposal (P5).
 
 ## 8. Cargo commands (not run; Mac has no Cargo)
 
 Through the desktop BuildQueue, one job per GO, after the reviewer says AGREED and the implementation commit exists:
 
 1. `cargo nextest run -p mast-proto -p mast-doc -E 'test(/directive/)'`
-2. `cargo nextest run -p mast-engine -E 'test(/directive|living_docs|peer_outbound/)'`
-3. `cargo nextest run --workspace` as its own heavy GO, **if** `rpc.rs` or `EngineRpc::handle` changes (likely only for a peer forward; decided at implementation, stated in the report).
-4. `cargo clippy -p mast-proto -p mast-doc -p mast-engine`
+2. `cargo nextest run -p mast-engine -E 'test(/directive|living_docs/)'`
+3. `cargo clippy -p mast-proto -p mast-doc -p mast-engine`
 
-No tests run in the real HOME. File-writing tests set an isolated HOME through the existing test-home guard; at most one test in a binary mutates `$HOME`.
+No workspace nextest GO: this task changes no `rpc.rs` and adds no RPC (§6). File-writing tests inject a temp home root into `retire.rs`, call `assert_test_home_isolated` at the writer entry, and **never mutate `$HOME`**. A negative test confirms the writer refuses the real home (the `MAST_TEST_ORIGINAL_HOME` marker) and a root of `/`.
 
 ## 9. Out of scope
 
