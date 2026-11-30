@@ -392,7 +392,10 @@ fn start_inner(
                 let mut verdict = crate::coordinator_handoff::judge(measured, absolute);
                 // A compaction after the status request leaves nothing to wait
                 // for: hand off now. On the first crossing the compaction made
-                // room, so the status is asked for first.
+                // room, so the status is asked for first. The peak never decays
+                // within a session on purpose: a chat that compacted itself
+                // past the warning still hands off, however much room the
+                // compaction made.
                 if crate::coordinator_handoff::compacted_past_warn(measured, current)
                     && (!writes_status || checkpoints.contains_key(&session.chat_id))
                 {

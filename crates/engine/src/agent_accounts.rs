@@ -282,6 +282,10 @@ impl LoginFlow {
 /// Cached usage probe result: the windows (or a remembered miss) + fetch time.
 type CachedUsage = (Option<UsageSnapshot>, Instant);
 
+fn stale_note(age: Duration) -> String {
+    format!("usage service rate limited; showing a reading {}s old", age.as_secs())
+}
+
 #[derive(Default)]
 struct ClaudeUsageGate {
     last_good: Option<(UsageSnapshot, Instant)>,
@@ -294,7 +298,9 @@ impl ClaudeUsageGate {
     /// reading if it is recent enough, else why there is none.
     fn while_limited(&self) -> Result<Option<UsageSnapshot>, String> {
         match &self.last_good {
-            Some((usage, at)) if at.elapsed() < CLAUDE_STALE_LIMIT => Ok(Some(usage.clone())),
+            Some((usage, at)) if at.elapsed() < CLAUDE_STALE_LIMIT => {
+                Ok(Some(UsageSnapshot { stale_for: Some(at.elapsed()), ..usage.clone() }))
+            }
             _ => {
                 let wait = self
                     .blocked_until
@@ -316,6 +322,9 @@ struct UsageSnapshot {
     /// flattened through [`UsageSnapshot::flat_windows`].
     windows: Vec<ScopedUsageWindow>,
     plan_label: Option<String>,
+    /// How old a reading served from the Claude gate while rate-limited is;
+    /// `None` for a live one.
+    stale_for: Option<Duration>,
 }
 
 impl UsageSnapshot {
@@ -333,6 +342,7 @@ impl UsageSnapshot {
                 })
                 .collect(),
             plan_label,
+            stale_for: None,
         }
     }
 
@@ -578,8 +588,8 @@ impl AgentAccounts {
             for slot in &slots {
                 let active = active_key.as_deref() == Some(slot.account_key.as_str());
                 let usage = self.usage_for(harness, slot, active, force_usage).await;
-                if usage.is_none()
-                    && let Some(note) = lock(&self.inner.usage_notes)
+                // Also when a stale reading was served: say how old it is.
+                if let Some(note) = lock(&self.inner.usage_notes)
                         .get(&format!("{}:{}", harness_slug(harness), slot.account_key))
                 {
                     warnings.push(AgentAccountWarning {
@@ -1739,10 +1749,16 @@ impl AgentAccounts {
                         .and_then(|oauth| str_field(oauth, "refreshToken"))
                         .is_some(),
                 );
-                self.claude_usage_request(&token)
+                let usage = self
+                    .claude_usage_request(&token)
                     .await
                     .map_err(rejected)?
-                    .ok_or_else(unavailable)?
+                    .ok_or_else(unavailable)?;
+                // The broker estimates from its own last reading instead.
+                if let Some(age) = usage.stale_for {
+                    return Err(ProbeError::Unavailable(stale_note(age)));
+                }
+                usage
             }
             HarnessId::Codex => {
                 let credentials = read_json(&self.inner.config.codex_auth_file())
@@ -1812,7 +1828,10 @@ impl AgentAccounts {
         };
         let usage = match probed {
             Ok(usage) => {
-                lock(&self.inner.usage_notes).remove(&key);
+                match usage.stale_for {
+                    Some(age) => lock(&self.inner.usage_notes).insert(key.clone(), stale_note(age)),
+                    None => lock(&self.inner.usage_notes).remove(&key),
+                };
                 Some(usage)
             }
             Err(reason) => {
@@ -1831,7 +1850,10 @@ impl AgentAccounts {
         let note_key = format!("{}:{}", harness_slug(HarnessId::ClaudeCode), slot.account_key);
         match self.claude_usage_request(&access_token).await {
             Ok(usage) => {
-                lock(&self.inner.usage_notes).remove(&note_key);
+                match usage.as_ref().and_then(|usage| usage.stale_for) {
+                    Some(age) => lock(&self.inner.usage_notes).insert(note_key, stale_note(age)),
+                    None => lock(&self.inner.usage_notes).remove(&note_key),
+                };
                 usage
             }
             // The stored expiry metadata can lie (a Claude Code regression
@@ -1881,14 +1903,19 @@ impl AgentAccounts {
         if response.status() == reqwest::StatusCode::UNAUTHORIZED
             || response.status() == reqwest::StatusCode::FORBIDDEN
         {
+            // Nothing read before the rejection is served after it.
+            lock(&self.inner.claude_usage_gates).remove(access_token);
             return Err(TOKEN_REJECTED.to_string());
         }
         if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            // Capped, so a token the service revokes meanwhile is asked, and
+            // its rejection seen, within the longest back-off.
             let retry_after = response
                 .headers()
                 .get(reqwest::header::RETRY_AFTER)
                 .and_then(|v| v.to_str().ok()?.trim().parse::<u64>().ok())
-                .map_or(Duration::ZERO, Duration::from_secs);
+                .map_or(Duration::ZERO, Duration::from_secs)
+                .min(CLAUDE_BACKOFF_MAX);
             let mut gates = lock(&self.inner.claude_usage_gates);
             let gate = gates.entry(access_token.to_string()).or_default();
             gate.backoff = (gate.backoff * 2).clamp(CLAUDE_BACKOFF_MIN, CLAUDE_BACKOFF_MAX);
@@ -2588,6 +2615,7 @@ fn claude_usage_windows(body: &serde_json::Value) -> Option<UsageSnapshot> {
     (!windows.is_empty()).then_some(UsageSnapshot {
         windows,
         plan_label: None,
+        stale_for: None,
     })
 }
 
@@ -2704,6 +2732,7 @@ fn parse_antigravity_usage(body: &serde_json::Value) -> Option<UsageSnapshot> {
     (!windows.is_empty()).then_some(UsageSnapshot {
         windows,
         plan_label: None,
+        stale_for: None,
     })
 }
 
@@ -3002,9 +3031,10 @@ impl AgentAccounts {
 mod tests {
     use super::*;
 
-    /// A local usage service answering with `reply`, counting requests.
+    /// A local usage service answering with `reply` (status, body, Retry-After
+    /// seconds), counting requests.
     async fn fake_claude_usage(
-        reply: Arc<Mutex<(u16, &'static str)>>,
+        reply: Arc<Mutex<(u16, &'static str, u64)>>,
     ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3016,9 +3046,9 @@ mod tests {
                 let mut buffer = [0u8; 4096];
                 let _ = stream.read(&mut buffer).await;
                 seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                let (status, body) = *lock(&reply);
+                let (status, body, retry_after) = *lock(&reply);
                 let response = format!(
-                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\nretry-after: 0\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\nretry-after: {retry_after}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                     body.len()
                 );
                 let _ = stream.write_all(response.as_bytes()).await;
@@ -3027,21 +3057,37 @@ mod tests {
         (url, count)
     }
 
+    const USAGE_OK: &str = r#"{"five_hour":{"utilization":40.0,"resets_at":null},"seven_day":{"utilization":20.0,"resets_at":null}}"#;
+    const USAGE_LIMITED: &str = r#"{"error":{"type":"rate_limit_error"}}"#;
+
+    /// Accounts probing a fake usage service, and its request count.
+    async fn gated_accounts(
+        home: &Path,
+        reply: Arc<Mutex<(u16, &'static str, u64)>>,
+    ) -> (AgentAccounts, Arc<std::sync::atomic::AtomicUsize>) {
+        let accounts = AgentAccounts::new(AgentAccountsConfig {
+            data_dir: home.join("data"),
+            claude_config_dir: home.join("claude"),
+            claude_config_file: home.join("claude.json"),
+            codex_home: home.join("codex"),
+            cursor_sdk_auth_file: home.join("cursor.json"),
+        });
+        let (url, asked) = fake_claude_usage(reply).await;
+        accounts.set_usage_urls(&url, &url);
+        (accounts, asked)
+    }
+
+    /// Make the token's last good reading `age` old.
+    fn age_reading(accounts: &AgentAccounts, token: &str, age: Duration) {
+        let at = Instant::now().checked_sub(age).unwrap();
+        lock(&accounts.inner.claude_usage_gates).get_mut(token).unwrap().last_good.as_mut().unwrap().1 = at;
+    }
+
     #[tokio::test]
     async fn a_rate_limited_claude_token_backs_off_and_keeps_its_last_reading() {
-        const OK: &str = r#"{"five_hour":{"utilization":40.0,"resets_at":null},"seven_day":{"utilization":20.0,"resets_at":null}}"#;
-        const LIMITED: &str = r#"{"error":{"type":"rate_limit_error"}}"#;
         let home = tempfile::tempdir().unwrap();
-        let accounts = AgentAccounts::new(AgentAccountsConfig {
-            data_dir: home.path().join("data"),
-            claude_config_dir: home.path().join("claude"),
-            claude_config_file: home.path().join("claude.json"),
-            codex_home: home.path().join("codex"),
-            cursor_sdk_auth_file: home.path().join("cursor.json"),
-        });
-        let reply = Arc::new(Mutex::new((429, LIMITED)));
-        let (url, asked) = fake_claude_usage(reply.clone()).await;
-        accounts.set_usage_urls(&url, &url);
+        let reply = Arc::new(Mutex::new((429, USAGE_LIMITED, 0)));
+        let (accounts, asked) = gated_accounts(home.path(), reply.clone()).await;
         let asked = || asked.load(std::sync::atomic::Ordering::SeqCst);
 
         // No reading yet: the 429 says why, and the token is left alone.
@@ -3051,27 +3097,59 @@ mod tests {
         assert_eq!(asked(), 1, "a backed-off token is not asked again");
 
         // A fresh reading is reused instead of asking again.
-        *lock(&reply) = (200, OK);
+        *lock(&reply) = (200, USAGE_OK, 0);
         let first = accounts.claude_usage_request("warm").await.unwrap().unwrap();
         assert_eq!(first.windows.len(), 2);
-        *lock(&reply) = (429, LIMITED);
+        assert!(first.stale_for.is_none());
+        *lock(&reply) = (429, USAGE_LIMITED, 0);
         assert!(accounts.claude_usage_request("warm").await.unwrap().is_some());
         assert_eq!(asked(), 2);
 
-        // Once it is due again, a 429 serves the last good reading and backs off.
-        let older = Instant::now().checked_sub(CLAUDE_USAGE_MIN_GAP).unwrap();
-        lock(&accounts.inner.claude_usage_gates).get_mut("warm").unwrap().last_good.as_mut().unwrap().1 = older;
+        // Once it is due again, a 429 serves the last good reading, marked
+        // with its age, and backs off.
+        age_reading(&accounts, "warm", CLAUDE_USAGE_MIN_GAP);
         let kept = accounts.claude_usage_request("warm").await.unwrap().unwrap();
         assert_eq!(kept.windows[0].used_fraction, 0.4);
+        assert!(kept.stale_for.is_some_and(|age| age >= CLAUDE_USAGE_MIN_GAP));
         assert_eq!(asked(), 3);
-        assert!(accounts.claude_usage_request("warm").await.unwrap().is_some());
+        assert!(accounts.claude_usage_request("warm").await.unwrap().unwrap().stale_for.is_some());
         assert_eq!(asked(), 3, "the back-off holds the next read");
 
         // Past the stale limit the back-off reports the limit instead.
-        let stale = Instant::now().checked_sub(CLAUDE_STALE_LIMIT).unwrap();
-        lock(&accounts.inner.claude_usage_gates).get_mut("warm").unwrap().last_good.as_mut().unwrap().1 = stale;
+        age_reading(&accounts, "warm", CLAUDE_STALE_LIMIT);
         assert!(accounts.claude_usage_request("warm").await.unwrap_err().contains("rate limited"));
         assert_eq!(asked(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_huge_retry_after_is_capped_at_the_longest_back_off() {
+        let home = tempfile::tempdir().unwrap();
+        let reply = Arc::new(Mutex::new((429, USAGE_LIMITED, 86_400)));
+        let (accounts, _) = gated_accounts(home.path(), reply).await;
+        assert!(accounts.claude_usage_request("token").await.is_err());
+        let until = lock(&accounts.inner.claude_usage_gates)["token"].blocked_until.unwrap();
+        assert!(until <= Instant::now() + CLAUDE_BACKOFF_MAX, "a day-long Retry-After is capped");
+    }
+
+    #[tokio::test]
+    async fn a_rejected_token_is_reported_through_the_gate_and_forgets_its_reading() {
+        let home = tempfile::tempdir().unwrap();
+        let reply = Arc::new(Mutex::new((200, USAGE_OK, 0)));
+        let (accounts, asked) = gated_accounts(home.path(), reply.clone()).await;
+        assert!(accounts.claude_usage_request("token").await.unwrap().is_some());
+
+        // Due again and rejected: the rejection is returned, never the old reading.
+        age_reading(&accounts, "token", CLAUDE_USAGE_MIN_GAP);
+        *lock(&reply) = (401, "{}", 0);
+        assert_eq!(accounts.claude_usage_request("token").await.unwrap_err(), TOKEN_REJECTED);
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // A later 429 has no reading from before the rejection to serve.
+        *lock(&reply) = (429, USAGE_LIMITED, 0);
+        assert!(accounts.claude_usage_request("token").await.unwrap_err().contains("rate limited"));
+        *lock(&reply) = (403, "{}", 0);
+        lock(&accounts.inner.claude_usage_gates).get_mut("token").unwrap().blocked_until = None;
+        assert_eq!(accounts.claude_usage_request("token").await.unwrap_err(), TOKEN_REJECTED);
     }
 
     #[tokio::test]

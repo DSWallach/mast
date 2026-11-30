@@ -2130,6 +2130,10 @@ async fn context_heavy_standing_run_rotates_and_moves_assistant_designation() {
     let predecessor = core.workspace.chat(&before).unwrap().unwrap();
     assert!(predecessor.archived && predecessor.is_standing_role_predecessor());
     assert_eq!(core.sessions.agent_tokens().personal_assistant().get().unwrap().chat_id, after);
+    // No dialog recorded a pin intent, so the shell must move a local pin.
+    assert!(core.workspace.sidebar_preferences_snapshot().local_handoffs.iter().any(|handoff| {
+        handoff.source == before && handoff.successor == after && handoff.automatic
+    }));
     core.shutdown().await;
 }
 
