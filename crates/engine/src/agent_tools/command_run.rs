@@ -36,7 +36,8 @@ const MAX_RUNS_PER_CHAT: usize = 4;
 const LOG_SEGMENT_BYTES: u64 = 16 * 1024 * 1024;
 /// How long the exit wake waits for the last output to reach the log.
 const PUMP_DRAIN_GRACE: Duration = Duration::from_secs(2);
-/// A run's files are removed this long after its wake was delivered.
+/// A run's files are removed once nothing has touched them for this long,
+/// whether or not its wake was delivered.
 const RUN_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// How long an orphaned command gets to stop after SIGTERM before SIGKILL.
 #[cfg(unix)]
@@ -370,8 +371,30 @@ fn pump_log(mut source: impl Read, log: std::fs::File, paths: &RunPaths, segment
 /// Removes the files of runs that nothing has touched for `retention`. A run
 /// still owed a wake keeps being retried until then; after that the wake is
 /// given up on, so a delivery that can never succeed does not leave its files
-/// behind for good. A run this process is running is never removed.
+/// behind for good. A run this process is running is never removed, nor is
+/// one whose recorded pid is still its wrapper shell (an orphan the recovery
+/// that follows is about to stop), nor one with a file whose time cannot be
+/// read, which may be fresh.
 fn prune_runs(dir: &Path, now: SystemTime, retention: Duration) {
+    prune_runs_with(dir, now, retention, |file| std::fs::symlink_metadata(file).ok()?.modified().ok());
+}
+
+/// A run's pid file names its wrapper shell, still running.
+#[cfg(unix)]
+fn has_live_wrapper(paths: &RunPaths, run_id: &str) -> bool {
+    std::fs::read_to_string(&paths.pid)
+        .ok()
+        .and_then(|text| text.trim().parse::<i32>().ok())
+        .is_some_and(|pid| pid > 1 && is_run_wrapper(pid, run_id))
+}
+
+#[cfg(not(unix))]
+fn has_live_wrapper(_paths: &RunPaths, _run_id: &str) -> bool {
+    false
+}
+
+/// [`prune_runs`] with the way a file's modification time is read supplied.
+fn prune_runs_with(dir: &Path, now: SystemTime, retention: Duration, modified: impl Fn(&Path) -> Option<SystemTime>) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     let mut runs: HashMap<String, Vec<PathBuf>> = HashMap::new();
     for entry in entries.flatten() {
@@ -384,11 +407,13 @@ fn prune_runs(dir: &Path, now: SystemTime, retention: Duration) {
         if lock(live_runs()).contains_key(&run_id) {
             continue;
         }
-        let newest = files
-            .iter()
-            .filter_map(|file| std::fs::symlink_metadata(file).ok()?.modified().ok())
-            .max();
-        if newest.is_some_and(|newest| now.duration_since(newest).is_ok_and(|age| age >= retention)) {
+        // A time that cannot be read may belong to the freshest file, so the
+        // run stays until every file can be read.
+        let Some(times) = files.iter().map(|file| modified(file)).collect::<Option<Vec<_>>>() else { continue };
+        let newest = times.into_iter().max();
+        if newest.is_some_and(|newest| now.duration_since(newest).is_ok_and(|age| age >= retention))
+            && !has_live_wrapper(&RunPaths::new(dir, &run_id), &run_id)
+        {
             for file in files {
                 let _ = std::fs::remove_file(file);
             }
@@ -1253,6 +1278,71 @@ mod tests {
         assert!(!stray.log.exists(), "files with no run record go too");
         assert!(!unwoken.meta.exists() && !unwoken.log.exists() && !unwoken.exit.exists(), "an undeliverable wake is given up on after the retention");
         assert!(live.meta.exists() && live.log.exists(), "a running run is kept");
+    }
+
+    fn prune_at(dir: &Path, now: SystemTime, times: &[(&str, SystemTime)]) {
+        prune_runs_with(dir, now, RUN_RETENTION, |file| {
+            let name = file.file_name()?.to_str()?;
+            times.iter().find(|(extension, _)| name.ends_with(extension)).map(|(_, time)| *time)
+        });
+    }
+
+    #[test]
+    fn a_run_goes_exactly_at_the_retention_and_not_a_second_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = run_files(dir.path(), "edge", &["log", "meta", "exit"]);
+        let touched = SystemTime::now();
+        let all = [(".log", touched), (".meta", touched), (".exit", touched)];
+        prune_at(dir.path(), touched + RUN_RETENTION - Duration::from_secs(1), &all);
+        assert!(run.log.exists() && run.meta.exists() && run.exit.exists());
+        prune_at(dir.path(), touched + RUN_RETENTION, &all);
+        assert!(!run.log.exists() && !run.meta.exists() && !run.exit.exists());
+    }
+
+    #[test]
+    fn one_fresh_file_keeps_the_whole_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = run_files(dir.path(), "mixed", &["log", "meta", "exit"]);
+        let old = SystemTime::now();
+        let now = old + RUN_RETENTION + Duration::from_secs(60);
+        prune_at(dir.path(), now, &[(".log", old), (".meta", old), (".exit", now - Duration::from_secs(5))]);
+        assert!(run.log.exists() && run.meta.exists() && run.exit.exists(), "the newest file sets the age");
+    }
+
+    #[test]
+    fn a_file_whose_time_cannot_be_read_keeps_the_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = run_files(dir.path(), "unreadable", &["log", "meta", "exit"]);
+        let old = SystemTime::now();
+        let now = old + RUN_RETENTION + Duration::from_secs(60);
+        // The exit file is the one that may be fresh, and its time is unreadable.
+        prune_runs_with(dir.path(), now, RUN_RETENTION, |file| {
+            (!file.to_str().unwrap().ends_with(".exit")).then_some(old)
+        });
+        assert!(run.log.exists() && run.meta.exists() && run.exit.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_old_run_whose_pid_is_still_its_wrapper_is_kept_until_the_wrapper_is_gone() {
+        use std::os::unix::process::CommandExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mut wrapper = std::process::Command::new("sh")
+            .args(["-c", "sleep 30; exit 0", &wrapper_name("orphan")])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let run = run_files(dir.path(), "orphan", &["log", "meta"]);
+        std::fs::write(&run.pid, wrapper.id().to_string()).unwrap();
+        let old = SystemTime::now();
+        let later = old + RUN_RETENTION + Duration::from_secs(60);
+        let times = [(".log", old), (".meta", old), (".pid", old)];
+        prune_at(dir.path(), later, &times);
+        assert!(run.log.exists() && run.meta.exists() && run.pid.exists(), "an orphan still running is kept");
+        wrapper.kill().unwrap();
+        wrapper.wait().unwrap();
+        prune_at(dir.path(), later, &times);
+        assert!(!run.log.exists() && !run.meta.exists() && !run.pid.exists(), "a dead wrapper's run goes");
     }
 
     #[test]
