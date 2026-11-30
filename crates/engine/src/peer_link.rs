@@ -955,6 +955,7 @@ impl RemoteReportSink for PeerRegistry {
                 parent_chat_id: parent,
                 delivery: "queuedForRemoteParent".into(),
                 held_reason: None,
+                next_delivery_at_ms: None,
                 truncated,
             })),
             Ok(None) => None,

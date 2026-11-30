@@ -438,6 +438,22 @@ fn summarize_chat(chat: &Chat, spaces: &[Space], sessions: &[Session]) -> Value 
     })
 }
 
+/// `heldUpdates` for a chat summary: `{count, reports, reason, oldestAgeSecs,
+/// nextDeliveryAtMs}`, or `None` when nothing is held.
+fn held_updates_summary(status: &mast_proto::WakeStatus, now_ms: i64) -> Option<Value> {
+    let oldest = status.held.iter().map(|event| event.at_ms).min()?;
+    let reports = status.held.iter()
+        .filter(|event| event.kind == mast_proto::WakeEventKind::WorkerReport)
+        .count();
+    Some(json!({
+        "count": status.held.len(),
+        "reports": reports,
+        "reason": status.hold_reason,
+        "oldestAgeSecs": (now_ms - oldest).max(0) / 1000,
+        "nextDeliveryAtMs": status.next_delivery_at_ms,
+    }))
+}
+
 /// Add `archivable` and `reason` to a chat summary when the engine rated it.
 fn with_archivable(
     mut summary: Value,
@@ -620,6 +636,18 @@ impl Tools {
             );
         }
         summary
+    }
+
+    /// Worker updates this engine holds for `chat_id` (it is their parent):
+    /// how many, why, and how old, so an orchestrator can see reports that
+    /// have not reached it yet. `None` when nothing is held or on a peer.
+    async fn held_updates(&self, chat_id: &str) -> Option<Value> {
+        if self.zeron.is_peer() {
+            return None;
+        }
+        let reply = self.zeron.call(methods::GET_WAKE_STATUS, json!({ "chatId": chat_id })).await.ok()?;
+        let status: mast_proto::WakeStatus = serde_json::from_value(reply).ok()?;
+        held_updates_summary(&status, chrono::Utc::now().timestamp_millis())
     }
 
     async fn whoami(&self, origin: Option<&AgentOrigin>) -> anyhow::Result<Value> {
@@ -829,6 +857,9 @@ impl Tools {
         let mut summary =
             with_archivable(summarize_chat(&chat, &spaces, &sessions), &info, &chat.id);
         summary = self.with_remote_parent(summary, &chat).await;
+        if let Some(held) = self.held_updates(&chat.id).await {
+            summary["heldUpdates"] = held;
+        }
         summary["messageCount"] = json!(rendered.len());
         let transcript_input = last_pending_input(&rendered).unwrap_or(Value::Null);
         if self.zeron.is_peer() {

@@ -258,6 +258,11 @@ pub struct ReportToParentResult {
     pub delivery: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held_reason: Option<WakeHoldReason>,
+    /// When a time-based hold ends (epoch ms): the report goes out then if
+    /// the parent is idle. Absent while the parent is busy or has queued
+    /// messages (it goes out after that turn or queue).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_delivery_at_ms: Option<i64>,
     pub truncated: bool,
 }
 

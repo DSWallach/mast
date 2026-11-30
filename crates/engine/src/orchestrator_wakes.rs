@@ -33,7 +33,8 @@ use mast_proto::{
 };
 
 pub use self::core::{
-    Batch, Ctx, DEDUPE_TTL_MS, Decision, USER_QUIET_MS, WAKE_WINDOW_MS, WakeCore, WakeEvent,
+    Batch, Ctx, DEDUPE_TTL_MS, DRAFT_STALE_MS, Decision, USER_HOLD_MAX_MS, USER_QUIET_MS,
+    WAKE_WINDOW_MS, WakeCore, WakeEvent,
     resolved_key,
 };
 use crate::doc_host::{ChatDocHandle, DocHost, queue_text_hash};
@@ -2978,6 +2979,7 @@ impl OrchestratorWakes {
                         parent_chat_id: intent.parent_chat_id.clone(),
                         delivery: "delivered".into(),
                         held_reason: None,
+                        next_delivery_at_ms: None,
                         truncated: false,
                     });
                 }
@@ -3050,6 +3052,7 @@ impl OrchestratorWakes {
                     parent_chat_id: parent_id,
                     delivery: "parentReportsOff".into(),
                     held_reason: None,
+                    next_delivery_at_ms: None,
                     truncated,
                 });
             }
@@ -3105,6 +3108,7 @@ impl OrchestratorWakes {
                 parent_chat_id: parent_id,
                 delivery: "parentReportsOff".into(),
                 held_reason: None,
+                next_delivery_at_ms: None,
                 truncated,
             });
         }
@@ -3112,6 +3116,7 @@ impl OrchestratorWakes {
             parent_chat_id: parent_id,
             delivery: "queuedForParent".into(),
             held_reason: status.hold_reason,
+            next_delivery_at_ms: status.next_delivery_at_ms,
             truncated,
         })
     }
