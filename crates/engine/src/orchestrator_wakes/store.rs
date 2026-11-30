@@ -24,6 +24,10 @@ pub(super) struct WakeStore {
     /// previously established history was read successfully.
     #[serde(default)]
     pub final_handback_history_ready: bool,
+    /// Advisory sources (`peer:<name>`) whose notices were withdrawn, with the
+    /// time: a notice from before it must not come back after a restart.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub withdrawn_advisories: HashMap<String, i64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

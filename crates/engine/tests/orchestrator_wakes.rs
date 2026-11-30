@@ -2573,3 +2573,50 @@ async fn an_autonomous_worker_auto_continues_by_default_and_a_plain_child_does_n
     let _ = rig.finish.send(());
     rig.core.shutdown().await;
 }
+
+fn stored_events(rig: &Rig) -> serde_json::Value {
+    let path = rig.store.with_file_name("orchestrator-wake-events.json");
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn advisory_expiry_is_saved_and_survives_a_restart() {
+    let rig = Rig::new().await;
+    let parents = vec![ORCH.to_string()];
+    assert_eq!(rig.wakes.note_peer_unreachable("fedora", "o1", &parents, "refused").await, 1);
+    assert!(stored_events(&rig)["orchestrators"][ORCH].as_array().is_some_and(|e| e.len() == 1));
+    // Past its lifetime; an evaluation drops it from the held set and the store.
+    rig.advance(31 * 60_000);
+    rig.wakes.evaluate(ORCH, false).await;
+    assert!(rig.wakes.status(ORCH).held.is_empty());
+    assert!(stored_events(&rig)["orchestrators"].get(ORCH).is_none_or(|e| e.as_array().unwrap().is_empty()), "the expired notice left the saved record");
+    let tick = rig.clock.clone();
+    let restarted = OrchestratorWakes::new(rig.core.sessions.clone(), rig.core.doc_host.clone(),
+        rig.core.workspace.clone(), Some(rig.store.clone()), Arc::new(move || tick.load(Ordering::SeqCst)));
+    assert!(restarted.status(ORCH).held.is_empty());
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unexpired_advisory_survives_a_restart_and_expires_after_it() {
+    let rig = Rig::new().await;
+    let parents = vec![ORCH.to_string()];
+    rig.wakes.note_peer_unreachable("fedora", "o1", &parents, "refused").await;
+    rig.advance(10 * 60_000);
+    let tick = rig.clock.clone();
+    let restarted = OrchestratorWakes::new(rig.core.sessions.clone(), rig.core.doc_host.clone(),
+        rig.core.workspace.clone(), Some(rig.store.clone()), Arc::new(move || tick.load(Ordering::SeqCst)));
+    assert_eq!(restarted.status(ORCH).held.len(), 1);
+    rig.advance(21 * 60_000);
+    restarted.evaluate(ORCH, false).await;
+    assert!(restarted.status(ORCH).held.is_empty());
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_withdrawal_is_saved_even_when_no_notice_was_held() {
+    let rig = Rig::new().await;
+    assert!(!rig.wakes.note_peer_reachable("fedora").await);
+    assert!(stored_events(&rig)["withdrawn_advisories"]["peer:fedora"].is_i64());
+    rig.core.shutdown().await;
+}
