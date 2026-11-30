@@ -718,6 +718,9 @@ impl TurnGate {
         if self.store.quota_attempt_state(attempt.attempt_id)? == Some(mast_sync::QuotaAttemptState::Claimed) {
             return Err(EngineError::QuotaAlreadyClaimed);
         }
+        if provider_untracked(harness_id) {
+            return self.record_untracked(&attempt, harness_id);
+        }
         let Some(provider) = provider_of(harness_id) else {
             return self.hold_unavailable(&attempt, harness_id, None);
         };
@@ -788,6 +791,9 @@ impl TurnGate {
         if harness_id == HarnessId::Mock {
             return Ok(None);
         }
+        if provider_untracked(harness_id) {
+            return Ok(None);
+        }
         let provider = provider_of(harness_id)
             .ok_or_else(|| format!("the route {harness_id:?} has no verified quota authority"))?;
         let broker = self.service.broker(&self.accounts, usage, &self.store_root)?;
@@ -816,6 +822,38 @@ impl TurnGate {
                 Err("the account could not be verified".into())
             }
             (None, _) => Err(format!("{:?}", checked.verdict)),
+        }
+    }
+
+    /// A harness with no quota provider starts without a cap check. The claim
+    /// and its receipt are still written, so a replay is free and the turn is
+    /// on record as untracked rather than silently unchecked.
+    fn record_untracked(
+        &self,
+        attempt: &SubmissionAttempt<'_>,
+        harness: HarnessId,
+    ) -> Result<Option<TurnPermit>, EngineError> {
+        let receipt = serde_json::json!({
+            "provider": null,
+            "harness": harness,
+            "verdict": "provider_untracked",
+        });
+        let operation = self
+            .store
+            .quota_operation(attempt.chat_id, attempt.operation_id)?;
+        let claimed = self.store.claim_quota_attempt(
+            &mast_sync::QuotaAttemptRecord {
+                attempt_id: attempt.attempt_id,
+                operation_id: operation.as_deref().unwrap_or(attempt.operation_id),
+                chat_id: attempt.chat_id,
+                receipt: &receipt.to_string(),
+            },
+            attempt.command_id,
+        )?;
+        if claimed {
+            Ok(None)
+        } else {
+            Err(EngineError::QuotaAlreadyClaimed)
         }
     }
 
@@ -952,6 +990,16 @@ const LAUNCH_COST: f32 = 0.02;
 
 fn provider_of(id: HarnessId) -> Option<Provider> {
     Provider::ALL.into_iter().find(|p| harness(*p) == id)
+}
+
+/// A harness with no quota provider in the static mapping, so there is no
+/// cap to enforce. Decided from the mapping alone, never from a read: a
+/// Claude or Codex route that cannot be mapped or read still holds.
+pub(crate) fn provider_untracked(harness_id: HarnessId) -> bool {
+    !matches!(
+        harness_id,
+        HarnessId::Mock | HarnessId::ClaudeCode | HarnessId::Codex
+    ) && provider_of(harness_id).is_none()
 }
 
 #[cfg(test)]

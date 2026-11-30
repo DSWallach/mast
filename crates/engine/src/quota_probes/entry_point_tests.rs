@@ -1532,3 +1532,92 @@ async fn a_changed_pin_holds_and_names_the_login() {
     assert_eq!(fixture.broker.reservations_issued(), 0);
     fixture.core.shutdown().await;
 }
+
+fn plain_attempt(id: &str) -> SubmissionAttempt<'_> {
+    SubmissionAttempt {
+        attempt_id: id,
+        operation_id: id,
+        chat_id: "untracked-chat",
+        command_id: None,
+    }
+}
+
+#[tokio::test]
+async fn a_harness_with_no_quota_provider_starts_once_with_an_untracked_receipt() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    let gate = fixture.gate();
+    // Every provider read fails, which must not matter for these harnesses.
+    for (index, harness_id) in [
+        HarnessId::Cursor,
+        HarnessId::Grok,
+        HarnessId::Pi,
+        HarnessId::Opencode,
+        HarnessId::Devin,
+        HarnessId::Hermes,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(provider_untracked(harness_id));
+        let attempt = format!("untracked-{index}");
+        let permit = gate
+            .claim(plain_attempt(&attempt), harness_id, None, None, None)
+            .await
+            .expect("a harness with no quota provider is not held");
+        assert!(permit.is_none());
+        let receipt = fixture.receipt(&attempt);
+        assert_eq!(receipt["verdict"], "provider_untracked");
+        assert!(receipt["provider"].is_null());
+        assert!(receipt.get("source").is_none() && receipt.get("login").is_none());
+        // The claim is durable: a replay is not a second start.
+        let replay = gate
+            .claim(plain_attempt(&attempt), harness_id, None, None, None)
+            .await;
+        assert!(matches!(replay, Err(EngineError::QuotaAlreadyClaimed)));
+    }
+    assert_eq!(fixture.broker.reservations_issued(), 0);
+    let store = fixture.core.doc_host.quota_store();
+    assert!(!store.has_held_quota_attempts().unwrap());
+    fixture.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn only_a_static_lack_of_a_provider_is_exempt() {
+    // Antigravity has a quota provider, and Claude and Codex always do.
+    for harness_id in [
+        HarnessId::Antigravity,
+        HarnessId::ClaudeCode,
+        HarnessId::Codex,
+        HarnessId::Mock,
+    ] {
+        assert!(!provider_untracked(harness_id), "{harness_id:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_claude_or_codex_probe_error_still_holds_and_a_title_is_deferred() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    let gate = fixture.gate();
+    for (index, (harness_id, provider)) in [
+        (HarnessId::ClaudeCode, Provider::ClaudeCode),
+        (HarnessId::Codex, Provider::Codex),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        lock(&fixture.readings)[provider as usize] =
+            Err(ProbeError::Unavailable("fixture: probe failed".into()));
+        let attempt = format!("probe-error-{index}");
+        let held = gate
+            .claim(plain_attempt(&attempt), harness_id, None, None, None)
+            .await;
+        assert!(
+            matches!(held, Err(EngineError::QuotaHeld(_))),
+            "{harness_id:?}"
+        );
+        assert_ne!(fixture.receipt(&attempt)["verdict"], "provider_untracked");
+        assert!(gate.admit_optional(harness_id, None, None).await.is_err());
+    }
+    assert_eq!(fixture.broker.reservations_issued(), 0);
+    fixture.core.shutdown().await;
+}

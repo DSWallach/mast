@@ -1594,6 +1594,16 @@ impl SessionsEngine {
                 } else {
                     None
                 };
+                if quota.is_some()
+                    && !mid_turn
+                    && crate::quota_probes::provider_untracked(harness_id)
+                {
+                    self.inner.note_provider_untracked(
+                        chat_id,
+                        command_id.as_deref().unwrap_or(&user_id),
+                        harness_id,
+                    );
+                }
                 self.note_turn_start(chat_id, &request.cwd);
                 let routed = self.accept_routed_steer(
                     chat_id, Some(&run_id), &request.prompt, &delivered_prompt, &user_id,
@@ -2925,6 +2935,22 @@ impl SessionsEngine {
 }
 
 impl Inner {
+    /// The visible label for a turn that started without a quota check
+    /// because its harness has no quota provider.
+    fn note_provider_untracked(&self, chat_id: &str, attempt_id: &str, harness_id: HarnessId) {
+        let Some(handle) = self.doc_host().and_then(|host| host.open(chat_id).ok()) else {
+            return;
+        };
+        let text = format!(
+            "Quota is not tracked for {harness_id:?}; this turn started without a quota check."
+        );
+        if let Err(error) =
+            handle.write_system_notice(&format!("provider-untracked:{attempt_id}"), &text, now_ms())
+        {
+            tracing::warn!(chat = %chat_id, %error, "could not record the untracked quota notice");
+        }
+    }
+
     /// Journal + broadcast one event (the two unconditional legs of the pipeline).
     /// Sanitize before ANY journal/publish path, including nested subagent events.
     async fn prepare_generated_image(
@@ -4580,7 +4606,12 @@ async fn drive_run(
                 inner.token_usage.get().cloned(),
             ).await;
             match admitted {
-                Ok(admitted) => permit = admitted,
+                Ok(admitted) => {
+                    permit = admitted;
+                    if crate::quota_probes::provider_untracked(harness_id) {
+                        inner.note_provider_untracked(&chat_id, attempt_id, harness_id);
+                    }
+                }
                 Err(error) => {
                     inner.retire_run(&chat_id, &run_id, None);
                     let _ = start.result.send(Err(error));
