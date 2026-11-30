@@ -206,7 +206,7 @@ where
 /// Park a chat Idle after one completed turn, with the chat row present.
 async fn parked_rig(prompt: &str) -> Rig {
     let rig = assemble(prompt);
-    rig.core.workspace.create_chat(CHAT, None, None, None, None).expect("chat row");
+    rig.core.workspace.create_chat(CHAT, None, Some(rig.core.device_id.as_str()), None, None).expect("chat row");
     rig.core
         .sessions
         .dispatch(CHAT, HarnessId::Mock, run_request(prompt), None)
@@ -291,7 +291,7 @@ async fn explicit_interrupt_of_a_parked_session_ends_the_child() {
 #[tokio::test]
 async fn archive_during_a_running_turn_ends_it_and_blocks_later_wakes() {
     let rig = assemble("archive running");
-    rig.core.workspace.create_chat(CHAT, None, None, None, None).unwrap();
+    rig.core.workspace.create_chat(CHAT, None, Some(rig.core.device_id.as_str()), None, None).unwrap();
     rig.core
         .sessions
         .dispatch(CHAT, HarnessId::Mock, run_request("archive running"), None)
