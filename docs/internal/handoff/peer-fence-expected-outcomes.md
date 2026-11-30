@@ -117,7 +117,9 @@ of a `revoking` or `revoked` pairing is refused there, and a call that wrote
 `running` did so while the pairing was `active`. So revocation's drain (which waits
 for the pairing's `running` keys) sees every call that was ever admitted, and no
 call can be admitted after the revocation began. A connection opened before the
-revocation gets no exemption: its next keyed call finds the pairing `revoking`.
+revocation gets no exemption: its next keyed call finds the pairing `revoking`. **The `revoked` state is
+permanent:** the 7-day prune never removes it, and re-pairing creates a new pairing
+scope with fresh keys, so a revoked pairing can never admit a call again.
 
 **Startup settlement comes before the listener accepts a connection.** When B
 starts, it opens the ledger, marks every `running` key `settled` (and finishes any
@@ -393,8 +395,9 @@ gated hooks, not sleeps.
    nothing is released. (d) B is unreachable: the successor stays held, a notice
    after five asks, a Required Action after ten; "Ask again now" asks once more and
    releases nothing, and the record clears only when B answers. (e) The pairing is
-   revoked on B: the ask gets a 401, which clears every record of that peer as
-   `refused`. (f) B is an older build without keyed-call support: see "Mixed
+   revoked on B: asks get `pairing-revoking` (read as `pending`) while the running
+   keys drain, then `pairing-revoked`, which clears every record of that peer as
+   `refused`. A bare 401 keeps the records held. (f) B is an older build without keyed-call support: see "Mixed
    versions".
    Tests: `a_link_cut_after_the_send_gets_pending_while_the_peer_still_runs_it_and_no_tombstone`,
    `a_peer_restart_while_a_call_was_running_answers_settled_and_nothing_lands_later`,
