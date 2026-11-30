@@ -339,8 +339,9 @@ struct UsageSnapshot {
     /// flattened through [`UsageSnapshot::flat_windows`].
     windows: Vec<ScopedUsageWindow>,
     plan_label: Option<String>,
-    /// How old a reading served from the Claude gate while rate-limited is;
-    /// `None` for a live one.
+    /// How old a reading is when served from the Claude gate while
+    /// rate-limited, or as the last reading on a non-forced list; `None` for
+    /// a live one.
     stale_for: Option<Duration>,
 }
 
@@ -1734,8 +1735,16 @@ impl AgentAccounts {
             HarnessId::Antigravity => self.antigravity_usage().await,
             _ => None,
         };
-        if let Some(fresh) = usage.as_ref().filter(|usage| usage.stale_for.is_none()) {
-            self.save_reading(&key, fresh);
+        // Antigravity reads the CLI's own sign-in, which is only the active slot's.
+        if let Some(fresh) = usage.as_ref().filter(|usage| usage.stale_for.is_none())
+            && (harness != HarnessId::Antigravity || is_active)
+        {
+            // A Claude read within the gate's reuse window is its earlier one.
+            let age = (harness == HarnessId::ClaudeCode)
+                .then(|| self.gate_reading(slot))
+                .flatten()
+                .map_or(Duration::ZERO, |(_, age)| age);
+            self.save_reading(&key, fresh, age);
         }
         lock(&self.inner.usage_cache).insert(key, (usage.clone(), Instant::now()));
         usage
@@ -1745,17 +1754,29 @@ impl AgentAccounts {
         self.inner.config.root_dir().join("last-usage.json")
     }
 
-    /// Remember a fresh forced reading, on disk too. A failed save only costs
-    /// the reading after a restart.
-    fn save_reading(&self, key: &str, usage: &UsageSnapshot) {
+    /// Remember a fresh forced reading taken `age` ago, on disk too.
+    fn save_reading(&self, key: &str, usage: &UsageSnapshot, age: Duration) {
         let mut readings = lock(&self.inner.last_readings);
         readings.insert(key.to_string(), SavedReading {
             windows: usage.windows.clone(),
             plan_label: usage.plan_label.clone(),
-            read_at_ms: Utc::now().timestamp_millis(),
+            read_at_ms: Utc::now().timestamp_millis() - age.as_millis() as i64,
         });
         readings.retain(|_, reading| reading_age(reading.read_at_ms) < LAST_READING_LIMIT);
-        let error = match serde_json::to_vec(&*readings) {
+        self.persist_readings(&readings);
+    }
+
+    /// Drop a reading the sign-in can no longer vouch for.
+    fn forget_reading(&self, key: &str) {
+        let mut readings = lock(&self.inner.last_readings);
+        if readings.remove(key).is_some() {
+            self.persist_readings(&readings);
+        }
+    }
+
+    /// A failed write only costs the readings after a restart.
+    fn persist_readings(&self, readings: &HashMap<String, SavedReading>) {
+        let error = match serde_json::to_vec(readings) {
             Err(error) => Some(error.to_string()),
             Ok(json) => match std::fs::create_dir_all(self.inner.config.root_dir()) {
                 Err(error) => Some(error.to_string()),
@@ -1775,20 +1796,21 @@ impl AgentAccounts {
             UsageSnapshot { windows: reading.windows.clone(), plan_label: reading.plan_label.clone(), stale_for: None },
             reading_age(reading.read_at_ms),
         ));
-        let gated = (harness == HarnessId::ClaudeCode)
-            .then(|| slot.credentials.get("claudeAiOauth").and_then(|oauth| str_field(oauth, "accessToken")))
-            .flatten()
-            .and_then(|token| {
-                let gates = lock(&self.inner.claude_usage_gates);
-                let (usage, at) = gates.get(&token)?.last_good.as_ref()?;
-                Some((usage.clone(), at.elapsed()))
-            });
+        let gated = (harness == HarnessId::ClaudeCode).then(|| self.gate_reading(slot)).flatten();
         let (mut usage, age) = [saved, gated].into_iter().flatten()
             .filter(|(_, age)| *age < LAST_READING_LIMIT)
             .min_by_key(|(_, age)| *age)?;
         // A window that has reset since is unknown, not its old value.
         usage.windows.retain(|window| window.resets_at.is_none_or(|at| at > Utc::now()));
         Some(UsageSnapshot { stale_for: Some(age), ..usage })
+    }
+
+    /// The Claude gate's last good reading for this slot's token, and its age.
+    fn gate_reading(&self, slot: &Slot) -> Option<(UsageSnapshot, Duration)> {
+        let token = slot.credentials.get("claudeAiOauth").and_then(|oauth| str_field(oauth, "accessToken"))?;
+        let gates = lock(&self.inner.claude_usage_gates);
+        let (usage, at) = gates.get(&token)?.last_good.as_ref()?;
+        Some((usage.clone(), at.elapsed()))
     }
 
     /// One usage probe of the live sign-in, for the quota broker. Read-only:
@@ -1927,7 +1949,11 @@ impl AgentAccounts {
         let oauth = slot.credentials.get("claudeAiOauth")?;
         let access_token = str_field(oauth, "accessToken")?;
         let note_key = format!("{}:{}", harness_slug(HarnessId::ClaudeCode), slot.account_key);
-        match self.claude_usage_request(&access_token).await {
+        let result = self.claude_usage_request(&access_token).await;
+        if result.as_ref().is_err_and(|reason| reason == TOKEN_REJECTED) {
+            self.forget_reading(&note_key);
+        }
+        match result {
             Ok(usage) => {
                 match usage.as_ref().and_then(|usage| usage.stale_for) {
                     Some(age) => lock(&self.inner.usage_notes).insert(note_key, stale_note(age)),
@@ -3227,7 +3253,7 @@ mod tests {
 
         // A restarted engine still has it, without asking the service.
         assert_eq!(asked(), 1);
-        let (restarted, restarted_asked) = gated_accounts(home.path(), reply).await;
+        let (restarted, restarted_asked) = gated_accounts(home.path(), reply.clone()).await;
         assert_eq!(cached(&restarted).await.unwrap().windows.len(), 2);
         assert_eq!(restarted_asked.load(std::sync::atomic::Ordering::SeqCst), 0);
 
@@ -3243,6 +3269,17 @@ mod tests {
         // list reads too.
         restarted.claude_usage_request("token").await.unwrap().unwrap();
         assert_eq!(cached(&restarted).await.unwrap().windows.len(), 2);
+
+        // A rejected token forgets its saved reading, on disk too.
+        restarted.usage_for(HarnessId::ClaudeCode, &slot, true, true).await.unwrap();
+        lock(&restarted.inner.usage_cache).clear();
+        age_reading(&restarted, "token", CLAUDE_USAGE_MIN_GAP);
+        *lock(&reply) = (401, "{}", 0);
+        assert!(restarted.usage_for(HarnessId::ClaudeCode, &slot, true, true).await.is_none());
+        lock(&restarted.inner.usage_cache).clear();
+        assert!(cached(&restarted).await.is_none());
+        let (again, _) = gated_accounts(home.path(), reply).await;
+        assert!(cached(&again).await.is_none());
     }
 
     #[tokio::test]
