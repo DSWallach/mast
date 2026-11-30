@@ -1,6 +1,6 @@
 # IS-T3 acceptance page: directives UI (Needs You card, diff view, item section, hand-off dialog, timers)
 
-Status: **DRAFT rev 4, awaiting the independent reviewer.** Rev 4 widens the S1 engine selection (section 16 item 2) and states the toggle's replay mechanism (D4). Rev 2 answered the coordinator's calls on Q1 to Q6 (section 17) and laid S3 to S6 out from the mockup (section 4a). Rev 3 answers reviewer 659c317b's `Matrix gate: CHANGES @ 0ad962082`: C1 to C9 and N1 to N10 (section 19 maps each to where it landed). No production code exists yet and none is written until section 18 reads AGREED.
+Status: **AGREED** @ `a1c60cadc` (section 18). Rev 4 widens the S1 engine selection (section 16 item 2) and states the toggle's replay mechanism (D4). Rev 2 answered the coordinator's calls on Q1 to Q6 (section 17) and laid S3 to S6 out from the mockup (section 4a). Rev 3 answers reviewer 659c317b's `Matrix gate: CHANGES @ 0ad962082`: C1 to C9 and N1 to N10 (section 19 maps each to where it landed). No production code exists yet and none is written until section 18 reads AGREED.
 
 Item: Mast work item `39054c07` (Rev 7 section 9.8, the IS-T3 row and the notes under it). Coordinator: `58db2c4a`. Design inputs, all read in full: `instruction-supersession-design-20261129.md` (sections 3, 4.3, 5, 7.6, 8 IS-T3, 9, 11), `MACBOOK-ADDENDUM-20261129-instruction-supersession.md`, `docs/internal/directives.md`, `docs/internal/is-t4-acceptance-matrix.md` (D7, D9, D10, D11 with R3 and R13, A5, A6, A9, P3, P4, P6), and `docs/internal/w5-t12b-acceptance.md` for the item-page conventions. The mockup (`mast-artifact:5dbdb035…`, fragment `5dbdb035-handoff-directives-mockup.fragment.html`) and the laptop copy of the design (`4b7cfc4e…`) were supplied by the coordinator in `~/Work/claude/scratch/`; the design copy differs from the one beside the plan only by a two-line decision header. They were not in the Mac's artifact store (friction filed). Section 4a lists what the mockup shows, what this page takes from it, and the few places the data model forces a deviation. Words that say "must" are acceptance criteria.
 
@@ -328,7 +328,7 @@ Run with `scripts/ui-flow.sh crates/ui-driver/scenarios/handoff-directives.yaml`
 
 ## 16. Cargo plan (not run here; Fedora owned slots, `scripts/remote-cargo.sh start --admit`, one job per GO, fresh invocation, selection listed with `-- --list` and checked non-zero first)
 
-1. `cargo nextest run -p mast-proto -p mast-doc -E 'test(/directive|auto_accept|work_outline_mutation|delayed_retry/)'` (S1 proto and registry).
+1. `cargo nextest run -p mast-proto -p mast-doc -E 'test(/directive|auto_accept|work_outline_mutation|delayed_retry|operations_list|assistant_cannot/)'` (S1 proto and registry).
 2. `cargo nextest run -p mast-engine -E 'test(/directives::|assistant_management/)'` (S1: the card reconciler, `directives::list_returns_approved_base`, and the `rpc::assistant_management` refusal test for the new op).
 3. `cargo test -p mast-ui --lib work_outline -- --test-threads=1` and `cargo test -p mast-ui --lib shell:: -- --test-threads=1` (S2 to S7; includes `hand_off`, `required_actions`, `details_sections`, `section_state`).
 4. `scripts/ui-preview.sh --light-only --screens needs-you-directives,directive-diff,details-directives,hand-off-directives --styles default --layouts minimal` (one image each).
@@ -348,7 +348,7 @@ Run with `scripts/ui-flow.sh crates/ui-driver/scenarios/handoff-directives.yaml`
 
 ## 18. Sign-off
 
-Reviewer: _(pending)_. Status: **DRAFT rev 4**. Implementation starts only when this line reads AGREED with the agreed SHA, and a change to the page goes back to the reviewer.
+Reviewer: 659c317b. Status: **AGREED** @ `a1c60cadc` (rev 4, `Matrix gate: AGREED @ a1c60cadc`, relayed by the coordinator). Implementation follows this page, and a change to it goes back to the reviewer.
 
 ## 19. Review record
 
