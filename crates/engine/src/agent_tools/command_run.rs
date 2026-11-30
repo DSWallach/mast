@@ -367,10 +367,10 @@ fn pump_log(mut source: impl Read, log: std::fs::File, paths: &RunPaths, segment
     }
 }
 
-/// Removes the files of finished runs: those whose wake was delivered (or
-/// that have no record at all) and that nothing has touched for `retention`.
-/// A run this process is running, or one still waiting for a wake retry, is
-/// never removed.
+/// Removes the files of runs that nothing has touched for `retention`. A run
+/// still owed a wake keeps being retried until then; after that the wake is
+/// given up on, so a delivery that can never succeed does not leave its files
+/// behind for good. A run this process is running is never removed.
 fn prune_runs(dir: &Path, now: SystemTime, retention: Duration) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     let mut runs: HashMap<String, Vec<PathBuf>> = HashMap::new();
@@ -381,10 +381,7 @@ fn prune_runs(dir: &Path, now: SystemTime, retention: Duration) {
         }
     }
     for (run_id, files) in runs {
-        let paths = RunPaths::new(dir, &run_id);
-        if lock(live_runs()).contains_key(&run_id)
-            || (paths.meta.exists() && !paths.woken.exists() && paths.meta().is_none_or(|meta| meta.launch_failure(&paths, false).is_none()))
-        {
+        if lock(live_runs()).contains_key(&run_id) {
             continue;
         }
         let newest = files
@@ -1239,7 +1236,7 @@ mod tests {
     }
 
     #[test]
-    fn old_finished_runs_are_removed_and_live_or_unwoken_ones_are_kept() {
+    fn old_runs_are_removed_even_when_unwoken_but_live_and_recent_ones_are_kept() {
         let dir = tempfile::tempdir().unwrap();
         let woken = run_files(dir.path(), "woken", &["log", "log.old", "meta", "exit", "pid", "woken"]);
         let unwoken = run_files(dir.path(), "unwoken", &["log", "meta", "exit"]);
@@ -1250,10 +1247,11 @@ mod tests {
         // Nothing is old enough yet.
         prune_runs(dir.path(), SystemTime::now(), RUN_RETENTION);
         assert!(woken.log.exists() && stray.log.exists());
+        assert!(unwoken.meta.exists() && unwoken.log.exists(), "a run still owed a wake is retried until it is old");
         prune_runs(dir.path(), later, RUN_RETENTION);
         assert!(!woken.log.exists() && !woken.log_old.exists() && !woken.meta.exists() && !woken.pid.exists() && !woken.woken.exists());
         assert!(!stray.log.exists(), "files with no run record go too");
-        assert!(unwoken.meta.exists() && unwoken.log.exists(), "a run still owed a wake is kept");
+        assert!(!unwoken.meta.exists() && !unwoken.log.exists() && !unwoken.exit.exists(), "an undeliverable wake is given up on after the retention");
         assert!(live.meta.exists() && live.log.exists(), "a running run is kept");
     }
 
