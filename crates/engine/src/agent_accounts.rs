@@ -38,7 +38,8 @@
 //! list, 60s cache), native only hits the network when `force_usage` is set —
 //! the default list stays offline-fast and deterministic; the UI passes
 //! `forceUsage` on page mount/refresh. Cached results (60s TTL) are served to
-//! non-forced lists in between.
+//! non-forced lists in between; after that, and after a restart, the last
+//! fresh reading up to 30 minutes old.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -99,6 +100,9 @@ const CLAUDE_BACKOFF_MIN: Duration = Duration::from_secs(2 * 60);
 const CLAUDE_BACKOFF_MAX: Duration = Duration::from_secs(30 * 60);
 /// While rate-limited, the last good reading is served up to this age.
 const CLAUDE_STALE_LIMIT: Duration = Duration::from_secs(30 * 60);
+/// A non-forced list serves the last fresh reading up to this age, from this
+/// run or one before it.
+const LAST_READING_LIMIT: Duration = Duration::from_secs(30 * 60);
 /// Shown when a usage endpoint rejects a token. Managed tokens are never
 /// refreshed here: only the CLI refreshes its own home.
 const TOKEN_REJECTED: &str = "token expired \u{2014} start a chat on this account to refresh it";
@@ -286,6 +290,19 @@ fn stale_note(age: Duration) -> String {
     format!("usage service rate limited; showing a reading {}s old", age.as_secs())
 }
 
+/// A fresh reading as saved to disk, so a restarted engine still has one.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SavedReading {
+    windows: Vec<ScopedUsageWindow>,
+    plan_label: Option<String>,
+    read_at_ms: i64,
+}
+
+fn reading_age(read_at_ms: i64) -> Duration {
+    Duration::from_millis(Utc::now().timestamp_millis().saturating_sub(read_at_ms).max(0) as u64)
+}
+
 #[derive(Default)]
 struct ClaudeUsageGate {
     last_good: Option<(UsageSnapshot, Instant)>,
@@ -374,6 +391,9 @@ struct Inner {
     usage_urls: Mutex<(String, String)>,
     /// Claude access token → its last good usage reading and 429 back-off.
     claude_usage_gates: Mutex<HashMap<String, ClaudeUsageGate>>,
+    /// `"{harness}:{accountKey}"` → the last fresh forced reading, mirrored
+    /// in [`AgentAccounts::last_readings_file`].
+    last_readings: Mutex<HashMap<String, SavedReading>>,
     /// Slots with a token refresh in flight — a second refresh of the same
     /// (commonly single-use) refresh token would revoke the family.
     inflight_refreshes: Mutex<std::collections::HashSet<String>>,
@@ -446,6 +466,10 @@ impl AgentAccounts {
             .timeout(HTTP_TIMEOUT)
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
+        let last_readings = std::fs::read(config.root_dir().join("last-usage.json"))
+            .ok()
+            .and_then(|raw| serde_json::from_slice(&raw).ok())
+            .unwrap_or_default();
         Self {
             inner: Arc::new(Inner {
                 config,
@@ -457,6 +481,7 @@ impl AgentAccounts {
                 usage_notes: Mutex::new(HashMap::new()),
                 usage_urls: Mutex::new(usage_urls),
                 claude_usage_gates: Mutex::new(HashMap::new()),
+                last_readings: Mutex::new(last_readings),
                 inflight_refreshes: Mutex::new(std::collections::HashSet::new()),
                 last_active: Mutex::new(None),
             }),
@@ -1698,8 +1723,9 @@ impl AgentAccounts {
             return usage.clone();
         }
         if !force {
-            // Non-forced lists never hit the network (see module docs).
-            return None;
+            // Non-forced lists never hit the network (see module docs). Like
+            // the list cache, they serve the last fresh reading quietly.
+            return self.last_reading(harness, slot, &key);
         }
         let usage = match harness {
             HarnessId::ClaudeCode => self.claude_usage(slot, is_active).await,
@@ -1708,8 +1734,57 @@ impl AgentAccounts {
             HarnessId::Antigravity => self.antigravity_usage().await,
             _ => None,
         };
+        if let Some(fresh) = usage.as_ref().filter(|usage| usage.stale_for.is_none()) {
+            self.save_reading(&key, fresh);
+        }
         lock(&self.inner.usage_cache).insert(key, (usage.clone(), Instant::now()));
         usage
+    }
+
+    fn last_readings_file(&self) -> PathBuf {
+        self.inner.config.root_dir().join("last-usage.json")
+    }
+
+    /// Remember a fresh forced reading, on disk too. A failed save only costs
+    /// the reading after a restart.
+    fn save_reading(&self, key: &str, usage: &UsageSnapshot) {
+        let mut readings = lock(&self.inner.last_readings);
+        readings.insert(key.to_string(), SavedReading {
+            windows: usage.windows.clone(),
+            plan_label: usage.plan_label.clone(),
+            read_at_ms: Utc::now().timestamp_millis(),
+        });
+        readings.retain(|_, reading| reading_age(reading.read_at_ms) < LAST_READING_LIMIT);
+        let saved = serde_json::to_vec(&*readings).map_err(|e| EngineError::Other(e.to_string()))
+            .and_then(|json| {
+                std::fs::create_dir_all(self.inner.config.root_dir()).map_err(|e| EngineError::Other(e.to_string()))?;
+                write_file_atomic(&self.last_readings_file(), &json, true)
+            });
+        if let Err(error) = saved {
+            tracing::warn!(target: "usage", %error, "last usage reading not saved");
+        }
+    }
+
+    /// The newest reading under [`LAST_READING_LIMIT`]: a saved forced one, or
+    /// for Claude the token gate's, which the quota broker's probes keep
+    /// current. Marked with its age.
+    fn last_reading(&self, harness: HarnessId, slot: &Slot, key: &str) -> Option<UsageSnapshot> {
+        let saved = lock(&self.inner.last_readings).get(key).map(|reading| (
+            UsageSnapshot { windows: reading.windows.clone(), plan_label: reading.plan_label.clone(), stale_for: None },
+            reading_age(reading.read_at_ms),
+        ));
+        let gated = (harness == HarnessId::ClaudeCode)
+            .then(|| slot.credentials.get("claudeAiOauth").and_then(|oauth| str_field(oauth, "accessToken")))
+            .flatten()
+            .and_then(|token| {
+                let gates = lock(&self.inner.claude_usage_gates);
+                let (usage, at) = gates.get(&token)?.last_good.as_ref()?;
+                Some((usage.clone(), at.elapsed()))
+            });
+        [saved, gated].into_iter().flatten()
+            .filter(|(_, age)| *age < LAST_READING_LIMIT)
+            .min_by_key(|(_, age)| *age)
+            .map(|(usage, age)| UsageSnapshot { stale_for: Some(age), ..usage })
     }
 
     /// One usage probe of the live sign-in, for the quota broker. Read-only:
@@ -3119,6 +3194,47 @@ mod tests {
         age_reading(&accounts, "warm", CLAUDE_STALE_LIMIT);
         assert!(accounts.claude_usage_request("warm").await.unwrap_err().contains("rate limited"));
         assert_eq!(asked(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_cached_list_serves_the_last_reading_across_a_restart() {
+        let home = tempfile::tempdir().unwrap();
+        let reply = Arc::new(Mutex::new((200, USAGE_OK, 0)));
+        let (accounts, asked) = gated_accounts(home.path(), reply.clone()).await;
+        let asked = || asked.load(std::sync::atomic::Ordering::SeqCst);
+        let slot = claude_test_slot("team", "token");
+        let key = "claude-code:team";
+        let cached = |accounts: &AgentAccounts| {
+            let accounts = accounts.clone();
+            let slot = slot.clone();
+            async move { accounts.usage_for(HarnessId::ClaudeCode, &slot, true, false).await }
+        };
+
+        assert!(cached(&accounts).await.is_none(), "nothing read yet");
+
+        // Past the list cache's TTL a cached list still shows the forced
+        // reading, marked with its age.
+        let forced = accounts.usage_for(HarnessId::ClaudeCode, &slot, true, true).await.unwrap();
+        assert_eq!(forced.windows.len(), 2);
+        lock(&accounts.inner.usage_cache).clear();
+        let kept = cached(&accounts).await.unwrap();
+        assert_eq!(kept.windows[0].used_fraction, 0.4);
+        assert!(kept.stale_for.is_some());
+
+        // A restarted engine still has it, without asking the service.
+        assert_eq!(asked(), 1);
+        let (restarted, restarted_asked) = gated_accounts(home.path(), reply).await;
+        assert_eq!(cached(&restarted).await.unwrap().windows.len(), 2);
+        assert_eq!(restarted_asked.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // Past the limit it is not served.
+        lock(&restarted.inner.last_readings).get_mut(key).unwrap().read_at_ms -= LAST_READING_LIMIT.as_millis() as i64;
+        assert!(cached(&restarted).await.is_none());
+
+        // The quota broker's probes go through the token gate, which a cached
+        // list reads too.
+        restarted.claude_usage_request("token").await.unwrap().unwrap();
+        assert_eq!(cached(&restarted).await.unwrap().windows.len(), 2);
     }
 
     #[tokio::test]
