@@ -19,7 +19,7 @@ One task, landed as ordered commits on `work/v030-w5t12b`. Each slice builds and
 | S5 | Tracker adoption: `detail_section` for Attention, Queue, Not queued, Cleanup, Runs and Wake settings. The meter, chips and rows do not change | unit tests, light preview, existing ui-flows |
 | S6 | Sidebar: a labeled Needs You row and a Settings entry beside the account menu | unit tests, light preview, existing ui-flows |
 
-Out of scope, per Astra's integration order ("scheduled separately by the coordinator"): the Settings index regrouping, the Accounts page rework, the Inbox, Pull requests and Scheduled tasks layout changes. S6 is the last slice and is dropped first if the coordinator asks for that. Also out of scope: the recommendations engine (W5-T12c), the price fetch and its RPC (W5-T11), changing `CHEAPEST_CLAUDE_MODEL`, and any engine or proto change. If a proto or engine change turns out to be needed it is reported to the coordinator, not made here.
+Out of scope, per Astra's integration order ("scheduled separately by the coordinator"): the Settings index regrouping, the Accounts page rework, the Inbox, Pull requests and Scheduled tasks layout changes. S5 and S6 are both in scope (section 14, Q3); S6 is the last slice. Also out of scope: the recommendations engine (W5-T12c), the price fetch and its RPC (W5-T11), changing `CHEAPEST_CLAUDE_MODEL`, and any engine or proto change. If a proto or engine change turns out to be needed it is reported to the coordinator, not made here.
 
 ## 2. Section list and each section's module
 
@@ -372,11 +372,11 @@ Decided here (change them in review):
 - Undo covers Accept and Dismiss, not a manual Save (a manual edit is undone by editing again).
 - Legacy "Default models" chips and their `SetRoleDefaultModel` UI path are retired; Models writes the same cells through `SetRoleModelDefault`. A host without `role-model-defaults-v1` gets a read-only table.
 
-Open for the reviewer or the coordinator:
-- **Q1.** `check_params` (`role_model_defaults.rs:91`) rejects any window outside `WORKER_CONTEXT_WINDOW_SIZES` (64K, 128K, 200K, 272K, 500K) for every role, but Claude's window options are 250k, 500k, 750k and 1m. The window chip therefore cannot set a Claude 1M default. I proceed with the accepted sizes and report this as a W5-T12a follow-up. Is that acceptable for 0.3.0?
-- **Q2.** Is `Worker` the right role to prefill for an ordinary chat a user starts on an item? Today a user start with no role gets no defaults at all, so this is a behaviour change.
-- **Q3.** Are S5 (Tracker) and S6 (sidebar) in this task as written, with the Settings and Accounts regrouping left to the coordinator?
-- **Q4.** The plan names `HarnessModelPicker` and `TraitsPicker`; neither exists. The popover is built from the `Popup` pattern and shared helpers instead.
+Decided by the coordinator (2026-11-30), recorded here:
+- **Q1.** The window chip offers only sizes that pass the host's validation (`WORKER_CONTEXT_WINDOW_SIZES`: 64K, 128K, 200K, 272K, 500K). A Claude 1M default cannot be set until validation widens. The coordinator logs that as a W5-T12a follow-up; this task makes no proto or engine change for it.
+- **Q2.** Start Chat prefills the `Worker` role for an ordinary chat a user starts on an item. Accepted.
+- **Q3.** Tracker (S5) and sidebar (S6) are both in scope. Rev 7 keeps W5-T12b one task. The Settings index regrouping, the Accounts page rework, the Inbox, Pull requests and Scheduled tasks layout changes stay out, as section 1 says.
+- **Q4.** The popover is built from the `Popup` pattern plus the `manager_models` catalogs and the shared pure helpers. Accepted. The plan's `HarnessModelPicker` and `TraitsPicker` do not exist as types.
 
 ## 15. Sign-off
 
