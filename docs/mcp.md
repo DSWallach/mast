@@ -283,7 +283,7 @@ starts once even after a restart or a lost notification (design and failure
 matrix: `docs/internal/approved-build-recovery-matrix.md`). Two tools, neither
 in the Verifier catalog:
 
-- `approved_build_verdict {sha, approved, idempotencyKey?}` is the reviewer's.
+- `approved_build_verdict {sha, approved}` is the reviewer's (it is naturally idempotent per dispatch).
   It is in the Worker catalog because a reviewer Mast starts on a Worker's item
   has the Worker profile; the engine refuses any chat that is not the reviewer
   of a review Mast started for this item and commit, and the caller is the

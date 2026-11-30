@@ -1915,7 +1915,7 @@ pub mod agent_tools {
         ToolUsage {
             tool: tools::APPROVED_BUILD_VERDICT,
             required: &[p("sha", "the full 40-hex commit you reviewed"), p("approved", "true to approve, false to reject")],
-            optional: &[p("summary", "short reason"), p("idempotencyKey", "string")],
+            optional: &[],
             example: r#"{"sha": "0123456789abcdef0123456789abcdef01234567", "approved": true}"#,
         },
         ToolUsage {

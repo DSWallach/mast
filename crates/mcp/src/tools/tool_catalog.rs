@@ -920,12 +920,10 @@ pub(super) fn approved_build_catalog() -> Vec<ToolDef> {
     vec![
         ToolDef {
             name: agent_tool_names::APPROVED_BUILD_VERDICT,
-            description: "Reviewers: record your verdict on the 40-hex commit you reviewed, so an approval starts its build even after a restart.",
+            description: "Reviewers: record your verdict on the full 40-hex commit, so an approval builds after a restart.",
             input_schema: json!({"type":"object","properties":{
                 "sha":{"type":"string"},
-                "approved":{"type":"boolean"},
-                "summary":{"type":"string"},
-                "idempotencyKey":{"type":"string"}
+                "approved":{"type":"boolean"}
             },"required":["sha","approved"]}),
         },
         ToolDef {

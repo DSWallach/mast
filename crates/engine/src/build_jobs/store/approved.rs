@@ -80,18 +80,22 @@ fn latest_for_k(
 
 /// The owner a job linked to `row_id` is created for, when the row is still waiting for its job.
 pub(super) fn link_target(c: &Connection, row_id: &str) -> Result<String, BuildJobError> {
-    let row: Option<(String, String, Option<String>)> = c
+    let row: Option<(String, String, Option<String>, String, String, String)> = c
         .query_row(
-            "SELECT owner_chat, state, job_id FROM approved_builds WHERE id=?1",
+            "SELECT owner_chat, state, job_id, item, suite_id, argv_hash FROM approved_builds WHERE id=?1",
             [row_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
         )
         .optional()
         .map_err(store_error)?;
-    match row {
-        Some((owner, state, None)) if state == "pending" || state == "blocked" => Ok(owner),
-        _ => Err(BuildJobError::NotFound(row_id.to_owned())),
-    }
+    let Some((owner, state, None, item, suite_id, argv_hash)) = row else {
+        return Err(BuildJobError::NotFound(row_id.to_owned()));
+    };
+    // The suite is read in this transaction: one frozen after the sweep validated the row (R13)
+    // must not get a job for the old command.
+    let frozen = frozen_suite_tx(c, &item).map_err(store_error)?;
+    let same = frozen.is_some_and(|s| s.suite_id == suite_id && s.argv_hash == argv_hash);
+    if state == "pending" && same { Ok(owner) } else { Err(BuildJobError::NotFound(row_id.to_owned())) }
 }
 
 /// Link `job_id` to the row that is still waiting for one, whatever state the job is in.
@@ -383,7 +387,7 @@ impl Store {
     }
 
     /// Record an approving verdict bound to its dispatch (matrix V1 to V3, R1, R7, P7).
-    pub fn approve(
+    pub fn approve_verdict(
         &self,
         b: &Binding,
         suite: Option<&FrozenSuite>,
@@ -399,7 +403,7 @@ impl Store {
     }
 
     /// Record a rejecting verdict: final for its dispatch (V3, R8).
-    pub fn reject(&self, b: &Binding, now: i64) -> Result<Intake, BuildJobError> {
+    pub fn reject_verdict(&self, b: &Binding, now: i64) -> Result<Intake, BuildJobError> {
         self.with(|c| {
             let tx = c.transaction()?;
             let out = reject_tx(&tx, b, now)?;
@@ -562,7 +566,8 @@ impl Store {
     }
 
     /// The coordinator's explicit retry (R10). `Err` text is the refusal reason.
-    pub fn retry(
+    #[allow(clippy::too_many_arguments)]
+    pub fn retry_build(
         &self,
         item: &str,
         sha: &str,
@@ -757,10 +762,13 @@ fn approve_tx(
                     }
                     Some(job) if !job.state.is_terminal() => {
                         tx.execute(
-                            "UPDATE approved_builds SET state='enqueued', reason=NULL, flagged=NULL, updated_at=?2 WHERE id=?1",
-                            params![row.id, now],
+                            "UPDATE approved_builds SET state='enqueued', reason=NULL, flagged=NULL, \
+                               order_started_at=?2, order_op=?3, cancelled_by_withdraw=0, updated_at=?4 WHERE id=?1",
+                            params![row.id, b.dispatch_started_at, b.dispatch_op_id, now],
                         )?;
                         add_approver(tx, &row.id, b)?;
+                        let relinked = get_row(tx, &row.id)?.expect("row exists");
+                        cancelled.extend(apply_order(tx, &relinked, now)?);
                         get_row(tx, &row.id)?.expect("row exists")
                     }
                     Some(job) if job.state == JobState::Cancelled && row.cancelled_by_withdraw => {

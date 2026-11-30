@@ -267,13 +267,13 @@ impl BuildJobs {
         suite: Option<&FrozenSuite>,
         decision: Option<&Decision>,
     ) -> Result<Intake, BuildJobError> {
-        let out = self.inner.store.approve(binding, suite, decision, self.now())?;
+        let out = self.inner.store.approve_verdict(binding, suite, decision, self.now())?;
         self.inner.notify.notify_one();
         Ok(out)
     }
 
     pub fn record_rejection(&self, binding: &Binding) -> Result<Intake, BuildJobError> {
-        self.inner.store.reject(binding, self.now())
+        self.inner.store.reject_verdict(binding, self.now())
     }
 
     pub fn record_refusal(&self, caller: &str, reason: &str, detail: &str) -> Result<(), BuildJobError> {
@@ -316,7 +316,7 @@ impl BuildJobs {
         };
         self.inner
             .store
-            .retry(item, sha, suite_id, coordinator, &current, operation, self.now())
+            .retry_build(item, sha, suite_id, coordinator, &current, operation, self.now())
     }
 
     /// Check a frozen spec against the build-jobs host profiles, as `enqueue` would (R13, P6).
@@ -364,12 +364,14 @@ impl BuildJobs {
         let store = &self.inner.store;
         let now = self.now();
         // P4: a retired owner hands the row, its waiter and its card to the successor.
-        if let OwnerCheck::MovedTo(next) = host.owner_check(&row.owner_chat)
-            && store.repoint_owner(&row.id, &row.owner_chat, &next, now)?
-        {
+        if let OwnerCheck::MovedTo(next) = host.owner_check(&row.owner_chat) {
+            // The card moves first and is idempotent: a crash before the row moves leaves the
+            // retired owner still retired, so the next sweep moves both again.
             host.owner_moved(&row.owner_chat, &next);
-            row.owner_chat = next;
-            row.wake_target = row.owner_chat.clone();
+            if store.repoint_owner(&row.id, &row.owner_chat, &next, now)? {
+                row.owner_chat = next;
+                row.wake_target = row.owner_chat.clone();
+            }
         }
         match row.state {
             ApprovedState::Enqueued => self.sweep_linked(host, &row),
