@@ -59,6 +59,18 @@ reads are admitted (a handed-off chat is refused) but not counted and not
 recorded**: they have no effect to settle, and a watch is never held past its
 first frame.
 
+### What the fence covers: the owner's acceptance, not the recipient's next turn
+
+The Manager's ruling: once a peer message is **durably accepted and deduplicated
+at its owner**, the recipient's own subsequent turn is independent of the sender
+and is not an effect this fence has to settle. So for `QueueMessage`,
+`QueueCommand`, `ReportToParent` and `Mutate`, "applied" means B has stored the
+enqueue or the change and keyed it in its ledger; a turn B later starts on the
+recipient chat, or a worker it launches, is B's own work. What the fence must stop
+is a **delayed predecessor enqueue** reaching B after the successor started, and it
+does so at the owner: such a call is refused by B's tombstone, ledger or revoked
+pairing, never by anything on A.
+
 ### 2. A durable in-flight record, and a keyed call the peer can answer for
 
 Every write `peer_call` (`Mutate`, `QueueCommand`, `QueueMessage`,
@@ -97,6 +109,32 @@ so a keyed call and an outcome query for the same key are linearized**:
   B is executing it. B marks it `settled` and answers it as `settled` ("the effect
   is unknown, and it is final"). A may release on `settled`. The fence is about "no
   late effect", not "known applied", so this is safe.
+
+**Revocation is checked on every keyed call, atomically with admission.** The
+pairing's state (`active`, `revoking`, `revoked`) lives in the same ledger and is read
+**inside the same critical section** that checks the key and writes `running`: a call
+of a `revoking` or `revoked` pairing is refused there, and a call that wrote
+`running` did so while the pairing was `active`. So revocation's drain (which waits
+for the pairing's `running` keys) sees every call that was ever admitted, and no
+call can be admitted after the revocation began. A connection opened before the
+revocation gets no exemption: its next keyed call finds the pairing `revoking`.
+
+**Startup settlement comes before the listener accepts a connection.** When B
+starts, it opens the ledger, marks every `running` key `settled` (and finishes any
+pairing in `revoking`, because nothing is draining it), and only then binds the
+listener. No handler or arrival can race the settlement. **One peer engine per data
+folder:** B takes an exclusive lock on its data directory at start; a second engine
+on the same folder refuses to start. Without that, a second engine's startup could
+mark `settled` a key the first is still running.
+
+**Old peers cannot accept a keyed call, even if A's capability detection is
+stale.** A cached capability that says a peer supports `peer-keyed-call-v1` may be
+out of date (the peer was downgraded or replaced). A never falls back to sending the
+bare method for an agent write. An old B that receives `PeerKeyedCall` answers
+method-not-found, which proves nothing was run (the inner method is only a
+parameter, never dispatched); A clears the record as `refused`, drops its cached
+capability, and fails the write with the upgrade message. Nothing is applied on an
+old peer by an agent write under any detection state.
 
 Either ordering of a racing call and query is safe: the call marks `running`
 first (the query answers `pending`), or the tombstone lands first (the call is
@@ -223,7 +261,10 @@ can end:
 | A restarts with a record | The record is on disk, counted by the hold; the sweep resumes the asks and never resends. A call B received before is answered `applied`, `pending` or `settled`; one B never saw is tombstoned. |
 | The link is cut or the call times out | The record becomes `unknown`; only B's answer ends it, as above. |
 | The pairing is revoked on B | New calls are refused at once (`revoking`); `running` keys drain first; only after the drain does B answer terminal `pairing-revoked`, which A reads as `refused` for the rest. A caller never reads a terminal outcome while a handler runs. |
-| B is an older build | A refuses the write before sending (no capability); nothing is sent, so nothing can land. |
+| B is an older build | A refuses the write before sending (no capability); nothing is sent, so nothing can land. With a stale capability the keyed call is answered method-not-found, which dispatches nothing; the record clears as `refused` and there is no bare-method fallback. |
+| A connection opened before a revocation | Its next keyed call checks the pairing under the ledger lock and is refused; calls admitted before the revocation are drained before any terminal answer. |
+| B starts while keys are `running` | Startup marks them `settled` before the listener accepts any connection; a second engine on the data folder cannot start. |
+| The recipient's later turn on B | Not an effect of the sender: once the enqueue is durably accepted and deduplicated at B, the recipient's own turn is independent (the Manager's ruling). |
 | B is replaced or loses its ledger | A key B has no record of is unseen: it is tombstoned and refused. A write B applied before losing the ledger is the one case B cannot answer for; the ledger is durable, and its loss is a B data-loss event, stated as out of scope. |
 | A user clicks anything | Nothing: the Required Action only asks again. |
 
@@ -362,6 +403,18 @@ gated hooks, not sleeps.
    `an_unreachable_peer_keeps_the_successor_held_and_the_required_action_never_releases_it`,
    `a_revoked_pairing_clears_pending_writes_as_refused` and
    `a_peer_without_keyed_call_support_serves_reads_and_refuses_agent_writes_with_an_upgrade_message`.
+4a. **Revocation, startup and stale capability.** An old connection (opened before the
+   revocation) sends a keyed call after it: refused, and the calls admitted before it
+   drain first; a keyed call racing a revocation is either admitted (and drained) or
+   refused, never admitted afterwards; a restarted B settles `running` keys before it
+   accepts the first connection; a second engine on the same data folder is refused;
+   an old peer behind a stale capability answers method-not-found, nothing is
+   applied and the record clears as `refused`.
+   Tests: `an_old_connection_cannot_write_after_a_revocation_and_running_keys_drain_first`,
+   `a_keyed_call_racing_a_revocation_is_admitted_and_drained_or_refused`,
+   `startup_settles_running_keys_before_the_listener_accepts_a_connection`,
+   `a_second_peer_engine_on_the_same_data_folder_is_refused` and
+   `a_stale_capability_on_an_old_peer_applies_nothing_and_clears_the_record_as_refused`.
 5. **Replay.** A replay of the hand-off while a `peer_call` is pending changes
    nothing: same successor, no second turn, no second effect on B (the engine never
    retries a keyed call, and B returns the stored reply for a key it applied).
