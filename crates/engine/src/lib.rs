@@ -25,6 +25,7 @@ pub mod human_only;
 pub mod lead_role;
 pub mod path_leases;
 pub mod peer_git;
+pub mod peer_ledger;
 pub mod peer_link;
 pub mod peer_outbound;
 pub mod artifact_questions;
