@@ -572,8 +572,11 @@ impl ResyncService {
             job.fingerprint = current.fingerprint.clone();
             job.failure = None;
             job.proposal_hash = None;
+            // Nothing is left to ask: close what an earlier check raised.
+            job.questions.clear();
             current.job = Some(job);
             self.store(space_id, &current)?;
+            self.close_stale(space_id, &current.project_id, &[], "The documents are already aligned; nothing is left to decide.");
             return Ok(Begun::Done(self.view(&current)));
         }
         let plans: Vec<_> = current.artifacts.iter().filter(|a| a.primary_plan).collect();
@@ -611,6 +614,7 @@ impl ResyncService {
         base_revision: u32,
         base_hash: &str,
     ) -> Result<Modeled, String> {
+        let answered_at_start = Self::answered_keys(&self.outline.snapshot(space_id), &row.project_id);
         let decisions = self.answered_decisions(space_id, &row.project_id);
         let workspace = self.workspace.clone();
         let artifacts = self.artifacts.clone();
@@ -651,7 +655,7 @@ impl ResyncService {
         let prompt = build_prompt_with_decisions(&title, &plan_text, &other_docs, &decisions);
         let raw = (self.model)(prompt).await?;
         let ModelReply { proposal, questions } = parse_reply(&raw, plan_id, base_revision, base_hash, &plan_text)?;
-        Ok(Modeled { proposal, questions, all_sent: !skipped })
+        Ok(Modeled { proposal, questions, all_sent: !skipped, answered_at_start })
     }
 
     /// Where the user stands on one question, from its Required Actions.
@@ -684,6 +688,51 @@ impl ResyncService {
             (false, Some((_, false))) => QuestionState::Dismissed,
             (false, None) => QuestionState::Missing,
         }
+    }
+
+    /// Keys of this project's re-sync questions the user has answered.
+    fn answered_keys(snapshot: &mast_proto::WorkOutlineSnapshot, project_id: &str) -> std::collections::HashSet<String> {
+        let keys: std::collections::HashSet<&str> = snapshot
+            .user_action_requests
+            .iter()
+            .filter(|r| r.work_item_id == project_id)
+            .filter_map(|r| r.dedupe_key.as_deref()?.strip_prefix(QUESTION_KEY_PREFIX))
+            .collect();
+        keys.into_iter()
+            .filter(|key| Self::question_state(snapshot, project_id, key) == QuestionState::Answered)
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Whether `question` is a rewording of one the user closed without an
+    /// answer. Wording differs, so the key cannot tell: compare the content
+    /// words, and accept less overlap when the same sources are named.
+    fn rewords_dismissed(snapshot: &mast_proto::WorkOutlineSnapshot, project_id: &str, question: &ResyncQuestion) -> bool {
+        let words = content_words(&question.text);
+        let sources = source_set(question.sources.iter().map(String::as_str));
+        let mut seen = std::collections::HashSet::new();
+        snapshot
+            .user_action_requests
+            .iter()
+            .filter(|r| r.work_item_id == project_id)
+            .filter_map(|r| {
+                let key = r.dedupe_key.as_deref()?.strip_prefix(QUESTION_KEY_PREFIX)?;
+                Some((key, r))
+            })
+            .filter(|(key, _)| seen.insert(*key) && Self::question_state(snapshot, project_id, key) == QuestionState::Dismissed)
+            .any(|(key, _)| {
+                // Compare against every request of the dismissed question.
+                snapshot
+                    .user_action_requests
+                    .iter()
+                    .filter(|r| r.work_item_id == project_id && r.dedupe_key.as_deref().and_then(|k| k.strip_prefix(QUESTION_KEY_PREFIX)) == Some(key))
+                    .any(|r| {
+                        let text = r.text.strip_prefix("Re-sync: ").unwrap_or(&r.text);
+                        let theirs = source_set(r.facts.iter().filter(|f| f.label == "Source").map(|f| f.value.as_str()));
+                        let overlap = jaccard(&words, &content_words(text));
+                        overlap >= 0.5 || (!sources.is_empty() && sources == theirs && overlap >= 0.2)
+                    })
+            })
     }
 
     /// Answers the user gave to this project's re-sync questions, oldest
@@ -887,16 +936,32 @@ impl ResyncService {
                 job.status = ResyncStatus::Failed;
                 job.failure = Some(message);
             }
-            Ok(Modeled { proposal, questions, all_sent }) => {
+            Ok(Modeled { proposal, questions, all_sent, answered_at_start }) => {
                 // A question the user closed without answering is not asked again.
                 let snapshot = self.outline.snapshot(space_id);
+                // Nor is one worded differently from a closed one.
+                let mut answered_meanwhile = false;
                 job.questions = questions
                     .into_iter()
-                    .filter(|q| Self::question_state(&snapshot, &started.project_id, &q.key) != QuestionState::Dismissed)
+                    .filter(|q| {
+                        !(Self::question_state(&snapshot, &started.project_id, &q.key) == QuestionState::Dismissed
+                            || Self::rewords_dismissed(&snapshot, &started.project_id, q))
+                    })
+                    // An answer that arrived while this check ran is not
+                    // asked again: the model had not seen it.
+                    .filter(|q| {
+                        let late = !answered_at_start.contains(&q.key)
+                            && Self::question_state(&snapshot, &started.project_id, &q.key) == QuestionState::Answered;
+                        answered_meanwhile |= late;
+                        !late
+                    })
                     .collect();
                 let asking = !job.questions.is_empty();
                 match proposal {
                     None if asking => job.status = ResyncStatus::NeedsDecision,
+                    // Without the answer the check is not a verdict: the
+                    // next start runs again with it as evidence.
+                    None if answered_meanwhile => job.status = ResyncStatus::NeedsDecision,
                     None => {
                         job.status = ResyncStatus::Aligned;
                         // A document the model never saw is not an all-clear.
@@ -1416,6 +1481,35 @@ struct Modeled {
     proposal: Option<StoredProposal>,
     questions: Vec<ResyncQuestion>,
     all_sent: bool,
+    /// Questions already answered when the model was asked: it saw those
+    /// answers. One answered after that was unknown to this check.
+    answered_at_start: std::collections::HashSet<String>,
+}
+
+const WORD_STOP: &[&str] = &[
+    "the", "and", "for", "does", "which", "what", "that", "this", "with", "are", "was", "has", "have", "should", "would",
+    "its", "their", "than", "then", "from", "into", "not", "any", "who", "how", "when", "where", "our", "you",
+];
+
+/// Lowercase words of at least three letters or digits, without filler.
+fn content_words(text: &str) -> std::collections::HashSet<String> {
+    text.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.chars().count() >= 3 && !WORD_STOP.contains(w))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn jaccard(a: &std::collections::HashSet<String>, b: &std::collections::HashSet<String>) -> f64 {
+    let union = a.union(b).count();
+    if union == 0 {
+        return 0.0;
+    }
+    a.intersection(b).count() as f64 / union as f64
+}
+
+fn source_set<'a>(sources: impl Iterator<Item = &'a str>) -> std::collections::BTreeSet<String> {
+    sources.map(|s| clip(s, 120).to_lowercase()).filter(|s| !s.is_empty()).collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

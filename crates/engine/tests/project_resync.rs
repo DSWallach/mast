@@ -35,6 +35,15 @@ struct Rig {
     answer: Arc<std::sync::Mutex<String>>,
     /// Every prompt the fake model was given.
     prompts: Arc<std::sync::Mutex<Vec<String>>>,
+    pause: Arc<Pause>,
+}
+
+/// Holds the fake model mid-call so a test can act while a check is in flight.
+#[derive(Default)]
+struct Pause {
+    armed: std::sync::atomic::AtomicBool,
+    started: tokio::sync::Notify,
+    release: tokio::sync::Notify,
 }
 
 fn no_change() -> String {
@@ -61,7 +70,8 @@ async fn rig() -> Rig {
     let calls = Arc::new(AtomicUsize::new(0));
     let answer = Arc::new(std::sync::Mutex::new(no_change()));
     let prompts = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let (core, client) = connect(&root, &calls, &answer, &prompts);
+    let pause = Arc::new(Pause::default());
+    let (core, client) = connect(&root, &calls, &answer, &prompts, &pause);
     client
         .call(methods::MUTATE, json!({"op": "createSpace", "spaceId": SPACE, "deviceId": core.device_id, "path": space_path.to_string_lossy()}))
         .await
@@ -82,7 +92,7 @@ async fn rig() -> Rig {
         .unwrap();
     let plan_id = registered["artifactId"].as_str().unwrap().to_owned();
     client.call(methods::ARTIFACT_PIN, json!({"artifactId": plan_id, "pinned": true})).await.unwrap();
-    Rig { _tmp: tmp, root, core, client, space_path, project, plan_id, calls, answer, prompts }
+    Rig { _tmp: tmp, root, core, client, space_path, project, plan_id, calls, answer, prompts, pause }
 }
 
 /// An engine over `root/data` whose re-sync model step is the counting fake.
@@ -91,16 +101,24 @@ fn connect(
     calls: &Arc<AtomicUsize>,
     answer: &Arc<std::sync::Mutex<String>>,
     prompts: &Arc<std::sync::Mutex<Vec<String>>>,
+    pause: &Arc<Pause>,
 ) -> (EngineCore, RpcClient) {
     let core = EngineCore::assemble(&root.join("data"), Arc::new(HarnessRegistry::new()), HarnessId::Mock, None)
         .expect("engine core assembles");
     let model: ModelStep = {
-        let (calls, answer, prompts) = (calls.clone(), answer.clone(), prompts.clone());
+        let (calls, answer, prompts, pause) = (calls.clone(), answer.clone(), prompts.clone(), pause.clone());
         Arc::new(move |prompt: String| {
             calls.fetch_add(1, Ordering::SeqCst);
             prompts.lock().unwrap().push(prompt);
             let reply = answer.lock().unwrap().clone();
-            Box::pin(async move { Ok(reply) })
+            let pause = pause.clone();
+            Box::pin(async move {
+                if pause.armed.swap(false, Ordering::SeqCst) {
+                    pause.started.notify_one();
+                    pause.release.notified().await;
+                }
+                Ok(reply)
+            })
         })
     };
     let service = Arc::try_unwrap(core.rpc_service()).ok().expect("sole owner").with_resync_model(model);
@@ -111,7 +129,7 @@ fn connect(
 /// Stop the engine, rewrite the saved job the way an interrupted run leaves
 /// it, and start a new engine over the same data.
 async fn restart_with_job(rig: Rig, edit: impl FnOnce(&mut Value)) -> Rig {
-    let Rig { _tmp, root, core, client, space_path, project, plan_id, calls, answer, prompts } = rig;
+    let Rig { _tmp, root, core, client, space_path, project, plan_id, calls, answer, prompts, pause } = rig;
     let saved: Value = client
         .call(methods::READ_PROJECT_DOCUMENT_INVENTORY, json!({"spaceId": SPACE, "projectId": project}))
         .await
@@ -132,8 +150,8 @@ async fn restart_with_job(rig: Rig, edit: impl FnOnce(&mut Value)) -> Rig {
     doc.put_project_document_inventory(SPACE, &row).unwrap();
     storage.save_snapshot(mast_doc::REGISTRY_DOC_ID, &doc.to_bytes().unwrap()).unwrap();
     drop(storage);
-    let (core, client) = connect(&root, &calls, &answer, &prompts);
-    Rig { _tmp, root, core, client, space_path, project, plan_id, calls, answer, prompts }
+    let (core, client) = connect(&root, &calls, &answer, &prompts, &pause);
+    Rig { _tmp, root, core, client, space_path, project, plan_id, calls, answer, prompts, pause }
 }
 
 impl Rig {
@@ -648,6 +666,142 @@ async fn closing_a_question_without_an_answer_does_not_ask_it_again() {
     assert_eq!(view["job"]["status"], "aligned");
     assert_eq!(rig.resync_requests().len(), 1);
     assert_eq!(rig.resync_requests().iter().filter(|r| r.is_unresolved()).count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_already_aligned_short_circuit_closes_the_stale_question() {
+    let rig = rig().await;
+    rig.inventory().await;
+    rig.set_answer(asks(&[]));
+    rig.resync("start", None).await.unwrap();
+    assert_eq!(rig.resync_requests().iter().filter(|r| r.is_unresolved()).count(), 1);
+    // The documents are now reviewed as aligned, but the job still holds the old question.
+    let rig = restart_with_job(rig, |row| {
+        row["reviewedFingerprint"] = row["fingerprint"].clone();
+        row["job"]["fingerprint"] = json!("older");
+    })
+    .await;
+    let view = rig.resync("start", None).await.unwrap();
+    assert_eq!(view["job"]["status"], "aligned");
+    assert_eq!(rig.calls.load(Ordering::SeqCst), 1, "aligned makes no model call");
+    assert!(view["job"]["questions"].as_array().is_none_or(|q| q.is_empty()));
+    let requests = rig.resync_requests();
+    assert_eq!(requests.iter().filter(|r| r.is_unresolved()).count(), 0, "nothing stays in Needs You");
+    let resolution = requests[0].resolution.as_ref().unwrap();
+    assert_eq!(resolution.outcome.as_deref(), Some("superseded"));
+    assert_ne!(resolution.by.kind, mast_proto::WorkOutlineActorKind::User, "not counted as an answer");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_that_arrives_during_a_check_is_not_asked_again() {
+    let rig = rig().await;
+    rig.inventory().await;
+    rig.set_answer(asks(&["Note r3"]));
+    rig.resync("start", None).await.unwrap();
+    let id = rig.resync_requests()[0].id.clone();
+    // The documents change, so the next check runs while the question is open.
+    rig.edit_plan("# Plan\n\nOne Cargo slot, edited.\n").await;
+    rig.pause.armed.store(true, Ordering::SeqCst);
+    let run = rig.resync("start", None);
+    let act = async {
+        rig.pause.started.notified().await;
+        rig.answer_request(&id, "Yes: the note replaces the limit.", "answer-late").await;
+        rig.pause.release.notify_one();
+    };
+    // The model, which never saw the answer, repeats the question.
+    let (view, ()) = tokio::join!(run, act);
+    let view = view.unwrap();
+    assert_eq!(rig.resync_requests().len(), 1, "no second request for the answered question");
+    assert_eq!(rig.resync_requests().iter().filter(|r| r.is_unresolved()).count(), 0);
+    assert_ne!(view["job"]["status"], "aligned", "a check that missed the answer is not a verdict");
+    assert!(view["job"]["questions"].as_array().is_none_or(|q| q.is_empty()));
+    // The next start checks again with the answer as evidence.
+    rig.set_answer(no_change());
+    let view = rig.resync("start", None).await.unwrap();
+    assert_eq!(rig.calls.load(Ordering::SeqCst), 3);
+    let prompt = rig.prompts.lock().unwrap().last().cloned().unwrap();
+    assert!(prompt.contains("the note replaces the limit"), "{prompt}");
+    assert_eq!(view["job"]["status"], "aligned");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_distinct_question_raised_alongside_an_in_flight_answer_is_still_asked() {
+    let rig = rig().await;
+    rig.inventory().await;
+    rig.set_answer(asks_text("Does the later note replace the plan's slot limit?"));
+    rig.resync("start", None).await.unwrap();
+    let id = rig.resync_requests()[0].id.clone();
+    rig.edit_plan("# Plan\n\nOne Cargo slot, edited.\n").await;
+    rig.set_answer(
+        json!({"summary": "", "evidence": [], "newPlan": null, "questions": [
+            "Does the later note replace the plan's slot limit?", "Which disk threshold applies to builds?"]})
+        .to_string(),
+    );
+    rig.pause.armed.store(true, Ordering::SeqCst);
+    let run = rig.resync("start", None);
+    let act = async {
+        rig.pause.started.notified().await;
+        rig.answer_request(&id, "Yes.", "answer-late").await;
+        rig.pause.release.notify_one();
+    };
+    let (view, ()) = tokio::join!(run, act);
+    assert_eq!(view.unwrap()["job"]["status"], "needsDecision");
+    let open: Vec<_> = rig.resync_requests().into_iter().filter(|r| r.is_unresolved()).collect();
+    assert_eq!(open.len(), 1);
+    assert!(open[0].text.contains("disk threshold"), "{}", open[0].text);
+    assert_eq!(rig.resync_requests().len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reworded_dismissed_question_is_not_asked_again() {
+    let rig = rig().await;
+    rig.inventory().await;
+    rig.set_answer(
+        json!({"summary": "", "evidence": [], "newPlan": null, "questions": [
+            {"question": "Does the later note on Cargo slots replace the plan's limit of one?", "sources": ["Plan r1", "Note r3"]}]})
+        .to_string(),
+    );
+    rig.resync("start", None).await.unwrap();
+    let id = rig.resync_requests()[0].id.clone();
+    rig.dismiss_request(&id, "dismiss-1").await;
+    // Later checks word the same discrepancy differently.
+    for (n, reworded) in ["Should the note on Cargo slots replace the plan's limit?", "Is the plan's Cargo slot limit of one replaced by the later note?"]
+        .into_iter()
+        .enumerate()
+    {
+        rig.edit_plan(&format!("# Plan\n\nOne Cargo slot, edit {n}.\n")).await;
+        rig.set_answer(
+            json!({"summary": "", "evidence": [], "newPlan": null, "questions": [
+                {"question": reworded, "sources": ["note r3", "Plan r1"]}]})
+            .to_string(),
+        );
+        let view = rig.resync("start", None).await.unwrap();
+        assert_eq!(view["job"]["status"], "aligned", "{reworded}");
+        assert!(view["job"]["questions"].as_array().is_none_or(|q| q.is_empty()));
+        assert_eq!(rig.resync_requests().len(), 1, "{reworded}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_distinct_question_after_a_dismissal_is_still_asked() {
+    let rig = rig().await;
+    rig.inventory().await;
+    rig.set_answer(asks(&["Plan r1", "Note r3"]));
+    rig.resync("start", None).await.unwrap();
+    let id = rig.resync_requests()[0].id.clone();
+    rig.dismiss_request(&id, "dismiss-1").await;
+    rig.edit_plan("# Plan\n\nOne Cargo slot, edited.\n").await;
+    // Same documents named, different decision.
+    rig.set_answer(
+        json!({"summary": "", "evidence": [], "newPlan": null, "questions": [
+            {"question": "Which disk threshold applies before a build starts?", "sources": ["Plan r1", "Note r3"]}]})
+        .to_string(),
+    );
+    let view = rig.resync("start", None).await.unwrap();
+    assert_eq!(view["job"]["status"], "needsDecision");
+    assert_eq!(rig.resync_requests().iter().filter(|r| r.is_unresolved()).count(), 1);
+    // A deliberate later check of the dismissed question's own wording stays closed.
+    assert_eq!(rig.resync_requests().len(), 2);
 }
 
 // ── Multi-target patches (ArchDoc / SubsystemDoc) ──
