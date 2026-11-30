@@ -178,7 +178,9 @@ pub fn render(
     let result = &mut fixture_result;
     let path = super::snapshot(
         name,
-        size(px(super::preview_width() as f32), px(if screen == "space-settings" { 2400. } else if screen == "settings-accounts" { 1250. } else { 900. })),
+        // The narrow Tracker narrows the window: the docked pane is its settings width, capped by what
+        // the sidebar and the chat column leave.
+        size(px(if screen == "tracker-docked-narrow" { 1040. } else { super::preview_width() as f32 }), px(if screen == "space-settings" { 2400. } else if screen == "settings-accounts" { 1250. } else { 900. })),
         style,
         layout,
         appearance,
@@ -245,6 +247,12 @@ pub fn render(
                 "details" => mast_ui::snapshot::outline_fixture(data_dir, cx).into(),
                 "details-swarm" => mast_ui::snapshot::swarm_fixture(data_dir, cx).into(),
                 "details-manager" => mast_ui::snapshot::manager_details_fixture(data_dir, cx).into(),
+                "details-project" => mast_ui::snapshot::project_details_fixture(data_dir, cx).into(),
+                "details-models-space" => mast_ui::snapshot::models_space_fixture(data_dir, cx).into(),
+                "details-models-editor" => mast_ui::snapshot::models_editor_fixture(data_dir, cx).into(),
+                "details-collapsed" => mast_ui::snapshot::collapsed_details_fixture(data_dir, cx).into(),
+                "tracker-docked-narrow" => mast_ui::snapshot::tracker_docked_narrow_fixture(data_dir, cx).into(),
+                "start-chat-prefill" => mast_ui::snapshot::start_chat_prefill_fixture(data_dir, cx).into(),
                 "artifact" => mast_ui::snapshot::artifact_fixture(window, cx).into(),
                 "walkthrough" => mast_ui::snapshot::walkthrough_fixture(cx).into(),
                 "appearance" => cx

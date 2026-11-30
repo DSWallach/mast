@@ -1026,13 +1026,13 @@ impl DetailsPreview {
     /// Which sections open: the page kind and the section ids, every other one closed.
     fn open_sections(self) -> Option<(crate::work_outline::section_state::DetailKind, &'static [&'static str])> {
         use crate::work_outline::section_state::DetailKind::{Project, SpaceRoot};
-        match self {
-            Self::Project => Some((Project, &["queue", "manager", "models"])),
-            Self::ModelsSpace => Some((SpaceRoot, &["models"])),
-            Self::ModelsEditor => Some((Project, &["models"])),
-            Self::Collapsed => Some((Project, &[])),
-            Self::Plain | Self::Swarm | Self::Tracker => None,
-        }
+        let open: &'static [&'static str] = match self {
+            Self::Project => &["queue", "manager", "models"],
+            Self::ModelsSpace | Self::ModelsEditor => &["models"],
+            Self::Collapsed => &[],
+            Self::Plain | Self::Swarm | Self::Tracker => return None,
+        };
+        Some((if self == Self::ModelsSpace { SpaceRoot } else { Project }, open))
     }
 
     fn scene(self) -> &'static str {
@@ -1202,7 +1202,19 @@ fn outline_fixture_with(data_dir: PathBuf, preview: DetailsPreview, cx: &mut App
     };
     let swarm = preview == DetailsPreview::Swarm;
     let tracker = preview == DetailsPreview::Tracker;
-    let chats = if tracker {
+    // The Models previews carry their own snapshot (defaults at the Space and the project) in the
+    // state, the outline and the panel, and open the sections they show from a preseeded file.
+    let variant = match preview {
+        DetailsPreview::Project | DetailsPreview::ModelsEditor | DetailsPreview::Collapsed => Some(project_details_snapshot("s1")),
+        DetailsPreview::ModelsSpace => Some(model_defaults_snapshot(outline_with_requests("s1"), None)),
+        DetailsPreview::Plain | DetailsPreview::Swarm | DetailsPreview::Tracker => None,
+    };
+    let sections_dir = preview.open_sections().map(|(kind, open)| {
+        let dir = data_dir.join(format!("details-sections-{}", preview.scene()));
+        preseed_detail_sections(&dir, kind, open);
+        dir
+    });
+    let chats = if preview.on_project() {
         crate::work_outline::details_panel::manager_preview_chats()
     } else if std::env::var_os("MAST_PREVIEW_REQUEST_OPTIONS").is_some() {
         vec![OutlineChat {
@@ -1233,7 +1245,11 @@ fn outline_fixture_with(data_dir: PathBuf, preview: DetailsPreview, cx: &mut App
         {
             state.linear.accounts = Some(Vec::new());
         }
-        state.set_work_outline_for_test(outline_with_requests("s1"));
+        state.set_work_outline_for_test(variant.clone().unwrap_or_else(|| outline_with_requests("s1")));
+        if preview.models() {
+            model_defaults_host(&mut state, "s1");
+        }
+        state.data_dir = sections_dir.clone();
         if std::env::var_os("MAST_PREVIEW_ARTIFACTS").is_some() {
             state.set_test_artifacts(artifact_list_fixture("s1", fixture_ids::API));
         }
@@ -1256,7 +1272,7 @@ fn outline_fixture_with(data_dir: PathBuf, preview: DetailsPreview, cx: &mut App
                 spaces: vec![OutlineSpace {
                     id: "s1".into(),
                     label: "Project".into(),
-                    load: WorkOutlineLoad::Ready(Arc::new(outline_with_requests("s1"))),
+                    load: WorkOutlineLoad::Ready(Arc::new(variant.clone().unwrap_or_else(|| outline_with_requests("s1")))),
                     hidden: false,
                 }],
                 chats: chats.clone(),
@@ -1275,8 +1291,10 @@ fn outline_fixture_with(data_dir: PathBuf, preview: DetailsPreview, cx: &mut App
                 || std::env::var_os("MAST_PREVIEW_APPROVAL_LEDGER").is_some()
             {
                 ""
+            } else if preview == DetailsPreview::ModelsSpace {
+                ""
             } else if swarm
-                || tracker
+                || preview.on_project()
                 || std::env::var("MAST_PREVIEW_QUEUE").as_deref() == Ok("project")
                 || std::env::var_os("MAST_PREVIEW_RESYNC").is_some()
             {
@@ -1296,7 +1314,9 @@ fn outline_fixture_with(data_dir: PathBuf, preview: DetailsPreview, cx: &mut App
             details.set_preview_manager();
         }
         details.set_data(
-            Some(Arc::new(if swarm {
+            Some(Arc::new(if let Some(snapshot) = variant {
+                snapshot
+            } else if swarm {
                 crate::work_outline::details_panel::swarm_preview_snapshot(outline_with_requests("s1"))
             } else if tracker {
                 crate::work_outline::details_panel::manager_preview_snapshot(outline_with_requests("s1"))
@@ -1305,6 +1325,9 @@ fn outline_fixture_with(data_dir: PathBuf, preview: DetailsPreview, cx: &mut App
             })),
             Arc::new(chats),
         );
+        if preview == DetailsPreview::ModelsEditor {
+            details.set_preview_models_editor(cx);
+        }
         // `MAST_PREVIEW_RESYNC=1` shows a project with a re-sync awaiting review.
         if std::env::var_os("MAST_PREVIEW_RESYNC").is_some() {
             details.set_preview_resync(serde_json::json!({
