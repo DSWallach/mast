@@ -412,6 +412,31 @@ impl RegistryDoc {
         ))
     }
 
+    /// Whether `scope_item_id` would still fit the instruction budget as the
+    /// Manager `role` (its resulting holder and worker model) would carry it.
+    /// Nothing is written; the error names what to shorten.
+    pub(crate) fn check_manager_role_budget(
+        &self,
+        scope_item_id: &str,
+        role: &mast_proto::StandingRole,
+        action: &str,
+    ) -> Result<(), String> {
+        let Ok(item) = self.live_item(scope_item_id) else {
+            return Ok(());
+        };
+        let Ok(effective) = self.effective_instructions_of(scope_item_id) else {
+            return Ok(());
+        };
+        match effective.with_manager_role(Some(role)).budget_error {
+            None => Ok(()),
+            Some(error) => Err(format!(
+                "{action} would put \"{}\" over the instruction budget: {error}. \
+                 Shorten its instructions (or those it inherits), then try again.",
+                item.title
+            )),
+        }
+    }
+
     /// Display label of an instruction scope for error messages.
     fn scope_label(&self, work_item_id: Option<&str>) -> String {
         match work_item_id {

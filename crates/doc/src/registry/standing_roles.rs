@@ -190,6 +190,30 @@ impl RegistryDoc {
         worker_model: Option<&StandingRoleModel>,
         operation_id: &str,
     ) -> Result<(), String> {
+        let id = standing_role_id(StandingRoleKind::Manager, scope_item_id);
+        let existing = self.standing_role_by_id(&id);
+        let replayed = self
+            .overlay_row(KIND_STANDING_ROLES, &id)
+            .and_then(|row| row_to::<RawStandingRole>(&row))
+            .is_some_and(|raw| raw.read_only_ops.iter().any(|seen| seen == operation_id));
+        if !replayed {
+            // The role text follows the worker model, so the item must still
+            // fit its budget with the resulting model. A rejected change
+            // writes nothing.
+            let mut role = existing.unwrap_or_else(|| StandingRole {
+                id,
+                role: StandingRoleKind::Manager,
+                scope_item_id: scope_item_id.to_owned(),
+                current_chat_id: None,
+                chain: Vec::new(),
+                fallback_chain: Vec::new(),
+                state: StandingRoleState::Idle,
+                worker_model: None,
+                read_only: None,
+            });
+            role.worker_model = worker_model.cloned();
+            self.check_manager_role_budget(scope_item_id, &role, "Changing the worker model")?;
+        }
         self.set_manager_setting(scope_item_id, operation_id, "workerModel", json!(worker_model))
     }
 
@@ -411,6 +435,9 @@ impl RegistryDoc {
         // no record here at all) is never overwritten with a default or with
         // the value this device read, and `readOnlyOps` is never touched. An
         // empty chain is not written: an absent field already reads as empty.
+        if role == StandingRoleKind::Manager {
+            self.check_manager_role_budget(scope_item_id, &record, "Adopting this chat as the Manager")?;
+        }
         let mut role_set = holder_fields(&record);
         if !existed && !record.fallback_chain.is_empty() {
             role_set.insert("fallbackChain".to_owned(), json!(record.fallback_chain));
@@ -724,7 +751,11 @@ impl RegistryDoc {
             StandingRoleModel::validate_chain(std::slice::from_ref(model))?;
         }
         let id = standing_role_id(role, scope_item_id);
-        self.standing_role_by_id(&id).ok_or("role does not exist")?;
+        let mut record = self.standing_role_by_id(&id).ok_or("role does not exist")?;
+        if role == StandingRoleKind::Manager {
+            record.worker_model = worker_model.clone();
+            self.check_manager_role_budget(scope_item_id, &record, "Changing the worker model")?;
+        }
         self.commit_rows(vec![(
             KIND_STANDING_ROLES,
             id,
