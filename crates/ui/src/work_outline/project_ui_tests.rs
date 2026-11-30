@@ -175,6 +175,154 @@ fn project_page_queue_section_has_no_note_for_a_running_queue(cx: &mut gpui::Tes
     assert!(vcx.debug_bounds("work-queue-pause-note").is_none());
 }
 
+/// The Swarm section reads quota, Living Docs and the pinned plan only while it
+/// is open. The reads go to the engine, so a test engine records them.
+#[gpui::test]
+fn swarm_reads_only_when_its_section_is_open(cx: &mut gpui::TestAppContext) {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let _guard = runtime.enter();
+    let dir = tempfile::tempdir().unwrap();
+    let mut snapshot = instruction_fixture::snapshot("s1");
+    snapshot.items.iter_mut().find(|item| item.id == HOUSEKEEPING).unwrap().is_project = true;
+    let (overview, _, vcx) = instruction_overview(cx, dir.path(), snapshot, reply_ok);
+    let (out, mut requests) = tokio::sync::mpsc::channel::<String>(256);
+    let (_replies, inbound) = tokio::sync::mpsc::channel::<String>(256);
+    let state = overview.update(vcx, |overview, _| overview.state.clone());
+    state.update(vcx, |state, _| state.set_test_engine(crate::state::EngineHandle::from_test_client(mast_rpc::RpcClient::new(out, inbound))));
+    let details = open_details(&overview, vcx, HOUSEKEEPING);
+    vcx.simulate_resize(gpui::size(gpui::px(1200.0), gpui::px(9000.0)));
+    draw(vcx);
+
+    let swarm_reads = |requests: &mut tokio::sync::mpsc::Receiver<String>| {
+        let mut methods = Vec::new();
+        while let Ok(frame) = requests.try_recv() {
+            let request: serde_json::Value = serde_json::from_str(&frame).unwrap();
+            let method = request["method"].as_str().unwrap_or_default().to_owned();
+            if method == mast_rpc::methods::GET_LIVING_DOCS || method == mast_rpc::methods::GET_QUOTA_HEADROOM {
+                methods.push(method);
+            }
+        }
+        methods.sort();
+        methods
+    };
+    let toggle = |vcx: &mut gpui::VisualTestContext| {
+        let at = row_bounds(vcx, "detail-section-swarm-toggle".into()).expect("the Swarm header is drawn").center();
+        vcx.simulate_click(at, gpui::Modifiers::default());
+        vcx.run_until_parked();
+        draw(vcx);
+    };
+
+    assert!(row_bounds(vcx, "detail-section-swarm".into()).is_some());
+    assert!(!details.read_with(vcx, |d, _| d.section_is_open("swarm")), "closed by default");
+    vcx.run_until_parked();
+    draw(vcx);
+    assert!(swarm_reads(&mut requests).is_empty(), "a closed Swarm section sends no read");
+
+    toggle(vcx);
+    assert!(details.read_with(vcx, |d, _| d.section_is_open("swarm")));
+    let mut expected = vec![mast_rpc::methods::GET_LIVING_DOCS.to_owned(), mast_rpc::methods::GET_QUOTA_HEADROOM.to_owned()];
+    expected.sort();
+    assert_eq!(swarm_reads(&mut requests), expected, "opening reads Living Docs and quota once each");
+    draw(vcx);
+    assert!(swarm_reads(&mut requests).is_empty(), "drawing an open section again does not read again");
+
+    toggle(vcx);
+    assert!(!details.read_with(vcx, |d, _| d.section_is_open("swarm")));
+    draw(vcx);
+    assert!(swarm_reads(&mut requests).is_empty(), "closing sends no read");
+}
+
+/// The selectors in the Item page (S2) table of `docs/internal/w5-t12b-acceptance.md`,
+/// section 10, that are debug selectors in the code, by the fixture that draws them.
+/// Rows of that table with no selector of their own (`work-item-crumb`, `waiting-week`,
+/// `waiting-clear`, `waiting-custom`, `work-item-child`, the reference buttons,
+/// `work-item-archive`, `work-item-restore`, and the toggles of the retired
+/// description, effective and references blocks) have nothing to measure and are
+/// left out; so are the ones that need state this fixture does not have:
+/// `work-item-open-plan` (a pinned plan), `work-item-review-work` (a branch review
+/// in the Shell), `project-document-task` (a documentation scan),
+/// `work-item-description-editor`, `-save` and `-cancel` (the editor open) and
+/// `work-item-details-error` (an error).
+///
+/// Any item, archived or not.
+const ITEM_PAGE_ANY_ITEM: &[&str] = &[
+    "work-item-crumb-space-root",
+    "work-item-associate-toggle",
+    "waiting-tomorrow",
+    "work-item-project-toggle",
+    "work-item-save-template",
+];
+/// An item that is not archived: the action bar's Start Chat.
+const ITEM_PAGE_LIVE_ITEM: &[&str] = &["work-item-start-chat"];
+/// An item with an associated Chat (API has `chat-api` and a dangling `chat-ghost`).
+const ITEM_PAGE_WITH_CHATS: &[&str] = &["work-item-chat-0", "work-item-chat-remove-0"];
+/// An item that is not a project: Convert to project.
+const ITEM_PAGE_PLAIN_ITEM: &[&str] = &["work-item-convert-project"];
+/// A project: the action bar's documentation inventory and re-sync.
+const ITEM_PAGE_PROJECT: &[&str] = &["project-document-inventory", "project-resync-start"];
+
+#[gpui::test]
+fn every_inventoried_item_page_selector_is_present(cx: &mut gpui::TestAppContext) {
+    use crate::work_outline::section_state::{DetailKind, registry};
+    let dir = tempfile::tempdir().unwrap();
+    let mut snapshot = instruction_fixture::snapshot("s1");
+    snapshot.items.iter_mut().find(|item| item.id == HOUSEKEEPING).unwrap().is_project = true;
+    let (overview, _, vcx) = instruction_overview(cx, dir.path(), snapshot, reply_ok);
+    vcx.simulate_resize(gpui::size(gpui::px(1200.0), gpui::px(20000.0)));
+    draw(vcx);
+
+    let check = |vcx: &mut gpui::VisualTestContext, fixture: &str, present: &[&[&str]], absent: &[&[&str]]| {
+        for selector in present.iter().flat_map(|group| group.iter()) {
+            assert!(row_bounds(vcx, (*selector).to_owned()).is_some(), "{fixture} draws {selector}");
+        }
+        for selector in absent.iter().flat_map(|group| group.iter()) {
+            assert!(row_bounds(vcx, (*selector).to_owned()).is_none(), "{fixture} does not draw {selector}");
+        }
+    };
+    let expand_all = |vcx: &mut gpui::VisualTestContext, details: &Entity<WorkItemDetails>| {
+        details.update(vcx, |d, cx| d.set_all_sections_for_test(true, cx));
+        draw(vcx);
+    };
+
+    let details = open_details(&overview, vcx, API);
+    expand_all(vcx, &details);
+    check(
+        vcx,
+        "a plain item with chats",
+        &[ITEM_PAGE_ANY_ITEM, ITEM_PAGE_LIVE_ITEM, ITEM_PAGE_WITH_CHATS, ITEM_PAGE_PLAIN_ITEM],
+        &[ITEM_PAGE_PROJECT],
+    );
+
+    let details = open_details(&overview, vcx, HOUSEKEEPING);
+    expand_all(vcx, &details);
+    check(
+        vcx,
+        "a project",
+        &[ITEM_PAGE_ANY_ITEM, ITEM_PAGE_LIVE_ITEM, ITEM_PAGE_PROJECT],
+        &[ITEM_PAGE_PLAIN_ITEM, ITEM_PAGE_WITH_CHATS],
+    );
+
+    let details = open_details(&overview, vcx, RETIRED);
+    expand_all(vcx, &details);
+    check(
+        vcx,
+        "an archived item",
+        &[ITEM_PAGE_ANY_ITEM, ITEM_PAGE_PLAIN_ITEM],
+        &[ITEM_PAGE_LIVE_ITEM, ITEM_PAGE_PROJECT],
+    );
+
+    let details = open_details(&overview, vcx, "");
+    expand_all(vcx, &details);
+    check(vcx, "the Space root", &[], &[ITEM_PAGE_LIVE_ITEM, ITEM_PAGE_PROJECT]);
+    for spec in registry(DetailKind::SpaceRoot) {
+        if fixture_cannot_show(DetailKind::SpaceRoot, spec.id) {
+            continue;
+        }
+        assert!(row_bounds(vcx, format!("detail-section-{}", spec.id)).is_some(), "the Space root draws {}", spec.id);
+        assert!(details.read_with(vcx, |d, _| d.section_is_open(spec.id)), "Expand all opened {}", spec.id);
+    }
+}
+
 // The Tracker flow for one descendant project's Manager slot: adopt an
 // existing chat into the vacant slot, see its settings, then hand the occupied
 // slot off. Each step sends the one call the host expects, for the same

@@ -85,6 +85,23 @@ impl WorkItemDetails {
         self.sections.is_open(self.detail_kind(), id, false)
     }
 
+    /// Store a section's open choice the way a header click does (tests).
+    #[cfg(test)]
+    pub(crate) fn store_section_choice(&mut self, id: &'static str, open: bool, cx: &mut Context<Self>) {
+        let dir = self.state.read(cx).data_dir.clone();
+        self.sections.ensure_loaded(dir.as_deref());
+        let kind = self.detail_kind();
+        self.sections.set(kind, id, open, dir.as_deref());
+        cx.notify();
+    }
+
+    /// Expand all (`true`) or Collapse all (`false`), as the action bar's buttons
+    /// do; the Space root has no such buttons (tests).
+    #[cfg(test)]
+    pub(crate) fn set_all_sections_for_test(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.set_all_sections(open, cx);
+    }
+
     /// Expand Proposed instructions (the Outline / chat-header indicators).
     pub(crate) fn open_proposals(&mut self, cx: &mut Context<Self>) {
         self.reveal_section("proposals", cx);

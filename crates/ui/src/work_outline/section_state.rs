@@ -215,6 +215,9 @@ pub(crate) struct SectionStore {
     loaded: bool,
     /// Choices made before the file could be read, flushed on load.
     pending: BTreeMap<(DetailKind, String), bool>,
+    /// Sections opened for this session only. A load replaces `entries`, so
+    /// they are applied again after it; a user toggle of the section ends one.
+    revealed: BTreeSet<(DetailKind, String)>,
 }
 
 impl SectionStore {
@@ -229,6 +232,9 @@ impl SectionStore {
         let mut entries = overview_positions::load_string_set(dir, DETAILS_SECTIONS_FILE);
         for ((kind, id), open) in &pending {
             apply_choice(&mut entries, *kind, id, *open);
+        }
+        for (kind, id) in &self.revealed {
+            apply_choice(&mut entries, *kind, id, true);
         }
         self.entries = entries;
         if !pending.is_empty() {
@@ -254,10 +260,12 @@ impl SectionStore {
     /// It is not written to the file.
     pub(crate) fn reveal(&mut self, kind: DetailKind, id: &str) {
         apply_choice(&mut self.entries, kind, id, true);
+        self.revealed.insert((kind, id.to_owned()));
     }
 
     /// Record a user toggle and persist it.
     pub(crate) fn set(&mut self, kind: DetailKind, id: &str, open: bool, data_dir: Option<&Path>) {
+        self.revealed.remove(&(kind, id.to_owned()));
         apply_choice(&mut self.entries, kind, id, open);
         match (self.loaded, data_dir) {
             (true, Some(dir)) => update_file(dir, |set| apply_choice(set, kind, id, open)),
@@ -270,6 +278,7 @@ impl SectionStore {
     /// Expand all or Collapse all: an explicit entry for every section of the kind.
     pub(crate) fn set_all(&mut self, kind: DetailKind, open: bool, data_dir: Option<&Path>) {
         for spec in registry(kind) {
+            self.revealed.remove(&(kind, spec.id.to_owned()));
             apply_choice(&mut self.entries, kind, spec.id, open);
         }
         match (self.loaded, data_dir) {
@@ -407,6 +416,24 @@ mod tests {
         assert!(!store.is_open(DetailKind::Item, "queue", false), "the early toggle wins");
         let on_disk = overview_positions::load_string_set(dir.path(), DETAILS_SECTIONS_FILE);
         assert_eq!(read_choice(&on_disk, DetailKind::Item, "queue"), Some(false), "and was flushed");
+    }
+
+    #[test]
+    fn a_reveal_made_before_the_load_survives_it() {
+        let dir = tempfile::tempdir().unwrap();
+        loaded(dir.path()).set(DetailKind::Item, "queue", false, Some(dir.path()));
+        let mut store = SectionStore::default();
+        store.ensure_loaded(None);
+        store.reveal(DetailKind::Item, "queue");
+        assert!(store.is_open(DetailKind::Item, "queue", false));
+        store.ensure_loaded(Some(dir.path()));
+        assert!(store.is_open(DetailKind::Item, "queue", false), "the load did not drop the reveal");
+        let on_disk = overview_positions::load_string_set(dir.path(), DETAILS_SECTIONS_FILE);
+        assert_eq!(read_choice(&on_disk, DetailKind::Item, "queue"), Some(false), "and the reveal was never written");
+
+        // A user toggle ends a reveal.
+        store.set(DetailKind::Item, "queue", false, Some(dir.path()));
+        assert!(!store.is_open(DetailKind::Item, "queue", false));
     }
 
     #[test]

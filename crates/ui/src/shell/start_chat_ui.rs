@@ -197,6 +197,17 @@ impl StartChatDialog {
         })
     }
 
+    /// What a successful start hands to the composer's sticky picks: nothing
+    /// while the seeded picks stand, only the changed ones after the user
+    /// changed some, and everything for a dialog that was not prefilled.
+    fn adoption(&self, cx: &App) -> super::start_chat_prefill::Adoption {
+        use super::start_chat_prefill::Adoption;
+        let Some(prefill) = self.prefill.as_ref() else { return Adoption::Everything };
+        let pickers = self.pickers.read(cx);
+        let draft = pickers.draft();
+        prefill.adoption(draft.harness, draft.model.as_deref(), draft.reasoning, pickers.launch_context_window(cx))
+    }
+
     pub(super) fn can_start(&self, cx: &App) -> bool {
         if self.branch_review.is_some() {
             return !self.starting && self.pickers.read(cx).resolved(cx).chat_config().is_some_and(|config| config.model.as_deref().is_some_and(|model| !model.trim().is_empty()));
@@ -340,11 +351,14 @@ impl Shell {
         let composer_pickers = self.composer.read(cx).pickers().clone();
         let picker_device = Some(device_id.clone()).filter(|device| !device.is_empty());
         let pickers = cx.new(|cx| Pickers::new_chat_launcher(&composer_pickers, picker_device, cx));
-        let prefill = super::start_chat_prefill::plan(&snapshot, item_id, standing_role);
-        if let Some(prefill) = &prefill {
+        let mut prefill = super::start_chat_prefill::plan(&snapshot, item_id, standing_role);
+        if let Some(prefill) = &mut prefill {
             pickers.update(cx, |pickers, cx| {
                 pickers.seed_resolved(prefill.harness, prefill.model.clone(), prefill.reasoning, prefill.window, cx)
             });
+            let draft = pickers.read(cx).draft();
+            let (harness, model, reasoning) = (draft.harness, draft.model.clone(), draft.reasoning);
+            prefill.record_initial(harness, model, reasoning);
         }
         let item_for_events = item_id.to_owned();
         let picker_events = cx.subscribe(
@@ -1178,7 +1192,7 @@ impl Shell {
         let pickers = dialog.pickers.clone();
         // A seeded default is not the user's pick: it never becomes the
         // composer's sticky selection unless they changed it.
-        let adopt_picks = !dialog.prefill_unchanged(cx);
+        let adoption = dialog.adoption(cx);
         let mut params = CreateChatForWorkItemParams {
             work_item_id: dialog.item_id.clone(),
             initial_prompt: WorkItemPrompt {
@@ -1211,12 +1225,20 @@ impl Shell {
                     return;
                 };
                 dialog.starting = false;
-                if result.is_ok() && adopt_picks {
-                    // A chat started with these picks: they become the
-                    // composer's last-used new-chat selection.
-                    let picks = pickers.read(cx).new_chat_defaults().clone();
+                if result.is_ok() && adoption != super::start_chat_prefill::Adoption::Nothing {
+                    // A chat started with these picks: what the user chose
+                    // becomes the composer's last-used new-chat selection. A
+                    // seeded default the user left alone does not.
+                    let launcher_picks = pickers.read(cx).new_chat_defaults().clone();
+                    let harness = pickers.read(cx).resolved(cx).harness;
                     let composer_pickers = this.composer.read(cx).pickers().clone();
                     composer_pickers.update(cx, |composer_pickers, cx| {
+                        let picks = match adoption {
+                            super::start_chat_prefill::Adoption::Changed(changed) => composer_pickers
+                                .new_chat_defaults()
+                                .adopting(&launcher_picks, harness, changed),
+                            _ => launcher_picks,
+                        };
                         composer_pickers.adopt_new_chat_picks(&picks, cx)
                     });
                 }
@@ -3223,6 +3245,128 @@ mod tests {
                 defaults.model_for(mast_proto::HarnessId::ClaudeCode).map(|m| m.id.as_str()),
                 Some("sonnet"),
                 "a seeded default is not the composer's sticky pick"
+            );
+        });
+    }
+
+    fn sonnet_high_snapshot(effort: mast_proto::ReasoningLevel) -> WorkOutlineSnapshot {
+        let mut snapshot = execution_fixture::snapshot("s1");
+        snapshot.space_settings.role_model_defaults.set(
+            mast_proto::LaunchRole::Worker,
+            mast_proto::RoleModelSetting {
+                model: mast_proto::FieldSetting::Value(mast_proto::StandingRoleModel {
+                    harness: "claude-code".into(),
+                    model: Some("sonnet".into()),
+                }),
+                effort: mast_proto::FieldSetting::Value(effort),
+                ..Default::default()
+            },
+        );
+        snapshot
+    }
+
+    /// A seeded effort the model's ladder does not list is lowered to the
+    /// model's default level once the catalog is loaded, and still counts as
+    /// the seeded pick.
+    #[gpui::test]
+    fn a_seeded_effort_outside_the_models_ladder_is_clamped_to_it(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (shell, cx) = test_shell(cx, dir.path());
+        let calls = seed(&shell, cx, sonnet_high_snapshot(mast_proto::ReasoningLevel::XHigh), true, validated_ok(), launched("chat-new"));
+        seed_composer_picker(&shell, cx);
+        shell
+            .update(cx, |shell, cx| shell.open_start_chat("s1", HOUSEKEEPING, cx))
+            .unwrap();
+        draw(cx);
+        let pickers = dialog_pickers(&shell, cx);
+        assert_eq!(
+            pickers.read_with(cx, |pickers, _| pickers.draft().reasoning),
+            Some(mast_proto::ReasoningLevel::High),
+            "the sonnet ladder is low, medium and high"
+        );
+        shell.read_with(cx, |shell, cx| {
+            let Some(WorkOutlineModal::StartChat(dialog)) = &shell.work_outline_modal else {
+                panic!("dialog");
+            };
+            assert!(dialog.prefill_unchanged(cx), "the clamped effort is the seeded one");
+        });
+        start_with_prompt(&shell, cx, "Ship it");
+        let creates = calls_to(&calls, mast_rpc::methods::CREATE_CHAT_FOR_WORK_ITEM);
+        assert_eq!(creates.len(), 1);
+        assert_eq!(creates[0]["config"]["reasoning"], "high");
+    }
+
+    /// Changing the effort adopts the effort only: the seeded model is not the
+    /// composer's pick, and a pick the composer made meanwhile is not undone.
+    #[gpui::test]
+    fn a_changed_effort_is_adopted_but_the_seeded_model_and_the_composers_own_pick_are_not(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (shell, cx) = test_shell(cx, dir.path());
+        let calls = seed(&shell, cx, sonnet_high_snapshot(mast_proto::ReasoningLevel::High), true, validated_ok(), launched("chat-new"));
+        seed_composer_picker(&shell, cx);
+        shell
+            .update(cx, |shell, cx| shell.open_start_chat("s1", HOUSEKEEPING, cx))
+            .unwrap();
+        draw(cx);
+        let composer_pickers = shell.update(cx, |shell, cx| shell.composer.read(cx).pickers().clone());
+        composer_pickers.update(cx, |pickers, _| {
+            pickers
+                .defaults_mut_for_tests()
+                .remember_model(mast_proto::HarnessId::ClaudeCode, "fable".into(), "Fable".into());
+        });
+        let pickers = dialog_pickers(&shell, cx);
+        pickers.update(cx, |pickers, cx| pickers.pick_reasoning_for_tests(mast_proto::ReasoningLevel::Low, cx));
+
+        start_with_prompt(&shell, cx, "Ship it");
+        let creates = calls_to(&calls, mast_rpc::methods::CREATE_CHAT_FOR_WORK_ITEM);
+        assert_eq!(creates.len(), 1);
+        assert_eq!(creates[0]["config"]["model"], "sonnet");
+        assert_eq!(creates[0]["config"]["reasoning"], "low");
+        composer_pickers.read_with(cx, |pickers, _| {
+            let defaults = pickers.new_chat_defaults();
+            assert_eq!(defaults.reasoning, Some(mast_proto::ReasoningLevel::Low), "the changed effort is adopted");
+            assert_eq!(
+                defaults.model_for(mast_proto::HarnessId::ClaudeCode).map(|m| m.id.as_str()),
+                Some("fable"),
+                "the model was seeded, not chosen: the composer keeps its own"
+            );
+        });
+    }
+
+    /// Changing the model adopts the model only: the seeded effort is not the
+    /// composer's pick.
+    #[gpui::test]
+    fn a_changed_model_is_adopted_but_the_seeded_effort_is_not(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (shell, cx) = test_shell(cx, dir.path());
+        let calls = seed(&shell, cx, sonnet_high_snapshot(mast_proto::ReasoningLevel::High), true, validated_ok(), launched("chat-new"));
+        seed_composer_picker(&shell, cx);
+        shell
+            .update(cx, |shell, cx| shell.open_start_chat("s1", HOUSEKEEPING, cx))
+            .unwrap();
+        draw(cx);
+        let pickers = dialog_pickers(&shell, cx);
+        pickers.update(cx, |pickers, cx| pickers.pick_model_for_tests("fable", cx));
+
+        start_with_prompt(&shell, cx, "Ship it");
+        let creates = calls_to(&calls, mast_rpc::methods::CREATE_CHAT_FOR_WORK_ITEM);
+        assert_eq!(creates.len(), 1);
+        assert_eq!(creates[0]["config"]["model"], "fable");
+        assert_eq!(creates[0]["config"]["reasoning"], "high");
+        let composer_pickers = shell.update(cx, |shell, cx| shell.composer.read(cx).pickers().clone());
+        composer_pickers.read_with(cx, |pickers, _| {
+            let defaults = pickers.new_chat_defaults();
+            assert_eq!(
+                defaults.model_for(mast_proto::HarnessId::ClaudeCode).map(|m| m.id.as_str()),
+                Some("fable"),
+                "the changed model is adopted"
+            );
+            assert_eq!(
+                defaults.reasoning,
+                Some(mast_proto::ReasoningLevel::Medium),
+                "the seeded effort is not the composer's pick"
             );
         });
     }

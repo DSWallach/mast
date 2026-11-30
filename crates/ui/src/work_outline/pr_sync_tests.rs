@@ -423,6 +423,44 @@ fn models_editor_closes_on_cancel_escape_and_an_outside_click_without_sending(cx
     assert!(role_model_calls(&calls).is_empty(), "nothing was ever sent");
 }
 
+/// Escape closes an open Models editor before it reaches the details panel's own
+/// chain: an unsaved instruction draft is neither asked about nor closed by that
+/// Escape, only by the next.
+#[gpui::test]
+fn escape_closes_the_models_editor_before_the_details_escape_chain(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (overview, calls, vcx) = pr_overview(cx, dir.path(), sync_snapshot(None), model_list_reply(Ok(claude_catalog())));
+    let details = open_models(&overview, vcx, "");
+    vcx.update(|window, cx| {
+        details.update(cx, |d, cx| {
+            d.begin_instruction_draft(None, window, cx);
+            d.set_instruction_text("Keep the UI accessible.", cx);
+        })
+    });
+    draw(vcx);
+    assert!(details.read_with(vcx, |d, _| d.instruction_draft.is_some()));
+
+    open_role_editor(vcx, "worker");
+    press(vcx, "models-edit-model-claude-haiku-5-5".into());
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    draw(vcx);
+    assert!(!has(vcx, "models-edit-worker"), "the first Escape closes the editor");
+    details.read_with(vcx, |d, _| {
+        assert!(d.instruction_draft.is_some(), "the draft is still open");
+        assert!(d.captured_confirm.is_none(), "and nothing asked about discarding it");
+    });
+    assert!(overview.read_with(vcx, |o, _| o.work_item_details.is_some()), "the panel stays open");
+
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    draw(vcx);
+    details.read_with(vcx, |d, _| {
+        assert!(d.captured_confirm.is_some(), "the next Escape reaches the draft, which asks before discarding");
+    });
+    assert!(role_model_calls(&calls).is_empty(), "nothing was sent");
+}
+
 #[gpui::test]
 fn opening_another_roles_editor_discards_the_first_ones_draft(cx: &mut gpui::TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
@@ -521,6 +559,88 @@ fn a_transport_failure_offers_retry_with_the_same_operation_id(cx: &mut gpui::Te
     assert_eq!(all.len(), attempts.len() + 1);
     assert_eq!(all.last().unwrap()["operationId"], attempts[0]["operationId"], "Retry re-sends the same operation id");
     assert!(!has(vcx, "models-edit-worker"), "the retry went through");
+}
+
+/// The body of a closed section is not drawn at all, and comes back when it opens.
+#[gpui::test]
+fn a_closed_section_does_not_build_its_body(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (overview, _calls, vcx) = pr_overview(cx, dir.path(), sync_snapshot(None), default_reply);
+    let details = open_models(&overview, vcx, "");
+    let body = ["models-section", "models-worker-model", "models-note"];
+    for selector in body {
+        assert!(has(vcx, selector), "{selector}: the Models section is open by default");
+    }
+    let height = |vcx: &mut gpui::VisualTestContext| {
+        f32::from(row_bounds(vcx, "detail-section-models".into()).expect("the section is drawn").size.height)
+    };
+    let open_height = height(vcx);
+
+    press(vcx, "detail-section-models-toggle".into());
+    assert!(!details.read_with(vcx, |d, _| d.section_is_open("models")));
+    assert!(has(vcx, "detail-section-models-toggle"), "the header stays");
+    for selector in body {
+        assert!(!has(vcx, selector), "{selector}: a closed section builds no body");
+    }
+    assert!(height(vcx) < open_height, "the closed section is only its header");
+
+    press(vcx, "detail-section-models-toggle".into());
+    for selector in body {
+        assert!(has(vcx, selector), "{selector}: opening builds the body again");
+    }
+}
+
+#[gpui::test]
+fn a_fresh_editor_does_not_show_an_earlier_saves_transport_failure(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let reply = |method: &str, params: &serde_json::Value| {
+        if method == "WorkOutlineMutate" && params["op"] == "setRoleModelDefault" {
+            return Err(mast_rpc::RpcError::Transport("down".into()));
+        }
+        model_list_reply(Ok(claude_catalog()))(method, params)
+    };
+    let (overview, _calls, vcx) = pr_overview(cx, dir.path(), sync_snapshot(None), reply);
+    open_models(&overview, vcx, "");
+    open_role_editor(vcx, "worker");
+    press(vcx, "models-edit-model-claude-haiku-5-5".into());
+    press(vcx, "models-save".into());
+    assert!(has(vcx, "models-editor-unreachable") && has(vcx, "models-save-retry"));
+
+    press(vcx, "models-cancel".into());
+    assert!(!has(vcx, "models-edit-worker"));
+    open_role_editor(vcx, "worker");
+    assert!(
+        !has(vcx, "models-editor-unreachable") && !has(vcx, "models-save-retry"),
+        "a new editor, with new inputs, starts without the old failure"
+    );
+}
+
+#[gpui::test]
+fn a_model_with_no_ladder_falls_back_to_the_harness_levels_in_the_editor(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let reply = |method: &str, params: &serde_json::Value| {
+        if method == "ListHarnesses" {
+            return Ok(serde_json::json!([{
+                "id": "claude-code", "name": "Claude Code", "supportsSteering": true,
+                "steeringMode": "step-boundary", "reasoningLevels": ["low", "medium", "high"],
+            }]));
+        }
+        model_list_reply(Ok(claude_catalog()))(method, params)
+    };
+    let (overview, calls, vcx) = pr_overview(cx, dir.path(), sync_snapshot(None), reply);
+    open_models(&overview, vcx, "");
+    open_role_editor(vcx, "worker");
+    // The catalog rows list no ladder, so the harness's own is offered.
+    for level in ["low", "medium", "high"] {
+        assert!(has(vcx, &format!("models-edit-effort-{level}")), "{level} comes from the harness");
+    }
+    assert!(!has(vcx, "models-edit-effort-max"), "a level the harness does not advertise is not offered");
+    assert_eq!(calls_to(&calls, "ListHarnesses").len(), 1, "the harness list loads once, not on every draw");
+    press(vcx, "models-edit-effort-high".into());
+    press(vcx, "models-save".into());
+    let sent = role_model_calls(&calls);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0]["effort"], serde_json::json!({"value": "high"}));
 }
 
 /// A second Save while the first is in flight waits, and closing the editor after a

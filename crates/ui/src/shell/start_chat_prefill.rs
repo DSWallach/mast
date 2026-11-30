@@ -13,6 +13,7 @@ use mast_proto::{
 };
 
 use crate::manager_models::harness_of;
+pub(super) use crate::settings::composer::ChangedPicks;
 
 /// The picks a dialog was seeded with and the text that names their source.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,6 +25,22 @@ pub(super) struct Prefill {
     pub(super) window: Option<u64>,
     /// "from project default", or one phrase per field when they differ.
     pub(super) label: String,
+    /// The launcher's harness and model right after seeding. A prefill that
+    /// carries only an effort leaves these to the composer's own picks, and a
+    /// change to them still counts: they are always compared to these.
+    initial_harness: Option<HarnessId>,
+    initial_model: Option<String>,
+}
+
+/// What a start hands to the composer's sticky picks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Adoption {
+    /// The picks are still the seeded ones: nothing is adopted.
+    Nothing,
+    /// A dialog that was not prefilled: everything the launcher picked.
+    Everything,
+    /// Only the fields the user changed.
+    Changed(ChangedPicks),
 }
 
 /// The role a start plays: a standing role's own, else a worker's.
@@ -89,9 +106,12 @@ pub(super) fn plan(
     let window = (harness == Some(HarnessId::Codex))
         .then(|| source_phrase(&resolved.context_window.source).and(resolved.context_window.value))
         .flatten();
+    let model = model.and_then(|model| model.model.clone());
     Some(Prefill {
         harness,
-        model: model.and_then(|model| model.model.clone()),
+        initial_harness: harness,
+        initial_model: model.clone(),
+        model,
         reasoning,
         window,
         label: label_of(&resolved, window.is_some()),
@@ -99,7 +119,29 @@ pub(super) fn plan(
 }
 
 impl Prefill {
-    /// Whether the dialog's picks are still the seeded ones.
+    /// Record the launcher's picks right after seeding it. The effort is the
+    /// one the launcher kept, which can differ from the resolved one when the
+    /// model's ladder does not list it; the harness and model are the
+    /// launcher's own, whether seeded or the composer's.
+    pub(super) fn record_initial(
+        &mut self,
+        harness: Option<HarnessId>,
+        model: Option<String>,
+        reasoning: Option<ReasoningLevel>,
+    ) {
+        self.initial_harness = harness;
+        self.initial_model = model;
+        if self.reasoning.is_some() {
+            self.reasoning = reasoning;
+        }
+    }
+
+    fn agent_changed(&self, harness: Option<HarnessId>, model: Option<&str>) -> bool {
+        harness != self.initial_harness || model != self.initial_model.as_deref()
+    }
+
+    /// Whether the dialog's picks are still the seeded ones: the harness and
+    /// model always, the effort and window only when they were seeded.
     pub(super) fn unchanged(
         &self,
         harness: Option<HarnessId>,
@@ -107,10 +149,27 @@ impl Prefill {
         reasoning: Option<ReasoningLevel>,
         window: Option<u64>,
     ) -> bool {
-        self.harness.is_none_or(|seeded| harness == Some(seeded))
-            && self.model.as_deref().is_none_or(|seeded| model == Some(seeded))
+        !self.agent_changed(harness, model)
             && self.reasoning.is_none_or(|seeded| reasoning == Some(seeded))
             && self.window.is_none_or(|seeded| window == Some(seeded))
+    }
+
+    /// What a start adopts into the composer's sticky picks.
+    pub(super) fn adoption(
+        &self,
+        harness: Option<HarnessId>,
+        model: Option<&str>,
+        reasoning: Option<ReasoningLevel>,
+        window: Option<u64>,
+    ) -> Adoption {
+        if self.unchanged(harness, model, reasoning, window) {
+            return Adoption::Nothing;
+        }
+        Adoption::Changed(ChangedPicks {
+            agent: self.agent_changed(harness, model),
+            effort: self.reasoning.is_none_or(|seeded| reasoning != Some(seeded)),
+            window: self.window.is_none_or(|seeded| window != Some(seeded)),
+        })
     }
 }
 
@@ -244,5 +303,58 @@ mod tests {
         assert!(prefill.unchanged(harness, model_id, None, Some(500_000)));
         assert!(!prefill.unchanged(harness, model_id, None, Some(250_000)));
         assert!(!prefill.unchanged(harness, model_id, None, None));
+    }
+
+    #[test]
+    fn an_effort_only_prefill_still_notices_a_harness_or_model_change() {
+        let snapshot = snapshot_with(RoleModelSetting {
+            effort: FieldSetting::Value(ReasoningLevel::High),
+            ..Default::default()
+        });
+        let mut prefill = plan(&snapshot, LAUNCH, None).expect("seeded");
+        assert_eq!((prefill.harness, prefill.model.clone()), (None, None), "the prefill names no agent");
+        prefill.record_initial(Some(HarnessId::ClaudeCode), Some("opus".into()), Some(ReasoningLevel::High));
+        let high = Some(ReasoningLevel::High);
+        assert!(prefill.unchanged(Some(HarnessId::ClaudeCode), Some("opus"), high, None));
+        assert!(!prefill.unchanged(Some(HarnessId::ClaudeCode), Some("sonnet"), high, None), "a model change");
+        assert!(!prefill.unchanged(Some(HarnessId::Codex), Some("opus"), high, None), "a harness change");
+        assert!(!prefill.unchanged(Some(HarnessId::ClaudeCode), Some("opus"), Some(ReasoningLevel::Low), None));
+    }
+
+    #[test]
+    fn an_effort_the_launcher_clamped_counts_as_the_seeded_one() {
+        let snapshot = snapshot_with(RoleModelSetting {
+            model: model("claude-sonnet-5-5"),
+            effort: FieldSetting::Value(ReasoningLevel::XHigh),
+            ..Default::default()
+        });
+        let mut prefill = plan(&snapshot, LAUNCH, None).expect("seeded");
+        let (harness, model_id) = (Some(HarnessId::ClaudeCode), Some("claude-sonnet-5-5"));
+        prefill.record_initial(harness, model_id.map(str::to_owned), Some(ReasoningLevel::High));
+        assert!(prefill.unchanged(harness, model_id, Some(ReasoningLevel::High), None));
+        assert!(!prefill.unchanged(harness, model_id, Some(ReasoningLevel::XHigh), None));
+    }
+
+    #[test]
+    fn a_start_adopts_nothing_while_seeded_and_only_the_changed_fields_after() {
+        let snapshot = snapshot_with(RoleModelSetting {
+            model: model("claude-sonnet-5-5"),
+            effort: FieldSetting::Value(ReasoningLevel::High),
+            ..Default::default()
+        });
+        let prefill = plan(&snapshot, LAUNCH, None).expect("seeded");
+        let (harness, model_id) = (Some(HarnessId::ClaudeCode), Some("claude-sonnet-5-5"));
+        let high = Some(ReasoningLevel::High);
+        assert_eq!(prefill.adoption(harness, model_id, high, None), Adoption::Nothing);
+
+        let Adoption::Changed(effort) = prefill.adoption(harness, model_id, Some(ReasoningLevel::Low), None) else {
+            panic!("a changed effort is adopted");
+        };
+        assert!(effort.effort && !effort.agent, "{effort:?}");
+
+        let Adoption::Changed(agent) = prefill.adoption(harness, Some("claude-opus-5-5"), high, None) else {
+            panic!("a changed model is adopted");
+        };
+        assert!(agent.agent && !agent.effort, "{agent:?}");
     }
 }

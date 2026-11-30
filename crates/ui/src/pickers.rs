@@ -880,6 +880,11 @@ impl Pickers {
         }
         if reasoning.is_some() {
             self.config.reasoning = reasoning;
+            // Held to the selected model's ladder once its catalog is loaded,
+            // as every other pick is; before that the engine lowers it.
+            if self.selected_model(cx).is_some() {
+                self.config.reasoning = clamp_reasoning(reasoning, &self.trait_ladder(cx));
+            }
         }
         cx.notify();
     }

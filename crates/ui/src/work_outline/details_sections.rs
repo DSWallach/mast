@@ -80,3 +80,7 @@ impl WorkItemDetails {
         .into_any_element()
     }
 }
+
+#[cfg(test)]
+#[path = "details_sections_tests.rs"]
+mod tests;

@@ -73,10 +73,11 @@ pub fn save_string_set_unique(data_dir: &Path, file_name: &str, set: &BTreeSet<S
     ));
     let json = mast_proto::stable_json::to_vec_pretty_sorted(set)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    std::fs::write(&tmp, json)?;
-    std::fs::rename(&tmp, &dest).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
-    })
+    std::fs::write(&tmp, json)
+        .and_then(|()| std::fs::rename(&tmp, &dest))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
 }
 
 /// Load an ordered JSON string array from `{data_dir}/{file_name}`.

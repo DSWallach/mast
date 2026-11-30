@@ -328,6 +328,50 @@ fn effort_choices_come_from_the_models_own_ladder() {
 }
 
 #[test]
+fn a_model_with_no_ladder_falls_back_to_the_harness_levels() {
+    let ladder = vec![ReasoningLevel::Low, ReasoningLevel::Medium, ReasoningLevel::High];
+    let mut levels = HarnessLevels::default();
+    assert!(levels.begin(&None, false));
+    assert!(!levels.begin(&None, true), "a load in flight is left alone");
+    levels.finish(&None, Ok(vec![(HarnessId::ClaudeCode, ladder.clone()), (HarnessId::Codex, vec![ReasoningLevel::Max])]));
+    assert!(!levels.begin(&None, false), "a loaded list is not loaded again");
+
+    let mut catalogs = ManagerModels::default();
+    loaded(
+        &mut catalogs,
+        HarnessId::ClaudeCode,
+        vec![catalog_model("bare", &[], &[]), catalog_model("own", &[ReasoningLevel::Low, ReasoningLevel::XHigh], &[])],
+    );
+    let offered = |catalogs: &ManagerModels, levels: &HarnessLevels, harness: &str, model: &str| {
+        editor_effort_choices(catalogs, levels, &None, Some(&srm(harness, model)), HarnessId::ClaudeCode)
+    };
+    assert_eq!(offered(&catalogs, &levels, "claude-code", "bare"), ladder, "no ladder of its own: the harness's");
+    assert_eq!(
+        offered(&catalogs, &levels, "claude-code", "own"),
+        vec![ReasoningLevel::Low, ReasoningLevel::XHigh],
+        "a model's own ladder wins"
+    );
+    assert_eq!(offered(&catalogs, &levels, "codex", "gpt-5"), vec![ReasoningLevel::Max], "the model's own harness supplies the fallback");
+
+    let unloaded = ManagerModels::default();
+    assert_eq!(offered(&unloaded, &levels, "claude-code", "bare"), ladder, "an unloaded catalog still offers the harness's");
+    assert_eq!(
+        editor_effort_choices(&unloaded, &levels, &None, None, HarnessId::ClaudeCode),
+        ladder,
+        "no resolved model: the harness being viewed"
+    );
+
+    let mut failed = HarnessLevels::default();
+    assert!(failed.begin(&None, false));
+    failed.finish(&None, Err("offline".into()));
+    assert!(offered(&catalogs, &failed, "claude-code", "bare").is_empty(), "a failed harness list offers nothing extra");
+    assert!(!failed.begin(&None, false), "a failure is not retried by drawing again");
+    assert!(failed.begin(&None, true), "Reload and Retry load again");
+    assert!(offered(&catalogs, &HarnessLevels::default(), "claude-code", "bare").is_empty());
+    assert!(HarnessLevels::default().levels(&Some("other".into()), HarnessId::ClaudeCode).is_empty(), "levels are per device");
+}
+
+#[test]
 fn a_model_value_needs_a_loaded_catalog_but_inherit_and_auto_do_not() {
     let mut catalogs = ManagerModels::default();
     let value = FieldSetting::Value(srm("claude-code", "claude-sonnet-5-5"));

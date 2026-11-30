@@ -388,6 +388,21 @@ fn effort_choices(model: Option<&Model>, harness_levels: &[ReasoningLevel]) -> V
     }
 }
 
+/// The efforts the editor offers for the model the field would resolve to: its
+/// catalog ladder, else the ladder its harness advertises (also while the
+/// catalog is not loaded). With no resolved model, the harness being viewed.
+fn editor_effort_choices(
+    catalogs: &ManagerModels,
+    harness_levels: &HarnessLevels,
+    target: &Option<String>,
+    effective: Option<&StandingRoleModel>,
+    viewed: HarnessId,
+) -> Vec<ReasoningLevel> {
+    let harness = effective.and_then(|model| harness_of(&model.harness)).unwrap_or(viewed);
+    let fallback = harness_levels.levels(target, harness);
+    effort_choices(catalog_entry(catalogs, target, effective), &fallback)
+}
+
 /// The sizes the host accepts, narrowed to the ones the model's catalog lists
 /// as `contextWindow` choices when it lists any.
 fn window_choices(model: Option<&Model>) -> Vec<u64> {
@@ -867,11 +882,60 @@ struct Editor {
     error: Option<String>,
 }
 
+/// What a device's harness list currently holds.
+#[derive(Debug, Clone, PartialEq)]
+enum HarnessLevelsState {
+    Loading,
+    Ready(Vec<(HarnessId, Vec<ReasoningLevel>)>),
+    Failed,
+}
+
+/// The reasoning ladder each harness advertises, per device. A model whose
+/// catalog row lists no ladder of its own offers its harness's, as the
+/// pickers' traits popover does. A failed load is kept, not retried on every
+/// draw; Reload and Retry load again.
+#[derive(Debug, Default)]
+struct HarnessLevels {
+    loads: HashMap<Option<String>, HarnessLevelsState>,
+}
+
+impl HarnessLevels {
+    /// Whether the caller should start a load for `target` now.
+    fn begin(&mut self, target: &Option<String>, force: bool) -> bool {
+        match self.loads.get(target) {
+            Some(HarnessLevelsState::Loading) => return false,
+            Some(_) if !force => return false,
+            _ => {}
+        }
+        self.loads.insert(target.clone(), HarnessLevelsState::Loading);
+        true
+    }
+
+    fn finish(&mut self, target: &Option<String>, result: Result<Vec<(HarnessId, Vec<ReasoningLevel>)>, String>) {
+        let state = match result {
+            Ok(levels) => HarnessLevelsState::Ready(levels),
+            Err(_) => HarnessLevelsState::Failed,
+        };
+        self.loads.insert(target.clone(), state);
+    }
+
+    /// The ladder `harness` advertises on `target`; empty until the list loads.
+    fn levels(&self, target: &Option<String>, harness: HarnessId) -> Vec<ReasoningLevel> {
+        match self.loads.get(target) {
+            Some(HarnessLevelsState::Ready(list)) => {
+                list.iter().find(|(id, _)| *id == harness).map(|(_, levels)| levels.clone()).unwrap_or_default()
+            }
+            _ => Vec::new(),
+        }
+    }
+}
+
 pub(super) struct ModelsState {
     /// The item this state was last used for.
     scope: Option<String>,
     editor: Option<Editor>,
     catalogs: ManagerModels,
+    harness_levels: HarnessLevels,
     ops: HashMap<(String, LaunchRole), RoleOp>,
     flows: UndoFlows,
     why_open: HashSet<LaunchRole>,
@@ -887,6 +951,7 @@ impl Default for ModelsState {
             scope: None,
             editor: None,
             catalogs: ManagerModels::default(),
+            harness_levels: HarnessLevels::default(),
             ops: HashMap::new(),
             flows: UndoFlows::default(),
             why_open: HashSet::new(),
@@ -1036,6 +1101,7 @@ impl WorkItemDetails {
     /// `reload` forces it, as the Reload and Retry controls do.
     fn load_models_catalog(&mut self, harness: HarnessId, reload: bool, cx: &mut Context<Self>) {
         let target = self.models_target(cx);
+        self.load_harness_levels(&target, reload, cx);
         let started = if reload {
             self.models.catalogs.begin_reload(&target, harness)
         } else {
@@ -1061,6 +1127,30 @@ impl WorkItemDetails {
         .detach();
     }
 
+    /// Start (or reuse) the load of the harness descriptors on `target`: their
+    /// ladders are the effort choices of a model whose catalog row lists none.
+    fn load_harness_levels(&mut self, target: &Option<String>, force: bool, cx: &mut Context<Self>) {
+        if !self.models.harness_levels.begin(target, force) {
+            return;
+        }
+        let task = self.state.read(cx).work_outline_actions().list_harnesses(target.clone());
+        let target = target.clone();
+        cx.spawn(async move |this, cx| {
+            let result = task.await.map_err(|error| error.message).map(|descriptors| {
+                descriptors
+                    .into_iter()
+                    .map(|descriptor| (descriptor.id, descriptor.reasoning_levels))
+                    .collect::<Vec<_>>()
+            });
+            this.update(cx, |this, cx| {
+                this.models.harness_levels.finish(&target, result);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn open_models_editor(&mut self, role: LaunchRole, field: Field, window: &mut Window, cx: &mut Context<Self>) {
         if self.models_editability(cx) != Editability::Editable {
             return;
@@ -1077,6 +1167,10 @@ impl WorkItemDetails {
         let effective = effective_model(&snapshot, &self.item_id, role, &draft);
         let harness = self.models.catalogs.viewed(&self.models_view_key(role), effective.as_ref());
         self.models.error = None;
+        // A failure of an earlier save is about those inputs, not this editor's.
+        if let Some(op) = self.models.ops.get_mut(&(self.item_id.clone(), role)) {
+            op.transport_failed = false;
+        }
         self.models.editor = Some(Editor { role, focus: field, opened, draft, harness, error: None });
         self.load_models_catalog(harness, false, cx);
         cx.notify();
@@ -1626,7 +1720,7 @@ impl WorkItemDetails {
         let effort_modes = mode_choices(&editor.draft.effort, inherit_label(snapshot, &self.item_id, role, Field::Effort), AUTO_SELECTABLE);
         let mut effort_block = field_block(Field::Effort, theme).child(self.render_mode_row(Field::Effort, effort_modes, theme, cx));
         let mut efforts = div().flex().flex_wrap().gap(px(4.0));
-        for level in effort_choices(ladder_model.as_ref(), &[]) {
+        for level in editor_effort_choices(&self.models.catalogs, &self.models.harness_levels, &target, effective.as_ref(), harness) {
             efforts = efforts.child(
                 chip_button(
                     format!("models-edit-effort-{}", reasoning_label(level).to_ascii_lowercase()),
@@ -1737,6 +1831,57 @@ impl WorkItemDetails {
     ) {
         let suggestion = Suggestion { model, effort, window, fingerprint: fingerprint.into(), why: "Seeded for the test".into() };
         self.models.suggestions = Box::new(FixtureSuggestions(HashMap::from([(role, suggestion)])));
+    }
+}
+
+/// The Claude Code models the editor preview lists, so the card shows its model list, efforts and
+/// window sizes without an engine to ask.
+#[cfg(feature = "snapshot")]
+fn preview_catalog() -> Vec<Model> {
+    let ladder = [ReasoningLevel::Low, ReasoningLevel::Medium, ReasoningLevel::High, ReasoningLevel::XHigh, ReasoningLevel::Max];
+    let window = || mast_proto::ModelOption {
+        id: "contextWindow".into(),
+        label: "Context window".into(),
+        choices: ["200k", "1m"]
+            .into_iter()
+            .map(|id| ModelOptionChoice { id: id.into(), label: id.to_ascii_uppercase() })
+            .collect(),
+        default_choice: "200k".into(),
+    };
+    let row = |id: &str, label: &str, levels: &[ReasoningLevel], options: Vec<mast_proto::ModelOption>| Model {
+        id: id.into(),
+        label: label.into(),
+        description: None,
+        reasoning_levels: levels.to_vec(),
+        options,
+    };
+    vec![
+        row("claude-fable-5-1", "Fable 5.1", &ladder, vec![window()]),
+        row("claude-opus-5-5", "Opus 5.5", &ladder, vec![window()]),
+        row("claude-sonnet-5", "Sonnet 5", &ladder[..4], vec![window()]),
+        row("claude-haiku-4-5", "Haiku 4.5", &[], Vec::new()),
+    ]
+}
+
+#[cfg(feature = "snapshot")]
+impl WorkItemDetails {
+    /// Preview: the Worker editor open on its Model field, with `preview_catalog` already loaded.
+    /// Call after `set_data`. It does what `open_models_editor` does without the engine request,
+    /// and records the scope so the first draw does not close the editor as another item's.
+    pub(crate) fn set_preview_models_editor(&mut self, cx: &mut Context<Self>) {
+        let Some(snapshot) = self.snapshot.clone() else { return };
+        let role = LaunchRole::Worker;
+        let opened = current_setting(&snapshot, &self.item_id, role).unwrap_or_default();
+        let draft = Draft::from_setting(&opened);
+        let effective = effective_model(&snapshot, &self.item_id, role, &draft);
+        let harness = self.models.catalogs.viewed(&self.models_view_key(role), effective.as_ref());
+        let target = self.models_target(cx);
+        if self.models.catalogs.begin_load(&target, harness, false, Instant::now()) {
+            self.models.catalogs.finish(&target, harness, Ok(preview_catalog()), Instant::now());
+        }
+        self.models.scope = Some(self.item_id.clone());
+        self.models.editor = Some(Editor { role, focus: Field::Model, opened, draft, harness, error: None });
+        cx.notify();
     }
 }
 
