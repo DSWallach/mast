@@ -1043,7 +1043,7 @@ mod tests {
         let mut core = WakeCore::new();
         let a = raised(&mut core, "w1", "a", 0);
         core.record(ORCH, a, 0);
-        let t = 5 * WAKE_WINDOW_MS;
+        let t = 2 * WAKE_WINDOW_MS; // well inside USER_HOLD_MAX_MS of the window opening at 0
         core.note_user_activity(ORCH, t, Some(true));
         // A live draft holds, on a timer that ends when it goes stale.
         assert_eq!(

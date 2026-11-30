@@ -2265,7 +2265,10 @@ async fn a_report_pulled_back_by_a_user_send_goes_out_after_that_turn() {
     // applies, so the user's turn outlasts that window here.
     rig.advance(WAKE_WINDOW_MS);
     let _ = rig.finish.send(());
-    rig.wait_for(|| !rig.core.sessions.turn_in_flight(ORCH), "the user's turn to end").await;
+    // With the window and the user's quiet period both over, the report may
+    // start its own turn as soon as the user's ends.
+    let reported = |rig: &Rig| rig.wake_prompts().iter().any(|p| p.contains("pulled back report"));
+    rig.wait_for(|| !rig.core.sessions.turn_in_flight(ORCH) || reported(&rig), "the user's turn to end").await;
     rig.wakes.ingest_sessions(&[session(ORCH, SessionStatus::Idle)]).await;
     rig.wait_for(|| rig.wake_prompts().iter().any(|p| p.contains("pulled back report")), "the pulled-back report").await;
     rig.settle().await;
