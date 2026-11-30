@@ -71,20 +71,45 @@ too. `PeerGitPut` (staging chunks, no effect) and `PeerGitBundle` (a read of a
 branch) are not recorded.
 
 The write is sent to the peer as a **keyed call**: a new peer method
-`PeerKeyedCall { key, method, params }` instead of the bare method. The peer
-engine B keeps a small durable ledger of keys. For a keyed call it:
+`PeerKeyedCall { key, method, params }` instead of the bare method. `params` must
+not carry `targetDeviceId`: B refuses a keyed call that does, so the effect's owner
+is always B and nothing is forwarded to a third device whose progress a B restart
+would not stop.
 
-1. refuses it if the key carries a **tombstone**;
-2. returns the stored reply if the key already **applied** (so a retry cannot
-   apply twice);
-3. otherwise runs `method` through its normal `handle`, stores key -> reply, and
-   returns the reply.
+The peer engine B keeps a durable **ledger** of keys, scoped by the calling pairing
+(one device's keys never collide with or tombstone another's). A key is in one of
+four states: `running`, `applied` (with the stored reply), `tombstoned` and
+`settled`. All transitions happen **under one ledger lock, check-and-mark per key,
+so a keyed call and an outcome query for the same key are linearized**:
 
-And a new peer method `PeerCallOutcome { key }` answers with `applied` (and the
-reply), or, if B has not seen the key, **writes a tombstone and answers
-`refused`**. The tombstone is the fence: once B has answered `refused`, a late
-arrival of that call is refused at B, so the answer is final. That is how an
-effect that may still be landing is "fenced at its owner".
+- `PeerKeyedCall(K)`: under the lock, if K is `tombstoned` the call is refused; if
+  `applied`, the stored reply is returned (a retry cannot apply twice); if
+  `running`, the call is refused (a second copy); if unseen, K is written
+  **`running` durably before `handle` is called**, the lock is released, `method`
+  runs through B's normal `handle`, and on completion K becomes `applied` with the
+  reply, which is returned.
+- `PeerCallOutcome(K)`: under the same lock, `applied` answers `applied` + reply;
+  `running` answers **`pending`** (the effect may still land, so A keeps asking);
+  `tombstoned` or `settled` answer as stored; an unseen key is written
+  **`tombstoned` and answered `refused`**. The tombstone is the fence: a late arrival
+  of that call is refused, so `refused` is final.
+- **B restart.** A key still `running` when B starts can no longer land: nothing on
+  B is executing it. B marks it `settled` and answers it as `settled` ("the effect
+  is unknown, and it is final"). A may release on `settled`. The fence is about "no
+  late effect", not "known applied", so this is safe.
+
+Either ordering of a racing call and query is safe: the call marks `running`
+first (the query answers `pending`), or the tombstone lands first (the call is
+refused). The unsound alternative, a tombstone written while a `running` handler is
+still executing, cannot happen because `running` is written before `handle` and the
+query reads it under the lock.
+
+**Ledger hygiene.** After A clears a record it sends `PeerCallAck { key }`; B then
+deletes the key. A key is also pruned after 7 days whatever its state. Pruning is
+safe because a keyed call is bound to one connection and its in-flight handler: once
+that connection is gone and the key has been answered and acknowledged, the call
+cannot arrive later, and a tombstone has nothing left to refuse; 7 days is far
+beyond any delivery delay a connection-bound call can have.
 
 Resolution of a record on A:
 
@@ -93,10 +118,10 @@ Resolution of a record on A:
 - **Anything after the send that is not a clean reply**: a call timeout (120 s),
   a dropped link, B restarting, an engine restart with the record still there.
   The record becomes `unknown` and stays on the count. The engine asks
-  `PeerCallOutcome` with backoff (1 s doubling to 30 s) until B answers
-  `applied` or `refused`; either clears the record. The 120 s timeout is therefore
-  only the point at which the engine stops waiting for the reply and starts
-  asking, never a release.
+  `PeerCallOutcome` with backoff (1 s doubling to 30 s). `pending` means keep
+  asking; `applied`, `refused` or `settled` clears the record. The 120 s timeout is
+  therefore only the point at which the engine stops waiting for the reply and
+  starts asking, never a release.
 - **Before the send**: not saved, link gone, refused at the dial (401, a pairing B
   has revoked), connection refused. Nothing reached B, no record is kept, the call
   fails and leaves no count.
@@ -112,20 +137,24 @@ Resolution of a record on A:
 ### 3. The peer refuses writes by default
 
 The pairing listener today accepts every method from any connection that holds
-the bearer. It becomes **read-only unless the connection positively identifies as
-a known writer**. The tag is a handshake field the client sends; the listener
-reads it and the authenticated service refuses the mutation methods (`Mutate`,
-`QueueCommand`, `QueueMessage`, `ReportToParent`, `PeerGitPut`, `PeerGitApply`,
-`PeerKeyedCall`, and the other state-changing peer methods) on a connection
-without a writer tag, with an error that names the route. Known writers, each of
-which keeps working, found by searching for every dial of the listener:
+the bearer. It becomes **default-deny by allowlist**: a connection that does not
+positively identify as a known writer (a handshake tag the client sends) may call
+only these read methods, and **everything else is refused** with an error that
+names the route, so a mutating peer method added later is closed by default:
+`LocalDevice`, `EngineInfo`, `WatchDevices`, `WatchSpaces`, `WatchChats`,
+`WatchSessions`, `WatchDocMessages`, `WatchWorkOutline`, `ListHarnesses`,
+`ListModels`, `PeerGitBundle`, `PeerGitRead`, `PeerCommandStatus`. That list is
+every read method `mast mcp --peer` sends today; a test asserts each read the MCP
+server makes is on it, so a read added without being listed fails loudly. Known
+writers, each of which keeps working, found by searching for every dial of the
+listener, are allowed every method:
 
 | Writer | Where it dials | Tag |
 | --- | --- | --- |
 | the engine's peer link for `peer_call` (new) | `rpc.rs` peer dispatch | `engine-link` |
 | the engine's other outbound uses: Lead launch (`PeerLeadCreate`), report collection and ack, command status, polling | `rpc.rs:238`, `rpc.rs:375`, `agent_tools/command_run.rs:838`, `peer_outbound.rs:286` | `engine-link` |
 | pairing (`mast peer add`) | `apps/mast/src/peer_cli.rs`, a pairing code, not the bearer | unchanged (not a bearer connection) |
-| `mast mcp --peer NAME` | `crates/mcp/src/mast.rs` | `mcp` (read-only) |
+| `mast mcp --peer NAME` | `crates/mcp/src/mast.rs` | `mcp` (allowlist only) |
 
 The UI does not dial the pairing listener (it uses the engine's own socket), so
 it is unaffected. An older client, a hand-rolled one, or a stock `mast mcp
@@ -206,21 +235,28 @@ gated hooks, not sleeps.
    refused by B for every mutating tool, for a chat that was handed off and for one
    that was not, while a user call over the engine's link and the successor's
    `peer_call` both work. Proves requirement 2.
-   Test: `a_direct_peer_registration_cannot_write_while_users_and_the_successor_still_can`.
+   An untagged client is refused everything outside the allowlist, and a keyed call
+   with `targetDeviceId` is refused. Test:
+   `a_direct_peer_registration_cannot_write_while_users_and_the_successor_still_can`.
 3. **Admitted work at hand-off, delayed delivery.** A `peer_call` held at the peer
    (hook in B's keyed-call handler) after A admitted it: the record stays, the stop
    is not recorded and the successor does not start until B has replied; the effect
    is on B once and the successor starts once.
    Test: `a_peer_call_admitted_before_the_commit_holds_the_successor_until_the_peer_replies`.
-4. **Unknown outcomes.** (a) The link is cut after B received the call: the record
-   becomes `unknown`, the successor stays held, `PeerCallOutcome` finds it
-   `applied`, and only then is the successor released. (b) The call never reached B:
+4. **Unknown outcomes.** (a) The link is cut after B received the call, with B's
+   keyed-call handler held mid-execution by a hook: the record becomes `unknown`,
+   A asks while B is still running, the answer is `pending` and **no tombstone is
+   written**; when the hook is released the effect lands once, the next ask answers
+   `applied`, and only then is the successor released. (a2) B restarts while the
+   call was `running`: B marks the key `settled`, A's ask is answered `settled`, the
+   successor is released and no effect lands later. (b) The call never reached B:
    the outcome query tombstones the key, B refuses a late arrival, and the
    successor is released. (c) The call timeout fires: the engine starts asking,
    nothing is released. (d) B is unreachable: the successor stays held, a notice
    after five asks, a Required Action after ten, and the user's release clears the
    record with its notice.
-   Tests: `a_link_cut_after_the_send_holds_the_successor_until_the_peer_answers_applied`,
+   Tests: `a_link_cut_after_the_send_gets_pending_while_the_peer_still_runs_it_and_no_tombstone`,
+   `a_peer_restart_while_a_call_was_running_answers_settled_and_nothing_lands_later`,
    `an_unseen_call_is_tombstoned_and_a_late_arrival_is_refused`,
    `a_call_timeout_starts_asking_and_never_releases_the_successor`,
    `an_unreachable_peer_keeps_the_successor_held_until_the_user_releases_it`.
