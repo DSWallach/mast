@@ -3952,6 +3952,12 @@ impl DocHost {
     /// queued like an event message (not from the user) with a stable id so a redelivery after an
     /// engine restart is deduplicated.
     pub(crate) fn queue_build_job_wake(&self, chat_id: &str, text: &str, message_id: &str) -> Result<String, EngineError> {
+        // The queue itself appends whatever it is given, so the stable id is checked here: a wake
+        // that is still queued is the same wake. A successor chat has its own queue; what keeps a
+        // hand-off from sending it a wake already delivered is the waiter's `wake_state`.
+        if self.open(chat_id)?.doc.has_queued_id(message_id) {
+            return Ok(message_id.to_owned());
+        }
         self.queue_event_message(chat_id, text, message_id)
     }
 
@@ -7986,6 +7992,22 @@ mod tool_blob_cache_tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].text, "second");
         assert_eq!(handle.doc.take_queued("second").unwrap().unwrap().text, "second");
+    }
+
+    #[tokio::test]
+    async fn a_build_wake_redelivered_with_its_stable_id_is_queued_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = host(Arc::new(DocsStore::open(dir.path()).unwrap()));
+        let id = "build-wake-job-1";
+        host.queue_build_job_wake("owner", "build finished", id).unwrap();
+        host.queue_build_job_wake("owner", "build finished", id).unwrap();
+        let rows = host.open("owner").unwrap().doc.read_queue().unwrap();
+        assert_eq!(rows.iter().filter(|row| row.id == id).count(), 1, "a repeat is the same wake");
+        // A successor has its own queue, so the same id queues there: the waiter's wake state,
+        // copied at a hand-off, is what stops a delivered wake being sent to it.
+        host.queue_build_job_wake("successor", "build finished", id).unwrap();
+        let rows = host.open("successor").unwrap().doc.read_queue().unwrap();
+        assert_eq!(rows.iter().filter(|row| row.id == id).count(), 1);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

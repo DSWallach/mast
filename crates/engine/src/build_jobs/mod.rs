@@ -51,7 +51,7 @@
 //! - A slot stays occupied for the whole job, test phase included, because the job owns the slot,
 //!   not because Cargo's lock is held.
 //!
-//! # Store schema (version 1)
+//! # Store schema (version 2)
 //!
 //! W3-T2 (tools), W3-T5 (merge queue) and W3-T6 (UI) read these tables; do not change a column
 //! without bumping `PRAGMA user_version` and adding a migration.
@@ -68,7 +68,19 @@
 //!         wake_next_at, PK(job_id, chat_id))                       -- the owner and every coalesced chat
 //! meta(key PK, value)                                -- last_ran:<host>
 //! quiet_windows(host PK, lease_id, owner, requested_at, granted_at NULL, expires_at)
+//! frozen_suites(item PK, space_id, suite_id, argv_hash, spec_json, frozen_by, frozen_at)   -- version 2
+//! approved_builds(id PK, item, space_id, sha, suite_id, argv_hash, generation, spec_json,
+//!                 repo_dir, decided_by, rule_id, needs_card, owner_chat, wake_target, job_id NULL,
+//!                 state, reason, order_started_at, order_op, flagged, cancelled_by_withdraw,
+//!                 created_at, updated_at, UNIQUE(item, sha, suite_id, argv_hash, generation))
+//! approved_build_approvers(row_id, dispatch_op_id, reviewer_chat, dispatch_started_at, PK(row_id, dispatch_op_id))
+//! dispatch_verdicts(dispatch_op_id PK, outcome approved|rejected, row_id, at)
+//! approval_refusals(id PK, caller_chat, at, reason, detail)  -- bounded audit, no uniqueness
 //! ```
+//!
+//! The version-2 tables are the approved-build recovery of [`approved`]
+//! (`docs/internal/approved-build-recovery-matrix.md`). A version-1 database opens and gains them;
+//! an older Mast refuses a version-2 database.
 //!
 //! `state` is `awaiting_approval | queued | running | succeeded | failed | cancelled | timed_out |
 //! lost`. Timestamps are epoch milliseconds.

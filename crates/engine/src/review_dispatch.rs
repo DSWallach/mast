@@ -50,7 +50,14 @@ pub struct ReviewDispatcher {
     /// Review operations whose launch is running now. A report that overlaps
     /// one leaves its record alone.
     launching: Arc<Mutex<std::collections::BTreeSet<String>>>,
+    /// The engine has a build queue, so the reviewer is told about `approved_build_verdict`.
+    verdict_tool: bool,
 }
+
+/// What a review prompt says about the verdict tool when the engine has it. It never makes the
+/// tool required: an engine without it answers an unknown tool with an error, and the review is
+/// complete without it.
+const VERDICT_TOOL_HINT: &str = "\n\nIf you have the approved_build_verdict tool, also call it once with the full 40-hex commit and approved true or false, so an approval starts its build even if the notification to the coordinator is lost. Finishing with review_publish is enough when you do not have it.";
 
 /// Takes an operation out of [`ReviewDispatcher::launching`] when its launch ends.
 struct Launching {
@@ -194,7 +201,14 @@ impl ReviewDispatcher {
             completion_hook: Arc::new(Mutex::new(None)),
             reviewers: ReviewerSource::None,
             launching: Arc::new(Mutex::new(Default::default())),
+            verdict_tool: false,
         }
+    }
+
+    /// Tell each reviewer about `approved_build_verdict` when the engine reports it available.
+    pub fn with_approved_build_verdicts(mut self, available: bool) -> Self {
+        self.verdict_tool = available;
+        self
     }
 
     /// Whether a launch of review `operation_id` is running now, for
@@ -512,7 +526,12 @@ impl ReviewDispatcher {
                         None => (reviewer.clone(), reviewer_launch_config.clone()),
                     };
                     let launch = blocked.is_none().then(|| {
-                        review_launch(&item, &completion, &manager, &operation_id, reviewer_launch_config.clone())
+                        let mut launch =
+                            review_launch(&item, &completion, &manager, &operation_id, reviewer_launch_config.clone());
+                        if self.verdict_tool {
+                            launch.initial_prompt.text.push_str(VERDICT_TOOL_HINT);
+                        }
+                        launch
                     });
                     // Launch blockers can change on a replay. The operation's
                     // implementing chat and evidence still belong to its first report.

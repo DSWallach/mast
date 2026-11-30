@@ -191,7 +191,7 @@ The queue is off until `<engine data dir>/build-queue.json` enables it and descr
 The tool catalog a chat sees depends on its live role. A Worker sees a short list
 (its own reads, `report_to_parent`, `send_message`, user action requests, artifact
 publishing, `review_publish`, friction, the `build_*` tools, `run_command`,
-`command_status`, `await_background`, and `directive_propose`). A Verifier (a reviewer or spec auditor)
+`command_status`, `await_background`, `directive_propose`, and `approved_build_verdict`). A Verifier (a reviewer or spec auditor)
 sees a read-and-review list: chat and plan reads, `report_to_parent`,
 `review_get`, `review_publish`, friction, `bind_chat_worktree`,
 `command_status`, `await_background`, and `build_list`, `build_status` and
@@ -275,6 +275,36 @@ new proposal rejects the old one in the same write ("Superseded by proposal
 
 `directive_propose` and `directive_record_copy` count as state-changing for the
 Manager status nudge.
+
+### Approved-build recovery tools
+
+An approving review verdict is stored with a pending build request, so the build
+starts once even after a restart or a lost notification (design and failure
+matrix: `docs/internal/approved-build-recovery-matrix.md`). Two tools, neither
+in the Verifier catalog:
+
+- `approved_build_verdict {sha, approved, idempotencyKey?}` is the reviewer's.
+  It is in the Worker catalog because a reviewer Mast starts on a Worker's item
+  has the Worker profile; the engine refuses any chat that is not the reviewer
+  of a review Mast started for this item and commit, and the caller is the
+  token's chat, never an input. `sha` must be the full 40 hex digits and resolve
+  in the item's repository. A refusal is `{outcome: "refused", reason}`: it is
+  audited, takes no slot and changes nothing. An approval needs a suite frozen
+  by the item's Manager; without one it is stored `blocked` ("no frozen
+  suite") and starts when one is frozen. A rejection is final for its dispatch.
+  The review prompt names the tool only when the engine has a build queue, and
+  never makes it required: `review_publish` still completes a review.
+- `approved_build_control {action, item, suiteId, idempotencyKey, argv?, host?,
+  timeoutSecs?, sha?}` is the Manager's, refused for any other chat.
+  `freeze` records the command approved builds run for the item
+  (`validate_build_argv`, no env, the host must be a remote host that can
+  fence, and a remote host runs `cargo` only); `retry` (with `sha`) runs a
+  finished build again as the next generation. A build rejected by a review is
+  not retried: it needs a fresh approval from a new review.
+
+Approved builds run on a remote host only, and a `queued` or `running` job with
+the same host, Space, directory, command and commit is adopted rather than
+duplicated.
 
 `quota_status {}` returns this device's cached account quota windows and any
 token totals recorded for the calling chat. It also carries `broker`, the quota

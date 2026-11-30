@@ -906,6 +906,7 @@ impl EngineCore {
         .with_agent_accounts(agent_accounts.clone());
         let work_queue_cancel = tokio_util::sync::CancellationToken::new();
         let build_queue = build_jobs::startup::open(data_dir, Arc::new(BuildWake(doc_host.clone())));
+        let review_dispatch = review_dispatch.with_approved_build_verdicts(build_queue.is_ok());
         match &build_queue {
             Ok(_) => {}
             Err(reason @ build_jobs::startup::Unavailable::Invalid(_)) => {
