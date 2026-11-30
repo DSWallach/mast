@@ -1755,12 +1755,14 @@ impl AgentAccounts {
             read_at_ms: Utc::now().timestamp_millis(),
         });
         readings.retain(|_, reading| reading_age(reading.read_at_ms) < LAST_READING_LIMIT);
-        let saved = serde_json::to_vec(&*readings).map_err(|e| EngineError::Other(e.to_string()))
-            .and_then(|json| {
-                std::fs::create_dir_all(self.inner.config.root_dir()).map_err(|e| EngineError::Other(e.to_string()))?;
-                write_file_atomic(&self.last_readings_file(), &json, true)
-            });
-        if let Err(error) = saved {
+        let error = match serde_json::to_vec(&*readings) {
+            Err(error) => Some(error.to_string()),
+            Ok(json) => match std::fs::create_dir_all(self.inner.config.root_dir()) {
+                Err(error) => Some(error.to_string()),
+                Ok(()) => write_file_atomic(&self.last_readings_file(), &json, true).err().map(|error| error.to_string()),
+            },
+        };
+        if let Some(error) = error {
             tracing::warn!(target: "usage", %error, "last usage reading not saved");
         }
     }
