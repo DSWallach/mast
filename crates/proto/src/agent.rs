@@ -1220,8 +1220,8 @@ pub mod agent_tools {
     use serde_json::Value;
 
     /// Name of the injected MCP server (Claude tools surface as
-    /// `mcp__mast-agent__<tool>`). Distinct from a plain `mast`/`zeron`, so a
-    /// user-defined server (a terminal `zeron mcp`) never collides.
+    /// `mcp__mast-agent__<tool>`). Distinct from a plain `mast`/legacy `zeron`, so a
+    /// user-defined server (a terminal `mast mcp`) never collides.
     pub const SERVER_NAME: &str = "mast-agent";
     /// The server's name before the rename. Only a config key: the engine never
     /// matches on it, so chats whose history mentions `mcp__zeron-agent__<tool>`

@@ -1279,7 +1279,7 @@ fn initialize_params(harness: HarnessId) -> Value {
     json!({
         "protocolVersion": 1,
         "clientInfo": {
-            "name": "zeron",
+            "name": "mast",
             "title": "Mast",
             "version": env!("CARGO_PKG_VERSION"),
         },
