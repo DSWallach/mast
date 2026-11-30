@@ -223,6 +223,7 @@ pub fn spawn_with(data_dir: PathBuf, wakes: OrchestratorWakes, cancel: Cancellat
                 match polled {
                     Ok(()) => {
                         if let Some(outage) = link.outage.take() {
+                            wakes.note_peer_reachable(&link.saved.name).await;
                             tracing::info!(peer = %link.saved.name, down_ms = now_ms().saturating_sub(outage.since_ms), "the peer is reachable again; waiting reports will be collected");
                         }
                         link.failures = 0;

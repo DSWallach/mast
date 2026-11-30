@@ -18,6 +18,8 @@ pub const DEDUPE_TTL_MS: i64 = 10 * 60_000;
 /// A lone stopped auto-continue is delivered once it is this old, so a worker
 /// that gave up is never silent. Finished turns never wake on their own.
 pub const ROUTINE_STOP_MAX_HOLD_MS: i64 = 30 * 60_000;
+/// An advisory notice nobody was woken for is dropped after this long.
+pub const ADVISORY_TTL_MS: i64 = 30 * 60_000;
 /// Recent events remembered per orchestrator for the "unseen" marks.
 const LOG_CAP: usize = 50;
 const DELIVERED_ID_CAP: usize = 500;
@@ -49,6 +51,12 @@ pub struct WakeEvent {
     /// workers' approvals and stopped auto-continues.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub urgent: bool,
+    /// Context only (a paired device's link is down): never the reason for a
+    /// turn. It is held until a real event wakes the orchestrator and rides in
+    /// that batch, is replaced by a newer notice from the same source, and
+    /// expires after `ADVISORY_TTL_MS`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub advisory: bool,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -240,6 +248,23 @@ impl WakeCore {
         }
     }
 
+    /// Withdraw held advisory notices from `source` (its condition ended).
+    /// Returns whether any orchestrator held one.
+    pub fn drop_advisory(&mut self, source: &str) -> bool {
+        let mut dropped = false;
+        for o in self.orchs.values_mut() {
+            let before = o.held.len();
+            o.held.retain(|e| !(e.advisory && e.worker_chat_id == source));
+            if o.held.len() != before {
+                dropped = true;
+                if o.held.is_empty() {
+                    o.window_start_ms = None;
+                }
+            }
+        }
+        dropped
+    }
+
     pub fn discard_cancelled_handbacks(
         &mut self,
         orch: &str,
@@ -370,7 +395,12 @@ impl WakeCore {
         }
         // The batch window opens with the first event that can wake; routine
         // events held before it must not shorten the coalescing wait.
-        if o.held.iter().all(|e| is_routine(e.kind)) && !is_routine(event.kind) {
+        if event.advisory {
+            // A newer notice from the same source supersedes the older one.
+            let source = event.worker_chat_id.clone();
+            o.held.retain(|e| !(e.advisory && e.worker_chat_id == source));
+        }
+        if o.held.iter().all(is_quiet) && !is_quiet(&event) {
             o.window_start_ms = Some(now);
         } else if o.held.is_empty() {
             o.window_start_ms = Some(now);
@@ -434,8 +464,21 @@ impl WakeCore {
         if o.held.is_empty() {
             return Decision::Nothing;
         }
+        let before = o.held.len();
+        o.held.retain(|e| !e.advisory || now - e.at_ms < ADVISORY_TTL_MS);
+        if o.held.len() != before && o.held.is_empty() {
+            o.window_start_ms = None;
+        }
+        if o.held.is_empty() {
+            return Decision::Nothing;
+        }
         if ctx.busy {
             return Decision::Hold(WakeHoldReason::Busy);
+        }
+        // Advisory notices alone never start a turn, whatever the chat's state
+        // or `force`: they wait for a real event to carry them.
+        if o.held.iter().all(|e| e.advisory) {
+            return Decision::Hold(WakeHoldReason::Routine);
         }
         if ctx.queue_nonempty {
             return Decision::Hold(WakeHoldReason::Queued);
@@ -447,7 +490,7 @@ impl WakeCore {
             return Decision::Hold(WakeHoldReason::Draft);
         }
         let force = force || urgent;
-        if !force && o.held.iter().all(|e| is_routine(e.kind)) {
+        if !force && o.held.iter().all(is_quiet) {
             let stop_due = o.held.iter()
                 .filter(|e| e.kind == WakeEventKind::AutoContinueStopped)
                 .map(|e| e.at_ms + ROUTINE_STOP_MAX_HOLD_MS)
@@ -563,6 +606,11 @@ fn wakes(settings: &WakeSettings, event: &WakeEvent) -> bool {
 }
 
 /// Events that need no action by themselves and fold into the next batch.
+/// Routine or advisory: never the reason a wake goes out.
+fn is_quiet(event: &WakeEvent) -> bool {
+    is_routine(event.kind) || event.advisory
+}
+
 fn is_routine(kind: WakeEventKind) -> bool {
     matches!(kind, WakeEventKind::TurnFinished | WakeEventKind::AutoContinueStopped)
 }
@@ -652,6 +700,7 @@ mod tests {
             at_ms: at,
             repeats: 0,
             urgent: false,
+            advisory: false,
         }
     }
 

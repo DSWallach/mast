@@ -117,9 +117,113 @@ async fn an_unreachable_peer_tells_the_parent_once_per_outage() {
     let again = rig.wakes.note_peer_unreachable("fedora", "outage-1", &parents, "connection refused").await;
     assert_eq!(again, 0, "the same outage is not announced twice");
     assert_eq!(rig.wakes.status(ORCH).held.len(), 1);
-    rig.advance(2 * USER_QUIET_MS);
+    // An idle parent is not woken for it, even when forced.
+    rig.advance(10 * WAKE_WINDOW_MS + 2 * USER_QUIET_MS);
     rig.wakes.evaluate(ORCH, true).await;
-    rig.wait_for(|| rig.wake_prompts().iter().any(|p| p.contains("fedora") && p.contains("is down")), "the unreachable notice reaching the parent").await;
+    rig.wakes.deliver_now(ORCH).await;
+    rig.settle().await;
+    assert!(rig.wake_prompts().is_empty(), "a link-down notice never starts a turn on an idle chat");
+    assert_eq!(rig.wakes.status(ORCH).held.len(), 1);
+    // A real event wakes the parent, and the notice rides along in that one turn.
+    rig.worker_errors("w1").await;
+    rig.advance(10 * WAKE_WINDOW_MS);
+    rig.wakes.evaluate(ORCH, false).await;
+    rig.wait_for(|| rig.wake_prompts().iter().any(|p| p.contains("fedora") && p.contains("is down") && p.contains("Title w1")), "the notice riding a real wake").await;
+    assert_eq!(rig.wake_prompts().len(), 1, "one turn, not a second one for the notice");
+    let _ = rig.finish.send(());
+    rig.core.shutdown().await;
+}
+
+async fn start_orch_turn(rig: &Rig) {
+    rig.core.doc_host.queue_message(ORCH, "opening", Vec::new()).unwrap();
+    rig.wait_for(|| rig.core.sessions.turn_in_flight(ORCH), "the orchestrator's turn").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_link_down_notice_for_an_active_parent_waits_and_rides_the_next_real_wake() {
+    let rig = Rig::new().await;
+    start_orch_turn(&rig).await;
+    let parents = vec![ORCH.to_string()];
+    assert_eq!(rig.wakes.note_peer_unreachable("fedora", "o1", &parents, "refused").await, 1);
+    rig.advance(10 * WAKE_WINDOW_MS);
+    rig.wakes.evaluate(ORCH, false).await;
+    rig.settle().await;
+    assert!(rig.wake_prompts().is_empty(), "never delivered into a running turn");
+    // State change racing delivery: the turn ends, the chat is idle, the notice stays held.
+    let _ = rig.finish.send(());
+    rig.wait_for(|| !rig.core.sessions.turn_in_flight(ORCH), "the turn to end").await;
+    rig.wakes.evaluate(ORCH, false).await;
+    rig.settle().await;
+    assert!(rig.wake_prompts().is_empty(), "the turn ending does not turn the notice into a wake");
+    assert_eq!(rig.wakes.status(ORCH).held.len(), 1);
+    // The chat's own next real event carries it.
+    rig.worker_errors("w2").await;
+    rig.advance(10 * WAKE_WINDOW_MS);
+    rig.wakes.evaluate(ORCH, false).await;
+    rig.wait_for(|| rig.wake_prompts().iter().any(|p| p.contains("is down") && p.contains("Title w2")), "the carried notice").await;
+    let _ = rig.finish.send(());
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn link_down_notices_never_wake_a_finished_chat() {
+    let rig = Rig::new().await;
+    start_orch_turn(&rig).await;
+    let _ = rig.finish.send(());
+    rig.wait_for(|| !rig.core.sessions.turn_in_flight(ORCH), "the turn to finish").await;
+    rig.wakes.ingest_sessions(&[session(ORCH, SessionStatus::Completed)]).await;
+    let parents = vec![ORCH.to_string()];
+    rig.wakes.note_peer_unreachable("fedora", "o1", &parents, "refused").await;
+    rig.advance(10 * WAKE_WINDOW_MS + 2 * USER_QUIET_MS);
+    rig.wakes.evaluate(ORCH, false).await;
+    rig.wakes.evaluate(ORCH, true).await;
+    rig.settle().await;
+    assert!(rig.wake_prompts().is_empty());
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn link_down_notices_are_dropped_for_an_archived_parent_even_racing_delivery() {
+    let rig = Rig::new().await;
+    let parents = vec![ORCH.to_string()];
+    // Archived before the disconnect: nobody is told.
+    rig.core.workspace.set_chat_archived(ORCH, true).unwrap();
+    assert_eq!(rig.wakes.note_peer_unreachable("fedora", "o1", &parents, "refused").await, 0);
+    rig.core.workspace.set_chat_archived(ORCH, false).unwrap();
+    // Held while live, then archived before delivery: the notice is discarded, not woken.
+    assert_eq!(rig.wakes.note_peer_unreachable("fedora", "o2", &parents, "refused").await, 1);
+    rig.core.workspace.set_chat_archived(ORCH, true).unwrap();
+    rig.advance(10 * WAKE_WINDOW_MS + 2 * USER_QUIET_MS);
+    rig.wakes.evaluate(ORCH, false).await;
+    rig.settle().await;
+    assert!(rig.wake_prompts().is_empty());
+    assert!(rig.wakes.status(ORCH).held.is_empty());
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repeated_disconnects_keep_one_current_notice_and_recovery_withdraws_it() {
+    let rig = Rig::new().await;
+    let parents = vec![ORCH.to_string()];
+    for outage in ["o1", "o2", "o3"] {
+        assert_eq!(rig.wakes.note_peer_unreachable("fedora", outage, &parents, "refused").await, 1);
+    }
+    assert_eq!(rig.wakes.status(ORCH).held.len(), 1, "a newer outage replaces the older notice");
+    rig.advance(10 * WAKE_WINDOW_MS + 2 * USER_QUIET_MS);
+    rig.wakes.evaluate(ORCH, false).await;
+    rig.settle().await;
+    assert!(rig.wake_prompts().is_empty());
+    assert!(rig.wakes.note_peer_reachable("fedora").await);
+    assert!(rig.wakes.status(ORCH).held.is_empty(), "a recovered link is not reported later");
+    // Stale notices expire instead of riding a much later wake.
+    rig.wakes.note_peer_unreachable("fedora", "o4", &parents, "refused").await;
+    rig.advance(31 * 60_000);
+    rig.worker_errors("w1").await;
+    rig.advance(10 * WAKE_WINDOW_MS);
+    rig.wakes.evaluate(ORCH, false).await;
+    rig.wait_for(|| !rig.wake_prompts().is_empty(), "the real wake").await;
+    assert!(rig.wake_prompts().iter().all(|p| !p.contains("is down")));
+    let _ = rig.finish.send(());
     rig.core.shutdown().await;
 }
 
@@ -430,7 +534,7 @@ async fn hand_off_reclaims_a_queued_worker_report() {
         mast_engine::orchestrator_wakes::WakeEvent {
             id: "event-1".into(), key: "report-1".into(), worker_chat_id: "queued-worker".into(),
             worker_title: None, kind: WakeEventKind::WorkerReport, summary: "queued report".into(),
-            report: Some("report body".into()), final_handback: None, at_ms: 1, repeats: 0, urgent: false,
+            report: Some("report body".into()), final_handback: None, at_ms: 1, repeats: 0, urgent: false, advisory: false,
         }
     ]);
     rig.wakes.hand_off_orchestrator("queued-source", "queued-successor", "queued-source").await.unwrap();

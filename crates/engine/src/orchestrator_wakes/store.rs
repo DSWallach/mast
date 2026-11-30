@@ -63,6 +63,7 @@ mod tests {
                 at_ms,
                 repeats: 0,
                 urgent: false,
+                advisory: false,
             },
             message_id: None,
             message_text_hash: None,

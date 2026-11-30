@@ -2738,6 +2738,10 @@ impl OrchestratorWakes {
             let line = format!("{} — worker reports from {peer} are not arriving: the link to it is down", label(&state, &worker));
             let mut event = make_event(&mut state, &worker, WakeEventKind::WorkerReport, format!("peerdown:{peer}:{outage}"), &line, now);
             event.id = mast_proto::derive_id(&format!("{peer}:{outage}:{parent}"), "peer-unreachable-wake");
+            // Context, never a reason for a turn: an idle, finished or
+            // archived-soon parent must not be woken (and spend tokens) over a
+            // link that is down. It rides in the next real wake.
+            event.advisory = true;
             event.report = Some(format!(
                 "[The link to paired device {peer} is down: {detail}. Reports from your workers on it stay queued there and arrive once the link is back. Check the saved URL in `mast peer list`, or read a worker's chat through that peer's Mast MCP server.]"
             ));
@@ -2755,6 +2759,19 @@ impl OrchestratorWakes {
             }
         }
         told.len()
+    }
+
+    /// The link to `peer` is back: withdraw its link-down notices that no wake
+    /// has carried yet, so a recovered link is never reported as down later.
+    pub async fn note_peer_reachable(&self, peer: &str) -> bool {
+        let dropped = lock(&self.inner.state).core.drop_advisory(&format!("peer:{peer}"));
+        if dropped {
+            let this = self.clone();
+            if let Ok(Err(error)) = tokio::task::spawn_blocking(move || this.persist_held()).await {
+                tracing::warn!(%error, "could not persist the withdrawn peer-unreachable notice");
+            }
+        }
+        dropped
     }
 
     /// Whether `chat` is, or ever was, a Lead (its role row's chain, or a
@@ -3542,6 +3559,7 @@ fn make_event(
         at_ms: now,
         repeats: 0,
         urgent: false,
+        advisory: false,
     }
 }
 
