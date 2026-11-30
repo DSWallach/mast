@@ -92,6 +92,19 @@ use forwarding_policy::*;
 use transcript_streams::*;
 use wire_parameters::*;
 
+/// Build the future `make` returns inside this frame and box it. In debug
+/// builds an async fn reserves a stack slot for every future it awaits
+/// inline, in every arm at once, so a large callee awaited in an arm of
+/// [`EngineRpc::handle`] costs stack on every RPC, twice when the assistant
+/// bridge re-enters `handle`. Awaiting the box keeps only a pointer there.
+#[inline(never)]
+fn boxed_future<'a, T, Fut>(make: impl FnOnce() -> Fut) -> std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>
+where
+    Fut: std::future::Future<Output = T> + Send + 'a,
+{
+    Box::pin(make())
+}
+
 const FILE_SEARCH_RPC_TIMEOUT: Duration = Duration::from_secs(6);
 const FILE_SEARCH_FEATURED_PATHS: usize = 32;
 const MY_OPEN_PRS_INITIAL_WAIT: Duration = Duration::from_secs(5);
@@ -3908,12 +3921,12 @@ impl RpcService for EngineRpc {
                 let tool = p.tool.clone();
                 let result: Result<serde_json::Value, RpcError> =
                     if p.tool == mast_proto::mast_management::TOOL {
-                        self.assistant_manage(&p).await
+                        boxed_future(|| self.assistant_manage(&p)).await
                     } else if p.tool == mast_proto::agent_tools::tools::QUOTA_STATUS {
-                        self.quota_status(&p).await
+                        boxed_future(|| self.quota_status(&p)).await
                     } else if p.tool == mast_proto::agent_tools::tools::FINAL_HANDBACK {
                         match tokio::task::spawn_blocking(move || service.prepare_final_handback(&p)).await {
-                            Ok(Ok(intent)) => self.orchestrator_wakes.report_final_handback(&intent).await
+                            Ok(Ok(intent)) => boxed_future(|| self.orchestrator_wakes.report_final_handback(&intent)).await
                                 .map_err(RpcError::Failed)
                                 .and_then(|result| serde_json::to_value(result)
                                     .map_err(|error| RpcError::Failed(error.to_string()))),
@@ -3924,8 +3937,7 @@ impl RpcService for EngineRpc {
                         match tokio::task::spawn_blocking(move || service.prepare_child_launch(&p))
                             .await
                         {
-                            Ok(Ok(child)) => self
-                                .launch_child(child)
+                            Ok(Ok(child)) => boxed_future(move || self.launch_child(child))
                                 .await
                                 .map_err(|e| RpcError::Failed(e.to_wire_message()))
                                 .and_then(|reply| {
@@ -3962,7 +3974,8 @@ impl RpcService for EngineRpc {
                         .await
                         {
                             Ok(Ok(crate::agent_tools::OrchestratorSuccessor { mut launch, source, delegated, harness, model, reasoning, model_options })) => {
-                                launch.config = hand_off_config(&self.registry, self.repos.data_dir(), launch.config, self.doc_host.harness_for(&source), harness, model, reasoning, model_options).await?;
+                                let config = launch.config.take();
+                                launch.config = boxed_future(|| hand_off_config(&self.registry, self.repos.data_dir(), config, self.doc_host.harness_for(&source), harness, model, reasoning, model_options)).await?;
                                 // A chat handed off for another one cannot keep running its
                                 // turn, so the predecessor is archived once the successor
                                 // starts, as a hand-off from the dialog does.
@@ -3974,7 +3987,7 @@ impl RpcService for EngineRpc {
                                     Some(observed_roles) => crate::work_outline_launch::HandOffOrigin::User { archive: Some(true), observed_roles, automatic: false },
                                     None => crate::work_outline_launch::HandOffOrigin::Agent,
                                 };
-                                self.launch.create_orchestrator_successor(&launch, &self.orchestrator_wakes, &source, origin)
+                                boxed_future(|| self.launch.create_orchestrator_successor(&launch, &self.orchestrator_wakes, &source, origin))
                                 .await
                                 .map_err(|e| RpcError::Failed(e.to_wire_message()))
                                 .and_then(|reply| serde_json::to_value(reply).map_err(|e| RpcError::Failed(e.to_string())))
@@ -6084,8 +6097,8 @@ impl RpcService for EngineRpc {
                 let refresh_provided = params.pointer("/draft/refresh").is_some();
                 let request: mast_proto::ScheduledTasksRequest = parse_params(params)?;
                 let service = self.scheduled_tasks.as_ref().ok_or_else(|| RpcError::Failed("Scheduled tasks unavailable".into()))?;
-                let result = service
-                    .request_from_client(request, output_provided, after_success_provided, chat_mode_provided, refresh_provided)
+                let result = boxed_future(move || service
+                    .request_from_client(request, output_provided, after_success_provided, chat_mode_provided, refresh_provided))
                     .await
                     .map_err(|e| RpcError::Failed(e.to_string()))?;
                 RpcReply::value(&result)
