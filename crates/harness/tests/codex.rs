@@ -1777,7 +1777,7 @@ async fn real_image_generation_smoke() {
 fn agent_tools_injection() -> mast_harness::AgentToolsInjection {
     mast_harness::AgentToolsInjection {
         server_name: "mast-agent".into(),
-        command: PathBuf::from("/opt/zeron/bin/zeron"),
+        command: PathBuf::from("/opt/mast/bin/mast"),
         args: vec!["mcp".into()],
         env: std::collections::BTreeMap::from([("MAST_AGENT_TOKEN".into(), "tok-1".into())]),
     }
