@@ -8,8 +8,13 @@ use mast_proto::{WakeEventKind, WakeEventView, WakeHoldReason, WakeSettings, Wak
 use serde::{Deserialize, Serialize};
 
 /// How long events are collected before they go out as one message. At most
-/// one wake is delivered per window.
-pub const WAKE_WINDOW_MS: i64 = 45_000;
+/// one wake is delivered per window. Every wake re-sends the orchestrator's
+/// whole context, so this was raised from 45 s to 120 s after the Nov 29–30
+/// 2026 token spike, where 165 of one coordinator's 477 prompts were worker
+/// updates (plan artifact f83291625e62efb0613c4ca8352ea0c9). Urgent events
+/// (approvals from autonomous workers) do not wait for it. A compile-time
+/// constant: change it here to tune.
+pub const WAKE_WINDOW_MS: i64 = 120_000;
 /// Events are held while the user interacted with the chat this recently
 /// (focused, typed, sent).
 pub const USER_QUIET_MS: i64 = 120_000;

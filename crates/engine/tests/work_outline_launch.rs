@@ -2083,7 +2083,7 @@ async fn manager_context_threshold_starts_successor_with_project_status() {
     assert_eq!(rig.core.workspace.chat_assigned_work_item(&successor, SPACE).as_deref(), Some(rig.item.as_str()));
     // The transferred wake is held for one wake window, so it must not have reached the
     // successor yet. Then move the wake clock past the window instead of sleeping the
-    // real 45 s and evaluate the successor. The hook exists only in debug builds and the
+    // real 120 s and evaluate the successor. The hook exists only in debug builds and the
     // shift lasts for the rest of the test.
     assert!(!rig.mock.turns().iter().any(|turn| turn.prompt.contains("pending handoff wake")),
         "the transferred wake must stay held until the wake window elapses");
