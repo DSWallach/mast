@@ -99,6 +99,23 @@ pub fn operations() -> Value {
 mod tests {
     use super::*;
 
+    /// IS-T4: dismissing a copy or an owed update and importing directives are
+    /// the user's own actions; the assistant bridge acts as the user and
+    /// re-enters `handle`, so none of them may be listed as an operation.
+    #[test]
+    fn the_assistant_cannot_reach_copy_retirement_or_import() {
+        let guide = operations().to_string();
+        for name in [
+            "DismissDirectiveCopy",
+            "DismissOwedUpdate",
+            "ImportDirectives",
+            "dismissDirectiveCopy",
+            "retireDirectiveCopy",
+        ] {
+            assert!(!guide.contains(name), "{name} is listed as an assistant operation");
+        }
+    }
+
     #[test]
     fn guide_examples_match_the_desktop_contracts() {
         let guide = operations();

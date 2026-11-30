@@ -265,6 +265,20 @@ fn work_outline_methods_are_local_not_forwardable() {
     assert!(!is_stream_method(methods::VALIDATE_EXECUTION_CONFIGURATION));
 }
 
+/// IS-T4: copy retirement acts on state that lives on one device (a ledger, a
+/// memory directory), so the caller addresses it with `targetDeviceId`.
+#[test]
+fn copy_retirement_methods_are_forwardable_and_not_streams() {
+    for method in [
+        methods::DISMISS_DIRECTIVE_COPY,
+        methods::DISMISS_OWED_UPDATE,
+        methods::IMPORT_DIRECTIVES,
+    ] {
+        assert!(forwardable(method), "{method} is device-addressable");
+        assert!(!is_stream_method(method), "{method} does not stream");
+    }
+}
+
 /// Chat diff targets belong to the device hosting the chat: a call for
 /// another device's chat fails with `NotLocal` instead of being relayed.
 #[test]

@@ -160,7 +160,7 @@ impl Reconciler {
             }
             (Ok(_), None) => self.write(copy, RetirementOutcome::Unknown, None, None, true, report),
             (Err(refusal), Some(t)) => {
-                self.write(copy, refusal.outcome, Some(&refusal.reason), Some(t), false, report);
+                self.write(copy, refusal.outcome, Some(refusal.reason.as_str()), Some(t), false, report);
             }
             // Nothing to restore (the file is gone, or was never ours): drop the row's claim.
             (Err(refusal), None)
@@ -172,7 +172,7 @@ impl Reconciler {
                 self.write(copy, RetirementOutcome::Unknown, None, None, true, report);
             }
             (Err(refusal), None) => {
-                self.write(copy, refusal.outcome, Some(&refusal.reason), None, false, report);
+                self.write(copy, refusal.outcome, Some(refusal.reason.as_str()), None, false, report);
             }
             (Ok(_), Some(_)) => {}
         }
@@ -208,7 +208,7 @@ impl Reconciler {
                     return;
                 }
                 let summary = delta_summary(view, t);
-                match store.owe_update(&project, &doc_id, &view.id, &key, &summary) {
+                match store.owe_update(&project, &doc_id, &project, &key, &summary) {
                     Ok(_) => self.write(copy, RetirementOutcome::Owed, None, Some(t), false, report),
                     Err(error) => {
                         tracing::warn!(%error, "owed update not recorded");

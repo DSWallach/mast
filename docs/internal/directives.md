@@ -171,6 +171,89 @@ proposal …") onto the old one in the same batch, so stale proposals no longer
 wait for someone to remember them (case C5). A proposal that was already
 reviewed cannot be superseded.
 
+## Retiring copies
+
+The status has no writer, so retirement is a level-triggered reconcile
+(`crates/engine/src/directives/retire.rs`): for each copy this device owns, it
+compares what the directive should show now (`retire_target`) with the copy's
+`retirement` value and moves it in either direction. It runs at startup, on any
+registry change (a synced batch included, which covers a peer connecting) and on
+a five-minute tick, single-flight, at most 64 copies per pass. Acceptance and
+failure cases: `docs/internal/is-t4-acceptance-matrix.md`.
+
+**Which directives.** Only one that was ever in force: an approval is recorded, or
+its source is a verified user message, or it is superseded by an in-force directive
+and was not created by an agent (an imported rule a user-cited directive replaces).
+An agent-only directive never retires a copy, even when the resolver reads it
+`expired` (an `At` expiry) or `rejected (unreviewed)`. An `At` expiry counts only
+ten minutes after the time on the local clock; the skew beyond that is accepted.
+
+**The terminal replacement.** The copy names the replacement at the end of the
+`supersedes` chain (the earliest-created one when several remain) and its state. An
+expired replacement does not bring the old rule back: the banner reads
+"superseded by D-9 (expired)".
+
+**The `retirement` value.** One last-writer-wins value on the copy row
+(`at`, `byDeviceId`, `outcome`, `reason`, `terminalId`, `terminalState`, `opId`), written
+with `retiredAt` in one batch. Outcomes: `retired`, `owed` (a document that still
+holds the stale text), `refused`, `missing`, `unrelated`, `changedDuringWrite`,
+`editedSinceRetire`, `orphanedDevice`, `dismissed`, `unsupportedKind`, `overCap`
+(copies beyond the first 32 of a directive are left alone). The read side derives a
+typed `state` per copy (`pending`, `retired`, `owed`, ... with the owning device id)
+that IS-T3 draws; a copy whose device is not in the registry reads `orphanedDevice`.
+
+**Who writes.** `retireDirectiveCopy` accepts only the system actor of the device that
+owns the copy. It is state based: it re-resolves the directive when it applies and
+refuses unless the directive is retired and ever in force and the named terminal
+still matches, so a late replay after a reversal cannot retire again. The engine
+derives the operation id from the copy, the desired state and the previous
+retirement's op id, so a retry replays and retire, restore, retire is three writes.
+`dismissDirectiveCopy` is user only and never touches a file. Both ops are in
+`is_directive_op`, which the assistant bridge refuses.
+
+**Claude memory notes** (`directives/memory.rs`). The owning device writes only inside
+the allowlist it computes itself: `<home>/.claude/projects/<key>/memory/` for the
+Space's folder and its `.worktrees/*` (`<key>` is the absolute path with every
+character outside `A-Za-z0-9-` replaced by `-`), plus directories from the
+`directive-memory-roots.json` file in the data directory (a JSON array of absolute
+paths). A locator from a row is a request: it must be an absolute path to a regular
+`*.md` note (not `MEMORY.md`, not a symlink, at most 256 KiB, UTF-8, no BOM or CRLF)
+whose canonical parent is an allowed `memory` directory, and the note must relate to
+the directive (its recorded hash matches, or the token matcher scores it at least 0.35).
+The marker is textual frontmatter under `metadata:` (`status: superseded`,
+`supersededById`, `terminalState`, `supersededBy`, `retiredIndexLine`, `retiredFrom`,
+`bannerSha`), one banner line first in the body, and the note's `MEMORY.md` index line
+rewritten (`... — SUPERSEDED by D-3`). Retire order is note, index, row; restore order
+is index, note, row; a crash between steps is finished by the next pass. Restore strips
+exactly what was added and checks the result against `retiredFrom`, so an edited note
+reads `editedSinceRetire` and is left alone. Every write is a temp file created with
+`O_EXCL|O_NOFOLLOW` in the same directory, the mode kept, the parent and content
+checked again just before the rename, under a per-note and per-directory lock.
+
+**Documents.** `artifact:` and `repo:` copies, and an absolute file path outside the
+repository (`file:<deviceId>:<path>`), get one owed-update delta
+(`docs/internal/living-docs.md`). The copy reads `owed` until the document stops holding
+the wording.
+
+**Not done here.** A copy of kind `instruction` is not retired yet (the paired edit or
+remove proposal and its state machine), and the live-chat notice payload waits for the
+delivery entry point of IS-T2.
+
+## Import
+
+`ImportDirectives` (`crates/engine/src/directives/import.rs`) proposes the rules that
+already live elsewhere: Manager status Decisions and Standing preferences bullets
+(Open questions and Recent user requests are facts), live Work Outline instructions
+(source `instruction`), and Claude `feedback` and `project` notes inside the allowlist
+(linked as copies). Everything lands `proposed`: the scanner writes as the system actor,
+whose only sources are `import` and `instruction`, so nothing is in force until the user
+accepts. A row's id derives from `(locator, content hash, epoch)`; a second or partial run
+adds only what is missing, and the epoch rises only for a row that reads
+`rejected (unreviewed)`, never for one the user rejected. "Which holds?" pairs are
+computed from the rows at read time (the conflict matcher over proposed directives, other
+directives and instructions) and returned on `ListDirectives` and `ImportDirectives` as
+`conflictPairs`; nothing stores them.
+
 ## Protocol
 
 RPCs (local registry replica; forwardable with `targetDeviceId`):
@@ -181,5 +264,11 @@ local user and reply with `WorkOutlineMutateReply` (`directiveId`,
 (`proposeDirective`, `reviewDirectives`, `recordDirectiveCopy`,
 `recordDirectiveSetRevision`, `expireDirective`), which is how agent tools and
 the engine reach them with their own actors. Every proto change is additive.
+
+Copy retirement (capability `directive-retire-v1`) adds `DismissDirectiveCopy`,
+`DismissOwedUpdate` and `ImportDirectives`, all forwardable (the caller addresses the
+device that holds the state; an engine that does not host the ledger refuses
+`DismissOwedUpdate` with "not hosted here"). They exist only on the control RPC surface,
+so an agent token cannot reach them, and no agent tool or assistant operation names them.
 
 MCP tools are documented in `docs/mcp.md` ("Directive ledger tools").

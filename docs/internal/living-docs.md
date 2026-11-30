@@ -105,6 +105,27 @@ until the next check.
 `merge_blast_radius` only adds globs. A surface dropped from a later plan
 revision stays watched.
 
+## Owed updates from retired directives
+
+A directive that is replaced or expires leaves its wording in documents that
+copied it (`docs/internal/directives.md`, "Retiring copies"). The directive
+reconcile records that as one delta per `(document, directive)`:
+`LivingDocStore::owe_update(project, doc_id, owner_item, key, summary)` with
+`key = directive:<directive id>` (`DocDeltaRef.key`, empty for a worker note),
+so repeating the call changes nothing. An untracked document gets a bare row.
+`clear_delta(project, doc_id, key)` removes it, and a row that only carried deltas
+goes with its last one.
+
+Three things clear a delta: the reconcile, when it can read the document
+(`repo:` rows only, under the Space folder, no absolute path, `..` or escaping
+symlink) and the stale wording is gone; the supersession being reversed; and a
+user dismissal (`DismissOwedUpdate`). `artifact:` rows are not read here, and
+`file:<deviceId>:<absolute path>` rows (a file outside the repository on one
+device, parsed by splitting once after the device id) are never read: land and
+drift checks skip them, and they clear only by reversal or dismissal.
+
+The hand-off section lists at most 32 deltas per document and then "N more".
+
 ## Hand-off digest
 
 `build_doc_ledger_summary(pins, rows, resync_job)` takes a `DocLedgerSummary`
