@@ -108,6 +108,10 @@ pub(super) struct StartChatDialog {
     /// The model came from the Space's review defaults, so a start does not
     /// make it the composer's sticky pick.
     review_model_seeded: bool,
+    /// The role's resolved default the agent picker was seeded with, and the
+    /// text naming its source. While the picks still equal it, a start does
+    /// not make them the composer's sticky picks.
+    prefill: Option<super::start_chat_prefill::Prefill>,
     /// Let the host choose the model and agent after resolving the PR's Space.
     use_review_space_defaults: bool,
     /// Why Start cannot work at all (the owner lacks the capability).
@@ -181,6 +185,15 @@ impl StartChatDialog {
     /// The config Start sends: the picker's, review agent included.
     fn launch_config(&self, cx: &App) -> Option<mast_proto::ChatConfig> {
         self.pickers.read(cx).resolved(cx).chat_config()
+    }
+
+    /// Whether the agent picks are still the ones the role's resolved default
+    /// seeded (false when nothing was seeded).
+    fn prefill_unchanged(&self, cx: &App) -> bool {
+        self.prefill.as_ref().is_some_and(|prefill| {
+            let draft = self.pickers.read(cx).draft();
+            prefill.unchanged(draft.harness, draft.model.as_deref(), draft.reasoning)
+        })
     }
 
     pub(super) fn can_start(&self, cx: &App) -> bool {
@@ -326,6 +339,12 @@ impl Shell {
         let composer_pickers = self.composer.read(cx).pickers().clone();
         let picker_device = Some(device_id.clone()).filter(|device| !device.is_empty());
         let pickers = cx.new(|cx| Pickers::new_chat_launcher(&composer_pickers, picker_device, cx));
+        let prefill = super::start_chat_prefill::plan(&snapshot, item_id, standing_role);
+        if let Some(prefill) = &prefill {
+            pickers.update(cx, |pickers, cx| {
+                pickers.seed_resolved(prefill.harness, prefill.model.clone(), prefill.reasoning, cx)
+            });
+        }
         let item_for_events = item_id.to_owned();
         let picker_events = cx.subscribe(
             &pickers,
@@ -425,6 +444,7 @@ impl Shell {
             review_defaults: None,
             merge_gate: false,
             review_model_seeded: false,
+            prefill: prefill.clone(),
             use_review_space_defaults: false,
             launch_blocker,
             op: OperationSlot::default(),
@@ -613,6 +633,7 @@ impl Shell {
             review_defaults,
             merge_gate: false,
             review_model_seeded,
+            prefill: None,
             use_review_space_defaults,
             launch_blocker: None,
             op: OperationSlot::default(),
@@ -1154,6 +1175,9 @@ impl Shell {
             )
         });
         let pickers = dialog.pickers.clone();
+        // A seeded default is not the user's pick: it never becomes the
+        // composer's sticky selection unless they changed it.
+        let adopt_picks = !dialog.prefill_unchanged(cx);
         let mut params = CreateChatForWorkItemParams {
             work_item_id: dialog.item_id.clone(),
             initial_prompt: WorkItemPrompt {
@@ -1186,7 +1210,7 @@ impl Shell {
                     return;
                 };
                 dialog.starting = false;
-                if result.is_ok() {
+                if result.is_ok() && adopt_picks {
                     // A chat started with these picks: they become the
                     // composer's last-used new-chat selection.
                     let picks = pickers.read(cx).new_chat_defaults().clone();
@@ -1375,6 +1399,10 @@ pub(super) fn start_chat_card(
         .flex_row()
         .items_center()
         .child(dialog.pickers.clone());
+    let model_source = dialog.prefill.as_ref().map(|prefill| {
+        let text = if dialog.prefill_unchanged(cx) { prefill.label.clone() } else { "Chosen here".to_owned() };
+        note("start-chat-model-source", text, theme.text_muted)
+    });
     let account_chip = start_chat_account_chip(dialog, shell, theme, cx);
     let sign_in_harness = shell.start_chat_sign_in_selection(cx).map(|selection| selection.0);
     let sign_in_notice = sign_in_harness.map(|harness| {
@@ -1699,6 +1727,7 @@ pub(super) fn start_chat_card(
                 )
                 .child(section_label("Agent", theme))
                 .child(agents)
+                .when_some(model_source, |el, note| el.child(note))
                 .when_some(account_chip, |el, chip| el.child(chip))
                 .when_some(sign_in_notice, |el, notice| el.child(notice))
                 .child(section_label("Runs in", theme))

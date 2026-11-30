@@ -848,6 +848,30 @@ impl Pickers {
         cx.notify();
     }
 
+    /// Start a launcher on a role's resolved default: harness and model, and
+    /// the effort. Nothing is remembered, so the composer's own picks stay as
+    /// they are; the user can still change every one.
+    pub(crate) fn seed_resolved(
+        &mut self,
+        harness: Option<HarnessId>,
+        model: Option<String>,
+        reasoning: Option<ReasoningLevel>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(harness) = harness {
+            if self.config.harness != Some(harness) {
+                self.config.reasoning = None;
+            }
+            self.config.harness = Some(harness);
+            self.config.model = model;
+            self.ensure_models(harness, false, cx);
+        }
+        if reasoning.is_some() {
+            self.config.reasoning = reasoning;
+        }
+        cx.notify();
+    }
+
     /// The named agent this launcher's chat runs as (see
     /// [`NewChatLauncher::agent`]). No-op on the composer's own pickers.
     pub(crate) fn set_launch_agent(&mut self, agent: Option<String>, cx: &mut Context<Self>) {

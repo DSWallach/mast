@@ -156,6 +156,7 @@ use sidebar_chat_rows::{ChatRowArgs, ChatRowView, SidebarPane};
 mod popout_host;
 mod sidebar_sections;
 pub(crate) mod spaces;
+mod start_chat_prefill;
 mod start_chat_ui;
 mod tabs;
 mod titlebar;
