@@ -6883,10 +6883,11 @@ impl DocHost {
         };
         let key = to_delivery_key.clone().unwrap_or_default();
         let harness = self.harness_for(chat_id);
-        let in_place = self.host_reads_directive_envelope(chat_id)
-            && mast_harness::declared_replace_strategy(harness)
-                != Some(mast_harness::InstructionReplaceStrategy::FreshSession);
-        if !in_place {
+        let delivery = directive_delivery(
+            self.host_reads_directive_envelope(chat_id),
+            mast_harness::declared_replace_strategy(harness),
+        );
+        if delivery == DirectiveDelivery::Message {
             if to_delivery_key.is_some() {
                 self.queue_directive_update_message(chat_id, &work_item_id, &key)?;
             }
@@ -8714,5 +8715,47 @@ mod publication_eviction_tests {
         assert_eq!(store.pending_chat_updates("evicted").unwrap(), before);
         drop(reopened);
         host.shutdown_workers().await;
+    }
+}
+
+/// How a changed directive list reaches a live chat (IS-T2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DirectiveDelivery {
+    /// A new instruction revision, replaced at the turn boundary.
+    InPlace,
+    /// A "directive update" system message: the host cannot read envelope
+    /// version 2, or the harness cannot replace instructions without a fresh
+    /// session.
+    Message,
+}
+
+fn directive_delivery(
+    host_reads_directive_envelope: bool,
+    strategy: Option<mast_harness::InstructionReplaceStrategy>,
+) -> DirectiveDelivery {
+    if host_reads_directive_envelope
+        && strategy != Some(mast_harness::InstructionReplaceStrategy::FreshSession)
+    {
+        DirectiveDelivery::InPlace
+    } else {
+        DirectiveDelivery::Message
+    }
+}
+
+#[cfg(test)]
+mod directive_delivery_tests {
+    use super::*;
+    use mast_harness::InstructionReplaceStrategy::{FreshSession, RespawnResume};
+
+    #[test]
+    fn only_a_host_that_reads_version_2_and_a_replaceable_harness_get_a_revision() {
+        assert_eq!(directive_delivery(true, Some(RespawnResume)), DirectiveDelivery::InPlace);
+        // A harness with no declared strategy (the mock) replaces in place.
+        assert_eq!(directive_delivery(true, None), DirectiveDelivery::InPlace);
+        // Codex and Cursor never take a forced context reset for a directive.
+        assert_eq!(directive_delivery(true, Some(FreshSession)), DirectiveDelivery::Message);
+        // An old-host peer stays on version 1 and gets the text.
+        assert_eq!(directive_delivery(false, Some(RespawnResume)), DirectiveDelivery::Message);
+        assert_eq!(directive_delivery(false, Some(FreshSession)), DirectiveDelivery::Message);
     }
 }

@@ -327,6 +327,11 @@ impl RegistryDoc {
         }) else {
             return DirectiveRefresh::NotNeeded;
         };
+        // The common case, a Space with no directives and a chat that never
+        // had any: answered without resolving the ledger or the outline.
+        if revision.body.directives.is_none() && self.directive_records(&space_id).is_empty() {
+            return DirectiveRefresh::NotNeeded;
+        }
         let Some(work_item_id) = self
             .overlay_row(KIND_WORK_ITEM_CHAT_ASSIGNMENTS, chat_id)
             .and_then(|row| row.fields.get("workItemId").and_then(Value::as_str).map(str::to_owned))
