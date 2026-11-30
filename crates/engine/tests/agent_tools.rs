@@ -12715,6 +12715,8 @@ struct ApprovedRig {
     rig: Rig,
     item: String,
     sha: String,
+    /// The repository's directory.
+    _repo: String,
     manager: String,
     reviewer: String,
     other: String,
@@ -12786,7 +12788,7 @@ async fn approved_rig(with_queue: bool) -> ApprovedRig {
         state: mast_proto::DispatchState::Started { chat_id: REVIEWER.into() },
         updated_at: 1,
     });
-    ApprovedRig { rig, item, sha, manager, reviewer, other, jobs, _dirs: (repo, queue_dir), _leases: leases }
+    ApprovedRig { rig, item, sha, _repo: repo_dir, manager, reviewer, other, jobs, _dirs: (repo, queue_dir), _leases: leases }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -12835,9 +12837,24 @@ async fn the_verdict_tool_binds_to_the_reviewer_and_the_control_tool_to_the_mana
     assert_eq!(again["replay"], true, "{again}");
     assert_eq!(a.jobs.list(&Default::default()).unwrap().len(), 1);
 
-    // The Manager calls off a request with no job; with a job it withdraws nothing.
+    // The Manager calls the request off while its job still waits for approval: the job is
+    // cancelled, its card is closed, and the request cannot be built.
     let withdrawn = tool(&a.rig, &a.manager, "approved_build_control", json!({"action": "withdraw", "item": a.item, "sha": a.sha, "idempotencyKey": "w-1"})).await.unwrap();
-    assert_eq!(withdrawn["withdrawn"], 0, "{withdrawn}");
+    assert_eq!(withdrawn["withdrawn"], 1, "{withdrawn}");
+    assert_eq!(a.jobs.get(&jobs[0].id).unwrap().state, mast_engine::build_jobs::JobState::Cancelled);
+    let open = snapshot(&a.rig).user_action_requests.iter().filter(|r| r.dedupe_key.as_deref() == Some(key.as_str()) && r.is_open()).count();
+    assert_eq!(open, 0, "its card is closed");
+    // Calling it off again changes nothing.
+    let again = tool(&a.rig, &a.manager, "approved_build_control", json!({"action": "withdraw", "item": a.item, "sha": a.sha, "idempotencyKey": "w-2"})).await.unwrap();
+    assert_eq!(again["withdrawn"], 0, "{again}");
+
+    // A full commit that is not the one the dispatch reviewed is refused, resolvable or not.
+    git(Path::new(&a._repo), &["commit", "-q", "--allow-empty", "-m", "second"]);
+    let second = git(Path::new(&a._repo), &["rev-parse", "HEAD"]);
+    let other_commit = tool(&a.rig, &a.reviewer, "approved_build_verdict", json!({"sha": second, "approved": true})).await.unwrap();
+    assert_eq!(other_commit["reason"], "not the reviewer", "{other_commit}");
+    let nowhere = tool(&a.rig, &a.reviewer, "approved_build_verdict", json!({"sha": "1".repeat(40), "approved": true})).await.unwrap();
+    assert_eq!(nowhere["reason"], "unresolvable commit", "{nowhere}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

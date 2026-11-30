@@ -2548,6 +2548,9 @@ impl ApprovedBuildHost for FakeHost {
     fn decide(&self, _: &str, _: &FrozenSpec) -> Option<String> {
         self.rule.lock().unwrap().clone()
     }
+    fn decide_in_space(&self, _: &str, _: &FrozenSpec) -> Option<String> {
+        self.rule.lock().unwrap().clone()
+    }
     fn owner_check(&self, chat: &str) -> OwnerCheck {
         self.owners.lock().unwrap().get(chat).cloned().unwrap_or(OwnerCheck::Live)
     }
@@ -3158,7 +3161,7 @@ fn a_manager_withdraw_calls_off_a_request_with_no_job_and_only_a_new_review_revi
     fx.jobs.freeze_suite(&frozen()).unwrap();
     let first = approve(&fx, &bind(SHA_A, "d1", 100), Some("rule-1"));
     let id = first.row.as_ref().unwrap().id.clone();
-    assert_eq!(fx.jobs.withdraw_approved("item", SHA_A).unwrap(), 1);
+    assert_eq!(fx.jobs.withdraw_approved("item", SHA_A).unwrap().0, 1);
     let row = row_of(&fx, &first);
     assert_eq!((row.state, row.reason.as_deref()), (ApprovedState::Withdrawn, Some("withdrawn by the Manager")));
     assert!(fx.jobs.approvers_of(&id).unwrap().is_empty(), "the old approvals go with it");
@@ -3172,9 +3175,18 @@ fn a_manager_withdraw_calls_off_a_request_with_no_job_and_only_a_new_review_revi
     assert_eq!(row_of(&fx, &first).state, ApprovedState::Pending);
     fx.jobs.sweep_approved(&host);
     assert_eq!(all_jobs(&fx).len(), 1);
-    // Once there is a job, withdraw withdraws nothing: the job is cancelled with build_cancel.
-    assert_eq!(fx.jobs.withdraw_approved("item", SHA_A).unwrap(), 0);
-    assert_eq!(row_of(&fx, &first).state, ApprovedState::Enqueued);
+    // With a job still waiting to start, withdraw cancels it through the sole-waiter rule.
+    let id = all_jobs(&fx)[0].id.clone();
+    let (withdrawn, cancelled) = fx.jobs.withdraw_approved("item", SHA_A).unwrap();
+    assert_eq!((withdrawn, cancelled.len()), (1, 1));
+    assert_eq!(fx.jobs.get(&id).unwrap().state, JobState::Cancelled);
+    assert_eq!(row_of(&fx, &first).state, ApprovedState::Withdrawn);
+    // A running build is left to build_cancel.
+    approve(&fx, &bind(SHA_B, "d3", 300), Some("rule-1"));
+    fx.jobs.sweep_approved(&host);
+    fx.jobs.tick();
+    assert_eq!(fx.running().len(), 1);
+    assert_eq!(fx.jobs.withdraw_approved("item", SHA_B).unwrap().0, 0);
 }
 
 #[test]
@@ -3270,4 +3282,63 @@ fn a_build_the_host_refused_to_start_reads_blocked_and_retries_as_the_next_gener
     fx.jobs.sweep_approved(&host);
     fx.jobs.sweep_approved(&host);
     assert_eq!(all_jobs(&fx).len(), 2);
+}
+
+#[test]
+fn a_manual_build_of_an_abbreviated_commit_is_adopted_and_a_foreign_unapproved_job_is_not() {
+    let (fx, host) = (Fixture::new(desktop(2)), FakeHost::default());
+    fx.jobs.freeze_suite(&frozen()).unwrap();
+    let abbreviated = NewJob { head_sha: Some(SHA_A[..12].into()), ..manual_twin("space") };
+    let twin = fx.jobs.enqueue(abbreviated).unwrap().job;
+    let intake = approve(&fx, &bind(SHA_A, "d1", 100), Some("rule-1"));
+    fx.jobs.sweep_approved(&host);
+    assert_eq!(all_jobs(&fx).len(), 1, "the abbreviation of the full commit is the same build");
+    assert_eq!(row_of(&fx, &intake).job_id.as_deref(), Some(twin.id.as_str()));
+    assert!(fx.jobs.is_waiter(&twin.id, "manager").unwrap(), "the owner waits on the adopted job");
+
+    // Another chat's job that still waits for its own approval may never run: it is no twin.
+    let (fx, host) = (Fixture::new(desktop(2)), FakeHost::default());
+    fx.jobs.freeze_suite(&frozen()).unwrap();
+    let foreign = fx.jobs.enqueue(NewJob { awaiting_approval: true, ..manual_twin("space") }).unwrap().job;
+    assert_eq!(foreign.state, JobState::AwaitingApproval);
+    let intake = approve(&fx, &bind(SHA_A, "d1", 100), Some("rule-1"));
+    fx.jobs.sweep_approved(&host);
+    assert_eq!(all_jobs(&fx).len(), 2);
+    assert_ne!(row_of(&fx, &intake).job_id.as_deref(), Some(foreign.id.as_str()));
+    // And a shorter prefix than seven digits never matches anything.
+    let (fx, host) = (Fixture::new(desktop(2)), FakeHost::default());
+    fx.jobs.freeze_suite(&frozen()).unwrap();
+    fx.jobs.enqueue(NewJob { head_sha: Some(SHA_A[..6].into()), ..manual_twin("space") }).unwrap();
+    approve(&fx, &bind(SHA_A, "d1", 100), Some("rule-1"));
+    fx.jobs.sweep_approved(&host);
+    assert_eq!(all_jobs(&fx).len(), 2);
+}
+
+#[test]
+fn a_sweep_racing_a_withdraw_never_leaves_a_live_job_behind_a_withdrawn_request() {
+    for round in 0..20 {
+        let (fx, host) = (Fixture::new(desktop(2)), Arc::new(FakeHost::default()));
+        fx.jobs.freeze_suite(&frozen()).unwrap();
+        let intake = approve(&fx, &bind(SHA_A, "d1", 100), Some("rule-1"));
+        let sweeper = {
+            let (jobs, swept) = (fx.jobs.clone(), host.clone());
+            std::thread::spawn(move || jobs.sweep_approved(&*swept))
+        };
+        let withdrawer = {
+            let jobs = fx.jobs.clone();
+            std::thread::spawn(move || jobs.withdraw_approved("item", SHA_A).unwrap())
+        };
+        sweeper.join().unwrap();
+        let (withdrawn, _) = withdrawer.join().unwrap();
+        assert_eq!(withdrawn, 1, "round {round}");
+        assert_eq!(row_of(&fx, &intake).state, ApprovedState::Withdrawn, "round {round}");
+        let jobs = all_jobs(&fx);
+        assert!(
+            jobs.iter().all(|job| job.state == JobState::Cancelled),
+            "round {round}: a withdrawn request has no live build: {jobs:?}"
+        );
+        // A later sweep never builds it.
+        fx.jobs.sweep_approved(&*host);
+        assert!(all_jobs(&fx).iter().all(|job| job.state == JobState::Cancelled), "round {round}");
+    }
 }

@@ -330,7 +330,10 @@ impl AgentToolsService {
                     .as_deref()
                     .and_then(full_sha)
                     .ok_or_else(|| AgentToolError::invalid("withdraw needs sha, the full 40-hex commit"))?;
-                let withdrawn = jobs.withdraw_approved(&args.item, &sha).map_err(Self::store_error)?;
+                let (withdrawn, cancelled) = jobs.withdraw_approved(&args.item, &sha).map_err(Self::store_error)?;
+                for job in &cancelled {
+                    self.close_cancelled_build_approval(job)?;
+                }
                 Ok(json!({"outcome": "withdrawn", "withdrawn": withdrawn}))
             }
             other => Err(AgentToolError::invalid(format!("unknown action {other}; use freeze, retry or withdraw"))),
@@ -401,6 +404,11 @@ impl ApprovedBuildHost for ApprovedHost<'_> {
         sessions.match_build_rule(chat, &spec.argv, &spec.cwd)
     }
 
+    fn decide_in_space(&self, space_id: &str, spec: &FrozenSpec) -> Option<String> {
+        let sessions = lock(&self.service.sessions).clone()?;
+        sessions.match_build_rule_in_space(space_id, &spec.argv, &spec.cwd)
+    }
+
     fn owner_check(&self, chat: &str) -> OwnerCheck {
         if self.chat_is_live(chat) {
             return OwnerCheck::Live;
@@ -430,6 +438,7 @@ impl ApprovedBuildHost for ApprovedHost<'_> {
         let owner = self
             .live_manager(&row.space_id, &row.item)
             .or_else(|| self.chat_is_live(&row.owner_chat).then(|| row.owner_chat.clone()))
+            .or_else(|| self.successor_of(&row.owner_chat))
             .ok_or("no live chat holds the Manager role for this item")?;
         let chat = self.service.workspace.chat(&owner).ok().flatten().ok_or("the Manager chat no longer exists")?;
         let context = CallContext {

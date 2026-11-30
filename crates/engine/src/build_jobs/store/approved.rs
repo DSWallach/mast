@@ -567,24 +567,41 @@ impl Store {
         })
     }
 
-    /// The Manager withdraws every pending or blocked request for a commit that has no job yet.
-    /// Its approvers go with it, so only a fresh approval from a new review revives it (R1). A
-    /// request that already has a job is cancelled through the job instead.
-    pub fn withdraw_by_manager(&self, item: &str, sha: &str, now: i64) -> Result<usize, BuildJobError> {
+    /// The Manager withdraws every request for a commit that has not started building: pending
+    /// and blocked ones with no job, and ones whose job is still waiting to start, which are
+    /// cancelled through the same sole-waiter rule a rejection uses (P3). A running or finished
+    /// build is left alone (the Manager cancels a running one with `build_cancel`). Approvers go
+    /// with the request, so only a fresh approval from a new review revives it (R1). Returns how
+    /// many requests it withdrew and the jobs it cancelled, whose cards the caller closes.
+    pub fn withdraw_by_manager(&self, item: &str, sha: &str, now: i64) -> Result<(usize, Vec<Job>), BuildJobError> {
         self.with(|c| {
             let tx = c.transaction()?;
-            let ids: Vec<String> = {
-                let mut stmt = tx.prepare(
-                    "SELECT id FROM approved_builds WHERE item=?1 AND sha=?2 AND state IN ('pending','blocked') AND job_id IS NULL",
-                )?;
-                stmt.query_map(params![item, sha], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+            let rows: Vec<ApprovedBuild> = {
+                let mut stmt = tx.prepare(&format!(
+                    "SELECT {APPROVED_COLUMNS} FROM approved_builds WHERE item=?1 AND sha=?2 AND state IN ('pending','blocked','enqueued')"
+                ))?;
+                stmt.query_map(params![item, sha], row_approved)?.collect::<rusqlite::Result<_>>()?
             };
-            for id in &ids {
-                tx.execute("DELETE FROM approved_build_approvers WHERE row_id=?1", [id])?;
-                set_state(&tx, id, ApprovedState::Withdrawn, Some("withdrawn by the Manager"), now)?;
+            let (mut withdrawn, mut cancelled) = (0, Vec::new());
+            for row in rows {
+                if let Some(job_id) = row.job_id.as_deref() {
+                    match cancel_if_sole_waiter_tx(&tx, job_id, &row.owner_chat, now)? {
+                        CancelOutcome::Cancelled => {
+                            tx.execute("UPDATE approved_builds SET cancelled_by_withdraw=1 WHERE id=?1", [&row.id])?;
+                            if let Some(job) = get_job(&tx, job_id)? {
+                                cancelled.push(job);
+                            }
+                        }
+                        CancelOutcome::Detached => {}
+                        CancelOutcome::Running | CancelOutcome::Finished => continue,
+                    }
+                }
+                tx.execute("DELETE FROM approved_build_approvers WHERE row_id=?1", [&row.id])?;
+                set_state(&tx, &row.id, ApprovedState::Withdrawn, Some("withdrawn by the Manager"), now)?;
+                withdrawn += 1;
             }
             tx.commit()?;
-            Ok(ids.len())
+            Ok((withdrawn, cancelled))
         })
     }
 

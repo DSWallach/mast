@@ -285,8 +285,13 @@ pub trait ApprovedBuildHost: Send + Sync {
     /// The chat whose Space rules decide a no-suite row at bind time: the chat that froze the
     /// suite, or the item's current Manager when it is gone (P5).
     fn deciding_chat(&self, frozen_by: &str, space_id: &str, item: &str) -> Option<String>;
-    /// The matching Space approval rule ids for the frozen command, if any.
+    /// The matching Space approval rule ids for the frozen command, if any, as the chat that
+    /// froze it would be allowed (used when a row is bound at intake).
     fn decide(&self, chat: &str, spec: &FrozenSpec) -> Option<String>;
+    /// The matching Space approval rule ids for the frozen command, matched with no chat. The
+    /// sweep re-reads the decision with this just before a job is created, so no chat has to be
+    /// live; no match means the build goes to an approval card.
+    fn decide_in_space(&self, space_id: &str, spec: &FrozenSpec) -> Option<String>;
     /// Whether the owner chat is still live (P4).
     fn owner_check(&self, chat: &str) -> OwnerCheck;
     /// The owner moved: move the open approval cards that follow the work.
@@ -352,9 +357,10 @@ impl BuildJobs {
         self.inner.store.cancel_if_sole_waiter(job_id, chat_id, self.now())
     }
 
-    /// The Manager withdraws the pending or blocked requests for a commit that have no job yet.
-    /// Returns how many it withdrew; a request that has a job is cancelled through the job.
-    pub fn withdraw_approved(&self, item: &str, sha: &str) -> Result<usize, BuildJobError> {
+    /// The Manager withdraws the requests for a commit that have not started building. Returns how
+    /// many it withdrew and the queued jobs it cancelled; a running build is cancelled with
+    /// `build_cancel`.
+    pub fn withdraw_approved(&self, item: &str, sha: &str) -> Result<(usize, Vec<Job>), BuildJobError> {
         self.inner.store.withdraw_by_manager(item, sha, self.now())
     }
 
@@ -487,10 +493,10 @@ impl BuildJobs {
         let store = &self.inner.store;
         let Some(spec) = row.spec.clone() else { return Ok(()) };
         let block = |reason: &str| store.set_blocked(&row.id, reason, now);
-        let frozen = match store.frozen_suite(&row.item)? {
-            Some(frozen) if frozen.suite_id == row.suite_id && frozen.argv_hash == row.argv_hash => frozen,
+        match store.frozen_suite(&row.item)? {
+            Some(frozen) if frozen.suite_id == row.suite_id && frozen.argv_hash == row.argv_hash => {}
             _ => return block("the frozen suite changed since this approval"),
-        };
+        }
         if let Err(reason) = self.check_spec(&spec) {
             return block(&reason);
         }
@@ -537,15 +543,10 @@ impl BuildJobs {
         // P5, R12: a rule that no longer matches at dispatch sends the build to a card, never to
         // `blocked`. The decision is kept on the row so a restart raises the same card.
         let (rule_id, needs_card) = match &row.rule_id {
-            Some(_) => {
-                let chat = host
-                    .deciding_chat(&frozen.frozen_by, &row.space_id, &row.item)
-                    .or_else(|| row.decided_by.clone());
-                match chat.and_then(|chat| host.decide(&chat, &spec)) {
-                    Some(rule) => (Some(rule), false),
-                    None => (None, true),
-                }
-            }
+            Some(_) => match host.decide_in_space(&row.space_id, &spec) {
+                Some(rule) => (Some(rule), false),
+                None => (None, true),
+            },
             None => (None, true),
         };
         if rule_id != row.rule_id {

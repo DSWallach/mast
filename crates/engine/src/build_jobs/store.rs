@@ -287,6 +287,14 @@ impl Store {
             // Coalescing: an identical *queued* job of the same Space gains this chat as a waiter.
             // An identical running job does not, because the tree may have changed since it started.
             // An approved build also adopts a running or succeeded twin, since adopting starts nothing.
+            // An approved build's commit is a full id, and a manual build may have been started
+            // from an abbreviation of it (7 to 64 hex digits): that is the same commit.
+            let head_match = if extras.adopt_running {
+                "(IFNULL(head_sha,'')=?6 OR (LENGTH(head_sha)>=7 AND LENGTH(head_sha)<LENGTH(?6) \
+                   AND SUBSTR(?6,1,LENGTH(head_sha))=LOWER(head_sha)))"
+            } else {
+                "IFNULL(head_sha,'')=?6"
+            };
             let twin_states = if extras.adopt_running {
                 "('queued','running','succeeded')"
             } else {
@@ -296,7 +304,7 @@ impl Store {
                 .query_row(
                     &format!(
                         "SELECT id FROM jobs WHERE host=?1 AND state IN {twin_states} AND worktree_key=?2 AND cwd=?3 AND argv=?4 AND env=?5 \
-                           AND IFNULL(head_sha,'')=?6 AND integration=?7 AND IFNULL(lease_id,'')=?8 AND space_id=?9 \
+                           AND {head_match} AND integration=?7 AND IFNULL(lease_id,'')=?8 AND space_id=?9 \
                            ORDER BY (state='succeeded'), seq LIMIT 1"
                     ),
                     params![
