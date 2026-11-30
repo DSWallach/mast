@@ -14,7 +14,7 @@ use mast_proto::{
 const CONTEXT_WINDOW_OPTION: &str = "contextWindow";
 /// A Claude work-item launch with no window of its own runs at this one, so it
 /// compacts and hands off well before the 1M window it would otherwise inherit.
-const CLAUDE_DEFAULT_CONTEXT_WINDOW: u64 = 250_000;
+const CLAUDE_DEFAULT_CONTEXT_WINDOW: &str = "250k";
 
 /// The role a launch plays: a standing role's own, a role the caller named, or
 /// a worker for any other child of a chat. A launch with no parent chat and no
@@ -280,7 +280,7 @@ pub(crate) fn with_role_defaults(
                 if config.harness == HarnessId::ClaudeCode {
                     config.model_options.insert(
                         CONTEXT_WINDOW_OPTION.into(),
-                        CLAUDE_DEFAULT_CONTEXT_WINDOW.to_string().into(),
+                        CLAUDE_DEFAULT_CONTEXT_WINDOW.into(),
                     );
                 }
             }
@@ -400,7 +400,7 @@ mod tests {
         let (c, notes) = run(&worker(HarnessId::ClaudeCode), Some(settings.clone()));
         assert_eq!(c.model.as_deref(), Some(mast_proto::DEFAULT_WORKER_CLAUDE_MODEL));
         assert!(c.reasoning.is_none() && notes.is_empty());
-        assert_eq!(c.model_options["contextWindow"], "250000", "a Claude launch is capped at 250k");
+        assert_eq!(c.model_options["contextWindow"], "250k", "a Claude launch is capped at 250k");
         let mut manager = worker(HarnessId::ClaudeCode);
         manager.standing_role = Some(StandingRoleKind::Manager);
         manager.parent_chat_id = None;
@@ -498,14 +498,14 @@ mod tests {
         let (codex, _) = run(&worker(HarnessId::Codex), Some(settings.clone()));
         assert_eq!(codex.model_options["contextWindow"], "128000");
         let (claude, notes) = run(&worker(HarnessId::ClaudeCode), Some(settings));
-        assert_eq!(claude.model_options["contextWindow"], "250000", "the Space window is a Codex setting");
+        assert_eq!(claude.model_options["contextWindow"], "250k", "the Space window is a Codex setting");
         assert!(notes.is_empty());
         let item_level = role_setting(
             LaunchRole::Worker,
             RoleModelSetting { context_window: FieldSetting::Value(64_000), ..Default::default() },
         );
         let (claude, _) = run(&worker(HarnessId::ClaudeCode), Some(item_level.clone()));
-        assert_eq!(claude.model_options["contextWindow"], "250000");
+        assert_eq!(claude.model_options["contextWindow"], "250k");
         let mut chosen = worker(HarnessId::ClaudeCode);
         chosen.config.as_mut().unwrap().model_options.insert("contextWindow".into(), "1m".into());
         assert_eq!(run(&chosen, Some(item_level.clone())).0.model_options["contextWindow"], "1m", "a chosen window wins");

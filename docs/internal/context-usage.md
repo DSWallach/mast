@@ -45,7 +45,7 @@ such choice and keeps the 200K default.
 
 `AgentEvent::ContextUsage` updates one atomic `meta.contextUsage` value in the
 session document. Partial measurements preserve known fields; a zero capacity is
-ignored. New non-resumed runs clear old usage. Post-turn updates can refresh the
+ignored. New non-resumed runs clear old usage. `meta.contextPeak` records the largest used-token count the session has reported and only rises, so a compaction does not hide that the chat crossed its limit; it is cleared with the usage, including when a resume comes back with a different session id. Post-turn updates can refresh the
 snapshot without reopening a completed turn, and subagent events cannot change
 the parent meter.
 

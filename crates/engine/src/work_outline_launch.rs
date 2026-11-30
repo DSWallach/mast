@@ -3301,7 +3301,7 @@ mod credit_successor_tests {
         assert_eq!(fresh.reasoning, None);
         assert_eq!(
             fresh.model_options,
-            [("contextWindow".to_owned(), serde_json::json!("250000"))].into_iter().collect::<serde_json::Map<_, _>>(),
+            [("contextWindow".to_owned(), serde_json::json!("250k"))].into_iter().collect::<serde_json::Map<_, _>>(),
         );
         core.shutdown().await;
     }
