@@ -608,4 +608,6 @@ pub fn spawn(
 }
 
 #[cfg(test)]
+mod pass_tests;
+#[cfg(test)]
 mod tests;

@@ -237,6 +237,39 @@ mod tests {
         assert_eq!(first.omitted_from_text, 0);
     }
 
+    fn owed(doc: &str, count: usize) -> LivingDocRow {
+        let mut owed = row(doc, DocDriftStatus::Fresh);
+        owed.pending_deltas = (0..count)
+            .map(|n| DocDeltaRef {
+                work_item_id: "proj".into(),
+                summary: format!("D-{n} is replaced by D-99: replace 'old {n}' with 'new {n}'"),
+                key: format!("directive:d{n}"),
+            })
+            .collect();
+        owed
+    }
+
+    #[test]
+    fn the_hand_off_section_lists_an_owed_directive_update() {
+        let summary = build_doc_ledger_summary(pins(), &[owed("repo:docs/slots.md", 1)], None).summary;
+        let text = render_handoff_section(&summary);
+        assert!(
+            text.contains("delta for repo:docs/slots.md: from proj: D-0 is replaced by D-99: replace 'old 0' with 'new 0'"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn the_hand_off_section_shows_the_first_deltas_and_counts_the_rest() {
+        let count = MAX_DELTAS_PER_DOC + 1;
+        let summary = build_doc_ledger_summary(pins(), &[owed("repo:docs/slots.md", count)], None).summary;
+        let text = render_handoff_section(&summary);
+        assert_eq!(text.matches("  delta for repo:docs/slots.md").count(), MAX_DELTAS_PER_DOC);
+        assert!(text.contains("  1 more deltas for repo:docs/slots.md"), "{text}");
+        let exactly = build_doc_ledger_summary(pins(), &[owed("repo:docs/slots.md", MAX_DELTAS_PER_DOC)], None).summary;
+        assert!(!render_handoff_section(&exactly).contains("more deltas"));
+    }
+
     #[test]
     fn the_text_stays_within_the_cap_and_counts_what_it_left_out() {
         let rows: Vec<LivingDocRow> = (0..200)
