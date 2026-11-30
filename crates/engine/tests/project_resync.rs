@@ -374,21 +374,37 @@ fn proposal_files(rig: &Rig) -> usize {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_pinned_non_markdown_plan_is_refused_without_a_model_call() {
+async fn only_a_pinned_markdown_plan_passes_the_guard() {
+    // (file, content, role, expected kind label in the refusal)
+    let refused = [
+        ("flow.mmd", "graph TD\n  A-->B\n", "diagram", "mermaid"),
+        ("page.html", "<html><body><p>x</p></body></html>", "plan", "html"),
+        ("plan.json", include_str!("../../../docs/artifact-kit/plan-example.json"), "plan", "plan"),
+    ];
+    for (file, content, role, label) in refused {
+        let rig = rig().await;
+        std::fs::write(rig.space_path.join(file), content).unwrap();
+        let registered: Value = rig
+            .client
+            .call(methods::ARTIFACT_REGISTER, json!({"spaceId": SPACE, "workItemId": rig.project, "path": file, "role": role}))
+            .await
+            .unwrap();
+        let id = registered["artifactId"].as_str().unwrap();
+        rig.client.call(methods::ARTIFACT_PIN, json!({"artifactId": id, "pinned": true})).await.unwrap();
+        rig.inventory().await;
+        let outcome = rig.resync("start", None).await.unwrap();
+        assert_eq!(outcome["job"]["status"], "failed", "{file}: {outcome}");
+        assert!(outcome["job"]["failure"].as_str().is_some_and(|text| text.contains(label)), "{file}: {outcome}");
+        assert_eq!(rig.calls.load(Ordering::SeqCst), 0, "{file}: no model call for a plan it cannot revise");
+        assert_eq!(proposal_files(&rig), 0, "{file}");
+    }
+    // Control: the Markdown plan reaches the model and yields a proposal.
     let rig = rig().await;
-    std::fs::write(rig.space_path.join("flow.mmd"), "graph TD\n  A-->B\n").unwrap();
-    let registered: Value = rig
-        .client
-        .call(methods::ARTIFACT_REGISTER, json!({"spaceId": SPACE, "workItemId": rig.project, "path": "flow.mmd", "role": "diagram"}))
-        .await
-        .unwrap();
-    let diagram = registered["artifactId"].as_str().unwrap();
-    rig.client.call(methods::ARTIFACT_PIN, json!({"artifactId": diagram, "pinned": true})).await.unwrap();
     rig.inventory().await;
-    let outcome = rig.resync("start", None).await.unwrap();
-    assert_eq!(outcome["job"]["status"], "failed");
-    assert!(outcome["job"]["failure"].as_str().is_some_and(|text| text.contains("mermaid")));
-    assert_eq!(rig.calls.load(Ordering::SeqCst), 0, "no model call for a plan it cannot revise");
+    rig.set_answer(proposal("# Plan\n\nTwo Cargo slots.\n"));
+    let ready = rig.resync("start", None).await.unwrap();
+    assert_eq!(ready["job"]["status"], "readyForReview");
+    assert_eq!(rig.calls.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]

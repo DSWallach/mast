@@ -479,9 +479,9 @@ impl ResyncService {
             return Ok(Begun::Done(self.view(&current)));
         };
         // The proposal is Markdown written over the plan, so a pinned image,
-        // diagram or HTML page is refused before any model call.
+        // diagram, HTML page or structured Plan is refused before any model call.
         if let Some(kind) = self.workspace.artifact(&plan.id).map(|view| view.kind)
-            && !matches!(kind, ArtifactKind::Markdown | ArtifactKind::Plan)
+            && kind != ArtifactKind::Markdown
         {
             job.status = ResyncStatus::Failed;
             job.fingerprint = current.fingerprint.clone();
