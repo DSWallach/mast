@@ -1615,7 +1615,9 @@ async fn a_claude_or_codex_probe_error_still_holds_and_a_title_is_deferred() {
             matches!(held, Err(EngineError::QuotaHeld(_))),
             "{harness_id:?}"
         );
-        assert_ne!(fixture.receipt(&attempt)["verdict"], "provider_untracked");
+        let receipt = fixture.receipt(&attempt);
+        assert_ne!(receipt["admission"]["verdict"], "provider_untracked");
+        assert_ne!(receipt["verdict"], "provider_untracked");
         assert!(gate.admit_optional(harness_id, None, None).await.is_err());
     }
     assert_eq!(fixture.broker.reservations_issued(), 0);
@@ -1816,7 +1818,9 @@ async fn an_exempt_harness_turn_writes_one_untracked_notice_into_the_transcript(
     let notice = format!("provider-untracked:{}", reply.command_id);
     assert_eq!(
         notices(&fixture, &reply.chat_id, &notice),
-        ["Quota is not tracked for Pi; this turn started without a quota check."]
+        [
+            "Quota is not tracked for Recording test harness; this turn will start without a quota check."
+        ]
     );
     assert_eq!(
         fixture.receipt(&reply.command_id)["verdict"],
@@ -1854,6 +1858,7 @@ async fn an_unverifiable_claude_or_codex_login_holds_and_is_never_untracked() {
             "{harness_id:?}"
         );
         let receipt = fixture.receipt(&attempt);
+        assert_ne!(receipt["admission"]["verdict"], "provider_untracked");
         assert_ne!(receipt["verdict"], "provider_untracked");
         assert!(held_attempts(&fixture));
     }

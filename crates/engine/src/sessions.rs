@@ -2945,8 +2945,13 @@ impl Inner {
         let Some(handle) = self.doc_host().and_then(|host| host.open(chat_id).ok()) else {
             return;
         };
+        let name = self
+            .registry
+            .resolve(harness_id)
+            .map(|harness| harness.display_name().to_owned())
+            .unwrap_or_else(|_| format!("{harness_id:?}"));
         let text = format!(
-            "Quota is not tracked for {harness_id:?}; this turn started without a quota check."
+            "Quota is not tracked for {name}; this turn will start without a quota check."
         );
         if let Err(error) =
             handle.write_system_notice(&format!("provider-untracked:{attempt_id}"), &text, now_ms())
