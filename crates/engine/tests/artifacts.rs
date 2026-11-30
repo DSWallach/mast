@@ -3041,7 +3041,18 @@ async fn inline_status_publishing_is_only_for_the_manager_and_a_valid_document()
     );
     assert!(example.starts_with("Updated: <date and time>"), "{bad}");
     assert!(!example.lines().any(|line| line == "None"), "{bad}");
-    mast_proto::validate_manager_status(example).expect("the example has the required structure");
+    let placeholder = tool(
+        &rig,
+        &rig.token,
+        "artifact_publish",
+        status_args(example, "f"),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        placeholder.contains("`Updated:` placeholder"),
+        "{placeholder}"
+    );
     // Nothing was recorded by any refusal.
     assert!(
         rig.core

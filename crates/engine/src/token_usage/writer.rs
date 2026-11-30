@@ -1,5 +1,6 @@
 use super::*;
 use std::sync::{
+    RwLock,
     atomic::{AtomicU64, Ordering},
     mpsc,
 };
@@ -7,9 +8,13 @@ use std::sync::{
 type Job = Box<dyn FnOnce(&TokenUsage) + Send>;
 
 pub(super) struct Writer {
-    sender: Option<mpsc::SyncSender<Job>>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    worker: RwLock<Option<Worker>>,
     dropped: AtomicU64,
+}
+
+struct Worker {
+    sender: mpsc::SyncSender<Job>,
+    thread: std::thread::JoinHandle<()>,
 }
 
 impl Writer {
@@ -24,8 +29,7 @@ impl Writer {
             })
             .map_err(fail)?;
         Ok(Self {
-            sender: Some(sender),
-            thread: Some(thread),
+            worker: RwLock::new(Some(Worker { sender, thread })),
             dropped: AtomicU64::new(0),
         })
     }
@@ -33,26 +37,36 @@ impl Writer {
     pub(super) fn dropped(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
     }
+
+    fn close(&self, before_join: impl FnOnce()) {
+        let mut worker = self
+            .worker
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(Worker { sender, thread }) = worker.take() {
+            drop(sender);
+            before_join();
+            let _ = thread.join();
+        }
+    }
 }
 
 impl Drop for Writer {
     fn drop(&mut self) {
-        self.sender.take();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        self.close(|| {});
     }
 }
 
 impl TokenUsage {
     pub(super) fn dispatch(&self, job: impl FnOnce(&TokenUsage) + Send + 'static) {
         if let Some(writer) = &self.2 {
-            if writer
-                .sender
+            let worker = writer
+                .worker
+                .read()
+                .unwrap_or_else(|error| error.into_inner());
+            if worker
                 .as_ref()
-                .unwrap()
-                .try_send(Box::new(job))
-                .is_err()
+                .is_none_or(|worker| worker.sender.try_send(Box::new(job)).is_err())
             {
                 writer.dropped.fetch_add(1, Ordering::Relaxed);
             }
@@ -66,16 +80,35 @@ impl TokenUsage {
     pub(super) fn flush(&self) -> Result<(), EngineError> {
         if let Some(writer) = &self.2 {
             let (sender, receiver) = mpsc::sync_channel(0);
-            writer
-                .sender
-                .as_ref()
-                .unwrap()
-                .send(Box::new(move |_| {
-                    let _ = sender.send(());
-                }))
-                .map_err(fail)?;
+            {
+                let worker = writer
+                    .worker
+                    .read()
+                    .unwrap_or_else(|error| error.into_inner());
+                let Some(worker) = worker.as_ref() else {
+                    return Ok(());
+                };
+                worker
+                    .sender
+                    .send(Box::new(move |_| {
+                        let _ = sender.send(());
+                    }))
+                    .map_err(fail)?;
+            }
             receiver.recv().map_err(fail)?;
         }
         Ok(())
+    }
+
+    #[cfg(feature = "ui-driver-hooks")]
+    pub(crate) fn join_driver_writer(&self, before_join: impl FnOnce()) {
+        if let Some(writer) = &self.2 {
+            writer.close(before_join);
+        }
+    }
+
+    #[cfg(feature = "ui-driver-hooks")]
+    pub(crate) fn queue_driver_job(&self, job: impl FnOnce() + Send + 'static) {
+        self.dispatch(move |_| job());
     }
 }

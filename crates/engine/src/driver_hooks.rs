@@ -71,3 +71,54 @@ pub(crate) fn fake_usage() -> Option<FakeUsage> {
         None
     }
 }
+
+/// Gates used by the isolated scheduled-pins restart regression.
+#[cfg(feature = "ui-driver-hooks")]
+pub struct PinsRestartHooks {
+    pub before_pin_write: PinGate,
+    pub before_reply: PinGate,
+    pub before_debounced_save: DebouncedSaveHook,
+    pub after_debounced_save: Box<Hook>,
+    pub teardown_started: Box<Hook>,
+    pub writer_waiting: Box<Hook>,
+    pub ingress_waiting: Box<Hook>,
+    pub ledger_job: Option<std::sync::Arc<Hook>>,
+    pub ledger_joining: Option<Box<Hook>>,
+    pub before_final_save: Box<Hook>,
+}
+
+#[cfg(feature = "ui-driver-hooks")]
+type PinGate = Box<dyn Fn() -> PinReply + Send + Sync>;
+
+#[cfg(feature = "ui-driver-hooks")]
+type PinReply = std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>>;
+
+#[cfg(feature = "ui-driver-hooks")]
+type DebouncedSaveHook = Box<dyn Fn(&[String]) + Send + Sync>;
+
+#[cfg(feature = "ui-driver-hooks")]
+type Hook = dyn Fn() + Send + Sync;
+
+#[cfg(feature = "ui-driver-hooks")]
+static PINS_RESTART: std::sync::Mutex<
+    Option<(std::path::PathBuf, std::sync::Arc<PinsRestartHooks>)>,
+> = std::sync::Mutex::new(None);
+
+#[cfg(feature = "ui-driver-hooks")]
+pub fn install_pins_restart_hooks(data: &std::path::Path, hooks: PinsRestartHooks) {
+    *PINS_RESTART.lock().unwrap() = Some((data.to_owned(), std::sync::Arc::new(hooks)));
+}
+
+#[cfg(feature = "ui-driver-hooks")]
+pub(crate) fn pins_restart_hooks(
+    data: &std::path::Path,
+) -> Option<std::sync::Arc<PinsRestartHooks>> {
+    let hooks = PINS_RESTART.lock().unwrap();
+    let (path, hooks) = hooks.as_ref()?;
+    (path == data).then(|| hooks.clone())
+}
+
+#[cfg(feature = "ui-driver-hooks")]
+mod isolated;
+#[cfg(feature = "ui-driver-hooks")]
+pub use isolated::DriverRuntime;

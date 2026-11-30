@@ -1,3 +1,6 @@
+#[cfg(feature = "ui-driver")]
+mod isolated_driver;
+
 use super::*;
 
 // ---------------------------------------------------------------------------
@@ -182,9 +185,34 @@ pub struct EngineHandle {
     inner: Arc<dyn EngineBackend>,
     engine_info: EngineInfo,
     deferred_state: Option<tokio::sync::watch::Receiver<DeferredEngineState>>,
+    #[cfg(feature = "ui-driver")]
+    driver: Option<Arc<isolated_driver::DriverEngine>>,
 }
 
 impl EngineHandle {
+    #[cfg(feature = "ui-driver")]
+    pub(crate) fn same_driver_connection(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    #[cfg(feature = "ui-driver")]
+    pub(crate) fn owns_driver_engine(&self) -> bool {
+        self.driver.is_some()
+    }
+
+    #[cfg(feature = "ui-driver")]
+    pub(crate) async fn shutdown_for_restart(
+        &self,
+        progress: impl Fn(&'static str) + Send + 'static,
+    ) -> Result<(), String> {
+        self.driver
+            .as_ref()
+            .ok_or("the driver has no isolated engine owner to restart")?
+            .shutdown_checked(progress)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
     pub(crate) fn same_connection(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.inner, &other.inner)
     }
@@ -339,6 +367,8 @@ impl EngineHandle {
             }),
             engine_info,
             deferred_state: Some(state_rx.clone()),
+            #[cfg(feature = "ui-driver")]
+            driver: None,
         };
         // Local, development, and already-resolved synced profiles need no
         // authentication UI while assembling. Keep the viewport Connecting
@@ -397,6 +427,8 @@ impl EngineHandle {
                         }),
                         engine_info,
                         deferred_state: Some(state_rx),
+                        #[cfg(feature = "ui-driver")]
+                        driver: None,
                     })
                 }
                 Err(err) => {
@@ -433,6 +465,8 @@ impl EngineHandle {
                 capabilities: Vec::new(),
             },
             deferred_state: None,
+            #[cfg(feature = "ui-driver")]
+            driver: None,
         }
     }
 

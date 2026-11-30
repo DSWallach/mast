@@ -2125,6 +2125,8 @@ async fn hand_off_orchestrator_starts_successor_with_workers_and_actions() {
     let requests = rig.harness.requests.lock().unwrap();
     let prompt = &requests.iter().find(|r| r.prompt.contains("Continue the release")).unwrap().prompt;
     assert!(prompt.starts_with("[Mast system message, not from the user: coordinator hand-off.]\n"));
+    assert_eq!(prompt.matches(mast_proto::HANDOFF_HISTORY_HEADER).count(), 1);
+    assert!(prompt.contains("Read it with read_chat for facts"));
     assert!(prompt.contains("handoff-worker"));
     assert!(prompt.contains("Review the result"));
 }
