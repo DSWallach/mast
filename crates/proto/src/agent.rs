@@ -1395,6 +1395,10 @@ pub mod agent_tools {
         /// the engine admits it (a handed-off chat is refused), counts it until
         /// it ends, and runs the engine call it names.
         pub const AGENT_RPC: &str = "agent_rpc";
+        /// One call to a paired device, as `{ peer, method, params, snapshot? }`:
+        /// the engine admits it, records a write durably, runs it on its own
+        /// link as a keyed call and holds the count until the peer has answered.
+        pub const PEER_CALL: &str = "peer_call";
         /// Admit a call that runs outside the engine (a paired device's MCP
         /// server) and hold it on the chat's count until `call_release`.
         pub const CALL_ADMIT: &str = "call_admit";

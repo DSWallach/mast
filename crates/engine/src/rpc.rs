@@ -356,6 +356,37 @@ impl EngineRpc {
         }
     }
 
+    /// `peer_call`: one call to a paired device for an agent, admitted here
+    /// (a handed-off chat is refused before anything is sent) and run on a
+    /// detached task that owns the count and the durable record. Behind a plain
+    /// fn returning a boxed future, like `agent_rpc`.
+    fn peer_call(
+        &self,
+        p: mast_proto::agent_tools::AgentToolCallParams,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<serde_json::Value, RpcError>> + Send + '_>> {
+        Box::pin(self.peer_call_inner(p))
+    }
+
+    async fn peer_call_inner(&self, p: mast_proto::agent_tools::AgentToolCallParams) -> Result<serde_json::Value, RpcError> {
+        let service = self.agent_tools.clone();
+        let (guard, chat, args) = tokio::task::spawn_blocking(move || service.admit_peer_call(&p))
+            .await
+            .map_err(|e| RpcError::Failed(e.to_string()))?
+            .map_err(|e| RpcError::Failed(e.to_wire_message()))?;
+        // Test seam: a request held after it was admitted.
+        while self.agent_tools.tokens().manager_status().test_hook("peer_call_admitted", &chat) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let ctx = crate::peer_call::PeerCallCtx::new(
+            self.repos.data_dir(),
+            self.workspace.clone(),
+            self.launch.clone(),
+            self.agent_tools.tokens(),
+        )
+        .map_err(|e| RpcError::Failed(format!("peer-calls.json is unavailable: {e}")))?;
+        ctx.run(guard, chat, args).await
+    }
+
     /// Start a Lead on a paired device for the calling Manager. This engine
     /// is the authority: it runs the same admission as a local Lead (Manager
     /// parent, limits counted across local Leads and the Leads every paired
@@ -3958,6 +3989,8 @@ impl RpcService for EngineRpc {
                         boxed_future(|| self.assistant_manage(&p)).await
                     } else if p.tool == mast_proto::agent_tools::tools::AGENT_RPC {
                         boxed_future(|| self.agent_rpc(p)).await
+                    } else if p.tool == mast_proto::agent_tools::tools::PEER_CALL {
+                        boxed_future(|| self.peer_call(p)).await
                     } else if p.tool == mast_proto::agent_tools::tools::QUOTA_STATUS {
                         boxed_future(|| self.quota_status(&p)).await
                     } else if p.tool == mast_proto::agent_tools::tools::FINAL_HANDBACK {

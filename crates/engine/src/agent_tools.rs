@@ -315,6 +315,9 @@ pub struct AgentTokens {
     /// Calls a paired device's MCP server runs itself, admitted here and held
     /// on the count until it releases them: lease id to (taken at, chat, call).
     leases: Mutex<HashMap<String, (std::time::Instant, String, InFlightCall)>>,
+    /// Writes sent to a paired device whose answer is not in yet. Each is on its
+    /// chat's count until the peer answers for it, across restarts.
+    peer_calls: std::sync::OnceLock<Arc<crate::peer_call::PeerCallStore>>,
 }
 
 /// How long an admitted lease holds its chat's count if its MCP server never
@@ -362,7 +365,17 @@ impl AgentTokens {
         // Abandoned launches drop off the count here (their guards release it).
         lock(&self.prepared).retain(|_, (prepared_at, _)| prepared_at.elapsed() < PREPARED_LAUNCH_TTL);
         lock(&self.leases).retain(|_, (taken_at, _, _)| taken_at.elapsed() < LEASE_TTL);
-        lock(&self.in_flight).get(chat).copied().unwrap_or(0)
+        let recorded = self.peer_calls.get().map_or(0, |store| store.count(chat));
+        lock(&self.in_flight).get(chat).copied().unwrap_or(0) + recorded
+    }
+
+    /// The record of unresolved peer writes, opened from `data_dir` the first time.
+    pub(crate) fn peer_call_store(&self, data_dir: &std::path::Path) -> std::io::Result<Arc<crate::peer_call::PeerCallStore>> {
+        if let Some(store) = self.peer_calls.get() {
+            return Ok(store.clone());
+        }
+        let opened = crate::peer_call::PeerCallStore::open(data_dir)?;
+        Ok(self.peer_calls.get_or_init(|| opened).clone())
     }
 
     /// Admit one call that runs outside the engine and hold it on `chat`'s
@@ -1787,6 +1800,26 @@ impl AgentToolsService {
         let guard = context.in_flight.take()
             .ok_or_else(|| AgentToolError::invalid("this call cannot be counted"))?;
         Ok((guard, context.grant.chat_id.clone(), method, inner))
+    }
+
+    /// Admit a `peer_call`: a handed-off chat is refused here, before anything
+    /// is sent, and the returned guard keeps the call on the chat's count. The
+    /// detached task that runs the call owns the guard from then on.
+    pub(crate) fn admit_peer_call(
+        &self,
+        params: &AgentToolCallParams,
+    ) -> Result<(InFlightCall, String, crate::peer_call::PeerCallArgs), AgentToolError> {
+        let mut context = self.call_context(params)?;
+        let text = |name: &str| {
+            params.arguments.get(name).and_then(Value::as_str).filter(|v| !v.trim().is_empty()).map(str::to_owned)
+        };
+        let peer = text("peer").ok_or_else(|| AgentToolError::invalid("peer is required"))?;
+        let method = text("method").ok_or_else(|| AgentToolError::invalid("method is required"))?;
+        let snapshot = params.arguments.get("snapshot").and_then(Value::as_bool).unwrap_or(false);
+        let inner = params.arguments.get("params").cloned().unwrap_or(Value::Null);
+        let guard = context.in_flight.take()
+            .ok_or_else(|| AgentToolError::invalid("this call cannot be counted"))?;
+        Ok((guard, context.grant.chat_id.clone(), crate::peer_call::PeerCallArgs { peer, method, params: inner, snapshot }))
     }
 
     /// Admit a call that runs outside the engine and hold it on the chat's

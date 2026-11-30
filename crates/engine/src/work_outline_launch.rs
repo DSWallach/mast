@@ -1232,11 +1232,27 @@ impl WorkItemLaunchService {
     pub(crate) fn raise_request(
         &self, work_item_id: &str, text: &str, info: &str, dedupe_key: &str,
     ) -> Result<(), WorkOutlineError> {
+        self.raise_request_with_options(work_item_id, text, info, dedupe_key, Vec::new())
+    }
+
+    /// Whether the request raised under `dedupe_key` in `space` is still open;
+    /// `None` when there is no such request.
+    pub(crate) fn request_is_open(&self, space: &str, dedupe_key: &str) -> Option<bool> {
+        let snapshot = mast_doc::materialize_work_outline(space, &self.workspace.work_outline_inputs(space));
+        snapshot.user_action_requests.iter()
+            .find(|action| action.dedupe_key.as_deref() == Some(dedupe_key))
+            .map(|action| action.is_open())
+    }
+
+    pub(crate) fn raise_request_with_options(
+        &self, work_item_id: &str, text: &str, info: &str, dedupe_key: &str,
+        options: Vec<mast_proto::work_outline_user_actions::RequestOption>,
+    ) -> Result<(), WorkOutlineError> {
         use mast_proto::work_outline_user_actions::{
             CreateUserActionRequestParams, UserActionKind, UserActionOriginKind, UserActionRequestOrigin,
         };
         let mutation = WorkOutlineMutation::CreateUserActionRequest(CreateUserActionRequestParams {
-            options: Vec::new(),
+            options,
             links: Vec::new(),
             facts: Vec::new(),
             kind: Some(UserActionKind::Ask),
