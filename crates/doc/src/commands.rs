@@ -256,6 +256,7 @@ pub fn evaluate_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use loro::ToJson;
 
     #[test]
     fn confirm_instruction_context_reset_wire_shape_is_pinned() {
