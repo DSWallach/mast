@@ -101,3 +101,62 @@ fn the_update_message_carries_the_block_and_says_it_replaces_earlier_lists() {
     assert!(text.contains("replaces every earlier list"));
     assert!(text.contains("D-3 [rule] x"));
 }
+
+fn revision(id: &str) -> DirectiveSetRevision {
+    DirectiveSetRevision {
+        id: id.into(),
+        space_id: "space".into(),
+        project_item_id: None,
+        generation: 3,
+        entries: Vec::new(),
+        hash: String::new(),
+        approved_by: None,
+        approved_at: None,
+        holder_chat_id: None,
+        created_by: None,
+        created_at: 0,
+    }
+}
+
+#[tokio::test]
+async fn a_pinned_revision_that_never_syncs_fails_without_substituting_another() {
+    use crate::instruction_delivery::RevisionWait;
+    use std::time::Duration;
+    let wait = RevisionWait {
+        max: Duration::from_millis(60),
+        initial: Duration::from_millis(5),
+        max_step: Duration::from_millis(20),
+    };
+    // A newer revision exists, but the pin names another: never used.
+    let newer = revision("rev-newer");
+    let result = wait_for_set_revision(
+        || Some(newer.clone()).filter(|found| found.id == "rev-pinned"),
+        "rev-pinned",
+        wait,
+    )
+    .await;
+    let message = result.unwrap_err().to_string();
+    assert!(message.contains("rev-pinned") && message.contains("has not synced"), "{message}");
+}
+
+#[tokio::test]
+async fn a_pinned_revision_is_used_once_it_syncs() {
+    use crate::instruction_delivery::RevisionWait;
+    use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+    use std::time::Duration;
+    let calls = AtomicU32::new(0);
+    let wait = RevisionWait {
+        max: Duration::from_secs(5),
+        initial: Duration::from_millis(5),
+        max_step: Duration::from_millis(20),
+    };
+    let found = wait_for_set_revision(
+        || (calls.fetch_add(1, SeqCst) >= 2).then(|| revision("rev-pinned")),
+        "rev-pinned",
+        wait,
+    )
+    .await
+    .unwrap();
+    assert_eq!(found.id, "rev-pinned");
+    assert_eq!(calls.load(SeqCst), 3);
+}

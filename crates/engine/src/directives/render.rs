@@ -294,5 +294,49 @@ pub fn marker_nudge_message_id(chat_id: &str, user_message_id: &str) -> String {
     mast_proto::derive_id(&format!("directive nudge {chat_id} {user_message_id}"), "directiveNudge")
 }
 
+/// Look up a directive set revision on this device. `None` until it syncs.
+pub fn find_set_revision(
+    workspace: &WorkspaceHost,
+    space_id: &str,
+    revision_id: &str,
+) -> Option<DirectiveSetRevision> {
+    workspace
+        .directive_set_revisions(space_id)
+        .into_iter()
+        .find(|revision| revision.id == revision_id)
+}
+
+/// The error for a revision that never synced.
+pub fn missing_set_revision_error(revision_id: &str) -> String {
+    format!(
+        "Directive set revision {revision_id} has not synced to this device, so the work was not \
+         started (no other revision is used in its place). Check that this device is online and \
+         signed in to the same workspace, then send again"
+    )
+}
+
+/// Wait for the exact revision a pin names, with the instruction pin's
+/// bounded backoff. Never substitutes another revision: after `wait.max` it
+/// fails with a named error. Used for `LeadContextPacket.directiveRevisionId`.
+pub async fn wait_for_set_revision(
+    lookup: impl Fn() -> Option<DirectiveSetRevision>,
+    revision_id: &str,
+    wait: crate::instruction_delivery::RevisionWait,
+) -> Result<DirectiveSetRevision, crate::EngineError> {
+    let deadline = tokio::time::Instant::now() + wait.max;
+    let mut attempt = 0u32;
+    loop {
+        if let Some(revision) = lookup() {
+            return Ok(revision);
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err(crate::EngineError::Other(missing_set_revision_error(revision_id)));
+        }
+        tokio::time::sleep(wait.step(attempt).min(deadline - now)).await;
+        attempt = attempt.saturating_add(1);
+    }
+}
+
 #[cfg(test)]
 mod tests;
