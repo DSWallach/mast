@@ -128,9 +128,17 @@ Resolution of a record on A:
 - **B unreachable for a long time**: the record stays and the successor stays
   held. After five failed asks the successor's transcript gets one notice, and
   after ten the engine raises a **Required Action on the successor's work item**
-  ("A peer write by the previous chat has an unknown outcome") whose resolution is
-  the user's explicit release: it clears that record and writes a notice that the
-  outcome stayed unknown.
+  ("A peer write by the previous chat has an unknown outcome and the peer cannot
+  be reached"). **The Required Action never releases anything.** A retry count, a
+  notice and a manual acknowledgment do not prove a write is fenced, so the record
+  clears only when the **owner** answers: `applied`, `refused` or `settled`. The
+  Required Action offers one action, "Ask again now" (an immediate extra ask), and
+  tells the user what makes the owner able to answer: bring the peer up, update it
+  if it lacks keyed-call support, or **revoke the pairing on the peer**. Revocation
+  is an owner-side fence: B refuses every call of that pairing (401), the engine
+  reads a 401 on an outcome ask as `refused` for every record of that peer, and the
+  records clear. A user with no other way to unblock therefore fences the write at
+  its owner, not by clicking release.
 - **Restart**: the startup sweep reloads `peer-calls.json` and resumes the
   outcome queries for every unresolved record (it does not resend the call).
 
@@ -188,16 +196,71 @@ server from the same injection; the test asserts the injected server of each
   still calls the direct write tools. Reads, `list_devices`, `list_projects` and the
   non-mutating tools are unchanged, as are the UI and the engine's own link.
 
+### Mixed versions
+
+A peer advertises a capability, `peer-keyed-call-v1`, when it has `PeerKeyedCall`,
+`PeerCallOutcome` and `PeerCallAck` and enforces the allowlist.
+
+- **Old peer B, new A.** B serves the compatible reads. An agent write
+  `peer_call` to it is **refused before anything is sent**, with an actionable
+  message ("Update Mast on <peer> to run agent writes through this device; reads
+  still work"), because B cannot answer an outcome query, so a write could not be
+  fenced. Nothing is held and nothing is recorded. A legacy direct registration
+  still reaches an old B (an old B enforces nothing), which is why the activation
+  order below updates B first and resumes peer writes last.
+- **New B, old direct registration** (an older `mast mcp --peer` that does not
+  tag): it is untagged, so B gives it the read allowlist only. It cannot bypass the
+  fence.
+- **New B, old A.** An old A's engine links do not tag, so B treats them as readers
+  and their writes (Lead launch, report ack) fail until A is updated. Update A in
+  the same handover; the activation order covers it.
+- **Durable tracking** is limited to agent mutations that can outlive takeover: the
+  five recorded write methods. Local user operations keep their permissions and are
+  not recorded.
+
 ### Threat model
 
 The fence stops a predecessor's late writes through Mast's tools. An agent that
 goes round them (raw shell, `curl` with the pairing secret) is out of scope.
 
+## Activation runbook (for the quiet handover with a06200c6)
+
+Peer writes stay off until every step is verified, in this order:
+
+1. **Quiet point.** No chat is mid-write to a peer: no worker launch in flight, no
+   `peer_push_branch`, and no hand-off pending. Stop dispatching to the peer.
+2. **Update the peers (B first).** Install this build on each participating peer
+   endpoint (the Fedora machines) and restart `mast headless`. On A,
+   `mast peer list` shows each peer's capability; every peer must show
+   `peer-keyed-call-v1`. An old peer keeps serving reads and refuses agent writes.
+3. **Update A** (the Mac) to the same build and restart it, so its engine links
+   tag as `engine-link`.
+4. **Verify the authenticated path for active launchers, on both harnesses.** In a
+   Claude Code chat and in a Codex chat on A: call `create_chat` with `peer:
+   fedora` and `send_message` to that worker through the `mast-agent` server and see
+   them land on B; confirm the same call from a handed-off chat is refused; confirm
+   a write through the direct `mast-peer-fedora` registration is refused with the
+   route message while its reads work.
+5. **Migrate the callers.** The documents below are updated in this same change;
+   running Managers re-read them at the handover, and the Work Outline coordinator
+   instructions that name `mast-peer-*` write tools are updated by proposal
+   (`work_outline_propose_instruction`) for the Manager and the user to accept.
+   Direct `mast mcp --peer` registrations stay (reads) and need no re-registration.
+6. **Resume peer writes.**
+
+Documents changed in the same commit as the code: `docs/internal/peer-link.md`
+(dispatch uses `peer_push_branch` and `create_chat` with `peer` on the `mast-agent`
+server; a direct registration is read-only; the activation order) and
+`docs/mcp.md` (the `peer` argument and the read-only direct server). There is no
+`AGENTS.md` in this repository; the agent and coordinator instructions that name
+the `mast-peer-*` write tools live in the Work Outline instructions and the
+Managers' own configuration, and are covered by step 5.
+
 ## Where each guarantee is enforced, path by path
 
 | Path | Who refuses a stale predecessor | What holds the successor |
 | --- | --- | --- |
-| `peer_call` write | the **local engine**, at admission, before anything is sent | the durable record and count, until a clean reply or an outcome answer from B (`applied`, or `refused` with a tombstone) or the user's release |
+| `peer_call` write | the **local engine**, at admission, before anything is sent | the durable record and count, until a clean reply or an outcome answer from B (`applied`, or `refused` with a tombstone) or `settled`, never by a user's release |
 | `peer_call` snapshot read | the local engine, at admission | nothing (no effect) |
 | a stock `mast mcp --peer` registration writing directly | the **peer engine** (read-only for an untagged or MCP-tagged connection) | nothing is needed: no write is accepted |
 | UI, the engine's own link | not refused (no agent identity) | n/a |
@@ -253,13 +316,18 @@ gated hooks, not sleeps.
    the outcome query tombstones the key, B refuses a late arrival, and the
    successor is released. (c) The call timeout fires: the engine starts asking,
    nothing is released. (d) B is unreachable: the successor stays held, a notice
-   after five asks, a Required Action after ten, and the user's release clears the
-   record with its notice.
+   after five asks, a Required Action after ten; "Ask again now" asks once more and
+   releases nothing, and the record clears only when B answers. (e) The pairing is
+   revoked on B: the ask gets a 401, which clears every record of that peer as
+   `refused`. (f) B is an older build without keyed-call support: see "Mixed
+   versions".
    Tests: `a_link_cut_after_the_send_gets_pending_while_the_peer_still_runs_it_and_no_tombstone`,
    `a_peer_restart_while_a_call_was_running_answers_settled_and_nothing_lands_later`,
    `an_unseen_call_is_tombstoned_and_a_late_arrival_is_refused`,
    `a_call_timeout_starts_asking_and_never_releases_the_successor`,
-   `an_unreachable_peer_keeps_the_successor_held_until_the_user_releases_it`.
+   `an_unreachable_peer_keeps_the_successor_held_and_the_required_action_never_releases_it`,
+   `a_revoked_pairing_clears_pending_writes_as_refused` and
+   `a_peer_without_keyed_call_support_serves_reads_and_refuses_agent_writes_with_an_upgrade_message`.
 5. **Replay.** A replay of the hand-off while a `peer_call` is pending changes
    nothing: same successor, no second turn, no second effect on B (the engine never
    retries a keyed call, and B returns the stored reply for a key it applied).
