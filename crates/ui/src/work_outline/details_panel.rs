@@ -1142,6 +1142,7 @@ impl WorkItemDetails {
             "aligned" if resync["coverageComplete"].as_bool() == Some(true) => "Already aligned".to_owned(),
             "aligned" => "No change proposed. Some sources were not inspected, so this is not an all-clear.".to_owned(),
             "readyForReview" => "Ready for review".to_owned(),
+            "needsDecision" => "Needs your decision. Answer in Needs You; the plan is unchanged until you apply a proposed edit.".to_owned(),
             "applying" => match job["failure"].as_str().filter(|text| !text.is_empty()) {
                 Some(failure) => format!("Applying the reviewed change: {failure}"),
                 None => "Applying the reviewed change…".to_owned(),
@@ -1155,6 +1156,16 @@ impl WorkItemDetails {
             .debug_selector(|| "project-resync".into())
             .child(crate::components::outline_list_heading("Re-sync documentation".into(), theme))
             .child(crate::components::outline_secondary_text(headline, theme));
+        if matches!(status, "readyForReview" | "needsDecision") {
+            for question in job["questions"].as_array().into_iter().flatten() {
+                if let Some(text) = question["text"].as_str().filter(|text| !text.is_empty()) {
+                    section = section.child(crate::components::outline_secondary_text(format!("Question: {text}"), theme));
+                }
+                for source in question["sources"].as_array().into_iter().flatten().filter_map(|source| source.as_str()) {
+                    section = section.child(crate::components::outline_secondary_text(format!("Source: {source}"), theme));
+                }
+            }
+        }
         if status != "readyForReview" {
             return Some(section);
         }
@@ -2059,7 +2070,7 @@ impl Render for WorkItemDetails {
                     .on_click(cx.listener(|this, _, _, cx| this.scan_documentation(cx)))
             ))
             .when(item.is_project, |el| el.child(
-                crate::work_outline::hints::details_button("project-resync-start", if self.resync_busy || self.resync_status_of() == "checking" { "Checking documents…" } else if matches!(self.resync_status_of(), "readyForReview" | "applying") { "View re-sync" } else { "Re-sync documentation" }, &theme)
+                crate::work_outline::hints::details_button("project-resync-start", if self.resync_busy || self.resync_status_of() == "checking" { "Checking documents…" } else if matches!(self.resync_status_of(), "readyForReview" | "applying" | "needsDecision") { "View re-sync" } else { "Re-sync documentation" }, &theme)
                     .debug_selector(|| "project-resync-start".into())
                     .on_click(cx.listener(|this, _, _, cx| this.start_resync(cx)))
             ))

@@ -418,6 +418,17 @@ returns the job already running. While a job is awaiting review the button reads
   propose a revised plan with its evidence. The panel shows a summary, the evidence
   and a diff of the plan. The proposal is held on the owner device; nothing is
   written yet. A change too long to show in full cannot be applied from the panel.
+- **Needs your decision.** When the model finds a discrepancy but cannot tell who
+  approved the change, what scope it has, or whether it supersedes the pinned plan,
+  it asks instead of guessing, even when it proposes no edit. Each question becomes
+  one Required Action on the project (and appears under **Re-sync documentation**
+  with its sources), showing the conflicting sources, the decision needed and what
+  happens next. Answer it in Needs You. The next re-sync reads your answer as
+  decision evidence, with the question and the time you answered. The pinned plan
+  stays as it is until a specific proposed edit is shown here and you apply it. While
+  a question is open, re-syncing again with the same documents asks nothing new, and
+  a question already open is never raised twice. A run with no change and no question
+  raises no Required Action.
 - **Apply or Decline.** Apply is tied to exactly the proposal you saw. It publishes
   a new revision of the same plan artifact, and only if the plan is still at the
   revision the proposal was based on and still pinned as primary; otherwise nothing
@@ -429,7 +440,7 @@ returns the job already running. While a job is awaiting review the button reads
 
 This release changes only the primary plan. Other documents, repository files and
 instructions are read but not edited, and decisions are taken from document text
-only, not from instruction history.
+and from your answers to re-sync questions, not from instruction history.
 
 ## Work Item Details
 

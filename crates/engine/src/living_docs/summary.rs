@@ -48,7 +48,10 @@ pub fn build_doc_ledger_summary(
         .filter(|job| {
             matches!(
                 job.status,
-                ResyncStatus::Checking | ResyncStatus::ReadyForReview | ResyncStatus::Applying
+                ResyncStatus::Checking
+                    | ResyncStatus::ReadyForReview
+                    | ResyncStatus::Applying
+                    | ResyncStatus::NeedsDecision
             )
         })
         .cloned();
@@ -123,6 +126,7 @@ fn render(pins: &DocLedgerSummary, cap: usize) -> (String, usize) {
         let status = match status {
             ResyncStatus::Checking => "checking",
             ResyncStatus::ReadyForReview => "ready for review",
+            ResyncStatus::NeedsDecision => "needs a decision",
             _ => "applying",
         };
         text.push_str(&format!("Re-sync: {status}\n"));
