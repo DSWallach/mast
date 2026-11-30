@@ -1175,6 +1175,7 @@ impl WorkItemDetails {
         };
         let required_actions = self.render_required_actions_section(&snapshot, theme, cx);
         let instructions = self.render_instructions_section(None, &snapshot, theme, cx);
+        let directives = self.render_directives_section(None, &snapshot, theme, cx);
         let proposals = self.render_proposals_section(&snapshot, theme, cx);
         let execution = self.render_execution_section(&snapshot, theme, cx);
         let linear = self.render_space_linear(&snapshot, theme, cx);
@@ -1196,6 +1197,7 @@ impl WorkItemDetails {
                 .children(required_actions)
                 .child(friction)
                 .children(instructions)
+                .children(directives)
                 .children(proposals)
                 .children(execution)
                 .child(templates)

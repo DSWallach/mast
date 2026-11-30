@@ -670,6 +670,8 @@ impl Overview {
                     }
                 });
             }
+            // The diff view subscribes here when it lands.
+            DetailsEvent::OpenDirectiveDiff { .. } => {}
             DetailsEvent::AddLinearIssues { space_id, item_id } => {
                 if let Err(notice) =
                     this.open_project_issue_picker(space_id.clone(), item_id.clone(), cx)

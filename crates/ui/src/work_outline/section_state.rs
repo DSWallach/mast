@@ -100,6 +100,7 @@ const PROJECT_SECTIONS: &[SectionSpec] = &[
     spec("models", Models, true),
     spec("description", Context, false),
     spec("instructions", Context, false),
+    spec("directives", Context, false),
     spec("proposals", Context, false),
     spec("effective", Context, false),
     spec("artifacts", Context, true),
@@ -119,6 +120,7 @@ const SPACE_ROOT_SECTIONS: &[SectionSpec] = &[
     spec("required-actions", SpaceRoot, false),
     spec("friction", SpaceRoot, true),
     spec("instructions", SpaceRoot, true),
+    spec("directives", SpaceRoot, false),
     spec("proposals", SpaceRoot, false),
     spec("execution", SpaceRoot, false),
     spec("templates", SpaceRoot, true),
@@ -315,16 +317,27 @@ mod tests {
             let unique: BTreeSet<&str> = ids.iter().copied().collect();
             assert_eq!(ids.len(), unique.len(), "{kind:?} lists an id twice");
         }
-        assert_eq!(registry(DetailKind::SpaceRoot).len(), 15);
+        assert_eq!(registry(DetailKind::SpaceRoot).len(), 16);
+        assert_eq!(registry(DetailKind::Project).len(), 21);
+        assert_eq!(registry(DetailKind::Item).len(), 17);
         assert!(registry(DetailKind::Project).iter().any(|s| s.id == "manager"));
-        assert!(!registry(DetailKind::Item).iter().any(|s| matches!(s.id, "manager" | "swarm" | "resync")));
+        assert!(!registry(DetailKind::Item).iter().any(|s| matches!(s.id, "manager" | "swarm" | "resync" | "directives")));
+        let project: Vec<&str> = registry(DetailKind::Project).iter().map(|s| s.id).collect();
+        let at = project.iter().position(|id| *id == "instructions").unwrap();
+        assert_eq!(project[at + 1], "directives", "directly after instructions");
+        let root = registry(DetailKind::SpaceRoot).iter().find(|s| s.id == "directives").unwrap();
+        assert_eq!(root.group, SectionGroup::SpaceRoot);
+        let context = registry(DetailKind::Project).iter().find(|s| s.id == "directives").unwrap();
+        assert_eq!(context.group, SectionGroup::Context);
     }
 
     #[test]
     fn section_defaults_match_pre_change_visibility() {
-        for closed in ["description", "references", "execution", "effective", "proposals", "swarm"] {
+        for closed in ["description", "references", "execution", "effective", "proposals", "swarm", "directives"] {
             assert!(!default_open(DetailKind::Project, closed), "{closed} was collapsed");
         }
+        assert!(!default_open(DetailKind::SpaceRoot, "directives"));
+        assert!(!default_open(DetailKind::Item, "directives"), "a plain item has no such section");
         for open in ["chats", "items", "queue", "waiting", "project", "manager", "container-template", "models"] {
             assert!(default_open(DetailKind::Project, open), "{open} was visible");
         }

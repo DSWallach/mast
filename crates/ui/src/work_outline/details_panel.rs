@@ -85,6 +85,9 @@ mod description_section;
 #[path = "details_references.rs"]
 mod references_section;
 
+#[path = "details_directives.rs"]
+mod directives_section;
+
 #[path = "details_documentation.rs"]
 mod documentation_section;
 
@@ -239,6 +242,11 @@ pub(crate) enum DetailsEvent {
         text: String,
         error: bool,
     },
+    /// "Open diff" on the Directives section: the project's hand-off contents.
+    OpenDirectiveDiff {
+        space_id: String,
+        item_id: String,
+    },
 }
 
 /// A parsed external-reference URL.
@@ -391,6 +399,8 @@ pub(crate) struct WorkItemDetails {
     /// Project templates (`details_templates.rs`).
     pub(crate) templates: templates_section::TemplatesDetailsState,
     friction: friction_section::FrictionDetailsState,
+    /// The Directives section (`details_directives.rs`).
+    pub(crate) directives: directives_section::DirectivesDetailsState,
     /// The project's Manager section (`details_manager.rs`).
     manager: manager_section::ManagerState,
     /// The collapsed Swarm section of a project item (W5-T4).
@@ -661,6 +671,7 @@ impl WorkItemDetails {
             resync_busy: false,
             templates: Default::default(),
             friction: Default::default(),
+            directives: Default::default(),
             manager: Default::default(),
             swarm: Default::default(),
             models: Default::default(),
@@ -1307,6 +1318,7 @@ impl Render for WorkItemDetails {
         let context = vec![
             self.render_description_section(&item, &snapshot, &theme, cx),
             self.render_instructions_section(Some(&item), &snapshot, &theme, cx),
+            self.render_directives_section(Some(&item), &snapshot, &theme, cx),
             self.render_proposals_section(&snapshot, &theme, cx),
             self.render_effective_section(&item, &snapshot, &theme, cx),
             self.render_artifacts_section(&item, &snapshot, &theme, cx),

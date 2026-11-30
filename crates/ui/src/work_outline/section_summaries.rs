@@ -63,12 +63,54 @@ pub(crate) fn instructions_summary(own: usize, inherited: usize) -> Vec<SummaryC
     vec![SummaryChip::neutral(format!("{own} own, {inherited} inherited"))]
 }
 
+/// The latest recorded revision's chip (`rev 3f9a21c0`): the first 8
+/// characters of its id.
+pub(crate) fn directives_revision_chip(revision_id: &str) -> SummaryChip {
+    let short: String = revision_id.chars().take(8).collect();
+    SummaryChip::neutral(format!("rev {short}"))
+}
+
+/// Directives: rows in force (approved or confirmed), then the rows that
+/// await review in the attention tone (provisional, proposed), then the
+/// latest revision. A count of zero is left out, except the first.
+pub(crate) fn directives_summary(
+    active: usize,
+    provisional: usize,
+    proposed: usize,
+    latest_revision: Option<&str>,
+) -> Vec<SummaryChip> {
+    let mut summary = vec![SummaryChip::neutral(format!("{active} active"))];
+    if provisional > 0 {
+        summary.push(SummaryChip::attention(format!("{provisional} provisional")));
+    }
+    if proposed > 0 {
+        summary.push(SummaryChip::attention(format!("{proposed} proposed")));
+    }
+    if let Some(revision) = latest_revision {
+        summary.push(directives_revision_chip(revision));
+    }
+    summary
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn labels(chips: &[SummaryChip]) -> Vec<&str> {
         chips.iter().map(|chip| &*chip.label).collect()
+    }
+
+    #[test]
+    fn directives_chips_count_the_rows_and_name_the_latest_revision() {
+        assert_eq!(labels(&directives_summary(0, 0, 0, None)), ["0 active"]);
+        let chips = directives_summary(15, 2, 1, Some("d3adb33fcafe"));
+        assert_eq!(labels(&chips), ["15 active", "2 provisional", "1 proposed", "rev d3adb33f"]);
+        assert_eq!(
+            chips.iter().map(|chip| chip.tone).collect::<Vec<_>>(),
+            [SummaryTone::Neutral, SummaryTone::Attention, SummaryTone::Attention, SummaryTone::Neutral],
+            "rows awaiting review carry the attention tone"
+        );
+        assert_eq!(labels(&directives_summary(3, 0, 1, None)), ["3 active", "1 proposed"]);
     }
 
     #[test]
