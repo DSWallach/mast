@@ -426,6 +426,13 @@ pub(crate) fn lapse_at(view: &DirectiveView) -> i64 {
     view.created_at.saturating_add(limits::UNREVIEWED_EXPIRY_MS)
 }
 
+/// The earliest lapse instant worth listing: after the approved base was taken,
+/// or, with no base, within the last 7 days. An older lapse is long gone from
+/// the review.
+pub(crate) fn lapse_floor(base: Option<&ApprovedBase>, now_ms: i64) -> i64 {
+    base.map_or_else(|| now_ms.saturating_sub(limits::UNREVIEWED_EXPIRY_MS), |base| base.approved_at)
+}
+
 /// The chip of `view` at `now_ms`, in this device's time zone.
 pub(crate) fn timer_for(view: &DirectiveView, now_ms: i64) -> Option<TimerChip> {
     timer_in(view, now_ms, &chrono::Local)
@@ -972,6 +979,15 @@ pub(crate) fn import_text(created: usize, unchanged: u32) -> String {
         (0, unchanged) => format!("unchanged {unchanged}"),
         (created, 0) => format!("Found {created}"),
         (created, unchanged) => format!("Found {created}, unchanged {unchanged}"),
+    }
+}
+
+/// `import_text` naming the device the scan ran on, when its name is known.
+pub(crate) fn import_text_on(created: usize, unchanged: u32, device: Option<&str>) -> String {
+    let text = import_text(created, unchanged);
+    match device {
+        Some(device) if !device.is_empty() => format!("{text} on {device}"),
+        _ => text,
     }
 }
 

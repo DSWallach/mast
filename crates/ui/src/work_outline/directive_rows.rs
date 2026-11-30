@@ -81,7 +81,14 @@ pub(crate) struct DiffRow {
 /// Lapsed proposals the diff does not list. A proposal that lapsed was never
 /// in an approved base, so the engine's diff leaves it out, yet it is the only
 /// place "Accept anyway" can be reached.
-pub(crate) fn lapsed_unlisted<'a>(diff: &DirectiveDiff, views: &'a [DirectiveView]) -> Vec<&'a DirectiveView> {
+///
+/// Only lapses after `floor` (see `model::lapse_floor`) are listed, so an old
+/// lapse does not come back every time the diff opens.
+pub(crate) fn lapsed_unlisted<'a>(
+    diff: &DirectiveDiff,
+    views: &'a [DirectiveView],
+    floor: i64,
+) -> Vec<&'a DirectiveView> {
     let listed: BTreeSet<&str> = diff
         .added
         .iter()
@@ -92,7 +99,7 @@ pub(crate) fn lapsed_unlisted<'a>(diff: &DirectiveDiff, views: &'a [DirectiveVie
         .collect();
     let mut lapsed: Vec<&DirectiveView> = views
         .iter()
-        .filter(|view| model::is_lapsed(view) && !listed.contains(view.id.as_str()))
+        .filter(|view| model::is_lapsed(view) && model::lapse_at(view) > floor && !listed.contains(view.id.as_str()))
         .collect();
     lapsed.sort_by_key(|view| (view.created_at, view.label.clone()));
     lapsed
@@ -101,7 +108,7 @@ pub(crate) fn lapsed_unlisted<'a>(diff: &DirectiveDiff, views: &'a [DirectiveVie
 /// The rows of `diff`, grouped New, Dropped, Changed (lapsed proposals the diff
 /// omits join Dropped). `views` is the set the diff was taken from (the
 /// store's rows).
-pub(crate) fn diff_rows(diff: &DirectiveDiff, views: &[DirectiveView]) -> Vec<DiffRow> {
+pub(crate) fn diff_rows(diff: &DirectiveDiff, views: &[DirectiveView], floor: i64) -> Vec<DiffRow> {
     let find = |id: &str| views.iter().find(|view| view.id == id).cloned();
     let mut added: Vec<DiffRow> = diff
         .added
@@ -157,7 +164,7 @@ pub(crate) fn diff_rows(diff: &DirectiveDiff, views: &[DirectiveView]) -> Vec<Di
             view,
         });
     }
-    for lapsed in lapsed_unlisted(diff, views) {
+    for lapsed in lapsed_unlisted(diff, views, floor) {
         rows.push(DiffRow {
             group: Group::Dropped,
             id: lapsed.id.clone(),
@@ -747,7 +754,7 @@ mod tests {
     #[test]
     fn rows_are_grouped_new_dropped_changed_and_new_rows_are_oldest_first() {
         let (views, diff) = sample();
-        let rows = diff_rows(&diff, &views);
+        let rows = diff_rows(&diff, &views, i64::MIN);
         let order: Vec<(Group, &str)> = rows.iter().map(|row| (row.group, row.label.as_str())).collect();
         assert_eq!(
             order,
@@ -771,24 +778,42 @@ mod tests {
     fn a_lapsed_proposal_the_diff_omits_is_listed_under_dropped() {
         let (mut views, diff) = sample();
         views.push(view("l", "D-30", "lapsed", 40));
-        let rows = diff_rows(&diff, &views);
+        let rows = diff_rows(&diff, &views, i64::MIN);
         let lapsed = rows.iter().find(|row| row.label == "D-30").expect("the lapsed row is listed");
         assert_eq!(lapsed.group, Group::Dropped);
         assert_eq!(lapsed.old_text.as_deref(), Some("rule l"));
         assert!(model::row_actions(lapsed.view.as_ref().unwrap(), &views).has(model::RowAction::AcceptAnyway));
-        assert_eq!(lapsed_unlisted(&diff, &views).len(), 1);
+        assert_eq!(lapsed_unlisted(&diff, &views, i64::MIN).len(), 1);
         assert!(shown_pending(&rows, Some("p"), false).iter().all(|id| id != "l"), "a lapsed row is never pending");
 
         let mut listed = diff.clone();
         listed.added.push("l".to_owned());
-        assert!(lapsed_unlisted(&listed, &views).is_empty(), "a row the diff already lists is not added twice");
-        assert_eq!(diff_rows(&listed, &views).iter().filter(|row| row.label == "D-30").count(), 1);
+        assert!(lapsed_unlisted(&listed, &views, i64::MIN).is_empty(), "a row the diff already lists is not added twice");
+        assert_eq!(diff_rows(&listed, &views, i64::MIN).iter().filter(|row| row.label == "D-30").count(), 1);
+    }
+
+    #[test]
+    fn a_lapse_before_the_floor_is_not_listed() {
+        let (mut views, diff) = sample();
+        views.push(view("l", "D-30", "lapsed", 40));
+        let lapse = model::lapse_at(views.last().unwrap());
+        assert_eq!(lapsed_unlisted(&diff, &views, lapse - 1).len(), 1, "a lapse after the floor is listed");
+        assert!(lapsed_unlisted(&diff, &views, lapse).is_empty(), "a lapse at or before the floor is not");
+        assert!(diff_rows(&diff, &views, lapse).iter().all(|row| row.label != "D-30"));
+    }
+
+    #[test]
+    fn the_floor_is_the_base_time_or_the_last_seven_days() {
+        let base = ApprovedBase { revision_id: "r".into(), generation: 3, approved_at: 5_000 };
+        assert_eq!(model::lapse_floor(Some(&base), 9_999_999_999), 5_000);
+        let seven_days = 7 * 24 * 3_600_000;
+        assert_eq!(model::lapse_floor(None, 10 * seven_days), 9 * seven_days);
     }
 
     #[test]
     fn accept_ids_are_the_pending_rows_shown_and_user_only_leaves_agent_rows() {
         let (views, diff) = sample();
-        let rows = diff_rows(&diff, &views);
+        let rows = diff_rows(&diff, &views, i64::MIN);
         let all = shown_pending(&rows, Some("p"), false);
         assert_eq!(all, ["a", "u", "c"].map(str::to_owned), "New then Changed, oldest first, never a dropped row");
         let user = shown_pending(&rows, Some("p"), true);

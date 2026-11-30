@@ -115,9 +115,10 @@ pub(super) fn render(
                 .collect::<Vec<(ConflictPair, Option<String>, Option<String>)>>(),
         )
     };
-    let diff_rows = rows::diff_rows(&diff, &views);
+    let floor = model::lapse_floor(base.as_ref(), now_ms);
+    let diff_rows = rows::diff_rows(&diff, &views, floor);
     let mut chips = rows::diff_chips(&diff, base.as_ref(), latest.as_ref());
-    chips.dropped += rows::lapsed_unlisted(&diff, &views).len();
+    chips.dropped += rows::lapsed_unlisted(&diff, &views, floor).len();
     let title = rows::card_title(&views, base.as_ref());
     let facts = rows::facts_lines(&views, now_ms, model::card_auto_confirm_at(&row.facts));
     let all_ids = rows::shown_pending(&diff_rows, Some(&project), false);
@@ -595,7 +596,7 @@ impl RequiredActionsList {
         let ids = {
             let store = store.read(cx);
             let diff = effective_diff(store, project);
-            let shown = rows::diff_rows(&diff, store.views());
+            let shown = rows::diff_rows(&diff, store.views(), model::lapse_floor(store.approved_base(), store.now_ms()));
             rows::shown_pending(&shown, Some(project), user_only)
         };
         if ids.is_empty() {

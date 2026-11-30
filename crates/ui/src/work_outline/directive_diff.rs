@@ -364,7 +364,8 @@ impl Render for DirectiveDiffView {
             )
         };
         let pending = model::partition(&views).pending_count();
-        let mut shown = rows::diff_rows(&diff, &views);
+        let floor = model::lapse_floor(base.as_ref(), now_ms);
+        let mut shown = rows::diff_rows(&diff, &views, floor);
         let carried = rows::carried_rows(&diff, &views);
         if self.show_carried {
             shown.extend(carried.iter().cloned());
@@ -396,7 +397,7 @@ impl Render for DirectiveDiffView {
             (None, _) => "now".to_owned(),
         };
         let mut chips = rows::diff_chips(&diff, base.as_ref(), latest.as_ref());
-        chips.dropped += rows::lapsed_unlisted(&diff, &views).len();
+        chips.dropped += rows::lapsed_unlisted(&diff, &views, floor).len();
         let carried_count = carried.len();
         let show_carried = self.show_carried;
 

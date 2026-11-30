@@ -191,7 +191,7 @@ impl Harness {
 fn table_rows_follow_the_mockup() {
     let views: Vec<DirectiveView> = ledger().into_iter().map(|value| serde_json::from_value(value).unwrap()).collect();
     let diff: mast_proto::directives::DirectiveDiff = serde_json::from_value(diff()).unwrap();
-    let rows = rows::diff_rows(&diff, &views);
+    let rows = rows::diff_rows(&diff, &views, i64::MIN);
     let table: Vec<TableRow> = rows.iter().map(table_row).collect();
     let by_label = |label: &str| table[rows.iter().position(|row| row.label == label).unwrap()].clone();
     let replaced = by_label("D-7");

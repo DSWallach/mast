@@ -85,6 +85,7 @@ pub(super) struct Block {
 
 pub(super) fn block_state(directives: &DialogDirectives, cx: &App) -> BlockState {
     let store = directives.store.read(cx);
+    let floor = model::lapse_floor(store.approved_base(), store.now_ms());
     match store.load() {
         Load::Failed(_) => BlockState::Failed,
         Load::Ready => match store.diff() {
@@ -98,7 +99,7 @@ pub(super) fn block_state(directives: &DialogDirectives, cx: &App) -> BlockState
                         .find(|chat| chat.id == id)
                         .and_then(|chat| chat.title.clone())
                 };
-                let listed: Vec<DiffRow> = rows::diff_rows(diff, store.views())
+                let listed: Vec<DiffRow> = rows::diff_rows(diff, store.views(), floor)
                     .into_iter()
                     .filter(|row| matches!(row.group, Group::New | Group::Changed))
                     .collect();
@@ -236,7 +237,7 @@ pub(super) fn plan(directives: Option<&DialogDirectives>, cx: &App) -> Option<Re
     if !matches!(store.load(), Load::Ready) {
         return None;
     }
-    let shown = rows::diff_rows(diff, store.views());
+    let shown = rows::diff_rows(diff, store.views(), model::lapse_floor(store.approved_base(), store.now_ms()));
     Some(ReviewPlan {
         space_id: directives.space_id.clone(),
         project: directives.project.clone(),

@@ -470,6 +470,10 @@ fn import_reports_what_it_found_or_that_nothing_changed() {
     assert_eq!(import_text(0, 4), "unchanged 4");
     assert_eq!(import_text(2, 1), "Found 2, unchanged 1");
     assert_eq!(import_text(0, 0), "Found 0");
+    assert_eq!(import_text_on(3, 0, Some("MacBook")), "Found 3 on MacBook");
+    assert_eq!(import_text_on(0, 2, Some("Desktop")), "unchanged 2 on Desktop");
+    assert_eq!(import_text_on(3, 0, None), "Found 3", "an unnamed device adds nothing");
+    assert_eq!(import_text_on(3, 0, Some("")), "Found 3");
 }
 
 #[test]

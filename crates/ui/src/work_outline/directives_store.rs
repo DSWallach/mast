@@ -913,6 +913,13 @@ impl DirectivesStore {
         }
         self.in_flight.insert(IMPORT_KEY.to_owned());
         self.errors.remove(IMPORT_KEY);
+        let device = {
+            let state = self.state.read(cx);
+            host.target
+                .clone()
+                .or_else(|| state.local_device_id.clone())
+                .and_then(|id| state.device_name(&id).map(str::to_owned))
+        };
         let params = ImportDirectivesParams {
             space_id: self.space_id.clone(),
             project_item_id: self.project.clone(),
@@ -926,7 +933,7 @@ impl DirectivesStore {
         cx.spawn(async move |this, cx| {
             let result = task
                 .await
-                .map(|reply| Some(model::import_text(reply.created.len(), reply.unchanged)));
+                .map(|reply| Some(model::import_text_on(reply.created.len(), reply.unchanged, device.as_deref())));
             this.update(cx, |this, cx| {
                 this.finish(surface, IMPORT_KEY.to_owned(), None, false, result, cx)
             })
