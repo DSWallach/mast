@@ -91,10 +91,10 @@ const CLAUDE_SHARED_CREDENTIAL_KEYS: &[&str] = &[
 ];
 
 const USAGE_TTL: Duration = Duration::from_secs(60);
-/// Shown when a usage endpoint rejects a token. Managed tokens are never
-/// refreshed here: only the CLI refreshes its own home.
 /// Most token generations whose verified pool is remembered.
 const QUOTA_ACCOUNT_CACHE: usize = 64;
+/// Shown when a usage endpoint rejects a token. Managed tokens are never
+/// refreshed here: only the CLI refreshes its own home.
 const TOKEN_REJECTED: &str = "token expired \u{2014} start a chat on this account to refresh it";
 /// An abandoned login flow (dialog dismissed without Cancel) is reaped past this.
 const FLOW_TTL: Duration = Duration::from_secs(15 * 60);
