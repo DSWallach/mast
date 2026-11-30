@@ -7673,7 +7673,7 @@ async fn a_peer_lead_is_admitted_by_the_managers_engine_and_a_bare_create_chat_c
 
     // The peer honours a Lead only on the engine's path: the token a paired
     // MCP server holds cannot start one with a plain createChat.
-    let bare = mast_rpc::connect_ws_bearer(&b.url, Some(&b.token)).await.unwrap();
+    let bare = mast_rpc::connect_ws_peer(&b.url, Some(&b.token), Some(mast_engine::peer_link::CLIENT_ENGINE_LINK)).await.unwrap();
     for lead in [json!({ "leadItemId": "sneaky-item" }), json!({ "leadOwnedPaths": ["crates/**"] })] {
         let mut create = json!({ "op": "createChat", "chatId": "sneaky", "spaceId": PEER_SPACE, "deviceId": b.core.device_id,
                                  "parentChatId": manager, "config": PEER_CONFIG() });

@@ -17,7 +17,10 @@ use mast_proto::agent_tools::{self, AgentOrigin};
 use mast_proto::{
     Chat, Device, HarnessId, Model, ReasoningLevel, Session, SessionStatus, Space, SteeringMode,
 };
-use mast_rpc::{RpcClient, RpcError, connect_ws_bearer, methods};
+use mast_rpc::{RpcClient, RpcError, connect_ws_bearer, connect_ws_peer, methods};
+
+/// Tag a paired-device dial from this server carries so the peer serves it its read allowlist only; a local engine ignores it.
+const PEER_CLIENT_TAG: &str = "mcp";
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc};
@@ -263,7 +266,7 @@ impl Mast {
         if self.url.is_empty() {
             bail!("engine connection closed");
         }
-        let client = connect_ws_bearer(&self.url, self.bearer.as_deref()).await.map_err(|e| {
+        let client = connect_ws_peer(&self.url, self.bearer.as_deref(), Some(PEER_CLIENT_TAG)).await.map_err(|e| {
             if self.bearer.is_some() && e.to_string().contains("401 Unauthorized") {
                 anyhow!(
                     "the peer at {} rejected this token (revoked, expired, or never paired); run `mast peer add` again",
@@ -735,6 +738,50 @@ pub fn short(id: &str) -> &str {
 mod tests {
     use super::*;
     use chrono::Utc;
+
+    /// Every method this server sends a paired device must be a write it hides
+    /// behind the `peer` argument or a read the peer's allowlist serves.
+    #[test]
+    fn every_peer_read_the_mcp_server_makes_is_on_the_peer_read_allowlist() {
+        let writes: Vec<&str> = PEER_WRITES.iter().chain(AGENT_WRITES.iter()).copied().collect();
+        let mut sent = Vec::new();
+        for source in [include_str!("mast.rs"), include_str!("peer_git.rs"), include_str!("tools.rs")] {
+            let source = source.split("#[cfg(test)]").next().unwrap();
+            for token in source.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == ':')) {
+                let is_method = token.starts_with("methods::");
+                let is_git_call = token.starts_with("wire::PEER_GIT_") && !token.contains("BYTES");
+                if is_method || is_git_call {
+                    sent.push(token.to_string());
+                }
+            }
+        }
+        assert!(sent.len() > 10, "the scan found the call sites");
+        for token in sent {
+            let value = match token.as_str() {
+                "methods::LOCAL_DEVICE" => methods::LOCAL_DEVICE,
+                "methods::ENGINE_INFO" => methods::ENGINE_INFO,
+                "methods::WATCH_DEVICES" => methods::WATCH_DEVICES,
+                "methods::WATCH_SPACES" => methods::WATCH_SPACES,
+                "methods::WATCH_CHATS" => methods::WATCH_CHATS,
+                "methods::WATCH_SESSIONS" => methods::WATCH_SESSIONS,
+                "methods::WATCH_DOC_MESSAGES" => methods::WATCH_DOC_MESSAGES,
+                "methods::WATCH_WORK_OUTLINE" => methods::WATCH_WORK_OUTLINE,
+                "methods::LIST_HARNESSES" => methods::LIST_HARNESSES,
+                "methods::LIST_MODELS" => methods::LIST_MODELS,
+                "wire::PEER_GIT_READ" => mast_proto::peer_link::PEER_GIT_READ,
+                "wire::PEER_GIT_BUNDLE" => mast_proto::peer_link::PEER_GIT_BUNDLE,
+                "methods::MUTATE" | "methods::QUEUE_COMMAND" | "methods::QUEUE_MESSAGE" | "methods::REPORT_TO_PARENT"
+                | "wire::PEER_GIT_PUT" | "wire::PEER_GIT_APPLY" => continue,
+                // Local-engine only: `with_remote_parent` skips it on a peer connection.
+                "methods::GET_REMOTE_PARENT" => continue,
+                other => panic!("{other} is sent by the MCP server but is neither a listed write nor a known peer read; add it to PEER_READ_ALLOWLIST or the write lists"),
+            };
+            assert!(
+                writes.contains(&value) || mast_engine::peer_link::PEER_READ_ALLOWLIST.contains(&value),
+                "{value} is sent to a peer but is not on PEER_READ_ALLOWLIST"
+            );
+        }
+    }
 
     fn chat(id: &str, title: Option<&str>) -> Chat {
         Chat {

@@ -83,6 +83,62 @@ pub const PEER_METHODS: &[&str] = &[
     wire::PEER_COMMAND_STATUS,
 ];
 
+/// Handshake tag of the engine's own peer links (`peer_call`, Lead launch,
+/// report collection, command status, polling): allowed every method in
+/// [`PEER_METHODS`].
+pub const CLIENT_ENGINE_LINK: &str = "engine-link";
+/// Handshake tag of `mast mcp --peer`: the read allowlist only.
+pub const CLIENT_MCP: &str = "mcp";
+
+/// What a connection that is not a known writer may call: the reads `mast mcp
+/// --peer` makes. Everything else is refused by default, so a mutating peer
+/// method added later is closed until it is allowed to a known writer.
+pub const PEER_READ_ALLOWLIST: &[&str] = &[
+    methods::LOCAL_DEVICE,
+    methods::ENGINE_INFO,
+    methods::WATCH_DEVICES,
+    methods::WATCH_SPACES,
+    methods::WATCH_CHATS,
+    methods::WATCH_SESSIONS,
+    methods::WATCH_DOC_MESSAGES,
+    methods::WATCH_WORK_OUTLINE,
+    methods::LIST_HARNESSES,
+    methods::LIST_MODELS,
+    wire::PEER_GIT_BUNDLE,
+    wire::PEER_GIT_READ,
+    wire::PEER_COMMAND_STATUS,
+];
+
+/// The route message a read-only connection gets for a method it may not call.
+fn route_message(method: &str) -> String {
+    format!(
+        "{method} is not available on this connection: a direct peer registration is read-only. \
+         Run peer writes through the `peer` argument of the `mast-agent` server."
+    )
+}
+
+/// What a connection declared about itself at the handshake.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PeerClient {
+    /// The engine's own link (and an in-process gate): every peer method.
+    EngineLink,
+    /// `mast mcp --peer`, or a client that sent no tag: the read allowlist.
+    ReadOnly,
+}
+
+impl PeerClient {
+    fn from_tag(tag: Option<&str>) -> Self {
+        match tag {
+            Some(CLIENT_ENGINE_LINK) => Self::EngineLink,
+            _ => Self::ReadOnly,
+        }
+    }
+
+    fn may_call(self, method: &str) -> bool {
+        self == Self::EngineLink || PEER_READ_ALLOWLIST.contains(&method)
+    }
+}
+
 /// `Mutate` operations the MCP server sends (create, rename and archive a chat).
 const PEER_MUTATE_OPS: &[&str] = &["createChat", "renameChat", "setChatArchived"];
 /// `QueueCommand` kinds the MCP server sends (send, steer, interrupt, answer).
@@ -893,7 +949,7 @@ impl PeerRegistry {
     /// full service; paired peers only ever see it through [`PeerGate`].
     pub fn authenticator(self: &Arc<Self>, service: Arc<dyn RpcService>) -> PeerAuthenticator {
         let registry = self.clone();
-        Arc::new(move |bearer: Option<&str>| {
+        Arc::new(move |bearer: Option<&str>, tag: Option<&str>| {
             let bearer = bearer?;
             if let Some(code) = bearer.strip_prefix(PAIRING_PREFIX) {
                 // Only while a window is open, and then for one thing: redeeming this code.
@@ -913,6 +969,7 @@ impl PeerRegistry {
                 local_device: OnceCell::new(),
                 peer: Some((registry.clone(), id)),
                 last_touch: Mutex::new(now_ms()),
+                client: PeerClient::from_tag(tag),
             };
             Some(PeerSession { service: Arc::new(gate), revoked })
         })
@@ -1029,6 +1086,8 @@ pub struct PeerGate {
     local_device: OnceCell<String>,
     peer: Option<(Arc<PeerRegistry>, String)>,
     last_touch: Mutex<i64>,
+    /// What this connection declared at the handshake.
+    client: PeerClient,
 }
 
 /// What the gate knows about the caller's reach for one call.
@@ -1076,7 +1135,7 @@ const NOT_YOURS: &str = "that chat was not created by this paired peer";
 
 impl PeerGate {
     pub fn new(inner: Arc<dyn RpcService>) -> Arc<dyn RpcService> {
-        Arc::new(Self { inner, local_device: OnceCell::new(), peer: None, last_touch: Mutex::new(0) })
+        Arc::new(Self { inner, local_device: OnceCell::new(), peer: None, last_touch: Mutex::new(0), client: PeerClient::EngineLink })
     }
 
     async fn local_device_id(&self) -> Option<&str> {
@@ -1607,6 +1666,10 @@ impl PeerGate {
 #[async_trait]
 impl RpcService for PeerGate {
     async fn handle(&self, method: &str, params: serde_json::Value) -> Result<RpcReply, RpcError> {
+        if !self.client.may_call(method) {
+            tracing::warn!(method, "refused a read-only peer connection's call");
+            return Err(RpcError::Failed(route_message(method)));
+        }
         let params = match self.vet(method, params).await {
             Ok(params) => params,
             Err(reason) => {
@@ -1825,11 +1888,11 @@ mod tests {
     async fn an_unpaired_caller_gets_no_service_and_pairing_needs_an_open_window() {
         let (_dir, registry) = registry();
         let authenticate = registry.authenticator(Arc::new(Echo));
-        assert!(authenticate(None).is_none());
-        assert!(authenticate(Some("not-a-token")).is_none());
-        assert!(authenticate(Some(&format!("{PAIRING_PREFIX}whatever"))).is_none(), "no open window, no socket");
+        assert!(authenticate(None, None).is_none());
+        assert!(authenticate(Some("not-a-token"), None).is_none());
+        assert!(authenticate(Some(&format!("{PAIRING_PREFIX}whatever")), None).is_none(), "no open window, no socket");
         let code = registry.open_pairing().unwrap();
-        let session = authenticate(Some(&format!("{PAIRING_PREFIX}{code}"))).unwrap();
+        let session = authenticate(Some(&format!("{PAIRING_PREFIX}{code}")), None).unwrap();
         assert!(session.service.handle(methods::MUTATE, serde_json::json!({})).await.is_err());
         assert!(session.service.handle(PEER_PAIR_METHOD, serde_json::json!({"label": "mac"})).await.is_ok());
         assert_eq!(registry.list().len(), 1);
@@ -1858,7 +1921,7 @@ mod tests {
         .expect("a pairing socket closes after one redeem attempt");
         assert_eq!(registry.list().len(), 1);
 
-        let client = mast_rpc::connect_ws_bearer(&url, Some(&token)).await.unwrap();
+        let client = mast_rpc::connect_ws_peer(&url, Some(&token), Some(CLIENT_ENGINE_LINK)).await.unwrap();
         assert!(client.call(methods::LIST_HARNESSES, serde_json::json!({})).await.is_ok());
         assert!(client.call(methods::READ_WORKSPACE_FILE, serde_json::json!({})).await.is_err());
 
@@ -1943,7 +2006,7 @@ mod tests {
     fn paired_gate(registry: &Arc<PeerRegistry>, fake: &Arc<Fake>, label: &str) -> Arc<dyn RpcService> {
         let token = pair(registry, label);
         let authenticate = registry.authenticator(fake.clone());
-        authenticate(Some(&token)).unwrap().service
+        authenticate(Some(&token), Some(CLIENT_ENGINE_LINK)).unwrap().service
     }
 
     fn create(chat: &str, extra: serde_json::Value) -> serde_json::Value {
@@ -2305,7 +2368,7 @@ mod tests {
         assert_eq!(registry.list()[0].max_posture, PeerPostureCeiling::Ask);
         assert_eq!(registry.list()[0].scope, PeerScope::All);
         let fake = Fake::new(&["client-work"]);
-        let gate = registry.authenticator(fake.clone())(Some(token)).unwrap().service;
+        let gate = registry.authenticator(fake.clone())(Some(token), Some(CLIENT_ENGINE_LINK)).unwrap().service;
         assert_eq!(seen(&gate, methods::WATCH_CHATS, "id").await, ["client-work"], "an upgrade breaks nothing");
         assert!(gate.handle(methods::QUEUE_MESSAGE, serde_json::json!({"chatId": "client-work", "text": "x"})).await.is_ok());
         // Chats it creates are still recorded, so narrowing later keeps them.

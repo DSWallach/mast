@@ -835,7 +835,7 @@ impl AgentToolsService {
         let handle = tokio::runtime::Handle::try_current().map_err(|_| AgentToolError::invalid("the peer connection is unavailable"))?;
         handle.block_on(async {
             tokio::time::timeout(Duration::from_secs(10), async {
-                let client = mast_rpc::connect_ws_bearer(&link.url, Some(&link.token)).await
+                let client = mast_rpc::connect_ws_peer(&link.url, Some(&link.token), Some(crate::peer_link::CLIENT_ENGINE_LINK)).await
                     .map_err(|_| AgentToolError::invalid("the saved peer could not be reached or refused the pairing"))?;
                 let result = client.call(peer_wire::PEER_COMMAND_STATUS, json!(params)).await
                     .map_err(|err| AgentToolError::invalid(err.to_string()))?;

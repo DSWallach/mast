@@ -249,7 +249,7 @@ impl EngineRpc {
                 let reply = match required {
                     Some((name, client)) if name == other.name => client.call(wire::PEER_LEADS, serde_json::json!({})).await,
                     _ => {
-                        let client = mast_rpc::connect_ws_bearer(&other.url, Some(&other.token)).await.map_err(|e| RpcError::Failed(e.to_string()))?;
+                        let client = mast_rpc::connect_ws_peer(&other.url, Some(&other.token), Some(crate::peer_link::CLIENT_ENGINE_LINK)).await.map_err(|e| RpcError::Failed(e.to_string()))?;
                         client.call(wire::PEER_LEADS, serde_json::json!({})).await
                     }
                 }
@@ -386,7 +386,7 @@ impl EngineRpc {
         let dial = |p: &crate::peer_outbound::SavedPeer| {
             let (url, token, name) = (p.url.clone(), p.token.clone(), p.name.clone());
             async move {
-                mast_rpc::connect_ws_bearer(&url, Some(&token))
+                mast_rpc::connect_ws_peer(&url, Some(&token), Some(crate::peer_link::CLIENT_ENGINE_LINK))
                     .await
                     .map_err(|e| fail(format!("paired device {name:?} is unreachable: {e}")))
             }
