@@ -1281,6 +1281,8 @@ impl Render for WorkItemDetails {
                     this.editing_description = false;
                 } else if this.adding_reference {
                     this.adding_reference = false;
+                } else if this.directive_edit_open() {
+                    this.cancel_directive_edit(cx);
                 } else {
                     this.request_close(cx);
                 }
@@ -1290,6 +1292,7 @@ impl Render for WorkItemDetails {
             }));
         let close = crate::components::outline_details_close(&theme)
             .on_click(cx.listener(|this, _, _, cx| this.request_close(cx)));
+        self.watch_directives_focus(window, cx);
         if self.is_space_root() {
             return self.render_space_root(shell_frame, close, &theme, cx);
         }

@@ -78,8 +78,29 @@ pub(crate) struct DiffRow {
     pub note: Option<String>,
 }
 
-/// The rows of `diff`, grouped New, Dropped, Changed. `views` is the set the
-/// diff was taken from (the store's rows).
+/// Lapsed proposals the diff does not list. A proposal that lapsed was never
+/// in an approved base, so the engine's diff leaves it out, yet it is the only
+/// place "Accept anyway" can be reached.
+pub(crate) fn lapsed_unlisted<'a>(diff: &DirectiveDiff, views: &'a [DirectiveView]) -> Vec<&'a DirectiveView> {
+    let listed: BTreeSet<&str> = diff
+        .added
+        .iter()
+        .map(String::as_str)
+        .chain(diff.dropped.iter().map(|dropped| dropped.id.as_str()))
+        .chain(diff.changed.iter().map(|changed| changed.id.as_str()))
+        .chain(diff.carried.iter().map(String::as_str))
+        .collect();
+    let mut lapsed: Vec<&DirectiveView> = views
+        .iter()
+        .filter(|view| model::is_lapsed(view) && !listed.contains(view.id.as_str()))
+        .collect();
+    lapsed.sort_by_key(|view| (view.created_at, view.label.clone()));
+    lapsed
+}
+
+/// The rows of `diff`, grouped New, Dropped, Changed (lapsed proposals the diff
+/// omits join Dropped). `views` is the set the diff was taken from (the
+/// store's rows).
 pub(crate) fn diff_rows(diff: &DirectiveDiff, views: &[DirectiveView]) -> Vec<DiffRow> {
     let find = |id: &str| views.iter().find(|view| view.id == id).cloned();
     let mut added: Vec<DiffRow> = diff
@@ -134,6 +155,18 @@ pub(crate) fn diff_rows(diff: &DirectiveDiff, views: &[DirectiveView]) -> Vec<Di
             replacers,
             note,
             view,
+        });
+    }
+    for lapsed in lapsed_unlisted(diff, views) {
+        rows.push(DiffRow {
+            group: Group::Dropped,
+            id: lapsed.id.clone(),
+            label: if lapsed.label.is_empty() { lapsed.id.clone() } else { lapsed.label.clone() },
+            old_text: Some(lapsed.text.clone()),
+            text: String::new(),
+            replacers: Vec::new(),
+            note: None,
+            view: Some(lapsed.clone()),
         });
     }
     for changed in &diff.changed {
@@ -549,8 +582,10 @@ pub(crate) fn edit_field<T: 'static>(
         .when_some(error, |el, error| el.child(text(error, 11.0, theme.warning)))
 }
 
-/// "Which holds?": two statements that may contradict, one button per side.
-/// `prefix` names the selectors (`<prefix>-<ix>`, `<prefix>-<ix>-left`).
+/// "Which holds?": two statements that may contradict, one button per side and
+/// a Dismiss that hides the pair for the session. `prefix` names the selectors
+/// (`<prefix>-<ix>`, `<prefix>-<ix>-left`, `<prefix>-<ix>-dismiss`).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn conflict_block<T: 'static>(
     pair: &ConflictPair,
     ix: usize,
@@ -560,6 +595,7 @@ pub(crate) fn conflict_block<T: 'static>(
     theme: &Theme,
     cx: &mut Context<T>,
     on_pick: impl Fn(&mut T, ConflictPair, Side, &mut Context<T>) + Clone + 'static,
+    on_hide: impl Fn(&mut T, ConflictPair, &mut Context<T>) + 'static,
 ) -> gpui::Div {
     let side = |side: &ConflictSide| {
         let origin = side.locator.clone().filter(|locator| !locator.is_empty());
@@ -587,12 +623,25 @@ pub(crate) fn conflict_block<T: 'static>(
             .on_click(cx.listener(move |this, _, _, cx| on_pick(this, owned.clone(), which, cx)))
     };
     let selector = format!("{prefix}-{ix}");
+    let hide_selector = format!("{prefix}-{ix}-dismiss");
+    let hidden = pair.clone();
     div()
         .debug_selector(move || selector)
         .flex()
         .flex_col()
         .gap(px(4.0))
-        .child(text("Which holds?", 11.0, theme.warning))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(text("Which holds?", 11.0, theme.warning))
+                .child(
+                    crate::components::outline_small_button(hide_selector.clone(), "Dismiss", theme)
+                        .debug_selector(move || hide_selector)
+                        .on_click(cx.listener(move |this, _, _, cx| on_hide(this, hidden.clone(), cx))),
+                ),
+        )
         .child(
             div()
                 .flex()
@@ -602,6 +651,20 @@ pub(crate) fn conflict_block<T: 'static>(
         )
         .when_some(note, |el, note| el.child(text(note, 10.5, theme.text_muted)))
         .when_some(error, |el, error| el.child(text(error, 10.5, theme.warning)))
+}
+
+/// A copy chip's Dismiss button, disabled while its call is in flight.
+pub(crate) fn dismiss_button<T: 'static>(
+    id: String,
+    busy: bool,
+    theme: &Theme,
+    cx: &mut Context<T>,
+    on_click: impl Fn(&mut T, &mut Context<T>) + 'static,
+) -> gpui::Stateful<gpui::Div> {
+    let selector = id.clone();
+    crate::components::button_disabled(id, "Dismiss", ButtonVariant::Secondary, ButtonSize::Sm, theme, busy)
+        .debug_selector(move || selector)
+        .when(!busy, |el| el.on_click(cx.listener(move |this, _, _, cx| on_click(this, cx))))
 }
 
 /// A new single-line input holding `text`.
@@ -643,6 +706,10 @@ mod tests {
             ),
             "superseded" => (json!({"state": "superseded", "by": ["n"], "at": 5}), json!({"review": {"at": 1}})),
             "expired" => (json!({"state": "expired", "reason": "item done"}), json!({"review": {"at": 1}})),
+            "lapsed" => (
+                json!({"state": "rejected", "reason": "unreviewed"}),
+                json!({"source": {"kind": "agent", "chatId": "c1"}}),
+            ),
             _ => (json!({"state": "active"}), json!({"review": {"at": 1}})),
         };
         let mut value = json!({
@@ -698,6 +765,24 @@ mod tests {
         assert_eq!(rows[3].note.as_deref(), Some("Expired: item done"));
         assert_eq!(rows[4].old_text.as_deref(), Some("no names"));
         assert_eq!(rows[4].text, "no attribution");
+    }
+
+    #[test]
+    fn a_lapsed_proposal_the_diff_omits_is_listed_under_dropped() {
+        let (mut views, diff) = sample();
+        views.push(view("l", "D-30", "lapsed", 40));
+        let rows = diff_rows(&diff, &views);
+        let lapsed = rows.iter().find(|row| row.label == "D-30").expect("the lapsed row is listed");
+        assert_eq!(lapsed.group, Group::Dropped);
+        assert_eq!(lapsed.old_text.as_deref(), Some("rule l"));
+        assert!(model::row_actions(lapsed.view.as_ref().unwrap(), &views).has(model::RowAction::AcceptAnyway));
+        assert_eq!(lapsed_unlisted(&diff, &views).len(), 1);
+        assert!(shown_pending(&rows, Some("p"), false).iter().all(|id| id != "l"), "a lapsed row is never pending");
+
+        let mut listed = diff.clone();
+        listed.added.push("l".to_owned());
+        assert!(lapsed_unlisted(&listed, &views).is_empty(), "a row the diff already lists is not added twice");
+        assert_eq!(diff_rows(&listed, &views).iter().filter(|row| row.label == "D-30").count(), 1);
     }
 
     #[test]

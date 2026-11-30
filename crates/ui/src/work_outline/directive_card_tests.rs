@@ -137,6 +137,15 @@ fn quiet() -> Extra {
 }
 
 fn harness(cx: &mut TestAppContext, global: bool, extra: Extra) -> (Harness, &mut VisualTestContext) {
+    harness_in(cx, RequestScope::Global, global, extra)
+}
+
+fn harness_in(
+    cx: &mut TestAppContext,
+    scope: RequestScope,
+    global: bool,
+    extra: Extra,
+) -> (Harness, &mut VisualTestContext) {
     cx.update(|cx| {
         gpui_base::init(cx);
         cx.set_global(Theme::default());
@@ -192,7 +201,7 @@ fn harness(cx: &mut TestAppContext, global: bool, extra: Extra) -> (Harness, &mu
     store.update(cx, |store, _| store.set_clock(Arc::new(|| NOW)));
     let (list, vcx) = cx.add_window_view({
         let state = state.clone();
-        move |_, cx| RequiredActionsList::new(state, RequestScope::Global, global, cx)
+        move |_, cx| RequiredActionsList::new(state, scope, global, cx)
     });
     vcx.simulate_resize(gpui::size(gpui::px(900.0), gpui::px(9000.0)));
     list.update(vcx, |list, cx| {
@@ -530,6 +539,47 @@ fn the_item_page_list_shows_one_compact_line(cx: &mut TestAppContext) {
     );
 }
 
+/// What a click on the compact line of the project's card emits on a list of `scope`.
+fn line_click_events(cx: &mut TestAppContext, scope: RequestScope) -> Vec<RequiredActionsEvent> {
+    let (harness, vcx) = harness_in(cx, scope, false, quiet());
+    assert!(drawn(vcx, &format!("directive-card-line-{API}")));
+    let events: Arc<Mutex<Vec<RequiredActionsEvent>>> = Arc::default();
+    let sink = events.clone();
+    vcx.update(|_, cx| {
+        cx.subscribe(&harness.list, move |_, event: &RequiredActionsEvent, _| sink.lock().unwrap().push(event.clone())).detach();
+    });
+    click(vcx, &format!("directive-card-line-{API}"));
+    let seen = events.lock().unwrap().clone();
+    seen
+}
+
+#[gpui::test]
+fn on_a_space_list_the_line_opens_the_project_it_names(cx: &mut TestAppContext) {
+    assert_eq!(
+        line_click_events(cx, RequestScope::Space("s1".into())),
+        [RequiredActionsEvent::OpenItem { space_id: "s1".into(), item_id: API.into() }],
+        "another item's card opens that item, not this page's section"
+    );
+}
+
+#[gpui::test]
+fn on_a_parent_projects_page_the_line_opens_the_child(cx: &mut TestAppContext) {
+    let parent = RequestScope::Subtree { space_id: "s1".into(), item_id: LAUNCH.into() };
+    assert_eq!(
+        line_click_events(cx, parent),
+        [RequiredActionsEvent::OpenItem { space_id: "s1".into(), item_id: API.into() }]
+    );
+}
+
+#[gpui::test]
+fn on_the_projects_own_page_the_line_reveals_its_section(cx: &mut TestAppContext) {
+    let own = RequestScope::Subtree { space_id: "s1".into(), item_id: API.into() };
+    assert_eq!(
+        line_click_events(cx, own),
+        [RequiredActionsEvent::OpenDirectives { space_id: "s1".into(), item_id: API.into() }]
+    );
+}
+
 #[gpui::test]
 fn open_diff_asks_for_the_project(cx: &mut TestAppContext) {
     let (harness, vcx) = harness(cx, true, quiet());
@@ -570,4 +620,79 @@ fn which_holds_pairs_are_chosen_on_the_card(cx: &mut TestAppContext) {
         (Some("a"), Some("reject")),
         "keeping the instruction rejects the pending row"
     );
+}
+
+#[gpui::test]
+fn a_which_holds_pair_is_dismissed_for_the_session(cx: &mut TestAppContext) {
+    let pair = json!({
+        "left": {"label": "instruction", "text": "use tabs"},
+        "right": {"directiveId": "a", "label": "D-22", "text": "use spaces"},
+    });
+    let with_pair: Extra = Box::new(move |method, _| {
+        (method == methods::LIST_DIRECTIVES).then(|| {
+            Ok(json!({
+                "directives": ledger(),
+                "conflictPairs": [pair.clone()],
+                "approvedBase": {"revisionId": "r7", "generation": 7, "approvedAt": NOW - 30 * HOUR},
+            }))
+        })
+    });
+    let (harness, vcx) = harness(cx, true, with_pair);
+    assert!(drawn(vcx, &format!("directive-card-conflict-{API}-0")));
+    click(vcx, &format!("directive-card-conflict-{API}-0-dismiss"));
+    assert!(!drawn(vcx, &format!("directive-card-conflict-{API}-0")), "the pair is hidden");
+    assert!(harness.calls_of(methods::REVIEW_DIRECTIVES).is_empty(), "nothing is written");
+}
+
+/// A `compareDirectiveSets` reply that omits `omit` from `added` once `flag` is set.
+fn diff_without(flag: &Arc<std::sync::atomic::AtomicBool>, omit: &'static str) -> Extra {
+    let flag = flag.clone();
+    Box::new(move |method, _| {
+        (method == methods::COMPARE_DIRECTIVE_SETS && flag.load(std::sync::atomic::Ordering::SeqCst)).then(|| {
+            let mut shrunk = diff();
+            shrunk["added"] = json!(["u", "v", "a"].into_iter().filter(|id| *id != omit).collect::<Vec<_>>());
+            Ok(shrunk)
+        })
+    })
+}
+
+/// Read the ledger again, as a deadline or a focus does, and draw.
+fn reload(harness: &Harness, vcx: &mut VisualTestContext) {
+    let store = harness.list.read_with(vcx, |list, _| list.directive_cards.get(API).unwrap().store());
+    store.update(vcx, |store, cx| store.reload(cx));
+    vcx.run_until_parked();
+    draw(vcx);
+}
+
+#[gpui::test]
+fn a_lapsed_proposal_the_diff_omits_stays_on_the_card(cx: &mut TestAppContext) {
+    let omitted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (harness, vcx) = harness(cx, true, diff_without(&omitted, "a"));
+    assert!(drawn(vcx, &row_sel("D-22-approve")));
+    // The seven days pass; the engine's diff no longer lists the lapsed proposal.
+    harness.rows.lock().unwrap()[2]["status"] = json!({"state": "rejected", "reason": "unreviewed"});
+    omitted.store(true, std::sync::atomic::Ordering::SeqCst);
+    reload(&harness, vcx);
+    assert!(drawn(vcx, &row_sel("D-22-state-lapsed")), "the row stays on the card");
+    assert!(drawn(vcx, &row_sel("D-22-timer")), "with its lapsed-unreviewed chip");
+    click(vcx, &row_sel("D-22-accept"));
+    let reviews = harness.calls_of(methods::REVIEW_DIRECTIVES);
+    assert_eq!(reviews.len(), 1, "Accept anyway is reachable");
+    assert_eq!(
+        (reviews[0]["decisions"][0]["directiveId"].as_str(), reviews[0]["decisions"][0]["action"].as_str()),
+        (Some("a"), Some("approve"))
+    );
+}
+
+#[gpui::test]
+fn an_edit_whose_row_left_the_diff_is_closed(cx: &mut TestAppContext) {
+    let omitted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (harness, vcx) = harness(cx, true, diff_without(&omitted, "u"));
+    click(vcx, &row_sel("D-21-edit"));
+    assert!(drawn(vcx, &row_sel("D-21-save")), "the edit field is open");
+    omitted.store(true, std::sync::atomic::Ordering::SeqCst);
+    reload(&harness, vcx);
+    assert!(!drawn(vcx, &row_sel("D-21-save")), "its row is gone");
+    let editing = harness.list.read_with(vcx, |list, _| list.directive_cards.get(API).unwrap().edit.is_some());
+    assert!(!editing, "so the Accept buttons are not left disabled");
 }

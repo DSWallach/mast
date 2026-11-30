@@ -1001,7 +1001,10 @@ impl Shell {
         modal: WorkOutlineModal,
         cx: &mut Context<Self>,
     ) {
+        // A hand-off in flight finishes through its own dialog: replacing it
+        // would drop the pin carry-over, the successor and the notice.
         if matches!(&self.work_outline_modal, Some(WorkOutlineModal::CreateItem(dialog)) if dialog.saving())
+            || matches!(&self.work_outline_modal, Some(WorkOutlineModal::HandOff(dialog)) if dialog.is_submitting())
         {
             return;
         }

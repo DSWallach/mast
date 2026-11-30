@@ -743,3 +743,128 @@ fn the_space_level_set_holds_only_the_space_root_rows(cx: &mut TestAppContext) {
     let list = rig.calls_of(methods::LIST_DIRECTIVES);
     assert!(list[0].get("workItemId").is_none(), "the Space-level list names no work item");
 }
+
+fn owed_update(device: Option<&str>, doc: &str) -> model::OwedUpdate {
+    model::OwedUpdate {
+        doc_id: doc.into(),
+        key: "directive:d".into(),
+        device_id: device.map(str::to_owned),
+    }
+}
+
+fn peer_hosted_space(rig: &Rig, cx: &mut TestAppContext, peer_capabilities: Vec<String>) {
+    rig.state.update(cx, |state, _| {
+        state.devices = vec![
+            device("dev", all_capabilities()),
+            device("peer", peer_capabilities),
+            device("old", Vec::new()),
+        ];
+        state.spaces = vec![
+            serde_json::from_value(json!({"id": "s1", "deviceId": "peer", "path": "/w", "createdAt": "2026-01-01T00:00:00Z"})).unwrap(),
+        ];
+    });
+}
+
+#[gpui::test]
+fn dismiss_owed_goes_to_the_device_that_holds_the_document(cx: &mut TestAppContext) {
+    let rig = Rig::plain(cx);
+    // The Space is hosted on a peer that cannot retire; the documents are elsewhere.
+    peer_hosted_space(&rig, cx, vec![mast_proto::capabilities::DIRECTIVE_LEDGER_V1.to_owned()]);
+    let lease = rig.open(cx, false);
+    let surface = lease.id();
+    rig.store.update(cx, |store, cx| store.dismiss_owed_update(surface, owed_update(Some("dev"), "repo:a.md"), cx));
+    rig.settle(cx);
+    let calls = rig.calls_of(methods::DISMISS_OWED_UPDATE);
+    assert_eq!(calls.len(), 1, "a document on this device is dismissed here, whoever hosts the Space");
+    assert!(calls[0].get("targetDeviceId").is_none(), "not sent to the Space host");
+
+    // A device that cannot retire is not called, and says so.
+    rig.store.update(cx, |store, cx| store.dismiss_owed_update(surface, owed_update(Some("old"), "file:old:/c.md"), cx));
+    rig.settle(cx);
+    assert_eq!(rig.calls_of(methods::DISMISS_OWED_UPDATE).len(), 1, "the gate checks the device that would be called");
+    let key = "owed:file:old:/c.md:directive:d";
+    assert_eq!(rig.read(cx, |s| s.error(key).map(str::to_owned)).as_deref(), Some("Update Mast on that device"));
+
+    // With no device named the Space host is the one called, and the gate checks it.
+    rig.store.update(cx, |store, cx| store.dismiss_owed_update(surface, owed_update(None, "repo:b.md"), cx));
+    rig.settle(cx);
+    assert_eq!(rig.calls_of(methods::DISMISS_OWED_UPDATE).len(), 1, "the peer host cannot retire");
+    assert_eq!(
+        rig.read(cx, |s| s.error("owed:repo:b.md:directive:d").map(str::to_owned)).as_deref(),
+        Some("Update Mast on that device")
+    );
+    rig.state.update(cx, |state, _| state.devices[1] = device("peer", all_capabilities()));
+    rig.store.update(cx, |store, cx| store.dismiss_owed_update(surface, owed_update(None, "repo:b.md"), cx));
+    rig.settle(cx);
+    let calls = rig.calls_of(methods::DISMISS_OWED_UPDATE);
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[1]["targetDeviceId"], "peer");
+}
+
+#[gpui::test]
+fn a_dismiss_runs_once_and_keeps_its_failure_under_its_key(cx: &mut TestAppContext) {
+    let refuse: Extra = Box::new(|method, _| {
+        (method == methods::DISMISS_DIRECTIVE_COPY)
+            .then(|| Err(RpcError::Failed("directives/notHostedHere: this device does not host that document's ledger".into())))
+    });
+    let rig = Rig::new(cx, refuse, true);
+    let lease = rig.open(cx, false);
+    let surface = lease.id();
+    for _ in 0..3 {
+        rig.store.update(cx, |store, cx| store.dismiss_copies(surface, vec!["c1".into()], cx));
+    }
+    cx.run_until_parked();
+    assert!(rig.read(cx, |s| s.is_busy("copy:c1")), "the button is disabled while it runs");
+    assert_eq!(rig.calls_of(methods::DISMISS_DIRECTIVE_COPY).len(), 1, "a double click sends one call");
+    rig.settle(cx);
+    assert!(!rig.read(cx, |s| s.is_busy("copy:c1")));
+    assert_eq!(rig.read(cx, |s| s.error("copy:c1").map(str::to_owned)).as_deref(), Some("Not hosted here"));
+    assert_eq!(model::copy_dismiss_key(&["c1".to_owned(), "c2".to_owned()]).as_deref(), Some("copy:c1"));
+    assert_eq!(model::owed_dismiss_key(&owed_update(None, "repo:b.md")), "owed:repo:b.md:directive:d");
+}
+
+#[gpui::test]
+fn a_peer_hosted_set_is_recorded_only_when_this_device_holds_the_same_set(cx: &mut TestAppContext) {
+    for (local_hash, recorded) in [("H", 1_usize), ("BEHIND", 0)] {
+        let local: Extra = Box::new(move |method, params| {
+            (method == methods::GET_DIRECTIVE_SET && params.get("targetDeviceId").is_none())
+                .then(|| Ok(json!({"revision": null, "current": [], "currentHash": local_hash})))
+        });
+        let rig = Rig::new(cx, local, false);
+        peer_hosted_space(&rig, cx, all_capabilities());
+        let lease = rig.open(cx, false);
+        let surface = lease.id();
+        rig.store.update(cx, |store, cx| store.accept_ids(surface, vec!["a".into()], cx));
+        rig.settle(cx);
+        assert_eq!(rig.mutations("recordDirectiveSetRevision").len(), recorded, "local registry at {local_hash}");
+    }
+}
+
+#[gpui::test]
+fn a_snapshot_value_that_changed_drops_a_failed_clicks_retry_id(cx: &mut TestAppContext) {
+    let transport_failures = Arc::new(Mutex::new(4_usize));
+    let left = transport_failures.clone();
+    let extra: Extra = Box::new(move |method, params| {
+        if method != methods::WORK_OUTLINE_MUTATE || params["op"] != "setDirectiveAutoAccept" {
+            return None;
+        }
+        let mut left = left.lock().unwrap();
+        (*left > 0).then(|| {
+            *left -= 1;
+            Err(RpcError::Transport("reset".into()))
+        })
+    });
+    let rig = Rig::new(cx, extra, false);
+    let lease = rig.open(cx, false);
+    let surface = lease.id();
+    rig.store.update(cx, |store, _| store.note_auto_accept(false));
+    rig.store.update(cx, |store, cx| store.set_auto_accept(surface, true, cx));
+    rig.settle(cx);
+    let failed_id = rig.mutations("setDirectiveAutoAccept").last().unwrap()["operationId"].clone();
+
+    // The lost reply had landed: the page now reads the new value from the snapshot.
+    rig.store.update(cx, |store, _| store.note_auto_accept(true));
+    rig.store.update(cx, |store, cx| store.set_auto_accept(surface, true, cx));
+    rig.settle(cx);
+    assert_ne!(rig.mutations("setDirectiveAutoAccept").last().unwrap()["operationId"], failed_id, "a stale id is never reused");
+}

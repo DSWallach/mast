@@ -604,3 +604,43 @@ fn the_space_root_lists_its_rows_and_always_offers_the_scan(cx: &mut TestAppCont
 }
 
 const SPACE_ROOT_ITEM_ID_FOR_TESTS: &str = super::super::SPACE_ROOT_ITEM_ID;
+
+#[gpui::test]
+fn a_failed_dismiss_is_shown_beside_its_chip(cx: &mut TestAppContext) {
+    let mut old = view_json("s", "superseded");
+    old["copies"] = json!([
+        {"id": "c1", "directiveId": "s", "kind": "repoDoc", "locator": "/x/a.md", "deviceId": "dev",
+         "state": {"kind": "owed", "deviceId": "dev"}, "recordedAt": 1},
+        {"id": "c2", "directiveId": "s", "kind": "repoDoc", "locator": "/x/b.md", "deviceId": "gone",
+         "state": {"kind": "orphanedDevice", "deviceId": "gone"}, "recordedAt": 2},
+    ]);
+    let refuse: Extra = Box::new(|method, _| {
+        (method == methods::DISMISS_OWED_UPDATE || method == methods::DISMISS_DIRECTIVE_COPY)
+            .then(|| Err(RpcError::Failed("directives/notHostedHere: this device does not host that document's ledger".into())))
+    });
+    let (harness, vcx) = harness(cx, vec![old], Setup::project(refuse), |_| {});
+    harness.open(vcx);
+    click(vcx, "directives-retired-toggle");
+    assert!(vcx.debug_bounds("directives-row-D-s-dismiss-0-error").is_none());
+    click(vcx, "directives-row-D-s-dismiss-0");
+    assert!(vcx.debug_bounds("directives-row-D-s-dismiss-0-error").is_some(), "the owed document's refusal is shown");
+    click(vcx, "directives-row-D-s-dismiss-1");
+    assert!(vcx.debug_bounds("directives-row-D-s-dismiss-1-error").is_some(), "a refused copy dismiss is shown too");
+}
+
+#[gpui::test]
+fn a_which_holds_pair_is_dismissed_for_the_session(cx: &mut TestAppContext) {
+    let pair = json!({
+        "left": {"label": "instruction", "text": "use tabs"},
+        "right": {"directiveId": "p", "label": "D-p", "text": "use spaces"},
+    });
+    let with_pairs: Extra = Box::new(move |method, _| {
+        (method == methods::LIST_DIRECTIVES).then(|| Ok(json!({"directives": [view_json("p", "proposed")], "conflictPairs": [pair.clone()]})))
+    });
+    let (harness, vcx) = harness(cx, Vec::new(), Setup::project(with_pairs), |_| {});
+    harness.open(vcx);
+    assert!(vcx.debug_bounds("directives-conflict-0").is_some());
+    click(vcx, "directives-conflict-0-dismiss");
+    assert!(vcx.debug_bounds("directives-conflict-0").is_none(), "the pair is hidden");
+    assert!(harness.calls_of(methods::REVIEW_DIRECTIVES).is_empty(), "nothing is written");
+}

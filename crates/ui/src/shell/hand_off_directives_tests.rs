@@ -326,3 +326,60 @@ fn review_targets_the_hand_off_host(cx: &mut gpui::TestAppContext) {
     let reviews = calls_of(&calls, methods::REVIEW_DIRECTIVES);
     assert_eq!(reviews[0]["targetDeviceId"], "device", "the review lands where the successor's prompt is rendered");
 }
+
+#[gpui::test]
+fn open_diff_cannot_replace_a_dialog_whose_hand_off_is_running(cx: &mut gpui::TestAppContext) {
+    let (shell, vcx, _calls) = open_dialog(cx, Setup::new(pending_ledger(), pending_diff()));
+    let space_id = shell
+        .read_with(vcx, |shell, _| match shell.work_outline_modal.as_ref() {
+            Some(WorkOutlineModal::HandOff(dialog)) => dialog.directives.as_ref().map(|directives| directives.space_id.clone()),
+            _ => None,
+        })
+        .expect("the dialog holds the directive state");
+    let set_submitting = |shell: &Entity<Shell>, vcx: &mut VisualTestContext, submitting: bool| {
+        shell.update(vcx, |shell, _| {
+            if let Some(WorkOutlineModal::HandOff(dialog)) = shell.work_outline_modal.as_mut() {
+                dialog.submitting = submitting;
+            }
+        });
+    };
+    set_submitting(&shell, vcx, true);
+    shell.update(vcx, |shell, cx| shell.open_directive_diff(space_id.clone(), API.into(), cx));
+    shell.read_with(vcx, |shell, _| {
+        assert!(
+            matches!(shell.work_outline_modal, Some(WorkOutlineModal::HandOff(_))),
+            "the hand-off finishes through its own dialog"
+        );
+    });
+    set_submitting(&shell, vcx, false);
+    shell.update(vcx, |shell, cx| shell.open_directive_diff(space_id, API.into(), cx));
+    shell.read_with(vcx, |shell, _| {
+        assert!(matches!(shell.work_outline_modal, Some(WorkOutlineModal::DirectiveDiff(_))), "otherwise it opens");
+    });
+}
+
+#[gpui::test]
+fn a_failed_later_group_reports_only_the_rows_it_left_unreviewed(cx: &mut gpui::TestAppContext) {
+    let total = model::CHUNK_SIZE + 6;
+    let ids: Vec<String> = (0..total).map(|n| format!("r{n:03}")).collect();
+    let ledger: Vec<Value> = ids.iter().enumerate().map(|(n, id)| row_json(id, &format!("D-{n}"), "provisional", 1_000 + n as i64)).collect();
+    let diff = json!({"baseRevisionId": "r7", "added": ids, "carried": ["k"]});
+    let reviews = Arc::new(Mutex::new(0_usize));
+    let seen = reviews.clone();
+    let second_fails: Extra = Box::new(move |method, _| {
+        if method != methods::REVIEW_DIRECTIVES {
+            return None;
+        }
+        let mut seen = seen.lock().unwrap();
+        *seen += 1;
+        (*seen > 1).then(|| Err(RpcError::Failed("work-outline/invalid: Directive D-70 is not pending".into())))
+    });
+    let (shell, vcx, calls) = open_dialog(cx, Setup { extra: second_fails, ..Setup::new(ledger, diff) });
+    submit(&shell, vcx);
+    assert_eq!(calls_of(&calls, methods::REVIEW_DIRECTIVES).len(), 2, "the first group landed, the second failed");
+    assert_eq!(calls_of(&calls, methods::HAND_OFF_ORCHESTRATOR).len(), 1, "the hand-off runs anyway");
+    shell.read_with(vcx, |shell, _| {
+        let notice = shell.notice.as_ref().expect("a completion notice");
+        assert!(notice.text.to_string().contains("6 directive changes still need review"), "{}", notice.text);
+    });
+}

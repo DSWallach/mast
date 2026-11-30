@@ -264,6 +264,21 @@ fn dismiss_copy_and_owed(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_failed_dismiss_is_shown_beside_its_chip(cx: &mut TestAppContext) {
+    let refuse: Extra = Box::new(|method, _| {
+        (method == methods::DISMISS_OWED_UPDATE || method == methods::DISMISS_DIRECTIVE_COPY)
+            .then(|| Err(RpcError::Failed("directives/notHostedHere: this device does not host that document's ledger".into())))
+    });
+    let (_harness, vcx) = harness(cx, refuse);
+    assert!(!drawn(vcx, "directive-diff-row-D-7-dismiss-0-error"));
+    click(vcx, "directive-diff-row-D-7-dismiss-0");
+    assert!(drawn(vcx, "directive-diff-row-D-7-dismiss-0-error"), "the owed document's refusal is shown");
+    assert!(!drawn(vcx, "directive-diff-row-D-7-dismiss-1-error"), "only the chip that failed");
+    click(vcx, "directive-diff-row-D-7-dismiss-1");
+    assert!(drawn(vcx, "directive-diff-row-D-7-dismiss-1-error"), "a refused copy dismiss is shown too");
+}
+
+#[gpui::test]
 fn dismiss_owed_targets_the_host(cx: &mut TestAppContext) {
     let (harness, vcx) = harness(cx, quiet());
     click(vcx, "directive-diff-row-D-7-dismiss-0");
@@ -295,13 +310,36 @@ fn which_holds_choices(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn lapse_while_open(cx: &mut TestAppContext) {
+fn a_which_holds_pair_is_dismissed_for_the_session(cx: &mut TestAppContext) {
     let (harness, vcx) = harness(cx, quiet());
+    assert!(drawn(vcx, "directive-diff-conflict-0"));
+    click(vcx, "directive-diff-conflict-0-dismiss");
+    assert!(!drawn(vcx, "directive-diff-conflict-0"), "the pair is hidden");
+    assert!(harness.calls_of(methods::REVIEW_DIRECTIVES).is_empty(), "nothing is written");
+    harness.reload(vcx);
+    assert!(!drawn(vcx, "directive-diff-conflict-0"), "a reload does not bring it back");
+}
+
+#[gpui::test]
+fn lapse_while_open(cx: &mut TestAppContext) {
+    // The engine's diff leaves a lapsed proposal out: it was never in an approved base.
+    let lapsed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = lapsed.clone();
+    let omit: Extra = Box::new(move |method, _| {
+        (method == methods::COMPARE_DIRECTIVE_SETS && flag.load(std::sync::atomic::Ordering::SeqCst)).then(|| {
+            let mut diff = diff();
+            diff["added"] = json!(["u"]);
+            Ok(diff)
+        })
+    });
+    let (harness, vcx) = harness(cx, omit);
     assert!(drawn(vcx, "directive-diff-row-D-22-approve"));
     // The seven days pass while the view is open: the next deadline reload says so.
     harness.rows.lock().unwrap()[1] = row_json("a", "D-22", "lapsed", 8 * 24 * HOUR);
+    lapsed.store(true, std::sync::atomic::Ordering::SeqCst);
     harness.reload(vcx);
-    assert!(drawn(vcx, "directive-diff-row-D-22-state-lapsed"));
+    assert!(drawn(vcx, "directive-diff-row-D-22-state-lapsed"), "the row stays listed though the diff omits it");
+    assert!(drawn(vcx, "directive-diff-row-D-22-timer"), "with its lapsed-unreviewed chip");
     assert!(drawn(vcx, "directive-diff-row-D-22-accept"), "a lapsed row offers Accept anyway");
     click(vcx, "directive-diff-row-D-22-accept");
     let reviews = harness.calls_of(methods::REVIEW_DIRECTIVES);

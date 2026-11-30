@@ -806,6 +806,24 @@ pub(crate) struct OwedUpdate {
     pub device_id: Option<String>,
 }
 
+/// The store's action key of a copy chip's Dismiss: its busy flag and its
+/// error are read under it.
+pub(crate) fn dismiss_key(chip: &CopyChip, owed: Option<&OwedUpdate>) -> Option<String> {
+    match (chip.dismiss?, owed) {
+        (CopyDismiss::OwedUpdate, Some(owed)) => Some(owed_dismiss_key(owed)),
+        (CopyDismiss::OwedUpdate, None) => None,
+        (CopyDismiss::Copy, _) => copy_dismiss_key(&chip.copy_ids),
+    }
+}
+
+pub(crate) fn copy_dismiss_key(copy_ids: &[String]) -> Option<String> {
+    copy_ids.first().map(|id| format!("copy:{id}"))
+}
+
+pub(crate) fn owed_dismiss_key(owed: &OwedUpdate) -> String {
+    format!("owed:{}:{}", owed.doc_id, owed.key)
+}
+
 pub(crate) fn owed_update_for(view: &DirectiveView, copy: &DirectiveCopy) -> Option<OwedUpdate> {
     let owner = copy.device_id.clone().unwrap_or_default();
     let doc_id = mast_engine::directives::retire::doc_id_for(copy, &owner)?;

@@ -35,7 +35,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
-use gpui::{App, Context, Entity, EventEmitter, Global, Subscription, Task, Window};
+use gpui::{App, Context, Entity, EventEmitter, Global, Subscription, Task, Window, WindowId};
 use mast_proto::directives::{
     ApprovedBase, CompareDirectiveSetsParams, ConflictPair, DirectiveDecision, DirectiveDiff,
     DirectiveSetReply, DirectiveSetRevision, DirectiveView, DismissDirectiveCopyParams,
@@ -159,9 +159,12 @@ pub(crate) struct DirectivesStore {
     /// The toggle's operation id after a transport failure: its own retry
     /// reuses it; a later click is a new operation.
     auto_accept_retry: Option<(bool, String)>,
+    /// The toggle's value as the surface last read it from the snapshot.
+    auto_accept_seen: Option<bool>,
     hidden_conflicts: HashSet<String>,
     timer: Option<Task<()>>,
-    _focus: Option<Subscription>,
+    /// One activation observer per window (a pop-out can be the first).
+    focus: HashMap<WindowId, Subscription>,
     /// Holds preview data: nothing is read from a host.
     fixture: bool,
 }
@@ -248,9 +251,10 @@ impl DirectivesStore {
             notes: HashMap::new(),
             ops: HashMap::new(),
             auto_accept_retry: None,
+            auto_accept_seen: None,
             hidden_conflicts: HashSet::new(),
             timer: None,
-            _focus: None,
+            focus: HashMap::new(),
             fixture: false,
         }
     }
@@ -258,6 +262,7 @@ impl DirectivesStore {
     /// Fill the store with preview data and a fixed clock; it never reads a
     /// host afterwards.
     #[cfg(feature = "snapshot")]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn seed_fixture(
         &mut self,
         views: Vec<DirectiveView>,
@@ -429,15 +434,27 @@ impl DirectivesStore {
     }
 
     /// Reload whenever `window` is activated (a surface that owns a window).
+    /// Each window is watched once; the store is shared by surfaces in several.
     pub(crate) fn watch_window_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self._focus.is_some() {
+        let id = window.window_handle().window_id();
+        if self.focus.contains_key(&id) {
             return;
         }
-        self._focus = Some(cx.observe_window_activation(window, |this, window, cx| {
+        let watch = cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
                 this.on_window_focus(cx);
             }
-        }));
+        });
+        self.focus.insert(id, watch);
+    }
+
+    /// The toggle's value as the page reads it from the snapshot. A change
+    /// there means the last attempt's outcome is known, so its retry id is
+    /// not reused by a later click.
+    pub(crate) fn note_auto_accept(&mut self, value: bool) {
+        if self.auto_accept_seen.replace(value).is_some_and(|seen| seen != value) {
+            self.auto_accept_retry = None;
+        }
     }
 
     /// The project's card request (or its absence) as the surface sees it.
@@ -625,6 +642,25 @@ impl DirectivesStore {
         }
         if plan.base.is_none() && plan.current_is_empty {
             return;
+        }
+        // The write goes to this device's registry, which may not hold the
+        // host's latest review yet: record only a set that matches the host's.
+        if target.is_some() {
+            let params = GetDirectiveSetParams {
+                space_id: space_id.clone(),
+                project_item_id: project.clone(),
+                revision_id: None,
+            };
+            let local = actions
+                .call(
+                    methods::GET_DIRECTIVE_SET,
+                    with_target(&params, None),
+                    decode::<DirectiveSetReply>,
+                )
+                .await;
+            if !local.is_ok_and(|reply| reply.current_hash == plan.current_hash) {
+                return;
+            }
         }
         let params = RecordDirectiveSetRevisionParams {
             space_id,
@@ -902,7 +938,7 @@ impl DirectivesStore {
     /// Leave copies as they are (`DismissDirectiveCopy`, one call per copy).
     /// The result line is `Dismissed`.
     pub(crate) fn dismiss_copies(&mut self, surface: SurfaceId, copy_ids: Vec<String>, cx: &mut Context<Self>) {
-        let Some(key) = copy_ids.first().map(|id| format!("copy:{id}")) else { return };
+        let Some(key) = model::copy_dismiss_key(&copy_ids) else { return };
         if self.in_flight.contains(&key) {
             return;
         }
@@ -949,24 +985,30 @@ impl DirectivesStore {
     }
 
     /// Drop the owed-update row a retired directive left on a document. The
-    /// call goes to the device that hosts the document's ledger.
+    /// call goes to the device that hosts the document's ledger: this one
+    /// when the document is local, whoever hosts the Space when none is named.
     pub(crate) fn dismiss_owed_update(&mut self, surface: SurfaceId, owed: model::OwedUpdate, cx: &mut Context<Self>) {
         let Some(project) = self.project.clone() else { return };
-        let key = format!("owed:{}:{}", owed.doc_id, owed.key);
+        let key = model::owed_dismiss_key(&owed);
         if self.in_flight.contains(&key) {
             return;
         }
         let host = self.host(cx);
-        if !host.retire {
+        let (target, capable) = match owed.device_id.as_deref() {
+            Some(device) => {
+                let state = self.state.read(cx);
+                (
+                    (!state.is_local_device(device)).then(|| device.to_owned()),
+                    state.device_supports(device, mast_proto::capabilities::DIRECTIVE_RETIRE_V1),
+                )
+            }
+            None => (host.target.clone(), host.retire),
+        };
+        if !capable {
             self.errors.insert(key, model::OLD_HOST_TEXT.to_owned());
             cx.notify();
             return;
         }
-        let owner = owed.device_id.filter(|device| {
-            let state = self.state.read(cx);
-            !state.is_local_device(device)
-        });
-        let target = owner.or(host.target);
         self.in_flight.insert(key.clone());
         self.errors.remove(&key);
         let params = DismissOwedUpdateParams {

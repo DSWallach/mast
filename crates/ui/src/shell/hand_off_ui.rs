@@ -401,7 +401,7 @@ fn hand_off_summary(title: Option<&str>) -> String {
 }
 
 pub(super) fn hand_off_card(dialog: &HandOffDialog, theme: &Theme, cx: &mut Context<Shell>) -> AnyElement {
-    let directive_block = super::hand_off_directives::block(dialog.directives.as_ref(), theme, cx);
+    let directive_block = super::hand_off_directives::block(dialog.directives.as_ref(), dialog.submitting, theme, cx);
     let mut workers = div().flex().flex_col().gap(px(4.0));
     for worker in &dialog.workers { workers = workers.child(div().child(SharedString::from(worker.clone()))); }
     popover::dialog_card(theme)

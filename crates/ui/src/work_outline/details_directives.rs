@@ -19,6 +19,7 @@ use super::{DetailsEvent, WorkItemDetails};
 use crate::components::{SummaryChip, SummaryTone};
 use crate::composer::{ComposerInput, ComposerInputEvent};
 use crate::theme::Theme;
+use crate::work_outline::directive_rows as rows;
 use crate::work_outline::directives_model::{self as model, ChipTone, RowAction, Side};
 use crate::work_outline::directives_store::{
     AUTO_ACCEPT_KEY, CardInfo, DirectivesEvent, DirectivesStore, IMPORT_KEY, Load, SurfaceLease,
@@ -280,7 +281,7 @@ impl WorkItemDetails {
         cx.notify();
     }
 
-    fn cancel_directive_edit(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn cancel_directive_edit(&mut self, cx: &mut Context<Self>) {
         self.directives.edit = None;
         cx.notify();
     }
@@ -356,6 +357,25 @@ impl WorkItemDetails {
         store.update(cx, |store, cx| store.choose_conflict(surface, &pair, side, cx));
     }
 
+    /// Hide a "Which holds?" pair for this session.
+    fn hide_directive_conflict(&mut self, pair: &ConflictPair, cx: &mut Context<Self>) {
+        if let Some(store) = self.directives.store.clone() {
+            store.update(cx, |store, cx| store.hide_conflict(pair, cx));
+        }
+    }
+
+    /// Reload the page's directives whenever its window is activated again.
+    pub(super) fn watch_directives_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(store) = self.directives.store.clone() {
+            store.update(cx, |store, cx| store.watch_window_focus(window, cx));
+        }
+    }
+
+    /// An inline edit field is open (Escape closes it before the page).
+    pub(super) fn directive_edit_open(&self) -> bool {
+        self.directives.edit.is_some()
+    }
+
     /// The Directives section. `item` is the project, or `None` on the Space
     /// root; a plain item has none.
     pub(super) fn render_directives_section(
@@ -399,6 +419,7 @@ impl WorkItemDetails {
             )
         };
         let auto_accept = item.is_some_and(|item| item.directive_auto_accept);
+        store.update(cx, |store, _| store.note_auto_accept(auto_accept));
         let skip_busy = store.read(cx).is_busy(AUTO_ACCEPT_KEY);
 
         let (visible, retired) = visible_and_retired(&views);
@@ -698,13 +719,22 @@ impl WorkItemDetails {
             one = one.child(chip(row_chip.chip.label.clone(), color));
             if row_chip.chip.dismiss.is_some() {
                 let dismiss_id = format!("{base}-dismiss-{chip_ix}");
-                let selector = dismiss_id.clone();
+                let key = model::dismiss_key(&row_chip.chip, row_chip.owed.as_ref());
+                let (busy, dismiss_error) = match (&key, &self.directives.store) {
+                    (Some(key), Some(store)) => {
+                        let store = store.read(cx);
+                        (store.is_busy(key), store.error(key).map(str::to_owned))
+                    }
+                    _ => (false, None),
+                };
                 let owned = row_chip.clone();
-                one = one.child(
-                    crate::components::outline_small_button(dismiss_id, "Dismiss", theme)
-                        .debug_selector(move || selector)
-                        .on_click(cx.listener(move |this, _, _, cx| this.dismiss_directive_chip(&owned, cx))),
-                );
+                one = one.child(rows::dismiss_button(dismiss_id.clone(), busy, theme, cx, move |this: &mut Self, cx| {
+                    this.dismiss_directive_chip(&owned, cx)
+                }));
+                if let Some(error) = dismiss_error {
+                    let selector = format!("{dismiss_id}-error");
+                    one = one.child(text(error, 10.5, theme.warning).debug_selector(move || selector));
+                }
             }
             chip_row = chip_row.child(one);
         }
@@ -799,7 +829,19 @@ impl WorkItemDetails {
             .flex_col()
             .gap(px(4.0))
             .py(px(3.0))
-            .child(text("Which holds?", 11.0, theme.warning))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(text("Which holds?", 11.0, theme.warning))
+                    .child({
+                        let (selector, hidden) = (format!("directives-conflict-{ix}-dismiss"), pair.clone());
+                        crate::components::outline_small_button(selector.clone(), "Dismiss", theme)
+                            .debug_selector(move || selector)
+                            .on_click(cx.listener(move |this, _, _, cx| this.hide_directive_conflict(&hidden, cx)))
+                    }),
+            )
             .child(
                 div()
                     .flex()

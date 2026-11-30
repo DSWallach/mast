@@ -127,6 +127,7 @@ pub(super) fn block_state(directives: &DialogDirectives, cx: &App) -> BlockState
 /// no directive state or nothing to show.
 pub(super) fn block(
     directives: Option<&DialogDirectives>,
+    submitting: bool,
     theme: &Theme,
     cx: &mut Context<Shell>,
 ) -> Option<AnyElement> {
@@ -191,11 +192,20 @@ pub(super) fn block(
                             .items_center()
                             .justify_between()
                             .child(
-                                crate::work_outline::hints::details_button("hand-off-directive-open-diff", "Open diff", theme)
-                                    .debug_selector(|| "hand-off-directive-open-diff".into())
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                crate::components::button_disabled(
+                                    "hand-off-directive-open-diff",
+                                    "Open diff",
+                                    crate::components::ButtonVariant::Secondary,
+                                    crate::components::ButtonSize::Sm,
+                                    theme,
+                                    submitting,
+                                )
+                                .debug_selector(|| "hand-off-directive-open-diff".into())
+                                .when(!submitting, |el| {
+                                    el.on_click(cx.listener(move |this, _, _, cx| {
                                         this.open_directive_diff(space_id.clone(), project.clone(), cx)
-                                    })),
+                                    }))
+                                }),
                             )
                             .child(checkbox),
                     )
@@ -236,9 +246,13 @@ pub(super) fn plan(directives: Option<&DialogDirectives>, cx: &App) -> Option<Re
     })
 }
 
-/// Approve exactly `plan.ids`, 64 to a call, each chunk idempotent.
-async fn run_review(actions: &WorkOutlineActions, plan: &ReviewPlan) -> Result<(), WorkOutlineError> {
+/// Approve exactly `plan.ids`, 64 to a call, each chunk idempotent. Returns
+/// how many of them are still unapproved: a group that fails applies nothing
+/// and the groups after it are never sent, but the groups before it landed.
+async fn run_review(actions: &WorkOutlineActions, plan: &ReviewPlan) -> usize {
+    let mut approved = 0;
     for chunk in model::accept_chunks(&plan.ids) {
+        let count = chunk.decisions.len();
         let params = ReviewDirectivesParams {
             space_id: plan.space_id.clone(),
             project_item_id: Some(plan.project.clone()),
@@ -247,15 +261,19 @@ async fn run_review(actions: &WorkOutlineActions, plan: &ReviewPlan) -> Result<(
             accept_all: None,
             operation_id: chunk.operation_id,
         };
-        actions
+        let reply = actions
             .call(
                 mast_rpc::methods::REVIEW_DIRECTIVES,
                 with_target(&params, plan.target.as_deref()),
                 decode_reply,
             )
-            .await?;
+            .await;
+        if reply.is_err() {
+            break;
+        }
+        approved += count;
     }
-    Ok(())
+    plan.ids.len() - approved
 }
 
 type HandOffReply = Result<mast_proto::CreateChatForWorkItemReply, WorkOutlineError>;
@@ -273,13 +291,10 @@ impl Step {
         match self {
             Self::Direct(task) => (task.await, 0),
             Self::AfterReview(plan, params, actions) => {
-                let unreviewed = match run_review(&actions, &plan).await {
-                    Ok(()) => {
-                        this.update(cx, |_, cx| plan.store.update(cx, |store, cx| store.record_base(cx))).ok();
-                        0
-                    }
-                    Err(_) => plan.ids.len(),
-                };
+                let unreviewed = run_review(&actions, &plan).await;
+                if unreviewed == 0 {
+                    this.update(cx, |_, cx| plan.store.update(cx, |store, cx| store.record_base(cx))).ok();
+                }
                 (actions.hand_off_orchestrator(params).await, unreviewed)
             }
         }

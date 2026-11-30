@@ -70,10 +70,14 @@ pub(crate) fn table_row(row: &DiffRow) -> TableRow {
     }
 }
 
-/// A copy chip with the owed-update row its Dismiss removes.
+/// A copy chip with the owed-update row its Dismiss removes, and the state of
+/// that Dismiss in the store.
+#[derive(Clone)]
 struct CopyEntry {
     chip: model::CopyChip,
     owed: Option<model::OwedUpdate>,
+    busy: bool,
+    error: Option<String>,
 }
 
 /// Everything one table row draws, computed before any element is built.
@@ -236,6 +240,10 @@ impl DirectiveDiffView {
         }
     }
 
+    fn hide(&mut self, pair: &ConflictPair, cx: &mut Context<Self>) {
+        self.store.update(cx, |store, cx| store.hide_conflict(pair, cx));
+    }
+
     fn choose(&mut self, pair: ConflictPair, side: Side, cx: &mut Context<Self>) {
         let surface = self.surface();
         self.store.update(cx, |store, cx| store.choose_conflict(surface, &pair, side, cx));
@@ -271,7 +279,13 @@ impl DirectiveDiffView {
                                         .and_then(|copy| model::owed_update_for(view, copy)),
                                     _ => None,
                                 };
-                                CopyEntry { chip, owed }
+                                let key = model::dismiss_key(&chip, owed.as_ref());
+                                CopyEntry {
+                                    busy: key.as_deref().is_some_and(|key| store.is_busy(key)),
+                                    error: key.as_deref().and_then(|key| store.error(key)).map(str::to_owned),
+                                    chip,
+                                    owed,
+                                }
                             })
                             .collect();
                         (
@@ -381,7 +395,8 @@ impl Render for DirectiveDiffView {
             (Some(latest), None) => format!("gen {} \u{00b7} now", latest.generation),
             (None, _) => "now".to_owned(),
         };
-        let chips = rows::diff_chips(&diff, base.as_ref(), latest.as_ref());
+        let mut chips = rows::diff_chips(&diff, base.as_ref(), latest.as_ref());
+        chips.dropped += rows::lapsed_unlisted(&diff, &views).len();
         let carried_count = carried.len();
         let show_carried = self.show_carried;
 
@@ -494,6 +509,7 @@ impl Render for DirectiveDiffView {
                 theme,
                 cx,
                 |this: &mut Self, pair, side, cx| this.choose(pair, side, cx),
+                |this: &mut Self, pair, cx| this.hide(&pair, cx),
             ));
         }
         let scan = div()
@@ -645,13 +661,18 @@ impl DirectiveDiffView {
             line = line.child(rows::chip(copy.chip.label.clone(), rows::chip_color(copy.chip.tone, theme)));
             if copy.chip.dismiss.is_some() {
                 let dismiss_id = format!("{base}-dismiss-{chip_ix}");
-                let selector = dismiss_id.clone();
-                let owned = CopyEntry { chip: copy.chip.clone(), owed: copy.owed.clone() };
-                line = line.child(
-                    crate::components::outline_small_button(dismiss_id, "Dismiss", theme)
-                        .debug_selector(move || selector)
-                        .on_click(cx.listener(move |this, _, _, cx| this.dismiss(&owned, cx))),
-                );
+                let owned = copy.clone();
+                line = line.child(rows::dismiss_button(
+                    dismiss_id.clone(),
+                    copy.busy,
+                    theme,
+                    cx,
+                    move |this: &mut Self, cx| this.dismiss(&owned, cx),
+                ));
+                if let Some(error) = &copy.error {
+                    let selector = format!("{dismiss_id}-error");
+                    line = line.child(rows::text(error.clone(), 10.5, theme.warning).debug_selector(move || selector));
+                }
             }
             copies = copies.child(line);
         }

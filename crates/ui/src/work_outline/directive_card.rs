@@ -24,7 +24,7 @@ use crate::work_outline::directives_model::{self as model, RowAction, Side};
 use crate::work_outline::directives_store::{
     BATCH_KEY, CardInfo, DirectivesEvent, DirectivesStore, Load, SurfaceLease, store_for,
 };
-use crate::work_outline::required_actions::RequiredActionRow;
+use crate::work_outline::required_actions::{RequestScope, RequiredActionRow};
 
 /// An open inline edit of one row.
 pub(super) struct CardEdit {
@@ -76,7 +76,7 @@ pub(super) fn render(
     cx: &mut Context<RequiredActionsList>,
 ) -> AnyElement {
     if !list.global {
-        return compact(row, theme, cx);
+        return compact(list, row, theme, cx);
     }
     ensure(list, row, cx);
     let project = row.work_item_id.clone();
@@ -116,11 +116,19 @@ pub(super) fn render(
         )
     };
     let diff_rows = rows::diff_rows(&diff, &views);
-    let chips = rows::diff_chips(&diff, base.as_ref(), latest.as_ref());
+    let mut chips = rows::diff_chips(&diff, base.as_ref(), latest.as_ref());
+    chips.dropped += rows::lapsed_unlisted(&diff, &views).len();
     let title = rows::card_title(&views, base.as_ref());
     let facts = rows::facts_lines(&views, now_ms, model::card_auto_confirm_at(&row.facts));
     let all_ids = rows::shown_pending(&diff_rows, Some(&project), false);
     let user_ids = rows::shown_pending(&diff_rows, Some(&project), true);
+    // An edit whose row left the diff would leave both Accept buttons disabled.
+    let editing = editing.filter(|(id, _, _)| diff_rows.iter().any(|row| &row.id == id));
+    if editing.is_none()
+        && let Some(card) = list.directive_cards.get_mut(&project)
+    {
+        card.edit = None;
+    }
     let is_editing = editing.is_some();
 
     let mut card = div()
@@ -208,23 +216,18 @@ pub(super) fn render(
         _ => {}
     }
     if collapsed {
-        card = card.child(
-            div().flex().child(
-                crate::work_outline::hints::details_button(
-                    SharedString::from(format!("directive-card-expand-{project}")),
-                    "Review",
-                    theme,
-                )
-                .debug_selector({
-                    let selector = format!("directive-card-expand-{project}");
-                    move || selector
-                })
-                .on_click({
-                    let project = project.clone();
-                    cx.listener(move |this, _, _, cx| this.set_card_collapsed(&project, false, cx))
-                }),
-            ),
-        );
+        let expand = {
+            let project = project.clone();
+            cx.listener(move |this, _: &gpui::ClickEvent, _, cx| this.set_card_collapsed(&project, false, cx))
+        };
+        card = card.child(div().flex().child(footer_button(
+            format!("directive-card-expand-{project}"),
+            "Review",
+            ButtonVariant::Secondary,
+            false,
+            theme,
+            expand,
+        )));
         return outer(row, theme).child(card).into_any_element();
     }
     if diff_rows.is_empty() && matches!(load, Load::Ready) {
@@ -249,7 +252,7 @@ pub(super) fn render(
         }
     }
     for (ix, (pair, note, error)) in conflicts.iter().enumerate() {
-        let project = project.clone();
+        let (pick_project, hide_project) = (project.clone(), project.clone());
         card = card.child(rows::conflict_block(
             pair,
             ix,
@@ -258,7 +261,8 @@ pub(super) fn render(
             error.clone(),
             theme,
             cx,
-            move |this: &mut RequiredActionsList, pair, side, cx| this.card_choose(&project, pair, side, cx),
+            move |this: &mut RequiredActionsList, pair, side, cx| this.card_choose(&pick_project, pair, side, cx),
+            move |this: &mut RequiredActionsList, pair, cx| this.card_hide_conflict(&hide_project, &pair, cx),
         ));
     }
     if let Some(error) = &batch_error {
@@ -350,11 +354,29 @@ fn footer_button(
 }
 
 /// The one-line form on an item page: `Hand-off contents · N to review`, which
-/// reveals the Directives section. No buttons.
-fn compact(row: &RequiredActionRow, theme: &Theme, cx: &mut Context<RequiredActionsList>) -> AnyElement {
-    let label = match model::card_pending_count(&row.facts) {
+/// reveals the Directives section. No buttons. On a list that holds other
+/// items' cards (a Space root, a parent project) it names the project and
+/// opens that item instead.
+fn compact(
+    list: &RequiredActionsList,
+    row: &RequiredActionRow,
+    theme: &Theme,
+    cx: &mut Context<RequiredActionsList>,
+) -> AnyElement {
+    let elsewhere = match &list.scope {
+        RequestScope::Space(_) => true,
+        RequestScope::Subtree { item_id, .. } => item_id != &row.work_item_id,
+        RequestScope::Global => false,
+    };
+    let contents = match model::card_pending_count(&row.facts) {
         Some(count) => format!("Hand-off contents \u{00b7} {count} to review"),
         None => "Hand-off contents".to_owned(),
+    };
+    let label = if elsewhere {
+        let project = row.path.rsplit(" \u{203a} ").next().unwrap_or(&row.path);
+        format!("{project} \u{00b7} {contents}")
+    } else {
+        contents
     };
     let selector = format!("directive-card-line-{}", row.work_item_id);
     let (space_id, item_id) = (row.space_id.clone(), row.work_item_id.clone());
@@ -369,9 +391,11 @@ fn compact(row: &RequiredActionRow, theme: &Theme, cx: &mut Context<RequiredActi
                 .hover(|el| el.text_color(theme.accent))
                 .child(SharedString::from(label))
                 .on_click(cx.listener(move |_, _, _, cx| {
-                    cx.emit(RequiredActionsEvent::OpenDirectives {
-                        space_id: space_id.clone(),
-                        item_id: item_id.clone(),
+                    let (space_id, item_id) = (space_id.clone(), item_id.clone());
+                    cx.emit(if elsewhere {
+                        RequiredActionsEvent::OpenItem { space_id, item_id }
+                    } else {
+                        RequiredActionsEvent::OpenDirectives { space_id, item_id }
                     })
                 })),
         )
@@ -544,6 +568,12 @@ impl RequiredActionsList {
     fn card_choose(&mut self, project: &str, pair: ConflictPair, side: Side, cx: &mut Context<Self>) {
         let Some((store, surface)) = self.card_handles(project) else { return };
         store.update(cx, |store, cx| store.choose_conflict(surface, &pair, side, cx));
+    }
+
+    /// Hide a "Which holds?" pair for the session.
+    fn card_hide_conflict(&mut self, project: &str, pair: &ConflictPair, cx: &mut Context<Self>) {
+        let Some((store, _)) = self.card_handles(project) else { return };
+        store.update(cx, |store, cx| store.hide_conflict(pair, cx));
     }
 
     fn set_card_collapsed(&mut self, project: &str, collapsed: bool, cx: &mut Context<Self>) {
