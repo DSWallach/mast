@@ -8458,9 +8458,9 @@ async fn a_generation_is_recorded_once_per_change_and_reused_otherwise() {
     let now = || chrono::Utc::now().timestamp_millis();
     let views = workspace.directive_views(SPACE, now());
 
-    let first = record_generation(workspace, SPACE, Some(&rig.item), &views).unwrap().expect("a revision");
+    let first = record_generation(workspace, SPACE, Some(rig.item.as_str()), &views).unwrap().expect("a revision");
     // The same set again, and a hand-off over it, reuse the revision.
-    assert_eq!(record_generation(workspace, SPACE, Some(&rig.item), &views).unwrap().as_deref(), Some(first.as_str()));
+    assert_eq!(record_generation(workspace, SPACE, Some(rig.item.as_str()), &views).unwrap().as_deref(), Some(first.as_str()));
     let handed = handoff_directives(workspace, SPACE, &rig.item, None, now()).expect("a block");
     assert_eq!(handed.revision_id.as_deref(), Some(first.as_str()));
     assert!(handed.text.contains(&format!("set revision {first}")), "{}", handed.text);
@@ -8475,9 +8475,9 @@ async fn a_generation_is_recorded_once_per_change_and_reused_otherwise() {
                 "topic": "item-page.layout", "text": "Item page uses option A.", "operationId": "gen-two" }),
     ).await.unwrap();
     let views = workspace.directive_views(SPACE, now());
-    let second = record_generation(workspace, SPACE, Some(&rig.item), &views).unwrap().expect("a revision");
+    let second = record_generation(workspace, SPACE, Some(rig.item.as_str()), &views).unwrap().expect("a revision");
     assert_ne!(second, first);
-    assert_eq!(record_generation(workspace, SPACE, Some(&rig.item), &views).unwrap().as_deref(), Some(second.as_str()));
+    assert_eq!(record_generation(workspace, SPACE, Some(rig.item.as_str()), &views).unwrap().as_deref(), Some(second.as_str()));
     let generations: Vec<u32> = workspace.directive_set_revisions(SPACE).iter().map(|revision| revision.generation).collect();
     assert_eq!(generations, [1, 2]);
     rig.core.shutdown().await;
