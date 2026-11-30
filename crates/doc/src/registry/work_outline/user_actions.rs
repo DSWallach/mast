@@ -555,6 +555,25 @@ impl RegistryDoc {
         .ok()
     }
 
+    /// Every live proposal that names `instruction_id` (edits and removes),
+    /// with its effective status, oldest first.
+    pub fn instruction_proposals_of(&self, instruction_id: &str) -> Vec<WorkItemInstructionProposalView> {
+        let mut found: Vec<WorkItemInstructionProposalView> = self
+            .overlay_rows(KIND_WORK_ITEM_INSTRUCTION_PROPOSALS)
+            .iter()
+            .filter(|row| str_field(row, "instructionId").as_deref() == Some(instruction_id))
+            .filter_map(|row| {
+                decode_proposal(row, |id| {
+                    self.overlay_row(KIND_WORK_ITEM_INSTRUCTIONS, id)
+                        .and_then(|row| decode_instruction(&row).ok())
+                })
+                .ok()
+            })
+            .collect();
+        found.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
+        found
+    }
+
     /// Resolution writes for every open request in `requests` (one op each).
     fn plan_resolutions<'a>(
         requests: impl IntoIterator<Item = &'a UserActionRequestView>,

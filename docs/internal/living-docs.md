@@ -116,13 +116,18 @@ so repeating the call changes nothing. An untracked document gets a bare row.
 `clear_delta(project, doc_id, key)` removes it, and a row that only carried deltas
 goes with its last one.
 
-Three things clear a delta: the reconcile, when it can read the document
-(`repo:` rows only, under the Space folder, no absolute path, `..` or escaping
-symlink) and the stale wording is gone; the supersession being reversed; and a
-user dismissal (`DismissOwedUpdate`). `artifact:` rows are not read here, and
-`file:<deviceId>:<absolute path>` rows (a file outside the repository on one
-device, parsed by splitting once after the device id) are never read: land and
-drift checks skip them, and they clear only by reversal or dismissal.
+Three things clear a delta: the reconcile, when it can read the document and the
+stale wording is gone; the supersession being reversed; and a user dismissal
+(`DismissOwedUpdate`). The reconcile reads two kinds of row and nothing else. A
+`repo:` row is read under the Space folder (no absolute path, `..` or escaping
+symlink). An `artifact:` row is read through the artifact store
+(`ArtifactsService::content`, the current revision), only when the artifact is in
+the same Space and lives on this device, and only as UTF-8 text of at most 256 KiB;
+the id in the locator is a key, never a path. `file:<deviceId>:<absolute path>`
+rows (a file outside the repository on one device, parsed by splitting once after
+the device id) are never read: land and drift checks skip them, and they clear only
+by reversal or dismissal. An owed copy is read again on every pass, so a document
+updated later clears its own delta.
 
 The hand-off section lists at most 32 deltas per document and then "N more".
 

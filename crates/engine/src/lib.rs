@@ -997,6 +997,7 @@ impl EngineCore {
             directives::retire::spawn(
                 workspace.clone(),
                 sessions.agent_tokens().pending_handoffs.living_docs(),
+                artifacts.clone(),
                 data_dir.to_path_buf(),
                 work_queue_cancel.clone(),
             );

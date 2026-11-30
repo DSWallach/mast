@@ -22,12 +22,15 @@ use mast_proto::directives::{
     DirectiveCopy, DirectiveCopyKind, DirectiveView, RetireDirectiveCopyParams, RetireTarget,
     RetirementOutcome, TerminalState, limits, retire_target, text_hash,
 };
-use mast_proto::{Space, WorkOutlineMutation};
+use mast_proto::{ArtifactContentEncoding, ArtifactContentParams, Space, WorkItemInstructionView, WorkOutlineMutation};
 
 use super::memory::{self, Done, Input, MemoryRoots, Wanted};
+use crate::artifacts::ArtifactsService;
 use crate::living_docs::{self, FILE_PREFIX, LivingDocStore};
 use crate::WorkspaceHost;
 use crate::work_outline::WorkOutlineService;
+
+pub mod instructions;
 
 /// Copies one pass acts on; the rest wait for the next trigger.
 pub const MAX_COPIES_PER_PASS: usize = 64;
@@ -52,19 +55,23 @@ pub struct Reconciler {
     workspace: WorkspaceHost,
     service: WorkOutlineService,
     living_docs: Option<Arc<LivingDocStore>>,
+    artifacts: Option<ArtifactsService>,
     data_dir: PathBuf,
     home: PathBuf,
 }
 
 impl Reconciler {
+    /// Without `artifacts` an `artifact:` delta is never read, so it clears
+    /// only by reversal or a dismissal.
     pub fn new(
         workspace: WorkspaceHost,
         living_docs: Option<Arc<LivingDocStore>>,
+        artifacts: Option<ArtifactsService>,
         data_dir: PathBuf,
         home: PathBuf,
     ) -> Self {
         let service = WorkOutlineService::new(workspace.clone());
-        Self { workspace, service, living_docs, data_dir, home }
+        Self { workspace, service, living_docs, artifacts, data_dir, home }
     }
 
     fn device_id(&self) -> &str {
@@ -85,6 +92,7 @@ impl Reconciler {
     fn reconcile_space(&self, space: &Space, now_ms: i64, report: &mut PassReport) {
         let views = self.workspace.directive_views(&space.id, now_ms);
         let mut roots: Option<MemoryRoots> = None;
+        let mut space_instructions: Option<Vec<WorkItemInstructionView>> = None;
         for view in &views {
             let target = retire_target(&views, view, now_ms);
             let mut copies: Vec<&DirectiveCopy> = view.copies.iter().collect();
@@ -114,7 +122,9 @@ impl Reconciler {
                         self.reconcile_doc(space, view, copy, target.as_ref(), report);
                     }
                     DirectiveCopyKind::Instruction => {
-                        // Paired instruction proposals are written by `instructions`.
+                        let known = space_instructions
+                            .get_or_insert_with(|| self.service.snapshot(&space.id).instructions);
+                        self.reconcile_instruction(space, known, view, copy, target.as_ref(), now_ms, report);
                     }
                     DirectiveCopyKind::ChatPacket | DirectiveCopyKind::Unknown => {
                         if target.is_some() {
@@ -199,7 +209,7 @@ impl Reconciler {
         let key = delta_key(&view.id);
         match target {
             Some(t) => {
-                if let Some(text) = read_repo_doc(space, &doc_id, self.device_id())
+                if let Some(text) = self.read_doc(space, &doc_id)
                     && !holds_stale_wording(&text, &view.text)
                 {
                     // The document no longer says it: nothing is owed.
@@ -219,6 +229,85 @@ impl Reconciler {
                 let _ = store.clear_delta(&project, &doc_id, &key);
                 self.write(copy, RetirementOutcome::Unknown, None, None, true, report);
             }
+        }
+    }
+
+    /// The text of a document the read policy allows: a `repo:` file under
+    /// the Space's folder, or an `artifact:` through the artifact store.
+    /// A `file:` document is never read.
+    fn read_doc(&self, space: &Space, doc_id: &str) -> Option<String> {
+        read_repo_doc(space, doc_id, self.device_id()).or_else(|| {
+            let artifacts = self.artifacts.as_ref()?;
+            read_artifact_doc(&self.workspace, artifacts, space, doc_id)
+        })
+    }
+
+    // ── instructions (paired edit or remove proposals) ──────────────────
+
+    #[allow(clippy::too_many_arguments)]
+    fn reconcile_instruction(
+        &self,
+        space: &Space,
+        known: &[WorkItemInstructionView],
+        view: &DirectiveView,
+        copy: &DirectiveCopy,
+        target: Option<&RetireTarget>,
+        now_ms: i64,
+        report: &mut PassReport,
+    ) {
+        let Some(instruction_id) = instructions::instruction_id_of(copy) else {
+            if target.is_some() {
+                self.write(copy, RetirementOutcome::Refused, Some("the locator names no instruction"), target, false, report);
+            }
+            return;
+        };
+        let proposals = self.workspace.instruction_proposals_of(&instruction_id);
+        let Some(target) = target else {
+            // The supersession no longer applies: withdraw what is still pending.
+            // An edit the user already approved is not reverted.
+            for id in instructions::pending_of_chain(&proposals, &view.id, &instruction_id) {
+                self.reject_proposal(&id, "The directive applies again");
+            }
+            self.write(copy, RetirementOutcome::Unknown, None, None, true, report);
+            return;
+        };
+        let instruction = known.iter().find(|i| i.id == instruction_id && i.space_id == space.id);
+        let facts = instructions::Facts { view, copy, target, instruction, proposals: &proposals, now_ms };
+        let plan = instructions::plan(&facts);
+        for id in &plan.reject {
+            self.reject_proposal(id, "The proposal was replaced and left unreviewed");
+        }
+        match plan.next {
+            instructions::Next::Settle { outcome, reason } => {
+                self.write(copy, outcome, reason.as_deref(), Some(target), false, report);
+            }
+            instructions::Next::Await { proposal_id } => {
+                let reason = instructions::awaiting_reason(&proposal_id);
+                self.write(copy, RetirementOutcome::Owed, Some(&reason), Some(target), false, report);
+            }
+            instructions::Next::Propose(draft) => {
+                let Some(instruction) = instruction else { return };
+                match self.service.mutate_as(&draft.mutation(instruction), &self.service.system_actor()) {
+                    Ok(_) => {
+                        let reason = instructions::awaiting_reason(&draft.proposal_id());
+                        self.write(copy, RetirementOutcome::Owed, Some(&reason), Some(target), false, report);
+                    }
+                    Err(error) => {
+                        tracing::debug!(%error, copy = %copy.id, "instruction proposal not written");
+                        let reason = format!("the proposal could not be written: {error}");
+                        self.write(copy, RetirementOutcome::Refused, Some(&reason), Some(target), false, report);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Withdraw a pending proposal as the system. A proposal that was already
+    /// reviewed refuses, which is the answer wanted.
+    fn reject_proposal(&self, proposal_id: &str, reason: &str) {
+        let mutation = instructions::reject_mutation(proposal_id, reason);
+        if let Err(error) = self.service.mutate_as(&mutation, &self.service.system_actor()) {
+            tracing::debug!(%error, proposal = proposal_id, "instruction proposal not withdrawn");
         }
     }
 
@@ -277,7 +366,10 @@ pub fn needs_work(copy: &DirectiveCopy, target: Option<&RetireTarget>) -> bool {
         (None, Some(_)) => true,
         (Some(current), Some(target)) => match current.outcome {
             RetirementOutcome::Dismissed => false,
-            RetirementOutcome::Retired | RetirementOutcome::Owed => {
+            // An owed copy is read every pass: a document may have been
+            // updated, and an instruction's proposal may have been reviewed.
+            RetirementOutcome::Owed => true,
+            RetirementOutcome::Retired => {
                 current.terminal_id != target.terminal_id || current.terminal_state != target.terminal_state
             }
             // A diagnostic is retried; an unchanged result writes nothing.
@@ -409,6 +501,33 @@ pub fn read_repo_doc(space: &Space, doc_id: &str, device_id: &str) -> Option<Str
     std::fs::read_to_string(file).ok()
 }
 
+/// The current text of an `artifact:` document of this Space that lives on
+/// this device, read through the artifact store (the locator is only a key;
+/// the stored file is the engine's own). Binary and oversized artifacts are
+/// not read, and neither is another Space's or another device's.
+pub fn read_artifact_doc(
+    workspace: &WorkspaceHost,
+    artifacts: &ArtifactsService,
+    space: &Space,
+    doc_id: &str,
+) -> Option<String> {
+    let id = doc_id.strip_prefix(living_docs::ARTIFACT_PREFIX)?;
+    let view = workspace.artifact(id)?;
+    if view.space_id != space.id || view.device_id != workspace.device_id() {
+        return None;
+    }
+    let reply = artifacts
+        .content(&ArtifactContentParams {
+            artifact_id: id.to_owned(),
+            revision: None,
+            companion: None,
+            target_device_id: None,
+        })
+        .ok()?;
+    (reply.encoding == ArtifactContentEncoding::Utf8 && reply.size_bytes <= memory::MAX_FILE_BYTES)
+        .then_some(reply.content)
+}
+
 /// Whether `text` still holds the retired wording (whitespace collapsed).
 pub fn holds_stale_wording(text: &str, stale: &str) -> bool {
     let collapse = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -450,6 +569,7 @@ fn ledger_project(workspace: &WorkspaceHost, space: &Space, view: &DirectiveView
 pub fn spawn(
     workspace: WorkspaceHost,
     living_docs: Option<Arc<LivingDocStore>>,
+    artifacts: ArtifactsService,
     data_dir: PathBuf,
     cancel: tokio_util::sync::CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
@@ -457,6 +577,7 @@ pub fn spawn(
         let reconciler = Arc::new(Reconciler::new(
             workspace.clone(),
             living_docs,
+            Some(artifacts),
             data_dir,
             crate::repos::home_dir(),
         ));

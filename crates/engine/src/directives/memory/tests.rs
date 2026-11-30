@@ -246,6 +246,32 @@ fn a_root_home_is_refused() {
 }
 
 #[test]
+fn setting_roots_are_held_to_the_same_checks_as_the_defaults() {
+    let home = tempfile::tempdir().unwrap();
+    let extra = home.path().join("elsewhere").join("memory");
+    std::fs::create_dir_all(&extra).unwrap();
+    std::fs::write(extra.join("rule.md"), "---\nname: rule\n---\n\nUse slots a, b and c.\n").unwrap();
+    let misnamed = home.path().join("elsewhere").join("notes");
+    std::fs::create_dir_all(&misnamed).unwrap();
+    std::fs::write(misnamed.join("rule.md"), "---\nname: rule\n---\n\nUse slots a, b and c.\n").unwrap();
+    let outside = home.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("secret.md"), "text\n").unwrap();
+    std::os::unix::fs::symlink(outside.join("secret.md"), extra.join("link.md")).unwrap();
+
+    let roots = MemoryRoots::new(home.path(), &[], &[extra.clone(), misnamed.clone(), PathBuf::from("/")]).unwrap();
+    assert!(!roots.roots().iter().any(|r| r == Path::new("/")), "the filesystem root is never a root");
+    assert!(roots.resolve(&extra.join("rule.md").to_string_lossy()).is_ok());
+    assert!(
+        roots.resolve(&misnamed.join("rule.md").to_string_lossy()).is_err(),
+        "a directory not named memory is refused even when listed"
+    );
+    assert!(roots.resolve(&extra.join("link.md").to_string_lossy()).is_err(), "a symlink is refused");
+    assert!(roots.resolve(&outside.join("secret.md").to_string_lossy()).is_err());
+    assert!(roots.resolve(&extra.join("MEMORY.md").to_string_lossy()).is_err());
+}
+
+#[test]
 fn setting_roots_must_be_absolute_existing_directories() {
     let home = tempfile::tempdir().unwrap();
     let extra = home.path().join("custom-memory");

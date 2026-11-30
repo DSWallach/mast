@@ -1912,6 +1912,12 @@ impl WorkspaceHost {
         self.read(|doc| doc.chat_assigned_work_item(chat_id, space_id))
     }
 
+    /// Every live edit or remove proposal naming `instruction_id`, oldest
+    /// first (the instruction-copy reconcile reads these).
+    pub fn instruction_proposals_of(&self, instruction_id: &str) -> Vec<mast_proto::WorkItemInstructionProposalView> {
+        self.read(|doc| doc.instruction_proposals_of(instruction_id))
+    }
+
     pub(crate) fn chat_task_spec(&self, chat_id: &str, space_id: &str) -> Option<mast_proto::WorkItemTaskSpec> {
         self.read(|doc| doc.chat_task_spec(chat_id, space_id))
     }

@@ -62,6 +62,20 @@ fn work_is_needed_only_when_the_recorded_state_differs() {
     assert!(needs_work(&refused, Some(&now)), "a diagnostic is retried");
 }
 
+#[test]
+fn an_owed_copy_is_read_every_pass() {
+    let now = target("dir-3", TerminalState::InForce);
+    let mut waiting = copy(DirectiveCopyKind::Instruction, "instruction:i-1");
+    waiting.retirement = Some(retirement(RetirementOutcome::Owed, "dir-3", TerminalState::InForce, "op1"));
+    assert!(needs_work(&waiting, Some(&now)), "the proposal may have been reviewed");
+    let mut doc = copy(DirectiveCopyKind::RepoDoc, "repo:docs/a.md");
+    doc.retirement = waiting.retirement.clone();
+    assert!(needs_work(&doc, Some(&now)), "the document may have been updated");
+    let mut done = waiting;
+    done.retirement = Some(retirement(RetirementOutcome::Retired, "dir-3", TerminalState::InForce, "op2"));
+    assert!(!needs_work(&done, Some(&now)));
+}
+
 fn params(mutation: &WorkOutlineMutation) -> &RetireDirectiveCopyParams {
     match mutation {
         WorkOutlineMutation::RetireDirectiveCopy(p) => p,

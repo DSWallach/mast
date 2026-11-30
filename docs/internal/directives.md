@@ -216,7 +216,7 @@ the allowlist it computes itself: `<home>/.claude/projects/<key>/memory/` for th
 Space's folder and its `.worktrees/*` (`<key>` is the absolute path with every
 character outside `A-Za-z0-9-` replaced by `-`), plus directories from the
 `directive-memory-roots.json` file in the data directory (a JSON array of absolute
-paths). A locator from a row is a request: it must be an absolute path to a regular
+paths; see "The extra-roots file" below). A locator from a row is a request: it must be an absolute path to a regular
 `*.md` note (not `MEMORY.md`, not a symlink, at most 256 KiB, UTF-8, no BOM or CRLF)
 whose canonical parent is an allowed `memory` directory, and the note must relate to
 the directive (its recorded hash matches, or the token matcher scores it at least 0.35).
@@ -230,14 +230,58 @@ reads `editedSinceRetire` and is left alone. Every write is a temp file created 
 `O_EXCL|O_NOFOLLOW` in the same directory, the mode kept, the parent and content
 checked again just before the rename, under a per-note and per-directory lock.
 
+**The extra-roots file.** The engine setting that widens the memory allowlist is a file
+in the engine's data directory, with no UI: `directive-memory-roots.json`, a JSON array of
+absolute directory paths, edited by hand on the device that owns the notes. Worktrees
+outside the Space's folder (whose Claude memory the default roots do not cover) are the
+use. Each entry goes through the same checks as a default root: it must be an absolute path
+to an existing directory, it is canonicalized (a symlink becomes its target, and the
+filesystem root is never a root), and a note in it is still written only when its canonical
+parent is a directory named `memory`, it is a regular `*.md` file that is not `MEMORY.md`
+and not a symlink, and it relates to the directive. A malformed file is ignored whole and a
+relative entry is dropped. The file is read on every pass and the roots are checked again
+at each write, so an edit needs no restart; a copy that was refused as outside the allowed
+directories is retried on the next pass and written once its directory is listed.
+
 **Documents.** `artifact:` and `repo:` copies, and an absolute file path outside the
 repository (`file:<deviceId>:<path>`), get one owed-update delta
 (`docs/internal/living-docs.md`). The copy reads `owed` until the document stops holding
-the wording.
+the wording. The reconcile reads a `repo:` file under the Space folder, or an `artifact:`
+through the artifact store (same Space, this device, UTF-8, at most 256 KiB), and
+never a `file:` document.
 
-**Not done here.** A copy of kind `instruction` is not retired yet (the paired edit or
-remove proposal and its state machine), and the live-chat notice payload waits for the
-delivery entry point of IS-T2.
+**Instructions** (`directives/retire/instructions.rs`). The engine never rewrites a Work
+Outline instruction that holds retired wording. It proposes an edit (the replacement's
+wording, substituted into the instruction) or a remove (the directive expired, or its
+replacement did), and only the user approves, so there is no auto-approve. The 24-hour
+auto-confirm of a user-cited directive leaves the proposal pending: the copy reads
+`owed` and the instruction and the retired directive stay visible together until the user
+decides. The proposal id derives from the retiring directive, the instruction, the hash of
+the text it is made against and a generation, so a retry finds it and two peers with
+different base text never collide. The chain is read from the proposals themselves:
+
+| What the proposals say | The copy reads |
+|---|---|
+| none | one is created, `owed` |
+| one is approved, or the instruction is archived or no longer holds the wording | `retired` |
+| one is pending and current | `owed` |
+| the user rejected one | `dismissed` at once, never proposed again |
+| the pending one lapsed (see below) | one re-proposal, a second lapse reads `dismissed` |
+| the pending one is stale against the instruction's text | one re-proposal against the current text, a second stale reads `dismissed` |
+
+A re-proposal names the one it replaces (`supersedesProposalId`); when the copy ends as
+`dismissed` for either cause the pending ones are rejected. Registry proposals have no
+expiry of their own, so "lapsed" is a pending proposal older than the seven days an
+unreviewed directive proposal lasts. A proposal the system withdrew, or another
+approval replaced, is not the user's refusal. When the supersession is reversed the
+pending proposals of the chain are rejected by the system and the copy is cleared; an
+edit the user already approved is not reverted, and a later retirement starts a new
+proposal. An instruction that follows a child template reads `unsupportedKind` (change
+the template rule). A new replacement for a directive whose proposal is pending does not
+rewrite it: the user sees the old proposal's rationale and the newer retirement together.
+
+**Not done here.** The live-chat notice payload waits for the delivery entry point of
+IS-T2.
 
 ## Import
 
