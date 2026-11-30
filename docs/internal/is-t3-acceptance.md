@@ -375,3 +375,17 @@ Reviewer 659c317b, `Matrix gate: CHANGES @ 0ad962082`. The coordinator's calls o
 | N8 mockup deviations | section 4a table and static line |
 | N9 residuals | D8, D10 |
 | N10 tests | section 13 |
+
+## 20. Deviations found during implementation
+
+Added after AGREED @ `a1c60cadc`, in the manner of IS-T4's section 7a. Sections 1 to 19 are unchanged; the reviewer judges these at the code review.
+
+- **Selectors are unique per surface (section 14 flow).** The flow driver fails on an ambiguous locator, and the card, the diff view and the item section would otherwise share `directive-row-<label>`, with two projects' cards on screen at once. Card footer and card selectors carry the project id (`directive-card-accept-all-<project>`, `-accept-user-`, `-open-diff-`, `-review-later-`), card rows are `directive-card-row-<project>-<label>[-state-<slug>|-reject|…]`, diff rows `directive-diff-row-<label>…`, section rows `directives-row-<label>…`, dialog rows `hand-off-directive-row-<label>…`. The flow file uses these names; its ten criteria are unchanged.
+- **Step 10 of the flow does not restart.** The driver's `restart` action works only for the scheduled-pins fixture (`serve.rs`). Step 10 closes and reopens Needs You instead. Persistence across a restart is therefore **not** covered by the flow, only by the registry and engine tests.
+- **The card loop runs in the driver.** The driver requires `MAST_SOAK=1`, and `lib.rs` starts the retire loop only under `!soak`. `directives::card::spawn` is started under `!soak || cfg!(feature = "ui-driver-hooks")` so the engine closes cards in the flow (steps 5, 9, 10). A soak run without the driver hooks is unchanged.
+- **Card fact semantics.** `New` counts pending rows that replace nothing, `Changed` pending rows that replace something, `Dropped` the directives replaced; zero counts are omitted. The reconciler also skips a Space whose outline inputs and directive rows are unchanged since its last clean pass.
+- **Card writes use `work_outline_mutate` directly**, with no engine op-ledger keys, as `render.rs` does for its notice; the engine ledger would replay an update whose content returns to an earlier state.
+- **`SetDirectiveAutoAccept` refuses a non-project item** with `Invalid`.
+- **Compact line.** `Hand-off contents · N to review` shows on any non-global request list, so it also appears in the chat Item tab; N is the card's New plus Changed facts. "Open diff" from the hand-off dialog replaces the dialog (one modal at a time), so the typed summary is lost.
+- **Known gaps (not closed, no Cargo here):** window focus is wired into the store but not the item page (its render path has no `Window`); the card tests use a standalone `RequiredActionsList` harness rather than `m4_overview`; hand-off block button clicks are tested through Shell methods because the test host may clip them; preview dates use the local time zone; with skewed clocks two devices can alternate resolve and create until the slower clock passes a confirm instant (bounded, documented in `directives.md`); only the 50 most recently resolved requests per Space are visible to the reconciler, so a user's old resolution can age out of suppressing a re-raise.
+- **Nothing in this task compiled.** All Rust here is unbuilt and untested; the first Fedora run is expected to need fixes.
