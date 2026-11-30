@@ -1,6 +1,6 @@
 # W5-T12b acceptance page: item page redesign, Models section, Tracker adoption
 
-Status: **PROPOSED**. This page becomes **AGREED** only when the independent reviewer's sign-off is recorded in section 15. No code is written before that.
+Status: **AGREED** @ `8d51fcd6e` (reviewer f14cea9b, section 15). Implementation follows this page; a change to it goes back to the reviewer.
 
 Item: Mast work item `87000c0e` under `48d36367` (Rev 7 section W5-T12, bullet W5-T12b and its "Approved Tracker and sidebar scope (2026-11-29)" sub-bullet). Base: `origin/v0.3.0` at `06ca62ae4`, which already contains W5-T12a (the proto types, `resolve`, `SetRoleModelDefault`, capability `role-model-defaults-v1`). W5-T12c (recommendations) comes later, so suggestions use a stub.
 
@@ -415,7 +415,7 @@ Decided by the coordinator (2026-11-30), recorded here:
 - **Q3.** Tracker (S5) and sidebar (S6) are both in scope. Rev 7 keeps W5-T12b one task. The Settings index regrouping, the Accounts page rework, the Inbox, Pull requests and Scheduled tasks layout changes stay out, as section 1 says.
 - **Q4.** The popover is built from the `Popup` pattern plus the `manager_models` catalogs and the shared pure helpers. Accepted. The plan's `HarnessModelPicker` and `TraitsPicker` do not exist as types.
 
-Review round 2 (reviewer f14cea9b, `Matrix gate: CHANGES @ ae9f93b21`): all 12 round-1 changes accepted; D1 accepted (conditions above). One blocking fix is folded in: the operation slot resets on success (section 6, section 11, test `the_same_edit_repeated_after_a_success_gets_a_new_operation_id`). Five nits are folded in: a bounded wait for the snapshot, the cap wording in section 4, single-invocation filters in section 13, the Attention section ignoring the stage filter, and an "N held" chip on the closed Wake section. The coordinator's precedent `instructions_ui.rs:691` does not exist in this tree; the same reset is at `details_linear.rs:431` and `details_pr_sync.rs:84`.
+Review round 2 (reviewer f14cea9b, `Matrix gate: CHANGES @ ae9f93b21`): all 12 round-1 changes accepted; D1 accepted (conditions above). One blocking fix is folded in: the operation slot resets on success (section 6, section 11, test `the_same_edit_repeated_after_a_success_gets_a_new_operation_id`). Five nits are folded in: a bounded wait for the snapshot, the cap wording in section 4, single-invocation filters in section 13, the Attention section ignoring the stage filter, and an "N held" chip on the closed Wake section. The coordinator's precedent is `crates/ui/src/shell/instructions_ui.rs:690-691` (`keep_op = OperationSlot::default()` on success; it lives under `shell/`, not `work_outline/`); the same reset is at `details_linear.rs:431` and `details_pr_sync.rs:84`.
 
 Review round 1 (reviewer f14cea9b, `Matrix gate: CHANGES @ 13a683852`, 12 changes). Each is folded in; the coordinator's calls are marked.
 1. Send only touched fields (coordinator call 1): section 6, sections 7 and 12.
@@ -435,7 +435,7 @@ Review round 1 (reviewer f14cea9b, `Matrix gate: CHANGES @ 13a683852`, 12 change
 
 | Role | Name | Date | Verdict |
 |---|---|---|---|
-| Author | W5-T12b owner (Sonnet) | 2026-11-30 | proposed |
-| Independent reviewer | | | |
+| Author | W5-T12b owner (Sonnet) | 2026-11-30 | proposed, revised through 8d51fcd6e |
+| Independent reviewer | f14cea9b (Sonnet) | 2026-11-30 | **AGREED** @ 8d51fcd6e (`Matrix gate: AGREED`) |
 
 Rule: the verdict cell reads **AGREED** only after the reviewer has checked sections 4, 6, 7, 11 and 12 against the code and against this page's own failure matrix, and any changes the review asked for are in this file. Implementation starts after that.
