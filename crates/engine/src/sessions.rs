@@ -3291,7 +3291,6 @@ impl Inner {
         }
         true
     }
-    }
 
     /// Sidebar freshness: push a message-persist preview into the chat's workspace row.
     /// Also the mining tap's choke point for user/assistant MESSAGE text
