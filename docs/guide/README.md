@@ -7,6 +7,7 @@
 - [Navigate code](code-navigation.md)
 - [Pop-out windows](popout-windows.md)
 - [Needs you](needs-you.md)
+- [Directives](directives.md)
 - [Blueprints and child templates](templates.md)
 - [Friction and menu bar](friction-and-status.md)
 - [Plans and artifacts](plans-and-artifacts.md)
