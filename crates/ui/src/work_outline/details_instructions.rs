@@ -994,6 +994,9 @@ impl WorkItemDetails {
         let Some(mut rule) = self.approval_rule_draft.clone() else { return; };
         let original_environment = rule.constraints.as_ref().and_then(|policy| policy.environment.clone());
         rule.label = self.approval_label_input.read(cx).text().trim().to_owned();
+        // Saving in the editor is the user's own rule, even for one an agent proposed: the host
+        // checks only rules still marked as an agent's against its record of the proposal.
+        rule.created_by = "user".into();
         let Ok(prefix) = shell_words::split(self.approval_prefix_input.read(cx).text()) else {
             self.error = Some("The command prefix has an unclosed quote or escape.".into());
             cx.notify();

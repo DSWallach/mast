@@ -1844,11 +1844,12 @@ impl WorkspaceHost {
                 }
             }
         }
-        // Accepting an agent's rule card (a user save of an agent-made rule that is not the
-        // settings editor's explicit save) needs the host's record of the proposal.
+        // A user save of a rule still marked agent-made (Accepting a card) needs the host's
+        // record of the proposal, whatever else the save changes. The Settings editor takes a
+        // rule over by saving it as `user`, which is the user's own edit and is not checked.
         let vouched_rule = match &prepared {
             mast_proto::WorkOutlineMutation::SetApprovalRule(params)
-                if actor.kind == mast_proto::WorkOutlineActorKind::User && !params.edit_environment && params.rule.created_by.starts_with("agent:") => Some(params.clone()),
+                if actor.kind == mast_proto::WorkOutlineActorKind::User && params.rule.created_by.starts_with("agent:") => Some(params.clone()),
             _ => None,
         };
         let mut proposal_host_error = None;
@@ -1892,7 +1893,7 @@ impl WorkspaceHost {
                 if !unchanged {
                     if let Some(error) = proposal_host_error.clone() { return Err(error); }
                     let chat = saved.rule.created_by.strip_prefix("agent:").unwrap_or_default();
-                    if !self.inner.approval_proposals.verify(&saved.rule.id, &saved.space_id, chat, &crate::approval_proposals::rule_fingerprint(&saved.rule)) {
+                    if !self.inner.approval_proposals.verify(&saved.rule.id, &saved.space_id, chat, &crate::approval_proposals::rule_fingerprint(&saved.rule), now) {
                         return Err(mast_proto::WorkOutlineError::new(mast_proto::WorkOutlineErrorCode::Invalid,
                             "This approval card was not made by the proposal tool, or its rule has changed since. Decline it and ask the agent to propose the rule again"));
                     }

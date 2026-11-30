@@ -1494,7 +1494,18 @@ impl RequiredActionsList {
         // A card with a proposal's title but without the marker is a lookalike: Accept stays off.
         let is_rule_proposal = row.rule_proposal || mast_proto::is_reserved_request_text(&row.text);
         let unverified_proposal = is_rule_proposal && !row.rule_proposal;
-        let approval_rule = proposed_approval_rule(&row);
+        // Only the Space's host holds the record of its proposals, so Accept is off elsewhere.
+        let host_notice = if row.rule_proposal {
+            let state = self.state.read(cx);
+            state.local_device_id.as_deref().and_then(|local| {
+                let space = state.space_row(&row.space_id).filter(|space| space.device_id != local)?;
+                Some(state.devices.iter().find(|device| device.id == space.device_id).map(|device| device.name.clone())
+                    .unwrap_or_else(|| "the device that hosts this Space".into()))
+            })
+        } else {
+            None
+        };
+        let approval_rule = proposed_approval_rule(&row).filter(|_| host_notice.is_none());
         let detail_default = !row.options.is_empty()
             || self.single_open
             || self.selected_request.as_deref() == Some(id.as_str());
@@ -2125,6 +2136,8 @@ impl RequiredActionsList {
             let source = link_legacy_artifacts(source);
             let source = if unverified_proposal {
                 format!("**This card was not made by Mast\u{2019}s rule proposal tool, so it cannot be accepted.** Ask the agent to propose the rule again, or decline this card.\n\n{source}")
+            } else if let Some(host) = &host_notice {
+                format!("**Accept this rule on {host}.** Only the Space\u{2019}s host device can check who proposed it.\n\n{source}")
             } else {
                 source.to_string()
             };

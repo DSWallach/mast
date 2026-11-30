@@ -1,9 +1,12 @@
 //! Host-local record of the approval rules the engine's `propose_approval_rule` tool proposed.
 //!
 //! A rule card is trusted because of a marker an agent can write as text. This ledger is the
-//! check the marker cannot be: only the tool records an entry, only on the Space's host, in a
-//! file no agent or other device can reach. Accepting a card saves its rule only when the host
-//! finds an entry for the rule's id whose chat and fingerprint match what is being saved.
+//! check the marker cannot be: only the tool records an entry, and only on the Space's host, in
+//! a file that is not synced and that no tool or registry write reaches. Accepting a card saves
+//! its rule only when the host finds an entry for the rule's id whose chat and fingerprint match
+//! what is being saved. The file is plain unsigned JSON in the engine data directory, so it
+//! defends against cards forged through tools and the registry, not against an agent that can
+//! edit files on the host.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -41,9 +44,17 @@ impl ProposalLedger {
     /// Reads the file if there is one and keeps writing there. A file that cannot be read leaves
     /// the ledger empty, which refuses every card until it is proposed again: it fails closed.
     pub(crate) fn open(&self, path: PathBuf) {
-        let entries = std::fs::read(&path).ok()
-            .and_then(|bytes| serde_json::from_slice::<BTreeMap<String, Entry>>(&bytes).ok())
-            .unwrap_or_default();
+        let entries = match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice::<BTreeMap<String, Entry>>(&bytes).unwrap_or_else(|error| {
+                tracing::warn!(%error, path = %path.display(), "the approval proposal ledger is unreadable; open rule cards will be refused until proposed again");
+                BTreeMap::new()
+            }),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+            Err(error) => {
+                tracing::warn!(%error, path = %path.display(), "could not read the approval proposal ledger; open rule cards will be refused until proposed again");
+                BTreeMap::new()
+            }
+        };
         *lock(&self.entries) = entries;
         *lock(&self.path) = Some(path);
     }
@@ -60,9 +71,12 @@ impl ProposalLedger {
         }
     }
 
-    pub(crate) fn verify(&self, rule_id: &str, space_id: &str, chat_id: &str, fingerprint: &str) -> bool {
-        lock(&self.entries).get(rule_id)
-            .is_some_and(|entry| entry.space_id == space_id && entry.chat_id == chat_id && entry.fingerprint == fingerprint)
+    /// An entry older than thirty days no longer verifies, even before another proposal prunes it.
+    pub(crate) fn verify(&self, rule_id: &str, space_id: &str, chat_id: &str, fingerprint: &str, now_ms: i64) -> bool {
+        lock(&self.entries).get(rule_id).is_some_and(|entry| {
+            entry.space_id == space_id && entry.chat_id == chat_id && entry.fingerprint == fingerprint
+                && now_ms.saturating_sub(entry.created_at) < KEEP_MS
+        })
     }
 }
 
@@ -137,15 +151,17 @@ mod tests {
         let ledger = ProposalLedger::default();
         let fingerprint = rule_fingerprint(&rule("Tests"));
         ledger.record("r1", "space", "chat", fingerprint.clone(), 1_000);
-        assert!(ledger.verify("r1", "space", "chat", &fingerprint));
-        assert!(!ledger.verify("r2", "space", "chat", &fingerprint), "another rule id");
-        assert!(!ledger.verify("r1", "other", "chat", &fingerprint), "another space");
-        assert!(!ledger.verify("r1", "space", "forger", &fingerprint), "another chat");
-        assert!(!ledger.verify("r1", "space", "chat", &rule_fingerprint(&rule("Changed"))), "a changed rule");
+        assert!(ledger.verify("r1", "space", "chat", &fingerprint, 3_000));
+        assert!(!ledger.verify("r2", "space", "chat", &fingerprint, 3_000), "another rule id");
+        assert!(!ledger.verify("r1", "other", "chat", &fingerprint, 3_000), "another space");
+        assert!(!ledger.verify("r1", "space", "forger", &fingerprint, 3_000), "another chat");
+        assert!(!ledger.verify("r1", "space", "chat", &rule_fingerprint(&rule("Changed")), 3_000), "a changed rule");
+        assert!(ledger.verify("r1", "space", "chat", &fingerprint, 1_000 + KEEP_MS - 1));
+        assert!(!ledger.verify("r1", "space", "chat", &fingerprint, 1_000 + KEEP_MS), "thirty days old, though nothing pruned it");
         // A new proposal for the same card replaces the entry: the old rule no longer verifies.
         let changed = rule_fingerprint(&rule("Changed"));
         ledger.record("r1", "space", "chat", changed.clone(), 2_000);
-        assert!(ledger.verify("r1", "space", "chat", &changed) && !ledger.verify("r1", "space", "chat", &fingerprint));
+        assert!(ledger.verify("r1", "space", "chat", &changed, 3_000) && !ledger.verify("r1", "space", "chat", &fingerprint, 3_000));
     }
 
     #[test]
@@ -214,15 +230,16 @@ mod tests {
         first.record("new", "space", "chat", "f2".into(), KEEP_MS + 2_000);
         let second = ProposalLedger::default();
         second.open(path.clone());
-        assert!(second.verify("new", "space", "chat", "f2"), "reloaded from disk");
-        assert!(!second.verify("old", "space", "chat", "f1"), "dropped once older than thirty days");
+        let now = KEEP_MS + 3_000;
+        assert!(second.verify("new", "space", "chat", "f2", now), "reloaded from disk");
+        assert!(!second.verify("old", "space", "chat", "f1", now), "dropped once older than thirty days");
         std::fs::write(&path, b"not json").unwrap();
         let third = ProposalLedger::default();
         third.open(path);
-        assert!(!third.verify("new", "space", "chat", "f2"), "a file that cannot be read verifies nothing");
+        assert!(!third.verify("new", "space", "chat", "f2", now), "a file that cannot be read verifies nothing");
         // Never opened: still works in memory for the run.
         let memory = ProposalLedger::default();
         memory.record("r", "space", "chat", "f".into(), 1);
-        assert!(memory.verify("r", "space", "chat", "f"));
+        assert!(memory.verify("r", "space", "chat", "f", 2));
     }
 }

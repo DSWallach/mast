@@ -62,11 +62,16 @@ never synced, entries older than 30 days are dropped). Accepting saves an
 agent-made rule only if the host finds a matching entry, so a card an agent
 wrote without the tool, a card whose rule was changed, or another Chat's copy of
 a rule is refused with "not made by the proposal tool" and stays open to
-decline. Only the Space's host can check, so Accept on any other device is
-refused and names the host. Turning an accepted rule on or off, or saving it
-again unchanged, needs no new proposal, and the Settings editor's own save is
-not checked. If the file is lost or unreadable, open cards are refused until the
-agent proposes the rule again. A pending card from before the
+decline. An entry older than 30 days no longer verifies. Only the Space's host
+can check, so Accept on any other device is refused: the app turns Accept off
+there and names the host. Turning an accepted rule on or off, or saving it again
+unchanged, needs no new proposal. Saving a rule in the Settings editor takes it
+over: it is stored as the user's own and is not checked, even when an agent
+proposed it. Any save still marked as the agent's is checked, whatever else it
+changes. If the file is lost or unreadable (the host logs a warning), open cards
+are refused until the agent proposes the rule again. The file is plain JSON in
+the engine data directory, so it stops cards forged through tools and the
+registry, not an agent that can edit files on the host. A pending card from before the
 marker existed shows a notice instead of Accept: ask the agent to propose the
 rule again, or decline it. Both the Mast app and the host's engine need this
 version for Accept to appear.

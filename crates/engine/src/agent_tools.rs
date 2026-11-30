@@ -3571,9 +3571,12 @@ impl AgentToolsService {
         if let Some(key) = arguments.get("idempotencyKey").filter(|key| key.as_str().is_some_and(|key| !key.trim().is_empty())) {
             request["idempotencyKey"] = key.clone();
         }
+        // A call that replays an earlier idempotency key leaves the first card as it was, so it
+        // must not change the record of what that card proposes.
+        let replayed = request.get("idempotencyKey").is_some() && context.operation_id(&request).is_ok_and(|id| self.work_outline.operation_was_applied(&id));
         let reply = self.raise_user_action_request(context, &request, ReservedCard::RuleProposal)?;
         // The host's record of what this card proposes: Accept saves a rule only if it matches.
-        if let Some(request_id) = reply.get("userActionRequestId").and_then(Value::as_str) {
+        if let Some(request_id) = reply.get("userActionRequestId").and_then(Value::as_str).filter(|_| !replayed) {
             let harness = serde_json::from_value::<mast_proto::work_outline::ApprovalRuleHarness>(json!(harness))
                 .map_err(|_| AgentToolError::invalid("invalid harness"))?;
             let argv: Vec<String> = words.iter().filter_map(|word| word.as_str().map(str::to_owned)).collect();

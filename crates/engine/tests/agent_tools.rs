@@ -6965,6 +6965,114 @@ async fn a_forged_rule_card_is_refused_at_accept_and_a_real_proposal_accepts_onc
     rig.core.shutdown().await;
 }
 
+/// A save from the Settings rule editor, which takes the rule over as `user`.
+#[cfg(unix)]
+async fn settings_save(rig: &Rig, rule: mast_proto::work_outline::ApprovalRule, operation_id: &str, edit_environment: bool) -> Result<Value, String> {
+    use mast_proto::work_outline::{SetApprovalRuleParams, WorkOutlineMutation};
+    let mutation = WorkOutlineMutation::SetApprovalRule(SetApprovalRuleParams { space_id: SPACE.into(), rule, operation_id: operation_id.into(), edit_environment });
+    rig.client.call(methods::WORK_OUTLINE_MUTATE, serde_json::to_value(mutation).unwrap()).await.map_err(|error| error.to_string())
+}
+
+#[cfg(unix)]
+async fn accepted_plain_rule(rig: &Rig, agent: &str, label: &str, argv: Value, key: &str) -> mast_proto::work_outline::ApprovalRule {
+    let (request_id, shown) = propose_script(rig, agent, json!({"label": label, "argvPrefix": argv, "harness": "codex", "idempotencyKey": key})).await;
+    let rule = plain_accepted_rule(&request_id, &shown);
+    accept_rule(rig, rule.clone(), &format!("{key}-accept")).await.unwrap();
+    rule
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_settings_save_takes_an_agent_rule_over_and_a_save_marked_as_the_agents_is_always_checked() {
+    let rig = rig_for(true).await;
+    let agent = proposing_agent(&rig, "ledger-settings").await;
+    let rule = accepted_plain_rule(&rig, agent.token(), "Cargo tests", json!(["cargo", "test"]), "settings-one").await;
+    let other = accepted_plain_rule(&rig, agent.token(), "Cargo check", json!(["cargo", "check"]), "settings-two").await;
+    // Still marked as the agent's: a changed environment does not skip the check for the rest.
+    let mut sneaky = rule.clone();
+    sneaky.argv_prefix = vec!["cargo".into(), "build".into()];
+    sneaky.constraints = Some(mast_proto::work_outline::ApprovalRuleConstraints { environment: Some(vec!["CARGO_INCREMENTAL=0".into()]), repository_executable: None });
+    for edit_environment in [true, false] {
+        let refused = settings_save(&rig, sneaky.clone(), &format!("sneaky-{edit_environment}"), edit_environment).await.unwrap_err();
+        assert!(refused.contains("was not made by the proposal tool"), "{refused}");
+    }
+    assert_eq!(stored_rules(&rig).iter().find(|saved| saved.id == rule.id).unwrap().argv_prefix, ["cargo", "test"]);
+    // The editor saves it as the user's own: any edit goes through and the rule is no longer the agent's.
+    let mut taken = sneaky;
+    taken.created_by = "user".into();
+    settings_save(&rig, taken, "settings-takeover", true).await.unwrap();
+    let saved = stored_rules(&rig).into_iter().find(|saved| saved.id == rule.id).unwrap();
+    assert_eq!((saved.created_by.as_str(), saved.argv_prefix.clone()), ("user", vec!["cargo".to_owned(), "build".to_owned()]));
+    // An edit without the environment flag takes over too.
+    let mut relabeled = other.clone();
+    relabeled.created_by = "user".into();
+    relabeled.label = "Renamed".into();
+    settings_save(&rig, relabeled, "settings-relabel", false).await.unwrap();
+    assert_eq!(stored_rules(&rig).iter().find(|saved| saved.id == other.id).unwrap().label, "Renamed");
+    rig.harness.release.notify_waiters();
+    rig.core.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn accept_on_a_device_that_does_not_host_the_space_is_refused_and_saves_nothing() {
+    let rig = rig_for(true).await;
+    rig.core.workspace.create_space("space-remote", "device-elsewhere", "/tmp/remote-space-for-test", None, false).unwrap();
+    let rule = mast_proto::work_outline::ApprovalRule {
+        id: "remote-rule".into(), label: "Cargo tests".into(), created_by: format!("agent:{CHAT}"),
+        harness: mast_proto::work_outline::ApprovalRuleHarness::Codex, enabled: true, argv_prefix: vec!["cargo".into(), "test".into()],
+        command_regex: None, cwd_scope: None, require_isolated_home: false,
+        constraints: Some(mast_proto::work_outline::ApprovalRuleConstraints { environment: Some(vec![]), repository_executable: None }),
+        hit_count: 0, last_used_at: None,
+    };
+    let mutation = mast_proto::work_outline::WorkOutlineMutation::SetApprovalRule(mast_proto::work_outline::SetApprovalRuleParams {
+        space_id: "space-remote".into(), rule, operation_id: "remote-accept".into(), edit_environment: false,
+    });
+    let refused = rig.client.call(methods::WORK_OUTLINE_MUTATE, serde_json::to_value(mutation).unwrap()).await.unwrap_err().to_string();
+    assert!(refused.contains("Accept this rule on") && refused.contains("only the Space's host can check"), "{refused}");
+    let inputs = rig.core.workspace.work_outline_inputs("space-remote");
+    assert!(mast_doc::materialize_work_outline("space-remote", &inputs).space_settings.approval_rules.is_empty(), "nothing was written");
+    rig.core.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_changed_reproposal_replaces_the_record_and_a_replayed_key_leaves_it_alone() {
+    let rig = rig_for(true).await;
+    let agent = proposing_agent(&rig, "ledger-reproposal").await;
+    let path = executable_script(&rig, "pin.sh", PINNED_BODY);
+    // The same chat proposes the same rule again after the script changed: one card, the new pin.
+    let (request_id, first) = propose_script(&rig, agent.token(), script_proposal_arguments(&rig, "pin.sh", "reproposal-one", json!({}))).await;
+    std::fs::write(&path, EDITED_BODY).unwrap();
+    let (again_id, second) = propose_script(&rig, agent.token(), script_proposal_arguments(&rig, "pin.sh", "reproposal-two", json!({}))).await;
+    assert_eq!(again_id, request_id);
+    assert_ne!(first["sha256"], second["sha256"]);
+    assert!(accept_rule(&rig, accepted_rule(&request_id, &first), "reproposal-old").await.is_err(), "the old pin no longer accepts");
+    accept_rule(&rig, accepted_rule(&request_id, &second), "reproposal-new").await.unwrap();
+    rig.harness.release.notify_waiters();
+    rig.core.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_that_replays_an_idempotency_key_leaves_the_card_and_its_record_as_they_were() {
+    let rig = rig_for(true).await;
+    let agent = proposing_agent(&rig, "ledger-replay").await;
+    let path = executable_script(&rig, "pin.sh", PINNED_BODY);
+    let arguments = script_proposal_arguments(&rig, "pin.sh", "replayed-key", json!({}));
+    let (request_id, shown) = propose_script(&rig, agent.token(), arguments.clone()).await;
+    // The script changes and the agent repeats the call: the reply replays, the card keeps the first pin.
+    std::fs::write(&path, EDITED_BODY).unwrap();
+    let (replay_id, replayed) = propose_script(&rig, agent.token(), arguments).await;
+    assert_eq!((replay_id, &replayed), (request_id.clone(), &shown), "the card is unchanged");
+    // With the shown contents back, the card the user sees still accepts: the replay did not rewrite the record.
+    std::fs::write(&path, PINNED_BODY).unwrap();
+    accept_rule(&rig, accepted_rule(&request_id, &shown), "replayed-accept").await.unwrap();
+    assert_eq!(stored_rules(&rig).len(), 1);
+    rig.harness.release.notify_waiters();
+    rig.core.shutdown().await;
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_plain_proposal_accepts_only_as_proposed_and_still_after_a_restart() {
