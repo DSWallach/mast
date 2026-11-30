@@ -1266,7 +1266,7 @@ impl WorkItemDetails {
         self.models_sync_flows(cx);
         let space_root = item.is_none();
         let summary = vec![
-            SummaryChip::neutral(format!("{} custom", count_custom(snapshot, &item_id, space_root))),
+            super::super::section_summaries::models_custom_chip(count_custom(snapshot, &item_id, space_root)),
             price_chip(&self.models.prices.state()),
         ];
         Some(self.section("models", "Models", summary, false, theme, cx, |this, cx| {

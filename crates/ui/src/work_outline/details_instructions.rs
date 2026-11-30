@@ -456,7 +456,7 @@ impl WorkItemDetails {
         let inherited = item.map_or(0, |item| {
             snapshot.effective_instructions(&item.id).entries.iter().filter(|entry| entry.inherited).count()
         });
-        let summary = vec![crate::components::SummaryChip::neutral(format!("{} own, {inherited} inherited", list.len()))];
+        let summary = super::super::section_summaries::instructions_summary(list.len(), inherited);
         let forced_open = self.instruction_draft.is_some();
         let section = self.section("instructions", "Instructions", summary, forced_open, theme, cx, |this, cx| {
             let mut section = crate::components::outline_detail_section(theme);

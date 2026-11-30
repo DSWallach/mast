@@ -7,7 +7,7 @@ use mast_proto::{WorkItemView, WorkOutlineSnapshot};
 
 use super::super::actions::new_operation_id;
 use super::WorkItemDetails;
-use crate::components::{SummaryChip, SummaryTone};
+use super::super::section_summaries::queue_summary;
 use crate::theme::Theme;
 
 /// How a queue entry reads in the compact queue list. This view has no pull
@@ -73,8 +73,7 @@ impl WorkItemDetails {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         use mast_proto::{QueueChange, QueueEntryState, WorkOutlinePlacement};
-        let mut summary = Vec::new();
-        let project_title = if item.is_project {
+        let (queued, project_title) = if item.is_project {
             let queued = snapshot
                 .items
                 .iter()
@@ -84,20 +83,12 @@ impl WorkItemDetails {
                         && snapshot.project_root(&other.id).is_some_and(|root| root.id == item.id)
                 })
                 .count();
-            if item.queue_paused {
-                summary.push(SummaryChip::new("paused", SummaryTone::Warning));
-            }
-            if queued > 0 {
-                summary.push(SummaryChip::neutral(format!("{queued} queued")));
-            }
-            None
+            (queued, None)
         } else {
             let project = snapshot.project_root(&item.id)?;
-            if item.queue_order_key.is_some() {
-                summary.push(SummaryChip::neutral("queued"));
-            }
-            Some(project.title.clone())
+            (0, Some(project.title.clone()))
         };
+        let summary = queue_summary(item.is_project, item.queue_paused, queued, item.queue_order_key.is_some());
         Some(self.section("queue", "Queue", summary, false, theme, cx, move |this, cx| {
             if let Some(project_title) = project_title {
                 let queued = item.queue_order_key.is_some();

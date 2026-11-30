@@ -9,7 +9,7 @@ use mast_proto::{WorkItemView, WorkOutlineSnapshot};
 
 use super::super::chips;
 use super::{DetailsEvent, WorkItemDetails};
-use crate::components::SummaryChip;
+use super::super::section_summaries::{chats_summary, items_summary};
 use crate::theme::Theme;
 
 impl WorkItemDetails {
@@ -39,7 +39,7 @@ impl WorkItemDetails {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let summary = vec![SummaryChip::neutral(item.chat_ids.len().to_string())];
+        let summary = chats_summary(item.chat_ids.len());
         Some(self.section("chats", "Chats", summary, false, theme, cx, move |this, cx| {
             let chat_rows = item.chat_ids.iter().enumerate().map(|(ix, chat_id)| {
                 let chat = this.chats.iter().find(|chat| &chat.id == chat_id);
@@ -140,10 +140,7 @@ impl WorkItemDetails {
             return None;
         }
         let needing = children.iter().filter(|child| child.rollup.unresolved_user_action_count > 0).count();
-        let mut summary = vec![SummaryChip::neutral(children.len().to_string())];
-        if needing > 0 {
-            summary.push(SummaryChip::attention(format!("{needing} need you")));
-        }
+        let summary = items_summary(children.len(), needing);
         Some(self.section("items", "Items", summary, false, theme, cx, move |this, cx| {
             crate::components::outline_details_list(theme)
                 .children(children.into_iter().enumerate().map(|(ix, child)| {

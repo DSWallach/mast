@@ -5,21 +5,8 @@ use gpui::{AnyElement, Context, Focusable, Window, div, prelude::*, px};
 use mast_proto::{FieldPatch, WorkItemChanges, WorkItemView, WorkOutlineSnapshot};
 
 use super::WorkItemDetails;
-use crate::components::SummaryChip;
+use super::super::section_summaries::description_summary;
 use crate::theme::Theme;
-
-/// The first line of `text`, cut to 40 characters.
-fn description_preview(text: &str) -> String {
-    const LIMIT: usize = 40;
-    let text = text.trim();
-    let line = text.lines().next().unwrap_or("").trim();
-    if line.chars().count() > LIMIT || text.lines().nth(1).is_some() {
-        let cut: String = line.chars().take(LIMIT).collect();
-        format!("{cut}\u{2026}")
-    } else {
-        line.to_owned()
-    }
-}
 
 impl WorkItemDetails {
     pub(super) fn begin_description_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -69,9 +56,7 @@ impl WorkItemDetails {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let text = item.description.clone().filter(|d| !d.trim().is_empty());
-        let summary = vec![SummaryChip::neutral(
-            text.as_deref().map_or_else(|| "none".to_owned(), description_preview),
-        )];
+        let summary = description_summary(text.as_deref());
         let forced_open = self.editing_description;
         Some(self.section("description", "Description", summary, forced_open, theme, cx, move |this, cx| {
             let mut section = crate::components::outline_detail_section(theme);

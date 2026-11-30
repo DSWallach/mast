@@ -251,3 +251,131 @@ fn manager_slot_flow_adopts_a_chat_shows_its_settings_and_hands_it_off(cx: &mut 
     assert!(row_bounds(vcx, "project-manager-hand-off".into()).is_none());
     assert!(row_bounds(vcx, "project-manager-hand-off-pending".into()).is_some());
 }
+
+const NEEDS_A_SWARM_READ: &[&str] = &["swarm"];
+const NEEDS_A_RESYNC_RUN: &[&str] = &["resync"];
+const NEEDS_PENDING_PROPOSALS: &[&str] = &["proposals"];
+const NEEDS_A_DOCUMENTATION_SCAN: &[&str] = &["documentation"];
+const NEEDS_A_LINEAR_OR_PR_LINK: &[&str] = &["integrations"];
+const NEEDS_CHILD_ITEMS: &[&str] = &["items"];
+const NEEDS_A_PROJECT_ANCESTOR: &[&str] = &["queue"];
+
+fn fixture_cannot_show(kind: crate::work_outline::section_state::DetailKind, id: &str) -> bool {
+    use crate::work_outline::section_state::DetailKind;
+    [
+        NEEDS_A_SWARM_READ,
+        NEEDS_A_RESYNC_RUN,
+        NEEDS_PENDING_PROPOSALS,
+        NEEDS_A_DOCUMENTATION_SCAN,
+        NEEDS_A_LINEAR_OR_PR_LINK,
+    ]
+    .iter()
+    .any(|ids| ids.contains(&id))
+        || (kind == DetailKind::Project && NEEDS_CHILD_ITEMS.contains(&id))
+        || (kind == DetailKind::Item && NEEDS_A_PROJECT_ANCESTOR.contains(&id))
+}
+
+/// Which of a kind's registry sections are drawn on the open page.
+fn drawn_section_ids(
+    vcx: &mut gpui::VisualTestContext,
+    kind: crate::work_outline::section_state::DetailKind,
+) -> Vec<&'static str> {
+    crate::work_outline::section_state::registry(kind)
+        .iter()
+        .map(|spec| spec.id)
+        .filter(|id| row_bounds(vcx, format!("detail-section-{id}")).is_some())
+        .collect()
+}
+
+/// Click a section's header and check that its open state and its height flip.
+fn flip_section_and_check(
+    vcx: &mut gpui::VisualTestContext,
+    details: &Entity<WorkItemDetails>,
+    id: &'static str,
+) {
+    let height = |vcx: &mut gpui::VisualTestContext| {
+        f32::from(row_bounds(vcx, format!("detail-section-{id}")).unwrap_or_else(|| panic!("{id} is drawn")).size.height)
+    };
+    for _ in 0..2 {
+        let was_open = details.read_with(vcx, |d, _| d.section_is_open(id));
+        let before = height(vcx);
+        let at = row_bounds(vcx, format!("detail-section-{id}-toggle"))
+            .unwrap_or_else(|| panic!("{id} has a toggle"))
+            .center();
+        vcx.simulate_click(at, gpui::Modifiers::default());
+        vcx.run_until_parked();
+        draw(vcx);
+        assert_eq!(details.read_with(vcx, |d, _| d.section_is_open(id)), !was_open, "{id} flips on a click");
+        let after = height(vcx);
+        if was_open {
+            assert!(after < before, "{id} closed: {after} should be shorter than {before}");
+        } else {
+            assert!(after > before, "{id} opened: {after} should be taller than {before}");
+        }
+    }
+}
+
+#[gpui::test]
+fn every_rendered_section_of_a_project_a_plain_item_and_the_space_root_uses_detail_section_and_toggles(
+    cx: &mut gpui::TestAppContext,
+) {
+    use crate::work_outline::section_state::DetailKind;
+    let dir = tempfile::tempdir().unwrap();
+    let mut snapshot = instruction_fixture::snapshot("s1");
+    snapshot.items.iter_mut().find(|item| item.id == HOUSEKEEPING).unwrap().is_project = true;
+    let (overview, _, vcx) = instruction_overview(cx, dir.path(), snapshot, reply_ok);
+    vcx.simulate_resize(gpui::size(gpui::px(1200.0), gpui::px(9000.0)));
+    draw(vcx);
+
+    let fixtures: [(&str, DetailKind, &[&str], &str); 3] = [
+        (
+            HOUSEKEEPING,
+            DetailKind::Project,
+            &["required-actions", "chats", "queue", "models", "description", "instructions", "project", "manager"],
+            "description",
+        ),
+        (
+            API,
+            DetailKind::Item,
+            &["required-actions", "chats", "items", "models", "description", "instructions", "project"],
+            "description",
+        ),
+        (
+            "",
+            DetailKind::SpaceRoot,
+            &[
+                "approval-rules",
+                "required-actions",
+                "friction",
+                "instructions",
+                "execution",
+                "templates",
+                "linear",
+                "pr-sync",
+                "pr-prompts",
+                "worker-automation",
+                "worker-context-window",
+                "worker-call-nudge",
+                "models",
+                "review-launch",
+            ],
+            "instructions",
+        ),
+    ];
+    for (item, kind, required, flipped) in fixtures {
+        let details = open_details(&overview, vcx, item);
+        let drawn: Vec<&str> = drawn_section_ids(vcx, kind);
+        assert!(!drawn.is_empty(), "{kind:?} draws sections");
+        for id in required {
+            assert!(drawn.contains(id), "{kind:?} draws detail-section-{id}; drew {drawn:?}");
+        }
+        for spec in crate::work_outline::section_state::registry(kind) {
+            if fixture_cannot_show(kind, spec.id) {
+                continue;
+            }
+            assert!(row_bounds(vcx, format!("detail-section-{}", spec.id)).is_some(), "{kind:?} {}", spec.id);
+            assert!(row_bounds(vcx, format!("detail-section-{}-toggle", spec.id)).is_some(), "{kind:?} {} toggle", spec.id);
+        }
+        flip_section_and_check(vcx, &details, flipped);
+    }
+}
