@@ -161,6 +161,65 @@ impl Harness for RecordingHarness {
     }
 }
 
+/// A step-boundary steering harness: its turn stays open until it has taken one
+/// steer, and it pauses on that steer until the test lets it go.
+struct SteeringHarness {
+    id: HarnessId,
+    steer_seen: Arc<Notify>,
+    proceed: Arc<Notify>,
+}
+
+#[async_trait]
+impl Harness for SteeringHarness {
+    fn id(&self) -> HarnessId {
+        self.id
+    }
+
+    fn display_name(&self) -> &str {
+        "Steering test harness"
+    }
+
+    fn reasoning_levels(&self) -> &[ReasoningLevel] {
+        &[ReasoningLevel::Medium]
+    }
+
+    fn supports_steering(&self) -> bool {
+        true
+    }
+
+    fn steering_mode(&self) -> mast_proto::SteeringMode {
+        mast_proto::SteeringMode::StepBoundary
+    }
+
+    fn deterministic_turn_end(&self) -> bool {
+        true
+    }
+
+    async fn models(&self) -> Result<Vec<Model>, HarnessError> {
+        Ok(Vec::new())
+    }
+
+    async fn run(
+        &self,
+        _request: RunRequest,
+        mut controls: RunControls,
+    ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
+        let (seen, proceed) = (self.steer_seen.clone(), self.proceed.clone());
+        Ok(futures::stream::once(async move {
+            controls.steering.recv().await;
+            seen.notify_one();
+            proceed.notified().await;
+            Ok(AgentEvent::Done {
+                status: DoneStatus::Completed,
+                result: None,
+                error: None,
+                session_id: Some("quota-fixture-session".into()),
+            })
+        })
+        .boxed())
+    }
+}
+
 struct Fixture {
     core: EngineCore,
     client: RpcClient,
@@ -1863,5 +1922,45 @@ async fn an_unverifiable_claude_or_codex_login_holds_and_is_never_untracked() {
         assert!(held_attempts(&fixture));
     }
     assert_eq!(fixture.broker.reservations_issued(), 0);
+    fixture.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_mid_turn_steer_is_marked_processed_before_it_is_delivered() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    fixture.reading(Provider::ClaudeCode, 0.30);
+    let steer_seen = Arc::new(Notify::new());
+    let proceed = Arc::new(Notify::new());
+    fixture.core.registry.register(Arc::new(SteeringHarness {
+        id: HarnessId::ClaudeCode,
+        steer_seen: steer_seen.clone(),
+        proceed: proceed.clone(),
+    }));
+    let chat = fixture
+        .create(&Fixture::args("steer-base", "quota fixture steer base"))
+        .await
+        .unwrap()
+        .chat_id;
+    fixture.drain(&chat).await;
+    let steer = fixture
+        .core
+        .doc_host
+        .queue_command(
+            &chat,
+            mast_doc::SessionCommandPayload::Steer {
+                prompt: "quota fixture steer".into(),
+                message_id: None,
+            },
+        )
+        .unwrap();
+    fixture.drain(&chat).await;
+    tokio::time::timeout(Duration::from_secs(10), steer_seen.notified())
+        .await
+        .expect("the live turn receives the steer");
+    // The harness has the steer and is paused on it: a crash here replays
+    // nothing, because the command was already recorded.
+    let store = fixture.core.doc_host.quota_store();
+    assert!(store.is_processed(&steer).unwrap());
+    proceed.notify_one();
     fixture.core.shutdown().await;
 }

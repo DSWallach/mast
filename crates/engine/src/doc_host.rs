@@ -1092,6 +1092,14 @@ impl DocHost {
         }
     }
 
+    /// Record a gated command that is about to be delivered without a quota
+    /// claim (a mid-turn steer, a live input answer). Nothing else marks it, so
+    /// it must be processed before it is sent or a crash would replay it.
+    pub(crate) fn mark_gated_processed(&self, command_id: &str) -> Result<(), EngineError> {
+        self.inner.store.mark_processed(command_id)?;
+        Ok(())
+    }
+
     /// Drop held attempts that can no longer be retried. Blocking.
     pub(crate) fn discard_stale_quota_holds(&self) {
         let Ok(held) = self.inner.store.quota_held_attempts() else {
@@ -6977,6 +6985,9 @@ impl DocHost {
                     ).await?;
                     handle.doc.resolve_input(request_id)?;
                     return Ok(delivered);
+                }
+                if sessions.has_turn_quota() && sessions.has_pending_input(chat_id, request_id) {
+                    self.mark_gated_processed(&entry.id)?;
                 }
                 if sessions.respond_input(chat_id, request_id, answers.clone())? {
                     return Ok((SessionCommandStatus::Applied, None));

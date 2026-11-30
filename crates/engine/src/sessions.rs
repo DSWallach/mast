@@ -1608,6 +1608,22 @@ impl SessionsEngine {
                         harness_id,
                     );
                 }
+                if quota.is_some()
+                    && mid_turn
+                    && let Some(command_id) = command_id.as_deref()
+                {
+                    // A mid-turn steer takes no claim, so nothing else records
+                    // it: mark it processed before it is sent, or a crash
+                    // replays it into the live turn.
+                    match self.inner.doc_host() {
+                        Some(host) => host.mark_gated_processed(command_id)?,
+                        None => {
+                            return Err(EngineError::Other(
+                                "The doc host is gone, so the steer was not delivered".into(),
+                            ));
+                        }
+                    }
+                }
                 self.note_turn_start(chat_id, &request.cwd);
                 let routed = self.accept_routed_steer(
                     chat_id, Some(&run_id), &request.prompt, &delivered_prompt, &user_id,
