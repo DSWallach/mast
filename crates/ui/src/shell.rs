@@ -118,6 +118,8 @@ use pane_geometry::{
 use pane_geometry::{right_panel_content_width, sidebar_drag_sample};
 #[cfg(test)]
 mod perf_tests;
+#[cfg(test)]
+mod sidebar_settings_tests;
 mod pr_review_ui;
 mod right_tab_strip;
 use right_tab_strip::{RightTabDrag, RightTabDragState, SurfaceTabTooltip};

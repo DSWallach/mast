@@ -867,7 +867,48 @@ impl Shell {
         cx.notify();
     }
 
+    /// What both the account menu's Settings row and the sidebar's Settings
+    /// entry do.
+    pub(super) fn open_account_settings(&mut self, cx: &mut Context<Self>) {
+        self.open_settings(SettingsSection::Devices, cx);
+    }
+
     // ---- render pieces ----
+
+    /// The sidebar footer's Settings entry, beside the account menu.
+    pub(super) fn render_sidebar_settings_entry(
+        &mut self,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let hover_bg = theme.glass_hover();
+        let text = theme.text;
+        div()
+            .id("sidebar-settings")
+            .debug_selector(|| "sidebar-settings".into())
+            .role(gpui::Role::Button)
+            .aria_label("Settings")
+            .h(px(29.0))
+            .min_w_0()
+            .px(px(Theme::SPACE_SM))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(Theme::SPACE_SM))
+            .rounded(px(8.0))
+            .text_size(crate::typography::ui_rems(13.0))
+            .text_color(theme.text_muted)
+            .cursor_pointer()
+            .hover(move |style| style.bg(hover_bg).text_color(text))
+            .on_click(cx.listener(|this, _, _, cx| this.open_account_settings(cx)))
+            .child(
+                icon(icons::SETTINGS_MINIMALISTIC)
+                    .size(px(16.0))
+                    .text_color(theme.text_muted),
+            )
+            .child("Settings")
+            .into_any_element()
+    }
 
     /// Scope-aware sidebar identity and account menu. Local runtimes advertise
     /// their storage boundary and offer sync; synced runtimes offer sign-out.
@@ -986,9 +1027,8 @@ impl Shell {
                 .child(
                     popover::menu_row(theme, false, "user-menu-settings")
                         .id("user-menu-settings")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.open_settings(SettingsSection::Devices, cx)
-                        }))
+                        .debug_selector(|| "user-menu-settings".into())
+                        .on_click(cx.listener(|this, _, _, cx| this.open_account_settings(cx)))
                         .child(
                             icon(icons::SETTINGS_MINIMALISTIC)
                                 .size(px(16.0))

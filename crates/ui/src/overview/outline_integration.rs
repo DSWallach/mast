@@ -1,5 +1,14 @@
 use super::*;
 
+/// The sidebar's Needs You row label: the global open count when there is one.
+pub(super) fn needs_you_row_label(open: usize) -> String {
+    if open > 0 {
+        format!("Needs You ({open})")
+    } else {
+        "Needs You".to_string()
+    }
+}
+
 impl Overview {
     /// Switch the main column's presentation and persist it.
     pub(super) fn set_mode(&mut self, mode: OverviewMode, cx: &mut Context<Self>) {
@@ -145,17 +154,14 @@ impl Overview {
             &RequestScope::Global,
         );
         let open = needs_you_count(&spaces, native.len());
-        let label = if open > 0 {
-            format!("Required actions ({open})")
-        } else {
-            "Required actions".to_string()
-        };
+        let label = needs_you_row_label(open);
         out.push(
             pill(
                 "outline-required-actions",
                 label.clone(),
                 self.required_actions_panel.is_some(),
             )
+            .when(self.in_sidebar, |el| el.w_full())
             .debug_selector(|| format!("outline-required-actions-{label}"))
             .hint(
                 "Requests waiting on you",

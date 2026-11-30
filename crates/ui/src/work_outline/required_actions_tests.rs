@@ -420,7 +420,7 @@ fn needs_you_shows_pending_instruction_proposals_and_opens_review(cx: &mut gpui:
 
     let space_label =
         overview.read_with(vcx, |o, cx| o.required_action_spaces(cx)[0].label.clone());
-    click(vcx, "outline-required-actions-Required actions (2)".into());
+    click(vcx, "outline-required-actions-Needs You (2)".into());
     for proposal_id in [m4::P_ROOT, m4::P_UI] {
         assert!(row_bounds(vcx, format!("required-actions-proposal-{proposal_id}")).is_some());
     }
@@ -482,11 +482,11 @@ fn needs_you_shows_pending_instruction_proposals_and_opens_review(cx: &mut gpui:
     assert!(vcx.debug_bounds("required-actions-empty").is_some());
     assert!(vcx.debug_bounds("required-actions-count-2").is_none());
     assert!(
-        vcx.debug_bounds("outline-required-actions-Required actions")
+        vcx.debug_bounds("outline-required-actions-Needs You")
             .is_some()
     );
     assert!(
-        vcx.debug_bounds("outline-required-actions-Required actions (2)")
+        vcx.debug_bounds("outline-required-actions-Needs You (2)")
             .is_none()
     );
 }
@@ -533,7 +533,7 @@ fn needs_you_pill_and_header_count_the_same_visible_actions(cx: &mut gpui::TestA
     });
     draw(vcx);
 
-    click(vcx, "outline-required-actions-Required actions (3)".into());
+    click(vcx, "outline-required-actions-Needs You (3)".into());
     assert!(vcx.debug_bounds("required-actions-count-3").is_some());
     for heading in ["Awaiting input", "FYI", "Proposed instructions"] {
         assert!(
