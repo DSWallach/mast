@@ -1181,9 +1181,7 @@ impl WorkItemDetails {
         let worker_automation = self.render_worker_automation(&snapshot, theme, cx);
         let worker_context_window = self.render_worker_context_window(&snapshot, theme, cx);
         let worker_call_nudge = self.render_worker_call_nudge(&snapshot, theme, cx);
-        let role_models = self.section("models", "Models", Vec::new(), false, theme, cx, |this, cx| {
-            this.render_role_default_models(&snapshot, theme, cx)
-        });
+        let models = self.render_models_section(None, &snapshot, theme, cx);
         let pr_sync = self.render_space_pr_sync(&snapshot, theme, cx);
         let pr_prompts = self.render_pr_prompts(theme, cx);
         let review_launch = self.render_review_launch(theme, cx);
@@ -1207,7 +1205,7 @@ impl WorkItemDetails {
                 .child(worker_automation)
                 .child(worker_context_window)
                 .child(worker_call_nudge)
-                .child(role_models)
+                .children(models)
                 .child(review_launch),
         )
     }

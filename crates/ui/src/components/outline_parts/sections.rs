@@ -154,9 +154,32 @@ pub fn action_toast(
     on_close: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
     theme: &Theme,
 ) -> Stateful<Div> {
+    action_toast_with_selectors(
+        id,
+        format!("{id}-action"),
+        format!("{id}-close"),
+        text,
+        action_label,
+        on_action,
+        on_close,
+        theme,
+    )
+}
+
+/// [`action_toast`] with the selectors of its action and close controls named
+/// by the caller instead of derived from the toast's own.
+#[allow(clippy::too_many_arguments)]
+pub fn action_toast_with_selectors(
+    id: &'static str,
+    action_selector: String,
+    close_selector: String,
+    text: impl Into<SharedString>,
+    action_label: Option<SharedString>,
+    on_action: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+    on_close: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+    theme: &Theme,
+) -> Stateful<Div> {
     let selector = id.to_owned();
-    let action_selector = format!("{id}-action");
-    let close_selector = format!("{id}-close");
     div()
         .id(id)
         .debug_selector(move || selector.clone())

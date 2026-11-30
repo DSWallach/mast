@@ -47,7 +47,10 @@ pub(super) struct ManagerView {
     /// "Running", "Hand-off in progress" or "Vacant".
     pub state: &'static str,
     pub read_only: bool,
+    /// The Worker model the project's workers start on, as the resolver reads it
+    /// (the same value as the Models Worker row), and its source badge.
     pub worker_model: String,
+    pub worker_source: String,
     pub fallback: Vec<String>,
     pub history: Vec<String>,
 }
@@ -56,7 +59,7 @@ pub(super) fn manager_view(snapshot: &WorkOutlineSnapshot, project_id: &str, cha
     let role = snapshot.standing_role(StandingRoleKind::Manager, project_id);
     let title_of = |id: &str| chats.iter().find(|chat| chat.id == id).map(|chat| chat.title.clone()).filter(|t| !t.trim().is_empty());
     let holder = role.and_then(|role| role.current_chat_id.clone());
-    let worker_model = role.and_then(|role| role.worker_model.clone()).unwrap_or_else(mast_proto::default_manager_worker_model);
+    let worker = super::models_section::worker_model_chip(snapshot, project_id);
     ManagerView {
         holder_title: holder.as_deref().and_then(&title_of),
         state: match (&holder, role.map(|role| role.state)) {
@@ -65,10 +68,8 @@ pub(super) fn manager_view(snapshot: &WorkOutlineSnapshot, project_id: &str, cha
             _ => "Running",
         },
         read_only: StandingRole::manager_runs_read_only(role),
-        worker_model: match &worker_model.model {
-            Some(model) => format!("{}, {model}", worker_model.harness),
-            None => worker_model.harness,
-        },
+        worker_model: worker.text,
+        worker_source: worker.badge,
         fallback: fallback_chain_lines(role.map(|role| role.fallback_chain.as_slice()).unwrap_or_default()),
         history: hand_off_log_lines(role, |id| title_of(id)),
         holder,
@@ -194,7 +195,26 @@ impl WorkItemDetails {
             }
             section = section
                 .child(line("project-manager-read-only", format!("Runs read-only: {}", if view.read_only { "on" } else { "off" })))
-                .child(line("project-manager-worker-model", format!("Worker model: {}", view.worker_model)))
+                .child(
+                    crate::components::outline_detail_row(theme)
+                        .flex_wrap()
+                        .debug_selector(|| "project-manager-worker-model".into())
+                        .child(crate::components::outline_execution_line(
+                            format!("Worker model: {}", view.worker_model),
+                            11.0,
+                            theme.text,
+                            theme,
+                        ))
+                        .child(crate::components::outline_execution_line(view.worker_source.clone(), 10.0, theme.text_faint, theme))
+                        .child(
+                            crate::components::outline_small_button("project-manager-worker-model-source", "Open source", theme)
+                                .debug_selector(|| "project-manager-worker-model-source".into())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.reveal_section("models", cx);
+                                    cx.notify();
+                                })),
+                        ),
+                )
                 .child(line(
                     "project-manager-fallback",
                     if view.fallback.is_empty() { "Fallback chain: none".to_owned() } else { format!("Fallback chain: {}", view.fallback.join("; ")) },

@@ -217,6 +217,9 @@ fn manager_slot_flow_adopts_a_chat_shows_its_settings_and_hands_it_off(cx: &mut 
     set(vcx, &snapshot);
     // Vacant: settings show their defaults, there is no Hand Off.
     assert!(row_bounds(vcx, "project-manager-read-only".into()).is_some() && row_bounds(vcx, "project-manager-worker-model".into()).is_some());
+    // The Worker model is a read-only chip fed by the resolver, with a link to its source.
+    assert!(row_bounds(vcx, "project-manager-worker-model-source".into()).is_some());
+    assert!(row_bounds(vcx, "models-worker-model".into()).is_some(), "the Models Worker row is the source it points at");
     assert!(row_bounds(vcx, "project-manager-hand-off".into()).is_none());
     click(vcx, "project-manager-use-existing".into());
     click(vcx, format!("project-manager-adopt:{chat}"));

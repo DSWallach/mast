@@ -61,8 +61,8 @@ mod swarm_section;
 #[cfg(feature = "snapshot")]
 pub(crate) use swarm_section::preview_snapshot as swarm_preview_snapshot;
 
-#[path = "details_role_models.rs"]
-mod role_models_section;
+#[path = "details_models.rs"]
+mod models_section;
 
 #[path = "details_sections.rs"]
 mod sections_support;
@@ -395,8 +395,8 @@ pub(crate) struct WorkItemDetails {
     manager: manager_section::ManagerState,
     /// The collapsed Swarm section of a project item (W5-T4).
     pub(crate) swarm: swarm_section::SwarmState,
-    /// Space default models for the Manager and worker roles (`details_role_models.rs`).
-    role_models: role_models_section::RoleModelsState,
+    /// Per-role model defaults: the table, its editor and the Undo toast (`details_models.rs`).
+    models: models_section::ModelsState,
     /// Container templates: the rules editor (`details_container_template.rs`).
     pub(crate) container_template: container_template_section::ContainerTemplateState,
     template_name_input: Entity<ComposerInput>,
@@ -663,7 +663,7 @@ impl WorkItemDetails {
             friction: Default::default(),
             manager: Default::default(),
             swarm: Default::default(),
-            role_models: Default::default(),
+            models: Default::default(),
             container_template: Default::default(),
             template_name_input,
             _subscriptions: subscriptions,
@@ -1227,23 +1227,6 @@ impl WorkItemDetails {
                 .into_any_element()
         }
     }
-
-    /// The Models section. Only the Space root has one for now: the default
-    /// models for its Manager and worker roles.
-    fn render_models_section(
-        &mut self,
-        _item: &WorkItemView,
-        snapshot: &WorkOutlineSnapshot,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        if !self.is_space_root() {
-            return None;
-        }
-        Some(self.section("models", "Models", Vec::new(), false, theme, cx, |this, cx| {
-            this.render_role_default_models(snapshot, theme, cx)
-        }))
-    }
 }
 
 impl Render for WorkItemDetails {
@@ -1255,6 +1238,12 @@ impl Render for WorkItemDetails {
             .children(crate::ui_style::help_card("item-details", "Use item details to manage instructions, references, and work status.", &theme, cx))
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 if event.keystroke.key != "escape" {
+                    return;
+                }
+                if this.models_escape() {
+                    window.focus(&this.focus, cx);
+                    cx.stop_propagation();
+                    cx.notify();
                     return;
                 }
                 if this.instruction_draft.is_some() {
@@ -1314,7 +1303,7 @@ impl Render for WorkItemDetails {
             self.render_swarm_section(&snapshot, &theme, cx),
             self.render_waiting_section(&item, &snapshot, &theme, window, cx),
         ];
-        let models = vec![self.render_models_section(&item, &snapshot, &theme, cx)];
+        let models = vec![self.render_models_section(Some(&item), &snapshot, &theme, cx)];
         let context = vec![
             self.render_description_section(&item, &snapshot, &theme, cx),
             self.render_instructions_section(Some(&item), &snapshot, &theme, cx),
