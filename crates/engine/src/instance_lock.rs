@@ -10,18 +10,44 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;
+use std::os::unix::io::AsRawFd;
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::EngineError;
 
-/// Held lock on the data dir. Dropping it (engine shutdown / process exit)
-/// releases the advisory lock; a crash releases it too (kernel-owned).
+/// Held lock on the data dir. Dropping its last engine owner releases the
+/// advisory lock. The kernel also releases it once all descriptors close.
 #[derive(Debug)]
 pub struct InstanceLock {
-    _file: File,
+    _file: Arc<LockedFile>,
+}
+
+#[derive(Debug)]
+struct LockedFile(File);
+
+impl Drop for LockedFile {
+    fn drop(&mut self) {
+        // Unlock the open file description when its last engine owner drops.
+        // A process between fork and exec may still have inherited the fd.
+        loop {
+            if unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) } == 0
+                || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR)
+            {
+                break;
+            }
+        }
+    }
 }
 
 impl InstanceLock {
+    #[cfg(feature = "ui-driver-hooks")]
+    pub(crate) fn clone_for_driver(&self) -> Self {
+        Self {
+            _file: Arc::clone(&self._file),
+        }
+    }
+
     /// Acquire the exclusive lock, non-blocking. Errors with a descriptive
     /// message (including the holder's pid when readable) if another engine
     /// already owns this data dir.
@@ -35,13 +61,8 @@ impl InstanceLock {
             .open(&path)?;
 
         {
-            use std::os::unix::io::AsRawFd;
-            // Bounded EWOULDBLOCK retries: a fork→exec window in ANY process
-            // that inherited the previous holder's fd (git scans, harness
-            // spawns — fds are duplicated between fork and CLOEXEC-at-exec)
-            // keeps the flock alive for a few milliseconds after release. A
-            // real second engine holds it forever; transient artifacts clear
-            // well within the budget.
+            // A short retry budget allows an engine that is already exiting to
+            // finish releasing its lock.
             let mut retries = 40u32; // × 25ms = 1s budget
             loop {
                 let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
@@ -79,7 +100,9 @@ impl InstanceLock {
             let _ = write!(file, "{}", std::process::id());
             let _ = file.flush();
         }
-        Ok(Self { _file: file })
+        Ok(Self {
+            _file: Arc::new(LockedFile(file)),
+        })
     }
 
     /// Best-effort liveness probe: the pid stamped by the engine currently holding
@@ -90,7 +113,6 @@ impl InstanceLock {
     /// is the safe direction for those callers.
     pub fn holder(data_dir: &Path) -> Option<String> {
         let path = data_dir.join("engine.lock");
-        use std::os::unix::io::AsRawFd;
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -145,7 +167,27 @@ mod tests {
             msg.contains(&std::process::id().to_string()),
             "holder pid missing from error: {msg}"
         );
+        // A duplicated fd models a forked child that has yet to exec.
+        let inherited_fd = lock._file.0.try_clone().expect("duplicate lock fd");
         drop(lock);
+        assert_eq!(
+            InstanceLock::holder(dir.path()),
+            None,
+            "unlocked before exec"
+        );
         InstanceLock::acquire(dir.path()).expect("acquire after release");
+        drop(inherited_fd);
+    }
+
+    #[cfg(feature = "ui-driver-hooks")]
+    #[test]
+    fn driver_lock_stays_held_until_last_owner_drops() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = InstanceLock::acquire(dir.path()).unwrap();
+        let core = owner.clone_for_driver();
+        drop(core);
+        assert!(InstanceLock::holder(dir.path()).is_some());
+        drop(owner);
+        assert_eq!(InstanceLock::holder(dir.path()), None);
     }
 }

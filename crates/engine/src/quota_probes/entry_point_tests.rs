@@ -409,6 +409,7 @@ impl Fixture {
             target_device_id: None,
             account_id: account_id.map(str::to_owned),
             standing_role: None,
+            launch_role: None,
         })
         .unwrap()
     }

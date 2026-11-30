@@ -34,7 +34,7 @@ impl EngineProfile {
     pub fn local(data_dir: &Path) -> Result<Self, EngineError> {
         mast_proto::env::assert_test_home_isolated(data_dir);
         let profile_id = load_or_create_local_profile_id(data_dir)?;
-        let store_root = data_dir.join("profiles").join("local");
+        let store_root = Self::local_store_root(data_dir);
         Ok(Self {
             scope: WorkspaceScope::Local,
             device_root: data_dir.to_path_buf(),
@@ -43,6 +43,11 @@ impl EngineProfile {
             org_id: LOCAL_ORG_ID.to_string(),
             user_id: profile_id,
         })
+    }
+
+    /// Locate local stores without creating the local identity or directory.
+    pub fn local_store_root(data_dir: &Path) -> PathBuf {
+        data_dir.join("profiles").join("local")
     }
 
     /// Resolve an authenticated profile under its account-specific storage root.

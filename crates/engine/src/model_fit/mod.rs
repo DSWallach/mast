@@ -15,9 +15,12 @@
 //! design's Tier 1, 2 and 3. Nothing here is wired into launch or `swap_worker`
 //! yet, and floors are not synced between devices.
 
+mod capture;
 mod classify;
 mod failure;
 mod router;
+mod runs;
+mod stats;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -30,6 +33,9 @@ pub use router::{
     CANARY_MAX_USAGE, CANARY_PROBABILITY, Candidate, Clock, Headroom, ModelRouter, Rejected,
     Rejection, RouteError, RouteRequest, SeededRng, Selection, SystemClock, UniformRng,
 };
+pub use runs::{AttemptEnd, RunLink, RunLinkKind, RunRecord, RunUsage};
+pub(crate) use runs::{capture_task_run, pending_task_usage, settle_task_usage};
+pub use stats::{ModelStats, OutcomeProjection, read_model_stats};
 pub use store::{
     CANARY_PASSES_TO_DEESCALATE, DEMOTE_CONSECUTIVE, DEMOTE_FAIL_RATE, DEMOTE_MIN_TRIALS,
     DEMOTION_BASE_MS, DEMOTION_MAX_MS, EWMA_ALPHA, FitState, FloorState, HALF_LIFE_MS,

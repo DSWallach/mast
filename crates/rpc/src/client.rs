@@ -33,6 +33,24 @@ impl Shared {
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<u64, Pending>> {
         self.pending.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    fn fail_pending(&self) {
+        let drained = std::mem::take(&mut *self.lock());
+        for entry in drained.into_values() {
+            match entry {
+                Pending::Call(tx) => {
+                    let _ = tx.send(Err(RpcError::Closed));
+                }
+                Pending::CheckedStream {
+                    ready: Some(ready), ..
+                } => {
+                    let _ = ready.send(Err(RpcError::Closed));
+                }
+                Pending::Stream(_) | Pending::CheckedStream { ready: None, .. } => {}
+            }
+            // Stream item receivers end by sender drop.
+        }
+    }
 }
 
 /// A multiplexing RPC client over any string-frame duplex ([`crate::memory_client`] or
@@ -126,25 +144,7 @@ impl RpcClient {
                     route_frame(&reader_shared, &reader_out, frame).await;
                 }
             }
-            // Connection closed: fail everything still pending.
-            let drained: Vec<Pending> = {
-                let mut pending = reader_shared.lock();
-                pending.drain().map(|(_, p)| p).collect()
-            };
-            for entry in drained {
-                match entry {
-                    Pending::Call(tx) => {
-                        let _ = tx.send(Err(RpcError::Closed));
-                    }
-                    Pending::CheckedStream {
-                        ready: Some(ready), ..
-                    } => {
-                        let _ = ready.send(Err(RpcError::Closed));
-                    }
-                    Pending::Stream(_) | Pending::CheckedStream { ready: None, .. } => {}
-                }
-                // Stream item receivers end by sender drop.
-            }
+            reader_shared.fail_pending();
         });
         Self {
             out,
@@ -152,6 +152,13 @@ impl RpcClient {
             next_id: AtomicU64::new(1),
             reader,
         }
+    }
+
+    /// Complete client-side shutdown after the owner has joined a stopped
+    /// transport. The reader may have been cancelled before seeing EOF.
+    pub fn finish_transport_shutdown(&self) {
+        debug_assert!(self.out.is_closed());
+        self.shared.fail_pending();
     }
 
     /// Unary request.
