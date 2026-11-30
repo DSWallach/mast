@@ -12,7 +12,7 @@ use mast_engine::build_jobs::{BuildJobs, BuildJobsConfig, HostProfile, NewJob};
 use mast_engine::{EngineCore, EngineProfile, HarnessRegistry, InstanceLock};
 use mast_engine::driver_hooks::DriverRuntime;
 use mast_proto::directives::{
-    DirectiveCopyKind, DirectiveDecision, DirectiveDecisionAction, DirectiveKind, DirectiveScope,
+    DIRECTIVE_CARD_KEY_PREFIX, DirectiveCopyKind, DirectiveDecision, DirectiveDecisionAction, DirectiveKind, DirectiveScope,
     DirectiveSource, ExpireDirectiveParams, ProposeDirectiveParams, RecordDirectiveCopyParams,
     RecordDirectiveSetRevisionParams, ReviewDirectivesParams, limits, text_hash,
 };
@@ -422,9 +422,12 @@ impl DirectiveSeed<'_> {
         .map(|_| ())
     }
 
-    /// One card pass, which must raise exactly one new card. The engine's own loop is not started
-    /// under the driver's soak mode, so the seed runs the pass itself.
-    fn raise_one_card(&self) -> Result<(), String> {
+    /// One card pass, then a read of the outline to confirm `project` has an open card. The
+    /// engine's own card loop also runs under `ui-driver-hooks` and may create the card first, so
+    /// the pass's `created` count proves nothing; the outline does. The caller proposes the next
+    /// project's rows only after this returns, so the cards are created in project order whichever
+    /// of the pass and the loop writes them.
+    fn raise_card(&self, project: &str) -> Result<(), String> {
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(|e| e.to_string())
@@ -434,8 +437,18 @@ impl DirectiveSeed<'_> {
             self.space_id,
             now_ms,
         );
-        if report.created != 1 || report.failed != 0 {
-            return Err(format!("expected one new directive card, the pass did {report:?}"));
+        if report.failed != 0 {
+            return Err(format!("the directive card pass failed a write: {report:?}"));
+        }
+        let inputs = self.core.workspace.work_outline_inputs(self.space_id);
+        let snapshot = mast_doc::materialize_work_outline(self.space_id, &inputs);
+        let key = format!("{DIRECTIVE_CARD_KEY_PREFIX}{project}");
+        let raised = snapshot
+            .user_action_requests
+            .iter()
+            .any(|request| request.is_unresolved() && request.dedupe_key.as_deref() == Some(key.as_str()));
+        if !raised {
+            return Err(format!("expected an open directive card for project {project}, the pass did {report:?}"));
         }
         Ok(())
     }
@@ -568,7 +581,7 @@ async fn seed_directives(
             })),
         )?;
     }
-    seed.raise_one_card()?;
+    seed.raise_card(a)?;
 
     // Project B's card is raised after A's, so it is the younger request.
     std::thread::sleep(std::time::Duration::from_millis(5));
@@ -588,7 +601,7 @@ async fn seed_directives(
             ..Proposal::rule("b-import", Some(b), "worktrees", "Ask before deleting a worktree.")
         },
     )?;
-    seed.raise_one_card()
+    seed.raise_card(b)
 }
 
 /// Create spaces, chats, transcripts and the outline in the engine store under

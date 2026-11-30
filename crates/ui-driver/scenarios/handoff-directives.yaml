@@ -13,8 +13,6 @@
 # An ambiguous locator is an error, so every selector is unique per surface and per card: the card's buttons
 # and rows carry the project id (#directive-card-accept-all-<project>, #directive-card-row-<project>-<label>...),
 # the diff view's rows are #directive-diff-row-<label>... and the item page's are #directives-row-<label>...
-# Steps 5, 9 and 10 need the engine's card loop to close the cards: the driver runs in soak mode, where
-# lib.rs does not start that loop, so they fail until it runs there.
 name: handoff-directives
 world: { preset: handoff-directives, seed: 1 }
 screenshot: every-step
@@ -47,11 +45,13 @@ steps:
   # 3: reject an agent proposal from the diff.
   - click: "#directive-diff-row-D-12-reject"
     caption: Reject D-12, an agent proposal.
+  # A rejected row is neither added nor dropped against the approved base, so the diff stops listing it.
   - expect:
-      visible: "#directive-diff-row-D-12-state-rejected"
+      not_visible: "#directive-diff-row-D-12"
+      visible: "#directive-diff-row-D-13"
       timeout_ms: 10000
     criterion: handoff-directives.3
-    caption: D-12 reads rejected.
+    caption: D-12 leaves the diff once rejected; D-13, the other agent proposal, stays.
   # 4: accept what cites David; the agent proposal stays.
   - click: "#directive-diff-close"
     caption: Close the diff view.
@@ -94,6 +94,9 @@ steps:
   - expect:
       visible: "#directives-chips"
     caption: The section's summary chips are shown.
+  # The section draws only its first rows until expanded, and D-10 is not among them.
+  - click: "#directives-show-all"
+    caption: Show every row of the section.
   - expect:
       visible: "#directives-row-D-10"
     criterion: handoff-directives.6
@@ -128,6 +131,8 @@ steps:
       not_visible: "#hand-off-dialog"
       timeout_ms: 15000
     caption: The dialog closes.
+  # UNVERIFIED: needs a run on Fedora: the hand-off opens the successor chat, so this assumes the outline's
+  # Space root entry is still on screen from there. Step 10 relies on the same.
   - right_click: "#outline-space-root-entry"
     caption: Open the Space root's menu.
   - click: "#outline-menu-required-actions"
@@ -140,9 +145,10 @@ steps:
       timeout_ms: 15000
     criterion: handoff-directives.9
     caption: Project B's card is gone.
-  # 10: nothing comes back once Needs You is reopened. This step does not restart the app: `restart` works only
-  # for the scheduled-pins fixture, whose engine admits a fixed list of RPCs (isolated_driver.rs `fixture_method`)
-  # and not the directive ones, so restart persistence is not covered by this flow.
+  # 10: nothing comes back once Needs You is reopened in the same run. This flow does not restart the app and
+  # covers neither persistence nor a re-raise across a restart: `restart` works only for the scheduled-pins
+  # fixture, whose engine admits a fixed list of RPCs (isolated_driver.rs `fixture_method`) and not the
+  # directive ones.
   - click: "#required-actions-close"
     caption: Close Needs You.
   - right_click: "#outline-space-root-entry"
@@ -158,4 +164,4 @@ steps:
   - expect:
       not_visible: "#directive-card-18e028c64e0d1712f617b405fde1acea"
     criterion: handoff-directives.10
-    caption: Project B has no card; nothing was raised again.
+    caption: Project B has no card either; nothing was raised again in this run.

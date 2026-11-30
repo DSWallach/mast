@@ -9,8 +9,8 @@ review (`world: { preset: handoff-directives, seed: 1 }`). It seeds through the 
 with user, agent and system actors, because a user's proposal is approved at creation: rows
 that read provisional (agent rows citing a user message in the chat's transcript), proposed
 (agent and import rows), superseded, expired and edited, each project's approved base, and
-one Needs You card per project. The driver runs in soak mode, so the engine's card loop does
-not run there; the seed runs the card pass itself.
+one Needs You card per project. The engine's card loop runs under `ui-driver-hooks`; the seed also
+runs a card pass for each project and confirms the card in the outline.
 
 `scale` requires a private JSON shape. Create a SQLite backup first; the
 extractor opens only the backup and emits aggregate counts. It also reads local
