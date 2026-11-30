@@ -1741,3 +1741,44 @@ async fn an_attempt_id_reused_for_another_chat_is_a_mismatch_not_a_replay() {
     assert!(fixture.starts("").is_empty());
     fixture.core.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_held_optional_admission_leaves_no_hold_no_reservation_and_no_wake() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    fixture.reading(Provider::ClaudeCode, 0.96);
+    let gate = fixture.gate();
+    let refused = gate.admit_optional(HarnessId::ClaudeCode, None, None).await;
+    assert!(refused.is_err(), "a title over the cap is deferred");
+    assert!(
+        !held_attempts(&fixture),
+        "a deferral never writes a hold row"
+    );
+    let store = fixture.core.doc_host.quota_store();
+    assert!(store.quota_held_sources().unwrap().is_empty());
+    assert!(store.quota_held_chats(None).unwrap().is_empty());
+    assert_eq!(fixture.broker.reservations_issued(), 0);
+
+    // Headroom arrives: with nothing held there is nothing to wake.
+    fixture.reading(Provider::ClaudeCode, 0.10);
+    fixture.poll();
+    assert!(store.quota_held_sources().unwrap().is_empty());
+    assert!(!held_attempts(&fixture));
+    assert_eq!(fixture.broker.reservations_issued(), 0);
+    fixture.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_keychain_denial_on_the_default_login_holds_with_its_own_reason() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    fixture.reading(Provider::ClaudeCode, 0.10);
+    *lock(&fixture._quota.0.test_default_error) = Some(ProbeError::KeychainUnreadable);
+    let prompt = "quota fixture default keychain";
+    let held = fixture.submit("default-keychain", prompt, None).await;
+    let receipt = fixture
+        .wait_for_verdict(&held.command_id, "keychain_unreadable")
+        .await;
+    assert_eq!(receipt["login"], "Default login");
+    assert!(fixture.starts(prompt).is_empty());
+    assert_eq!(fixture.broker.reservations_issued(), 0);
+    fixture.core.shutdown().await;
+}

@@ -313,6 +313,9 @@ struct Inner {
     /// Scripted login checks for managed accounts, by account id.
     #[cfg(test)]
     test_managed: Mutex<std::collections::BTreeMap<String, Result<ProbeAccount, ProbeError>>>,
+    /// A scripted failure of the Default login check.
+    #[cfg(test)]
+    test_default_error: Mutex<Option<ProbeError>>,
 }
 
 /// An engine builds one RPC surface per transport (in-app, relay, peers), so
@@ -466,10 +469,14 @@ impl QuotaService {
         &self,
         accounts: &AgentAccounts,
         provider: Provider,
-    ) -> Option<ProbeAccount> {
+    ) -> Result<ProbeAccount, ProbeError> {
+        #[cfg(test)]
+        if let Some(error) = lock(&self.0.test_default_error).clone() {
+            return Err(error);
+        }
         #[cfg(test)]
         if let Some(accounts) = *lock(&self.0.test_accounts) {
-            return Some(accounts[provider as usize]);
+            return Ok(accounts[provider as usize]);
         }
         accounts.quota_default_account(harness(provider)).await
     }
@@ -561,7 +568,7 @@ impl QuotaService {
         }
         let mut matched = Vec::new();
         for &provider in eligible {
-            if let Some(account) = self.default_account(accounts, provider).await
+            if let Ok(account) = self.default_account(accounts, provider).await
                 && broker.matches_account(provider, account)
             {
                 matched.push(provider);
@@ -634,11 +641,7 @@ impl TurnGate {
             }
         }
         let verified = match account_id {
-            None => self
-                .service
-                .default_account(&self.accounts, provider)
-                .await
-                .ok_or(ProbeError::Unavailable("the account could not be verified".into())),
+            None => self.service.default_account(&self.accounts, provider).await,
             Some(id) => self.managed_account(harness_id, id).await,
         };
         let account = match verified {

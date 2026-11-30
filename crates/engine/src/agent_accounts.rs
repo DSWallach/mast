@@ -1824,7 +1824,11 @@ impl AgentAccounts {
 
     /// Provider pool and credential generation a new Default run would
     /// use. Overrides need a separately verified provider route.
-    pub(crate) async fn quota_default_account(&self, harness: HarnessId) -> Option<ProbeAccount> {
+    pub(crate) async fn quota_default_account(
+        &self,
+        harness: HarnessId,
+    ) -> Result<ProbeAccount, ProbeError> {
+        let unverified = || ProbeError::Unavailable("the account could not be verified".into());
         let overridden = |names: &[&str]| {
             names.iter().any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
         };
@@ -1836,29 +1840,49 @@ impl AgentAccounts {
                     "CLAUDE_CODE_USE_FOUNDRY",
                 ]) =>
             {
-                let (credentials, _) = self.read_claude_credentials().await;
-                let credentials = credentials?;
-                let access = credentials.pointer("/claudeAiOauth/accessToken")?.as_str()?;
-                if access.is_empty() {
-                    return None;
-                }
-                let identity = read_json(&self.inner.config.claude_config_file)?;
-                claude_quota_account(
-                    identity.pointer("/oauthAccount/organizationUuid")?.as_str()?,
-                    identity.pointer("/oauthAccount/accountUuid")?.as_str()?,
-                    quota_login_generation(access),
-                )
+                let (credentials, warning) = self.read_claude_credentials().await;
+                let Some(credentials) = credentials else {
+                    // A login exists but its secret could not be read (the
+                    // Keychain denied us): held with its own reason.
+                    return Err(if warning.is_some() {
+                        ProbeError::KeychainUnreadable
+                    } else {
+                        unverified()
+                    });
+                };
+                (|| {
+                    let access = credentials
+                        .pointer("/claudeAiOauth/accessToken")?
+                        .as_str()?;
+                    if access.is_empty() {
+                        return None;
+                    }
+                    let identity = read_json(&self.inner.config.claude_config_file)?;
+                    claude_quota_account(
+                        identity
+                            .pointer("/oauthAccount/organizationUuid")?
+                            .as_str()?,
+                        identity.pointer("/oauthAccount/accountUuid")?.as_str()?,
+                        quota_login_generation(access),
+                    )
+                })()
+                .ok_or_else(unverified)
             }
             HarnessId::Codex
                 if !overridden(&["OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL", "CODEX_BASE_URL"]) =>
             {
-                let auth = read_json(&self.inner.config.codex_auth_file())?;
-                if auth.get("OPENAI_API_KEY").and_then(|key| key.as_str()).is_some_and(|key| !key.is_empty()) {
-                    return None;
+                let auth =
+                    read_json(&self.inner.config.codex_auth_file()).ok_or_else(unverified)?;
+                if auth
+                    .get("OPENAI_API_KEY")
+                    .and_then(|key| key.as_str())
+                    .is_some_and(|key| !key.is_empty())
+                {
+                    return Err(unverified());
                 }
-                codex_probe_account(&auth)
+                codex_probe_account(&auth).ok_or_else(unverified)
             }
-            _ => None,
+            _ => Err(unverified()),
         }
     }
 
