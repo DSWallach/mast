@@ -2206,6 +2206,10 @@ async fn a_coordinator_hands_off_a_stalled_child_through_source_chat() {
     assert_eq!(workspace.chat(&successor).unwrap().unwrap().parent_chat_id.as_deref(), Some(CHAT));
     assert!(workspace.chat("stalled-worker").unwrap().unwrap().archived);
     assert!(!workspace.chat(CHAT).unwrap().unwrap().archived);
+    // No dialog recorded a pin intent, so the shell must move a local pin.
+    assert!(workspace.sidebar_preferences_snapshot().local_handoffs.iter().any(|handoff| {
+        handoff.source == "stalled-worker" && handoff.successor == successor && handoff.automatic
+    }));
     // A retry after the archive returns the same successor.
     let retry = hand_off("stalled-one", "stalled-worker").await.unwrap();
     assert_eq!(retry["chatId"], successor);

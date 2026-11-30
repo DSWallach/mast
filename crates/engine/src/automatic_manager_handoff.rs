@@ -370,10 +370,13 @@ fn start_inner(
                 // A coordinator's status is the one the chat itself wrote.
                 let coordinator_status = || crate::coordinator_handoff::status_of(
                     &artifacts, &workspace, space, &role.scope_item_id, &session.chat_id);
-                let context = host
+                // Judged at the session's peak: a harness that compacted
+                // mid-turn must not hide the crossing from this check.
+                let (context, current) = host
                     .open(&session.chat_id)
                     .ok()
-                    .and_then(|handle| handle.doc().context_usage());
+                    .map(|handle| (handle.doc().context_usage_at_peak(), handle.doc().context_usage().and_then(|u| u.tokens)))
+                    .unwrap_or_default();
                 // Read at each completed turn, so a limit edited since the last
                 // one moves the threshold. Thresholds are fractions of the
                 // chosen limit, not of the model's native window.
@@ -386,7 +389,18 @@ fn start_inner(
                     if coordinator { StandingRoleKind::Lead } else { role.role },
                     cached_limit(&workspace, &mut space_limits, space),
                 );
-                let verdict = crate::coordinator_handoff::judge(measured, absolute);
+                let mut verdict = crate::coordinator_handoff::judge(measured, absolute);
+                // A compaction after the status request leaves nothing to wait
+                // for: hand off now. On the first crossing the compaction made
+                // room, so the status is asked for first. The peak never decays
+                // within a session on purpose: a chat that compacted itself
+                // past the warning still hands off, however much room the
+                // compaction made.
+                if crate::coordinator_handoff::compacted_past_warn(measured, current)
+                    && (!writes_status || checkpoints.contains_key(&session.chat_id))
+                {
+                    verdict.critical = true;
+                }
                 // Only a chat with a hand-off or a status request due is held to
                 // the quiet point: let the current holder consume queued input
                 // before its role rotates. An unreadable queue defers it too.
@@ -417,10 +431,11 @@ fn start_inner(
                     previous.insert(session.chat_id.clone(), Some(turn.into()));
                     continue;
                 }
-                // The request was for a context near its limit. Once usage has
-                // fallen below the threshold (a reset or compaction), a newer
+                // The request was for a context near its limit. Usage is judged
+                // at the session's peak, so only a fresh harness session (which
+                // clears the peak) falls below the threshold; then a newer
                 // status must not hand the Manager off, and the next climb
-                // asks again.
+                // asks again. A compaction past the threshold is critical.
                 if !verdict.warn && checkpoints.contains_key(&session.chat_id) {
                     forget_checkpoint(&tokens, &mut checkpoints, &session.chat_id);
                 }
@@ -614,7 +629,7 @@ fn roleless_coordinator(
     if chat.archived || chat.device_id != workspace.device_id() {
         return None;
     }
-    let measured = host.open(chat_id).ok()?.doc().context_usage()?;
+    let measured = host.open(chat_id).ok()?.doc().context_usage_at_peak()?;
     let limit = workspace.chat_config(chat_id).and_then(|config| mast_proto::context_limit_tokens(&config.model_options));
     let verdict = crate::coordinator_handoff::judge(Some(measured.within_limit(limit)), cached_limit(workspace, limits, space));
     if !verdict.warn || !crate::coordinator_handoff::has_live_workers(workspace, chat_id) {

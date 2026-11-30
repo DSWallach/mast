@@ -1583,6 +1583,8 @@ mod tests {
         assert_eq!(build(Some("500k")), (Some(Some("500000".into())), Some(None), true));
         assert_eq!(build(Some("750k")), (Some(Some("750000".into())), Some(None), true));
         assert_eq!(build(Some("300000")), (Some(Some("300000".into())), Some(None), true));
+        // A hand-off's integer 250000 arrives as this string: the same 250K session.
+        assert_eq!(build(Some("250000")), build(Some("250k")));
         // 1M is the full window: the suffix, and an inherited compact window removed.
         assert_eq!(build(Some("1m")), (Some(None), Some(None), true));
         // The retired 200K choice still holds: 1M off and compacting at 200K.
