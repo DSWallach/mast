@@ -1008,7 +1008,7 @@ impl WorkItemDetails {
                         })
                         .when(!suggestion, |button| {
                             button.opacity(0.5).tooltip(|_, cx| {
-                                cx.new(|_| super::TextTooltip("No suggestion to propose".into()))
+                                cx.new(|_| crate::work_outline::chips::TextTooltip("No suggestion to propose".into()))
                                     .into()
                             })
                         });

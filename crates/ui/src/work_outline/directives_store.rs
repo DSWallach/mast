@@ -35,7 +35,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
-use gpui::{App, Context, Entity, EventEmitter, Global, Subscription, Task, Window, WindowId};
+use gpui::{App, AppContext, Context, Entity, EventEmitter, Global, Subscription, Task, Window, WindowId};
 use mast_proto::directives::{
     ApprovedBase, CompareDirectiveSetsParams, ConflictPair, DirectiveDecision, DirectiveDiff,
     DirectiveSetReply, DirectiveSetRevision, DirectiveView, DismissDirectiveCopyParams,

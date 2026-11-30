@@ -703,7 +703,7 @@ impl WorkItemDetails {
                     .map(|(ix, binding)| {
                         let tip: SharedString = binding.checkout_path().to_owned().into();
                         crate::components::outline_execution_repository(ix, exec::path_name(&binding.repo_path), exec::binding_summary(binding), theme)
-                            .tooltip(move |_, cx| cx.new(|_| TextTooltip(tip.clone())).into())
+                            .tooltip(move |_, cx| cx.new(|_| crate::work_outline::chips::TextTooltip(tip.clone())).into())
                     }),
             )
             .child(
@@ -998,7 +998,7 @@ impl WorkItemDetails {
                     let tip = exec::exception_tooltip(exception_count);
                     el.child(crate::components::outline_detail_row(theme).child(
                         crate::components::outline_execution_exception_marker(exception_count, theme)
-                            .tooltip(move |_, cx| cx.new(|_| TextTooltip(tip.clone())).into()),
+                            .tooltip(move |_, cx| cx.new(|_| crate::work_outline::chips::TextTooltip(tip.clone())).into()),
                     ))
                 })
                 .into_any_element(),
