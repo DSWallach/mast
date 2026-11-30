@@ -181,16 +181,37 @@ pub fn note_overflow(workspace: &WorkspaceHost, space_id: &str, scope_item_id: &
     let Some(project) = project else { return };
     let Some(block) = render_directive_block(&views, Some(&project), &BlockOptions::default()) else { return };
     if block.overflow.any() {
-        overflow_notice(workspace, &project, &block.overflow);
+        overflow_notice(workspace, &project, &block.overflow, None);
     }
 }
 
-fn overflow_notice(workspace: &WorkspaceHost, project: &str, overflow: &BlockOverflow) {
+fn overflow_notice(
+    workspace: &WorkspaceHost,
+    project: &str,
+    overflow: &BlockOverflow,
+    entries_over_limit: Option<usize>,
+) {
+    let mut parts = Vec::new();
+    if let Some(entries) = entries_over_limit {
+        parts.push(format!(
+            "The set has {entries} entries, over the {} a revision can record, so none was recorded",
+            mast_proto::directives::limits::MAX_REVISION_ENTRIES
+        ));
+    }
+    if overflow.preferences_collapsed > 0 {
+        parts.push(format!("{} preferences were collapsed into a count", overflow.preferences_collapsed));
+    }
+    if overflow.proposed_hidden > 0 {
+        parts.push(format!("{} proposals were not shown", overflow.proposed_hidden));
+    }
+    if overflow.rules_over_budget {
+        parts.push("the rules and decisions alone pass the limits".to_owned());
+    }
     let detail = format!(
-        "A hand-off or a live update shows at most 40 entries and 6,000 characters. {} preferences were collapsed into a count, {} proposals were not shown{}. Retire or merge directives so the whole list fits.",
-        overflow.preferences_collapsed,
-        overflow.proposed_hidden,
-        if overflow.rules_over_budget { ", and the rules and decisions alone pass the limits" } else { "" },
+        "A hand-off or a live update shows at most {} entries and {} characters. {}. Retire or merge directives so the whole list fits.",
+        mast_proto::directives_render::BLOCK_MAX_ENTRIES,
+        mast_proto::directives_render::BLOCK_MAX_CHARS,
+        parts.join("; "),
     );
     if let Err(error) = raise_directive_notice(workspace, project, &detail) {
         tracing::warn!(project, message = %error.message, "directive overflow notice not raised");
@@ -254,7 +275,10 @@ pub fn handoff_directives(
     if let Some(project) = project
         && (block.overflow.any() || over_limit)
     {
-        overflow_notice(workspace, project, &block.overflow);
+        let entries = over_limit.then(|| {
+            views.iter().filter(|v| in_project_set(v, Some(project)) && v.entry_state().is_some()).count()
+        });
+        overflow_notice(workspace, project, &block.overflow, entries);
     }
     let mut text = format!("{}\n{}", header(revision_id.as_deref()), block.text);
     if let Some(notice) = &notice {

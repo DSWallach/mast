@@ -143,10 +143,6 @@ pub(crate) fn chat_instruction_context(
     })
 }
 
-/// Why the Chat's host cannot take Work Outline instructions (with an
-/// upgrade hint), or `None` when its device row advertises
-/// `work-outline-instruction-envelope-v1` and the per-harness token for the
-/// Chat's harness. Apply is disabled while this is `Some`.
 /// Whether the device hosting `chat_id` reads envelope version 2, so an Apply
 /// keeps the chat's directive block instead of dropping it.
 fn chat_host_reads_directives(state: &AppState, chat_id: &str) -> bool {
@@ -164,6 +160,10 @@ fn chat_host_reads_directives(state: &AppState, chat_id: &str) -> bool {
             .is_some_and(|device| device.supports(mast_proto::capabilities::DIRECTIVE_LEDGER_V1))
 }
 
+/// Why the Chat's host cannot take Work Outline instructions (with an
+/// upgrade hint), or `None` when its device row advertises
+/// `work-outline-instruction-envelope-v1` and the per-harness token for the
+/// Chat's harness. Apply is disabled while this is `Some`.
 pub(crate) fn instruction_host_blocker(state: &AppState, chat_id: &str) -> Option<String> {
     use crate::state::InstructionHostSupport;
     let support = state.chat_host_instruction_support(chat_id);

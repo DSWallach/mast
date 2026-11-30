@@ -8590,7 +8590,9 @@ async fn a_hand_off_orchestrator_successor_gets_the_directive_list_once_across_a
     settle(&rig, &successor).await;
     assert_eq!(rig.mock.turns().iter().filter(|turn| turn.prompt.contains("Continue the release")).count(), 1);
     assert_eq!(rig.core.workspace.directive_set_revisions(SPACE).len(), 1, "the replay records no new generation");
-    assert!(!prompt.contains("Item page uses option A."), "the seed stays as first delivered");
+    let reread = rig.mock.turns().iter().find(|turn| turn.prompt.contains("Continue the release")).unwrap().prompt.clone();
+    assert_eq!(reread, prompt, "the seed stays as first delivered");
+    assert!(!reread.contains("Item page uses option A."));
     rig.core.shutdown().await;
 }
 
@@ -8654,6 +8656,21 @@ async fn a_set_over_the_revision_limit_records_nothing_and_keeps_the_hand_off_go
     for n in 0..61 {
         assert!(handed.text.contains(&format!("Rule number {n} stands.")), "rule {n} is never dropped");
     }
+    // David is told: one fyi notice on the project, with the real numbers.
+    let inputs = rig.core.workspace.work_outline_inputs(SPACE);
+    let requests = mast_doc::materialize_work_outline(SPACE, &inputs).user_action_requests;
+    let key = format!("directives-overflow:{}", rig.item);
+    let notice = requests.iter().find(|request| request.dedupe_key.as_deref() == Some(key.as_str())).expect("the overflow notice");
+    assert_eq!(notice.work_item_id, rig.item);
+    assert_eq!(notice.kind, Some(mast_proto::work_outline_user_actions::UserActionKind::Notice));
+    assert_eq!(notice.priority, Some(mast_proto::work_outline_user_actions::UserActionPriority::Fyi));
+    let detail = notice.info.clone().unwrap_or_default();
+    assert!(detail.contains("61 entries") && detail.contains("rules and decisions alone"), "{detail}");
+    assert!(!detail.contains("0 preferences") && !detail.contains("0 proposals"), "{detail}");
+    // A second hand-off raises no second request.
+    mast_engine::directives::render::handoff_directives(&rig.core.workspace, SPACE, &rig.item, None, now).unwrap();
+    let again = mast_doc::materialize_work_outline(SPACE, &rig.core.workspace.work_outline_inputs(SPACE)).user_action_requests;
+    assert_eq!(again.iter().filter(|request| request.dedupe_key.as_deref() == Some(key.as_str())).count(), 1);
     rig.core.shutdown().await;
 }
 
