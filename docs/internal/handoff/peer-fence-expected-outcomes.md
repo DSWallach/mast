@@ -417,17 +417,13 @@ gated hooks, not sleeps.
    on it is refused; re-pairing the same two devices creates a new pairing scope,
    and a key used under the old scope is unseen under the new one (fresh keys, no
    tombstone or ledger entry carries over).
-   Tests: `a_keyed_call_on_an_old_connection_after_revoking_is_refused`,
-   `a_restarted_peer_settles_running_keys_before_it_accepts_a_connection`,
-   `a_second_engine_on_the_same_data_folder_is_refused`,
-   `an_old_peer_behind_a_stale_capability_answers_method_not_found_and_the_record_clears_as_refused`,
-   `a_revoked_pairing_is_never_pruned_and_never_admits_a_call_again` and
-   `re_pairing_after_a_revocation_creates_a_new_scope_with_fresh_keys`.
    Tests: `an_old_connection_cannot_write_after_a_revocation_and_running_keys_drain_first`,
    `a_keyed_call_racing_a_revocation_is_admitted_and_drained_or_refused`,
    `startup_settles_running_keys_before_the_listener_accepts_a_connection`,
-   `a_second_peer_engine_on_the_same_data_folder_is_refused` and
-   `a_stale_capability_on_an_old_peer_applies_nothing_and_clears_the_record_as_refused`.
+   `a_second_peer_engine_on_the_same_data_folder_is_refused`,
+   `a_stale_capability_on_an_old_peer_applies_nothing_and_clears_the_record_as_refused`,
+   `a_revoked_pairing_is_never_pruned_and_never_admits_a_call_again` and
+   `re_pairing_after_a_revocation_creates_a_new_scope_with_fresh_keys`.
 5. **Replay.** A replay of the hand-off while a `peer_call` is pending changes
    nothing: same successor, no second turn, no second effect on B (the engine never
    retries a keyed call, and B returns the stored reply for a key it applied).
