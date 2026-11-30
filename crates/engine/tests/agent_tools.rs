@@ -60,6 +60,17 @@ struct GatedHarness {
     answers: Arc<Mutex<Vec<Vec<mast_proto::UserInputAnswer>>>>,
     /// A steerable, parking harness fed by hand, for warm-session schedules.
     warm: Option<Arc<Warm>>,
+    /// The run whose prompt matches waits on this gate instead of `release`.
+    run_gate: Arc<Mutex<Option<RunGate>>>,
+}
+
+/// One run's own gate: it waits for `arm` before it waits for `release`, and
+/// `release.notify_one()` stores a permit, so a release sent before the run
+/// waits still ends that run and no other.
+struct RunGate {
+    prompt: String,
+    arm: Arc<Notify>,
+    release: Arc<Notify>,
 }
 
 /// The hand-fed side of a warm [`GatedHarness`]: the current run's event feed
@@ -78,6 +89,10 @@ struct Warm {
 
 impl GatedHarness {
     fn stream(&self, request: &RunRequest) -> BoxStream<'static, Result<AgentEvent, HarnessError>> {
+        let gate = {
+            let mut gate = self.run_gate.lock().unwrap();
+            if gate.as_ref().is_some_and(|gate| gate.prompt == request.prompt) { gate.take() } else { None }
+        };
         let release = self.release.clone();
         let cwd = request.cwd.clone();
         let started = futures::stream::iter(vec![Ok(AgentEvent::SessionStarted {
@@ -91,7 +106,13 @@ impl GatedHarness {
             space_id: None,
         })]);
         let done = futures::stream::once(async move {
-            release.notified().await;
+            match gate {
+                Some(gate) => {
+                    gate.arm.notified().await;
+                    gate.release.notified().await;
+                }
+                None => release.notified().await,
+            }
             Ok(AgentEvent::Done {
                 status: DoneStatus::Completed,
                 result: None,
@@ -5528,9 +5549,13 @@ async fn final_handback_rpc_recovers_held_report_and_archives_once() {
 
     // New work can arrive over the relay without a pending command in the
     // local doc. It restores a chat whose visible state was set by handback.
+    const RELAYED: &str = "A new request arrived from another device";
+    let (arm, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    *harness.run_gate.lock().unwrap() =
+        Some(RunGate { prompt: RELAYED.into(), arm: arm.clone(), release: release.clone() });
     let relay_result = core.doc_host.ingest_relayed_command(ARCHIVE_CHILD, mast_doc::SessionCommandEntry {
         id: "new-work-after-archive".into(),
-        payload: run_command("A new request arrived from another device", &space_path),
+        payload: run_command(RELAYED, &space_path),
         issued_by: "other-device".into(),
         issued_at: chrono::Utc::now().timestamp_millis(),
         based_on: None,
@@ -5541,8 +5566,11 @@ async fn final_handback_rpc_recovers_held_report_and_archives_once() {
     assert_eq!(relay_result, "executed");
     assert!(!core.workspace.chat(ARCHIVE_CHILD).unwrap().unwrap().archived);
     wait_for(|| harness.requests.lock().unwrap().iter().any(|request|
-        request.prompt == "A new request arrived from another device"), "relayed worker turn").await;
-    harness.release.notify_waiters();
+        request.prompt == RELAYED), "relayed worker turn").await;
+    // The request is recorded before the run waits for its release. Releasing
+    // it before it arms must still end this turn, and only this one.
+    release.notify_one();
+    arm.notify_one();
     wait_for(|| !core.sessions.turn_in_flight(ARCHIVE_CHILD), "relayed worker turn end").await;
     tokio::time::sleep(Duration::from_millis(2200)).await;
     assert!(!core.workspace.chat(ARCHIVE_CHILD).unwrap().unwrap().archived);
