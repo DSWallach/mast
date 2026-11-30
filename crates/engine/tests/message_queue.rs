@@ -405,8 +405,15 @@ async fn restart_restores_the_queue_frozen_until_an_explicit_send() {
 
     let (after_harness, after_prompts) = HeldHarness::new(SteeringMode::TurnBoundary);
     let after = assemble_at(&data_dir, after_harness.clone());
-    // The awaited drain must reach the paused decision even if startup
-    // already drained once. The observer records it synchronously.
+    // Startup revives the interrupted opening turn. Wait for that dispatch so
+    // the explicit send below never races it (a send that lost the race put
+    // the row back and failed this test one run in eight).
+    wait_for(
+        || after_prompts.lock().unwrap().iter().any(|p| p == "opening"),
+        "the interrupted opening turn to be revived",
+    )
+    .await;
+    // Observe a drain reaching the paused decision, even if startup already ran.
     let handle = after.doc_host.open(CHAT).unwrap();
     let paused_drain = handle.test_paused_drain_observer();
     after.doc_host.drain_queue(&handle).await;
@@ -417,20 +424,12 @@ async fn restart_restores_the_queue_frozen_until_an_explicit_send() {
     );
     assert_eq!(queue_texts(&after), vec!["after restart"]);
 
-    // The restart may also be reviving the interrupted opening turn, so an
-    // explicit send can lose that race and put the row back; the user simply
-    // sends again.
-    let mut attempts = Vec::new();
-    for _ in 0..50 {
-        if after_prompts.lock().unwrap().iter().any(|p| p == "after restart") {
-            break;
-        }
-        attempts.push(format!("{:?}", after.doc_host.send_queued_now(CHAT, &queued_id).await));
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
     assert!(
-        after_prompts.lock().unwrap().iter().any(|p| p == "after restart"),
-        "the explicit send never thawed the recovered queue; sends: {attempts:?}"
+        after
+            .doc_host
+            .send_queued_now(CHAT, &queued_id)
+            .await
+            .expect("explicit send succeeds")
     );
     after_harness.wait_for_prompt("after restart").await;
 
@@ -2048,10 +2047,10 @@ async fn system_rows_do_not_get_a_delivery_claim() {
     let _ = harness.finish.send(());
 }
 
-/// A claim whose row cannot be read back would sit in the document forever;
-/// the next drain clears it and leaves the readable claims to recovery.
+/// A claim this build cannot read back neither blocks recovery of a readable
+/// one beside it nor is deleted: another build or device may still read it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_claim_that_cannot_be_read_is_cleared_by_the_next_drain() {
+async fn a_claim_that_cannot_be_read_does_not_block_recovery_and_is_left_in_place() {
     use loro::ToJson;
     let (core, harness, _prompts) = setup(SteeringMode::TurnBoundary).await;
     let handle = core.doc_host.open(CHAT).unwrap();
@@ -2062,12 +2061,18 @@ async fn a_claim_that_cannot_be_read_is_cleared_by_the_next_drain() {
         broken.insert("id", "broken").unwrap();
         broken.insert("text", "   ").unwrap();
         handle.doc().doc().commit();
-        assert!(handle.doc().delivery_claims().unwrap().is_empty(), "the unreadable claim is not listed");
+        handle.doc().push_queued(&mast_doc::QueuedMessage::new("readable", "send me", "dev")).unwrap();
+        handle.doc().take_queued_for_delivery_claimed("readable", &core.device_id, 1).unwrap();
+        assert_eq!(handle.doc().delivery_claims().unwrap().len(), 1, "only the readable claim is listed");
     }
     core.doc_host.drain_queue(&handle).await;
+    let rows = handle.doc().read_queue().unwrap();
+    assert_eq!(rows.len(), 1, "the readable claim is restored: {rows:?}");
+    assert_eq!(rows[0].id, "readable");
+    assert_eq!(recovery_notices(&core), 1);
+    assert_eq!(handle.doc().unreadable_delivery_claim_ids(), vec!["broken"]);
     let left = handle.doc().doc().get_map("queueDeliveryClaims").get_deep_value().to_json_value();
-    assert!(left.as_object().is_none_or(|rows| rows.is_empty()), "cleared: {left}");
-    assert_eq!(recovery_notices(&core), 0);
+    assert!(left.get("broken").is_some(), "the unreadable claim is still there: {left}");
     core.shutdown().await;
     let _ = harness.finish.send(());
 }

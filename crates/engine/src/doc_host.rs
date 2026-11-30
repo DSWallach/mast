@@ -5096,16 +5096,10 @@ impl DocHost {
     /// to the head of the queue behind a review gate with a visible notice:
     /// whether the agent saw it cannot be known, so the user decides.
     fn recover_interrupted_deliveries(&self, handle: &ChatDocHandle) {
-        // A claim that cannot be read back can never be restored or settled.
-        match handle.doc.discard_unreadable_delivery_claims() {
-            Ok(ids) => {
-                for id in ids {
-                    tracing::warn!(chat = %handle.chat_id, message = %id, "discarded a queue delivery claim that could not be read");
-                }
-            }
-            Err(error) => {
-                tracing::warn!(chat = %handle.chat_id, %error, "discarding unreadable queue delivery claims failed");
-            }
+        // A claim this build cannot read back is reported and left alone: it
+        // may belong to another device or build, and its payload is not logged.
+        for id in handle.doc.unreadable_delivery_claim_ids() {
+            tracing::warn!(chat = %handle.chat_id, message = %id, "skipping a queue delivery claim that could not be read");
         }
         let claims = match handle.doc.delivery_claims() {
             Ok(claims) if !claims.is_empty() => claims,

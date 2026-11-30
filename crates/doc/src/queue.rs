@@ -644,14 +644,13 @@ impl SessionDoc {
         Ok(out)
     }
 
-    /// Remove claims whose row cannot be read back (no id, or no text), which
-    /// [`Self::delivery_claims`] skips and nothing else would ever clear.
-    /// Returns the ids removed, for the caller to log.
-    pub fn discard_unreadable_delivery_claims(&self) -> Result<Vec<String>, DocError> {
-        let _queue = self.queue_mutation.lock().unwrap_or_else(|e| e.into_inner());
-        let claims = self.doc().get_map(DELIVERY_CLAIMS_KEY);
-        let raw = claims.get_deep_value().to_json_value();
-        let unreadable: Vec<String> = raw
+    /// Keys of claims whose row cannot be read back (no id, or no text), which
+    /// [`Self::delivery_claims`] skips. Read-only: the rows stay in the
+    /// document, so a payload this build cannot read survives for a build that
+    /// can. The keys are the queue row ids; payloads are never returned.
+    pub fn unreadable_delivery_claim_ids(&self) -> Vec<String> {
+        let raw = self.doc().get_map(DELIVERY_CLAIMS_KEY).get_deep_value().to_json_value();
+        let mut ids: Vec<String> = raw
             .as_object()
             .map(|rows| {
                 rows.iter()
@@ -660,14 +659,8 @@ impl SessionDoc {
                     .collect()
             })
             .unwrap_or_default();
-        if unreadable.is_empty() {
-            return Ok(unreadable);
-        }
-        for id in &unreadable {
-            claims.delete(id)?;
-        }
-        self.doc().commit();
-        Ok(unreadable)
+        ids.sort();
+        ids
     }
 
     /// Settle a claim: the dispatch finished, or the row is back in the queue.
@@ -702,20 +695,40 @@ impl SessionDoc {
         let queue = self.doc().get_movable_list("queue");
         let mut inserted = false;
         if index_of(&queue, id).is_none() {
+            // Everything that can fail on a read, and the serialized pin, come
+            // before the first change, so a failure leaves the document as it
+            // was and the claim for the next pass.
+            let notice_written = self.read_entries()?.iter().any(|entry| entry.id == notice.id);
+            let pin = claim
+                .pin
+                .as_ref()
+                .map(|pin| serde_json::to_value(pin).map(|json| crate::schema::loro_value_from_json(&json)))
+                .transpose()?;
             let mut item = claim.item.clone();
             item.delivery_gate = Some(gate.clone());
-            let map = queue.insert_container(0, loro::LoroMap::new())?;
-            write_queued_map(&map, &item)?;
-            if let Some(pin) = &claim.pin {
-                map.insert(QUEUED_INSTRUCTIONS_KEY, crate::schema::loro_value_from_json(&serde_json::to_value(pin)?))?;
-            }
-            if claim.reset_confirmed {
-                map.insert(QUEUED_CONTEXT_RESET_CONFIRMED_KEY, true)?;
-            }
-            inserted = true;
-            if !self.read_entries()?.iter().any(|entry| entry.id == notice.id) {
+            // The notice goes first and is skipped when already present, so a
+            // retry after a failed row insert does not write it twice.
+            if !notice_written {
                 self.push_message_uncommitted(notice)?;
             }
+            let map = queue.insert_container(0, loro::LoroMap::new())?;
+            let row = (|| -> Result<(), DocError> {
+                write_queued_map(&map, &item)?;
+                if let Some(pin) = pin {
+                    map.insert(QUEUED_INSTRUCTIONS_KEY, pin)?;
+                }
+                if claim.reset_confirmed {
+                    map.insert(QUEUED_CONTEXT_RESET_CONFIRMED_KEY, true)?;
+                }
+                Ok(())
+            })();
+            if let Err(error) = row {
+                // Never leave a half-written row to be committed by the next
+                // change; the claim stays, and the retry finds the notice.
+                let _ = queue.delete(0, 1);
+                return Err(error);
+            }
+            inserted = true;
         }
         self.doc().get_map(DELIVERY_CLAIMS_KEY).delete(id)?;
         self.doc().commit();
@@ -1488,7 +1501,7 @@ mod tests {
     }
 
     #[test]
-    fn a_claim_that_cannot_be_read_back_is_discarded_and_reported() {
+    fn a_claim_that_cannot_be_read_back_is_reported_and_left_in_place() {
         let doc = super::SessionDoc::init("chat").unwrap();
         doc.push_queued(&super::QueuedMessage::new("good", "send me", "dev")).unwrap();
         doc.take_queued_for_delivery_claimed("good", "dev", 1).unwrap();
@@ -1502,12 +1515,32 @@ mod tests {
         doc.doc().commit();
         assert_eq!(doc.delivery_claims().unwrap().len(), 1, "the unreadable rows are skipped");
 
-        let mut discarded = doc.discard_unreadable_delivery_claims().unwrap();
-        discarded.sort();
-        assert_eq!(discarded, vec!["no-id", "no-text"]);
-        assert!(doc.discard_unreadable_delivery_claims().unwrap().is_empty(), "nothing left to discard");
-        let left: Vec<String> = doc.delivery_claims().unwrap().into_iter().map(|claim| claim.item.id).collect();
-        assert_eq!(left, vec!["good"], "a readable claim is untouched");
+        assert_eq!(doc.unreadable_delivery_claim_ids(), vec!["no-id", "no-text"]);
+        assert_eq!(doc.unreadable_delivery_claim_ids(), vec!["no-id", "no-text"], "reporting removes nothing");
+
+        // A readable claim still restores beside them, and they stay put.
+        let gate = super::QueueDeliveryGate::ReviewRequired {
+            previous_lease_id: "l".into(), owner_device_id: "dev".into(), since_ms: 1, base_text_hash: "x".into(),
+        };
+        assert!(doc.restore_interrupted_delivery("good", &gate, &notice("n1")).unwrap());
+        assert!(doc.delivery_claims().unwrap().is_empty());
+        assert_eq!(doc.unreadable_delivery_claim_ids(), vec!["no-id", "no-text"]);
+    }
+
+    #[test]
+    fn a_restore_after_its_notice_was_already_written_does_not_write_it_again() {
+        let doc = super::SessionDoc::init("chat").unwrap();
+        doc.push_queued(&super::QueuedMessage::new("q1", "send me", "dev")).unwrap();
+        doc.take_queued_for_delivery_claimed("q1", "dev", 1).unwrap();
+        // The state a failed row insert leaves: the notice, no row, the claim.
+        doc.push_message(&notice("n1")).unwrap();
+        let gate = super::QueueDeliveryGate::ReviewRequired {
+            previous_lease_id: "l".into(), owner_device_id: "dev".into(), since_ms: 1, base_text_hash: "x".into(),
+        };
+        assert!(doc.restore_interrupted_delivery("q1", &gate, &notice("n1")).unwrap());
+        assert_eq!(doc.read_entries().unwrap().iter().filter(|e| e.id == "n1").count(), 1);
+        assert_eq!(doc.read_queue().unwrap().len(), 1);
+        assert!(doc.delivery_claims().unwrap().is_empty());
     }
 
     #[test]
