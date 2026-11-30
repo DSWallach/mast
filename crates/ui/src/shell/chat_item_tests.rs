@@ -3877,7 +3877,9 @@ fn the_team_header_has_wake_switches_and_shows_held_and_unseen_only_when_present
     shell.update(vcx, |shell, cx| shell.open_team_tab(cx));
     draw(vcx);
     assert!(!has(vcx, "team-wake-toggle-enabled"));
+    assert!(!has(vcx, "tracker-wake-menu"));
     click_selector(vcx, "tracker-wake-settings");
+    assert!(has(vcx, "tracker-wake-menu"));
     for key in [
         "enabled",
         "required-actions",
@@ -4813,4 +4815,280 @@ fn outline_tracker_opens_selected_coordinator_chat(cx: &mut TestAppContext) {
         assert_eq!(shell.active_chat, CHAT_UI);
         assert_eq!(shell.resolved_right_active(cx), RightSurface::Team);
     });
+}
+
+fn leak_selector(text: String) -> &'static str {
+    Box::leak(text.into_boxed_str())
+}
+
+#[gpui::test]
+fn converted_tracker_headings_keep_their_selectors_keys_polarity_and_defaults(cx: &mut TestAppContext) {
+    use mast_engine::work_outline_health::HealthEntry;
+    let (shell, vcx) = mount(cx, CHAT_API, true, |snapshot| {
+        queued_project_without_prs(true)(snapshot);
+        snapshot.external_runs = vec![external_run("run-live", API_AUTH, "live", 30, None)];
+    });
+    shell.update(vcx, |shell, cx| {
+        shell.open_team_tab(cx);
+        shell.set_tracker_health_for_test(
+            vec![HealthEntry::ChatOnContainer { item_id: "q-queued".into(), chat_id: "w-elsewhere".into() }],
+            vec![("q-queued".into(), "Queued item".into())],
+        );
+    });
+    draw(vcx);
+    for selector in [
+        "tracker-section-queue",
+        "tracker-queue",
+        "tracker-section-not-queued",
+        "tracker-not-queued",
+        "tracker-cleanup-heading",
+        "tracker-section-wake",
+        "tracker-section-runs",
+        "tracker-runs",
+        "tracker-group-work",
+        "tracker-group-maintenance",
+    ] {
+        assert!(has(vcx, selector), "{selector}");
+    }
+    // An existing profile has no saved sections, so every default shows: the Queue,
+    // Not queued and Runs open, Cleanup and Wake settings closed.
+    shell.read_with(vcx, |shell, _| assert!(shell.settings.tracker_sections.is_empty()));
+    assert!(has(vcx, "tracker-queue-row-q-queued") && has(vcx, "tracker-queue-add-q-loose"));
+    assert!(has(vcx, "tracker-run-run-live"));
+    assert!(!has(vcx, "tracker-cleanup") && !has(vcx, "tracker-wake-menu"));
+
+    // True still means collapsed: closing an open section saves true, opening a
+    // closed one saves false.
+    click_selector(vcx, "tracker-section-queue");
+    shell.read_with(vcx, |shell, _| assert_eq!(shell.settings.tracker_sections.get("queue"), Some(&true)));
+    assert!(!has(vcx, "tracker-queue-row-q-queued"));
+    click_selector(vcx, "tracker-section-queue");
+    shell.read_with(vcx, |shell, _| assert_eq!(shell.settings.tracker_sections.get("queue"), Some(&false)));
+    assert!(has(vcx, "tracker-queue-row-q-queued"));
+    click_selector(vcx, "tracker-cleanup-heading");
+    shell.read_with(vcx, |shell, _| assert_eq!(shell.settings.tracker_sections.get("cleanup"), Some(&false)));
+    assert!(has(vcx, "tracker-cleanup"));
+    click_selector(vcx, "tracker-wake-settings");
+    shell.read_with(vcx, |shell, _| assert_eq!(shell.settings.tracker_sections.get("wake"), Some(&false)));
+    assert!(has(vcx, "tracker-wake-menu"));
+
+    // The lifecycle groups keep their keys: Building opens, and a Done group of
+    // five or fewer rows opens too.
+    let (shell, vcx) = mount(cx, CHAT_API, true, |_| {});
+    add_workers(&shell, vcx, 2);
+    shell.update(vcx, |shell, cx| shell.open_team_tab(cx));
+    draw(vcx);
+    assert!(has(vcx, "tracker-section-stage-building") && has(vcx, "team-worker-w-0"));
+    shell.read_with(vcx, |shell, _| {
+        assert!(!shell.tracker_section_collapsed("stage-building", false));
+    });
+    click_selector(vcx, "tracker-section-stage-building");
+    shell.read_with(vcx, |shell, _| assert_eq!(shell.settings.tracker_sections.get("stage-building"), Some(&true)));
+    assert!(!has(vcx, "team-worker-w-0"));
+}
+
+#[gpui::test]
+fn the_attention_section_has_an_explicit_default_and_is_forced_open_while_something_needs_an_answer(
+    cx: &mut TestAppContext,
+) {
+    let (shell, vcx) = mount(cx, CHAT_API, true, worker_asks);
+    add_workers(&shell, vcx, 3);
+    shell.update(vcx, |shell, cx| shell.open_team_tab(cx));
+    draw(vcx);
+    assert!(has(vcx, "tracker-group-attention"));
+    assert!(has(vcx, "tracker-section-attention"));
+    assert!(has(vcx, "tracker-attention-w-1"));
+    // With nothing saved it is open, and a saved collapse is ignored while a
+    // question is open.
+    shell.update(vcx, |shell, cx| {
+        assert!(shell.tracker_attention_open(false));
+        shell.settings.tracker_sections.insert("attention".into(), true);
+        assert!(shell.tracker_attention_open(true));
+        assert!(!shell.tracker_attention_open(false));
+        cx.notify();
+    });
+    draw(vcx);
+    assert!(has(vcx, "tracker-attention-w-1"));
+    // Closing it does nothing and writes nothing while it is forced open.
+    click_selector(vcx, "tracker-section-attention");
+    assert!(has(vcx, "tracker-attention-w-1"));
+    shell.read_with(vcx, |shell, _| assert_eq!(shell.settings.tracker_sections.get("attention"), Some(&true)));
+
+    // Nothing needs an answer: no section and no label.
+    let (idle, vcx) = mount(cx, CHAT_API, true, |_| {});
+    add_workers(&idle, vcx, 1);
+    idle.update(vcx, |shell, cx| shell.open_team_tab(cx));
+    draw(vcx);
+    assert!(has(vcx, "team-worker-w-0"));
+    assert!(!has(vcx, "tracker-section-attention") && !has(vcx, "tracker-group-attention"));
+}
+
+#[gpui::test]
+fn the_attention_section_ignores_the_stage_filter(cx: &mut TestAppContext) {
+    use crate::tracker_lifecycle::LifecycleStage;
+    let (shell, vcx) = mount(cx, CHAT_API, true, worker_asks);
+    add_workers(&shell, vcx, 3);
+    shell.update(vcx, |shell, cx| shell.open_team_tab(cx));
+    draw(vcx);
+    assert!(has(vcx, "team-worker-w-1") && has(vcx, "tracker-attention-w-1"));
+    for stage in [LifecycleStage::Done, LifecycleStage::NotStarted] {
+        shell.update(vcx, |shell, cx| {
+            shell.set_tracker_stage_filter_for_test(Some(stage));
+            cx.notify();
+        });
+        draw(vcx);
+        assert!(!has(vcx, "team-worker-w-1"), "{stage:?}");
+        assert!(has(vcx, "tracker-section-attention") && has(vcx, "tracker-attention-w-1"), "{stage:?}");
+    }
+    shell.update(vcx, |shell, cx| {
+        shell.set_tracker_stage_filter_for_test(None);
+        cx.notify();
+    });
+    draw(vcx);
+    assert!(has(vcx, "team-worker-w-1") && has(vcx, "tracker-attention-w-1"));
+}
+
+#[gpui::test]
+fn the_attention_card_and_the_row_share_one_eligibility_predicate(cx: &mut TestAppContext) {
+    let (shell, vcx) = mount(cx, CHAT_API, true, worker_asks);
+    add_workers(&shell, vcx, 4);
+    shell.update(vcx, |shell, cx| shell.open_team_tab(cx));
+    draw(vcx);
+    for id in ["w-0", "w-1", "w-2", "w-3"] {
+        let answer = leak_selector(format!("tracker-answer-{id}"));
+        let card = leak_selector(format!("tracker-attention-{id}"));
+        let card_answer = leak_selector(format!("tracker-attention-answer-{id}"));
+        assert_eq!(has(vcx, answer), has(vcx, card), "{id}");
+        assert_eq!(has(vcx, answer), has(vcx, card_answer), "{id}");
+    }
+    assert!(has(vcx, "tracker-answer-w-1") && has(vcx, "tracker-attention-w-1"));
+    assert!(!has(vcx, "tracker-attention-w-0"));
+}
+
+#[gpui::test]
+fn the_attention_card_uses_its_own_answer_selector_and_adds_no_row(cx: &mut TestAppContext) {
+    let (shell, vcx) = mount(cx, CHAT_API, true, worker_asks);
+    add_workers(&shell, vcx, 3);
+    shell.update(vcx, |shell, cx| shell.open_team_tab(cx));
+    draw(vcx);
+    let before = shell.read_with(vcx, |shell, _| shell.tracker.counts);
+    // The card names the question and the item, and the worker's own row keeps
+    // its Answer button and its Needs you chip.
+    assert!(has(vcx, "tracker-attention-question-w-1"));
+    assert!(has(vcx, "tracker-attention-answer-w-1"));
+    assert!(has(vcx, "team-worker-w-1") && has(vcx, "tracker-answer-w-1") && has(vcx, "tracker-needs-you-w-1"));
+    // Reading the card changes no count and adds nothing to the lifecycle groups.
+    draw(vcx);
+    shell.read_with(vcx, |shell, _| assert_eq!(shell.tracker.counts, before));
+    // Its button opens the chat that holds the question, as the row's does.
+    click_selector(vcx, "tracker-attention-answer-w-1");
+    shell.read_with(vcx, |shell, cx| assert_eq!(shell.state.read(cx).selected_chat.as_deref(), Some("w-1")));
+}
+
+#[gpui::test]
+fn wake_settings_keeps_its_nine_toggles_held_reason_count_deliver_now_and_unseen_summary_inside_the_maintenance_section(
+    cx: &mut TestAppContext,
+) {
+    let (shell, vcx) = mount(cx, CHAT_API, true, worker_asks);
+    add_workers(&shell, vcx, 3);
+    shell.update(vcx, |shell, cx| shell.open_team_tab(cx));
+    draw(vcx);
+    // Closed by default, under the Maintenance label, with no held count yet.
+    assert!(has(vcx, "tracker-wake-settings") && has(vcx, "tracker-section-wake"));
+    assert!(!has(vcx, "tracker-wake-menu") && !has(vcx, "tracker-wake-held-chip"));
+    let label = vcx.debug_bounds("tracker-group-maintenance").unwrap();
+    assert!(label.origin.y < vcx.debug_bounds("tracker-section-wake").unwrap().origin.y);
+
+    // Held events show as a count on the closed section.
+    set_wake_status(&shell, vcx, held_status());
+    assert!(has(vcx, "tracker-wake-held-chip"));
+    assert!(!has(vcx, "team-wake-held") && !has(vcx, "team-wake-deliver"));
+
+    // The chip toggles the same section the header does.
+    click_selector(vcx, "tracker-wake-settings");
+    shell.read_with(vcx, |shell, _| assert_eq!(shell.settings.tracker_sections.get("wake"), Some(&false)));
+    let menu = vcx.debug_bounds("tracker-wake-menu").unwrap();
+    let section = vcx.debug_bounds("tracker-section-wake").unwrap();
+    let mut inside = vec!["team-wake-held", "team-wake-held-reason", "team-wake-deliver", "team-wake-unseen"];
+    inside.extend(
+        [
+            "enabled",
+            "required-actions",
+            "errors",
+            "worker-reports",
+            "awaiting-input",
+            "tool-calls-failed",
+            "auto-continue",
+            "turn-finished",
+            "prs",
+        ]
+        .map(|key| leak_selector(format!("team-wake-toggle-{key}"))),
+    );
+    assert_eq!(inside.len(), 13);
+    for selector in inside {
+        let bounds = vcx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector}"));
+        assert!(menu.contains(&bounds.origin), "{selector}");
+        assert!(section.origin.y < bounds.origin.y, "{selector}");
+    }
+    click_selector(vcx, "tracker-wake-settings");
+    shell.read_with(vcx, |shell, _| assert_eq!(shell.settings.tracker_sections.get("wake"), Some(&true)));
+    assert!(!has(vcx, "tracker-wake-menu"));
+}
+
+#[gpui::test]
+fn the_stage_bar_and_all_six_filter_chips_stay_outside_every_disclosure(cx: &mut TestAppContext) {
+    let (shell, vcx) = mount(cx, CHAT_API, true, worker_asks);
+    add_workers(&shell, vcx, 3);
+    shell.update(vcx, |shell, cx| {
+        for key in [
+            "attention", "queue", "not-queued", "cleanup", "wake", "runs", "stage-not-started", "stage-building",
+            "stage-code-review", "stage-pr-review", "stage-ready-to-merge", "stage-done", "stale", "other-chats",
+            "pr-details-unavailable",
+        ] {
+            shell.settings.tracker_sections.insert(key.into(), true);
+        }
+        shell.open_team_tab(cx);
+    });
+    draw(vcx);
+    let bar = vcx.debug_bounds("tracker-stage-bar").unwrap();
+    assert!(bar.size.width > px(0.0));
+    let chips = [
+        "tracker-filter-Stage(NotStarted)",
+        "tracker-filter-Stage(Building)",
+        "tracker-filter-Stage(CodeReview)",
+        "tracker-filter-Stage(PrReview)",
+        "tracker-filter-Stage(ReadyToMerge)",
+        "tracker-filter-Stage(Done)",
+        "tracker-filter-NeedsYou",
+    ];
+    // A stage with no work still shows its chip.
+    for selector in chips {
+        assert!(has(vcx, selector), "{selector}");
+    }
+    for frame in [
+        "detail-section-attention",
+        "detail-section-queue",
+        "detail-section-not-queued",
+        "detail-section-cleanup",
+        "detail-section-wake",
+        "detail-section-runs",
+        "detail-section-stage-not-started",
+        "detail-section-stage-building",
+        "detail-section-stage-code-review",
+        "detail-section-stage-pr-review",
+        "detail-section-stage-ready-to-merge",
+        "detail-section-stage-done",
+        "detail-section-stale",
+        "detail-section-other-chats",
+        "detail-section-pr-details-unavailable",
+    ] {
+        let Some(frame_bounds) = vcx.debug_bounds(frame) else { continue };
+        assert!(!frame_bounds.contains(&bar.origin), "{frame}");
+        for selector in chips {
+            let chip = vcx.debug_bounds(selector).unwrap();
+            assert!(!frame_bounds.contains(&chip.origin), "{frame} {selector}");
+        }
+    }
+    // Every section is collapsed, and the meter and chips are all still there.
+    assert!(has(vcx, "tracker-section-wake") && !has(vcx, "tracker-wake-menu"));
 }

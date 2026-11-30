@@ -231,50 +231,34 @@ impl Shell {
         .detach();
     }
 
-    /// The Queue heading with its pause toggle, and the notices for a paused
-    /// or held queue. The rows follow it in the same list.
-    fn render_tracker_queue_header(
+    /// The Queue's pause toggle and the notices for a paused or held queue. They
+    /// stay visible while the section is closed.
+    fn render_tracker_queue_controls(
         &self,
         queue: &TrackerQueue,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let mut section = div()
-            .flex()
-            .flex_col()
-            .gap(px(Theme::SPACE_XS))
-            .debug_selector(|| "tracker-queue".into());
+        let mut section = div().flex().flex_col().gap(px(Theme::SPACE_XS));
         let paused = queue.paused;
         let project_id = queue.project_id.clone();
         section = section.child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(self.tracker_section_heading(
-                    "queue",
-                    "Queue",
-                    queue.live().count(),
-                    false,
+            div().flex().items_center().justify_end().child(
+                team_button(
                     theme,
-                    cx,
-                ))
-                .child(
-                    team_button(
-                        theme,
-                        "tracker-queue-pause-toggle",
-                        if paused {
-                            "Resume auto-start"
-                        } else {
-                            "Pause auto-start"
-                        }
-                        .into(),
-                        false,
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.set_tracker_queue_paused(project_id.clone(), !paused, cx)
-                    })),
-                ),
+                    "tracker-queue-pause-toggle",
+                    if paused {
+                        "Resume auto-start"
+                    } else {
+                        "Pause auto-start"
+                    }
+                    .into(),
+                    false,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_tracker_queue_paused(project_id.clone(), !paused, cx)
+                })),
+            ),
         );
         if paused {
             section = section.child(
@@ -324,13 +308,14 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let live: Vec<&QueueEntry> = queue.live().collect();
-        let mut section = self.render_tracker_queue_header(queue, theme, cx);
+        let section_controls = self.render_tracker_queue_controls(queue, theme, cx).into_any_element();
+        let mut chips = vec![SummaryChip::neutral(live.len().to_string())];
         // Collapsed, the Queue keeps its heading, its pause button and its paused
         // or held notice, and hides the rows. Auto-start is unaffected. A queued
         // worker's row appears nowhere else, so the heading says how many queued
         // entries need the user. Like the rows it stands in for, the count
         // follows the Tracker's active filter.
-        if self.tracker_section_collapsed("queue", false) {
+        if !self.tracker_section_open("queue", false) {
             let filter = self.tracker.filter;
             let needing = live
                 .iter()
@@ -350,13 +335,23 @@ impl Shell {
                 })
                 .count();
             if needing > 0 {
-                section = section.child(
-                    crate::components::shell_parts::tracker_metadata(theme, format!("{needing} queued need you"))
-                        .debug_selector(|| "tracker-queue-collapsed-needs-you".into()),
+                chips.push(
+                    SummaryChip::attention(format!("{needing} queued need you"))
+                        .with_selector("tracker-queue-collapsed-needs-you"),
                 );
             }
-            return section;
+            return div().debug_selector(|| "tracker-queue".into()).child(self.tracker_section(
+                "queue",
+                "Queue",
+                chips,
+                false,
+                vec![section_controls],
+                Vec::new(),
+                theme,
+                cx,
+            ));
         }
+        let mut rows: Vec<AnyElement> = Vec::new();
         let reports = self
             .wakes
             .statuses
@@ -405,7 +400,7 @@ impl Shell {
             if own.is_empty() {
                 match item {
                     Some((item, stage)) if item_matches => {
-                        section = section.child(self.render_unassigned_tracker_item(
+                        rows.push(self.render_unassigned_tracker_item(
                             item,
                             stage,
                             controls.take(),
@@ -416,7 +411,7 @@ impl Shell {
                     // Without a lifecycle row, such as an item whose PR status is
                     // still unavailable, the entry keeps its place in a plain row.
                     None if filter == TrackerFilter::All => {
-                        section = section.child(
+                        rows.push(
                             crate::components::shell_parts::tracker_row(
                                 theme,
                                 format!("tracker-queue-item-{}", entry.work_item_id),
@@ -440,7 +435,7 @@ impl Shell {
             }
             let own_count = own.len();
             for (index, worker) in own.into_iter().chain(descendant).enumerate() {
-                section = section.child(self.render_tracker_worker(
+                rows.push(self.render_tracker_worker(
                     worker,
                     reports.get(&worker.chat_id),
                     unseen.get(&worker.chat_id),
@@ -450,7 +445,16 @@ impl Shell {
                 ));
             }
         }
-        section
+        div().debug_selector(|| "tracker-queue".into()).child(self.tracker_section(
+            "queue",
+            "Queue",
+            chips,
+            false,
+            vec![section_controls],
+            rows,
+            theme,
+            cx,
+        ))
     }
 
     /// Position, state, Up, Down and Remove for one queued entry. Each button
