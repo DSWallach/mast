@@ -2,9 +2,10 @@
 //! default (item override, project default, Space default) instead of the
 //! composer's last pick, and the line that says where it came from.
 //!
-//! Only the harness, model and effort are seeded. The context window is not:
-//! a window pick is remembered by the composer as a sticky option, and a
-//! prefill must never become the user's next-chat default.
+//! The harness, model and effort are seeded, and so is the context window on
+//! a Codex launch: the engine applies a resolved window only there. The window
+//! lives in the launcher alone (see `Pickers::seed_resolved`); a prefill must
+//! never become the composer's next-chat default.
 
 use mast_proto::{
     ExplicitChoice, FieldSource, HarnessId, LaunchRole, ReasoningLevel, ResolvedModelSetting,
@@ -19,6 +20,8 @@ pub(super) struct Prefill {
     pub(super) harness: Option<HarnessId>,
     pub(super) model: Option<String>,
     pub(super) reasoning: Option<ReasoningLevel>,
+    /// The resolved window in tokens, only for a Codex launch.
+    pub(super) window: Option<u64>,
     /// "from project default", or one phrase per field when they differ.
     pub(super) label: String,
 }
@@ -41,17 +44,30 @@ fn source_phrase(source: &FieldSource) -> Option<&'static str> {
     }
 }
 
-fn label_of(resolved: &ResolvedModelSetting) -> String {
-    let model = resolved.model.value.as_ref().and_then(|_| source_phrase(&resolved.model.source));
-    let effort = resolved.effort.value.as_ref().and_then(|_| source_phrase(&resolved.effort.source));
-    let mut label = match (model, effort) {
-        (None, None) => return "Built-in default".to_owned(),
-        (Some(model), None) => format!("model from {model}"),
-        (None, Some(effort)) => format!("effort from {effort}"),
-        (Some(model), Some(effort)) if model == effort => format!("from {model}"),
-        (Some(model), Some(effort)) => format!("model from {model} · effort from {effort}"),
+/// Where the seeded picks came from. The window is named only when it is
+/// seeded (Codex); otherwise a configured one gets the "not prefilled" note.
+fn label_of(resolved: &ResolvedModelSetting, window_seeded: bool) -> String {
+    let named = |present: bool, source: &FieldSource| source_phrase(source).filter(|_| present);
+    let window = named(window_seeded && resolved.context_window.value.is_some(), &resolved.context_window.source);
+    let fields = [
+        ("model", named(resolved.model.value.is_some(), &resolved.model.source)),
+        ("effort", named(resolved.effort.value.is_some(), &resolved.effort.source)),
+        ("context window", window),
+    ]
+    .into_iter()
+    .filter_map(|(field, source)| source.map(|source| (field, source)))
+    .collect::<Vec<_>>();
+    let mut label = match fields.as_slice() {
+        [] => return "Built-in default".to_owned(),
+        [(field, source)] => format!("{field} from {source}"),
+        [(_, first), rest @ ..] if rest.iter().all(|(_, source)| source == first) => format!("from {first}"),
+        _ => fields
+            .iter()
+            .map(|(field, source)| format!("{field} from {source}"))
+            .collect::<Vec<_>>()
+            .join(" · "),
     };
-    if resolved.context_window.value.is_some() {
+    if !window_seeded && resolved.context_window.value.is_some() {
         label.push_str(" · context window not prefilled (Codex only)");
     }
     label
@@ -70,20 +86,31 @@ pub(super) fn plan(
     if harness.is_none() && reasoning.is_none() {
         return None;
     }
+    let window = (harness == Some(HarnessId::Codex))
+        .then(|| source_phrase(&resolved.context_window.source).and(resolved.context_window.value))
+        .flatten();
     Some(Prefill {
         harness,
         model: model.and_then(|model| model.model.clone()),
         reasoning,
-        label: label_of(&resolved),
+        window,
+        label: label_of(&resolved, window.is_some()),
     })
 }
 
 impl Prefill {
     /// Whether the dialog's picks are still the seeded ones.
-    pub(super) fn unchanged(&self, harness: Option<HarnessId>, model: Option<&str>, reasoning: Option<ReasoningLevel>) -> bool {
+    pub(super) fn unchanged(
+        &self,
+        harness: Option<HarnessId>,
+        model: Option<&str>,
+        reasoning: Option<ReasoningLevel>,
+        window: Option<u64>,
+    ) -> bool {
         self.harness.is_none_or(|seeded| harness == Some(seeded))
             && self.model.as_deref().is_none_or(|seeded| model == Some(seeded))
             && self.reasoning.is_none_or(|seeded| reasoning == Some(seeded))
+            && self.window.is_none_or(|seeded| window == Some(seeded))
     }
 }
 
@@ -97,6 +124,10 @@ mod tests {
 
     fn model(name: &str) -> FieldSetting<StandingRoleModel> {
         FieldSetting::Value(StandingRoleModel { harness: "claude-code".into(), model: Some(name.into()) })
+    }
+
+    fn codex_model(name: &str) -> FieldSetting<StandingRoleModel> {
+        FieldSetting::Value(StandingRoleModel { harness: "codex".into(), model: Some(name.into()) })
     }
 
     fn snapshot_with(setting: RoleModelSetting) -> WorkOutlineSnapshot {
@@ -138,14 +169,39 @@ mod tests {
     }
 
     #[test]
-    fn a_window_is_noted_but_never_seeded() {
-        let snapshot = snapshot_with(RoleModelSetting {
+    fn a_claude_window_is_noted_and_a_codex_window_is_carried() {
+        let claude = snapshot_with(RoleModelSetting {
             model: model("claude-sonnet-5-5"),
             context_window: FieldSetting::Value(200_000),
             ..Default::default()
         });
-        let prefill = plan(&snapshot, LAUNCH, None).expect("seeded");
+        let prefill = plan(&claude, LAUNCH, None).expect("seeded");
+        assert_eq!(prefill.window, None);
         assert!(prefill.label.ends_with("context window not prefilled (Codex only)"), "{}", prefill.label);
+
+        let codex = snapshot_with(RoleModelSetting {
+            model: codex_model("gpt-5.4"),
+            effort: FieldSetting::Value(ReasoningLevel::High),
+            context_window: FieldSetting::Value(500_000),
+            ..Default::default()
+        });
+        let prefill = plan(&codex, LAUNCH, None).expect("seeded");
+        assert_eq!(prefill.harness, Some(HarnessId::Codex));
+        assert_eq!(prefill.window, Some(500_000));
+        assert_eq!(prefill.label, "from Space default");
+    }
+
+    #[test]
+    fn a_codex_windows_source_joins_the_per_field_label() {
+        let mut snapshot = snapshot_with(RoleModelSetting { model: codex_model("gpt-5.4"), ..Default::default() });
+        let item = snapshot.items.iter_mut().find(|item| item.id == LAUNCH).expect("fixture item");
+        item.model_defaults.set(
+            LaunchRole::Worker,
+            RoleModelSetting { context_window: FieldSetting::Value(272_000), ..Default::default() },
+        );
+        let prefill = plan(&snapshot, LAUNCH, None).expect("seeded");
+        assert_eq!(prefill.window, Some(272_000));
+        assert_eq!(prefill.label, "model from Space default · context window from item override");
     }
 
     #[test]
@@ -170,9 +226,23 @@ mod tests {
         });
         let prefill = plan(&snapshot, LAUNCH, None).expect("seeded");
         let (harness, model_id) = (Some(HarnessId::ClaudeCode), Some("claude-sonnet-5-5"));
-        assert!(prefill.unchanged(harness, model_id, Some(ReasoningLevel::High)));
-        assert!(!prefill.unchanged(harness, model_id, Some(ReasoningLevel::Low)));
-        assert!(!prefill.unchanged(harness, Some("claude-opus-5-5"), Some(ReasoningLevel::High)));
-        assert!(!prefill.unchanged(Some(HarnessId::Codex), model_id, Some(ReasoningLevel::High)));
+        assert!(prefill.unchanged(harness, model_id, Some(ReasoningLevel::High), None));
+        assert!(!prefill.unchanged(harness, model_id, Some(ReasoningLevel::Low), None));
+        assert!(!prefill.unchanged(harness, Some("claude-opus-5-5"), Some(ReasoningLevel::High), None));
+        assert!(!prefill.unchanged(Some(HarnessId::Codex), model_id, Some(ReasoningLevel::High), None));
+    }
+
+    #[test]
+    fn changing_the_seeded_window_means_the_prefill_no_longer_applies() {
+        let snapshot = snapshot_with(RoleModelSetting {
+            model: codex_model("gpt-5.4"),
+            context_window: FieldSetting::Value(500_000),
+            ..Default::default()
+        });
+        let prefill = plan(&snapshot, LAUNCH, None).expect("seeded");
+        let (harness, model_id) = (Some(HarnessId::Codex), Some("gpt-5.4"));
+        assert!(prefill.unchanged(harness, model_id, None, Some(500_000)));
+        assert!(!prefill.unchanged(harness, model_id, None, Some(250_000)));
+        assert!(!prefill.unchanged(harness, model_id, None, None));
     }
 }

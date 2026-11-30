@@ -191,8 +191,9 @@ impl StartChatDialog {
     /// seeded (false when nothing was seeded).
     fn prefill_unchanged(&self, cx: &App) -> bool {
         self.prefill.as_ref().is_some_and(|prefill| {
-            let draft = self.pickers.read(cx).draft();
-            prefill.unchanged(draft.harness, draft.model.as_deref(), draft.reasoning)
+            let pickers = self.pickers.read(cx);
+            let draft = pickers.draft();
+            prefill.unchanged(draft.harness, draft.model.as_deref(), draft.reasoning, pickers.launch_context_window(cx))
         })
     }
 
@@ -342,7 +343,7 @@ impl Shell {
         let prefill = super::start_chat_prefill::plan(&snapshot, item_id, standing_role);
         if let Some(prefill) = &prefill {
             pickers.update(cx, |pickers, cx| {
-                pickers.seed_resolved(prefill.harness, prefill.model.clone(), prefill.reasoning, cx)
+                pickers.seed_resolved(prefill.harness, prefill.model.clone(), prefill.reasoning, prefill.window, cx)
             });
         }
         let item_for_events = item_id.to_owned();
@@ -3222,6 +3223,81 @@ mod tests {
                 defaults.model_for(mast_proto::HarnessId::ClaudeCode).map(|m| m.id.as_str()),
                 Some("sonnet"),
                 "a seeded default is not the composer's sticky pick"
+            );
+        });
+    }
+
+    /// A Codex Worker default carries its context window into the dialog's
+    /// launcher and the start's config, without the composer remembering it.
+    #[gpui::test]
+    fn a_codex_window_is_seeded_without_touching_the_composers_sticky_options(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (shell, cx) = test_shell(cx, dir.path());
+        let mut snapshot = execution_fixture::snapshot("s1");
+        snapshot.space_settings.role_model_defaults.set(
+            mast_proto::LaunchRole::Worker,
+            mast_proto::RoleModelSetting {
+                model: mast_proto::FieldSetting::Value(mast_proto::StandingRoleModel {
+                    harness: "codex".into(),
+                    model: Some("gpt-5.4".into()),
+                }),
+                effort: mast_proto::FieldSetting::Value(mast_proto::ReasoningLevel::High),
+                context_window: mast_proto::FieldSetting::Value(500_000),
+                ..Default::default()
+            },
+        );
+        let calls = seed(&shell, cx, snapshot, true, validated_ok(), launched("chat-new"));
+        seed_composer_picker(&shell, cx);
+        let composer_pickers = shell.update(cx, |shell, cx| shell.composer.read(cx).pickers().clone());
+        composer_pickers.update(cx, |pickers, cx| {
+            let (harnesses, mut models) = picker_catalog();
+            for (harness, list) in &mut models {
+                if *harness != mast_proto::HarnessId::Codex {
+                    continue;
+                }
+                for model in list {
+                    model.options = vec![mast_proto::ModelOption {
+                        id: "contextWindow".into(),
+                        label: "Context window".into(),
+                        choices: ["250000", "500000"]
+                            .into_iter()
+                            .map(|id| mast_proto::ModelOptionChoice { id: id.into(), label: id.into() })
+                            .collect(),
+                        default_choice: "250000".into(),
+                    }];
+                }
+            }
+            pickers.seed_catalog_for_tests(harnesses, models, cx);
+        });
+        shell
+            .update(cx, |shell, cx| shell.open_start_chat("s1", HOUSEKEEPING, cx))
+            .unwrap();
+        draw(cx);
+        let pickers = dialog_pickers(&shell, cx);
+        let seeded = pickers.read_with(cx, |pickers, cx| pickers.resolved(cx));
+        assert_eq!(seeded.harness, Some(mast_proto::HarnessId::Codex));
+        assert_eq!(seeded.model_options.get("contextWindow"), Some(&serde_json::json!("500000")));
+        shell.read_with(cx, |shell, cx| {
+            let Some(WorkOutlineModal::StartChat(dialog)) = &shell.work_outline_modal else {
+                panic!("dialog");
+            };
+            assert!(dialog.prefill_unchanged(cx), "the seeded window counts as the seeded pick");
+        });
+
+        start_with_prompt(&shell, cx, "Ship it");
+        let creates = calls_to(&calls, mast_rpc::methods::CREATE_CHAT_FOR_WORK_ITEM);
+        assert_eq!(creates.len(), 1);
+        assert_eq!(creates[0]["config"]["harness"], "codex");
+        assert_eq!(creates[0]["config"]["modelOptions"]["contextWindow"], "500000");
+        composer_pickers.read_with(cx, |pickers, _| {
+            let defaults = pickers.new_chat_defaults();
+            assert!(
+                defaults
+                    .model_options_for(mast_proto::HarnessId::Codex, "gpt-5.4")
+                    .is_none_or(|options| !options.contains_key("contextWindow")),
+                "a seeded window is not the composer's sticky option"
             );
         });
     }
