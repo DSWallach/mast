@@ -418,6 +418,13 @@ impl Rig {
         found
     }
 
+    async fn dismiss_request(&self, id: &str, op: &str) {
+        self.client
+            .call(methods::WORK_OUTLINE_MUTATE, json!({"op": "resolveUserActionRequest", "userActionRequestId": id, "via": "card", "operationId": op}))
+            .await
+            .unwrap();
+    }
+
     async fn answer_request(&self, id: &str, note: &str, op: &str) {
         self.client
             .call(methods::WORK_OUTLINE_MUTATE, json!({"op": "resolveUserActionRequest", "userActionRequestId": id, "note": note, "via": "card", "operationId": op}))
@@ -552,6 +559,95 @@ async fn a_failed_retry_does_not_reopen_an_answered_question() {
     assert_eq!(failed["job"]["questions"].as_array().unwrap().len(), 1, "the questions survive the failure");
     assert_eq!(rig.resync_requests().len(), 1);
     assert!(rig.resync_requests().iter().all(|r| !r.is_unresolved()));
+}
+
+fn asks_text(question: &str) -> String {
+    json!({"summary": "", "evidence": [], "newPlan": null, "questions": [question]}).to_string()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_that_no_longer_asks_closes_the_stale_request_without_counting_it_as_an_answer() {
+    let rig = rig().await;
+    rig.inventory().await;
+    rig.set_answer(asks(&[]));
+    rig.resync("start", None).await.unwrap();
+    assert_eq!(rig.resync_requests().iter().filter(|r| r.is_unresolved()).count(), 1);
+    // The documents change and the model has nothing left to ask.
+    rig.edit_plan("# Plan\n\nOne Cargo slot, edited.\n").await;
+    rig.set_answer(no_change());
+    let view = rig.resync("start", None).await.unwrap();
+    assert_eq!(view["job"]["status"], "aligned");
+    let requests = rig.resync_requests();
+    assert_eq!(requests.len(), 1);
+    let resolution = requests[0].resolution.as_ref().unwrap();
+    assert_eq!(resolution.outcome.as_deref(), Some("superseded"));
+    assert_ne!(resolution.by.kind, mast_proto::WorkOutlineActorKind::User);
+    // The engine's closing is not a decision: the next check is not shown it.
+    rig.edit_plan("# Plan\n\nOne Cargo slot, edited again.\n").await;
+    rig.resync("start", None).await.unwrap();
+    let prompt = rig.prompts.lock().unwrap().last().cloned().unwrap();
+    assert!(!prompt.contains("Answered decisions"), "{prompt}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reworded_question_replaces_the_old_request_instead_of_duplicating_it() {
+    let rig = rig().await;
+    rig.inventory().await;
+    rig.set_answer(asks_text("Does the later note replace the plan's slot limit?"));
+    rig.resync("start", None).await.unwrap();
+    rig.edit_plan("# Plan\n\nOne Cargo slot, edited.\n").await;
+    rig.set_answer(asks_text("Which Cargo slot count governs, the plan's or the note's?"));
+    rig.resync("start", None).await.unwrap();
+    let requests = rig.resync_requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests.iter().filter(|r| r.is_unresolved()).count(), 1, "only the current wording is open");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_recheck_keeps_every_open_question() {
+    let rig = rig().await;
+    rig.inventory().await;
+    rig.set_answer(asks(&[]));
+    rig.resync("start", None).await.unwrap();
+    rig.edit_plan("# Plan\n\nOne Cargo slot, edited.\n").await;
+    rig.set_answer("not json".into());
+    let failed = rig.resync("start", None).await.unwrap();
+    assert_eq!(failed["job"]["status"], "failed");
+    assert_eq!(rig.resync_requests().iter().filter(|r| r.is_unresolved()).count(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn applying_an_edit_closes_the_questions_asked_about_the_old_plan() {
+    let rig = rig().await;
+    rig.inventory().await;
+    rig.set_answer(
+        json!({"summary": "Two Cargo slots", "evidence": ["David answered Q-3"], "newPlan": "# Plan\n\nTwo Cargo slots.\n",
+               "questions": ["Which disk threshold applies?"]})
+        .to_string(),
+    );
+    let ready = rig.resync("start", None).await.unwrap();
+    let hash = ready["job"]["proposalHash"].as_str().unwrap().to_owned();
+    assert_eq!(rig.resync_requests().iter().filter(|r| r.is_unresolved()).count(), 1);
+    let applied = rig.resync("approve", Some(&hash)).await.unwrap();
+    assert_eq!(applied["job"]["status"], "applied");
+    assert!(applied["job"]["questions"].as_array().is_none_or(|q| q.is_empty()));
+    assert_eq!(rig.resync_requests().iter().filter(|r| r.is_unresolved()).count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_a_question_without_an_answer_does_not_ask_it_again() {
+    let rig = rig().await;
+    rig.inventory().await;
+    rig.set_answer(asks(&[]));
+    rig.resync("start", None).await.unwrap();
+    let id = rig.resync_requests()[0].id.clone();
+    rig.dismiss_request(&id, "dismiss-1").await;
+    // The check runs again, the model asks the same thing, and nothing is raised.
+    let view = rig.resync("start", None).await.unwrap();
+    assert_eq!(rig.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(view["job"]["status"], "aligned");
+    assert_eq!(rig.resync_requests().len(), 1);
+    assert_eq!(rig.resync_requests().iter().filter(|r| r.is_unresolved()).count(), 0);
 }
 
 // ── Multi-target patches (ArchDoc / SubsystemDoc) ──

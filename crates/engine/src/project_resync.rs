@@ -665,17 +665,24 @@ impl ResyncService {
         if requests.peek().is_none() {
             return QuestionState::Missing;
         }
-        let (mut open, mut answered) = (false, false);
+        let mut open = false;
+        // The user's latest resolution: (when, whether it carried a note).
+        let mut latest: Option<(i64, bool)> = None;
         for request in requests {
             open |= request.is_unresolved();
-            answered |= request.resolution.as_ref().is_some_and(|r| r.by.kind == WorkOutlineActorKind::User);
+            if let Some(res) = request.resolution.as_ref().filter(|r| r.by.kind == WorkOutlineActorKind::User)
+                && latest.is_none_or(|(at, _)| res.at >= at)
+            {
+                latest = Some((res.at, res.note.as_deref().is_some_and(|n| !n.trim().is_empty())));
+            }
         }
-        if open {
-            QuestionState::Open
-        } else if answered {
-            QuestionState::Answered
-        } else {
-            QuestionState::Missing
+        match (open, latest) {
+            (true, _) => QuestionState::Open,
+            (false, Some((_, true))) => QuestionState::Answered,
+            // Closed with no answer: the user chose not to decide, so it is
+            // not asked again.
+            (false, Some((_, false))) => QuestionState::Dismissed,
+            (false, None) => QuestionState::Missing,
         }
     }
 
@@ -714,7 +721,45 @@ impl ResyncService {
         let snapshot = self.outline.snapshot(space_id);
         job.questions
             .iter()
-            .any(|q| Self::question_state(&snapshot, &row.project_id, &q.key) != QuestionState::Answered)
+            .any(|q| !matches!(
+                Self::question_state(&snapshot, &row.project_id, &q.key),
+                QuestionState::Answered | QuestionState::Dismissed
+            ))
+    }
+
+    /// Close this project's open re-sync requests whose question is not in
+    /// `keep`, so a check that no longer asks (or an applied edit) does not
+    /// leave a dead question in Needs You. The engine closes them, so they
+    /// never count as the user's answer. Only a successful check or an
+    /// apply calls this; a failed retry keeps every open question.
+    fn close_stale(&self, space_id: &str, project_id: &str, keep: &[ResyncQuestion], why: &str) {
+        use mast_proto::work_outline_user_actions::ResolveUserActionRequestParams;
+        let snapshot = self.outline.snapshot(space_id);
+        let actor = WorkOutlineActor {
+            kind: WorkOutlineActorKind::System,
+            device_id: self.device_id.clone(),
+            ..Default::default()
+        };
+        for request in snapshot.user_action_requests.iter().filter(|r| r.work_item_id == project_id && r.is_unresolved()) {
+            let Some(key) = request.dedupe_key.as_deref().and_then(|k| k.strip_prefix(QUESTION_KEY_PREFIX)) else {
+                continue;
+            };
+            if keep.iter().any(|q| q.key == key) {
+                continue;
+            }
+            let mutation = WorkOutlineMutation::ResolveUserActionRequest(ResolveUserActionRequestParams {
+                outcome: Some("superseded".into()),
+                values: None,
+                via: Some("resync".into()),
+                user_action_request_id: request.id.clone(),
+                note: Some(why.to_owned()),
+                answer: None,
+                operation_id: mast_proto::derive_id(&request.id, "resync-superseded"),
+            });
+            if let Err(e) = self.workspace.work_outline_mutate(&mutation, &actor, &[]) {
+                tracing::warn!(code = e.code.as_str(), "re-sync: could not close a stale question");
+            }
+        }
     }
 
     /// Raise one Required Action on the project for each of the job's
@@ -750,8 +795,10 @@ impl ResyncService {
             if existing.iter().any(|r| r.is_unresolved()) {
                 continue;
             }
-            if !fresh && Self::question_state(&snapshot, &row.project_id, &question.key) == QuestionState::Answered {
-                continue;
+            match Self::question_state(&snapshot, &row.project_id, &question.key) {
+                QuestionState::Dismissed => continue,
+                QuestionState::Answered if !fresh => continue,
+                _ => {}
             }
             // A question asked again after an answer is a new request.
             let generation = existing.iter().filter(|r| !r.is_open()).count();
@@ -841,7 +888,12 @@ impl ResyncService {
                 job.failure = Some(message);
             }
             Ok(Modeled { proposal, questions, all_sent }) => {
-                job.questions = questions;
+                // A question the user closed without answering is not asked again.
+                let snapshot = self.outline.snapshot(space_id);
+                job.questions = questions
+                    .into_iter()
+                    .filter(|q| Self::question_state(&snapshot, &started.project_id, &q.key) != QuestionState::Dismissed)
+                    .collect();
                 let asking = !job.questions.is_empty();
                 match proposal {
                     None if asking => job.status = ResyncStatus::NeedsDecision,
@@ -872,6 +924,7 @@ impl ResyncService {
         // next start.
         if ran {
             self.ensure_requests(space_id, &current, &job, true);
+            self.close_stale(space_id, &current.project_id, &job.questions, "A later check no longer asks this question.");
         }
         Ok(self.view(&current))
     }
@@ -953,6 +1006,8 @@ impl ResyncService {
                 job.status = ResyncStatus::Applied;
                 job.applied_revision = Some(reply.revision);
                 job.failure = None;
+                // The plan the questions were asked about has changed.
+                job.questions.clear();
                 // Advance the reviewed state only after the receipt is in the
                 // row, from the inputs as they are now.
                 let mut after = self.fresh_inventory(space_id, &row)?;
@@ -961,6 +1016,7 @@ impl ResyncService {
                 }
                 after.job = Some(job);
                 self.store(space_id, &after)?;
+                self.close_stale(space_id, &after.project_id, &[], "The plan was changed by an applied re-sync edit.");
                 Ok(self.view(&after))
             }
             Err(error) if matches!(
@@ -1368,6 +1424,8 @@ enum QuestionState {
     Missing,
     Open,
     Answered,
+    /// Resolved by the user without an answer.
+    Dismissed,
 }
 
 enum Begun {

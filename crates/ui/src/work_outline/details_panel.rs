@@ -2070,7 +2070,7 @@ impl Render for WorkItemDetails {
                     .on_click(cx.listener(|this, _, _, cx| this.scan_documentation(cx)))
             ))
             .when(item.is_project, |el| el.child(
-                crate::work_outline::hints::details_button("project-resync-start", if self.resync_busy || self.resync_status_of() == "checking" { "Checking documents…" } else if matches!(self.resync_status_of(), "readyForReview" | "applying" | "needsDecision") { "View re-sync" } else { "Re-sync documentation" }, &theme)
+                crate::work_outline::hints::details_button("project-resync-start", if self.resync_busy || self.resync_status_of() == "checking" { "Checking documents…" } else if matches!(self.resync_status_of(), "readyForReview" | "applying") { "View re-sync" } else { "Re-sync documentation" }, &theme)
                     .debug_selector(|| "project-resync-start".into())
                     .on_click(cx.listener(|this, _, _, cx| this.start_resync(cx)))
             ))

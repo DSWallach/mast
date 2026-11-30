@@ -425,10 +425,18 @@ returns the job already running. While a job is awaiting review the button reads
   with its sources), showing the conflicting sources, the decision needed and what
   happens next. Answer it in Needs You. The next re-sync reads your answer as
   decision evidence, with the question and the time you answered. The pinned plan
-  stays as it is until a specific proposed edit is shown here and you apply it. While
-  a question is open, re-syncing again with the same documents asks nothing new, and
-  a question already open is never raised twice. A run with no change and no question
-  raises no Required Action.
+  stays as it is until a specific proposed edit is shown here and you apply it. A
+  request stays open until you answer it, or until a check that succeeds no longer
+  asks it, or an edit is applied; Mast then closes it as superseded, and that never
+  counts as your answer. A failed check keeps every open question. While a question
+  is open, re-syncing again with the same documents asks nothing new, and the same
+  question is never raised twice. Questions are matched by their wording, ignoring
+  case and spacing, so a check that rewords a question raises a new request and
+  closes the old one. Closing a request without an answer means you chose not to
+  decide, and that question is not asked again. A run with no change and no
+  question raises no Required Action. **Re-sync documentation** (not "View
+  re-sync") is the button while questions are open; it runs a new check only once
+  every question has been answered or closed.
 - **Apply or Decline.** Apply is tied to exactly the proposal you saw. It publishes
   a new revision of the same plan artifact, and only if the plan is still at the
   revision the proposal was based on and still pinned as primary; otherwise nothing
