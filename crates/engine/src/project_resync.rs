@@ -750,7 +750,7 @@ impl ResyncService {
             let mutation = WorkOutlineMutation::ResolveUserActionRequest(ResolveUserActionRequestParams {
                 outcome: Some("superseded".into()),
                 values: None,
-                via: Some("resync".into()),
+                via: None,
                 user_action_request_id: request.id.clone(),
                 note: Some(why.to_owned()),
                 answer: None,
