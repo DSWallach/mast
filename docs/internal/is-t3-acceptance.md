@@ -1,8 +1,8 @@
 # IS-T3 acceptance page: directives UI (Needs You card, diff view, item section, hand-off dialog, timers)
 
-Status: **DRAFT rev 1, awaiting the independent reviewer.** No production code exists yet and none is written until section 18 reads AGREED.
+Status: **DRAFT rev 2, awaiting the independent reviewer.** Rev 2 answers the coordinator's calls on Q1 to Q6 (section 17) and lays S3 to S6 out from the mockup (new section 4a). No production code exists yet and none is written until section 18 reads AGREED.
 
-Item: Mast work item `39054c07` (Rev 7 section 9.8, the IS-T3 row and the notes under it). Coordinator: `58db2c4a`. Design inputs, all read in full: `instruction-supersession-design-20261129.md` (sections 3, 4.3, 5, 7.6, 8 IS-T3, 9, 11), `MACBOOK-ADDENDUM-20261129-instruction-supersession.md`, `docs/internal/directives.md`, `docs/internal/is-t4-acceptance-matrix.md` (D7, D9, D10, D11 with R3 and R13, A5, A6, A9, P3, P4, P6), and `docs/internal/w5-t12b-acceptance.md` for the item-page conventions. The two mockup artifacts (`4b7cfc4e…` design, `5dbdb035…` card and diff) are **not on this Mac**: `~/.sel/mast/profiles/local/artifacts/<id>/` holds neither, and the registry only mentions their ids. Layout below follows design 4.3 and 7.6 in words; friction is filed and Q4 asks the coordinator for the fragment (`handoff-directives-mockup.fragment.html` on the laptop). Words that say "must" are acceptance criteria.
+Item: Mast work item `39054c07` (Rev 7 section 9.8, the IS-T3 row and the notes under it). Coordinator: `58db2c4a`. Design inputs, all read in full: `instruction-supersession-design-20261129.md` (sections 3, 4.3, 5, 7.6, 8 IS-T3, 9, 11), `MACBOOK-ADDENDUM-20261129-instruction-supersession.md`, `docs/internal/directives.md`, `docs/internal/is-t4-acceptance-matrix.md` (D7, D9, D10, D11 with R3 and R13, A5, A6, A9, P3, P4, P6), and `docs/internal/w5-t12b-acceptance.md` for the item-page conventions. The mockup (`mast-artifact:5dbdb035…`, fragment `5dbdb035-handoff-directives-mockup.fragment.html`) and the laptop copy of the design (`4b7cfc4e…`) were supplied by the coordinator in `~/Work/claude/scratch/`; the design copy differs from the one beside the plan only by a two-line decision header. They were not in the Mac's artifact store (friction filed). Section 4a lists what the mockup shows, what this page takes from it, and the few places the data model forces a deviation. Words that say "must" are acceptance criteria.
 
 Base: branch `work/v030-is-t3`, created from `5fc279961` (IS-T4, which contains IS-T2 at `56d0c3b79`) with W5-T12b `c4f54e4dc` merged by merge commit `7976fdc35`. The merge had no conflicts: the two sides touch disjoint files. No Cargo on this Mac; Fedora runs everything later (section 16).
 
@@ -84,7 +84,8 @@ Reads use `WorkOutlineActions.call(method, params, decode)` (retry with the same
 | active, approved | Edit, Retire | edit / retire |
 | confirmed by the clock (`autoConfirmedAt`) | ✗ undo | reject (allowed, D8) |
 | lapsed (`Rejected` with reason `unreviewed`) | "Accept anyway" | approve (resurrects) |
-| superseded, expired, rejected by a person | none | |
+| dropped row (superseded, in the card or diff) with a **pending replacer** | ✓ and Undo, acting on the replacer: ✓ approves it, Undo rejects it (D8) | approve / reject of the replacer's id |
+| superseded by an approved replacer, expired (by condition or time), rejected by a person | none | |
 | source `instruction` | label "already an instruction" (IS-T4 D7 residual) beside the above | |
 
 **Edit** opens an inline field, 400 characters, Save and Cancel. Save sends one `edit` decision. Cancel writes nothing.
@@ -94,6 +95,34 @@ Reads use `WorkOutlineActions.call(method, params, decode)` (retry with the same
 **Import card.** "Scan for directives" (section empty state, and a button on the Space root section) calls `ImportDirectives` addressed to this device and shows "Found N". The scanner writes `proposed` rows as the system actor, so the reconcile raises the ordinary project card, titled `Import N directives: <project>`. Accept all there approves them as a user. Re-scan is idempotent (IS-T4 A6).
 
 **Copy state chips** (from `DirectiveCopy.state`, section 5 of the diff view): `retired` "retired", `pending` "pending on <device>", `owed` "doc owes an update" with **Dismiss**, `refused` "refused: <reason>", `missing`, `unrelated`, `changedDuringWrite` "changed while writing, will retry", `editedSinceRetire` "edited since", `orphanedDevice` "device not paired" with **Dismiss**, `overCap` "N more not processed" with **Dismiss**, `dismissed`, `unsupportedKind`. A peer without `directive-retire-v1` shows "peer cannot retire". An instruction copy shows "proposal pending in Proposed instructions" (the P5 group), never a second approve button.
+
+## 4a. Layout, from the mockup
+
+Panels are 740 px wide inside a 760 px design width; the diff view is a 760 px modal. Chips use the mockup's tones: new blue, dropped red, changed amber, carried and counts dim; status dots green (in force), amber (provisional), grey (not in force). Sizes and spacing follow the existing outline components, not the mockup's CSS.
+
+**Needs You card.**
+- Header: crumbs `Needs you · Review · <project>`; title `Hand-off contents: generation B → L` (B is `approvedBase.generation`, L the latest recorded generation; plain `Hand-off contents` when there is no `approvedBase`; `Import N directives` when every pending row is an `import` row); chips `N new`, `N dropped`, `N changed`, `N carried`, and on the right `K hand-offs merged` where K = L − B when K > 1.
+- Facts strip: `David-cited changes auto-confirm in <earliest>` (only while a provisional row exists) and `Agent proposals are not in force until accepted` (only while a proposed row exists).
+- Groups in order **New**, **Dropped**, **Changed**, each a list of rows: mono id (`D-21`), text (replaced wording struck through, with `→ superseded by D-3 "…"` on dropped rows), then meta chips: kind, topic (mono), state (`in force · provisional`, `proposed · not in force`, `superseded`, `expired`), source (`David · <date time>` for a verified user message, the chat's short title for an agent row with `(no David message)`, `import` for scanner rows), `N copies to retire` from `copies`, and the timer chip (section 6). Row buttons on the right per the table in section 4.
+- Footer: **Accept all** (primary), **Accept David's only**, **Open diff**, and **Review later** pushed right.
+
+**Diff view.** Crumbs `<project> · Directives · <base revision> → <current>`; chips `gen B · <holder short title> · approved <date>` and `gen L · now`; a **Show carried (N)** toggle (carried hidden by default). Table, columns ID, "Gen B (approved)", "Gen L (now)", "Copies and what happens": a replaced row shows `D-7 → D-3`; an expired row shows `— expired (<reason>)`; new rows show `—` on the left and `No copies yet` on the right. The copies column lists each copy with its state chip (section 4). A closing note, **What the successor was told**, is **computed from the set**, not stored: "D-3, D-5, D-21 are in force. D-22 is proposed, not in force. Retired: '<old wording>'. Ignore that wording wherever it appears." (in force and provisional rows, proposed rows, up to 10 retired wordings). "Which holds?" pairs and the dismiss buttons sit below the table.
+
+**Item page section `directives`.** Summary chips `N active`, `N provisional`, `N proposed`, and the latest revision id. Body: table with columns ID, Kind, Directive, Source · since, the provisional marker as a chip in the source cell, the first 4 rows with **Show all N**, **Retired (N)** and **Open diff** buttons, and the hint `Undo any change from its row`. Row actions appear on hover or focus, not as a fifth column. The project's auto-accept toggle (D4) is a quiet row under the buttons. The existing `required-actions` section shows the card as one compact line, `Hand-off contents · N to review`, that opens the card; no buttons there.
+
+**Hand-off dialog.** The inline block sits above the summary field: chips (new, dropped, changed), up to 5 changed or new rows in the card's row form without row buttons, **Open diff**, and an `Accept all` checkbox, checked by default. With no change the block is absent.
+
+**Deviations the data model forces** (the reviewer may reject any):
+
+| Mockup shows | This page does | Why |
+|---|---|---|
+| "Successor Manager 4c1e is already running with the provisional set" | omitted | the shared revision row carries no holder chat (`render.rs`), so the engine cannot say who is running it |
+| "2 hand-offs + 1 change merged" | `K hand-offs merged` only | mid-session changes are not counted per generation |
+| `6 live workers notified` chip on a row | omitted; the copies chip says `N copies to retire` | live-chat notices are sent, not stored per directive |
+| ✓ and Undo on an expired-by-condition row (D-12) | no buttons on that row | there is no replacer to approve or reject, and no op acknowledges an expiry |
+| `+ 17 directives` chip on the Instructions section | `instructions_summary` unchanged | its output is pinned by `summary_chips_show_the_counts_listed_in_section_2`; counts live on the Directives section |
+| `David · msg 11-29 15:02` | `David · <directive created time>` | a verified source carries ids and an excerpt, not the message time |
+| `gen 7 · Manager 99fd · approved …` holder | holder shown only when the revision has `holderChatId` | as above |
 
 ## 5. Engine changes (S1)
 
@@ -226,7 +255,8 @@ Anything touched keeps its behaviour. Re-review checks each row against the diff
 | `detail-section-<id>` and `-toggle` selectors | `crate::components::detail_section` | unchanged; new ones `detail-section-directives[-toggle]` |
 | Open-state store and forced open | `SectionStore`, `reveal_section` | unchanged; the section forces open only while rows await review |
 | `render()` at most 150 lines, file at most 1,700, no new helper over 80 | `render_stays_under_the_line_budget` | holds: one added `section(...)` call, all logic in the new module |
-| Instructions section and its directives bullet | `details_instructions.rs:447` | unchanged |
+| Instructions section, its directives bullet and its summary chips | `details_instructions.rs:447`, `instructions_summary`, `summary_chips_show_the_counts_listed_in_section_2` | unchanged |
+| `required-actions` section and `work-item-required-actions` selector | `details_user_actions.rs:586` | unchanged; the directive card adds one compact line to its list |
 | Registry counts | `section_registry_lists_each_block_once_per_kind` (Space root 15) | updated to 16 on purpose, and the project kind by one |
 
 **Engine, proto and doc**
@@ -252,7 +282,7 @@ ui-driver: `world::handoff_directives_preset_parses` and the materializer test t
 
 **Seeding.** New preset `handoff-directives` (registered in `SmallWorld::preset_name` and `from_preset`). Its seed function `seed_directives` goes through `EngineCore` rather than the user RPC client: an agent actor writes proposed rows, an agent actor citing a real user message from a seeded chat transcript writes provisional rows (verified source), a user actor writes active rows, and an `import`-source row comes from the system actor. A project item (`isProject`), a second chat for the hand-off, and a Space-root row complete it. **Risk R-1:** the materializer's `core` handle must allow actor-labelled mutations. If it does not, S8 reports the gap and falls back to the engine's test constructor for the fixtures; the flow is not weakened to user-only rows. Time cannot be advanced in a flow, so timers are covered by unit tests with an injected clock and the preview fixes `now`.
 
-**Preview scenes** (Mast-light only, `--light-only`, one image per scene, published with `artifact_publish` after checking `manifest.json` for the full SHA, branch and clean flag; registered in `all_screens`, `render.rs` and `snapshot.rs` like the W5-T12b scenes): `needs-you-directives` (card with chips New 2, Dropped 1, Changed 1, rows for a provisional user-cited replacement with its confirm timer, an agent proposal with its expiry, an `import` row), `directive-diff` (diff view with Changed, New, Dropped and Carried groups, copy chips, one "Which holds?" pair), `details-directives` (item section open: chips "12 active · 2 provisional · 1 proposed", table, "Retired (3)" disclosure, the auto-accept toggle), `hand-off-directives` (dialog with the inline diff and "Accept all" checked).
+**Preview scenes** (Mast-light only, `--light-only`, one image per scene, published with `artifact_publish` after checking `manifest.json` for the full SHA, branch and clean flag; registered in `all_screens`, `render.rs` and `snapshot.rs` like the W5-T12b scenes): `needs-you-directives` (the mockup's card: `generation 7 → 9`, chips 2 new, 2 dropped, 1 changed, 14 carried, rows D-21 provisional with its confirm timer, D-22 agent proposal, D-7 superseded by D-3, D-12 expired, D-5 changed), `directive-diff` (the mockup's diff view, gen 7 → 9, with copy chips, the computed "What the successor was told" note and one "Which holds?" pair), `details-directives` (item section open: chips "15 active · 2 provisional · 1 proposed · d-rev-14", 4 rows and "Show all 18", "Retired (5)", the auto-accept row), `hand-off-directives` (dialog with the inline diff and "Accept all" checked).
 
 **Flow `crates/ui-driver/scenarios/handoff-directives.yaml`** (`world: { preset: handoff-directives, seed: 1 }`, `screenshot: every-step`; selectors only, because item pages and these surfaces expose no a11y text):
 
@@ -283,15 +313,15 @@ Run with `scripts/ui-flow.sh crates/ui-driver/scenarios/handoff-directives.yaml`
 6. `cargo clippy -p mast-proto -p mast-doc -p mast-engine -p mast-ui -p mast-ui-driver`.
 7. The coordinator's integrated-SHA gates (wire, RPC, `cargo nextest run --workspace`, matched-base lint differences per Rev 7). This task does not edit `EngineRpc::handle`.
 
-## 17. Questions for the coordinator (none are David's)
+## 17. Questions for the coordinator (answered; none are David's)
 
-- **Q1.** Card as an engine-written request, ledger as the truth (D1), not a UI-derived list. Recommended; the alternative loses cross-device cards.
-- **Q2.** Drop the design's Space setting for the confirm window (D2).
-- **Q3.** The per-project rule only suppresses cards and notices and never writes approvals (D4). The alternative lets a system actor approve under a standing rule, which changes IS-T1's authorization table; not recommended.
-- **Q4.** Please supply `handoff-directives-mockup.fragment.html` (laptop path in the addendum, section 2) or a rendered image. Without it, S3 to S6 layout follows the words of design 4.3 and 7.6, and the preview is compared with the mockup when it arrives.
-- **Q5.** `approvedBase` on `ListDirectivesReply` (D5) rather than a revision-list RPC.
-- **Q6.** Hand-off dialog review is best effort and never blocks (D7).
+- **Q1.** Accepted: the engine writes the request and the ledger is the truth (D1).
+- **Q2.** Accepted: the confirm window stays fixed at 24 hours (D2). The coordinator logs the Space setting as a follow-up; this task adds none.
+- **Q3.** Accepted: the per-project rule only suppresses cards and notices and never writes approvals (D4).
+- **Q4.** Answered: the coordinator copied the mockup and the laptop design to `~/Work/claude/scratch/`. S3 to S6 are laid out from it (section 4a).
+- **Q5.** Accepted: `approvedBase` goes on `ListDirectivesReply` (D5).
+- **Q6.** Accepted: the hand-off review is best effort and never blocks (D7).
 
 ## 18. Sign-off
 
-Reviewer: _(pending)_. Status: **DRAFT rev 1**. Implementation starts only when this line reads AGREED with the agreed SHA, and a change to the page goes back to the reviewer.
+Reviewer: _(pending)_. Status: **DRAFT rev 2**. Implementation starts only when this line reads AGREED with the agreed SHA, and a change to the page goes back to the reviewer.
