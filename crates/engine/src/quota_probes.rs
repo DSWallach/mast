@@ -283,6 +283,8 @@ pub(crate) struct QuotaService(Arc<Inner>);
 /// Blocking; the loop runs it off the async threads.
 pub(crate) type Activity = Arc<dyn Fn() -> bool + Send + Sync>;
 pub(crate) type WakeHeld = Arc<dyn Fn(Option<&str>) + Send + Sync>;
+/// The `(provider slug, source key)` of every held attempt. Blocking.
+pub(crate) type HeldSources = Arc<dyn Fn() -> Vec<(String, String)> + Send + Sync>;
 
 /// How often the background loop decides whether to poll.
 const ACTIVITY_CHECK: Duration = Duration::from_secs(15);
@@ -302,6 +304,7 @@ struct Inner {
     /// Without it (bare surfaces) the broker stays active and reads poll.
     activity: OnceLock<Activity>,
     wake_held: OnceLock<WakeHeld>,
+    held_sources: OnceLock<HeldSources>,
     last_dispatch: Mutex<Option<Instant>>,
     /// Per-project accounts, shared with the probe.
     managed: Arc<OnceLock<crate::managed_accounts::ManagedAccounts>>,
@@ -418,12 +421,29 @@ impl QuotaService {
                     let active = activity() || service.dispatched_recently();
                     // Going idle -> active makes every provider due at once.
                     broker.set_orchestration_active(active);
-                    let polled = broker.poll_due_sources();
+                    let polled = service.poll_sources(&broker);
                     service.notify_fresh_headroom(&broker, polled);
                 })
                 .await;
             }
         });
+    }
+
+    /// Poll every due source. Sources with held work are named to the broker,
+    /// which keeps probing them however long the hold lasts. Blocking.
+    pub(crate) fn poll_sources(&self, broker: &QuotaBroker) -> Vec<(Provider, Source)> {
+        let held: Vec<(Provider, Source)> = self
+            .0
+            .held_sources
+            .get()
+            .map(|held| held())
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|(provider, source)| {
+                Some((Provider::from_slug(&provider)?, Source::from_key(&source)?))
+            })
+            .collect();
+        broker.poll_due_sources_holding(&held)
     }
 
     /// Wake held work on a provider once any of its sources has a fresh,
@@ -466,8 +486,8 @@ impl QuotaService {
         if let Some((provider, source)) = source {
             broker.register_source(provider, source);
         }
-        let polling = broker.clone();
-        let polled = tokio::task::spawn_blocking(move || polling.poll_due_sources())
+        let (service, polling) = (self.clone(), broker.clone());
+        let polled = tokio::task::spawn_blocking(move || service.poll_sources(&polling))
             .await
             .map_err(|error| EngineError::Other(format!("quota poll: {error}")))?;
         self.notify_fresh_headroom(broker, polled);
@@ -874,6 +894,14 @@ pub(crate) fn wire_launch_quota(
     }
     service.set_activity(sessions.quota_activity(store.clone()));
     let _ = service.0.wake_held.set(doc_host.quota_waker());
+    // Weak, like the waker: a retired engine must be able to drop its store.
+    let held_store = Arc::downgrade(&store);
+    let _ = service.0.held_sources.set(Arc::new(move || {
+        held_store
+            .upgrade()
+            .and_then(|store| store.quota_held_sources().ok())
+            .unwrap_or_default()
+    }));
     sessions.set_turn_quota(TurnGate {
         service: service.clone(),
         accounts: accounts.clone(),

@@ -51,6 +51,10 @@ impl Provider {
         }
     }
 
+    pub fn from_slug(slug: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|provider| provider.slug() == slug)
+    }
+
     /// The harness id that keys per-provider settings.
     pub fn harness_id(self) -> &'static str {
         match self {
@@ -186,6 +190,15 @@ impl Source {
         match self {
             Source::Default => "default".into(),
             Source::Managed(id) => format!("managed:{id}"),
+        }
+    }
+
+    /// The source a hold receipt's [`Self::key`] names.
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key.strip_prefix("managed:") {
+            Some(id) if !id.is_empty() => Some(Source::Managed(id.into())),
+            Some(_) => None,
+            None => (key == "default").then_some(Source::Default),
         }
     }
 }
@@ -480,7 +493,7 @@ struct ProviderState {
 
 /// A managed source nobody has claimed for this many poll intervals is
 /// dropped. The startup drain re-claims held work, which registers it again.
-const IDLE_SOURCE_INTERVALS: i32 = 20;
+pub(crate) const IDLE_SOURCE_INTERVALS: i32 = 20;
 
 #[derive(Clone, Copy)]
 struct Reservation {
@@ -889,11 +902,24 @@ impl QuotaBroker {
     /// provider and each registered managed login. Returns what it polled.
     /// A managed source nobody has claimed for a while is dropped first.
     pub fn poll_due_sources(&self) -> Vec<(Provider, Source)> {
+        self.poll_due_sources_holding(&[])
+    }
+
+    /// [`Self::poll_due_sources`] for a caller that knows which sources have
+    /// held work. Such a source is never dropped for being idle, and is
+    /// registered if the broker has not seen it since a restart: only its next
+    /// fresh reading, after the reset, wakes the held work.
+    pub fn poll_due_sources_holding(&self, held: &[(Provider, Source)]) -> Vec<(Provider, Source)> {
         let now = self.clock.now();
         let due: Vec<(Provider, Source)> = {
             let mut state = self.lock_state();
             if !state.active {
                 return Vec::new();
+            }
+            for (provider, source) in held {
+                if *source != Source::Default {
+                    state.entry_mut(*provider, source).last_claimed = Some(now);
+                }
             }
             let idle = self.interval(Provider::ClaudeCode) * IDLE_SOURCE_INTERVALS;
             state
@@ -3031,6 +3057,35 @@ mod tests {
             "an unclaimed managed source stops being polled"
         );
         assert!(!b.has_bound_headroom(Provider::ClaudeCode, &managed, 0.02));
+
+        // A source with held work is never dropped, and one the broker lost
+        // track of (a restart) is registered again.
+        let held = [(Provider::ClaudeCode, managed.clone())];
+        let polled = b.poll_due_sources_holding(&held);
+        assert!(polled.contains(&(Provider::ClaudeCode, managed.clone())));
+        clock.advance(Duration::from_secs(90 * (IDLE_SOURCE_INTERVALS as u64 + 1)));
+        let polled = b.poll_due_sources_holding(&held);
+        assert!(polled.contains(&(Provider::ClaudeCode, managed.clone())));
+        assert!(b.has_bound_headroom(Provider::ClaudeCode, &managed, 0.02));
+        clock.advance(Duration::from_secs(90 * (IDLE_SOURCE_INTERVALS as u64 + 1)));
+        let polled = b.poll_due_sources_holding(&[]);
+        assert!(
+            !polled.iter().any(|(_, source)| *source == managed),
+            "once the hold clears the source ages out again"
+        );
+    }
+
+    #[test]
+    fn a_hold_receipt_names_its_source_and_provider() {
+        for source in [Source::Default, Source::Managed("work".into())] {
+            assert_eq!(Source::from_key(&source.key()), Some(source));
+        }
+        assert_eq!(Source::from_key("managed:"), None);
+        assert_eq!(Source::from_key("other"), None);
+        for provider in Provider::ALL {
+            assert_eq!(Provider::from_slug(provider.slug()), Some(provider));
+        }
+        assert_eq!(Provider::from_slug("nope"), None);
     }
 
     #[test]

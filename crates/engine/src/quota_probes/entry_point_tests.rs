@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use tokio::sync::Notify;
 
 use super::*;
-use crate::quota_broker::MockClock;
+use crate::quota_broker::{IDLE_SOURCE_INTERVALS, MockClock};
 use crate::work_outline_launch::LaunchStep;
 use crate::{EngineCore, HarnessRegistry};
 
@@ -343,7 +343,7 @@ impl Fixture {
 
     fn poll(&self) {
         self.broker.set_orchestration_active(true);
-        let polled = self.broker.poll_due_sources();
+        let polled = self._quota.poll_sources(&self.broker);
         self._quota.notify_fresh_headroom(&self.broker, polled);
     }
 
@@ -1192,6 +1192,57 @@ async fn an_unverifiable_managed_login_holds_without_starting() {
     assert_eq!(receipt["login"], "Work");
     assert!(fixture.starts(prompt).is_empty());
     assert_eq!(fixture.broker.reservations_issued(), 0);
+    fixture.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_held_managed_turn_wakes_after_its_reset_past_the_idle_aging_window() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    let (id, account) = fixture.managed_account("Work", 9);
+    let aging = Duration::from_secs(90 * (IDLE_SOURCE_INTERVALS as u64 + 1));
+    let reset = fixture.clock.now() + chrono::Duration::from_std(aging * 2).unwrap();
+    lock(&fixture.managed_script).insert(
+        id.clone(),
+        Ok((
+            ProbeReading {
+                windows: vec![ScopedUsageWindow {
+                    label: "Session".into(),
+                    used_fraction: 0.95,
+                    resets_at: Some(reset),
+                    ..Default::default()
+                }],
+                credit_budget_fraction: None,
+            },
+            account,
+        )),
+    );
+    let prompt = "quota fixture held past the aging window";
+    let held = fixture.submit("held-managed", prompt, Some(&id)).await;
+    fixture.wait_for_verdict(&held.command_id, "capped").await;
+    assert!(fixture.starts(prompt).is_empty());
+
+    // The hold outlasts the idle window: nothing claims the source again,
+    // but the held turn keeps it in the poll set.
+    fixture.clock.advance(Duration::from_secs(90));
+    fixture.poll();
+    fixture.clock.advance(aging);
+    fixture.poll();
+    assert!(fixture.starts(prompt).is_empty(), "still before the reset");
+    assert!(
+        fixture
+            .broker
+            .source_outcome(Provider::ClaudeCode, &Source::Managed(id.clone()))
+            .is_some(),
+        "the held source is still being probed"
+    );
+
+    // The window resets and the login reads fresh headroom.
+    fixture.managed_reading(&id, account, 0.05);
+    fixture.clock.advance(aging);
+    fixture.poll();
+    fixture.wait_for_start(prompt).await;
+    assert_eq!(fixture.starts(prompt), [HarnessId::ClaudeCode]);
+    assert_eq!(fixture.broker.reservations_issued(), 1);
     fixture.core.shutdown().await;
 }
 

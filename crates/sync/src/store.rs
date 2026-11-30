@@ -676,6 +676,24 @@ impl DocsStore {
         })
     }
 
+    /// The `(provider, source)` of every held attempt, as its receipt recorded
+    /// them. A source with a hold keeps being probed, so its reset can wake it.
+    pub fn quota_held_sources(&self) -> Result<Vec<(String, String)>, StoreError> {
+        store_blocking(|| {
+            let conn = self.conn();
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT provider, source FROM (
+                     SELECT CASE WHEN json_valid(receipt) THEN json_extract(receipt, '$.provider') END AS provider,
+                            CASE WHEN json_valid(receipt) THEN json_extract(receipt, '$.source') END AS source
+                     FROM quota_attempts WHERE claimed=0)
+                 WHERE provider IS NOT NULL AND source IS NOT NULL",
+            )?;
+            Ok(stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<Result<_, _>>()?)
+        })
+    }
+
     pub fn quota_receipt(&self, attempt_id: &str) -> Result<Option<String>, StoreError> {
         store_blocking(|| {
             self.conn().query_row(
