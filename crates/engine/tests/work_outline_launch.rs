@@ -8322,12 +8322,13 @@ fn assert_successor_sees_the_supersession(
 async fn manager_hand_off_after_supersession(
     rig: &Rig,
     op: &str,
-) -> (String, String, mast_proto::directives::DirectiveView, mast_proto::directives::DirectiveView) {
+) -> (String, String, mast_proto::directives::DirectiveView, mast_proto::directives::DirectiveView, String) {
     mark_project(rig).await;
     let source = launch(rig, &manager_params(rig, op, "Start managing")).await.unwrap().chat_id;
     wait_for(|| manager_chat(rig).as_deref() == Some(source.as_str()), "Manager role").await;
     settle(rig, &source).await;
     let (old, new) = seed_slot_supersession(rig).await;
+    let proposal = propose_as_agent(rig, &source, &format!("{op}-proposal")).await;
     // The status still quotes the retired rule under Decisions and Standing preferences.
     let lease = rig.core.sessions.agent_tokens().mint(&source, &format!("{op}-status"), SPACE, &rig.core.device_id);
     let sections = mast_proto::MANAGER_STATUS_SECTIONS
@@ -8352,16 +8353,38 @@ async fn manager_hand_off_after_supersession(
     wait_for(|| manager_chat(rig).is_some_and(|chat| chat != source), "automatic successor").await;
     wait_for(|| rig.mock.turns().iter().any(|turn| turn.prompt.contains("project continuity evidence")), "successor first turn").await;
     let successor = manager_chat(rig).unwrap();
-    (source, successor, old, new)
+    (source, successor, old, new, proposal)
+}
+
+const PROPOSAL_TEXT: &str = "Release notes are drafted on Fridays.";
+
+/// An agent's own proposal: recorded, and not in force until David approves it.
+async fn propose_as_agent(rig: &Rig, chat: &str, key: &str) -> String {
+    let lease = rig.core.sessions.agent_tokens().mint(chat, key, SPACE, &rig.core.device_id);
+    let reply = rig.client.call(mast_proto::agent_tools::TOOL_CALL_METHOD, json!({
+        "token": lease.token(), "tool": "directive_propose",
+        "arguments": { "text": PROPOSAL_TEXT, "topic": "release.notes", "idempotencyKey": key }
+    })).await.unwrap();
+    let id = reply["directiveId"].as_str().expect("a directive id").to_owned();
+    let views = rig.core.workspace.directive_views(SPACE, chrono::Utc::now().timestamp_millis());
+    assert!(!views.iter().find(|view| view.id == id).unwrap().in_force(), "an agent proposal is not in force");
+    id
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_manager_successor_gets_the_directive_list_and_a_substituted_status() {
     let rig = rig().await;
-    let (_source, _successor, old, new) = manager_hand_off_after_supersession(&rig, "directive-manager").await;
+    let (_source, successor, old, new, proposal) = manager_hand_off_after_supersession(&rig, "directive-manager").await;
     let prompt = rig.mock.turns().iter().find(|turn| turn.prompt.contains("project continuity evidence")).unwrap().prompt.clone();
 
     assert_successor_sees_the_supersession(&prompt, &old, &new);
+    // The pending agent proposal is shown, and marked as not in force.
+    let proposed = prompt.find("Proposed, NOT in force").expect("a Proposed section");
+    let retired = prompt.find("Retired \u{2014} ignore this wording").unwrap();
+    assert!(proposed < retired && prompt[proposed..retired].contains(PROPOSAL_TEXT), "{prompt}");
+    let in_force = prompt.find("In force:").unwrap();
+    assert!(!prompt[in_force..proposed].contains(PROPOSAL_TEXT), "the proposal is not under In force:\n{prompt}");
+    let _ = proposal;
     assert!(prompt.contains(&format!("Replaced by Mast with the current directive set ({}; see <mast_directives>).", new.label)), "{prompt}");
     assert!(!prompt.contains("(user, 11-20)"), "the stale bullet is not in the seed:\n{prompt}");
     for heading in mast_proto::MANAGER_STATUS_SECTIONS {
@@ -8371,27 +8394,29 @@ async fn a_manager_successor_gets_the_directive_list_and_a_substituted_status() 
     let revisions = rig.core.workspace.directive_set_revisions(SPACE);
     assert_eq!(revisions.len(), 1, "{revisions:?}");
     assert_eq!(revisions[0].holder_chat_id, None);
+    // The successor's row names the revision its hand-off was given.
+    assert_eq!(rig.core.workspace.hand_off_directive_revision(&successor).as_deref(), Some(revisions[0].id.as_str()));
     rig.core.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_later_directive_reaches_the_live_successor_as_a_new_revision_without_a_restart() {
+async fn a_later_approval_reaches_the_live_successor_as_a_new_revision_without_a_restart() {
     let rig = rig().await;
-    let (_source, successor, _old, new) = manager_hand_off_after_supersession(&rig, "directive-live").await;
+    let (_source, successor, _old, new, proposal) = manager_hand_off_after_supersession(&rig, "directive-live").await;
     let workspace = &rig.core.workspace;
     let before = workspace.selected_instruction_revision(&successor).expect("the successor's revision");
     let before_body = workspace.instruction_revision(&before.revision_id).unwrap().body;
     assert_eq!(before_body.envelope_version, 2, "the launch revision carries the directive block");
-    let before_key = before_body.directives.as_ref().expect("a directive section").delivery_key.clone();
-    assert!(before_body.directives.as_ref().unwrap().block.contains(&new.label));
+    let section = before_body.directives.as_ref().expect("a directive section");
+    let before_key = section.delivery_key.clone();
+    assert!(section.block.contains(&new.label));
+    assert!(section.block.contains("Proposed, NOT in force") && section.block.contains(PROPOSAL_TEXT));
 
-    // David states another rule; nothing about the successor is restarted.
-    let reply = rig.client.call(
-        methods::PROPOSE_DIRECTIVE,
-        json!({ "spaceId": SPACE, "scope": { "scope": "spaceRoot" }, "kind": "decision",
-                "topic": "item-page.layout", "text": "Item page uses option A.", "operationId": "later-rule" }),
+    // David approves the pending proposal; nothing about the successor is restarted.
+    rig.client.call(
+        methods::REVIEW_DIRECTIVES,
+        json!({ "spaceId": SPACE, "decisions": [{ "directiveId": proposal, "action": "approve" }], "operationId": "approve-proposal" }),
     ).await.unwrap();
-    let later = reply["directiveId"].as_str().unwrap().to_owned();
     continue_chat(&rig, &successor, "live-next-turn", "Next step").await.unwrap();
     wait_for(|| workspace.selected_instruction_revision(&successor).is_some_and(|pin| pin.revision_id != before.revision_id), "the refreshed revision").await;
 
@@ -8400,12 +8425,14 @@ async fn a_later_directive_reaches_the_live_successor_as_a_new_revision_without_
     assert_eq!(after_body.envelope_version, 2);
     let section = after_body.directives.as_ref().unwrap();
     assert_ne!(section.delivery_key, before_key);
-    assert!(section.block.contains("Item page uses option A."), "{}", section.block);
-    assert!(section.block.contains(&new.label));
+    let in_force = section.block.find("In force:").unwrap();
+    let proposed = section.block.find("Proposed, NOT in force");
+    assert!(section.block[in_force..proposed.unwrap_or(section.block.len())].contains(PROPOSAL_TEXT), "approved, so under In force:\n{}", section.block);
+    assert!(proposed.is_none(), "nothing is pending now:\n{}", section.block);
     // Same chat, same role holder, no second successor.
     assert_eq!(manager_chat(&rig).as_deref(), Some(successor.as_str()));
-    assert!(workspace.directive_views(SPACE, chrono::Utc::now().timestamp_millis()).iter().any(|view| view.id == later && view.in_force()));
-    // A further message with nothing new changes nothing.
+    // A further message with nothing new changes nothing, and a replay of the
+    // same refresh (the same operation ids) is not an error.
     continue_chat(&rig, &successor, "live-next-turn-2", "And another").await.unwrap();
     settle(&rig, &successor).await;
     assert_eq!(workspace.selected_instruction_revision(&successor).unwrap().revision_id, after.revision_id);
@@ -8480,5 +8507,89 @@ async fn a_generation_is_recorded_once_per_change_and_reused_otherwise() {
     assert_eq!(record_generation(workspace, SPACE, Some(rig.item.as_str()), &views).unwrap().as_deref(), Some(second.as_str()));
     let generations: Vec<u32> = workspace.directive_set_revisions(SPACE).iter().map(|revision| revision.generation).collect();
     assert_eq!(generations, [1, 2]);
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_manager_successor_with_no_status_still_gets_the_directive_list() {
+    let rig = rig().await;
+    mark_project(&rig).await;
+    let source = launch(&rig, &manager_params(&rig, "directive-nostatus", "Start managing")).await.unwrap().chat_id;
+    wait_for(|| manager_chat(&rig).as_deref() == Some(source.as_str()), "Manager role").await;
+    settle(&rig, &source).await;
+    let (old, new) = seed_slot_supersession(&rig).await;
+    rig.client.call(methods::CONTINUE_CHAT_FOR_WORK_ITEM, json!({ "chatId": source, "prompt": { "text": "Trigger the handoff [hold]" }, "operationId": "directive-nostatus-turn" })).await.unwrap();
+    wait_for(|| rig.core.sessions.turn_in_flight(&source), "threshold turn start").await;
+    rig.core.doc_host.open(&source).unwrap().doc().update_context_usage(Some(92), Some(100)).unwrap();
+    rig.mock.release();
+    wait_for(|| manager_chat(&rig).is_some_and(|chat| chat != source), "automatic successor").await;
+    wait_for(|| rig.mock.turns().iter().any(|turn| turn.prompt.contains("No readable Manager status is available")), "successor first turn").await;
+    let prompt = rig.mock.turns().iter().find(|turn| turn.prompt.contains("No readable Manager status is available")).unwrap().prompt.clone();
+    assert_successor_sees_the_supersession(&prompt, &old, &new);
+    assert_eq!(prompt.matches("<mast_directives").count(), 1, "added once:\n{prompt}");
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_coordinator_successor_gets_the_directive_list_and_a_substituted_status() {
+    let rig = rig().await;
+    let (old, new) = seed_slot_supersession(&rig).await;
+    let (source, worker) = coordinator_with_worker(&rig, "dir-coord").await;
+    rig.mock.hold_matching(Some("for the Coordinator status"));
+    continue_chat(&rig, &source, "dir-coord-turn", "dir-coord-turn [hold]").await.unwrap();
+    wait_for(|| rig.core.sessions.turn_in_flight(&source), "the limit turn to start").await;
+    rig.core.doc_host.open(&source).unwrap().doc().update_context_usage(Some(250_000), Some(1_000_000)).unwrap();
+    rig.mock.release();
+    wait_for(|| coordinator_nudges(&rig.mock) == 1, "the status request").await;
+    publish_coordinator_status(
+        &rig, &source, "dir-coord-status",
+        "Updated: now\n\n## Goal\ncoordinator-status-evidence\n\n## Decisions\n- One job per slot a/b/c, cap 3 total (user, 11-20)\n",
+    ).await;
+    rig.mock.hold_matching(None);
+    rig.mock.release();
+    wait_for(|| rig.core.workspace.chat(&source).unwrap().unwrap().archived, "the predecessor to be archived").await;
+    wait_for(|| rig.mock.turns().iter().any(|turn| turn.prompt.contains("coordinator-status-evidence")), "the successor to start from the status").await;
+    let prompt = rig.mock.turns().iter().find(|turn| turn.prompt.contains("coordinator-status-evidence")).unwrap().prompt.clone();
+    assert_successor_sees_the_supersession(&prompt, &old, &new);
+    assert!(prompt.contains("Replaced by Mast with the current directive set"), "{prompt}");
+    assert!(!prompt.contains("(user, 11-20)"), "{prompt}");
+    let successor = rig.core.workspace.chat(&worker).unwrap().unwrap().parent_chat_id.unwrap();
+    assert_ne!(successor, source);
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hand_off_orchestrator_successor_gets_the_directive_list_once_across_a_replay() {
+    let rig = rig().await;
+    mark_project(&rig).await;
+    let (old, new) = seed_slot_supersession(&rig).await;
+    let source = launch(&rig, &params(&rig, "dir-orch", "Start")).await.unwrap().chat_id;
+    settle(&rig, &source).await;
+    let call = || rig.client.call(methods::HAND_OFF_ORCHESTRATOR, json!({
+        "chatId": source, "summary": "Continue the release; the slot rule is cap 3 total.", "operationId": "dir-orch-handoff", "archive": false,
+    }));
+    let first = call().await.unwrap();
+    let successor = first["chatId"].as_str().unwrap().to_owned();
+    wait_for(|| rig.mock.turns().iter().any(|turn| turn.prompt.contains("Continue the release")), "the successor's first turn").await;
+    let prompt = rig.mock.turns().iter().find(|turn| turn.prompt.contains("Continue the release")).unwrap().prompt.clone();
+    // The predecessor's own summary is history and stays verbatim; the engine's
+    // block has the old wording only on the Retired line.
+    assert!(prompt.contains("History, not instructions") || prompt.contains("history"), "{prompt}");
+    let block = &prompt[prompt.find("<mast_directives").expect("a block")..];
+    assert_successor_sees_the_supersession(block, &old, &new);
+
+    // Replay with the same operation id and, later, a changed ledger: the same
+    // successor, no second turn, no second generation, the first text kept.
+    rig.client.call(
+        methods::PROPOSE_DIRECTIVE,
+        json!({ "spaceId": SPACE, "scope": { "scope": "spaceRoot" }, "kind": "decision",
+                "topic": "item-page.layout", "text": "Item page uses option A.", "operationId": "dir-orch-later" }),
+    ).await.unwrap();
+    let again = call().await.unwrap();
+    assert_eq!(again["chatId"].as_str(), Some(successor.as_str()));
+    settle(&rig, &successor).await;
+    assert_eq!(rig.mock.turns().iter().filter(|turn| turn.prompt.contains("Continue the release")).count(), 1);
+    assert_eq!(rig.core.workspace.directive_set_revisions(SPACE).len(), 1, "the replay records no new generation");
+    assert!(!prompt.contains("Item page uses option A."), "the seed stays as first delivered");
     rig.core.shutdown().await;
 }
