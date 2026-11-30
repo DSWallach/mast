@@ -1640,8 +1640,26 @@ fn an_over_budget_manager_is_flagged_and_can_still_shrink() {
         let chars = if i == 0 { first } else { 1_000 };
         ids.push(instruct(&mut doc, &format!("fill-{i}"), Some(&a), &"x".repeat(chars)));
     }
-    // Within the budget until the Manager exists: the upgrade path.
-    adopt_manager(&mut doc, &a);
+    // Within the budget until the Manager exists: the upgrade path. Adoption
+    // now refuses to put it over, so seed the record as a sync would deliver
+    // it (the instructions grew on another device).
+    doc.upsert_chat(&space_chat("mgr", Some(SPACE))).unwrap();
+    assign(&mut doc, "as-mgr", "mgr", &a);
+    assert!(doc.adopt_standing_role(mast_proto::StandingRoleKind::Manager, &a, "mgr", &[]).is_err());
+    let role_id = mast_proto::standing_role_id(mast_proto::StandingRoleKind::Manager, &a);
+    doc.commit_rows(vec![(
+        crate::registry::standing_roles::KIND_STANDING_ROLES,
+        role_id.clone(),
+        crate::registry::OpKind::Upsert,
+        std::collections::BTreeMap::from([
+            ("id".to_owned(), serde_json::json!(role_id)),
+            ("role".to_owned(), serde_json::json!(mast_proto::StandingRoleKind::Manager)),
+            ("scopeItemId".to_owned(), serde_json::json!(a)),
+            ("currentChatId".to_owned(), serde_json::json!("mgr")),
+            ("chain".to_owned(), serde_json::json!(["mgr"])),
+        ]),
+    )])
+    .unwrap();
     let snapshot = snap(&doc);
     assert!(snapshot.effective_instructions(&a).within_budget);
     let managed = snapshot.budgeted_instructions(&a);
@@ -1821,11 +1839,12 @@ fn only_a_kept_session_over_the_role_revision_declines_the_role_and_ordinary_cha
 /// Instructions on `scope` totalling exactly `total` characters; returns the
 /// id of the last chunk, which the caller can edit to move the total.
 fn fill_instructions(doc: &mut RegistryDoc, scope: &str, tag: &str, total: usize) -> (String, usize) {
+    // The remainder goes first, so the last chunk is a full 1,000.
     let mut left = total;
     let mut last = (String::new(), 0);
     let mut n = 0;
     while left > 0 {
-        let chunk = left.min(1_000);
+        let chunk = if n == 0 && left % 1_000 != 0 { left % 1_000 } else { 1_000 };
         last = (instruct(doc, &format!("{tag}-{n}"), Some(scope), &"x".repeat(chunk)), chunk);
         left -= chunk;
         n += 1;
