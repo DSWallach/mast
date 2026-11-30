@@ -812,7 +812,7 @@ impl WorkItemLaunchService {
                 mast_proto::ScheduledTaskRefresh::Weekly =>
                     run.created_at.saturating_sub(chat.created_at.timestamp_millis()) >= 7 * 24 * 60 * 60 * 1000,
                 mast_proto::ScheduledTaskRefresh::ContextHeavy => self.doc_host.open(&target).ok()
-                    .and_then(|handle| handle.doc().context_usage())
+                    .and_then(|handle| handle.doc().context_usage_at_peak())
                     .map(|usage| usage.within_limit(
                         self.workspace.chat_config(&target)
                             .and_then(|config| mast_proto::context_limit_tokens(&config.model_options)),
