@@ -934,6 +934,7 @@ fn revision_wire_names_are_pinned() {
         envelope_version: 1,
         envelope_sha256: "e".into(),
         hash: "h".into(),
+        directives: None,
     };
     let body_json = json!({
         "entries":[{"instructionId":"i","sourceKind":"workItem","scopeId":"w","scopeTitle":"W",
@@ -1521,4 +1522,105 @@ fn the_manager_role_text_follows_the_projects_worker_model() {
     let stacked = stack_manager_role_entry(Vec::new(), Some(&role));
     assert!(stacked[0].text.contains("gpt-codex"));
     assert!(!stacked[0].text.contains("claude-sonnet-5-5"));
+}
+
+// ── envelope version 2 (directive section) ──────────────────────────────────
+
+const GOLDEN_V2_HASH: &str = "231ab81ca11ab5860ac22ac1aaa9c08101157e15a1ba1a54b283f455493724d9";
+
+fn v2_entries() -> Vec<InstructionRevisionEntry> {
+    vec![entry("i-1", InstructionSourceKind::SpaceRoot, "s-1", "Space root", "Rule one.")]
+}
+
+fn v2_section() -> DirectivesSection {
+    DirectivesSection {
+        block: "<mast_directives project=\"P\" key=\"abcdef012345\">\nIn force:\nD-1 [rule] Keep it small.\n</mast_directives>\n".into(),
+        delivery_key: "dk-1".into(),
+        retired_set_hash: "rh-1".into(),
+        retired_count: 2,
+    }
+}
+
+#[test]
+fn v2_hash_is_pinned_and_covers_the_section() {
+    let section = v2_section();
+    assert_eq!(canonical_revision_hash_v2(&v2_entries(), &section), GOLDEN_V2_HASH);
+    let mut changed = section.clone();
+    changed.retired_set_hash = "rh-2".into();
+    assert_ne!(canonical_revision_hash_v2(&v2_entries(), &changed), GOLDEN_V2_HASH);
+    // Not the version 1 hash of the same entries.
+    assert_ne!(canonical_revision_hash(&v2_entries(), 1), GOLDEN_V2_HASH);
+}
+
+#[test]
+fn v2_renders_the_instructions_then_the_directive_block() {
+    let body = build_revision_body_with(v2_entries(), Some(v2_section())).unwrap();
+    assert_eq!(body.envelope_version, INSTRUCTION_ENVELOPE_VERSION_DIRECTIVES);
+    assert_eq!(body.hash, GOLDEN_V2_HASH);
+    let rendered = verified_revision_envelope(&body).unwrap();
+    let expected = format!(
+        "<mast_work_outline_instructions version=\"2\" hash=\"{}\">\n\
+         {ENVELOPE_V1_PREAMBLE}\n\
+         \n\
+         [Space root]\n\
+         1. Rule one.\n\
+         </mast_work_outline_instructions>\n\
+         {}",
+        &GOLDEN_V2_HASH[..12],
+        v2_section().block
+    );
+    assert_eq!(rendered, expected);
+    assert_eq!(body.envelope_sha256, envelope_sha256(&rendered));
+    assert_eq!(verify_revision_body(&body), Ok(()));
+    // The delivered envelope carries the block before the host's ladder.
+    let envelope = InstructionEnvelope::from_revision("r", &body).unwrap();
+    let block_at = envelope.rendered.find("<mast_directives").unwrap();
+    let ladder_at = envelope.rendered.find(PRECEDENCE_LADDER_GUIDANCE).unwrap();
+    assert!(block_at < ladder_at);
+}
+
+#[test]
+fn v2_detects_tampering_with_the_section() {
+    let mut body = build_revision_body_with(v2_entries(), Some(v2_section())).unwrap();
+    body.directives.as_mut().unwrap().block.push_str("D-9 [rule] injected\n");
+    assert!(matches!(
+        verify_revision_body(&body),
+        Err(IntegrityError::HashMismatch { .. })
+    ));
+    let mut stripped = build_revision_body_with(v2_entries(), Some(v2_section())).unwrap();
+    stripped.directives = None;
+    assert_eq!(
+        verify_revision_body(&stripped),
+        Err(IntegrityError::UnsupportedEnvelopeVersion(2))
+    );
+}
+
+#[test]
+fn v1_bodies_are_unchanged_by_the_directive_field() {
+    // A version 1 body serializes without a `directives` key, so its wire
+    // form, hash and rendered bytes are exactly what they were.
+    let body = build_revision_body(golden_entries()).unwrap();
+    let json = serde_json::to_value(&body).unwrap();
+    assert!(json.get("directives").is_none());
+    assert_eq!(body.hash, GOLDEN_V1_HASH);
+    assert_eq!(body.envelope_sha256, GOLDEN_V1_ENVELOPE_SHA256);
+    assert_eq!(verify_revision_body(&body), Ok(()));
+    let decoded: InstructionRevisionBody = serde_json::from_value(json).unwrap();
+    assert_eq!(decoded, body);
+    // `build_revision_body_with(None)` is the same builder.
+    assert_eq!(build_revision_body_with(golden_entries(), None).unwrap(), body);
+}
+
+#[test]
+fn v2_bodies_compare_with_their_directive_lines() {
+    let v1 = build_revision_body(v2_entries()).unwrap();
+    let v2 = build_revision_body_with(v2_entries(), Some(v2_section())).unwrap();
+    let comparison = compare_instruction_revisions(&v1, &v2).unwrap();
+    assert!(
+        comparison
+            .line_diff
+            .iter()
+            .any(|line| line.kind == TextDiffKind::Added && line.text.contains("D-1 [rule]")),
+        "{comparison:?}"
+    );
 }

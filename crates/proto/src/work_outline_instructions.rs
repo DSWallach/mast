@@ -32,6 +32,9 @@ use crate::work_outline::{
 
 /// The only envelope version this build renders.
 pub const INSTRUCTION_ENVELOPE_VERSION: u32 = 1;
+/// Version 2 adds the directive section. Only built for hosts advertising
+/// `directive-ledger-v1`; other hosts get version 1 and the hand-off text.
+pub const INSTRUCTION_ENVELOPE_VERSION_DIRECTIVES: u32 = 2;
 
 /// The precedence rule shown by the Effective Instructions view (fixed text;
 /// [`EffectiveInstructions::precedence_rule`]).
@@ -511,9 +514,34 @@ pub struct InstructionRevisionBody {
     /// [`envelope_sha256`] of the rendered envelope.
     #[serde(default)]
     pub envelope_sha256: String,
-    /// [`canonical_revision_hash`] of `(entries, envelopeVersion)`.
+    /// [`canonical_revision_hash`] of `(entries, envelopeVersion)`; for
+    /// envelope version 2 it also covers `directives`.
     #[serde(default)]
     pub hash: String,
+    /// The `<mast_directives>` section of an envelope version 2 revision
+    /// (IS-T2). Absent on version 1, whose bytes and hash never change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directives: Option<DirectivesSection>,
+}
+
+/// The directive section of an envelope version 2 revision: the rendered
+/// block plus the keys a live chat is compared by. Rendered by
+/// `directives_render::render_directive_block`; stored whole so verification
+/// never needs the ledger.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectivesSection {
+    /// The block text, ending with a newline.
+    #[serde(default)]
+    pub block: String,
+    /// `directives_render::DirectiveKeys::delivery_key` when it was built.
+    #[serde(default)]
+    pub delivery_key: String,
+    /// Hash over every retired directive that was ever in force, uncapped.
+    #[serde(default)]
+    pub retired_set_hash: String,
+    #[serde(default)]
+    pub retired_count: u32,
 }
 
 /// Reader integrity of a revision. Lenient: unknown reads as `corrupt`
@@ -1003,6 +1031,20 @@ pub fn canonical_revision_hash(entries: &[InstructionRevisionEntry], version: u3
     sha256_hex(canonical_json(&value).as_bytes())
 }
 
+/// Version 2 hash: `hex(sha256(canonical_json({"directives": section,
+/// "entries": entries, "envelopeVersion": 2})))`.
+pub fn canonical_revision_hash_v2(
+    entries: &[InstructionRevisionEntry],
+    directives: &DirectivesSection,
+) -> String {
+    let value = serde_json::json!({
+        "directives": directives,
+        "entries": entries,
+        "envelopeVersion": INSTRUCTION_ENVELOPE_VERSION_DIRECTIVES,
+    });
+    sha256_hex(canonical_json(&value).as_bytes())
+}
+
 /// The instruction-content key drift compares: instruction ids, source
 /// kinds, text, and order, ignoring scope ids and titles and provenance. A
 /// renamed item (or ancestor) keeps its key, so a title change is not drift,
@@ -1116,8 +1158,30 @@ pub fn render_instruction_envelope(
 }
 
 fn render_v1_envelope(entries: &[InstructionRevisionEntry], hash: &str, tag: &str) -> String {
+    render_envelope_text(entries, hash, tag, 1)
+}
+
+/// Version 2: the version 1 layout with `version="2"`, then the directive
+/// block as a second element after the Work Outline instructions.
+fn render_v2_envelope(
+    entries: &[InstructionRevisionEntry],
+    directives: &DirectivesSection,
+    hash: &str,
+) -> String {
+    let mut out = render_envelope_text(entries, hash, ENVELOPE_TAG, 2);
+    out.push_str(directives.block.trim_end());
+    out.push('\n');
+    out
+}
+
+fn render_envelope_text(
+    entries: &[InstructionRevisionEntry],
+    hash: &str,
+    tag: &str,
+    version: u32,
+) -> String {
     let mut out = format!(
-        "<{tag} version=\"1\" hash=\"{}\">\n{ENVELOPE_V1_PREAMBLE}\n",
+        "<{tag} version=\"{version}\" hash=\"{}\">\n{ENVELOPE_V1_PREAMBLE}\n",
         &hash[..12]
     );
     if entries.is_empty() {
@@ -1169,7 +1233,16 @@ fn limit_exceeded(message: String) -> WorkOutlineError {
 /// registry op fits under the edge cap. Errors are `limitExceeded` with an
 /// actionable message.
 pub fn build_revision_body(
+    entries: Vec<InstructionRevisionEntry>,
+) -> Result<InstructionRevisionBody, WorkOutlineError> {
+    build_revision_body_with(entries, None)
+}
+
+/// [`build_revision_body`] with an optional directive section: `Some` builds
+/// an envelope version 2 body, `None` the unchanged version 1 body.
+pub fn build_revision_body_with(
     mut entries: Vec<InstructionRevisionEntry>,
+    directives: Option<DirectivesSection>,
 ) -> Result<InstructionRevisionBody, WorkOutlineError> {
     for (index, entry) in entries.iter_mut().enumerate() {
         entry.order = index as u32;
@@ -1198,14 +1271,31 @@ pub fn build_revision_body(
             limits::MAX_EFFECTIVE_INSTRUCTION_CHARS
         )));
     }
-    let version = INSTRUCTION_ENVELOPE_VERSION;
-    let rendered = render_instruction_envelope(version, &entries)
-        .map_err(|e| WorkOutlineError::new(WorkOutlineErrorCode::Invalid, e.to_string()))?;
-    let body = InstructionRevisionBody {
-        hash: canonical_revision_hash(&entries, version),
-        envelope_sha256: envelope_sha256(&rendered),
-        envelope_version: version,
-        entries,
+    let body = match directives {
+        None => {
+            let version = INSTRUCTION_ENVELOPE_VERSION;
+            let rendered = render_instruction_envelope(version, &entries).map_err(|e| {
+                WorkOutlineError::new(WorkOutlineErrorCode::Invalid, e.to_string())
+            })?;
+            InstructionRevisionBody {
+                hash: canonical_revision_hash(&entries, version),
+                envelope_sha256: envelope_sha256(&rendered),
+                envelope_version: version,
+                entries,
+                directives: None,
+            }
+        }
+        Some(section) => {
+            let hash = canonical_revision_hash_v2(&entries, &section);
+            let rendered = render_v2_envelope(&entries, &section, &hash);
+            InstructionRevisionBody {
+                envelope_sha256: envelope_sha256(&rendered),
+                envelope_version: INSTRUCTION_ENVELOPE_VERSION_DIRECTIVES,
+                hash,
+                entries,
+                directives: Some(section),
+            }
+        }
     };
     let units = serde_json::to_string(&body)
         .unwrap_or_default()
@@ -1234,6 +1324,29 @@ fn verified_revision_envelope(body: &InstructionRevisionBody) -> Result<String, 
         if entry.order as usize != index {
             return Err(IntegrityError::EntryOrder { index });
         }
+    }
+    if body.envelope_version == INSTRUCTION_ENVELOPE_VERSION_DIRECTIVES {
+        let Some(directives) = &body.directives else {
+            return Err(IntegrityError::UnsupportedEnvelopeVersion(
+                body.envelope_version,
+            ));
+        };
+        let computed = canonical_revision_hash_v2(&body.entries, directives);
+        if computed != body.hash {
+            return Err(IntegrityError::HashMismatch {
+                stored: body.hash.clone(),
+                computed,
+            });
+        }
+        let rendered = render_v2_envelope(&body.entries, directives, &computed);
+        let digest = envelope_sha256(&rendered);
+        if digest == body.envelope_sha256 {
+            return Ok(rendered);
+        }
+        return Err(IntegrityError::EnvelopeMismatch {
+            stored: body.envelope_sha256.clone(),
+            computed: digest,
+        });
     }
     if body.envelope_version != 1 {
         return Err(IntegrityError::UnsupportedEnvelopeVersion(
@@ -1404,14 +1517,27 @@ pub fn diff_lines(source: &str, target: &str) -> Vec<TextDiffLine> {
     out
 }
 
+/// The text of a body for comparison: the version 1 envelope, or version 2
+/// with its directive block. Not verified; verification is
+/// [`verify_revision_body`].
+fn render_revision_body_text(body: &InstructionRevisionBody) -> Result<String, IntegrityError> {
+    match (&body.directives, body.envelope_version) {
+        (Some(directives), INSTRUCTION_ENVELOPE_VERSION_DIRECTIVES) => {
+            let hash = canonical_revision_hash_v2(&body.entries, directives);
+            Ok(render_v2_envelope(&body.entries, directives, &hash))
+        }
+        _ => render_instruction_envelope(body.envelope_version, &body.entries),
+    }
+}
+
 /// Compare two revision bodies (source = the applied one, target = the
 /// candidate). Fails only when a body's envelope version cannot be rendered.
 pub fn compare_instruction_revisions(
     source: &InstructionRevisionBody,
     target: &InstructionRevisionBody,
 ) -> Result<InstructionRevisionComparison, IntegrityError> {
-    let source_text = render_instruction_envelope(source.envelope_version, &source.entries)?;
-    let target_text = render_instruction_envelope(target.envelope_version, &target.entries)?;
+    let source_text = render_revision_body_text(source)?;
+    let target_text = render_revision_body_text(target)?;
     let source_by_id: HashMap<&str, &InstructionRevisionEntry> = source
         .entries
         .iter()
