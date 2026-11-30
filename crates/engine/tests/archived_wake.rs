@@ -130,6 +130,9 @@ impl Harness for FeedHarness {
             loop {
                 tokio::select! {
                     biased;
+                    // The fake CLI exits when the engine drops its stream or cancels it.
+                    _ = tx.closed() => return,
+                    _ = controls.interrupt.cancelled() => return,
                     steer = controls.steering.recv(), if steering_open => match steer {
                         Some(_) => {
                             let boundary = AgentEvent::Steered {
