@@ -81,7 +81,13 @@ pub(crate) async fn list(
     harness: Arc<dyn Harness>,
     force: bool,
 ) -> Result<Vec<Model>, HarnessError> {
-    let config = mast_harness::model_config::active_snapshot().map(|s| s.config);
+    // The config check reads a small file; keep that off the async workers.
+    let dir = root.to_owned();
+    let config = tokio::task::spawn_blocking(move || {
+        mast_harness::model_config::snapshot_for_dir(&dir).config
+    })
+    .await
+    .ok();
     list_with(root, harness, force, config.as_deref()).await
 }
 

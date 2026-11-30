@@ -266,57 +266,72 @@ impl ModelConfig {
     }
 
     /// Re-read the file when its bytes changed and return the config in force.
+    ///
+    /// The file is read before the lock is taken, so the lock never covers
+    /// disk IO; async callers still run this on a blocking thread.
     pub fn current(&self) -> Snapshot {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let read = match std::fs::read(&self.path) {
-            Ok(bytes) => Some(bytes),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => {
-                let message = format!("{}: {error}", self.path.display());
-                if state.snapshot.errors != [message.clone()] {
-                    tracing::warn!(%message, "Model config unreadable; keeping the previous catalog");
-                    state.snapshot.errors = vec![message];
-                    self.write_status(&state.snapshot);
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(format!("{}: {error}", self.path.display())),
+        };
+        let (snapshot, changed, present) = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match read {
+                Err(message) => {
+                    // The next successful read must be parsed even when its
+                    // bytes match the last good ones, or this error would stick.
+                    state.seen = false;
+                    let changed = state.snapshot.errors != [message.clone()];
+                    if changed {
+                        tracing::warn!(%message, "Model config unreadable; keeping the previous catalog");
+                        state.snapshot.errors = vec![message];
+                    }
+                    (state.snapshot.clone(), changed, true)
                 }
-                return state.snapshot.clone();
+                Ok(read) => {
+                    if state.seen && state.bytes == read {
+                        return state.snapshot.clone();
+                    }
+                    state.seen = true;
+                    state.bytes = read.clone();
+                    let present = read.is_some();
+                    match read {
+                        None => state.snapshot = Snapshot::default(),
+                        Some(bytes) => match parse(&bytes) {
+                            Ok(config) => {
+                                state.snapshot = Snapshot {
+                                    config: Arc::new(config),
+                                    errors: vec![],
+                                };
+                            }
+                            Err(errors) => {
+                                tracing::warn!(
+                                    path = %self.path.display(),
+                                    errors = %errors.join("; "),
+                                    "Model config invalid; keeping the previous catalog"
+                                );
+                                state.snapshot.errors = errors;
+                            }
+                        },
+                    }
+                    (state.snapshot.clone(), true, present)
+                }
             }
         };
-        if state.seen && state.bytes == read {
-            return state.snapshot.clone();
+        if changed {
+            self.write_status(&snapshot, present);
         }
-        state.seen = true;
-        state.bytes = read.clone();
-        match read {
-            None => state.snapshot = Snapshot::default(),
-            Some(bytes) => match parse(&bytes) {
-                Ok(config) => {
-                    state.snapshot = Snapshot {
-                        config: Arc::new(config),
-                        errors: vec![],
-                    };
-                }
-                Err(errors) => {
-                    tracing::warn!(
-                        path = %self.path.display(),
-                        errors = %errors.join("; "),
-                        "Model config invalid; keeping the previous catalog"
-                    );
-                    state.snapshot.errors = errors;
-                }
-            },
-        }
-        self.write_status(&state.snapshot);
-        state.snapshot.clone()
+        snapshot
     }
 
     /// A small file beside the config so an invalid entry is visible without
     /// reading logs. Removed once the config file itself is gone.
-    fn write_status(&self, snapshot: &Snapshot) {
+    fn write_status(&self, snapshot: &Snapshot, present: bool) {
         let path = self.path.with_file_name(STATUS_FILE_NAME);
-        let present = self.path.exists();
         let result = if present {
             let body = serde_json::json!({
                 "valid": snapshot.errors.is_empty(),
@@ -338,10 +353,25 @@ impl ModelConfig {
 }
 
 static ACTIVE: RwLock<Option<Arc<ModelConfig>>> = RwLock::new(None);
+static BY_DIR: Mutex<Option<HashMap<PathBuf, Arc<ModelConfig>>>> = Mutex::new(None);
 
-/// Point the process at the engine's config file and apply its defaults.
-pub fn install(path: PathBuf) -> Arc<ModelConfig> {
-    let config = Arc::new(ModelConfig::new(path));
+/// The config for one engine data directory (`<dir>/models.json`). Every
+/// caller with the same directory shares one instance, so engines sharing a
+/// process (tests) never see each other's files.
+pub fn for_dir(dir: &Path) -> Arc<ModelConfig> {
+    BY_DIR
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get_or_insert_with(HashMap::new)
+        .entry(dir.to_owned())
+        .or_insert_with(|| Arc::new(ModelConfig::new(dir.join(FILE_NAME))))
+        .clone()
+}
+
+/// Make `dir` the config launches read capabilities from and the one whose
+/// `defaultModel` applies process-wide, then load it.
+pub fn install(dir: &Path) -> Arc<ModelConfig> {
+    let config = for_dir(dir);
     *ACTIVE.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(config.clone());
     sync_defaults(&config.current().config);
     config
@@ -353,6 +383,17 @@ pub fn active() -> Option<Arc<ModelConfig>> {
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone()
+}
+
+/// The current snapshot of `dir`'s config. When `dir` is the installed one the
+/// per-harness defaults are re-synced from it.
+pub fn snapshot_for_dir(dir: &Path) -> Snapshot {
+    let config = for_dir(dir);
+    let snapshot = config.current();
+    if active().is_some_and(|active| Arc::ptr_eq(&active, &config)) {
+        sync_defaults(&snapshot.config);
+    }
+    snapshot
 }
 
 /// The installed config's current snapshot, re-syncing the per-harness defaults.
@@ -500,6 +541,54 @@ mod tests {
         assert!(gone.errors.is_empty());
         assert_eq!(gone.config.default_model(ClaudeCode), None);
         assert!(!dir.path().join(STATUS_FILE_NAME).exists());
+    }
+
+    #[test]
+    fn an_empty_file_is_invalid_and_keeps_the_last_valid_catalog() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        let config = ModelConfig::new(path.clone());
+        std::fs::write(&path, HAIKU_FILE).unwrap();
+        let good = config.current();
+        std::fs::write(&path, "").unwrap();
+        let empty = config.current();
+        assert_eq!(empty.errors.len(), 1);
+        assert!(Arc::ptr_eq(&good.config, &empty.config));
+    }
+
+    #[test]
+    fn a_transient_read_error_does_not_stick_when_the_same_bytes_return() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        let config = ModelConfig::new(path.clone());
+        std::fs::write(&path, HAIKU_FILE).unwrap();
+        let good = config.current();
+        // A directory at the path reads as an error that is not "not found".
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let unreadable = config.current();
+        assert_eq!(unreadable.errors.len(), 1);
+        assert!(Arc::ptr_eq(&good.config, &unreadable.config));
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, HAIKU_FILE).unwrap();
+        let back = config.current();
+        assert!(back.errors.is_empty());
+        assert_eq!(*back.config, *good.config);
+    }
+
+    #[test]
+    fn an_invalid_file_after_a_delete_leaves_the_builtins_not_the_old_catalog() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        let config = ModelConfig::new(path.clone());
+        std::fs::write(&path, HAIKU_FILE).unwrap();
+        assert_eq!(config.current().config.default_model(ClaudeCode), Some("claude-haiku-5-5"));
+        std::fs::remove_file(&path).unwrap();
+        config.current();
+        std::fs::write(&path, "not json").unwrap();
+        let snapshot = config.current();
+        assert_eq!(snapshot.errors.len(), 1);
+        assert_eq!(snapshot.config.default_model(ClaudeCode), None);
     }
 
     #[test]

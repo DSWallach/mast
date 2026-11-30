@@ -1519,7 +1519,7 @@ mod tests {
                  "capabilities":{"xhighNative":true,"contextWindowSuffix":true}}]}}}"#,
         )
         .unwrap();
-        crate::model_config::install(path.clone());
+        crate::model_config::install(dir.path());
         let harness = ClaudeHarness::default();
         let args = |effort: ReasoningLevel, window: Option<&str>| {
             let mut request = plain_request();

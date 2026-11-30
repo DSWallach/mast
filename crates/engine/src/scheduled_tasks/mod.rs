@@ -179,6 +179,8 @@ mod standing_recovery_tests {
 
 struct Inner {
     store: store::Store,
+    /// Engine data directory; the model catalog (and its `models.json`) lives under it.
+    data_dir: PathBuf,
     missing_sources: PathBuf,
     workspace: WorkspaceHost,
     host: DocHost,
@@ -214,6 +216,7 @@ impl ScheduledTasks {
 
     pub fn open(
         root: &Path,
+        data_dir: &Path,
         workspace: WorkspaceHost,
         host: DocHost,
         sessions: SessionsEngine,
@@ -223,6 +226,7 @@ impl ScheduledTasks {
     ) -> Result<Self, EngineError> {
         Ok(Self(Arc::new(Inner {
             store: store::Store::open(root)?,
+            data_dir: data_dir.to_owned(),
             missing_sources: root.join(crate::external_import::SCHEDULED_SOURCE_MISSING),
             workspace,
             host,
@@ -703,8 +707,13 @@ impl ScheduledTasks {
     }
     async fn validate_model(&self, d: &ScheduledTaskDraft) -> Result<(), EngineError> {
         let harness = self.0.registry.resolve(d.config.harness)?;
-        let models = tokio::time::timeout(Duration::from_secs(20), harness.models())
-            .await
+        // The same resolved catalog the picker and launch validation use, so a
+        // model that only `models.json` offers is schedulable.
+        let models = tokio::time::timeout(
+            Duration::from_secs(20),
+            crate::model_catalogs::list(&self.0.data_dir, harness, false),
+        )
+        .await
             .map_err(|_| fail("Model discovery timed out; check the execution account"))??;
         let models = mast_harness::normalize_model_rows(d.config.harness, models);
         let Some(id) = &d.config.model else {
