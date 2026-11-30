@@ -251,10 +251,11 @@ impl Mast {
         let token = self.token.as_deref().ok_or_else(|| {
             anyhow!("{tool} is only available to agents Mast started in a project's chat")
         })?;
-        self.call(
+        // Boxed: `call` routes agent writes back through here.
+        Box::pin(self.call(
             agent_tools::TOOL_CALL_METHOD,
             json!({ "token": token, "tool": tool, "arguments": arguments }),
-        )
+        ))
         .await
     }
 
