@@ -430,6 +430,7 @@ pub fn missing_set_revision_error(revision_id: &str) -> String {
 /// Wait for the exact revision a pin names, with the instruction pin's
 /// bounded backoff. Never substitutes another revision: after `wait.max` it
 /// fails with a named error. Used for `LeadContextPacket.directiveRevisionId`.
+// EngineError is large because of its instruction-delivery variant.
 #[allow(clippy::result_large_err)]
 pub async fn wait_for_set_revision(
     lookup: impl Fn() -> Option<DirectiveSetRevision>,
