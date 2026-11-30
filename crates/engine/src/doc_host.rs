@@ -362,6 +362,9 @@ struct DocHostInner {
     /// Handed-off chats whose stop is being confirmed right now, so one loop
     /// runs per chat however many callers ask.
     stopping: Mutex<HashSet<String>>,
+    /// Chats whose hand-off first turn is being re-issued right now (by the
+    /// launch task or by the sweep), so only one of them mints the attempt.
+    first_turn_retries: Mutex<HashSet<String>>,
     /// Peer links (engine assembly, edge runtimes only) — the transport that
     /// pushes queued attachment bytes to a remote host.
     links: OnceLock<Arc<mast_rpc::LinkCache>>,
@@ -1138,6 +1141,7 @@ impl DocHost {
                 executing: Mutex::new(HashSet::new()),
                 first_dispatch_holds: Mutex::new(HashMap::new()),
                 stopping: Mutex::new(HashSet::new()),
+                first_turn_retries: Mutex::new(HashSet::new()),
                 links: OnceLock::new(),
                 instruction_registry: Mutex::new(None),
                 revision_wait: Mutex::new(RevisionWait::default()),
@@ -3494,6 +3498,15 @@ impl DocHost {
     /// growing pause. Nothing here touches the predecessor, which never runs
     /// again whatever becomes of the successor's turn.
     pub(crate) async fn retry_rejected_first_turn(&self, chat_id: &str, message_id: &str) {
+        // One re-issuer per chat: the sweep's re-drive skips it while this runs.
+        if !lock(&self.inner.first_turn_retries).insert(chat_id.to_owned()) {
+            return;
+        }
+        self.retry_rejected_first_turn_inner(chat_id, message_id).await;
+        lock(&self.inner.first_turn_retries).remove(chat_id);
+    }
+
+    async fn retry_rejected_first_turn_inner(&self, chat_id: &str, message_id: &str) {
         const RETRIES: u64 = 3;
         for attempt in 1..=RETRIES {
             let waited = std::time::Instant::now();
@@ -3519,7 +3532,7 @@ impl DocHost {
             while self.test_hook("retry_first_turn_stall", chat_id) {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
-            if let Err(error) = self.retry_delivery(chat_id) {
+            if let Err(error) = self.retry_delivery_of(chat_id, Some(message_id)) {
                 tracing::warn!(chat = %chat_id, %error, "could not retry a hand-off successor's first turn");
                 return;
             }
@@ -3528,30 +3541,47 @@ impl DocHost {
     }
 
     /// The same retry, driven from what the session doc says instead of from
-    /// the launch task that a restart would have lost: a hand-off successor
-    /// with an attempt that was rejected or expired and whose message never
-    /// landed gets it issued again. A message that landed is left alone, and
-    /// the processed ledger keeps one run per command, so the first turn runs
-    /// once however many times this is called.
+    /// the launch task that a restart would have lost. It covers only the
+    /// hand-off's own first turn, the earliest turn command of the successor:
+    /// when that attempt was rejected or expired, its message never landed and
+    /// no newer attempt exists, it is issued again. Any other dead message of
+    /// the chat is the user's to retry. Skipped while the launch task's retry
+    /// of this chat runs, so the two never both mint an attempt. A message that
+    /// landed is left alone, and the processed ledger keeps one run per
+    /// command, so the first turn runs once however many times this is called.
     pub(crate) fn redrive_undelivered_first_turn(&self, chat_id: &str) {
+        if !lock(&self.inner.first_turn_retries).insert(chat_id.to_owned()) {
+            return;
+        }
+        self.redrive_undelivered_first_turn_inner(chat_id);
+        lock(&self.inner.first_turn_retries).remove(chat_id);
+    }
+
+    fn redrive_undelivered_first_turn_inner(&self, chat_id: &str) {
         let Ok(handle) = self.open(chat_id) else { return };
         let (Ok(commands), Ok(entries)) = (handle.doc.read_commands(), handle.doc.read_entries()) else { return };
-        let undelivered = commands.iter().any(|command| {
-            let message = match &command.payload {
-                SessionCommandPayload::Run { message_id, .. }
-                | SessionCommandPayload::RunWithInstructions { message_id, .. } => message_id.as_str(),
-                _ => return false,
-            };
-            matches!(command.status, SessionCommandStatus::Rejected | SessionCommandStatus::Expired)
+        let turn_message = |command: &SessionCommandEntry| match &command.payload {
+            SessionCommandPayload::Run { message_id, .. }
+            | SessionCommandPayload::RunWithInstructions { message_id, .. } => Some(message_id.clone()),
+            _ => None,
+        };
+        // The first turn is the message of the earliest turn command.
+        let Some(first) = commands.iter().filter(|command| turn_message(command).is_some()).min_by_key(|command| command.issued_at) else {
+            return;
+        };
+        let Some(message) = turn_message(first) else { return };
+        let dead = commands.iter().any(|command| {
+            turn_message(command).as_deref() == Some(message.as_str())
+                && matches!(command.status, SessionCommandStatus::Rejected | SessionCommandStatus::Expired)
                 && command.resolution.as_deref() != Some(Self::UNAUTHORIZED_FIRST_MESSAGE)
-                && !entries.iter().any(|entry| entry.id == message)
-                // The latest attempt for the message speaks for it: a fresh one is not dead.
-                && !commands.iter().any(|other| other.id != command.id
-                    && other.issued_at > command.issued_at
-                    && matches!(&other.payload, SessionCommandPayload::Run { message_id, .. }
-                        | SessionCommandPayload::RunWithInstructions { message_id, .. } if message_id == message))
         });
-        if undelivered && let Err(error) = self.retry_delivery(chat_id) {
+        // The latest attempt for the message speaks for it: a newer live one is not dead.
+        let live = commands.iter().any(|command| {
+            turn_message(command).as_deref() == Some(message.as_str())
+                && matches!(command.status, SessionCommandStatus::Pending | SessionCommandStatus::Applied)
+        });
+        let landed = entries.iter().any(|entry| entry.id == message);
+        if dead && !live && !landed && let Err(error) = self.retry_delivery_of(chat_id, Some(&message)) {
             tracing::warn!(chat = %chat_id, %error, "could not re-drive a hand-off successor's first turn");
         }
     }
@@ -5911,6 +5941,13 @@ impl DocHost {
     /// `pending://` refs (idempotent: re-pushing landed bytes re-commits the
     /// same file; the processed ledger keeps execution exactly-once).
     pub fn retry_delivery(&self, chat_id: &str) -> Result<(), EngineError> {
+        self.retry_delivery_of(chat_id, None)
+    }
+
+    /// [`Self::retry_delivery`], re-issuing only the dead attempt of message
+    /// `only` when it is given: the consent of an explicit user retry covers
+    /// every message of the chat, an engine re-drive covers just its own.
+    pub(crate) fn retry_delivery_of(&self, chat_id: &str, only: Option<&str>) -> Result<(), EngineError> {
         let handle = self.open(chat_id)?;
         if let Some(chat2) = lock(&handle.chat2).as_ref() {
             chat2.redial();
@@ -5952,7 +5989,7 @@ impl DocHost {
             }) else {
                 continue;
             };
-            if message_landed(mid) {
+            if message_landed(mid) || only.is_some_and(|only| only != mid) {
                 continue;
             }
             // Refused as unauthorized on a provisional Manager chat: final.

@@ -430,6 +430,13 @@ RPC layer. It does not cover these paths, each listed so none is a surprise:
 - `mast_manage` and `quota_status`, which the RPC layer executes itself for the
   personal assistant and for Managers and Leads.
 
+Two limits of the launch count itself: a prepared launch is dropped from the
+count after 30 seconds, so a launch still running after that is no longer
+fenced; and the count is released by `launch_chat_for_work_item_locked`, which a
+Lead launch on a paired device (executed by the peer) and a hand-off whose
+operation id the retry path rewrote never reach, so each of those holds the stop
+for the full 30 seconds instead of being released when its launch ends.
+
 What bounds them: `mast-mcp` is a child of the predecessor's harness and dies
 with its process group at the fence, so after the stop is confirmed only a
 request that was already sent to the engine can still land, and a call made
