@@ -5928,10 +5928,10 @@ impl DocHost {
             resolution: None,
             ..entry.clone()
         };
-        if handle.doc.queue_command(&queued)? {
-            self.persist_open_chat_now(handle)?;
-        }
-        Ok(())
+        // Saved even when the row was already queued: a retry after a failed
+        // save must still make it durable before the sender is told.
+        handle.doc.queue_command(&queued)?;
+        self.persist_open_chat_now(handle)
     }
 
     /// The outcome of a relayed command that went through the quota gate.
