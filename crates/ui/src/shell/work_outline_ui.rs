@@ -105,6 +105,8 @@ pub(super) enum WorkOutlineModal {
     /// Start Chat from a work item (`start_chat_ui`).
     StartChat(super::start_chat_ui::StartChatDialog),
     HandOff(super::hand_off_ui::HandOffDialog),
+    /// A project's hand-off contents (`work_outline::directive_diff`).
+    DirectiveDiff(gpui::Entity<crate::work_outline::directive_diff::DirectiveDiffView>),
     /// The on-demand Outline shortcut reference (read-only; Esc closes).
     Shortcuts,
 }
@@ -748,6 +750,7 @@ fn deliver_decision(modal: WorkOutlineModal, accept: bool, window: &mut Window, 
         | WorkOutlineModal::FromChat(_)
         | WorkOutlineModal::StartChat(_)
         | WorkOutlineModal::HandOff(_)
+        | WorkOutlineModal::DirectiveDiff(_)
         | WorkOutlineModal::Shortcuts => {}
     }
 }
@@ -974,6 +977,23 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         self.begin_work_outline_modal(WorkOutlineModal::Archive(ArchiveDialog::new(request)), cx);
+    }
+
+    /// Show a project's hand-off contents (the diff since its approved base).
+    pub(crate) fn open_directive_diff(&mut self, space_id: String, item_id: String, cx: &mut Context<Self>) {
+        let state = self.state.clone();
+        let shell = cx.weak_entity();
+        let view = cx.new(|cx| {
+            crate::work_outline::directive_diff::DirectiveDiffView::new(state, shell, space_id, item_id, cx)
+        });
+        self.begin_work_outline_modal(WorkOutlineModal::DirectiveDiff(view), cx);
+    }
+
+    /// Close the diff view if it is the modal on screen.
+    pub(crate) fn close_directive_diff(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.work_outline_modal, Some(WorkOutlineModal::DirectiveDiff(_))) {
+            self.cancel_work_outline_modal(window, cx);
+        }
     }
 
     pub(super) fn begin_work_outline_modal(
@@ -1341,6 +1361,7 @@ impl Shell {
             WorkOutlineModal::HandOff(dialog) => {
                 super::hand_off_ui::hand_off_card(dialog, &theme, cx)
             }
+            WorkOutlineModal::DirectiveDiff(view) => view.clone().into_any_element(),
             WorkOutlineModal::Shortcuts => shortcuts_card(&theme, viewport, cx),
             WorkOutlineModal::Confirm(dialog) => {
                 let accept = if dialog.destructive {
@@ -3245,5 +3266,17 @@ mod tests {
 
     mod instruction_skill_tests {
         include!("instruction_skill_tests.rs");
+    }
+
+    #[gpui::test]
+    fn the_directive_diff_opens_as_a_modal_and_closes(cx: &mut gpui::TestAppContext) {
+        use crate::work_outline::store::fixture_ids::{API, CHAT_API};
+        let (shell, vcx) = super::super::chat_item_tests::mount(cx, CHAT_API, false, |_| {});
+        shell.update(vcx, |shell, cx| shell.open_directive_diff("s1".into(), API.into(), cx));
+        shell.read_with(vcx, |shell, _| {
+            assert!(matches!(shell.work_outline_modal, Some(WorkOutlineModal::DirectiveDiff(_))));
+        });
+        vcx.update(|window, cx| shell.update(cx, |shell, cx| shell.close_directive_diff(window, cx)));
+        shell.read_with(vcx, |shell, _| assert!(shell.work_outline_modal.is_none()));
     }
 }

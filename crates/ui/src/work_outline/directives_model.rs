@@ -207,7 +207,7 @@ pub(crate) enum RowAction {
 }
 
 impl RowAction {
-    /// The suffix of the row's button selector: `directive-row-<label>-<suffix>`.
+    /// The suffix of the row's button selector: `<row selector base>-<suffix>`.
     pub(crate) fn selector_suffix(self) -> &'static str {
         match self {
             Self::Approve => "approve",
@@ -326,7 +326,7 @@ pub(crate) fn decisions_for(
         .collect()
 }
 
-/// The state a row's marker carries: `directive-row-<label>-state-<slug>`.
+/// The state a row's marker carries: `<row selector base>-state-<slug>`.
 pub(crate) fn state_slug(view: &DirectiveView) -> &'static str {
     match &view.status {
         DirectiveStatus::Active if view.provisional => "provisional",
@@ -837,12 +837,46 @@ pub(crate) fn card_request<'a>(
 
 /// Changes when the card's id, text or facts do (a reload trigger, never data).
 pub(crate) fn card_signature(request: &UserActionRequestView) -> String {
-    let facts: Vec<String> = request
-        .facts
+    card_signature_of(&request.id, &request.text, &request.facts)
+}
+
+/// [`card_signature`] from the parts a Required Actions row carries.
+pub(crate) fn card_signature_of(
+    id: &str,
+    text: &str,
+    facts: &[mast_proto::work_outline_user_actions::RequestFact],
+) -> String {
+    let facts: Vec<String> = facts
         .iter()
         .map(|fact| format!("{}={}", fact.label, fact.value))
         .collect();
-    format!("{}|{}|{}", request.id, request.text, facts.join(";"))
+    format!("{id}|{text}|{}", facts.join(";"))
+}
+
+/// The pending-row count a card's facts name: `New` plus `Changed`.
+pub(crate) fn card_pending_count(
+    facts: &[mast_proto::work_outline_user_actions::RequestFact],
+) -> Option<usize> {
+    let count = |label: &str| {
+        facts
+            .iter()
+            .find(|fact| fact.label == label)
+            .and_then(|fact| fact.value.trim().parse::<usize>().ok())
+    };
+    let new = count(mast_proto::directives::CARD_FACT_NEW);
+    let changed = count(mast_proto::directives::CARD_FACT_CHANGED);
+    (new.is_some() || changed.is_some()).then(|| new.unwrap_or(0) + changed.unwrap_or(0))
+}
+
+/// The `Auto-confirms at` fact as a UTC epoch in milliseconds, when it parses.
+pub(crate) fn card_auto_confirm_at(
+    facts: &[mast_proto::work_outline_user_actions::RequestFact],
+) -> Option<i64> {
+    facts
+        .iter()
+        .find(|fact| fact.label == mast_proto::directives::CARD_FACT_AUTO_CONFIRMS_AT)
+        .and_then(|fact| fact.value.trim().parse::<i64>().ok())
+        .filter(|at| *at > 0)
 }
 
 // ── errors ──────────────────────────────────────────────────────────────────

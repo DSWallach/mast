@@ -162,6 +162,8 @@ pub(crate) struct DirectivesStore {
     hidden_conflicts: HashSet<String>,
     timer: Option<Task<()>>,
     _focus: Option<Subscription>,
+    /// Holds preview data: nothing is read from a host.
+    fixture: bool,
 }
 
 impl EventEmitter<DirectivesEvent> for DirectivesStore {}
@@ -199,7 +201,7 @@ fn decode<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> Result<T,
     })
 }
 
-fn decode_reply(value: serde_json::Value) -> Result<WorkOutlineMutateReply, WorkOutlineError> {
+pub(crate) fn decode_reply(value: serde_json::Value) -> Result<WorkOutlineMutateReply, WorkOutlineError> {
     if value.is_null() {
         return Ok(WorkOutlineMutateReply::default());
     }
@@ -208,7 +210,7 @@ fn decode_reply(value: serde_json::Value) -> Result<WorkOutlineMutateReply, Work
 
 /// `params` as the RPC's JSON, addressed to `target` when the Space is hosted
 /// on another device.
-fn with_target<T: serde::Serialize>(params: &T, target: Option<&str>) -> serde_json::Value {
+pub(crate) fn with_target<T: serde::Serialize>(params: &T, target: Option<&str>) -> serde_json::Value {
     let mut value = serde_json::to_value(params).unwrap_or(serde_json::Value::Null);
     if let (Some(target), Some(object)) = (target, value.as_object_mut()) {
         object.insert(
@@ -249,7 +251,32 @@ impl DirectivesStore {
             hidden_conflicts: HashSet::new(),
             timer: None,
             _focus: None,
+            fixture: false,
         }
+    }
+
+    /// Fill the store with preview data and a fixed clock; it never reads a
+    /// host afterwards.
+    #[cfg(feature = "snapshot")]
+    pub(crate) fn seed_fixture(
+        &mut self,
+        views: Vec<DirectiveView>,
+        diff: DirectiveDiff,
+        conflict_pairs: Vec<ConflictPair>,
+        approved_base: Option<ApprovedBase>,
+        set: DirectiveSetReply,
+        now_ms: i64,
+        cx: &mut Context<Self>,
+    ) {
+        self.views = views;
+        self.conflict_pairs = conflict_pairs;
+        self.diff = Some(diff);
+        self.approved_base = approved_base;
+        self.set = Some(set);
+        self.now = Arc::new(move || now_ms);
+        self.load = Load::Ready;
+        self.fixture = true;
+        cx.notify();
     }
 
     /// The clock the store and its timer read (tests inject one).
@@ -428,6 +455,9 @@ impl DirectivesStore {
     // ── loading ──
 
     fn start_load(&mut self, record_base: bool, cx: &mut Context<Self>) {
+        if self.fixture {
+            return;
+        }
         let host = self.host(cx);
         if !host.ledger {
             self.load = Load::HostTooOld(model::OLD_HOST_TEXT.to_owned());

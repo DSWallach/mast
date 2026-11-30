@@ -280,7 +280,7 @@ fn the_section_is_closed_by_default_and_follows_the_instructions_section(cx: &mu
     click(vcx, "detail-section-directives-toggle");
     assert!(harness.is_open(vcx));
     assert!(vcx.debug_bounds("directives-chips").is_some());
-    assert!(vcx.debug_bounds("directive-row-D-a").is_some());
+    assert!(vcx.debug_bounds("directives-row-D-a").is_some());
 }
 
 #[gpui::test]
@@ -326,15 +326,15 @@ fn retired_disclosure(cx: &mut TestAppContext) {
     assert!(!row_selector_drawn(vcx, "D-s") && !row_selector_drawn(vcx, "D-l"), "retired rows hide behind the disclosure");
     click(vcx, "directives-retired-toggle");
     assert!(row_selector_drawn(vcx, "D-s") && row_selector_drawn(vcx, "D-l"));
-    assert!(vcx.debug_bounds("directive-row-D-l-accept").is_some(), "a lapsed row offers Accept anyway");
-    assert!(vcx.debug_bounds("directive-row-D-l-state-lapsed").is_some());
-    assert!(vcx.debug_bounds("directive-row-D-a-state-active").is_some());
+    assert!(vcx.debug_bounds("directives-row-D-l-accept").is_some(), "a lapsed row offers Accept anyway");
+    assert!(vcx.debug_bounds("directives-row-D-l-state-lapsed").is_some());
+    assert!(vcx.debug_bounds("directives-row-D-a-state-active").is_some());
     click(vcx, "directives-retired-toggle");
     assert!(!row_selector_drawn(vcx, "D-s"));
 }
 
 fn row_selector_drawn(vcx: &mut VisualTestContext, label: &str) -> bool {
-    let selector: &'static str = Box::leak(format!("directive-row-{label}").into_boxed_str());
+    let selector: &'static str = Box::leak(format!("directives-row-{label}").into_boxed_str());
     vcx.debug_bounds(selector).is_some()
 }
 
@@ -436,7 +436,7 @@ fn reveals_once_per_open_without_a_stored_choice(cx: &mut TestAppContext) {
     assert!(harness.details.read_with(vcx, |details, _| details.directives.revealed()));
     let on_disk = crate::overview_positions::load_string_set(harness.dir.path(), crate::overview_positions::DETAILS_SECTIONS_FILE);
     assert!(on_disk.is_empty(), "a reveal is for the session only: {on_disk:?}");
-    assert!(vcx.debug_bounds("directive-row-D-p").is_some());
+    assert!(vcx.debug_bounds("directives-row-D-p").is_some());
 }
 
 #[gpui::test]
@@ -477,12 +477,12 @@ fn stale_retire(cx: &mut TestAppContext) {
     });
     let (harness, vcx) = harness(cx, vec![view_json("a", "approved")], Setup::project(moved), |_| {});
     harness.open(vcx);
-    assert!(vcx.debug_bounds("directive-row-D-a-retire").is_some(), "an approved row offers Retire");
-    assert!(vcx.debug_bounds("directive-row-D-a-edit").is_some());
-    assert!(vcx.debug_bounds("directive-row-D-a-reject").is_none(), "an approved row is never rejected");
+    assert!(vcx.debug_bounds("directives-row-D-a-retire").is_some(), "an approved row offers Retire");
+    assert!(vcx.debug_bounds("directives-row-D-a-edit").is_some());
+    assert!(vcx.debug_bounds("directives-row-D-a-reject").is_none(), "an approved row is never rejected");
     // Another device retired it first.
     harness.rows.lock().unwrap()[0] = view_json("a", "superseded");
-    click(vcx, "directive-row-D-a-retire");
+    click(vcx, "directives-row-D-a-retire");
     let reviews = harness.calls_of(methods::REVIEW_DIRECTIVES);
     assert_eq!(reviews.len(), 1, "no retry");
     assert_eq!(reviews[0]["decisions"][0]["action"], "retire");
@@ -496,14 +496,14 @@ fn stale_retire(cx: &mut TestAppContext) {
 #[gpui::test]
 fn edit_saves_and_cancel_writes_nothing(cx: &mut TestAppContext) {
     let (harness, vcx) = harness(cx, vec![view_json("p", "proposed")], Setup::project(quiet()), |_| {});
-    assert!(vcx.debug_bounds("directive-row-D-p-edit").is_some());
-    click(vcx, "directive-row-D-p-edit");
-    assert!(vcx.debug_bounds("directive-row-D-p-save").is_some(), "Edit opens an inline field");
-    click(vcx, "directive-row-D-p-cancel");
+    assert!(vcx.debug_bounds("directives-row-D-p-edit").is_some());
+    click(vcx, "directives-row-D-p-edit");
+    assert!(vcx.debug_bounds("directives-row-D-p-save").is_some(), "Edit opens an inline field");
+    click(vcx, "directives-row-D-p-cancel");
     assert!(harness.calls_of(methods::REVIEW_DIRECTIVES).is_empty(), "Cancel writes nothing");
-    assert!(vcx.debug_bounds("directive-row-D-p-save").is_none());
+    assert!(vcx.debug_bounds("directives-row-D-p-save").is_none());
 
-    click(vcx, "directive-row-D-p-edit");
+    click(vcx, "directives-row-D-p-edit");
     let set_text = |vcx: &mut VisualTestContext, text: String| {
         harness.details.update(vcx, |details, cx| {
             let input = details.directives.edit.as_ref().unwrap().input.clone();
@@ -511,18 +511,18 @@ fn edit_saves_and_cancel_writes_nothing(cx: &mut TestAppContext) {
         });
     };
     set_text(vcx, "x".repeat(401));
-    click(vcx, "directive-row-D-p-save");
+    click(vcx, "directives-row-D-p-save");
     assert!(harness.calls_of(methods::REVIEW_DIRECTIVES).is_empty(), "more than 400 characters is refused before it is sent");
-    assert!(vcx.debug_bounds("directive-row-D-p-save").is_some(), "the field stays open");
+    assert!(vcx.debug_bounds("directives-row-D-p-save").is_some(), "the field stays open");
 
     set_text(vcx, "Use spaces, not tabs".into());
-    click(vcx, "directive-row-D-p-save");
+    click(vcx, "directives-row-D-p-save");
     let reviews = harness.calls_of(methods::REVIEW_DIRECTIVES);
     assert_eq!(reviews.len(), 1, "Save sends one edit");
     let decision = &reviews[0]["decisions"][0];
     assert_eq!((decision["action"].as_str(), decision["text"].as_str(), decision["directiveId"].as_str()), (Some("edit"), Some("Use spaces, not tabs"), Some("p")));
     assert!(decision.get("supersedes").is_none(), "an edit keeps the row's links");
-    assert!(vcx.debug_bounds("directive-row-D-p-save").is_none(), "the field closes on the reply");
+    assert!(vcx.debug_bounds("directives-row-D-p-save").is_none(), "the field closes on the reply");
 }
 
 #[gpui::test]
@@ -532,8 +532,8 @@ fn a_dropped_row_in_the_disclosure_acts_on_its_replacer(cx: &mut TestAppContext)
     let (harness, vcx) = harness(cx, vec![view_json("s", "superseded"), replacer], Setup::project(quiet()), |_| {});
     harness.open(vcx);
     click(vcx, "directives-retired-toggle");
-    assert!(vcx.debug_bounds("directive-row-D-s-approve").is_some(), "Confirm acts on the replacer");
-    click(vcx, "directive-row-D-s-reject");
+    assert!(vcx.debug_bounds("directives-row-D-s-approve").is_some(), "Confirm acts on the replacer");
+    click(vcx, "directives-row-D-s-reject");
     let reviews = harness.calls_of(methods::REVIEW_DIRECTIVES);
     assert_eq!(reviews.len(), 1);
     assert_eq!(reviews[0]["decisions"][0]["directiveId"], "z", "Undo rejects the replacer, not the dropped row");
@@ -552,11 +552,11 @@ fn dismiss_buttons_send_the_calls_for_owed_and_orphaned_copies(cx: &mut TestAppC
     let (harness, vcx) = harness(cx, vec![old], Setup::project(quiet()), |_| {});
     harness.open(vcx);
     click(vcx, "directives-retired-toggle");
-    click(vcx, "directive-row-D-s-dismiss-0");
+    click(vcx, "directives-row-D-s-dismiss-0");
     let owed = harness.calls_of(methods::DISMISS_OWED_UPDATE);
     assert_eq!(owed.len(), 1);
     assert_eq!((owed[0]["key"].as_str(), owed[0]["projectItemId"].as_str()), (Some("directive:s"), Some(API)));
-    click(vcx, "directive-row-D-s-dismiss-1");
+    click(vcx, "directives-row-D-s-dismiss-1");
     let copies = harness.calls_of(methods::DISMISS_DIRECTIVE_COPY);
     assert_eq!(copies.len(), 1);
     assert_eq!(copies[0]["copyId"], "c2");
@@ -593,8 +593,8 @@ fn the_space_root_lists_its_rows_and_always_offers_the_scan(cx: &mut TestAppCont
     let (harness, vcx) = harness(cx, vec![root_row, view_json("a", "approved")], setup, |_| {});
     assert!(vcx.debug_bounds("detail-section-directives").is_some(), "the Space root page has the section");
     harness.open(vcx);
-    assert!(vcx.debug_bounds("directive-row-D-r").is_some());
-    assert!(vcx.debug_bounds("directive-row-D-a").is_none(), "a project's row is not the Space's");
+    assert!(vcx.debug_bounds("directives-row-D-r").is_some());
+    assert!(vcx.debug_bounds("directives-row-D-a").is_none(), "a project's row is not the Space's");
     assert!(vcx.debug_bounds("directives-scan").is_some());
     assert!(vcx.debug_bounds("directives-skip-review").is_none(), "the rule belongs to a project");
     assert!(vcx.debug_bounds("directives-open-diff").is_none());

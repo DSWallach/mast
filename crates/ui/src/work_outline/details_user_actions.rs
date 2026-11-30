@@ -58,12 +58,22 @@ impl WorkItemDetails {
             }
         };
         let list = cx.new(|cx| RequiredActionsList::new(state.clone(), scope, false, cx));
-        let events = cx.subscribe(&list, |_: &mut Self, _, event, cx| match event {
+        let events = cx.subscribe(&list, |this: &mut Self, _, event, cx| match event {
             RequiredActionsEvent::OpenChat(chat_id) => {
                 cx.emit(DetailsEvent::OpenChat(chat_id.clone()))
             }
             RequiredActionsEvent::OpenItem { space_id, item_id } => {
                 cx.emit(DetailsEvent::OpenItem {
+                    space_id: space_id.clone(),
+                    item_id: item_id.clone(),
+                })
+            }
+            RequiredActionsEvent::OpenDirectives { .. } => {
+                this.reveal_section("directives", cx);
+                cx.notify();
+            }
+            RequiredActionsEvent::OpenDirectiveDiff { space_id, item_id } => {
+                cx.emit(DetailsEvent::OpenDirectiveDiff {
                     space_id: space_id.clone(),
                     item_id: item_id.clone(),
                 })

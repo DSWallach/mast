@@ -94,6 +94,7 @@ mod create_item_ui;
 mod file_navigation;
 mod files_panel;
 mod github_ui;
+mod hand_off_directives;
 mod hand_off_ui;
 mod notice;
 mod instructions_ui;

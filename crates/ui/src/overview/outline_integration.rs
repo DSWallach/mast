@@ -573,6 +573,15 @@ impl Overview {
             }
         }
     }
+    /// Open the diff view of a project's hand-off contents (the Shell owns the
+    /// modal).
+    pub(super) fn open_directive_diff(&mut self, space_id: String, item_id: String, cx: &mut Context<Self>) {
+        if let Some(shell) = self.shell.upgrade() {
+            cx.defer(move |cx| {
+                shell.update(cx, |shell, cx| shell.open_directive_diff(space_id, item_id, cx))
+            });
+        }
+    }
     pub(super) fn replace_work_item_details(
         &mut self,
         space_id: String,
@@ -670,8 +679,9 @@ impl Overview {
                     }
                 });
             }
-            // The diff view subscribes here when it lands.
-            DetailsEvent::OpenDirectiveDiff { .. } => {}
+            DetailsEvent::OpenDirectiveDiff { space_id, item_id } => {
+                this.open_directive_diff(space_id.clone(), item_id.clone(), cx);
+            }
             DetailsEvent::AddLinearIssues { space_id, item_id } => {
                 if let Err(notice) =
                     this.open_project_issue_picker(space_id.clone(), item_id.clone(), cx)
@@ -1219,6 +1229,12 @@ impl Overview {
                 }
                 RequiredActionsEvent::OpenProposals { space_id, item_id } => {
                     this.open_proposals(space_id.clone(), item_id.clone(), cx);
+                }
+                RequiredActionsEvent::OpenDirectiveDiff { space_id, item_id } => {
+                    this.open_directive_diff(space_id.clone(), item_id.clone(), cx);
+                }
+                RequiredActionsEvent::OpenDirectives { space_id, item_id } => {
+                    this.open_work_item_details(space_id.clone(), item_id.clone(), cx);
                 }
             });
             self.required_actions_panel = Some(list);

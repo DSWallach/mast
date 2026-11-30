@@ -571,8 +571,8 @@ impl WorkItemDetails {
     }
 
     fn render_directive_row(&mut self, row: &RowModel, ix: usize, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let group: SharedString = format!("directive-row-group-{ix}").into();
-        let label = row.label.clone();
+        let group: SharedString = format!("directives-row-group-{ix}").into();
+        let base = format!("directives-row-{}", row.label);
         let editing = self
             .directives
             .edit
@@ -584,7 +584,7 @@ impl WorkItemDetails {
             Dot::Provisional => theme.warning,
             Dot::Off => theme.text_faint,
         };
-        let state_selector = format!("directive-row-{label}-state-{}", row.slug);
+        let state_selector = format!("{base}-state-{}", row.slug);
         let mut actions = div()
             .flex()
             .flex_none()
@@ -593,7 +593,7 @@ impl WorkItemDetails {
             .group_hover(group.clone(), |style| style.opacity(1.0));
         if editing.is_none() {
             for button in &row.actions.buttons {
-                let id: SharedString = format!("directive-row-{label}-{}", button.action.selector_suffix()).into();
+                let id: SharedString = format!("{base}-{}", button.action.selector_suffix()).into();
                 let selector = id.to_string();
                 let (row_id, action, targets, row_text) =
                     (row.id.clone(), button.action, button.targets.clone(), row.text.clone());
@@ -625,8 +625,8 @@ impl WorkItemDetails {
         }
         let body: AnyElement = match &editing {
             Some((input, error)) => {
-                let save_selector = format!("directive-row-{label}-save");
-                let cancel_selector = format!("directive-row-{label}-cancel");
+                let save_selector = format!("{base}-save");
+                let cancel_selector = format!("{base}-cancel");
                 div()
                     .flex_1()
                     .min_w(px(0.0))
@@ -676,7 +676,7 @@ impl WorkItemDetails {
                 model::TimerKind::Expires => theme.text_muted,
             };
             meta = meta.child(chip(timer.text.clone(), color).debug_selector({
-                let selector = format!("directive-row-{label}-timer");
+                let selector = format!("{base}-timer");
                 move || selector
             }));
         }
@@ -697,7 +697,7 @@ impl WorkItemDetails {
             }
             one = one.child(chip(row_chip.chip.label.clone(), color));
             if row_chip.chip.dismiss.is_some() {
-                let dismiss_id = format!("directive-row-{label}-dismiss-{chip_ix}");
+                let dismiss_id = format!("{base}-dismiss-{chip_ix}");
                 let selector = dismiss_id.clone();
                 let owned = row_chip.clone();
                 one = one.child(
@@ -709,12 +709,12 @@ impl WorkItemDetails {
             chip_row = chip_row.child(one);
         }
         let error = row.error.clone();
-        let error_selector = format!("directive-row-{label}-error");
+        let error_selector = format!("{base}-error");
         div()
-            .id(SharedString::from(format!("directive-row-{ix}")))
+            .id(SharedString::from(format!("directives-row-at-{ix}")))
             .group(group)
             .debug_selector({
-                let selector = format!("directive-row-{label}");
+                let selector = base;
                 move || selector
             })
             .flex()

@@ -1010,12 +1010,14 @@ enum DetailsPreview {
     ModelsEditor,
     /// A project with every section closed, so only the summary chips show.
     Collapsed,
+    /// A project with the Directives section open.
+    Directives,
 }
 
 impl DetailsPreview {
     /// The previews that show the project the Manager preview is built on.
     fn on_project(self) -> bool {
-        matches!(self, Self::Tracker | Self::Project | Self::ModelsEditor | Self::Collapsed)
+        matches!(self, Self::Tracker | Self::Project | Self::ModelsEditor | Self::Collapsed | Self::Directives)
     }
 
     /// The previews of the Models section, whose host must accept model defaults.
@@ -1030,6 +1032,7 @@ impl DetailsPreview {
             Self::Project => &["queue", "manager", "models"],
             Self::ModelsSpace | Self::ModelsEditor => &["models"],
             Self::Collapsed => &[],
+            Self::Directives => &["directives"],
             Self::Plain | Self::Swarm | Self::Tracker => return None,
         };
         Some((if self == Self::ModelsSpace { SpaceRoot } else { Project }, open))
@@ -1044,6 +1047,7 @@ impl DetailsPreview {
             Self::ModelsSpace => "models-space",
             Self::ModelsEditor => "models-editor",
             Self::Collapsed => "collapsed",
+            Self::Directives => "directives",
         }
     }
 }
@@ -1206,6 +1210,7 @@ fn outline_fixture_with(data_dir: PathBuf, preview: DetailsPreview, cx: &mut App
     // state, the outline and the panel, and open the sections they show from a preseeded file.
     let variant = match preview {
         DetailsPreview::Project | DetailsPreview::ModelsEditor | DetailsPreview::Collapsed => Some(project_details_snapshot("s1")),
+        DetailsPreview::Directives => Some(directives_details_snapshot("s1")),
         DetailsPreview::ModelsSpace => Some(model_defaults_snapshot(outline_with_requests("s1"), None)),
         DetailsPreview::Plain | DetailsPreview::Swarm | DetailsPreview::Tracker => None,
     };
@@ -1255,6 +1260,9 @@ fn outline_fixture_with(data_dir: PathBuf, preview: DetailsPreview, cx: &mut App
         }
         state
     });
+    if preview == DetailsPreview::Directives {
+        seed_directives_store(&state, "s1", fixture_ids::LAUNCH, cx);
+    }
     let boot = crate::EngineBootConfig {
         data_dir,
         ipc_port: 0,
@@ -1457,4 +1465,273 @@ pub fn token_usage_fixture(tab:usize,cx:&mut App)->Entity<impl Render + use<>> {
 /// Construct a transcript diagram card with a deterministic preview.
 pub fn diagram_card_fixture(cx: &mut App) -> Entity<impl Render + use<>> {
     crate::artifacts::preview_thumb::snapshot_fixture(cx)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Directives: the review card, the diff view, the item section and the hand-off dialog block
+// ---------------------------------------------------------------------------------------------
+
+/// The instant every directive preview treats as now, so countdowns read the same on every run.
+const DIRECTIVES_NOW: i64 = 1_796_000_000_000;
+
+/// The engine's review card of the mockup's project: counts and the earliest auto-confirm instant.
+fn directive_card_request(space: &str) -> mast_proto::UserActionRequestView {
+    use mast_proto::work_outline_user_actions::{RequestFact, UserActionKind, UserActionPriority};
+    use crate::work_outline::store::fixture_ids::LAUNCH;
+    let fact = |label: &str, value: &str| RequestFact { label: label.into(), value: value.into() };
+    mast_proto::UserActionRequestView {
+        id: "directive-card".into(),
+        space_id: space.into(),
+        work_item_id: LAUNCH.into(),
+        chat_id: String::new(),
+        text: "Hand-off contents: Mast v0.3.0 release build".into(),
+        state: mast_proto::UserActionRequestState::Open,
+        options: Vec::new(),
+        kind: Some(UserActionKind::Review),
+        priority: Some(UserActionPriority::Fyi),
+        origin_kind: mast_proto::UserActionOriginKind::System,
+        message_id: None,
+        tool_call_id: None,
+        info: None,
+        links: Vec::new(),
+        facts: vec![
+            fact("New", "2"),
+            fact("Dropped", "2"),
+            fact("Changed", "1"),
+            fact("Agent proposals", "1"),
+            fact("Auto-confirms at", &(DIRECTIVES_NOW + 23 * 3_600_000).to_string()),
+        ],
+        dedupe_key: Some(format!("directives:{LAUNCH}")),
+        created_by: None,
+        created_at: DIRECTIVES_NOW - 40 * 60_000,
+        resolution: None,
+        deduped: false,
+        origin_chat_available: false,
+    }
+}
+
+/// The Manager preview's project renamed to the mockup's, with the review card open.
+fn directives_snapshot(space: &str) -> mast_proto::WorkOutlineSnapshot {
+    let mut snapshot = crate::work_outline::details_panel::manager_preview_snapshot(outline_with_requests(space));
+    directives_project(&mut snapshot, space);
+    snapshot
+}
+
+/// The Project details preview's snapshot with the review card open.
+fn directives_details_snapshot(space: &str) -> mast_proto::WorkOutlineSnapshot {
+    let mut snapshot = project_details_snapshot(space);
+    directives_project(&mut snapshot, space);
+    snapshot
+}
+
+fn directives_project(snapshot: &mut mast_proto::WorkOutlineSnapshot, space: &str) {
+    if let Some(project) = snapshot.items.iter_mut().find(|item| item.id == crate::work_outline::store::fixture_ids::LAUNCH) {
+        project.title = "Mast v0.3.0 release build".into();
+    }
+    snapshot.user_action_requests.push(directive_card_request(space));
+}
+
+/// A state with this Mac as the device: it can retire copies, so a pending copy reads
+/// "pending on This Mac" instead of "peer cannot retire".
+fn directives_state(snapshot: mast_proto::WorkOutlineSnapshot, data_dir: Option<PathBuf>, cx: &mut App) -> Entity<crate::state::AppState> {
+    cx.new(|_| {
+        let mut state = crate::state::AppState::new();
+        state.connection = mast_proto::view::ConnectionStatus::Ready;
+        state.workspace_scope = Some(mast_proto::WorkspaceScope::Local);
+        state.selected_space = Some("s1".into());
+        state.local_device_id = Some("local".into());
+        state.devices = vec![serde_json::from_value(serde_json::json!({
+            "id": "local", "name": "This Mac", "platform": "macos",
+            "capabilities": [
+                mast_proto::capabilities::DIRECTIVE_LEDGER_V1,
+                mast_proto::capabilities::DIRECTIVE_RETIRE_V1,
+            ]
+        })).unwrap()];
+        state.set_work_outline_for_test(snapshot);
+        state.data_dir = data_dir;
+        state
+    })
+}
+
+/// Fill the shared directives store of `(space, project)` with the mockup's rows: D-21 confirms
+/// on the clock, D-22 is an agent proposal, D-7 is replaced by D-3, D-12 expired and D-5 changed,
+/// with fourteen rows carried since generation 7.
+fn seed_directives_store(state: &Entity<crate::state::AppState>, space: &str, project: &str, cx: &mut App) {
+    use mast_proto::directives::{ApprovedBase, ConflictPair, DirectiveDiff, DirectiveSetReply, DirectiveView};
+    use serde_json::json;
+    let (min, hour) = (60_000_i64, 3_600_000_i64);
+    let row = |id: &str, label: &str, kind: &str, topic: &str, text: &str, status: serde_json::Value, age: i64, extra: serde_json::Value| -> DirectiveView {
+        let mut value = json!({
+            "id": id, "label": label, "spaceId": space, "projectItemId": project,
+            "scope": {"scope": "workItem", "workItemId": project},
+            "kind": kind, "topic": topic, "text": text, "status": status,
+            "createdAt": DIRECTIVES_NOW - age, "updatedAt": DIRECTIVES_NOW - age,
+        });
+        if let Some(extra) = extra.as_object() {
+            for (key, entry) in extra {
+                value[key.as_str()] = entry.clone();
+            }
+        }
+        serde_json::from_value(value).expect("directive fixture")
+    };
+    let active = json!({"state": "active"});
+    let approved = json!({"review": {"at": 1}, "source": {"kind": "user"}});
+    let message = |id: &str, excerpt: &str| json!({"source": {"kind": "userMessage", "chatId": "chat-1", "messageId": id, "excerpt": excerpt}});
+    let copy = |id: &str, directive: &str, kind: &str, locator: &str, state: &str| json!({
+        "id": id, "directiveId": directive, "kind": kind, "locator": locator, "deviceId": "local",
+        "state": {"kind": state, "deviceId": "local"}, "recordedAt": 1,
+    });
+    let background = [
+        ("d1", "D-1", "rule", "commits.sign", "Sign every commit with the release key."),
+        ("d2", "D-2", "rule", "gate.full", "Run the full gate before asking for review."),
+        ("d4", "D-4", "preference", "models.worker", "Implementation workers use Sonnet 5.5."),
+        ("d6", "D-6", "rule", "repo.public", "Public repositories carry no personal paths."),
+        ("d8", "D-8", "decision", "ui.density", "Tables stay at 4 rows with Show all."),
+        ("d9", "D-9", "decision", "item.layout", "Item page layout: option A."),
+        ("d10", "D-10", "rule", "tests.serial", "UI tests run serially."),
+        ("d11", "D-11", "rule", "docs.changelog", "Every change adds a changelog bullet."),
+        ("d13", "D-13", "preference", "time.zone", "Times read in Eastern."),
+        ("d14", "D-14", "preference", "models.haiku", "Haiku tier uses claude-haiku-5-5, never 4.5."),
+        ("d15", "D-15", "rule", "git.merge", "Nobody merges without the reviewer's line."),
+        ("d16", "D-16", "rule", "cargo.cache", "All builds share one Cargo target directory."),
+        ("d17", "D-17", "decision", "release.channel", "Releases ship on the stable channel."),
+        ("d18", "D-18", "preference", "chat.titles", "Chat titles stay short."),
+    ];
+    let mut views: Vec<DirectiveView> = vec![
+        row("d21", "D-21", "preference", "handoff.addenda", "New MacBook instructions go in addendum files in ~/Work/stash, never as edits to MACBOOK-TAKEOVER.md.", active.clone(), 40 * min,
+            json!({"provisional": true, "source": {"kind": "userMessage", "chatId": "chat-1", "messageId": "m-21", "excerpt": "addenda go in stash"}})),
+        row("d5", "D-5", "rule", "commits.attribution", "Commits carry no agent attribution. Naming providers as features is fine.", active.clone(), 95 * min,
+            {
+                let mut extra = message("m-5", "no attribution");
+                extra["provisional"] = json!(true);
+                extra["copies"] = json!([copy("cp6", "d5", "repoDoc", "scripts/strip-attrib.sh", "owed")]);
+                extra
+            }),
+        row("d22", "D-22", "rule", "cargo.uiflow", "Run ui-flow scenarios one at a time on an owned slot.", json!({"state": "proposed"}), 95 * min,
+            json!({"source": {"kind": "agent", "chatId": "fixture-design"}})),
+        row("d3", "D-3", "rule", "cargo.slots", "Desktop slots a\u{2013}f; heavy cap 2 in a\u{2013}d, 1 in e/f.", active.clone(), 20 * hour, approved.clone()),
+    ];
+    for (id, label, kind, topic, text) in background {
+        views.push(row(id, label, kind, topic, text, active.clone(), 90 * hour, approved.clone()));
+    }
+    let mut old = approved.clone();
+    old["copies"] = json!([
+        copy("cp1", "d7", "instruction", "Space-root instruction", "pending"),
+        copy("cp2", "d7", "claudeMemory", "desktop-build-capacity.md", "pending"),
+        copy("cp3", "d7", "repoDoc", "/fixture/project/project-memory.md", "owed"),
+    ]);
+    views.push(row("d7", "D-7", "rule", "cargo.slots", "One job per slot a/b/c, cap 3 total.", json!({"state": "superseded", "by": ["d3"], "at": DIRECTIVES_NOW - 30 * min}), 100 * hour, old));
+    let mut expired = approved.clone();
+    expired["copies"] = json!([
+        copy("cp4", "d12", "claudeMemory", "haiku-5-5-not-4-5.md", "retired"),
+        copy("cp5", "d12", "repoDoc", "/fixture/project/coord4.md", "owed"),
+    ]);
+    views.push(row("d12", "D-12", "rule", "models.haiku", "Flag CHEAPEST_CLAUDE_MODEL (still Haiku 4.5) to the coordinator.", json!({"state": "expired", "reason": "item e441132a completed"}), 100 * hour, expired));
+    views.push(row("d19", "D-19", "rule", "gate.old", "Run the gate twice.", json!({"state": "superseded", "by": ["d2"], "at": 1}), 200 * hour, approved.clone()));
+    views.push(row("d20", "D-20", "rule", "tmp.cleanup", "Clean the scratch directory weekly.", json!({"state": "expired", "reason": "expiry time reached"}), 200 * hour, approved.clone()));
+    views.push(row("d23", "D-23", "preference", "ui.theme", "Use the dark theme in previews.", json!({"state": "rejected"}), 200 * hour, json!({"rejection": {"at": 1}, "source": {"kind": "agent", "chatId": "fixture-design"}})));
+
+    let carried: Vec<String> = std::iter::once("d3".to_owned())
+        .chain(["d1", "d2", "d4", "d6", "d8", "d9", "d10", "d11", "d13", "d14", "d15", "d16", "d17"].into_iter().map(str::to_owned))
+        .collect();
+    let diff: DirectiveDiff = serde_json::from_value(json!({
+        "baseRevisionId": "d-rev-11",
+        "added": ["d21", "d22"],
+        "dropped": [
+            {"id": "d7", "label": "D-7", "text": "One job per slot a/b/c, cap 3 total.", "status": {"state": "superseded", "by": ["d3"], "at": 1}},
+            {"id": "d12", "label": "D-12", "text": "Flag CHEAPEST_CLAUDE_MODEL (still Haiku 4.5) to the coordinator.", "status": {"state": "expired", "reason": "item e441132a completed"}},
+        ],
+        "changed": [{"id": "d5", "label": "D-5", "oldText": "No agent or provider names.", "newText": "Commits carry no agent attribution. Naming providers as features is fine."}],
+        "carried": carried,
+    })).expect("directive diff fixture");
+    let pair: ConflictPair = serde_json::from_value(json!({
+        "left": {"label": "instruction", "text": "Heavy jobs use one slot at a time.", "locator": "Mast development instruction"},
+        "right": {"directiveId": "d3", "label": "D-3", "text": "Desktop slots a\u{2013}f; heavy cap 2 in a\u{2013}d, 1 in e/f."},
+    })).expect("conflict fixture");
+    let base = ApprovedBase { revision_id: "d-rev-11".into(), generation: 7, approved_at: DIRECTIVES_NOW - 40 * hour };
+    let set: DirectiveSetReply = serde_json::from_value(json!({
+        "revision": {"id": "d-rev-14", "generation": 9, "hash": "h14", "createdAt": DIRECTIVES_NOW - hour},
+        "current": [], "currentHash": "H14",
+    })).expect("directive set fixture");
+    let store = crate::work_outline::directives_store::store_for(state, space, Some(project), cx);
+    store.update(cx, |store, cx| store.seed_fixture(views, diff, vec![pair], Some(base), set, DIRECTIVES_NOW, cx));
+}
+
+struct NeedsYouFixture {
+    list: Entity<crate::work_outline::required_actions_view::RequiredActionsList>,
+}
+
+impl gpui::Render for NeedsYouFixture {
+    fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+        use gpui::{div, prelude::*, px};
+        div().size_full().p(px(20.)).flex().child(div().w(px(740.)).child(self.list.clone()))
+    }
+}
+
+/// The Needs you panel with the project's directive review card: generation 7 to now, two new rows,
+/// two dropped, one changed and fourteen carried.
+pub fn needs_you_directives_fixture(cx: &mut App) -> Entity<impl Render + use<>> {
+    use crate::work_outline::required_actions::{RequestScope, SpaceSnapshot};
+    use crate::work_outline::required_actions_view::RequiredActionsList;
+    let snapshot = directives_snapshot("s1");
+    let state = directives_state(snapshot.clone(), None, cx);
+    seed_directives_store(&state, "s1", crate::work_outline::store::fixture_ids::LAUNCH, cx);
+    let list = cx.new(|cx| RequiredActionsList::new(state, RequestScope::Global, true, cx));
+    list.update(cx, |list, _| {
+        list.set_data(
+            vec![SpaceSnapshot { space_id: "s1".into(), label: "Project".into(), snapshot: Arc::new(snapshot) }],
+            Arc::new(Vec::new()),
+        )
+    });
+    cx.new(|_| NeedsYouFixture { list })
+}
+
+struct DiffFixture {
+    view: Entity<crate::work_outline::directive_diff::DirectiveDiffView>,
+}
+
+impl gpui::Render for DiffFixture {
+    fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+        use gpui::{div, prelude::*, px};
+        div().size_full().p(px(20.)).flex().justify_center().child(self.view.clone())
+    }
+}
+
+/// The diff view of the same project: generation 7 to now with copy states, what the successor was
+/// told and one "Which holds?" pair.
+pub fn directive_diff_fixture(cx: &mut App) -> Entity<impl Render + use<>> {
+    use crate::work_outline::store::fixture_ids::LAUNCH;
+    let state = directives_state(directives_snapshot("s1"), None, cx);
+    seed_directives_store(&state, "s1", LAUNCH, cx);
+    let view = cx.new(|cx| {
+        crate::work_outline::directive_diff::DirectiveDiffView::new(state, gpui::WeakEntity::new_invalid(), "s1".into(), LAUNCH.into(), cx)
+    });
+    cx.new(|_| DiffFixture { view })
+}
+
+/// A project page with the Directives section open: fifteen rows in force, two provisional and one
+/// proposed, four rows with Show all, the retired disclosure and the skip-review row.
+pub fn directives_details_fixture(data_dir: PathBuf, cx: &mut App) -> Entity<impl Render + use<>> {
+    outline_fixture_with(data_dir, DetailsPreview::Directives, cx)
+}
+
+/// The hand-off dialog over a project with directive changes since its last approved hand-off: the
+/// block with its chips, rows and the "Accept all" checkbox checked.
+pub fn hand_off_directives_fixture(data_dir: PathBuf, cx: &mut App) -> Entity<crate::shell::Shell> {
+    use crate::work_outline::store::fixture_ids::API;
+    let shell = chat_fixture_with(
+        data_dir,
+        |state, _| {
+            let mut snapshot = outline_with_requests("fixture-space");
+            if let Some(item) = snapshot.items.iter_mut().find(|item| item.id == API) {
+                item.is_project = true;
+            }
+            state.set_work_outline_for_test(snapshot);
+        },
+        cx,
+    );
+    let (state, _) = shell.read(cx).fixture_boot_params();
+    seed_directives_store(&state, "fixture-space", API, cx);
+    shell.update(cx, |shell, cx| shell.fixture_snapshot_hand_off(cx));
+    shell
 }
