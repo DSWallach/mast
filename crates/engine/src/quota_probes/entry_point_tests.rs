@@ -192,8 +192,24 @@ impl Fixture {
                 submissions: submissions.clone(),
             }));
         }
-        let core =
-            EngineCore::assemble(&data, Arc::new(registry), HarnessId::ClaudeCode, None).unwrap();
+        // Default logins live under the temp dir, so managed logins link their
+        // shared config from there and never from the real ~/.claude.
+        let default_claude = root.join("default-claude");
+        let accounts = crate::agent_accounts::AgentAccountsConfig {
+            data_dir: data.clone(),
+            claude_config_file: default_claude.join(".claude.json"),
+            claude_config_dir: default_claude,
+            codex_home: root.join("default-codex"),
+            cursor_sdk_auth_file: root.join("default-cursor.json"),
+        };
+        let core = EngineCore::assemble_with_accounts(
+            &data,
+            Arc::new(registry),
+            HarnessId::ClaudeCode,
+            None,
+            accounts,
+        )
+        .unwrap();
         let settings = QuotaSettings {
             policy,
             ..QuotaSettings::default()

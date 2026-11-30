@@ -404,6 +404,37 @@ impl EngineCore {
         edge: Option<EdgeConfig>,
         lock: InstanceLock,
     ) -> Result<Self, EngineError> {
+        Self::assemble_locked(profile, registry, default_harness, edge, lock, None)
+    }
+
+    /// [`Self::assemble`] with explicit agent-account dirs, so a test never
+    /// reads or links the real default logins.
+    #[cfg(test)]
+    pub(crate) fn assemble_with_accounts(
+        data_dir: &Path,
+        registry: Arc<HarnessRegistry>,
+        default_harness: HarnessId,
+        edge: Option<EdgeConfig>,
+        accounts: AgentAccountsConfig,
+    ) -> Result<Self, EngineError> {
+        let org_id = env_or("MAST_ORG_ID", DEFAULT_ORG_ID);
+        let user_id = env_or("MAST_USER_ID", DEFAULT_USER_ID);
+        let profile = EngineProfile::development(data_dir, &org_id, &user_id);
+        mast_proto::env::assert_test_home_isolated(data_dir);
+        std::fs::create_dir_all(data_dir)?;
+        let lock = InstanceLock::acquire(data_dir)?;
+        Self::assemble_locked(profile, registry, default_harness, edge, lock, Some(accounts))
+    }
+
+    /// `accounts` overrides the environment-resolved default logins.
+    fn assemble_locked(
+        profile: EngineProfile,
+        registry: Arc<HarnessRegistry>,
+        default_harness: HarnessId,
+        edge: Option<EdgeConfig>,
+        lock: InstanceLock,
+        accounts: Option<AgentAccountsConfig>,
+    ) -> Result<Self, EngineError> {
         let data_dir = profile.device_root();
         mast_proto::env::assert_test_home_isolated(data_dir);
         mast_proto::env::assert_test_home_isolated(profile.store_root());
@@ -469,7 +500,8 @@ impl EngineCore {
             workspace.clone(), doc_host.clone(), sessions.clone(),
             doc_host.execution_scope().expect("repos wired").clone(),
         );
-        let agent_accounts_config = AgentAccountsConfig::detect(data_dir);
+        let agent_accounts_config =
+            accounts.unwrap_or_else(|| AgentAccountsConfig::detect(data_dir));
         let managed_accounts = ManagedAccounts::new(ManagedAccountsConfig::new(
             data_dir,
             agent_accounts_config.claude_config_dir.clone(),
