@@ -1781,10 +1781,12 @@ impl AgentAccounts {
                 let (usage, at) = gates.get(&token)?.last_good.as_ref()?;
                 Some((usage.clone(), at.elapsed()))
             });
-        [saved, gated].into_iter().flatten()
+        let (mut usage, age) = [saved, gated].into_iter().flatten()
             .filter(|(_, age)| *age < LAST_READING_LIMIT)
-            .min_by_key(|(_, age)| *age)
-            .map(|(usage, age)| UsageSnapshot { stale_for: Some(age), ..usage })
+            .min_by_key(|(_, age)| *age)?;
+        // A window that has reset since is unknown, not its old value.
+        usage.windows.retain(|window| window.resets_at.is_none_or(|at| at > Utc::now()));
+        Some(UsageSnapshot { stale_for: Some(age), ..usage })
     }
 
     /// One usage probe of the live sign-in, for the quota broker. Read-only:
@@ -3226,6 +3228,10 @@ mod tests {
         let (restarted, restarted_asked) = gated_accounts(home.path(), reply).await;
         assert_eq!(cached(&restarted).await.unwrap().windows.len(), 2);
         assert_eq!(restarted_asked.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // A window that has reset since is dropped.
+        lock(&restarted.inner.last_readings).get_mut(key).unwrap().windows[0].resets_at = Some(Utc::now() - chrono::Duration::seconds(1));
+        assert_eq!(cached(&restarted).await.unwrap().windows.len(), 1);
 
         // Past the limit it is not served.
         lock(&restarted.inner.last_readings).get_mut(key).unwrap().read_at_ms -= LAST_READING_LIMIT.as_millis() as i64;
