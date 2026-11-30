@@ -315,7 +315,7 @@ impl ClaudeUsageGate {
 /// reported alongside them (Codex's usage endpoint carries a live `plan_type`,
 /// which supersedes the login-time JWT claim — plan changes show up here
 /// without a re-login). Claude's usage endpoint has no plan field.
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 struct UsageSnapshot {
     /// Every window the provider reported, with the model family it is scoped
     /// to (account-wide for session/week windows). The wire shows these
