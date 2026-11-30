@@ -92,6 +92,22 @@ pub enum TurnOutcome {
     TimedOut,
 }
 
+/// The calls a paired-device server makes against its peer on an agent's
+/// behalf: the writes above plus the bundle calls of `peer_push_branch` and
+/// `peer_fetch_branch`.
+/// Each is admitted at the local engine just before it is sent, so a push
+/// stops at its next chunk once the chat is handed off.
+const PEER_WRITES: [&str; 7] = [
+    methods::MUTATE,
+    methods::QUEUE_COMMAND,
+    methods::QUEUE_MESSAGE,
+    methods::REPORT_TO_PARENT,
+    mast_proto::peer_link::PEER_GIT_PUT,
+    mast_proto::peer_link::PEER_GIT_APPLY,
+    // Starts a fetch, whose branch is then written to a local repo.
+    mast_proto::peer_link::PEER_GIT_BUNDLE,
+];
+
 /// The engine calls an agent's native tools write through. With a Run token
 /// they go through the engine's `agent_rpc` (admitted, counted, and refused
 /// once the chat was handed off) instead of as plain calls.
@@ -165,8 +181,8 @@ impl Mast {
         Ok(reply.get("lease").and_then(Value::as_str).map(str::to_owned))
     }
 
-    /// End an admission; best effort (the engine also drops it when the run
-    /// is gone).
+    /// End an admission; best effort (the engine drops one that is never
+    /// released after two minutes).
     pub async fn release(&self, lease: &str) {
         let Some((url, token)) = &self.admission else {
             return;
@@ -280,6 +296,21 @@ impl Mast {
                 .agent_tool(agent_tools::tools::AGENT_RPC, json!({ "method": method, "params": params }))
                 .await;
         }
+        // A paired-device server admits each write at the local engine just before
+        // it sends it and releases it after the reply: the call is counted for
+        // exactly as long as the write runs, never through a wait.
+        if self.is_peer() && self.admission.is_some() && PEER_WRITES.contains(&method) {
+            let lease = self.admit(method).await?;
+            let result = self.call_direct(method, params).await;
+            if let Some(lease) = lease {
+                self.release(&lease).await;
+            }
+            return result;
+        }
+        self.call_direct(method, params).await
+    }
+
+    async fn call_direct(&self, method: &str, params: Value) -> anyhow::Result<Value> {
         let client = self.client().await?;
         match client.call(method, params.clone()).await {
             Err(RpcError::Closed) => {

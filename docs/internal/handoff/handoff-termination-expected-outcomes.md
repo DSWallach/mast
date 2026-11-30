@@ -433,13 +433,30 @@ where the mutation runs:
   and the successor's own token are unaffected. This changes `rpc.rs`
   (`EngineRpc::handle` gets an `agent_rpc` branch, behind a boxed-future fn like
   `launch_peer_lead`), so the workspace gate applies.
-- **A server for a paired device** (`peer_push_branch`, and the other native tools
-  when the server proxies a peer). The mutation runs against the peer, not the
-  local engine, so the server first asks the local engine to admit it
-  (`call_admit`, with the Run token it keeps only for this) and releases it
-  (`call_release`) when the tool ends. A handed-off chat is refused at admission.
+- **A server for a paired device** (`peer_push_branch`, `peer_fetch_branch`, and
+  the native tools when the server proxies a peer). The write runs against the
+  peer, not the local engine, so `Mast::call` admits each one at the local
+  engine just before it sends it (`call_admit`, with the Run token the server is
+  given for this) and releases it (`call_release`) when the reply comes. That
+  covers the writes (`Mutate`, `QueueCommand`, `QueueMessage`,
+  `ReportToParent`) and the bundle calls (`PeerGitPut`, `PeerGitApply`,
+  `PeerGitBundle`); a push therefore stops at its next chunk once the chat is
+  handed off, a wait (`send_message` with `wait`) is never counted, and a lease
+  never has to outlast one call. A handed-off chat is refused at admission.
   `call_release` is deliberately allowed for a handed-off chat: the call it
   guards was admitted before the hand-off.
+
+  **Unresolved, needs the Manager.** The server only admits when it holds the Run
+  token (`McpConfig.local_token`, read from `MAST_AGENT_TOKEN`). The engine
+  injects that token only into the `mast-agent` server it starts. Peer servers
+  are registered by the user (`mast mcp --peer NAME`) and do not receive it, so in
+  a real setup `admit` has nothing to send and the paired-device writes are
+  NOT fenced. Closing it means either the engine giving peer servers the token
+  (the harness scrubs an inherited `MAST_AGENT_TOKEN` on purpose, and a user
+  registered server may not inherit the agent's environment at all), or routing
+  the peer tools through the local `mast-agent` server. Until one is chosen the
+  paired-device path is built but inert; making a peer server refuse native writes
+  when it cannot admit would turn it off for everyone, so this branch does not.
 
 Which engine owns the check and the count, per path:
 
@@ -470,9 +487,9 @@ dispatch through `handle`, drop the count). Nothing else in `rpc.rs` changed.
 The lease tools (`call_admit`, `call_release`) are handled in
 `AgentToolsService::call`, not in `rpc.rs`.
 
-Limits of the lease: it expires after 2 minutes if its server never releases it
+Limit of the lease: it expires after 2 minutes if its server never releases it
 (the server died with its run), so a dead server delays the successor by at most
-that long, and a push that outlives the lease is no longer fenced. A request the
+that long. A lease covers one call, so no single call has to outlast it. A request the
 peer has already received before the local engine saw the commit is on the peer
 and out of this engine's reach.
 

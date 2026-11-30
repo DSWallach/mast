@@ -89,19 +89,6 @@ const WORKFLOW_PACK_TOOLS: [&str; 5] = [
     agent_tool_names::WORKFLOW_PACK_RECEIPTS,
 ];
 
-/// The tools that write on the agent's behalf without going through an engine
-/// tool: their mutations are admitted and counted by the engine (`agent_rpc`
-/// for a local server, a lease for a paired-device server).
-const NATIVE_MUTATIONS: [&str; 7] = [
-    "create_chat",
-    "send_message",
-    "report_to_parent",
-    "interrupt_chat",
-    "respond_to_input",
-    "archive_chat",
-    "peer_push_branch",
-];
-
 /// Whether `name` is an engine-side agent tool (`AgentToolCall`).
 fn is_engine_agent_tool(name: &str) -> bool {
     matches!(name, "build_enqueue" | "build_status" | "build_list" | "build_wait" | "build_log" | "build_cancel")
@@ -556,15 +543,7 @@ impl Tools {
     /// theirs engine-side).
     async fn call_value(&self, name: &str, args: Value) -> Result<Value, String> {
         let args = agent_tools::normalize_arguments(name, &args);
-        // A paired-device server runs the agent's mutations itself: the local
-        // engine admits each first (a handed-off chat is refused) and keeps it
-        // counted until it ends. Without a token there is nothing to admit.
-        let lease = if self.zeron.is_peer() && NATIVE_MUTATIONS.contains(&name) {
-            self.zeron.admit(name).await.map_err(|e| e.to_string())?
-        } else {
-            None
-        };
-        let result = Box::pin(self.call_normalized(name, args)).await.map_err(|error| {
+        Box::pin(self.call_normalized(name, args)).await.map_err(|error| {
             let argument_error = error.starts_with("invalid arguments")
                 || error.contains("idempotencyKey is required");
             if matches!(name, "create_chat" | "respond_to_input") && argument_error {
@@ -572,11 +551,7 @@ impl Tools {
             } else {
                 error
             }
-        });
-        if let Some(lease) = lease {
-            self.zeron.release(&lease).await;
-        }
-        result
+        })
     }
 
     async fn call_normalized(&self, name: &str, args: Value) -> Result<Value, String> {
