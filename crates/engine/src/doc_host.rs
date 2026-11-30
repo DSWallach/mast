@@ -5833,7 +5833,11 @@ impl DocHost {
             .ok_or_else(|| EngineError::Other("executor unavailable".into()))?;
         let commands = handle.doc.read_commands()?;
         let messages = handle.doc.read_entries().unwrap_or_default();
-        let current_turn_id = messages.last().map(|m| m.id.clone());
+        // A quota hold notice is not a turn: it must not make a held command's
+        // reference look past.
+        let current_turn_id = messages.iter().rev()
+            .find(|message| !message.id.starts_with("provider-quota-hold:"))
+            .map(|message| message.id.clone());
         let turn_is_past = |turn_id: &str| messages.iter().any(|m| m.id == turn_id);
         let is_processed = |id: &str| self.inner.store.is_processed(id).unwrap_or(false);
         let disposition = evaluate_command(
@@ -5849,13 +5853,40 @@ impl DocHost {
         if matches!(disposition, CommandDisposition::Skip) {
             return Ok("duplicate");
         }
+        // Provider turns pass the quota gate like the drain's: a hold leaves
+        // the command unprocessed and queued here, so the wake re-drives it.
+        let gated = sessions.has_turn_quota()
+            && disposition == CommandDisposition::Execute
+            && Self::is_quota_gated(&entry.payload);
+        if gated {
+            // This command, or one queued before it, is already held: the
+            // drain owns the queue order and the wake.
+            let held_ahead = commands.iter().any(|queued| {
+                queued.status == SessionCommandStatus::Pending
+                    && !is_processed(&queued.id)
+                    && matches!(
+                        self.inner.store.quota_attempt_state(&queued.id),
+                        Ok(Some(mast_sync::QuotaAttemptState::Held))
+                    )
+            });
+            if held_ahead {
+                self.queue_held_relay(&handle, &entry)?;
+                return Ok("held");
+            }
+        }
         // In-flight claim first (the drain's dead-command sweep must see this
         // id as alive, not crashed, while the execute below runs).
         if !lock(&self.inner.executing).insert(entry.id.clone()) {
             return Ok("duplicate");
         }
-        // Claim BEFORE executing (the drain's own mark-before-execute rule).
-        let marked = self.inner.store.mark_processed(&entry.id);
+        // A drain can finish this id between the evaluation and the claim.
+        if gated && is_processed(&entry.id) {
+            lock(&self.inner.executing).remove(&entry.id);
+            return Ok("duplicate");
+        }
+        // Claim BEFORE executing (the drain's own mark-before-execute rule),
+        // except for gated commands: admission marks them in its own claim.
+        let marked = if gated { Ok(true) } else { self.inner.store.mark_processed(&entry.id) };
         let result = match marked {
             Err(err) => Err(err.into()),
             Ok(false) => Ok("duplicate"),
@@ -5869,12 +5900,65 @@ impl DocHost {
                         self.restore_final_archived_worker(chat_id);
                         work
                     });
-                    self.execute(&sessions, &handle, &entry).await.map(|_| "executed")
+                    let delivery = self.execute(&sessions, &handle, &entry);
+                    if gated {
+                        let outcome = crate::quota_admission::DELIVERY_COMMAND
+                            .scope(entry.id.clone(), delivery)
+                            .await;
+                        self.settle_gated_relay(&handle, &entry, outcome)
+                    } else {
+                        delivery.await.map(|_| "executed")
+                    }
                 }
             },
         };
         lock(&self.inner.executing).remove(&entry.id);
         result
+    }
+
+    /// Keep a held relayed command in this chat's own queue, saved to disk
+    /// before the sender is told, so a restart still has something to wake.
+    fn queue_held_relay(
+        &self,
+        handle: &Arc<ChatDocHandle>,
+        entry: &SessionCommandEntry,
+    ) -> Result<(), EngineError> {
+        let queued = SessionCommandEntry {
+            status: SessionCommandStatus::Pending,
+            resolution: None,
+            ..entry.clone()
+        };
+        if handle.doc.queue_command(&queued)? {
+            self.persist_open_chat_now(handle)?;
+        }
+        Ok(())
+    }
+
+    /// The outcome of a relayed command that went through the quota gate.
+    /// Held work stays unprocessed and queued; anything else is processed now.
+    fn settle_gated_relay<T>(
+        &self,
+        handle: &Arc<ChatDocHandle>,
+        entry: &SessionCommandEntry,
+        outcome: Result<T, EngineError>,
+    ) -> Result<&'static str, EngineError> {
+        match outcome {
+            Err(held @ (EngineError::QuotaHeld(_) | EngineError::ProviderTurnBusy)) => {
+                if let EngineError::QuotaHeld(reason) = &held {
+                    handle.note_quota_hold(&entry.id, reason);
+                }
+                self.queue_held_relay(handle, entry)?;
+                Ok("held")
+            }
+            Err(EngineError::QuotaAlreadyClaimed) => {
+                self.inner.store.mark_processed(&entry.id)?;
+                Ok("duplicate")
+            }
+            other => {
+                self.inner.store.mark_processed(&entry.id)?;
+                other.map(|_| "executed")
+            }
+        }
     }
 
     /// One transfer attempt: chunked `UploadChunk` + `UploadCommit` straight
@@ -6201,6 +6285,19 @@ impl DocHost {
         )
     }
 
+    /// Commands that start or feed a provider turn, so pass the quota gate.
+    fn is_quota_gated(payload: &SessionCommandPayload) -> bool {
+        matches!(
+            payload,
+            SessionCommandPayload::Run { .. }
+                | SessionCommandPayload::RunWithInstructions { .. }
+                | SessionCommandPayload::Steer { .. }
+                | SessionCommandPayload::AutoMessage { .. }
+                | SessionCommandPayload::RespondInput { .. }
+                | SessionCommandPayload::RetryProviderTurn { .. }
+        )
+    }
+
     fn is_host(&self, chat_id: &str) -> bool {
         self.workspace().is_none_or(|ws| ws.is_host(chat_id))
     }
@@ -6430,15 +6527,7 @@ impl DocHost {
             lock(&self.inner.revision_wait_started).remove(&entry.id);
             let submitted_through_quota = sessions.has_turn_quota()
                 && disposition == CommandDisposition::Execute
-                && matches!(
-                    entry.payload,
-                    SessionCommandPayload::Run { .. }
-                        | SessionCommandPayload::RunWithInstructions { .. }
-                        | SessionCommandPayload::Steer { .. }
-                        | SessionCommandPayload::AutoMessage { .. }
-                        | SessionCommandPayload::RespondInput { .. }
-                        | SessionCommandPayload::RetryProviderTurn { .. }
-                );
+                && Self::is_quota_gated(&entry.payload);
             // In-flight claim: guards the dead-command sweep (an id in
             // `executing` is alive, not crashed) and serializes racing
             // drains on the same entry.
