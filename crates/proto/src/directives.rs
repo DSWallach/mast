@@ -1384,6 +1384,7 @@ pub struct ImportDirectivesReply {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DismissOwedUpdateParams {
+    pub space_id: String,
     pub project_item_id: String,
     pub doc_id: String,
     /// The delta key (`directive:<directive id>`).

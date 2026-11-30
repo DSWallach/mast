@@ -6,6 +6,7 @@
 
 pub mod conflicts;
 pub mod diff;
+pub mod import;
 pub mod ledger;
 pub mod memory;
 pub mod retire;

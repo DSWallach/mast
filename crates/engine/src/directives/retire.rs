@@ -26,8 +26,8 @@ use mast_proto::{Space, WorkOutlineMutation};
 
 use super::memory::{self, Done, Input, MemoryRoots, Wanted};
 use crate::living_docs::{self, FILE_PREFIX, LivingDocStore};
+use crate::WorkspaceHost;
 use crate::work_outline::WorkOutlineService;
-use crate::workspace_host::WorkspaceHost;
 
 /// Copies one pass acts on; the rest wait for the next trigger.
 pub const MAX_COPIES_PER_PASS: usize = 64;
@@ -140,19 +140,7 @@ impl Reconciler {
     /// The memory directories this device may write for `space`: the Space's
     /// folder and its `.worktrees/*`, plus the engine setting's directories.
     fn roots_for(&self, space: &Space) -> MemoryRoots {
-        let mut dirs: Vec<PathBuf> = Vec::new();
-        if space.device_id == self.device_id() {
-            let root = PathBuf::from(&space.path);
-            if let Ok(entries) = std::fs::read_dir(root.join(".worktrees")) {
-                dirs.extend(entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()));
-            }
-            dirs.push(root);
-        }
-        let extra = read_extra_roots(&self.data_dir);
-        MemoryRoots::new(&self.home, &dirs, &extra).unwrap_or_else(|error| {
-            tracing::warn!(%error, "directive memory roots unavailable");
-            MemoryRoots::default()
-        })
+        space_memory_roots(self.device_id(), space, &self.data_dir, &self.home)
     }
 
     fn reconcile_memory(
@@ -260,6 +248,25 @@ impl Reconciler {
             Err(error) => tracing::debug!(%error, copy = %copy.id, "copy retirement not written"),
         }
     }
+}
+
+/// The memory directories `device_id` may write for `space`: the Space's
+/// folder and its `.worktrees/*` when the Space lives on this device, plus the
+/// engine setting's directories. `home` is injected.
+pub fn space_memory_roots(device_id: &str, space: &Space, data_dir: &Path, home: &Path) -> MemoryRoots {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if space.device_id == device_id {
+        let root = PathBuf::from(&space.path);
+        if let Ok(entries) = std::fs::read_dir(root.join(".worktrees")) {
+            dirs.extend(entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()));
+        }
+        dirs.push(root);
+    }
+    let extra = read_extra_roots(data_dir);
+    MemoryRoots::new(home, &dirs, &extra).unwrap_or_else(|error| {
+        tracing::warn!(%error, "directive memory roots unavailable");
+        MemoryRoots::default()
+    })
 }
 
 /// Whether the copy's recorded state differs from what it should show.

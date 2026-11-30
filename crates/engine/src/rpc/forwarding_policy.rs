@@ -47,6 +47,11 @@ pub(super) fn forwardable(method: &str) -> bool {
             | methods::GET_DIRECTIVE_SET
             | methods::COMPARE_DIRECTIVE_SETS
             | methods::RECORD_DIRECTIVE_COPY
+            // Retirement acts on state that lives on one device (a ledger, a
+            // memory directory), so the caller addresses that device.
+            | methods::DISMISS_DIRECTIVE_COPY
+            | methods::DISMISS_OWED_UPDATE
+            | methods::IMPORT_DIRECTIVES
             | methods::SET_HARNESS_ENABLED
             | methods::LIST_MODELS
             | methods::LIST_COMMANDS

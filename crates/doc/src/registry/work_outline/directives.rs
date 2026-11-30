@@ -1011,4 +1011,6 @@ pub fn is_directive_mutation(mutation: &WorkOutlineMutation) -> bool {
 }
 
 #[cfg(test)]
+mod retire_tests;
+#[cfg(test)]
 mod tests;

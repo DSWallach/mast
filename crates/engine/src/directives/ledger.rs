@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 
 use mast_proto::directives::{
-    DirectiveScopeKind, DirectiveSetReply, DirectiveStatus, DirectiveView, GetDirectiveSetParams,
+    CopyStateKind, DirectiveScopeKind, DirectiveSetReply, DirectiveStatus, DirectiveView, GetDirectiveSetParams,
     ListDirectivesParams, ListDirectivesReply, current_entries, set_hash,
 };
 use mast_proto::work_outline::{WorkOutlineError, WorkOutlineErrorCode};
@@ -41,6 +41,21 @@ pub fn matches_status(view: &DirectiveView, status: Option<&str>) -> bool {
         "retired" => view.status.is_retired(),
         "all" => true,
         other => view.status.as_str() == other,
+    }
+}
+
+/// A copy whose owning device is not in this registry reads `orphanedDevice`:
+/// nothing can retire it, so the user may dismiss it.
+pub fn mark_orphaned_copies(workspace: &WorkspaceHost, views: &mut [DirectiveView]) {
+    let Ok(devices) = workspace.read_devices() else { return };
+    let known: BTreeSet<&str> = devices.iter().map(|d| d.id.as_str()).collect();
+    for view in views {
+        for copy in &mut view.copies {
+            let unknown = copy.device_id.as_deref().is_some_and(|id| !known.contains(id));
+            if unknown && copy.state.kind == CopyStateKind::Pending {
+                copy.state.kind = CopyStateKind::OrphanedDevice;
+            }
+        }
     }
 }
 
