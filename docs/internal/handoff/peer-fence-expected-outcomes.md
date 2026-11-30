@@ -105,11 +105,14 @@ still executing, cannot happen because `running` is written before `handle` and 
 query reads it under the lock.
 
 **Ledger hygiene.** After A clears a record it sends `PeerCallAck { key }`; B then
-deletes the key. A key is also pruned after 7 days whatever its state. Pruning is
-safe because a keyed call is bound to one connection and its in-flight handler: once
-that connection is gone and the key has been answered and acknowledged, the call
-cannot arrive later, and a tombstone has nothing left to refuse; 7 days is far
-beyond any delivery delay a connection-bound call can have.
+deletes the key **only if it is `applied` or `settled`**. A `tombstoned` key is
+**kept for the full retention window** whatever the ack says, because a tombstone
+exists to refuse a late arrival, and an unseen-key tombstone must outlive anything
+that could still be delivered. Every key, tombstones included, is pruned after 7
+days. Pruning is safe because a keyed call is bound to one connection and its
+in-flight handler: once that connection is gone and the key has been answered, the
+call cannot arrive later, and 7 days is far beyond any delivery delay a
+connection-bound call can have.
 
 Resolution of a record on A:
 
@@ -135,9 +138,17 @@ Resolution of a record on A:
   Required Action offers one action, "Ask again now" (an immediate extra ask), and
   tells the user what makes the owner able to answer: bring the peer up, update it
   if it lacks keyed-call support, or **revoke the pairing on the peer**. Revocation
-  is an owner-side fence: B refuses every call of that pairing (401), the engine
-  reads a 401 on an outcome ask as `refused` for every record of that peer, and the
-  records clear. A user with no other way to unblock therefore fences the write at
+  is an owner-side fence, and it is a **two-phase operation on B**, because a 401
+  alone proves nothing about a handler that is still running: (1) B marks the
+  pairing `revoking`: it refuses every new call of that pairing and answers the
+  retryable `pairing-revoking` to any ask; (2) B **drains** the pairing's `running`
+  keys (each finishes to `applied`, or is marked `settled` if B restarts); (3) only
+  when none is left does B mark the pairing `revoked` and answer the terminal
+  `pairing-revoked`. The engine reads `pairing-revoking` as `pending` and
+  `pairing-revoked` as `refused` for every record of that peer, so a caller can
+  never read a terminal `refused` while a write is still running. A bare 401 (an
+  unknown bearer) is not terminal: it is an unreachable peer until `pairing-revoked`
+  is answered. A user with no other way to unblock therefore fences the write at
   its owner, not by clicking release.
 - **Restart**: the startup sweep reloads `peer-calls.json` and resumes the
   outcome queries for every unresolved record (it does not resend the call).
@@ -195,6 +206,29 @@ server from the same injection; the test asserts the injected server of each
   hand (the same binary as an agent's, so they cannot be told apart); an agent that
   still calls the direct write tools. Reads, `list_devices`, `list_projects` and the
   non-mutating tools are unchanged, as are the UI and the engine's own link.
+
+### Settlement argument, path by path
+
+The claim: the successor is released only when no write the predecessor started can
+still change B. For a write with a record on A, that holds on each way the record
+can end:
+
+| How the record ends | Why no write can still land |
+| --- | --- |
+| Clean reply from B | B's handler has returned; the effect is complete. |
+| `applied` answer | B stored `applied` after `handle` returned; complete. |
+| `refused` for an unseen key | Under B's ledger lock the tombstone was written with no `running` entry for the key; any later arrival of the call finds the tombstone and is refused. |
+| `settled` after a B restart | A key `running` at B's start has no executor (the process that ran it is gone), so nothing can still apply it; the effect is final, though unknown. |
+| `pending` | Not an end: A keeps asking; the count stays. |
+| A restarts with a record | The record is on disk, counted by the hold; the sweep resumes the asks and never resends. A call B received before is answered `applied`, `pending` or `settled`; one B never saw is tombstoned. |
+| The link is cut or the call times out | The record becomes `unknown`; only B's answer ends it, as above. |
+| The pairing is revoked on B | New calls are refused at once (`revoking`); `running` keys drain first; only after the drain does B answer terminal `pairing-revoked`, which A reads as `refused` for the rest. A caller never reads a terminal outcome while a handler runs. |
+| B is an older build | A refuses the write before sending (no capability); nothing is sent, so nothing can land. |
+| B is replaced or loses its ledger | A key B has no record of is unseen: it is tombstoned and refused. A write B applied before losing the ledger is the one case B cannot answer for; the ledger is durable, and its loss is a B data-loss event, stated as out of scope. |
+| A user clicks anything | Nothing: the Required Action only asks again. |
+
+Writes with no record (snapshot reads; `PeerGitPut`, `PeerGitBundle`) have no
+effect to settle, so the successor is not held for them.
 
 ### Mixed versions
 
