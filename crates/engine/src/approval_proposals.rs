@@ -34,32 +34,72 @@ pub(crate) struct ProposalLedger {
     path: Mutex<Option<PathBuf>>,
     /// Keyed by the rule id the card's Accept derives from its request id.
     entries: Mutex<BTreeMap<String, Entry>>,
+    /// Why the file on disk could not be read. While set, nothing is written over that file, so
+    /// its contents stay for the user to repair or move aside.
+    unreadable: Mutex<Option<String>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// What reading the ledger file found.
+enum Loaded {
+    Entries(BTreeMap<String, Entry>),
+    Unreadable(String),
+}
+
+fn load(path: &Path) -> Loaded {
+    match std::fs::read(path) {
+        Ok(bytes) => match serde_json::from_slice::<BTreeMap<String, Entry>>(&bytes) {
+            Ok(entries) => Loaded::Entries(entries),
+            Err(error) => Loaded::Unreadable(format!("it is not valid ({error})")),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Loaded::Entries(BTreeMap::new()),
+        Err(error) => Loaded::Unreadable(format!("it could not be read ({error})")),
+    }
+}
+
 impl ProposalLedger {
     /// Reads the file if there is one and keeps writing there. A file that cannot be read leaves
-    /// the ledger empty, which refuses every card until it is proposed again: it fails closed.
+    /// the ledger empty, which refuses every card (it fails closed), and is never overwritten:
+    /// [`Self::record`] refuses with an error that names the file until it is repaired or moved.
     pub(crate) fn open(&self, path: PathBuf) {
-        let entries = match std::fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice::<BTreeMap<String, Entry>>(&bytes).unwrap_or_else(|error| {
-                tracing::warn!(%error, path = %path.display(), "the approval proposal ledger is unreadable; open rule cards will be refused until proposed again");
-                BTreeMap::new()
-            }),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
-            Err(error) => {
-                tracing::warn!(%error, path = %path.display(), "could not read the approval proposal ledger; open rule cards will be refused until proposed again");
-                BTreeMap::new()
+        match load(&path) {
+            Loaded::Entries(entries) => {
+                *lock(&self.entries) = entries;
+                *lock(&self.unreadable) = None;
             }
-        };
-        *lock(&self.entries) = entries;
+            Loaded::Unreadable(why) => {
+                tracing::warn!(%why, path = %path.display(), "the approval proposal ledger is unreadable and was left untouched; no rule can be proposed until it is repaired or moved aside");
+                *lock(&self.entries) = BTreeMap::new();
+                *lock(&self.unreadable) = Some(why);
+            }
+        }
         *lock(&self.path) = Some(path);
     }
 
-    pub(crate) fn record(&self, rule_id: &str, space_id: &str, chat_id: &str, fingerprint: String, now_ms: i64) {
+    /// Whether a proposal can be recorded. An unreadable file is read again first, so a user who
+    /// repaired or moved it aside can propose again without restarting.
+    pub(crate) fn ready(&self) -> Result<(), String> {
+        let Some(why) = lock(&self.unreadable).clone() else { return Ok(()) };
+        let path = lock(&self.path).clone();
+        if let Some(path) = path.as_deref() {
+            if let Loaded::Entries(entries) = load(path) {
+                *lock(&self.entries) = entries;
+                *lock(&self.unreadable) = None;
+                return Ok(());
+            }
+            return Err(format!(
+                "The approval proposal ledger {} was left untouched because {why}. Repair it or move it aside, then propose the rule again; no restart is needed",
+                path.display()
+            ));
+        }
+        Err(format!("The approval proposal ledger was left untouched because {why}"))
+    }
+
+    pub(crate) fn record(&self, rule_id: &str, space_id: &str, chat_id: &str, fingerprint: String, now_ms: i64) -> Result<(), String> {
+        self.ready()?;
         let mut entries = lock(&self.entries);
         entries.retain(|_, entry| now_ms.saturating_sub(entry.created_at) < KEEP_MS);
         entries.insert(rule_id.to_owned(), Entry { space_id: space_id.to_owned(), chat_id: chat_id.to_owned(), fingerprint, created_at: now_ms });
@@ -69,6 +109,7 @@ impl ProposalLedger {
                 tracing::warn!(%error, "could not save the approval proposal ledger");
             }
         }
+        Ok(())
     }
 
     /// An entry older than thirty days no longer verifies, even before another proposal prunes it.
@@ -150,7 +191,7 @@ mod tests {
     fn an_entry_verifies_only_for_its_space_chat_and_exact_rule() {
         let ledger = ProposalLedger::default();
         let fingerprint = rule_fingerprint(&rule("Tests"));
-        ledger.record("r1", "space", "chat", fingerprint.clone(), 1_000);
+        ledger.record("r1", "space", "chat", fingerprint.clone(), 1_000).unwrap();
         assert!(ledger.verify("r1", "space", "chat", &fingerprint, 3_000));
         assert!(!ledger.verify("r2", "space", "chat", &fingerprint, 3_000), "another rule id");
         assert!(!ledger.verify("r1", "other", "chat", &fingerprint, 3_000), "another space");
@@ -160,7 +201,7 @@ mod tests {
         assert!(!ledger.verify("r1", "space", "chat", &fingerprint, 1_000 + KEEP_MS), "thirty days old, though nothing pruned it");
         // A new proposal for the same card replaces the entry: the old rule no longer verifies.
         let changed = rule_fingerprint(&rule("Changed"));
-        ledger.record("r1", "space", "chat", changed.clone(), 2_000);
+        ledger.record("r1", "space", "chat", changed.clone(), 2_000).unwrap();
         assert!(ledger.verify("r1", "space", "chat", &changed, 3_000) && !ledger.verify("r1", "space", "chat", &fingerprint, 3_000));
     }
 
@@ -226,8 +267,8 @@ mod tests {
         let path = dir.path().join("approval-proposals.json");
         let first = ProposalLedger::default();
         first.open(path.clone());
-        first.record("old", "space", "chat", "f1".into(), 1_000);
-        first.record("new", "space", "chat", "f2".into(), KEEP_MS + 2_000);
+        first.record("old", "space", "chat", "f1".into(), 1_000).unwrap();
+        first.record("new", "space", "chat", "f2".into(), KEEP_MS + 2_000).unwrap();
         let second = ProposalLedger::default();
         second.open(path.clone());
         let now = KEEP_MS + 3_000;
@@ -239,7 +280,54 @@ mod tests {
         assert!(!third.verify("new", "space", "chat", "f2", now), "a file that cannot be read verifies nothing");
         // Never opened: still works in memory for the run.
         let memory = ProposalLedger::default();
-        memory.record("r", "space", "chat", "f".into(), 1);
+        memory.record("r", "space", "chat", "f".into(), 1).unwrap();
         assert!(memory.verify("r", "space", "chat", "f", 2));
+    }
+
+    #[test]
+    fn an_unreadable_ledger_is_never_overwritten_and_recovers_once_repaired() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("approval-proposals.json");
+        let good = ProposalLedger::default();
+        good.open(path.clone());
+        good.record("kept", "space", "chat", "f1".into(), 1_000).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        // A truncated file, as a crash mid-write or a bad edit would leave.
+        let truncated = &before[..before.len() / 2];
+        std::fs::write(&path, truncated).unwrap();
+        let ledger = ProposalLedger::default();
+        ledger.open(path.clone());
+        let error = ledger.record("next", "space", "chat", "f2".into(), 2_000).unwrap_err();
+        assert!(error.contains("approval-proposals.json") && error.contains("left untouched") && error.contains("move it aside"), "{error}");
+        assert_eq!(std::fs::read(&path).unwrap(), truncated, "the next proposal did not overwrite the file");
+        assert!(ledger.ready().is_err() && !ledger.verify("next", "space", "chat", "f2", 2_000));
+        // Moved aside: the next proposal starts a fresh ledger without a restart.
+        let aside = dir.path().join("approval-proposals.bad");
+        std::fs::rename(&path, &aside).unwrap();
+        ledger.record("next", "space", "chat", "f2".into(), 2_000).unwrap();
+        assert!(ledger.verify("next", "space", "chat", "f2", 3_000));
+        assert_eq!(std::fs::read(&aside).unwrap(), truncated, "the moved file is intact");
+        // Control: a readable ledger records and keeps what it had.
+        let healthy = ProposalLedger::default();
+        healthy.open(path.clone());
+        assert!(healthy.ready().is_ok());
+        healthy.record("later", "space", "chat", "f3".into(), 4_000).unwrap();
+        assert!(healthy.verify("next", "space", "chat", "f2", 5_000) && healthy.verify("later", "space", "chat", "f3", 5_000));
+    }
+
+    #[test]
+    fn a_ledger_that_cannot_be_read_as_a_file_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        // A directory where the file belongs: reading fails with something other than NotFound.
+        let path = dir.path().join("approval-proposals.json");
+        std::fs::create_dir(&path).unwrap();
+        let ledger = ProposalLedger::default();
+        ledger.open(path.clone());
+        assert!(ledger.record("r", "space", "chat", "f".into(), 1).unwrap_err().contains("could not be read"));
+        assert!(path.is_dir());
+        // A missing file is the normal first run, not an error.
+        let fresh = ProposalLedger::default();
+        fresh.open(dir.path().join("missing.json"));
+        assert!(fresh.record("r", "space", "chat", "f".into(), 1).is_ok());
     }
 }

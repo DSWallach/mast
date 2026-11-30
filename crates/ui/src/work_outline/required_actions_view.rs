@@ -460,6 +460,18 @@ pub(crate) struct RequiredActionsList {
 
 impl EventEmitter<RequiredActionsEvent> for RequiredActionsList {}
 
+/// The card's detail with the warning a rule proposal needs in front: a lookalike cannot be
+/// accepted at all, and a card for a Space hosted elsewhere is accepted on the host.
+fn proposal_source(source: impl std::fmt::Display, unverified_proposal: bool, host_notice: Option<&str>) -> String {
+    if unverified_proposal {
+        format!("**This card was not made by Mast\u{2019}s rule proposal tool, so it cannot be accepted.** Ask the agent to propose the rule again, or decline this card.\n\n{source}")
+    } else if let Some(host) = host_notice {
+        format!("**Accept this rule on {host}.** Only the Space\u{2019}s host device can check who proposed it.\n\n{source}")
+    } else {
+        source.to_string()
+    }
+}
+
 impl RequiredActionsList {
     fn accept_approval_proposal(&mut self, row: RequiredActionRow, rule: mast_proto::work_outline::ApprovalRule, cx: &mut Context<Self>) {
         let request_id = row.request_id.clone();
@@ -2134,13 +2146,7 @@ impl RequiredActionsList {
         let request_links = self.render_request_links(&id, &row, theme, cx);
         let detail = row.info.as_deref().map(|source| {
             let source = link_legacy_artifacts(source);
-            let source = if unverified_proposal {
-                format!("**This card was not made by Mast\u{2019}s rule proposal tool, so it cannot be accepted.** Ask the agent to propose the rule again, or decline this card.\n\n{source}")
-            } else if let Some(host) = &host_notice {
-                format!("**Accept this rule on {host}.** Only the Space\u{2019}s host device can check who proposed it.\n\n{source}")
-            } else {
-                source.to_string()
-            };
+            let source = proposal_source(source, unverified_proposal, host_notice.as_deref());
             let tree = crate::markdown::parser::parse_full(&source);
             let mut options = crate::markdown::render::RenderOptions::settled(
                 format!("required-actions-info-{id}").into(),
@@ -2818,5 +2824,20 @@ mod link_tests {
         );
         let tree = crate::markdown::parser::parse_full(&format!("**Review** {linked}"));
         assert!(!tree.blocks.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod proposal_source_tests {
+    use super::proposal_source;
+
+    #[test]
+    fn a_card_for_a_remote_space_names_the_host_and_a_local_or_lookalike_card_is_otherwise_plain() {
+        let remote = proposal_source("rule", false, Some("Desktop"));
+        assert!(remote.starts_with("**Accept this rule on Desktop.**") && remote.ends_with("\n\nrule"), "{remote}");
+        assert_eq!(proposal_source("rule", false, None), "rule", "the host's own card has no notice");
+        // A lookalike is refused outright, whatever device shows it.
+        let lookalike = proposal_source("rule", true, Some("Desktop"));
+        assert!(lookalike.contains("cannot be accepted") && !lookalike.contains("Desktop"), "{lookalike}");
     }
 }

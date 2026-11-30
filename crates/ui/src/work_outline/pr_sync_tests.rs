@@ -464,6 +464,85 @@ fn approval_rule_editor_saves_the_rule(cx: &mut gpui::TestAppContext) {
     assert_eq!(changes[0]["editEnvironment"], false, "unrelated edits must not replace environment assignments");
 }
 
+/// Saves `rule` through the editor and returns the `createdBy` the host was sent.
+fn edited_rule_created_by(cx: &mut gpui::TestAppContext, rule: mast_proto::work_outline::ApprovalRule) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    let (overview, calls, vcx) = pr_overview(cx, dir.path(), sync_snapshot(None), default_reply);
+    let details = open_details(&overview, vcx, "");
+    details.update(vcx, |details, cx| {
+        details.edit_approval_rule(rule, cx);
+        details.save_approval_rule(cx);
+    });
+    vcx.run_until_parked();
+    let saved = mutations(&calls, "setApprovalRule");
+    assert_eq!(saved.len(), 1);
+    saved[0]["rule"]["createdBy"].as_str().unwrap().to_owned()
+}
+
+fn editable_rule(created_by: &str) -> mast_proto::work_outline::ApprovalRule {
+    let mut rule = mast_proto::work_outline::suggested_approval_rules("s1")[0].clone();
+    rule.created_by = created_by.into();
+    rule
+}
+
+#[gpui::test]
+fn the_editor_saves_a_hand_made_or_taken_over_rule_as_the_users(cx: &mut gpui::TestAppContext) {
+    assert_eq!(edited_rule_created_by(cx, editable_rule("user")), "user");
+    // An agent's proposal edited in Settings is the user's own rule from then on.
+    assert_eq!(edited_rule_created_by(cx, editable_rule("agent:chat-1")), "user");
+    // A rule added by hand starts as the user's.
+    let mut added = editable_rule("user");
+    added.argv_prefix = vec!["cargo".into(), "test".into()];
+    assert_eq!(edited_rule_created_by(cx, added), "user");
+}
+
+#[gpui::test]
+fn editing_a_built_in_rule_keeps_its_built_in_provenance(cx: &mut gpui::TestAppContext) {
+    let built_in = editable_rule(mast_proto::work_outline::BUILT_IN_RULE_PROVENANCE);
+    assert_eq!(built_in.created_by, "built-in");
+    assert_eq!(edited_rule_created_by(cx, built_in), "built-in");
+}
+
+/// A pending rule proposal for the Space `s1`, whose host is `host_device` while this device is
+/// `local_device`.
+fn hosted_proposal(cx: &mut gpui::TestAppContext, host_device: &str, local_device: &str) -> (PrCalls, bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut snapshot = sync_snapshot(None);
+    let mut request = crate::work_outline::required_actions::fixture::request("rule-proposal", "s1", UI, CHAT_UI, "Review proposed approval rule: Rust tests");
+    request.kind = Some(mast_proto::UserActionKind::Approve);
+    mark_as_rule_proposal(&mut request);
+    request.info = Some("Review this proposed rule.\n\n{\"label\":\"Rust tests\",\"harness\":\"codex\",\"argvPrefix\":[\"cargo\",\"test\"],\"commandRegex\":null,\"cwdScope\":null}\n\n".into());
+    snapshot.user_action_requests = vec![request];
+    let (overview, calls, vcx) = pr_overview(cx, dir.path(), snapshot, default_reply);
+    let state = overview.read_with(vcx, |o, _| o.state.clone());
+    state.update(vcx, |state, _| {
+        state.local_device_id = Some(local_device.into());
+        state.spaces[0].device_id = host_device.into();
+        state.devices = vec![serde_json::from_value(serde_json::json!({
+            "id": host_device, "name": "Desktop", "platform": "linux", "lastSeenAt": null,
+        })).unwrap()];
+    });
+    overview.update(vcx, |overview, cx| overview.open_required_actions(cx));
+    draw(vcx);
+    press(vcx, "required-actions-approve-rule-proposal".into());
+    let accepted = !mutations(&calls, "setApprovalRule").is_empty();
+    (calls, accepted)
+}
+
+#[gpui::test]
+fn a_rule_proposal_for_a_space_hosted_elsewhere_cannot_be_accepted_here(cx: &mut gpui::TestAppContext) {
+    let (calls, accepted) = hosted_proposal(cx, "desktop", "laptop");
+    assert!(!accepted, "Accept is off on a device that does not host the Space");
+    assert!(mutations(&calls, "resolveUserActionRequest").is_empty(), "and it does not resolve the card either");
+}
+
+#[gpui::test]
+fn a_rule_proposal_on_the_spaces_own_host_is_accepted(cx: &mut gpui::TestAppContext) {
+    let (calls, accepted) = hosted_proposal(cx, "desktop", "desktop");
+    assert!(accepted, "control: the host accepts");
+    assert_eq!(mutations(&calls, "resolveUserActionRequest").len(), 1);
+}
+
 #[gpui::test]
 fn space_rule_editor_saves_exact_environment_assignments(cx: &mut gpui::TestAppContext) {
     let dir = tempfile::tempdir().unwrap();

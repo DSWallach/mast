@@ -22,7 +22,7 @@ pub(crate) struct CommandSegment {
 /// what a person reads differ from what runs.
 pub(crate) fn has_hidden_characters(text: &str) -> bool {
     text.chars().any(|c| c.is_control() || matches!(c,
-        '\u{00ad}' | '\u{034f}' | '\u{115f}'..='\u{1160}' | '\u{ffa0}' | '\u{fff9}'..='\u{fffb}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+        '\u{00a0}' | '\u{00ad}' | '\u{034f}' | '\u{115f}'..='\u{1160}' | '\u{ffa0}' | '\u{fff9}'..='\u{fffb}' | '\u{3000}' | '\u{3164}' | '\u{2800}' | '\u{fe00}'..='\u{fe0f}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
         | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{e0000}'..='\u{e007f}'))
 }
 
@@ -465,8 +465,8 @@ pub(crate) fn is_hidden(ch: char) -> bool {
     (ch.is_control() && ch != '\t')
         || matches!(
             ch,
-            '\u{ad}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}'
-                | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{3164}'
+            '\u{a0}' | '\u{ad}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}'
+                | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{3000}' | '\u{3164}' | '\u{2800}'
                 | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{fff9}'..='\u{fffb}'
                 | '\u{e0000}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}'
         )
@@ -1288,6 +1288,31 @@ mod tests {
         for hidden in ['\u{115f}', '\u{1160}', '\u{ffa0}', '\u{fff9}', '\u{fffa}', '\u{fffb}'] {
             assert!(unsafe_on_a_card(&format!("check{hidden}")), "U+{:04X}", u32::from(hidden));
         }
+    }
+
+    #[test]
+    fn blank_looking_spaces_are_hidden_characters_and_ordinary_text_is_not() {
+        // Regression: each of these reads as a space or nothing but is not an ASCII space.
+        for hidden in ['\u{a0}', '\u{3000}', '\u{2800}'] {
+            let name = format!("U+{:04X}", u32::from(hidden));
+            assert!(has_hidden_characters(&format!("cargo{hidden}test")), "{name} in the middle");
+            assert!(has_hidden_characters(&hidden.to_string()), "{name} alone");
+            assert!(unsafe_on_a_card(&format!("check{hidden}")), "{name} on a card");
+            assert!(is_hidden(hidden), "{name} is spelled out in previews");
+            assert_eq!(visible_text(&format!("a{hidden}b")), format!("a\\u{{{:x}}}b", u32::from(hidden)), "{name}");
+            let words = ["cargo".to_owned(), "test".to_owned(), format!("a{hidden}b")];
+            assert!(validate_build_argv(&words).is_err(), "{name} in a build argument");
+        }
+        // Controls: an ASCII space, a neighbouring visible Braille cell, a CJK character and
+        // an accented letter are all ordinary text.
+        for ordinary in ["cargo test", "braille \u{2801}", "\u{65e5}\u{672c}", "caf\u{e9}"] {
+            assert!(!has_hidden_characters(ordinary), "{ordinary:?}");
+            assert!(!unsafe_on_a_card(ordinary), "{ordinary:?}");
+        }
+        for ordinary in ['\u{2801}', '\u{3001}', '\u{a1}', ' '] {
+            assert!(!is_hidden(ordinary), "{ordinary:?}");
+        }
+        assert!(validate_build_argv(&["cargo".to_owned(), "test".to_owned(), "a b".to_owned()]).is_ok());
     }
 
     #[test]

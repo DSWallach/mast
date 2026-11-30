@@ -3541,6 +3541,8 @@ impl AgentToolsService {
                 return Err(AgentToolError::invalid("A repository executable requires a relative path, checkout scope, and anchored command regex"));
             }
         }
+        // Before the card exists: a card whose proposal cannot be recorded could never be accepted.
+        self.workspace.approval_proposals().ready().map_err(AgentToolError::invalid)?;
         let mut rule = json!({"label": label, "harness": harness, "argvPrefix": prefix, "commandRegex": regex, "cwdScope": cwd});
         let mut description = None;
         if let Some(path) = script {
@@ -3585,7 +3587,7 @@ impl AgentToolsService {
             let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_millis() as i64);
             self.workspace.approval_proposals().record(
                 &mast_proto::work_outline::derive_id(request_id, "approval-rule"), &context.grant.space_id, &context.grant.chat_id, fingerprint, now_ms,
-            );
+            ).map_err(AgentToolError::invalid)?;
         }
         Ok(reply)
     }
