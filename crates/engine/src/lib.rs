@@ -64,6 +64,7 @@ pub mod merge_queue;
 pub mod manager_controls;
 pub mod manager_status;
 pub mod model_fit;
+pub(crate) mod model_defaults;
 mod model_catalogs;
 pub mod orchestrator_wakes;
 mod automatic_manager_handoff;
@@ -900,7 +901,8 @@ impl EngineCore {
             workspace.clone(),
             work_item_launch.clone(),
             Some(data_dir.join("review-dispatches.json")),
-        );
+        )
+        .with_agent_accounts(agent_accounts.clone());
         let work_queue_cancel = tokio_util::sync::CancellationToken::new();
         let build_queue = build_jobs::startup::open(data_dir, Arc::new(BuildWake(doc_host.clone())));
         match &build_queue {

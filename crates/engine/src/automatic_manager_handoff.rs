@@ -545,6 +545,9 @@ fn start_inner(
                     target_device_id: None,
                     account_id: None,
                     standing_role: None,
+                    // Selects which defaults may fill an empty field; the
+                    // intent's config is frozen either way.
+                    launch_role: coordinator.then_some(mast_proto::LaunchRole::Coordinator),
                 };
                 match launch.prepare_automatic_handoff(&request, &session.chat_id, space, observations).await {
                     Ok(mut intent) => {

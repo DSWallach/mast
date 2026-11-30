@@ -4047,6 +4047,7 @@ impl RpcService for EngineRpc {
                     &self.sessions.agent_tokens(),
                     &source,
                 );
+                let launch_role = crate::model_defaults::hand_off_successor_role(&self.workspace, &source, &p.operation_id);
                 let config = hand_off_config(&self.registry, self.repos.data_dir(), source.config, self.doc_host.harness_for(&p.chat_id), p.harness, p.model, p.reasoning, p.model_options).await?;
                 let launch = mast_proto::CreateChatForWorkItemParams {
                     work_item_id: item,
@@ -4062,6 +4063,7 @@ impl RpcService for EngineRpc {
                     target_device_id: None,
                     account_id: None,
                     standing_role: None,
+                    launch_role,
                 };
                 let reply = self.launch.create_orchestrator_successor(
                     &launch, &self.orchestrator_wakes, &p.chat_id,

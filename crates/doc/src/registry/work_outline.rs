@@ -49,6 +49,7 @@ pub mod instructions;
 pub mod linear;
 mod materialize;
 pub mod pr_review_sync;
+mod role_model_defaults;
 pub mod templates;
 pub mod user_actions;
 
@@ -821,8 +822,10 @@ impl RegistryDoc {
                 "Only a user may change the worker context window",
             ));
         }
-        if matches!(mutation, WorkOutlineMutation::SetRoleDefaultModel(_))
-            && actor.kind != WorkOutlineActorKind::User
+        if matches!(
+            mutation,
+            WorkOutlineMutation::SetRoleDefaultModel(_) | WorkOutlineMutation::SetRoleModelDefault(_)
+        ) && actor.kind != WorkOutlineActorKind::User
         {
             return Err(WorkOutlineError::unauthorized(
                 "Only a user may change a role's default model",
@@ -1003,6 +1006,9 @@ impl RegistryDoc {
             WorkOutlineMutation::SetRoleDefaultModel(p) => {
                 self.set_role_default_model(p, now_ms).map(|_| empty)
             }
+            WorkOutlineMutation::SetRoleModelDefault(p) => {
+                self.set_role_model_default(p, now_ms).map(|_| empty)
+            }
             WorkOutlineMutation::SetWorkerCallNudge(p) => {
                 self.set_worker_call_nudge(p, now_ms).map(|_| empty)
             }
@@ -1013,7 +1019,7 @@ impl RegistryDoc {
                 self.set_manager_read_only_setting(p).map(|_| empty)
             }
             WorkOutlineMutation::SetManagerWorkerModel(p) => {
-                self.set_manager_worker_model_setting(p).map(|_| empty)
+                self.set_manager_worker_model_setting(p, now_ms).map(|_| empty)
             }
             WorkOutlineMutation::SetManagerFallbackChain(p) => {
                 self.set_manager_fallback_chain_setting(p).map(|_| empty)
@@ -1576,7 +1582,7 @@ impl RegistryDoc {
     }
 
     /// `setManagerWorkerModel`: a project's worker model, from its Manager's next spawn.
-    pub fn set_manager_worker_model_setting(&mut self, p: &mast_proto::work_outline::SetManagerWorkerModelParams) -> Outcome<()> {
+    pub fn set_manager_worker_model_setting(&mut self, p: &mast_proto::work_outline::SetManagerWorkerModelParams, now_ms: i64) -> Outcome<()> {
         check_id("work item", &p.work_item_id)?;
         let item = self.live_item(&p.work_item_id)?;
         self.require_space(&item.space_id)?;
@@ -1591,7 +1597,9 @@ impl RegistryDoc {
                 .map_err(|_| invalid(&format!("Unknown harness {:?}", model.harness)))?;
         }
         self.set_manager_worker_model(&p.work_item_id, p.worker_model.as_ref(), &p.operation_id)
-            .map_err(|message| invalid(&message))
+            .map_err(|message| invalid(&message))?;
+        // A written value takes the cell back from `auto`.
+        self.reset_project_worker_model_cell(&p.work_item_id, now_ms)
     }
 
     /// `setManagerFallbackChain`: a project's credit fallback chain, read when

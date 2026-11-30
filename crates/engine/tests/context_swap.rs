@@ -185,6 +185,7 @@ async fn worker_as(
         target_device_id: None,
         account_id: None,
         standing_role,
+        launch_role: None,
     };
     let reply: CreateChatForWorkItemReply = serde_json::from_value(
         rig.client.call(methods::CREATE_CHAT_FOR_WORK_ITEM, serde_json::to_value(request).unwrap()).await.unwrap(),
