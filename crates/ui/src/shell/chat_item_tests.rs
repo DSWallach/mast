@@ -925,11 +925,11 @@ fn manager_catalog_fixture(params: &serde_json::Value) -> Result<serde_json::Val
 /// `reply`, held until the test releases them. Model lists are answered by
 /// [`manager_catalog_fixture`] and recorded apart from the mutations; the ones
 /// the tab asks for when it opens are released before this returns.
-fn manager_settings_with_models<'a>(
-    cx: &'a mut TestAppContext,
+fn manager_settings_with_models(
+    cx: &mut TestAppContext,
     reply: impl Fn(&serde_json::Value) -> Result<serde_json::Value, mast_rpc::RpcError> + Send + Sync + 'static,
     edit: impl FnOnce(&mut WorkOutlineSnapshot) + 'static,
-) -> (Entity<Shell>, RecordedCalls, RecordedCalls, crate::work_outline::actions::ReplyGate, &'a mut VisualTestContext) {
+) -> (Entity<Shell>, RecordedCalls, RecordedCalls, crate::work_outline::actions::ReplyGate, &mut VisualTestContext) {
     let (shell, vcx) = mount(cx, CHAT_API, true, |snapshot| {
         api_is_a_project(snapshot);
         edit(snapshot);
@@ -963,11 +963,11 @@ fn manager_settings_with_models<'a>(
 }
 
 /// [`manager_settings_with_models`] for tests that only look at mutations.
-fn manager_settings_with_gate<'a>(
-    cx: &'a mut TestAppContext,
+fn manager_settings_with_gate(
+    cx: &mut TestAppContext,
     reply: impl Fn(&serde_json::Value) -> Result<serde_json::Value, mast_rpc::RpcError> + Send + Sync + 'static,
     edit: impl FnOnce(&mut WorkOutlineSnapshot) + 'static,
-) -> (Entity<Shell>, RecordedCalls, crate::work_outline::actions::ReplyGate, &'a mut VisualTestContext) {
+) -> (Entity<Shell>, RecordedCalls, crate::work_outline::actions::ReplyGate, &mut VisualTestContext) {
     let (shell, calls, _models, gate, vcx) = manager_settings_with_models(cx, reply, edit);
     (shell, calls, gate, vcx)
 }
@@ -5437,7 +5437,7 @@ fn a_stage_filter_toggled_twice_restores_all_with_sections_converted(cx: &mut Te
     let headers: Vec<&'static str> = TRACKER_SECTION_KEYS.iter().map(|key| leak_selector(format!("tracker-section-{key}"))).collect();
     let frames: Vec<&'static str> = TRACKER_SECTION_KEYS.iter().map(|key| leak_selector(format!("detail-section-{key}"))).collect();
     fn present(vcx: &mut VisualTestContext, selectors: &[&'static str]) -> Vec<&'static str> {
-        selectors.iter().copied().filter(|selector| has(vcx, *selector)).collect()
+        selectors.iter().copied().filter(|selector| has(vcx, selector)).collect()
     }
     let rows_before = present(vcx, &workers);
     let headers_before = present(vcx, &headers);

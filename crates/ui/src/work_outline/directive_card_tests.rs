@@ -1,6 +1,6 @@
 use std::sync::{Arc, Mutex};
 
-use gpui::{AppContext, TestAppContext, VisualTestContext, prelude::*};
+use gpui::{AppContext, TestAppContext, VisualTestContext};
 use mast_proto::work_outline_user_actions::{RequestFact, UserActionKind, UserActionPriority};
 use mast_rpc::{RpcError, methods};
 use serde_json::{Value, json};
@@ -549,8 +549,7 @@ fn line_click_events(cx: &mut TestAppContext, scope: RequestScope) -> Vec<Requir
         cx.subscribe(&harness.list, move |_, event: &RequiredActionsEvent, _| sink.lock().unwrap().push(event.clone())).detach();
     });
     click(vcx, &format!("directive-card-line-{API}"));
-    let seen = events.lock().unwrap().clone();
-    seen
+    events.lock().unwrap().clone()
 }
 
 #[gpui::test]

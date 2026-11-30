@@ -282,7 +282,7 @@ type HandOffReply = Result<mast_proto::CreateChatForWorkItemReply, WorkOutlineEr
 /// How Confirm hands off: straight away (no review), or after the review.
 pub(super) enum Step {
     Direct(Task<HandOffReply>),
-    AfterReview(ReviewPlan, HandOffOrchestratorParams, WorkOutlineActions),
+    AfterReview(Box<(ReviewPlan, HandOffOrchestratorParams, WorkOutlineActions)>),
 }
 
 impl Step {
@@ -291,7 +291,8 @@ impl Step {
     pub(super) async fn run(self, this: &gpui::WeakEntity<Shell>, cx: &mut gpui::AsyncApp) -> (HandOffReply, usize) {
         match self {
             Self::Direct(task) => (task.await, 0),
-            Self::AfterReview(plan, params, actions) => {
+            Self::AfterReview(review) => {
+                let (plan, params, actions) = *review;
                 let unreviewed = run_review(&actions, &plan).await;
                 if unreviewed == 0 {
                     this.update(cx, |_, cx| plan.store.update(cx, |store, cx| store.record_base(cx))).ok();

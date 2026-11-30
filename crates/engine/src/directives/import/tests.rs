@@ -176,7 +176,7 @@ fn an_instruction_imported_as_a_row_is_not_paired_with_itself() {
         DirectiveSource::Instruction { instruction_id: "i-1".into() },
         json!({"state": "proposed"}),
     );
-    assert!(conflict_pairs(&[row.clone()], &[instruction("i-1", text)]).is_empty(), "the cited instruction is excluded");
+    assert!(conflict_pairs(std::slice::from_ref(&row), &[instruction("i-1", text)]).is_empty(), "the cited instruction is excluded");
     // A different live instruction that says the same is still reported.
     assert_eq!(conflict_pairs(&[row], &[instruction("i-2", text)]).len(), 1);
 }

@@ -1469,7 +1469,7 @@ mod manager_settings_tests {
         let chain = vec![sonnet.clone(), opus.clone()];
         assert_eq!(edit_fallback_chain(&chain, &ChainEdit::Toggle(sonnet.clone())).unwrap(), vec![opus.clone()],
             "a chip already in the chain removes it");
-        let off = edit_fallback_chain(&[opus.clone()], &ChainEdit::Toggle(opus.clone())).unwrap();
+        let off = edit_fallback_chain(std::slice::from_ref(&opus), &ChainEdit::Toggle(opus.clone())).unwrap();
         assert!(off.is_empty(), "toggling the last entry off sends an empty chain: the fallback is off");
         assert_eq!(edit_fallback_chain(&off, &ChainEdit::Toggle(opus.clone())).unwrap(), vec![opus.clone()], "and on again");
         assert_eq!(edit_fallback_chain(&chain, &ChainEdit::Toggle(entry("codex", None))).unwrap().last(), Some(&entry("codex", None)));

@@ -112,7 +112,7 @@ impl EngineRpc {
                 // second dismissal, after the delta is gone, changes nothing and
                 // still answers).
                 let hosted = store.delta_keys(&p.project_item_id, &p.doc_id).contains(&p.key)
-                    || views.iter().filter(|v| v.id == directive_id).any(|v| v.copies.iter().any(|c| names_doc(c)));
+                    || views.iter().filter(|v| v.id == directive_id).any(|v| v.copies.iter().any(&names_doc));
                 if !hosted {
                     return Err("directives/notHostedHere: this device does not host that document's ledger".to_owned());
                 }

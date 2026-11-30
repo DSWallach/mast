@@ -1,6 +1,6 @@
 use std::sync::{Arc, Mutex};
 
-use gpui::{AppContext, TestAppContext, VisualTestContext, prelude::*};
+use gpui::{AppContext, TestAppContext, VisualTestContext};
 use mast_rpc::{RpcError, methods};
 use serde_json::{Value, json};
 
@@ -131,11 +131,11 @@ fn harness(cx: &mut TestAppContext, extra: Extra) -> (Harness, &mut VisualTestCo
                 methods::REVIEW_DIRECTIVES => {
                     for decision in params["decisions"].as_array().cloned().unwrap_or_default() {
                         let mut rows = rows.lock().unwrap();
-                        if let Some(row) = rows.iter_mut().find(|row| row["id"] == decision["directiveId"]) {
-                            if decision["action"] == "approve" {
-                                row["status"] = json!({"state": "active"});
-                                row["review"] = json!({"at": 1});
-                            }
+                        if let Some(row) = rows.iter_mut().find(|row| row["id"] == decision["directiveId"])
+                            && decision["action"] == "approve"
+                        {
+                            row["status"] = json!({"state": "active"});
+                            row["review"] = json!({"at": 1});
                         }
                     }
                     json!({})

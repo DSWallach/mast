@@ -720,7 +720,7 @@ impl Rig {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let host = WorkspaceHost::open(
-            Arc::new(mast_sync::DocsStore::open(&dir.path().join("store")).unwrap()),
+            Arc::new(mast_sync::DocsStore::open(dir.path().join("store")).unwrap()),
             crate::workspace_host::WorkspaceHostConfig {
                 device_id: "dev-a".into(),
                 device_name: "Desktop".into(),

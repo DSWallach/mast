@@ -701,10 +701,10 @@ impl WorkItemDetails {
                 move || selector
             }));
         }
-        if let Some(expiry) = &row.expiry {
-            if row.timer.as_ref().is_none_or(|timer| timer.kind != model::TimerKind::Expires) {
-                meta = meta.child(text(expiry.clone(), 10.5, theme.text_muted));
-            }
+        if let Some(expiry) = &row.expiry
+            && row.timer.as_ref().is_none_or(|timer| timer.kind != model::TimerKind::Expires)
+        {
+            meta = meta.child(text(expiry.clone(), 10.5, theme.text_muted));
         }
         if row.actions.already_instruction {
             meta = meta.child(text("already an instruction", 10.5, theme.text_faint));

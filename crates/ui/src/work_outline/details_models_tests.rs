@@ -414,7 +414,7 @@ fn a_catalog_error_offers_retry_and_reload_reloads() {
 
 #[test]
 fn auto_is_disabled_while_the_router_is_not_wired() {
-    assert!(!AUTO_SELECTABLE);
+    const { assert!(!AUTO_SELECTABLE) };
     let modes = mode_choices(&FieldSetting::<u64>::Inherit, "Inherit: Built-in".into(), AUTO_SELECTABLE);
     assert_eq!((modes[0].key, modes[0].enabled, modes[0].selected), ("inherit", true, true));
     assert_eq!((modes[1].key, modes[1].enabled, modes[1].selected), ("auto", false, false));
@@ -689,7 +689,7 @@ fn a_model_the_synced_price_table_lacks_shows_no_price_and_an_unsynced_table_sho
 
 #[test]
 fn the_refetch_button_is_hidden_until_the_rpc_flag_is_on_and_the_prices_chip_is_read_only_off_the_space_root() {
-    assert!(!PRICE_REFETCH_AVAILABLE);
+    const { assert!(!PRICE_REFETCH_AVAILABLE) };
     assert!(!refetch_visible(PRICE_REFETCH_AVAILABLE, true));
     assert!(refetch_visible(true, true));
     assert!(!refetch_visible(true, false), "only the Space root can re-fetch");

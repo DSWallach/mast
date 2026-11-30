@@ -64,7 +64,7 @@ impl Rig {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let host = WorkspaceHost::open(
-            Arc::new(mast_sync::DocsStore::open(&dir.path().join("store")).unwrap()),
+            Arc::new(mast_sync::DocsStore::open(dir.path().join("store")).unwrap()),
             crate::workspace_host::WorkspaceHostConfig {
                 device_id: "dev-a".into(),
                 device_name: "Desktop".into(),
@@ -402,7 +402,7 @@ async fn stuck_copies_cannot_starve_the_ones_behind_them() {
         olds.push(old);
     }
     rig.propose(&agent(), "op-new", NEW, &olds.iter().map(String::as_str).collect::<Vec<_>>(), Some(cited()));
-    assert!(3 * limits::MAX_COPIES_PER_DIRECTIVE > MAX_COPIES_PER_PASS);
+    const { assert!(3 * limits::MAX_COPIES_PER_DIRECTIVE > MAX_COPIES_PER_PASS) };
     rig.pass();
     rig.pass();
     for old in &olds {
@@ -539,7 +539,7 @@ async fn a_document_copy_owes_one_update_that_clears_when_the_document_is_fixed(
     assert_eq!(rig.outcome(&old), Some(RetirementOutcome::Owed));
     assert_eq!(rig.copies(&old)[0].state.kind, mast_proto::directives::CopyStateKind::Owed);
     let key = delta_key(&old);
-    assert_eq!(rig.doc_delta_keys(&old, "repo:docs/slots.md"), [key.clone()]);
+    assert_eq!(rig.doc_delta_keys(&old, "repo:docs/slots.md"), std::slice::from_ref(&key));
     // Another pass, or a restart, adds no second delta.
     rig.pass();
     rig.restarted().run_pass(now());

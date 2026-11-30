@@ -36,7 +36,7 @@ impl Render for Footer {
     }
 }
 
-fn mount<'a>(cx: &'a mut TestAppContext) -> (Entity<Shell>, &'a mut VisualTestContext) {
+fn mount(cx: &mut TestAppContext) -> (Entity<Shell>, &mut VisualTestContext) {
     let dir = tempfile::tempdir().unwrap();
     cx.update(|cx| {
         gpui_base::init(cx);

@@ -248,7 +248,7 @@ fn a_dropped_row_acts_on_its_pending_replacers() {
     assert_eq!(buttons(&clock), [(RowAction::UndoReplacement, "Undo replacement")], "a confirmed replacer can still be undone");
 
     assert!(with(approved("new")).buttons.is_empty(), "an approved replacer keeps its targets retired: no honest undo");
-    assert!(row_actions(&old, &[old.clone()]).buttons.is_empty(), "a missing replacer offers nothing");
+    assert!(row_actions(&old, std::slice::from_ref(&old)).buttons.is_empty(), "a missing replacer offers nothing");
 
     let two = vec![
         superseded("old", &["n1", "n2"]),

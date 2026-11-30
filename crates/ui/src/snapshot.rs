@@ -1297,9 +1297,8 @@ fn outline_fixture_with(data_dir: PathBuf, preview: DetailsPreview, cx: &mut App
             // `MAST_PREVIEW_QUEUE=project` shows the project's own queue.
             if std::env::var_os("MAST_PREVIEW_APPROVAL_RULE").is_some()
                 || std::env::var_os("MAST_PREVIEW_APPROVAL_LEDGER").is_some()
+                || preview == DetailsPreview::ModelsSpace
             {
-                ""
-            } else if preview == DetailsPreview::ModelsSpace {
                 ""
             } else if swarm
                 || preview.on_project()

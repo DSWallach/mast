@@ -127,9 +127,9 @@ fn built_in_model(role: LaunchRole) -> Option<StandingRoleModel> {
 }
 
 fn window_label(tokens: u64) -> String {
-    if tokens >= 1_000_000 && tokens % 1_000_000 == 0 {
+    if tokens >= 1_000_000 && tokens.is_multiple_of(1_000_000) {
         format!("{}M", tokens / 1_000_000)
-    } else if tokens % 1_000 == 0 {
+    } else if tokens.is_multiple_of(1_000) {
         format!("{}K", tokens / 1_000)
     } else {
         tokens.to_string()

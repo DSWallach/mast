@@ -533,7 +533,10 @@ impl Report {
 /// touches neither (a heartbeat, a transcript append) costs no read of the
 /// outline.
 #[derive(Default)]
-pub struct Seen(HashMap<String, ((u64, u64, bool), Vec<DirectiveView>)>);
+pub struct Seen(HashMap<String, SeenSpace>);
+
+/// One Space's read inputs and the rows resolved from them.
+type SeenSpace = ((u64, u64, bool), Vec<DirectiveView>);
 
 fn system_actor(workspace: &WorkspaceHost) -> WorkOutlineActor {
     WorkOutlineActor {

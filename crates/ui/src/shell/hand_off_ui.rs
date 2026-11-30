@@ -364,7 +364,7 @@ impl Shell {
         };
         let step = match review {
             None => super::hand_off_directives::Step::Direct(actions.hand_off_orchestrator(params)),
-            Some(plan) => super::hand_off_directives::Step::AfterReview(plan, params, actions),
+            Some(plan) => super::hand_off_directives::Step::AfterReview(Box::new((plan, params, actions))),
         };
         let Some(WorkOutlineModal::HandOff(dialog)) = self.work_outline_modal.as_mut() else {
             return;

@@ -3995,6 +3995,7 @@ impl DocHost {
     /// first (IS-T2); the directive update message itself is queued without
     /// it, so it cannot ask for itself again.
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::result_large_err)]
     fn queue_message_core(
         &self,
         chat_id: &str,
@@ -6842,6 +6843,7 @@ impl DocHost {
     /// Whether message `id` is already queued, a command or a transcript
     /// entry of the chat: the durable record that a directive update was
     /// delivered by message.
+    #[allow(clippy::result_large_err)]
     pub(crate) fn message_id_seen(&self, chat_id: &str, id: &str) -> Result<bool, EngineError> {
         let handle = self.open(chat_id)?;
         if handle.doc.has_queued_id(id) {
@@ -6861,6 +6863,7 @@ impl DocHost {
     /// place (Codex, Cursor) or a host that does not read version 2 gets a
     /// system message instead of a forced context reset; its derived id makes
     /// a repeat a no-op. `Ok(None)` when nothing changed.
+    #[allow(clippy::result_large_err)]
     fn refresh_directive_revision(
         &self,
         chat_id: &str,
@@ -6950,6 +6953,7 @@ impl DocHost {
     /// chat that cannot take a revision in place. For tests of the message
     /// path, which needs a harness that is not the in-place mock.
     #[doc(hidden)]
+    #[allow(clippy::result_large_err)]
     pub fn queue_directive_update_for_test(
         &self,
         chat_id: &str,
@@ -6964,6 +6968,7 @@ impl DocHost {
     /// remembers what it queued, and after a restart one durable check of the
     /// chat's queue, commands and transcript answers once. An empty set sends
     /// a message saying so, so the chat does not keep a stale list.
+    #[allow(clippy::result_large_err)]
     fn queue_directive_update_message(
         &self,
         chat_id: &str,
