@@ -862,6 +862,14 @@ async fn recloned_repository_fingerprint_mismatch_blocks_launch_and_resume() {
     )
     .await;
     settle(&rig, &chat).await;
+    // A turn start snapshots the checkout in the background, writing objects
+    // into its `.git`, so let that finish before deleting the repository.
+    let root = std::fs::canonicalize(&other).unwrap();
+    wait_for(
+        || rig.core.diff_sync.turn_snapshot(&chat, &root).is_some(),
+        "the turn-start snapshot",
+    )
+    .await;
 
     std::fs::remove_dir_all(&other).unwrap();
     init_repo(&other, "second-history");
