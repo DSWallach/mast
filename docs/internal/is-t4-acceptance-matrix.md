@@ -216,6 +216,12 @@ Agreed by the reviewer at `e91e85a8c`: the 24 hour auto-confirm leaves the paire
 
 Coordinator calls on the round-two changes: R3 accepts an `rpc.rs` arm in IS-T4 for the three user RPCs (D11), still with no peer forward, and restores one final workspace nextest GO; R7 boxes the new variants' params and that GO covers the stack guard; R5 sets the instruction-copy state machine (P5).
 
+## 7a. Deviations found during implementation
+
+- **An explicit retirement reads as `expired`.** D3 and D9 name three terminal states (`inForce`, `expired`, `retired`). The resolver cannot tell an explicit `expireDirective` from an `expiresWhen` that fired: both read `Expired`. So `TerminalState` has two values, `inForce` and `expired`, and a replacement that was explicitly retired gets the banner "superseded by D-9 (expired)". Provisionally accepted by the coordinator; the code reviewer judges it against that banner rule.
+- **The Space's memory roots** are its folder and `.worktrees/*` (accepted by the coordinator). Worktrees elsewhere are bound only through the extra-roots file (`directive-memory-roots.json` in the data directory).
+- **The extra-roots setting is a data-directory JSON file**, with no UI.
+
 ## 8. Cargo commands (not run; Mac has no Cargo)
 
 Through the desktop BuildQueue, one job per GO, after the reviewer says AGREED and the implementation commit exists:
