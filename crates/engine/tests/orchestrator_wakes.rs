@@ -2257,6 +2257,9 @@ async fn a_report_pulled_back_by_a_user_send_goes_out_after_that_turn() {
     rig.wait_for_prompt(|prompt| prompt == "user message").await;
     rig.wakes.ingest_sessions(&[session(ORCH, SessionStatus::Working)]).await;
     assert!(rig.wake_prompts().is_empty());
+    // The pulled-back row counted as a delivery: one wake per window still
+    // applies, so the user's turn outlasts that window here.
+    rig.advance(WAKE_WINDOW_MS);
     let _ = rig.finish.send(());
     rig.wait_for(|| !rig.core.sessions.turn_in_flight(ORCH), "the user's turn to end").await;
     rig.wakes.ingest_sessions(&[session(ORCH, SessionStatus::Idle)]).await;
