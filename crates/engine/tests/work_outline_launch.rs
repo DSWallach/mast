@@ -2540,6 +2540,40 @@ async fn a_manager_the_harness_compacted_after_the_status_request_hands_off_with
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_resume_answered_with_a_fresh_session_drops_the_old_peak() {
+    let rig = rig().await;
+    let chat = settled_manager(&rig).await;
+    let peak = || rig.core.doc_host.open(&chat).unwrap().doc().context_peak();
+    let compacted = || {
+        let doc = rig.core.doc_host.open(&chat).unwrap();
+        // Below the status threshold, so the Manager is never asked or handed off.
+        doc.doc().update_context_usage(Some(70), Some(100)).unwrap();
+        doc.doc().update_context_usage(Some(20), Some(100)).unwrap();
+    };
+
+    // Resumed into the same session: the peak is still that session's.
+    crash_turn(&rig, &chat, "[crash] same session").await;
+    compacted();
+    steer(&rig, &chat, "resumed same");
+    wait_for(|| rig.mock.turns().iter().any(|turn| turn.prompt.contains("resumed same")), "the resumed turn").await;
+    settle(&rig, &chat).await;
+    let same = follow_up_run(&rig, "resumed same");
+    assert_eq!(same.resume.as_deref(), Some(same.session_id.as_str()));
+    assert_eq!(peak(), Some(70));
+
+    // The harness fell back to a fresh session: nothing of the old one counts.
+    crash_turn(&rig, &chat, "[crash] fresh session").await;
+    rig.mock.set_fresh_on_resume(true);
+    steer(&rig, &chat, "resumed fresh");
+    wait_for(|| rig.mock.turns().iter().any(|turn| turn.prompt.contains("resumed fresh")), "the fresh turn").await;
+    settle(&rig, &chat).await;
+    let fresh = follow_up_run(&rig, "resumed fresh");
+    assert!(fresh.resume.is_some_and(|resume| resume != fresh.session_id));
+    assert_eq!(peak(), None);
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn manager_checkpoint_of_a_chat_that_lost_the_role_without_archiving_is_pruned() {
     let rig = rig().await;
     let (source, _) = manager_asked_for_status(&rig, "role-lost-checkpoint").await;
