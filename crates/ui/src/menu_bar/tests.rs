@@ -523,11 +523,11 @@ fn one_mini_bar_per_account_with_a_session_window_up_to_four() {
         account("b", 0.91, 0.7),
         account("c", 0.18, 0.5),
     ];
-    let bars = GlyphBars::from_usage(Some(&usage));
+    let bars = GlyphBars::from_usage(Some(&usage), now());
     assert_eq!((bars.len, &bars.percent[..3]), (3, &[62, 91, 18][..]));
-    assert_eq!(GlyphBars::from_usage(None).len, 0, "nothing while usage loads");
+    assert_eq!(GlyphBars::from_usage(None, now()).len, 0, "nothing while usage loads");
     let many: Vec<UsageAccount> = (0..7).map(|i| account("x", i as f32 / 10.0, 0.0)).collect();
-    assert_eq!(GlyphBars::from_usage(Some(&many)).len as usize, MAX_GLYPH_BARS);
+    assert_eq!(GlyphBars::from_usage(Some(&many), now()).len as usize, MAX_GLYPH_BARS);
 }
 
 #[test]
@@ -629,10 +629,10 @@ fn an_account_without_windows_says_why_in_its_card() {
 fn a_failed_probe_with_nothing_cached_shows_the_reason_and_loading_is_distinct() {
     let snap = snapshot(&[]);
     let view = build_menu(
-        &MenuInput { snapshot: &snap, interrupted: None, usage: UsageView::Failed("Engine not connected"), pending: None, light: AppLight::Idle, now: now() },
+        &MenuInput { snapshot: &snap, interrupted: None, usage: UsageView::Failed(StaleReason::RefreshFailed), pending: None, light: AppLight::Idle, now: now() },
         &Utc,
     );
-    assert!(texts(&view).iter().any(|l| l == "usage unavailable \u{2014} Engine not connected"));
+    assert!(texts(&view).iter().any(|l| l == "usage unavailable \u{2014} refresh failed"));
     assert_eq!(view.glyph.bars.len, 0, "no bars without data");
     assert!(texts(&menu(&snap, None, None)).iter().any(|l| l == "Loading\u{2026}"));
 }
@@ -955,4 +955,76 @@ fn last_good_usage_expires_at_its_bound_and_never_crosses_logins() {
     let mut signed_out = keyed("a", vec![]);
     signed_out.key = None;
     assert!(fold(&mut cache, vec![signed_out], now())[0].windows.is_empty());
+}
+
+fn stale_row(key: &str, session: f32, age_secs: i64) -> UsageAccount {
+    let mut row = keyed(key, account("x", session, 0.1).windows);
+    row.stale = Some(StaleUsage {
+        reason: StaleReason::RefreshFailed,
+        sampled_at: now() - chrono::Duration::seconds(age_secs),
+    });
+    row
+}
+
+#[test]
+fn an_expired_sample_draws_no_bar_no_warning_and_no_tooltip_percentage() {
+    let expired = stale_row("a", 0.91, USAGE_LAST_GOOD_MAX_SECS + 1);
+    assert!(expired.expired(now()));
+    assert_eq!(GlyphBars::from_usage(Some(&[expired.clone()]), now()).len, 0);
+    let snap = snapshot(&[]);
+    let view = build_menu(
+        &MenuInput { snapshot: &snap, interrupted: None, usage: UsageView::Accounts(&[expired]), pending: None, light: AppLight::Idle, now: now() },
+        &Utc,
+    );
+    assert!(!view.tooltip.contains("91%") && view.tooltip.contains(LAST_READING_EXPIRED), "{}", view.tooltip);
+    assert!(!texts(&view).iter().any(|l| l.contains("near limit")), "{:?}", texts(&view));
+}
+
+#[test]
+fn a_stale_sample_is_marked_in_the_tooltip_and_the_near_limit_warning() {
+    let stale = stale_row("a", 0.91, 20 * 60);
+    assert!(!stale.expired(now()));
+    assert_eq!(GlyphBars::from_usage(Some(&[stale.clone()]), now()).len, 1);
+    let snap = snapshot(&[]);
+    let view = build_menu(
+        &MenuInput { snapshot: &snap, interrupted: None, usage: UsageView::Accounts(&[stale]), pending: None, light: AppLight::Idle, now: now() },
+        &Utc,
+    );
+    assert!(view.tooltip.contains("91% (stale, 20m ago)"), "{}", view.tooltip);
+    assert!(texts(&view).iter().any(|l| l.contains("near limit (stale)")), "{:?}", texts(&view));
+}
+
+#[test]
+fn a_login_that_says_why_it_has_no_windows_is_a_failure_not_a_stale_sample() {
+    let good = account("x", 0.28, 0.40).windows;
+    let mut cache = LastGoodUsage::default();
+    fold(&mut cache, vec![keyed("a", good)], now());
+    let mut expired = keyed("a", vec![]);
+    expired.note = Some("token expired \u{2014} start a chat on this account to refresh it".into());
+    let shown = fold(&mut cache, vec![expired], now());
+    assert!(shown[0].windows.is_empty() && shown[0].stale.is_none());
+    assert!(shown[0].note.as_deref().unwrap().starts_with("token expired"));
+    // The sample is gone: a later empty refresh with no note has nothing to borrow.
+    assert!(fold(&mut cache, vec![keyed("a", vec![])], now())[0].windows.is_empty());
+}
+
+#[test]
+fn a_managed_row_key_changes_with_the_signed_in_identity() {
+    let managed = |email: &str| mast_proto::ManagedAccountsSnapshot {
+        accounts: vec![mast_proto::ManagedAccount {
+            id: "home1".into(),
+            harness: HarnessId::ClaudeCode,
+            label: "proj".into(),
+            email: Some(email.into()),
+            signed_in: true,
+            plan_label: None,
+            usage_windows: vec![],
+            usage_note: None,
+        }],
+        ..Default::default()
+    };
+    let key = |email: &str| usage_accounts(None, Some(&managed(email)))[0].key.clone().unwrap();
+    assert_eq!(key("a@x.com"), key("A@x.com"));
+    assert_ne!(key("a@x.com"), key("b@x.com"));
+    assert!(!key("a@x.com").contains("a@x.com"), "the identity is hashed");
 }

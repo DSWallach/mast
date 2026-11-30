@@ -40,11 +40,14 @@ pub struct GlyphBars {
 }
 
 impl GlyphBars {
-    pub fn from_usage(accounts: Option<&[UsageAccount]>) -> Self {
+    /// Expired samples draw no bar; stale ones still do (the tooltip and the
+    /// menu carry the stale mark).
+    pub fn from_usage(accounts: Option<&[UsageAccount]>, now: DateTime<Utc>) -> Self {
         let mut bars = Self::default();
         for window in accounts
             .into_iter()
             .flatten()
+            .filter(|account| !account.expired(now))
             .filter_map(|account| account.windows.first())
             .take(MAX_GLYPH_BARS)
         {
@@ -270,6 +273,14 @@ impl LastGoodUsage {
             let Some(key) = account.key.clone() else {
                 return account;
             };
+            if account.windows.is_empty()
+                && account.note.as_deref().is_some_and(|n| n != NO_USAGE_DATA)
+            {
+                // The login says why it has no windows ("token expired"):
+                // a real failure, shown as its note, never an old sample.
+                self.samples.remove(&key);
+                return account;
+            }
             let missing: Vec<UsageWindow> = self
                 .usable(&key, now)
                 .map(|(windows, _)| {
@@ -336,6 +347,13 @@ impl UsageAccount {
         self.level() != UsageLevel::Normal
     }
 
+    /// The row shows a last good sample older than the display limit; its
+    /// windows are not a reading anyone should act on.
+    pub fn expired(&self, now: DateTime<Utc>) -> bool {
+        self.stale
+            .is_some_and(|stale| (now - stale.sampled_at).num_seconds() > USAGE_LAST_GOOD_MAX_SECS)
+    }
+
     /// The worst level across the account's windows.
     pub fn level(&self) -> UsageLevel {
         self.windows
@@ -348,6 +366,19 @@ impl UsageAccount {
             })
             .unwrap_or(UsageLevel::Normal)
     }
+}
+
+/// The key a row keeps its last good sample under: the home id plus a hash of
+/// the signed-in identity, so a re-login on the same home never inherits the
+/// previous login's sample. The identity itself is not kept.
+fn login_key(harness: HarnessId, kind: &str, id: &str, email: Option<&str>) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    email
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .hash(&mut hasher);
+    format!("{harness:?}/{kind}/{id}/{:016x}", hasher.finish())
 }
 
 fn harness_name(harness: HarnessId) -> Option<&'static str> {
@@ -448,7 +479,8 @@ pub fn usage_accounts_with_caps(
             out.push(account_of(
                 format!("Default \u{b7} {product}"),
                 true,
-                (!api_key).then(|| format!("{harness:?}/default/{}", account.id)),
+                (!api_key)
+                    .then(|| login_key(harness, "default", &account.id, account.email.as_deref())),
                 &account.usage_windows,
                 note,
                 hard_cap(harness),
@@ -469,7 +501,7 @@ pub fn usage_accounts_with_caps(
                 false,
                 account
                     .signed_in
-                    .then(|| format!("{harness:?}/managed/{}", account.id)),
+                    .then(|| login_key(harness, "managed", &account.id, account.email.as_deref())),
                 &account.usage_windows,
                 note,
                 hard_cap(harness),
@@ -638,8 +670,8 @@ pub struct PendingBuild {
 pub enum UsageView<'a> {
     /// The first probe has not answered yet.
     Loading,
-    /// Every probe failed and nothing is cached: the reason.
-    Failed(&'a str),
+    /// Every probe failed and nothing is cached: the fixed reason.
+    Failed(StaleReason),
     Accounts(&'a [UsageAccount]),
 }
 
@@ -715,7 +747,7 @@ where
         UsageView::Failed(reason) => {
             return vec![
                 Item::Section("Usage".into()),
-                quiet_line(&format!("usage unavailable \u{2014} {reason}"), 0),
+                quiet_line(&format!("usage unavailable \u{2014} {}", reason.label()), 0),
             ];
         }
         UsageView::Accounts(accounts) => accounts,
@@ -732,8 +764,13 @@ where
     for account in accounts {
         let mut head = Styled::default();
         head.push(&account.name, None);
-        if account.near_limit() {
-            head.push("   \u{26a0} near limit", Some(tone_of(account.level())));
+        if account.near_limit() && !account.expired(now) {
+            let mark = if account.stale.is_some() {
+                "   \u{26a0} near limit (stale)"
+            } else {
+                "   \u{26a0} near limit"
+            };
+            head.push(mark, Some(tone_of(account.level())));
         }
         items.push(Item::Line {
             text: head,
@@ -945,7 +982,11 @@ where
     items.push(Item::Separator);
     items.push(Item::Action { action: MenuAction::OpenMast, label: "Open Mast".into() });
     MenuView {
-        glyph: Glyph { light: AppLight::Idle, ring: false, bars: GlyphBars::from_usage(input.usage.accounts()) },
+        glyph: Glyph {
+            light: AppLight::Idle,
+            ring: false,
+            bars: GlyphBars::from_usage(input.usage.accounts(), input.now),
+        },
         tooltip: "Mast · Usage".into(),
         items,
     }
@@ -1076,20 +1117,28 @@ where
         tooltip.push_str(" \u{b7} new build installed");
     }
     for account in input.usage.accounts().into_iter().flatten() {
-        if let Some(window) = account.windows.first() {
+        if account.expired(input.now) {
+            tooltip.push_str(&format!("\n{} {LAST_READING_EXPIRED}", account.name));
+        } else if let Some(window) = account.windows.first() {
             tooltip.push_str(&format!(
                 "\n{} {} {}%",
                 account.name,
                 window.label,
                 percent(window.fraction)
             ));
+            if let Some(stale) = account.stale {
+                tooltip.push_str(&format!(
+                    " (stale, {} ago)",
+                    short_age((input.now - stale.sampled_at).num_seconds())
+                ));
+            }
         }
     }
     MenuView {
         glyph: Glyph {
             light: input.light,
             ring: input.pending.is_some(),
-            bars: GlyphBars::from_usage(input.usage.accounts()),
+            bars: GlyphBars::from_usage(input.usage.accounts(), input.now),
         },
         tooltip,
         items,

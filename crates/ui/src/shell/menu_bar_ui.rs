@@ -23,7 +23,7 @@ pub(super) struct MenuBarUi {
     usage: Option<Vec<menu_bar::UsageAccount>>,
     pub(super) last_accounts_snapshot: Option<mast_proto::AgentAccountsSnapshot>,
     /// Why the last probe failed outright; shown only while there is no data.
-    usage_error: Option<String>,
+    usage_error: Option<menu_bar::StaleReason>,
     /// Each login's last complete sample, shown stale when a refresh fails.
     last_good: menu_bar::LastGoodUsage,
     schedule: menu_bar::UsageSchedule,
@@ -61,7 +61,7 @@ impl Shell {
         let interrupted = self.interrupted_block(cx);
         let usage = match (&self.menu_bar.usage, &self.menu_bar.usage_error) {
             (Some(accounts), _) => menu_bar::UsageView::Accounts(accounts),
-            (None, Some(reason)) => menu_bar::UsageView::Failed(reason),
+            (None, Some(reason)) => menu_bar::UsageView::Failed(*reason),
             (None, None) => menu_bar::UsageView::Loading,
         };
         let mut view = menu_bar::build_usage_menu(
@@ -294,7 +294,7 @@ impl Shell {
             if let Some(shown) = self.menu_bar.usage.as_mut() {
                 self.menu_bar.last_good.failed(shown, reason, Utc::now());
             }
-            self.menu_bar.usage_error = Some(error);
+            self.menu_bar.usage_error = Some(reason);
         }
         self.sync_menu_bar(true, cx);
         self.check_quota_and_override(cx);
@@ -708,7 +708,7 @@ mod tests {
         shell.update(cx, |shell, cx| shell.sync_menu_bar(true, cx));
         cx.run_until_parked();
         assert!(
-            lines(&shell, cx).contains(&"usage unavailable \u{2014} boom".to_string()),
+            lines(&shell, cx).contains(&"usage unavailable \u{2014} refresh failed".to_string()),
             "{:?}",
             lines(&shell, cx)
         );
