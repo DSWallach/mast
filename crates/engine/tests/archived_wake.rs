@@ -366,6 +366,13 @@ async fn archived_chat_is_not_revived_after_restart() {
         ledger.iter().all(|run| run.chat_id != CHAT || run.outcome != mast_proto::InterruptedOutcome::Resumed),
         "archived chat recorded as resumed: {ledger:?}"
     );
+    // Skipped on purpose, so Stale (not Exhausted: the attempts were not spent).
+    let mine: Vec<_> = ledger.iter().filter(|run| run.chat_id == CHAT).collect();
+    assert!(!mine.is_empty(), "archived chat missing from the ledger: {ledger:?}");
+    assert!(
+        mine.iter().all(|run| run.outcome == mast_proto::InterruptedOutcome::Stale),
+        "archived chat must be recorded Stale: {ledger:?}"
+    );
     core.shutdown().await;
 }
 
@@ -378,4 +385,136 @@ async fn control_unarchived_chat_is_still_revived_after_restart() {
         "live chat should resume: {ledger:?}"
     );
     core.shutdown().await;
+}
+
+// ---- race fencing, real call sites, heartbeat ----
+
+fn client(core: &EngineCore) -> mast_rpc::RpcClient {
+    mast_rpc::memory_client(core.rpc_service())
+}
+
+async fn set_archived_over_rpc(core: &EngineCore, archived: bool) {
+    client(core)
+        .call(
+            mast_rpc::methods::MUTATE,
+            serde_json::json!({"op": "setChatArchived", "chatId": CHAT, "archived": archived}),
+        )
+        .await
+        .expect("setChatArchived over RPC");
+}
+
+#[tokio::test]
+async fn stop_after_a_winning_resume_leaves_the_resumed_session_alone() {
+    let rig = parked_rig("resume wins race").await;
+    // The archive flag is written, then the user's deliberate resume
+    // unarchives before the archive path reaches its stop.
+    rig.core.workspace.set_chat_archived(CHAT, true).unwrap();
+    rig.core.workspace.set_chat_archived(CHAT, false).unwrap();
+    rig.core.sessions.stop_archived_chat(CHAT);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(rig.core.sessions.has_live_run(CHAT), "a resumed chat must not be stopped");
+    assert!(!rig.feed.is_closed(), "the child of a resumed chat must survive");
+    past_resume_gate().await;
+    rig.feed.send(text("Build finished: green.")).unwrap();
+    wait_for(|| status(&rig.core) == Some(SessionStatus::Working), "resumed chat still wakes").await;
+    rig.core.sessions.shutdown().await;
+}
+
+#[tokio::test]
+async fn stop_for_a_still_archived_chat_is_not_suppressed() {
+    let rig = parked_rig("still archived").await;
+    rig.core.workspace.set_chat_archived(CHAT, true).unwrap();
+    rig.core.sessions.stop_archived_chat(CHAT);
+    wait_for(|| !rig.core.sessions.has_live_run(CHAT), "still-archived session stopped").await;
+    rig.core.sessions.shutdown().await;
+}
+
+#[tokio::test]
+async fn rpc_archive_stops_a_parked_session_and_its_child() {
+    let rig = parked_rig("rpc archive").await;
+    set_archived_over_rpc(&rig.core, true).await;
+    wait_for(|| !rig.core.sessions.has_live_run(CHAT), "RPC archive ended the parked run").await;
+    wait_for(|| rig.feed.is_closed(), "fake Claude process torn down by RPC archive").await;
+    rig.core.sessions.shutdown().await;
+}
+
+#[tokio::test]
+async fn rpc_unarchive_control_keeps_the_session() {
+    let rig = parked_rig("rpc control").await;
+    set_archived_over_rpc(&rig.core, false).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(rig.core.sessions.has_live_run(CHAT));
+    assert!(!rig.feed.is_closed());
+    rig.core.sessions.shutdown().await;
+}
+
+#[tokio::test]
+async fn archive_tool_stops_a_parked_child_session() {
+    const SPACE: &str = "space-aw";
+    const CALLER: &str = "caller-aw";
+    let rig = assemble("tool archive");
+    let device = rig.core.device_id.clone();
+    rig.core.workspace.create_space(SPACE, &device, "/tmp", None, false).unwrap();
+    rig.core.workspace.create_chat(CALLER, Some(SPACE), Some(device.as_str()), None, None).unwrap();
+    rig.core
+        .workspace
+        .create_chat_with_parent(CHAT, Some(SPACE), Some(device.as_str()), None, None, Some(CALLER.into()))
+        .unwrap();
+    rig.core.sessions.dispatch(CHAT, HarnessId::Mock, run_request("tool archive"), None).await.unwrap();
+    rig.feed.send(session_started()).unwrap();
+    rig.feed.send(text("Watching the build.")).unwrap();
+    rig.feed.send(done(DoneStatus::Completed)).unwrap();
+    wait_for(|| status(&rig.core) == Some(SessionStatus::Idle), "park after Done").await;
+    let lease = rig.core.sessions.agent_tokens().mint(CALLER, "run-caller", SPACE, &device);
+    client(&rig.core)
+        .call(
+            mast_proto::agent_tools::TOOL_CALL_METHOD,
+            serde_json::json!({
+                "token": lease.token(),
+                "tool": mast_proto::agent_tools::tools::CHAT_ARCHIVE,
+                "arguments": {"chatId": CHAT, "archived": true},
+            }),
+        )
+        .await
+        .expect("chat_archive tool call");
+    assert!(rig.core.workspace.chat(CHAT).unwrap().unwrap().archived);
+    wait_for(|| !rig.core.sessions.has_live_run(CHAT), "archive tool ended the parked run").await;
+    wait_for(|| rig.feed.is_closed(), "fake Claude process torn down by archive tool").await;
+    rig.core.sessions.shutdown().await;
+}
+
+async fn wait_long<F: FnMut() -> bool>(mut predicate: F, what: &str) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
+    while !predicate() {
+        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+async fn heartbeat_ends_a_parked_session_of_a_chat_archived_by_flag_only() {
+    let rig = parked_rig("heartbeat archived").await;
+    rig.core.workspace.set_chat_archived(CHAT, true).unwrap();
+    wait_long(|| !rig.core.sessions.has_live_run(CHAT), "heartbeat ended the archived parked run").await;
+    rig.core.sessions.shutdown().await;
+}
+
+#[tokio::test]
+async fn heartbeat_keeps_a_parked_session_that_was_resumed_before_the_tick() {
+    let rig = parked_rig("heartbeat resumed").await;
+    rig.core.workspace.set_chat_archived(CHAT, true).unwrap();
+    rig.core.workspace.set_chat_archived(CHAT, false).unwrap();
+    tokio::time::sleep(Duration::from_secs(17)).await;
+    assert!(rig.core.sessions.has_live_run(CHAT), "heartbeat must keep an unarchived session");
+    assert!(!rig.feed.is_closed());
+    rig.core.sessions.shutdown().await;
+}
+
+#[tokio::test]
+async fn heartbeat_control_keeps_a_parked_session_of_an_active_chat() {
+    let rig = parked_rig("heartbeat active").await;
+    tokio::time::sleep(Duration::from_secs(17)).await;
+    assert!(rig.core.sessions.has_live_run(CHAT));
+    assert_eq!(status(&rig.core), Some(SessionStatus::Idle));
+    rig.core.sessions.shutdown().await;
 }

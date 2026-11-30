@@ -1993,7 +1993,7 @@ impl SessionsEngine {
     }
 
     async fn interrupt_preserving_restart(&self, chat_id: &str) -> Result<bool, EngineError> {
-        let Some(run_id) = self.begin_interrupt(chat_id) else {
+        let Some(run_id) = self.begin_interrupt(chat_id, false) else {
             return Ok(false);
         };
         // Bounded settle wait (the run task appends Done + stamps `aborted`).
@@ -2008,9 +2008,21 @@ impl SessionsEngine {
 
     /// Signal the live run (running or parked) to wind down and return its id,
     /// without waiting for it to settle.
-    fn begin_interrupt(&self, chat_id: &str) -> Option<String> {
+    ///
+    /// With `only_if_archived` the archived flag is re-read INSIDE the
+    /// transition fence, so a deliberate user resume that unarchived the chat
+    /// (and started a new run) after the caller wrote the flag is not stopped.
+    fn begin_interrupt(&self, chat_id: &str, only_if_archived: bool) -> Option<String> {
         let transition = self.inner.transition(chat_id);
         let fence = lock(&transition);
+        if only_if_archived {
+            if !self.inner.chat_is_archived(chat_id) {
+                return None;
+            }
+            // Same fence hold as the stop: a winning resume is untouched.
+            self.inner.journal.clear_graceful_restart(chat_id);
+            self.inner.journal.clear_interrupted(chat_id);
+        }
         let (run_id, token, cancel, pending) = lock(&self.inner.runs).get(chat_id).map(|h| {
             (
                 h.run_id.clone(),
@@ -2042,9 +2054,7 @@ impl SessionsEngine {
     /// marker so the next boot does not revive it. Call after the archive
     /// flag is written; the session loop also re-checks the flag itself.
     pub fn stop_archived_chat(&self, chat_id: &str) {
-        self.inner.journal.clear_graceful_restart(chat_id);
-        self.inner.journal.clear_interrupted(chat_id);
-        self.begin_interrupt(chat_id);
+        self.begin_interrupt(chat_id, true);
     }
 
     /// Whether this request still belongs to the live run, including requests
@@ -2406,7 +2416,8 @@ impl SessionsEngine {
             // crash signals survives. The marker is the durable evidence that
             // this was an app restart rather than the user's Stop.
             let fresh = crashed_stream_is_fresh || graceful_restart_is_fresh;
-            let will_resume = !self.inner.chat_is_archived(&chat_id) && should_resume_stale(fresh, prompt.is_some(), attempts, MAX_AUTO_RESUME, standing_scheduled);
+            let archived = self.inner.chat_is_archived(&chat_id);
+            let will_resume = !archived && should_resume_stale(fresh, prompt.is_some(), attempts, MAX_AUTO_RESUME, standing_scheduled);
 
             if graceful_restart && !will_resume {
                 // Do not make every later boot reconsider an unrecoverable or
@@ -2440,6 +2451,9 @@ impl SessionsEngine {
             self.set_status(&chat_id, SessionStatus::Idle, false);
             let outcome = if will_resume {
                 InterruptedOutcome::Resumed
+            } else if archived {
+                // Skipped on purpose, not out of attempts.
+                InterruptedOutcome::Stale
             } else if fresh && prompt.is_some() {
                 InterruptedOutcome::Exhausted
             } else {
@@ -3260,7 +3274,14 @@ impl Inner {
 
     /// End a parked session's child: archived chats must not keep background
     /// work (Monitors, background tasks) alive.
-    fn cancel_run_token(&self, chat_id: &str, run_id: &str) {
+    /// Returns whether the child was ended: the archived flag is re-read INSIDE
+    /// the transition fence so a resume that won the race is not torn down.
+    fn cancel_run_token(&self, chat_id: &str, run_id: &str) -> bool {
+        let transition = self.transition(chat_id);
+        let _fence = lock(&transition);
+        if !self.chat_is_archived(chat_id) {
+            return false;
+        }
         let token = lock(&self.runs)
             .get(chat_id)
             .filter(|h| h.run_id == run_id)
@@ -3268,6 +3289,8 @@ impl Inner {
         if let Some(token) = token {
             token.cancel();
         }
+        true
+    }
     }
 
     /// Sidebar freshness: push a message-persist preview into the chat's workspace row.
@@ -4658,8 +4681,9 @@ async fn drive_run(
                     // run directly: a PARKED session of an archived chat ends.
                     if idle_since.is_some() && inner.chat_is_archived(&chat_id) {
                         tracing::info!(chat = %chat_id, "ending parked session of an archived chat");
-                        inner.cancel_run_token(&chat_id, &run_id);
-                        break SessionStatus::Idle;
+                        if inner.cancel_run_token(&chat_id, &run_id) {
+                            break SessionStatus::Idle;
+                        }
                     }
                     inner.touch_session(&chat_id);
                     // A live driver keeps its agent token's absolute expiry ahead.
@@ -5122,8 +5146,9 @@ async fn drive_run(
                 // A leftover Monitor/background task woke an archived chat:
                 // never start a turn for it; tear the child down instead.
                 tracing::info!(chat = %chat_id, "suppressed a self-continued wake on an archived chat");
-                inner.cancel_run_token(&chat_id, &run_id);
-                break SessionStatus::Idle;
+                if inner.cancel_run_token(&chat_id, &run_id) {
+                    break SessionStatus::Idle;
+                }
             }
             if self_continued {
                 tracing::info!(
