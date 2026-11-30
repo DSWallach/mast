@@ -11,7 +11,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 
 const APPROVED_COLUMNS: &str = "id, item, space_id, sha, suite_id, argv_hash, generation, spec_json, repo_dir, \
     decided_by, rule_id, needs_card, owner_chat, wake_target, job_id, state, reason, order_started_at, order_op, \
-    flagged, cancelled_by_withdraw, created_at, updated_at";
+    flagged, cancelled_by_withdraw, created_at, updated_at, branch";
 
 fn qualified_approved_columns() -> String {
     APPROVED_COLUMNS
@@ -48,6 +48,7 @@ fn row_approved(row: &Row<'_>) -> rusqlite::Result<ApprovedBuild> {
         cancelled_by_withdraw: row.get::<_, i64>(20)? != 0,
         created_at: row.get(21)?,
         updated_at: row.get(22)?,
+        branch: row.get(23)?,
     })
 }
 
@@ -305,7 +306,7 @@ fn insert_row(
     c.execute(
         "INSERT INTO approved_builds(id, item, space_id, sha, suite_id, argv_hash, generation, spec_json, repo_dir, \
            decided_by, rule_id, needs_card, owner_chat, wake_target, state, reason, order_started_at, order_op, \
-           created_at, updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?13,?14,?15,?16,?17,?18,?18)",
+           created_at, updated_at, branch) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?13,?14,?15,?16,?17,?18,?18,?19)",
         params![
             id,
             b.item,
@@ -324,7 +325,8 @@ fn insert_row(
             reason,
             b.dispatch_started_at,
             b.dispatch_op_id,
-            now
+            now,
+            b.branch
         ],
     )?;
     Ok(get_row(c, &id)?.expect("row just inserted"))
@@ -540,6 +542,52 @@ impl Store {
         })
     }
 
+    /// A row that has no job yet is superseded (the item's branch moved on). One that has a job is
+    /// left to the R7 order rule. Returns whether it changed.
+    pub fn set_superseded(&self, id: &str, reason: &str, now: i64) -> Result<bool, BuildJobError> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE approved_builds SET state='superseded', reason=?2, updated_at=?3 \
+                 WHERE id=?1 AND state IN ('pending','blocked') AND job_id IS NULL",
+                params![id, reason, now],
+            )
+            .map(|n| n > 0)
+        })
+    }
+
+    /// Keep the rule-or-card decision of a waiting row current at dispatch (R12, P5).
+    pub fn set_decision(&self, id: &str, rule_id: Option<&str>, now: i64) -> Result<(), BuildJobError> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE approved_builds SET rule_id=?2, needs_card=?3, updated_at=?4 \
+                 WHERE id=?1 AND state IN ('pending','blocked') AND job_id IS NULL",
+                params![id, rule_id, rule_id.is_none() as i64, now],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// The Manager withdraws every pending or blocked request for a commit that has no job yet.
+    /// Its approvers go with it, so only a fresh approval from a new review revives it (R1). A
+    /// request that already has a job is cancelled through the job instead.
+    pub fn withdraw_by_manager(&self, item: &str, sha: &str, now: i64) -> Result<usize, BuildJobError> {
+        self.with(|c| {
+            let tx = c.transaction()?;
+            let ids: Vec<String> = {
+                let mut stmt = tx.prepare(
+                    "SELECT id FROM approved_builds WHERE item=?1 AND sha=?2 AND state IN ('pending','blocked') AND job_id IS NULL",
+                )?;
+                stmt.query_map(params![item, sha], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+            };
+            for id in &ids {
+                tx.execute("DELETE FROM approved_build_approvers WHERE row_id=?1", [id])?;
+                set_state(&tx, id, ApprovedState::Withdrawn, Some("withdrawn by the Manager"), now)?;
+            }
+            tx.commit()?;
+            Ok(ids.len())
+        })
+    }
+
     /// Move the row, and its waiter with the wake state it has, to a successor owner.
     pub fn repoint_owner(&self, row_id: &str, from: &str, to: &str, now: i64) -> Result<bool, BuildJobError> {
         self.with(|c| {
@@ -621,6 +669,7 @@ impl Store {
                 dispatch_op_id: format!("retry:{op}"),
                 dispatch_started_at: now,
                 owner_chat: old.owner_chat.clone(),
+                branch: old.branch.clone(),
             };
             let job = match old.job_id.as_deref() {
                 Some(id) => get_job(&tx, id)?,

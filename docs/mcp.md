@@ -194,8 +194,9 @@ publishing, `review_publish`, friction, the `build_*` tools, `run_command`,
 `command_status`, `await_background`, `directive_propose`, and `approved_build_verdict`). A Verifier (a reviewer or spec auditor)
 sees a read-and-review list: chat and plan reads, `report_to_parent`,
 `review_get`, `review_publish`, friction, `bind_chat_worktree`,
-`command_status`, `await_background`, and `build_list`, `build_status` and
-`build_log`. Deliberately, it cannot start commands (`run_command`) or builds,
+`command_status`, `await_background`, `build_list`, `build_status` and
+`build_log`, and `approved_build_verdict` (a reviewer with this profile records
+its verdict too). Deliberately, it cannot start commands (`run_command`) or builds,
 start or message chats, publish artifacts, raise user action requests or change
 the Work Outline.
 
@@ -280,12 +281,12 @@ Manager status nudge.
 
 An approving review verdict is stored with a pending build request, so the build
 starts once even after a restart or a lost notification (design and failure
-matrix: `docs/internal/approved-build-recovery-matrix.md`). Two tools, neither
-in the Verifier catalog:
+matrix: `docs/internal/approved-build-recovery-matrix.md`). Two tools:
 
 - `approved_build_verdict {sha, approved}` is the reviewer's (it is naturally idempotent per dispatch).
-  It is in the Worker catalog because a reviewer Mast starts on a Worker's item
-  has the Worker profile; the engine refuses any chat that is not the reviewer
+  It is in the Worker and the Verifier catalog because a reviewer has whichever
+  profile its item gives it (a reviewer Mast starts on a Worker's item has the
+  Worker profile); the engine refuses any chat that is not the reviewer
   of a review Mast started for this item and commit, and the caller is the
   token's chat, never an input. `sha` must be the full 40 hex digits and resolve
   in the item's repository. A refusal is `{outcome: "refused", reason}`: it is
@@ -294,17 +295,23 @@ in the Verifier catalog:
   suite") and starts when one is frozen. A rejection is final for its dispatch.
   The review prompt names the tool only when the engine has a build queue, and
   never makes it required: `review_publish` still completes a review.
-- `approved_build_control {action, item, suiteId, idempotencyKey, argv?, host?,
-  timeoutSecs?, sha?}` is the Manager's, refused for any other chat.
-  `freeze` records the command approved builds run for the item
-  (`validate_build_argv`, no env, the host must be a remote host that can
-  fence, and a remote host runs `cargo` only); `retry` (with `sha`) runs a
-  finished build again as the next generation. A build rejected by a review is
-  not retried: it needs a fresh approval from a new review.
+- `approved_build_control {action, item, idempotencyKey, suiteId?, argv?, host?,
+  timeoutSecs?, sha?}` is the Manager's, in neither the Worker nor the Verifier
+  list and refused for any other chat. `freeze` (with `suiteId`) records the
+  command approved builds run for the item (`validate_build_argv`, no env, the
+  host must be a remote host that can fence, and a remote host runs `cargo`
+  only). A suite is its command, host and timeout, so a successor that freezes
+  the same command from elsewhere blocks no approval. `retry` (with `suiteId`
+  and `sha`) runs a finished build again as the next generation; a build the
+  host refused to start reads `blocked` until it is retried. `withdraw` (with
+  `sha`) calls off a request that has no job yet; a request that has a job is
+  cancelled with `build_cancel`. A build rejected by a review is not retried: it
+  needs a fresh approval from a new review.
 
-Approved builds run on a remote host only, and a `queued` or `running` job with
-the same host, Space, directory, command and commit is adopted rather than
-duplicated.
+Approved builds run on a remote host only, and a `queued`, `running` or
+`succeeded` job with the same host, Space, directory, command and commit is
+adopted rather than duplicated (a manual build of a short sha or from another
+directory does not match, and a second build runs).
 
 `quota_status {}` returns this device's cached account quota windows and any
 token totals recorded for the calling chat. It also carries `broker`, the quota

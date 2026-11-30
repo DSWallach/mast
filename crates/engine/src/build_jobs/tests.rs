@@ -2505,22 +2505,37 @@ fn unreadable_jobs_and_failed_disk_probes_are_not_retried_on_every_tick() {
 // Approved builds --------------------------------------------------------------------------------
 
 use approved::{
-    ApprovedBuildHost, ApprovedState, Binding, Decision, FrozenSpec, FrozenSuite, IntakeKind, OwnerCheck,
-    ShaCheck,
+    ApprovedBuild, ApprovedBuildHost, ApprovedState, Binding, Decision, FrozenSpec, FrozenSuite, HeadCheck,
+    IntakeKind, OwnerCheck, ShaCheck,
 };
 
 const SHA_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const SHA_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
-#[derive(Default)]
 struct FakeHost {
     sha: Mutex<Option<ShaCheck>>,
-    /// The rule ids `decide` answers with (a bound no-suite row).
+    /// The rule ids `decide` answers with: the rule the tests approve under, until a test clears it.
     rule: Mutex<Option<String>>,
+    /// What `branch_head` answers; `None` is the head named by the row's own commit.
+    head: Mutex<Option<HeadCheck>>,
     cards: Mutex<Vec<String>>,
     closed: Mutex<Vec<String>>,
     rule_uses: Mutex<Vec<String>>,
     owners: Mutex<HashMap<String, OwnerCheck>>,
+}
+
+impl Default for FakeHost {
+    fn default() -> Self {
+        Self {
+            sha: Mutex::default(),
+            rule: Mutex::new(Some("rule-1".into())),
+            head: Mutex::default(),
+            cards: Mutex::default(),
+            closed: Mutex::default(),
+            rule_uses: Mutex::default(),
+            owners: Mutex::default(),
+        }
+    }
 }
 
 impl ApprovedBuildHost for FakeHost {
@@ -2537,7 +2552,10 @@ impl ApprovedBuildHost for FakeHost {
         self.owners.lock().unwrap().get(chat).cloned().unwrap_or(OwnerCheck::Live)
     }
     fn owner_moved(&self, _: &str, _: &str) {}
-    fn ensure_card(&self, _: &str, job: &Job) -> Result<(), String> {
+    fn branch_head(&self, _: &str, _: &str) -> HeadCheck {
+        self.head.lock().unwrap().clone().unwrap_or_else(|| HeadCheck::At(SHA_A.into()))
+    }
+    fn ensure_card(&self, _: &ApprovedBuild, job: &Job) -> Result<(), String> {
         self.cards.lock().unwrap().push(job.id.clone());
         Ok(())
     }
@@ -2575,6 +2593,7 @@ fn bind(sha: &str, dispatch: &str, started: i64) -> Binding {
         dispatch_op_id: dispatch.into(),
         dispatch_started_at: started,
         owner_chat: "manager".into(),
+        branch: String::new(),
     }
 }
 
@@ -3131,4 +3150,124 @@ fn two_sweeps_at_once_make_one_job() {
         assert_eq!(jobs.len(), 1, "round {round}: {jobs:?}");
         assert_eq!(row_of(&fx, &intake).job_id.as_deref(), Some(jobs[0].id.as_str()));
     }
+}
+
+#[test]
+fn a_manager_withdraw_calls_off_a_request_with_no_job_and_only_a_new_review_revives_it() {
+    let (fx, host) = (Fixture::new(desktop(2)), FakeHost::default());
+    fx.jobs.freeze_suite(&frozen()).unwrap();
+    let first = approve(&fx, &bind(SHA_A, "d1", 100), Some("rule-1"));
+    let id = first.row.as_ref().unwrap().id.clone();
+    assert_eq!(fx.jobs.withdraw_approved("item", SHA_A).unwrap(), 1);
+    let row = row_of(&fx, &first);
+    assert_eq!((row.state, row.reason.as_deref()), (ApprovedState::Withdrawn, Some("withdrawn by the Manager")));
+    assert!(fx.jobs.approvers_of(&id).unwrap().is_empty(), "the old approvals go with it");
+    fx.jobs.sweep_approved(&host);
+    assert!(all_jobs(&fx).is_empty(), "a withdrawn request is never built");
+    // The same review's approval, sent again, is a replay and revives nothing.
+    approve(&fx, &bind(SHA_A, "d1", 100), Some("rule-1"));
+    assert_eq!(row_of(&fx, &first).state, ApprovedState::Withdrawn);
+    // A fresh approval from a new review does.
+    approve(&fx, &bind(SHA_A, "d2", 200), Some("rule-1"));
+    assert_eq!(row_of(&fx, &first).state, ApprovedState::Pending);
+    fx.jobs.sweep_approved(&host);
+    assert_eq!(all_jobs(&fx).len(), 1);
+    // Once there is a job, withdraw withdraws nothing: the job is cancelled with build_cancel.
+    assert_eq!(fx.jobs.withdraw_approved("item", SHA_A).unwrap(), 0);
+    assert_eq!(row_of(&fx, &first).state, ApprovedState::Enqueued);
+}
+
+#[test]
+fn a_moved_branch_supersedes_a_row_with_no_job_and_an_unreadable_one_blocks_then_clears() {
+    let (fx, host) = (Fixture::new(desktop(2)), FakeHost::default());
+    fx.jobs.freeze_suite(&frozen()).unwrap();
+    let on_branch = |sha: &str, dispatch: &str, started: i64| Binding {
+        branch: "feature".into(),
+        ..bind(sha, dispatch, started)
+    };
+    let moved = approve(&fx, &on_branch(SHA_A, "d1", 100), Some("rule-1"));
+    *host.head.lock().unwrap() = Some(HeadCheck::At(SHA_B.into()));
+    fx.jobs.sweep_approved(&host);
+    let row = row_of(&fx, &moved);
+    assert_eq!(row.state, ApprovedState::Superseded);
+    assert!(row.reason.unwrap().contains(SHA_B), "it says where the branch went");
+    assert!(all_jobs(&fx).is_empty());
+
+    let newer = approve(&fx, &on_branch(SHA_B, "d2", 200), Some("rule-1"));
+    *host.head.lock().unwrap() = Some(HeadCheck::Missing);
+    fx.jobs.sweep_approved(&host);
+    let row = row_of(&fx, &newer);
+    assert_eq!(row.state, ApprovedState::Blocked);
+    assert!(row.reason.unwrap().contains("does not exist"));
+    *host.head.lock().unwrap() = Some(HeadCheck::At(SHA_B.into()));
+    fx.advance(31_000);
+    fx.jobs.sweep_approved(&host);
+    assert_eq!(row_of(&fx, &newer).state, ApprovedState::Enqueued, "it clears when the branch reads again");
+    assert_eq!(all_jobs(&fx).len(), 1);
+}
+
+#[test]
+fn a_rule_that_no_longer_matches_at_dispatch_falls_back_to_a_card_not_blocked() {
+    let (fx, host) = (Fixture::new(desktop(2)), FakeHost::default());
+    fx.jobs.freeze_suite(&frozen()).unwrap();
+    let intake = approve(&fx, &bind(SHA_A, "d1", 100), Some("rule-1"));
+    assert!(!row_of(&fx, &intake).needs_card);
+    *host.rule.lock().unwrap() = None; // the Space rule was removed after the approval
+    fx.jobs.sweep_approved(&host);
+    let jobs = all_jobs(&fx);
+    assert_eq!((jobs.len(), jobs[0].state), (1, JobState::AwaitingApproval));
+    assert_eq!(*host.cards.lock().unwrap(), vec![jobs[0].id.clone()]);
+    let row = row_of(&fx, &intake);
+    assert_eq!((row.state, row.rule_id.clone(), row.needs_card), (ApprovedState::Enqueued, None, true));
+    assert!(host.rule_uses.lock().unwrap().is_empty(), "no rule was used");
+}
+
+#[test]
+fn a_successors_re_freeze_of_the_same_command_blocks_nothing_but_another_timeout_does() {
+    let (fx, host) = (Fixture::new(desktop(2)), FakeHost::default());
+    fx.jobs.freeze_suite(&frozen()).unwrap();
+    let intake = approve(&fx, &bind(SHA_A, "d1", 100), Some("rule-1"));
+    let mut elsewhere = frozen_spec();
+    elsewhere.cwd = "/wt/other".into();
+    elsewhere.worktree_key = "/wt/other".into();
+    elsewhere.branch = Some("successor-branch".into());
+    elsewhere.device_id = "another-device".into();
+    assert_eq!(elsewhere.hash(), frozen_spec().hash(), "where it was frozen is not part of the suite");
+    fx.jobs.freeze_suite(&FrozenSuite::new("item", "space", "full", elsewhere, "successor")).unwrap();
+    assert_eq!(row_of(&fx, &intake).state, ApprovedState::Pending);
+    fx.jobs.sweep_approved(&host);
+    assert_eq!(row_of(&fx, &intake).state, ApprovedState::Enqueued);
+
+    let (fx, _host) = (Fixture::new(desktop(2)), FakeHost::default());
+    fx.jobs.freeze_suite(&frozen()).unwrap();
+    let intake = approve(&fx, &bind(SHA_A, "d1", 100), Some("rule-1"));
+    let mut slower = frozen_spec();
+    slower.timeout_secs = Some(5);
+    assert_ne!(slower.hash(), frozen_spec().hash());
+    fx.jobs.freeze_suite(&FrozenSuite::new("item", "space", "full", slower, "manager")).unwrap();
+    assert_eq!(row_of(&fx, &intake).state, ApprovedState::Blocked);
+}
+
+#[test]
+fn a_build_the_host_refused_to_start_reads_blocked_and_retries_as_the_next_generation() {
+    let (fx, host) = (Fixture::new(desktop(2)), FakeHost::default());
+    fx.jobs.freeze_suite(&frozen()).unwrap();
+    let intake = approve(&fx, &bind(SHA_A, "d1", 100), Some("rule-1"));
+    fx.jobs.sweep_approved(&host);
+    let id = all_jobs(&fx)[0].id.clone();
+    // What a start the host refuses looks like: claimed, then failed with no process ever seen.
+    let now = fx.clock.load(Ordering::SeqCst);
+    assert!(fx.jobs.inner.store.claim_running(&id, "a", "remote-1", now).unwrap());
+    fx.jobs.inner.store.finish(&id, JobState::Failed, None, None, Some("could not check out"), None, now).unwrap();
+    let job = fx.jobs.get(&id).unwrap();
+    assert!(job.failed_before_start());
+    let row = row_of(&fx, &intake);
+    assert_eq!(row.view_state(Some(&job)), "blocked", "visible, not a silent failure");
+    assert!(row.view_reason(Some(&job)).unwrap().contains("retry"));
+    // The Manager's retry is the way forward, and it makes a second job once.
+    let retried = fx.jobs.retry_approved("item", SHA_A, "full", "manager", "op-r").unwrap();
+    assert_eq!(retried.unwrap().0.generation, 1);
+    fx.jobs.sweep_approved(&host);
+    fx.jobs.sweep_approved(&host);
+    assert_eq!(all_jobs(&fx).len(), 2);
 }

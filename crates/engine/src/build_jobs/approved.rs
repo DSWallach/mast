@@ -41,10 +41,13 @@ pub struct FrozenSpec {
 }
 
 impl FrozenSpec {
-    /// Covers the whole spec, so a changed command, directory, host or timeout is a new K.
+    /// Covers what the build does and nothing about where it was frozen: the command, the host
+    /// and the timeout. A successor Manager that freezes the same command from another directory,
+    /// branch or device gets the same hash, so it blocks no approval. A changed command, host or
+    /// timeout is a new suite.
     pub fn hash(&self) -> String {
-        let text = serde_json::to_string(self).unwrap_or_default();
-        format!("{:x}", Sha256::digest(text.as_bytes()))
+        let identity = serde_json::json!([self.argv, self.host, self.timeout_secs]);
+        format!("{:x}", Sha256::digest(identity.to_string().as_bytes()))
     }
 }
 
@@ -133,6 +136,9 @@ pub struct ApprovedBuild {
     pub cancelled_by_withdraw: bool,
     pub created_at: i64,
     pub updated_at: i64,
+    /// The branch the approved commit was the head of when it was reviewed; empty when unknown.
+    /// The sweep supersedes the row if the branch has moved on (R7).
+    pub branch: String,
 }
 
 impl ApprovedBuild {
@@ -148,6 +154,11 @@ impl ApprovedBuild {
     /// What the row reads as, derived from its job where there is one (R11).
     pub fn view_state(&self, job: Option<&Job>) -> &'static str {
         match (self.state, job) {
+            // A start the host refused, such as a checkout of a commit it does not have, ends the
+            // job `failed` before any process existed. It reads `blocked`, because the next step
+            // is the Manager's `retry` once the commit is on the host (R6, matrix "Host cannot
+            // fetch the commit"). Structured evidence only: no pid, exit code or signal.
+            (ApprovedState::Enqueued, Some(job)) if job.failed_before_start() => "blocked",
             (ApprovedState::Enqueued, Some(job)) => match job.state {
                 JobState::Cancelled => "cancelled",
                 JobState::AwaitingApproval => "awaiting_approval",
@@ -160,6 +171,25 @@ impl ApprovedBuild {
             },
             (state, _) => state.as_str(),
         }
+    }
+
+    /// Why the row reads as it does, when the job says more than the row's own reason.
+    pub fn view_reason(&self, job: Option<&Job>) -> Option<String> {
+        match (self.state, job) {
+            (ApprovedState::Enqueued, Some(job)) if job.failed_before_start() => Some(
+                "the build host could not start it, for example because it does not have the commit; \
+                 push the commit to the host's repository, then retry"
+                    .to_owned(),
+            ),
+            _ => self.reason.clone(),
+        }
+    }
+}
+
+impl Job {
+    /// The job ended `failed` before any process existed on the host: no pid, exit code or signal.
+    pub fn failed_before_start(&self) -> bool {
+        self.state == JobState::Failed && self.pid.is_none() && self.exit_code.is_none() && self.signal.is_none()
     }
 }
 
@@ -175,6 +205,8 @@ pub struct Binding {
     pub dispatch_op_id: String,
     pub dispatch_started_at: i64,
     pub owner_chat: String,
+    /// The implementer's branch whose head the commit was; empty when unknown.
+    pub branch: String,
 }
 
 /// The coordinator's rule-or-card decision for a row (P5).
@@ -231,6 +263,14 @@ pub enum ShaCheck {
     Unreadable(String),
 }
 
+/// Where an implementer's branch stands in the repository (R7).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HeadCheck {
+    At(String),
+    Missing,
+    Unreadable(String),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OwnerCheck {
     Live,
@@ -251,9 +291,12 @@ pub trait ApprovedBuildHost: Send + Sync {
     fn owner_check(&self, chat: &str) -> OwnerCheck;
     /// The owner moved: move the open approval cards that follow the work.
     fn owner_moved(&self, from: &str, to: &str);
+    /// The full commit `branch` points at in `repo_dir` (R7).
+    fn branch_head(&self, repo_dir: &str, branch: &str) -> HeadCheck;
     /// Make sure the approval card of an `awaiting_approval` job exists and is open, through its
-    /// idempotent dedupe key (R2).
-    fn ensure_card(&self, owner: &str, job: &Job) -> Result<(), String>;
+    /// idempotent dedupe key (R2). The engine raises it under the item's live Manager chat, and
+    /// only from inside the sweep.
+    fn ensure_card(&self, row: &ApprovedBuild, job: &Job) -> Result<(), String>;
     /// Close the card of a cancelled job, if one is open.
     fn close_card(&self, job: &Job);
     fn record_rule_use(&self, owner: &str, rule_ids: &str, command: &str);
@@ -307,6 +350,12 @@ impl BuildJobs {
     /// not started (P3).
     pub fn cancel_if_sole_waiter(&self, job_id: &str, chat_id: &str) -> Result<CancelOutcome, BuildJobError> {
         self.inner.store.cancel_if_sole_waiter(job_id, chat_id, self.now())
+    }
+
+    /// The Manager withdraws the pending or blocked requests for a commit that have no job yet.
+    /// Returns how many it withdrew; a request that has a job is cancelled through the job.
+    pub fn withdraw_approved(&self, item: &str, sha: &str) -> Result<usize, BuildJobError> {
+        self.inner.store.withdraw_by_manager(item, sha, self.now())
     }
 
     /// The coordinator's explicit retry (R10).
@@ -405,7 +454,7 @@ impl BuildJobs {
         };
         match job.state {
             JobState::AwaitingApproval if row.needs_card => {
-                if let Err(error) = host.ensure_card(&row.owner_chat, &job) {
+                if let Err(error) = host.ensure_card(row, &job) {
                     tracing::warn!(job = %job.id, %error, "approval card could not be raised; the sweep retries");
                 }
             }
@@ -438,15 +487,15 @@ impl BuildJobs {
         let store = &self.inner.store;
         let Some(spec) = row.spec.clone() else { return Ok(()) };
         let block = |reason: &str| store.set_blocked(&row.id, reason, now);
-        match store.frozen_suite(&row.item)? {
-            Some(frozen) if frozen.suite_id == row.suite_id && frozen.argv_hash == row.argv_hash => {}
+        let frozen = match store.frozen_suite(&row.item)? {
+            Some(frozen) if frozen.suite_id == row.suite_id && frozen.argv_hash == row.argv_hash => frozen,
             _ => return block("the frozen suite changed since this approval"),
-        }
+        };
         if let Err(reason) = self.check_spec(&spec) {
             return block(&reason);
         }
-        // A commit that did not resolve is asked about again only every so often, so a stale
-        // ref does not cost a git spawn per row every sweep.
+        // A commit or branch that did not check out is asked about again only every so often, so a
+        // stale ref does not cost a git spawn per row every sweep.
         let key = format!("approved-sha:{}", row.id);
         let recheck_at = lock_map(&self.inner.probe_backoff).get(&key).copied().unwrap_or(0);
         if row.state == ApprovedState::Blocked && now < recheck_at {
@@ -461,9 +510,46 @@ impl BuildJobs {
             lock_map(&self.inner.probe_backoff).insert(key, now + SHA_RECHECK_MS);
             return block(&reason);
         }
+        // R7: the commit was the head of the implementer's branch when it was reviewed. A branch
+        // that has moved on supersedes the row before it has a job; one that cannot be read blocks it.
+        if !row.branch.is_empty() {
+            match host.branch_head(&row.repo_dir, &row.branch) {
+                HeadCheck::At(head) if head == row.sha => {}
+                HeadCheck::At(head) => {
+                    lock_map(&self.inner.probe_backoff).remove(&key);
+                    store.set_superseded(&row.id, &format!("branch {} moved to {head}", row.branch), now)?;
+                    return Ok(());
+                }
+                HeadCheck::Missing => {
+                    lock_map(&self.inner.probe_backoff).insert(key, now + SHA_RECHECK_MS);
+                    return block(&format!("branch {} does not exist in the repository", row.branch));
+                }
+                HeadCheck::Unreadable(error) => {
+                    lock_map(&self.inner.probe_backoff).insert(key, now + SHA_RECHECK_MS);
+                    return block(&format!("the branch {} could not be read: {error}", row.branch));
+                }
+            }
+        }
         lock_map(&self.inner.probe_backoff).remove(&key);
         if row.state == ApprovedState::Blocked {
             store.set_pending(&row.id, now)?;
+        }
+        // P5, R12: a rule that no longer matches at dispatch sends the build to a card, never to
+        // `blocked`. The decision is kept on the row so a restart raises the same card.
+        let (rule_id, needs_card) = match &row.rule_id {
+            Some(_) => {
+                let chat = host
+                    .deciding_chat(&frozen.frozen_by, &row.space_id, &row.item)
+                    .or_else(|| row.decided_by.clone());
+                match chat.and_then(|chat| host.decide(&chat, &spec)) {
+                    Some(rule) => (Some(rule), false),
+                    None => (None, true),
+                }
+            }
+            None => (None, true),
+        };
+        if rule_id != row.rule_id {
+            store.set_decision(&row.id, rule_id.as_deref(), now)?;
         }
         let new = NewJob {
             op_id: row.op_id(),
@@ -480,7 +566,7 @@ impl BuildJobs {
             label: Some(format!("approved build {}", &row.sha[..row.sha.len().min(12)])),
             wake: true,
             timeout_secs: spec.timeout_secs,
-            awaiting_approval: row.needs_card,
+            awaiting_approval: needs_card,
             ..Default::default()
         };
         let extras = InsertExtras { link_row: Some(&row.id), adopt_running: true };
@@ -499,12 +585,12 @@ impl BuildJobs {
         // A replay or an adopted twin is a link: no second rule-use record, no second job.
         if !queued.replay
             && !queued.coalesced
-            && let Some(rule) = &row.rule_id
+            && let Some(rule) = &rule_id
         {
             host.record_rule_use(&row.owner_chat, rule, &shell_words::join(&spec.argv));
         }
         if queued.job.state == JobState::AwaitingApproval
-            && let Err(error) = host.ensure_card(&row.owner_chat, &queued.job)
+            && let Err(error) = host.ensure_card(row, &queued.job)
         {
             tracing::warn!(job = %queued.job.id, %error, "approval card could not be raised; the sweep retries");
         }

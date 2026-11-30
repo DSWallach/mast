@@ -183,7 +183,7 @@ impl Store {
                    needs_card INTEGER NOT NULL DEFAULT 0, owner_chat TEXT NOT NULL, wake_target TEXT NOT NULL,
                    job_id TEXT, state TEXT NOT NULL, reason TEXT, order_started_at INTEGER NOT NULL,
                    order_op TEXT NOT NULL, flagged TEXT, cancelled_by_withdraw INTEGER NOT NULL DEFAULT 0,
-                   created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+                   created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, branch TEXT NOT NULL DEFAULT '',
                    UNIQUE(item, sha, suite_id, argv_hash, generation));
                  CREATE INDEX IF NOT EXISTS approved_builds_item ON approved_builds(item, suite_id);
                  CREATE TABLE IF NOT EXISTS approved_build_approvers(
@@ -202,6 +202,19 @@ impl Store {
                  PRAGMA user_version=2;",
             )
             .map_err(store_error)?;
+            // A version-2 database made before `branch` existed gains it; version 2 never shipped
+            // without it, so this is the whole migration.
+            let has_branch: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM pragma_table_info('approved_builds') WHERE name='branch'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(store_error)?;
+            if has_branch == 0 {
+                tx.execute_batch("ALTER TABLE approved_builds ADD COLUMN branch TEXT NOT NULL DEFAULT ''")
+                    .map_err(store_error)?;
+            }
             tx.commit().map_err(store_error)?;
             Ok(Self(Arc::new(Mutex::new(c))))
         })

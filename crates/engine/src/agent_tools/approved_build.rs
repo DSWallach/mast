@@ -12,8 +12,8 @@ use serde_json::{Value, json};
 
 use super::{AgentGrant, AgentToolError, AgentToolErrorCode, AgentToolsService, CallContext, lock, parse_args};
 use crate::build_jobs::approved::{
-    ApprovedBuild, ApprovedBuildHost, Binding, Decision, FrozenSpec, FrozenSuite, Intake, IntakeKind,
-    OwnerCheck, ShaCheck,
+    ApprovedBuild, ApprovedBuildHost, Binding, Decision, FrozenSpec, FrozenSuite, HeadCheck, Intake,
+    IntakeKind, OwnerCheck, ShaCheck,
 };
 use crate::build_jobs::{BuildJobs, Job};
 
@@ -34,6 +34,7 @@ struct VerdictArgs {
 struct ControlArgs {
     action: String,
     item: String,
+    #[serde(default)]
     suite_id: String,
     #[serde(default)]
     argv: Option<Vec<String>>,
@@ -65,6 +66,21 @@ fn check_commit(dir: &str, sha: &str) -> ShaCheck {
     }
 }
 
+/// The commit local branch `branch` points at in `dir`, asked of git itself. The ref is spelled
+/// out under `refs/heads/`, so a branch name can never be read as an option.
+fn check_head(dir: &str, branch: &str) -> HeadCheck {
+    if !std::path::Path::new(dir).is_dir() {
+        return HeadCheck::Unreadable(format!("{dir} is not a directory"));
+    }
+    let probe = format!("refs/heads/{branch}^{{commit}}");
+    match mast_harness::git_command().arg("-C").arg(dir).args(["rev-parse", "--verify", "--quiet", &probe]).output() {
+        Ok(out) if out.status.success() => HeadCheck::At(String::from_utf8_lossy(&out.stdout).trim().to_ascii_lowercase()),
+        Ok(out) if out.status.code() == Some(1) => HeadCheck::Missing,
+        Ok(out) => HeadCheck::Unreadable(String::from_utf8_lossy(&out.stderr).trim().to_owned()),
+        Err(error) => HeadCheck::Unreadable(error.to_string()),
+    }
+}
+
 /// The full id of the commit `rev` names in `dir`, asked of git itself.
 fn expand_commit(dir: &str, rev: &str) -> Option<String> {
     let probe = format!("{rev}^{{commit}}");
@@ -75,7 +91,7 @@ fn expand_commit(dir: &str, rev: &str) -> Option<String> {
 fn row_view(row: &ApprovedBuild, job: Option<&Job>) -> Value {
     json!({
         "id": row.id, "item": row.item, "sha": row.sha, "suiteId": row.suite_id,
-        "generation": row.generation, "state": row.view_state(job), "reason": row.reason,
+        "generation": row.generation, "state": row.view_state(job), "reason": row.view_reason(job),
         "jobId": row.job_id, "needsCard": row.needs_card, "flagged": row.flagged,
     })
 }
@@ -161,6 +177,14 @@ impl AgentToolsService {
                 dispatch_op_id: record.operation_id.clone(),
                 dispatch_started_at: started_at,
                 owner_chat: record.manager_chat_id.clone(),
+                // The implementer's branch: the commit reviewed was its head (R7).
+                branch: self
+                    .workspace
+                    .chat(&record.worker_chat_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|worker| worker.branch)
+                    .unwrap_or_default(),
             };
             let intake = if args.approved {
                 // P5: the rule-or-card decision is the coordinator's, taken now.
@@ -220,9 +244,11 @@ impl AgentToolsService {
             ));
         }
         let suite_id = args.suite_id.trim().to_owned();
-        if suite_id.is_empty()
-            || suite_id.chars().count() > MAX_SUITE_ID
-            || suite_id.chars().any(char::is_control)
+        // A withdraw names the commit only: it covers every suite the request was bound to.
+        if args.action != "withdraw"
+            && (suite_id.is_empty()
+                || suite_id.chars().count() > MAX_SUITE_ID
+                || suite_id.chars().any(char::is_control))
         {
             return Err(AgentToolError::invalid("suiteId must be 1 to 64 characters with no control characters"));
         }
@@ -290,7 +316,18 @@ impl AgentToolsService {
                     Err(reason) => Err(AgentToolError::invalid(reason)),
                 }
             }
-            other => Err(AgentToolError::invalid(format!("unknown action {other}; use freeze or retry"))),
+            "withdraw" => {
+                // Before a job exists the Manager can call a request off. Once it has a job, the
+                // job is cancelled with build_cancel and the request follows it (R11).
+                let sha = args
+                    .sha
+                    .as_deref()
+                    .and_then(full_sha)
+                    .ok_or_else(|| AgentToolError::invalid("withdraw needs sha, the full 40-hex commit"))?;
+                let withdrawn = jobs.withdraw_approved(&args.item, &sha).map_err(Self::store_error)?;
+                Ok(json!({"outcome": "withdrawn", "withdrawn": withdrawn}))
+            }
+            other => Err(AgentToolError::invalid(format!("unknown action {other}; use freeze, retry or withdraw"))),
         }
     }
 
@@ -309,6 +346,16 @@ struct ApprovedHost<'a> {
 impl ApprovedHost<'_> {
     fn chat_is_live(&self, chat_id: &str) -> bool {
         self.service.workspace.chat(chat_id).ok().flatten().is_some_and(|chat| !chat.archived)
+    }
+
+    /// The live chat that holds the Manager role of the item's project now.
+    fn live_manager(&self, space_id: &str, item: &str) -> Option<String> {
+        let workspace = &self.service.workspace;
+        let project = workspace.item_ancestry(space_id, item).1?;
+        workspace
+            .standing_role(mast_proto::StandingRoleKind::Manager, &project)
+            .and_then(|role| role.current_chat_id)
+            .filter(|chat| self.chat_is_live(chat))
     }
 
     /// The live chat that took over `chat_id`: its hand-off successor, else the nearest live
@@ -336,12 +383,11 @@ impl ApprovedBuildHost for ApprovedHost<'_> {
         if self.chat_is_live(frozen_by) {
             return Some(frozen_by.to_owned());
         }
-        let workspace = &self.service.workspace;
-        let project = workspace.item_ancestry(space_id, item).1?;
-        workspace
-            .standing_role(mast_proto::StandingRoleKind::Manager, &project)
-            .and_then(|role| role.current_chat_id)
-            .filter(|chat| self.chat_is_live(chat))
+        self.live_manager(space_id, item)
+    }
+
+    fn branch_head(&self, repo_dir: &str, branch: &str) -> HeadCheck {
+        check_head(repo_dir, branch)
     }
 
     fn decide(&self, chat: &str, spec: &FrozenSpec) -> Option<String> {
@@ -363,7 +409,7 @@ impl ApprovedBuildHost for ApprovedHost<'_> {
         crate::stale_needs_you::repoint_requests(&self.service.workspace, from, to);
     }
 
-    fn ensure_card(&self, owner: &str, job: &Job) -> Result<(), String> {
+    fn ensure_card(&self, row: &ApprovedBuild, job: &Job) -> Result<(), String> {
         let key = format!("{}{}", super::BUILD_APPROVAL_KEY_PREFIX, job.id);
         // Any card for the job, open or answered, means there is nothing to raise: an answered one
         // is applied by `apply_build_approvals`, and a second card would re-ask the user.
@@ -371,10 +417,18 @@ impl ApprovedBuildHost for ApprovedHost<'_> {
         if snapshot.user_action_requests.iter().any(|request| request.dedupe_key.as_deref() == Some(key.as_str())) {
             return Ok(());
         }
-        let chat = self.service.workspace.chat(owner).ok().flatten().ok_or("the owner chat no longer exists")?;
+        // The card is raised under the item's live Manager chat (the owner if no Manager is live),
+        // so the user's answer reaches whoever coordinates now. This context is built here and
+        // nowhere else: it borrows no agent call. Giving the sweep a system actor instead of a
+        // chat's context is a post-v0.3.0 follow-up.
+        let owner = self
+            .live_manager(&row.space_id, &row.item)
+            .or_else(|| self.chat_is_live(&row.owner_chat).then(|| row.owner_chat.clone()))
+            .ok_or("no live chat holds the Manager role for this item")?;
+        let chat = self.service.workspace.chat(&owner).ok().flatten().ok_or("the Manager chat no longer exists")?;
         let context = CallContext {
             grant: AgentGrant {
-                chat_id: owner.to_owned(),
+                chat_id: owner.clone(),
                 run_id: format!("approved-build-{}", job.id),
                 space_id: job.space_id.clone(),
                 device_id: job.device_id.clone(),

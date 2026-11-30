@@ -928,9 +928,9 @@ pub(super) fn approved_build_catalog() -> Vec<ToolDef> {
         },
         ToolDef {
             name: agent_tool_names::APPROVED_BUILD_CONTROL,
-            description: "Managers: freeze the suite approved builds run for an item, or retry a finished build.",
+            description: "Managers: freeze the suite approved builds run for an item, retry a finished build, or withdraw one not yet queued.",
             input_schema: json!({"type":"object","properties":{
-                "action":{"type":"string","enum":["freeze","retry"]},
+                "action":{"type":"string","enum":["freeze","retry","withdraw"]},
                 "item":{"type":"string"},
                 "suiteId":{"type":"string"},
                 "argv":{"type":"array","items":{"type":"string"}},
@@ -938,7 +938,7 @@ pub(super) fn approved_build_catalog() -> Vec<ToolDef> {
                 "timeoutSecs":{"type":"integer"},
                 "sha":{"type":"string"},
                 "idempotencyKey":{"type":"string"}
-            },"required":["action","item","suiteId","idempotencyKey"]}),
+            },"required":["action","item","idempotencyKey"]}),
         },
     ]
 }

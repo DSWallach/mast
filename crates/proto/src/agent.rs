@@ -1413,9 +1413,9 @@ pub mod agent_tools {
         /// Verifier catalog.
         pub const DIRECTIVES: [&str; 3] = [DIRECTIVE_PROPOSE, DIRECTIVE_LIST, DIRECTIVE_RECORD_COPY];
 
-        /// The approved-build tools. The verdict tool is in the Worker catalog (a reviewer has
-        /// the Worker profile) and the engine's dispatch binding refuses any other caller; the
-        /// control tool is for Managers and is in no Worker or Verifier list.
+        /// The approved-build tools. The verdict tool is in the Worker and Verifier catalogs (a
+        /// reviewer has either profile) and the engine's dispatch binding refuses any other
+        /// caller; the control tool is for Managers and is in no Worker or Verifier list.
         pub const APPROVED_BUILDS: [&str; 2] = [APPROVED_BUILD_VERDICT, APPROVED_BUILD_CONTROL];
 
         /// The Work Outline tools, in catalog order.
@@ -1920,12 +1920,13 @@ pub mod agent_tools {
         },
         ToolUsage {
             tool: tools::APPROVED_BUILD_CONTROL,
-            required: &[p("action", "freeze or retry"), p("item", "the work item"), p("suiteId", "your name for the suite"), KEY_CREATE],
+            required: &[p("action", "freeze, retry or withdraw"), p("item", "the work item"), KEY_CREATE],
             optional: &[
+                p("suiteId", "freeze and retry: your name for the suite"),
                 p("argv", "freeze: the command, as an array"),
                 p("host", "freeze: build host id"),
                 p("timeoutSecs", "freeze: job timeout"),
-                p("sha", "retry: the full 40-hex commit to build again"),
+                p("sha", "retry and withdraw: the full 40-hex commit"),
             ],
             example: r#"{"action": "freeze", "item": "<item id>", "suiteId": "full", "argv": ["cargo", "test", "--workspace"], "idempotencyKey": "freeze-full"}"#,
         },

@@ -219,6 +219,14 @@ impl ReviewDispatcher {
         lock(&self.launching).contains(operation_id)
     }
 
+    /// Put a dispatch record in place without launching anything, for tool-level tests of what
+    /// reads dispatch records.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn test_put_record(&self, record: DispatchRecord) {
+        lock(&self.records).insert(record.operation_id.clone(), record);
+    }
+
     /// Check each review's Reviewer default against the implementer's model
     /// family, using the harnesses signed in on this device.
     pub fn with_agent_accounts(mut self, accounts: AgentAccounts) -> Self {
