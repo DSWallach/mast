@@ -1428,10 +1428,10 @@ mod tests {
         crate::schema::SessionMessageEntry {
             id: id.into(),
             role: crate::schema::MessageRole::System,
-            parts: vec![crate::schema::MessagePart::Text { id: "t0".into(), text: "interrupted".into() }],
+            parts: vec![crate::MessagePart::Text { id: "t0".into(), text: "interrupted".into() }],
             created_at: 1,
             device_id: "dev".into(),
-            status: Some(crate::schema::MessageStatus::Complete),
+            status: Some(crate::MessageStatus::Complete),
             continuation_of: None,
         }
     }
