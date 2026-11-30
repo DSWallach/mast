@@ -1631,10 +1631,22 @@ fn the_meter_flags_the_role_text_as_the_characters_that_tip_the_budget() {
     let bare = resolve_effective_instructions_in("w-leaf", &items, &instructions);
     let limit = crate::limits::MAX_EFFECTIVE_INSTRUCTION_CHARS;
     let room = limit - bare.rendered_chars as usize - role;
-    let filler = |chars: usize| instruction("i-fill", Some("w-leaf"), "b0", &"y".repeat(chars));
+    // The room can exceed one instruction's limit, so it is split into chunks.
+    let base = instructions.len();
+    let mut fill = |instructions: &mut Vec<_>, chars: usize| {
+        instructions.truncate(base);
+        let mut left = chars;
+        let mut n = 0;
+        while left > 0 {
+            let part = left.min(3_000);
+            instructions.push(instruction(&format!("i-fill{n}"), Some("w-leaf"), "b0", &"y".repeat(part)));
+            left -= part;
+            n += 1;
+        }
+    };
 
     // Exactly filling the budget beside the role is within it.
-    instructions.push(filler(room));
+    fill(&mut instructions, room);
     let fits = resolve_effective_instructions_in("w-leaf", &items, &instructions)
         .with_manager_role(None);
     assert_eq!(fits.rendered_chars as usize, limit);
@@ -1642,8 +1654,7 @@ fn the_meter_flags_the_role_text_as_the_characters_that_tip_the_budget() {
 
     // One more character fits alone but not beside the role, and the error
     // reports the role's own length.
-    instructions.pop();
-    instructions.push(filler(room + 1));
+    fill(&mut instructions, room + 1);
     let alone = resolve_effective_instructions_in("w-leaf", &items, &instructions);
     assert!(alone.within_budget);
     let over = alone.with_manager_role(None);

@@ -1628,13 +1628,17 @@ fn the_budget_check_tells_apart_managers_whose_role_text_differs_in_length() {
 fn an_over_budget_manager_is_flagged_and_can_still_shrink() {
     let (mut doc, a, _b, _c) = three_levels();
     make_project(&mut doc, "op-proj", &a);
-    // Eight 1,000-character rules fit alone, and the role text pushes them
-    // over; growing one by 100 stays over, and cutting it to 100 fits.
+    // Rules totalling 100 under the budget fit alone, and the role text pushes
+    // them over; growing one by 100 stays over, and cutting it to 100 fits.
     let role = default_role_chars();
-    assert!(role > 1_000 && role + 7_100 <= limits::MAX_EFFECTIVE_INSTRUCTION_CHARS);
+    let total = limits::MAX_EFFECTIVE_INSTRUCTION_CHARS - 100;
+    let first = total - 5_000;
+    assert!(role > 100 && first + 100 <= limits::MAX_INSTRUCTION_TEXT_CHARS);
+    assert!(role + 5_100 <= limits::MAX_EFFECTIVE_INSTRUCTION_CHARS);
     let mut ids = Vec::new();
-    for i in 0..8 {
-        ids.push(instruct(&mut doc, &format!("fill-{i}"), Some(&a), &"x".repeat(1_000)));
+    for i in 0..6 {
+        let chars = if i == 0 { first } else { 1_000 };
+        ids.push(instruct(&mut doc, &format!("fill-{i}"), Some(&a), &"x".repeat(chars)));
     }
     // Within the budget until the Manager exists: the upgrade path.
     adopt_manager(&mut doc, &a);
@@ -1646,7 +1650,7 @@ fn an_over_budget_manager_is_flagged_and_can_still_shrink() {
     assert!(managed.budget_error.unwrap().contains("built-in Manager role"));
 
     assert_eq!(
-        edit(&mut doc, "grow", &ids[0], &"x".repeat(1_100)).unwrap_err().code,
+        edit(&mut doc, "grow", &ids[0], &"x".repeat(first + 100)).unwrap_err().code,
         WorkOutlineErrorCode::LimitExceeded
     );
     edit(&mut doc, "shrink", &ids[0], &"x".repeat(100)).unwrap();
