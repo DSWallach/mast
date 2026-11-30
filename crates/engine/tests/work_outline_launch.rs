@@ -2589,12 +2589,18 @@ async fn message_sent_after_the_hand_off_intent_is_saved_runs_once() {
     rig.core.sessions.agent_tokens().manager_status().set_test_hook(Some(Arc::new(move |event, _| {
         event == "automatic_handoff_attempt" && blocking.load(SeqCst)
     })));
+    // Cleared on any exit, so a failed assert cannot leave the hook blocking.
+    struct ClearHook(Arc<mast_engine::agent_tools::AgentTokens>);
+    impl Drop for ClearHook {
+        fn drop(&mut self) { self.0.manager_status().set_test_hook(None); }
+    }
+    let _clear_hook = ClearHook(rig.core.sessions.agent_tokens());
     publish_manager_status(&rig.core, &rig.client, &source, "warm-intent-status").await;
     continue_chat(&rig, &source, "warm-intent-publish", "Publish turn").await.unwrap();
     let intents_path = rig.root.join("data/automatic-manager-handoffs.json");
     wait_for(|| std::fs::read_to_string(&intents_path).is_ok_and(|text| text.contains(&source)), "durable hand-off intent").await;
     settle(&rig, &source).await;
-    assert_eq!(manager_chat(&rig).as_deref(), Some(source.as_str()), "the attempt is held");
+    assert_eq!(manager_chat(&rig).as_deref(), Some(source.as_str()), "the blocked attempt has not moved the role off the source");
 
     rig.client.call(methods::QUEUE_MESSAGE, json!({
         "chatId": source, "messageId": "after-intent-steer", "text": "Sent after the intent",
@@ -2611,7 +2617,6 @@ async fn message_sent_after_the_hand_off_intent_is_saved_runs_once() {
     let turns = rig.mock.turns();
     assert_eq!(turns.iter().filter(|turn| turn.prompt.contains("Sent after the intent")).count(), 1, "{turns:?}");
     assert_eq!(turns.iter().filter(|turn| turn.prompt.contains("checkpoint evidence")).count(), 1);
-    rig.core.sessions.agent_tokens().manager_status().set_test_hook(None);
     rig.core.shutdown().await;
 }
 
