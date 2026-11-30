@@ -390,14 +390,19 @@ ui-flow `crates/ui-driver/scenarios/item-model-defaults.yaml` (new): open a proj
 
 Existing flows that must still pass on the same SHA: `medium-tracker`, `medium-overview`, `scheduled-pins`, `settings-accounts`, `handoff-model-options`. `medium-tracker` checks `#tracker-stage-bar` and the six filter selectors but never clicks a chip or checks widths; the new unit tests above cover those gaps.
 
-Fedora runs, by the owner of the Fedora slot under the release rules: one job per slot, a fresh Cargo invocation, admitted with `scripts/remote-cargo.sh start --admit`. For each job, list the selection first (`cargo nextest list` or `cargo test -- --list` with the same filter), check that the selected count is the expected non-zero number, and only then run it. The jobs:
-1. `cargo test -p mast-ui --lib work_outline -- --test-threads=1` (item page, Models, Manager chip, `project_ui_tests`, `pr_sync_tests`, section store).
-2. `cargo test -p mast-ui --lib shell::start_chat` (Start Chat).
-3. `cargo test -p mast-ui --lib -- shell::chat_item_tests shell::team_ui` (the existing and new Tracker tests; both filters in one invocation, so the selected count is one number).
-4. `cargo test -p mast-ui --lib -- overview shell::account_synchronization` (sidebar and account menu).
-5. `cargo clippy -p mast-ui --all-targets -- -D warnings`, compared against the same command at the merge base (matched-base lint differences).
-6. `scripts/ui-preview.sh --light-only` for the scenes above, at the candidate SHA and at the merge base.
-7. The five ui-flows, then `item-model-defaults`.
+Fedora runs, by the owner of the Fedora slot under the release rules: one job per slot, a fresh Cargo invocation, admitted with `--admit` (owner `macbook`). Every job uses this wrapper, with the host, remote worktree, slot and job name the owner picks for that job:
+
+`scripts/remote-cargo.sh start --admit --owner macbook --checkout <repo> <candidate sha> <target dir> 0 <host> <remote worktree> <slot> <name> -- cargo <args>`
+
+and is followed by `scripts/remote-cargo.sh wait <host> <name> <minutes>`. For each job, first run the same filter as a listing (`cargo test -p mast-ui --lib -- --list <filters>`, which prints one line per selected test), check that the selected count is the expected non-zero number, and only then run it. The jobs and their `<args>`:
+1. Item page, Models, Manager chip, section store: `test -p mast-ui --lib -- work_outline:: --test-threads=1`.
+2. Start Chat: `test -p mast-ui --lib -- shell::start_chat_ui:: shell::start_chat_prefill::`.
+3. Tracker: `test -p mast-ui --lib -- shell::chat_item_tests:: shell::team_ui::` (both filters in one invocation, so the selected count is one number).
+4. Sidebar and account menu: `test -p mast-ui --lib -- overview:: shell::sidebar_settings_tests:: shell::account_synchronization::`.
+5. Components and store files: `test -p mast-ui --lib -- components:: overview_positions::`.
+6. Lint: `clippy -p mast-ui --all-targets -- -D warnings`, and the same command at the merge base `06ca62ae4` (matched-base lint differences).
+7. Previews: `scripts/ui-preview.sh --light-only` with the scene list of this section, at the candidate SHA and at the merge base.
+8. ui-flows, one per run: `scripts/ui-drive run crates/ui-driver/scenarios/<name>.yaml --flow` for `medium-tracker`, `medium-overview`, `scheduled-pins`, `settings-accounts`, `handoff-model-options`, then `item-model-defaults` once it exists (section 16).
 The reviewer and the coordinator get the actual executed test names, counts (selected, passed, failed, skipped), the PID, slot and target, and the candidate SHA.
 
 ## 14. Decisions I made and open questions
@@ -439,3 +444,17 @@ Review round 1 (reviewer f14cea9b, `Matrix gate: CHANGES @ 13a683852`, 12 change
 | Independent reviewer | f14cea9b (Sonnet) | 2026-11-30 | **AGREED** @ 8d51fcd6e (`Matrix gate: AGREED`) |
 
 Rule: the verdict cell reads **AGREED** only after the reviewer has checked sections 4, 6, 7, 11 and 12 against the code and against this page's own failure matrix, and any changes the review asked for are in this file. Implementation starts after that.
+
+## 16. Implementation record (static work, no Cargo; nothing below has been compiled or run)
+
+Where the code departs from this page or does not yet meet it. Each item is also reported to the coordinator.
+
+- Start Chat seeds the harness, model and effort but not the context window (section 8 says to seed a matched window). A window pick in the picker is written to the composer's remembered model options, which would make the prefill sticky; the label states "context window not prefilled (Codex only)" instead.
+- The ui-flow `item-model-defaults.yaml` and the new preview scenes (`details-project`, `details-models-space`, `details-models-editor`, `details-collapsed`, `tracker-docked-narrow`, `start-chat-prefill`) are not written. The ui-driver presets seed no project item with the Models section, and the scenario needs selectors that can only be checked against a running app. They are the first job after the first Fedora build.
+- Tracker tests not written yet from section 12: the docked and expanded width variants, `checklist_progress_shows_3_of_7_then_4_of_7_then_nothing_on_one_worker_only`, `review_viewed_and_draft_counts_use_the_current_head_and_fall_back_without_a_pr_line`, `opening_a_disclosure_filtering_or_reading_a_report_never_reorders_the_queue`, the profile-upgrade test, `the_attention_card_shows_source_and_device_when_present` (the card shows them; the test is missing), and the keyboard and pointer variants.
+- The every-section walk test and `summary_chips_show_the_counts_listed_in_section_2` are not written. Section 12's line-budget test `render_stays_under_the_line_budget` is not written; today `render()` is 118 lines and the non-test part of `details_panel.rs` is about 1,370.
+- Attention cards cover workers (live workers and other chats) only, because only they have a chat to open; unassigned rows that need an answer keep their chip and have no card.
+- The Start Chat tests `an_untouched_launch_config_equals_the_resolved_defaults_and_launch_role_stays_none` and `the_review_dialogs_are_unchanged` are covered by one test, `a_prefilled_start_does_not_adopt_the_composers_sticky_picks_until_the_user_changes_one`, and by the existing review-dialog tests, which are unchanged.
+- Closed Tracker and item-page sections keep a few controls visible under the header (the Queue pause toggle and notices, Cleanup's Clean all and its confirmation, the Space-root handoff toggle), so closing a section never hides an action the Tracker showed before.
+- Tracker section frames use the ids `detail-section-{key}`; a test that renders the item page and the Tracker together would see both id families.
+
