@@ -730,7 +730,7 @@ impl ResyncService {
                         let text = r.text.strip_prefix("Re-sync: ").unwrap_or(&r.text);
                         let theirs = source_set(r.facts.iter().filter(|f| f.label == "Source").map(|f| f.value.as_str()));
                         let overlap = jaccard(&words, &content_words(text));
-                        overlap >= 0.5 || (!sources.is_empty() && sources == theirs && overlap >= 0.2)
+                        overlap >= 0.6 || (!sources.is_empty() && sources == theirs && overlap >= 0.4)
                     })
             })
     }
@@ -941,11 +941,18 @@ impl ResyncService {
                 let snapshot = self.outline.snapshot(space_id);
                 // Nor is one worded differently from a closed one.
                 let mut answered_meanwhile = false;
+                let mut guessed = false;
                 job.questions = questions
                     .into_iter()
                     .filter(|q| {
-                        !(Self::question_state(&snapshot, &started.project_id, &q.key) == QuestionState::Dismissed
-                            || Self::rewords_dismissed(&snapshot, &started.project_id, q))
+                        if Self::question_state(&snapshot, &started.project_id, &q.key) == QuestionState::Dismissed {
+                            return false;
+                        }
+                        // A match by wording is a guess: it hides the question
+                        // but never counts as an all-clear.
+                        let reworded = Self::rewords_dismissed(&snapshot, &started.project_id, q);
+                        guessed |= reworded;
+                        !reworded
                     })
                     // An answer that arrived while this check ran is not
                     // asked again: the model had not seen it.
@@ -962,6 +969,10 @@ impl ResyncService {
                     // Without the answer the check is not a verdict: the
                     // next start runs again with it as evidence.
                     None if answered_meanwhile => job.status = ResyncStatus::NeedsDecision,
+                    None if guessed => {
+                        job.status = ResyncStatus::Aligned;
+                        current.reviewed_fingerprint = None;
+                    }
                     None => {
                         job.status = ResyncStatus::Aligned;
                         // A document the model never saw is not an all-clear.

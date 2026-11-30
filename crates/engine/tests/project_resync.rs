@@ -779,7 +779,33 @@ async fn a_reworded_dismissed_question_is_not_asked_again() {
         assert_eq!(view["job"]["status"], "aligned", "{reworded}");
         assert!(view["job"]["questions"].as_array().is_none_or(|q| q.is_empty()));
         assert_eq!(rig.resync_requests().len(), 1, "{reworded}");
+        let row: Value = rig
+            .client
+            .call(methods::READ_PROJECT_DOCUMENT_INVENTORY, json!({"spaceId": SPACE, "projectId": rig.project}))
+            .await
+            .unwrap();
+        assert!(row["inventory"]["reviewedFingerprint"].is_null(), "a guessed match is not an all-clear");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_different_question_sharing_some_words_and_sources_is_still_asked() {
+    let rig = rig().await;
+    rig.inventory().await;
+    let sources = ["Plan r1", "Note r3"];
+    rig.set_answer(asks(&sources));
+    rig.resync("start", None).await.unwrap();
+    let id = rig.resync_requests()[0].id.clone();
+    rig.dismiss_request(&id, "dismiss-1").await;
+    rig.edit_plan("# Plan\n\nOne Cargo slot, edited.\n").await;
+    rig.set_answer(
+        json!({"summary": "", "evidence": [], "newPlan": null, "questions": [
+            {"question": "Should the plan's Cargo slot limit apply to the laptop too?", "sources": sources}]})
+        .to_string(),
+    );
+    let view = rig.resync("start", None).await.unwrap();
+    assert_eq!(view["job"]["status"], "needsDecision");
+    assert_eq!(rig.resync_requests().iter().filter(|r| r.is_unresolved()).count(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -800,7 +826,6 @@ async fn a_distinct_question_after_a_dismissal_is_still_asked() {
     let view = rig.resync("start", None).await.unwrap();
     assert_eq!(view["job"]["status"], "needsDecision");
     assert_eq!(rig.resync_requests().iter().filter(|r| r.is_unresolved()).count(), 1);
-    // A deliberate later check of the dismissed question's own wording stays closed.
     assert_eq!(rig.resync_requests().len(), 2);
 }
 
