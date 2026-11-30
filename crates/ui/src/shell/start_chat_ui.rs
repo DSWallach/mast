@@ -3177,6 +3177,55 @@ mod tests {
         shell.read_with(cx, |shell, _| assert!(shell.work_outline_modal.is_none()));
     }
 
+    /// A Space Worker default seeds the dialog's picker and names its source;
+    /// the start sends that config, and the composer's own picks stay as they were.
+    #[gpui::test]
+    fn a_prefilled_start_does_not_adopt_the_composers_sticky_picks_until_the_user_changes_one(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (shell, cx) = test_shell(cx, dir.path());
+        let mut snapshot = execution_fixture::snapshot("s1");
+        snapshot.space_settings.role_model_defaults.set(
+            mast_proto::LaunchRole::Worker,
+            mast_proto::RoleModelSetting {
+                model: mast_proto::FieldSetting::Value(mast_proto::StandingRoleModel {
+                    harness: "claude-code".into(),
+                    model: Some("sonnet".into()),
+                }),
+                effort: mast_proto::FieldSetting::Value(mast_proto::ReasoningLevel::High),
+                ..Default::default()
+            },
+        );
+        let calls = seed(&shell, cx, snapshot, true, validated_ok(), launched("chat-new"));
+        seed_composer_picker(&shell, cx);
+        shell
+            .update(cx, |shell, cx| shell.open_start_chat("s1", HOUSEKEEPING, cx))
+            .unwrap();
+        draw(cx);
+        assert!(cx.debug_bounds("start-chat-model-source").is_some(), "the source label");
+        let pickers = dialog_pickers(&shell, cx);
+        let seeded = pickers.read_with(cx, |pickers, cx| pickers.resolved(cx));
+        assert_eq!(seeded.model.as_deref(), Some("sonnet"));
+        assert_eq!(seeded.reasoning, Some(mast_proto::ReasoningLevel::High));
+
+        start_with_prompt(&shell, cx, "Ship it");
+        let creates = calls_to(&calls, mast_rpc::methods::CREATE_CHAT_FOR_WORK_ITEM);
+        assert_eq!(creates.len(), 1);
+        assert_eq!(creates[0]["config"]["model"], "sonnet");
+        assert_eq!(creates[0]["config"]["reasoning"], "high");
+        assert!(creates[0].get("launchRole").is_none_or(|role| role.is_null()), "a user start names no role");
+        let composer_pickers = shell.update(cx, |shell, cx| shell.composer.read(cx).pickers().clone());
+        composer_pickers.read_with(cx, |pickers, _| {
+            let defaults = pickers.new_chat_defaults();
+            assert_ne!(
+                defaults.model_for(mast_proto::HarnessId::ClaudeCode).map(|m| m.id.as_str()),
+                Some("sonnet"),
+                "a seeded default is not the composer's sticky pick"
+            );
+        });
+    }
+
     fn seed_accounts(shell: &Entity<Shell>, cx: &mut gpui::VisualTestContext, with_account: bool) {
         use mast_proto::{
             HarnessId, ManagedAccount, ManagedAccountsSnapshot, ProjectAccountDefault,
