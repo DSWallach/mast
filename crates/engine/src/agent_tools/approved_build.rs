@@ -65,6 +65,13 @@ fn check_commit(dir: &str, sha: &str) -> ShaCheck {
     }
 }
 
+/// The full id of the commit `rev` names in `dir`, asked of git itself.
+fn expand_commit(dir: &str, rev: &str) -> Option<String> {
+    let probe = format!("{rev}^{{commit}}");
+    let out = mast_harness::git_command().arg("-C").arg(dir).args(["rev-parse", "--verify", "--quiet", &probe]).output().ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_ascii_lowercase())
+}
+
 fn row_view(row: &ApprovedBuild, job: Option<&Job>) -> Value {
     json!({
         "id": row.id, "item": row.item, "sha": row.sha, "suiteId": row.suite_id,
@@ -103,15 +110,24 @@ impl AgentToolsService {
         let Some(dispatcher) = lock(&self.review_dispatch).clone() else {
             return refuse("no review dispatch", "this engine starts no reviews");
         };
-        // V1: the review Mast started for this item and commit, and this chat is its reviewer.
-        let record = dispatcher.records_for_item(&item).into_iter().find(|record| {
-            record.kind == DispatchKind::Review
-                && matches!(&record.state, DispatchState::Started { chat_id } if *chat_id == caller)
-                && !record.commit_sha.is_empty()
-                && sha.starts_with(&record.commit_sha.to_ascii_lowercase())
-        });
-        let Some(record) = record else {
-            return refuse("not the reviewer", "no review Mast started for this item and commit has you as its reviewer");
+        // V1: a review Mast started for this item with this chat as its reviewer. Which commit it
+        // was for is settled below, against the full id, once the repository is known.
+        let candidates: Vec<_> = dispatcher
+            .records_for_item(&item)
+            .into_iter()
+            .filter(|record| {
+                record.kind == DispatchKind::Review
+                    && matches!(&record.state, DispatchState::Started { chat_id } if *chat_id == caller)
+                    && !record.commit_sha.is_empty()
+            })
+            .collect();
+        if candidates.is_empty() {
+            return refuse("not the reviewer", "no review Mast started for this item has you as its reviewer");
+        }
+        // The reviewer chat's creation time is the dispatch's real start: it never changes.
+        let Some(started_at) = self.workspace.chat(&caller).ok().flatten().map(|chat| chat.created_at.timestamp_millis())
+        else {
+            return refuse("not the reviewer", "this chat no longer exists");
         };
         let space_id = context.grant.space_id.clone();
         for _ in 0..3 {
@@ -128,6 +144,14 @@ impl AgentToolsService {
                 ShaCheck::Missing => return refuse("unresolvable commit", &format!("{sha} is not a commit in {repo_dir}")),
                 ShaCheck::Unreadable(why) => return refuse("repository unreadable", &why),
             }
+            // The commit the dispatch was for, expanded to its full id, must be this one: an
+            // abbreviation that merely begins the same way does not count.
+            let Some(record) = candidates
+                .iter()
+                .find(|record| expand_commit(&repo_dir, &record.commit_sha).as_deref() == Some(sha.as_str()))
+            else {
+                return refuse("not the reviewer", "the review Mast started for you was for a different commit");
+            };
             let binding = Binding {
                 item: item.clone(),
                 space_id: space_id.clone(),
@@ -135,7 +159,7 @@ impl AgentToolsService {
                 repo_dir,
                 reviewer_chat: caller.clone(),
                 dispatch_op_id: record.operation_id.clone(),
-                dispatch_started_at: record.updated_at,
+                dispatch_started_at: started_at,
                 owner_chat: record.manager_chat_id.clone(),
             };
             let intake = if args.approved {

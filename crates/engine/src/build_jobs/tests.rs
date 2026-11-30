@@ -2816,3 +2816,168 @@ fn a_hand_off_keeps_a_sent_wake_sent_and_a_pending_wake_pending() {
         }
     }
 }
+
+/// A second engine on the same store, as after a restart.
+fn reopened(fx: &Fixture) -> BuildJobs {
+    let exec = Arc::new(FakeExecutor::default()) as Arc<dyn Executor>;
+    Fixture::build(fx._dir.path(), desktop(2), Some(exec), Some(fx.clock.clone())).0
+}
+
+#[test]
+fn a_restart_neither_loses_nor_repeats_an_approval() {
+    let (fx, host) = (Fixture::new(desktop(2)), FakeHost::default());
+    fx.jobs.freeze_suite(&frozen()).unwrap();
+    let intake = approve(&fx, &bind(SHA_A, "d1", 100), Some("rule-1"));
+    // The engine stopped before any sweep: the stored approval is all that is left.
+    let after_restart = reopened(&fx);
+    after_restart.sweep_approved(&host);
+    assert_eq!(all_jobs(&fx).len(), 1, "the restarted engine builds the approval");
+    // And once more: the job is linked, so nothing is made again.
+    let after_second_restart = reopened(&fx);
+    after_second_restart.sweep_approved(&host);
+    after_second_restart.sweep_approved(&host);
+    assert_eq!(all_jobs(&fx).len(), 1);
+    assert_eq!(row_of(&fx, &intake).state, ApprovedState::Enqueued);
+}
+
+#[test]
+fn a_job_that_exists_but_was_never_linked_is_linked_by_the_sweep_not_made_again() {
+    let (fx, host) = (Fixture::new(desktop(2)), FakeHost::default());
+    fx.jobs.freeze_suite(&frozen()).unwrap();
+    let intake = approve(&fx, &bind(SHA_A, "d1", 100), Some("rule-1"));
+    let row = row_of(&fx, &intake);
+    // The job was committed under the row's operation id but the link is missing.
+    let orphan = NewJob { op_id: row.op_id(), head_sha: Some(SHA_A.into()), ..manual_twin("space") };
+    let orphan = fx.jobs.enqueue(NewJob { chat_id: "manager".into(), ..orphan }).unwrap().job;
+    assert_eq!(row_of(&fx, &intake).job_id, None);
+    fx.jobs.sweep_approved(&host);
+    assert_eq!(all_jobs(&fx).len(), 1, "a replay links and creates nothing");
+    let linked = row_of(&fx, &intake);
+    assert_eq!((linked.state, linked.job_id.as_deref()), (ApprovedState::Enqueued, Some(orphan.id.as_str())));
+    assert!(host.rule_uses.lock().unwrap().is_empty(), "a replay records no rule use");
+}
+
+#[test]
+fn a_stale_ref_blocks_the_row_and_clears_when_the_commit_resolves() {
+    let (fx, host) = (Fixture::new(desktop(2)), FakeHost::default());
+    fx.jobs.freeze_suite(&frozen()).unwrap();
+    let intake = approve(&fx, &bind(SHA_A, "d1", 100), Some("rule-1"));
+    *host.sha.lock().unwrap() = Some(ShaCheck::Missing);
+    fx.jobs.sweep_approved(&host);
+    let row = row_of(&fx, &intake);
+    assert_eq!(row.state, ApprovedState::Blocked);
+    assert!(row.reason.unwrap().contains("does not resolve"));
+    assert!(all_jobs(&fx).is_empty(), "never enqueued against a guess");
+    *host.sha.lock().unwrap() = None;
+    fx.advance(31_000);
+    fx.jobs.sweep_approved(&host);
+    let row = row_of(&fx, &intake);
+    assert_eq!(row.state, ApprovedState::Enqueued);
+    assert_eq!(all_jobs(&fx).len(), 1);
+}
+
+#[test]
+fn a_cancelled_or_denied_build_is_never_enqueued_again() {
+    let (fx, host) = (Fixture::new(desktop(2)), FakeHost::default());
+    fx.jobs.freeze_suite(&frozen()).unwrap();
+    // A denied approval card cancels the job awaiting it.
+    let denied = approve(&fx, &bind(SHA_A, "d1", 100), None);
+    fx.jobs.sweep_approved(&host);
+    let id = all_jobs(&fx)[0].id.clone();
+    fx.jobs.deny(&id, "approval was declined").unwrap();
+    fx.jobs.sweep_approved(&host);
+    fx.jobs.sweep_approved(&host);
+    assert_eq!(all_jobs(&fx).len(), 1, "no second job for a denied one");
+    assert_eq!(fx.jobs.get(&id).unwrap().state, JobState::Cancelled);
+    assert!(host.closed.lock().unwrap().contains(&id), "its card is closed");
+    assert_eq!(row_of(&fx, &denied).state, ApprovedState::Enqueued);
+    // Approving the same commit again from another review reads "already ran".
+    let again = approve(&fx, &bind(SHA_A, "d2", 200), None);
+    assert_eq!((again.kind, again.reason.as_deref()), (IntakeKind::Refused, Some("already ran")));
+
+    // A user cancel of a queued job is final in the same way.
+    let (fx, host) = (Fixture::new(desktop(2)), FakeHost::default());
+    fx.jobs.freeze_suite(&frozen()).unwrap();
+    approve(&fx, &bind(SHA_A, "d1", 100), Some("rule-1"));
+    fx.jobs.sweep_approved(&host);
+    let id = all_jobs(&fx)[0].id.clone();
+    fx.jobs.cancel(&id, None).unwrap();
+    fx.jobs.sweep_approved(&host);
+    assert_eq!(all_jobs(&fx).len(), 1);
+    assert_eq!(fx.jobs.get(&id).unwrap().state, JobState::Cancelled);
+}
+
+#[test]
+fn a_limit_leaves_the_row_pending_until_room_appears() {
+    let (fx, host) = (Fixture::new(desktop(2)), FakeHost::default());
+    fx.jobs.freeze_suite(&frozen()).unwrap();
+    let mut filler = Vec::new();
+    for n in 0..100 {
+        match fx.jobs.enqueue(job("manager", &format!("t{n}"), "filler")) {
+            Ok(queued) => filler.push(queued.job),
+            Err(BuildJobError::Limit(_)) => break,
+            Err(error) => panic!("{error}"),
+        }
+    }
+    assert!(!filler.is_empty());
+    let intake = approve(&fx, &bind(SHA_A, "d1", 100), Some("rule-1"));
+    fx.jobs.sweep_approved(&host);
+    let row = row_of(&fx, &intake);
+    assert_eq!((row.state, row.job_id), (ApprovedState::Pending, None));
+    fx.jobs.cancel(&filler[0].id, None).unwrap();
+    fx.jobs.sweep_approved(&host);
+    assert_eq!(row_of(&fx, &intake).state, ApprovedState::Enqueued);
+}
+
+#[test]
+fn a_re_freeze_blocks_a_pending_row_and_never_builds_the_old_command() {
+    let (fx, host) = (Fixture::new(desktop(2)), FakeHost::default());
+    fx.jobs.freeze_suite(&frozen()).unwrap();
+    let intake = approve(&fx, &bind(SHA_A, "d1", 100), Some("rule-1"));
+    let mut changed = frozen_spec();
+    changed.argv.push("--release".into());
+    fx.jobs.freeze_suite(&FrozenSuite::new("item", "space", "full", changed, "manager")).unwrap();
+    let row = row_of(&fx, &intake);
+    assert_eq!(row.state, ApprovedState::Blocked);
+    assert!(row.reason.unwrap().contains("frozen suite changed"));
+    fx.jobs.sweep_approved(&host);
+    fx.jobs.sweep_approved(&host);
+    assert!(all_jobs(&fx).is_empty(), "the command the reviewer approved under is gone");
+    assert_eq!(row_of(&fx, &intake).state, ApprovedState::Blocked);
+}
+
+#[test]
+fn a_revived_approval_waits_again_on_a_job_it_was_detached_from() {
+    let (fx, host) = (Fixture::new(desktop(2)), FakeHost::default());
+    fx.jobs.freeze_suite(&frozen()).unwrap();
+    let intake = approve(&fx, &bind(SHA_A, "d1", 100), Some("rule-1"));
+    fx.jobs.sweep_approved(&host);
+    let id = all_jobs(&fx)[0].id.clone();
+    // Another chat shares the queued job, so the withdraw only detaches the owner.
+    let shared = NewJob { op_id: "second".into(), chat_id: "other-chat".into(), ..manual_twin("space") };
+    assert!(fx.jobs.enqueue(shared).unwrap().coalesced);
+    let withdrawn = fx.jobs.record_rejection(&bind(SHA_A, "d1", 100)).unwrap();
+    assert_eq!(withdrawn.kind, IntakeKind::Withdrawn);
+    assert!(!fx.jobs.is_waiter(&id, "manager").unwrap());
+    let revived = approve(&fx, &bind(SHA_A, "d3", 300), Some("rule-1"));
+    assert_eq!(revived.kind, IntakeKind::Recorded);
+    assert!(fx.jobs.is_waiter(&id, "manager").unwrap(), "the owner is woken when the job ends");
+    assert_eq!(row_of(&fx, &intake).state, ApprovedState::Enqueued);
+}
+
+#[test]
+fn a_newer_approval_leaves_a_commit_that_already_ran_as_it_was() {
+    let (fx, host) = (Fixture::new(desktop(2)), FakeHost::default());
+    fx.jobs.freeze_suite(&frozen()).unwrap();
+    let older = approve(&fx, &bind(SHA_A, "d1", 100), Some("rule-1"));
+    fx.jobs.sweep_approved(&host);
+    fx.jobs.tick();
+    let id = all_jobs(&fx)[0].id.clone();
+    fx.exec.finish(&id, 0);
+    fx.jobs.tick();
+    assert_eq!(fx.jobs.get(&id).unwrap().state, JobState::Succeeded);
+    approve(&fx, &bind(SHA_B, "d2", 200), Some("rule-1"));
+    assert_eq!(row_of(&fx, &older).state, ApprovedState::Enqueued, "a build that ran is not superseded");
+    let again = approve(&fx, &bind(SHA_A, "d3", 300), Some("rule-1"));
+    assert_eq!((again.kind, again.reason.as_deref()), (IntakeKind::Refused, Some("already ran")));
+}

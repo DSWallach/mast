@@ -244,6 +244,12 @@ fn apply_order(c: &Connection, row: &ApprovedBuild, now: i64) -> rusqlite::Resul
     };
     let mut cancelled = Vec::new();
     for old in earlier {
+        // A build that already ran stays as it is: a later approval of it reads "already ran".
+        if let Some(job) = old.job_id.as_deref().map(|id| get_job(c, id)).transpose()?.flatten()
+            && job.state.is_terminal()
+        {
+            continue;
+        }
         set_state(c, &old.id, ApprovedState::Superseded, Some(&format!("superseded by {}", row.sha)), now)?;
         let Some(job_id) = old.job_id.as_deref() else { continue };
         match cancel_if_sole_waiter_tx(c, job_id, &old.owner_chat, now)? {
@@ -767,6 +773,11 @@ fn approve_tx(
                             params![row.id, b.dispatch_started_at, b.dispatch_op_id, now],
                         )?;
                         add_approver(tx, &row.id, b)?;
+                        // The withdraw may have detached the owner from a shared job: it waits again.
+                        tx.execute(
+                            "INSERT OR IGNORE INTO waiters(job_id, chat_id, wake) VALUES(?1,?2,1)",
+                            params![job.id, row.owner_chat],
+                        )?;
                         let relinked = get_row(tx, &row.id)?.expect("row exists");
                         cancelled.extend(apply_order(tx, &relinked, now)?);
                         get_row(tx, &row.id)?.expect("row exists")

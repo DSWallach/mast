@@ -13,6 +13,13 @@ use sha2::{Digest, Sha256};
 pub const REFUSAL_KEEP_PER_CALLER: i64 = 20;
 pub const REFUSAL_KEEP_TOTAL: i64 = 500;
 
+/// How long a commit that did not resolve is left alone before the sweep asks git again.
+const SHA_RECHECK_MS: i64 = 30_000;
+
+fn lock_map<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// How long after a job is cancelled the sweep still makes sure its approval card is closed.
 const CARD_CLOSE_WINDOW_MS: i64 = 60 * 60 * 1000;
 
@@ -438,11 +445,23 @@ impl BuildJobs {
         if let Err(reason) = self.check_spec(&spec) {
             return block(&reason);
         }
-        match host.resolve_sha(&row.repo_dir, &row.sha) {
-            ShaCheck::Resolved => {}
-            ShaCheck::Missing => return block(&format!("commit {} does not resolve in the repository", row.sha)),
-            ShaCheck::Unreadable(error) => return block(&format!("the repository could not be read: {error}")),
+        // A commit that did not resolve is asked about again only every so often, so a stale
+        // ref does not cost a git spawn per row every sweep.
+        let key = format!("approved-sha:{}", row.id);
+        let recheck_at = lock_map(&self.inner.probe_backoff).get(&key).copied().unwrap_or(0);
+        if row.state == ApprovedState::Blocked && now < recheck_at {
+            return Ok(());
         }
+        let blocker = match host.resolve_sha(&row.repo_dir, &row.sha) {
+            ShaCheck::Resolved => None,
+            ShaCheck::Missing => Some(format!("commit {} does not resolve in the repository", row.sha)),
+            ShaCheck::Unreadable(error) => Some(format!("the repository could not be read: {error}")),
+        };
+        if let Some(reason) = blocker {
+            lock_map(&self.inner.probe_backoff).insert(key, now + SHA_RECHECK_MS);
+            return block(&reason);
+        }
+        lock_map(&self.inner.probe_backoff).remove(&key);
         if row.state == ApprovedState::Blocked {
             store.set_pending(&row.id, now)?;
         }
