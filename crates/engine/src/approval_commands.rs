@@ -1751,7 +1751,8 @@ mod tests {
         let rule = json!({"label": "L", "harness": "codex", "argvPrefix": ["run.sh"], "commandRegex": "^run\\.sh$", "cwdScope": "/x"});
         let card = proposal_detail(&rule, Some(&script), "", 4_000).unwrap();
         assert!(card.contains("WARNING: this script sources ./lib0.sh, ./lib1.sh, ./lib2.sh, ./lib3.sh, ./lib4.sh, ./lib5.sh, ./lib6.sh, ./lib7.sh, and 3 more."), "{card}");
-        assert!(!card.contains("lib8.sh"), "{card}");
+        // The preview shows the script's own source lines, so only the warning line is checked.
+        assert!(!card.lines().find(|line| line.starts_with("WARNING")).unwrap_or_default().contains("lib8.sh"), "{card}");
         // Exactly eight has no overflow count; none has no warning, and both keep the notice.
         let eight = script_description(&format!("#!/bin/sh\n{}", (0..8).map(|n| format!("source l{n}\n")).collect::<String>()));
         assert!(!proposal_detail(&rule, Some(&eight), "", 4_000).unwrap().contains("more."));
