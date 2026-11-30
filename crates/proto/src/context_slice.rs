@@ -27,7 +27,7 @@ If your role changes, request tools/list again for the current catalog.";
 
 /// The tools a Worker's catalog lists, in catalog order. `mast-mcp` serves the
 /// schemas; the context packet names them.
-pub const WORKER_TOOL_NAMES: [&str; 25] = [
+pub const WORKER_TOOL_NAMES: [&str; 26] = [
     "whoami",
     "get_chat",
     "read_chat",
@@ -53,6 +53,7 @@ pub const WORKER_TOOL_NAMES: [&str; 25] = [
     tools::RUN_COMMAND,
     tools::COMMAND_STATUS,
     tools::AWAIT_BACKGROUND,
+    tools::DIRECTIVE_PROPOSE,
 ];
 
 /// Verifiers (reviewers and auditors) read and review: they publish a review, follow command

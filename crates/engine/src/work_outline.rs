@@ -187,6 +187,25 @@ fn replay_reply(mutation: &WorkOutlineMutation) -> WorkOutlineMutateReply {
             ),
             ..Default::default()
         },
+        WorkOutlineMutation::ProposeDirective(p) => WorkOutlineMutateReply {
+            directive_id: Some(derive_id(&p.operation_id, mast_proto::directives::roles::DIRECTIVE)),
+            ..Default::default()
+        },
+        WorkOutlineMutation::ExpireDirective(p) => WorkOutlineMutateReply {
+            directive_id: Some(p.directive_id.clone()),
+            ..Default::default()
+        },
+        WorkOutlineMutation::RecordDirectiveCopy(p) => WorkOutlineMutateReply {
+            directive_copy_id: Some(derive_id(&p.operation_id, mast_proto::directives::roles::COPY)),
+            ..Default::default()
+        },
+        WorkOutlineMutation::RecordDirectiveSetRevision(p) => WorkOutlineMutateReply {
+            directive_set_revision_id: Some(derive_id(
+                &p.operation_id,
+                mast_proto::directives::roles::SET_REVISION,
+            )),
+            ..Default::default()
+        },
         _ => WorkOutlineMutateReply::default(),
     }
 }

@@ -864,6 +864,10 @@ impl WorkItemDetails {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let id = proposal.id.clone();
+        let replaces = required_actions::superseded_proposal_note(snapshot, proposal).map(|note| {
+            crate::components::outline_proposal_rationale(format!("work-item-proposal-replaces-{id}"), note, theme)
+                .into_any_element()
+        });
         let (chat, available) = self.chat_label(proposal.source_ref.chat_id.as_deref());
         let reviewing = self
             .proposal_review
@@ -1025,6 +1029,7 @@ impl WorkItemDetails {
                 );
                 return row
                     .child(Self::modification_body(proposal, &standing, theme))
+                    .children(replaces)
                     .child(buttons)
                     .into_any_element();
             }
@@ -1036,6 +1041,7 @@ impl WorkItemDetails {
                         .child(SharedString::from(proposal.text.clone())),
                 )
                 .children(Self::rationale_line(proposal, theme))
+                .children(replaces)
                 .child(
                     div().child(
                         crate::work_outline::hints::details_button(

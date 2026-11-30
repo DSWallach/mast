@@ -1298,6 +1298,11 @@ pub mod agent_tools {
         /// Propose an instruction for the item, its parent, or the Space root.
         pub const PROPOSE_INSTRUCTION: &str = "work_outline_propose_instruction";
         pub const PROPOSE_APPROVAL_RULE: &str = "propose_approval_rule";
+        /// The directive ledger (IS-T1): propose a rule, decision or
+        /// preference the user stated, list the current set, record a copy.
+        pub const DIRECTIVE_PROPOSE: &str = "directive_propose";
+        pub const DIRECTIVE_LIST: &str = "directive_list";
+        pub const DIRECTIVE_RECORD_COPY: &str = "directive_record_copy";
         /// Make an item (or every direct child of a container) follow its
         /// container template: adopts existing items by title, creates the rest.
         pub const APPLY_CONTAINER_TEMPLATE: &str = "work_outline_apply_container_template";
@@ -1407,6 +1412,10 @@ pub mod agent_tools {
             REVIEW_PUBLISH,
             REVIEW_GET,
         ];
+
+        /// The directive ledger tools, in catalog order. Not in the
+        /// Verifier catalog.
+        pub const DIRECTIVES: [&str; 3] = [DIRECTIVE_PROPOSE, DIRECTIVE_LIST, DIRECTIVE_RECORD_COPY];
 
         /// The Work Outline tools, in catalog order.
         pub const WORK_OUTLINE: [&str; 26] = [
@@ -1861,8 +1870,46 @@ pub mod agent_tools {
                 p("ruleNodeId", "child template rule; defaults to followed node"),
                 p("ruleNodePath", "child rule title path from template root; alternative to ruleNodeId"),
                 p("toolCallId", "string"),
+                p("supersedesProposalId", "pending proposal this one replaces; approving this one rejects it"),
             ],
             example: r#"{"text": "Run cargo fmt before committing.", "idempotencyKey": "propose-fmt"}"#,
+        },
+        ToolUsage {
+            tool: tools::DIRECTIVE_PROPOSE,
+            required: &[p("text", "the directive, imperative, at most 400 characters"), KEY_CREATE],
+            optional: &[
+                p("kind", "rule (default), decision, or preference"),
+                p("topic", "lowercase slug such as cargo.slots"),
+                p("scope", "project (default), item, or spaceRoot"),
+                p("sourceMessageId", "the user's own message in this chat that states it"),
+                p("sourceExcerpt", "words quoted from that message; defaults to its start"),
+                p("supersedes", "directive ids or labels (D-7) it replaces"),
+                p("coexists", "true when listed conflicts stay in force alongside it"),
+                p("expiresWhen", "{kind: itemCompleted, workItemId} | {kind: at, at} | {kind: commitLanded, sha}"),
+                p("rationale", "short reason"),
+            ],
+            example: r#"{"text": "Desktop slots a-f; heavy cap 2 in a-d, 1 in e/f.", "topic": "cargo.slots", "sourceMessageId": "<id from read_chat>", "supersedes": ["D-7"], "idempotencyKey": "slots-a-f"}"#,
+        },
+        ToolUsage {
+            tool: tools::DIRECTIVE_LIST,
+            required: &[],
+            optional: &[
+                p("status", "current (default: in force and proposed), retired, or all"),
+                p("topic", "topic slug"),
+                p("workItemId", "directives that apply to this item; defaults to your chat's item"),
+            ],
+            example: r#"{}"#,
+        },
+        ToolUsage {
+            tool: tools::DIRECTIVE_RECORD_COPY,
+            required: &[
+                p("directiveId", "directive id or label"),
+                p("kind", "instruction, claudeMemory, artifact, repoDoc, or chatPacket"),
+                p("locator", "path, artifact id or URL of the copy"),
+                KEY_CREATE,
+            ],
+            optional: &[p("hash", "sha256 of the copied text")],
+            example: r#"{"directiveId": "D-3", "kind": "claudeMemory", "locator": "memory/desktop-build-capacity.md", "idempotencyKey": "copy-d3"}"#,
         },
         ToolUsage {
             tool: tools::PROPOSE_APPROVAL_RULE,
@@ -2328,6 +2375,7 @@ pub mod agent_tools {
         fn every_engine_tool_has_usage_with_its_required_and_optional_parameters() {
             let mut names: Vec<&str> = tools::WORK_OUTLINE.to_vec();
             names.extend(tools::ARTIFACTS);
+            names.extend(tools::DIRECTIVES);
             names.extend([tools::BIND_CHAT_WORKTREE, tools::REPORT_FRICTION, tools::LIST_FRICTION, tools::DISMISS_FRICTION, tools::RUN_COMMAND, tools::COMMAND_STATUS, tools::PEER_COMMAND_STATUS, tools::AWAIT_BACKGROUND, tools::HAND_OFF_ORCHESTRATOR, "create_chat", "respond_to_input"]);
             for name in names {
                 let usage = usage_text(name).unwrap_or_else(|| panic!("no usage for {name}"));

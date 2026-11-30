@@ -58,6 +58,7 @@ impl EngineRpc {
             return Err(RpcError::Failed("params must be an object".into()));
         }
         refuse_assistant_task_spec_write(&method, &args.params)?;
+        refuse_assistant_directive_write(&method, &args.params)?;
         self.refuse_manager_loosening_itself(&origin.chat_id, &method, &args.params)?;
         // Reuse the desktop handlers: revision checks, validation, persistence,
         // watch publication and device routing stay in one place. The catalog
@@ -152,9 +153,46 @@ fn refuse_assistant_task_spec_write(method: &str, params: &serde_json::Value) ->
     Ok(())
 }
 
+/// The assistant's calls run as the local user, and only the user may
+/// approve or record directives as their own: the assistant proposes with
+/// `directive_propose` like any agent.
+fn refuse_assistant_directive_write(method: &str, params: &serde_json::Value) -> Result<(), RpcError> {
+    // The tag alone decides; no need to deserialize the whole mutation.
+    if method == methods::WORK_OUTLINE_MUTATE
+        && params
+            .get("op")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(mast_doc::registry::work_outline::directives::is_directive_op)
+    {
+        return Err(RpcError::Failed(
+            "unauthorized: directives are reviewed by the user directly; propose with directive_propose".into(),
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn directive_writes_cannot_go_through_assistant_management() {
+        let review = serde_json::json!({
+            "op": "reviewDirectives", "spaceId": "space", "operationId": "op",
+            "decisions": [{"directiveId": "d", "action": "approve"}],
+        });
+        let propose = serde_json::json!({
+            "op": "proposeDirective", "spaceId": "space", "text": "t", "operationId": "op",
+        });
+        for params in [review, propose] {
+            assert!(refuse_assistant_directive_write(methods::WORK_OUTLINE_MUTATE, &params).is_err(), "{params}");
+        }
+        let rename = serde_json::json!({
+            "op": "updateWorkItem", "workItemId": "item", "operationId": "op",
+            "changes": {"title": "Renamed"},
+        });
+        assert!(refuse_assistant_directive_write(methods::WORK_OUTLINE_MUTATE, &rename).is_ok());
+    }
 
     #[test]
     fn catalog_task_spec_cannot_be_set_or_cleared_through_assistant_management() {

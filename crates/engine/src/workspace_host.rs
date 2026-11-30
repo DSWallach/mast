@@ -889,6 +889,34 @@ impl WorkspaceHost {
         f(&lock(&self.inner.reg))
     }
 
+    /// A Space's directive ledger resolved at `now_ms`.
+    pub fn directive_views(
+        &self,
+        space_id: &str,
+        now_ms: i64,
+    ) -> Vec<mast_proto::directives::DirectiveView> {
+        self.read(|doc| doc.directive_views(space_id, now_ms))
+    }
+
+    /// A Space's directive set revisions, oldest generation first.
+    pub fn directive_set_revisions(
+        &self,
+        space_id: &str,
+    ) -> Vec<mast_proto::directives::DirectiveSetRevision> {
+        self.read(|doc| doc.directive_set_revisions(space_id))
+    }
+
+    /// `work_item_id` and its effective ancestors, nearest first, and the
+    /// nearest project among them.
+    pub fn item_ancestry(&self, space_id: &str, work_item_id: &str) -> (Vec<String>, Option<String>) {
+        self.read(|doc| {
+            (
+                doc.item_ancestry(space_id, work_item_id),
+                doc.project_of_item(space_id, work_item_id),
+            )
+        })
+    }
+
     /// The chat row as currently known (overlay view).
     pub fn chat(&self, chat_id: &str) -> Result<Option<Chat>, EngineError> {
         Ok(self.read(|doc| doc.chat(chat_id))?)
