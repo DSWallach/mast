@@ -7800,7 +7800,7 @@ async fn a_device_without_lead_tier_v1_is_refused_at_create() {
         listener,
         Arc::new({
             let service: Arc<dyn mast_rpc::RpcService> = Arc::new(OldPeer { calls: calls.clone() });
-            move |_token: Option<&str>| Some(mast_rpc::PeerSession { service: service.clone(), revoked: Arc::new(tokio::sync::Notify::new()) })
+            move |_token: Option<&str>, _tag: Option<&str>| Some(mast_rpc::PeerSession { service: service.clone(), revoked: Arc::new(tokio::sync::Notify::new()) })
         }),
     ));
     mast_engine::peer_outbound::save_links(
