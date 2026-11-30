@@ -262,7 +262,11 @@ message's turn boundary. Claude replaces it in place. Codex and Cursor, and a
 host that does not advertise `directive-ledger-v1`, get a system message
 instead, with an id derived from the chat and the delivery key. "Delivered" for
 that path means the id is already queued, a command or a transcript entry
-(`DocHost::message_id_seen`); the queue itself does not deduplicate by id.
+(`DocHost::message_id_seen`). Command ingestion (`queue_command`) refuses an
+existing id, but the queue of held messages (`push_queued_with_instructions`)
+does not, so the check is made before queueing, and a process remembers the
+ids it queued so a later send does not scan the transcript again. A set that
+became empty sends a message saying so.
 
 ### Nudges
 
@@ -273,9 +277,32 @@ containing a marker word ("instead", "from now on", "never", "always", "any
 more", "replace", "correction", "stop") with no `directive_propose` call after it
 queues one system message, once per message id.
 
+### Hand-off record
+
+The revision recorded for a hand-off is stored on the successor's chat row as
+`directiveRevisionId` (`WorkspaceHost::hand_off_directive_revision`), next to
+the `orchestratorHandOff` provenance, so that register is not rewritten. It is
+absent when the set was over the 60-entry revision limit and nothing was
+recorded.
+
+### Drift
+
+`instruction_content_key` and the "Instructions changed" badge are unchanged on
+purpose. That badge is for instruction edits the user applies, and Apply on a
+Codex or Cursor chat forces a context reset. A directive change is delivered by
+`directive_refresh` at the next message instead, so the engine never needs the
+user to apply it, and a version 2 body's delivery key is compared there rather
+than in the snapshot.
+
+### Overflow
+
+When a hand-off or a live update leaves something out, the engine raises one
+`fyi` Needs You notice per project (`directives-overflow:<projectItemId>`, kind
+`notice`) as the system actor, and a hand-off prompt also carries a one-line
+note. A repeat with other counts is ignored, not an error.
+
 ### Not covered
 
-The overflow Notice is a line in the prompt, not a Needs You item. IS-T3 adds
-the card. `LeadContextPacket.directiveRevisionId` is on the wire and rendered
-as one line; no production caller builds the packet yet, and the pin resolver
-that waits for the revision to sync is not written.
+`LeadContextPacket.directiveRevisionId` is on the wire and rendered as one line.
+The pin waiter (`wait_for_set_revision`) exists and is tested, but no
+production code builds the packet yet, so nothing calls it.

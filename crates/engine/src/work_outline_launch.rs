@@ -1954,6 +1954,11 @@ No active workers.");
             if let Some(directives) = crate::directives::render::handoff_directives(&self.workspace, &space_id, &p.work_item_id, predecessor_started, crate::now_ms()) {
                 request.prompt.push_str("\n\n");
                 request.prompt.push_str(&directives.text);
+                if let Some(revision) = &directives.revision_id
+                    && let Err(error) = self.workspace.record_hand_off_directive_revision(&chat_id, revision)
+                {
+                    tracing::warn!(chat = %chat_id, %error, "hand-off directive revision not recorded");
+                }
             }
             if let Some(intent) = automatic {
                 request.prompt.push_str(&intent.worker_appendix);
