@@ -886,7 +886,7 @@ impl WorkItemLaunchService {
                 launch_role: None,
             };
             self.create_orchestrator_successor_locked(&params, wakes, source,
-                HandOffOrigin::User { archive: Some(true), observed_roles: &observed, automatic: false }, Some((&run.snapshot, generation.as_deref())), true).await
+                HandOffOrigin::User { archive: Some(true), observed_roles: &observed, automatic: true }, Some((&run.snapshot, generation.as_deref())), true).await
                 .map_err(|e| EngineError::Other(e.message))?;
         } else if target == candidate && current.is_none() {
             let params = CreateChatForWorkItemParams {
