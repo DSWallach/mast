@@ -1359,6 +1359,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn render_stays_under_the_line_budget() {
+        let src = include_str!("details_panel.rs");
+        let start = src.find("fn render(&mut self, window: &mut Window").expect("render is in this file");
+        let body = &src[start..];
+        let end = body.find("\n    }\n").expect("render ends");
+        assert!(body[..end].lines().count() <= 150, "render() grew to {} lines", body[..end].lines().count());
+        let non_test = src.split("#[cfg(test)]\nmod ").next().expect("a first part");
+        assert!(non_test.lines().count() <= 1700, "details_panel.rs grew to {} lines", non_test.lines().count());
+    }
+
+    #[test]
     fn references_parse_github_linear_and_plain_links() {
         let pr = parse_reference(" https://github.com/acme/launch/pull/42/files ").unwrap();
         assert_eq!(
