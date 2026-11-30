@@ -20,7 +20,7 @@
 use std::collections::BTreeSet;
 
 use crate::directives::{
-    DirectiveKind, DirectiveRevEntry, DirectiveStatus, DirectiveView, current_entries,
+    DirectiveExpiry, DirectiveKind, DirectiveRevEntry, DirectiveStatus, DirectiveView, current_entries,
     in_project_set, text_hash,
 };
 
@@ -167,6 +167,11 @@ fn entry_line(view: &DirectiveView) -> String {
 fn retired_at(view: &DirectiveView) -> i64 {
     match &view.status {
         DirectiveStatus::Superseded { at, .. } => *at,
+        // A time expiry writes nothing, so its own time is when it retired.
+        DirectiveStatus::Expired { .. } => match &view.expires_when {
+            Some(DirectiveExpiry::At { at }) => (*at).max(view.updated_at),
+            _ => view.updated_at,
+        },
         _ => view.updated_at,
     }
 }

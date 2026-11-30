@@ -12,7 +12,7 @@ use crate::DocHost;
 
 fn proposes_directive(part: &MessagePart) -> bool {
     match part {
-        MessagePart::Tool { call: ToolCall::Mcp { tool, .. }, .. } => tool == "directive_propose",
+        MessagePart::Tool { call: ToolCall::Mcp { tool, .. }, .. } => tool.ends_with("directive_propose"),
         MessagePart::Tool { call: ToolCall::Unknown { name, .. }, .. } => name.ends_with("directive_propose"),
         _ => false,
     }

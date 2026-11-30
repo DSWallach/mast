@@ -35,7 +35,7 @@ pub const DIRECTIVE_MARKERS: [&str; 9] = [
 /// One system message per completed turn at most: the marker nudge (§5.1).
 pub fn marker_nudge_text() -> String {
     format!(
-        "{} directive check]\nDavid may have stated a directive. Propose it with `directive_propose` and cite his message, or reply \"none\".",
+        "{}, not from the user: directive check]\nDavid may have stated a directive. Propose it with `directive_propose` and cite his message, or reply \"none\".",
         mast_proto::SYSTEM_MESSAGE_PREFIX,
     )
 }
@@ -134,6 +134,69 @@ pub fn record_generation(
     Ok(reply.directive_set_revision_id)
 }
 
+/// Raise one `fyi` notice on the project's item (a Needs You item) saying the
+/// directive list is larger than a hand-off shows in full. One per project:
+/// the dedupe key repeats it silently, and a repeat with other counts is
+/// ignored rather than failing the hand-off.
+pub fn raise_directive_notice(
+    workspace: &WorkspaceHost,
+    project_item_id: &str,
+    detail: &str,
+) -> Result<(), WorkOutlineError> {
+    use mast_proto::work_outline_user_actions::{
+        CreateUserActionRequestParams, UserActionKind, UserActionOriginKind, UserActionPriority,
+        UserActionRequestOrigin,
+    };
+    let dedupe_key = format!("directives-overflow:{project_item_id}");
+    let mutation = WorkOutlineMutation::CreateUserActionRequest(CreateUserActionRequestParams {
+        options: Vec::new(),
+        links: Vec::new(),
+        facts: Vec::new(),
+        kind: Some(UserActionKind::Notice),
+        priority: Some(UserActionPriority::Fyi),
+        work_item_id: project_item_id.to_owned(),
+        origin: UserActionRequestOrigin {
+            kind: UserActionOriginKind::System,
+            chat_id: String::new(),
+            message_id: None,
+            tool_call_id: None,
+        },
+        text: "The directive list is too long to show in full. Consolidate it.".to_owned(),
+        info: Some(detail.to_owned()),
+        dedupe_key: Some(dedupe_key.clone()),
+        operation_id: mast_proto::derive_id(&dedupe_key, "directive-overflow-notice"),
+    });
+    match workspace.work_outline_mutate(&mutation, &system_actor(workspace.device_id()), &[]) {
+        Ok(_) => Ok(()),
+        Err(error) if error.code == WorkOutlineErrorCode::OperationConflict => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Raise the overflow notice for the project of `scope_item_id` when its
+/// current block leaves something out. Best effort.
+pub fn note_overflow(workspace: &WorkspaceHost, space_id: &str, scope_item_id: &str, now_ms: i64) {
+    let views = workspace.directive_views(space_id, now_ms);
+    let (_, project) = workspace.item_ancestry(space_id, scope_item_id);
+    let Some(project) = project else { return };
+    let Some(block) = render_directive_block(&views, Some(&project), &BlockOptions::default()) else { return };
+    if block.overflow.any() {
+        overflow_notice(workspace, &project, &block.overflow);
+    }
+}
+
+fn overflow_notice(workspace: &WorkspaceHost, project: &str, overflow: &BlockOverflow) {
+    let detail = format!(
+        "A hand-off or a live update shows at most 40 entries and 6,000 characters. {} preferences were collapsed into a count, {} proposals were not shown{}. Retire or merge directives so the whole list fits.",
+        overflow.preferences_collapsed,
+        overflow.proposed_hidden,
+        if overflow.rules_over_budget { ", and the rules and decisions alone pass the limits" } else { "" },
+    );
+    if let Err(error) = raise_directive_notice(workspace, project, &detail) {
+        tracing::warn!(project, message = %error.message, "directive overflow notice not raised");
+    }
+}
+
 /// The header above a block in a prompt. It says when the list was taken, so
 /// a later update message or instructions block, which are newer, win.
 fn header(revision_id: Option<&str>) -> String {
@@ -188,6 +251,11 @@ pub fn handoff_directives(
         "Mast: the directive list is larger than a hand-off shows in full. Call `directive_list` before acting on a rule, decision or preference that is not above.".to_owned()
     });
     let status_replacement = replacement_line(&views, project);
+    if let Some(project) = project
+        && (block.overflow.any() || over_limit)
+    {
+        overflow_notice(workspace, project, &block.overflow);
+    }
     let mut text = format!("{}\n{}", header(revision_id.as_deref()), block.text);
     if let Some(notice) = &notice {
         text.push_str(notice);
@@ -278,9 +346,17 @@ pub fn substitute_status_sections(status: &str, replacement: &str) -> String {
 /// for; the caller derives the message id from it, so a repeat is a no-op.
 pub fn directive_update_message(block_text: &str, key: &str) -> String {
     format!(
-        "{} directive update {}]\nThe directive list changed. This list replaces every earlier list and any rule, decision or preference it contradicts:\n{block_text}",
+        "{}, not from the user: directive update {}]\nThe directive list changed. This list replaces every earlier list and any rule, decision or preference it contradicts:\n{block_text}",
         mast_proto::SYSTEM_MESSAGE_PREFIX,
         &key[..key.len().min(12)],
+    )
+}
+
+/// The update message for a chat whose directive set became empty.
+pub fn directive_cleared_message() -> String {
+    format!(
+        "{}, not from the user: directive update]\nThe directive list is now empty. Every earlier directive list you were given is retired; follow your instructions and David's latest messages.",
+        mast_proto::SYSTEM_MESSAGE_PREFIX,
     )
 }
 

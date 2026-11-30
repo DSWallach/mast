@@ -147,6 +147,23 @@ pub(crate) fn chat_instruction_context(
 /// upgrade hint), or `None` when its device row advertises
 /// `work-outline-instruction-envelope-v1` and the per-harness token for the
 /// Chat's harness. Apply is disabled while this is `Some`.
+/// Whether the device hosting `chat_id` reads envelope version 2, so an Apply
+/// keeps the chat's directive block instead of dropping it.
+fn chat_host_reads_directives(state: &AppState, chat_id: &str) -> bool {
+    let device_id = state
+        .chats
+        .iter()
+        .find(|chat| chat.id == chat_id)
+        .map(|chat| chat.device_id.as_str())
+        .unwrap_or_default();
+    state.is_local_device(device_id)
+        || state
+            .devices
+            .iter()
+            .find(|device| device.id == device_id)
+            .is_some_and(|device| device.supports(mast_proto::capabilities::DIRECTIVE_LEDGER_V1))
+}
+
 pub(crate) fn instruction_host_blocker(state: &AppState, chat_id: &str) -> Option<String> {
     use crate::state::InstructionHostSupport;
     let support = state.chat_host_instruction_support(chat_id);
@@ -738,9 +755,14 @@ impl Shell {
             return;
         }
         let role = snapshot.standing_role_kind_of_chat(chat_id, &item_id);
+        let directives = chat_host_reads_directives(self.state.read(cx), chat_id);
+        let entry = self
+            .instruction_apply
+            .entry(chat_id.to_owned())
+            .or_default();
         let revision_op = entry
             .revision_op
-            .id_for(&format!("{item_id}\n{effective}\n{role:?}"));
+            .id_for(&format!("{item_id}\n{effective}\n{role:?}\n{directives}"));
         entry.in_flight = true;
         entry.error = None;
         entry.done = None;
@@ -753,7 +775,7 @@ impl Shell {
                 operation_id: revision_op,
                 role,
                 base_revision_id: None,
-                directives: false,
+                directives,
             });
         cx.notify();
         let chat_id = chat_id.to_owned();

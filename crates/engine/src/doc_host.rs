@@ -6883,14 +6883,17 @@ impl DocHost {
         };
         let key = to_delivery_key.clone().unwrap_or_default();
         let harness = self.harness_for(chat_id);
+        // Tell David when the list is too long to show in full.
+        if let Some(space) = workspace.chat(chat_id)?.and_then(|chat| chat.space_id) {
+            crate::directives::render::note_overflow(workspace, &space, &work_item_id, now_ms());
+        }
         let delivery = directive_delivery(
             self.host_reads_directive_envelope(chat_id),
+            harness,
             mast_harness::declared_replace_strategy(harness),
         );
         if delivery == DirectiveDelivery::Message {
-            if to_delivery_key.is_some() {
-                self.queue_directive_update_message(chat_id, &work_item_id, &key)?;
-            }
+            self.queue_directive_update_message(chat_id, &work_item_id, &key)?;
             return Ok(None);
         }
         self.preflight_instruction_host(chat_id, harness)?;
@@ -6900,7 +6903,12 @@ impl DocHost {
             chat_id: None,
             message_id: None,
         };
-        let revision_op = derive_id(&format!("directive refresh {chat_id} {key}"), roles::REVISION);
+        // The revision's inputs include its base and role, so the operation id
+        // does too: a refresh built on another base is a new revision.
+        let revision_op = derive_id(
+            &format!("directive refresh {chat_id} {base_revision_id} {role:?} {key}"),
+            roles::REVISION,
+        );
         let apply_op = derive_id(&format!("directive refresh apply {chat_id} {key} {message_id}"), roles::APPLICATION);
         let revision_id = workspace
             .work_outline_mutate(
@@ -6936,24 +6944,37 @@ impl DocHost {
     }
 
     /// Queue the "directive update" system message for a chat that cannot take
-    /// the new revision in place. Once per chat and delivery key.
+    /// the new revision in place. Once per chat and delivery key: a process
+    /// remembers what it queued, and after a restart one durable check of the
+    /// chat's queue, commands and transcript answers once. An empty set sends
+    /// a message saying so, so the chat does not keep a stale list.
     fn queue_directive_update_message(
         &self,
         chat_id: &str,
         work_item_id: &str,
         key: &str,
     ) -> Result<(), EngineError> {
+        use std::collections::HashSet;
+        use std::sync::{Mutex, OnceLock};
+        static QUEUED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
         let Some(workspace) = self.workspace() else { return Ok(()) };
+        let key = if key.is_empty() { "empty" } else { key };
         let id = crate::directives::render::directive_update_message_id(chat_id, key);
+        let queued = QUEUED.get_or_init(Default::default);
+        if lock(queued).contains(&id) {
+            return Ok(());
+        }
         if self.message_id_seen(chat_id, &id)? {
+            lock(queued).insert(id);
             return Ok(());
         }
         let Some(space) = workspace.chat(chat_id)?.and_then(|chat| chat.space_id) else { return Ok(()) };
-        let Some(block) = crate::directives::render::current_block_text(workspace, &space, work_item_id, now_ms()) else {
-            return Ok(());
+        let text = match crate::directives::render::current_block_text(workspace, &space, work_item_id, now_ms()) {
+            Some(block) => crate::directives::render::directive_update_message(&block, key),
+            None => crate::directives::render::directive_cleared_message(),
         };
-        let text = crate::directives::render::directive_update_message(&block, key);
         self.queue_message_core(chat_id, &text, Vec::new(), true, false, Some(id.as_str()), false)?;
+        lock(queued).insert(id);
         Ok(())
     }
 
@@ -7022,7 +7043,8 @@ impl DocHost {
                         // No selection stays empty: the project's newer text
                         // is unapplied drift, not part of this upgrade.
                         base_revision_id: Some(base_revision_id.unwrap_or_default()),
-                        directives: false,
+                        // Keeps the directive block the chat already has.
+                        directives: self.host_reads_directive_envelope(chat_id),
                     }),
                     &actor,
                     &[],
@@ -8731,11 +8753,15 @@ enum DirectiveDelivery {
 
 fn directive_delivery(
     host_reads_directive_envelope: bool,
+    harness: HarnessId,
     strategy: Option<mast_harness::InstructionReplaceStrategy>,
 ) -> DirectiveDelivery {
-    if host_reads_directive_envelope
-        && strategy != Some(mast_harness::InstructionReplaceStrategy::FreshSession)
-    {
+    // Only a harness that declares in-place replacement takes a revision. A
+    // harness that compacts or starts fresh, or declares nothing, gets the
+    // message; the mock stands in for the in-place harness in tests.
+    let in_place = strategy == Some(mast_harness::InstructionReplaceStrategy::RespawnResume)
+        || harness == HarnessId::Mock;
+    if host_reads_directive_envelope && in_place {
         DirectiveDelivery::InPlace
     } else {
         DirectiveDelivery::Message
@@ -8745,17 +8771,22 @@ fn directive_delivery(
 #[cfg(test)]
 mod directive_delivery_tests {
     use super::*;
-    use mast_harness::InstructionReplaceStrategy::{FreshSession, RespawnResume};
+    use mast_harness::InstructionReplaceStrategy::{CompactSwap, FreshSession, RespawnResume};
 
     #[test]
-    fn only_a_host_that_reads_version_2_and_a_replaceable_harness_get_a_revision() {
-        assert_eq!(directive_delivery(true, Some(RespawnResume)), DirectiveDelivery::InPlace);
-        // A harness with no declared strategy (the mock) replaces in place.
-        assert_eq!(directive_delivery(true, None), DirectiveDelivery::InPlace);
-        // Codex and Cursor never take a forced context reset for a directive.
-        assert_eq!(directive_delivery(true, Some(FreshSession)), DirectiveDelivery::Message);
+    fn only_a_host_that_reads_version_2_and_an_in_place_harness_get_a_revision() {
+        let claude = HarnessId::ClaudeCode;
+        assert_eq!(directive_delivery(true, claude, Some(RespawnResume)), DirectiveDelivery::InPlace);
+        // The mock stands in for an in-place harness.
+        assert_eq!(directive_delivery(true, HarnessId::Mock, None), DirectiveDelivery::InPlace);
+        // Codex and Cursor never take a forced context reset for a directive,
+        // and a compacting harness would summarize the conversation.
+        assert_eq!(directive_delivery(true, HarnessId::Codex, Some(FreshSession)), DirectiveDelivery::Message);
+        assert_eq!(directive_delivery(true, claude, Some(CompactSwap)), DirectiveDelivery::Message);
+        // A harness that declares nothing has no instruction delivery to refresh.
+        assert_eq!(directive_delivery(true, HarnessId::Pi, None), DirectiveDelivery::Message);
         // An old-host peer stays on version 1 and gets the text.
-        assert_eq!(directive_delivery(false, Some(RespawnResume)), DirectiveDelivery::Message);
-        assert_eq!(directive_delivery(false, Some(FreshSession)), DirectiveDelivery::Message);
+        assert_eq!(directive_delivery(false, claude, Some(RespawnResume)), DirectiveDelivery::Message);
+        assert_eq!(directive_delivery(false, HarnessId::Codex, Some(FreshSession)), DirectiveDelivery::Message);
     }
 }
