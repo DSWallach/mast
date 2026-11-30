@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use mast_engine::build_jobs::{BuildJobs, BuildJobsConfig, HostProfile, NewJob};
-use mast_engine::{EngineCore, EngineProfile, HarnessRegistry};
+use mast_engine::{EngineCore, EngineProfile, HarnessRegistry, InstanceLock};
+use mast_engine::driver_hooks::DriverRuntime;
 use mast_proto::{
     ArtifactRegisterParams, ChatConfig, HarnessId, SandboxLevel, ScheduledChat, ScheduledTaskDraft,
     ScheduledTasksRequest, SidebarPinChange, SidebarSectionChange, TaskSchedule,
@@ -203,21 +204,50 @@ pub fn attach_build_queue(
 }
 
 pub fn open_core(data: &Path) -> Result<EngineCore, String> {
+    validate_core_path(data)?;
+    let lock = InstanceLock::acquire(data).map_err(|error| error.to_string())?;
+    open_locked_core(data, lock)
+}
+
+fn validate_core_path(data: &Path) -> Result<(), String> {
     crate::preflight()?;
     let scratch = ScratchDirectories::from_env().map_err(|e| e.to_string())?;
     let canonical = data.canonicalize().map_err(|e| e.to_string())?;
     if canonical == scratch.root() || !canonical.starts_with(scratch.root()) {
         return Err("driver engine data must be inside the sandbox scratch root".into());
     }
+    Ok(())
+}
+
+fn open_locked_core(data: &Path, lock: InstanceLock) -> Result<EngineCore, String> {
     crate::fake_usage::install(data).map_err(|e| e.to_string())?;
     let profile = EngineProfile::local(data).map_err(|e| e.to_string())?;
-    EngineCore::assemble_with_profile(
+    EngineCore::assemble_with_profile_locked(
         profile,
         Arc::new(HarnessRegistry::new()),
         HarnessId::Mock,
         None,
+        lock,
     )
     .map_err(|e| e.to_string())
+}
+
+/// Auxiliary opens in the restart fixture must relinquish their writers and
+/// lock before a template is copied or the next headed owner can start.
+pub(crate) fn with_temporary_core<T>(
+    data: &Path,
+    work: impl for<'a> AsyncFnOnce(&'a EngineCore) -> Result<T, String>,
+) -> Result<T, String> {
+    validate_core_path(data)?;
+    let mut executor = DriverRuntime::acquire(data).map_err(|error| error.to_string())?;
+    let lock = executor.engine_lock();
+    let core = executor.block_on(async { open_locked_core(data, lock) })?;
+    let result = executor.block_on(work(&core));
+    executor.drain(&core);
+    executor.quiesce_store(&core);
+    let value = result?;
+    executor.persist(&core).map_err(|error| error.to_string())?;
+    Ok(value)
 }
 
 async fn outline(client: &mast_rpc::RpcClient, params: Value) -> Result<Value, String> {
@@ -228,12 +258,12 @@ async fn outline(client: &mast_rpc::RpcClient, params: Value) -> Result<Value, S
 }
 
 /// Create spaces, chats, transcripts and the outline in the engine store under
-/// `scratch.data()`. Returns after the store is flushed and the engine shut down.
-pub async fn materialize_engine(
+/// `scratch.data()`. The caller owns the engine and the final flush.
+pub(crate) async fn materialize_engine(
     scratch: &ScratchDirectories,
     world: &SmallWorld,
+    core: &EngineCore,
 ) -> Result<(), String> {
-    let core = open_core(scratch.data())?;
     for (index, space) in world.spaces.iter().enumerate() {
         let mut repo = scratch.repositories().join(&space.repository);
         if world.shape.is_some() {
@@ -394,9 +424,7 @@ pub async fn materialize_engine(
                 .map_err(|e| e.to_string())?;
         }
     }
-    materialize_feature_data(scratch, world, &core, &client).await?;
-    core.shutdown().await;
-    Ok(())
+    materialize_feature_data(scratch, world, core, &client).await
 }
 
 async fn materialize_feature_data(
@@ -481,6 +509,17 @@ async fn materialize_feature_data(
 
 /// Build the whole world: repos first (chats point at worktrees), then stores.
 pub async fn materialize(scratch: &ScratchDirectories, world: &SmallWorld) -> Result<(), String> {
+    prepare_world(scratch, world)?;
+    let core = open_core(scratch.data())?;
+    let result = materialize_engine(scratch, world, &core).await;
+    core.shutdown().await;
+    result
+}
+
+pub(crate) fn prepare_world(
+    scratch: &ScratchDirectories,
+    world: &SmallWorld,
+) -> Result<(), String> {
     materialize_repos(scratch, world).map_err(|e| e.to_string())?;
     if let Some(shape) = &world.shape {
         std::fs::write(
@@ -489,7 +528,7 @@ pub async fn materialize(scratch: &ScratchDirectories, world: &SmallWorld) -> Re
         )
         .map_err(|e| e.to_string())?;
     }
-    materialize_engine(scratch, world).await
+    Ok(())
 }
 
 fn relative(root: &Path, path: &str) -> String {

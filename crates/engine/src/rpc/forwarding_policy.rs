@@ -40,6 +40,13 @@ pub(super) fn forwardable(method: &str) -> bool {
             | methods::SET_QUOTA_SETTINGS
             | methods::GET_QUOTA_HEADROOM
             | methods::GET_LIVING_DOCS
+            // The ledger is replicated; forwarding only picks the answering device.
+            | methods::PROPOSE_DIRECTIVE
+            | methods::REVIEW_DIRECTIVES
+            | methods::LIST_DIRECTIVES
+            | methods::GET_DIRECTIVE_SET
+            | methods::COMPARE_DIRECTIVE_SETS
+            | methods::RECORD_DIRECTIVE_COPY
             | methods::SET_HARNESS_ENABLED
             | methods::LIST_MODELS
             | methods::LIST_COMMANDS

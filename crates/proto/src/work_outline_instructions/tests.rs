@@ -48,6 +48,7 @@ fn item(id: &str, parent: Option<&str>, title: &str, inherit: bool) -> WorkItemV
         external_sync_state: None,
         is_project: false,
         worker_destination_id: None,
+        model_defaults: Default::default(),
         queue_order_key: None,
         queue_prerequisites: Vec::new(),
         queue_completion: Default::default(),
@@ -414,12 +415,66 @@ fn pre_rename_revision_preserves_its_pinned_envelope_bytes() {
     verify_revision_body(&body).unwrap();
     let envelope = InstructionEnvelope::from_revision("pre-rename", &body).unwrap();
     assert_eq!(envelope.revision_hash, GOLDEN_V1_HASH);
-    assert_eq!(envelope_sha256(&envelope.rendered), body.envelope_sha256);
-    assert!(
-        envelope
-            .rendered
-            .ends_with("</zeron_work_outline_instructions>\n")
+    let stored = verified_revision_envelope(&body).unwrap();
+    assert_eq!(envelope_sha256(&stored), body.envelope_sha256);
+    assert!(stored.ends_with("</zeron_work_outline_instructions>\n"));
+    assert_eq!(
+        envelope.rendered,
+        format!("{stored}\n{PRECEDENCE_LADDER_GUIDANCE}")
     );
+}
+
+#[test]
+fn the_ladder_is_host_owned_and_no_synced_field_changes_what_is_delivered() {
+    let fresh = build_revision_body(golden_entries()).unwrap();
+    // The stored digest and hash are what the build before the ladder wrote,
+    // so a host that predates it verifies the synced revision unchanged.
+    assert_eq!(fresh.hash, GOLDEN_V1_HASH);
+    assert_eq!(fresh.envelope_sha256, GOLDEN_V1_ENVELOPE_SHA256);
+    verify_revision_body(&fresh).unwrap();
+    let delivered = InstructionEnvelope::from_revision("r", &fresh).unwrap();
+    let stored = verified_revision_envelope(&fresh).unwrap();
+    assert_eq!(
+        delivered.rendered,
+        format!("{stored}\n{PRECEDENCE_LADDER_GUIDANCE}")
+    );
+    assert!(delivered.rendered.contains("5. History:"));
+
+    // A revision pinned before the ladder: its own bytes re-render exactly,
+    // and the delivered text is those bytes plus the same host block.
+    for (tag, closing) in [
+        (ENVELOPE_TAG, "</mast_work_outline_instructions>\n"),
+        (LEGACY_ENVELOPE_TAG, "</zeron_work_outline_instructions>\n"),
+    ] {
+        let mut pinned = fresh.clone();
+        let bytes = render_v1_envelope(&pinned.entries, &pinned.hash, tag);
+        pinned.envelope_sha256 = envelope_sha256(&bytes);
+        verify_revision_body(&pinned).unwrap();
+        let envelope = InstructionEnvelope::from_revision("pinned", &pinned).unwrap();
+        assert!(bytes.ends_with(closing));
+        assert_eq!(envelope.rendered, format!("{bytes}\n{PRECEDENCE_LADDER_GUIDANCE}"));
+    }
+
+    // Nothing in the synced row selects the rendering. A body that carries an
+    // extra field, whatever its value, delivers the same prompt under the
+    // same pin.
+    let wire = serde_json::to_value(&fresh).unwrap();
+    for flag in [true, false] {
+        let mut with = wire.clone();
+        with["ladder"] = json!(flag);
+        let body: InstructionRevisionBody = serde_json::from_value(with).unwrap();
+        let again = InstructionEnvelope::from_revision("r", &body).unwrap();
+        assert_eq!(again, delivered);
+    }
+    assert!(wire.get("ladder").is_none());
+
+    // A digest that names neither of the revision's renderings is refused.
+    let mut tampered = fresh;
+    tampered.envelope_sha256 = "0".repeat(64);
+    assert!(matches!(
+        InstructionEnvelope::from_revision("r", &tampered),
+        Err(IntegrityError::EnvelopeMismatch { .. })
+    ));
 }
 
 #[test]
@@ -625,7 +680,10 @@ fn envelope_from_revision_verifies_and_pins() {
     let body = build_revision_body(golden_entries()).unwrap();
     let envelope = InstructionEnvelope::from_revision("rev-1", &body).unwrap();
     assert_eq!(envelope.revision_hash, GOLDEN_V1_HASH);
-    assert_eq!(envelope.envelope_sha256, GOLDEN_V1_ENVELOPE_SHA256);
+    // The stored digest names the revision's own bytes; the delivered digest
+    // also covers the host's ladder.
+    assert_eq!(body.envelope_sha256, GOLDEN_V1_ENVELOPE_SHA256);
+    assert_ne!(envelope.envelope_sha256, GOLDEN_V1_ENVELOPE_SHA256);
     assert_eq!(
         envelope_sha256(&envelope.rendered),
         envelope.envelope_sha256

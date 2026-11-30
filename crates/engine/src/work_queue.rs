@@ -741,6 +741,7 @@ impl WorkQueueDispatcher {
             boot_id: self.boot_id.clone(),
             start_path,
             launch: None,
+            reviewer: None,
             state: DispatchState::Claimed,
             updated_at: now_ms(),
         }
@@ -866,6 +867,7 @@ impl WorkQueueDispatcher {
             target_device_id: None,
             account_id: None,
             standing_role: Some(StandingRoleKind::Manager),
+            launch_role: None,
         };
         let result = self.launch.create_chat_for_work_item(&params).await;
         lock(&self.state).launching.remove(&project.id);
@@ -1049,6 +1051,7 @@ mod tests {
             boot_id: boot.into(),
             start_path,
             launch: None,
+            reviewer: None,
             state: DispatchState::Claimed,
             updated_at: 0,
         }

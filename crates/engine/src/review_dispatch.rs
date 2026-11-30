@@ -27,7 +27,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use mast_proto::{
     ChatConfig, CreateChatForWorkItemParams, DispatchKind, DispatchRecord, DispatchState,
-    HarnessId, ReportCompletion, SandboxLevel, WorkItemPrompt,
+    HarnessId, RecordedReviewer, ReportCompletion, SandboxLevel, WorkItemPrompt,
     dispatch_operation_id, resolve_model,
 };
 use serde::{Deserialize, Serialize};
@@ -46,6 +46,32 @@ pub struct ReviewDispatcher {
     store: Option<Arc<RecordFile>>,
     records: Arc<Mutex<BTreeMap<String, DispatchRecord>>>,
     completion_hook: Arc<Mutex<Option<CompletionHook>>>,
+    reviewers: ReviewerSource,
+    /// Review operations whose launch is running now. A report that overlaps
+    /// one leaves its record alone.
+    launching: Arc<Mutex<std::collections::BTreeSet<String>>>,
+}
+
+/// Takes an operation out of [`ReviewDispatcher::launching`] when its launch ends.
+struct Launching {
+    set: Arc<Mutex<std::collections::BTreeSet<String>>>,
+    operation_id: String,
+}
+
+impl Drop for Launching {
+    fn drop(&mut self) {
+        lock(&self.set).remove(&self.operation_id);
+    }
+}
+
+/// Where the signed-in reviewers come from. Without one, the Reviewer default
+/// launches as configured, with no family check.
+#[derive(Clone, Default)]
+enum ReviewerSource {
+    #[default]
+    None,
+    Accounts(AgentAccounts),
+    Fixed(Vec<ReviewerCandidate>),
 }
 
 /// A worker's tested commit, as [`ReviewDispatcher::dispatch`] saw it.
@@ -166,6 +192,54 @@ impl ReviewDispatcher {
             store,
             records: Arc::new(Mutex::new(records)),
             completion_hook: Arc::new(Mutex::new(None)),
+            reviewers: ReviewerSource::None,
+            launching: Arc::new(Mutex::new(Default::default())),
+        }
+    }
+
+    /// Whether a launch of review `operation_id` is running now, for
+    /// deterministic integration tests.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn test_is_launching(&self, operation_id: &str) -> bool {
+        lock(&self.launching).contains(operation_id)
+    }
+
+    /// Check each review's Reviewer default against the implementer's model
+    /// family, using the harnesses signed in on this device.
+    pub fn with_agent_accounts(mut self, accounts: AgentAccounts) -> Self {
+        self.reviewers = ReviewerSource::Accounts(accounts);
+        self
+    }
+
+    /// Like [`Self::with_agent_accounts`], with a fixed list of signed-in
+    /// reviewers.
+    pub fn with_reviewer_candidates(mut self, candidates: Vec<ReviewerCandidate>) -> Self {
+        self.reviewers = ReviewerSource::Fixed(candidates);
+        self
+    }
+
+    /// The reviewer of a review of `worker`'s commit on `item` and its launch
+    /// config: the Reviewer default, or another signed-in family when the
+    /// default shares the implementer's ([`select_reviewer`]). Nothing without a reviewer source, a recorded
+    /// implementer config or a configured Reviewer default: the launch then
+    /// picks as it always did.
+    async fn choose_reviewer(
+        &self,
+        space: &str,
+        item: &str,
+        worker: &mast_proto::Chat,
+    ) -> (Option<RecordedReviewer>, Option<ChatConfig>) {
+        let signed_in = match &self.reviewers {
+            ReviewerSource::None => return (None, None),
+            ReviewerSource::Accounts(accounts) => signed_in_reviewers(accounts).await,
+            ReviewerSource::Fixed(candidates) => candidates.clone(),
+        };
+        let Some(implementer) = worker.config.as_ref() else { return (None, None) };
+        let snapshot = mast_doc::materialize_work_outline(space, &self.workspace.work_outline_inputs(space));
+        match reviewer_config(&snapshot, item, implementer, signed_in) {
+            Some((recorded, config)) => (Some(recorded), Some(config)),
+            None => (None, None),
         }
     }
 
@@ -321,6 +395,10 @@ impl ReviewDispatcher {
         let operation_id = dispatch_operation_id(DispatchKind::Review, &item, &completion.tested_sha);
 
         let blocked = self.blocker(&worker, &manager);
+        let (reviewer, reviewer_launch_config) = match blocked {
+            None => self.choose_reviewer(&space, &item, &worker).await,
+            Some(_) => (None, None),
+        };
         let report = |line, record: DispatchRecord| {
             let event = (record.worker_chat_id == worker_chat_id
                 && !matches!(record.state, DispatchState::Blocked { .. }))
@@ -347,9 +425,12 @@ impl ReviewDispatcher {
                 if record.kind != DispatchKind::Review {
                     return false;
                 }
+                // Any record that holds a launch names its reviewer chat, in
+                // whatever state a later report left it: a reviewer whose
+                // turn was queued before its launch failed is still one.
                 match &record.state {
                     DispatchState::Started { chat_id } => chat_id == worker_chat_id,
-                    DispatchState::Claimed if record.launch.is_some() => {
+                    _ if record.launch.is_some() => {
                         mast_proto::work_outline::derive_id(
                             &record.operation_id,
                             mast_proto::work_outline::roles::CHAT,
@@ -359,6 +440,18 @@ impl ReviewDispatcher {
                 }
             }) {
                 return Ok(None);
+            }
+            // A launch of this operation is running: it owns the record until
+            // it ends, so an overlapping report writes nothing.
+            if lock(&self.launching).contains(&operation_id) {
+                return Ok(Some((
+                    format!(
+                        "Review dispatch already starting: reviewer chat {} on commit {} (operation {operation_id}).",
+                        mast_proto::work_outline::derive_id(&operation_id, mast_proto::work_outline::roles::CHAT),
+                        completion.tested_sha,
+                    ),
+                    None,
+                )));
             }
             let replay = match records.get(&operation_id) {
                 Some(record) if matches!(record.state, DispatchState::Started { .. }) => {
@@ -379,16 +472,63 @@ impl ReviewDispatcher {
                     }
                     Some((record.launch.clone(), record.clone()))
                 }
+                // The launch claimed its inputs but made no chat yet: only the
+                // exact same inputs may finish it, so replay them as recorded.
+                // A blocker that appeared since is recorded, launch and
+                // reviewer kept, so the retry after it lifts replays them.
+                Some(record) if record.launch.is_some() && self.launch.operation_claimed(&operation_id) => {
+                    let record = record.clone();
+                    let block = blocked.clone().or_else(|| {
+                        (record.manager_chat_id != manager).then(|| {
+                            ("The Manager changed since this review was dispatched.".to_owned(), "user".to_owned())
+                        })
+                    });
+                    if let Some((reason, owner)) = block {
+                        let mut held = record.clone();
+                        held.state = DispatchState::Blocked { reason, owner };
+                        held.updated_at = now_ms();
+                        let previous = records.insert(operation_id.clone(), held.clone());
+                        if let Err(error) = self.save(&records) {
+                            if let Some(previous) = previous {
+                                records.insert(operation_id.clone(), previous);
+                            }
+                            return Err(error);
+                        }
+                        return Ok(Some((blocked_line(&held), None)));
+                    }
+                    // Claimed again before the launch runs, so a reviewer it
+                    // makes is known as one even if the launch then fails.
+                    let mut resumed = record;
+                    if !matches!(resumed.state, DispatchState::Claimed) {
+                        resumed.state = DispatchState::Claimed;
+                        resumed.updated_at = now_ms();
+                        let previous = records.insert(operation_id.clone(), resumed.clone());
+                        if let Err(error) = self.save(&records) {
+                            if let Some(previous) = previous {
+                                records.insert(operation_id.clone(), previous);
+                            }
+                            return Err(error);
+                        }
+                    }
+                    Some((resumed.launch.clone(), resumed))
+                }
                 // Absent, blocked earlier, or claimed with no chat: look at the blockers again.
                 _ => None,
             };
-            match replay {
+            let chosen = match replay {
                 Some(replay) => replay,
                 None => {
-                    let launch = blocked
-                        .is_none()
-                        .then(|| review_launch(&item, &completion, &manager, &operation_id));
                     let earlier = records.get(&operation_id);
+                    // A rebuilt launch keeps the reviewer an earlier attempt
+                    // chose, so its record and its launch inputs never change
+                    // between attempts; only the Manager and blockers are new.
+                    let (reviewer, reviewer_launch_config) = match earlier.and_then(|record| record.launch.as_ref()) {
+                        Some(earlier_launch) => (earlier.and_then(|record| record.reviewer.clone()), earlier_launch.config.clone()),
+                        None => (reviewer.clone(), reviewer_launch_config.clone()),
+                    };
+                    let launch = blocked.is_none().then(|| {
+                        review_launch(&item, &completion, &manager, &operation_id, reviewer_launch_config.clone())
+                    });
                     // Launch blockers can change on a replay. The operation's
                     // implementing chat and evidence still belong to its first report.
                     let record = DispatchRecord {
@@ -409,7 +549,10 @@ impl ReviewDispatcher {
                             || completion.evidence.clone(),
                             |record| record.evidence.clone(),
                         ),
-                        launch: launch.clone(),
+                        // A blocked attempt keeps the launch an earlier one
+                        // chose, so the next attempt runs the same reviewer.
+                        launch: launch.clone().or_else(|| earlier.and_then(|record| record.launch.clone())),
+                        reviewer: reviewer.or_else(|| earlier.and_then(|record| record.reviewer.clone())),
                         state: match blocked {
                             Some((reason, owner)) => DispatchState::Blocked { reason, owner },
                             None => DispatchState::Claimed,
@@ -426,11 +569,16 @@ impl ReviewDispatcher {
                     }
                     (launch, record)
                 }
+            };
+            if chosen.0.is_some() {
+                lock(&self.launching).insert(operation_id.clone());
             }
+            chosen
         };
         let Some(launch) = launch else {
             return Ok(Some((blocked_line(&claimed), None)));
         };
+        let _launching = Launching { set: self.launching.clone(), operation_id: operation_id.clone() };
         match self.launch.create_chat_for_work_item(&launch).await {
             Ok(reply) => {
                 let (record, unsaved) =
@@ -493,6 +641,7 @@ impl ReviewDispatcher {
                 manager_chat_id: request.manager_chat_id.clone(),
                 evidence: cut(&request.pr_review_evidence, mast_proto::MAX_DISPATCH_EVIDENCE_BYTES).to_owned(),
                 launch: Some(launch.clone()),
+                reviewer: None,
                 state: DispatchState::Claimed,
                 updated_at: now_ms(),
             };
@@ -665,6 +814,7 @@ fn spec_audit_launch(
         target_device_id: None,
         account_id: None,
         standing_role: None,
+        launch_role: None,
     }
 }
 
@@ -838,6 +988,45 @@ pub fn select_reviewer(
     })
 }
 
+/// The reviewer of a review on `item` of work done with `implementer`: the
+/// configured Reviewer default, swapped by [`select_reviewer`] for a signed-in
+/// reviewer of another family when it shares the implementer's. Returns what
+/// the dispatch records and the launch config of that reviewer, so the review
+/// runs on exactly the recorded harness and model. `None` when no Reviewer
+/// default (or worker Space default) is configured: the launch then picks as
+/// it always did.
+///
+/// The one reviewer-role seam: review dispatch and any later per-chat
+/// reviewer assignment go through it, never a second mechanism.
+pub(crate) fn reviewer_config(
+    snapshot: &mast_proto::work_outline::WorkOutlineSnapshot,
+    item: &str,
+    implementer: &ChatConfig,
+    signed_in: Vec<ReviewerCandidate>,
+) -> Option<(RecordedReviewer, ChatConfig)> {
+    let (harness, model) = crate::model_defaults::reviewer_default(snapshot, item)?;
+    let mut candidates = vec![ReviewerCandidate { harness, model: model.clone() }];
+    candidates.extend(signed_in.into_iter().filter(|c| !(c.harness == harness && c.model == model)));
+    let choice = select_reviewer(implementer.harness, implementer.model.as_deref(), &candidates)?;
+    let substituted = choice.harness != harness || choice.model != model;
+    let config = ChatConfig {
+        harness: choice.harness,
+        model: choice.model.clone().or_else(|| resolve_model(choice.harness, None)),
+        reasoning: None,
+        model_options: Default::default(),
+        sandbox: SandboxLevel::WorkspaceWrite,
+        auto_approve: false,
+        approval_rules: false,
+    };
+    let recorded = RecordedReviewer {
+        harness: choice.harness,
+        model: choice.model,
+        substituted,
+        fallback_reason: choice.fallback_reason,
+    };
+    Some((recorded, config))
+}
+
 /// The reviewers this device is signed in for, most preferred first. Only
 /// harnesses whose local sign-in can be checked are offered.
 pub async fn signed_in_reviewers(accounts: &AgentAccounts) -> Vec<ReviewerCandidate> {
@@ -853,11 +1042,15 @@ pub async fn signed_in_reviewers(accounts: &AgentAccounts) -> Vec<ReviewerCandid
     candidates
 }
 
+/// The launch of a review. `config` is the chosen reviewer's
+/// ([`reviewer_config`]); without one the launch resolves the Reviewer role
+/// default itself.
 fn review_launch(
     item: &str,
     completion: &ReportCompletion,
     manager: &str,
     operation_id: &str,
+    config: Option<ChatConfig>,
 ) -> CreateChatForWorkItemParams {
     let text = format!(
         "Review commit {sha} of work item {item}. A worker tested it and reported this evidence:\n\n\
@@ -873,7 +1066,7 @@ fn review_launch(
     CreateChatForWorkItemParams {
         work_item_id: item.to_owned(),
         initial_prompt: WorkItemPrompt { text, attachments: Vec::new() },
-        config: None,
+        config,
         execution_override: None,
         worktree_choice: None,
         operation_id: operation_id.to_owned(),
@@ -881,6 +1074,7 @@ fn review_launch(
         target_device_id: None,
         account_id: None,
         standing_role: None,
+        launch_role: Some(mast_proto::LaunchRole::Reviewer),
     }
 }
 
@@ -1083,5 +1277,112 @@ mod tests {
         assert!(records.is_empty());
         file.save(&BTreeMap::new()).unwrap();
         assert!(path.exists());
+    }
+
+    fn reviewer_snapshot(reviewer: Option<(&str, &str)>) -> mast_proto::work_outline::WorkOutlineSnapshot {
+        let mut settings = mast_proto::work_outline::WorkOutlineSpaceSettings::default();
+        if let Some((harness, model)) = reviewer {
+            settings.role_model_defaults.set(mast_proto::LaunchRole::Reviewer, mast_proto::RoleModelSetting {
+                model: mast_proto::FieldSetting::Value(mast_proto::StandingRoleModel {
+                    harness: harness.into(),
+                    model: Some(model.into()),
+                }),
+                ..Default::default()
+            });
+        }
+        mast_proto::work_outline::WorkOutlineSnapshot { space_settings: settings, ..Default::default() }
+    }
+
+    fn implementer(harness: HarnessId, model: &str) -> ChatConfig {
+        ChatConfig {
+            harness,
+            model: Some(model.into()),
+            reasoning: None,
+            model_options: Default::default(),
+            sandbox: SandboxLevel::WorkspaceWrite,
+            auto_approve: false,
+            approval_rules: false,
+        }
+    }
+
+    fn codex_signed_in() -> Vec<ReviewerCandidate> {
+        vec![
+            ReviewerCandidate { harness: HarnessId::ClaudeCode, model: Some("claude-opus-5-5".into()) },
+            ReviewerCandidate { harness: HarnessId::Codex, model: Some("gpt-6.2-sol".into()) },
+        ]
+    }
+
+    #[test]
+    fn reviewer_config_swaps_a_same_family_reviewer_default_and_records_why() {
+        let snapshot = reviewer_snapshot(Some(("claude-code", "claude-sonnet-5-5")));
+        let claude_worker = implementer(HarnessId::ClaudeCode, "claude-sonnet-5-5");
+        let (recorded, config) = reviewer_config(&snapshot, "item", &claude_worker, codex_signed_in()).unwrap();
+        assert!(recorded.substituted);
+        assert_eq!((recorded.harness, recorded.model.as_deref()), (HarnessId::Codex, Some("gpt-6.2-sol")));
+        assert_eq!(recorded.fallback_reason, None, "the swap is to another family");
+        assert_eq!((config.harness, config.model.as_deref()), (HarnessId::Codex, Some("gpt-6.2-sol")));
+    }
+
+    #[test]
+    fn reviewer_config_keeps_a_cross_family_default_and_records_a_same_family_fallback() {
+        let snapshot = reviewer_snapshot(Some(("codex", "gpt-6.2-sol")));
+        let claude_worker = implementer(HarnessId::ClaudeCode, "claude-sonnet-5-5");
+        let (recorded, config) = reviewer_config(&snapshot, "item", &claude_worker, codex_signed_in()).unwrap();
+        assert!(!recorded.substituted, "the default already is another family");
+        assert_eq!(
+            (config.harness, config.model.as_deref()),
+            (HarnessId::Codex, Some("gpt-6.2-sol")),
+            "the launch runs on the default it records"
+        );
+
+        let claude_default = reviewer_snapshot(Some(("claude-code", "claude-sonnet-5-5")));
+        let claude_only = vec![ReviewerCandidate { harness: HarnessId::ClaudeCode, model: Some("claude-opus-5-5".into()) }];
+        let (recorded, config) = reviewer_config(&claude_default, "item", &claude_worker, claude_only).unwrap();
+        assert!(!recorded.substituted, "no other family is signed in");
+        assert_eq!(config.harness, HarnessId::ClaudeCode);
+        assert!(recorded.fallback_reason.unwrap().contains("No other model family"));
+    }
+
+    #[test]
+    fn a_codex_reviewer_default_launches_and_records_the_review_on_codex_for_a_claude_implementer() {
+        // Claude-default host, Claude implementer, Reviewer default on Codex.
+        let snapshot = reviewer_snapshot(Some(("codex", "gpt-6.2-sol")));
+        let claude_worker = implementer(HarnessId::ClaudeCode, "claude-sonnet-5-5");
+        let (recorded, config) = reviewer_config(&snapshot, "item", &claude_worker, codex_signed_in()).unwrap();
+        let completion = ReportCompletion { tested_sha: "abcdef1".into(), evidence: "ok".into() };
+        let launch = review_launch("item", &completion, "manager", "op", Some(config));
+        let config = launch.config.as_ref().expect("the review names its reviewer's config");
+        assert_eq!((config.harness, config.model.as_deref()), (HarnessId::Codex, Some("gpt-6.2-sol")));
+        assert_eq!((recorded.harness, recorded.model.as_deref()), (HarnessId::Codex, Some("gpt-6.2-sol")));
+        assert!(!recorded.substituted && recorded.fallback_reason.is_none());
+        assert_eq!(launch.launch_role, Some(mast_proto::LaunchRole::Reviewer));
+        // The launch path keeps that harness on a Claude-default host.
+        let (filled, _) = crate::model_defaults::with_role_defaults(
+            &launch, HarnessId::ClaudeCode, "reviewer", Some(&snapshot), None, false,
+            &|harness| matches!(harness, HarnessId::ClaudeCode | HarnessId::Codex).then(Vec::new),
+        );
+        assert_eq!(filled.config.unwrap().harness, HarnessId::Codex);
+        let unchosen = review_launch("item", &completion, "manager", "op", None);
+        assert!(unchosen.config.is_none(), "no reviewer config, no change to the launch");
+    }
+
+    #[test]
+    fn reviewer_config_is_none_with_no_reviewer_default_configured() {
+        let claude_worker = implementer(HarnessId::ClaudeCode, "claude-sonnet-5-5");
+        assert!(reviewer_config(&reviewer_snapshot(None), "item", &claude_worker, codex_signed_in()).is_none());
+    }
+
+    #[test]
+    fn a_recorded_reviewer_round_trips_and_an_older_record_reads_without_one() {
+        let recorded = RecordedReviewer {
+            harness: HarnessId::Codex,
+            model: Some("gpt-6.2-sol".into()),
+            substituted: true,
+            fallback_reason: None,
+        };
+        let wire = serde_json::to_value(&recorded).unwrap();
+        assert_eq!(wire["substituted"], true);
+        assert!(wire.get("fallbackReason").is_none());
+        assert_eq!(serde_json::from_value::<RecordedReviewer>(wire).unwrap(), recorded);
     }
 }

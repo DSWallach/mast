@@ -205,6 +205,8 @@ pub struct AppState {
     /// Synced user/org sidebar pin state. Local workspaces deliberately ignore
     /// this and continue reading their device-local settings entry.
     pub sidebar_preferences: SidebarPreferencesState,
+    #[cfg(feature = "ui-driver")]
+    pub(crate) sidebar_preferences_observed: bool,
     pub(crate) sidebar_handoffs_revision: u64,
     session_presentation: Option<Vec<Session>>,
     /// The project the new-session canvas mints into. Healed by
@@ -409,6 +411,8 @@ impl AppState {
             chats: Vec::new(),
             sessions: Vec::new(),
             sidebar_preferences: SidebarPreferencesState::default(),
+            #[cfg(feature = "ui-driver")]
+            sidebar_preferences_observed: false,
             sidebar_handoffs_revision: 0,
             session_presentation: None,
             selected_space: None,

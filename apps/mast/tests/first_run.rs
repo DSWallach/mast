@@ -207,3 +207,55 @@ async fn agent_tool_uses_mcp_dispatch_and_engine_idempotency() {
     server.abort();
     core.shutdown().await;
 }
+
+#[test]
+fn stats_json_reads_local_ledger_and_leaves_a_fresh_home_untouched() {
+    use mast_engine::model_fit::{AttemptEnd, ModelFitLedger, RunRecord};
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    let data = root.join("mast");
+    let store = data.join("profiles/local");
+    let stats = || {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_mast"))
+            .args(["stats", "--format", "json"])
+            .current_dir(root)
+            .env_clear()
+            .env("HOME", root)
+            .env("MAST_DATA_DIR", &data)
+            .output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    assert_eq!(stats()["ledger_available"], false);
+    assert!(!data.exists());
+    std::fs::create_dir_all(&store).unwrap();
+    let ledger = ModelFitLedger::open(&store).unwrap();
+    ledger.record_run(&RunRecord {
+        record_id: "run".into(),
+        work_item_id: "item".into(),
+        chat_id: "chat".into(),
+        parent_chat_id: None,
+        at_start: 1,
+        at_end: 2,
+        task_class: mast_proto::TaskClass::default(),
+        harness: "claudeCode".into(),
+        model: Some("claude-sonnet-5-5".into()),
+        version: None,
+        effort: None,
+        tier: None,
+        context_window_tokens: None,
+        peak_context_tokens: None,
+        usage: None,
+        end: AttemptEnd::Reported("abcdef0".into()),
+        canary: false,
+        experiment_pinned: false,
+        link: None,
+    }).unwrap();
+    let report = stats();
+    assert_eq!(report["ledger_available"], true);
+    assert_eq!(report["runs"][0]["tested_sha"], "abcdef0");
+    assert!(report["runs"][0]["build"].as_str().is_some_and(|b| !b.is_empty()));
+    assert!(report["runs"][0]["build_revision"].as_str().is_some_and(|b| !b.is_empty()));
+    assert!(report["runs"][0]["estimated_cost_usd_micros"].is_null());
+    assert!(!data.join("local-profile.json").exists());
+}

@@ -18,6 +18,7 @@ use mast_sync::DocsStore;
 pub mod admin;
 pub mod agent_accounts;
 pub mod agent_tools;
+pub mod analytics;
 pub mod approval_commands;
 pub mod archivable;
 pub mod human_only;
@@ -40,6 +41,7 @@ pub mod chat_workspace_plan;
 pub mod context_slice;
 pub mod context_usage;
 pub mod diff_sync;
+pub mod directives;
 pub mod provenance;
 pub mod diff_targets;
 pub mod doc_host;
@@ -63,6 +65,7 @@ pub mod merge_queue;
 pub mod manager_controls;
 pub mod manager_status;
 pub mod model_fit;
+pub(crate) mod model_defaults;
 mod model_catalogs;
 pub mod orchestrator_wakes;
 mod automatic_manager_handoff;
@@ -469,6 +472,12 @@ impl EngineCore {
             Some(data_dir.join("orchestrator-wakes.json")),
             orchestrator_wakes::system_clock(),
         );
+        let model_fit = model_fit::ModelFitLedger::open(profile.store_root())
+            .inspect_err(|error| tracing::warn!(%error, "model-fit recording unavailable"))
+            .ok();
+        if let Some(ledger) = &model_fit {
+            orchestrator_wakes.set_model_fit(ledger.clone());
+        }
         // Load device-local grants before wiring sessions: wiring starts queue
         // drains, and a recovered Assistant turn must see its designation.
         sessions.agent_tokens().admin().set_store(data_dir.join("admin-grants.json"));
@@ -893,7 +902,8 @@ impl EngineCore {
             workspace.clone(),
             work_item_launch.clone(),
             Some(data_dir.join("review-dispatches.json")),
-        );
+        )
+        .with_agent_accounts(agent_accounts.clone());
         let work_queue_cancel = tokio_util::sync::CancellationToken::new();
         let build_queue = build_jobs::startup::open(data_dir, Arc::new(BuildWake(doc_host.clone())));
         match &build_queue {
@@ -914,6 +924,13 @@ impl EngineCore {
                 .ok(),
             _ => None,
         };
+        if !soak && let (Some(queue), Some(ledger)) = (&merge_queue, model_fit) {
+            if let Err(error) = ledger.observe_merge_queue(
+                queue, workspace.clone(), artifacts.clone(), sessions.token_usage(),
+            ) {
+                tracing::warn!(%error, "model-fit queue capture unavailable");
+            }
+        }
         let peer_outbound_cancel = tokio_util::sync::CancellationToken::new();
         if !soak {
             // Worker reports queued for chats here by devices this one paired with.
@@ -1264,6 +1281,13 @@ impl EngineCore {
     /// kill live PTYs, stamp our workspace `lastSeenAt`, and flush every open doc
     /// snapshot.
     pub async fn shutdown(&self) {
+        self.drain_workers().await;
+        self.workspace.shutdown();
+        // Break the sessions ⇄ doc-host retain cycle after shutdown.
+        self.sessions.clear_doc_host();
+    }
+
+    async fn drain_workers(&self) {
         self.automatic_manager_handoff.cancel();
         self.credit_fallback.cancel();
         let retention=self.token_usage_retention.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
@@ -1329,10 +1353,6 @@ impl EngineCore {
         self.doc_host.shutdown_workers().await;
         self.doc_host.flush_all();
         self.orchestrator_wakes.flush_receipts().await;
-        self.workspace.shutdown();
-        // Break the sessions ⇄ doc-host retain cycle so the replaced graph can
-        // actually be freed once the last handle drops.
-        self.sessions.clear_doc_host();
     }
 }
 
