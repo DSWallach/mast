@@ -453,6 +453,79 @@ async fn copies_beyond_the_limit_read_over_cap_and_are_untouched() {
     assert_eq!(outcomes.len(), total);
     assert_eq!(outcomes.iter().filter(|o| **o == RetirementOutcome::UnsupportedKind).count(), limits::MAX_COPIES_PER_DIRECTIVE);
     assert_eq!(outcomes.iter().filter(|o| **o == RetirementOutcome::OverCap).count(), 2);
+
+    // A reversal clears them all, the over-cap ones included, and then nothing is left to do.
+    rig.reject(&_new);
+    rig.pass();
+    assert_eq!(rig.copies(&old).iter().filter(|c| rig_recorded(c)).count(), 0, "no mark is left");
+    assert_eq!(rig.pass().acted, 0);
+}
+
+/// A copy with a recorded outcome (a restore's tombstone is not one).
+fn rig_recorded(copy: &DirectiveCopy) -> bool {
+    copy.retirement.as_ref().is_some_and(|r| r.outcome != RetirementOutcome::Unknown)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_space_with_a_backlog_cannot_use_up_another_spaces_budget() {
+    let rig = Rig::new();
+    // Space one: three directives of 32 copies whose files are gone (96 stuck copies).
+    let mut olds = Vec::new();
+    for d in 0..3 {
+        let old = rig.propose(&user(), &format!("op-old-{d}"), &format!("Rule number {d} about slots."), &[], None);
+        for n in 0..limits::MAX_COPIES_PER_DIRECTIVE {
+            let locator = rig.memory.join(format!("gone-{d}-{n}.md")).to_string_lossy().into_owned();
+            rig.record_copy(&old, DirectiveCopyKind::ClaudeMemory, &locator, None, &format!("copy-{d}-{n}"));
+        }
+        olds.push(old);
+    }
+    rig.propose(&agent(), "op-new", NEW, &olds.iter().map(String::as_str).collect::<Vec<_>>(), Some(cited()));
+
+    // Space two: one retired rule with one copy.
+    let other = rig._dir.path().join("other-proj");
+    std::fs::create_dir_all(&other).unwrap();
+    rig.host.create_space("sp-2", "dev-a", &other.to_string_lossy(), None, false).unwrap();
+    let in_two = |op: &str, text: &str, supersedes: Vec<String>| {
+        rig.mutate(
+            &user(),
+            WorkOutlineMutation::ProposeDirective(Box::new(ProposeDirectiveParams {
+                space_id: Some("sp-2".into()),
+                scope: DirectiveScope::space_root(),
+                kind: DirectiveKind::Rule,
+                topic: String::new(),
+                text: text.into(),
+                source: None,
+                supersedes,
+                expires_when: None,
+                rationale: None,
+                operation_id: op.into(),
+            })),
+        )
+        .directive_id
+        .unwrap()
+    };
+    let lone_old = in_two("op-two-old", "Use one slot.", vec![]);
+    in_two("op-two-new", "Use six slots.", vec![lone_old.clone()]);
+    rig.mutate(
+        &user(),
+        WorkOutlineMutation::RecordDirectiveCopy(Box::new(RecordDirectiveCopyParams {
+            directive_id: lone_old.clone(),
+            kind: DirectiveCopyKind::ChatPacket,
+            locator: "packet-1".into(),
+            device_id: None,
+            hash: None,
+            operation_id: "copy-two".into(),
+        })),
+    );
+
+    rig.pass();
+    let views = rig.host.directive_views("sp-2", now());
+    let lone = views.iter().find(|v| v.id == lone_old).unwrap();
+    assert_eq!(
+        lone.copies[0].retirement.as_ref().map(|r| r.outcome),
+        Some(RetirementOutcome::UnsupportedKind),
+        "the other Space's copy was handled in the first pass"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

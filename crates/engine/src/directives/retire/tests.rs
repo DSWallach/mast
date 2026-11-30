@@ -63,6 +63,15 @@ fn work_is_needed_only_when_the_recorded_state_differs() {
 }
 
 #[test]
+fn an_over_cap_copy_is_left_alone_while_retired_and_cleared_when_reversed() {
+    let now = target("dir-3", TerminalState::InForce);
+    let mut over = copy(DirectiveCopyKind::ChatPacket, "packet-40");
+    over.retirement = Some(retirement(RetirementOutcome::OverCap, "", TerminalState::Unknown, "op1"));
+    assert!(!needs_work(&over, Some(&now)), "not written again every pass");
+    assert!(needs_work(&over, None), "reversed: the mark goes");
+}
+
+#[test]
 fn a_restore_tombstone_is_not_a_recorded_state() {
     let now = target("dir-3", TerminalState::InForce);
     let mut restored = copy(DirectiveCopyKind::ClaudeMemory, "/x");

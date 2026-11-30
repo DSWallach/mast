@@ -128,9 +128,10 @@ impl Reconciler {
         }
         let start = self.cursor(&space.id) % work.len();
         let mut caches = Caches::default();
+        // Each Space has its own budget: one with a backlog cannot use up another's.
         let mut handled = 0;
         for k in 0..work.len() {
-            if report.acted >= MAX_COPIES_PER_PASS {
+            if handled >= MAX_COPIES_PER_PASS {
                 report.deferred += work.len() - k;
                 break;
             }
@@ -139,7 +140,12 @@ impl Reconciler {
             handled += 1;
             let (view, copy, target) = (&views[v], sorted[v][i], targets[v].as_ref());
             if i >= limits::MAX_COPIES_PER_DIRECTIVE {
-                self.write(copy, RetirementOutcome::OverCap, Some("beyond the copy limit"), None, false, report);
+                if target.is_some() {
+                    self.write(copy, RetirementOutcome::OverCap, Some("beyond the copy limit"), None, false, report);
+                } else {
+                    // Reversed: nothing was ever done to it, so the mark just goes.
+                    self.write(copy, RetirementOutcome::Unknown, None, None, true, report);
+                }
                 continue;
             }
             self.act(space, &mut caches, view, copy, target, now_ms, report);
@@ -485,6 +491,8 @@ pub fn needs_work(copy: &DirectiveCopy, target: Option<&RetireTarget>) -> bool {
         (None, Some(_)) => true,
         (Some(current), Some(target)) => match current.outcome {
             RetirementOutcome::Dismissed => false,
+            // Left alone beyond the limit: there is nothing to look at again.
+            RetirementOutcome::OverCap => false,
             // An owed copy is read every pass: a document may have been
             // updated, and an instruction's proposal may have been reviewed.
             RetirementOutcome::Owed => true,
@@ -659,6 +667,10 @@ pub fn read_artifact_doc(
 ) -> Option<String> {
     let id = doc_id.strip_prefix(living_docs::ARTIFACT_PREFIX)?;
     let view = workspace.artifact(id)?;
+    // Another Space's or device's artifact is never even looked at on disk.
+    if view.space_id != space.id || view.device_id != workspace.device_id() {
+        return None;
+    }
     let stored_len = std::fs::metadata(&view.stored_path).ok().map(|meta| meta.len());
     if !artifact_readable(&view.space_id, &view.device_id, &space.id, workspace.device_id(), stored_len) {
         return None;
