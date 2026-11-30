@@ -747,7 +747,7 @@ mod prompt_tests {
             owed_since_commit: (status == DocDriftStatus::OwedUpdate).then(|| "abc1234567890".into()),
             pending_deltas: deltas
                 .iter()
-                .map(|summary| DocDeltaRef { work_item_id: "w1".into(), summary: (*summary).into() })
+                .map(|summary| DocDeltaRef { work_item_id: "w1".into(), summary: (*summary).into(), ..Default::default() })
                 .collect(),
             ..Default::default()
         }

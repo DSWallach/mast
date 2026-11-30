@@ -68,7 +68,7 @@ pub fn list(
         .filter(|v| matches_status(v, status))
         .filter(|v| params.topic.as_deref().is_none_or(|t| v.topic == t))
         .collect();
-    Ok(ListDirectivesReply { directives })
+    Ok(ListDirectivesReply { directives, ..Default::default() })
 }
 
 /// `getDirectiveSet`: a stored revision by id, or the current entries of

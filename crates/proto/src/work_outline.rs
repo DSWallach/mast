@@ -2471,6 +2471,9 @@ pub enum WorkOutlineMutation {
     RecordDirectiveCopy(Box<crate::directives::RecordDirectiveCopyParams>),
     RecordDirectiveSetRevision(Box<crate::directives::RecordDirectiveSetRevisionParams>),
     ExpireDirective(Box<crate::directives::ExpireDirectiveParams>),
+    // Copy retirement (capability `directive-retire-v1`), boxed for the same reason.
+    RetireDirectiveCopy(Box<crate::directives::RetireDirectiveCopyParams>),
+    DismissDirectiveCopy(Box<crate::directives::DismissDirectiveCopyParams>),
 }
 
 impl WorkOutlineMutation {
@@ -2535,6 +2538,8 @@ impl WorkOutlineMutation {
             Self::RecordDirectiveCopy(p) => &p.operation_id,
             Self::RecordDirectiveSetRevision(p) => &p.operation_id,
             Self::ExpireDirective(p) => &p.operation_id,
+            Self::RetireDirectiveCopy(p) => &p.operation_id,
+            Self::DismissDirectiveCopy(p) => &p.operation_id,
         }
     }
 
@@ -2599,6 +2604,8 @@ impl WorkOutlineMutation {
             Self::RecordDirectiveCopy(_) => "recordDirectiveCopy",
             Self::RecordDirectiveSetRevision(_) => "recordDirectiveSetRevision",
             Self::ExpireDirective(_) => "expireDirective",
+            Self::RetireDirectiveCopy(_) => "retireDirectiveCopy",
+            Self::DismissDirectiveCopy(_) => "dismissDirectiveCopy",
         }
     }
 

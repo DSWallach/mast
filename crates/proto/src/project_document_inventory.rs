@@ -117,6 +117,10 @@ pub enum DocDriftStatus {
 pub struct DocDeltaRef {
     pub work_item_id: String,
     pub summary: String,
+    /// Identity of a delta that must not repeat (`directive:<directive id>`
+    /// for a retired directive's owed edit); empty for a worker note.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub key: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
