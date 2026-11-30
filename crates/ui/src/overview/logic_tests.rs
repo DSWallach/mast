@@ -3422,10 +3422,7 @@ fn instruction_drafts_save_only_on_save_and_ask_before_discarding(cx: &mut gpui:
     // Collapsed until opened.
     assert!(vcx.debug_bounds("work-item-instructions").is_some());
     assert!(vcx.debug_bounds("work-item-instruction-add").is_none());
-    details.update(vcx, |d, cx| {
-        d.instructions_open = true;
-        cx.notify();
-    });
+    details.update(vcx, |d, cx| d.open_instructions(cx));
     draw(vcx);
     assert!(vcx.debug_bounds("work-item-instruction-add").is_some());
 
@@ -3620,10 +3617,7 @@ fn inheritance_toggle_and_association_confirm_only_when_effective_changes(
         reply_ok,
     );
     let details = open_details(&overview, vcx, API_AUTH);
-    details.update(vcx, |d, cx| {
-        d.instructions_open = true;
-        cx.notify();
-    });
+    details.update(vcx, |d, cx| d.open_instructions(cx));
     draw(vcx);
     let toggle = vcx
         .debug_bounds("work-item-inherit-toggle")
@@ -3871,7 +3865,7 @@ fn effective_view_orders_entries_marks_inherited_and_shows_budget(cx: &mut gpui:
     overview.read_with(vcx, |o, cx| {
         let details = o.work_item_details.as_ref().unwrap().read(cx);
         assert_eq!(details.item_id, API);
-        assert!(details.effective_open);
+        assert!(details.section_is_open("effective"));
     });
 }
 
@@ -4139,10 +4133,7 @@ fn execution_section_shows_resolution_reset_and_exceptions(cx: &mut gpui::TestAp
         vcx.debug_bounds("work-item-execution-source").is_none(),
         "collapsed"
     );
-    details.update(vcx, |d, cx| {
-        d.execution_open = true;
-        cx.notify();
-    });
+    details.update(vcx, |d, cx| d.open_execution(cx));
     draw(vcx);
     assert!(vcx.debug_bounds("work-item-execution-source").is_some());
     assert!(vcx.debug_bounds("work-item-execution-repo-0").is_some());
@@ -4154,10 +4145,7 @@ fn execution_section_shows_resolution_reset_and_exceptions(cx: &mut gpui::TestAp
 
     // UI inherits from Launch: no Reset, no exceptions.
     let details = open_details(&overview, vcx, UI);
-    details.update(vcx, |d, cx| {
-        d.execution_open = true;
-        cx.notify();
-    });
+    details.update(vcx, |d, cx| d.open_execution(cx));
     draw(vcx);
     assert!(vcx.debug_bounds("work-item-execution-repo-1").is_some());
     assert!(vcx.debug_bounds("work-item-execution-reset").is_none());
@@ -4390,10 +4378,7 @@ fn execution_validation_shows_remediation_and_distinct_owner_states(cx: &mut gpu
         execution_reply(validate.clone()),
     );
     let details = open_details(&overview, vcx, API);
-    details.update(vcx, |d, cx| {
-        d.execution_open = true;
-        cx.notify();
-    });
+    details.update(vcx, |d, cx| d.open_execution(cx));
     draw(vcx);
     let cases = [
         (
@@ -4600,7 +4585,7 @@ fn start_chat_entry_points_reach_the_shell_and_review_changed_instructions(
             .clone()
             .expect("Effective Instructions opened")
     });
-    assert!(details.read_with(vcx, |d, _| d.effective_open));
+    assert!(details.read_with(vcx, |d, _| d.section_is_open("effective")));
 
     // The details button.
     let button = vcx.debug_bounds("work-item-start-chat").unwrap().center();

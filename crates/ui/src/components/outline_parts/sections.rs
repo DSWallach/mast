@@ -15,11 +15,18 @@ pub enum SummaryTone {
 pub struct SummaryChip {
     pub label: SharedString,
     pub tone: SummaryTone,
+    /// Test selector for the chip, for a caller that needs to find it.
+    pub selector: Option<&'static str>,
 }
 
 impl SummaryChip {
     pub fn new(label: impl Into<SharedString>, tone: SummaryTone) -> Self {
-        Self { label: label.into(), tone }
+        Self { label: label.into(), tone, selector: None }
+    }
+
+    pub fn with_selector(mut self, selector: &'static str) -> Self {
+        self.selector = Some(selector);
+        self
     }
 
     pub fn neutral(label: impl Into<SharedString>) -> Self {
@@ -38,7 +45,9 @@ fn summary_chip(chip: &SummaryChip, theme: &Theme) -> Div {
         SummaryTone::Success => (theme.success, theme.success.opacity(0.5)),
         SummaryTone::Warning => (theme.warning, theme.warning.opacity(0.5)),
     };
+    let selector = chip.selector;
     div()
+        .when_some(selector, |el, selector| el.debug_selector(move || selector.to_owned()))
         .flex_none()
         .px(px(6.0))
         .py(px(1.0))

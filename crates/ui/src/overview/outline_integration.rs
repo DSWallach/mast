@@ -681,6 +681,13 @@ impl Overview {
         });
         self.outline
             .update(cx, |outline, cx| outline.select(&key, cx));
+        if self.pending_effective.is_some() || self.pending_proposals.is_some() {
+            // A section opens under the page's kind, which needs the snapshot.
+            let space_id = details.read(cx).space_id.clone();
+            let snapshot = self.outline_snapshot(&space_id, cx);
+            let chats = self.outline_chats.clone();
+            details.update(cx, |details, _| details.set_data(snapshot, chats));
+        }
         if let Some((space, item)) = self.pending_effective.take() {
             details.update(cx, |details, cx| {
                 if details.space_id == space && details.item_id == item {

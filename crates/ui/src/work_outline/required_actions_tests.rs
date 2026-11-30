@@ -448,7 +448,7 @@ fn needs_you_shows_pending_instruction_proposals_and_opens_review(cx: &mut gpui:
             d.item_id,
             crate::work_outline::details_panel::SPACE_ROOT_ITEM_ID
         );
-        assert!(d.proposals_open);
+        assert!(d.section_is_open("proposals"));
     });
     assert!(row_bounds(vcx, format!("work-item-proposal-{}", m4::P_ROOT)).is_some());
 
@@ -460,7 +460,7 @@ fn needs_you_shows_pending_instruction_proposals_and_opens_review(cx: &mut gpui:
     let details = overview.read_with(vcx, |o, _| o.work_item_details.clone().unwrap());
     details.read_with(vcx, |d, _| {
         assert_eq!(d.item_id, UI);
-        assert!(d.proposals_open);
+        assert!(d.section_is_open("proposals"));
     });
     assert!(row_bounds(vcx, format!("work-item-proposal-{}", m4::P_UI)).is_some());
 
@@ -595,7 +595,7 @@ fn needs_you_routes_template_and_missing_instruction_proposals(cx: &mut gpui::Te
         let details = overview.read_with(vcx, |o, _| o.work_item_details.clone().unwrap());
         details.read_with(vcx, |d, _| {
             assert_eq!(d.item_id, expected_item);
-            assert!(d.proposals_open);
+            assert!(d.section_is_open("proposals"));
         });
     }
 }
@@ -644,7 +644,7 @@ fn proposals_approve_with_edits_and_drift_confirmation(cx: &mut gpui::TestAppCon
     let details = overview.read_with(vcx, |o, _| o.work_item_details.clone().unwrap());
     details.read_with(vcx, |d, _| {
         assert_eq!(d.item_id, UI);
-        assert!(d.proposals_open);
+        assert!(d.section_is_open("proposals"));
     });
     assert!(row_bounds(vcx, format!("work-item-proposal-{}", m4::P_UI)).is_some());
 
@@ -1218,13 +1218,13 @@ fn space_proposal_chip_opens_container_proposals(cx: &mut gpui::TestAppContext) 
     let (overview, _, vcx) = m4_overview(cx, dir.path(), snapshot, proposal_reply);
     click(vcx, format!("outline-proposals-{}", row_key::space("s1")));
     let details = overview.read_with(vcx, |o, _| o.work_item_details.clone().unwrap());
-    details.read_with(vcx, |d, _| assert!(d.proposals_open));
+    details.read_with(vcx, |d, _| assert!(d.section_is_open("proposals")));
     assert!(row_bounds(vcx, "work-item-proposal-space-template".into()).is_some());
     click(vcx, "template-proposal-container-space-template".into());
     let details = overview.read_with(vcx, |o, _| o.work_item_details.clone().unwrap());
     details.read_with(vcx, |d, _| {
         assert_eq!(d.item_id, LAUNCH);
-        assert!(d.proposals_open);
+        assert!(d.section_is_open("proposals"));
     });
     assert!(row_bounds(vcx, "work-item-proposal-space-template".into()).is_some());
 }

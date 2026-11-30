@@ -524,14 +524,12 @@ impl Shell {
             }
             MenuAction::SpaceInstructions => {
                 self.with_menu_details(target, window, cx, |details, _, cx| {
-                    details.instructions_open = true;
-                    cx.notify();
+                    details.open_instructions(cx);
                 })
             }
             MenuAction::ExecutionSetup => {
                 self.with_menu_details(target, window, cx, |details, _, cx| {
-                    details.execution_open = true;
-                    cx.notify();
+                    details.open_execution(cx);
                 })
             }
             MenuAction::RemoveFromWorkItem(chat_id) => {

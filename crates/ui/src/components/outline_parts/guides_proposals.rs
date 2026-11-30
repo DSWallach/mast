@@ -321,14 +321,13 @@ pub fn outline_section_message(text: String, color: gpui::Hsla, theme: &Theme) -
         .child(crate::markdown::render::plain_text(text, theme))
 }
 
-/// Blueprint list section.
+/// Blueprint list section body; the section header carries the title.
 pub fn outline_blueprints_section(theme: &Theme) -> Div {
     div()
         .debug_selector(|| "space-templates".into())
         .flex()
         .flex_col()
         .gap(px(4.0 * super::layout_spacing(theme)))
-        .child(outline_list_heading("Blueprints".into(), theme))
 }
 
 /// Explanation in a blueprint section.

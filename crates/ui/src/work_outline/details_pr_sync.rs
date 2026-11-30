@@ -105,6 +105,20 @@ impl WorkItemDetails {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let summary = vec![crate::components::SummaryChip::neutral(
+            if snapshot.pr_review_sync_destination().is_some() { "syncing" } else { "off" },
+        )];
+        self.section("pr-sync", "Pull request sync", summary, false, theme, cx, |this, cx| {
+            this.space_pr_sync_body(snapshot, theme, cx)
+        })
+    }
+
+    fn space_pr_sync_body(
+        &mut self,
+        snapshot: &WorkOutlineSnapshot,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let destination = snapshot
             .pr_review_sync_destination()
             .map(|id| (id.to_string(), snapshot.item(id).cloned()));
@@ -122,7 +136,6 @@ impl WorkItemDetails {
         let picker_open = self.pr_sync.picker_open;
         let busy = self.pr_sync.setting;
         let mut section = crate::components::outline_section("space-pr-sync", theme)
-            .child(crate::components::outline_list_heading("PR review sync".into(), theme))
             .child(
                 crate::components::outline_detail_row(theme)
                     .child(

@@ -162,134 +162,137 @@ impl WorkItemDetails {
         cx.notify();
     }
 
-    pub(super) fn render_manager_section(&self, snapshot: &WorkOutlineSnapshot, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let view = manager_view(snapshot, &self.item_id, &self.chats);
-        let line = |id: &'static str, text: String| {
-            crate::components::outline_execution_line(text, 11.0, theme.text, theme).debug_selector(move || id.into())
-        };
-        let faint = |id: &'static str, text: String| {
-            crate::components::outline_execution_line(text, 11.0, theme.text_faint, theme).debug_selector(move || id.into())
-        };
-        let mut section = crate::components::outline_section("project-manager", theme)
-            .child(crate::components::outline_detail_heading("Manager", theme));
-        let holder_text = match (&view.holder, &view.holder_title) {
-            (None, _) => "No Manager yet".to_owned(),
-            (Some(_), Some(title)) => format!("{title} \u{2014} {}", view.state),
-            (Some(_), None) => format!("Manager chat \u{2014} {}", view.state),
-        };
-        section = section.child(line("project-manager-holder", holder_text));
-        if let Some(holder) = view.holder.clone() {
-            let open = holder.clone();
-            section = section.child(
-                crate::components::outline_detail_row(theme).child(
-                    crate::work_outline::hints::details_button("project-manager-open", "Open Manager chat", theme)
-                        .debug_selector(|| "project-manager-open".into())
-                        .on_click(cx.listener(move |_, _, _, cx| cx.emit(DetailsEvent::OpenChat(open.clone())))),
-                ),
-            );
+    pub(super) fn render_manager_section(&mut self, snapshot: &WorkOutlineSnapshot, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.item().is_some_and(|item| item.is_project) {
+            return None;
         }
-        section = section
-            .child(line("project-manager-read-only", format!("Runs read-only: {}", if view.read_only { "on" } else { "off" })))
-            .child(line("project-manager-worker-model", format!("Worker model: {}", view.worker_model)))
-            .child(line(
-                "project-manager-fallback",
-                if view.fallback.is_empty() { "Fallback chain: none".to_owned() } else { format!("Fallback chain: {}", view.fallback.join("; ")) },
-            ))
-            .child(faint("project-manager-settings-note", "Change these in the Settings tab of the Manager's chat. They apply from its next run.".into()));
-        let busy = self.manager.busy;
-        match view.holder.clone() {
-            None => {
-                let picking = self.manager.picking;
+        let view = manager_view(snapshot, &self.item_id, &self.chats);
+        let summary = vec![crate::components::SummaryChip::neutral(view.state)];
+        Some(self.section("manager", "Manager", summary, false, theme, cx, |this, cx| {
+            let line = |id: &'static str, text: String| {
+                crate::components::outline_execution_line(text, 11.0, theme.text, theme).debug_selector(move || id.into())
+            };
+            let faint = |id: &'static str, text: String| {
+                crate::components::outline_execution_line(text, 11.0, theme.text_faint, theme).debug_selector(move || id.into())
+            };
+            let mut section = crate::components::outline_section("project-manager", theme);
+            let holder_text = match (&view.holder, &view.holder_title) {
+                (None, _) => "No Manager yet".to_owned(),
+                (Some(_), Some(title)) => format!("{title} \u{2014} {}", view.state),
+                (Some(_), None) => format!("Manager chat \u{2014} {}", view.state),
+            };
+            section = section.child(line("project-manager-holder", holder_text));
+            if let Some(holder) = view.holder.clone() {
+                let open = holder.clone();
                 section = section.child(
                     crate::components::outline_detail_row(theme).child(
-                        crate::work_outline::hints::details_button("project-manager-use-existing", if picking { "Cancel" } else { "Use Existing Chat\u{2026}" }, theme)
-                            .debug_selector(|| "project-manager-use-existing".into())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.manager.picking = !this.manager.picking;
-                                this.manager.error = None;
-                                cx.notify();
-                            })),
+                        crate::work_outline::hints::details_button("project-manager-open", "Open Manager chat", theme)
+                            .debug_selector(|| "project-manager-open".into())
+                            .on_click(cx.listener(move |_, _, _, cx| cx.emit(DetailsEvent::OpenChat(open.clone())))),
                     ),
                 );
-                if picking {
-                    let rows = self.state.read(cx).chats.clone();
-                    let candidates = adoptable_chats(snapshot, &self.chats, &self.space_id, |id| {
-                        rows.iter().find(|row| row.id == id).is_none_or(|row| row.side_of.is_none() && row.scheduled_task.is_none())
-                    });
-                    if candidates.is_empty() {
-                        section = section.child(faint("project-manager-no-candidates", "No ordinary chat in this Space can become the Manager.".into()));
-                    }
-                    let mut choices = div().flex().flex_wrap().gap(px(4.0));
-                    for (ix, (id, title)) in candidates.into_iter().enumerate() {
-                        let selector = format!("project-manager-adopt:{id}");
-                        choices = choices.child(
-                            crate::components::outline_destination_choice(400 + ix, title, false, theme)
-                                .debug_selector(move || selector.clone())
-                                .on_click(cx.listener(move |this, _, _, cx| this.begin_adopt(id.clone(), cx))),
-                        );
-                    }
-                    section = section
-                        .child(faint("project-manager-adopt-note", "The chat keeps its transcript and receives the Manager's instructions on its next turn.".into()))
-                        .child(choices);
-                }
             }
-            Some(holder) => {
-                // Not while a hand-off runs, nor after one was sent for this holder
-                // and the snapshot still shows it: a second one would target a
-                // chat that is already being replaced.
-                let sent = self.manager.handed_off.as_deref() == Some(holder.as_str());
-                if sent || view.state == "Hand-off in progress" {
-                    section = section.child(faint("project-manager-hand-off-pending", "A hand-off is under way. This updates when the successor takes over.".into()));
-                } else {
-                    let confirming = self.manager.confirming_hand_off.as_deref() == Some(holder.as_str());
-                    let (toggle, confirm) = (holder.clone(), holder);
-                    let mut row = crate::components::outline_detail_row(theme).child(
-                        crate::work_outline::hints::details_button("project-manager-hand-off", if confirming { "Cancel" } else { "Hand Off\u{2026}" }, theme)
-                            .debug_selector(|| "project-manager-hand-off".into())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let open = this.manager.confirming_hand_off.as_deref() == Some(toggle.as_str());
-                                this.manager.confirming_hand_off = (!open).then(|| toggle.clone());
-                                this.manager.error = None;
-                                cx.notify();
-                            })),
+            section = section
+                .child(line("project-manager-read-only", format!("Runs read-only: {}", if view.read_only { "on" } else { "off" })))
+                .child(line("project-manager-worker-model", format!("Worker model: {}", view.worker_model)))
+                .child(line(
+                    "project-manager-fallback",
+                    if view.fallback.is_empty() { "Fallback chain: none".to_owned() } else { format!("Fallback chain: {}", view.fallback.join("; ")) },
+                ))
+                .child(faint("project-manager-settings-note", "Change these in the Settings tab of the Manager's chat. They apply from its next run.".into()));
+            let busy = this.manager.busy;
+            match view.holder.clone() {
+                None => {
+                    let picking = this.manager.picking;
+                    section = section.child(
+                        crate::components::outline_detail_row(theme).child(
+                            crate::work_outline::hints::details_button("project-manager-use-existing", if picking { "Cancel" } else { "Use Existing Chat\u{2026}" }, theme)
+                                .debug_selector(|| "project-manager-use-existing".into())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.manager.picking = !this.manager.picking;
+                                    this.manager.error = None;
+                                    cx.notify();
+                                })),
+                        ),
                     );
-                    if confirming {
-                        row = row.child(
-                            crate::work_outline::hints::details_button("project-manager-hand-off-confirm", if busy { "Handing off" } else { "Hand off now" }, theme)
-                                .debug_selector(|| "project-manager-hand-off-confirm".into())
-                                .on_click(cx.listener(move |this, _, _, cx| this.begin_hand_off(confirm.clone(), cx))),
-                        );
+                    if picking {
+                        let rows = this.state.read(cx).chats.clone();
+                        let candidates = adoptable_chats(snapshot, &this.chats, &this.space_id, |id| {
+                            rows.iter().find(|row| row.id == id).is_none_or(|row| row.side_of.is_none() && row.scheduled_task.is_none())
+                        });
+                        if candidates.is_empty() {
+                            section = section.child(faint("project-manager-no-candidates", "No ordinary chat in this Space can become the Manager.".into()));
+                        }
+                        let mut choices = div().flex().flex_wrap().gap(px(4.0));
+                        for (ix, (id, title)) in candidates.into_iter().enumerate() {
+                            let selector = format!("project-manager-adopt:{id}");
+                            choices = choices.child(
+                                crate::components::outline_destination_choice(400 + ix, title, false, theme)
+                                    .debug_selector(move || selector.clone())
+                                    .on_click(cx.listener(move |this, _, _, cx| this.begin_adopt(id.clone(), cx))),
+                            );
+                        }
+                        section = section
+                            .child(faint("project-manager-adopt-note", "The chat keeps its transcript and receives the Manager's instructions on its next turn.".into()))
+                            .child(choices);
                     }
-                    section = section.child(row);
-                    if confirming {
-                        let title = self.item().map(|item| item.title.clone()).unwrap_or_default();
-                        section = section.child(faint(
-                            "project-manager-hand-off-summary",
-                            format!("A successor starts at once, takes the workers, wakes and status, and is told: {}", hand_off_summary(&title)),
-                        ));
+                }
+                Some(holder) => {
+                    // Not while a hand-off runs, nor after one was sent for this holder
+                    // and the snapshot still shows it: a second one would target a
+                    // chat that is already being replaced.
+                    let sent = this.manager.handed_off.as_deref() == Some(holder.as_str());
+                    if sent || view.state == "Hand-off in progress" {
+                        section = section.child(faint("project-manager-hand-off-pending", "A hand-off is under way. This updates when the successor takes over.".into()));
+                    } else {
+                        let confirming = this.manager.confirming_hand_off.as_deref() == Some(holder.as_str());
+                        let (toggle, confirm) = (holder.clone(), holder);
+                        let mut row = crate::components::outline_detail_row(theme).child(
+                            crate::work_outline::hints::details_button("project-manager-hand-off", if confirming { "Cancel" } else { "Hand Off\u{2026}" }, theme)
+                                .debug_selector(|| "project-manager-hand-off".into())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let open = this.manager.confirming_hand_off.as_deref() == Some(toggle.as_str());
+                                    this.manager.confirming_hand_off = (!open).then(|| toggle.clone());
+                                    this.manager.error = None;
+                                    cx.notify();
+                                })),
+                        );
+                        if confirming {
+                            row = row.child(
+                                crate::work_outline::hints::details_button("project-manager-hand-off-confirm", if busy { "Handing off" } else { "Hand off now" }, theme)
+                                    .debug_selector(|| "project-manager-hand-off-confirm".into())
+                                    .on_click(cx.listener(move |this, _, _, cx| this.begin_hand_off(confirm.clone(), cx))),
+                            );
+                        }
+                        section = section.child(row);
+                        if confirming {
+                            let title = this.item().map(|item| item.title.clone()).unwrap_or_default();
+                            section = section.child(faint(
+                                "project-manager-hand-off-summary",
+                                format!("A successor starts at once, takes the workers, wakes and status, and is told: {}", hand_off_summary(&title)),
+                            ));
+                        }
                     }
                 }
             }
-        }
-        if busy {
-            section = section.child(faint("project-manager-busy", "Working\u{2026}".into()));
-        }
-        if let Some(error) = &self.manager.error {
-            section = section.child(line("project-manager-error", error.clone()));
-        }
-        section = section.child(faint("project-manager-history-heading", "Holder history".into()));
-        if view.history.is_empty() {
-            section = section.child(faint("project-manager-history-empty", "No hand-offs yet.".into()));
-        }
-        for entry in view.history {
-            section = section.child(faint("project-manager-history", entry));
-        }
-        section.into_any_element()
+            if busy {
+                section = section.child(faint("project-manager-busy", "Working\u{2026}".into()));
+            }
+            if let Some(error) = &this.manager.error {
+                section = section.child(line("project-manager-error", error.clone()));
+            }
+            section = section.child(faint("project-manager-history-heading", "Holder history".into()));
+            if view.history.is_empty() {
+                section = section.child(faint("project-manager-history-empty", "No hand-offs yet.".into()));
+            }
+            for entry in view.history {
+                section = section.child(faint("project-manager-history", entry));
+            }
+            section.into_any_element()
+        }))
     }
 }
 
-/// The preview's project: LAUNCH, a project whose Manager has handed off once,
-/// with one worker model and a two-entry fallback chain.
 #[cfg(feature = "snapshot")]
 pub(crate) fn preview_snapshot(mut snapshot: WorkOutlineSnapshot) -> WorkOutlineSnapshot {
     use crate::work_outline::store::fixture_ids::LAUNCH;

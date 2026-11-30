@@ -250,6 +250,12 @@ impl SectionStore {
         forced_open || self.choice(kind, id).unwrap_or_else(|| default_open(kind, id))
     }
 
+    /// Open a section for this session only, for example to show a result.
+    /// It is not written to the file.
+    pub(crate) fn reveal(&mut self, kind: DetailKind, id: &str) {
+        apply_choice(&mut self.entries, kind, id, true);
+    }
+
     /// Record a user toggle and persist it.
     pub(crate) fn set(&mut self, kind: DetailKind, id: &str, open: bool, data_dir: Option<&Path>) {
         apply_choice(&mut self.entries, kind, id, open);

@@ -1,7 +1,7 @@
 //! Space friction reports.
 use super::{DetailsEvent, WorkItemDetails};
 use crate::theme::Theme;
-use gpui::{Context, SharedString, div, prelude::*, px};
+use gpui::{AnyElement, Context, SharedString, div, prelude::*, px};
 use mast_proto::{
     FrictionKind, FrictionReport, FrictionSource, FrictionStatus,
     LedgerDecider, ListApprovalLedgerParams, ListFrictionReportsParams,
@@ -496,7 +496,13 @@ impl WorkItemDetails {
         &mut self,
         theme: &Theme,
         cx: &mut Context<Self>,
-    ) -> gpui::Div {
+    ) -> AnyElement {
+        self.section("friction", "Friction", Vec::new(), false, theme, cx, |this, cx| {
+            this.friction_body(theme, cx).into_any_element()
+        })
+    }
+
+    fn friction_body(&mut self, theme: &Theme, cx: &mut Context<Self>) -> gpui::Div {
         if self.friction.space_id.as_deref() != Some(&self.space_id) {
             let generation = self.friction.generation + 1;
             self.friction = FrictionDetailsState::default();
@@ -510,11 +516,10 @@ impl WorkItemDetails {
         }
         let mut section = crate::components::outline_section("space-friction", theme)
             .child(
-                crate::components::outline_section_action_heading("Friction", theme)
-                    .child(
-                        crate::work_outline::hints::details_button("friction-import", "Import…", theme)
-                            .on_click(cx.listener(|this, _, _, cx| this.preview_friction_file(cx))),
-                    ),
+                crate::components::outline_action_row(theme).child(
+                    crate::work_outline::hints::details_button("friction-import", "Import…", theme)
+                        .on_click(cx.listener(|this, _, _, cx| this.preview_friction_file(cx))),
+                ),
             );
         if let Some((file_name, _, preview)) = &self.friction.import_preview {
             let mut counts = Vec::new();
