@@ -6770,7 +6770,9 @@ async fn a_script_proposal_warns_about_sourced_files_and_says_when_the_script_is
     let info = info_of(&request_id);
     assert!(info.chars().count() <= mast_proto::user_action_limits::MAX_REQUEST_INFO_CHARS, "{}", info.chars().count());
     assert_eq!(shown["commandRegex"], regex.as_str(), "the rule is shown whole");
-    assert!(info.contains("./lib/7.sh, and 4 more.") && !info.contains("./lib/8.sh"), "{info}");
+    // The preview lists the script's own source lines, so check the warning line alone.
+    let warning = info.lines().find(|line| line.starts_with("WARNING")).unwrap_or_default();
+    assert!(warning.contains("./lib/7.sh, and 4 more.") && !warning.contains("./lib/8.sh"), "{info}");
     assert!(info.contains("(note cut at 400 characters)") && info.contains("Showing the first ") && !info.contains("full text in the chat"), "{info}");
     // A rule too long to show is refused instead of cut.
     let too_wide = format!("^scripts/many\\.sh {}$", "a".repeat(1500));
@@ -6847,7 +6849,9 @@ async fn a_stored_digest_belongs_to_its_path() {
         "label": "Bound", "argvPrefix": ["scripts/a.sh"], "commandRegex": "^scripts/a\\.sh$",
         "cwdScope": rig.space_path, "repositoryExecutable": "scripts/a.sh", "sha256": a,
     });
-    let rule = accepted_rule("bound-request", &shown);
+    // A rule the user made by hand, so the proposal ledger is not involved.
+    let mut rule = accepted_rule("bound-request", &shown);
+    rule.created_by = "user".into();
     accept_rule(&rig, rule.clone(), "bound-create").await.unwrap();
     // The same rule pointed at another file keeping the first file's digest is refused.
     let mut moved = rule.clone();
@@ -7063,8 +7067,10 @@ async fn a_call_that_replays_an_idempotency_key_leaves_the_card_and_its_record_a
     let (request_id, shown) = propose_script(&rig, agent.token(), arguments.clone()).await;
     // The script changes and the agent repeats the call: the reply replays, the card keeps the first pin.
     std::fs::write(&path, EDITED_BODY).unwrap();
-    let (replay_id, replayed) = propose_script(&rig, agent.token(), arguments).await;
-    assert_eq!((replay_id, &replayed), (request_id.clone(), &shown), "the card is unchanged");
+    // Same key, different change: refused, so the card and the host's record stay as they were.
+    let conflict = tool(&rig, agent.token(), "propose_approval_rule", arguments).await.unwrap_err();
+    assert!(conflict.to_string().contains("different change"), "{conflict}");
+    assert_eq!(proposal_shown(&rig, &request_id), shown, "the card is unchanged");
     // With the shown contents back, the card the user sees still accepts: the replay did not rewrite the record.
     std::fs::write(&path, PINNED_BODY).unwrap();
     accept_rule(&rig, accepted_rule(&request_id, &shown), "replayed-accept").await.unwrap();

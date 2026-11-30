@@ -1674,10 +1674,11 @@ mod tests {
     fn script_description(body: &str) -> RepositoryExecutableDescription {
         use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("run.sh");
+        std::fs::create_dir(root.path().join("scripts")).unwrap();
+        let path = root.path().join("scripts/run.sh");
         std::fs::write(&path, body).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        describe_repository_executable(root.path().to_str().unwrap(), "run.sh").unwrap()
+        describe_repository_executable(root.path().to_str().unwrap(), "scripts/run.sh").unwrap()
     }
 
     #[cfg(unix)]
