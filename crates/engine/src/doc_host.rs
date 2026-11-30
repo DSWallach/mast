@@ -3994,6 +3994,7 @@ impl DocHost {
     /// selected instruction revision up to date with the directive ledger
     /// first (IS-T2); the directive update message itself is queued without
     /// it, so it cannot ask for itself again.
+    #[allow(clippy::too_many_arguments)]
     fn queue_message_core(
         &self,
         chat_id: &str,
@@ -6951,7 +6952,7 @@ impl DocHost {
             return Ok(());
         };
         let text = crate::directives::render::directive_update_message(&block, key);
-        self.queue_message_core(chat_id, &text, Vec::new(), true, false, Some(&id), false)?;
+        self.queue_message_core(chat_id, &text, Vec::new(), true, false, Some(id.as_str()), false)?;
         Ok(())
     }
 

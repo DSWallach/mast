@@ -1,0 +1,103 @@
+use super::*;
+
+#[test]
+fn marker_words_are_found_on_word_boundaries_in_any_case() {
+    for text in [
+        "Instead of a/b/c, use a\u{2013}f",
+        "From now on, one job per slot",
+        "NEVER merge on a Friday",
+        "always run the targeted tests first",
+        "we don't do that any more",
+        "we don't do that anymore",
+        "Replace the old rule",
+        "Correction: it is cap 2",
+        "Stop using the laptop for heavy builds",
+        "ok, but stop.",
+    ] {
+        assert!(has_directive_marker(text), "{text}");
+    }
+    for text in [
+        "Looks good, thanks",
+        "The neverending story",
+        "alwayson display",
+        "a stopwatch",
+        "insteadof is a git config",
+        "",
+    ] {
+        assert!(!has_directive_marker(text), "{text}");
+    }
+}
+
+#[test]
+fn the_nudge_is_a_system_message_asking_for_a_proposal_or_none() {
+    let text = marker_nudge_text();
+    assert!(text.starts_with(mast_proto::SYSTEM_MESSAGE_PREFIX));
+    assert!(text.contains("directive_propose"));
+    assert!(text.contains("\"none\""));
+}
+
+const STATUS: &str = "Updated: 2026-11-29 09:30\n\n\
+## Goals and priorities\nShip v0.3.0\n\n\
+## Active work items and workers\nWorker a: slot a\n\n\
+## Decisions\n- Desktop slots a/b/c, cap 3 (user, 11-20)\n- Item page uses option A (user, 11-21)\n\n\
+## Open questions\nNone\n\n\
+## Standing preferences\n- One job per slot, cap 3 total (user, 11-20)\n\n\
+## Recent user requests\n1. use cap 3\n";
+
+#[test]
+fn the_status_sections_are_replaced_and_the_headings_stay() {
+    let out = substitute_status_sections(STATUS, "Replaced by Mast with the current directive set (D-3; see <mast_directives>).");
+    // The status validator still accepts the document.
+    assert_eq!(mast_proto::validate_manager_status(&out), Ok(()), "{out}");
+    let headings: Vec<&str> = out.lines().filter_map(|line| line.strip_prefix("## ")).collect();
+    assert_eq!(headings, mast_proto::MANAGER_STATUS_SECTIONS);
+    // The two bodies are gone; the others are untouched.
+    assert!(!out.contains("(user, 11-20)"), "{out}");
+    assert!(!out.contains("option A"), "{out}");
+    assert_eq!(out.matches("Replaced by Mast with the current directive set").count(), 2);
+    assert!(out.contains("Ship v0.3.0") && out.contains("Worker a: slot a"));
+    // "Recent user requests" stay verbatim: history, not a directive.
+    assert!(out.contains("1. use cap 3"));
+}
+
+#[test]
+fn substituting_twice_changes_nothing_more() {
+    let line = "Replaced by Mast with the current directive set (D-3; see <mast_directives>).";
+    let once = substitute_status_sections(STATUS, line);
+    assert_eq!(substitute_status_sections(&once, line), once);
+}
+
+#[test]
+fn a_status_without_those_sections_is_returned_as_written() {
+    let text = "Updated: now\n\n## Goal\nship\n\n## Next steps\nwrite\n";
+    assert_eq!(substitute_status_sections(text, "x"), text);
+    assert_eq!(substitute_status_sections("", "x"), "");
+}
+
+#[test]
+fn a_last_section_without_a_trailing_newline_still_gets_its_replacement() {
+    let text = "## Decisions\nold";
+    let out = substitute_status_sections(text, "new");
+    assert_eq!(out, "## Decisions\nnew\n\n");
+}
+
+#[test]
+fn update_message_ids_are_stable_per_chat_and_key() {
+    let a = directive_update_message_id("chat-1", "key-a");
+    assert_eq!(a, directive_update_message_id("chat-1", "key-a"));
+    assert_ne!(a, directive_update_message_id("chat-1", "key-b"));
+    assert_ne!(a, directive_update_message_id("chat-2", "key-a"));
+    let nudge = marker_nudge_message_id("chat-1", "m-1");
+    assert_eq!(nudge, marker_nudge_message_id("chat-1", "m-1"));
+    assert_ne!(nudge, marker_nudge_message_id("chat-1", "m-2"));
+    assert_ne!(nudge, a);
+}
+
+#[test]
+fn the_update_message_carries_the_block_and_says_it_replaces_earlier_lists() {
+    let text = directive_update_message("<mast_directives>\nIn force:\nD-3 [rule] x\n</mast_directives>\n", "0123456789abcdef");
+    assert!(text.starts_with(mast_proto::SYSTEM_MESSAGE_PREFIX));
+    assert!(text.contains("directive update 0123456789ab]"));
+    assert!(text.contains("replaces every earlier list"));
+    assert!(text.contains("D-3 [rule] x"));
+}

@@ -23,7 +23,7 @@ fn proposes_directive(part: &MessagePart) -> bool {
 fn last_human_message(host: &DocHost, chat_id: &str) -> Option<(String, String, bool)> {
     let entries = host.open(chat_id).ok()?.doc().read_entries().ok()?;
     let index = entries.iter().rposition(|entry| {
-        entry.role == MessageRole::User && {
+        matches!(entry.role, MessageRole::User) && {
             let text = entry_text(entry);
             !mast_proto::is_relayed_or_system_message(&text)
                 && mast_proto::message_source::classify(&text).0 == mast_proto::message_source::MessageSource::Human
