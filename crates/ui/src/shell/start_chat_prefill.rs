@@ -84,7 +84,12 @@ fn label_of(resolved: &ResolvedModelSetting, window_seeded: bool) -> String {
             .collect::<Vec<_>>()
             .join(" · "),
     };
-    if !window_seeded && resolved.context_window.value.is_some() {
+    // The Space layer always carries a worker window (200K by default) that the
+    // engine drops silently off Codex, so only an item or project window notes it.
+    if !window_seeded
+        && resolved.context_window.value.is_some()
+        && resolved.context_window.source != FieldSource::Space
+    {
         label.push_str(" · context window not prefilled (Codex only)");
     }
     label
@@ -229,14 +234,23 @@ mod tests {
 
     #[test]
     fn a_claude_window_is_noted_and_a_codex_window_is_carried() {
-        let claude = snapshot_with(RoleModelSetting {
+        let mut claude = snapshot_with(RoleModelSetting { model: model("claude-sonnet-5-5"), ..Default::default() });
+        let item = claude.items.iter_mut().find(|item| item.id == LAUNCH).expect("fixture item");
+        item.model_defaults.set(
+            LaunchRole::Worker,
+            RoleModelSetting { context_window: FieldSetting::Value(200_000), ..Default::default() },
+        );
+        let prefill = plan(&claude, LAUNCH, None).expect("seeded");
+        assert_eq!(prefill.window, None);
+        assert!(prefill.label.ends_with("context window not prefilled (Codex only)"), "{}", prefill.label);
+
+        let space_window = snapshot_with(RoleModelSetting {
             model: model("claude-sonnet-5-5"),
             context_window: FieldSetting::Value(200_000),
             ..Default::default()
         });
-        let prefill = plan(&claude, LAUNCH, None).expect("seeded");
-        assert_eq!(prefill.window, None);
-        assert!(prefill.label.ends_with("context window not prefilled (Codex only)"), "{}", prefill.label);
+        let prefill = plan(&space_window, LAUNCH, None).expect("seeded");
+        assert_eq!(prefill.label, "from Space default", "the engine drops a Space window silently");
 
         let codex = snapshot_with(RoleModelSetting {
             model: codex_model("gpt-5.4"),

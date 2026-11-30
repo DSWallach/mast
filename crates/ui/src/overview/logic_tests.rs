@@ -2630,6 +2630,15 @@ fn draw(vcx: &mut gpui::VisualTestContext) {
     vcx.update(|window, cx| window.draw(cx).clear());
 }
 
+/// The item page scrolls, and a click below the visible part of its scroll
+/// area hits nothing, so a test that clicks into a lower section needs a
+/// window taller than the whole page.
+fn tall_window(vcx: &mut gpui::VisualTestContext) {
+    let width = vcx.update(|window, _| window.viewport_size().width);
+    vcx.simulate_resize(gpui::size(width, gpui::px(5000.0)));
+    draw(vcx);
+}
+
 #[gpui::test]
 fn outline_mode_survives_a_fresh_overview(cx: &mut gpui::TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
@@ -3374,7 +3383,7 @@ fn instruction_overview<'a>(
         o.set_outline_loads(fixture_loads(Some(snapshot)), cx);
         o.set_mode(OverviewMode::Outline, cx);
     });
-    draw(vcx);
+    tall_window(vcx);
     (overview, calls, vcx)
 }
 
@@ -3390,6 +3399,7 @@ fn open_details(
     vcx: &mut gpui::VisualTestContext,
     item: &str,
 ) -> Entity<WorkItemDetails> {
+    tall_window(vcx);
     overview.update(vcx, |o, cx| {
         o.open_work_item_details("s1".into(), item.into(), cx)
     });
@@ -4711,7 +4721,11 @@ mod sidebar_needs_you_tests {
             state.chats = vec![
                 row("c-working", "/work/alpha", None).chat,
                 row("c-awaiting", "/work/alpha", None).chat,
-                row("c-errored", "/work/alpha", None).chat,
+                {
+                    let mut chat = row("c-errored", "/work/alpha", None).chat;
+                    chat.last_message_at = Some(now);
+                    chat
+                },
                 row("c-idle", "/work/alpha", None).chat,
             ];
             let session = |chat_id: &str, status| mast_proto::Session {

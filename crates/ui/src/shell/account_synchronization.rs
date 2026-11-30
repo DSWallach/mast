@@ -896,7 +896,7 @@ impl Shell {
             .items_center()
             .gap(px(Theme::SPACE_SM))
             .rounded(px(8.0))
-            .text_size(crate::typography::ui_rems(13.0))
+            .text_size(crate::typography::ui_rems(crate::settings::widgets::ROW_TITLE_SIZE))
             .text_color(theme.text_muted)
             .cursor_pointer()
             .hover(move |style| style.bg(hover_bg).text_color(text))

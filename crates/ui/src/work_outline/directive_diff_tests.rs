@@ -90,6 +90,20 @@ fn click(vcx: &mut VisualTestContext, selector: &str) {
     draw(vcx);
 }
 
+/// The table scrolls inside the dialog; the pairs and the scan button sit
+/// below its fold, where a click would land on clipped content.
+fn click_below_the_fold(vcx: &mut VisualTestContext, selector: &str) {
+    let dialog = vcx.debug_bounds("directive-diff-dialog").expect("the dialog is drawn").center();
+    vcx.simulate_event(gpui::ScrollWheelEvent {
+        position: dialog,
+        delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(-10_000.0))),
+        ..Default::default()
+    });
+    vcx.run_until_parked();
+    draw(vcx);
+    click(vcx, selector);
+}
+
 fn drawn(vcx: &mut VisualTestContext, selector: &str) -> bool {
     let selector: &'static str = Box::leak(selector.to_owned().into_boxed_str());
     vcx.debug_bounds(selector).is_some()
@@ -147,9 +161,9 @@ fn harness(cx: &mut TestAppContext, extra: Extra) -> (Harness, &mut VisualTestCo
     let state = cx.new(|_| AppState::new());
     state.update(cx, |state, _| {
         state.local_device_id = Some("dev".into());
-        state.devices = vec![mast_proto::Device {
-            id: "dev".into(),
-            name: "dev".into(),
+        let device = |id: &str| mast_proto::Device {
+            id: id.into(),
+            name: id.into(),
             platform: "macos".into(),
             last_seen_at: None,
             created_at: None,
@@ -159,7 +173,8 @@ fn harness(cx: &mut TestAppContext, extra: Extra) -> (Harness, &mut VisualTestCo
                 mast_proto::capabilities::DIRECTIVE_LEDGER_V1.to_owned(),
                 mast_proto::capabilities::DIRECTIVE_RETIRE_V1.to_owned(),
             ],
-        }];
+        };
+        state.devices = vec![device("dev"), device("dev-2")];
         state.work_outline_actions_override = Some(WorkOutlineActions::scripted(call));
     });
     let store = cx.update(|cx| store_for(&state, "s1", Some(API), cx));
@@ -291,7 +306,7 @@ fn dismiss_owed_targets_the_host(cx: &mut TestAppContext) {
 fn which_holds_choices(cx: &mut TestAppContext) {
     let (harness, vcx) = harness(cx, quiet());
     assert!(drawn(vcx, "directive-diff-conflict-0"));
-    click(vcx, "directive-diff-conflict-0-left");
+    click_below_the_fold(vcx, "directive-diff-conflict-0-left");
     let reviews = harness.calls_of(methods::REVIEW_DIRECTIVES);
     assert_eq!(reviews.len(), 1);
     assert_eq!(
@@ -299,7 +314,7 @@ fn which_holds_choices(cx: &mut TestAppContext) {
         (Some("a"), Some("reject")),
         "keeping the instruction rejects the pending row"
     );
-    click(vcx, "directive-diff-conflict-0-right");
+    click_below_the_fold(vcx, "directive-diff-conflict-0-right");
     let reviews = harness.calls_of(methods::REVIEW_DIRECTIVES);
     assert_eq!(reviews.len(), 2);
     assert_eq!(
@@ -313,7 +328,7 @@ fn which_holds_choices(cx: &mut TestAppContext) {
 fn a_which_holds_pair_is_dismissed_for_the_session(cx: &mut TestAppContext) {
     let (harness, vcx) = harness(cx, quiet());
     assert!(drawn(vcx, "directive-diff-conflict-0"));
-    click(vcx, "directive-diff-conflict-0-dismiss");
+    click_below_the_fold(vcx, "directive-diff-conflict-0-dismiss");
     assert!(!drawn(vcx, "directive-diff-conflict-0"), "the pair is hidden");
     assert!(harness.calls_of(methods::REVIEW_DIRECTIVES).is_empty(), "nothing is written");
     harness.reload(vcx);
@@ -375,11 +390,11 @@ fn row_actions_work_inside_the_diff(cx: &mut TestAppContext) {
 fn the_import_flow_reports_what_it_found(cx: &mut TestAppContext) {
     let (harness, vcx) = harness(cx, quiet());
     assert!(!drawn(vcx, "directive-diff-scan-note"));
-    click(vcx, "directive-diff-scan");
+    click_below_the_fold(vcx, "directive-diff-scan");
     let imports = harness.calls_of(methods::IMPORT_DIRECTIVES);
     assert_eq!(imports.len(), 1);
     assert_eq!((imports[0]["spaceId"].as_str(), imports[0]["projectItemId"].as_str()), (Some("s1"), Some(API)));
-    assert!(drawn(vcx, "directive-diff-scan-note"), "Found 1");
+    assert!(drawn(vcx, "directive-diff-scan-note"), "Found 1 on dev");
     let note = harness.view.read_with(vcx, |view, cx| view.store().read(cx).note("import").map(str::to_owned));
-    assert_eq!(note.as_deref(), Some("Found 1"));
+    assert_eq!(note.as_deref(), Some("Found 1 on dev"));
 }

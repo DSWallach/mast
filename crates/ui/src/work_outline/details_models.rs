@@ -1386,8 +1386,11 @@ impl WorkItemDetails {
             block = block.child(self.render_role_row(role, &row, &current, editable, &scope, theme, cx));
             if let Some(editor) = open_editor.as_ref().filter(|editor| editor.role == role) {
                 let card = self.render_models_editor(editor, item, snapshot, theme, cx);
+                // On release, not press: closing the card on press moves the rows
+                // below it up before the release, so the click that was aimed at
+                // another role's chip would land on something else.
                 block = block
-                    .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close_models_editor(cx)))
+                    .on_mouse_up_out(gpui::MouseButton::Left, cx.listener(|this, _, _, cx| this.close_models_editor(cx)))
                     .child(card);
             }
             body = body.child(block);

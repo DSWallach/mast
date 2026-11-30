@@ -13,6 +13,12 @@ use super::*;
 use crate::work_outline::required_actions::fixture::{R_UI, request};
 use crate::work_outline::store::{fixture_ids::*, fixture_snapshot};
 
+/// Height of the box the Item or Team tab is drawn in. The panel scrolls and the
+/// pointer cannot reach a control scrolled out of view, so it must hold the
+/// whole Tracker: with the group labels and section headers a clicked control
+/// can sit well below 500px.
+const TAB_HEIGHT: f32 = 1000.0;
+
 struct Host {
     shell: Entity<Shell>,
     tab: bool,
@@ -48,7 +54,7 @@ impl Render for Host {
             .h(px(600.0))
             .children(header)
             .children(admin_dialog)
-            .children(body.map(|body| div().w(px(body_width)).h(px(500.0)).child(body)))
+            .children(body.map(|body| div().w(px(body_width)).h(px(TAB_HEIGHT)).child(body)))
             .children(hand_off_dialog)
     }
 }

@@ -283,7 +283,9 @@ fn a_never_in_force_directive_cannot_be_retired_only_diagnosed() {
     }));
     apply(&mut doc, &system("dev-a"), diagnostic).unwrap();
     let stored = doc.directive_views(SPACE, NOW).remove(0).copies.remove(0);
-    assert_eq!(stored.state.kind, CopyStateKind::Refused);
+    assert_eq!(stored.retirement.as_ref().map(|r| r.outcome), Some(RetirementOutcome::Refused));
+    // Only a retired directive shows a copy's recorded state; this one reads as if nothing applied.
+    assert_eq!(stored.state.kind, CopyStateKind::Active);
     assert_eq!(stored.retired_at, None);
 }
 

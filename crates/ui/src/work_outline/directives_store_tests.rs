@@ -511,10 +511,10 @@ fn import_is_idempotent(cx: &mut TestAppContext) {
     let surface = lease.id();
     rig.store.update(cx, |store, cx| store.import(surface, cx));
     rig.settle(cx);
-    assert_eq!(rig.read(cx, |s| s.note(IMPORT_KEY).map(str::to_owned)).as_deref(), Some("Found 2"));
+    assert_eq!(rig.read(cx, |s| s.note(IMPORT_KEY).map(str::to_owned)).as_deref(), Some("Found 2 on device dev"));
     rig.store.update(cx, |store, cx| store.import(surface, cx));
     rig.settle(cx);
-    assert_eq!(rig.read(cx, |s| s.note(IMPORT_KEY).map(str::to_owned)).as_deref(), Some("unchanged 2"));
+    assert_eq!(rig.read(cx, |s| s.note(IMPORT_KEY).map(str::to_owned)).as_deref(), Some("unchanged 2 on device dev"));
     let imports = rig.calls_of(methods::IMPORT_DIRECTIVES);
     assert_eq!(imports.len(), 2);
     assert_eq!((imports[0]["spaceId"].as_str(), imports[0]["projectItemId"].as_str()), (Some("s1"), Some("proj")));

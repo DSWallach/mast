@@ -372,10 +372,10 @@ pub(crate) fn chip(label: impl Into<SharedString>, color: Hsla) -> gpui::Div {
         .flex_none()
         .px(px(5.0))
         .py(px(1.0))
-        .rounded(px(8.0))
+        .rounded_full()
         .border_1()
         .border_color(color.opacity(0.5))
-        .text_size(crate::typography::ui_rems(10.0))
+        .text_size(crate::typography::ui_rems(crate::typography::CAPTION_SIZE))
         .text_color(color)
         .child(label.into())
 }
@@ -438,7 +438,7 @@ pub(crate) fn row_body(row: &DiffRow, meta: &RowMeta, base: &str, theme: &Theme)
         .flex_wrap()
         .items_baseline()
         .gap(px(4.0))
-        .text_size(crate::typography::ui_rems(12.0))
+        .text_size(crate::typography::ui_rems(crate::settings::widgets::ROW_DESCRIPTION_SIZE))
         .text_color(theme.text);
     if let Some(old) = row.old_text.as_ref().filter(|old| !old.is_empty()) {
         wording = wording.child(

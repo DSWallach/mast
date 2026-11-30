@@ -7,6 +7,7 @@
 #![allow(clippy::disallowed_methods)] // spawn sites here are tests
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -38,6 +39,8 @@ struct Scripted {
     id: HarnessId,
     runs: Runs,
     limits: Limits,
+    /// Runs wait until this is true, so a test can act while a turn is held.
+    gate: Arc<AtomicBool>,
 }
 
 #[async_trait]
@@ -60,6 +63,9 @@ impl Harness for Scripted {
     ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
         mast_harness::require_instruction_support(self.id, &self.instruction_support(), &request)?;
         self.runs.lock().unwrap().push((self.id, request.model.clone(), request.prompt.clone()));
+        while !self.gate.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         let mut events = Vec::new();
         let limit = (self.limits)(self.id, request.model.as_deref());
         if let Some(code) = limit {
@@ -101,6 +107,7 @@ struct Rig {
     core: EngineCore,
     client: RpcClient,
     runs: Runs,
+    gate: Arc<AtomicBool>,
 }
 
 /// One host over `root`'s data directory (call again for a restart).
@@ -108,9 +115,10 @@ async fn host(root: &Path, harnesses: &[HarnessId], limits: Limits, first_boot: 
     let repo = root.join("repo");
     let data = root.join("data");
     let runs: Runs = Arc::default();
+    let gate = Arc::new(AtomicBool::new(true));
     let registry = HarnessRegistry::new();
     for id in harnesses {
-        registry.register(Arc::new(Scripted { id: *id, runs: runs.clone(), limits: limits.clone() }));
+        registry.register(Arc::new(Scripted { id: *id, runs: runs.clone(), limits: limits.clone(), gate: gate.clone() }));
     }
     if first_boot {
         init_repo(&repo);
@@ -125,7 +133,7 @@ async fn host(root: &Path, harnesses: &[HarnessId], limits: Limits, first_boot: 
         client.call(methods::WORK_OUTLINE_MUTATE,
             json!({"op":"createWorkItem","spaceId":SPACE,"title":"w","operationId":"item-w"})).await.unwrap();
     }
-    Rig { core, client, runs }
+    Rig { core, client, runs, gate }
 }
 
 fn limits(rule: impl Fn(HarnessId, Option<&str>) -> Option<&'static str> + Send + Sync + 'static) -> Limits {
@@ -1127,8 +1135,13 @@ async fn a_credit_fallback_successor_gets_the_directive_list() {
     let root = std::fs::canonicalize(tmp.path()).unwrap();
     let rule = limits(|harness, _| (harness == HarnessId::Codex).then_some("usage_limit"));
     let rig = host(&root, &[HarnessId::ClaudeCode, HarnessId::Codex], rule, true).await;
-    let (old, new) = seed_slot_supersession(&rig.core, &rig.client).await;
+    // The Retired list is what changed since the predecessor started, so the
+    // supersession lands while the stalled chat's first run is held.
+    rig.gate.store(false, Ordering::SeqCst);
     let stalled = worker(&rig, HarnessId::Codex, "gpt-5").await;
+    until("the stalled run to start", || !rig.runs.lock().unwrap().is_empty()).await;
+    let (old, new) = seed_slot_supersession(&rig.core, &rig.client).await;
+    rig.gate.store(true, Ordering::SeqCst);
     until("the successor", || children_of_manager(&rig).len() == 2).await;
     settle().await;
     let prompts: Vec<String> = rig.runs.lock().unwrap().iter().map(|(_, _, p)| p.clone()).collect();

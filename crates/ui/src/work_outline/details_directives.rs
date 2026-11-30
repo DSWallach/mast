@@ -185,16 +185,7 @@ fn text(label: impl Into<SharedString>, size: f32, color: Hsla) -> gpui::Div {
 }
 
 fn chip(label: impl Into<SharedString>, color: Hsla) -> gpui::Div {
-    div()
-        .flex_none()
-        .px(px(5.0))
-        .py(px(1.0))
-        .rounded(px(8.0))
-        .border_1()
-        .border_color(color.opacity(0.5))
-        .text_size(crate::typography::ui_rems(10.0))
-        .text_color(color)
-        .child(label.into())
+    rows::chip(label, color)
 }
 
 fn tone_color(tone: SummaryTone, theme: &Theme) -> Hsla {

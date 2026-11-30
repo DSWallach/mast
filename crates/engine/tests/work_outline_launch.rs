@@ -8591,8 +8591,9 @@ async fn a_manager_successor_with_no_status_still_gets_the_directive_list() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_coordinator_successor_gets_the_directive_list_and_a_substituted_status() {
     let rig = rig().await;
-    let (old, new) = seed_slot_supersession(&rig).await;
     let (source, worker) = coordinator_with_worker(&rig, "dir-coord").await;
+    // The Retired list is what changed since the predecessor started.
+    let (old, new) = seed_slot_supersession(&rig).await;
     rig.mock.hold_matching(Some("for the Coordinator status"));
     continue_chat(&rig, &source, "dir-coord-turn", "dir-coord-turn [hold]").await.unwrap();
     wait_for(|| rig.core.sessions.turn_in_flight(&source), "the limit turn to start").await;
@@ -8620,9 +8621,10 @@ async fn a_coordinator_successor_gets_the_directive_list_and_a_substituted_statu
 async fn a_hand_off_orchestrator_successor_gets_the_directive_list_once_across_a_replay() {
     let rig = rig().await;
     mark_project(&rig).await;
-    let (old, new) = seed_slot_supersession(&rig).await;
     let source = launch(&rig, &params(&rig, "dir-orch", "Start")).await.unwrap().chat_id;
     settle(&rig, &source).await;
+    // The Retired list is what changed since the predecessor started.
+    let (old, new) = seed_slot_supersession(&rig).await;
     let call = || rig.client.call(methods::HAND_OFF_ORCHESTRATOR, json!({
         "chatId": source, "summary": "Continue the release; the slot rule is cap 3 total.", "operationId": "dir-orch-handoff", "archive": false,
     }));

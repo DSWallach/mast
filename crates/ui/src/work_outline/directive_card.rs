@@ -141,7 +141,7 @@ pub(super) fn render(
         .flex_col()
         .gap(px(6.0))
         .p(px(8.0))
-        .rounded(px(6.0))
+        .rounded(px(Theme::CONTROL_RADIUS))
         .border_1()
         .border_color(theme.border)
         .child(rows::text(
@@ -183,7 +183,7 @@ pub(super) fn render(
                 .gap(px(2.0))
                 .px(px(6.0))
                 .py(px(4.0))
-                .rounded(px(4.0))
+                .rounded(px(Theme::CONTROL_RADIUS))
                 .bg(theme.element_hover.opacity(0.5))
                 .debug_selector({
                     let selector = format!("directive-card-facts-{project}");
@@ -387,7 +387,7 @@ fn compact(
                 .id(SharedString::from(selector.clone()))
                 .debug_selector(move || selector)
                 .cursor_pointer()
-                .text_size(crate::typography::ui_rems(11.5))
+                .text_size(crate::typography::ui_rems(crate::typography::CAPTION_SIZE))
                 .text_color(theme.text)
                 .hover(|el| el.text_color(theme.accent))
                 .child(SharedString::from(label))

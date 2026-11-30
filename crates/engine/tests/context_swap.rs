@@ -371,8 +371,13 @@ fn assert_supersession(prompt: &str, old: &str, new: &str) {
 #[tokio::test]
 async fn a_swap_successor_gets_the_directive_list() {
     let rig = rig(true).await;
-    let (old, new) = seed_slot_supersession(&rig.core, &rig.client).await;
+    // The Retired list is what changed since the predecessor started, so the
+    // supersession lands while its first turn is held.
+    rig.gate.store(false, Ordering::SeqCst);
     let chat = worker(&rig, "launch-w", Some("manager")).await;
+    until("the worker's turn to start", || !rig.prompts.lock().unwrap().is_empty()).await;
+    let (old, new) = seed_slot_supersession(&rig.core, &rig.client).await;
+    rig.gate.store(true, Ordering::SeqCst);
     let successor = derive_id(&derive_id(&chat, "context-swap-successor"), roles::CHAT);
     until("the successor to be created", || rig.core.workspace.chat(&successor).unwrap().is_some()).await;
     settle().await;

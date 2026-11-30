@@ -104,6 +104,19 @@ fn the_settings_entry_calls_the_account_menus_handler_and_the_menu_row_stays(
     assert!(vcx.debug_bounds("user-menu").is_some());
     assert!(vcx.debug_bounds("user-menu-settings").is_none());
 
+    click(vcx, "sidebar-settings");
+    assert_eq!(
+        route(&shell, vcx),
+        Route::Settings(SettingsSection::Devices)
+    );
+
+    shell.update(vcx, |shell, cx| shell.close_settings(cx));
+    draw(vcx);
+    assert_eq!(route(&shell, vcx), Route::Chat);
+
+    // A menu that has begun closing stays mounted until its exit animation is
+    // reaped on real time, and swallows presses outside it meanwhile, so the
+    // menu row is exercised last.
     shell.update(vcx, |shell, cx| {
         shell.user_menu.open(());
         cx.notify();
@@ -116,16 +129,6 @@ fn the_settings_entry_calls_the_account_menus_handler_and_the_menu_row_stays(
     );
 
     click(vcx, "user-menu-settings");
-    assert_eq!(
-        route(&shell, vcx),
-        Route::Settings(SettingsSection::Devices)
-    );
-
-    shell.update(vcx, |shell, cx| shell.close_settings(cx));
-    draw(vcx);
-    assert_eq!(route(&shell, vcx), Route::Chat);
-
-    click(vcx, "sidebar-settings");
     assert_eq!(
         route(&shell, vcx),
         Route::Settings(SettingsSection::Devices)

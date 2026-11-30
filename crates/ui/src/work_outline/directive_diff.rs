@@ -329,7 +329,7 @@ fn cell(width: f32) -> gpui::Div {
         .flex_col()
         .gap(px(2.0))
         .min_w(px(0.0))
-        .text_size(crate::typography::ui_rems(11.5))
+        .text_size(crate::typography::ui_rems(crate::typography::CAPTION_SIZE))
 }
 
 fn short(id: &str) -> String {
@@ -419,7 +419,10 @@ impl Render for DirectiveDiffView {
                     .child(rows::chips_row(&chips, "", theme))
                     .child(div().flex_1())
                     .when_some(chips.merged, |el, merged| {
-                        el.child(rows::chip(format!("{merged} hand-offs merged"), theme.text_muted))
+                        el.child(
+                            rows::chip(format!("{merged} hand-offs merged"), theme.text_muted)
+                                .debug_selector(|| "directive-chip-merged".into()),
+                        )
                     })
                     .child(
                         crate::work_outline::hints::details_button(
@@ -440,7 +443,7 @@ impl Render for DirectiveDiffView {
             div()
                 .flex()
                 .bg(theme.element_hover.opacity(0.5))
-                .text_size(crate::typography::ui_rems(10.5))
+                .text_size(crate::typography::ui_rems(crate::typography::CAPTION_SIZE))
                 .text_color(theme.text_muted)
                 .child(cell(WIDTHS[0]).child("ID"))
                 .child(cell(WIDTHS[1]).child(SharedString::from(match &base {

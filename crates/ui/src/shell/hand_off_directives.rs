@@ -139,7 +139,7 @@ pub(super) fn block(
             div()
                 .mt(px(12.0))
                 .debug_selector(|| "hand-off-directive-error".into())
-                .text_size(crate::typography::ui_rems(11.5))
+                .text_size(crate::typography::ui_rems(crate::typography::CAPTION_SIZE))
                 .text_color(theme.text_muted)
                 .child("Couldn't load directive changes")
                 .into_any_element(),
