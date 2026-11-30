@@ -105,8 +105,17 @@ and may finish. A call whose check runs after the commit is refused.
 - The hand-off itself never fails or rolls back because the predecessor's turn
   was hard to stop.
 - A hand-off that archives nothing (credit-limit, or a dialog hand-off with
-  archive declined) never refuses tool calls or blocks a later run on its
-  source. The dialog case still has its running turn ended once.
+  archive declined) of a chat that holds no standing role never refuses tool
+  calls or blocks a later run on its source. The dialog case still has its
+  running turn ended once.
+- A standing-role holder is the exception. The role moves to the successor
+  whether or not the source is archived, so the source's `standingRoleSuccessor`
+  makes it superseded: it is refused and never runs again, exactly as if it had
+  been archived. Two chats acting as one role is the conflict this change
+  removes. Rev 7 §9.7 does not decide this case; it follows the existing
+  meaning of `standingRoleSuccessor` and the purpose of the item, and the
+  Manager has the call. Test:
+  `a_role_holder_handed_off_without_archiving_is_still_superseded`.
 
 ## Outcomes
 
@@ -481,9 +490,12 @@ needs the current build, which wraps them.
 
 The `rpc.rs` change, for the workspace gate: a new branch in the
 `TOOL_CALL_METHOD` arm of `EngineRpc::handle` for the `agent_rpc` tool
-(`self.agent_rpc(p).await`), and two new functions beside `launch_peer_lead`:
-`agent_rpc` (the boxed-future wrapper) and `agent_rpc_inner` (admit, test seam,
-dispatch through `handle`, drop the count). Nothing else in `rpc.rs` changed.
+(`boxed_future(|| self.agent_rpc(p)).await`, like the `assistant_manage` arm
+beside it, which the release tip 06ca62ae4 moved behind `boxed_future`), and two
+new functions beside `launch_peer_lead`: `agent_rpc` (itself a plain fn returning
+a boxed future, so the arm boxes it a second time, which is harmless) and
+`agent_rpc_inner` (admit, test seam, dispatch through `handle`, drop the count).
+Nothing else in `rpc.rs` changed.
 The lease tools (`call_admit`, `call_release`) are handled in
 `AgentToolsService::call`, not in `rpc.rs`.
 

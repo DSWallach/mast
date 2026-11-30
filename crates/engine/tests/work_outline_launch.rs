@@ -8489,6 +8489,31 @@ async fn a_hand_off_that_archives_nothing_never_refuses_or_blocks_its_source() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_role_holder_handed_off_without_archiving_is_still_superseded() {
+    let rig = rig().await;
+    mark_project(&rig).await;
+    let source = chat_mid_turn(&rig, "role-declined").await;
+    rig.core.workspace
+        .adopt_standing_role(mast_proto::StandingRoleKind::Manager, &rig.item, &source, &[])
+        .unwrap();
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "role-declined-key", SPACE, &rig.core.device_id);
+    rig.client.call(methods::HAND_OFF_ORCHESTRATOR, json!({
+        "chatId": source, "summary": "Continue role-declined", "archive": false, "operationId": "role-declined-handoff",
+    })).await.unwrap();
+    wait_for(|| !rig.core.sessions.turn_in_flight(&source), "the turn to end once").await;
+    let successor = rig.core.workspace
+        .standing_role_chat(mast_proto::StandingRoleKind::Manager, &rig.item)
+        .unwrap();
+    assert_ne!(successor, source);
+    assert_eq!(rig.core.workspace.superseded_by(&source).as_deref(), Some(successor.as_str()));
+    assert!(!rig.core.workspace.chat(&source).unwrap().unwrap().archived, "declined archive still holds");
+    let refused = call_tool(&rig, lease.token(), "work_outline_read_current", json!({})).await.unwrap_err();
+    assert!(refused.contains("handed off"), "{refused}");
+    rig.mock.release();
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn after_takeover_only_the_successor_can_act() {
     let rig = rig().await;
     let source = chat_mid_turn(&rig, "e2e").await;
