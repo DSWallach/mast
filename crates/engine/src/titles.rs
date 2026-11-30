@@ -144,11 +144,18 @@ impl TitleGenerator {
         }
 
         let context = self.title_context(chat_id, &chat);
-        // A quota deferral leaves the chat untitled; the next completed
-        // exchange tries again.
-        let generated = self
+        // A quota deferral makes no provider call; the chat still gets the
+        // title built from its own prompt rather than staying untitled.
+        let generated = match self
             .run_title_model(chat_id, harness_id, prompt, cwd, &context)
-            .await?;
+            .await
+        {
+            Ok(generated) => generated,
+            Err(err) => {
+                tracing::debug!(chat = %chat_id, error = %err, "title model deferred, using the fallback title");
+                None
+            }
+        };
         // Fallback still uses the request's concrete words rather than a generic
         // label, then the same structured context formatter as model output.
         let candidate = generated
@@ -863,7 +870,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_quota_deferral_skips_the_title_run_and_leaves_the_chat_untitled() {
+    async fn a_quota_deferral_skips_the_title_run_and_errors() {
         let dir = tempfile::tempdir().unwrap();
         let registry = Arc::new(HarnessRegistry::new());
         let recorder = Arc::new(RecordingTitleHarness(Default::default()));
@@ -904,5 +911,42 @@ mod tests {
         assert_eq!(recorder.0.lock().unwrap().len(), 1);
         // The configured title harness is what gets admitted, on Default.
         assert_eq!(*asked.lock().unwrap(), [(HarnessId::ClaudeCode, None), (HarnessId::ClaudeCode, None)]);
+    }
+
+    #[tokio::test]
+    async fn a_quota_deferral_still_gives_the_chat_its_fallback_title() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(HarnessRegistry::new());
+        let recorder = Arc::new(RecordingTitleHarness(Default::default()));
+        registry.register(recorder.clone());
+        let core = crate::EngineCore::assemble(dir.path(), registry.clone(), HarnessId::Mock, None)
+            .unwrap();
+        registry
+            .set_title_settings(crate::registry::TitleSettings {
+                harness: Some(HarnessId::ClaudeCode),
+                model: Some("chosen-title-model".into()),
+            })
+            .unwrap();
+        core.workspace
+            .create_chat("chat-1", None, None, None, None)
+            .unwrap();
+        let generator = TitleGenerator::new(core.workspace.clone(), registry, core.repos.clone());
+        generator.set_quota(Arc::new(|_: HarnessId, _: Option<String>| {
+            futures::FutureExt::boxed(async { Err("Capped".to_owned()) })
+        }));
+        let cwd = dir.path().to_string_lossy();
+        generator
+            .generate("chat-1", HarnessId::Codex, "Fix the login flow", &cwd)
+            .await
+            .unwrap();
+        let title = core.workspace.chat("chat-1").unwrap().unwrap().title;
+        assert!(
+            title.is_some_and(|t| !t.trim().is_empty()),
+            "the chat must not stay untitled"
+        );
+        assert!(
+            recorder.0.lock().unwrap().is_empty(),
+            "a held title must not reach the provider"
+        );
     }
 }
