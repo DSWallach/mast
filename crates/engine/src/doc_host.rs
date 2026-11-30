@@ -4645,9 +4645,14 @@ impl DocHost {
         if handle.doc.is_recovered_steer(id) || handle.doc.was_discarded_steer(id) {
             handle.doc.remove_queued(id)?;
             self.persist_recovered_steer_disposition(handle)?;
+            self.discard_quota_hold(id);
             return Ok(handle.doc.was_discarded_steer(id));
         }
-        Ok(handle.doc.take_queued(id)?.is_some())
+        let taken = handle.doc.take_queued(id)?.is_some();
+        if taken {
+            self.discard_quota_hold(id);
+        }
+        Ok(taken)
     }
 
     fn take_queue_row_for_delivery(
@@ -4929,6 +4934,7 @@ impl DocHost {
         });
         match taken {
             Ok(Some(_)) => {
+                self.discard_quota_hold(&message_id);
                 turns.cancel_pulled_message(&handle, &message_id);
                 handle.publish_queue();
             }

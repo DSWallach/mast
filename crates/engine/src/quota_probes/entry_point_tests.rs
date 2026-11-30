@@ -1964,3 +1964,60 @@ async fn a_mid_turn_steer_is_marked_processed_before_it_is_delivered() {
     proceed.notify_one();
     fixture.core.shutdown().await;
 }
+
+#[tokio::test]
+async fn retiring_a_held_queue_row_drops_its_hold() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    fixture.reading(Provider::ClaudeCode, 0.30);
+    let prompt = "quota fixture retire base";
+    let chat = fixture
+        .create(&Fixture::args("retire-base", prompt))
+        .await
+        .unwrap()
+        .chat_id;
+    fixture.wait_for_start(prompt).await;
+    fixture.wait_for_first_completion(&chat).await;
+    fixture.reading(Provider::ClaudeCode, 0.96);
+
+    let row = fixture
+        .core
+        .doc_host
+        .queue_message(&chat, "quota fixture retired row", Vec::new())
+        .unwrap();
+    let held = fixture
+        .gate()
+        .claim(
+            SubmissionAttempt {
+                attempt_id: &row,
+                operation_id: &row,
+                chat_id: &chat,
+                command_id: None,
+            },
+            HarnessId::ClaudeCode,
+            None,
+            None,
+            None,
+        )
+        .await;
+    assert!(matches!(held, Err(EngineError::QuotaHeld(_))));
+    let store = fixture.core.doc_host.quota_store();
+    let holds = |store: &mast_sync::DocsStore| {
+        store
+            .quota_held_attempts()
+            .unwrap()
+            .into_iter()
+            .any(|(attempt, _)| attempt == row)
+    };
+    assert!(holds(&store));
+
+    let handle = fixture.core.doc_host.open(&chat).unwrap();
+    assert!(
+        fixture
+            .core
+            .doc_host
+            .retire_queued_wake_row(&handle, &row)
+            .unwrap()
+    );
+    assert!(!holds(&store), "the retired row left its hold behind");
+    fixture.core.shutdown().await;
+}

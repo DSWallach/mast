@@ -48,9 +48,10 @@ receipt records the reason, and a notice with that reason is written to the
 transcript. While the head is held, rows behind it do not deliver, and a
 relayed command is saved to this chat's own queue before the sender is told.
 The host wakes the chat's drain when a fresh reading for the held provider has
-room, and again at startup for holds that survived a restart. Removing the row,
-cancelling or resolving the command, archiving the chat or moving it to another
-host deletes the hold; a hold never outlives what it was waiting to send. A
+room, and again at startup for holds that survived a restart. Taking the row out
+of the queue, cancelling or resolving the command, archiving the chat or moving
+it to another host deletes the hold. A hold left by a row that went some other
+way only wakes a drain that finds nothing to send. A
 harness with no quota provider skips the gate, and its turn records a
 `provider_untracked` receipt instead. An attempt ID reused for another
 operation or chat is rejected, never treated as an already-claimed replay.
