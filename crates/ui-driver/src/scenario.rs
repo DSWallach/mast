@@ -1745,6 +1745,24 @@ mod tests {
     }
 
     #[test]
+    fn handoff_directives_preset_is_accepted() {
+        assert!(validate_preset("handoff-directives", false).is_ok());
+        let shipped = Scenario::parse(
+            include_str!("../scenarios/handoff-directives.yaml"),
+            "handoff-directives",
+        )
+        .unwrap();
+        assert_eq!(shipped.world.preset, "handoff-directives");
+        let criteria: Vec<_> = shipped
+            .steps
+            .iter()
+            .filter_map(|step| step.criterion.as_deref())
+            .collect();
+        let expected: Vec<String> = (1..=10).map(|n| format!("handoff-directives.{n}")).collect();
+        assert_eq!(criteria, expected);
+    }
+
+    #[test]
     fn invalid_scale_shape_fails_before_scratch_or_output() {
         let dir = tempfile::tempdir().unwrap();
         let shape = dir.path().join("shape.json");

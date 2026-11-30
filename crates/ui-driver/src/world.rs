@@ -11,6 +11,21 @@ use serde_json::{Value, json};
 /// snapshot fixture).
 pub const EPOCH_MS: i64 = 1_788_900_000_000;
 
+/// User messages the `handoff-directives` preset appends to the chats its agents cite, as
+/// `(message id, text)`. Chat 0 (project A) holds the first two, chat 2 (project B) the third.
+pub const HANDOFF_DIRECTIVES_SLOTS_MESSAGE: (&str, &str) = (
+    "user-1",
+    "From now on, build on the laptop only when the desktop slots are full.",
+);
+pub const HANDOFF_DIRECTIVES_STORE_MESSAGE: (&str, &str) = (
+    "user-2",
+    "Stop using the sqlite fixture store in tests; use the in-memory store instead.",
+);
+pub const HANDOFF_DIRECTIVES_CRASH_MESSAGE: (&str, &str) = (
+    "user-1",
+    "Always reproduce a crash on a clean worktree before you file it.",
+);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorktreeState {
     Clean,
@@ -109,6 +124,19 @@ impl SmallWorld {
     pub const ITEM_MODEL_DEFAULTS: &'static str = "item-model-defaults";
     /// Index in `items` of the project the `item-model-defaults` preset marks.
     pub const ITEM_MODEL_DEFAULTS_PROJECT: usize = 3;
+    /// The small world with two projects whose directive sets await review (see
+    /// `materialize::seed_directives`). Project A (item 3) holds the Needs You card flow and its
+    /// agent chat is chat 0; project B (item 8) holds the hand-off dialog flow and its chat is
+    /// chat 2, "Verify the changes".
+    pub const HANDOFF_DIRECTIVES: &'static str = "handoff-directives";
+    pub const HANDOFF_DIRECTIVES_PROJECT_A: usize = 3;
+    pub const HANDOFF_DIRECTIVES_PROJECT_B: usize = 8;
+    pub const HANDOFF_DIRECTIVES_CHAT_A: usize = 0;
+    pub const HANDOFF_DIRECTIVES_CHAT_B: usize = 2;
+    /// The two projects' work item ids. They do not depend on the seed, so a scenario can name
+    /// them: `#directive-card-<id>`.
+    pub const HANDOFF_DIRECTIVES_PROJECT_A_ID: &'static str = "cb110fa21791f9627f49ae2ac2f60190";
+    pub const HANDOFF_DIRECTIVES_PROJECT_B_ID: &'static str = "18e028c64e0d1712f617b405fde1acea";
 
     pub fn preset_name(preset: &str) -> Result<&'static str, String> {
         match preset {
@@ -117,6 +145,7 @@ impl SmallWorld {
             Self::WORK_ITEM_REVIEW => Ok(Self::WORK_ITEM_REVIEW),
             Self::BUILDS => Ok(Self::BUILDS),
             Self::ITEM_MODEL_DEFAULTS => Ok(Self::ITEM_MODEL_DEFAULTS),
+            Self::HANDOFF_DIRECTIVES => Ok(Self::HANDOFF_DIRECTIVES),
             _ => Err(format!("unknown preset {preset:?}")),
         }
     }
@@ -142,6 +171,38 @@ impl SmallWorld {
                     title: "Search acceptance notes",
                     body: "# Search acceptance notes\n\nOpen search from the sidebar.",
                 });
+            }
+            Self::HANDOFF_DIRECTIVES => {
+                // Fixed operation ids give both projects ids that do not depend on the seed.
+                for (index, operation_id) in [
+                    (Self::HANDOFF_DIRECTIVES_PROJECT_A, "handoff-directives-project-a"),
+                    (Self::HANDOFF_DIRECTIVES_PROJECT_B, "handoff-directives-project-b"),
+                ] {
+                    let item = &mut world.items[index];
+                    item.operation_id = operation_id.into();
+                    item.id = mast_proto::derive_id(operation_id, mast_proto::roles::ITEM);
+                }
+                // Same spacing as `transcript`: chat `n` starts `n` ten-minute steps after the clock.
+                let started = |chat: usize| world.clock_ms + chat as i64 * 600_000;
+                let (at_a, at_b) = (
+                    started(Self::HANDOFF_DIRECTIVES_CHAT_A),
+                    started(Self::HANDOFF_DIRECTIVES_CHAT_B),
+                );
+                let reply = |id: &str, at: i64| assistant(id, vec![text("a0", "Understood.")], at);
+                let (slots, store, crash) = (
+                    HANDOFF_DIRECTIVES_SLOTS_MESSAGE,
+                    HANDOFF_DIRECTIVES_STORE_MESSAGE,
+                    HANDOFF_DIRECTIVES_CRASH_MESSAGE,
+                );
+                let chat_a = [
+                    user(slots.0, slots.1, at_a + 2_000),
+                    reply("assistant-1", at_a + 3_000),
+                    user(store.0, store.1, at_a + 4_000),
+                    reply("assistant-2", at_a + 5_000),
+                ];
+                let chat_b = [user(crash.0, crash.1, at_b + 2_000), reply("assistant-1", at_b + 3_000)];
+                world.chats[Self::HANDOFF_DIRECTIVES_CHAT_A].entries.extend(chat_a);
+                world.chats[Self::HANDOFF_DIRECTIVES_CHAT_B].entries.extend(chat_b);
             }
             _ => {}
         }
@@ -612,6 +673,51 @@ mod tests {
         counts.sort_unstable();
         assert_eq!(counts[counts.len() / 2], shape.chats_per_space_median);
         assert_eq!(*counts.last().unwrap(), shape.chats_per_space_max);
+    }
+
+    #[test]
+    fn handoff_directives_preset_parses() {
+        assert_eq!(
+            SmallWorld::preset_name("handoff-directives"),
+            Ok(SmallWorld::HANDOFF_DIRECTIVES)
+        );
+        let world = SmallWorld::from_preset("handoff-directives", 1).unwrap();
+        assert_eq!(world, SmallWorld::from_preset("handoff-directives", 1).unwrap());
+        assert_eq!(world.preset, SmallWorld::HANDOFF_DIRECTIVES);
+        // Only the preset's own fields differ from the small world.
+        let small = SmallWorld::small(1);
+        assert_eq!((world.items.len(), world.chats.len()), (small.items.len(), small.chats.len()));
+        let project_a = &world.items[SmallWorld::HANDOFF_DIRECTIVES_PROJECT_A];
+        let project_b = &world.items[SmallWorld::HANDOFF_DIRECTIVES_PROJECT_B];
+        // The scenario names these ids, so they must not drift.
+        assert_eq!(project_a.id, SmallWorld::HANDOFF_DIRECTIVES_PROJECT_A_ID);
+        assert_eq!(project_b.id, SmallWorld::HANDOFF_DIRECTIVES_PROJECT_B_ID);
+        assert_ne!(project_a.id, project_b.id);
+        assert_eq!(project_a.space_id, project_b.space_id);
+        // The projects are not nested in each other, so each set stays its own.
+        assert_ne!(project_a.parent, Some(SmallWorld::HANDOFF_DIRECTIVES_PROJECT_B));
+        assert_ne!(project_b.parent, Some(SmallWorld::HANDOFF_DIRECTIVES_PROJECT_A));
+        // Each project has its own chat, and the agents' user messages are in those chats.
+        let chat_a = &world.chats[SmallWorld::HANDOFF_DIRECTIVES_CHAT_A];
+        let chat_b = &world.chats[SmallWorld::HANDOFF_DIRECTIVES_CHAT_B];
+        assert_eq!(chat_b.title, "Verify the changes");
+        let has_message = |chat: &ChatFixture, (id, body): (&str, &str)| {
+            chat.entries.iter().any(|entry| {
+                entry["id"] == id && entry["role"] == "user" && entry["parts"][0]["text"] == body
+            })
+        };
+        assert!(has_message(chat_a, HANDOFF_DIRECTIVES_SLOTS_MESSAGE));
+        assert!(has_message(chat_a, HANDOFF_DIRECTIVES_STORE_MESSAGE));
+        assert!(has_message(chat_b, HANDOFF_DIRECTIVES_CRASH_MESSAGE));
+        // Message ids stay unique within a chat.
+        for chat in [chat_a, chat_b] {
+            let mut ids: Vec<_> = chat.entries.iter().map(|entry| entry["id"].as_str().unwrap()).collect();
+            ids.sort_unstable();
+            ids.dedup();
+            assert_eq!(ids.len(), chat.entries.len());
+        }
+        // Other presets are unchanged.
+        assert_eq!(SmallWorld::from_preset("small", 1).unwrap(), small);
     }
 
     #[test]

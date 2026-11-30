@@ -4,6 +4,14 @@
 in a scenario with `world: { preset: medium, seed: 1 }`. Scenario runs remain
 report-only in the release script.
 
+`handoff-directives` is the small world with two projects whose directive sets await
+review (`world: { preset: handoff-directives, seed: 1 }`). It seeds through the engine core
+with user, agent and system actors, because a user's proposal is approved at creation: rows
+that read provisional (agent rows citing a user message in the chat's transcript), proposed
+(agent and import rows), superseded, expired and edited, each project's approved base, and
+one Needs You card per project. The driver runs in soak mode, so the engine's card loop does
+not run there; the seed runs the card pass itself.
+
 `scale` requires a private JSON shape. Create a SQLite backup first; the
 extractor opens only the backup and emits aggregate counts. It also reads local
 Git metadata to count repositories, worktrees and branches. Keep the resulting

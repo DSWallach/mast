@@ -155,7 +155,7 @@ def start(args):
             die(f"unknown start option {flag}", 2)
     if not seed.isdigit():
         die("--seed must be a number", 2)
-    if preset not in ("small", "medium", "scale", "builds", "scheduled-pins", "work-item-review", "item-model-defaults"):
+    if preset not in ("small", "medium", "scale", "builds", "scheduled-pins", "work-item-review", "item-model-defaults", "handoff-directives"):
         die("unknown --preset", 2)
     if preset == "scale" and not os.environ.get("MAST_UI_DRIVER_SHAPE"):
         die("scale preset requires MAST_UI_DRIVER_SHAPE", 2)

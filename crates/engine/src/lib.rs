@@ -1001,6 +1001,9 @@ impl EngineCore {
                 data_dir.to_path_buf(),
                 work_queue_cancel.clone(),
             );
+        }
+        // The embedded driver runs under soak and needs the card closed by the engine like a live one.
+        if !soak || cfg!(feature = "ui-driver-hooks") {
             // Raises and closes each project's directive review card and notices.
             directives::card::spawn(workspace.clone(), work_queue_cancel.clone());
         }
