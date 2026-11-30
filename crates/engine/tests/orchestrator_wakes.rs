@@ -171,7 +171,7 @@ async fn link_down_notices_never_wake_a_finished_chat() {
     start_orch_turn(&rig).await;
     let _ = rig.finish.send(());
     rig.wait_for(|| !rig.core.sessions.turn_in_flight(ORCH), "the turn to finish").await;
-    rig.wakes.ingest_sessions(&[session(ORCH, SessionStatus::Completed)]).await;
+    rig.wakes.ingest_sessions(&[session(ORCH, SessionStatus::Idle)]).await;
     let parents = vec![ORCH.to_string()];
     rig.wakes.note_peer_unreachable("fedora", "o1", &parents, "refused").await;
     rig.advance(10 * WAKE_WINDOW_MS + 2 * USER_QUIET_MS);
