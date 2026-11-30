@@ -59,6 +59,7 @@ An item can carry instructions. A chat started in it gets, in order, the Space's
 - Type `/` in the editor to pick a skill.
 - If you change the instructions after a chat has started, the chat shows **Instructions changed**. Click **Compare**, then **Apply** to use the new ones from the next turn. Codex asks to start a fresh session.
 - Agents can propose instructions, but only you can accept them.
+- Rules, decisions and preferences you state in chat can also be recorded as directives, which replace each other instead of piling up. A chat gets the project's directive list after its instructions, in the same envelope, so a new chat or a chat after a hand-off never reads a rule you retired. See [Hand off to a new chat](orchestrating.md#hand-off-to-a-new-chat).
 
 ## Start Chat
 

@@ -5,8 +5,8 @@ steer future work, such as "Desktop slots a–f; heavy cap 2 in a–d, 1 in e/f"
 The ledger stores each directive once, with an identity, a source and a status,
 so a later directive can retire an earlier one everywhere instead of a model
 re-copying both into every hand-off. This page covers the model and the
-protocol (IS-T1). Successor delivery, the Needs You card and copy retirement
-come in later tasks.
+protocol (IS-T1) and, from "Enforcement" below, what successors and live chats
+get (IS-T2). The Needs You card and copy retirement come in later tasks.
 
 Code: `crates/proto/src/directives.rs` (wire types and the shared resolver),
 `crates/doc/src/registry/work_outline/directives.rs` (rows and write rules),
@@ -183,3 +183,99 @@ local user and reply with `WorkOutlineMutateReply` (`directiveId`,
 the engine reach them with their own actors. Every proto change is additive.
 
 MCP tools are documented in `docs/mcp.md` ("Directive ledger tools").
+
+## Enforcement (IS-T2)
+
+Code: `crates/proto/src/directives_render.rs` (the block and its keys),
+`crates/engine/src/directives/render.rs` and `nudge.rs` (hand-off text, the
+recorded generation, status substitution, update messages and the marker
+nudge), `crates/doc/src/registry/work_outline/instructions.rs`
+(`directive_refresh`, envelope version 2) and `DocHost::refresh_directive_revision`.
+
+### The block and its keys
+
+`render_directive_block` writes a `<mast_directives>` block for a project's set
+(the Space root plus the project's items): **In force**, **Provisional** (in
+force, pending confirmation), **Proposed, NOT in force** and **Retired**.
+Rules and decisions are never dropped. Over 40 entries or 6,000 characters the
+oldest in-force preferences collapse into a counted line, then proposals are
+cut with a count; Retired is capped at ten lines. A set too long for a
+hand-off adds a one-line note to the prompt.
+
+Three hashes, none of them the stored `set_hash` (which includes the state, and
+state changes with time and no write):
+
+| Key | Covers | Used for |
+|---|---|---|
+| Delivery key | active directives (id, text hash) and the retired set | whether a live chat needs an update |
+| `retiredSetHash` | sorted ids of the retired set, uncapped | stored in the version 2 body, so "since the selected revision" is a set comparison and never a clock comparison |
+| Mint key | active (in force and provisional merged) and proposed directives | whether a hand-off writes a set revision |
+
+The **retired set** is the superseded or expired directives of the project's
+scope that were *ever in force*: an approval was recorded, or the source is a
+user message. A proposal that was only ever proposed and then expires or is
+superseded is excluded, so it never changes a key and never respawns a chat.
+The 24-hour provisional confirmation changes neither the delivery key nor the
+mint key. A retired directive purged from the registry drops out of the set
+and changes the delivery key once (one Replace respawn with an empty diff).
+
+### Hand-offs
+
+Every successor prompt gets the block with the directives retired since the
+predecessor started (`handoff_directives`): the launch adds it after the
+hand-off lines for every recorded hand-off (dialog, `hand_off_orchestrator`,
+automatic Manager and coordinator, credit fallback, context swap), and
+`create_credit_successor` adds it to a successor that is not a recorded
+hand-off. The text is added after the launch inputs are claimed, so a retry
+keeps what the first attempt delivered.
+
+The hand-off records one set revision when the mint key differs from the latest
+revision's, as the system actor. The operation id hashes the project, the
+parent revision and the mint key, so a replay or a racing hand-off over the same
+parent writes one row. The shared row has no holder chat. Over the 60-entry
+revision limit nothing is recorded, the block renders from the live views and
+the prompt says to call `directive_list`.
+
+The Manager and Coordinator status seeds have the bodies of `## Decisions` and
+`## Standing preferences` replaced by "Replaced by Mast with the current
+directive set (...)" when the project has a directive in force. The headings,
+their order and every other line stay, so the stored status and the validator
+are unchanged.
+
+### Envelope version 2
+
+`InstructionRevisionBody.directives` holds the rendered block, the delivery key,
+`retiredSetHash` and `retiredCount`. A version 2 hash covers the section, and the
+envelope renders the block after the Work Outline instructions. Version 1 bodies
+serialize, hash and render exactly as before. A revision is built as version 2
+only when a launch runs on this host (which reads version 2) or when the hosting
+peer advertises `directive-ledger-v1` (`CreateInstructionRevisionParams.directives`),
+and only when the project has directives to show.
+
+### Live delivery
+
+At the next message to a chat (queue time, and for a user-authored send), the
+engine compares the selected revision's delivery key with the current one
+(`directive_refresh`). When they differ it creates a revision from the selected
+one, so unapplied instruction edits stay unapplied, and applies it at that
+message's turn boundary. Claude replaces it in place. Codex and Cursor, and a
+host that does not advertise `directive-ledger-v1`, get a system message
+instead, with an id derived from the chat and the delivery key. "Delivered" for
+that path means the id is already queued, a command or a transcript entry
+(`DocHost::message_id_seen`); the queue itself does not deduplicate by id.
+
+### Nudges
+
+The Manager and Coordinator status requests end with one sentence asking the
+chat to call `directive_list` and propose what is missing. At the end of a
+completed turn of a Manager, Lead or coordinator, a last message from David
+containing a marker word ("instead", "from now on", "never", "always", "any
+more", "replace", "correction", "stop") with no `directive_propose` call after it
+queues one system message, once per message id.
+
+### Not covered
+
+The overflow Notice is a line in the prompt, not a Needs You item. IS-T3 adds
+the card. `LeadContextPacket.directiveRevisionId` is on the wire and rendered
+as one line; no production caller builds the packet yet, and the pin resolver
+that waits for the revision to sync is not written.
