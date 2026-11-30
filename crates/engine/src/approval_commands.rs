@@ -1761,7 +1761,8 @@ mod tests {
         // A long name is cut with a mark.
         let long = script_description(&format!("#!/bin/sh\n. {}\n", "n".repeat(300)));
         let card = proposal_detail(&rule, Some(&long), "", 4_000).unwrap();
-        assert!(card.contains(&format!("{}…", "n".repeat(MAX_SOURCED_NAME_CHARS - 1))) && !card.contains(&"n".repeat(MAX_SOURCED_NAME_CHARS + 1)), "{card}");
+        let warning = card.lines().find(|line| line.starts_with("WARNING")).unwrap_or_default();
+        assert!(warning.contains(&format!("{}…", "n".repeat(MAX_SOURCED_NAME_CHARS - 1))) && !warning.contains(&"n".repeat(MAX_SOURCED_NAME_CHARS + 1)), "{card}");
     }
 
     #[cfg(unix)]
