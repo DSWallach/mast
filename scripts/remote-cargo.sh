@@ -26,7 +26,7 @@ desktop slot (a-f), so only --owner macbook is accepted; any other owner, includ
 refused. At most three heavy jobs across a-d and one across e+f at once, with load under 24, 6 GiB
 available and 50 GiB projected free disk, is policy: the script does not classify jobs.
 --admit: concurrent slots. Only slots a b c d e f, each in ~/Work/mast-wt-build-<slot> with CARGO_TARGET_DIR
-~/Work/mast-target-<slot>, and CARGO_INCREMENTAL=0 except in slot a, and CARGO_BUILD_JOBS, NEXTEST_TEST_THREADS and RUST_TEST_THREADS default to 6 (a-d: 4 slots x 6 = 24 cores) when the slot env sets none. Refuses when REMOTE_CARGO_MAX_JOBS (6)
+~/Work/mast-target-<slot>, and CARGO_INCREMENTAL from the slot env (--checkout <0|1>; 0 when the env is missing or leaves it unset, outside slot a), and CARGO_BUILD_JOBS, NEXTEST_TEST_THREADS and RUST_TEST_THREADS default to 6 (a-d: 4 slots x 6 = 24 cores) when the slot env sets none. Refuses when REMOTE_CARGO_MAX_JOBS (6)
 jobs already run, when free disk after reserving 10 GiB per running job is under 15 GiB, or when
 MemAvailable less 2 GiB per running job is under 4 GiB. It shares the device lock, so it excludes
 --device-serial jobs, and it holds the quiet-window lock shared. --quiet-window: same slot policy; needs an
@@ -286,9 +286,12 @@ run_logged() {
         else
             CARGO_TARGET_DIR=$HOME/Work/mast-target-$slot
             export CARGO_TARGET_DIR
+            # No slot env: keep the safe default of no incremental compilation outside slot a.
+            if [ "$mode" != - ] && [ "$slot" != a ]; then CARGO_INCREMENTAL=0; export CARGO_INCREMENTAL; fi
         fi
-        # The concurrent slots keep incremental compilation to slot a.
-        if [ "$mode" != - ] && [ "$slot" != a ]; then CARGO_INCREMENTAL=0; export CARGO_INCREMENTAL; fi
+        # With a slot env, every slot takes CARGO_INCREMENTAL from it (written by --checkout <0|1>);
+        # outside slot a an env that leaves it unset still means 0.
+        if [ "$mode" != - ] && [ "$slot" != a ]; then : "${CARGO_INCREMENTAL:=0}"; export CARGO_INCREMENTAL; fi
         if [ "$mode" != - ]; then
             : "${CARGO_BUILD_JOBS:=6}" "${NEXTEST_TEST_THREADS:=6}" "${RUST_TEST_THREADS:=6}"
             export CARGO_BUILD_JOBS NEXTEST_TEST_THREADS RUST_TEST_THREADS

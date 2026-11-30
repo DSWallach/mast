@@ -255,7 +255,7 @@ check "--admit and --quiet-window together are a usage error" 2 "Usage" -- rc st
 check "--admit and --device-serial together are a usage error" 2 "Usage" -- rc start --admit --device-serial S h $W/mast-wt-build-a a $tag-both -- cargo ok
 check "--device-serial twice is a usage error" 2 "Usage" -- rc start --device-serial S --device-serial T h $W/mast-wt-build-a a $tag-both -- cargo ok
 
-# Resource policy: slot allowlist, checkout and cache mapping, incremental only in slot a.
+# Resource policy: slot allowlist, checkout and cache mapping, incremental from the slot env on every slot.
 check "an unlisted slot is refused" 1 "not one of" -- $A $W/mast-wt-build-g g $tag-badslot -- cargo ok
 check "a slot in another slot's checkout is refused" 1 "must run in" -- $A $W/mast-wt-build-a b $tag-baddir -- cargo ok
 check "a slot in an unrelated checkout is refused" 1 "must run in" -- $A $W/other a $tag-baddir2 -- cargo ok
@@ -265,9 +265,16 @@ check "a slot env that points at another slot's cache is refused" 1 "must use CA
 echo 'export CARGO_INCREMENTAL=1; export CARGO_TARGET_DIR=$HOME/Work/mast-target-b' > $W/mast-slot-b.env
 [ ! -e "/tmp/$tag-badtgt.pid" ] && pass "a refused policy start leaves no pid file" || fail "a refused policy start left its pid file"
 check "slot b runs admitted with its own cache" 0 "started" -- $A $W/mast-wt-build-b b $tag-inc -- cargo env
-check "slot b is forced to CARGO_INCREMENTAL=0 whatever its env says" 0 "INC=0 TGT=$W/mast-target-b" -- rc wait h $tag-inc 20s
+check "slot b takes CARGO_INCREMENTAL=1 from its env" 0 "INC=1 TGT=$W/mast-target-b" -- rc wait h $tag-inc 20s
 check "slot a keeps its own incremental setting" 0 "started" -- $A $W/mast-wt-build-a a $tag-inca -- cargo env
 check "slot a is not forced" 0 "INC= TGT=$W/mast-target-a" -- rc wait h $tag-inca 20s
+echo 'export CARGO_TARGET_DIR=$HOME/Work/mast-target-b' > $W/mast-slot-b.env
+check "slot b with an env that leaves it unset gets 0" 0 "started" -- $A $W/mast-wt-build-b b $tag-incu -- cargo env
+check "unset incremental defaults to 0 outside slot a" 0 "INC=0 TGT=$W/mast-target-b" -- rc wait h $tag-incu 20s
+rm -f $W/mast-slot-b.env
+check "slot b with no env gets 0" 0 "started" -- env CARGO_INCREMENTAL=1 sh "$script" start --admit h $W/mast-wt-build-b b $tag-incn -- cargo env
+check "no slot env keeps CARGO_INCREMENTAL=0" 0 "INC=0 TGT=$W/mast-target-b" -- rc wait h $tag-incn 20s
+echo 'export CARGO_INCREMENTAL=1; export CARGO_TARGET_DIR=$HOME/Work/mast-target-b' > $W/mast-slot-b.env
 check "an admitted slot with no job limit in its env gets 6" 0 "started" -- $A $W/mast-wt-build-b b $tag-jobs -- cargo jobs
 check "the default job limits are applied" 0 "JOBS=6 NT=6 RT=6" -- rc wait h $tag-jobs 20s
 check "a limit set by the caller is kept" 0 "started" -- env CARGO_BUILD_JOBS=3 sh "$script" start --admit h $W/mast-wt-build-b b $tag-jobs2 -- cargo jobs
