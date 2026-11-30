@@ -6983,7 +6983,11 @@ impl DocHost {
         }
         let Some(space) = workspace.chat(chat_id)?.and_then(|chat| chat.space_id) else { return Ok(()) };
         let text = match crate::directives::render::current_block_text(workspace, &space, work_item_id, now_ms()) {
-            Some(block) => crate::directives::render::directive_update_message(&block, key),
+            Some(block) => {
+                let retirements =
+                    crate::directives::retirement_notice::for_scope(workspace, &space, work_item_id, now_ms());
+                crate::directives::render::directive_update_message(&block, key, retirements.as_deref())
+            }
             None => crate::directives::render::directive_cleared_message(),
         };
         self.queue_message_core(chat_id, &text, Vec::new(), true, false, Some(id.as_str()), false)?;

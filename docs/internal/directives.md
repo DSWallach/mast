@@ -280,8 +280,18 @@ proposal. An instruction that follows a child template reads `unsupportedKind` (
 the template rule). A new replacement for a directive whose proposal is pending does not
 rewrite it: the user sees the old proposal's rationale and the newer retirement together.
 
-**Not done here.** The live-chat notice payload waits for the delivery entry point of
-IS-T2.
+**Live-chat notice.** IS-T4 sends nothing. `directives/retirement_notice.rs` writes the text
+of one payload for a project's set, and IS-T2's update message (`directive_update_message`,
+queued by `queue_directive_update_message`) appends it after the block. IS-T2's key
+(`directive_update_message_id`, chat and delivery key) is the only key, so a chat gets one
+message per revision however many retirements it carries, and one that already has the
+revision gets none. The payload says, as statements, `D-m is replaced by D-n.` (or `D-m has
+expired.`, or `... which has expired.`), then under each retirement the copies still owed: a
+document that still holds the old wording, an instruction whose proposed change awaits the
+user's approval, a copy pending on another device (by its name) and a copy on a device that is
+no longer paired. At most 12 lines, then `N more.` A chat that takes its revision in place
+(Claude on a host that reads envelope version 2) gets no message, so it sees only IS-T2's
+Retired section, which lists the retired wording and its replacement.
 
 ## Import
 

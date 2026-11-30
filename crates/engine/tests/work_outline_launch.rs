@@ -8604,7 +8604,7 @@ fn directive_update_turns(rig: &Rig, needle: &str) -> usize {
 async fn a_directive_update_message_is_queued_once_per_chat_and_key() {
     let rig = rig().await;
     mark_project(&rig).await;
-    let (_old, new) = seed_slot_supersession(&rig).await;
+    let (old, new) = seed_slot_supersession(&rig).await;
     let chat = launch(&rig, &params(&rig, "dir-message", "Start")).await.unwrap().chat_id;
     settle(&rig, &chat).await;
     let host = &rig.core.doc_host;
@@ -8615,6 +8615,9 @@ async fn a_directive_update_message_is_queued_once_per_chat_and_key() {
     assert_eq!(directive_update_turns(&rig, "directive update key-one"), 1, "a repeat is a no-op");
     let text = rig.mock.turns().iter().find(|turn| turn.prompt.contains("directive update key-one")).unwrap().prompt.clone();
     assert!(text.contains(&new.label) && text.contains("replaces every earlier list"), "{text}");
+    // IS-T4: the same single message names the retirement.
+    assert_eq!(text.matches("Retirements in this list:").count(), 1, "{text}");
+    assert!(text.contains(&format!("{} is replaced by {}.", old.label, new.label)), "{text}");
     // A different key is a new update.
     host.queue_directive_update_for_test(&chat, &rig.item, "key-two").unwrap();
     wait_for(|| directive_update_turns(&rig, "directive update key-two") == 1, "the second update").await;

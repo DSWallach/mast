@@ -368,12 +368,24 @@ pub fn substitute_status_sections(status: &str, replacement: &str) -> String {
 /// replace its instructions in place up to date (design §7.3), instead of
 /// forcing a context reset. `key` is the directive delivery key it was built
 /// for; the caller derives the message id from it, so a repeat is a no-op.
-pub fn directive_update_message(block_text: &str, key: &str) -> String {
-    format!(
+/// `retirements` is the IS-T4 payload (`retirement_notice`), added after the
+/// block: it never changes the key or the id.
+pub fn directive_update_message(block_text: &str, key: &str, retirements: Option<&str>) -> String {
+    let mut text = format!(
         "{}, not from the user: directive update {}]\nThe directive list changed. This list replaces every earlier list and any rule, decision or preference it contradicts:\n{block_text}",
         mast_proto::SYSTEM_MESSAGE_PREFIX,
         &key[..key.len().min(12)],
-    )
+    );
+    // IS-T4: every retirement of this list in the one message the key allows.
+    if let Some(retirements) = retirements {
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push('\n');
+        text.push_str(retirements);
+        text.push('\n');
+    }
+    text
 }
 
 /// The update message for a chat whose directive set became empty.

@@ -95,11 +95,27 @@ fn update_message_ids_are_stable_per_chat_and_key() {
 
 #[test]
 fn the_update_message_carries_the_block_and_says_it_replaces_earlier_lists() {
-    let text = directive_update_message("<mast_directives>\nIn force:\nD-3 [rule] x\n</mast_directives>\n", "0123456789abcdef");
+    let block = "<mast_directives>\nIn force:\nD-3 [rule] x\n</mast_directives>\n";
+    let text = directive_update_message(block, "0123456789abcdef", None);
     assert!(text.starts_with(mast_proto::SYSTEM_MESSAGE_PREFIX));
     assert!(text.contains("directive update 0123456789ab]"));
     assert!(text.contains("replaces every earlier list"));
     assert!(text.contains("D-3 [rule] x"));
+    assert!(!text.contains("Retirements in this list"));
+}
+
+#[test]
+fn the_retirement_payload_rides_in_the_one_update_message() {
+    let block = "<mast_directives>\nIn force:\nD-3 [rule] x\n</mast_directives>\n";
+    let payload = "Retirements in this list:\nD-1 is replaced by D-3.\nD-2 has expired.";
+    let text = directive_update_message(block, "0123456789abcdef", Some(payload));
+    assert!(text.ends_with(&format!("{payload}\n")));
+    assert_eq!(text.matches("directive update").count(), 1, "one message carries every retirement");
+    // The payload is not part of the key or the id: a repeat is still a no-op.
+    assert_eq!(
+        directive_update_message_id("chat-1", "0123456789abcdef"),
+        directive_update_message_id("chat-1", "0123456789abcdef")
+    );
 }
 
 fn revision(id: &str) -> DirectiveSetRevision {
