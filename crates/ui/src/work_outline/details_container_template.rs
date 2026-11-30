@@ -507,15 +507,44 @@ impl WorkItemDetails {
 
     /// The **Template** section: summary and actions, or the open editor.
     pub(super) fn render_container_template_section(
-        &self,
+        &mut self,
         item: &WorkItemView,
         snapshot: &WorkOutlineSnapshot,
         theme: &Theme,
         cx: &mut Context<Self>,
-    ) -> gpui::Div {
+    ) -> Option<AnyElement> {
         let state = section_state(snapshot, item);
-        let mut header = crate::components::outline_detail_row(theme).flex_wrap()
-            .child(crate::components::outline_list_heading("Child template".into(), theme));
+        let parent_has_template = item
+            .parent_work_item_id
+            .as_deref()
+            .and_then(|id| snapshot.item(id))
+            .is_some_and(|parent| parent.container_template.is_some());
+        let mut summary = Vec::new();
+        if state.has_rules {
+            summary.push(crate::components::SummaryChip::neutral("rules set"));
+        }
+        if parent_has_template {
+            summary.push(if state.doesnt_follow {
+                crate::components::SummaryChip::new("detached", crate::components::SummaryTone::Warning)
+            } else {
+                crate::components::SummaryChip::neutral("follows")
+            });
+        }
+        let forced_open = self.container_template.editor.is_some();
+        Some(self.section("container-template", "Container template", summary, forced_open, theme, cx, |this, cx| {
+            this.container_template_body(item, snapshot, &state, theme, cx).into_any_element()
+        }))
+    }
+
+    fn container_template_body(
+        &self,
+        item: &WorkItemView,
+        snapshot: &WorkOutlineSnapshot,
+        state: &SectionState,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let mut header = crate::components::outline_detail_row(theme).flex_wrap();
         let editing = self.container_template.editor.is_some();
         if !editing {
             header = header.child(

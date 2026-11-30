@@ -1,5 +1,14 @@
 use super::*;
 
+/// The sidebar's Needs You row label: the global open count when there is one.
+pub(super) fn needs_you_row_label(open: usize) -> String {
+    if open > 0 {
+        format!("Needs You ({open})")
+    } else {
+        "Needs You".to_string()
+    }
+}
+
 impl Overview {
     /// Switch the main column's presentation and persist it.
     pub(super) fn set_mode(&mut self, mode: OverviewMode, cx: &mut Context<Self>) {
@@ -145,17 +154,14 @@ impl Overview {
             &RequestScope::Global,
         );
         let open = needs_you_count(&spaces, native.len());
-        let label = if open > 0 {
-            format!("Required actions ({open})")
-        } else {
-            "Required actions".to_string()
-        };
+        let label = needs_you_row_label(open);
         out.push(
             pill(
                 "outline-required-actions",
                 label.clone(),
                 self.required_actions_panel.is_some(),
             )
+            .when(self.in_sidebar, |el| el.w_full())
             .debug_selector(|| format!("outline-required-actions-{label}"))
             .hint(
                 "Requests waiting on you",
@@ -675,6 +681,13 @@ impl Overview {
         });
         self.outline
             .update(cx, |outline, cx| outline.select(&key, cx));
+        if self.pending_effective.is_some() || self.pending_proposals.is_some() {
+            // A section opens under the page's kind, which needs the snapshot.
+            let space_id = details.read(cx).space_id.clone();
+            let snapshot = self.outline_snapshot(&space_id, cx);
+            let chats = self.outline_chats.clone();
+            details.update(cx, |details, _| details.set_data(snapshot, chats));
+        }
         if let Some((space, item)) = self.pending_effective.take() {
             details.update(cx, |details, cx| {
                 if details.space_id == space && details.item_id == item {

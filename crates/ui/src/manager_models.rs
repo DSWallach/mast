@@ -82,6 +82,19 @@ impl ManagerModels {
         true
     }
 
+    /// Whether the caller should start a load now because the user asked for
+    /// one (Reload, Retry). Whatever the catalog holds is replaced, so a
+    /// failure shows as the error; only a load already in flight is left alone.
+    pub(crate) fn begin_reload(&mut self, target: &Option<String>, harness: HarnessId) -> bool {
+        let key = (target.clone(), harness);
+        if matches!(self.catalogs.get(&key), Some(CatalogState::Loading)) {
+            return false;
+        }
+        self.refreshing.remove(&key);
+        self.catalogs.insert(key, CatalogState::Loading);
+        true
+    }
+
     /// Record how a load ended. A refresh that fails keeps the rows it had and
     /// waits another [`REFRESH_AFTER`].
     pub(crate) fn finish(

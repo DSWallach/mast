@@ -78,9 +78,33 @@ impl WorkItemDetails {
         self.required_actions.clone()
     }
 
+    /// Whether a section is open on this page by the stored choice or its
+    /// default (tests).
+    #[cfg(test)]
+    pub(crate) fn section_is_open(&self, id: &str) -> bool {
+        self.sections.is_open(self.detail_kind(), id, false)
+    }
+
+    /// Store a section's open choice the way a header click does (tests).
+    #[cfg(test)]
+    pub(crate) fn store_section_choice(&mut self, id: &'static str, open: bool, cx: &mut Context<Self>) {
+        let dir = self.state.read(cx).data_dir.clone();
+        self.sections.ensure_loaded(dir.as_deref());
+        let kind = self.detail_kind();
+        self.sections.set(kind, id, open, dir.as_deref());
+        cx.notify();
+    }
+
+    /// Expand all (`true`) or Collapse all (`false`), as the action bar's buttons
+    /// do; the Space root has no such buttons (tests).
+    #[cfg(test)]
+    pub(crate) fn set_all_sections_for_test(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.set_all_sections(open, cx);
+    }
+
     /// Expand Proposed instructions (the Outline / chat-header indicators).
     pub(crate) fn open_proposals(&mut self, cx: &mut Context<Self>) {
-        self.proposals_open = true;
+        self.reveal_section("proposals", cx);
         cx.notify();
     }
 
@@ -224,7 +248,7 @@ impl WorkItemDetails {
         let Some(proposal) = self.proposal(&proposal_id) else {
             return;
         };
-        self.proposals_open = true;
+        self.reveal_section("proposals", cx);
         self.proposals_error = None;
         self.proposal_review = Some(ProposalReview {
             proposal_id,
@@ -523,14 +547,15 @@ impl WorkItemDetails {
         )
     }
 
-    /// The Required actions section (header with the open count; open by
-    /// default while something is open).
+    /// The Required actions section (summary chip with the open count; forced
+    /// open while something is open). On the Space root the merged-handoff
+    /// setting stays below it, visible whether the section is open or not.
     pub(super) fn render_required_actions_section(
         &mut self,
         snapshot: &Arc<WorkOutlineSnapshot>,
         theme: &Theme,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> Option<AnyElement> {
         let label = self
             .state
             .read(cx)
@@ -549,62 +574,58 @@ impl WorkItemDetails {
         let open_count = rows.open.len();
         // A Reply & resolve keeps the section open so its Open chat link
         // stays in reach after the last open request resolved.
-        let open = self
-            .required_actions_open
-            .unwrap_or(open_count > 0 || self.required_actions.read(cx).has_replied());
-        let header_color = if open_count > 0 {
-            chips::attention_color(theme)
+        let forced_open = open_count > 0 || self.required_actions.read(cx).has_replied();
+        let chip = if open_count > 0 {
+            crate::components::SummaryChip::attention(format!("{open_count} open"))
         } else {
-            theme.text_muted
+            crate::components::SummaryChip::neutral("0 open")
         };
         let resolve_merged = snapshot.space_settings.resolve_merged_handoffs;
         let is_space_root = self.item_id == SPACE_ROOT_ITEM_ID;
-        div()
-            .debug_selector(|| "work-item-required-actions".into())
-            .flex()
-            .flex_col()
-            .gap(px(4.0))
-            .child(
-                crate::components::outline_section_header(
-                    "work-item-required-actions-toggle",
-                    format!("Required actions ({open_count})"),
-                    open,
-                    theme,
-                )
-                .text_color(header_color)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.required_actions_open = Some(!open);
-                    cx.notify();
-                })),
-            )
-            .when(open, |el| el.child(self.required_actions.clone()))
-            .when(is_space_root, |el| el.child(
-                div()
-                    .id("resolve-merged-handoffs")
-                    .debug_selector(|| "resolve-merged-handoffs".into())
-                    .text_size(crate::typography::ui_rems(11.0))
-                    .text_color(theme.text_muted)
-                    .cursor_pointer()
-                    .child(if resolve_merged { "☑ Resolve handoffs when their PR merges" } else { "☐ Resolve handoffs when their PR merges" })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let task = this.state.read(cx).work_outline_actions().mutate(
-                            mast_proto::WorkOutlineMutation::SetResolveMergedHandoffs(
-                                mast_proto::work_outline::SetResolveMergedHandoffsParams {
-                                    space_id: this.space_id.clone(), enabled: !resolve_merged,
-                                    operation_id: crate::work_outline::actions::new_operation_id(),
-                                }
-                            )
-                        );
-                        cx.spawn(async move |this, cx| {
-                            let result = task.await;
-                            this.update(cx, |this, cx| {
-                                if let Err(error) = result { this.error = Some(error.message); }
-                                cx.notify();
-                            }).ok();
-                        }).detach();
-                    }))
-            ))
-            .into_any_element()
+        let section = self.section(
+            "required-actions",
+            "Required actions",
+            vec![chip],
+            forced_open,
+            theme,
+            cx,
+            |this, _| this.required_actions.clone().into_any_element(),
+        );
+        Some(
+            div()
+                .debug_selector(|| "work-item-required-actions".into())
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(section)
+                .when(is_space_root, |el| el.child(
+                    div()
+                        .id("resolve-merged-handoffs")
+                        .debug_selector(|| "resolve-merged-handoffs".into())
+                        .text_size(crate::typography::ui_rems(11.0))
+                        .text_color(theme.text_muted)
+                        .cursor_pointer()
+                        .child(if resolve_merged { "☑ Resolve handoffs when their PR merges" } else { "☐ Resolve handoffs when their PR merges" })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let task = this.state.read(cx).work_outline_actions().mutate(
+                                mast_proto::WorkOutlineMutation::SetResolveMergedHandoffs(
+                                    mast_proto::work_outline::SetResolveMergedHandoffsParams {
+                                        space_id: this.space_id.clone(), enabled: !resolve_merged,
+                                        operation_id: crate::work_outline::actions::new_operation_id(),
+                                    }
+                                )
+                            );
+                            cx.spawn(async move |this, cx| {
+                                let result = task.await;
+                                this.update(cx, |this, cx| {
+                                    if let Err(error) = result { this.error = Some(error.message); }
+                                    cx.notify();
+                                }).ok();
+                            }).detach();
+                        }))
+                ))
+                .into_any_element(),
+        )
     }
 
     /// Proposed instructions for this scope; `None` when there are none.
@@ -625,73 +646,74 @@ impl WorkItemDetails {
         let (pending, reviewed): (Vec<_>, Vec<_>) = proposals
             .into_iter()
             .partition(required_actions::is_pending);
-        let open = self.proposals_open || self.proposal_review.is_some();
+        let chip = if pending.is_empty() {
+            crate::components::SummaryChip::neutral("0 pending")
+        } else {
+            crate::components::SummaryChip::attention(format!("{} pending", pending.len()))
+        };
+        let forced_open = self.proposal_review.is_some();
         let now = chrono::Utc::now();
-        let mut section = crate::components::outline_proposal_section(theme)
-            .child(
-                crate::components::outline_section_header(
-                    "work-item-proposals-toggle",
-                    if pending.is_empty() {
-                        "Proposed instructions".to_owned()
-                    } else {
-                        format!("Proposed instructions ({} pending)", pending.len())
-                    },
-                    open,
-                    theme,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.proposals_open = !this.proposals_open;
-                    cx.notify();
-                })),
-            );
-        if !open {
-            return Some(section.into_any_element());
-        }
-        if pending.is_empty() {
-            section = section.child(
-                crate::components::outline_section_message("No pending proposals".into(), theme.text_faint, theme),
-            );
-        } else if pending.len() > 1 {
-            section = section.child(
-                div()
-                    .flex()
-                    .justify_end()
-                    .mb(px(4.0))
-                    .child(
-                        crate::work_outline::hints::details_button(
-                            "work-item-proposals-accept-all",
-                            "Accept all updates",
-                            theme,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.accept_all_proposals(cx);
-                        })),
-                    ),
-            );
-        }
-        section = section.children(self.render_pending_proposal_groups(pending, snapshot, theme, cx));
-        if !reviewed.is_empty() {
-            let history_open = self.proposal_history_open;
-            section = section.child(
-                crate::components::outline_proposal_history(reviewed.len(), history_open, theme)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.proposal_history_open = !this.proposal_history_open;
-                        cx.notify();
-                    })),
-            );
-            if history_open {
-                for proposal in reviewed {
-                    section = section.child(Self::render_reviewed_proposal(&proposal, now, theme));
+        let section = self.section(
+            "proposals",
+            "Proposed instructions",
+            vec![chip],
+            forced_open,
+            theme,
+            cx,
+            |this, cx| {
+                let mut section = crate::components::outline_detail_section(theme);
+                if pending.is_empty() {
+                    section = section.child(
+                        crate::components::outline_section_message("No pending proposals".into(), theme.text_faint, theme),
+                    );
+                } else if pending.len() > 1 {
+                    section = section.child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .mb(px(4.0))
+                            .child(
+                                crate::work_outline::hints::details_button(
+                                    "work-item-proposals-accept-all",
+                                    "Accept all updates",
+                                    theme,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.accept_all_proposals(cx);
+                                })),
+                            ),
+                    );
                 }
-            }
-        }
-        if let Some(error) = self.proposals_error.clone() {
-            section = section.child(
-                crate::components::outline_section_message(error, theme.warning, theme)
-                    .debug_selector(|| "work-item-proposals-error".into()),
-            );
-        }
-        Some(section.into_any_element())
+                section = section.children(this.render_pending_proposal_groups(pending, snapshot, theme, cx));
+                if !reviewed.is_empty() {
+                    let history_open = this.proposal_history_open;
+                    section = section.child(
+                        crate::components::outline_proposal_history(reviewed.len(), history_open, theme)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.proposal_history_open = !this.proposal_history_open;
+                                cx.notify();
+                            })),
+                    );
+                    if history_open {
+                        for proposal in reviewed {
+                            section = section.child(Self::render_reviewed_proposal(&proposal, now, theme));
+                        }
+                    }
+                }
+                if let Some(error) = this.proposals_error.clone() {
+                    section = section.child(
+                        crate::components::outline_section_message(error, theme.warning, theme)
+                            .debug_selector(|| "work-item-proposals-error".into()),
+                    );
+                }
+                section.into_any_element()
+            },
+        );
+        Some(
+            crate::components::outline_proposal_section(theme)
+                .child(section)
+                .into_any_element(),
+        )
     }
 
     pub(super) fn render_pending_proposal_groups(

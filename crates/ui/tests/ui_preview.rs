@@ -146,6 +146,12 @@ fn render_preview(request: Option<&serde_json::Value>) -> anyhow::Result<std::pa
         "details",
         "details-swarm",
         "details-manager",
+        "details-project",
+        "details-models-space",
+        "details-models-editor",
+        "details-collapsed",
+        "tracker-docked-narrow",
+        "start-chat-prefill",
         "artifact",
         "walkthrough",
         "handoff",
@@ -295,12 +301,28 @@ fn render_preview(request: Option<&serde_json::Value>) -> anyhow::Result<std::pa
             let image = image::open(&path)?.into_rgba8();
             // Scratch copy in the shared target directory; the sheet keeps the pixels.
             let _ = std::fs::remove_file(&path);
-            let image = imageops::resize(
-                &image,
-                cell_width,
-                cell_height,
-                imageops::FilterType::Lanczos3,
-            );
+            let image = if cell.screen == "tracker-docked-narrow" {
+                // The narrow Tracker is a narrower window than the cell. Fit it inside the cell at
+                // its own aspect ratio, so the pane is not stretched back to the standard width.
+                let scale = (f64::from(cell_width) / f64::from(image.width()))
+                    .min(f64::from(cell_height) / f64::from(image.height()));
+                let fitted = imageops::resize(
+                    &image,
+                    ((f64::from(image.width()) * scale) as u32).max(1),
+                    ((f64::from(image.height()) * scale) as u32).max(1),
+                    imageops::FilterType::Lanczos3,
+                );
+                let mut canvas = RgbaImage::from_pixel(cell_width, cell_height, image::Rgba([255, 255, 255, 255]));
+                imageops::replace(&mut canvas, &fitted, 0, 0);
+                canvas
+            } else {
+                imageops::resize(
+                    &image,
+                    cell_width,
+                    cell_height,
+                    imageops::FilterType::Lanczos3,
+                )
+            };
             imageops::replace(
                 &mut sheet,
                 &image,

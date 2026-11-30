@@ -16,6 +16,8 @@ use crate::work_outline::store::{fixture_ids::*, fixture_snapshot};
 struct Host {
     shell: Entity<Shell>,
     tab: bool,
+    /// Width of the box the Item or Team tab is drawn in.
+    body_width: f32,
     _dir: tempfile::TempDir,
 }
 
@@ -23,6 +25,7 @@ impl Render for Host {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::default();
         let tab = self.tab;
+        let body_width = self.body_width;
         let (header, body, admin_dialog, hand_off_dialog) = self.shell.update(cx, |shell, cx| {
             let header = shell.render_chat_header_metadata(&theme, cx);
             let body = tab.then(|| match shell.resolved_right_active(cx) {
@@ -45,7 +48,7 @@ impl Render for Host {
             .h(px(600.0))
             .children(header)
             .children(admin_dialog)
-            .children(body.map(|body| div().w(px(420.0)).h(px(500.0)).child(body)))
+            .children(body.map(|body| div().w(px(body_width)).h(px(500.0)).child(body)))
             .children(hand_off_dialog)
     }
 }
@@ -75,6 +78,17 @@ pub(super) fn mount<'a>(
     cx: &'a mut TestAppContext,
     chat_id: &'static str,
     tab: bool,
+    edit: impl FnOnce(&mut WorkOutlineSnapshot) + 'static,
+) -> (Entity<Shell>, &'a mut VisualTestContext) {
+    mount_sized(cx, chat_id, tab, 420.0, edit)
+}
+
+/// [`mount`] with the tab drawn in a box `body_width` wide.
+pub(super) fn mount_sized<'a>(
+    cx: &'a mut TestAppContext,
+    chat_id: &'static str,
+    tab: bool,
+    body_width: f32,
     edit: impl FnOnce(&mut WorkOutlineSnapshot) + 'static,
 ) -> (Entity<Shell>, &'a mut VisualTestContext) {
     let dir = tempfile::tempdir().unwrap();
@@ -162,6 +176,7 @@ pub(super) fn mount<'a>(
         Host {
             shell,
             tab,
+            body_width,
             _dir: dir,
         }
     });
@@ -1633,7 +1648,7 @@ fn the_item_tab_stays_readable_with_maximal_data(cx: &mut TestAppContext) {
 
 /// `n` workers under CHAT_API: child chats on the same project. Worker 0 is
 /// working, 1 waits on an ask, 2 has a Ready-to-merge ask; the rest idle.
-fn add_workers(shell: &Entity<Shell>, vcx: &mut VisualTestContext, n: usize) {
+pub(super) fn add_workers(shell: &Entity<Shell>, vcx: &mut VisualTestContext, n: usize) {
     shell.update(vcx, |shell, cx| {
         let now = chrono::Utc::now();
         shell.state.update(cx, |state, _| {
@@ -3877,7 +3892,9 @@ fn the_team_header_has_wake_switches_and_shows_held_and_unseen_only_when_present
     shell.update(vcx, |shell, cx| shell.open_team_tab(cx));
     draw(vcx);
     assert!(!has(vcx, "team-wake-toggle-enabled"));
+    assert!(!has(vcx, "tracker-wake-menu"));
     click_selector(vcx, "tracker-wake-settings");
+    assert!(has(vcx, "tracker-wake-menu"));
     for key in [
         "enabled",
         "required-actions",
@@ -4813,4 +4830,692 @@ fn outline_tracker_opens_selected_coordinator_chat(cx: &mut TestAppContext) {
         assert_eq!(shell.active_chat, CHAT_UI);
         assert_eq!(shell.resolved_right_active(cx), RightSurface::Team);
     });
+}
+
+fn leak_selector(text: String) -> &'static str {
+    Box::leak(text.into_boxed_str())
+}
+
+#[gpui::test]
+fn converted_tracker_headings_keep_their_selectors_keys_polarity_and_defaults(cx: &mut TestAppContext) {
+    use mast_engine::work_outline_health::HealthEntry;
+    let (shell, vcx) = mount(cx, CHAT_API, true, |snapshot| {
+        queued_project_without_prs(true)(snapshot);
+        snapshot.external_runs = vec![external_run("run-live", API_AUTH, "live", 30, None)];
+    });
+    shell.update(vcx, |shell, cx| {
+        shell.open_team_tab(cx);
+        shell.set_tracker_health_for_test(
+            vec![HealthEntry::ChatOnContainer { item_id: "q-queued".into(), chat_id: "w-elsewhere".into() }],
+            vec![("q-queued".into(), "Queued item".into())],
+        );
+    });
+    draw(vcx);
+    for selector in [
+        "tracker-section-queue",
+        "tracker-queue",
+        "tracker-section-not-queued",
+        "tracker-not-queued",
+        "tracker-cleanup-heading",
+        "tracker-section-wake",
+        "tracker-section-runs",
+        "tracker-runs",
+        "tracker-group-work",
+        "tracker-group-maintenance",
+    ] {
+        assert!(has(vcx, selector), "{selector}");
+    }
+    // An existing profile has no saved sections, so every default shows: the Queue,
+    // Not queued and Runs open, Cleanup and Wake settings closed.
+    shell.read_with(vcx, |shell, _| assert!(shell.settings.tracker_sections.is_empty()));
+    assert!(has(vcx, "tracker-queue-row-q-queued") && has(vcx, "tracker-queue-add-q-loose"));
+    assert!(has(vcx, "tracker-run-run-live"));
+    assert!(!has(vcx, "tracker-cleanup") && !has(vcx, "tracker-wake-menu"));
+
+    // True still means collapsed: closing an open section saves true, opening a
+    // closed one saves false.
+    click_selector(vcx, "tracker-section-queue");
+    shell.read_with(vcx, |shell, _| assert_eq!(shell.settings.tracker_sections.get("queue"), Some(&true)));
+    assert!(!has(vcx, "tracker-queue-row-q-queued"));
+    click_selector(vcx, "tracker-section-queue");
+    shell.read_with(vcx, |shell, _| assert_eq!(shell.settings.tracker_sections.get("queue"), Some(&false)));
+    assert!(has(vcx, "tracker-queue-row-q-queued"));
+    click_selector(vcx, "tracker-cleanup-heading");
+    shell.read_with(vcx, |shell, _| assert_eq!(shell.settings.tracker_sections.get("cleanup"), Some(&false)));
+    assert!(has(vcx, "tracker-cleanup"));
+    click_selector(vcx, "tracker-wake-settings");
+    shell.read_with(vcx, |shell, _| assert_eq!(shell.settings.tracker_sections.get("wake"), Some(&false)));
+    assert!(has(vcx, "tracker-wake-menu"));
+
+    // The lifecycle groups keep their keys: Building opens, and a Done group of
+    // five or fewer rows opens too.
+    let (shell, vcx) = mount(cx, CHAT_API, true, |_| {});
+    add_workers(&shell, vcx, 2);
+    shell.update(vcx, |shell, cx| shell.open_team_tab(cx));
+    draw(vcx);
+    assert!(has(vcx, "tracker-section-stage-building") && has(vcx, "team-worker-w-0"));
+    shell.read_with(vcx, |shell, _| {
+        assert!(!shell.tracker_section_collapsed("stage-building", false));
+    });
+    click_selector(vcx, "tracker-section-stage-building");
+    shell.read_with(vcx, |shell, _| assert_eq!(shell.settings.tracker_sections.get("stage-building"), Some(&true)));
+    assert!(!has(vcx, "team-worker-w-0"));
+}
+
+#[gpui::test]
+fn the_attention_section_has_an_explicit_default_and_is_forced_open_while_something_needs_an_answer(
+    cx: &mut TestAppContext,
+) {
+    let (shell, vcx) = mount(cx, CHAT_API, true, worker_asks);
+    add_workers(&shell, vcx, 3);
+    shell.update(vcx, |shell, cx| shell.open_team_tab(cx));
+    draw(vcx);
+    assert!(has(vcx, "tracker-group-attention"));
+    assert!(has(vcx, "tracker-section-attention"));
+    assert!(has(vcx, "tracker-attention-w-1"));
+    // With nothing saved it is open, and a saved collapse is ignored while a
+    // question is open.
+    shell.update(vcx, |shell, cx| {
+        assert!(shell.tracker_attention_open(false));
+        shell.settings.tracker_sections.insert("attention".into(), true);
+        assert!(shell.tracker_attention_open(true));
+        assert!(!shell.tracker_attention_open(false));
+        cx.notify();
+    });
+    draw(vcx);
+    assert!(has(vcx, "tracker-attention-w-1"));
+    // Closing it does nothing and writes nothing while it is forced open.
+    click_selector(vcx, "tracker-section-attention");
+    assert!(has(vcx, "tracker-attention-w-1"));
+    shell.read_with(vcx, |shell, _| assert_eq!(shell.settings.tracker_sections.get("attention"), Some(&true)));
+
+    // Nothing needs an answer: no section and no label.
+    let (idle, vcx) = mount(cx, CHAT_API, true, |_| {});
+    add_workers(&idle, vcx, 1);
+    idle.update(vcx, |shell, cx| shell.open_team_tab(cx));
+    draw(vcx);
+    assert!(has(vcx, "team-worker-w-0"));
+    assert!(!has(vcx, "tracker-section-attention") && !has(vcx, "tracker-group-attention"));
+}
+
+#[gpui::test]
+fn the_attention_section_ignores_the_stage_filter(cx: &mut TestAppContext) {
+    use crate::tracker_lifecycle::LifecycleStage;
+    let (shell, vcx) = mount(cx, CHAT_API, true, worker_asks);
+    add_workers(&shell, vcx, 3);
+    shell.update(vcx, |shell, cx| shell.open_team_tab(cx));
+    draw(vcx);
+    assert!(has(vcx, "team-worker-w-1") && has(vcx, "tracker-attention-w-1"));
+    for stage in [LifecycleStage::Done, LifecycleStage::NotStarted] {
+        shell.update(vcx, |shell, cx| {
+            shell.set_tracker_stage_filter_for_test(Some(stage));
+            cx.notify();
+        });
+        draw(vcx);
+        assert!(!has(vcx, "team-worker-w-1"), "{stage:?}");
+        assert!(has(vcx, "tracker-section-attention") && has(vcx, "tracker-attention-w-1"), "{stage:?}");
+    }
+    shell.update(vcx, |shell, cx| {
+        shell.set_tracker_stage_filter_for_test(None);
+        cx.notify();
+    });
+    draw(vcx);
+    assert!(has(vcx, "team-worker-w-1") && has(vcx, "tracker-attention-w-1"));
+}
+
+#[gpui::test]
+fn the_attention_card_and_the_row_share_one_eligibility_predicate(cx: &mut TestAppContext) {
+    let (shell, vcx) = mount(cx, CHAT_API, true, worker_asks);
+    add_workers(&shell, vcx, 4);
+    shell.update(vcx, |shell, cx| shell.open_team_tab(cx));
+    draw(vcx);
+    for id in ["w-0", "w-1", "w-2", "w-3"] {
+        let answer = leak_selector(format!("tracker-answer-{id}"));
+        let card = leak_selector(format!("tracker-attention-{id}"));
+        let card_answer = leak_selector(format!("tracker-attention-answer-{id}"));
+        assert_eq!(has(vcx, answer), has(vcx, card), "{id}");
+        assert_eq!(has(vcx, answer), has(vcx, card_answer), "{id}");
+    }
+    assert!(has(vcx, "tracker-answer-w-1") && has(vcx, "tracker-attention-w-1"));
+    assert!(!has(vcx, "tracker-attention-w-0"));
+}
+
+#[gpui::test]
+fn the_attention_card_uses_its_own_answer_selector_and_adds_no_row(cx: &mut TestAppContext) {
+    let (shell, vcx) = mount(cx, CHAT_API, true, worker_asks);
+    add_workers(&shell, vcx, 3);
+    shell.update(vcx, |shell, cx| shell.open_team_tab(cx));
+    draw(vcx);
+    let before = shell.read_with(vcx, |shell, _| shell.tracker.counts);
+    // The card names the question and the item, and the worker's own row keeps
+    // its Answer button and its Needs you chip.
+    assert!(has(vcx, "tracker-attention-question-w-1"));
+    assert!(has(vcx, "tracker-attention-answer-w-1"));
+    assert!(has(vcx, "team-worker-w-1") && has(vcx, "tracker-answer-w-1") && has(vcx, "tracker-needs-you-w-1"));
+    // Reading the card changes no count and adds nothing to the lifecycle groups.
+    draw(vcx);
+    shell.read_with(vcx, |shell, _| assert_eq!(shell.tracker.counts, before));
+    // Its button opens the chat that holds the question, as the row's does.
+    click_selector(vcx, "tracker-attention-answer-w-1");
+    shell.read_with(vcx, |shell, cx| assert_eq!(shell.state.read(cx).selected_chat.as_deref(), Some("w-1")));
+}
+
+#[gpui::test]
+fn wake_settings_keeps_its_nine_toggles_held_reason_count_deliver_now_and_unseen_summary_inside_the_maintenance_section(
+    cx: &mut TestAppContext,
+) {
+    let (shell, vcx) = mount(cx, CHAT_API, true, worker_asks);
+    add_workers(&shell, vcx, 3);
+    shell.update(vcx, |shell, cx| shell.open_team_tab(cx));
+    draw(vcx);
+    // Closed by default, under the Maintenance label, with no held count yet.
+    assert!(has(vcx, "tracker-wake-settings") && has(vcx, "tracker-section-wake"));
+    assert!(!has(vcx, "tracker-wake-menu") && !has(vcx, "tracker-wake-held-chip"));
+    let label = vcx.debug_bounds("tracker-group-maintenance").unwrap();
+    assert!(label.origin.y < vcx.debug_bounds("tracker-section-wake").unwrap().origin.y);
+
+    // Held events show as a count on the closed section.
+    set_wake_status(&shell, vcx, held_status());
+    assert!(has(vcx, "tracker-wake-held-chip"));
+    assert!(!has(vcx, "team-wake-held") && !has(vcx, "team-wake-deliver"));
+
+    // The chip toggles the same section the header does.
+    click_selector(vcx, "tracker-wake-settings");
+    shell.read_with(vcx, |shell, _| assert_eq!(shell.settings.tracker_sections.get("wake"), Some(&false)));
+    let menu = vcx.debug_bounds("tracker-wake-menu").unwrap();
+    let section = vcx.debug_bounds("tracker-section-wake").unwrap();
+    let mut inside = vec!["team-wake-held", "team-wake-held-reason", "team-wake-deliver", "team-wake-unseen"];
+    inside.extend(
+        [
+            "enabled",
+            "required-actions",
+            "errors",
+            "worker-reports",
+            "awaiting-input",
+            "tool-calls-failed",
+            "auto-continue",
+            "turn-finished",
+            "prs",
+        ]
+        .map(|key| leak_selector(format!("team-wake-toggle-{key}"))),
+    );
+    assert_eq!(inside.len(), 13);
+    for selector in inside {
+        let bounds = vcx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector}"));
+        assert!(menu.contains(&bounds.origin), "{selector}");
+        assert!(section.origin.y < bounds.origin.y, "{selector}");
+    }
+    click_selector(vcx, "tracker-wake-settings");
+    shell.read_with(vcx, |shell, _| assert_eq!(shell.settings.tracker_sections.get("wake"), Some(&true)));
+    assert!(!has(vcx, "tracker-wake-menu"));
+}
+
+#[gpui::test]
+fn the_stage_bar_and_all_six_filter_chips_stay_outside_every_disclosure(cx: &mut TestAppContext) {
+    let (shell, vcx) = mount(cx, CHAT_API, true, worker_asks);
+    add_workers(&shell, vcx, 3);
+    shell.update(vcx, |shell, cx| {
+        for key in [
+            "attention", "queue", "not-queued", "cleanup", "wake", "runs", "stage-not-started", "stage-building",
+            "stage-code-review", "stage-pr-review", "stage-ready-to-merge", "stage-done", "stale", "other-chats",
+            "pr-details-unavailable",
+        ] {
+            shell.settings.tracker_sections.insert(key.into(), true);
+        }
+        shell.open_team_tab(cx);
+    });
+    draw(vcx);
+    let bar = vcx.debug_bounds("tracker-stage-bar").unwrap();
+    assert!(bar.size.width > px(0.0));
+    let chips = [
+        "tracker-filter-Stage(NotStarted)",
+        "tracker-filter-Stage(Building)",
+        "tracker-filter-Stage(CodeReview)",
+        "tracker-filter-Stage(PrReview)",
+        "tracker-filter-Stage(ReadyToMerge)",
+        "tracker-filter-Stage(Done)",
+        "tracker-filter-NeedsYou",
+    ];
+    // A stage with no work still shows its chip.
+    for selector in chips {
+        assert!(has(vcx, selector), "{selector}");
+    }
+    for frame in [
+        "detail-section-attention",
+        "detail-section-queue",
+        "detail-section-not-queued",
+        "detail-section-cleanup",
+        "detail-section-wake",
+        "detail-section-runs",
+        "detail-section-stage-not-started",
+        "detail-section-stage-building",
+        "detail-section-stage-code-review",
+        "detail-section-stage-pr-review",
+        "detail-section-stage-ready-to-merge",
+        "detail-section-stage-done",
+        "detail-section-stale",
+        "detail-section-other-chats",
+        "detail-section-pr-details-unavailable",
+    ] {
+        let Some(frame_bounds) = vcx.debug_bounds(frame) else { continue };
+        assert!(!frame_bounds.contains(&bar.origin), "{frame}");
+        for selector in chips {
+            let chip = vcx.debug_bounds(selector).unwrap();
+            assert!(!frame_bounds.contains(&chip.origin), "{frame} {selector}");
+        }
+    }
+    // Every section is collapsed, and the meter and chips are all still there.
+    assert!(has(vcx, "tracker-section-wake") && !has(vcx, "tracker-wake-menu"));
+}
+
+/// The Tracker's keys for every section that can sit under the meter and chips.
+const TRACKER_SECTION_KEYS: [&str; 15] = [
+    "attention", "queue", "not-queued", "cleanup", "wake", "runs", "stage-not-started", "stage-building",
+    "stage-code-review", "stage-pr-review", "stage-ready-to-merge", "stage-done", "stale", "other-chats",
+    "pr-details-unavailable",
+];
+
+/// The roll-up row: the six stage chips, Needs You, and the two section chips.
+const TRACKER_ROLLUP_CHIPS: [&str; 9] = [
+    "tracker-filter-Stage(NotStarted)",
+    "tracker-filter-Stage(Building)",
+    "tracker-filter-Stage(CodeReview)",
+    "tracker-filter-Stage(PrReview)",
+    "tracker-filter-Stage(ReadyToMerge)",
+    "tracker-filter-Stage(Done)",
+    "tracker-filter-NeedsYou",
+    "tracker-cleanup-toggle",
+    "tracker-wake-settings",
+];
+
+/// The harness draws the Tracker in a box of the given width, so "docked" and
+/// "expanded" differ here by that width (the docked pane is never narrower than
+/// `RIGHT_PANE_MIN` and opens at `RIGHT_PANE_DEFAULT`; expanded it fills the
+/// window right of the sidebar) and by the shell's expanded flag.
+#[gpui::test]
+fn the_meter_and_all_six_filter_chips_render_docked_and_expanded_at_narrow_and_wide_widths(cx: &mut TestAppContext) {
+    use mast_engine::work_outline_health::HealthEntry;
+    for (name, expanded, width) in [
+        ("docked at the narrowest pane", false, crate::settings::RIGHT_PANE_MIN),
+        ("docked at the default pane", false, crate::settings::RIGHT_PANE_DEFAULT),
+        ("expanded in a narrow window", true, 900.0),
+        ("expanded in a wide window", true, 1500.0),
+    ] {
+        let (shell, vcx) = mount_sized(cx, CHAT_API, true, width, |snapshot| {
+            queued_project_without_prs(true)(snapshot);
+            worker_asks(snapshot);
+            snapshot.external_runs = vec![external_run("run-live", API_AUTH, "live", 30, None)];
+        });
+        add_workers(&shell, vcx, 3);
+        shell.update(vcx, |shell, cx| {
+            // The two sections that start closed are opened, so every section has a body.
+            shell.settings.tracker_sections.insert("cleanup".into(), false);
+            shell.settings.tracker_sections.insert("wake".into(), false);
+            shell.set_tracker_health_for_test(
+                vec![HealthEntry::ChatOnContainer { item_id: "q-queued".into(), chat_id: "w-elsewhere".into() }],
+                vec![("q-queued".into(), "Queued item".into())],
+            );
+            shell.open_team_tab(cx);
+            if expanded {
+                shell.toggle_right_pane_expand(cx);
+            }
+        });
+        draw(vcx);
+        shell.read_with(vcx, |shell, _| assert_eq!(shell.right_pane_expanded, expanded, "{name}"));
+
+        // The fixture is populated: the sections that matter to the meter are all drawn.
+        for frame in [
+            "detail-section-attention",
+            "detail-section-queue",
+            "detail-section-not-queued",
+            "detail-section-cleanup",
+            "detail-section-wake",
+            "detail-section-runs",
+        ] {
+            assert!(has(vcx, frame), "{name}: {frame}");
+        }
+
+        let bar = vcx.debug_bounds("tracker-stage-bar").unwrap_or_else(|| panic!("{name}: no stage bar"));
+        assert!(bar.size.width > px(0.0) && bar.size.height > px(0.0), "{name}: {bar:?}");
+        assert!(bar.left() >= px(0.0) && bar.right() <= px(width) + px(1.0), "{name}: the meter overflows: {bar:?}");
+
+        let mut chips = Vec::new();
+        for selector in TRACKER_ROLLUP_CHIPS {
+            let chip = vcx.debug_bounds(selector).unwrap_or_else(|| panic!("{name}: no {selector}"));
+            assert!(chip.size.width > px(0.0) && chip.size.height > px(0.0), "{name}: {selector} {chip:?}");
+            assert!(chip.left() >= px(0.0) && chip.right() <= px(width) + px(1.0), "{name}: {selector} overflows: {chip:?}");
+            // The chips sit beneath the meter, never across it.
+            assert!(bar.bottom() <= chip.top(), "{name}: {selector} {chip:?} under {bar:?}");
+            chips.push((selector, chip));
+        }
+        for (index, (first, first_bounds)) in chips.iter().enumerate() {
+            for (second, second_bounds) in &chips[index + 1..] {
+                assert!(!first_bounds.intersects(second_bounds), "{name}: {first} {first_bounds:?} overlaps {second} {second_bounds:?}");
+            }
+        }
+
+        // No section frame, header or group label is drawn across the meter or a chip.
+        let mut covering: Vec<&'static str> = ["tracker-group-attention", "tracker-group-work", "tracker-group-maintenance", "tracker-cleanup-heading"].to_vec();
+        for key in TRACKER_SECTION_KEYS {
+            covering.push(leak_selector(format!("detail-section-{key}")));
+            covering.push(leak_selector(format!("tracker-section-{key}")));
+        }
+        for selector in covering {
+            let Some(other) = vcx.debug_bounds(selector) else { continue };
+            assert!(!other.intersects(&bar), "{name}: {selector} {other:?} covers the meter {bar:?}");
+            for (chip, chip_bounds) in &chips {
+                assert!(!other.intersects(chip_bounds), "{name}: {selector} {other:?} covers {chip} {chip_bounds:?}");
+            }
+        }
+    }
+}
+
+#[gpui::test]
+fn opening_a_disclosure_filtering_or_reading_a_report_never_reorders_the_queue(cx: &mut TestAppContext) {
+    use mast_engine::work_outline_health::HealthEntry;
+    // Listed out of order on purpose: the queue's order is the saved key, not the item list.
+    let (shell, vcx) = mount(cx, CHAT_API, true, |snapshot| {
+        snapshot.items.iter_mut().find(|item| item.id == API).unwrap().is_project = true;
+        for (id, key) in [("q-c", Some("a2")), ("q-a", Some("a0")), ("q-b", Some("a1")), ("q-loose", None)] {
+            snapshot.items.iter_mut().find(|item| item.id == API).unwrap().child_ids.push(id.into());
+            snapshot.items.push(serde_json::from_value(serde_json::json!({
+                "id": id, "spaceId": "s1", "title": id, "parentWorkItemId": API, "queueOrderKey": key
+            })).unwrap());
+        }
+        worker_asks(snapshot);
+    });
+    add_workers(&shell, vcx, 2);
+    shell.update(vcx, |shell, cx| {
+        shell.set_tracker_health_for_test(
+            vec![HealthEntry::ChatOnContainer { item_id: "q-a".into(), chat_id: "w-elsewhere".into() }],
+            vec![("q-a".into(), "q-a".into())],
+        );
+        shell.open_team_tab(cx);
+    });
+    draw(vcx);
+
+    const ROWS: [&str; 3] = ["tracker-queue-row-q-a", "tracker-queue-row-q-b", "tracker-queue-row-q-c"];
+    // The queue rows still drawn, top to bottom.
+    fn drawn(vcx: &mut VisualTestContext) -> Vec<&'static str> {
+        let mut found: Vec<_> = ROWS.into_iter().filter_map(|row| vcx.debug_bounds(row).map(|bounds| (bounds.origin.y, row))).collect();
+        found.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+        found.into_iter().map(|(_, row)| row).collect()
+    }
+    // The saved order, as the Tracker derives it.
+    fn saved(shell: &Entity<Shell>, vcx: &mut VisualTestContext) -> Vec<String> {
+        shell.read_with(vcx, |shell, cx| {
+            shell.tracker_queue_states_for_test(CHAT_API, cx).unwrap().into_iter().map(|(id, _, _)| id).collect()
+        })
+    }
+    // Rows that are drawn keep the saved order; a filter may hide some, never swap two.
+    fn assert_in_order(step: &str, drawn: &[&'static str]) {
+        let expected: Vec<_> = ROWS.into_iter().filter(|row| drawn.contains(row)).collect();
+        assert_eq!(drawn, expected.as_slice(), "{step}");
+    }
+    let order = ["q-a".to_owned(), "q-b".to_owned(), "q-c".to_owned()];
+    assert_eq!(drawn(vcx), ROWS, "before anything is touched");
+    assert_eq!(saved(&shell, vcx), order);
+
+    // Closing and opening sections, the queue's own included.
+    for selector in [
+        "tracker-section-wake",
+        "tracker-cleanup-heading",
+        "tracker-section-not-queued",
+        "tracker-section-not-queued",
+        "tracker-section-queue",
+        "tracker-section-queue",
+        "tracker-section-wake",
+    ] {
+        click_selector(vcx, selector);
+        let step = format!("after clicking {selector}");
+        if selector == "tracker-section-queue" && drawn(vcx).is_empty() {
+            assert_eq!(saved(&shell, vcx), order, "{step}: collapsed");
+        } else {
+            assert_in_order(&step, &drawn(vcx));
+            assert_eq!(saved(&shell, vcx), order, "{step}");
+        }
+    }
+    assert_eq!(drawn(vcx), ROWS, "the queue is open again in its saved order");
+
+    // Filtering, and clicking the selected chip to restore All.
+    for filter in ["tracker-filter-Stage(NotStarted)", "tracker-filter-Stage(Building)", "tracker-filter-NeedsYou"] {
+        click_selector(vcx, filter);
+        assert_in_order(filter, &drawn(vcx));
+        assert_eq!(saved(&shell, vcx), order, "{filter}");
+        click_selector(vcx, filter);
+        assert_eq!(drawn(vcx), ROWS, "{filter} toggled twice restores every row in order");
+    }
+
+    // Reading a worker's report.
+    let mut report = wake_event("r1", "w-0", false);
+    report.kind = mast_proto::WakeEventKind::WorkerReport;
+    report.report = Some("Done: merged the fix\nsecond line of detail".into());
+    set_wake_status(
+        &shell,
+        vcx,
+        mast_proto::WakeStatus { chat_id: CHAT_API.into(), is_orchestrator: true, recent: vec![report], ..Default::default() },
+    );
+    assert_eq!(drawn(vcx), ROWS, "a report arriving moves nothing");
+    shell.update(vcx, |shell, cx| shell.toggle_report_expanded("w-0", cx));
+    draw(vcx);
+    assert!(has(vcx, "team-worker-report-w-0"), "the report is open");
+    assert_eq!(drawn(vcx), ROWS, "reading a report moves nothing");
+    assert_eq!(saved(&shell, vcx), order);
+    shell.update(vcx, |shell, cx| shell.toggle_report_expanded("w-0", cx));
+    draw(vcx);
+    assert_eq!(drawn(vcx), ROWS);
+    assert_eq!(saved(&shell, vcx), order);
+}
+
+#[gpui::test]
+fn the_attention_card_shows_source_and_device_when_present(cx: &mut TestAppContext) {
+    let (shell, vcx) = mount(cx, CHAT_API, true, worker_asks);
+    add_workers(&shell, vcx, 3);
+    shell.update(vcx, |shell, cx| shell.open_team_tab(cx));
+    draw(vcx);
+    // A model or a host machine, each on its own, is enough for the line.
+    let set = |shell: &Entity<Shell>, vcx: &mut VisualTestContext, model: Option<&str>, device: Option<&str>| {
+        shell.update(vcx, |shell, cx| {
+            shell.state.update(cx, |state, _| {
+                state.chats.iter_mut().find(|chat| chat.id == "w-1").unwrap().actual_model = model.map(str::to_owned);
+                state.devices = device
+                    .map(|name| serde_json::from_value(serde_json::json!({"id": "device", "name": name, "platform": "macos"})).unwrap())
+                    .into_iter()
+                    .collect();
+                state.board_status_revision = state.board_status_revision.wrapping_add(1);
+            });
+            cx.notify();
+        });
+        draw(vcx);
+    };
+    // Neither is known: the card has its title, question and button, and no source line.
+    assert!(has(vcx, "tracker-attention-w-1") && has(vcx, "tracker-attention-question-w-1"));
+    assert!(!has(vcx, "tracker-attention-source-w-1"));
+    for (model, device) in [
+        (Some("example-model"), None),
+        (Some("example-model"), Some("Studio")),
+        (None, Some("Studio")),
+    ] {
+        set(&shell, vcx, model, device);
+        let card = vcx.debug_bounds("tracker-attention-w-1").unwrap();
+        let question = vcx.debug_bounds("tracker-attention-question-w-1").unwrap();
+        let source = vcx.debug_bounds("tracker-attention-source-w-1").unwrap_or_else(|| panic!("{model:?} {device:?}: no source line"));
+        assert!(card.contains(&source.origin), "{model:?} {device:?}");
+        assert!(question.bottom() <= source.top() + px(0.5), "the source line sits under the question: {model:?} {device:?}");
+        // Only the worker that asked has a card, so no other worker has a source line.
+        assert!(!has(vcx, "tracker-attention-source-w-0") && !has(vcx, "tracker-attention-source-w-2"));
+    }
+    set(&shell, vcx, None, None);
+    assert!(has(vcx, "tracker-attention-w-1") && !has(vcx, "tracker-attention-source-w-1"));
+}
+
+#[gpui::test]
+fn a_converted_heading_and_its_rollup_chip_toggle_the_same_section_by_pointer(cx: &mut TestAppContext) {
+    let (shell, vcx) = mount(cx, CHAT_API, true, worker_asks);
+    add_workers(&shell, vcx, 3);
+    shell.update(vcx, |shell, cx| shell.open_team_tab(cx));
+    draw(vcx);
+    let saved = |shell: &Entity<Shell>, vcx: &mut VisualTestContext| {
+        shell.read_with(vcx, |shell, _| shell.settings.tracker_sections.get("wake").copied())
+    };
+    assert!(has(vcx, "detail-section-wake") && has(vcx, "tracker-section-wake") && has(vcx, "tracker-wake-settings"));
+    assert!(!has(vcx, "tracker-wake-menu") && saved(&shell, vcx).is_none());
+    // Each click on either control flips the one saved choice, the heading and the chip alike.
+    for (selector, collapsed) in [
+        ("tracker-wake-settings", false),
+        ("tracker-section-wake", true),
+        ("tracker-section-wake", false),
+        ("tracker-wake-settings", true),
+    ] {
+        click_selector(vcx, selector);
+        assert_eq!(saved(&shell, vcx), Some(collapsed), "{selector}");
+        assert_eq!(has(vcx, "tracker-wake-menu"), !collapsed, "{selector}");
+    }
+    // Only the clicked section changed.
+    shell.read_with(vcx, |shell, _| assert_eq!(shell.settings.tracker_sections.len(), 1));
+}
+
+#[gpui::test]
+fn an_upgraded_profile_resolves_the_new_tracker_sections_through_the_trackers_defaults(cx: &mut TestAppContext) {
+    // A profile written before Needs You and Wake settings had keys: only the old ones are saved.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        crate::settings::UiSettings::path(dir.path()),
+        serde_json::json!({"trackerSections": {"queue": true, "not-queued": false, "runs": true, "stage-building": true}}).to_string(),
+    )
+    .unwrap();
+    let upgraded = crate::settings::UiSettings::load(dir.path());
+    let (shell, vcx) = mount(cx, CHAT_API, true, |snapshot| {
+        queued_project_without_prs(true)(snapshot);
+        worker_asks(snapshot);
+        snapshot.external_runs = vec![external_run("run-live", API_AUTH, "live", 30, None)];
+    });
+    add_workers(&shell, vcx, 3);
+    shell.update(vcx, |shell, cx| {
+        shell.settings = upgraded;
+        shell.open_team_tab(cx);
+    });
+    draw(vcx);
+    // Nothing saved for the new keys, so the Tracker's own defaults decide.
+    shell.read_with(vcx, |shell, _| {
+        assert!(!shell.settings.tracker_sections.contains_key("attention"));
+        assert!(!shell.settings.tracker_sections.contains_key("wake"));
+        assert!(shell.tracker_attention_open(false), "Needs You defaults to open");
+        assert!(shell.tracker_attention_open(true));
+        assert!(shell.tracker_section_collapsed("wake", true), "Wake settings defaults to closed");
+    });
+    assert!(has(vcx, "tracker-section-attention") && has(vcx, "tracker-attention-w-1"));
+    assert!(has(vcx, "tracker-section-wake") && !has(vcx, "tracker-wake-menu"));
+    // The old choices still apply: the Queue and Runs stay closed, Not queued stays open.
+    assert!(has(vcx, "tracker-section-queue") && !has(vcx, "tracker-queue-row-q-queued"));
+    assert!(has(vcx, "tracker-section-runs") && !has(vcx, "tracker-run-run-live"));
+    assert!(has(vcx, "tracker-queue-add-q-loose"));
+    // Opening Wake settings adds its key and leaves the others as they were.
+    click_selector(vcx, "tracker-wake-settings");
+    assert!(has(vcx, "tracker-wake-menu"));
+    shell.read_with(vcx, |shell, _| {
+        assert_eq!(
+            shell.settings.tracker_sections,
+            std::collections::BTreeMap::from([
+                ("queue".to_string(), true),
+                ("not-queued".to_string(), false),
+                ("runs".to_string(), true),
+                ("stage-building".to_string(), true),
+                ("wake".to_string(), false),
+            ])
+        );
+    });
+}
+
+#[gpui::test]
+fn a_stage_filter_toggled_twice_restores_all_with_sections_converted(cx: &mut TestAppContext) {
+    let (shell, vcx) = mount(cx, CHAT_API, true, worker_asks);
+    add_workers(&shell, vcx, 3);
+    shell.update(vcx, |shell, cx| shell.open_team_tab(cx));
+    draw(vcx);
+    let workers: Vec<&'static str> = vec!["team-worker-w-0", "team-worker-w-1", "team-worker-w-2"];
+    let headers: Vec<&'static str> = TRACKER_SECTION_KEYS.iter().map(|key| leak_selector(format!("tracker-section-{key}"))).collect();
+    let frames: Vec<&'static str> = TRACKER_SECTION_KEYS.iter().map(|key| leak_selector(format!("detail-section-{key}"))).collect();
+    fn present(vcx: &mut VisualTestContext, selectors: &[&'static str]) -> Vec<&'static str> {
+        selectors.iter().copied().filter(|selector| has(vcx, *selector)).collect()
+    }
+    let rows_before = present(vcx, &workers);
+    let headers_before = present(vcx, &headers);
+    let frames_before = present(vcx, &frames);
+    assert!(rows_before.contains(&"team-worker-w-0") && rows_before.contains(&"team-worker-w-1"));
+    assert!(headers_before.contains(&"tracker-section-stage-building") && headers_before.contains(&"tracker-section-attention"));
+
+    // Building: the working worker stays inside the Building section, and no other stage section is drawn.
+    click_selector(vcx, "tracker-filter-Stage(Building)");
+    let building = vcx.debug_bounds("detail-section-stage-building").expect("the Building section stays");
+    let working = vcx.debug_bounds("team-worker-w-0").expect("the working worker matches Building");
+    assert!(building.contains(&working.origin), "w-0 sits in the Building section");
+    for other in ["not-started", "code-review", "pr-review", "ready-to-merge", "done"] {
+        assert!(!has(vcx, leak_selector(format!("detail-section-stage-{other}"))), "{other}");
+    }
+    // The meter and chips are not part of the filter: all seven are still drawn.
+    assert!(has(vcx, "tracker-stage-bar") && TRACKER_ROLLUP_CHIPS.into_iter().all(|chip| has(vcx, chip)));
+    click_selector(vcx, "tracker-filter-Stage(Building)");
+    assert_eq!(present(vcx, &workers), rows_before, "every row is back");
+    assert_eq!(present(vcx, &headers), headers_before, "the section headers are as they were");
+    assert_eq!(present(vcx, &frames), frames_before);
+
+    // The same holds for every stage chip and for Needs You.
+    for chip in [
+        "tracker-filter-Stage(NotStarted)",
+        "tracker-filter-Stage(Building)",
+        "tracker-filter-Stage(CodeReview)",
+        "tracker-filter-Stage(PrReview)",
+        "tracker-filter-Stage(ReadyToMerge)",
+        "tracker-filter-Stage(Done)",
+        "tracker-filter-NeedsYou",
+    ] {
+        click_selector(vcx, chip);
+        click_selector(vcx, chip);
+        assert_eq!(present(vcx, &workers), rows_before, "{chip} twice");
+        assert_eq!(present(vcx, &headers), headers_before, "{chip} twice");
+    }
+    // Restoring All does not write any section choice.
+    shell.read_with(vcx, |shell, _| assert!(shell.settings.tracker_sections.is_empty()));
+}
+
+/// The Tracker has no gate on its stage or cleanup figures: the six chips and the
+/// cleanup chip always draw, zero included. What it does gate is a ticket whose PR
+/// has not loaded: it is counted in no stage and is named under "PR details
+/// unavailable", so no stage claims it before the PR is known.
+#[gpui::test]
+fn a_zero_count_appears_only_after_its_source_loaded(cx: &mut TestAppContext) {
+    use crate::tracker_lifecycle::LifecycleStage as Stage;
+    let (shell, vcx) = mount(cx, CHAT_API, true, |snapshot| {
+        snapshot.external_references.push(serde_json::from_value(serde_json::json!({
+            "id":"pending-pr", "spaceId":"s1", "workItemId":"w-api-auth", "provider":"github",
+            "referenceType":"pullRequest", "externalId":"example/project#57", "url":"https://github.com/example/project/pull/57"
+        })).unwrap());
+    });
+    shell.update(vcx, |shell, cx| shell.open_team_tab(cx));
+    draw(vcx);
+    // The PR is not loaded: no stage counts the ticket, so the stage figures are all zero
+    // without being a loaded answer, and the ticket is listed as unavailable.
+    assert_eq!(stage_counts(&shell, vcx), [0; 6]);
+    assert!(has(vcx, "tracker-pr-pending") && has(vcx, "tracker-section-pr-details-unavailable"));
+    assert!(has(vcx, "tracker-item-w-api-auth"));
+    assert!(!has(vcx, "tracker-stage-Ready to merge-true") && !has(vcx, "tracker-stage-Not started-true"));
+    // The chips themselves are drawn at once, with the zeros.
+    assert!(TRACKER_ROLLUP_CHIPS.into_iter().all(|chip| has(vcx, chip)));
+
+    // The PR loads: the ticket moves into its stage, the unavailable notice goes, and the
+    // other stages read zero because the source has now answered.
+    shell.update(vcx, |shell, cx| {
+        let pr = serde_json::from_value(serde_json::json!({ "number": 57, "url":"https://github.com/example/project/pull/57",
+            "state":"OPEN", "isDraft":false, "reviewDecision":"APPROVED", "reviewers":[], "checks":"passing",
+            "mergeable":"mergeable", "hasReviewerRequested":false })).unwrap();
+        shell.set_tracker_item_prs_for_test("w-api-auth", vec![pr]);
+        cx.notify();
+    });
+    draw(vcx);
+    let mut loaded = [0; 6];
+    loaded[Stage::ReadyToMerge.index()] = 1;
+    assert_eq!(stage_counts(&shell, vcx), loaded);
+    assert!(!has(vcx, "tracker-pr-pending") && !has(vcx, "tracker-section-pr-details-unavailable"));
+    assert!(has(vcx, "tracker-stage-Ready to merge-true"));
 }

@@ -257,6 +257,34 @@ async fn outline(client: &mast_rpc::RpcClient, params: Value) -> Result<Value, S
         .map_err(|e| e.to_string())
 }
 
+/// The `item-model-defaults` preset: one item becomes a project, and the Space gets a Worker model
+/// and effort, so the project's Models section has something to inherit and Start Chat has a
+/// default to prefill from. Both go through the same mutations the UI sends.
+async fn seed_model_defaults(client: &mast_rpc::RpcClient, world: &SmallWorld) -> Result<(), String> {
+    let project = &world.items[SmallWorld::ITEM_MODEL_DEFAULTS_PROJECT];
+    let mark_project = mast_proto::WorkOutlineMutation::UpdateWorkItem(mast_proto::UpdateWorkItemParams {
+        work_item_id: project.id.clone(),
+        changes: mast_proto::WorkItemChanges { is_project: Some(true), ..Default::default() },
+        operation_id: format!("{}-project", project.operation_id),
+    });
+    outline(client, serde_json::to_value(mark_project).map_err(|e| e.to_string())?).await?;
+    let space_default = mast_proto::WorkOutlineMutation::SetRoleModelDefault(mast_proto::SetRoleModelDefaultParams {
+        space_id: project.space_id.clone(),
+        work_item_id: None,
+        role: mast_proto::LaunchRole::Worker,
+        model: Some(mast_proto::FieldSetting::Value(mast_proto::StandingRoleModel {
+            harness: "claude-code".into(),
+            model: Some("claude-opus-5-5".into()),
+        })),
+        effort: Some(mast_proto::FieldSetting::Value(mast_proto::ReasoningLevel::High)),
+        context_window: None,
+        dismissed: mast_proto::FieldPatch::Unchanged,
+        operation_id: format!("{}-space-worker-default", world.items[0].operation_id),
+    });
+    outline(client, serde_json::to_value(space_default).map_err(|e| e.to_string())?).await?;
+    Ok(())
+}
+
 /// Create spaces, chats, transcripts and the outline in the engine store under
 /// `scratch.data()`. The caller owns the engine and the final flush.
 pub(crate) async fn materialize_engine(
@@ -319,6 +347,9 @@ pub(crate) async fn materialize_engine(
             params["parentWorkItemId"] = json!(world.items[parent].id);
         }
         outline(&client, params).await?;
+    }
+    if world.preset == SmallWorld::ITEM_MODEL_DEFAULTS {
+        seed_model_defaults(&client, world).await?;
     }
     if let Some(shape) = &world.shape {
         if shape.chat_pr_links > 0 && world.chats.is_empty() {

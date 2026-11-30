@@ -118,6 +118,8 @@ use pane_geometry::{
 use pane_geometry::{right_panel_content_width, sidebar_drag_sample};
 #[cfg(test)]
 mod perf_tests;
+#[cfg(test)]
+mod sidebar_settings_tests;
 mod pr_review_ui;
 mod right_tab_strip;
 use right_tab_strip::{RightTabDrag, RightTabDragState, SurfaceTabTooltip};
@@ -156,6 +158,7 @@ use sidebar_chat_rows::{ChatRowArgs, ChatRowView, SidebarPane};
 mod popout_host;
 mod sidebar_sections;
 pub(crate) mod spaces;
+mod start_chat_prefill;
 mod start_chat_ui;
 mod tabs;
 mod titlebar;

@@ -43,6 +43,8 @@ pub(crate) mod required_actions;
 pub(crate) mod required_actions_view;
 pub(crate) mod restructure;
 pub(crate) mod revision_diff;
+pub(crate) mod section_state;
+pub(crate) mod section_summaries;
 pub(crate) mod store;
 pub(crate) mod template_review;
 pub(crate) mod templates;

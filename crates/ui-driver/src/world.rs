@@ -104,6 +104,11 @@ impl SmallWorld {
     pub const WORK_ITEM_REVIEW: &'static str = "work-item-review";
     /// The small world with a build queue (see `materialize::attach_build_queue`).
     pub const BUILDS: &'static str = "builds";
+    /// The small world with a project and a Space Worker model default (see
+    /// `materialize::seed_model_defaults`): item 3 is marked a project.
+    pub const ITEM_MODEL_DEFAULTS: &'static str = "item-model-defaults";
+    /// Index in `items` of the project the `item-model-defaults` preset marks.
+    pub const ITEM_MODEL_DEFAULTS_PROJECT: usize = 3;
 
     pub fn preset_name(preset: &str) -> Result<&'static str, String> {
         match preset {
@@ -111,6 +116,7 @@ impl SmallWorld {
             Self::SCHEDULED_PINS => Ok(Self::SCHEDULED_PINS),
             Self::WORK_ITEM_REVIEW => Ok(Self::WORK_ITEM_REVIEW),
             Self::BUILDS => Ok(Self::BUILDS),
+            Self::ITEM_MODEL_DEFAULTS => Ok(Self::ITEM_MODEL_DEFAULTS),
             _ => Err(format!("unknown preset {preset:?}")),
         }
     }

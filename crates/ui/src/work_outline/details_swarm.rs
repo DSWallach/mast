@@ -11,7 +11,7 @@
 //! `GetLivingDocs` (asked of the project's owner device), quota from
 //! `GetQuotaHeadroom`, and the matrix from the pinned plan's `requirements`.
 //! Lead digests and token burn have no source yet; the section says so.
-use gpui::{Context, div, prelude::*, px};
+use gpui::{AnyElement, Context, div, prelude::*, px};
 use mast_engine::quota_probes::QuotaHeadroom;
 use mast_proto::{
     DocDriftStatus, LeadDigest, LeadDigestStatus, LivingDocRow, StandingRoleKind,
@@ -19,9 +19,7 @@ use mast_proto::{
 };
 
 use super::WorkItemDetails;
-use crate::components::{
-    outline_detail_row, outline_detail_section, outline_list_heading, outline_secondary_text,
-};
+use crate::components::{outline_detail_section, outline_secondary_text, SummaryChip};
 use crate::theme::Theme;
 
 /// One active Lead: the item it leads, its state and its last digest.
@@ -213,7 +211,9 @@ pub(crate) enum MatrixState {
 /// What the Swarm section holds. Nothing is read until the section is opened.
 #[derive(Default)]
 pub(crate) struct SwarmState {
-    pub open: bool,
+    /// The reads of the current open have been started; cleared when the
+    /// section closes so the next open reads again.
+    pub started: bool,
     /// Lead digests are not stored yet, so this stays empty; the Lead rows
     /// take their state from the standing roles alone.
     pub digests: Vec<LeadDigest>,
@@ -282,16 +282,18 @@ pub(super) fn living_docs_params(
 }
 
 impl WorkItemDetails {
-    /// Open or close the Swarm section. Opening reads quota, the project's
-    /// Living Docs and its pinned plan again; a closed section reads nothing.
-    pub(super) fn toggle_swarm(&mut self, cx: &mut Context<Self>) {
-        self.swarm.open = !self.swarm.open;
-        if self.swarm.open {
+    /// Follow the Swarm section's open state. Opening reads quota, the
+    /// project's Living Docs and its pinned plan again; a closed section reads
+    /// nothing.
+    pub(super) fn sync_swarm_reads(&mut self, open: bool, cx: &mut Context<Self>) {
+        if !open {
+            self.swarm.started = false;
+        } else if !self.swarm.started {
+            self.swarm.started = true;
             self.load_swarm_headroom(cx);
             self.load_swarm_docs(cx);
             self.load_swarm_matrix(cx);
         }
-        cx.notify();
     }
 
     /// Read the project's pinned plan and take its REQ matrix.
@@ -393,83 +395,77 @@ impl WorkItemDetails {
     /// The Swarm section of a project item; `None` for anything else, so a
     /// plain item does no work here.
     pub(super) fn render_swarm_section(
-        &self,
+        &mut self,
         snapshot: &WorkOutlineSnapshot,
         theme: &Theme,
         cx: &mut Context<Self>,
-    ) -> Option<gpui::Div> {
+    ) -> Option<AnyElement> {
         if !self.item()?.is_project {
             return None;
         }
-        let open = self.swarm.open;
-        let mut section = outline_detail_section(theme).child(
-            outline_detail_row(theme)
-                .child(outline_list_heading("Swarm".into(), theme))
-                .child(
-                    crate::work_outline::hints::details_button(
-                        "swarm-toggle",
-                        if open { "Hide" } else { "Show" },
-                        theme,
-                    )
-                    .debug_selector(|| "swarm-toggle".into())
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_swarm(cx))),
-                ),
-        );
-        if !open {
-            return Some(section);
-        }
-        let heading = |text: &str| outline_secondary_text(text.to_owned(), theme).text_color(theme.text);
-        let line = |text: String| div().pl(px(8.0)).child(outline_secondary_text(text, theme));
+        let open = self.section_open("swarm", false, cx);
+        self.sync_swarm_reads(open, cx);
+        let summary = if matches!(self.swarm.docs, Load::Idle) {
+            Vec::new()
+        } else {
+            let workers = lead_rows(snapshot, &self.item_id, &self.swarm.digests).len();
+            vec![SummaryChip::neutral(format!("{workers} worker{}", if workers == 1 { "" } else { "s" }))]
+        };
+        Some(self.section("swarm", "Swarm", summary, false, theme, cx, |this, _| {
+            let mut section = outline_detail_section(theme);
+            let heading = |text: &str| outline_secondary_text(text.to_owned(), theme).text_color(theme.text);
+            let line = |text: String| div().pl(px(8.0)).child(outline_secondary_text(text, theme));
 
-        let leads = lead_rows(snapshot, &self.item_id, &self.swarm.digests);
-        section = section.child(heading(&format!("Active Leads ({})", leads.len())));
-        if leads.is_empty() {
-            section = section.child(line("No Leads running.".into()));
-        }
-        for lead in &leads {
-            let mut text = format!("{} \u{2014} {}", lead.item_title, lead.state);
-            if lead.blockers > 0 {
-                text.push_str(&format!(", {} blocker(s)", lead.blockers));
+            let leads = lead_rows(snapshot, &this.item_id, &this.swarm.digests);
+            section = section.child(heading(&format!("Active Leads ({})", leads.len())));
+            if leads.is_empty() {
+                section = section.child(line("No Leads running.".into()));
             }
-            if !lead.summary.is_empty() {
-                text.push_str(&format!(": {}", lead.summary.lines().next().unwrap_or("")));
+            for lead in &leads {
+                let mut text = format!("{} \u{2014} {}", lead.item_title, lead.state);
+                if lead.blockers > 0 {
+                    text.push_str(&format!(", {} blocker(s)", lead.blockers));
+                }
+                if !lead.summary.is_empty() {
+                    text.push_str(&format!(": {}", lead.summary.lines().next().unwrap_or("")));
+                }
+                section = section.child(line(text));
             }
-            section = section.child(line(text));
-        }
-        section = section.child(line("Lead digests: not available yet.".into()));
+            section = section.child(line("Lead digests: not available yet.".into()));
 
-        section = section.child(heading("Living Docs"));
-        for text in docs_lines(&self.swarm.docs) {
-            section = section.child(line(text));
-        }
+            section = section.child(heading("Living Docs"));
+            for text in docs_lines(&this.swarm.docs) {
+                section = section.child(line(text));
+            }
 
-        section = section.child(heading("Quota and token burn"));
-        match &self.swarm.headroom {
-            Load::Idle | Load::Loading => section = section.child(line("Reading quota\u{2026}".into())),
-            Load::Failed => section = section.child(line("Quota unavailable.".into())),
-            Load::Ready(headroom) => {
-                for row in quota_rows(headroom) {
-                    let text = if row.needs_sign_in {
-                        format!("{}: sign in to read usage", row.provider)
-                    } else if row.pending {
-                        format!("{}: reading\u{2026}", row.provider)
-                    } else if row.window.is_empty() {
-                        format!("{}: usage unavailable", row.provider)
-                    } else {
-                        format!("{}: {} of {}", row.provider, percent(row.used), row.window)
-                    };
-                    section = section.child(line(text));
+            section = section.child(heading("Quota and token burn"));
+            match &this.swarm.headroom {
+                Load::Idle | Load::Loading => section = section.child(line("Reading quota\u{2026}".into())),
+                Load::Failed => section = section.child(line("Quota unavailable.".into())),
+                Load::Ready(headroom) => {
+                    for row in quota_rows(headroom) {
+                        let text = if row.needs_sign_in {
+                            format!("{}: sign in to read usage", row.provider)
+                        } else if row.pending {
+                            format!("{}: reading\u{2026}", row.provider)
+                        } else if row.window.is_empty() {
+                            format!("{}: usage unavailable", row.provider)
+                        } else {
+                            format!("{}: {} of {}", row.provider, percent(row.used), row.window)
+                        };
+                        section = section.child(line(text));
+                    }
                 }
             }
-        }
-        section = section.child(line("Token burn: not available yet.".into()));
+            section = section.child(line("Token burn: not available yet.".into()));
 
-        let (matrix_heading, matrix_body) = matrix_lines(&self.swarm.matrix);
-        section = section.child(heading(&matrix_heading));
-        for text in matrix_body {
-            section = section.child(line(text));
-        }
-        Some(section)
+            let (matrix_heading, matrix_body) = matrix_lines(&this.swarm.matrix);
+            section = section.child(heading(&matrix_heading));
+            for text in matrix_body {
+                section = section.child(line(text));
+            }
+            section.into_any_element()
+        }))
     }
 }
 
@@ -514,8 +510,11 @@ impl WorkItemDetails {
             credit_budget_fraction: None,
         };
         let doc = |id: &str, status| LivingDocRow { doc_id: id.into(), drift_status: status, ..LivingDocRow::default() };
+        let dir = self.state.read(cx).data_dir.clone();
+        self.sections.ensure_loaded(dir.as_deref());
+        self.sections.reveal(crate::work_outline::section_state::DetailKind::Project, "swarm");
         self.swarm = SwarmState {
-            open: true,
+            started: true,
             digests: Vec::new(),
             docs: Load::Ready(vec![
                 doc("repo:docs/guide/work-outline.md", DocDriftStatus::OwedUpdate),

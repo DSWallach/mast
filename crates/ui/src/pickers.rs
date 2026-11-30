@@ -551,6 +551,11 @@ pub(crate) struct NewChatLauncher {
     /// default). It joins the model options on harnesses that
     /// [run agent definitions](HarnessId::runs_agent_definitions).
     pub agent: Option<String>,
+    /// A context window (the token count as its choice id) seeded from the
+    /// role's resolved default. It lives here, never in the sticky defaults:
+    /// [`Pickers::explicit_options`] overlays it while the selected model still
+    /// offers it, and any pick that makes it stale clears it.
+    pub window: Option<String>,
 }
 
 /// Chat fields used by the composer controls, independent of message previews and read markers.
@@ -817,6 +822,7 @@ impl Pickers {
             Some(NewChatLauncher {
                 device_id,
                 agent: None,
+                window: None,
             }),
             defaults,
             data_dir,
@@ -846,6 +852,70 @@ impl Pickers {
         self.config.model = model;
         self.ensure_models(harness, false, cx);
         cx.notify();
+    }
+
+    /// Start a launcher on a role's resolved default: harness, model, effort
+    /// and, on Codex, the context window (a token count). Nothing is
+    /// remembered, so the composer's own picks stay as they are; the user can
+    /// still change every one. The window is held in the launcher only and
+    /// applies once the model's catalog lists it.
+    pub(crate) fn seed_resolved(
+        &mut self,
+        harness: Option<HarnessId>,
+        model: Option<String>,
+        reasoning: Option<ReasoningLevel>,
+        window: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(launcher) = self.launcher.as_mut() {
+            launcher.window = window.map(|tokens| tokens.to_string());
+        }
+        if let Some(harness) = harness {
+            if self.config.harness != Some(harness) {
+                self.config.reasoning = None;
+            }
+            self.config.harness = Some(harness);
+            self.config.model = model;
+            self.ensure_models(harness, false, cx);
+        }
+        if reasoning.is_some() {
+            self.config.reasoning = reasoning;
+            // Held to the selected model's ladder once its catalog is loaded,
+            // as every other pick is; before that the engine lowers it.
+            if self.selected_model(cx).is_some() {
+                self.config.reasoning = clamp_reasoning(reasoning, &self.trait_ladder(cx));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Drop a window the launcher was seeded with (no-op on the composer).
+    fn clear_seeded_window(&mut self) {
+        if let Some(launcher) = self.launcher.as_mut() {
+            launcher.window = None;
+        }
+    }
+
+    /// The seeded window while it still applies: Codex only, held back until
+    /// the harness's catalog has loaded, then only when the selected model
+    /// lists that exact choice.
+    fn seeded_window(&self, harness: HarnessId, model: Option<&Model>) -> Option<&str> {
+        let window = self.launcher.as_ref()?.window.as_deref()?;
+        if harness != HarnessId::Codex {
+            return None;
+        }
+        let loaded = matches!(self.models.get(&harness), Some(Loadable::Ready(_)));
+        let offered = model.is_some_and(|model| {
+            model.options.iter().any(|option| {
+                option.id == "contextWindow" && option.choices.iter().any(|choice| choice.id == window)
+            })
+        });
+        (!loaded || offered).then_some(window)
+    }
+
+    /// The context window, in tokens, the next launch would carry.
+    pub(crate) fn launch_context_window(&self, cx: &App) -> Option<u64> {
+        mast_proto::context_limit_tokens(&self.explicit_options(cx))
     }
 
     /// The named agent this launcher's chat runs as (see
@@ -1421,6 +1491,9 @@ impl Pickers {
         }
         if let Some(model) = model {
             options = offered_options(model, options);
+        }
+        if let Some(window) = self.seeded_window(harness, model) {
+            options.insert("contextWindow".into(), window.into());
         }
         if let Some(agent) = self
             .launcher
@@ -2252,6 +2325,7 @@ impl Pickers {
             // defaults fallback; a foreign pick must not linger.
             self.config.model = None;
             self.config.reasoning = None;
+            self.clear_seeded_window();
         }
         self.config.harness = Some(harness);
         self.defaults.harness = Some(harness);
@@ -2274,6 +2348,9 @@ impl Pickers {
             self.update_chat_config(cx, move |config| config.model = Some(model_id));
         } else {
             // New chat: draft pick + sticky last-used memory for this harness.
+            if self.config.model.as_deref() != Some(model_id.as_str()) {
+                self.clear_seeded_window();
+            }
             self.config.model = Some(model_id.clone());
             if let Some(harness) = self.effective_harness(cx) {
                 let label = self
@@ -2314,6 +2391,10 @@ impl Pickers {
         let default = default
             && !(option_id == "contextWindow"
                 && self.effective_harness(cx) == Some(HarnessId::ClaudeCode));
+        if option_id == "contextWindow" {
+            // The user's own window pick replaces a seeded one.
+            self.clear_seeded_window();
+        }
         if self.chat_id(cx).is_some() {
             self.update_chat_config(cx, move |config| {
                 if default {
