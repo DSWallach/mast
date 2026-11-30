@@ -974,6 +974,7 @@ impl CreditFallback {
             target_device_id: None,
             account_id: None,
             standing_role: None,
+            launch_role: None,
         };
         let tokens = self.sessions.agent_tokens();
         let observations = RoleObservations::capture(&self.workspace, &tokens, &chat);

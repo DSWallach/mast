@@ -12408,3 +12408,301 @@ async fn a_replay_after_leaving_a_shared_build_says_the_chat_is_detached() {
     let again = tool(&rig, other.token(), "build_enqueue", json!({ "idempotencyKey": "shared-2", "argv": ["cargo", "check"] })).await.unwrap();
     assert_eq!(again["coalesced"], true, "{again}");
 }
+
+// ---- the directive ledger (IS-T1) --------------------------------------------------
+
+/// PM-007's slot rule (case C2) and the Space root rule that replaced it.
+const PM_007: &str = "One job per slot a/b/c, cap 3 total.";
+const SLOTS_A_F: &str = "Desktop slots a\u{2013}f; heavy cap 2 in a\u{2013}d, 1 in e/f.";
+
+fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+fn directive(rig: &Rig, id: &str) -> mast_proto::directives::DirectiveView {
+    rig.core
+        .workspace
+        .directive_views(SPACE, now_ms())
+        .into_iter()
+        .find(|v| v.id == id)
+        .expect("the directive")
+}
+
+fn labels_in(list: &Value, section: &str) -> Vec<String> {
+    list[section]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["label"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cited_supersession_applies_at_once_and_a_retry_returns_the_same_directive() {
+    let a = answer_rig().await;
+    let recorded = a
+        .rig
+        .client
+        .call(
+            methods::PROPOSE_DIRECTIVE,
+            json!({ "spaceId": SPACE, "scope": { "scope": "spaceRoot" }, "kind": "rule",
+                    "topic": "cargo.slots", "text": PM_007, "operationId": "pm-007" }),
+        )
+        .await
+        .unwrap();
+    let d7 = recorded["directiveId"].as_str().unwrap().to_owned();
+    assert!(directive(&a.rig, &d7).in_force(), "the user's own directive is approved");
+    push_message(
+        &a.rig,
+        CHAT,
+        "u-slots",
+        mast_doc::MessageRole::User,
+        "Instead of a/b/c, desktop slots are a\u{2013}f now: heavy cap 2 in a\u{2013}d, 1 in e/f.",
+        now_ms(),
+    );
+    let args = json!({ "text": SLOTS_A_F, "topic": "cargo.slots", "sourceMessageId": "u-slots",
+                       "idempotencyKey": "slots" });
+
+    // The conflict comes back first and nothing is recorded.
+    let first = tool(&a.rig, &a.orchestrator, "directive_propose", args.clone()).await.unwrap();
+    assert_eq!(first["status"], "needsDecision", "{first}");
+    assert_eq!(first["conflicts"][0]["id"], d7);
+    assert_eq!(a.rig.core.workspace.directive_views(SPACE, now_ms()).len(), 1);
+
+    let mut replacing = args.clone();
+    replacing["supersedes"] = json!(["D-1"]);
+    let second = tool(&a.rig, &a.orchestrator, "directive_propose", replacing.clone()).await.unwrap();
+    assert_eq!(second["status"], "active", "{second}");
+    assert_eq!(second["provisional"], true);
+    assert!(second.get("sourceRejected").is_none(), "{second}");
+    assert_eq!(second["label"], "D-2");
+    let d3 = second["directiveId"].as_str().unwrap().to_owned();
+    let source = directive(&a.rig, &d3).source;
+    assert!(
+        matches!(&source, mast_proto::directives::DirectiveSource::UserMessage { chat_id, message_id, .. }
+            if chat_id == CHAT && message_id == "u-slots"),
+        "{source:?}"
+    );
+    assert!(matches!(
+        directive(&a.rig, &d7).status,
+        mast_proto::directives::DirectiveStatus::Superseded { ref by, .. } if by == &vec![d3.clone()]
+    ));
+
+    // A retry returns the same directive and records nothing new.
+    let again = tool(&a.rig, &a.orchestrator, "directive_propose", replacing).await.unwrap();
+    assert_eq!(again["directiveId"], d3);
+    assert_eq!(a.rig.core.workspace.directive_views(SPACE, now_ms()).len(), 2);
+
+    let list = tool(&a.rig, &a.orchestrator, "directive_list", json!({ "status": "all" })).await.unwrap();
+    assert_eq!(labels_in(&list, "inForce"), ["D-2"]);
+    assert_eq!(labels_in(&list, "retired"), ["D-1"]);
+    assert_eq!(list["retired"][0]["supersededBy"], json!(["D-2"]));
+
+    // The user confirms the wording over RPC.
+    a.rig
+        .client
+        .call(
+            methods::REVIEW_DIRECTIVES,
+            json!({ "spaceId": SPACE, "decisions": [{ "directiveId": d3, "action": "approve" }],
+                    "operationId": "confirm" }),
+        )
+        .await
+        .unwrap();
+    assert!(!directive(&a.rig, &d3).provisional);
+    let listed = a
+        .rig
+        .client
+        .call(methods::LIST_DIRECTIVES, json!({ "spaceId": SPACE, "status": "active" }))
+        .await
+        .unwrap();
+    let active: Vec<&str> = listed["directives"].as_array().unwrap().iter().map(|d| d["id"].as_str().unwrap()).collect();
+    assert_eq!(active, [d3.as_str()]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forged_or_unverifiable_source_is_recorded_as_the_agents_own_proposal() {
+    let a = answer_rig().await;
+    let at = now_ms();
+    use mast_doc::MessageRole::{Assistant, System, User};
+    push_message(&a.rig, CHAT, "m-assistant", Assistant, "use option A", at);
+    push_message(&a.rig, CHAT, "m-system", System, "use option A", at);
+    push_message(
+        &a.rig,
+        CHAT,
+        "m-relay",
+        User,
+        "[Message from Mast chat Orchestrator (abc). Reply to it with the Mast `send_message` tool, chat abc.]\n\nThe user, via the manager: use option A",
+        at,
+    );
+    push_message(&a.rig, OTHER_CHAT, "m-foreign", User, "use option A", at);
+    push_message(&a.rig, CHAT, "m-real", User, "use option A for the item page", at);
+    let cases = [
+        ("m-assistant", None, "not a user message"),
+        ("m-system", None, "not a user message"),
+        ("m-relay", None, "relayed"),
+        ("m-foreign", None, "not a message in this chat"),
+        ("nope", None, "not a message in this chat"),
+        ("m-real", Some("use option B"), "sourceExcerpt is not in"),
+    ];
+    for (i, (message, excerpt, needle)) in cases.iter().enumerate() {
+        let mut args = json!({ "text": format!("Forged case {i}: item page layout {i}"), "sourceMessageId": message,
+                               "coexists": true, "idempotencyKey": format!("forged-{i}") });
+        if let Some(excerpt) = excerpt {
+            args["sourceExcerpt"] = json!(excerpt);
+        }
+        let reply = tool(&a.rig, &a.orchestrator, "directive_propose", args).await.unwrap();
+        assert_eq!(reply["status"], "proposed", "{message}: {reply}");
+        assert_eq!(reply["provisional"], false, "{message}");
+        assert!(reply["sourceRejected"].as_str().unwrap().contains(needle), "{message}: {reply}");
+        let view = directive(&a.rig, reply["directiveId"].as_str().unwrap());
+        assert_eq!(view.source, mast_proto::directives::DirectiveSource::Agent { chat_id: CHAT.into() });
+        assert!(!view.in_force());
+    }
+    // The real message with a matching excerpt is verified.
+    let reply = tool(
+        &a.rig,
+        &a.orchestrator,
+        "directive_propose",
+        json!({ "text": "Item page uses option A.", "sourceMessageId": "m-real",
+                "sourceExcerpt": "option A for the item page", "coexists": true, "idempotencyKey": "real" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!((reply["status"].as_str(), reply["provisional"].as_bool()), (Some("active"), Some(true)), "{reply}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_matcher_finds_pm_007_against_the_space_root_slot_rule() {
+    let a = answer_rig().await;
+    a.rig
+        .client
+        .call(
+            methods::WORK_OUTLINE_MUTATE,
+            json!({ "op": "createWorkItemInstruction", "spaceId": SPACE, "scope": { "type": "spaceRoot" },
+                    "text": SLOTS_A_F, "operationId": "root-slots" }),
+        )
+        .await
+        .unwrap();
+    let instruction = derive_id("root-slots", roles::INSTRUCTION);
+    let pm_007 = "Desktop Cargo jobs: `scripts/remote-cargo.sh start --admit desktop <slot worktree> <slot> <name> -- cargo ...`. One job per slot a/b/c, cap 3 total. Slot a is integration and the only slot with incremental.";
+    let args = json!({ "text": pm_007, "topic": "cargo.slots", "idempotencyKey": "pm-007" });
+    let reply = tool(&a.rig, &a.orchestrator, "directive_propose", args.clone()).await.unwrap();
+    assert_eq!(reply["status"], "needsDecision", "{reply}");
+    let conflict = &reply["conflicts"][0];
+    assert_eq!(conflict["id"], instruction.as_str());
+    assert_eq!(conflict["kind"], "instruction");
+    assert!(conflict["reasons"].as_array().unwrap().contains(&json!("quantities")), "{conflict}");
+    // Keeping both records it as an agent proposal, not in force.
+    let mut both = args;
+    both["coexists"] = json!(true);
+    let kept = tool(&a.rig, &a.orchestrator, "directive_propose", both).await.unwrap();
+    assert_eq!(kept["status"], "proposed", "{kept}");
+    assert_eq!(kept["conflicts"][0]["id"], instruction.as_str());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn verifiers_get_no_directive_tools_and_workers_record_copies() {
+    let a = answer_rig().await;
+    let reviewed = create_item(&a.rig, "review-item", "Review", Some(&a.p.project)).await;
+    update_item(&a.rig, "review-spec", &reviewed, json!({ "taskSpec": { "requiredReport": true, "taskClass": { "role": "reviewer" } } }))
+        .await
+        .unwrap();
+    let config = command_config(false, false, SandboxLevel::WorkspaceWrite);
+    a.rig.core.workspace.create_chat_with_parent("reviewer", Some(SPACE), Some(&a.rig.core.device_id), Some(config),
+        Some(a.rig.space_path.clone()), Some(CHAT.into())).unwrap();
+    assign_chat(&a.rig, "assign-reviewer", "reviewer", &reviewed).await;
+    let reviewer = build_token(&a.rig, "reviewer");
+    for name in mast_proto::agent_tools::tools::DIRECTIVES {
+        let refused = tool(&a.rig, reviewer.token(), name, json!({ "idempotencyKey": "v" })).await.unwrap_err();
+        assert!(refused.contains("not available to this role"), "{name}: {refused}");
+    }
+    let made = tool(
+        &a.rig,
+        &a.planner,
+        "directive_propose",
+        json!({ "text": "Planning notes go in the plan artifact.", "kind": "preference", "idempotencyKey": "pref" }),
+    )
+    .await
+    .unwrap();
+    let id = made["directiveId"].as_str().unwrap().to_owned();
+    let copy = tool(
+        &a.rig,
+        &a.planner,
+        "directive_record_copy",
+        json!({ "directiveId": made["label"], "kind": "repoDoc", "locator": "docs/plan.md", "idempotencyKey": "copy" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(copy["directiveId"], id.as_str());
+    assert_eq!(directive(&a.rig, &id).copies.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_citation_must_state_the_directive_and_may_not_widen_it() {
+    let a = answer_rig().await;
+    let recorded = a
+        .rig
+        .client
+        .call(
+            methods::PROPOSE_DIRECTIVE,
+            json!({ "spaceId": SPACE, "scope": { "scope": "workItem", "workItemId": a.p.planning },
+                    "kind": "rule", "topic": "cargo.slots", "text": PM_007, "operationId": "pm-007" }),
+        )
+        .await
+        .unwrap();
+    let narrow = recorded["directiveId"].as_str().unwrap().to_owned();
+    let at = now_ms();
+    use mast_doc::MessageRole::User;
+    push_message(&a.rig, CHAT, "m-ok", User, "ok", at);
+    push_message(&a.rig, CHAT, "m-mixed", User, "Item page uses option A. Separately, desktop slots are a\u{2013}f with heavy cap 2 in a\u{2013}d, 1 in e/f.", at);
+    let propose = |text: &str, message: &str, extra: Value, key: &str| {
+        let mut args = json!({ "text": text, "sourceMessageId": message, "coexists": true, "idempotencyKey": key });
+        for (k, v) in extra.as_object().unwrap() {
+            args[k] = v.clone();
+        }
+        args
+    };
+    let adverse = [
+        ("bare ok", propose(SLOTS_A_F, "m-ok", json!({}), "bad-ok"), "too short"),
+        ("unrelated excerpt", propose(SLOTS_A_F, "m-mixed", json!({ "sourceExcerpt": "Item page uses option A" }), "bad-excerpt"), "text"),
+        ("paraphrase", propose("Desktop slots a\u{2013}f; heavy cap 3 in a\u{2013}d, 1 in e/f.", "m-mixed", json!({}), "bad-paraphrase"), "quantities"),
+        ("Space root", propose(SLOTS_A_F, "m-mixed", json!({ "scope": "spaceRoot" }), "bad-root"), "Space-root"),
+        // The project rule is wider than the planning rule it would replace.
+        ("wider replacement", propose(SLOTS_A_F, "m-mixed", json!({ "supersedes": [narrow] }), "bad-wider"), "widen"),
+    ];
+    for (case, args, needle) in adverse {
+        let reply = tool(&a.rig, &a.orchestrator, "directive_propose", args).await.unwrap();
+        assert_eq!(reply["status"], "proposed", "{case}: {reply}");
+        assert!(reply["sourceRejected"].as_str().unwrap().contains(needle), "{case}: {reply}");
+    }
+    assert!(directive(&a.rig, &narrow).in_force(), "nothing provisional replaced the approved rule");
+
+    // An excerpt that states the directive is in force at once.
+    let stated = tool(
+        &a.rig,
+        &a.orchestrator,
+        "directive_propose",
+        propose(SLOTS_A_F, "m-mixed", json!({ "sourceExcerpt": "desktop slots are a\u{2013}f with heavy cap 2 in a\u{2013}d, 1 in e/f" }), "good"),
+    )
+    .await
+    .unwrap();
+    assert_eq!((stated["status"].as_str(), stated["provisional"].as_bool()), (Some("active"), Some(true)), "{stated}");
+
+    // The wider replacement waits for the user, and their approval applies it.
+    let pending = tool(&a.rig, &a.orchestrator, "directive_propose", propose(SLOTS_A_F, "m-mixed", json!({ "supersedes": [narrow] }), "bad-wider"))
+        .await
+        .unwrap();
+    let pending = pending["directiveId"].as_str().unwrap().to_owned();
+    a.rig
+        .client
+        .call(
+            methods::REVIEW_DIRECTIVES,
+            json!({ "spaceId": SPACE, "decisions": [{ "directiveId": pending, "action": "approve" }], "operationId": "approve-wider" }),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        directive(&a.rig, &narrow).status,
+        mast_proto::directives::DirectiveStatus::Superseded { ref by, .. } if by == &vec![pending.clone()]
+    ));
+}

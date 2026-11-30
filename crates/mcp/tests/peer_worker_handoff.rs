@@ -560,6 +560,7 @@ impl Rig {
             target_device_id: None,
             account_id: None,
             standing_role: Some(mast_proto::StandingRoleKind::Manager),
+            launch_role: None,
         };
         admin.call(methods::CREATE_CHAT_FOR_WORK_ITEM, serde_json::to_value(&launch).unwrap()).await.unwrap();
         let manager = mast_proto::derive_id("op-manager", mast_proto::roles::CHAT);
