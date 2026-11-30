@@ -159,6 +159,70 @@ fn an_edited_note_is_not_restored() {
     let refusal = reconcile(&fixture.roots, &input(&locator), None).unwrap_err();
     assert_eq!(refusal.outcome, RetirementOutcome::EditedSinceRetire);
     assert_eq!(fixture.read("desktop-build-capacity.md"), note);
+    assert!(
+        fixture.read("MEMORY.md").contains("— SUPERSEDED by D-3\n"),
+        "the index line is not restored for a note that cannot be: {}",
+        fixture.read("MEMORY.md")
+    );
+}
+
+#[test]
+fn an_index_that_cannot_be_rewritten_is_refused_before_the_note_is_written() {
+    let fixture = Fixture::new();
+    let locator = fixture.path("desktop-build-capacity.md");
+    std::fs::write(fixture.memory.join("MEMORY.md"), INDEX.replace('\n', "\r\n")).unwrap();
+    let refusal = reconcile(&fixture.roots, &input(&locator), Some(&wanted())).unwrap_err();
+    assert_eq!(refusal.outcome, RetirementOutcome::Refused);
+    assert_eq!(fixture.read("desktop-build-capacity.md"), C2_NOTE, "no banner without its index line");
+
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(fixture.memory.join("MEMORY.md")).unwrap();
+        let elsewhere = fixture.memory.parent().unwrap().join("real-index.md");
+        std::fs::write(&elsewhere, INDEX).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, fixture.memory.join("MEMORY.md")).unwrap();
+        let refusal = reconcile(&fixture.roots, &input(&locator), Some(&wanted())).unwrap_err();
+        assert_eq!(refusal.outcome, RetirementOutcome::Refused, "a symlinked index is not read through");
+        assert_eq!(fixture.read("desktop-build-capacity.md"), C2_NOTE);
+        assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), INDEX);
+    }
+}
+
+#[test]
+fn a_missing_index_retires_the_note_alone() {
+    let fixture = Fixture::new();
+    std::fs::remove_file(fixture.memory.join("MEMORY.md")).unwrap();
+    let locator = fixture.path("desktop-build-capacity.md");
+    assert_eq!(reconcile(&fixture.roots, &input(&locator), Some(&wanted())), Ok(Done::Retired));
+    assert_eq!(reconcile(&fixture.roots, &input(&locator), None), Ok(Done::Cleared));
+    assert_eq!(fixture.read("desktop-build-capacity.md"), C2_NOTE);
+}
+
+#[test]
+fn a_link_title_with_a_dash_is_not_cut_in_the_index_line() {
+    let line = "- [Slots \u{2014} a to d](desktop-build-capacity.md) \u{2014} 4 slots";
+    assert_eq!(
+        retired_index_line(line, "SUPERSEDED by D-3"),
+        "- [Slots \u{2014} a to d](desktop-build-capacity.md) \u{2014} SUPERSEDED by D-3"
+    );
+    assert_eq!(retired_index_line("- [X](x.md)", "EXPIRED"), "- [X](x.md) \u{2014} EXPIRED");
+    assert_eq!(retired_index_line("a bare line \u{2014} hook", "EXPIRED"), "a bare line \u{2014} EXPIRED");
+}
+
+#[test]
+fn the_wanted_state_is_decided_inside_the_lock() {
+    let fixture = Fixture::new();
+    let locator = fixture.path("desktop-build-capacity.md");
+    let asked = std::cell::Cell::new(0);
+    // The directive stopped being retired before the file lock was taken.
+    let applies_again = || {
+        asked.set(asked.get() + 1);
+        None
+    };
+    assert_eq!(reconcile_with(&fixture.roots, &input(&locator), &applies_again), Ok(Done::Unchanged));
+    assert!(asked.get() >= 1);
+    assert_eq!(fixture.read("desktop-build-capacity.md"), C2_NOTE, "no banner for a rule that applies");
+    assert_eq!(fixture.read("MEMORY.md"), INDEX);
 }
 
 #[test]

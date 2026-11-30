@@ -11,15 +11,25 @@
 use mast_proto::directives::{
     CopyStateKind, DirectiveCopy, DirectiveCopyKind, DirectiveView, TerminalState, in_project_set, retire_target,
 };
+use mast_proto::directives_render::retired_at;
 
 /// Lines the payload shows before "N more".
 const MAX_LINES: usize = 12;
 /// A locator is cut to this many characters.
 const LOCATOR_CHARS: usize = 80;
 
-fn cut(text: &str, max: usize) -> String {
-    let mut out: String = text.chars().take(max).collect();
-    if text.chars().count() > max {
+/// Agent-supplied text on one line: control characters (a newline included)
+/// become spaces, runs of whitespace collapse, and the result is cut.
+fn clean(text: &str, max: usize) -> String {
+    let one_line = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut out: String = one_line.chars().take(max).collect();
+    if one_line.chars().count() > max {
         out.push('…');
     }
     out
@@ -28,7 +38,7 @@ fn cut(text: &str, max: usize) -> String {
 /// What is left to do for one copy of a retired directive, as a statement, or
 /// `None` when the copy needs nothing said.
 fn copy_line(copy: &DirectiveCopy, device_name: &dyn Fn(&str) -> Option<String>) -> Option<String> {
-    let locator = cut(copy.locator.trim(), LOCATOR_CHARS);
+    let locator = clean(&copy.locator, LOCATOR_CHARS);
     match (copy.state.kind, copy.kind) {
         (CopyStateKind::Owed, DirectiveCopyKind::Instruction) => Some(format!(
             "  The instruction {locator} still holds the old wording; a proposed change awaits the user's approval."
@@ -39,7 +49,7 @@ fn copy_line(copy: &DirectiveCopy, device_name: &dyn Fn(&str) -> Option<String>)
                 .state
                 .device_id
                 .as_deref()
-                .map(|id| device_name(id).unwrap_or_else(|| cut(id, 8)))
+                .map(|id| device_name(id).map_or_else(|| clean(id, 8), |name| clean(&name, 40)))
                 .unwrap_or_else(|| "its device".to_owned());
             Some(format!("  The copy at {locator} is not retired yet; {device} has not caught up."))
         }
@@ -53,16 +63,19 @@ fn copy_line(copy: &DirectiveCopy, device_name: &dyn Fn(&str) -> Option<String>)
 /// The payload for the set of `project_item_id` as of `now_ms`: one line per
 /// retirement and the copies still owed under it, or `None` when nothing in
 /// the set is retired. Retirements are the ones that retire copies (ever in
-/// force), ordered by when they were created.
+/// force), ordered by when they were created; with `since_ms` only those
+/// retired at or after it, so each update lists what changed in it.
 pub fn retirement_payload(
     views: &[DirectiveView],
     project_item_id: Option<&str>,
     now_ms: i64,
+    since_ms: Option<i64>,
     device_name: &dyn Fn(&str) -> Option<String>,
 ) -> Option<String> {
     let mut retired: Vec<(&DirectiveView, mast_proto::directives::RetireTarget)> = views
         .iter()
         .filter(|view| in_project_set(view, project_item_id))
+        .filter(|view| since_ms.is_none_or(|since| retired_at(view) >= since))
         .filter_map(|view| retire_target(views, view, now_ms).map(|target| (view, target)))
         .collect();
     if retired.is_empty() {
@@ -82,7 +95,11 @@ pub fn retirement_payload(
         });
         let mut copies: Vec<&DirectiveCopy> = view.copies.iter().collect();
         copies.sort_by(|a, b| (a.recorded_at, &a.id).cmp(&(b.recorded_at, &b.id)));
+        let over_cap = copies.iter().filter(|copy| copy.state.kind == CopyStateKind::OverCap).count();
         lines.extend(copies.into_iter().filter_map(|copy| copy_line(copy, device_name)));
+        if over_cap > 0 {
+            lines.push(format!("  {over_cap} more copies are over the limit and were left as they are."));
+        }
     }
     let total = lines.len();
     if total > MAX_LINES {
@@ -92,18 +109,21 @@ pub fn retirement_payload(
     Some(format!("Retirements in this list:\n{}", lines.join("\n")))
 }
 
-/// The payload for the chat scope `scope_item_id` of `space_id`.
+/// The payload for the chat scope `scope_item_id` of `space_id`: the
+/// retirements since `since_ms` (the time of the revision the chat last had),
+/// or every one when it is `None`.
 pub fn for_scope(
     workspace: &crate::WorkspaceHost,
     space_id: &str,
     scope_item_id: &str,
     now_ms: i64,
+    since_ms: Option<i64>,
 ) -> Option<String> {
     let views = workspace.directive_views(space_id, now_ms);
     let (_, project) = workspace.item_ancestry(space_id, scope_item_id);
     let devices = workspace.read_devices().unwrap_or_default();
     let name = |id: &str| devices.iter().find(|d| d.id == id).map(|d| d.name.clone());
-    retirement_payload(&views, project.as_deref(), now_ms, &name)
+    retirement_payload(&views, project.as_deref(), now_ms, since_ms, &name)
 }
 
 #[cfg(test)]

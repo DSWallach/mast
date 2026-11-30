@@ -164,7 +164,9 @@ fn entry_line(view: &DirectiveView) -> String {
     )
 }
 
-fn retired_at(view: &DirectiveView) -> i64 {
+/// When a retired directive was retired (a time expiry writes nothing, so
+/// its own time stands for it).
+pub fn retired_at(view: &DirectiveView) -> i64 {
     match &view.status {
         DirectiveStatus::Superseded { at, .. } => *at,
         // A time expiry writes nothing, so its own time is when it retired.

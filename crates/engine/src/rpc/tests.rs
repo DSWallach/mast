@@ -1058,3 +1058,67 @@ async fn quota_status_reads_account_caches_and_only_the_authorized_chat() {
     );
     core.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dismissing_an_owed_update_dismisses_its_copy_first_and_a_repeat_changes_nothing() {
+    use super::*;
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let core = crate::EngineCore::assemble(&dir.path().join("data"), std::sync::Arc::new(HarnessRegistry::new()), HarnessId::Mock, None).unwrap();
+    let rpc = core.rpc_service();
+    let device = core.workspace.device_id().to_owned();
+    let value = |reply: RpcReply| match reply {
+        RpcReply::Value(value) => value,
+        RpcReply::Stream(_) => panic!("a unary reply"),
+    };
+    let call = |method: &'static str, params: serde_json::Value| {
+        let rpc = rpc.clone();
+        async move { rpc.handle(method, params).await.map(value) }
+    };
+    call(methods::MUTATE, json!({"op": "createSpace", "spaceId": "space-1", "deviceId": device, "path": dir.path()})).await.unwrap();
+    let directive = call(
+        methods::PROPOSE_DIRECTIVE,
+        json!({"spaceId": "space-1", "scope": {"scope": "spaceRoot"}, "kind": "rule", "text": "Use slot a.", "operationId": "dir-1"}),
+    )
+    .await
+    .unwrap();
+    let directive_id = directive["directiveId"].as_str().unwrap().to_owned();
+    let copy = call(
+        methods::RECORD_DIRECTIVE_COPY,
+        json!({"directiveId": directive_id, "kind": "repoDoc", "locator": "repo:docs/a.md", "deviceId": device, "operationId": "copy-1"}),
+    )
+    .await
+    .unwrap();
+    let copy_id = copy["directiveCopyId"].as_str().unwrap().to_owned();
+
+    // This device hosts the ledger that carries the delta.
+    let store = std::sync::Arc::new(crate::living_docs::LivingDocStore::open(&dir.path().join("living")).unwrap());
+    rpc.sessions.agent_tokens().pending_handoffs.set_living_docs(store.clone());
+    let key = format!("directive:{directive_id}");
+    store.owe_update("project-1", "repo:docs/a.md", "project-1", &key, "D-1 is replaced").unwrap();
+    let dismiss = || call(
+        methods::DISMISS_OWED_UPDATE,
+        json!({"spaceId": "space-1", "projectItemId": "project-1", "docId": "repo:docs/a.md", "key": key}),
+    );
+
+    assert_eq!(dismiss().await.unwrap(), json!({"removed": true}));
+    assert!(store.delta_keys("project-1", "repo:docs/a.md").is_empty());
+    let listed = call(methods::LIST_DIRECTIVES, json!({"spaceId": "space-1"})).await.unwrap();
+    let stored = listed["directives"].as_array().unwrap().iter().find(|d| d["id"] == directive_id.as_str()).unwrap().clone();
+    assert_eq!(stored["copies"][0]["id"], copy_id.as_str());
+    assert_eq!(stored["copies"][0]["retirement"]["outcome"], "dismissed", "the copy is dismissed so the delta is not recorded again");
+
+    // A second dismissal (a double click) answers, and changes nothing.
+    assert_eq!(dismiss().await.unwrap(), json!({"removed": false}));
+
+    // A document this device holds no copy or delta for is not hosted here.
+    let elsewhere = call(
+        methods::DISMISS_OWED_UPDATE,
+        json!({"spaceId": "space-1", "projectItemId": "project-1", "docId": "repo:docs/other.md", "key": key}),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(elsewhere.contains("notHostedHere"), "{elsewhere}");
+    core.shutdown().await;
+}

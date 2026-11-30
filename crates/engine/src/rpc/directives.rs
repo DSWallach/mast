@@ -99,24 +99,38 @@ impl EngineRpc {
             let workspace = self.workspace.clone();
             let removed = tokio::task::spawn_blocking(move || -> Result<bool, String> {
                 let store = store.ok_or("directives/notHostedHere: the documentation ledger is not available on this device")?;
-                if !store.delta_keys(&p.project_item_id, &p.doc_id).contains(&p.key) {
+                let device = workspace.device_id().to_owned();
+                let owed = p.key.strip_prefix("directive:");
+                let directive_id = owed.or_else(|| p.key.strip_prefix("directive-restored:")).unwrap_or_default();
+                let views = workspace.directive_views(&p.space_id, now);
+                let names_doc = |copy: &mast_proto::directives::DirectiveCopy| {
+                    copy.device_id.as_deref() == Some(device.as_str())
+                        && crate::directives::retire::doc_id_for(copy, &device).as_deref() == Some(p.doc_id.as_str())
+                };
+                // A document is hosted here when its delta is in this ledger, or when
+                // this device owns a copy of that directive that names it (so a
+                // second dismissal, after the delta is gone, changes nothing and
+                // still answers).
+                let hosted = store.delta_keys(&p.project_item_id, &p.doc_id).contains(&p.key)
+                    || views.iter().filter(|v| v.id == directive_id).any(|v| v.copies.iter().any(|c| names_doc(c)));
+                if !hosted {
                     return Err("directives/notHostedHere: this device does not host that document's ledger".to_owned());
                 }
-                let directive_id = p.key.strip_prefix("directive:").unwrap_or_default();
-                let device = workspace.device_id().to_owned();
-                for view in workspace.directive_views(&p.space_id, now).iter().filter(|v| v.id == directive_id) {
-                    for copy in &view.copies {
-                        if crate::directives::retire::doc_id_for(copy, &device).as_deref() != Some(p.doc_id.as_str()) {
-                            continue;
+                // Dismissing the owed update dismisses its copies first, so the
+                // reconcile does not record the delta again. A "back in force"
+                // note has no copy to dismiss.
+                if owed.is_some() {
+                    for view in views.iter().filter(|v| v.id == directive_id) {
+                        for copy in view.copies.iter().filter(|c| names_doc(c)) {
+                            let dismiss = mast_proto::WorkOutlineMutation::DismissDirectiveCopy(Box::new(
+                                DismissDirectiveCopyParams {
+                                    copy_id: copy.id.clone(),
+                                    reason: Some("The owed update was dismissed".to_owned()),
+                                    operation_id: format!("dismiss-owed:{}", &text_hash(&format!("{}|{}", copy.id, p.key))[..40]),
+                                },
+                            ));
+                            service.mutate(&dismiss).map_err(|e| e.to_wire_message())?;
                         }
-                        let dismiss = mast_proto::WorkOutlineMutation::DismissDirectiveCopy(Box::new(
-                            DismissDirectiveCopyParams {
-                                copy_id: copy.id.clone(),
-                                reason: Some("The owed update was dismissed".to_owned()),
-                                operation_id: format!("dismiss-owed:{}", &text_hash(&format!("{}|{}", copy.id, p.key))[..40]),
-                            },
-                        ));
-                        service.mutate(&dismiss).map_err(|e| e.to_wire_message())?;
                     }
                 }
                 store.clear_delta(&p.project_item_id, &p.doc_id, &p.key)

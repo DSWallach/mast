@@ -63,6 +63,37 @@ fn work_is_needed_only_when_the_recorded_state_differs() {
 }
 
 #[test]
+fn a_restore_tombstone_is_not_a_recorded_state() {
+    let now = target("dir-3", TerminalState::InForce);
+    let mut restored = copy(DirectiveCopyKind::ClaudeMemory, "/x");
+    restored.retirement = Some(retirement(RetirementOutcome::Unknown, "", TerminalState::Unknown, "clear-op"));
+    assert!(!needs_work(&restored, None), "nothing is left to restore");
+    assert!(needs_work(&restored, Some(&now)), "a new retirement is work");
+    // The next retire is chained from the tombstone's op id, not from nothing.
+    let after = retire_mutation(&restored, RetirementOutcome::Retired, None, Some(&now), false);
+    let first = retire_mutation(&copy(DirectiveCopyKind::ClaudeMemory, "/x"), RetirementOutcome::Retired, None, Some(&now), false);
+    assert_ne!(params(&after).operation_id, params(&first).operation_id);
+}
+
+#[test]
+fn an_artifact_is_read_only_from_this_space_and_device_within_the_cap() {
+    let small = Some(1024);
+    assert!(artifact_readable("sp-1", "dev-a", "sp-1", "dev-a", small));
+    assert!(!artifact_readable("sp-2", "dev-a", "sp-1", "dev-a", small), "another Space's artifact");
+    assert!(!artifact_readable("sp-1", "dev-b", "sp-1", "dev-a", small), "an artifact on another device");
+    assert!(!artifact_readable("sp-1", "dev-a", "sp-1", "dev-a", Some(memory::MAX_FILE_BYTES + 1)), "over the cap");
+    assert!(artifact_readable("sp-1", "dev-a", "sp-1", "dev-a", Some(memory::MAX_FILE_BYTES)));
+    assert!(!artifact_readable("sp-1", "dev-a", "sp-1", "dev-a", None), "no stored file");
+
+    use mast_proto::ArtifactContentEncoding::{Base64, Utf8};
+    assert_eq!(artifact_text(Utf8, 12, "plan text".into()).as_deref(), Some("plan text"));
+    assert_eq!(artifact_text(Base64, 12, "aGk=".into()), None, "an image is not text");
+    assert_eq!(artifact_text(Utf8, memory::MAX_FILE_BYTES + 1, "x".into()), None);
+    // A text that no longer holds the wording is what clears the delta.
+    assert!(!holds_stale_wording(&artifact_text(Utf8, 3, "Desktop slots a to f.".into()).unwrap(), "One job per slot a/b/c."));
+}
+
+#[test]
 fn an_owed_copy_is_read_every_pass() {
     let now = target("dir-3", TerminalState::InForce);
     let mut waiting = copy(DirectiveCopyKind::Instruction, "instruction:i-1");
@@ -100,8 +131,9 @@ fn the_operation_id_replays_a_retry_and_changes_across_a_restore_cycle() {
     // After the restore the row is clear again; retiring again is a new write.
     let again = retire_mutation(&first, RetirementOutcome::Retired, None, Some(&now), false);
     let mut restored = first;
+    // What the registry writes for a restore: a tombstone carrying the clear op id.
     restored.retirement = Some(retirement(
-        RetirementOutcome::Dismissed,
+        RetirementOutcome::Unknown,
         "dir-3",
         TerminalState::InForce,
         &params(&restore).operation_id,

@@ -178,8 +178,10 @@ The status has no writer, so retirement is a level-triggered reconcile
 compares what the directive should show now (`retire_target`) with the copy's
 `retirement` value and moves it in either direction. It runs at startup, on any
 registry change (a synced batch included, which covers a peer connecting) and on
-a five-minute tick, single-flight, at most 64 copies per pass. Acceptance and
-failure cases: `docs/internal/is-t4-acceptance-matrix.md`.
+a five-minute tick, single-flight, at most 64 copies per pass. A pass takes a window of the
+copies that need work, starting where the last pass of that Space stopped, so copies that stay
+stuck (a diagnostic is looked at again every pass) cannot starve the ones behind them.
+Acceptance and failure cases: `docs/internal/is-t4-acceptance-matrix.md`.
 
 **Which directives.** Only one that was ever in force: an approval is recorded, or
 its source is a verified user message, or it is superseded by an in-force directive
@@ -201,6 +203,12 @@ holds the stale text), `refused`, `missing`, `unrelated`, `changedDuringWrite`,
 (copies beyond the first 32 of a directive are left alone). The read side derives a
 typed `state` per copy (`pending`, `retired`, `owed`, ... with the owning device id)
 that IS-T3 draws; a copy whose device is not in the registry reads `orphanedDevice`.
+
+**Restore leaves a tombstone.** A restore does not remove the value: it writes
+`outcome: unknown` with the restore's operation id and clears `retiredAt`. Readers treat it
+as absent. The engine chains each write's operation id from the previous value's, and its
+replay ledger is permanent, so with the value gone retire, restore, retire again would reuse the
+first retire's id and replay as a no-op.
 
 **Who writes.** `retireDirectiveCopy` accepts only the system actor of the device that
 owns the copy. It is state based: it re-resolves the directive when it applies and
@@ -224,7 +232,15 @@ The marker is textual frontmatter under `metadata:` (`status: superseded`,
 `supersededById`, `terminalState`, `supersededBy`, `retiredIndexLine`, `retiredFrom`,
 `bannerSha`), one banner line first in the body, and the note's `MEMORY.md` index line
 rewritten (`... — SUPERSEDED by D-3`). Retire order is note, index, row; restore order
-is index, note, row; a crash between steps is finished by the next pass. Restore strips
+is index, note, row; a crash between steps is finished by the next pass. `MEMORY.md` is held to the
+same rules as a note (no symlink, regular file, size cap, no BOM or CRLF) and is checked before
+the note is written, and a restore first checks that the note can be restored before it touches
+the index. The index line keeps the whole link (`- [Title](file.md)`), so a title with a dash in
+it is not cut. The wanted state is decided inside the note's lock from the ledger as it is then:
+a decision made before a rejection is never applied after it, and a retirement whose row the
+registry refuses is looked at again at once, so no banner, delta or proposal is left behind.
+A reversal whose restore is refused (a root no longer allowed, an unreadable note) keeps the
+`refused` claim with its reason and tries again; only a note that is gone clears it. Restore strips
 exactly what was added and checks the result against `retiredFrom`, so an edited note
 reads `editedSinceRetire` and is left alone. Every write is a temp file created with
 `O_EXCL|O_NOFOLLOW` in the same directory, the mode kept, the parent and content
@@ -248,7 +264,10 @@ repository (`file:<deviceId>:<path>`), get one owed-update delta
 (`docs/internal/living-docs.md`). The copy reads `owed` until the document stops holding
 the wording. The reconcile reads a `repo:` file under the Space folder, or an `artifact:`
 through the artifact store (same Space, this device, UTF-8, at most 256 KiB), and
-never a `file:` document.
+never a `file:` document. A reversal clears the delta; a document already updated to the
+replacement's wording (the copy read `retired`) is owed the inverse edit instead, a delta keyed
+`directive-restored:<id>` ("D-m is back in force: restore ..."), which clears when the
+directive retires again or the user dismisses it.
 
 **Instructions** (`directives/retire/instructions.rs`). The engine never rewrites a Work
 Outline instruction that holds retired wording. It proposes an edit (the replacement's
@@ -289,7 +308,10 @@ revision gets none. The payload says, as statements, `D-m is replaced by D-n.` (
 expired.`, or `... which has expired.`), then under each retirement the copies still owed: a
 document that still holds the old wording, an instruction whose proposed change awaits the
 user's approval, a copy pending on another device (by its name) and a copy on a device that is
-no longer paired. At most 12 lines, then `N more.` A chat that takes its revision in place
+no longer paired. At most 12 lines, then `N more.` The payload lists the retirements since the revision the chat
+last had (its selected revision's creation time), not the whole history, counts copies over the
+limit in one line, and shows an agent-supplied locator on one line with control characters
+removed. A chat that takes its revision in place
 (Claude on a host that reads envelope version 2) gets no message, so it sees only IS-T2's
 Retired section, which lists the retired wording and its replacement.
 

@@ -650,7 +650,10 @@ pub fn retire_target(views: &[DirectiveView], view: &DirectiveView, now_ms: i64)
 /// Where `copy` of `view` stands now. `device_id` is the copy's owner.
 pub fn copy_state(views: &[DirectiveView], view: &DirectiveView, copy: &DirectiveCopy, now_ms: i64) -> CopyState {
     let wants_retired = retire_target(views, view, now_ms).is_some();
-    let kind = match (&copy.retirement, wants_retired) {
+    // A restore leaves a tombstone (outcome `unknown`) that only carries the
+    // operation id; it is not a recorded state.
+    let recorded = copy.retirement.as_ref().filter(|r| r.outcome != RetirementOutcome::Unknown);
+    let kind = match (recorded, wants_retired) {
         (Some(r), true) => match r.outcome {
             RetirementOutcome::Retired => CopyStateKind::Retired,
             RetirementOutcome::Owed => CopyStateKind::Owed,
@@ -1312,7 +1315,9 @@ pub struct RetireDirectiveCopyParams {
     pub terminal_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal_state: Option<TerminalState>,
-    /// Remove `retirement` and `retiredAt` (the copy is restored).
+    /// The copy is restored: clear `retiredAt` and replace `retirement` with a
+    /// tombstone (outcome `unknown`, this operation's id), which readers treat
+    /// as absent and the engine chains the next operation id from.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub clear: bool,
     pub operation_id: String,

@@ -49,6 +49,16 @@ pub struct PassReport {
     pub diagnosed: usize,
     /// Copies left for the next pass because the pass hit its cap.
     pub deferred: usize,
+    /// Row writes the registry refused (the directive moved on first).
+    pub failed: usize,
+}
+
+/// What one Space's copies share during a pass, read once and only when a
+/// copy of that kind needs it.
+#[derive(Default)]
+struct Caches {
+    roots: Option<MemoryRoots>,
+    instructions: Option<Vec<WorkItemInstructionView>>,
 }
 
 pub struct Reconciler {
@@ -58,6 +68,8 @@ pub struct Reconciler {
     artifacts: Option<ArtifactsService>,
     data_dir: PathBuf,
     home: PathBuf,
+    /// Where the next pass of each Space starts in its list of copies.
+    cursors: std::sync::Mutex<std::collections::HashMap<String, usize>>,
 }
 
 impl Reconciler {
@@ -71,7 +83,7 @@ impl Reconciler {
         home: PathBuf,
     ) -> Self {
         let service = WorkOutlineService::new(workspace.clone());
-        Self { workspace, service, living_docs, artifacts, data_dir, home }
+        Self { workspace, service, living_docs, artifacts, data_dir, home, cursors: Default::default() }
     }
 
     fn device_id(&self) -> &str {
@@ -91,55 +103,122 @@ impl Reconciler {
 
     fn reconcile_space(&self, space: &Space, now_ms: i64, report: &mut PassReport) {
         let views = self.workspace.directive_views(&space.id, now_ms);
-        let mut roots: Option<MemoryRoots> = None;
-        let mut space_instructions: Option<Vec<WorkItemInstructionView>> = None;
-        for view in &views {
-            let target = retire_target(&views, view, now_ms);
-            let mut copies: Vec<&DirectiveCopy> = view.copies.iter().collect();
-            copies.sort_by(|a, b| (a.recorded_at, &a.id).cmp(&(b.recorded_at, &b.id)));
-            for (index, copy) in copies.into_iter().enumerate() {
-                if copy.device_id.as_deref() != Some(self.device_id()) {
-                    continue;
+        let targets: Vec<Option<RetireTarget>> = views.iter().map(|view| retire_target(&views, view, now_ms)).collect();
+        let sorted: Vec<Vec<&DirectiveCopy>> = views
+            .iter()
+            .map(|view| {
+                let mut copies: Vec<&DirectiveCopy> = view.copies.iter().collect();
+                copies.sort_by(|a, b| (a.recorded_at, &a.id).cmp(&(b.recorded_at, &b.id)));
+                copies
+            })
+            .collect();
+        // Every copy of this device that needs work, in a stable order. The
+        // pass takes a window of them that starts where the last pass of this
+        // Space stopped, so copies that stay stuck cannot starve the rest.
+        let mut work: Vec<(usize, usize)> = Vec::new();
+        for (v, copies) in sorted.iter().enumerate() {
+            for (i, copy) in copies.iter().enumerate() {
+                if copy.device_id.as_deref() == Some(self.device_id()) && needs_work(copy, targets[v].as_ref()) {
+                    work.push((v, i));
                 }
-                if !needs_work(copy, target.as_ref()) {
-                    continue;
-                }
-                if report.acted >= MAX_COPIES_PER_PASS {
-                    report.deferred += 1;
-                    continue;
-                }
-                report.acted += 1;
-                if index >= limits::MAX_COPIES_PER_DIRECTIVE {
-                    self.write(copy, RetirementOutcome::OverCap, Some("beyond the copy limit"), None, false, report);
-                    continue;
-                }
-                match copy.kind {
-                    DirectiveCopyKind::ClaudeMemory => {
-                        let roots = roots.get_or_insert_with(|| self.roots_for(space));
-                        self.reconcile_memory(roots, view, copy, target.as_ref(), now_ms, report);
-                    }
-                    DirectiveCopyKind::Artifact | DirectiveCopyKind::RepoDoc => {
-                        self.reconcile_doc(space, view, copy, target.as_ref(), report);
-                    }
-                    DirectiveCopyKind::Instruction => {
-                        let known = space_instructions
-                            .get_or_insert_with(|| self.service.snapshot(&space.id).instructions);
-                        self.reconcile_instruction(space, known, view, copy, target.as_ref(), now_ms, report);
-                    }
-                    DirectiveCopyKind::ChatPacket | DirectiveCopyKind::Unknown => {
-                        if target.is_some() {
-                            self.write(
-                                copy,
-                                RetirementOutcome::UnsupportedKind,
-                                Some("a chat packet is covered by the live-chat notice"),
-                                None,
-                                false,
-                                report,
-                            );
-                        } else {
-                            self.write(copy, RetirementOutcome::Unknown, None, None, true, report);
-                        }
-                    }
+            }
+        }
+        if work.is_empty() {
+            return;
+        }
+        let start = self.cursor(&space.id) % work.len();
+        let mut caches = Caches::default();
+        let mut handled = 0;
+        for k in 0..work.len() {
+            if report.acted >= MAX_COPIES_PER_PASS {
+                report.deferred += work.len() - k;
+                break;
+            }
+            let (v, i) = work[(start + k) % work.len()];
+            report.acted += 1;
+            handled += 1;
+            let (view, copy, target) = (&views[v], sorted[v][i], targets[v].as_ref());
+            if i >= limits::MAX_COPIES_PER_DIRECTIVE {
+                self.write(copy, RetirementOutcome::OverCap, Some("beyond the copy limit"), None, false, report);
+                continue;
+            }
+            self.act(space, &mut caches, view, copy, target, now_ms, report);
+        }
+        self.advance_cursor(&space.id, start + handled);
+    }
+
+    /// Bring one copy to the state `target` says, then look again if the
+    /// registry refused the row: a retirement it refused means the directive
+    /// moved on while the copy was being written, and with no row left to undo
+    /// it by, the copy would keep a banner, a delta or a proposal it should not.
+    #[allow(clippy::too_many_arguments)]
+    fn act(
+        &self,
+        space: &Space,
+        caches: &mut Caches,
+        view: &DirectiveView,
+        copy: &DirectiveCopy,
+        target: Option<&RetireTarget>,
+        now_ms: i64,
+        report: &mut PassReport,
+    ) {
+        let failed = report.failed;
+        self.dispatch(space, caches, view, copy, target, now_ms, report);
+        if target.is_some() && report.failed > failed {
+            let fresh = self.workspace.directive_views(&space.id, now_ms);
+            if let Some(current) = fresh.iter().find(|v| v.id == view.id)
+                && retire_target(&fresh, current, now_ms).is_none()
+            {
+                self.dispatch(space, caches, current, copy, None, now_ms, report);
+            }
+        }
+    }
+
+    fn cursor(&self, space_id: &str) -> usize {
+        self.cursors.lock().unwrap_or_else(|e| e.into_inner()).get(space_id).copied().unwrap_or(0)
+    }
+
+    fn advance_cursor(&self, space_id: &str, next: usize) {
+        self.cursors.lock().unwrap_or_else(|e| e.into_inner()).insert(space_id.to_owned(), next);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch(
+        &self,
+        space: &Space,
+        caches: &mut Caches,
+        view: &DirectiveView,
+        copy: &DirectiveCopy,
+        target: Option<&RetireTarget>,
+        now_ms: i64,
+        report: &mut PassReport,
+    ) {
+        match copy.kind {
+            DirectiveCopyKind::ClaudeMemory => {
+                let roots = caches.roots.get_or_insert_with(|| self.roots_for(space));
+                self.reconcile_memory(roots, space, view, copy, now_ms, report);
+            }
+            DirectiveCopyKind::Artifact | DirectiveCopyKind::RepoDoc => {
+                self.reconcile_doc(space, view, copy, target, report);
+            }
+            DirectiveCopyKind::Instruction => {
+                let known = caches
+                    .instructions
+                    .get_or_insert_with(|| self.service.snapshot(&space.id).instructions);
+                self.reconcile_instruction(space, known, view, copy, target, now_ms, report);
+            }
+            DirectiveCopyKind::ChatPacket | DirectiveCopyKind::Unknown => {
+                if target.is_some() {
+                    self.write(
+                        copy,
+                        RetirementOutcome::UnsupportedKind,
+                        Some("a chat packet is covered by the live-chat notice"),
+                        None,
+                        false,
+                        report,
+                    );
+                } else {
+                    self.write(copy, RetirementOutcome::Unknown, None, None, true, report);
                 }
             }
         }
@@ -156,15 +235,36 @@ impl Reconciler {
     fn reconcile_memory(
         &self,
         roots: &MemoryRoots,
+        space: &Space,
         view: &DirectiveView,
         copy: &DirectiveCopy,
-        target: Option<&RetireTarget>,
         now_ms: i64,
         report: &mut PassReport,
     ) {
         let input = Input { locator: &copy.locator, copy_hash: copy.hash.as_deref(), directive_text: &view.text };
-        let wanted = target.map(|t| wanted_for(t, now_ms));
-        match (memory::reconcile(roots, &input, wanted.as_ref()), target) {
+        // The wanted state is decided inside the file's lock, from the ledger as
+        // it is then, so a decision made before a rejection is never applied
+        // after it. The target it saw is the one the row is written for.
+        let seen: std::cell::RefCell<Option<RetireTarget>> = std::cell::RefCell::new(None);
+        let evaluated = std::cell::Cell::new(false);
+        let wanted = || {
+            evaluated.set(true);
+            *seen.borrow_mut() = None;
+            let views = self.workspace.directive_views(&space.id, now_ms);
+            let current = views.iter().find(|v| v.id == view.id)?;
+            let target = retire_target(&views, current, now_ms)?;
+            let wanted = wanted_for(&target, now_ms);
+            *seen.borrow_mut() = Some(target);
+            Some(wanted)
+        };
+        let result = memory::reconcile_with(roots, &input, &wanted);
+        // A refusal before the lock (a missing file, a root not allowed) never
+        // asked: ask now, so the outcome is recorded against the right state.
+        if !evaluated.get() {
+            let _ = wanted();
+        }
+        let target = seen.into_inner();
+        match (result, target.as_ref()) {
             (Ok(Done::Retired | Done::Unchanged), Some(t)) => {
                 self.write(copy, RetirementOutcome::Retired, None, Some(t), false, report);
             }
@@ -172,13 +272,11 @@ impl Reconciler {
             (Err(refusal), Some(t)) => {
                 self.write(copy, refusal.outcome, Some(refusal.reason.as_str()), Some(t), false, report);
             }
-            // Nothing to restore (the file is gone, or was never ours): drop the row's claim.
-            (Err(refusal), None)
-                if matches!(
-                    refusal.outcome,
-                    RetirementOutcome::Missing | RetirementOutcome::Refused | RetirementOutcome::Unrelated
-                ) =>
-            {
+            // Only a file that is gone has nothing left to restore. Any other
+            // refusal may leave a marker on disk, so the claim stays with its
+            // reason and the next pass tries again (for example once a root is
+            // listed again).
+            (Err(refusal), None) if refusal.outcome == RetirementOutcome::Missing => {
                 self.write(copy, RetirementOutcome::Unknown, None, None, true, report);
             }
             (Err(refusal), None) => {
@@ -207,8 +305,11 @@ impl Reconciler {
         };
         let project = ledger_project(&self.workspace, space, view, copy);
         let key = delta_key(&view.id);
+        let restored_key = restored_delta_key(&view.id);
         match target {
             Some(t) => {
+                // Retiring again settles an earlier "back in force" note.
+                let _ = store.clear_delta(&project, &doc_id, &restored_key);
                 if let Some(text) = self.read_doc(space, &doc_id)
                     && !holds_stale_wording(&text, &view.text)
                 {
@@ -227,6 +328,19 @@ impl Reconciler {
             }
             None => {
                 let _ = store.clear_delta(&project, &doc_id, &key);
+                // A document already updated to the new wording (the copy read
+                // `retired`, so no delta was left to clear) now says something
+                // the directive no longer does: owe the inverse edit.
+                let updated = copy.retirement.as_ref().is_some_and(|r| r.outcome == RetirementOutcome::Retired);
+                if updated
+                    && let Some(text) = self.read_doc(space, &doc_id)
+                    && !holds_stale_wording(&text, &view.text)
+                {
+                    let summary = format!("{} is back in force: restore '{}'", view.label, view.text);
+                    if let Err(error) = store.owe_update(&project, &doc_id, &project, &restored_key, &summary) {
+                        tracing::warn!(%error, "inverse update not recorded");
+                    }
+                }
                 self.write(copy, RetirementOutcome::Unknown, None, None, true, report);
             }
         }
@@ -333,8 +447,11 @@ impl Reconciler {
                     report.diagnosed += 1;
                 }
             }
-            // The directive moved on since the pass read it; the next pass decides again.
-            Err(error) => tracing::debug!(%error, copy = %copy.id, "copy retirement not written"),
+            // The directive moved on since the pass read it; the caller looks again.
+            Err(error) => {
+                report.failed += 1;
+                tracing::debug!(%error, copy = %copy.id, "copy retirement not written");
+            }
         }
     }
 }
@@ -362,6 +479,8 @@ pub fn space_memory_roots(device_id: &str, space: &Space, data_dir: &Path, home:
 pub fn needs_work(copy: &DirectiveCopy, target: Option<&RetireTarget>) -> bool {
     match (&copy.retirement, target) {
         (None, None) => false,
+        // A restore leaves a tombstone (outcome `unknown`): nothing is recorded.
+        (Some(current), None) if current.outcome == RetirementOutcome::Unknown => false,
         (Some(_), None) => true,
         (None, Some(_)) => true,
         (Some(current), Some(target)) => match current.outcome {
@@ -449,6 +568,12 @@ pub fn delta_key(directive_id: &str) -> String {
     format!("directive:{directive_id}")
 }
 
+/// The delta key of the inverse edit a reversal owes a document that was
+/// already updated to the replacement's wording.
+pub fn restored_delta_key(directive_id: &str) -> String {
+    format!("directive-restored:{directive_id}")
+}
+
 /// The living-docs `doc_id` a copy names, or `None` when its locator cannot
 /// be one: `artifact:<id>`, `repo:<relative path>`, or an absolute file
 /// outside the repository on this device (`file:<deviceId>:<path>`).
@@ -501,10 +626,31 @@ pub fn read_repo_doc(space: &Space, doc_id: &str, device_id: &str) -> Option<Str
     std::fs::read_to_string(file).ok()
 }
 
+/// Whether a pass of `device_id` may read an artifact for `space`: it is in
+/// the Space, lives on this device and its stored file is within the size cap.
+pub fn artifact_readable(
+    artifact_space_id: &str,
+    artifact_device_id: &str,
+    space_id: &str,
+    device_id: &str,
+    stored_len: Option<u64>,
+) -> bool {
+    artifact_space_id == space_id
+        && artifact_device_id == device_id
+        && stored_len.is_some_and(|len| len <= memory::MAX_FILE_BYTES)
+}
+
+/// The text of an artifact reply: only UTF-8 within the size cap.
+pub fn artifact_text(encoding: ArtifactContentEncoding, size_bytes: u64, content: String) -> Option<String> {
+    (encoding == ArtifactContentEncoding::Utf8 && size_bytes <= memory::MAX_FILE_BYTES).then_some(content)
+}
+
 /// The current text of an `artifact:` document of this Space that lives on
 /// this device, read through the artifact store (the locator is only a key;
 /// the stored file is the engine's own). Binary and oversized artifacts are
-/// not read, and neither is another Space's or another device's.
+/// not read, and neither is another Space's or another device's. The size is
+/// checked on the stored file first, so an oversized artifact is never read
+/// into memory by a pass that comes round every few minutes.
 pub fn read_artifact_doc(
     workspace: &WorkspaceHost,
     artifacts: &ArtifactsService,
@@ -513,7 +659,8 @@ pub fn read_artifact_doc(
 ) -> Option<String> {
     let id = doc_id.strip_prefix(living_docs::ARTIFACT_PREFIX)?;
     let view = workspace.artifact(id)?;
-    if view.space_id != space.id || view.device_id != workspace.device_id() {
+    let stored_len = std::fs::metadata(&view.stored_path).ok().map(|meta| meta.len());
+    if !artifact_readable(&view.space_id, &view.device_id, &space.id, workspace.device_id(), stored_len) {
         return None;
     }
     let reply = artifacts
@@ -524,8 +671,7 @@ pub fn read_artifact_doc(
             target_device_id: None,
         })
         .ok()?;
-    (reply.encoding == ArtifactContentEncoding::Utf8 && reply.size_bytes <= memory::MAX_FILE_BYTES)
-        .then_some(reply.content)
+    artifact_text(reply.encoding, reply.size_bytes, reply.content)
 }
 
 /// Whether `text` still holds the retired wording (whitespace collapsed).
@@ -600,7 +746,7 @@ pub fn spawn(
                     }
                     // Our own writes and a burst of synced frames settle first.
                     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                    changes.borrow_and_update();
+                    let _ = changes.borrow_and_update();
                 }
             }
         }

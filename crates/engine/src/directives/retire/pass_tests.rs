@@ -179,8 +179,44 @@ impl Rig {
         copies
     }
 
+    /// The recorded outcome of the first copy; a restore's tombstone reads as none.
     fn outcome(&self, directive: &str) -> Option<RetirementOutcome> {
-        self.copies(directive).first().and_then(|c| c.retirement.as_ref()).map(|r| r.outcome)
+        self.copies(directive)
+            .first()
+            .and_then(|c| c.retirement.as_ref())
+            .map(|r| r.outcome)
+            .filter(|outcome| *outcome != RetirementOutcome::Unknown)
+    }
+
+    fn approve(&self, directive: &str) {
+        self.mutate(
+            &user(),
+            WorkOutlineMutation::ReviewDirectives(Box::new(ReviewDirectivesParams {
+                space_id: SPACE.into(),
+                project_item_id: None,
+                review_id: None,
+                decisions: vec![DirectiveDecision {
+                    directive_id: directive.into(),
+                    action: DirectiveDecisionAction::Approve,
+                    text: None,
+                    supersedes: None,
+                    reason: None,
+                }],
+                accept_all: None,
+                operation_id: format!("approve-{directive}"),
+            })),
+        );
+    }
+
+    fn space(&self) -> mast_proto::Space {
+        self.host.read_spaces().unwrap().remove(0)
+    }
+
+    /// A reconciler that sees another home, so the memory directories are not allowed.
+    fn reconciler_with_other_home(&self) -> Reconciler {
+        let other = self._dir.path().join("other-home");
+        std::fs::create_dir_all(&other).unwrap();
+        Reconciler::new(self.host.clone(), Some(self.living.clone()), None, self._dir.path().join("data"), other)
     }
 
     fn note_path(&self) -> String {
@@ -233,7 +269,146 @@ async fn a_pass_retires_a_memory_copy_and_a_rejected_replacement_restores_it() {
     assert_eq!(report.restored, 1);
     assert_eq!((rig.note(), rig.index()), (note_before, index_before), "restored to the original bytes");
     let restored = rig.copies(&old).remove(0);
-    assert!(restored.retirement.is_none() && restored.retired_at.is_none());
+    assert!(restored.retired_at.is_none());
+    assert_eq!(rig.outcome(&old), None, "only the restore's tombstone is left");
+    assert_eq!(restored.state.kind, mast_proto::directives::CopyStateKind::Active);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn retire_restore_retire_again_writes_the_third_row_and_banners_the_note_again() {
+    let rig = Rig::new();
+    let (old, new) = rig.supersession();
+    rig.record_copy(&old, DirectiveCopyKind::ClaudeMemory, &rig.note_path(), None, "copy-1");
+    let (note0, index0) = (rig.note(), rig.index());
+    rig.pass();
+    assert_eq!(rig.outcome(&old), Some(RetirementOutcome::Retired));
+    let first_op = rig.copies(&old)[0].retirement.as_ref().unwrap().op_id.clone();
+
+    rig.reject(&new);
+    rig.pass();
+    assert_eq!((rig.note(), rig.index()), (note0, index0.clone()), "restored");
+    assert_eq!(rig.outcome(&old), None);
+
+    // The same replacement is approved after all: the old rule is retired again.
+    // With the first retire's operation id reused this write replayed as a no-op,
+    // and the copy read pending for ever.
+    rig.approve(&new);
+    rig.pass();
+    let again = rig.copies(&old).remove(0);
+    assert_eq!(again.retirement.as_ref().unwrap().outcome, RetirementOutcome::Retired);
+    assert!(again.retired_at.is_some());
+    assert_ne!(again.retirement.as_ref().unwrap().op_id, first_op, "a new write, not a replay");
+    assert_eq!(again.state.kind, mast_proto::directives::CopyStateKind::Retired);
+    assert_eq!(memory::read_marker(&rig.note()).expect("a marker").by_id, new);
+    assert_ne!(rig.index(), index0);
+    assert_eq!(rig.pass().acted, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_owed_document_that_is_cleared_and_owed_again_gets_its_delta_again() {
+    let rig = Rig::new();
+    let doc = rig.project.join("docs").join("slots.md");
+    std::fs::write(&doc, format!("{OLD}\n")).unwrap();
+    let (old, new) = rig.supersession();
+    rig.record_copy(&old, DirectiveCopyKind::RepoDoc, "repo:docs/slots.md", None, "copy-doc");
+    rig.pass();
+    assert_eq!(rig.doc_delta_keys(&old, "repo:docs/slots.md").len(), 1);
+    rig.reject(&new);
+    rig.pass();
+    assert!(rig.doc_delta_keys(&old, "repo:docs/slots.md").is_empty());
+    rig.approve(&new);
+    rig.pass();
+    assert_eq!(rig.outcome(&old), Some(RetirementOutcome::Owed));
+    assert_eq!(rig.doc_delta_keys(&old, "repo:docs/slots.md").len(), 1, "owed again, not stuck pending");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_decision_made_before_a_rejection_is_not_applied_after_it() {
+    let rig = Rig::new();
+    let (old, new) = rig.supersession();
+    rig.record_copy(&old, DirectiveCopyKind::ClaudeMemory, &rig.note_path(), None, "copy-1");
+    // The pass decided from this view: the old rule is retired.
+    let stale = rig.view(&old);
+    assert!(retire_target(&rig.host.directive_views(SPACE, now()), &stale, now()).is_some());
+    // The replacement is rejected before the copy is touched.
+    rig.reject(&new);
+    let space = rig.space();
+    let roots = rig.reconciler.roots_for(&space);
+    let mut report = PassReport::default();
+    rig.reconciler.reconcile_memory(&roots, &space, &stale, &stale.copies[0], now(), &mut report);
+    assert_eq!(rig.note(), NOTE, "no banner on a rule that applies again");
+    assert!(memory::read_marker(&rig.note()).is_none());
+    assert_eq!(report.failed, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_row_write_is_undone_at_once_for_a_delta_and_for_a_proposal() {
+    let rig = Rig::new();
+    let doc = rig.project.join("docs").join("slots.md");
+    std::fs::write(&doc, format!("{OLD}\n")).unwrap();
+    let instruction_id = instruction(&rig, OLD);
+    let (old, new) = rig.supersession();
+    rig.record_copy(&old, DirectiveCopyKind::RepoDoc, "repo:docs/slots.md", None, "copy-doc");
+    rig.record_copy(&old, DirectiveCopyKind::Instruction, &instruction_id, None, "copy-instruction");
+    let views = rig.host.directive_views(SPACE, now());
+    let stale = views.iter().find(|v| v.id == old).unwrap().clone();
+    let stale_target = retire_target(&views, &stale, now()).unwrap();
+    rig.reject(&new);
+
+    let space = rig.space();
+    let mut caches = Caches::default();
+    let mut report = PassReport::default();
+    for copy in &stale.copies {
+        rig.reconciler.act(&space, &mut caches, &stale, copy, Some(&stale_target), now(), &mut report);
+    }
+    assert!(report.failed >= 2, "the registry refused both rows: {report:?}");
+    assert!(rig.doc_delta_keys(&old, "repo:docs/slots.md").is_empty(), "the delta is withdrawn");
+    let proposals = rig.host.instruction_proposals_of(&instruction_id);
+    assert!(proposals.iter().all(|p| p.status == InstructionProposalStatus::Rejected), "{proposals:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reversal_the_note_cannot_be_restored_for_keeps_the_claim_and_retries() {
+    let rig = Rig::new();
+    let (old, new) = rig.supersession();
+    rig.record_copy(&old, DirectiveCopyKind::ClaudeMemory, &rig.note_path(), None, "copy-1");
+    let (note0, index0) = (rig.note(), rig.index());
+    rig.pass();
+    rig.reject(&new);
+
+    // This pass cannot see the memory directory (a root no longer allowed).
+    rig.reconciler_with_other_home().run_pass(now());
+    assert_eq!(rig.outcome(&old), Some(RetirementOutcome::Refused), "the claim stays, with its reason");
+    assert!(memory::read_marker(&rig.note()).is_some(), "the banner is still on the note");
+
+    // Once the root is allowed again the next pass restores it.
+    rig.pass();
+    assert_eq!((rig.note(), rig.index()), (note0, index0));
+    assert_eq!(rig.outcome(&old), None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stuck_copies_cannot_starve_the_ones_behind_them() {
+    let rig = Rig::new();
+    // Three directives of 32 copies each (the per-directive limit): 96 copies whose files are
+    // gone, so each reads `missing` and is looked at again on every pass.
+    let mut olds = Vec::new();
+    for d in 0..3 {
+        let old = rig.propose(&user(), &format!("op-old-{d}"), &format!("Rule number {d} about slots."), &[], None);
+        for n in 0..limits::MAX_COPIES_PER_DIRECTIVE {
+            let locator = rig.memory.join(format!("gone-{d}-{n}.md")).to_string_lossy().into_owned();
+            rig.record_copy(&old, DirectiveCopyKind::ClaudeMemory, &locator, None, &format!("copy-{d}-{n}"));
+        }
+        olds.push(old);
+    }
+    rig.propose(&agent(), "op-new", NEW, &olds.iter().map(String::as_str).collect::<Vec<_>>(), Some(cited()));
+    assert!(3 * limits::MAX_COPIES_PER_DIRECTIVE > MAX_COPIES_PER_PASS);
+    rig.pass();
+    rig.pass();
+    for old in &olds {
+        let missing = rig.copies(old).iter().filter(|c| c.retirement.is_some()).count();
+        assert_eq!(missing, limits::MAX_COPIES_PER_DIRECTIVE, "every copy of {old} was looked at within two passes");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

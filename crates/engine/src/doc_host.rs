@@ -6881,6 +6881,9 @@ impl DocHost {
         else {
             return Ok(None);
         };
+        // What the chat was last told is the revision it has now: a message lists
+        // the retirements since then.
+        let since_ms = workspace.instruction_revision(&base_revision_id).map(|revision| revision.created_at);
         let key = to_delivery_key.clone().unwrap_or_default();
         let harness = self.harness_for(chat_id);
         // Tell David when the list is too long to show in full.
@@ -6893,7 +6896,7 @@ impl DocHost {
             mast_harness::declared_replace_strategy(harness),
         );
         if delivery == DirectiveDelivery::Message {
-            self.queue_directive_update_message(chat_id, &work_item_id, &key)?;
+            self.queue_directive_update_message(chat_id, &work_item_id, &key, since_ms)?;
             return Ok(None);
         }
         self.preflight_instruction_host(chat_id, harness)?;
@@ -6953,7 +6956,7 @@ impl DocHost {
         work_item_id: &str,
         key: &str,
     ) -> Result<(), EngineError> {
-        self.queue_directive_update_message(chat_id, work_item_id, key)
+        self.queue_directive_update_message(chat_id, work_item_id, key, None)
     }
 
     /// Queue the "directive update" system message for a chat that cannot take
@@ -6966,6 +6969,7 @@ impl DocHost {
         chat_id: &str,
         work_item_id: &str,
         key: &str,
+        since_ms: Option<i64>,
     ) -> Result<(), EngineError> {
         use std::collections::HashSet;
         use std::sync::{Mutex, OnceLock};
@@ -6984,8 +6988,9 @@ impl DocHost {
         let Some(space) = workspace.chat(chat_id)?.and_then(|chat| chat.space_id) else { return Ok(()) };
         let text = match crate::directives::render::current_block_text(workspace, &space, work_item_id, now_ms()) {
             Some(block) => {
-                let retirements =
-                    crate::directives::retirement_notice::for_scope(workspace, &space, work_item_id, now_ms());
+                let retirements = crate::directives::retirement_notice::for_scope(
+                    workspace, &space, work_item_id, now_ms(), since_ms,
+                );
                 crate::directives::render::directive_update_message(&block, key, retirements.as_deref())
             }
             None => crate::directives::render::directive_cleared_message(),

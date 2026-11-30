@@ -857,8 +857,24 @@ impl RegistryDoc {
             if target.is_some() {
                 return Err(invalid("The directive is still retired; there is nothing to restore"));
             }
-            if copy.retirement.is_some() || copy.retired_at.is_some() {
-                self.write_copy_retirement(&copy, None)?;
+            // A restore keeps a tombstone (outcome `unknown`, this operation's
+            // id) instead of removing the value. The engine chains each write's
+            // operation id from the previous value's, and its replay ledger is
+            // permanent: with the value gone, retire, restore, retire again
+            // would reuse the first retire's id and replay as a no-op.
+            let tombstoned = copy.retired_at.is_none()
+                && copy.retirement.as_ref().is_some_and(|r| r.outcome == RetirementOutcome::Unknown);
+            if (copy.retirement.is_some() || copy.retired_at.is_some()) && !tombstoned {
+                let tombstone = CopyRetirement {
+                    at: now_ms,
+                    by_device_id: actor.device_id.clone(),
+                    outcome: RetirementOutcome::Unknown,
+                    reason: None,
+                    terminal_id: None,
+                    terminal_state: None,
+                    op_id: p.operation_id.clone(),
+                };
+                self.write_copy_retirement(&copy, Some(tombstone))?;
             }
             return Ok(copy.id);
         }

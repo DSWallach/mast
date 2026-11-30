@@ -165,3 +165,18 @@ fn long_text_is_clipped_to_the_directive_limit() {
     assert_eq!(sources[0].text.chars().count(), limits::MAX_TEXT_CHARS);
     assert!(sources[0].text.ends_with('…'));
 }
+
+#[test]
+fn an_instruction_imported_as_a_row_is_not_paired_with_itself() {
+    let text = "Always run the formatter before committing.";
+    let row = view(
+        "d-i",
+        "D-1",
+        text,
+        DirectiveSource::Instruction { instruction_id: "i-1".into() },
+        json!({"state": "proposed"}),
+    );
+    assert!(conflict_pairs(&[row.clone()], &[instruction("i-1", text)]).is_empty(), "the cited instruction is excluded");
+    // A different live instruction that says the same is still reported.
+    assert_eq!(conflict_pairs(&[row], &[instruction("i-2", text)]).len(), 1);
+}

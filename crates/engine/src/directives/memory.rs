@@ -424,10 +424,21 @@ pub fn index_line_for<'a>(index: &'a str, file_name: &str) -> Option<(usize, &'a
     index.lines().enumerate().find(|(_, line)| line.contains(&needle))
 }
 
+/// An index line up to and including its link (`- [Title](file.md)`), so a
+/// title that contains ` — ` is not cut. A line with no link is cut at its
+/// first ` — ` instead.
+fn link_prefix(line: &str) -> &str {
+    if let Some(open) = line.find("](")
+        && let Some(close) = line[open..].find(')')
+    {
+        return &line[..open + close + 1];
+    }
+    line.split_once(" — ").map_or(line, |(prefix, _)| prefix)
+}
+
 /// The retired form of an index line: the same link, the hook replaced.
 pub fn retired_index_line(original: &str, phrase: &str) -> String {
-    let prefix = original.split_once(" — ").map_or(original, |(prefix, _)| prefix);
-    format!("{prefix} — {phrase}")
+    format!("{} — {phrase}", link_prefix(original))
 }
 
 fn replace_line(index: &str, line_no: usize, new_line: &str) -> String {
@@ -516,15 +527,29 @@ fn write_atomic(path: &Path, dir: &Path, expected_hash: &str, text: &str) -> Res
     result
 }
 
+/// `MEMORY.md` as a reconcile may touch it: absent is `None`, and a symlink,
+/// a directory, a file over the size cap, a BOM, CRLF or non-UTF-8 content
+/// is refused, as it is for a note.
+fn read_index(dir: &Path) -> Result<Option<String>, Refusal> {
+    let path = dir.join(INDEX_FILE);
+    match std::fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(Refusal::refused(format!("MEMORY.md cannot be read: {error}"))),
+        Ok(meta) if meta.file_type().is_symlink() => return Err(Refusal::refused("MEMORY.md is a symbolic link")),
+        Ok(meta) if !meta.is_file() => return Err(Refusal::refused("MEMORY.md is not a regular file")),
+        Ok(meta) if meta.len() > MAX_FILE_BYTES => return Err(Refusal::refused("MEMORY.md is too large")),
+        Ok(_) => {}
+    }
+    read_text(&path).map(Some).map_err(|refusal| {
+        if refusal.outcome == RetirementOutcome::Missing { Refusal::refused("MEMORY.md vanished") } else { refusal }
+    })
+}
+
 /// Make the index line of `file_name` read `new_line` (a no-op when it
 /// already does or when there is no `MEMORY.md` or no such line).
 fn set_index_line(dir: &Path, file_name: &str, new_line: &str) -> Result<(), Refusal> {
     let index_path = dir.join(INDEX_FILE);
-    let index = match read_text(&index_path) {
-        Ok(index) => index,
-        Err(refusal) if refusal.outcome == RetirementOutcome::Missing => return Ok(()),
-        Err(refusal) => return Err(refusal),
-    };
+    let Some(index) = read_index(dir)? else { return Ok(()) };
     let Some((line_no, line)) = index_line_for(&index, file_name) else { return Ok(()) };
     if line == new_line {
         return Ok(());
@@ -547,6 +572,17 @@ pub struct Input<'a> {
 /// the original index line), then index; restore order is index, then file.
 /// A crash between the steps is finished by the next call.
 pub fn reconcile(roots: &MemoryRoots, input: &Input<'_>, wanted: Option<&Wanted>) -> Result<Done, Refusal> {
+    reconcile_with(roots, input, &|| wanted.cloned())
+}
+
+/// [`reconcile`] with the wanted state decided inside the locks: `wanted` is
+/// called after the file's lock is taken and again if a write has to be
+/// repeated, so a decision made before a rejection is never applied after it.
+pub fn reconcile_with(
+    roots: &MemoryRoots,
+    input: &Input<'_>,
+    wanted: &dyn Fn() -> Option<Wanted>,
+) -> Result<Done, Refusal> {
     let target = roots.resolve(input.locator)?;
     let dir_lock = lock_for(&target.dir);
     let _dir = dir_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -555,7 +591,7 @@ pub fn reconcile(roots: &MemoryRoots, input: &Input<'_>, wanted: Option<&Wanted>
     let mut attempts = 0;
     loop {
         attempts += 1;
-        match reconcile_locked(&target, input, wanted) {
+        match reconcile_locked(&target, input, wanted().as_ref()) {
             Err(refusal) if refusal.outcome == RetirementOutcome::ChangedDuringWrite && attempts < 2 => continue,
             other => return other,
         }
@@ -569,25 +605,23 @@ fn reconcile_locked(target: &MemoryFile, input: &Input<'_>, wanted: Option<&Want
     match (wanted, marker) {
         (None, None) => Ok(Done::Unchanged),
         (None, Some(marker)) => {
-            // Restore: index first, so the original line is still in the marker.
-            if !marker.retired_index_line.is_empty() {
-                let index_path = target.dir.join(INDEX_FILE);
-                if let Ok(index) = read_text(&index_path)
-                    && let Some((_, line)) = index_line_for(&index, &target.name)
-                    && line != marker.retired_index_line
-                {
-                    let original_prefix = marker.retired_index_line.split_once(" — ").map_or(marker.retired_index_line.as_str(), |(p, _)| p);
-                    if line.starts_with(original_prefix) && (line.contains(" — SUPERSEDED") || line.contains(" — EXPIRED")) {
-                        set_index_line(&target.dir, &target.name, &marker.retired_index_line)?;
-                    }
-                }
-            }
+            // Know the note can be restored before anything is touched.
             let restored = strip_marker(&text, &marker).ok_or_else(|| {
                 Refusal::new(
                     RetirementOutcome::EditedSinceRetire,
                     "the note changed after it was retired, so it was left as it is",
                 )
             })?;
+            // Index first, so the original line is still in the marker.
+            if !marker.retired_index_line.is_empty()
+                && let Ok(Some(index)) = read_index(&target.dir)
+                && let Some((_, line)) = index_line_for(&index, &target.name)
+                && line != marker.retired_index_line
+                && line.starts_with(link_prefix(&marker.retired_index_line))
+                && (line.contains(" — SUPERSEDED") || line.contains(" — EXPIRED"))
+            {
+                set_index_line(&target.dir, &target.name, &marker.retired_index_line)?;
+            }
             write_atomic(&target.file, &target.dir, &hash, &restored)?;
             Ok(Done::Cleared)
         }
@@ -601,9 +635,9 @@ fn reconcile_locked(target: &MemoryFile, input: &Input<'_>, wanted: Option<&Want
                     "the file does not hold the retired wording",
                 ));
             }
-            let index_path = target.dir.join(INDEX_FILE);
-            let original_line = read_text(&index_path)
-                .ok()
+            // The index is checked before the note is written, so a step-two
+            // refusal cannot leave a bannered note with a live index line.
+            let original_line = read_index(&target.dir)?
                 .and_then(|index| index_line_for(&index, &target.name).map(|(_, line)| line.to_owned()))
                 .unwrap_or_default();
             let next = apply_marker(&text, wanted, &original_line)?;

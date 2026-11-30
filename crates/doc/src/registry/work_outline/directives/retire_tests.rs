@@ -155,8 +155,16 @@ fn the_owning_devices_system_actor_retires_and_a_reversal_restores() {
     assert_eq!(copy_of(&f).state.kind, CopyStateKind::Pending, "waiting to be restored");
     apply(&mut f.doc, &system("dev-a"), retire(&copy, "c2", &new, true)).unwrap();
     let restored = copy_of(&f);
-    assert!(restored.retirement.is_none() && restored.retired_at.is_none());
+    assert!(cleared(&restored));
     assert_eq!(restored.state.kind, CopyStateKind::Active);
+    // The tombstone carries the clear's operation id, so the engine's next
+    // operation id differs from the first retire's.
+    assert_eq!(restored.retirement.as_ref().unwrap().op_id, "c2");
+}
+
+/// A restored copy: no `retiredAt`, and no value but the tombstone.
+fn cleared(copy: &DirectiveCopy) -> bool {
+    copy.retired_at.is_none() && copy.retirement.as_ref().is_none_or(|r| r.outcome == RetirementOutcome::Unknown)
 }
 
 #[test]
@@ -169,7 +177,7 @@ fn a_late_replay_after_a_reversal_does_not_retire_again() {
     // The first retire arrives again, late.
     let late = apply(&mut f.doc, &system("dev-a"), retire(&copy, "r1", &new, false));
     assert!(late.is_err(), "the directive is no longer retired");
-    assert!(copy_of(&f).retirement.is_none());
+    assert!(cleared(&copy_of(&f)));
 }
 
 #[test]
@@ -229,7 +237,7 @@ fn only_the_user_dismisses_a_copy_and_a_dismissal_stays() {
     // The directive applying again lets the owner clear it.
     reject_new(&mut f);
     apply(&mut f.doc, &system("dev-a"), retire(&copy, "c1", &new, true)).unwrap();
-    assert!(copy_of(&f).retirement.is_none());
+    assert!(cleared(&copy_of(&f)));
 }
 
 #[test]

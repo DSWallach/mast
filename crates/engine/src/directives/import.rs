@@ -288,7 +288,12 @@ pub fn conflict_pairs(views: &[DirectiveView], instructions: &[WorkItemInstructi
     let mut pairs = Vec::new();
     let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
     for view in views.iter().filter(|v| v.status == DirectiveStatus::Proposed) {
-        let exclude: BTreeSet<String> = BTreeSet::from([view.id.clone()]);
+        let mut exclude: BTreeSet<String> = BTreeSet::from([view.id.clone()]);
+        // A row imported from an instruction is that instruction's own text: it
+        // is not a rival of it.
+        if let DirectiveSource::Instruction { instruction_id } = &view.source {
+            exclude.insert(instruction_id.clone());
+        }
         let candidates = conflict_candidates(views, instructions, &exclude);
         let own = Candidate {
             id: view.id.clone(),
