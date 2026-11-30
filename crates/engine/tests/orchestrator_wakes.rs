@@ -1641,8 +1641,12 @@ async fn a_tool_call_open_too_long_in_a_working_worker_is_told_to_the_manager_on
         assert!(!text.lines().any(|line| line.contains(quiet) && line.contains("no result for")), "{quiet} was flagged: {text}");
     }
 
-    // Told once: later ticks add nothing, even much later.
+    // Told once: later ticks add nothing, even much later. A held event is
+    // delivered during these ticks once the batch window ends, so wait for that
+    // delivery to land before counting.
     run_ticks(&rig, LONG_TOOL_CALL_MS).await;
+    rig.wait_for(|| rig.wake_prompts().join("\n").contains("no result for 20 min"), "the held event delivered").await;
+    rig.settle().await;
     assert_eq!(told(&rig).matches("no result for 20 min").count(), 1, "{}", told(&rig));
     assert!(rig.wakes.status(ORCH).settings.wakes_for(WakeEventKind::LongToolCall));
     rig.core.shutdown().await;

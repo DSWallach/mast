@@ -718,7 +718,7 @@ mod tests {
         core.transfer_held("source", "destination");
         assert!(!core.has_held("source"));
         assert_eq!(
-            core.decide("destination", 50_000, IDLE, false),
+            core.decide("destination", 1_000 + WAKE_WINDOW_MS, IDLE, false),
             Decision::Deliver(Batch { events: vec![report] })
         );
     }
@@ -773,7 +773,7 @@ mod tests {
             }
         );
         assert_eq!(
-            core.decide("destination", 50_000, IDLE, false),
+            core.decide("destination", 1_000 + WAKE_WINDOW_MS, IDLE, false),
             Decision::Deliver(Batch { events: vec![destination, source] })
         );
     }
@@ -974,7 +974,7 @@ mod tests {
         report.summary = "GPT-6 (chat worker) — worker report: finished".into();
         report.report = Some("finished".into());
         assert!(core.record(ORCH, report, 1_000));
-        let Decision::Deliver(batch) = core.decide(ORCH, 50_000, IDLE, false) else {
+        let Decision::Deliver(batch) = core.decide(ORCH, 1_000 + WAKE_WINDOW_MS, IDLE, false) else {
             panic!("expected a delivery");
         };
         let text = batch.render(|_| "Current title (chat worker)".into());
@@ -1092,7 +1092,8 @@ mod tests {
         let mut core = WakeCore::new();
         let typed = 1_000_000;
         core.note_user_activity(ORCH, typed, Some(true));
-        let first = typed + 4 * 60_000;
+        // A minute before the draft goes stale, the batch window has closed.
+        let first = typed + DRAFT_STALE_MS - WAKE_WINDOW_MS - 60_000;
         let e = report(&mut core, "w1", "rep:w1", first);
         assert!(core.record(ORCH, e, first));
         let decision = core.decide(ORCH, first + WAKE_WINDOW_MS, IDLE, false);

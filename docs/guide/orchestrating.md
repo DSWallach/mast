@@ -141,7 +141,7 @@ Scheduled runs keep the firewall too. A scheduled run on an item inside a live L
 
 ## How often an orchestrator is woken
 
-Worker reports, finished turns and other routine events are collected and delivered as one "Worker updates:" message at most once every 2 minutes per orchestrator (`WAKE_WINDOW_MS` in `crates/engine/src/orchestrator_wakes/core.rs`), and never while you are using the chat. Every wake re-sends the orchestrator's whole context, so the window was raised from 45 seconds after the Nov 29–30 2026 token spike, when one coordinator spent a third of its turns on worker updates (plan artifact `f83291625e62efb0613c4ca8352ea0c9`). Approvals from autonomous workers still arrive at once. To wait for one worker sooner, use `wait_for_turn` on it.
+Worker reports, finished turns and other routine events are collected and delivered as one "Worker updates:" message at most once every 2 minutes per orchestrator (`WAKE_WINDOW_MS` in `crates/engine/src/orchestrator_wakes/core.rs`), and are held while you are using the chat, for at most 10 minutes. Every wake re-sends the orchestrator's whole context, so the window was raised from 45 seconds after the Nov 29–30 2026 token spike, when one coordinator spent a third of its turns on worker updates (plan artifact `f83291625e62efb0613c4ca8352ea0c9`). Approvals from autonomous workers still arrive at once. To wait for one worker sooner, use `wait_for_turn` on it.
 
 ## Queue wakes
 
