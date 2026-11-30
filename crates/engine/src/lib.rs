@@ -1076,6 +1076,11 @@ impl EngineCore {
         let (tools, jobs, cancel) =
             (self.rpc_service().agent_tools().clone(), jobs.clone(), self.work_queue_cancel.clone());
         tokio::spawn(async move {
+            // The sweep links jobs, so it waits for recovery to settle `running` rows first.
+            tokio::select! {
+                _ = cancel.cancelled() => return,
+                _ = jobs.wait_recovered() => {}
+            }
             loop {
                 tokio::select! {
                     _ = cancel.cancelled() => return,

@@ -529,6 +529,8 @@ struct Inner {
     probe_backoff: Mutex<HashMap<String, i64>>,
     /// Host id -> (until, error): a failed free-space probe is reused until this time.
     disk_backoff: Mutex<HashMap<String, (i64, String)>>,
+    /// Becomes `true` once [`BuildJobs::serve`] has finished recovery, whatever its outcome.
+    recovered: tokio::sync::watch::Sender<bool>,
 }
 
 #[derive(Clone)]
@@ -615,6 +617,7 @@ impl BuildJobsBuilder {
                 host_backoff: Mutex::new(HashMap::new()),
                 probe_backoff: Mutex::new(HashMap::new()),
                 disk_backoff: Mutex::new(HashMap::new()),
+                recovered: tokio::sync::watch::channel(false).0,
             }),
         })
     }
@@ -909,6 +912,13 @@ impl BuildJobs {
         recovery::recover(self)
     }
 
+    /// Resolves once [`serve`](Self::serve) has reconciled `running` rows, so work that reads or
+    /// links jobs (the approved-build sweep) never runs against rows recovery has yet to settle.
+    pub async fn wait_recovered(&self) {
+        let mut recovered = self.inner.recovered.subscribe();
+        let _ = recovered.wait_for(|done| *done).await;
+    }
+
     /// One scheduling pass: reap, enforce timeouts and the abort gate, start, deliver wakes.
     pub fn tick(&self) {
         // One pass at a time: a second pass must not probe (and fence) a start still in flight.
@@ -954,6 +964,7 @@ impl BuildJobs {
                 Ok(Err(error)) => tracing::warn!(%error, "build queue recovery failed"),
                 Err(error) => tracing::warn!(%error, "build queue recovery panicked"),
             }
+            this.inner.recovered.send_replace(true);
             while !this.stopping() {
                 let (pass, hook) = (this.clone(), before_pass.clone());
                 let _ = tokio::task::spawn_blocking(move || {

@@ -587,8 +587,10 @@ mod catalog_tests {
                 assert_eq!(tool_visible(role, name), visible, "{name} for {role:?}");
             }
         }
-        // The Verifier catalog is unchanged by the ledger.
-        assert_eq!(mast_proto::context_slice::VERIFIER_TOOL_NAMES.len(), 17);
+        // The Verifier catalog is unchanged by the ledger. It gains only the reviewer's verdict tool.
+        assert_eq!(mast_proto::context_slice::VERIFIER_TOOL_NAMES.len(), 18);
+        assert!(mast_proto::context_slice::VERIFIER_TOOL_NAMES.contains(&mast_proto::agent_tools::tools::APPROVED_BUILD_VERDICT));
+        assert!(!mast_proto::context_slice::VERIFIER_TOOL_NAMES.contains(&mast_proto::agent_tools::tools::APPROVED_BUILD_CONTROL));
         let tools = Tools::new(Arc::new(Mast::with_client(
             memory_client(Arc::new(CatalogEngine::default())),
             Some("fixture-token".into()),

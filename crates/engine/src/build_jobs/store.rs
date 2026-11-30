@@ -269,40 +269,22 @@ impl Store {
                     replay: true,
                 });
             }
-            let chat_active: i64 = tx
-                .query_row(
-                    "SELECT COUNT(*) FROM waiters w JOIN jobs j ON j.id=w.job_id WHERE w.chat_id=?1 AND j.state IN ('awaiting_approval','queued','running')",
-                    [&chat_id],
-                    |r| r.get(0),
-                )
-                .map_err(store_error)?;
-            if chat_active as usize >= per_chat_limit {
-                return Err(BuildJobError::Limit(format!(
-                    "a chat may have {per_chat_limit} unfinished build jobs"
-                )));
-            }
-            let space_active: i64 = tx
-                .query_row(
-                    "SELECT COUNT(*) FROM jobs WHERE space_id=?1 AND state IN ('awaiting_approval','queued','running')",
-                    [&new.space_id],
-                    |r| r.get(0),
-                )
-                .map_err(store_error)?;
-            if space_active as usize >= per_space_limit {
-                return Err(BuildJobError::Limit(format!(
-                    "a Space may have {per_space_limit} unfinished build jobs"
-                )));
-            }
             let argv = serde_json::to_string(&new.argv).map_err(store_error)?;
             let env = serde_json::to_string(&new.env).map_err(store_error)?;
             // Coalescing: an identical *queued* job of the same Space gains this chat as a waiter.
             // An identical running job does not, because the tree may have changed since it started.
-            let twin_states = if extras.adopt_running { "('queued','running')" } else { "('queued')" };
+            // An approved build also adopts a running or succeeded twin, since adopting starts nothing.
+            let twin_states = if extras.adopt_running {
+                "('queued','running','succeeded')"
+            } else {
+                "('queued')"
+            };
             let twin: Option<String> = tx
                 .query_row(
                     &format!(
                         "SELECT id FROM jobs WHERE host=?1 AND state IN {twin_states} AND worktree_key=?2 AND cwd=?3 AND argv=?4 AND env=?5 \
-                           AND IFNULL(head_sha,'')=?6 AND integration=?7 AND IFNULL(lease_id,'')=?8 AND space_id=?9 ORDER BY seq LIMIT 1"
+                           AND IFNULL(head_sha,'')=?6 AND integration=?7 AND IFNULL(lease_id,'')=?8 AND space_id=?9 \
+                           ORDER BY (state='succeeded'), seq LIMIT 1"
                     ),
                     params![
                         host,
@@ -319,7 +301,35 @@ impl Store {
                 )
                 .optional()
                 .map_err(store_error)?;
-            let (job_id, coalesced) = match twin.filter(|_| extras.adopt_running || !new.awaiting_approval) {
+            let twin = twin.filter(|_| extras.adopt_running || !new.awaiting_approval);
+            // Adopting an approved build's twin is not a new build, so the limits never refuse it.
+            if !(extras.adopt_running && twin.is_some()) {
+                let chat_active: i64 = tx
+                    .query_row(
+                        "SELECT COUNT(*) FROM waiters w JOIN jobs j ON j.id=w.job_id WHERE w.chat_id=?1 AND j.state IN ('awaiting_approval','queued','running')",
+                        [&chat_id],
+                        |r| r.get(0),
+                    )
+                    .map_err(store_error)?;
+                if chat_active as usize >= per_chat_limit {
+                    return Err(BuildJobError::Limit(format!(
+                        "a chat may have {per_chat_limit} unfinished build jobs"
+                    )));
+                }
+                let space_active: i64 = tx
+                    .query_row(
+                        "SELECT COUNT(*) FROM jobs WHERE space_id=?1 AND state IN ('awaiting_approval','queued','running')",
+                        [&new.space_id],
+                        |r| r.get(0),
+                    )
+                    .map_err(store_error)?;
+                if space_active as usize >= per_space_limit {
+                    return Err(BuildJobError::Limit(format!(
+                        "a Space may have {per_space_limit} unfinished build jobs"
+                    )));
+                }
+            }
+            let (job_id, coalesced) = match twin {
                 Some(twin) => (twin, true),
                 None => {
                     let seq: i64 = tx
@@ -368,6 +378,15 @@ impl Store {
                 params![job_id, chat_id, new.wake as i64],
             )
             .map_err(store_error)?;
+            // A job that already finished will not finish again, so its new waiter is woken now.
+            if coalesced
+                && extras.adopt_running
+                && get_job(&tx, &job_id)
+                    .map_err(store_error)?
+                    .is_some_and(|job| job.state.is_terminal())
+            {
+                mark_pending(&tx, &job_id).map_err(store_error)?;
+            }
             tx.execute(
                 "INSERT INTO operations(op_id, job_id, input_hash) VALUES(?1,?2,?3)",
                 params![new.op_id, job_id, hash],

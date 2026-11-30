@@ -649,9 +649,9 @@ impl Store {
                     if job.state == JobState::Succeeded {
                         return Ok(Err("its build succeeded; there is nothing to retry".to_owned()));
                     }
-                    if job.stop_unreachable
-                        || job.reason.as_deref().is_some_and(|r| r.contains("may still be running"))
-                    {
+                    // Structured evidence only: a stop that never took, or a host that could not
+                    // be reached to stop it. The job's reason text is never read.
+                    if job.stop_unreachable || job.stop_attempts >= crate::build_jobs::MAX_STOP_ATTEMPTS {
                         return Ok(Err("the host may still be running that build; wait for it to settle".to_owned()));
                     }
                     let fresh = old.generation + 1;

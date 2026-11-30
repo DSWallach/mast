@@ -913,9 +913,9 @@ pub(super) fn directive_catalog() -> Vec<ToolDef> {
     ]
 }
 
-/// Approved-build recovery. The verdict tool is listed to Workers (a reviewer has that profile)
-/// and refused by the engine for anyone but the reviewer Mast started; the control tool is for
-/// Managers. Neither is in the Verifier catalog.
+/// Approved-build recovery. The verdict tool is listed to Workers (a reviewer on a Worker's item
+/// has that profile) and to Verifiers, and refused by the engine for anyone but the reviewer
+/// Mast started; the control tool is for Managers and is in neither catalog.
 pub(super) fn approved_build_catalog() -> Vec<ToolDef> {
     vec![
         ToolDef {

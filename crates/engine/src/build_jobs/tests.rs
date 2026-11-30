@@ -2981,3 +2981,154 @@ fn a_newer_approval_leaves_a_commit_that_already_ran_as_it_was() {
     let again = approve(&fx, &bind(SHA_A, "d3", 300), Some("rule-1"));
     assert_eq!((again.kind, again.reason.as_deref()), (IntakeKind::Refused, Some("already ran")));
 }
+
+#[test]
+fn a_limit_never_refuses_adopting_a_job_that_already_exists() {
+    let (fx, host) = (Fixture::new(desktop(2)), FakeHost::default());
+    fx.jobs.freeze_suite(&frozen()).unwrap();
+    let twin = fx.jobs.enqueue(manual_twin("space")).unwrap().job;
+    for n in 0..100 {
+        match fx.jobs.enqueue(job("manager", &format!("t{n}"), "filler")) {
+            Ok(_) => {}
+            Err(BuildJobError::Limit(_)) => break,
+            Err(error) => panic!("{error}"),
+        }
+    }
+    assert!(
+        matches!(fx.jobs.enqueue(job("manager", "over", "filler")), Err(BuildJobError::Limit(_))),
+        "the limit is in force for a new build"
+    );
+    let intake = approve(&fx, &bind(SHA_A, "d1", 100), Some("rule-1"));
+    fx.jobs.sweep_approved(&host);
+    let row = row_of(&fx, &intake);
+    assert_eq!((row.state, row.job_id.as_deref()), (ApprovedState::Enqueued, Some(twin.id.as_str())));
+    assert!(fx.jobs.is_waiter(&twin.id, "manager").unwrap());
+}
+
+#[test]
+fn a_twin_that_already_succeeded_is_adopted_and_its_new_waiter_is_woken() {
+    let (fx, host) = (Fixture::new(desktop(2)), FakeHost::default());
+    fx.jobs.freeze_suite(&frozen()).unwrap();
+    let twin = fx.jobs.enqueue(NewJob { wake: false, ..manual_twin("space") }).unwrap().job;
+    fx.jobs.tick();
+    fx.exec.finish(&twin.id, 0);
+    fx.jobs.tick();
+    assert_eq!(fx.jobs.get(&twin.id).unwrap().state, JobState::Succeeded);
+    let intake = approve(&fx, &bind(SHA_A, "d1", 100), Some("rule-1"));
+    fx.jobs.sweep_approved(&host);
+    assert_eq!(all_jobs(&fx).len(), 1, "a build that already succeeded is not built again");
+    assert_eq!(row_of(&fx, &intake).job_id.as_deref(), Some(twin.id.as_str()));
+    fx.jobs.tick();
+    assert!(
+        fx.wake.sent.lock().unwrap().iter().any(|(chat, _, _)| chat == "manager"),
+        "the owner hears of a job that will not finish again"
+    );
+}
+
+#[test]
+fn a_failed_twin_is_not_adopted_and_the_row_builds_its_own_job() {
+    let (fx, host) = (Fixture::new(desktop(2)), FakeHost::default());
+    fx.jobs.freeze_suite(&frozen()).unwrap();
+    let twin = fx.jobs.enqueue(manual_twin("space")).unwrap().job;
+    fx.jobs.tick();
+    fx.exec.finish(&twin.id, 1);
+    fx.jobs.tick();
+    assert_eq!(fx.jobs.get(&twin.id).unwrap().state, JobState::Failed);
+    let intake = approve(&fx, &bind(SHA_A, "d1", 100), Some("rule-1"));
+    fx.jobs.sweep_approved(&host);
+    assert_eq!(all_jobs(&fx).len(), 2);
+    assert_ne!(row_of(&fx, &intake).job_id.as_deref(), Some(twin.id.as_str()));
+}
+
+#[test]
+fn a_retry_is_refused_on_a_stop_that_never_took_and_the_reason_text_is_never_read() {
+    let (fx, host) = (Fixture::new(desktop(2)), FakeHost::default());
+    fx.jobs.freeze_suite(&frozen()).unwrap();
+    approve(&fx, &bind(SHA_A, "d1", 100), Some("rule-1"));
+    fx.jobs.sweep_approved(&host);
+    fx.jobs.tick();
+    let id = all_jobs(&fx)[0].id.clone();
+    let store = &fx.jobs.inner.store;
+    for _ in 0..super::MAX_STOP_ATTEMPTS {
+        store.record_stop_attempt(&id, fx.jobs.now(), true, false).unwrap();
+    }
+    store.finish(&id, JobState::TimedOut, None, None, Some("timed out"), None, fx.jobs.now()).unwrap();
+    let refused = fx.jobs.retry_approved("item", SHA_A, "full", "manager", "op1").unwrap();
+    assert!(refused.unwrap_err().contains("may still be running"));
+
+    // The same words in a reason, with no stop evidence, do not block a retry.
+    let (fx, host) = (Fixture::new(desktop(2)), FakeHost::default());
+    fx.jobs.freeze_suite(&frozen()).unwrap();
+    approve(&fx, &bind(SHA_A, "d1", 100), Some("rule-1"));
+    fx.jobs.sweep_approved(&host);
+    fx.jobs.tick();
+    let id = all_jobs(&fx)[0].id.clone();
+    fx.jobs
+        .inner
+        .store
+        .finish(&id, JobState::Failed, None, None, Some("the host may still be running it"), None, fx.jobs.now())
+        .unwrap();
+    let retried = fx.jobs.retry_approved("item", SHA_A, "full", "manager", "op2").unwrap();
+    assert!(retried.is_ok(), "{retried:?}");
+}
+
+#[test]
+fn the_recovery_signal_resolves_only_after_serve_has_recovered() {
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let fx = Fixture::new(desktop(1));
+        let waiting = tokio::spawn({
+            let jobs = fx.jobs.clone();
+            async move { jobs.wait_recovered().await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!waiting.is_finished(), "nothing has recovered yet");
+        let served = fx.jobs.serve(|_| {});
+        tokio::time::timeout(std::time::Duration::from_secs(10), waiting).await.unwrap().unwrap();
+        fx.jobs.stop();
+        served.abort();
+    });
+}
+
+#[test]
+fn a_withdraw_racing_the_sweep_never_leaves_a_live_job() {
+    for round in 0..20 {
+        let (fx, host) = (Fixture::new(desktop(2)), Arc::new(FakeHost::default()));
+        fx.jobs.freeze_suite(&frozen()).unwrap();
+        approve(&fx, &bind(SHA_A, "d1", 100), Some("rule-1"));
+        let (jobs, swept) = (fx.jobs.clone(), host.clone());
+        let sweeper = std::thread::spawn(move || {
+            for _ in 0..5 {
+                jobs.sweep_approved(&*swept);
+            }
+        });
+        fx.jobs.record_rejection(&bind(SHA_A, "d1", 100)).unwrap();
+        sweeper.join().unwrap();
+        fx.jobs.sweep_approved(&*host);
+        let jobs = all_jobs(&fx);
+        let live: Vec<_> = jobs.iter().filter(|job| !job.state.is_terminal()).collect();
+        assert!(live.is_empty(), "round {round}: a withdrawn approval left {live:?}");
+        assert!(jobs.len() <= 1, "round {round}: {jobs:?}");
+    }
+}
+
+#[test]
+fn two_sweeps_at_once_make_one_job() {
+    for round in 0..20 {
+        let (fx, host) = (Fixture::new(desktop(2)), Arc::new(FakeHost::default()));
+        fx.jobs.freeze_suite(&frozen()).unwrap();
+        let intake = approve(&fx, &bind(SHA_A, "d1", 100), Some("rule-1"));
+        let sweepers: Vec<_> = (0..2)
+            .map(|_| {
+                let (jobs, swept) = (fx.jobs.clone(), host.clone());
+                std::thread::spawn(move || jobs.sweep_approved(&*swept))
+            })
+            .collect();
+        for sweeper in sweepers {
+            sweeper.join().unwrap();
+        }
+        let jobs = all_jobs(&fx);
+        assert_eq!(jobs.len(), 1, "round {round}: {jobs:?}");
+        assert_eq!(row_of(&fx, &intake).job_id.as_deref(), Some(jobs[0].id.as_str()));
+    }
+}
