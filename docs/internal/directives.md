@@ -515,15 +515,24 @@ turned off all raise a card. Archived or removed projects get no card, and an
 open card and its notices resolve.
 
 Ids and replay: the create operation id hashes `("directive-card", space,
-project, previous card id or "none")`, so a retry, a restart or a second device
-converges on one row. A create replayed with other inputs answers
-`OperationConflict`, which the reconciler reads as "already created": it reads
-the requests again and updates the card by its key. An update carries only a
-derived id (updates have no operation ledger); correctness comes from reading
-first and writing only when the hash differs, and a resolve is monotone. The
-Space's request list holds the open requests and the 50 most recently
-resolved, so a person's resolution that has aged out of it no longer
-suppresses.
+project, the sorted ids of the pending rows, the newest creation time among
+them, previous card id or "none")`, so a retry, a restart or a second device
+converges on one row. The Space's request list holds only the open requests
+and the 50 most recently resolved, so the id is built from what the ledger
+keeps for good. The previous card id is an extra input only while that card is
+still in the list; an id built from it alone would repeat the first card's id
+once the last card had aged out, and the registry would then answer
+`OperationConflict` (or return the old row without writing) for ever. A create
+replayed with other inputs answers `OperationConflict`, which the reconciler
+reads as "already created": it reads the requests again and updates the card by
+its key. An update carries only a derived id (updates have no operation
+ledger); correctness comes from reading first and writing only when the hash
+differs, and a resolve is monotone. A person's resolution that has aged out of
+the list no longer suppresses.
+
+A pass remembers a Space as clean only when its last round had nothing left to
+do. A create that was skipped (the second round never creates) or refused
+leaves the Space unremembered, so the next pass tries again.
 
 ### Notices
 
@@ -536,7 +545,12 @@ not after now, so a notice a person closed returns only for a newer event. The
 auto-confirm instant is `autoConfirmedAt`; the lapse instant is `createdAt + 7
 days` of a row that reads `rejected` with reason `unreviewed` and no rejection
 record. A row a person approved or rejected never produces one, and neither
-does a row citing the user while the project's rule is on.
+does a row citing the user while the project's rule is on. The create
+operation id of a notice hashes its kind, the space and project, the sorted
+labels of the events it names, the newest event time and the previous notice
+id while that one is still in the list, for the same reason as the card's. A
+notice a person closed and that has since aged out of the list does not hold
+back older events: they are listed again with any newer one.
 
 ### Skip review for changes citing the user
 
@@ -554,9 +568,11 @@ not pending for the card or the notices. Agent and import rows are unaffected.
 ### The loop and its timers
 
 `card::spawn` is its own task, started beside `retire::spawn` in `lib.rs`
-(not when the engine runs for a soak). It runs at startup, on a registry change
-after the same two second debounce, and on a timer that sleeps until the next
-auto-confirm or lapse instant, at most five minutes. A pass is single-flight.
+(not when the engine runs for a soak, unless the `ui-driver-hooks` feature is
+on: the embedded driver runs under soak and needs the card closed by the
+engine like a live one). It runs at startup, on a registry change after the
+same two second debounce, and on a timer that sleeps until the next
+auto-confirm, lapse or `At` expiry instant, at most five minutes. A pass is single-flight.
 The card's own writes are registry changes and trigger one more pass, which
 writes nothing. A pass skips a Space whose resolved directive rows and outline
 inputs are unchanged since its last clean pass, so a heartbeat costs no read of

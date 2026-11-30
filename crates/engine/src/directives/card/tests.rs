@@ -171,6 +171,9 @@ fn resolved_by(mut request: UserActionRequestView, kind: WorkOutlineActorKind, a
 #[derive(Default)]
 struct Sim {
     requests: Vec<UserActionRequestView>,
+    /// Requests the registry still holds but the reconciler no longer reads
+    /// (older than the most recently resolved ones).
+    aged_out: Vec<UserActionRequestView>,
     conflicts: usize,
 }
 
@@ -187,6 +190,7 @@ impl Sim {
                     let stored = self
                         .requests
                         .iter()
+                        .chain(&self.aged_out)
                         .find(|request| request.id == id)
                         .map(|request| content_hash(&request.text, &request.facts, request.priority));
                     match stored {
@@ -218,6 +222,20 @@ impl Sim {
                     }
                 }
             }
+        }
+    }
+
+    /// The request leaves the window the reconciler reads; the registry keeps it.
+    fn age_out(&mut self, request_id: &str) {
+        let index = self.requests.iter().position(|request| request.id == request_id).unwrap();
+        self.aged_out.push(self.requests.remove(index));
+    }
+
+    /// More resolved requests than the reconciler reads for the Space.
+    fn add_resolved_fillers(&mut self, count: i64, first_at: i64) {
+        for i in 0..count {
+            let filler = request(&format!("filler-{i}"), "other-key", first_at + i);
+            self.requests.push(resolved_by(filler, WorkOutlineActorKind::System, first_at + i));
         }
     }
 
@@ -332,7 +350,8 @@ fn user_resolved_card_returns_only_for_a_newer_row() {
     let steps = sim.plan(&views, &projects, T0 + 50);
     let drafts = creates(&steps);
     assert_eq!(drafts.len(), 1);
-    assert_eq!(drafts[0].operation_id, derived_id("directive-card", &[SPACE, PROJECT, "old"]));
+    let pending: Vec<&DirectiveView> = views.iter().collect();
+    assert_eq!(drafts[0].operation_id, card_operation_id(SPACE, PROJECT, &pending, Some("old")));
     sim.apply(&steps, T0 + 50);
     assert_eq!(sim.open(&card_key()).len(), 1);
 }
@@ -345,6 +364,40 @@ fn late_synced_row_older_than_a_system_resolve_raises_a_card() {
     sim.requests.push(resolved_by(request("old", &card_key(), T0), WorkOutlineActorKind::System, T0 + 100));
     let steps = sim.plan(&views, &projects, T0 + 200);
     assert_eq!(creates(&steps).len(), 1);
+}
+
+#[test]
+fn a_card_returns_after_the_previous_one_aged_out_of_the_window() {
+    let projects = [project(false)];
+    let mut views = vec![proposed("d1", "D-1", T0)];
+    let mut sim = Sim::default();
+    let steps = sim.plan(&views, &projects, T0 + 1);
+    let Step::Create(first) = steps[0].clone() else { panic!("expected a create") };
+    sim.apply(&steps, T0 + 1);
+    let first_id = sim.card().id;
+    // The user closes it, then more requests resolve than the window holds.
+    sim.requests[0] = resolved_by(sim.requests[0].clone(), WorkOutlineActorKind::User, T0 + 10);
+    sim.add_resolved_fillers(51, T0 + 11);
+    sim.age_out(&first_id);
+    views.push(proposed("d2", "D-2", T0 + 100));
+    let steps = sim.plan(&views, &projects, T0 + 101);
+    let drafts = creates(&steps);
+    assert_eq!(drafts.len(), 1);
+    assert_ne!(drafts[0].operation_id, first.operation_id);
+    sim.apply(&steps, T0 + 101);
+    assert_eq!(sim.conflicts, 0);
+    assert_eq!(sim.open(&card_key()).len(), 1);
+    assert!(sim.plan(&views, &projects, T0 + 102).is_empty());
+}
+
+#[test]
+fn the_card_operation_id_ignores_the_order_of_the_rows() {
+    let (a, b) = (proposed("d1", "D-1", T0), provisional("d2", "D-2", T0 + 5));
+    let forward = card_operation_id(SPACE, PROJECT, &[&a, &b], None);
+    assert_eq!(forward, card_operation_id(SPACE, PROJECT, &[&b, &a], None));
+    assert_ne!(forward, card_operation_id(SPACE, PROJECT, &[&a], None));
+    assert_ne!(forward, card_operation_id(SPACE, PROJECT, &[&a, &b], Some("old")));
+    assert!(forward.chars().count() <= 64);
 }
 
 // ── A5: the engine is the only closer ───────────────────────────────────────
@@ -399,7 +452,8 @@ fn auto_confirm_notice_is_keyed_and_idempotent() {
     let drafts = creates(&steps);
     assert_eq!(drafts.len(), 1);
     assert_eq!(drafts[0].text, "D-24 confirmed itself after 24 hours");
-    assert_eq!(drafts[0].operation_id, derived_id("directive-notice", &["autoconfirm", SPACE, PROJECT, id.as_str()]));
+    let events = [(T0 + 3 * DAY + DAY, "D-24")];
+    assert_eq!(drafts[0].operation_id, notice_operation_id(NoticeKind::AutoConfirm, SPACE, PROJECT, &events, Some(id.as_str())));
 }
 
 #[test]
@@ -415,6 +469,29 @@ fn unreviewed_lapse_notice() {
     assert_eq!(drafts[0].text, "2 proposed directives lapsed unreviewed: D-12, D-13");
     sim.apply(&steps, now);
     assert!(sim.plan(&views, &projects, now + 1).is_empty());
+}
+
+#[test]
+fn a_notice_returns_after_the_previous_one_aged_out_of_the_window() {
+    let projects = [project(false)];
+    let now = T0 + 5 * DAY;
+    let mut views = vec![confirmed("d21", "D-21", T0), confirmed("d22", "D-22", T0 + HOUR)];
+    let mut sim = Sim::default();
+    let steps = sim.plan(&views, &projects, now);
+    let Step::Create(first) = steps[0].clone() else { panic!("expected a create") };
+    sim.apply(&steps, now);
+    let first_id = sim.requests[0].id.clone();
+    sim.requests[0] = resolved_by(sim.requests[0].clone(), WorkOutlineActorKind::User, T0 + 2 * DAY);
+    sim.add_resolved_fillers(51, T0 + 2 * DAY + 1);
+    sim.age_out(&first_id);
+    views.push(confirmed("d23", "D-23", T0 + 3 * DAY));
+    let steps = sim.plan(&views, &projects, now + 1);
+    let drafts = creates(&steps);
+    assert_eq!(drafts.len(), 1);
+    assert_ne!(drafts[0].operation_id, first.operation_id);
+    sim.apply(&steps, now + 1);
+    assert_eq!(sim.conflicts, 0);
+    assert_eq!(sim.open(&autoconfirm_key()).len(), 1);
 }
 
 #[test]
@@ -595,6 +672,19 @@ fn next_deadline_is_the_earliest_confirm_or_lapse() {
 }
 
 #[test]
+fn next_deadline_includes_the_expiry_instant_of_a_row_in_force() {
+    let mut expiring = approved("e", "D-5", T0);
+    expiring.expires_when = Some(DirectiveExpiry::At { at: T0 + 10 * MINUTE });
+    assert_eq!(next_deadline(&[expiring.clone()]), Some(T0 + 10 * MINUTE));
+    let views = vec![provisional("a", "D-1", T0), expiring.clone()];
+    assert_eq!(next_deadline(&views), Some(T0 + 10 * MINUTE));
+    // A row that is no longer in force has nothing to wait for.
+    let mut retired = lapsed("g", "D-6", T0 - 30 * DAY);
+    retired.expires_when = expiring.expires_when;
+    assert_eq!(next_deadline(&[retired]), None);
+}
+
+#[test]
 fn the_loop_sleeps_until_the_deadline_at_most_five_minutes() {
     assert_eq!(sleep_for(None, T0), Duration::from_secs(300));
     assert_eq!(sleep_for(Some(T0 + 10_000), T0), Duration::from_millis(11_000));
@@ -737,6 +827,52 @@ impl Rig {
         reconcile_card_space(&self.host, SPACE, now())
     }
 
+    fn resolve(&self, who: &WorkOutlineActor, request_id: &str) {
+        self.mutate(
+            who,
+            WorkOutlineMutation::ResolveUserActionRequest(ResolveUserActionRequestParams {
+                outcome: Some("done".to_owned()),
+                values: None,
+                via: None,
+                user_action_request_id: request_id.to_owned(),
+                note: None,
+                answer: None,
+                operation_id: derived_id("test-resolve", &[request_id]),
+            }),
+        );
+    }
+
+    /// `count` system requests on the project, each resolved at once: enough
+    /// of them push every older request out of the window the reconciler reads.
+    fn resolve_fillers(&self, count: usize) {
+        let system = actor(WorkOutlineActorKind::System, None);
+        for i in 0..count {
+            let operation_id = format!("filler-{i}");
+            self.mutate(
+                &system,
+                WorkOutlineMutation::CreateUserActionRequest(CreateUserActionRequestParams {
+                    options: Vec::new(),
+                    links: Vec::new(),
+                    facts: Vec::new(),
+                    kind: Some(UserActionKind::Notice),
+                    priority: Some(UserActionPriority::Fyi),
+                    work_item_id: self.project.clone(),
+                    origin: UserActionRequestOrigin {
+                        kind: UserActionOriginKind::System,
+                        chat_id: String::new(),
+                        message_id: None,
+                        tool_call_id: None,
+                    },
+                    text: "Filler".into(),
+                    info: None,
+                    dedupe_key: Some(format!("filler-{i}")),
+                    operation_id: operation_id.clone(),
+                }),
+            );
+            self.resolve(&system, &mast_proto::derive_id(&operation_id, "request"));
+        }
+    }
+
     fn open_cards(&self) -> Vec<UserActionRequestView> {
         let inputs = self.host.work_outline_inputs(SPACE);
         let key = format!("{DIRECTIVE_CARD_KEY_PREFIX}{}", self.project);
@@ -748,8 +884,8 @@ impl Rig {
     }
 }
 
-#[test]
-fn a_pending_row_raises_one_card_that_the_review_closes() {
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pending_row_raises_one_card_that_the_review_closes() {
     let rig = Rig::new();
     let first_row = rig.propose("op-1", "Use option A", None);
     let first = rig.pass();
@@ -776,8 +912,8 @@ fn a_pending_row_raises_one_card_that_the_review_closes() {
     assert_eq!(rig.pass().writes(), 0);
 }
 
-#[test]
-fn create_conflict_against_the_registry_means_already_created() {
+#[tokio::test(flavor = "multi_thread")]
+async fn create_conflict_against_the_registry_means_already_created() {
     let rig = Rig::new();
     rig.propose("op-1", "Use option A", None);
     let at = now();
@@ -797,8 +933,8 @@ fn create_conflict_against_the_registry_means_already_created() {
     assert_eq!(rig.open_cards().len(), 1);
 }
 
-#[test]
-fn skip_review_rule_writes_no_approval() {
+#[tokio::test(flavor = "multi_thread")]
+async fn skip_review_rule_writes_no_approval() {
     let rig = Rig::new();
     rig.set_skip_review("op-skip-1", true);
     let id = rig.propose("op-1", "Desktop slots a to f", Some(cited()));
@@ -814,5 +950,53 @@ fn skip_review_rule_writes_no_approval() {
     // A retry of the first toggle changes nothing.
     rig.set_skip_review("op-skip-1", true);
     assert_eq!(rig.pass().writes(), 0);
+    assert_eq!(rig.open_cards().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_card_is_raised_after_more_than_fifty_requests_resolved_since_the_last_one() {
+    let rig = Rig::new();
+    rig.propose("op-1", "Use option A", None);
+    assert_eq!(rig.pass().created, 1);
+    let first = rig.open_cards().remove(0);
+    rig.resolve(&user(), &first.id);
+    rig.resolve_fillers(60);
+    let (_, visible) = read_outline(&rig.host, SPACE).unwrap();
+    assert!(visible.iter().all(|request| request.id != first.id), "the first card left the window");
+    rig.propose("op-2", "Use option B", None);
+    let report = rig.pass();
+    assert_eq!((report.created, report.failed), (1, 0));
+    let cards = rig.open_cards();
+    assert_eq!(cards.len(), 1);
+    assert_ne!(cards[0].id, first.id);
+    assert_eq!(rig.pass().writes(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_skipped_create_does_not_mark_the_space_clean() {
+    let rig = Rig::new();
+    rig.propose("op-1", "Use option A", None);
+    // Another request already holds the operation id the card will use.
+    let at = now();
+    let views = rig.host.directive_views(SPACE, at);
+    let (projects, requests) = read_outline(&rig.host, SPACE).unwrap();
+    let steps = plan(&Inputs { space_id: SPACE, views: &views, projects: &projects, requests: &requests, now_ms: at });
+    let Step::Create(draft) = steps[0].clone() else { panic!("expected a create") };
+    let mut squatter = draft.params();
+    squatter.text = "Not the card".into();
+    squatter.dedupe_key = Some("squatter".into());
+    rig.mutate(&system_actor(&rig.host), WorkOutlineMutation::CreateUserActionRequest(squatter));
+
+    let mut seen = Seen::default();
+    let report = reconcile_with(&rig.host, SPACE, now(), &mut seen);
+    assert_eq!((report.created, report.updated, report.failed), (0, 0, 0));
+    assert!(seen.0.is_empty(), "the Space is not clean while its card is missing");
+    assert!(rig.open_cards().is_empty());
+    // The same inputs are read again, not skipped.
+    reconcile_with(&rig.host, SPACE, now(), &mut seen);
+    assert!(seen.0.is_empty());
+    // A new row changes the operation id, and the card gets through.
+    rig.propose("op-2", "Use option B", None);
+    assert_eq!(reconcile_with(&rig.host, SPACE, now(), &mut seen).created, 1);
     assert_eq!(rig.open_cards().len(), 1);
 }

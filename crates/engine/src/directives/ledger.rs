@@ -289,8 +289,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn list_returns_approved_base() {
+    #[tokio::test(flavor = "multi_thread")]
+    async fn list_returns_approved_base() {
         let rig = Rig::new();
         // A hand-off records an unapproved revision: there is no base yet.
         rig.record("rev-1", false);

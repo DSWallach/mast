@@ -633,6 +633,19 @@ fn set_directive_auto_accept_applies_once_per_operation_id() {
 }
 
 #[test]
+fn set_directive_auto_accept_refuses_an_invalid_operation_id() {
+    let mut doc = doc_with_spaces("dev-a");
+    let p = project(&mut doc, "op-p");
+    for op in [String::new(), "   ".to_owned(), "x".repeat(65)] {
+        let error = apply(&mut doc, toggle(&p, true, &op)).unwrap_err();
+        assert_eq!(error.code, WorkOutlineErrorCode::Invalid, "{op:?}");
+    }
+    assert!(!auto_accept(&doc, &p), "nothing changed");
+    apply(&mut doc, toggle(&p, true, &"x".repeat(64))).unwrap();
+    assert!(auto_accept(&doc, &p));
+}
+
+#[test]
 fn delayed_retry_of_an_earlier_toggle_does_not_override_a_later_one() {
     let mut doc = doc_with_spaces("dev-a");
     let p = project(&mut doc, "op-p");

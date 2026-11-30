@@ -955,6 +955,7 @@ impl RegistryDoc {
         p: &SetDirectiveAutoAcceptParams,
         now_ms: i64,
     ) -> Outcome<()> {
+        check_operation_id(&p.operation_id)?;
         check_id("work item", &p.work_item_id)?;
         let item = self.live_item(&p.work_item_id)?;
         self.require_space(&item.space_id)?;

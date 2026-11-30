@@ -31,8 +31,8 @@ use std::time::Duration;
 
 use mast_proto::directives::{
     CARD_FACT_AGENT_PROPOSALS, CARD_FACT_AUTO_CONFIRMS_AT, CARD_FACT_CHANGED, CARD_FACT_DROPPED, CARD_FACT_NEW,
-    DIRECTIVE_AUTOCONFIRM_NOTICE_PREFIX, DIRECTIVE_CARD_KEY_PREFIX, DIRECTIVE_LAPSED_NOTICE_PREFIX, DirectiveSource,
-    DirectiveStatus, DirectiveView, UNREVIEWED_REASON, in_project_set, limits, text_hash,
+    DIRECTIVE_AUTOCONFIRM_NOTICE_PREFIX, DIRECTIVE_CARD_KEY_PREFIX, DIRECTIVE_LAPSED_NOTICE_PREFIX, DirectiveExpiry,
+    DirectiveSource, DirectiveStatus, DirectiveView, UNREVIEWED_REASON, in_project_set, limits, text_hash,
 };
 use mast_proto::work_outline::{WorkOutlineActor, WorkOutlineActorKind, WorkOutlineErrorCode};
 use mast_proto::work_outline_user_actions::{
@@ -146,6 +146,36 @@ fn truncate_chars(text: &str, max: usize) -> String {
 fn derived_id(prefix: &str, parts: &[&str]) -> String {
     let seed = std::iter::once(prefix).chain(parts.iter().copied()).collect::<Vec<_>>().join("\n");
     format!("{prefix}:{}", &text_hash(&seed)[..32])
+}
+
+/// The operation id of a card's create. The requests the reconciler reads
+/// are only the open ones and the most recently resolved, so the id is built
+/// from what the ledger keeps for good: the pending rows and the newest of
+/// their creation times. `previous` (the card the key last had, when it is
+/// still visible) only separates a card that came back for the same rows.
+fn card_operation_id(space_id: &str, project: &str, pending: &[&DirectiveView], previous: Option<&str>) -> String {
+    let mut ids: Vec<&str> = pending.iter().map(|view| view.id.as_str()).collect();
+    ids.sort_unstable();
+    let newest = pending.iter().map(|view| view.created_at).max().unwrap_or_default().to_string();
+    derived_id("directive-card", &[space_id, project, &ids.join(","), &newest, previous.unwrap_or("none")])
+}
+
+/// The operation id of a notice's create: the events it names (their labels
+/// and the newest time), not the notices that happen to be visible.
+fn notice_operation_id(
+    kind: NoticeKind,
+    space_id: &str,
+    project: &str,
+    events: &[(i64, &str)],
+    previous: Option<&str>,
+) -> String {
+    let mut labels: Vec<&str> = events.iter().map(|(_, label)| *label).collect();
+    labels.sort_unstable();
+    let newest = events.iter().map(|(at, _)| *at).max().unwrap_or_default().to_string();
+    derived_id(
+        "directive-notice",
+        &[kind.tag(), space_id, project, &labels.join(","), &newest, previous.unwrap_or("none")],
+    )
 }
 
 fn fact(label: &str, value: impl ToString) -> RequestFact {
@@ -306,14 +336,15 @@ fn plan_card(input: &Inputs<'_>, project: &str, info: Option<&ProjectInfo>, step
                 return;
             }
             let (text, facts) = card_content(info, &pending);
-            let previous_id = previous.map_or("none", |card| card.id.as_str());
+            let operation_id =
+                card_operation_id(input.space_id, project, &pending, previous.map(|card| card.id.as_str()));
             steps.push(Step::Create(Draft {
                 project: project.to_owned(),
                 key,
                 kind: UserActionKind::Review,
                 text,
                 facts,
-                operation_id: derived_id("directive-card", &[input.space_id, project, previous_id]),
+                operation_id,
             }));
         }
     }
@@ -431,22 +462,29 @@ fn plan_notice(input: &Inputs<'_>, project: &str, info: Option<&ProjectInfo>, ki
     match open {
         Some(notice) => push_update(notice, draft, steps),
         None => {
-            let previous_id = latest(&existing).map_or("none", |notice| notice.id.as_str());
-            let operation_id = derived_id("directive-notice", &[kind.tag(), input.space_id, project, previous_id]);
+            let previous = latest(&existing).map(|notice| notice.id.as_str());
+            let operation_id = notice_operation_id(kind, input.space_id, project, &events, previous);
             steps.push(Step::Create(Draft { operation_id, ..draft }));
         }
     }
 }
 
-/// The earliest instant a provisional row confirms itself or a proposal
-/// lapses, in epoch milliseconds.
+/// The earliest instant a provisional row confirms itself, a proposal lapses
+/// or a row's `At` expiry passes, in epoch milliseconds.
 pub fn next_deadline(views: &[DirectiveView]) -> Option<i64> {
     views
         .iter()
-        .filter_map(|view| match &view.status {
-            DirectiveStatus::Active if view.provisional => Some(view.created_at.saturating_add(limits::AUTO_CONFIRM_MS)),
-            DirectiveStatus::Proposed => Some(view.created_at.saturating_add(limits::UNREVIEWED_EXPIRY_MS)),
-            _ => None,
+        .filter_map(|view| {
+            let own = match &view.status {
+                DirectiveStatus::Active if view.provisional => Some(view.created_at.saturating_add(limits::AUTO_CONFIRM_MS)),
+                DirectiveStatus::Proposed => Some(view.created_at.saturating_add(limits::UNREVIEWED_EXPIRY_MS)),
+                _ => None,
+            };
+            let expiry = match (&view.status, &view.expires_when) {
+                (DirectiveStatus::Active | DirectiveStatus::Proposed, Some(DirectiveExpiry::At { at })) => Some(*at),
+                _ => None,
+            };
+            own.into_iter().chain(expiry).min()
         })
         .min()
 }
@@ -511,6 +549,8 @@ struct Applied {
     /// Creates the registry answered with `OperationConflict`: the request
     /// already exists with other content.
     conflicts: usize,
+    /// Creates left out because the round did not allow them.
+    skipped: usize,
 }
 
 fn write(workspace: &WorkspaceHost, mutation: WorkOutlineMutation) -> Result<(), mast_proto::work_outline::WorkOutlineError> {
@@ -521,11 +561,12 @@ fn write(workspace: &WorkspaceHost, mutation: WorkOutlineMutation) -> Result<(),
 /// answers with `OperationConflict` counts as already created: the caller
 /// reads again and updates it.
 fn apply(workspace: &WorkspaceHost, steps: &[Step], allow_create: bool) -> Applied {
-    let mut applied = Applied { report: Report::default(), conflicts: 0 };
+    let mut applied = Applied { report: Report::default(), conflicts: 0, skipped: 0 };
     for step in steps {
         match step {
             Step::Create(draft) => {
                 if !allow_create {
+                    applied.skipped += 1;
                     continue;
                 }
                 match write(workspace, WorkOutlineMutation::CreateUserActionRequest(draft.params())) {
@@ -608,19 +649,24 @@ fn reconcile_with(workspace: &WorkspaceHost, space_id: &str, now_ms: i64, seen: 
     }
     // A create that meets `OperationConflict` means the request exists with
     // other content: read again and update it. Creating is not retried.
+    // The Space is only remembered as clean when the last round had nothing
+    // left to do: a create that was skipped or failed must run again.
+    let mut settled = false;
     for round in 0..2 {
         let Some((projects, requests)) = read_outline(workspace, space_id) else { return report };
         let steps = plan(&Inputs { space_id, views: &views, projects: &projects, requests: &requests, now_ms });
         if steps.is_empty() {
+            settled = true;
             break;
         }
         let applied = apply(workspace, &steps, round == 0);
         report.absorb(&applied.report);
+        settled = applied.skipped == 0 && applied.report.failed == 0;
         if applied.conflicts == 0 {
             break;
         }
     }
-    if report.writes() == 0 && report.failed == 0 {
+    if settled && report.writes() == 0 && report.failed == 0 {
         seen.0.insert(space_id.to_owned(), (marker, views));
     }
     report
