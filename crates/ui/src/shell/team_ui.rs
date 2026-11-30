@@ -2993,3 +2993,196 @@ mod board_link_tests {
         });
     }
 }
+
+/// Tests that read the Tracker's private state: the checklist per worker and the review marks.
+#[cfg(test)]
+mod tracker_progress_tests {
+    use super::super::chat_item_tests::{add_workers, draw, has, mount};
+    use super::*;
+    use crate::work_outline::store::fixture_ids::CHAT_API;
+    use gpui::{Entity, TestAppContext, VisualTestContext};
+    use std::sync::{Arc, Mutex};
+
+    /// Report `todo` for `chat_id`'s session (adding an idle one when it has none) as a sync frame would.
+    fn set_todo(shell: &Entity<Shell>, vcx: &mut VisualTestContext, chat_id: &str, todo: Option<mast_proto::TodoProgress>) {
+        shell.update(vcx, |shell, cx| {
+            shell.state.update(cx, |state, _| {
+                let now = chrono::Utc::now();
+                if let Some(session) = state.sessions.iter_mut().find(|session| session.chat_id == chat_id) {
+                    session.todo_progress = todo;
+                } else {
+                    state.sessions.push(mast_proto::Session {
+                        last_completed_turn: None, awaiting_input: None, last_turn_tool_failures: None, todo_progress: todo,
+                        chat_id: chat_id.into(), device_id: "device".into(), status: mast_proto::SessionStatus::Idle,
+                        started_at: Some(now), updated_at: now,
+                    });
+                }
+                state.board_status_revision = state.board_status_revision.wrapping_add(1);
+            });
+            cx.notify();
+        });
+        draw(vcx);
+    }
+
+    /// The checklist label the Tracker would draw for the worker, `None` when it draws no checklist.
+    fn todo_label(shell: &Entity<Shell>, vcx: &mut VisualTestContext, chat_id: &str) -> Option<String> {
+        shell.read_with(vcx, |shell, _| shell.tracker.todos.get(chat_id).copied().map(tracker_todo_label))
+    }
+
+    /// The checklist has no selector of its own and `tracker-progress-{chat}` also holds the
+    /// lifecycle track, so the rows' progress lines are always drawn; what changes is the
+    /// Tracker's per-worker checklist state that the line is built from.
+    #[gpui::test]
+    fn checklist_progress_shows_3_of_7_then_4_of_7_then_nothing_on_one_worker_only(cx: &mut TestAppContext) {
+        let (shell, vcx) = mount(cx, CHAT_API, true, |_| {});
+        add_workers(&shell, vcx, 2);
+        shell.update(vcx, |shell, cx| shell.open_team_tab(cx));
+        draw(vcx);
+        // w-1 has a session that reports no checklist; w-0 reports nothing yet either.
+        set_todo(&shell, vcx, "w-1", None);
+        assert_eq!((todo_label(&shell, vcx, "w-0"), todo_label(&shell, vcx, "w-1")), (None, None));
+        assert!(has(vcx, "tracker-progress-w-0") && has(vcx, "tracker-progress-w-1"));
+
+        let rebuilds = shell.read_with(vcx, |shell, _| shell.tracker.rebuilds);
+        set_todo(&shell, vcx, "w-0", Some(mast_proto::TodoProgress { done: 3, total: 7 }));
+        assert_eq!(todo_label(&shell, vcx, "w-0").as_deref(), Some("3/7"));
+        assert_eq!(todo_label(&shell, vcx, "w-1"), None, "only the worker with progress has a checklist");
+        assert!(shell.read_with(vcx, |shell, _| shell.tracker.rebuilds) > rebuilds, "the change rebuilt the Tracker");
+        assert!(has(vcx, "tracker-progress-w-0") && has(vcx, "tracker-progress-w-1"));
+
+        set_todo(&shell, vcx, "w-0", Some(mast_proto::TodoProgress { done: 4, total: 7 }));
+        assert_eq!(todo_label(&shell, vcx, "w-0").as_deref(), Some("4/7"));
+        assert_eq!(todo_label(&shell, vcx, "w-1"), None);
+
+        set_todo(&shell, vcx, "w-0", None);
+        assert_eq!((todo_label(&shell, vcx, "w-0"), todo_label(&shell, vcx, "w-1")), (None, None));
+        assert!(has(vcx, "tracker-progress-w-0") && has(vcx, "tracker-progress-w-1"), "the lifecycle track stays");
+    }
+
+    fn status_with_open_pr(branch: &str, head: &str) -> mast_engine::pr_ticket_cache::ChatLinkStatus {
+        serde_json::from_value(serde_json::json!({
+            "isWorktree": false, "pr": {"number": 57, "url": "https://github.com/example/project/pull/57", "state": "OPEN",
+                "isDraft": false, "reviewDecision": "REVIEW_REQUIRED", "reviewers": [], "checks": "passing",
+                "title": "Review", "branch": branch, "headSha": head, "mergeable": "mergeable",
+                "hasReviewerRequested": true, "additions": 3, "deletions": 1}
+        })).unwrap()
+    }
+
+    /// Put a PR status on the worker and make the Tracker rebuild, which re-reads its review marks.
+    fn set_pr_head(shell: &Entity<Shell>, vcx: &mut VisualTestContext, chat_id: &str, branch: &str, head: &str) {
+        shell.update(vcx, |shell, cx| {
+            shell.chat_header_links.insert(chat_id.into(), ChatHeaderLinkCache {
+                checkout: None, status: Some(status_with_open_pr(branch, head)), fetched_at: Instant::now(),
+            });
+            shell.board_links_revision = shell.board_links_revision.wrapping_add(1);
+            cx.notify();
+        });
+        draw(vcx);
+    }
+
+    fn rebuild(shell: &Entity<Shell>, vcx: &mut VisualTestContext) {
+        shell.update(vcx, |shell, cx| {
+            shell.board_links_revision = shell.board_links_revision.wrapping_add(1);
+            cx.notify();
+        });
+        draw(vcx);
+    }
+
+    fn review_target(shell: &Entity<Shell>, vcx: &mut VisualTestContext, chat_id: &str) -> Option<(String, Option<String>)> {
+        shell.read_with(vcx, |shell, _| shell.tracker.review_targets.get(chat_id).cloned())
+    }
+
+    fn review_counts(shell: &Entity<Shell>, vcx: &mut VisualTestContext, target: &(String, Option<String>)) -> Option<(usize, usize)> {
+        shell.read_with(vcx, |shell, _| shell.tracker.review_progress.get(target).copied())
+    }
+
+    /// What the engine has saved for a review: the head the marks belong to, how many files are
+    /// marked viewed at it, and how many local drafts exist (drafts belong to the target, not a head).
+    type SavedReview = Arc<Mutex<(String, usize, usize)>>;
+
+    fn script_review_rpc(shell: &Entity<Shell>, vcx: &mut VisualTestContext, saved: &SavedReview) {
+        let saved = saved.clone();
+        shell.update(vcx, |shell, cx| {
+            shell.state.update(cx, |state, _| {
+                state.chat_diff_rpc_override = Some(Arc::new(move |method, params| {
+                    let (head, viewed, drafts) = saved.lock().unwrap().clone();
+                    if method == mast_rpc::methods::GET_DIFF_REVIEW_STATE {
+                        let files: Vec<String> = (0..viewed).map(|index| format!("file-{index}.rs")).collect();
+                        Ok(serde_json::json!({"state": {"target": params["target"], "headSha": head, "viewedFiles": files}}))
+                    } else if method == mast_rpc::methods::GET_REVIEW_DRAFTS {
+                        let drafts: Vec<serde_json::Value> = (0..drafts).map(|index| serde_json::json!({
+                            "id": format!("draft-{index}"), "target": params["target"],
+                            "anchor": {"file": "file-0.rs", "side": "right", "startLine": 1, "endLine": 1},
+                            "body": "note", "source": "user", "createdAt": 1
+                        })).collect();
+                        Ok(serde_json::Value::Array(drafts))
+                    } else {
+                        Err("not available in test".into())
+                    }
+                }));
+            });
+        });
+    }
+
+    /// The chip's text is not observable, so the counts are read from the state the chip is built
+    /// from, and the chip's presence shows whether the Tracker found counts for the row's head.
+    #[gpui::test]
+    fn review_viewed_and_draft_counts_use_the_current_head_and_fall_back_without_a_pr_line(cx: &mut TestAppContext) {
+        let (shell, vcx) = mount(cx, CHAT_API, true, |_| {});
+        add_workers(&shell, vcx, 2);
+        let saved: SavedReview = Arc::new(Mutex::new(("abc".to_owned(), 3, 2)));
+        script_review_rpc(&shell, vcx, &saved);
+        shell.update(vcx, |shell, cx| shell.open_team_tab(cx));
+        set_pr_head(&shell, vcx, "w-1", "feature/w-1", "abc");
+
+        // The PR is open at "abc" and the engine has three files marked at "abc" and two drafts.
+        let first = review_target(&shell, vcx, "w-1").expect("the PR row has a review target");
+        assert!(first.0.starts_with("pr:"), "{first:?}");
+        assert_eq!(first.1.as_deref(), Some("abc"));
+        assert_eq!(review_counts(&shell, vcx, &first), Some((3, 2)));
+        assert!(has(vcx, "team-pr-w-1-0") && has(vcx, "tracker-review-progress-w-1"));
+
+        // The author pushes: the head moves to "def" and the marks saved at "abc" earn no credit.
+        // The drafts belong to the target, so they still count.
+        set_pr_head(&shell, vcx, "w-1", "feature/w-1", "def");
+        let advanced = review_target(&shell, vcx, "w-1").unwrap();
+        assert_eq!((advanced.0.as_str(), advanced.1.as_deref()), (first.0.as_str(), Some("def")));
+        assert_eq!(review_counts(&shell, vcx, &advanced), Some((0, 2)));
+        assert_eq!(review_counts(&shell, vcx, &first), None, "nothing is kept for the old head");
+        assert!(has(vcx, "tracker-review-progress-w-1"));
+
+        // The reviewer marks one file at the new head: that mark counts.
+        *saved.lock().unwrap() = ("def".to_owned(), 1, 2);
+        rebuild(&shell, vcx);
+        assert_eq!(review_counts(&shell, vcx, &advanced), Some((1, 2)));
+
+        // No credit at this head and no drafts: nothing to show, so no chip.
+        *saved.lock().unwrap() = ("abc".to_owned(), 3, 0);
+        rebuild(&shell, vcx);
+        assert_eq!(review_counts(&shell, vcx, &advanced), None);
+        assert!(!has(vcx, "tracker-review-progress-w-1"));
+
+        // A worker with no PR line shows the same chip under its row, for its checkout's own head.
+        *saved.lock().unwrap() = ("def".to_owned(), 1, 2);
+        shell.update(vcx, |shell, cx| {
+            shell.state.update(cx, |state, _| {
+                state.set_chat_diff_targets_for_test(serde_json::from_value(serde_json::json!([
+                    {"chatId": "w-0", "targets": [{"path": "/repo", "checkoutId": "checkout", "source": "agent",
+                        "selected": true, "branch": "feature/w-0", "headSha": "def"}]}
+                ])).unwrap());
+            });
+            cx.notify();
+        });
+        draw(vcx);
+        let fallback = review_target(&shell, vcx, "w-0").expect("the checkout is the review target");
+        assert!(fallback.0.starts_with("diff:"), "{fallback:?}");
+        assert_eq!(fallback.1.as_deref(), Some("def"));
+        assert_eq!(review_counts(&shell, vcx, &fallback), Some((1, 2)));
+        assert!(!has(vcx, "team-pr-w-0-0"), "w-0 has no PR line");
+        assert!(has(vcx, "tracker-review-progress-w-0"));
+        // Its own marks at another head earn no credit either.
+        *saved.lock().unwrap() = ("abc".to_owned(), 3, 2);
+        rebuild(&shell, vcx);
+        assert_eq!(review_counts(&shell, vcx, &fallback), Some((0, 2)));
+    }
+}

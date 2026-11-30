@@ -115,6 +115,63 @@ fn tracker_sections_start_empty_for_an_existing_profile_and_round_trip() {
 }
 
 #[test]
+fn an_existing_profile_with_pins_custom_shortcuts_and_saved_tracker_sections_upgrades_with_defaults_for_the_new_sections() {
+    let dir = tempfile::tempdir().unwrap();
+    // A profile written before the Tracker had Needs You and Wake settings keys.
+    let old_sections = serde_json::json!({
+        "queue": true, "not-queued": false, "cleanup": false, "runs": true,
+        "stage-building": true, "stale": false, "other-chats": false, "pr-details-unavailable": true
+    });
+    std::fs::write(
+        UiSettings::path(dir.path()),
+        serde_json::json!({
+            "sidebarWidth": 300.0,
+            "sidebarPinnedSessionIdsByProfile": {
+                "local": ["local-2", "local-1"],
+                "synced:org-1:user-1": ["synced-1"]
+            },
+            "keymap": {"toggleSidebar": "mod-shift-x", "toggleChanges": "mod-alt-b"},
+            "trackerSections": old_sections
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let loaded = UiSettings::load(dir.path());
+    assert_eq!(loaded.sidebar_width, 300.0);
+    assert_eq!(loaded.sidebar_pins("local"), ["local-2", "local-1"]);
+    assert_eq!(loaded.sidebar_pins("synced:org-1:user-1"), ["synced-1"]);
+    assert_eq!(loaded.keymap.toggle_sidebar, "mod-shift-x");
+    assert_eq!(loaded.keymap.toggle_changes, "mod-alt-b");
+    // Every saved Tracker choice is kept with its polarity (true means collapsed), and the two
+    // new sections have no entry, so the Tracker resolves them from its own defaults.
+    let expected: std::collections::BTreeMap<String, bool> = serde_json::from_value(old_sections.clone()).unwrap();
+    assert_eq!(loaded.tracker_sections, expected);
+    assert!(!loaded.tracker_sections.contains_key("attention"));
+    assert!(!loaded.tracker_sections.contains_key("wake"));
+
+    // Saving writes the same choices and still adds no key for the new sections.
+    loaded.save(dir.path()).unwrap();
+    let written: serde_json::Value = serde_json::from_slice(&std::fs::read(UiSettings::path(dir.path())).unwrap()).unwrap();
+    assert_eq!(written["trackerSections"], old_sections);
+    let reloaded = UiSettings::load(dir.path());
+    assert_eq!(reloaded.tracker_sections, loaded.tracker_sections);
+    assert_eq!(reloaded.sidebar_pins("local"), ["local-2", "local-1"]);
+    assert_eq!(reloaded.sidebar_pins("synced:org-1:user-1"), ["synced-1"]);
+    assert_eq!(reloaded.keymap, loaded.keymap);
+
+    // A choice made for a new section is saved beside the old ones and loses none of them.
+    let mut changed = reloaded;
+    changed.tracker_sections.insert("wake".into(), false);
+    changed.tracker_sections.insert("attention".into(), true);
+    changed.save(dir.path()).unwrap();
+    let after = UiSettings::load(dir.path());
+    assert_eq!(after.tracker_sections.len(), expected.len() + 2);
+    assert!(expected.iter().all(|(key, value)| after.tracker_sections.get(key) == Some(value)));
+    assert_eq!(after.tracker_sections.get("wake"), Some(&false));
+    assert_eq!(after.tracker_sections.get("attention"), Some(&true));
+}
+
+#[test]
 fn team_tab_visibility_modes() {
     for has_workers in [false, true] {
         assert!(!TeamTabVisibility::Hide.visible(has_workers));

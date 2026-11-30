@@ -5426,3 +5426,96 @@ fn an_upgraded_profile_resolves_the_new_tracker_sections_through_the_trackers_de
         );
     });
 }
+
+#[gpui::test]
+fn a_stage_filter_toggled_twice_restores_all_with_sections_converted(cx: &mut TestAppContext) {
+    let (shell, vcx) = mount(cx, CHAT_API, true, worker_asks);
+    add_workers(&shell, vcx, 3);
+    shell.update(vcx, |shell, cx| shell.open_team_tab(cx));
+    draw(vcx);
+    let workers: Vec<&'static str> = vec!["team-worker-w-0", "team-worker-w-1", "team-worker-w-2"];
+    let headers: Vec<&'static str> = TRACKER_SECTION_KEYS.iter().map(|key| leak_selector(format!("tracker-section-{key}"))).collect();
+    let frames: Vec<&'static str> = TRACKER_SECTION_KEYS.iter().map(|key| leak_selector(format!("detail-section-{key}"))).collect();
+    fn present(vcx: &mut VisualTestContext, selectors: &[&'static str]) -> Vec<&'static str> {
+        selectors.iter().copied().filter(|selector| has(vcx, *selector)).collect()
+    }
+    let rows_before = present(vcx, &workers);
+    let headers_before = present(vcx, &headers);
+    let frames_before = present(vcx, &frames);
+    assert!(rows_before.contains(&"team-worker-w-0") && rows_before.contains(&"team-worker-w-1"));
+    assert!(headers_before.contains(&"tracker-section-stage-building") && headers_before.contains(&"tracker-section-attention"));
+
+    // Building: the working worker stays inside the Building section, and no other stage section is drawn.
+    click_selector(vcx, "tracker-filter-Stage(Building)");
+    let building = vcx.debug_bounds("detail-section-stage-building").expect("the Building section stays");
+    let working = vcx.debug_bounds("team-worker-w-0").expect("the working worker matches Building");
+    assert!(building.contains(&working.origin), "w-0 sits in the Building section");
+    for other in ["not-started", "code-review", "pr-review", "ready-to-merge", "done"] {
+        assert!(!has(vcx, leak_selector(format!("detail-section-stage-{other}"))), "{other}");
+    }
+    // The meter and chips are not part of the filter: all seven are still drawn.
+    assert!(has(vcx, "tracker-stage-bar") && TRACKER_ROLLUP_CHIPS.into_iter().all(|chip| has(vcx, chip)));
+    click_selector(vcx, "tracker-filter-Stage(Building)");
+    assert_eq!(present(vcx, &workers), rows_before, "every row is back");
+    assert_eq!(present(vcx, &headers), headers_before, "the section headers are as they were");
+    assert_eq!(present(vcx, &frames), frames_before);
+
+    // The same holds for every stage chip and for Needs You.
+    for chip in [
+        "tracker-filter-Stage(NotStarted)",
+        "tracker-filter-Stage(Building)",
+        "tracker-filter-Stage(CodeReview)",
+        "tracker-filter-Stage(PrReview)",
+        "tracker-filter-Stage(ReadyToMerge)",
+        "tracker-filter-Stage(Done)",
+        "tracker-filter-NeedsYou",
+    ] {
+        click_selector(vcx, chip);
+        click_selector(vcx, chip);
+        assert_eq!(present(vcx, &workers), rows_before, "{chip} twice");
+        assert_eq!(present(vcx, &headers), headers_before, "{chip} twice");
+    }
+    // Restoring All does not write any section choice.
+    shell.read_with(vcx, |shell, _| assert!(shell.settings.tracker_sections.is_empty()));
+}
+
+/// The Tracker has no gate on its stage or cleanup figures: the six chips and the
+/// cleanup chip always draw, zero included. What it does gate is a ticket whose PR
+/// has not loaded: it is counted in no stage and is named under "PR details
+/// unavailable", so no stage claims it before the PR is known.
+#[gpui::test]
+fn a_zero_count_appears_only_after_its_source_loaded(cx: &mut TestAppContext) {
+    use crate::tracker_lifecycle::LifecycleStage as Stage;
+    let (shell, vcx) = mount(cx, CHAT_API, true, |snapshot| {
+        snapshot.external_references.push(serde_json::from_value(serde_json::json!({
+            "id":"pending-pr", "spaceId":"s1", "workItemId":"w-api-auth", "provider":"github",
+            "referenceType":"pullRequest", "externalId":"example/project#57", "url":"https://github.com/example/project/pull/57"
+        })).unwrap());
+    });
+    shell.update(vcx, |shell, cx| shell.open_team_tab(cx));
+    draw(vcx);
+    // The PR is not loaded: no stage counts the ticket, so the stage figures are all zero
+    // without being a loaded answer, and the ticket is listed as unavailable.
+    assert_eq!(stage_counts(&shell, vcx), [0; 6]);
+    assert!(has(vcx, "tracker-pr-pending") && has(vcx, "tracker-section-pr-details-unavailable"));
+    assert!(has(vcx, "tracker-item-w-api-auth"));
+    assert!(!has(vcx, "tracker-stage-Ready to merge-true") && !has(vcx, "tracker-stage-Not started-true"));
+    // The chips themselves are drawn at once, with the zeros.
+    assert!(TRACKER_ROLLUP_CHIPS.into_iter().all(|chip| has(vcx, chip)));
+
+    // The PR loads: the ticket moves into its stage, the unavailable notice goes, and the
+    // other stages read zero because the source has now answered.
+    shell.update(vcx, |shell, cx| {
+        let pr = serde_json::from_value(serde_json::json!({ "number": 57, "url":"https://github.com/example/project/pull/57",
+            "state":"OPEN", "isDraft":false, "reviewDecision":"APPROVED", "reviewers":[], "checks":"passing",
+            "mergeable":"mergeable", "hasReviewerRequested":false })).unwrap();
+        shell.set_tracker_item_prs_for_test("w-api-auth", vec![pr]);
+        cx.notify();
+    });
+    draw(vcx);
+    let mut loaded = [0; 6];
+    loaded[Stage::ReadyToMerge.index()] = 1;
+    assert_eq!(stage_counts(&shell, vcx), loaded);
+    assert!(!has(vcx, "tracker-pr-pending") && !has(vcx, "tracker-section-pr-details-unavailable"));
+    assert!(has(vcx, "tracker-stage-Ready to merge-true"));
+}
