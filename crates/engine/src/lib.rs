@@ -52,6 +52,7 @@ pub mod friction_import;
 pub mod git_gate;
 mod http_error;
 pub mod instance_lock;
+mod approval_proposals;
 mod handoff_role_file;
 mod handoff_roles;
 pub mod instruction_delivery;
@@ -483,6 +484,7 @@ impl EngineCore {
         sessions.agent_tokens().admin().set_store(data_dir.join("admin-grants.json"));
         sessions.agent_tokens().personal_assistant().set_store(data_dir.join("personal-assistant.json"));
         sessions.agent_tokens().pending_handoffs.open(data_dir.join("pending-role-handoffs.json"))?;
+        workspace.open_approval_proposals(data_dir.join("approval-proposals.json"));
         doc_host.set_sessions(sessions.clone());
         sessions.set_doc_host(doc_host.clone());
         // Before recovery, so a side chat interrupted by the restart is

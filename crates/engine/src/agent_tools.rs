@@ -3571,7 +3571,20 @@ impl AgentToolsService {
         if let Some(key) = arguments.get("idempotencyKey").filter(|key| key.as_str().is_some_and(|key| !key.trim().is_empty())) {
             request["idempotencyKey"] = key.clone();
         }
-        self.raise_user_action_request(context, &request, ReservedCard::RuleProposal)
+        let reply = self.raise_user_action_request(context, &request, ReservedCard::RuleProposal)?;
+        // The host's record of what this card proposes: Accept saves a rule only if it matches.
+        if let Some(request_id) = reply.get("userActionRequestId").and_then(Value::as_str) {
+            let harness = serde_json::from_value::<mast_proto::work_outline::ApprovalRuleHarness>(json!(harness))
+                .map_err(|_| AgentToolError::invalid("invalid harness"))?;
+            let argv: Vec<String> = words.iter().filter_map(|word| word.as_str().map(str::to_owned)).collect();
+            let executable = script.map(|path| (path, description.as_ref().map(|found| found.sha256.as_str())));
+            let fingerprint = crate::approval_proposals::fingerprint(label, harness, &argv, regex, cwd, executable, &[], false);
+            let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_millis() as i64);
+            self.workspace.approval_proposals().record(
+                &mast_proto::work_outline::derive_id(request_id, "approval-rule"), &context.grant.space_id, &context.grant.chat_id, fingerprint, now_ms,
+            );
+        }
+        Ok(reply)
     }
 
     fn propose_instruction(

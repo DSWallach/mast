@@ -54,7 +54,19 @@ The generic request tools refuse the marker and any title that starts "Review
 proposed approval rule", so an agent cannot dress up another request as a
 proposal. The same chat proposing the same rule again, for example after its
 script changed, updates its one open card with the new digest. Another chat gets
-its own card. A pending card from before the
+its own card. The marker is only text, so
+the Space's host also keeps its own record of every proposal the tool makes
+(`approval-proposals.json` in the engine data directory: the card's rule id, the
+Space, the proposing Chat and a fingerprint of the rule the card shows; it is
+never synced, entries older than 30 days are dropped). Accepting saves an
+agent-made rule only if the host finds a matching entry, so a card an agent
+wrote without the tool, a card whose rule was changed, or another Chat's copy of
+a rule is refused with "not made by the proposal tool" and stays open to
+decline. Only the Space's host can check, so Accept on any other device is
+refused and names the host. Turning an accepted rule on or off, or saving it
+again unchanged, needs no new proposal, and the Settings editor's own save is
+not checked. If the file is lost or unreadable, open cards are refused until the
+agent proposes the rule again. A pending card from before the
 marker existed shows a notice instead of Accept: ask the agent to propose the
 rule again, or decline it. Both the Mast app and the host's engine need this
 version for Accept to appear.

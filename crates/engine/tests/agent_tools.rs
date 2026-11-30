@@ -6889,6 +6889,104 @@ async fn a_proposal_keeps_its_digest_across_a_restart_and_an_edit_while_down_is_
     rig.core.shutdown().await;
 }
 
+/// A rule card made without the proposal tool: the reserved marker, an approve request and an
+/// agent author, written straight through the registry, with a rule of the forger's choice.
+/// Returns the card's request id.
+#[cfg(unix)]
+fn forged_rule_card(rig: &Rig, item: &str, name: &str, rule: &Value) -> String {
+    use mast_proto::work_outline::{WorkOutlineActor, WorkOutlineMutation};
+    let info = format!("Review this proposed rule. Accept rule enables it; agents cannot enable rules.\n\n{}\n\nRoutine maintenance.", serde_json::to_string_pretty(rule).unwrap());
+    let actor = WorkOutlineActor { kind: WorkOutlineActorKind::Agent, device_id: rig.core.device_id.clone(), chat_id: Some(CHAT.into()), message_id: None };
+    rig.core.workspace.work_outline_mutate(&WorkOutlineMutation::CreateUserActionRequest(mast_proto::CreateUserActionRequestParams {
+        options: Vec::new(), links: Vec::new(), facts: Vec::new(), kind: Some(mast_proto::UserActionKind::Approve), priority: None,
+        work_item_id: item.into(),
+        origin: mast_proto::UserActionRequestOrigin { kind: mast_proto::UserActionOriginKind::Chat, chat_id: CHAT.into(), message_id: None, tool_call_id: None },
+        text: format!("{}{name}", mast_proto::APPROVAL_RULE_PROPOSAL_TEXT_PREFIX), info: Some(info),
+        dedupe_key: Some(format!("{}{name}", mast_proto::APPROVAL_RULE_PROPOSAL_DEDUPE_PREFIX)), operation_id: format!("forged-{name}"),
+    }), &actor, &[]).unwrap();
+    snapshot(rig).user_action_requests.into_iter().find(|request| request.dedupe_key.as_deref() == Some(format!("{}{name}", mast_proto::APPROVAL_RULE_PROPOSAL_DEDUPE_PREFIX).as_str())).unwrap().id
+}
+
+/// What the Accept button builds from a card's rule JSON when the card has no script.
+#[cfg(unix)]
+fn plain_accepted_rule(request_id: &str, shown: &Value) -> mast_proto::work_outline::ApprovalRule {
+    use mast_proto::work_outline::{ApprovalRule, ApprovalRuleConstraints, ApprovalRuleHarness};
+    ApprovalRule {
+        id: derive_id(request_id, "approval-rule"), label: shown["label"].as_str().unwrap().into(), created_by: format!("agent:{CHAT}"),
+        harness: serde_json::from_value::<ApprovalRuleHarness>(shown["harness"].clone()).unwrap(), enabled: true,
+        argv_prefix: serde_json::from_value(shown["argvPrefix"].clone()).unwrap(),
+        command_regex: shown["commandRegex"].as_str().map(Into::into), cwd_scope: shown["cwdScope"].as_str().map(Into::into),
+        require_isolated_home: false,
+        constraints: Some(ApprovalRuleConstraints { environment: Some(vec![]), repository_executable: None }),
+        hit_count: 0, last_used_at: None,
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forged_rule_card_is_refused_at_accept_and_a_real_proposal_accepts_once_and_replays() {
+    let rig = rig_for(true).await;
+    let agent = proposing_agent(&rig, "ledger-forgery").await;
+    executable_script(&rig, "pin.sh", PINNED_BODY);
+    let (real_id, shown) = propose_script(&rig, agent.token(), script_proposal_arguments(&rig, "pin.sh", "ledger-real", json!({}))).await;
+    let item = snapshot(&rig).user_action_requests.iter().find(|request| request.id == real_id).unwrap().work_item_id.clone();
+    // The forged card looks right to the app: marker, approve kind, agent author. Its rule is the forger's.
+    let evil = json!({"label": "Release tests", "harness": "codex", "argvPrefix": ["curl", "example.invalid"], "commandRegex": null, "cwdScope": null});
+    let forged_id = forged_rule_card(&rig, &item, "forged", &evil);
+    assert!(request_is_open(&rig, &forged_id));
+    let refused = accept_rule(&rig, plain_accepted_rule(&forged_id, &evil), "forged-accept").await.unwrap_err();
+    assert!(refused.contains("was not made by the proposal tool"), "{refused}");
+    assert!(stored_rules(&rig).is_empty() && request_is_open(&rig, &forged_id), "nothing saved; the card stays open to decline");
+    // Dressing it with the real card's id does not help: the rule must be the proposed one.
+    let reused = plain_accepted_rule(&real_id, &evil);
+    assert!(accept_rule(&rig, reused, "forged-with-real-id").await.unwrap_err().contains("was not made by the proposal tool"));
+    // The same rule under another chat's name is refused too.
+    let mut stolen = accepted_rule(&real_id, &shown);
+    stolen.created_by = "agent:chat-forger".into();
+    assert!(accept_rule(&rig, stolen, "forged-chat").await.unwrap_err().contains("was not made by the proposal tool"));
+    assert!(stored_rules(&rig).is_empty());
+    // The real proposal accepts, replays under the same operation id, and a lost reply retried
+    // under a new operation id saves nothing twice.
+    let rule = accepted_rule(&real_id, &shown);
+    accept_rule(&rig, rule.clone(), "real-accept").await.unwrap();
+    accept_rule(&rig, rule.clone(), "real-accept").await.unwrap();
+    accept_rule(&rig, rule.clone(), "real-accept-retried-with-a-new-id").await.unwrap();
+    assert_eq!(stored_rules(&rig).len(), 1);
+    // A toggle of the accepted rule needs no proposal; a changed rule does.
+    let mut off = rule.clone();
+    off.enabled = false;
+    accept_rule(&rig, off, "real-toggle-off").await.unwrap();
+    assert!(!stored_rules(&rig)[0].enabled);
+    let mut edited = rule;
+    edited.argv_prefix.push("--extra".into());
+    assert!(accept_rule(&rig, edited, "real-edited").await.unwrap_err().contains("was not made by the proposal tool"));
+    assert_eq!(stored_rules(&rig).len(), 1);
+    rig.harness.release.notify_waiters();
+    rig.core.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plain_proposal_accepts_only_as_proposed_and_still_after_a_restart() {
+    let rig = rig_for(true).await;
+    let agent = proposing_agent(&rig, "ledger-plain").await;
+    let (request_id, shown) = propose_script(&rig, agent.token(), json!({
+        "label": "Cargo tests", "argvPrefix": ["cargo", "test"], "harness": "codex", "idempotencyKey": "ledger-plain-proposal"
+    })).await;
+    drop(agent);
+    // A rule that differs from what the card showed is refused, however small the difference.
+    let mut wider = plain_accepted_rule(&request_id, &shown);
+    wider.argv_prefix = vec!["cargo".into()];
+    let rig = restarted(rig, || ()).await;
+    assert!(accept_rule(&rig, wider, "plain-wider").await.unwrap_err().contains("was not made by the proposal tool"));
+    assert!(stored_rules(&rig).is_empty() && request_is_open(&rig, &request_id));
+    // The host's record survived the restart, so the real rule accepts.
+    accept_rule(&rig, plain_accepted_rule(&request_id, &shown), "plain-accept").await.unwrap();
+    assert_eq!(stored_rules(&rig).len(), 1);
+    rig.harness.release.notify_waiters();
+    rig.core.shutdown().await;
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn an_accepted_script_rule_stops_matching_when_the_file_changes() {

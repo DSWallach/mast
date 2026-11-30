@@ -260,6 +260,8 @@ struct WorkspaceHostInner {
     /// durable snapshot; claimed together with the next snapshot save.
     /// Lock order: `reg` before this.
     pending_ledger_marks: Mutex<Vec<String>>,
+    /// The approval rules `propose_approval_rule` proposed on this device; Accept checks it.
+    approval_proposals: crate::approval_proposals::ProposalLedger,
     /// No registry server will ever ack this replica's writes (no edge is
     /// configured and no test room is attached): the local table is the
     /// whole truth, so local writes settle into it instead of queueing
@@ -518,6 +520,7 @@ impl WorkspaceHost {
                 presence_watch: Mutex::new(PresenceWatch::default()),
                 room_joined_at: std::sync::atomic::AtomicI64::new(0),
                 pending_ledger_marks: Mutex::new(Vec::new()),
+                approval_proposals: Default::default(),
                 local_authority: std::sync::atomic::AtomicBool::new(local_authority),
             }),
         };
@@ -819,6 +822,14 @@ impl WorkspaceHost {
         lock(&self.inner.room)
             .as_ref()
             .is_some_and(|room| room.stats().connected)
+    }
+
+    pub(crate) fn open_approval_proposals(&self, path: std::path::PathBuf) {
+        self.inner.approval_proposals.open(path);
+    }
+
+    pub(crate) fn approval_proposals(&self) -> &crate::approval_proposals::ProposalLedger {
+        &self.inner.approval_proposals
     }
 
     /// True once this replica has applied a server state this process (WS
@@ -1833,6 +1844,22 @@ impl WorkspaceHost {
                 }
             }
         }
+        // Accepting an agent's rule card (a user save of an agent-made rule that is not the
+        // settings editor's explicit save) needs the host's record of the proposal.
+        let vouched_rule = match &prepared {
+            mast_proto::WorkOutlineMutation::SetApprovalRule(params)
+                if actor.kind == mast_proto::WorkOutlineActorKind::User && !params.edit_environment && params.rule.created_by.starts_with("agent:") => Some(params.clone()),
+            _ => None,
+        };
+        let mut proposal_host_error = None;
+        if let Some(params) = &vouched_rule {
+            let hosted = self.space(&params.space_id).ok().flatten().map(|space| space.device_id);
+            if hosted.as_deref() != Some(self.inner.config.device_id.as_str()) {
+                let host = hosted.and_then(|id| self.read_devices().ok()?.into_iter().find(|device| device.id == id).map(|device| device.name)).unwrap_or_else(|| "the device that hosts this Space".into());
+                proposal_host_error = Some(mast_proto::WorkOutlineError::new(mast_proto::WorkOutlineErrorCode::Invalid,
+                    format!("Accept this rule on {host}; only the Space's host can check who proposed it")));
+            }
+        }
         self.mutate(|doc| {
             if let mast_proto::WorkOutlineMutation::SetApprovalRule(params) = &mut prepared {
                 if actor.kind == mast_proto::WorkOutlineActorKind::User {
@@ -1853,6 +1880,21 @@ impl WorkspaceHost {
                             Some(sent) if fresh_digest.as_deref() == Some(sent) => {}
                             Some(_) => return Err(not_host_error.clone().unwrap_or_else(invalid)),
                         }
+                    }
+                }
+            }
+            // After the digest checks above, so a wrong digest still reports itself. Saving an
+            // agent-made rule again with only its toggle changed needs no proposal.
+            if let (Some(params), mast_proto::WorkOutlineMutation::SetApprovalRule(saved)) = (&vouched_rule, &prepared) {
+                let snapshot = doc.work_outline_snapshot(&params.space_id, synced);
+                let unchanged = snapshot.space_settings.approval_rules.iter().find(|rule| rule.id == saved.rule.id)
+                    .is_some_and(|existing| crate::approval_proposals::same_material(existing, &saved.rule));
+                if !unchanged {
+                    if let Some(error) = proposal_host_error.clone() { return Err(error); }
+                    let chat = saved.rule.created_by.strip_prefix("agent:").unwrap_or_default();
+                    if !self.inner.approval_proposals.verify(&saved.rule.id, &saved.space_id, chat, &crate::approval_proposals::rule_fingerprint(&saved.rule)) {
+                        return Err(mast_proto::WorkOutlineError::new(mast_proto::WorkOutlineErrorCode::Invalid,
+                            "This approval card was not made by the proposal tool, or its rule has changed since. Decline it and ask the agent to propose the rule again"));
                     }
                 }
             }
