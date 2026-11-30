@@ -51,6 +51,12 @@ from older synced clients. Use Work Outline groups to organize chats in Overview
 - **Status:** Pending, Active or Completed, from the row menu. An item with open Required Actions shows **User Action Required**, and the count rolls up to its parents.
 - **Archive:** `⇧⌘A`. Nothing is deleted when you restructure.
 
+## Item pages
+
+An item's details page is a stack of sections, each with a header that always shows its name and a few summary chips (counts, a date, a state), so you can read a closed section without opening it. Sections are grouped Work (Required actions, Chats, Items, Queue, Waiting), Models, Context (Description, Instructions, Artifacts, Documentation, References, Integrations) and Project (Project, Manager, Execution, Container template, Re-sync). Click a header to open or close its section, or use **Expand all** and **Collapse all** beside the action buttons. Mast remembers your choice per kind of item (Space root, project, plain item) on this device, so a section you close stays closed on every project. A section stays open while something in it needs you: Required actions while a request is waiting, and any section while you are editing in it.
+
+The **Models** section lists the launch roles (Worker, Reviewer, Verifier, Lead, Manager, Coordinator, and the Assistant on the Space root). Each row shows the model, effort and context window with a badge for where it comes from: this item, the project, the Space, Auto or built-in. Click a value to edit that role: each field is Inherit, Auto (not yet selectable) or a value, and Save sends only the fields you changed. Escape, a click outside or Cancel closes the editor without saving. The context window applies to Codex launches only. The Space root also shows when model prices were last synced.
+
 ## Instructions
 
 An item can carry instructions. A chat started in it gets, in order, the Space's instructions, its parents' instructions, then its own. Turning off inheritance on an item starts a new boundary, but the Space's instructions still apply.
@@ -62,7 +68,7 @@ An item can carry instructions. A chat started in it gets, in order, the Space's
 
 ## Start Chat
 
-Press `⌘↩` on an item (or click **Start Chat**). The dialog has the prompt, the agent, model, reasoning and approval pickers, and where the chat runs (the Space folder, an existing checkout, or a new worktree). Nothing starts until you click **Start Chat**.
+Press `⌘↩` on an item (or click **Start Chat**). The dialog has the prompt, the agent, model, reasoning and approval pickers, and where the chat runs (the Space folder, an existing checkout, or a new worktree). Nothing starts until you click **Start Chat**. The model and reasoning start from the role's default for that item (the item, its project or the Space), and a line under the pickers says where they came from; change either and it reads **Chosen here**.
 
 ## Swarm
 
