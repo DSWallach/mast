@@ -30,7 +30,14 @@ fn contains_any(hay: &str, needles: &[&str]) -> bool {
 
 /// Models whose CLI accepts `xhigh` natively; elsewhere it clamps to `max`
 /// (mirroring Claude Code's own normalization).
+/// The runtime model config file's `xhighNative` flag wins over the built-in rule.
 pub(crate) fn supports_xhigh(model: &str) -> bool {
+    crate::model_config::capabilities(mast_proto::HarnessId::ClaudeCode, model)
+        .and_then(|caps| caps.xhigh_native)
+        .unwrap_or_else(|| builtin_supports_xhigh(model))
+}
+
+fn builtin_supports_xhigh(model: &str) -> bool {
     model == HAIKU_5_5
         || contains_any(
             model,

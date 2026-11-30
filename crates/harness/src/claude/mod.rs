@@ -311,8 +311,11 @@ impl ClaudeHarness {
             let limit = mast_proto::context_limit_tokens(&request.model_options);
             // Haiku 5.5 has a native 1M window under its exact model ID.
             // Use the suffix for other models that request a long window.
-            let needs_suffix =
-                model.as_str() != catalog::HAIKU_5_5 && limit.is_some_and(|n| n > 200_000);
+            // The config file's `contextWindowSuffix` flag overrides that rule.
+            let suffix_model = crate::model_config::capabilities(HarnessId::ClaudeCode, model)
+                .and_then(|caps| caps.context_window_suffix)
+                .unwrap_or(model.as_str() != catalog::HAIKU_5_5);
+            let needs_suffix = suffix_model && limit.is_some_and(|n| n > 200_000);
             match limit {
                 // Some models get 1M from the CLI on their own, so a limit of
                 // 200K or less has to switch it off rather than omit the suffix.
@@ -1503,6 +1506,42 @@ mod tests {
         assert_eq!(envs(Some("Daily"), Some(true)), [task.clone(), flag("1")]);
         assert_eq!(envs(Some("Daily"), None), [task]);
         assert!(envs(None, Some(false)).is_empty());
+    }
+
+    #[test]
+    fn model_config_file_drives_launch_id_effort_and_suffix() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(crate::model_config::FILE_NAME);
+        std::fs::write(
+            &path,
+            r#"{"format":"mast.models/v1","harnesses":{"claude-code":{"models":[
+                {"id":"claude-file-model","label":"File",
+                 "capabilities":{"xhighNative":true,"contextWindowSuffix":true}}]}}}"#,
+        )
+        .unwrap();
+        crate::model_config::install(path.clone());
+        let harness = ClaudeHarness::default();
+        let args = |effort: ReasoningLevel, window: Option<&str>| {
+            let mut request = plain_request();
+            request.model = Some("claude-file-model".into());
+            request.reasoning = Some(effort);
+            if let Some(window) = window {
+                request.model_options.insert("contextWindow".into(), window.into());
+            }
+            let cmd = harness.build_command(&PathBuf::from("/bin/claude"), &request, vec![]);
+            cmd.as_std()
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect::<Vec<String>>()
+        };
+        let with_file = args(ReasoningLevel::XHigh, Some("1m"));
+        assert!(with_file.windows(2).any(|w| w == ["--model", "claude-file-model[1m]"]));
+        assert!(with_file.windows(2).any(|w| w == ["--effort", "xhigh"]));
+        // Without the file the id-based rules apply: no suffix flag, xhigh clamps.
+        std::fs::remove_file(&path).unwrap();
+        let without = args(ReasoningLevel::XHigh, None);
+        assert!(without.windows(2).any(|w| w == ["--model", "claude-file-model"]));
+        assert!(without.windows(2).any(|w| w == ["--effort", "max"]));
     }
 
     #[test]

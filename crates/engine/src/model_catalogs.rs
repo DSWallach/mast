@@ -73,7 +73,33 @@ fn unchanged(harness: &dyn Harness, context: &ModelContext) -> bool {
         .is_some_and(|now| now.hash == context.hash)
 }
 
+/// The catalog every consumer sees (picker, Manager worker settings, scheduled
+/// tasks, `list_models`, launch validation): built-ins and live discovery with
+/// the runtime config file layered on top.
 pub(crate) async fn list(
+    root: &Path,
+    harness: Arc<dyn Harness>,
+    force: bool,
+) -> Result<Vec<Model>, HarnessError> {
+    let config = mast_harness::model_config::active_snapshot().map(|s| s.config);
+    list_with(root, harness, force, config.as_deref()).await
+}
+
+pub(crate) async fn list_with(
+    root: &Path,
+    harness: Arc<dyn Harness>,
+    force: bool,
+    config: Option<&mast_harness::model_config::ResolvedConfig>,
+) -> Result<Vec<Model>, HarnessError> {
+    let id = harness.id();
+    let models = list_resolved(root, harness, force).await?;
+    Ok(match config {
+        Some(config) => config.apply(id, models),
+        None => models,
+    })
+}
+
+async fn list_resolved(
     root: &Path,
     harness: Arc<dyn Harness>,
     force: bool,
@@ -304,6 +330,42 @@ mod tests {
         probe.fail.store(true, SeqCst);
         *probe.failure.lock().unwrap() = "authentication required".into();
         assert_eq!(list(dir.path(), probe, true).await.unwrap()[0].id, "static");
+    }
+
+    #[tokio::test]
+    async fn config_file_layers_over_every_catalog_path_and_is_never_persisted() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = mast_harness::model_config::parse(
+            br#"{"format":"mast.models/v1","harnesses":{"codex":{"models":[
+                {"id":"live","label":"From file"},{"id":"added","label":"Added"}]}}}"#,
+        )
+        .unwrap();
+        let probe = Probe::new();
+        let rows = list_with(dir.path(), probe.clone(), false, Some(&config))
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].id, "live");
+        assert_eq!(rows[0].label, "From file");
+        assert_eq!(rows[1].id, "added");
+        // The disk cache keeps only the discovered rows, so removing the file
+        // restores the unmodified catalog.
+        assert_eq!(
+            list_with(dir.path(), probe.clone(), false, None).await.unwrap(),
+            models()
+        );
+        // The static fallback path is overlaid too.
+        probe.fail.store(true, SeqCst);
+        let fallback = list_with(
+            tempfile::tempdir().unwrap().path(),
+            probe,
+            true,
+            Some(&config),
+        )
+        .await
+        .unwrap();
+        assert!(fallback.iter().any(|m| m.id == "added"));
+        assert!(fallback.iter().any(|m| m.id == "static"));
     }
 
     #[tokio::test]

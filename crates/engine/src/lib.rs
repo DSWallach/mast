@@ -409,6 +409,8 @@ impl EngineCore {
         // This device's harness enablement (Settings → Agents) rides the
         // engine data dir — per-device, like the CLI installs it gates.
         registry.load_prefs(data_dir);
+        // Runtime model catalog (`models.json`), re-read on each catalog read.
+        mast_harness::model_config::install(data_dir.join(mast_harness::model_config::FILE_NAME));
         #[cfg(feature = "startup-bench")]
         let store_started = std::time::Instant::now();
         let store = Arc::new(DocsStore::open(profile.store_root())?);
