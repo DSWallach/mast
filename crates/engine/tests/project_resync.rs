@@ -375,18 +375,18 @@ fn proposal_files(rig: &Rig) -> usize {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn only_a_pinned_markdown_plan_passes_the_guard() {
-    // (file, content, role, expected kind label in the refusal)
+    // (file, content, role, kind, expected kind label in the refusal)
     let refused = [
-        ("flow.mmd", "graph TD\n  A-->B\n", "diagram", "mermaid"),
-        ("page.html", "<html><body><p>x</p></body></html>", "plan", "html"),
-        ("plan.json", include_str!("../../../docs/artifact-kit/plan-example.json"), "plan", "plan"),
+        ("flow.mmd", "graph TD\n  A-->B\n", "diagram", "mermaid", "mermaid"),
+        ("page.html", "<html><body><p>x</p></body></html>", "plan", "html-page", "html"),
+        ("plan.json", include_str!("../../../docs/artifact-kit/plan-example.json"), "plan", "plan", "plan"),
     ];
-    for (file, content, role, label) in refused {
+    for (file, content, role, kind, label) in refused {
         let rig = rig().await;
         std::fs::write(rig.space_path.join(file), content).unwrap();
         let registered: Value = rig
             .client
-            .call(methods::ARTIFACT_REGISTER, json!({"spaceId": SPACE, "workItemId": rig.project, "path": file, "role": role}))
+            .call(methods::ARTIFACT_REGISTER, json!({"spaceId": SPACE, "workItemId": rig.project, "path": file, "kind": kind, "role": role}))
             .await
             .unwrap();
         let id = registered["artifactId"].as_str().unwrap();
