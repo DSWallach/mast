@@ -2446,9 +2446,13 @@ async fn manager_status_request_is_not_repeated_after_restart_and_still_hands_of
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn manager_checkpoint_of_an_archived_chat_is_pruned_and_an_unknown_chat_is_kept() {
+async fn manager_checkpoint_of_an_archived_chat_is_pruned_and_unknown_and_role_less_chats_are_kept() {
     let rig = rig().await;
     let (source, _) = manager_asked_for_status(&rig, "pruned-checkpoint").await;
+    // A known chat that never held a role, as one whose role row has not
+    // synced yet looks.
+    let role_less = launch(&rig, &params(&rig, "role-less-checkpoint", "Plain chat")).await.unwrap().chat_id;
+    assert!(rig.core.workspace.standing_role_of_chat(&role_less).is_none());
     let Rig { _tmp, core, mock, client, root, .. } = rig;
     drop(client);
     core.shutdown().await;
@@ -2456,6 +2460,7 @@ async fn manager_checkpoint_of_an_archived_chat_is_pruned_and_an_unknown_chat_is
     // A record whose chat the registry does not know yet, as before a sync.
     let mut records = checkpoint_records(&root);
     records.insert("not-synced-yet".into(), json!({ "turn": "t", "revision": 2 }));
+    records.insert(role_less.clone(), json!({ "turn": "t", "revision": 2 }));
     std::fs::write(root.join("data/automatic-manager-checkpoints.json"), serde_json::to_vec(&records).unwrap()).unwrap();
     let registry = HarnessRegistry::new();
     registry.register(Arc::new(mock.clone()));
@@ -2464,6 +2469,7 @@ async fn manager_checkpoint_of_an_archived_chat_is_pruned_and_an_unknown_chat_is
     restarted.workspace.set_chat_archived(&source, true).unwrap();
     wait_for(|| !checkpoint_records(&root).contains_key(&source), "archived chat's checkpoint pruned").await;
     assert!(checkpoint_records(&root).contains_key("not-synced-yet"), "an unknown chat keeps its record");
+    assert!(checkpoint_records(&root).contains_key(&role_less), "a known chat without a role keeps its record");
     restarted.shutdown().await;
 }
 
