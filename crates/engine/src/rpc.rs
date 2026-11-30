@@ -308,6 +308,40 @@ impl EngineRpc {
         Ok(RpcReply::Value(reply))
     }
 
+    /// A mutation the MCP server runs for an agent (`agent_rpc`): admitted here
+    /// (a handed-off chat is refused), counted until the engine call it names
+    /// has run, then dispatched like any other call, so a send or launch that
+    /// reaches a chat on another device is counted until it is forwarded and
+    /// answered. Behind a plain fn returning a boxed future, like
+    /// `launch_peer_lead`, because it nests a whole `handle` call.
+    fn agent_rpc(
+        &self,
+        p: mast_proto::agent_tools::AgentToolCallParams,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<serde_json::Value, RpcError>> + Send + '_>> {
+        Box::pin(self.agent_rpc_inner(p))
+    }
+
+    async fn agent_rpc_inner(
+        &self,
+        p: mast_proto::agent_tools::AgentToolCallParams,
+    ) -> Result<serde_json::Value, RpcError> {
+        let service = self.agent_tools.clone();
+        let (call, chat, method, params) = tokio::task::spawn_blocking(move || service.admit_rpc(&p))
+            .await
+            .map_err(|e| RpcError::Failed(e.to_string()))?
+            .map_err(|e| RpcError::Failed(e.to_wire_message()))?;
+        // Test seam: a request held after it was admitted.
+        while self.agent_tools.tokens().manager_status().test_hook("agent_rpc_admitted", &chat) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let reply = self.handle(&method, params).await;
+        drop(call);
+        match reply? {
+            RpcReply::Value(value) => Ok(value),
+            RpcReply::Stream(_) => Err(RpcError::Failed("agent_rpc runs unary calls only".into())),
+        }
+    }
+
     /// Start a Lead on a paired device for the calling Manager. This engine
     /// is the authority: it runs the same admission as a local Lead (Manager
     /// parent, limits counted across local Leads and the Leads every paired
@@ -3904,6 +3938,8 @@ impl RpcService for EngineRpc {
                 let result: Result<serde_json::Value, RpcError> =
                     if p.tool == mast_proto::mast_management::TOOL {
                         self.assistant_manage(&p).await
+                    } else if p.tool == mast_proto::agent_tools::tools::AGENT_RPC {
+                        self.agent_rpc(p).await
                     } else if p.tool == mast_proto::agent_tools::tools::QUOTA_STATUS {
                         self.quota_status(&p).await
                     } else if p.tool == mast_proto::agent_tools::tools::FINAL_HANDBACK {

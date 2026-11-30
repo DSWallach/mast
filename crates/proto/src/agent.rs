@@ -1386,6 +1386,14 @@ pub mod agent_tools {
         /// auto-continue holds off until the next turn or expiry.
         pub const AWAIT_BACKGROUND: &str = "await_background";
         pub const FINAL_HANDBACK: &str = "final_handback";
+        /// A mutation the MCP server runs for an agent, as `{ method, params }`:
+        /// the engine admits it (a handed-off chat is refused), counts it until
+        /// it ends, and runs the engine call it names.
+        pub const AGENT_RPC: &str = "agent_rpc";
+        /// Admit a call that runs outside the engine (a paired device's MCP
+        /// server) and hold it on the chat's count until `call_release`.
+        pub const CALL_ADMIT: &str = "call_admit";
+        pub const CALL_RELEASE: &str = "call_release";
         pub const HAND_OFF_ORCHESTRATOR: &str = "hand_off_orchestrator";
 
         /// The planning artifact tools, in catalog order.

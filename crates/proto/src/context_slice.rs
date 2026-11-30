@@ -74,10 +74,13 @@ pub const VERIFIER_TOOL_NAMES: [&str; 17] = [
 /// catalog, so the engine's role gate lets them through; each one authorizes its caller itself.
 /// `get_chat` and `read_chat` resolve reach with the first two; `report_to_parent` with
 /// `finalHandback` is the third, which the RPC surface handles after the same gate.
-pub const INTERNAL_TOOL_CALLS: [&str; 3] = [
+pub const INTERNAL_TOOL_CALLS: [&str; 6] = [
     tools::PROJECT_SCOPE_CHATS,
     tools::CHAT_ARCHIVE_INFO,
     tools::FINAL_HANDBACK,
+    tools::AGENT_RPC,
+    tools::CALL_ADMIT,
+    tools::CALL_RELEASE,
 ];
 
 /// Catalog description of `context_read_slice`.

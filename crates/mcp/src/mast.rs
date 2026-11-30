@@ -92,9 +92,22 @@ pub enum TurnOutcome {
     TimedOut,
 }
 
+/// The engine calls an agent's native tools write through. With a Run token
+/// they go through the engine's `agent_rpc` (admitted, counted, and refused
+/// once the chat was handed off) instead of as plain calls.
+const AGENT_WRITES: [&str; 4] = [
+    methods::MUTATE,
+    methods::QUEUE_COMMAND,
+    methods::QUEUE_MESSAGE,
+    methods::REPORT_TO_PARENT,
+];
+
 pub struct Mast {
     url: String,
     token: Option<String>,
+    /// For a paired-device server: the local engine's address and the Run
+    /// token, used only to admit a mutation there before it starts.
+    admission: Option<(String, String)>,
     /// Bearer for a paired peer's listener; `None` for the local engine.
     bearer: Option<String>,
     rpc: Mutex<Option<Arc<RpcClient>>>,
@@ -107,6 +120,7 @@ impl Mast {
         Self {
             url,
             token,
+            admission: None,
             bearer: None,
             rpc: Mutex::new(None),
         }
@@ -118,8 +132,52 @@ impl Mast {
         Self {
             url,
             token: None,
+            admission: None,
             bearer: Some(bearer),
             rpc: Mutex::new(None),
+        }
+    }
+
+    /// Let a paired-device server admit its mutations at the local engine
+    /// (`local_url`, with the Run `token`) before it starts them.
+    pub fn with_admission(mut self, local_url: String, token: String) -> Self {
+        self.admission = Some((local_url, token));
+        self
+    }
+
+    /// Ask the local engine to admit a mutation this paired-device server is
+    /// about to run for the agent: a chat that was handed off is refused, and
+    /// the call stays counted until [`Self::release`]. `None` without admission.
+    pub async fn admit(&self, tool: &str) -> anyhow::Result<Option<String>> {
+        let Some((url, token)) = &self.admission else {
+            return Ok(None);
+        };
+        let client = connect_ws_bearer(url, None)
+            .await
+            .map_err(|e| anyhow!("no Mast engine listening at {url} ({e}) — is Mast running?"))?;
+        let reply = client
+            .call(
+                agent_tools::TOOL_CALL_METHOD,
+                json!({ "token": token, "tool": agent_tools::tools::CALL_ADMIT, "arguments": { "tool": tool } }),
+            )
+            .await
+            .map_err(|e| anyhow!("{e}"))?;
+        Ok(reply.get("lease").and_then(Value::as_str).map(str::to_owned))
+    }
+
+    /// End an admission; best effort (the engine also drops it when the run
+    /// is gone).
+    pub async fn release(&self, lease: &str) {
+        let Some((url, token)) = &self.admission else {
+            return;
+        };
+        if let Ok(client) = connect_ws_bearer(url, None).await {
+            let _ = client
+                .call(
+                    agent_tools::TOOL_CALL_METHOD,
+                    json!({ "token": token, "tool": agent_tools::tools::CALL_RELEASE, "arguments": { "lease": lease } }),
+                )
+                .await;
         }
     }
 
@@ -128,6 +186,7 @@ impl Mast {
         Self {
             url: String::new(),
             token,
+            admission: None,
             bearer: None,
             rpc: Mutex::new(Some(Arc::new(client))),
         }
@@ -213,6 +272,14 @@ impl Mast {
     /// Unary call with one reconnect on a closed socket (the engine
     /// restarted underneath a long-lived agent session).
     pub async fn call(&self, method: &str, params: Value) -> anyhow::Result<Value> {
+        // A write made for an agent runs inside the engine's counted, hand-off
+        // checked `agent_rpc`, so a predecessor's late write is refused and an
+        // admitted one is finished before its successor starts.
+        if self.token.is_some() && !self.is_peer() && AGENT_WRITES.contains(&method) {
+            return self
+                .agent_tool(agent_tools::tools::AGENT_RPC, json!({ "method": method, "params": params }))
+                .await;
+        }
         let client = self.client().await?;
         match client.call(method, params.clone()).await {
             Err(RpcError::Closed) => {

@@ -81,6 +81,11 @@ impl World {
 #[async_trait]
 impl RpcService for World {
     async fn handle(&self, method: &str, params: Value) -> Result<RpcReply, RpcError> {
+        // A tokened write goes through the engine's `agent_rpc`: this world runs the call it names.
+        if method == agent_tools::TOOL_CALL_METHOD && params["tool"] == agent_tools::tools::AGENT_RPC {
+            let inner = params["arguments"]["method"].as_str().unwrap_or_default().to_owned();
+            return self.handle(&inner, params["arguments"]["params"].clone()).await;
+        }
         Ok(match method {
             methods::LOCAL_DEVICE => RpcReply::Value(json!({ "deviceId": "dev-local" })),
             methods::ENGINE_INFO => RpcReply::Value(json!({

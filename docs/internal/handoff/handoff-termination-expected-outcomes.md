@@ -412,38 +412,69 @@ stands in for it); an orphaned child of a crashed engine is the process-group wa
 successor's turn and the commit leaves no marker, so no hold: that is the
 existing pending-intent recovery.
 
-## Known gaps in the call fence (acceptance to be recorded by the Manager)
+## The MCP-native mutations are fenced (Manager's ruling: build)
 
-The in-flight count covers every call that goes through the engine's agent tool
-service (`AgentTools::context`) and the launches that service prepares for the
-RPC layer. It does not cover these paths, each listed so none is a surprise:
+The Manager ruled that the seven MCP-native mutations (`create_chat`,
+`send_message`, `report_to_parent`, `interrupt_chat`, `respond_to_input`,
+`archive_chat`, `peer_push_branch`) get the same guarantee as the engine tools:
+a stale predecessor's request is rejected, and an admitted one is counted
+through to completion before the successor is released. Two mechanisms, chosen by
+where the mutation runs:
 
-- Tools the MCP server (`mast-mcp`) runs as one `AgentAuthenticate` followed by
-  plain engine RPCs: `create_chat`, `send_message`, `report_to_parent`,
-  `interrupt_chat`, `respond_to_input`, `archive_chat` and `peer_push_branch`
-  (`crates/mcp/src/tools.rs`). `AgentAuthenticate` is refused once the chat is
-  handed off, but the RPCs that follow neither count the call nor re-check the
-  hand-off. A send or child launch authenticated before the commit and not yet
-  sent can still land after the stop is recorded.
+- **A server on the same device as the engine** (the common case). With a Run
+  token, `Mast::call` sends each write the native tools make (`Mutate`,
+  `QueueCommand`, `QueueMessage`, `ReportToParent`) as an engine `agent_rpc`
+  tool call carrying `{ method, params }`. The engine admits it at
+  `AgentTools::context` (a handed-off chat is refused, so a request sent before
+  the commit and arriving after it is rejected), counts it, runs the named call
+  through the normal `handle` (so a send or launch that reaches a chat on another
+  device is counted until it is forwarded and answered), and drops the count only
+  after the reply. `agent_rpc` accepts only those four methods. Tokenless users
+  and the successor's own token are unaffected. This changes `rpc.rs`
+  (`EngineRpc::handle` gets an `agent_rpc` branch, behind a boxed-future fn like
+  `launch_peer_lead`), so the workspace gate applies.
+- **A server for a paired device** (`peer_push_branch`, and the other native tools
+  when the server proxies a peer). The mutation runs against the peer, not the
+  local engine, so the server first asks the local engine to admit it
+  (`call_admit`, with the Run token it keeps only for this) and releases it
+  (`call_release`) when the tool ends. A handed-off chat is refused at admission.
+  `call_release` is deliberately allowed for a handed-off chat: the call it
+  guards was admitted before the hand-off.
+
+Limits of the lease: it expires after 2 minutes if its server never releases it
+(the server died with its run), so a dead server delays the successor by at most
+that long, and a push that outlives the lease is no longer fenced. A request the
+peer has already received before the local engine saw the commit is on the peer
+and out of this engine's reach.
+
+Tests (same file as above):
+`a_mutation_sent_after_the_commit_is_refused_for_the_predecessor_and_works_for_the_successor_and_users`
+(local and lease admission refused after the commit; the successor and a user
+still work), `a_mutation_paused_after_admission_holds_the_successor_until_it_completes`
+(a hook holds an admitted `agent_rpc`; the stop is not recorded; after release the
+successor starts and its first command saw count 0; the request's effect landed),
+`a_lease_admitted_before_the_commit_holds_the_successor_until_it_is_released` (a
+late admission is refused, the predecessor can still release) and
+`a_replay_and_a_restart_with_an_admitted_mutation_pending_start_the_successor_once`
+(a replay of the hand-off while a request and a lease are pending changes nothing;
+after a restart the registry hold is re-checked, the successor starts once, and
+the request that died with the engine did not run).
+
+## Known gaps in the call fence
+
+Outside the Manager's ruling, so left as they were:
+
 - `final_handback`: its durable write happens inside the counted prepare step;
   only the wake delivery that follows runs apart from the count.
 - `mast_manage` and `quota_status`, which the RPC layer executes itself for the
   personal assistant and for Managers and Leads.
 
-Two limits of the launch count itself: a prepared launch is dropped from the
-count after 30 seconds, so a launch still running after that is no longer
-fenced; and the count is released by `launch_chat_for_work_item_locked`, which a
-Lead launch on a paired device (executed by the peer) and a hand-off whose
-operation id the retry path rewrote never reach, so each of those holds the stop
-for the full 30 seconds instead of being released when its launch ends.
-
-What bounds them: `mast-mcp` is a child of the predecessor's harness and dies
-with its process group at the fence, so after the stop is confirmed only a
-request that was already sent to the engine can still land, and a call made
-after the commit is refused at `AgentAuthenticate`. Fencing them fully needs
-`mast-mcp` to send these writes through `AgentToolCall`, or the follow-up RPCs
-to carry the token, which changes `rpc.rs` and triggers the workspace gate. That
-is the Manager's decision; this branch does not make it.
+Two limits of the launch count: a prepared launch is dropped from the count
+after 30 seconds, so a launch still running after that is no longer fenced; and
+the count is released by `launch_chat_for_work_item_locked`, which a Lead launch
+on a paired device (executed by the peer) and a hand-off whose operation id the
+retry path rewrote never reach, so each of those holds the stop for the full 30
+seconds instead of being released when its launch ends.
 
 ## Not in scope
 

@@ -271,6 +271,16 @@ impl AgentGrant {
 
 type TokenKey = [u8; 32];
 
+/// The engine calls an MCP server may run for an agent through `agent_rpc`:
+/// the writes of its native tools (`create_chat`, `send_message`,
+/// `report_to_parent`, `interrupt_chat`, `respond_to_input`, `archive_chat`).
+const AGENT_RPC_METHODS: [&str; 4] = [
+    mast_rpc::methods::MUTATE,
+    mast_rpc::methods::QUEUE_COMMAND,
+    mast_rpc::methods::QUEUE_MESSAGE,
+    mast_rpc::methods::REPORT_TO_PARENT,
+];
+
 fn token_key(token: &str) -> TokenKey {
     Sha256::digest(token.as_bytes()).into()
 }
@@ -301,7 +311,15 @@ pub struct AgentTokens {
     /// operation id: each keeps its call on the count above until the launch
     /// ends, or until [`PREPARED_LAUNCH_TTL`] passes (abandoned).
     prepared: Mutex<HashMap<String, (std::time::Instant, InFlightCall)>>,
+    /// Calls a paired device's MCP server runs itself, admitted here and held
+    /// on the count until it releases them: lease id to (taken at, chat, call).
+    leases: Mutex<HashMap<String, (std::time::Instant, String, InFlightCall)>>,
 }
+
+/// How long an admitted lease holds its chat's count if its MCP server never
+/// releases it (the server died with its run). A mutation that outlives this is
+/// no longer fenced; a dead server delays the successor by at most this long.
+const LEASE_TTL: Duration = Duration::from_secs(2 * 60);
 
 /// How long a prepared launch holds its calling chat's count when it is never
 /// executed. The RPC layer executes it right after preparing it.
@@ -342,7 +360,24 @@ impl AgentTokens {
     pub fn calls_in_flight(&self, chat: &str) -> usize {
         // Abandoned launches drop off the count here (their guards release it).
         lock(&self.prepared).retain(|_, (prepared_at, _)| prepared_at.elapsed() < PREPARED_LAUNCH_TTL);
+        lock(&self.leases).retain(|_, (taken_at, _, _)| taken_at.elapsed() < LEASE_TTL);
         lock(&self.in_flight).get(chat).copied().unwrap_or(0)
+    }
+
+    /// Admit one call that runs outside the engine and hold it on `chat`'s
+    /// count; the returned id releases it.
+    pub(crate) fn begin_lease(self: &Arc<Self>, chat: &str, call: InFlightCall) -> String {
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        lock(&self.leases).insert(id.clone(), (std::time::Instant::now(), chat.to_owned(), call));
+        id
+    }
+
+    /// Release a lease of `chat`; a lease of another chat is left alone.
+    pub(crate) fn end_lease(&self, chat: &str, id: &str) {
+        let mut leases = lock(&self.leases);
+        if leases.get(id).is_some_and(|(_, owner, _)| owner == chat) {
+            leases.remove(id);
+        }
     }
 
     /// Keep `chat`'s call on the count for the launch `key` (its operation id)
@@ -1057,7 +1092,7 @@ struct CallContext<'a> {
     publish_receipt: std::cell::Cell<Option<u32>>,
     admin_committed: std::cell::Cell<bool>,
     /// Keeps the call on the chat's in-flight count while it runs.
-    _in_flight: Option<InFlightCall>,
+    in_flight: Option<InFlightCall>,
 }
 
 impl CallContext<'_> {
@@ -1636,7 +1671,7 @@ impl AgentToolsService {
             chat_has_parent: chat.parent_chat_id.is_some(),
             publish_receipt: std::cell::Cell::new(None),
             admin_committed: std::cell::Cell::new(false),
-            _in_flight: in_flight,
+            in_flight,
         })
     }
 
@@ -1712,6 +1747,11 @@ impl AgentToolsService {
     /// `request` map to the real parameter), and an argument error carries
     /// the tool's expected parameters and an example call.
     pub fn call(&self, params: &AgentToolCallParams) -> Result<Value, AgentToolError> {
+        match params.tool.as_str() {
+            agent_tools::tools::CALL_ADMIT => return self.admit_lease(params),
+            agent_tools::tools::CALL_RELEASE => return self.release_lease(params),
+            _ => {}
+        }
         let context = self.call_context(params)?;
         let arguments = agent_tools::normalize_arguments(&params.tool, &params.arguments);
         // Reminder tracking is disabled along with the watcher. In particular,
@@ -1725,6 +1765,47 @@ impl AgentToolsService {
                 } => AgentToolError::invalid(agent_tools::with_usage(&params.tool, &message)),
                 other => other,
             })
+    }
+
+    /// Admit a mutation the MCP server runs for an agent through the engine
+    /// (`agent_rpc`): a handed-off chat is refused here, and the returned guard
+    /// keeps the call on the chat's count until the caller drops it, after the
+    /// engine call it names has run. Returns the guard, the chat, the method and
+    /// its params.
+    pub(crate) fn admit_rpc(
+        &self,
+        params: &AgentToolCallParams,
+    ) -> Result<(InFlightCall, String, String, Value), AgentToolError> {
+        let mut context = self.call_context(params)?;
+        let method = params.arguments.get("method").and_then(Value::as_str)
+            .filter(|method| AGENT_RPC_METHODS.contains(method))
+            .ok_or_else(|| AgentToolError::invalid("this call cannot be run for an agent"))?
+            .to_owned();
+        let inner = params.arguments.get("params").cloned().unwrap_or(Value::Null);
+        let guard = context.in_flight.take()
+            .ok_or_else(|| AgentToolError::invalid("this call cannot be counted"))?;
+        Ok((guard, context.grant.chat_id.clone(), method, inner))
+    }
+
+    /// Admit a call that runs outside the engine and hold it on the chat's
+    /// count until `call_release`: the paired-device MCP server asks before it
+    /// starts a mutation, so a handed-off chat is refused.
+    fn admit_lease(&self, params: &AgentToolCallParams) -> Result<Value, AgentToolError> {
+        let mut context = self.call_context(params)?;
+        let call = context.in_flight.take()
+            .ok_or_else(|| AgentToolError::invalid("this call cannot be counted"))?;
+        let lease = self.tokens.begin_lease(&context.grant.chat_id, call);
+        Ok(json!({ "lease": lease }))
+    }
+
+    /// End a lease. Deliberately not refused for a handed-off chat: the call it
+    /// guards was admitted before the hand-off and must be able to finish.
+    fn release_lease(&self, params: &AgentToolCallParams) -> Result<Value, AgentToolError> {
+        let grant = self.tokens.authenticate(&params.token)?;
+        if let Some(lease) = params.arguments.get("lease").and_then(Value::as_str) {
+            self.tokens.end_lease(&grant.chat_id, lease);
+        }
+        Ok(json!({}))
     }
 
     /// Build and authorize one call context before entering a tool's own checks.
