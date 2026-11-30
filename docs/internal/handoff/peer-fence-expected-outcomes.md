@@ -82,11 +82,51 @@ to have settled, and it is stated as a residual, not hidden.
 The `call_admit`/`call_release` lease of the previous commit is removed: its
 only user was the direct peer server, which no longer writes.
 
+## Where each guarantee is enforced, path by path
+
+| Path | Who refuses a stale predecessor | What holds the successor |
+| --- | --- | --- |
+| `peer_call` through the local `mast-agent` server | the **local engine**, at admission (`AgentTools::context`: count first, then refuse a handed-off chat), before anything is sent | the count, held until the peer replies or the 120 s call timeout |
+| A stock `mast mcp --peer NAME` registration, writing directly | the **peer engine** (the owner of the mutation): it refuses the writes on any connection that tagged itself as an MCP server; nothing is checked at the peer server | nothing is needed: no write is accepted, so none can be in flight |
+| User operations (UI, the engine's own peer link, `mast peer`) | not refused: they carry no agent identity and are not tagged | n/a |
+
+**What decides "this is an agent's write" for a direct registration: nothing.**
+The refusal does not depend on detecting an agent. Every `mast mcp --peer` server
+sends the MCP tag in its handshake unconditionally, in code that has no switch, and
+the peer engine refuses the writes on any tagged connection. A stock registration
+cannot omit the tag, and a write that is not tagged is not a stock registration
+(see the threat model). The price is that a human who runs `mast mcp --peer` by
+hand can no longer write through it either: a human and an agent are the same
+binary and cannot be told apart.
+
+**Owner-side settle.** A write the peer had already received before the stop was
+made by the local engine's `peer_call`, which is held until the peer replies, so
+its effect has finished when the count drops. Nothing relies on the peer reading
+the synced `handedOffTo` marker. The only exception is the 120 s call timeout: a
+peer that has not answered fails the call with "effect unknown" and the count is
+released with a notice to the successor.
+
+**Credential boundary.** The Run token goes from the local `mast-agent` server to
+the local engine only. `peer_call` strips it: the engine dials the peer with the
+pairing bearer it already holds, and the call it sends carries only `method` and
+`params`. The token is never in a peer RPC, the peer's logs or its friction, and
+is not added to the environment of any user-registered server.
+
+**Callers that break, listed.** A human using a writing tool through `mast mcp
+--peer` by hand (create a chat, send a message, push a branch). They move to the
+local server's `peer` argument or to the UI. Reads, `list_devices`,
+`list_projects` and the non-mutating tools on a direct registration are unchanged;
+so are the UI and the engine's own link.
+
+**Threat model.** The fence stops a predecessor's late writes made through Mast's
+tools. An agent that goes round them (raw shell, `curl` with the pairing secret) is
+out of scope.
+
 ## Cases for the new path, one named test each
 
-Tests run with two real engines (a Mac-like engine A and a peer B on a loopback
-listener, as in `crates/mcp/tests/peer_worker_handoff.rs`) unless noted, and use
-gated hooks, not sleeps.
+Each test runs twice, once with a chat configured for Claude Code and once for Codex
+on engine A, through `Tools::call_value`. They use (a Mac-like engine A and a peer B on a loopback listener, as in
+`crates/mcp/tests/peer_worker_handoff.rs`) and use gated hooks, not sleeps.
 
 1. **Stale reference.** A predecessor's `peer_call` sent before the commit and
    arriving after it is refused by A: nothing reaches B. A `peer_call` naming a
