@@ -2184,6 +2184,46 @@ async fn reuse_posture_mismatch_leaves_the_child_claim_unwritten() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_child_claim_made_before_posture_fingerprints_replays_under_its_old_hash() {
+    let rig = rig().await;
+    let (_lease, token) = mint_token(&rig, CHAT);
+
+    // Claimed by the previous release: no posture in the request or the hash.
+    let old = json!({
+        "idempotencyKey": "legacy-claim", "inputsHash": "abcd",
+        "reuseChatId": OTHER_CHAT, "deliveryMode": "queue",
+    });
+    let first = tool(&rig, &token, "chat_claim_child", old).await.unwrap();
+    assert_eq!(first["replayed"], false);
+
+    // The same request after the upgrade carries a new hash and the old one.
+    let upgraded = json!({
+        "idempotencyKey": "legacy-claim", "inputsHash": "1234", "legacyInputsHash": "abcd",
+        "requestedAutoApprove": false,
+    });
+    let replay = tool(&rig, &token, "chat_claim_child", upgraded.clone()).await.unwrap();
+    assert_eq!(replay["replayed"], true);
+    assert_eq!(replay["reuseChatId"], OTHER_CHAT);
+    assert_eq!(replay["deliveryMode"], "queue");
+
+    // A different request under the same key is still a conflict.
+    let mut changed = upgraded.clone();
+    changed["legacyInputsHash"] = json!("beef");
+    let error = tool(&rig, &token, "chat_claim_child", changed).await.unwrap_err();
+    assert!(error.contains("different inputs"), "{error}");
+
+    // The replay still refuses a worker whose posture differs from the request.
+    let mut config: mast_proto::ChatConfig = serde_json::from_value(
+        launch_args("unused", "unused", "workspace-write")["config"].clone(),
+    ).unwrap();
+    config.auto_approve = true;
+    rig.core.workspace.set_chat_config(OTHER_CHAT, &config).unwrap();
+    let error = tool(&rig, &token, "chat_claim_child", upgraded).await.unwrap_err();
+    assert!(error.contains("Auto mode differs"), "{error}");
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_coordinator_hands_off_a_stalled_child_through_source_chat() {
     let rig = rig().await;
     let root = create_item(&rig, "stalled-root", "Coordinator", None).await;

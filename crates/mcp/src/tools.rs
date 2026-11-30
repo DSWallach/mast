@@ -1366,9 +1366,12 @@ impl Tools {
                 }
                 if args.new_chat { inputs["newChat"] = json!(true); }
                 if lead { inputs["standingRole"] = json!("lead"); }
+                let mut legacy_inputs_hash = None;
                 if work_item_id.is_some() && !args.new_chat && !lead {
-                    // Old reuse hashes conflated omitted and explicit false.
-                    // Require a new key rather than replay an ambiguous claim.
+                    // Old reuse hashes conflated omitted and explicit false, so
+                    // a new request binds its posture. The engine still replays
+                    // a key claimed under the old hash, which is already accepted.
+                    legacy_inputs_hash = Some(mast_proto::derive_id(&inputs.to_string(), "mcp-create-chat-inputs"));
                     inputs["reusePostureVersion"] = json!(1);
                     if let Some(sandbox) = requested_sandbox {
                         inputs["requestedSandbox"] = json!(sandbox);
@@ -1387,7 +1390,8 @@ impl Tools {
                             "deliveryMode": candidate.as_ref().map(|c| &c.1),
                             "harness": harness, "accountId": pins.account_id,
                             "requestedSandbox": requested_sandbox,
-                            "requestedAutoApprove": args.auto_approve }),
+                            "requestedAutoApprove": args.auto_approve,
+                            "legacyInputsHash": legacy_inputs_hash }),
                     )
                     .await?;
                 let operation_id = agent_tools::operation_id(&origin.chat_id, key);

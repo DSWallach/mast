@@ -1106,6 +1106,11 @@ struct ClaimChildArgs {
     account_id: Option<String>,
     requested_sandbox: Option<SandboxLevel>,
     requested_auto_approve: Option<bool>,
+    /// The fingerprint this request had before it carried the requested
+    /// posture. A key claimed under it replays instead of conflicting, so a
+    /// launch whose reply was lost across an upgrade is not stranded.
+    #[serde(default)]
+    legacy_inputs_hash: Option<String>,
 }
 
 /// Ledger keys binding a `create_chat` operation to its inputs (the same
@@ -3807,6 +3812,11 @@ impl AgentToolsService {
         if hash.is_empty() || hash.len() > 128 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
             return Err(AgentToolError::invalid("inputsHash must be a hex digest"));
         }
+        if let Some(legacy) = args.legacy_inputs_hash.as_deref().map(str::trim)
+            && (legacy.is_empty() || legacy.len() > 128 || !legacy.chars().all(|c| c.is_ascii_hexdigit()))
+        {
+            return Err(AgentToolError::invalid("legacyInputsHash must be a hex digest"));
+        }
         // An explicit account is refused before anything is claimed, and a
         // reuse candidate is kept only when its own trusted pin is that account.
         if let Some(account) = self.authorized_child_account(context, args.harness, args.account_id.as_deref())?
@@ -3820,12 +3830,13 @@ impl AgentToolsService {
         let ledger = |e: crate::EngineError| AgentToolError::invalid(e.to_string());
         let _serial = lock(&self.child_claims);
         let selection_prefix = format!("agent-child-chat:reuse:{operation_id}:{hash}:");
-        let selection = || -> Result<Option<(String, String)>, AgentToolError> {
-            let stored = self.workspace.ledger_find_prefix(&selection_prefix).map_err(ledger)?;
-            Ok(stored.and_then(|value| value.strip_prefix(&selection_prefix)
+        let selection_under = |prefix: &str| -> Result<Option<(String, String)>, AgentToolError> {
+            let stored = self.workspace.ledger_find_prefix(prefix).map_err(ledger)?;
+            Ok(stored.and_then(|value| value.strip_prefix(prefix)
                 .and_then(|suffix| suffix.rsplit_once(':'))
                 .map(|(chat, mode)| (chat.to_owned(), mode.to_owned()))))
         };
+        let selection = || selection_under(&selection_prefix);
         let validate_posture = |chat_id: &str| -> Result<(), AgentToolError> {
             if args.requested_sandbox.is_none() && args.requested_auto_approve.is_none() {
                 return Ok(());
@@ -3847,6 +3858,19 @@ impl AgentToolsService {
         if self.workspace.ledger_holds(&operation_key) {
             if self.workspace.ledger_holds(&inputs_key) {
                 let selected = selection()?;
+                if let Some((chat, _)) = &selected {
+                    validate_posture(chat)?;
+                }
+                return Ok(json!({ "replayed": true, "reuseChatId": selected.as_ref().map(|v| &v.0), "deliveryMode": selected.as_ref().map(|v| &v.1) }));
+            }
+            // A claim made before the request carried its posture bound the
+            // old fingerprint. It is the same request, already accepted, so
+            // it replays what it selected; the posture check still guards a
+            // reused worker.
+            if let Some(legacy) = args.legacy_inputs_hash.as_deref().map(str::trim)
+                && self.workspace.ledger_holds(&child_chat_ledger_keys(&operation_id, legacy).1)
+            {
+                let selected = selection_under(&format!("agent-child-chat:reuse:{operation_id}:{legacy}:"))?;
                 if let Some((chat, _)) = &selected {
                     validate_posture(chat)?;
                 }
