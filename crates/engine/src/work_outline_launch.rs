@@ -813,7 +813,7 @@ impl WorkItemLaunchService {
                 mast_proto::ScheduledTaskRefresh::Weekly =>
                     run.created_at.saturating_sub(chat.created_at.timestamp_millis()) >= 7 * 24 * 60 * 60 * 1000,
                 mast_proto::ScheduledTaskRefresh::ContextHeavy => self.doc_host.open(&target).ok()
-                    .and_then(|handle| handle.doc().context_usage())
+                    .and_then(|handle| handle.doc().context_usage_at_peak())
                     .map(|usage| usage.within_limit(
                         self.workspace.chat_config(&target)
                             .and_then(|config| mast_proto::context_limit_tokens(&config.model_options)),
@@ -887,7 +887,7 @@ impl WorkItemLaunchService {
                 launch_role: None,
             };
             self.create_orchestrator_successor_locked(&params, wakes, source,
-                HandOffOrigin::User { archive: Some(true), observed_roles: &observed, automatic: false }, Some((&run.snapshot, generation.as_deref())), true).await
+                HandOffOrigin::User { archive: Some(true), observed_roles: &observed, automatic: true }, Some((&run.snapshot, generation.as_deref())), true).await
                 .map_err(|e| EngineError::Other(e.message))?;
         } else if target == candidate && current.is_none() {
             let params = CreateChatForWorkItemParams {
@@ -3315,7 +3315,8 @@ mod credit_successor_tests {
             .await.unwrap().chat_id;
         assert_eq!(again, same);
 
-        // Back to Claude from a Codex chat: nothing of Codex's settings carries.
+        // Back to Claude from a Codex chat: nothing of Codex's settings carries,
+        // and the fresh Claude launch takes the 250k default window.
         let mut codex = stalled_config.clone();
         codex.harness = HarnessId::Codex;
         codex.model = Some("gpt-5".into());
@@ -3326,7 +3327,10 @@ mod credit_successor_tests {
         assert_eq!(fresh.harness, HarnessId::ClaudeCode);
         assert_eq!(fresh.model.as_deref(), Some(DEFAULT_WORKER_CLAUDE_MODEL));
         assert_eq!(fresh.reasoning, None);
-        assert!(fresh.model_options.is_empty(), "{:?}", fresh.model_options);
+        assert_eq!(
+            fresh.model_options,
+            [("contextWindow".to_owned(), serde_json::json!("250k"))].into_iter().collect::<serde_json::Map<_, _>>(),
+        );
         core.shutdown().await;
     }
 }

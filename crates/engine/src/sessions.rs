@@ -5388,6 +5388,12 @@ async fn drive_run(
                 ..
             } => {
                 saw_session_started = true;
+                // A resume the harness answered with a fresh session (ACP's
+                // `session/load` fallback, a rejected id's retry) starts empty:
+                // the old session's usage and peak no longer describe it.
+                if resumed_session.as_deref().is_some_and(|resumed| resumed != session_id.as_str()) {
+                    let _ = doc.clear_context_usage();
+                }
                 if let Some(model) = reported_model(*harness, model) {
                     inner.remember_actual_model(&chat_id, model);
                 }

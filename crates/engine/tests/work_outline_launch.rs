@@ -2505,8 +2505,10 @@ async fn manager_checkpoint_is_dropped_when_context_falls_below_the_threshold() 
     let rig = rig().await;
     let (source, evaluations) = manager_asked_for_status(&rig, "falling-checkpoint").await;
 
-    // A reset or compaction: a newer status no longer hands the Manager off.
-    rig.core.doc_host.open(&source).unwrap().doc().update_context_usage(Some(40), Some(100)).unwrap();
+    // A fresh harness session: a newer status no longer hands the Manager off.
+    let doc = rig.core.doc_host.open(&source).unwrap();
+    doc.doc().clear_context_usage().unwrap();
+    doc.doc().update_context_usage(Some(40), Some(100)).unwrap();
     publish_manager_status(&rig.core, &rig.client, &source, "falling-checkpoint-status").await;
     let judged = evaluations.count();
     continue_chat(&rig, &source, "falling-low", "Work at low usage").await.unwrap();
@@ -2521,6 +2523,62 @@ async fn manager_checkpoint_is_dropped_when_context_falls_below_the_threshold() 
     continue_chat(&rig, &source, "falling-high", "Work at high usage").await.unwrap();
     wait_for(|| status_nudges(&rig.mock) == 2, "second status request after the context fell").await;
     assert_eq!(manager_chat(&rig).as_deref(), Some(source.as_str()));
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_manager_the_harness_compacted_after_the_status_request_hands_off_without_one() {
+    let rig = rig().await;
+    let (source, _) = manager_asked_for_status(&rig, "compacted-checkpoint").await;
+
+    // The CLI compacted mid-turn: usage falls, the session's peak stays.
+    rig.core.doc_host.open(&source).unwrap().doc().update_context_usage(Some(20), Some(100)).unwrap();
+    continue_chat(&rig, &source, "compacted-low", "Work after compaction").await.unwrap();
+    wait_for(|| manager_chat(&rig).is_some_and(|chat| chat != source), "successor after the compaction").await;
+    // With no status published, the successor's prompt quotes the source's
+    // transcript, request included: count only what the source's session was asked.
+    let turns = rig.mock.turns();
+    let runs = rig.mock.runs();
+    let session = runs.iter().find(|run| run.prompt.contains("Start managing")).map(|run| run.session_id.clone()).unwrap();
+    let asked = turns.iter()
+        .filter(|turn| runs[turn.run_index].session_id == session)
+        .filter(|turn| turn.prompt.contains("Your last turn changed state"))
+        .count();
+    assert_eq!(asked, 1, "no second status request");
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resume_answered_with_a_fresh_session_drops_the_old_peak() {
+    let rig = rig().await;
+    let chat = settled_manager(&rig).await;
+    let peak = || rig.core.doc_host.open(&chat).unwrap().doc().context_peak();
+    let compacted = || {
+        let doc = rig.core.doc_host.open(&chat).unwrap();
+        // Below the status threshold, so the Manager is never asked or handed off.
+        doc.doc().update_context_usage(Some(70), Some(100)).unwrap();
+        doc.doc().update_context_usage(Some(20), Some(100)).unwrap();
+    };
+
+    // Resumed into the same session: the peak is still that session's.
+    crash_turn(&rig, &chat, "[crash] same session").await;
+    compacted();
+    steer(&rig, &chat, "resumed same");
+    wait_for(|| rig.mock.turns().iter().any(|turn| turn.prompt.contains("resumed same")), "the resumed turn").await;
+    settle(&rig, &chat).await;
+    let same = follow_up_run(&rig, "resumed same");
+    assert_eq!(same.resume.as_deref(), Some(same.session_id.as_str()));
+    assert_eq!(peak(), Some(70));
+
+    // The harness fell back to a fresh session: nothing of the old one counts.
+    crash_turn(&rig, &chat, "[crash] fresh session").await;
+    rig.mock.set_fresh_on_resume(true);
+    steer(&rig, &chat, "resumed fresh");
+    wait_for(|| rig.mock.turns().iter().any(|turn| turn.prompt.contains("resumed fresh")), "the fresh turn").await;
+    settle(&rig, &chat).await;
+    let fresh = follow_up_run(&rig, "resumed fresh");
+    assert!(fresh.resume.is_some_and(|resume| resume != fresh.session_id));
+    assert_eq!(peak(), None);
     rig.core.shutdown().await;
 }
 

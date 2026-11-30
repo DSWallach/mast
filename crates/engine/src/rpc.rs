@@ -3981,13 +3981,15 @@ impl RpcService for EngineRpc {
                                 launch.config = boxed_future(|| hand_off_config(&self.registry, self.repos.data_dir(), config, self.doc_host.harness_for(&source), harness, model, reasoning, model_options)).await?;
                                 // A chat handed off for another one cannot keep running its
                                 // turn, so the predecessor is archived once the successor
-                                // starts, as a hand-off from the dialog does.
+                                // starts, as a hand-off from the dialog does. No dialog
+                                // recorded a pin intent, so the shell moves the pin as
+                                // it does for an automatic hand-off.
                                 let observed = (delegated)
                                     .then(|| self.workspace.chat(&source).ok().flatten())
                                     .flatten()
                                     .map(|chat| crate::handoff_roles::RoleObservations::capture(&self.workspace, &self.sessions.agent_tokens(), &chat));
                                 let origin = match observed.as_ref() {
-                                    Some(observed_roles) => crate::work_outline_launch::HandOffOrigin::User { archive: Some(true), observed_roles, automatic: false },
+                                    Some(observed_roles) => crate::work_outline_launch::HandOffOrigin::User { archive: Some(true), observed_roles, automatic: true },
                                     None => crate::work_outline_launch::HandOffOrigin::Agent,
                                 };
                                 boxed_future(|| self.launch.create_orchestrator_successor(&launch, &self.orchestrator_wakes, &source, origin))

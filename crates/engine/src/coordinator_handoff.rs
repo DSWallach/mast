@@ -80,6 +80,18 @@ pub(crate) fn judge(usage: Option<ContextUsage>, absolute: u64) -> Verdict {
     Verdict { warn: percentage || over || critical, critical, trigger }
 }
 
+/// Whether the harness compacted a chat after it crossed the status threshold:
+/// `peak` (measured against the chat's limit) reached [`WARN_FRACTION`] and
+/// the current count has since dropped below it. Claude Code compacts below
+/// [`CRITICAL_FRACTION`] of its auto-compact window, so without this a chat
+/// that ignores the status request compacts forever and never hands off.
+pub(crate) fn compacted_past_warn(peak: Option<ContextUsage>, current: Option<u64>) -> bool {
+    let Some(peak) = peak else { return false };
+    let crossed = peak.fraction().is_some_and(|f| f >= WARN_FRACTION);
+    let dropped = ContextUsage { tokens: current, ..peak }.fraction().is_some_and(|f| f < WARN_FRACTION);
+    crossed && dropped
+}
+
 /// The tokens at which a chat is handed off at once whatever it has answered:
 /// 1.2 times the limit, held to 300k unless the limit itself is higher.
 pub(crate) fn ceiling(absolute: u64) -> u64 {
@@ -231,6 +243,22 @@ mod tests {
         assert!(verdict.warn && !verdict.critical);
         assert_eq!(verdict.trigger, Trigger::Percentage);
         assert!(judge(usage(190_000, 200_000), 250_000).critical);
+    }
+
+    #[test]
+    fn a_compaction_after_the_status_threshold_forces_the_hand_off() {
+        // A 250k chat the CLI compacted at 218k, measured at its peak.
+        let peak = Some(ContextUsage { tokens: Some(218_000), window: Some(1_000_000) }.within_limit(Some(250_000)));
+        assert!(judge(peak, 0).warn && !judge(peak, 0).critical, "87% alone only asks for a status");
+        assert!(compacted_past_warn(peak, Some(17_000)));
+        // Still at or above the threshold: no compaction to act on.
+        assert!(!compacted_past_warn(peak, Some(218_000)));
+        assert!(!compacted_past_warn(peak, Some(205_000)), "a dip that stays past 80% is not a compaction");
+        // A compaction that happened below the threshold is not a crossing.
+        let low = Some(ContextUsage { tokens: Some(150_000), window: Some(250_000) });
+        assert!(!compacted_past_warn(low, Some(20_000)));
+        assert!(!compacted_past_warn(None, Some(20_000)));
+        assert!(!compacted_past_warn(peak, None));
     }
 
     #[test]

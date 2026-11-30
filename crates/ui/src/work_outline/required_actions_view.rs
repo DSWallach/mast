@@ -1350,8 +1350,8 @@ impl RequiredActionsList {
             );
         }
         Some(div().flex().flex_col().gap(px(4.0))
-            .child(SharedString::from(format!("Question {counter}")))
-            .child(SharedString::from(prompt))
+            .child(crate::markdown::render::plain_text(format!("Question {counter}"), theme))
+            .child(crate::markdown::render::plain_text(prompt, theme))
             .child(options)
             .children(accepts_typed.then(|| self.native_answer_input.clone()))
             .child(div().flex().gap(px(4.0))
@@ -2057,7 +2057,7 @@ impl RequiredActionsList {
                 .gap(px(6.0))
                 .text_size(crate::typography::ui_rems(10.5))
                 .text_color(theme.text_faint)
-                .child(div().min_w_0().child(SharedString::from(line)))
+                .child(div().min_w_0().child(crate::markdown::render::plain_text(line, theme)))
                 .when_some(replied_chat.clone(), |el, chat_id| {
                     el.child(self.open_chat_link(
                         format!("required-actions-history-open-chat-{id}"),
@@ -2471,20 +2471,21 @@ impl RequiredActionsList {
                 (Some(details), None) => details.original_command().into_owned(),
                 (None, None) => question.question.clone(),
             };
-            let mut card = crate::components::outline_approval_card(selector, theme)
-                .child(div().text_color(theme.text).child(SharedString::from(worker)))
-                .child(div().text_color(theme.text).child(SharedString::from(question.header.clone())))
-                .child(div().text_color(theme.text_muted).child(SharedString::from(display)))
+            let mut card = crate::components::outline_approval_card(selector.clone(), theme)
+                .id(SharedString::from(selector))
+                .child(div().text_color(theme.text).child(crate::markdown::render::plain_text(worker, theme)))
+                .child(div().text_color(theme.text).child(crate::markdown::render::plain_text(question.header.clone(), theme)))
+                .child(div().text_color(theme.text_muted).child(crate::markdown::render::plain_text(display, theme)))
                 .child(Self::button(SharedString::from(format!("approval-open-{id}")), "Open chat", true, theme)
                     .on_click(cx.listener(move |_, _, _, cx| cx.emit(RequiredActionsEvent::OpenChat(chat_id.clone())))));
             if let Some(cwd) = command.and_then(|details| details.cwd.as_ref()) {
-                card = card.child(div().text_color(theme.text_muted).child(SharedString::from(format!("Working directory: {cwd}"))));
+                card = card.child(div().text_color(theme.text_muted).child(crate::markdown::render::plain_text(format!("Working directory: {cwd}"), theme)));
             }
             if let Some(reason) = command.and_then(|details| details.review_reason()) {
-                card = card.child(div().text_color(theme.text_muted).child(SharedString::from(format!("Reason: {reason}"))));
+                card = card.child(div().text_color(theme.text_muted).child(crate::markdown::render::plain_text(format!("Reason: {reason}"), theme)));
             }
             if let Some(permissions) = command.and_then(|details| details.sandbox_permissions.as_ref()) {
-                card = card.child(div().text_color(theme.text_muted).child(SharedString::from(format!("Sandbox permissions: {permissions}"))));
+                card = card.child(div().text_color(theme.text_muted).child(crate::markdown::render::plain_text(format!("Sandbox permissions: {permissions}"), theme)));
             }
             if let Some(details) = command.filter(|_| headline.is_some()) {
                 let details_id = format!("approval-command-details-{id}");
@@ -2500,7 +2501,7 @@ impl RequiredActionsList {
                     .when(expanded, |card| card.child(div()
                         .debug_selector(move || raw_id.clone())
                         .text_color(theme.text_muted)
-                        .child(SharedString::from(details.original_command().into_owned()))));
+                        .child(crate::markdown::render::plain_text(details.original_command().into_owned(), theme))));
             }
             let supported = native_answer_supported(self.state.read(cx), &row.chat_id);
             let busy = self.in_flight.contains(request_id);
