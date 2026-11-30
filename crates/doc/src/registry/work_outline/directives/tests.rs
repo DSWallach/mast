@@ -11,7 +11,8 @@ use mast_proto::directives::{
     DirectiveStatus, text_hash,
 };
 use mast_proto::work_outline::{
-    AssignChatToWorkItemParams, CreateWorkItemParams, UpdateWorkItemParams, WorkItemChanges,
+    AssignChatToWorkItemParams, CreateWorkItemParams, SetDirectiveAutoAcceptParams, UpdateWorkItemParams,
+    WorkItemChanges,
 };
 use mast_proto::work_outline_user_actions::{
     ApproveWorkItemInstructionProposalParams, InstructionProposalOrigin,
@@ -555,6 +556,102 @@ fn directive_op_tags_match_the_mutation_variants() {
         assert!(is_directive_op(op), "{op}");
     }
     assert!(!is_directive_op("updateWorkItem"));
+}
+
+// ── the per-project skip-review rule (IS-T3) ────────────────────────────────
+
+fn project(doc: &mut RegistryDoc, op: &str) -> String {
+    let id = item(doc, op, None);
+    apply(
+        doc,
+        WorkOutlineMutation::UpdateWorkItem(UpdateWorkItemParams {
+            work_item_id: id.clone(),
+            changes: WorkItemChanges { is_project: Some(true), ..Default::default() },
+            operation_id: format!("{op}-mark"),
+        }),
+    )
+    .unwrap();
+    id
+}
+
+fn toggle(project: &str, enabled: bool, op: &str) -> WorkOutlineMutation {
+    WorkOutlineMutation::SetDirectiveAutoAccept(Box::new(SetDirectiveAutoAcceptParams {
+        work_item_id: project.into(),
+        enabled,
+        operation_id: op.into(),
+    }))
+}
+
+fn auto_accept(doc: &RegistryDoc, project: &str) -> bool {
+    doc.live_item(project).unwrap().directive_auto_accept
+}
+
+#[test]
+fn set_directive_auto_accept_authorization() {
+    let mut doc = doc_with_spaces("dev-a");
+    let p = project(&mut doc, "op-p");
+    let plain = item(&mut doc, "op-plain", None);
+    for who in [agent("c1"), system()] {
+        let error = apply_as(&mut doc, &who, toggle(&p, true, "t-1")).unwrap_err();
+        assert_eq!(error.code, WorkOutlineErrorCode::Unauthorized);
+    }
+    // An admin grant does not widen it.
+    let error = doc
+        .with_admin_scope(Some(SPACE), |d| d.apply_work_outline_mutation(&toggle(&p, true, "t-2"), &agent("c1"), NOW))
+        .unwrap_err();
+    assert_eq!(error.code, WorkOutlineErrorCode::Unauthorized);
+    assert!(!auto_accept(&doc, &p), "nothing changed");
+    // The user may, on a project that has no Manager.
+    apply(&mut doc, toggle(&p, true, "t-3")).unwrap();
+    assert!(auto_accept(&doc, &p));
+    // Only a project has the rule.
+    assert_eq!(apply(&mut doc, toggle(&plain, true, "t-4")).unwrap_err().code, WorkOutlineErrorCode::Invalid);
+    // The assistant bridge refuses it by its tag.
+    let mutation = toggle(&p, true, "t-5");
+    assert!(is_directive_mutation(&mutation));
+    assert!(is_directive_op(mutation.op_name()));
+}
+
+#[test]
+fn set_directive_auto_accept_applies_once_per_operation_id() {
+    let mut doc = doc_with_spaces("dev-a");
+    let p = project(&mut doc, "op-p");
+    assert!(!auto_accept(&doc, &p), "a row that never stored the field reads off");
+    apply(&mut doc, toggle(&p, true, "t-1")).unwrap();
+    assert!(auto_accept(&doc, &p));
+    apply(&mut doc, toggle(&p, false, "t-2")).unwrap();
+    assert!(!auto_accept(&doc, &p));
+    // A replay of either id, in either order, writes nothing.
+    apply(&mut doc, toggle(&p, true, "t-1")).unwrap();
+    apply(&mut doc, toggle(&p, false, "t-2")).unwrap();
+    assert!(!auto_accept(&doc, &p));
+    // A new id is a new toggle and always applies.
+    apply(&mut doc, toggle(&p, true, "t-3")).unwrap();
+    assert!(auto_accept(&doc, &p));
+    // The rule approves nothing.
+    assert!(doc.directive_records(SPACE).is_empty());
+}
+
+#[test]
+fn delayed_retry_of_an_earlier_toggle_does_not_override_a_later_one() {
+    let mut doc = doc_with_spaces("dev-a");
+    let p = project(&mut doc, "op-p");
+    apply(&mut doc, toggle(&p, true, "t-1")).unwrap();
+    apply(&mut doc, toggle(&p, false, "t-2")).unwrap();
+    // The first click's retry arrives late.
+    apply(&mut doc, toggle(&p, true, "t-1")).unwrap();
+    assert!(!auto_accept(&doc, &p));
+    // The ring keeps the last 16 ids: after 16 more toggles the first two are gone.
+    for i in 0..16 {
+        apply(&mut doc, toggle(&p, i % 2 == 0, &format!("n-{i}"))).unwrap();
+    }
+    assert!(!auto_accept(&doc, &p), "the last toggle (n-15) turned it off");
+    // An id still in the ring is a replay.
+    apply(&mut doc, toggle(&p, true, "n-14")).unwrap();
+    assert!(!auto_accept(&doc, &p));
+    // One that left the ring applies as a new toggle (the documented bound).
+    apply(&mut doc, toggle(&p, true, "t-1")).unwrap();
+    assert!(auto_accept(&doc, &p));
 }
 
 // ── envelope version 2 and live refresh (IS-T2) ──────────────────────────────

@@ -5,6 +5,7 @@
 //! reads, the conflict matcher, the set diff and (IS-T2) what a hand-off adds
 //! for the successor.
 
+pub mod card;
 pub mod conflicts;
 pub mod diff;
 pub mod import;

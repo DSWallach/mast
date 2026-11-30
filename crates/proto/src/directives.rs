@@ -66,6 +66,23 @@ pub mod roles {
 /// The reason an unreviewed agent proposal reads as rejected.
 pub const UNREVIEWED_REASON: &str = "unreviewed";
 
+/// Dedupe key prefix of a project's directive review card (a Needs You
+/// request): `directives:<projectItemId>`.
+pub const DIRECTIVE_CARD_KEY_PREFIX: &str = "directives:";
+/// Dedupe key prefix of the notice that lists directives that confirmed
+/// themselves: `directive-autoconfirm:<projectItemId>`.
+pub const DIRECTIVE_AUTOCONFIRM_NOTICE_PREFIX: &str = "directive-autoconfirm:";
+/// Dedupe key prefix of the notice that lists proposals that lapsed
+/// unreviewed: `directive-lapsed:<projectItemId>`.
+pub const DIRECTIVE_LAPSED_NOTICE_PREFIX: &str = "directive-lapsed:";
+/// Card fact whose value is the earliest auto-confirm instant, as a decimal
+/// UTC epoch in milliseconds. Viewers format it in their own time zone.
+pub const CARD_FACT_AUTO_CONFIRMS_AT: &str = "Auto-confirms at";
+pub const CARD_FACT_NEW: &str = "New";
+pub const CARD_FACT_DROPPED: &str = "Dropped";
+pub const CARD_FACT_CHANGED: &str = "Changed";
+pub const CARD_FACT_AGENT_PROPOSALS: &str = "Agent proposals";
+
 /// Lenient: an unknown kind reads as `unknown` (mutators reject it).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1450,6 +1467,22 @@ pub struct ListDirectivesReply {
     /// computed at read time.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conflict_pairs: Vec<ConflictPair>,
+    /// The latest recorded set revision of the requested project that the
+    /// user approved. Absent when there is none (or on an older host).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_base: Option<ApprovedBase>,
+}
+
+/// The base a project's "what changed" diff is taken against.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovedBase {
+    #[serde(default)]
+    pub revision_id: String,
+    #[serde(default)]
+    pub generation: u32,
+    #[serde(default)]
+    pub approved_at: i64,
 }
 
 /// `getDirectiveSet`: a stored revision, or (no `revisionId`) the current

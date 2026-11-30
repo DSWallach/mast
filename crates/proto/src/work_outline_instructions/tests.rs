@@ -59,6 +59,7 @@ fn item(id: &str, parent: Option<&str>, title: &str, inherit: bool) -> WorkItemV
         template_revision: None,
         container_template: None,
         template_node_id: None,
+        directive_auto_accept: false,
     }
 }
 

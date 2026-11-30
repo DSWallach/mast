@@ -1001,6 +1001,8 @@ impl EngineCore {
                 data_dir.to_path_buf(),
                 work_queue_cancel.clone(),
             );
+            // Raises and closes each project's directive review card and notices.
+            directives::card::spawn(workspace.clone(), work_queue_cancel.clone());
         }
         if !soak {
             scheduled_tasks.start();

@@ -229,7 +229,12 @@ once with an id (`D-n`), a source and a status (the model is in
 tools; Workers get `directive_propose` only (their catalog has a token budget),
 and the Verifier catalog gets none. `sourceExcerpt`, `expiresWhen` and
 `rationale` are accepted but left out of the listed schema to keep it small. Only the user approves, edits,
-rejects or retires a directive, so there is no review tool.
+rejects or retires a directive, so there is no review tool. For the same
+reason `mast_manage` and the `admin` tool refuse `proposeDirective`,
+`reviewDirectives`, `recordDirectiveCopy`, `recordDirectiveSetRevision`,
+`expireDirective` and `setDirectiveAutoAccept` (the per-project rule that
+stops a review card being raised for changes citing the user): an agent
+cannot silence the card for its own proposals.
 
 - `directive_propose {text, idempotencyKey, kind?, topic?, scope?,
   sourceMessageId?, sourceExcerpt?, supersedes?, coexists?, expiresWhen?,

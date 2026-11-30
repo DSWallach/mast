@@ -47,7 +47,7 @@ pub fn operations() -> Value {
         "Mutate": mutations,
         "ScheduledTasks": scheduled_tasks,
         "WatchWorkOutline": {"section":"work outline", "params":{"spaceId":"SPACE"}},
-        "WorkOutlineMutate": {"section":"work outline", "notes":"Uses desktop WorkOutlineMutation operations, across all Spaces. Every mutation needs operationId. Supports items, movement, descriptions, instructions, execution settings, templates, references and requests. setManagerReadOnly with readOnly:false is refused for the project this chat is the Manager of; any other project can be changed. Directive operations (proposeDirective, reviewDirectives, recordDirectiveCopy, recordDirectiveSetRevision, expireDirective) are refused here; propose with directive_propose and the user reviews.", "examples":[
+        "WorkOutlineMutate": {"section":"work outline", "notes":"Uses desktop WorkOutlineMutation operations, across all Spaces. Every mutation needs operationId. Supports items, movement, descriptions, instructions, execution settings, templates, references and requests. setManagerReadOnly with readOnly:false is refused for the project this chat is the Manager of; any other project can be changed. Directive operations (proposeDirective, reviewDirectives, recordDirectiveCopy, recordDirectiveSetRevision, expireDirective, setDirectiveAutoAccept) are refused here; propose with directive_propose and the user reviews.", "examples":[
             {"op":"createWorkItem", "spaceId":"SPACE", "title":"Title", "operationId":"UNIQUE"},
             {"op":"updateWorkItem", "workItemId":"ITEM", "changes":{"title":"New title", "description":"Details"}, "operationId":"UNIQUE"},
             {"op":"moveWorkItem", "workItemId":"ITEM", "destinationParentWorkItemId":null, "placement":{"type":"last"}, "operationId":"UNIQUE"},
@@ -114,6 +114,21 @@ mod tests {
         ] {
             assert!(!guide.contains(name), "{name} is listed as an assistant operation");
         }
+    }
+
+    /// IS-T3: the per-project review rule is the user's own setting. The
+    /// sentence on `WorkOutlineMutate` names it only as refused; it has no
+    /// example and no operation entry of its own.
+    #[test]
+    fn operations_list_none_of_the_new_ops() {
+        let guide = operations();
+        let catalog = guide.as_object().unwrap();
+        assert!(!catalog.keys().any(|key| key.eq_ignore_ascii_case("SetDirectiveAutoAccept")));
+        for example in guide["WorkOutlineMutate"]["examples"].as_array().unwrap() {
+            assert_ne!(example["op"], "setDirectiveAutoAccept");
+        }
+        let notes = guide["WorkOutlineMutate"]["notes"].as_str().unwrap();
+        assert!(notes.contains("setDirectiveAutoAccept) are refused here"));
     }
 
     #[test]

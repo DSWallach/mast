@@ -6,7 +6,8 @@ The ledger stores each directive once, with an identity, a source and a status,
 so a later directive can retire an earlier one everywhere instead of a model
 re-copying both into every hand-off. This page covers the model and the
 protocol (IS-T1) and, from "Enforcement" below, what successors and live chats
-get (IS-T2). The Needs You card and copy retirement come in later tasks.
+get (IS-T2), then copy retirement (IS-T4) and the Needs You card and
+notices ("The review card" below, IS-T3).
 
 Code: `crates/proto/src/directives.rs` (wire types and the shared resolver),
 `crates/doc/src/registry/work_outline/directives.rs` (rows and write rules),
@@ -76,9 +77,10 @@ The view's `text` is the approved edit when there is one, else the proposal
 | `recordDirectiveCopy` | yes | its own Space's directives | yes |
 | `recordDirectiveSetRevision` | yes, and only the user may mark a set approved | never | yes |
 | `expireDirective` | yes | never | yes |
+| `setDirectiveAutoAccept` (a project's skip-review rule) | yes | **never**, admin grant or not | never |
 
-The dispatcher refuses a non-user `reviewDirectives` before the agent or admin
-policy runs. This is stricter than instruction proposals, which an
+The dispatcher refuses a non-user `reviewDirectives` (and a non-user
+`setDirectiveAutoAccept`) before the agent or admin policy runs. This is stricter than instruction proposals, which an
 admin-granted agent may approve.
 
 On the same device, rejecting an approved directive is refused ("retire it
@@ -471,3 +473,102 @@ note. A repeat with other counts is ignored, not an error.
 `LeadContextPacket.directiveRevisionId` is on the wire and rendered as one line.
 The pin waiter (`wait_for_set_revision`) exists and is tested, but no
 production code builds the packet yet, so nothing calls it.
+
+## The review card (IS-T3)
+
+Status is derived at read time, so nothing writes when a change needs review,
+when a row confirms itself or when a proposal lapses. `directives/card.rs` is
+the level-triggered writer that turns the ledger into Needs You requests, per
+project, as the system actor of each device. The ledger stays the truth: the
+card is a pointer plus counts, and the UI draws every row from
+`ListDirectives`.
+
+### The card
+
+One `directives:<projectItemId>` request per project: kind `review`, origin
+`system`, priority `fyi` in every case (so it never banners and never lands in
+"Ready"). Text is `Hand-off contents: <project>`, or `Import N directives:
+<project>` when every pending row has an `import` source. Facts (at most 8,
+omitted when zero): `New` (pending rows that replace nothing), `Changed`
+(pending rows that replace an earlier directive), `Dropped` (the directives
+those rows replace), `Agent proposals` (proposed rows that are not imports) and
+`Auto-confirms at`, the earliest `createdAt + 24 hours` of a pending
+provisional row as a UTC epoch in milliseconds (a decimal string). The text,
+facts and priority hold no local clock string and nothing that depends on the
+device that wrote them, so two devices write the same content; the card
+renderer formats the epoch on the viewing device.
+
+A row is pending when it is provisional or proposed. The project's set is the
+Space-root directives plus its own (`in_project_set`), so one Space-root row
+raises a card in every project and one review clears them all.
+
+| Pending rows | Card | The reconciler |
+|---|---|---|
+| none | open | resolves it (`done`, note "No pending directive changes", no `via`) |
+| some | open | updates it only when the hash of its text, facts and priority differs |
+| some | none | creates one, unless the latest card for the key was resolved by a **person** and every pending row was created at or before that resolution |
+
+The engine is the only closer. A resolution written by the reconciler never
+suppresses a re-raise, so a row that synced late, a row from a device whose
+clock is behind, and rows that were pending when the skip-review rule was
+turned off all raise a card. Archived or removed projects get no card, and an
+open card and its notices resolve.
+
+Ids and replay: the create operation id hashes `("directive-card", space,
+project, previous card id or "none")`, so a retry, a restart or a second device
+converges on one row. A create replayed with other inputs answers
+`OperationConflict`, which the reconciler reads as "already created": it reads
+the requests again and updates the card by its key. An update carries only a
+derived id (updates have no operation ledger); correctness comes from reading
+first and writing only when the hash differs, and a resolve is monotone. The
+Space's request list holds the open requests and the 50 most recently
+resolved, so a person's resolution that has aged out of it no longer
+suppresses.
+
+### Notices
+
+`directive-autoconfirm:<projectItemId>` ("D-21, D-22 confirmed themselves
+after 24 hours") and `directive-lapsed:<projectItemId>` ("2 proposed
+directives lapsed unreviewed: D-12, D-13"): kind `notice`, priority `fyi`, at
+most five labels then "and N more", updated in place while open. An event
+counts when it happened after the last resolution of the key (by anyone) and
+not after now, so a notice a person closed returns only for a newer event. The
+auto-confirm instant is `autoConfirmedAt`; the lapse instant is `createdAt + 7
+days` of a row that reads `rejected` with reason `unreviewed` and no rejection
+record. A row a person approved or rejected never produces one, and neither
+does a row citing the user while the project's rule is on.
+
+### Skip review for changes citing the user
+
+`setDirectiveAutoAccept { workItemId, enabled, operationId }` (user only,
+refused through `mast_manage` and for agent, system and admin actors) sets
+`workItems.directiveAutoAccept` on a project's row, surfaced as
+`directiveAutoAccept` on `WorkItemView`. It works with or without a Manager. A
+short ring of the last 16 applied operation ids (`directiveAutoAcceptOps`, the
+pattern of `modelDefaultOps`) makes a retried toggle apply once, so a delayed
+retry of an earlier click cannot override a later one; each click carries its
+own operation id. The rule never writes an approval: user-cited rows stay
+provisional and in force and confirm by the clock, and while it is on they are
+not pending for the card or the notices. Agent and import rows are unaffected.
+
+### The loop and its timers
+
+`card::spawn` is its own task, started beside `retire::spawn` in `lib.rs`
+(not when the engine runs for a soak). It runs at startup, on a registry change
+after the same two second debounce, and on a timer that sleeps until the next
+auto-confirm or lapse instant, at most five minutes. A pass is single-flight.
+The card's own writes are registry changes and trigger one more pass, which
+writes nothing. A pass skips a Space whose resolved directive rows and outline
+inputs are unchanged since its last clean pass, so a heartbeat costs no read of
+the outline. Between devices whose clocks differ, a row can read provisional on
+one and confirmed on the other for as long as the skew lasts (a few seconds in
+practice); each device converges as soon as its own clock passes the instant.
+
+### `approvedBase`
+
+`ListDirectivesReply.approvedBase` is `{ revisionId, generation, approvedAt }`
+of the latest revision (by generation) of the requested project (the request's
+`workItemId`; the Space-level set when there is none) whose `approvedAt` is
+set. Hand-offs record revisions with `approved: false`, and only the user
+records an approved one, so this is the base the diff view and the hand-off
+dialog compare against. It is absent on an older host or before any approval.

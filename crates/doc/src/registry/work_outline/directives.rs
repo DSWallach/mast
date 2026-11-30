@@ -33,7 +33,7 @@ use mast_proto::directives::{
     limits as dlimits, resolve_directives, retire_target, roles as droles, set_hash,
     supersedes_cycle,
 };
-use mast_proto::work_outline::{WorkItemStatus, WorkOutlineActorKind};
+use mast_proto::work_outline::{SetDirectiveAutoAcceptParams, WorkItemStatus, WorkOutlineActorKind};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
@@ -43,6 +43,10 @@ use super::*;
 pub const KIND_DIRECTIVES: &str = "directives";
 pub const KIND_DIRECTIVE_COPIES: &str = "directiveCopies";
 pub const KIND_DIRECTIVE_SET_REVISIONS: &str = "directiveSetRevisions";
+
+/// Work-items row field holding the recent `setDirectiveAutoAccept` operation ids.
+const AUTO_ACCEPT_OPS_FIELD: &str = "directiveAutoAcceptOps";
+const KEEP_AUTO_ACCEPT_OPS: usize = 16;
 
 fn unauthorized(message: impl Into<String>) -> WorkOutlineError {
     WorkOutlineError::unauthorized(message)
@@ -941,6 +945,44 @@ impl RegistryDoc {
         Ok(copy.id)
     }
 
+    /// `setDirectiveAutoAccept`: the project's rule for directives that cite
+    /// the user. One boolean on the work-items row plus a short ring of applied
+    /// operation ids, so a delayed retry of an earlier toggle changes nothing
+    /// and cannot override a later one. User action only (checked by the
+    /// dispatcher). It never approves anything.
+    pub fn set_directive_auto_accept(
+        &mut self,
+        p: &SetDirectiveAutoAcceptParams,
+        now_ms: i64,
+    ) -> Outcome<()> {
+        check_id("work item", &p.work_item_id)?;
+        let item = self.live_item(&p.work_item_id)?;
+        self.require_space(&item.space_id)?;
+        if !item.is_project {
+            return Err(invalid("Only a project has this setting"));
+        }
+        let row = self.overlay_row(KIND_WORK_ITEMS, &p.work_item_id);
+        let mut ops: Vec<String> = row
+            .as_ref()
+            .and_then(|row| row.fields.get(AUTO_ACCEPT_OPS_FIELD))
+            .and_then(Value::as_array)
+            .map(|ops| ops.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+            .unwrap_or_default();
+        if ops.contains(&p.operation_id) {
+            return Ok(());
+        }
+        ops.push(p.operation_id.clone());
+        if ops.len() > KEEP_AUTO_ACCEPT_OPS {
+            ops.drain(..ops.len() - KEEP_AUTO_ACCEPT_OPS);
+        }
+        let set = BTreeMap::from([
+            ("directiveAutoAccept".to_owned(), json!(p.enabled)),
+            (AUTO_ACCEPT_OPS_FIELD.to_owned(), json!(ops)),
+            ("updatedAt".to_owned(), json!(now_ms)),
+        ]);
+        self.commit(vec![Planned::update(KIND_WORK_ITEMS, &p.work_item_id, set)], &[])
+    }
+
     /// Agent policy for the directive ops (called from
     /// `authorize_agent_mutation`): propose for the agent's Space root, its
     /// item or an ancestor of it; record copies of its Space's directives.
@@ -1006,12 +1048,13 @@ pub fn is_directive_op(op: &str) -> bool {
             | "expireDirective"
             | "retireDirectiveCopy"
             | "dismissDirectiveCopy"
+            | "setDirectiveAutoAccept"
     )
 }
 
 /// Whether a mutation is a directive op. Nothing in production calls this:
 /// the dispatcher's actor checks are explicit `matches!` blocks (user-only
-/// `ReviewDirectives` and `DismissDirectiveCopy`, system-only
+/// `ReviewDirectives`, `DismissDirectiveCopy` and `SetDirectiveAutoAccept`, system-only
 /// `RetireDirectiveCopy`), and a test covers each.
 pub fn is_directive_mutation(mutation: &WorkOutlineMutation) -> bool {
     matches!(
@@ -1023,6 +1066,7 @@ pub fn is_directive_mutation(mutation: &WorkOutlineMutation) -> bool {
             | WorkOutlineMutation::ExpireDirective(_)
             | WorkOutlineMutation::RetireDirectiveCopy(_)
             | WorkOutlineMutation::DismissDirectiveCopy(_)
+            | WorkOutlineMutation::SetDirectiveAutoAccept(_)
     )
 }
 

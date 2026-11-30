@@ -875,6 +875,13 @@ impl RegistryDoc {
                 "Only the user can dismiss a directive copy",
             ));
         }
+        if matches!(mutation, WorkOutlineMutation::SetDirectiveAutoAccept(_))
+            && actor.kind != WorkOutlineActorKind::User
+        {
+            return Err(WorkOutlineError::unauthorized(
+                "Only the user can change a project's directive review rule",
+            ));
+        }
         if matches!(mutation, WorkOutlineMutation::RetireDirectiveCopy(_))
             && actor.kind != WorkOutlineActorKind::System
         {
@@ -1163,6 +1170,9 @@ impl RegistryDoc {
                     directive_copy_id: Some(id),
                     ..Default::default()
                 })
+            }
+            WorkOutlineMutation::SetDirectiveAutoAccept(p) => {
+                self.set_directive_auto_accept(p, now_ms).map(|_| empty)
             }
         }
     }

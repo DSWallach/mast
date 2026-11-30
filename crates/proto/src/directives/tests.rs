@@ -501,3 +501,31 @@ fn unknown_retirement_values_read_leniently() {
     let state: CopyState = serde_json::from_value(serde_json::json!({"kind": "later"})).unwrap();
     assert_eq!(state.kind, CopyStateKind::Unknown);
 }
+
+#[test]
+fn an_old_list_reply_decodes_without_an_approved_base() {
+    let old: ListDirectivesReply = serde_json::from_value(serde_json::json!({"directives": []})).unwrap();
+    assert_eq!(old.approved_base, None);
+    assert!(serde_json::to_value(&old).unwrap().get("approvedBase").is_none());
+    let reply: ListDirectivesReply = serde_json::from_value(serde_json::json!({
+        "directives": [],
+        "approvedBase": {"revisionId": "r-7", "generation": 7, "approvedAt": 1_700_000_000_000_i64}
+    }))
+    .unwrap();
+    assert_eq!(
+        reply.approved_base,
+        Some(ApprovedBase { revision_id: "r-7".into(), generation: 7, approved_at: 1_700_000_000_000 })
+    );
+    assert_eq!(serde_json::to_value(&reply).unwrap()["approvedBase"]["generation"], 7);
+}
+
+#[test]
+fn the_card_keys_and_fact_labels_are_pinned() {
+    assert_eq!(DIRECTIVE_CARD_KEY_PREFIX, "directives:");
+    assert_eq!(DIRECTIVE_AUTOCONFIRM_NOTICE_PREFIX, "directive-autoconfirm:");
+    assert_eq!(DIRECTIVE_LAPSED_NOTICE_PREFIX, "directive-lapsed:");
+    assert_eq!(
+        [CARD_FACT_NEW, CARD_FACT_DROPPED, CARD_FACT_CHANGED, CARD_FACT_AGENT_PROPOSALS, CARD_FACT_AUTO_CONFIRMS_AT],
+        ["New", "Dropped", "Changed", "Agent proposals", "Auto-confirms at"]
+    );
+}
