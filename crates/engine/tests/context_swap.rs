@@ -330,3 +330,56 @@ async fn a_standing_role_chat_is_never_swapped() {
     assert_eq!(wip_refs(&rig), 0);
     assert!(successor_prompts(&rig).is_empty());
 }
+
+// ---- directive enforcement (IS-T2, case C2/C8) ---------------------------------------
+
+const PM_007_RULE: &str = "One job per slot a/b/c, cap 3 total.";
+const SLOT_RULE: &str = "Desktop slots a\u{2013}f; heavy cap 2 in a\u{2013}d, 1 in e/f.";
+
+/// PM-007's wording was a rule David approved; the slot rule then replaces it.
+/// Returns the labels the ledger allocated, `(old, new)`.
+async fn seed_slot_supersession(core: &EngineCore, client: &RpcClient) -> (String, String) {
+    let mut ids = Vec::new();
+    for (text, op) in [(PM_007_RULE, "pm-007"), (SLOT_RULE, "slot-rule")] {
+        let supersedes: Vec<String> = ids.clone();
+        let reply = client
+            .call(
+                methods::PROPOSE_DIRECTIVE,
+                json!({ "spaceId": SPACE, "scope": { "scope": "spaceRoot" }, "kind": "rule",
+                        "topic": "cargo.slots", "text": text, "supersedes": supersedes, "operationId": op }),
+            )
+            .await
+            .unwrap();
+        ids.push(reply["directiveId"].as_str().unwrap().to_owned());
+    }
+    let views = core.workspace.directive_views(SPACE, chrono::Utc::now().timestamp_millis());
+    let label = |id: &str| views.iter().find(|view| view.id == id).unwrap().label.clone();
+    (label(&ids[0]), label(&ids[1]))
+}
+
+/// The successor must read the slot rule under In force and the old wording
+/// only on its Retired line.
+fn assert_supersession(prompt: &str, old: &str, new: &str) {
+    let in_force = prompt.find("In force:").expect("an In force section");
+    let retired = prompt.find("Retired \u{2014} ignore this wording").expect("a Retired section");
+    assert!(in_force < retired, "{prompt}");
+    assert!(prompt[in_force..retired].contains(&format!("{new} [rule \u{b7} cargo.slots] {SLOT_RULE}")), "{prompt}");
+    assert!(prompt[retired..].contains(&format!("{old} \"{PM_007_RULE}\" \u{2192} {new}.")), "{prompt}");
+    assert_eq!(prompt.matches("cap 3").count(), 1, "\"cap 3\" only on the Retired line:\n{prompt}");
+}
+
+#[tokio::test]
+async fn a_swap_successor_gets_the_directive_list() {
+    let rig = rig(true).await;
+    let (old, new) = seed_slot_supersession(&rig.core, &rig.client).await;
+    let chat = worker(&rig, "launch-w", Some("manager")).await;
+    let successor = derive_id(&derive_id(&chat, "context-swap-successor"), roles::CHAT);
+    until("the successor to be created", || rig.core.workspace.chat(&successor).unwrap().is_some()).await;
+    settle().await;
+    let prompts = successor_prompts(&rig);
+    assert_eq!(prompts.len(), 1, "the successor ran once");
+    assert_supersession(&prompts[0], &old, &new);
+    assert_eq!(prompts[0].matches("<mast_directives").count(), 1, "added once:\n{}", prompts[0]);
+    // The hand-off recorded one generation for the successor.
+    assert_eq!(rig.core.workspace.directive_set_revisions(SPACE).len(), 1);
+}

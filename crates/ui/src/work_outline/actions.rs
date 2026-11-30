@@ -1043,6 +1043,7 @@ mod tests {
                 operation_id: "op-r".into(),
                 role: None,
                 base_revision_id: None,
+                directives: false,
             },
         ))
         .unwrap();
