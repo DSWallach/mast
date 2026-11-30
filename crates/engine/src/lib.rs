@@ -993,6 +993,15 @@ impl EngineCore {
             });
         }
         if !soak {
+            // Retires the copies of replaced directives this device owns.
+            directives::retire::spawn(
+                workspace.clone(),
+                sessions.agent_tokens().pending_handoffs.living_docs(),
+                data_dir.to_path_buf(),
+                work_queue_cancel.clone(),
+            );
+        }
+        if !soak {
             scheduled_tasks.start();
         }
         {

@@ -11,8 +11,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{
-    ARTIFACT_PREFIX, DocDriftStatus, DocStatusChange, DriftFinding, DriftKind, KnownSymbols,
-    LivingDocClass, LivingDocRow, RepoTree, check_markdown, repo_path, staleness::apply_land,
+    ARTIFACT_PREFIX, DocDeltaRef, DocDriftStatus, DocStatusChange, DriftFinding, DriftKind,
+    FILE_PREFIX, KnownSymbols, LivingDocClass, LivingDocRow, RepoTree, check_markdown, repo_path,
+    staleness::apply_land,
 };
 
 /// File name inside the directory given to [`LivingDocStore::open`].
@@ -218,6 +219,94 @@ impl LivingDocStore {
         })?
     }
 
+    /// Record that a retired directive leaves `doc_id` holding stale text:
+    /// one delta per `key`, so repeating the call (a retry, a distinct
+    /// operation id, another trigger) changes nothing. An untracked document
+    /// gets a row; a tracked one keeps its status and class. Returns whether
+    /// anything changed.
+    pub fn owe_update(
+        &self,
+        project: &str,
+        doc_id: &str,
+        owner_scope_item_id: &str,
+        key: &str,
+        summary: &str,
+    ) -> Result<bool, String> {
+        if doc_id.is_empty() || key.is_empty() {
+            return Err("an owed update needs a document and a key".to_owned());
+        }
+        self.update(project, |ledger| {
+            if !ledger.rows.iter().any(|row| row.doc_id == doc_id) {
+                ledger.rows.push(LivingDocRow {
+                    doc_id: doc_id.to_owned(),
+                    owner_scope_item_id: owner_scope_item_id.to_owned(),
+                    ..LivingDocRow::default()
+                });
+            }
+            let Some(row) = ledger.rows.iter_mut().find(|row| row.doc_id == doc_id) else {
+                return false;
+            };
+            match row.pending_deltas.iter_mut().find(|delta| delta.key == key) {
+                Some(existing) if existing.summary == summary => false,
+                Some(existing) => {
+                    existing.summary = summary.to_owned();
+                    true
+                }
+                None => {
+                    row.pending_deltas.push(DocDeltaRef {
+                        work_item_id: owner_scope_item_id.to_owned(),
+                        summary: summary.to_owned(),
+                        key: key.to_owned(),
+                    });
+                    true
+                }
+            }
+        })
+    }
+
+    /// Remove the delta `key` from `doc_id` (the document was updated, the
+    /// supersession was reversed, or the user dismissed it). A row that only
+    /// existed to carry deltas goes with its last one. Returns whether a delta
+    /// was removed.
+    pub fn clear_delta(&self, project: &str, doc_id: &str, key: &str) -> Result<bool, String> {
+        self.update(project, |ledger| {
+            let Some(index) = ledger.rows.iter().position(|row| row.doc_id == doc_id) else {
+                return false;
+            };
+            let row = &mut ledger.rows[index];
+            let before = row.pending_deltas.len();
+            row.pending_deltas.retain(|delta| delta.key != key);
+            let removed = row.pending_deltas.len() != before;
+            let bare = row.pending_deltas.is_empty()
+                && row.watch_globs.is_empty()
+                && row.linked_req_ids.is_empty()
+                && row.current_hash.is_empty()
+                && row.verified_at_commit.is_none()
+                && row.owed_since_commit.is_none()
+                && row.drift_status == DocDriftStatus::Fresh;
+            if removed && bare {
+                ledger.rows.remove(index);
+            }
+            removed
+        })
+    }
+
+    /// The keys of the deltas `doc_id` carries (empty when untracked).
+    pub fn delta_keys(&self, project: &str, doc_id: &str) -> Vec<String> {
+        self.ledger(project)
+            .rows
+            .iter()
+            .find(|row| row.doc_id == doc_id)
+            .map(|row| {
+                row.pending_deltas
+                    .iter()
+                    .filter(|delta| !delta.key.is_empty())
+                    .map(|delta| delta.key.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Run the structural check over every row `read_doc` can read as text
     /// (it gets the `doc_id`). Changelogs are history and are skipped. Rows
     /// with findings become `DriftDetected`; a drifted row that now checks
@@ -243,6 +332,10 @@ impl LivingDocStore {
                     continue;
                 }
                 if repo_path(row).is_some_and(|path| !path.ends_with(".md")) {
+                    continue;
+                }
+                // A `file:` row's id is never handed to `read_doc`.
+                if row.doc_id.starts_with(FILE_PREFIX) {
                     continue;
                 }
                 let Some(text) = read_doc(&row.doc_id) else {

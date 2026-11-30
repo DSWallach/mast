@@ -9,6 +9,9 @@ use super::{DocDriftStatus, DocLedgerSummary, LivingDocRow, needs_attention};
 /// Most bytes [`DocLedgerSummary::text`] takes.
 pub const MAX_SUMMARY_TEXT_BYTES: usize = 1536;
 
+/// Deltas a hand-off prompt lists per document before "N more".
+pub const MAX_DELTAS_PER_DOC: usize = 32;
+
 /// Bytes kept free for the "more rows" line.
 const TAIL_RESERVE: usize = 96;
 /// Bytes, so even four-byte characters cannot push the header past the cap.
@@ -72,13 +75,17 @@ pub fn build_doc_ledger_summary(
 pub fn render_handoff_section(summary: &DocLedgerSummary) -> String {
     let (mut text, _) = render(summary, usize::MAX);
     for row in &summary.pending_rows {
-        for delta in &row.pending_deltas {
+        for delta in row.pending_deltas.iter().take(MAX_DELTAS_PER_DOC) {
             text.push_str(&format!(
                 "  delta for {}: from {}: {}\n",
                 field(&row.doc_id),
                 field(&delta.work_item_id),
                 field(&delta.summary)
             ));
+        }
+        let more = row.pending_deltas.len().saturating_sub(MAX_DELTAS_PER_DOC);
+        if more > 0 {
+            text.push_str(&format!("  {more} more deltas for {}\n", field(&row.doc_id)));
         }
     }
     text

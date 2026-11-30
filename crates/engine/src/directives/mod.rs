@@ -7,3 +7,5 @@
 pub mod conflicts;
 pub mod diff;
 pub mod ledger;
+pub mod memory;
+pub mod retire;
