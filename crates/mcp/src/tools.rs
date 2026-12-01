@@ -642,10 +642,10 @@ impl Tools {
     /// how many, why, and how old, so an orchestrator can see reports that
     /// have not reached it yet. `None` when nothing is held or on a peer.
     async fn held_updates(&self, chat_id: &str) -> Option<Value> {
-        if self.zeron.is_peer() {
+        if self.mast.is_peer() {
             return None;
         }
-        let reply = self.zeron.call(methods::GET_WAKE_STATUS, json!({ "chatId": chat_id })).await.ok()?;
+        let reply = self.mast.call(methods::GET_WAKE_STATUS, json!({ "chatId": chat_id })).await.ok()?;
         let status: mast_proto::WakeStatus = serde_json::from_value(reply).ok()?;
         held_updates_summary(&status, chrono::Utc::now().timestamp_millis())
     }
