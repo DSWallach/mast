@@ -2044,7 +2044,7 @@ async fn retiring_a_held_queue_row_drops_its_hold() {
 }
 
 #[tokio::test]
-async fn emptying_a_held_queued_message_drops_its_hold_and_stops_polling() {
+async fn emptying_a_held_queued_message_drops_its_hold() {
     let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
     fixture.reading(Provider::ClaudeCode, 0.30);
     let prompt = "quota fixture empty base";
@@ -2098,4 +2098,75 @@ async fn emptying_a_held_queued_message_drops_its_hold_and_stops_polling() {
     );
     drop(_drain);
     fixture.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn finishing_a_queue_edit_with_blank_text_or_discard_drops_the_hold() {
+    use crate::doc_host::{BeginQueueEditOutcome, FinishQueueEditAction, queue_text_hash};
+    for discard in [false, true] {
+        let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+        fixture.reading(Provider::ClaudeCode, 0.30);
+        let prompt = "quota fixture finish base";
+        let chat = fixture
+            .create(&Fixture::args("finish-base", prompt))
+            .await
+            .unwrap()
+            .chat_id;
+        fixture.wait_for_start(prompt).await;
+        fixture.wait_for_first_completion(&chat).await;
+        fixture.reading(Provider::ClaudeCode, 0.96);
+        fixture.clock.advance(Duration::from_secs(90));
+        fixture.poll();
+
+        let row = fixture
+            .core
+            .doc_host
+            .queue_message(&chat, "quota fixture finished row", Vec::new())
+            .unwrap();
+        let held = fixture
+            .gate()
+            .claim(
+                SubmissionAttempt {
+                    attempt_id: &row,
+                    operation_id: &row,
+                    chat_id: &chat,
+                    command_id: None,
+                },
+                HarnessId::ClaudeCode,
+                None,
+                None,
+                None,
+            )
+            .await;
+        assert!(matches!(held, Err(EngineError::QuotaHeld(_))));
+        let store = fixture.core.doc_host.quota_store();
+        assert!(store.has_held_quota_attempts().unwrap());
+
+        let BeginQueueEditOutcome::Acquired { lease_id, .. } = fixture
+            .core
+            .doc_host
+            .begin_queued_message_edit(&chat, &row, "device", "view")
+            .await
+            .unwrap()
+        else {
+            panic!("edit must be acquired");
+        };
+        let hash = queue_text_hash("quota fixture finished row");
+        let (action, text) = if discard {
+            (FinishQueueEditAction::Discard, None)
+        } else {
+            (FinishQueueEditAction::Commit, Some("  "))
+        };
+        fixture
+            .core
+            .doc_host
+            .finish_queued_message_edit(&chat, &row, &lease_id, action, text, Some(&hash))
+            .await
+            .unwrap();
+        assert!(
+            !store.has_held_quota_attempts().unwrap(),
+            "finishing the edit (discard: {discard}) left the hold behind"
+        );
+        fixture.core.shutdown().await;
+    }
 }

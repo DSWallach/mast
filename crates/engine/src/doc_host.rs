@@ -4515,6 +4515,7 @@ impl DocHost {
                 handle.publish_queue();
                 if handle.doc.was_discarded_steer(id) {
                     self.forget_side_absorb_row(chat_id, id);
+                    self.discard_quota_hold(id);
                 }
                 drop(drain);
                 self.drain_queue(&handle).await;
@@ -4602,6 +4603,7 @@ impl DocHost {
             handle.publish_queue();
             if discarding {
                 self.forget_side_absorb_row(chat_id, id);
+                self.discard_quota_hold(id);
                 if handback {
                     self.inner.event_turns.finish_removed_handback(&handle, id);
                 }
