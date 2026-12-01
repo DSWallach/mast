@@ -291,6 +291,81 @@ async fn seed_model_defaults(client: &mast_rpc::RpcClient, world: &SmallWorld) -
     Ok(())
 }
 
+/// The `model-suggestions` preset: twelve landed Worker runs of Sonnet 5.5 on the project, each with a
+/// passing scored outcome, so the engine suggests it over the Space's Opus 5.5 default. The rows go
+/// through the ledger's own writer and the two tables the engine reads scored attempts from.
+fn seed_model_fit_ledger(store_root: &Path, world: &SmallWorld) -> Result<(), String> {
+    use mast_engine::model_fit::{AttemptEnd, ModelFitLedger, RunRecord, RunUsage};
+    let project = &world.items[SmallWorld::ITEM_MODEL_DEFAULTS_PROJECT];
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as i64);
+    std::fs::create_dir_all(store_root).map_err(|e| e.to_string())?;
+    let ledger = ModelFitLedger::open(store_root).map_err(|e| e.to_string())?;
+    let mut records = Vec::new();
+    for index in 0..12_i64 {
+        let record = RunRecord {
+            record_id: mast_proto::derive_id(&format!("suggestion-run-{index}"), "model-fit-attempt"),
+            work_item_id: project.id.clone(),
+            chat_id: format!("suggestion-chat-{index}"),
+            parent_chat_id: None,
+            at_start: now - 3_600_000 - index * 60_000,
+            at_end: now - 3_000_000 - index * 60_000,
+            task_class: mast_proto::TaskClass::default(),
+            harness: "claude-code".into(),
+            model: Some("claude-sonnet-5-5".into()),
+            version: None,
+            effort: None,
+            tier: None,
+            context_window_tokens: Some(200_000),
+            peak_context_tokens: Some(40_000),
+            usage: Some(RunUsage {
+                input: Some(1_000),
+                output: Some(500),
+                cache_read: None,
+                cache_write: None,
+                reasoning: None,
+                turns: 3,
+                tool_calls: 4,
+            }),
+            end: AttemptEnd::TerminalObserved,
+            canary: false,
+            experiment_pinned: false,
+            link: None,
+            launch_role: Some("worker".into()),
+        };
+        ledger.record_run(&record).map_err(|e| e.to_string())?;
+        records.push((record.record_id, record.work_item_id, record.at_end));
+    }
+    drop(ledger);
+    let db = rusqlite::Connection::open(store_root.join("model-fit.sqlite3")).map_err(|e| e.to_string())?;
+    for (index, (record_id, work_item_id, at)) in records.iter().enumerate() {
+        let outcome_id = format!("suggestion-outcome-{index}");
+        db.execute(
+            "INSERT INTO model_outcomes(outcome_id,at,task_id,task_class,harness,model,version,tier,result,attribution,canary)
+             VALUES(?1,?2,?3,'null','claude-code','claude-sonnet-5-5','',2,'clean_pass','success',0)",
+            rusqlite::params![outcome_id, at, work_item_id],
+        )
+        .map_err(|e| e.to_string())?;
+        db.execute(
+            "INSERT INTO run_terminal_attempts(attempt_id,record_id,work_item_id,chat_id,project_id,space_id,at,branch,tested_sha,
+                terminal_outcome,attribution,scored_outcome_id,harness,model,build,build_revision)
+             VALUES(?1,?2,?3,'chat',?4,?5,?6,'b','sha','landed','success',?7,'claude-code','claude-sonnet-5-5','build','rev')",
+            rusqlite::params![
+                format!("suggestion-attempt-{index}"),
+                record_id,
+                work_item_id,
+                project.id,
+                project.space_id,
+                at,
+                outcome_id
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 /// A directive [`seed_directives`] writes: `name` stems its operation id.
 struct Proposal<'a> {
     name: &'a str,
@@ -667,8 +742,11 @@ pub(crate) async fn materialize_engine(
         }
         outline(&client, params).await?;
     }
-    if world.preset == SmallWorld::ITEM_MODEL_DEFAULTS {
+    if world.preset == SmallWorld::ITEM_MODEL_DEFAULTS || world.preset == SmallWorld::MODEL_SUGGESTIONS {
         seed_model_defaults(&client, world).await?;
+    }
+    if world.preset == SmallWorld::MODEL_SUGGESTIONS {
+        seed_model_fit_ledger(&EngineProfile::local_store_root(scratch.data()), world)?;
     }
     if let Some(shape) = &world.shape {
         if shape.chat_pr_links > 0 && world.chats.is_empty() {
