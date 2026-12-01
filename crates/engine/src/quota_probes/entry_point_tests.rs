@@ -1132,7 +1132,7 @@ async fn direct_branch_review_uses_the_same_quota_hold_and_resumes_once() {
     let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
     let repo = fixture._dir.path().join("repo");
     let git = |args: &[&str]| {
-        let output = std::process::Command::new("git")
+        let output = mast_harness::git_command()
             .current_dir(&repo)
             .args(args)
             .output()

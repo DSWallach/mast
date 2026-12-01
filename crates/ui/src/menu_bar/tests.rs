@@ -970,7 +970,7 @@ fn stale_row(key: &str, session: f32, age_secs: i64) -> UsageAccount {
 fn an_expired_sample_draws_no_bar_no_warning_and_no_tooltip_percentage() {
     let expired = stale_row("a", 0.91, USAGE_LAST_GOOD_MAX_SECS + 1);
     assert!(expired.expired(now()));
-    assert_eq!(GlyphBars::from_usage(Some(&[expired.clone()]), now()).len, 0);
+    assert_eq!(GlyphBars::from_usage(Some(std::slice::from_ref(&expired)), now()).len, 0);
     let snap = snapshot(&[]);
     let view = build_menu(
         &MenuInput { snapshot: &snap, interrupted: None, usage: UsageView::Accounts(&[expired]), pending: None, light: AppLight::Idle, now: now() },
@@ -984,7 +984,7 @@ fn an_expired_sample_draws_no_bar_no_warning_and_no_tooltip_percentage() {
 fn a_stale_sample_is_marked_in_the_tooltip_and_the_near_limit_warning() {
     let stale = stale_row("a", 0.91, 20 * 60);
     assert!(!stale.expired(now()));
-    assert_eq!(GlyphBars::from_usage(Some(&[stale.clone()]), now()).len, 1);
+    assert_eq!(GlyphBars::from_usage(Some(std::slice::from_ref(&stale)), now()).len, 1);
     let snap = snapshot(&[]);
     let view = build_menu(
         &MenuInput { snapshot: &snap, interrupted: None, usage: UsageView::Accounts(&[stale]), pending: None, light: AppLight::Idle, now: now() },
