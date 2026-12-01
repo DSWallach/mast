@@ -6272,12 +6272,12 @@ async fn dispatched_reviewer_cannot_complete_or_reopen_the_reviewed_item() {
 
     set_status(worker_token.token(), json!({ "status": "active", "idempotencyKey": "activate" })).await.unwrap();
     let error = set_status(reviewer_token.token(), json!({ "status": "completed" })).await.unwrap_err();
-    assert!(error.to_string().contains("A dispatched reviewer cannot change the status"), "{error}");
+    assert!(error.to_string().contains("not available to this role"), "{error}");
     assert_eq!(outline(&rig).item(&item).unwrap().status, WorkItemStatus::Active);
 
     set_status(worker_token.token(), json!({ "status": "completed", "idempotencyKey": "complete" })).await.unwrap();
     let error = set_status(reviewer_token.token(), json!({ "workItemId": &item[..8], "status": "active" })).await.unwrap_err();
-    assert!(error.to_string().contains("A dispatched reviewer cannot change the status"), "{error}");
+    assert!(error.to_string().contains("not available to this role"), "{error}");
     assert_eq!(outline(&rig).item(&item).unwrap().status, WorkItemStatus::Completed);
     set_status(worker_token.token(), json!({ "status": "active", "idempotencyKey": "reopen" })).await.unwrap();
     assert_eq!(outline(&rig).item(&item).unwrap().status, WorkItemStatus::Active);
@@ -6352,11 +6352,11 @@ async fn a_review_launch_interrupted_after_the_stamp_still_holds_its_role_once_r
     let chat = derive_id(&p.operation_id, roles::CHAT);
     for step in [LaunchStep::ChatCreated, LaunchStep::Assigned] {
         launcher.inject_fault(Some(step));
-        assert!(launch(&rig, &p).await.is_err(), "{step:?}");
+        assert!(launcher.create_chat_for_work_item(&p).await.is_err(), "{step:?}");
         assert_eq!(rig.core.workspace.chat_launch_role(&chat).as_deref(), Some("verifier"), "{step:?}");
     }
     launcher.inject_fault(None);
-    let reply = launch(&rig, &p).await.unwrap();
+    let reply = launcher.create_chat_for_work_item(&p).await.unwrap();
     assert_eq!(reply.chat_id, chat);
     assert_eq!(rig.core.workspace.chat_launch_role(&chat).as_deref(), Some("verifier"));
     // The stamp is first-write-wins: a later, wider claim on the same chat changes nothing.
