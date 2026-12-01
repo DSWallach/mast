@@ -78,6 +78,9 @@ enum Command {
     Stats {
         #[arg(long, value_enum, default_value = "json")]
         format: stats_cli::StatsFormat,
+        /// Compare exported analytics bundles instead of reading this profile.
+        #[arg(long = "bundle", value_name = "DIR")]
+        bundles: Vec<std::path::PathBuf>,
     },
     /// Supervise one queued build job (started detached by the engine; not for manual use).
     #[command(name = "build-job-supervise", hide = true)]
@@ -301,9 +304,9 @@ fn main() -> anyhow::Result<()> {
     }
 
     match cli.command {
-        Some(Command::Stats { format }) => {
+        Some(Command::Stats { format, bundles }) => {
             let runtime = tokio::runtime::Runtime::new()?;
-            runtime.block_on(stats_cli::run(engine_config_from_env(), format))
+            runtime.block_on(stats_cli::run(engine_config_from_env(), format, bundles))
         }
         Some(Command::Headless) => {
             let runtime = tokio::runtime::Runtime::new()?;
