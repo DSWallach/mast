@@ -148,6 +148,21 @@ records), `terminal_attempts`, and `outcomes`. An absent ledger returns
 `ledger_available: false` with empty arrays. Reading a frozen ledger twice
 returns the same report, including usage totals and outcome IDs.
 
+Each run also reports `successor_chat_id`, `link_kind` and
+`handoff_operation_id`. The first two name the chat that took over and how
+(`credit_fallback`, `context_swap` or `handoff`), and are null for a run with no
+successor. `handoff_operation_id` is set only when `link_kind` is `handoff`. It
+is the operation ID the hand-off was recorded under, or `unknown` when the
+ledger has no evidence of one, for example a hand-off recorded before schema v5.
+Replaying or restarting a hand-off to the same successor adds no second
+observation, so a source run has one hand-off per successor.
+
+The stats view joins only the newest hand-off observation for each source run
+(`stats.rs:133-158`, `runs.rs:114`). If one source run handed off to more than
+one successor, only the latest successor appears on that run's row. The earlier
+observations stay in `run_observations` and still link their successors back to
+this run through `predecessor_record_id`.
+
 Runs expose the recorded task-class role, context window, elapsed milliseconds
 and observation time. The terminal marker saves the owning device and, when
 the completion created the attempt, its operation ID. An older terminal marker
