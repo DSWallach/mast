@@ -985,7 +985,7 @@ impl ToolCatalogProfile {
                 tool.description = "Start a child in a Space or on a device. With workItemId, supply prompt and omit cwd/branch; set newChat to skip reuse. In an injected chat, reuse idempotency_key on retries. A child defaults to Ask; autoApprove requires the caller to be on Auto. contextWindow accepts a supported token count or string.";
             }
             "send_message" => {
-                tool.description = "Message a reachable chat. Parent messages queue as worker reports; prefer report_to_parent. Use steer to redirect active work and wait to collect the reply.";
+                tool.description = "Message a chat. Parent messages queue as reports; prefer report_to_parent. steer redirects work; wait collects the reply.";
             }
             "report_to_parent" => {
                 tool.description = "Report to your parent in at most 5 lines using STATUS / RESULT / NEXT. Reports queue for the parent's next idle turn. completion carries testedSha and evidence and can start review. For finalHandback use assignmentGeneration from work_outline_read_current and reuse a stable idempotencyKey on retry.";
