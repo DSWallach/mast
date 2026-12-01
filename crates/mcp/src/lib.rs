@@ -83,11 +83,11 @@ impl McpConfig {
 
 /// Run the MCP server on this process's stdin/stdout until stdin closes.
 pub async fn run(config: McpConfig) -> anyhow::Result<()> {
-    let zeron = match config.peer {
+    let mast = match config.peer {
         Some((url, bearer)) => Mast::new_peer(url, bearer),
         None => Mast::new(format!("ws://127.0.0.1:{}", config.ipc_port), config.token),
     };
-    let tools = Tools::new(std::sync::Arc::new(zeron));
+    let tools = Tools::new(std::sync::Arc::new(mast));
     serve_stdio(std::sync::Arc::new(tools)).await
 }
 

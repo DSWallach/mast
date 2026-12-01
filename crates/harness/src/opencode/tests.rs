@@ -2040,3 +2040,17 @@ fn a_harness_attached_to_a_running_server_does_not_claim_agent_tools() {
     assert!(OpencodeHarness::new().supports_agent_tools());
     assert!(!OpencodeHarness::new().with_base_url("http://127.0.0.1:1").supports_agent_tools());
 }
+
+#[test]
+fn spawned_opencode_server_identifies_the_client_as_mast() {
+    let cmd = serve_command(std::path::Path::new("/opt/opencode"), 4242, "pw");
+    let envs: std::collections::BTreeMap<_, _> = cmd
+        .as_std()
+        .get_envs()
+        .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned())))
+        .collect();
+    assert_eq!(envs["OPENCODE_CLIENT"].as_deref(), Some("mast"));
+    assert_eq!(envs["OPENCODE_SERVER_PASSWORD"].as_deref(), Some("pw"));
+    let args: Vec<_> = cmd.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+    assert_eq!(args, ["serve", "--port", "4242", "--hostname", "127.0.0.1"]);
+}

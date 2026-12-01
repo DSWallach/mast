@@ -64,6 +64,19 @@ use catalog::{apply_ultrathink, to_effort};
 use normalize::Normalizer;
 use wire::{ControlRequestFrame, Frame, allow_response, control_response_line};
 
+/// The window a Claude session runs at when its chat chose none: the 200K
+/// native window, with the CLI's own 1M default switched off. The CLI gives
+/// Opus 5.5 and Sonnet 5.5 a 1M window unless told otherwise, and a 1M
+/// session re-sends up to five times the context on every tool call.
+pub const DEFAULT_CONTEXT_LIMIT_TOKENS: u64 = 200_000;
+
+/// The token limit a Claude run is held to: the chat's `contextWindow`
+/// choice, else [`DEFAULT_CONTEXT_LIMIT_TOKENS`]. "Default" and an absent
+/// option both mean the default limit, never "whatever the CLI picks".
+pub fn effective_context_limit(options: &serde_json::Map<String, serde_json::Value>) -> u64 {
+    mast_proto::context_limit_tokens(options).unwrap_or(DEFAULT_CONTEXT_LIMIT_TOKENS)
+}
+
 /// Locate the device's installed Claude Code CLI: our own PATH, then the
 /// login-shell PATH snapshot (the user's shell init shapes PATH in ways a
 /// GUI/service launch never sees — see [`crate::shell_env`]), then known
@@ -279,6 +292,9 @@ impl ClaudeHarness {
         crate::compose_child_path(&mut cmd, exe);
         self.apply_home(&mut cmd);
         crate::export_scheduled_task(&mut cmd, crate::ScheduledEnv::of(request));
+        for (name, value) in subagent_limit_env(|name| std::env::var_os(name)) {
+            cmd.env(name, value);
+        }
         cmd.args([
             "--print",
             "--input-format",
@@ -308,34 +324,34 @@ impl ClaudeHarness {
             );
         }
         if let Some(model) = &model {
-            let limit = mast_proto::context_limit_tokens(&request.model_options);
+            // Never leave the window to the CLI either: with nothing set it
+            // gives Opus 5.5 and Sonnet 5.5 a 1M window (live-verified against
+            // 2.1.329), and a session only compacts at about 87% of that. No
+            // choice, or "Default", is the 200K session; a larger window is
+            // paid for only when a chat chose it.
+            let limit = effective_context_limit(&request.model_options);
             // Haiku 5.5 has a native 1M window under its exact model ID.
             // Use the suffix for other models that request a long window.
-            let needs_suffix =
-                model.as_str() != catalog::HAIKU_5_5 && limit.is_some_and(|n| n > 200_000);
-            match limit {
+            // The config file's `contextWindowSuffix` flag overrides that rule.
+            let suffix_model = crate::model_config::capabilities(HarnessId::ClaudeCode, model)
+                .and_then(|caps| caps.context_window_suffix)
+                .unwrap_or(model.as_str() != catalog::HAIKU_5_5);
+            let needs_suffix = suffix_model && limit > DEFAULT_CONTEXT_LIMIT_TOKENS;
+            if limit <= DEFAULT_CONTEXT_LIMIT_TOKENS {
                 // Some models get 1M from the CLI on their own, so a limit of
                 // 200K or less has to switch it off rather than omit the suffix.
-                Some(n) if n <= 200_000 => {
-                    cmd.env("CLAUDE_CODE_DISABLE_1M_CONTEXT", "1");
-                }
+                cmd.env("CLAUDE_CODE_DISABLE_1M_CONTEXT", "1");
+            } else {
                 // An inherited value must not veto an explicit larger window.
-                Some(_) => {
-                    cmd.env_remove("CLAUDE_CODE_DISABLE_1M_CONTEXT");
-                }
-                None => {}
+                cmd.env_remove("CLAUDE_CODE_DISABLE_1M_CONTEXT");
             }
             // The CLI keeps a natively 1M model at 1M whatever else is set;
             // its auto-compact window is what makes it stop at the limit.
-            match limit {
-                Some(n) if n < 1_000_000 => {
-                    cmd.env("CLAUDE_CODE_AUTO_COMPACT_WINDOW", n.to_string());
-                }
+            if limit < 1_000_000 {
+                cmd.env("CLAUDE_CODE_AUTO_COMPACT_WINDOW", limit.to_string());
+            } else {
                 // An inherited value must not cut an explicit full window short.
-                Some(_) => {
-                    cmd.env_remove("CLAUDE_CODE_AUTO_COMPACT_WINDOW");
-                }
-                None => {}
+                cmd.env_remove("CLAUDE_CODE_AUTO_COMPACT_WINDOW");
             }
             cmd.arg("--model");
             cmd.arg(if needs_suffix {
@@ -504,7 +520,7 @@ impl ClaudeHarness {
             shutdown_child(&mut child, self.kill_grace).await;
             return Err(HarnessError::Protocol("claude child has no stdio".into()));
         };
-        const PROBE_ID: &str = "zeron-command-probe";
+        const PROBE_ID: &str = "mast-command-probe";
         let discovery = async {
             let request = serde_json::json!({
                 "type": "control_request",
@@ -857,6 +873,7 @@ impl ClaudeHarness {
             interrupt_grace: self.interrupt_grace,
             kill_grace: self.kill_grace,
             stderr_tail,
+            context_limit: effective_context_limit(&request.model_options),
         });
         tokio::spawn(async move {
             session.await;
@@ -995,6 +1012,8 @@ struct Session {
     kill_grace: Duration,
     /// Rolling stderr tail for the crash message on an unexpected exit.
     stderr_tail: crate::StderrTail,
+    /// The limit the run is held to, so the reported window never exceeds it.
+    context_limit: u64,
 }
 
 /// The per-run event loop: one task multiplexing stdout frames, the steering
@@ -1015,6 +1034,7 @@ async fn run_session(session: Session) {
         interrupt_grace,
         kill_grace,
         stderr_tail,
+        context_limit,
     } = session;
     let RunControls {
         request_input,
@@ -1027,6 +1047,7 @@ async fn run_session(session: Session) {
 
     let mut norm = Normalizer::new();
     norm.set_resumed(resumed);
+    norm.set_context_limit(context_limit);
     let mut steering_open = true;
     let mut interrupted = false;
     let mut interrupt_sent = false;
@@ -1387,9 +1408,60 @@ fn updated_input_with_answers(
     Value::Object(updated)
 }
 
+/// Subagents a Claude run may hold at once, unless the engine's own
+/// environment sets `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS`.
+pub(crate) const MAX_CONCURRENT_SUBAGENTS: u32 = 2;
+/// Subagents a Claude session may start in total, unless the engine's own
+/// environment sets `CLAUDE_CODE_MAX_SUBAGENTS_PER_SESSION`.
+pub(crate) const MAX_SUBAGENTS_PER_SESSION: u32 = 8;
+
+/// The subagent caps passed to every Claude run. Subagents run on the parent's
+/// model and window and re-read their own context on every call; on Nov 30 2026
+/// they spent 1.10B tokens, 19 times the Nov 25 level, one worker 373M over 15 of
+/// them (plan artifact f83291625e62efb0613c4ca8352ea0c9). A variable already set
+/// in the engine's environment wins, so `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS` /
+/// `CLAUDE_CODE_MAX_SUBAGENTS_PER_SESSION` there override these defaults.
+fn subagent_limit_env(
+    inherited: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Vec<(&'static str, String)> {
+    [
+        ("CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS", MAX_CONCURRENT_SUBAGENTS),
+        ("CLAUDE_CODE_MAX_SUBAGENTS_PER_SESSION", MAX_SUBAGENTS_PER_SESSION),
+    ]
+    .into_iter()
+    .filter(|(name, _)| inherited(name).is_none())
+    .map(|(name, limit)| (name, limit.to_string()))
+    .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_run_caps_subagents_unless_the_engine_environment_does() {
+        let none = |_: &str| None;
+        assert_eq!(
+            subagent_limit_env(none),
+            [
+                ("CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS", "2".to_owned()),
+                ("CLAUDE_CODE_MAX_SUBAGENTS_PER_SESSION", "8".to_owned()),
+            ]
+        );
+        let concurrent_set = |name: &str| {
+            (name == "CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS").then(|| std::ffi::OsString::from("4"))
+        };
+        assert_eq!(
+            subagent_limit_env(concurrent_set),
+            [("CLAUDE_CODE_MAX_SUBAGENTS_PER_SESSION", "8".to_owned())]
+        );
+        let harness = ClaudeHarness::default();
+        let cmd = harness.build_command(&PathBuf::from("/bin/claude"), &plain_request(), vec![]);
+        let names: Vec<_> = cmd.as_std().get_envs().map(|(k, _)| k.to_string_lossy().into_owned()).collect();
+        for (name, _) in subagent_limit_env(|name| std::env::var_os(name)) {
+            assert!(names.iter().any(|n| n == name), "{name} not passed");
+        }
+    }
     use serde_json::json;
 
     #[test]
@@ -1506,6 +1578,42 @@ mod tests {
     }
 
     #[test]
+    fn model_config_file_drives_launch_id_effort_and_suffix() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(crate::model_config::FILE_NAME);
+        std::fs::write(
+            &path,
+            r#"{"format":"mast.models/v1","harnesses":{"claude-code":{"models":[
+                {"id":"claude-file-model","label":"File",
+                 "capabilities":{"xhighNative":true,"contextWindowSuffix":true}}]}}}"#,
+        )
+        .unwrap();
+        crate::model_config::install(dir.path());
+        let harness = ClaudeHarness::default();
+        let args = |effort: ReasoningLevel, window: Option<&str>| {
+            let mut request = plain_request();
+            request.model = Some("claude-file-model".into());
+            request.reasoning = Some(effort);
+            if let Some(window) = window {
+                request.model_options.insert("contextWindow".into(), window.into());
+            }
+            let cmd = harness.build_command(&PathBuf::from("/bin/claude"), &request, vec![]);
+            cmd.as_std()
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect::<Vec<String>>()
+        };
+        let with_file = args(ReasoningLevel::XHigh, Some("1m"));
+        assert!(with_file.windows(2).any(|w| w == ["--model", "claude-file-model[1m]"]));
+        assert!(with_file.windows(2).any(|w| w == ["--effort", "xhigh"]));
+        // Without the file the id-based rules apply: no suffix flag, xhigh clamps.
+        std::fs::remove_file(&path).unwrap();
+        let without = args(ReasoningLevel::XHigh, None);
+        assert!(without.windows(2).any(|w| w == ["--model", "claude-file-model"]));
+        assert!(without.windows(2).any(|w| w == ["--effort", "max"]));
+    }
+
+    #[test]
     fn explicit_context_window_reaches_the_claude_command() {
         let harness = ClaudeHarness::default();
         let build = |choice: Option<&str>| {
@@ -1527,12 +1635,12 @@ mod tests {
             let model = args.iter().position(|a| a == "--model").map(|i| args[i + 1].clone());
             (disabled, model.is_some_and(|m| m.ends_with("[1m]")))
         };
-        assert_eq!(build(None), (false, false));
+        // No choice is the 200K session: the CLI's own 1M default is off.
+        assert_eq!(build(None), (true, false));
         assert_eq!(build(Some("200k")), (true, false));
         assert_eq!(build(Some("1m")), (false, true));
-        // "Default (set by Claude)" leaves the window to the CLI: no suffix,
-        // and no override of the environment either way.
-        assert_eq!(build(Some("default")), (false, false));
+        // "Default" is the same 200K session, never the CLI's pick.
+        assert_eq!(build(Some("default")), (true, false));
         let request = {
             let mut request = plain_request();
             request
@@ -1544,7 +1652,7 @@ mod tests {
         assert!(
             cmd.as_std()
                 .get_envs()
-                .all(|(k, _)| k != "CLAUDE_CODE_DISABLE_1M_CONTEXT")
+                .any(|(k, v)| k == "CLAUDE_CODE_DISABLE_1M_CONTEXT" && v.is_some_and(|v| v == "1"))
         );
     }
 
@@ -1575,9 +1683,12 @@ mod tests {
                 suffixed,
             )
         };
-        // No choice or "default": the CLI decides, nothing is set.
-        assert_eq!(build(None), (None, None, false));
-        assert_eq!(build(Some("default")), (None, None, false));
+        // No choice or "default": the 200K session, never the CLI's 1M default.
+        // Both are set because 1M off alone is not a cap on every model.
+        let default_window = (Some(Some("200000".into())), Some(Some("1".into())), false);
+        assert_eq!(build(None), default_window);
+        assert_eq!(build(Some("default")), default_window);
+        assert_eq!(build(Some("")), default_window);
         // 250K and 500K need the long window and compact at the limit.
         assert_eq!(build(Some("250k")), (Some(Some("250000".into())), Some(None), true));
         assert_eq!(build(Some("500k")), (Some(Some("500000".into())), Some(None), true));
@@ -1592,6 +1703,47 @@ mod tests {
             build(Some("200k")),
             (Some(Some("200000".into())), Some(Some("1".into())), false)
         );
+    }
+
+    #[test]
+    fn a_natively_1m_model_is_held_by_its_compact_window() {
+        let harness = ClaudeHarness::default();
+        let build = |choice: Option<&str>| {
+            let mut request = plain_request();
+            request.model = Some(catalog::HAIKU_5_5.into());
+            if let Some(choice) = choice {
+                request.model_options.insert("contextWindow".into(), choice.into());
+            }
+            let cmd = harness.build_command(&PathBuf::from("/bin/claude"), &request, vec![]);
+            let std = cmd.as_std();
+            let compact = std
+                .get_envs()
+                .find(|(k, _)| *k == "CLAUDE_CODE_AUTO_COMPACT_WINDOW")
+                .map(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()));
+            let args: Vec<String> = std.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+            let model = args.iter().position(|a| a == "--model").map(|i| args[i + 1].clone());
+            (compact, model)
+        };
+        // Haiku 5.5 is 1M under its exact id: no suffix ever, and the compact
+        // window is what holds it, at the default without a choice.
+        assert_eq!(build(None), (Some(Some("200000".into())), Some(catalog::HAIKU_5_5.into())));
+        assert_eq!(build(Some("250k")), (Some(Some("250000".into())), Some(catalog::HAIKU_5_5.into())));
+        assert_eq!(build(Some("1m")), (Some(None), Some(catalog::HAIKU_5_5.into())));
+    }
+
+    #[test]
+    fn the_run_limit_defaults_to_200k() {
+        let options = |value: Option<&str>| {
+            let mut options = serde_json::Map::new();
+            if let Some(value) = value {
+                options.insert("contextWindow".into(), value.into());
+            }
+            options
+        };
+        assert_eq!(effective_context_limit(&options(None)), DEFAULT_CONTEXT_LIMIT_TOKENS);
+        assert_eq!(effective_context_limit(&options(Some("default"))), DEFAULT_CONTEXT_LIMIT_TOKENS);
+        assert_eq!(effective_context_limit(&options(Some("250k"))), 250_000);
+        assert_eq!(effective_context_limit(&options(Some("1m"))), 1_000_000);
     }
 
     fn plain_request() -> RunRequest {
@@ -1757,7 +1909,7 @@ mod tests {
     fn tools_injection() -> crate::AgentToolsInjection {
         crate::AgentToolsInjection {
             server_name: "mast-agent".into(),
-            command: PathBuf::from("/opt/zeron/bin/zeron"),
+            command: PathBuf::from("/opt/mast/bin/mast"),
             args: vec!["mcp".into()],
             env: std::collections::BTreeMap::from([(
                 "MAST_AGENT_TOKEN".into(),

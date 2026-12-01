@@ -336,8 +336,11 @@ impl TitleGenerator {
         let model = match settings.model {
             Some(model) => Some(model),
             None => cheapest_model(
-                &tokio::time::timeout(std::time::Duration::from_secs(10), harness.models())
-                    .await
+                &tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    crate::model_catalogs::list(self.inner.repos.data_dir(), harness.clone(), false),
+                )
+                .await
                     .ok()?
                     .unwrap_or_default(),
             ),

@@ -1,0 +1,1 @@
+- Orchestrators: routine worker updates are now batched into at most one wake every 2 minutes instead of every 45 seconds, since each wake re-reads the orchestrator's whole context. Approvals from autonomous workers still arrive at once.

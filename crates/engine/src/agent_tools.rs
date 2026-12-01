@@ -3514,7 +3514,9 @@ impl AgentToolsService {
 
     fn propose_approval_rule(&self, context: &CallContext, arguments: &Value) -> Result<Value, AgentToolError> {
         let label = arguments.get("label").and_then(Value::as_str).unwrap_or("").trim();
-        if label.is_empty() || label.chars().count() > 100 || label.chars().any(char::is_control) { return Err(AgentToolError::invalid("label must contain 1 to 100 printable characters")); }
+        if label.is_empty() || label.chars().count() > 100 || label.chars().any(char::is_control) || label.chars().any(crate::approval_commands::is_hidden) {
+            return Err(AgentToolError::invalid("label must contain 1 to 100 printable characters, with no invisible or direction-changing ones"));
+        }
         let prefix = arguments.get("argvPrefix").cloned().unwrap_or_else(|| json!([]));
         let Some(words) = prefix.as_array() else { return Err(AgentToolError::invalid("argvPrefix must be an array of strings")); };
         if words.iter().any(|word| word.as_str().is_none_or(str::is_empty)) { return Err(AgentToolError::invalid("argvPrefix must contain nonempty strings")); }
@@ -3539,18 +3541,21 @@ impl AgentToolsService {
                 return Err(AgentToolError::invalid("A repository executable requires a relative path, checkout scope, and anchored command regex"));
             }
         }
+        // Before the card exists: a card whose proposal cannot be recorded could never be accepted.
+        self.workspace.approval_proposals().ready().map_err(AgentToolError::invalid)?;
         let mut rule = json!({"label": label, "harness": harness, "argvPrefix": prefix, "commandRegex": regex, "cwdScope": cwd});
-        let mut preview = String::new();
+        let mut description = None;
         if let Some(path) = script {
-            let Some(description) = crate::approval_commands::describe_repository_executable(cwd.unwrap_or_default(), path) else {
+            let Some(found) = crate::approval_commands::describe_repository_executable(cwd.unwrap_or_default(), path) else {
                 return Err(AgentToolError::invalid("repositoryExecutable must be an executable file inside cwdScope, at most 1 MiB"));
             };
             rule["repositoryExecutable"] = json!(path);
-            rule["sha256"] = json!(description.sha256);
-            preview = format!("Pinned contents: sha256 {}, {} bytes. Accepting fails if the file changes first. First lines:\n{}\n\n", description.sha256, description.size, description.head);
+            rule["sha256"] = json!(found.sha256);
+            description = Some(found);
         }
         let rationale = arguments.get("rationale").and_then(Value::as_str).unwrap_or("");
-        let detail = format!("Review this proposed rule. Accept rule enables it; agents cannot enable rules.\n\n{}\n\n{preview}{}", serde_json::to_string_pretty(&rule).unwrap_or_default(), rationale);
+        let detail = crate::approval_commands::proposal_detail(&rule, description.as_ref(), rationale, mast_proto::user_action_limits::MAX_REQUEST_INFO_CHARS)
+            .map_err(AgentToolError::invalid)?;
         // The marker is the request's `dedupeKey`, keyed by the proposing chat and the rule's
         // identity (not its digest): the same chat proposing the same rule again after the script
         // changed updates its one open card, and another chat's proposal is its own visible card.
@@ -3568,7 +3573,23 @@ impl AgentToolsService {
         if let Some(key) = arguments.get("idempotencyKey").filter(|key| key.as_str().is_some_and(|key| !key.trim().is_empty())) {
             request["idempotencyKey"] = key.clone();
         }
-        self.raise_user_action_request(context, &request, ReservedCard::RuleProposal)
+        // A call that replays an earlier idempotency key leaves the first card as it was, so it
+        // must not change the record of what that card proposes.
+        let replayed = request.get("idempotencyKey").is_some() && context.operation_id(&request).is_ok_and(|id| self.work_outline.operation_was_applied(&id));
+        let reply = self.raise_user_action_request(context, &request, ReservedCard::RuleProposal)?;
+        // The host's record of what this card proposes: Accept saves a rule only if it matches.
+        if let Some(request_id) = reply.get("userActionRequestId").and_then(Value::as_str).filter(|_| !replayed) {
+            let harness = serde_json::from_value::<mast_proto::work_outline::ApprovalRuleHarness>(json!(harness))
+                .map_err(|_| AgentToolError::invalid("invalid harness"))?;
+            let argv: Vec<String> = words.iter().filter_map(|word| word.as_str().map(str::to_owned)).collect();
+            let executable = script.map(|path| (path, description.as_ref().map(|found| found.sha256.as_str())));
+            let fingerprint = crate::approval_proposals::fingerprint(label, harness, &argv, regex, cwd, executable, &[], false);
+            let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_millis() as i64);
+            self.workspace.approval_proposals().record(
+                &mast_proto::work_outline::derive_id(request_id, "approval-rule"), &context.grant.space_id, &context.grant.chat_id, fingerprint, now_ms,
+            ).map_err(AgentToolError::invalid)?;
+        }
+        Ok(reply)
     }
 
     fn propose_instruction(

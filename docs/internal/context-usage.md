@@ -20,7 +20,7 @@ The host normalizes context occupancy separately from billing `Usage` events:
 
 Claude models with a Context Window choice, and Codex models (below their window,
 plus their own default and maximum), offer 250K, 500K, 750K and 1M, with Claude's
-"Default (set by Claude)" first. Other harnesses keep their own lists (Antigravity
+"Default (set by Claude)" and 200K first. Other harnesses keep their own lists (Antigravity
 128K to 1M; folded 1M rows 200K and 1M); the limit applies to all of them because
 their ids parse as token counts. The chosen limit is the
 one in effect: the meter and the automatic handoff measure tokens against
@@ -35,11 +35,25 @@ For Claude, an explicit pick is always stored. Any limit above 200K adds the
 `[1m]` model suffix; any limit below 1M sets `CLAUDE_CODE_AUTO_COMPACT_WINDOW`
 to the limit, because the CLI keeps natively 1M models (Opus 5.5) at 1M whatever
 `CLAUDE_CODE_DISABLE_1M_CONTEXT` says and only the auto-compact window makes the
-session stop at the limit. A stored `200k` from before 250K replaced it still
-means 200,000 (1M off, compact window 200K). The Claude catalog's default choice
-is "Default (set by Claude)": the harness passes neither the suffix nor any
-environment override for it, so the CLI decides, and the selector names the
-window the CLI reported when no choice is stored. Codex receives the limit as
+session stop at the limit. The Claude catalog's default choice
+is "Default (200K)": with it, or with no stored choice at all, the harness runs the
+same 200K session (`CLAUDE_CODE_DISABLE_1M_CONTEXT=1`, compact window 200K). The
+window is never left to the CLI, which on its own gives Opus 5.5 and Sonnet 5.5 a
+1M window and compacts only near 870K; composer chats, scheduled tasks and
+`create_chat` without a work item all ran at 1M that way until 0.3.0. The harness
+also holds the window it reports to the limit in force: the CLI reports the
+model's window (1M for a `[1m]` or natively 1M model) whatever its compact window
+is, so the recorded window is `min(reported, limit)` and the meter, the automatic
+hand-off and the context-swap governor measure against the real cap even when the
+chat stored no choice. `200k` means 200,000 (1M off, compact window 200K,
+no suffix). It is a listed choice again because it is the window a Claude
+work-item launch (worker, reviewer, role chat, hand-off successor) gets when it
+chooses none: 200K replaced the earlier 250K default after the Nov 29–30 2026
+token spike (plan artifact `f83291625e62efb0613c4ca8352ea0c9`), since 250K needs
+the `[1m]` suffix, bills every request above 200K at the long-context rate and
+lets the chat's subagents inherit the 1M model. Pass `contextWindow` (`250k`,
+`500k`, `750k`, `1m`) on `create_chat` or `hand_off_orchestrator`, or pick it in
+the composer, to run larger. Codex receives the limit as
 `model_context_window` on thread start and resume. An older host's catalog has no
 such choice and keeps the 200K default.
 

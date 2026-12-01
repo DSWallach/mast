@@ -27,6 +27,8 @@ pub(crate) fn require_process_per_test(test: &str) {
 
 #[path = "../acp_lifecycle.rs"]
 mod acp_lifecycle;
+#[path = "../archived_wake.rs"]
+mod archived_wake;
 #[path = "../actual_model.rs"]
 mod actual_model;
 #[path = "../agent_tools.rs"]

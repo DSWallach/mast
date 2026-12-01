@@ -272,10 +272,10 @@ async fn a_space_with_nothing_configured_launches_every_role_exactly_as_before()
         sandbox: SandboxLevel::WorkspaceWrite,
         auto_approve: false,
     };
-    // The one engine default: a Claude role launch starts at 250k, not the
+    // The one engine default: a Claude role launch starts at 200k, not the
     // 1M window it would otherwise inherit. A chat the user starts keeps it.
-    assert_eq!(start(&rig, &launch_params("w", "w", Some("manager"), None)).await, expected("claude-sonnet-5-5", Some("250k")));
-    assert_eq!(start(&rig, &reviewer("r", "r", None)).await, expected("claude-sonnet-5-5", Some("250k")));
+    assert_eq!(start(&rig, &launch_params("w", "w", Some("manager"), None)).await, expected("claude-sonnet-5-5", Some("200k")));
+    assert_eq!(start(&rig, &reviewer("r", "r", None)).await, expected("claude-sonnet-5-5", Some("200k")));
     assert_eq!(start(&rig, &launch_params("human", "human", None, None)).await, expected("claude-opus-5-5", None));
     rig.core.shutdown().await;
 }

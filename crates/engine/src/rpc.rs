@@ -2207,7 +2207,11 @@ impl EngineRpc {
                 .workspace
                 .set_chat_archived(&chat_id, archived)
                 .map_err(failed)
-                .map(drop),
+                .map(|_| {
+                    if archived {
+                        self.sessions.stop_archived_chat(&chat_id);
+                    }
+                }),
             MutateParams::ChangeSidebarPin { change } => {
                 self.workspace.change_sidebar_pin(&change).map_err(failed)
             }
@@ -4745,7 +4749,12 @@ impl RpcService for EngineRpc {
                 // rather than failing the close-out.
                 if let Some(chat_id) = p.chat_id.as_deref() {
                     match self.workspace.set_chat_archived(chat_id, true) {
-                        Ok(archived) => outcome.archived = archived,
+                        Ok(archived) => {
+                            outcome.archived = archived;
+                            if archived {
+                                self.sessions.stop_archived_chat(chat_id);
+                            }
+                        }
                         Err(err) => tracing::warn!(
                             chat = %chat_id,
                             error = %err,

@@ -84,10 +84,44 @@ impl HarnessId {
     /// `~/.claude/settings.json`). `None` for harnesses without a built-in
     /// default (their catalogs are discovered live).
     pub fn default_model(self) -> Option<&'static str> {
+        let configured = DEFAULT_MODEL_OVERRIDES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .find(|(harness, _)| *harness == self)
+            .map(|(_, model)| *model);
+        if configured.is_some() {
+            return configured;
+        }
         match self {
             HarnessId::ClaudeCode => Some(DEFAULT_CLAUDE_MODEL),
             _ => None,
         }
+    }
+}
+
+/// Per-harness defaults from the runtime model config file. Strings are
+/// leaked so `default_model` keeps its `'static` signature; a value is leaked
+/// only when it changes.
+static DEFAULT_MODEL_OVERRIDES: std::sync::Mutex<Vec<(HarnessId, &'static str)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Set, or clear with `None`, the default model the runtime config file names
+/// for `harness`.
+pub fn set_default_model_override(harness: HarnessId, model: Option<&str>) {
+    let mut overrides = DEFAULT_MODEL_OVERRIDES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let current = overrides
+        .iter()
+        .find(|(h, _)| *h == harness)
+        .map(|(_, m)| *m);
+    if current == model {
+        return;
+    }
+    overrides.retain(|(h, _)| *h != harness);
+    if let Some(model) = model {
+        overrides.push((harness, Box::leak(model.to_owned().into_boxed_str())));
     }
 }
 
@@ -910,6 +944,21 @@ mod tests {
     }
 
     #[test]
+    fn default_model_override_replaces_and_restores_the_default() {
+        // A harness no other test reads, since the override is process-wide.
+        let h = HarnessId::Pi;
+        assert_eq!(h.default_model(), None);
+        set_default_model_override(h, Some("pi-model"));
+        assert_eq!(h.default_model(), Some("pi-model"));
+        assert_eq!(resolve_model(h, None).as_deref(), Some("pi-model"));
+        assert_eq!(resolve_model(h, Some("pick")).as_deref(), Some("pick"));
+        set_default_model_override(h, Some("pi-model-2"));
+        assert_eq!(h.default_model(), Some("pi-model-2"));
+        set_default_model_override(h, None);
+        assert_eq!(h.default_model(), None);
+    }
+
+    #[test]
     fn resolve_model_keeps_a_pick_and_fills_empty() {
         let c = HarnessId::ClaudeCode;
         assert_eq!(
@@ -1220,8 +1269,8 @@ pub mod agent_tools {
     use serde_json::Value;
 
     /// Name of the injected MCP server (Claude tools surface as
-    /// `mcp__mast-agent__<tool>`). Distinct from a plain `mast`/`zeron`, so a
-    /// user-defined server (a terminal `zeron mcp`) never collides.
+    /// `mcp__mast-agent__<tool>`). Distinct from a plain `mast`/legacy `zeron`, so a
+    /// user-defined server (a terminal `mast mcp`) never collides.
     pub const SERVER_NAME: &str = "mast-agent";
     /// The server's name before the rename. Only a config key: the engine never
     /// matches on it, so chats whose history mentions `mcp__zeron-agent__<tool>`
