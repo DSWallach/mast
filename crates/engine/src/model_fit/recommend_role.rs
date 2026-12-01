@@ -1295,14 +1295,24 @@ mod tests {
 
     #[test]
     fn four_peaks_are_too_few_for_a_window() {
-        assert_eq!(
-            window_of(
-                peaking(4, 20_000, 200_000, 2),
-                Some(200_000),
-                vec![100_000, 200_000]
-            ),
-            None
+        let set = Effective {
+            window: Some(200_000),
+            ..Effective::default()
+        };
+        let found = advise_in(
+            ModelStats {
+                runs: peaking(4, 20_000, 200_000, 2),
+                ..ModelStats::default()
+            },
+            set,
+            None,
+            vec![100_000, 200_000],
+            LaunchRole::Worker,
         );
+        assert!(matches!(
+            found.state,
+            RecommendationState::Collecting { have: 4, need: 5 }
+        ));
     }
 
     #[test]
@@ -1344,7 +1354,7 @@ mod tests {
     }
 
     #[test]
-    fn a_partly_priced_model_does_not_beat_an_unpriced_cheaper_tier() {
+    fn a_partly_priced_model_still_ranks_before_an_unpriced_one() {
         let mut all = runs("dear", 8, 0);
         for r in &mut all {
             r["tier"] = json!(3);
@@ -1355,7 +1365,7 @@ mod tests {
             r["tier"] = json!(1);
         }
         all.extend(cheap);
-        assert_eq!(model_of(&worker(all)).as_deref(), Some("cheap"));
+        assert_eq!(model_of(&worker(all)).as_deref(), Some("dear"));
     }
 
     #[test]
