@@ -556,7 +556,11 @@ mode=-
 owner=macbook
 selected=-
 repo=- sha=- target=- incr=-
-while [ "$cmd" = start ]; do
+while [ "$cmd" = start ] || [ "$cmd" = select ]; do
+    case ${1-} in
+    --device-serial | --admit | --quiet-window | --owner | --selected)
+        [ "$cmd" = start ] || usage ;;
+    esac
     case ${1-} in
     --device-serial)
         [ "$#" -ge 2 ] && [ "$device" = - ] || usage
