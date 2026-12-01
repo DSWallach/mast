@@ -757,7 +757,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_catalog_that_lists_a_window_makes_an_unreadable_one_fatal() {
+    fn claude_codex_and_antigravity_always_take_a_window_and_an_empty_catalog_lists_none() {
         for harness in [HarnessId::ClaudeCode, HarnessId::Codex, HarnessId::Antigravity] {
             assert!(always_takes_a_window(harness), "{harness:?}");
         }
