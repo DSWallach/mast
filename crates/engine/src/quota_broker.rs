@@ -1768,6 +1768,7 @@ impl QuotaBroker {
         self.decide_exact_in_for_model(state, config, provider, &Source::Default, model, cost, now)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn decide_exact_in_for_model(
         &self,
         state: &State,
@@ -3573,11 +3574,13 @@ mod tests {
         );
     }
 
+    type SharedReading = Arc<Mutex<Result<ProbeReading, ProbeError>>>;
+
     fn bound_broker(
         config: BrokerConfig,
         reading: ProbeReading,
         account: ProbeAccount,
-    ) -> (QuotaBroker, Arc<MockClock>, Arc<Mutex<Result<ProbeReading, ProbeError>>>) {
+    ) -> (QuotaBroker, Arc<MockClock>, SharedReading) {
         struct SingleProbe {
             reading: Arc<Mutex<Result<ProbeReading, ProbeError>>>,
             account: ProbeAccount,
