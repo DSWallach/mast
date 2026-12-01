@@ -195,8 +195,9 @@ fn block_shown_only_when_diff_nonempty(cx: &mut gpui::TestAppContext) {
     assert!(!calls_of(&calls, methods::COMPARE_DIRECTIVE_SETS).is_empty());
 }
 
-#[gpui::test]
-fn long_directive_text_stays_bounded_in_a_small_window(cx: &mut gpui::TestAppContext) {
+/// The dialog over long directive text in a `height` high window, optionally crowded with workers and
+/// an error line. The buttons must be inside both the dialog and the window, and the body must scroll.
+fn assert_dialog_fits(cx: &mut gpui::TestAppContext, height: f32, crowded: bool) {
     let long = "never ship a change to the approved directive set without recording who asked for it and why ".repeat(6);
     let ids: Vec<String> = (0..8).map(|n| format!("r{n}")).collect();
     let ledger: Vec<Value> = ids
@@ -209,14 +210,27 @@ fn long_directive_text_stays_bounded_in_a_small_window(cx: &mut gpui::TestAppCon
         })
         .collect();
     let diff = json!({"baseRevisionId": "r7", "added": ids, "carried": ["k"]});
-    let (_shell, vcx, _calls) = open_dialog(cx, Setup::new(ledger, diff));
-    vcx.simulate_resize(gpui::size(gpui::px(800.0), gpui::px(520.0)));
+    let (shell, vcx, _calls) = open_dialog(cx, Setup::new(ledger, diff));
+    if crowded {
+        shell.update(vcx, |shell, cx| {
+            if let Some(WorkOutlineModal::HandOff(dialog)) = shell.work_outline_modal.as_mut() {
+                dialog.workers = (0..12).map(|n| format!("Worker {n}: finishing a long running task")).collect();
+                dialog.error = Some(long.clone());
+            }
+            cx.notify();
+        });
+    }
+    vcx.simulate_resize(gpui::size(gpui::px(800.0), gpui::px(height)));
     draw(vcx);
     let window = vcx.update(|window, _| window.viewport_size());
     let bounds = |vcx: &mut VisualTestContext, selector: &'static str| vcx.debug_bounds(selector).expect(selector);
     let rows = bounds(vcx, "hand-off-directive-rows");
-    let max = gpui::px(rows_max_height(f32::from(window.height)));
+    let max = gpui::px(ROWS_MAX_HEIGHT);
     assert!(rows.size.height <= max, "rows are {:?} high, over their {max:?} budget", rows.size.height);
+    let content = bounds(vcx, "hand-off-directive-rows-content");
+    assert!(content.size.height > rows.size.height, "the rows scroll: content {:?} in a {:?} list", content.size.height, rows.size.height);
+    let body = bounds(vcx, "hand-off-body");
+    assert!(body.size.height > gpui::px(0.0), "the body keeps some height in a {height}px window");
     let dialog = bounds(vcx, "hand-off-dialog");
     assert!(dialog.size.height <= window.height, "the dialog is {:?} high in a {:?} window", dialog.size.height, window.height);
     for selector in ["hand-off-cancel", "hand-off-submit"] {
@@ -228,6 +242,16 @@ fn long_directive_text_stays_bounded_in_a_small_window(cx: &mut gpui::TestAppCon
     let first = bounds(vcx, "hand-off-directive-row-D-30");
     assert!(first.right() <= rows.right(), "long lines wrap inside the list: row ends at {:?}, list at {:?}", first.right(), rows.right());
     assert!(first.size.height > gpui::px(40.0), "a long directive wraps onto several lines");
+}
+
+#[gpui::test]
+fn long_directive_text_stays_bounded_in_a_small_window(cx: &mut gpui::TestAppContext) {
+    assert_dialog_fits(cx, 520.0, false);
+}
+
+#[gpui::test]
+fn the_buttons_stay_visible_in_a_short_window_with_workers_and_an_error(cx: &mut gpui::TestAppContext) {
+    assert_dialog_fits(cx, 400.0, true);
 }
 
 #[gpui::test]

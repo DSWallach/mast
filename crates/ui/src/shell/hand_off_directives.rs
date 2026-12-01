@@ -124,18 +124,15 @@ pub(super) fn block_state(directives: &DialogDirectives, cx: &App) -> BlockState
     }
 }
 
-/// The height the change rows may take in a `viewport_height` window, leaving
-/// room for the rest of the dialog and its buttons.
-pub(super) fn rows_max_height(viewport_height: f32) -> f32 {
-    (viewport_height - 420.0).clamp(72.0, 240.0)
-}
+/// The most the change rows take before they scroll, so the summary field stays near the top of
+/// the dialog body however long the diff is.
+pub(super) const ROWS_MAX_HEIGHT: f32 = 200.0;
 
 /// The block inserted above the summary field, or `None` when the dialog has
 /// no directive state or nothing to show.
 pub(super) fn block(
     directives: Option<&DialogDirectives>,
     submitting: bool,
-    viewport_height: f32,
     theme: &Theme,
     cx: &mut Context<Shell>,
 ) -> Option<AnyElement> {
@@ -196,9 +193,9 @@ pub(super) fn block(
                             .id("hand-off-directive-rows")
                             .debug_selector(|| "hand-off-directive-rows".into())
                             .min_w_0()
-                            .max_h(px(rows_max_height(viewport_height)))
+                            .max_h(px(ROWS_MAX_HEIGHT))
                             .overflow_y_scroll()
-                            .child(listed),
+                            .child(listed.debug_selector(|| "hand-off-directive-rows-content".into())),
                     )
                     .when(block.more > 0, |el| {
                         el.child(rows::text(format!("and {} more", block.more), 10.5, theme.text_faint))

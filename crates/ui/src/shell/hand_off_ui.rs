@@ -10,12 +10,12 @@ pub(super) struct HandOffDialog {
     default_summary: String,
     pickers: Entity<Pickers>,
     _picker_observe: Subscription,
-    workers: Vec<String>,
+    pub(super) workers: Vec<String>,
     details_available: bool,
     archive: bool,
     archive_locked: bool,
     pub(super) submitting: bool,
-    error: Option<String>,
+    pub(super) error: Option<String>,
     operation: OperationSlot,
     /// The project's directive changes since its last approved hand-off.
     pub(super) directives: Option<super::hand_off_directives::DialogDirectives>,
@@ -401,15 +401,22 @@ fn hand_off_summary(title: Option<&str>) -> String {
 }
 
 pub(super) fn hand_off_card(dialog: &HandOffDialog, viewport_height: f32, theme: &Theme, cx: &mut Context<Shell>) -> AnyElement {
-    let directive_block =
-        super::hand_off_directives::block(dialog.directives.as_ref(), dialog.submitting, viewport_height, theme, cx);
+    let directive_block = super::hand_off_directives::block(dialog.directives.as_ref(), dialog.submitting, theme, cx);
     let mut workers = div().flex().flex_col().gap(px(4.0));
     for worker in &dialog.workers { workers = workers.child(div().child(SharedString::from(worker.clone()))); }
     popover::dialog_card(theme)
-        .max_h(px((viewport_height - 32.0).max(240.0)))
+        .max_h(px((viewport_height - 32.0).max(160.0)))
         .overflow_hidden()
         .debug_selector(|| "hand-off-dialog".into())
-        .child(popover::dialog_title(theme, "Hand off to new chat"))
+        .child(div().flex_none().child(popover::dialog_title(theme, "Hand off to new chat")))
+        .child(div()
+            .id("hand-off-body")
+            .debug_selector(|| "hand-off-body".into())
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
         .children(directive_block)
         .child(div().mt(px(12.0)).child(popover::dialog_field(theme, dialog.input.clone().into_any_element())))
         .child(div().mt(px(12.0)).child(dialog.pickers.clone()))
@@ -427,8 +434,8 @@ pub(super) fn hand_off_card(dialog: &HandOffDialog, viewport_height: f32, theme:
         .when(dialog.archive_locked && !dialog.submitting && dialog.error.is_some(), |card| {
             card.child(div().mt(px(4.0)).text_color(theme.text_muted).child("Retry uses the original archive choice."))
         })
-        .when_some(dialog.error.clone(), |card, error| card.child(div().mt(px(8.0)).text_color(theme.warning).child(SharedString::from(error))))
-        .child(div().mt(px(16.0)).flex().justify_end().gap(px(8.0))
+        .when_some(dialog.error.clone(), |card, error| card.child(div().mt(px(8.0)).text_color(theme.warning).child(SharedString::from(error)))))
+        .child(div().flex_none().mt(px(16.0)).flex().justify_end().gap(px(8.0))
             .child(popover::btn_ghost(theme, "Cancel", "hand-off-cancel").id("hand-off-cancel").debug_selector(|| "hand-off-cancel".into()).on_click(cx.listener(|this, _, window, cx| { this.cancel_work_outline_modal(window, cx); })))
             .child(popover::btn_primary(theme, if dialog.submitting { "Handing off…" } else { "Hand off" }).id("hand-off-submit").debug_selector(|| "hand-off-submit".into()).on_click(cx.listener(|this, _, _, cx| this.submit_hand_off(cx)))))
         .into_any_element()

@@ -1632,7 +1632,7 @@ fn seed_directives_store(state: &Entity<crate::state::AppState>, space: &str, pr
     seed_directives_store_with(state, space, project, false, cx);
 }
 
-/// [`seed_directives_store`], with `long_text` giving the two pending user rows paragraph-long text.
+/// [`seed_directives_store`], with `long_text` giving the active rows D-21 and D-5 paragraph-long text.
 fn seed_directives_store_with(state: &Entity<crate::state::AppState>, space: &str, project: &str, long_text: bool, cx: &mut App) {
     use mast_proto::directives::{ApprovedBase, ConflictPair, DirectiveDiff, DirectiveSetReply, DirectiveView};
     use serde_json::json;
@@ -1653,7 +1653,7 @@ fn seed_directives_store_with(state: &Entity<crate::state::AppState>, space: &st
     };
     let long = "Never ship a change to the approved directive set without recording who asked for it and why. ".repeat(4);
     let active = json!({"state": "active"});
-    let approved =json!({"review": {"at": 1}, "source": {"kind": "user"}});
+    let approved = json!({"review": {"at": 1}, "source": {"kind": "user"}});
     let message = |id: &str, excerpt: &str| json!({"source": {"kind": "userMessage", "chatId": "chat-1", "messageId": id, "excerpt": excerpt}});
     let copy = |id: &str, directive: &str, kind: &str, locator: &str, state: &str| json!({
         "id": id, "directiveId": directive, "kind": kind, "locator": locator, "deviceId": "local",
