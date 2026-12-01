@@ -9,6 +9,7 @@ import json
 from pathlib import Path
 import re
 import shlex
+import sqlite3
 
 
 RULES = ("R1", "R2", "R3", "R4", "R5")
@@ -18,7 +19,7 @@ MAST_WINDOW = re.compile(r"^mcp__mast(?:[-_][a-zA-Z0-9_-]+)?__(read_chat|wait_fo
 ANCHOR_PATTERNS = {
     "path": r"(?<![\w/])(?:[~.]?/)?(?:[\w.@+-]+/)+[\w.@+-]+|\b[\w-]+\.(?:rs|py|md|toml|jsonl?|ya?ml|sh|tsx?|jsx?|sql|lock)\b",
     "symbol": r"\b(?:[A-Za-z_]\w*(?:::\w+)+|[a-z]\w*_[a-zA-Z0-9_]\w*|[A-Z][a-z0-9]+(?:[A-Z][a-z0-9]+)+|[a-z]+(?:[A-Z][a-z0-9]+)+)\b",
-    "line_number": r"(?:\b(?:lines?|offset)\s+|(?<=\w):)(\d{1,7})\b",
+    "line_number": r"(?:\b(?:lines?|offset)\s+|\b[A-Za-z_./-]+\.[A-Za-z0-9]+:)(\d{1,7})\b",
     "error_code": r"\b(?:E\d{4}|[A-Z][A-Z_]{2,}_ERROR|HTTP\s+[45]\d\d|(?:exit(?:ed with)?(?: code)?|status)\s+[1-9]\d*)\b",
     "quoted_string": r"`([^`\n]{2,250})`|\"([^\"\n]{2,250})\"|'([^'\n]{2,250})'",
     "commit_id": r"\b(?=[0-9a-f]{7,40}\b)(?=[0-9a-f]*[0-9])[0-9a-f]*[a-f][0-9a-f]*\b",
@@ -60,12 +61,21 @@ def payload(content):
     return (compact_json(content), False) if content is not None else ("", False)
 
 
-def worker_sessions(bundle, journals):
+def worker_sessions(bundle, journals, usage_db):
     """Join M0 chat IDs to local native Claude sessions via journal events."""
     snapshot = json.loads((bundle / "snapshot.json").read_text())
-    workers = {row["id"] for row in snapshot["chats"]
-               if row.get("parent_id") and row.get("harness") == "ClaudeCode"
-               and (row.get("role") or "worker").lower() in {"worker", "agent:worker"}}
+    children = {row["id"]: row for row in snapshot["chats"]
+                if row.get("parent_id") and row.get("harness") == "ClaudeCode"}
+    workers, parent_matches = set(), set()
+    with sqlite3.connect(usage_db.resolve().as_uri() + "?mode=ro&immutable=1", uri=True) as db:
+        for chat, parent in db.execute("""
+            SELECT DISTINCT chat, json_extract(context, '$.parentChatId')
+            FROM turns WHERE json_extract(context, '$.agentType') = 'worker'
+        """):
+            if chat in children and isinstance(parent, str) and parent:
+                workers.add(chat)
+                if parent == children[chat]["parent_id"]:
+                    parent_matches.add(chat)
     native_ids = set()
     linked = set()
     for root in journals:
@@ -78,7 +88,9 @@ def worker_sessions(bundle, journals):
                 if event.get("type") == "sessionStarted" and event.get("sessionId"):
                     native_ids.add(event["sessionId"])
                     linked.add(chat)
-    return native_ids, {"bundle_child_chats": len(workers), "journal_linked_chats": len(linked),
+    return native_ids, {"bundle_child_chats": len(children), "role_confirmed_chats": len(workers),
+                        "matching_parent_ids": len(parent_matches),
+                        "journal_linked_chats": len(linked),
                         "linked_native_sessions": len(native_ids)}
 
 
@@ -182,8 +194,12 @@ def strings(value):
 
 def shell_rule(command):
     """Accept one literal command. Do not execute input or infer revision/path ambiguity."""
-    if re.search(r"[\n\r;&|<>$`]", command):
-        return None
+    # Screen operators in unquoted text while preserving literal quoted patterns.
+    shell_tokens = re.compile(r"""'[^']*'|"(?:\\.|[^"\\])*"|\\[^\n]|[\n\r;&|<>$`()]""")
+    for match in shell_tokens.finditer(command):
+        token = match[0]
+        if len(token) == 1 or (token.startswith('"') and re.search(r'(?<!\\)[$`]', token)):
+            return None
     try:
         argv = shlex.split(command)
     except ValueError:
@@ -207,7 +223,10 @@ def revision_only(args):
              "--patch", "-p", "--stat", "--no-renames", "--find-renames", "--oneline"}
     revision = r"(?:HEAD|[0-9a-f]{7,40}|refs/[^.\s]+)(?:[~^]\d*)*"
     revision_range = rf"{revision}(?:\.{{2,3}}{revision})?"
-    return all(arg in flags or re.fullmatch(revision_range, arg) for arg in args)
+    branch = r"[A-Za-z0-9_][A-Za-z0-9_./-]*(?:[~^]\d*)*"
+    branch_range = rf"{branch}\.{{2,3}}{branch}"
+    return all(arg in flags or re.fullmatch(revision_range, arg)
+               or re.fullmatch(branch_range, arg) for arg in args)
 
 
 def read_file(event):
@@ -217,10 +236,6 @@ def read_file(event):
         return None
     content, count = f.get("content"), f.get("numLines")
     if not isinstance(content, str) or type(count) is not int:
-        return None
-    if f.get("startLine") not in (0, 1) or count != f.get("totalLines"):
-        return None
-    if event.args.get("offset") not in (None, 0, 1) or meta.get("truncatedByTokenCap"):
         return None
     return f
 
@@ -312,30 +327,36 @@ def candidates(event, seen_reads, diagnostics, args):
     if event.name == "Read":
         f = read_file(event)
         if f is None:
-            diagnostics["read_without_complete_text_metadata"] += 1
+            diagnostics["read_without_text_metadata"] += 1
             return {}
         source_bytes = size(f["content"])
+        complete = (f.get("startLine") in (0, 1) and f["numLines"] == f.get("totalLines")
+                    and not event.metadata.get("truncatedByTokenCap"))
         path = event.args.get("file_path") or f.get("filePath")
+        # A partial slice over the threshold already proves the file is large enough.
         if event.args.get("limit") is None and source_bytes > 20000:
             lines = text.splitlines(keepends=True)
-            if len(lines) >= 200 and all(LINE_PREFIX.match(line) for line in lines[:200]):
+            if len(lines) > 200 and all(LINE_PREFIX.match(line) for line in lines[:200]):
+                qualifier = "" if complete else "at least "
                 replacements["R1"] = ("".join(lines[:200])
-                                      + f"\n[File {source_bytes} bytes. Use offset for later lines.]")
+                                      + f"\n[File {qualifier}{source_bytes} bytes. "
+                                      "Use offset for later lines.]")
             else:
                 diagnostics["r1_no_savings_or_unrecognized_rendering"] += 1
         if isinstance(path, str):
             digest = hashlib.sha256(f["content"].encode(errors="replace")).digest()
             observed = (f.get("mtimeNs", f.get("mtime")), f.get("size"))
             prior = seen_reads.get(path)
-            if prior and prior[0] == digest:
-                if None not in observed and prior[1] == observed:
+            same_slice = prior and prior[0] == (f.get("startLine"), digest)
+            if prior:
+                if None not in observed and prior[1] == observed and same_slice:
                     replacements["R4"] = (f"unchanged since turn {prior[2]}; use offset/limit "
                                           "or context_read_slice to re-read a part")
-                else:
+                elif same_slice:
                     diagnostics["r4_identical_without_matching_stat"] += 1
                     replacements["R4_proxy"] = (f"unchanged since turn {prior[2]}; use offset/limit "
                                                 "or context_read_slice to re-read a part")
-            seen_reads[path] = (digest, observed, event.sequence)
+            seen_reads[path] = ((f.get("startLine"), digest), observed, event.sequence)
     if event.name == "Bash" and isinstance(event.args.get("command"), str):
         rule = shell_rule(event.args["command"])
         if rule == "R2" and before > 8000:
@@ -353,7 +374,11 @@ def candidates(event, seen_reads, diagnostics, args):
                                   f"{len(omitted)} bytes dropped; replay <id>]\n" + tail)
     window = MAST_WINDOW.fullmatch(event.name)
     if window:
-        diagnostics["r5_text_calls"] += 1
+        diagnostics[f"r5_calls_{window[1]}"] += 1
+        if window[1] == "read_chat" and (
+            event.args.get("limit") is not None or event.args.get("offset", 0)
+        ):
+            diagnostics["r5_read_chat_explicit_window"] += 1
         rewrite = r5_rewrite(event, window[1], args.chat_messages, args.wait_messages,
                             args.message_bytes)
         if rewrite is not None:
@@ -370,7 +395,16 @@ def candidates(event, seen_reads, diagnostics, args):
     return measured
 
 
-def anchor_set(parts):
+DECLARATIONS = re.compile(
+    r"\b(?:fn|def|class|struct|enum|trait|interface|function|const|let|type)\s+([A-Za-z_]\w*)"
+)
+SOURCE_LINES = re.compile(
+    r"(?m)^\s*(\d{1,7})[\t→]|(?:\b[A-Za-z_./-]+\.[A-Za-z0-9]+):(\d{1,7})\b"
+    r"|\b(?:lines?|offset)\s+(\d{1,7})\b", re.I
+)
+
+
+def anchor_set(parts, original=""):
     anchors = defaultdict(set)
     for part in parts:
         for name, expression in ANCHORS.items():
@@ -380,6 +414,8 @@ def anchor_set(parts):
         # Preserve plain identifiers explicitly cited in Markdown, without treating
         # common prose words that happen to occur in source as references.
         anchors["symbol"].update(re.findall(r"`([A-Za-z_]\w*)`", part))
+    mentioned = set(re.findall(r"\b[A-Za-z_]\w*\b", "\n".join(parts)))
+    anchors["symbol"].update(mentioned.intersection(DECLARATIONS.findall(original)))
     return anchors
 
 
@@ -391,6 +427,15 @@ def contains(text, value):
 
 def score(anchors, original, replacement, result):
     for name, values in anchors.items():
+        if name == "line_number":
+            def references(text):
+                return {next(v for v in match.groups() if v is not None)
+                        for match in SOURCE_LINES.finditer(text)}
+
+            before_lines, after_lines = references(original), references(replacement)
+            result["anchors_line_number"] += len(values & before_lines)
+            result["lost_line_number"] += len((values & before_lines) - after_lines)
+            continue
         for value in values:
             if contains(original, value):
                 result["anchors_" + name] += 1
@@ -402,16 +447,23 @@ def measure(tables, args, aggregate):
     counts, rules = aggregate["counts"], aggregate["rules"]
     for table in tables:
         seen_reads = {}
+        read_paths = set()
         for event in table:
             before = size(event.output)
             counts["results"] += 1
             counts["raw_bytes"] += before
             counts["carried_bytes"] += before * event.carry
             counts["errors"] += event.error
+            path = event.args.get("file_path") if event.name == "Read" else None
+            if isinstance(path, str):
+                if path in read_paths:
+                    counts["same_path_repeats"] += 1
+                    counts["same_path_repeat_carried_upper_bound"] += before * event.carry
+                read_paths.add(path)
             proposals = candidates(event, seen_reads, counts, args)
             if not proposals:
                 continue
-            anchors = anchor_set(event.next_response)
+            anchors = anchor_set(event.next_response, event.output)
             for rule, (replacement, saved) in proposals.items():
                 metric = rules[rule]
                 metric["changed"] += 1
@@ -472,7 +524,7 @@ def merge_reports(paths):
     rules = {rule: Counter() for rule in (*RULES, "R4_proxy")}
     masks = defaultdict(Counter)
     for report in reports:
-        scope = report["scopes"]["child_worker_proxy"]
+        scope = report["scopes"]["role_confirmed_children"]
         counts.update(scope["counts"])
         for rule, row in scope["rules"].items():
             rules[rule].update(row)
@@ -487,6 +539,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--claude-dir", type=Path)
     parser.add_argument("--bundle", type=Path)
+    parser.add_argument("--usage-db", type=Path)
     parser.add_argument("--journals", type=Path, action="append")
     parser.add_argument("--project-filter", default="Work-mast")
     parser.add_argument("--chat-messages", type=int, default=10)
@@ -496,27 +549,27 @@ def main():
                         help="merge the child-worker aggregates from prior host runs")
     args = parser.parse_args()
     if args.merge:
-        if args.claude_dir or args.bundle or args.journals:
+        if args.claude_dir or args.bundle or args.journals or args.usage_db:
             parser.error("--merge takes only prior aggregate reports")
         print(json.dumps(merge_reports(args.merge), sort_keys=True, indent=2))
         return
-    if not (args.claude_dir and args.bundle and args.journals):
-        parser.error("supply --claude-dir, --bundle and --journals, or use --merge")
+    if not (args.claude_dir and args.bundle and args.journals and args.usage_db):
+        parser.error("supply --claude-dir, --bundle, --journals and --usage-db, or use --merge")
     if min(args.chat_messages, args.wait_messages, args.message_bytes) < 1:
         parser.error("window sizes must be positive")
     for root in (args.claude_dir, args.bundle, *args.journals):
         if not root.is_dir():
             parser.error("all input directories must exist")
-    workers, join = worker_sessions(args.bundle, args.journals)
+    workers, join = worker_sessions(args.bundle, args.journals, args.usage_db)
     scopes = {label: {"counts": Counter(), "rules": {r: Counter() for r in (*RULES, "R4_proxy")},
                       "pack_masks": defaultdict(Counter)}
-              for label in ("child_worker_proxy", "other_or_unmapped")}
+              for label in ("role_confirmed_children", "other_or_unmapped")}
     for path in sorted(args.claude_dir.rglob("*.jsonl")):
         project = path.relative_to(args.claude_dir).parts[0]
         if (args.project_filter not in project or path.is_symlink()
                 or not path.is_file()):
             continue
-        scope = scopes["child_worker_proxy" if path.stem in workers else "other_or_unmapped"]
+        scope = scopes["role_confirmed_children" if path.stem in workers else "other_or_unmapped"]
         scope["counts"]["transcripts"] += 1
         records = list(jsonl(path, scope["counts"]))
         scope["counts"]["fallback_transcripts"] += not any(
