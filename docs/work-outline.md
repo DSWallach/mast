@@ -480,7 +480,7 @@ Chat. Sections stay collapsed until you open them.
 | Header | Breadcrumb, title, status, **Start Chat**, **Archive…** or **Restore**. |
 | Description | Free text. |
 | Instructions | This scope's own instructions, the inheritance toggle (non-root items), reordering, and **Save** / **Cancel**. |
-| Effective instructions | What a Chat launched here receives, in order, marked Local or Inherited with the source item, plus the precedence rule and the size budget. |
+| Effective instructions | What a Chat launched here receives, in order, marked Local or Inherited with the source item, plus the precedence rule and the size budget. For a project with a Manager record, the budget also counts the built-in Manager role, which is listed first. |
 | Execution | The resolved setup and its source (this item, an ancestor, the Space default, or the Space folder), **Edit**, **Validate**, and **Reset to inherited**. Chats running with a different setup are listed as exceptions. |
 | External references | PR, ticket, and URL links. They open according to your web-link preference. |
 | Chats | Associated Chats. Use **Associate…** to add one or **Disassociate** to remove one. |
@@ -572,7 +572,9 @@ so the model's limit applies.
 - Turning off inheritance on an item starts a new boundary. Ancestor work-item
   instructions stop there, but Space-root instructions still apply.
 - A Chat launch records an immutable **revision** of its effective instructions.
-  A revision allows at most 9,000 characters and 32 entries.
+  A revision allows at most 9,000 characters and 32 entries. For a project
+  with a Manager record, the built-in Manager role counts toward both limits,
+  at edit time and in the budget meter.
 - If the instructions change after launch, the Chat shows **Instructions
   changed** in its header, on its Outline row, and on List rows. The
   Chat continues to use its applied revision until you act. Click **Compare** to

@@ -322,6 +322,46 @@ impl EffectiveInstructions {
             .map(EffectiveInstructionEntry::to_revision_entry)
             .collect()
     }
+
+    /// These instructions as a Manager's revision carries them: the built-in
+    /// role entry first, with the totals and budget check recomputed over it.
+    /// `role` supplies the worker model; `None` uses the default.
+    pub fn with_manager_role(mut self, role: Option<&crate::StandingRole>) -> Self {
+        let role_entry = stack_manager_role_entry(Vec::new(), role).remove(0);
+        let role_chars = role_entry.text.chars().count();
+        self.entries.insert(
+            0,
+            EffectiveInstructionEntry {
+                instruction_id: role_entry.instruction_id,
+                source_kind: role_entry.source_kind,
+                scope_id: role_entry.scope_id,
+                scope_title: role_entry.scope_title,
+                text: role_entry.text,
+                order: 0,
+                inherited: true,
+                provenance: role_entry.provenance,
+            },
+        );
+        for (index, entry) in self.entries.iter_mut().enumerate() {
+            entry.order = index as u32;
+        }
+        self.entry_count = self.entries.len() as u32;
+        self.rendered_chars = self
+            .entries
+            .iter()
+            .map(|e| e.text.chars().count())
+            .sum::<usize>() as u32;
+        self.budget_error = build_revision_body(self.revision_entries())
+            .err()
+            .map(|error| {
+                format!(
+                    "{} (the total includes the {role_chars}-character built-in Manager role)",
+                    error.message
+                )
+            });
+        self.within_budget = self.budget_error.is_none();
+        self
+    }
 }
 
 fn scope_title_of(item: &WorkItemView) -> String {

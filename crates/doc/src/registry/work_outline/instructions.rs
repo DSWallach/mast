@@ -412,6 +412,31 @@ impl RegistryDoc {
         ))
     }
 
+    /// Whether `scope_item_id` would still fit the instruction budget as the
+    /// Manager `role` (its resulting holder and worker model) would carry it.
+    /// Nothing is written; the error names what to shorten.
+    pub(crate) fn check_manager_role_budget(
+        &self,
+        scope_item_id: &str,
+        role: &mast_proto::StandingRole,
+        action: &str,
+    ) -> Result<(), String> {
+        let Ok(item) = self.live_item(scope_item_id) else {
+            return Ok(());
+        };
+        let Ok(effective) = self.effective_instructions_of(scope_item_id) else {
+            return Ok(());
+        };
+        match effective.with_manager_role(Some(role)).budget_error {
+            None => Ok(()),
+            Some(error) => Err(format!(
+                "{action} would put \"{}\" over the instruction budget: {error}. \
+                 Shorten its instructions (or those it inherits), then try again.",
+                item.title.as_deref().unwrap_or("Untitled")
+            )),
+        }
+    }
+
     /// Display label of an instruction scope for error messages.
     fn scope_label(&self, work_item_id: Option<&str>) -> String {
         match work_item_id {
@@ -469,8 +494,18 @@ impl RegistryDoc {
                 .chain(tree.descendants(item))
                 .collect(),
         };
-        let mut checked: BTreeSet<Vec<&str>> = BTreeSet::new();
+        let mut checked: BTreeSet<(Vec<&str>, usize)> = BTreeSet::new();
         for id in &affected {
+            // A Manager's revisions carry the built-in role text, so its
+            // item is checked with that text counted. The role's length
+            // (it follows the project's worker model) is part of the key.
+            let manager = self.standing_role(mast_proto::StandingRoleKind::Manager, id);
+            let role_chars = manager.as_ref().map_or(0, |role| {
+                mast_proto::stack_manager_role_entry(Vec::new(), Some(role))[0]
+                    .text
+                    .chars()
+                    .count()
+            });
             let mut key = Vec::new();
             let mut seen = BTreeSet::new();
             let mut cursor = by_id.get(id.as_str()).copied();
@@ -489,10 +524,14 @@ impl RegistryDoc {
                     .as_deref()
                     .and_then(|p| by_id.get(p).copied());
             }
-            if !checked.insert(key) {
+            if !checked.insert((key, role_chars)) {
                 continue;
             }
-            let effective = resolve_effective_instructions(id, |x| by_id.get(x).copied(), &live);
+            let mut effective =
+                resolve_effective_instructions(id, |x| by_id.get(x).copied(), &live);
+            if manager.is_some() {
+                effective = effective.with_manager_role(manager.as_ref());
+            }
             if let Some(error) = effective.budget_error {
                 let target = if id == ROOT_PROBE {
                     SPACE_ROOT_SCOPE_TITLE.to_owned()
