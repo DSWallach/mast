@@ -1182,8 +1182,21 @@ fn outline_fixture_with(data_dir: PathBuf, preview: DetailsPreview, cx: &mut App
             })),
             Arc::new(chats),
         );
-        // `MAST_PREVIEW_RESYNC=1` shows a project with a re-sync awaiting review.
-        if std::env::var_os("MAST_PREVIEW_RESYNC").is_some() {
+        // `MAST_PREVIEW_RESYNC=1` shows a project with a re-sync awaiting review;
+        // `MAST_PREVIEW_RESYNC=questions` one that needs the user's decision.
+        if std::env::var("MAST_PREVIEW_RESYNC").as_deref() == Ok("questions") {
+            details.set_preview_resync(serde_json::json!({
+                "taskId": "task", "coverageComplete": true,
+                "job": {
+                    "status": "needsDecision",
+                    "questions": [{
+                        "key": "a1", "text": "Does the 2026-11-24 note on Cargo slots replace the plan's limit of one slot?",
+                        "sources": ["Plan r7: one Cargo slot", "Mast development instruction, 2026-11-24: two slots"],
+                    }],
+                },
+                "diff": [],
+            }), cx);
+        } else if std::env::var_os("MAST_PREVIEW_RESYNC").is_some() {
             details.set_preview_resync(serde_json::json!({
                 "taskId": "task", "coverageComplete": true,
                 "job": {
