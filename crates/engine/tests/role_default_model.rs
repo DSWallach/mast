@@ -80,10 +80,11 @@ async fn rig_with(executable: std::path::PathBuf) -> Rig {
 }
 
 async fn set_model(rig: &Rig, key: &str, role: &str, model: Option<&str>) {
-    let mut params = json!({"op":"setRoleDefaultModel","spaceId":SPACE,"role":role,"operationId":key});
-    if let Some(model) = model {
-        params["model"] = json!(model);
-    }
+    let setting = match model {
+        Some(model) => json!({"value": {"harness": "claude-code", "model": model}}),
+        None => json!("inherit"),
+    };
+    let params = json!({"op":"setRoleModelDefault","spaceId":SPACE,"role":role,"model":setting,"operationId":key});
     rig.client.call(methods::WORK_OUTLINE_MUTATE, params).await.unwrap();
 }
 
@@ -294,13 +295,17 @@ async fn a_space_with_nothing_configured_launches_every_role_exactly_as_before()
 }
 
 #[tokio::test]
-async fn a_reviewer_takes_its_own_default_else_the_workers_and_a_replay_keeps_it() {
+async fn a_reviewer_takes_its_own_default_never_the_workers_and_a_replay_keeps_it() {
     let rig = rig().await;
     for name in ["r1", "r2", "r3", "r4", "r5", "w"] {
         create_item(&rig, name).await;
     }
     set_model(&rig, "set-worker", "worker", Some("claude-haiku-5-5")).await;
-    assert_eq!(start(&rig, &reviewer("r2", "r2", None)).await.model.as_deref(), Some("claude-haiku-5-5"));
+    assert_ne!(
+        start(&rig, &reviewer("r2", "r2", None)).await.model.as_deref(),
+        Some("claude-haiku-5-5"),
+        "a reviewer never takes the Worker's default"
+    );
 
     set_default(&rig, "set-reviewer", None, "reviewer", json!({"model": model_value("claude-opus-5-5")})).await;
     assert_eq!(start(&rig, &reviewer("r3", "r3", None)).await.model.as_deref(), Some("claude-opus-5-5"));
@@ -318,7 +323,7 @@ async fn a_reviewer_takes_its_own_default_else_the_workers_and_a_replay_keeps_it
         "a replay keeps the model the first launch stored"
     );
     set_default(&rig, "clear-reviewer", None, "reviewer", json!({"model": "inherit"})).await;
-    assert_eq!(start(&rig, &reviewer("r5", "r5", None)).await.model.as_deref(), Some("claude-haiku-5-5"));
+    assert_ne!(start(&rig, &reviewer("r5", "r5", None)).await.model.as_deref(), Some("claude-haiku-5-5"));
 
     // A role this build does not know launches as an ordinary worker.
     create_item(&rig, "future").await;
