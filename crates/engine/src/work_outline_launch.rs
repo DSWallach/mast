@@ -2228,9 +2228,10 @@ No active workers.");
         }
         // A hand-off's successor does not start its first turn until the
         // predecessor's has ended (released below, after the commit). An
-        // automatic hand-off needs none: its source is idle.
+        // automatic hand-off or a worker swap needs none: its source is idle,
+        // and a swap commits only after the successor's turn has started.
         let mut first_dispatch_hold = hand_off
-            .filter(|_| automatic.is_none())
+            .filter(|_| automatic.is_none() && swap_source.is_none())
             .map(|_| self.doc_host.hold_first_dispatch(&chat_id));
         self.doc_host.quota_store()
             .bind_quota_operation(&chat_id, &message_id, op)
