@@ -3517,7 +3517,7 @@ async fn a_manager_hand_off_holds_the_land_until_the_successor_arms_and_the_noti
     let held = f.state(&request);
     assert_eq!(held.state, LandState::AwaitingReview);
     assert!(held.reason.unwrap().contains("arm the lane again"));
-    assert_eq!(f.target().as_deref(), Some(f.base.as_str()));
+    assert_eq!(git(&f.repo, &["rev-parse", &lane]).trim(), f.base, "nothing lands while the lane is held");
     assert!(f.queue.arm(arm("next-manager", 0)).is_err(), "the successor must arm from the current generation");
 
     f.queue.arm(arm("next-manager", armed.arm_generation)).unwrap();
