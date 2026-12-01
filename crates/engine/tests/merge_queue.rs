@@ -1449,6 +1449,7 @@ impl LandPlanResolver for FakeResolver {
             },
             routing: Some(routing(false)),
             reviewer: Some(cross_family_choice()),
+            auto: false,
         }))
     }
 }
