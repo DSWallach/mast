@@ -16,12 +16,12 @@ Base: origin/v0.3.0 = 6ef90a91a. Branch work/v030-e2. Written for independent re
 
 1. Merge-queue wiring: real `LandPlanResolver` (repo/target branch, build command vs approval rules, implementer model+effort+pinned flag, reviewer via `select_reviewer`), install `completion_hook`, engine-task tick driver for `MergeQueue::tick`.
 2. `record_verdict` fed from `review_publish`; `ReviewerProvenance::effort` from the resolved reviewer role config; `ReviewDispatcher::dispatch` applies `ReviewerChoice::config`. One reviewer-role mechanism only, shared with the T12a resolver.
-3. UI, `work_queue_read` and health probe switch to `work_queue_with_landed`.
+3. Landed-state reads. Engine `work_queue.rs:513` already uses `work_queue_with_landed`. Still on the plain `work_queue`: `agent_tools/queue_tools.rs:146` (work_queue_read), `agent_tools/health.rs:125`, and, to be checked separately, the UI (`ui/src/shell/team_ui/queue.rs:117`, `ui/src/work_outline/details_panel.rs:1298`). Switch those; for the UI, confirm it has the landing facts it needs before changing it.
 4. 9c0dfbf3: ordinary archive of a job's owner chat cancels its Queued/AwaitingApproval jobs; the hand-off successor exception is preserved.
 5. f15d6571: replay-after-enqueue test and fix if it fails (cite 6131df45 for the unfinished first submit).
 6. A2: finish stamping (`--short=12`, `-dirty`), cover dev-demo, e2e-smoke, installed-profile builds, remote Cargo installs; a test that a release/package build never yields `unknown`.
 7. E1: preflight (list selection and count; refuse zero or mismatch) and start/completion receipts in remote-cargo.sh.
-8. 7a32ee83 / 3957f429: pending definition.
+8. 7a32ee83 / 3957f429: carried as a follow-up, not scoped (see Additions).
 
 ## Failure matrix (durable state changes)
 
@@ -31,7 +31,9 @@ Cases: R = replay of the same operation id/event; S = engine restart mid-operati
 - R: the same terminal completion event delivered twice yields one queue request (keyed by item, SHA, lane); the second is a no-op that returns the first request id.
 - S: restart after submit but before tick resumes from the persisted request; no second submit, no lost request. A tick interrupted mid-transition re-enters the same state, never skips one.
 - X: resolver finds the project, item, implementer chat or branch missing or archived: no request is created, a typed "unresolvable" outcome is recorded with the reason, the hook never panics and never blocks the sink. A SHA that is no longer on the branch tip at submit time is refused as stale, not silently rebased.
-- C: item cancelled or archived while a request is queued: the request ends Cancelled, any queued build is cancelled, evidence is kept. A land already past the merge step is not undone; the cancel is recorded as too late.
+- C: item cancelled or archived while a request is queued: the request ends Cancelled, any queued build is cancelled, evidence is kept. A land already past the merge step is not undone. Observable state: the request is `Landed` (or the target tip contains its SHA) and the cancel call returns a typed `AlreadyLanded` outcome without changing the request or the ref. Test: advance a request to merged, call cancel, assert state `Landed`, target tip unchanged, the outcome is `AlreadyLanded`, and a replayed cancel returns the same outcome.
+- S (mid-landing): engine restarts after the merge but before the state is saved. On restart the request is still `AwaitingReview`/`Building` with a recorded merge attempt; recovery checks that the target tip contains the request SHA, marks it `Landed`, and never merges again. If the tip does not contain it, the merge is retried once. Test: kill between merge and save, restart, assert exactly one merge commit.
+- Overlapping or duplicate ticks: `MergeQueue::tick` is single-flight (a second call while one runs returns immediately with no outcomes, or waits on the same guard); the tick driver never starts a second tick before the first returns. Test: two concurrent ticks produce one transition and one merge.
 
 ### B. record_verdict / reviewer provenance (item 2)
 - R: the same `review_publish` verdict twice records once; a different verdict for the same review id after a recorded one is rejected and logged.
@@ -62,6 +64,8 @@ Cases: R = replay of the same operation id/event; S = engine restart mid-operati
 - C: Cargo cache shared across worktrees: build.rs reruns on env change (already `rerun-if-env-changed`); a build with no env set must not reuse another checkout's value.
 
 ### G. remote-cargo receipts and preflight (item 7)
+- Atomic writes: every receipt is written to a temp file and renamed into place, so a reader never sees a partial receipt; a crash leaves either no receipt or a complete one. Test: kill the writer mid-write and read.
+- Hand-off, exactly once: each completion receipt carries a durable consumed marker keyed by job name (written by the owner that processes it, with a rename). A successor coordinator after a hand-off processes only unconsumed receipts, so each completion is delivered once, none is missed, and a replay or a double wake finds the marker and does nothing. Test: two parallel jobs on different slots complete while ownership hands off; the successor consumes each exactly once, with distinct PIDs, targets and counts, and misses no failure.
 - R: a second `start` with the same name is refused (existing "name in use"); receipt is written once per start, completion receipt once per exit.
 - S: runner or host restart mid-job: the start receipt exists, no completion receipt, the job reads lost via the pid and start-time check; the completion receipt is written at reap with exit "lost", never invented.
 - X: selection command fails or lists zero: refuse the start with the reason; a count differing from the declared selection refuses. Missing target dir or slot is refused before any receipt.
@@ -69,18 +73,15 @@ Cases: R = replay of the same operation id/event; S = engine restart mid-operati
 
 ## Decisions to raise (none are David's unless noted)
 
-1. W5-T1 deferrals 7a32ee83/3957f429: definitions missing; need the coordinator's text. Not David's.
-2. Who owns queue build jobs (docs/internal/merge-queue.md) when the owner chat is archived: proposal is the request's owner chat, archive cancels and fails the land with a clear reason. Behaviour call; the coordinator can decide, David only if he wants it otherwise.
+1. W5-T1 deferrals 7a32ee83/3957f429: carried as a follow-up, not scoped (Rev 7 W5-T1 text and open-item-map.md:49 give no concrete deferred work). Not David's.
+2. Who owns queue build jobs (docs/internal/merge-queue.md) when the owner chat is archived: proposal is the request's owner chat, archive cancels and fails the land with a clear reason. Adopted by the coordinator (nothing goes to David).
 3. Short vs full revision: Rev 7 says `--short=12`, existing code uses the full 40 chars and apps/mast/build.rs needs the full SHA. Proposal: keep the full SHA internally, stamp 12 chars in the usage revision only. Not David's.
-4. The remote-cargo "owner-label follow-up" named in the item description is not defined anywhere I found; the script already hard-accepts only `macbook`. Need the intended change.
+4. Owner-label follow-up: resolved, no change (section H).
 
 ## Additions after coordinator answers
 
 - Items 7a32ee83 / 3957f429: `git log --grep W5-T1` and the d6d05dcc3 body hold no deferral notes. Unresolvable from the MacBook, carried as a follow-up, not blocking.
-- Item 9, owner labels: on this base remote-cargo.sh accepts only `--owner macbook` (line 138) and refuses `laptop`. Change: role names `release` (a-d) and `aux` (e/f); `macbook` and `laptop` stay accepted as aliases (`laptop` reads as `release`, the old a-d label; `macbook` reads as `aux`, the old e/f label, per MACBOOK-TAKEOVER §2.5), the recorded `.owner` value is the role name, and existing `/tmp/<name>.owner` and slot files holding old labels still read correctly. Docs and tests updated.
+- Item 9, owner labels: REMOVED from E2 by coordinator decision. `remote-cargo.sh:138` refuses `laptop` on purpose and the MacBook is the only owner of slots a-f; release/aux is a property of the slot, not an owner label, so there is nothing to rename and no old labels to stay compatible with. `laptop` is not re-accepted.
 
-### H. owner labels (item 9)
-- R: same start with an old label or its alias records the same role; a repeated start is still refused as "name in use".
-- S: host restart with running jobs: status, wait and stop read `.owner` files that hold old labels and treat them as their alias role; nothing is rewritten in place.
-- X: stale slot file or `.owner` with an old or missing label: read as the alias, or as `unknown` when absent, never an error that hides the job. An unknown label at start is refused with the list of accepted names.
-- C: two starts racing for a slot with different spellings of the same role: the slot lock still admits one; the loser gets "slot busy" naming the winner's role.
+### H. owner labels: resolved by the takeover; no change
+No scope, no tests, no matrix rows.
