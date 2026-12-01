@@ -26,7 +26,10 @@ fn documentation_inventory_button_reads_then_starts_project_task(cx: &mut gpui::
     let (replies, inbound) = tokio::sync::mpsc::channel::<String>(64);
     let state = overview.update(vcx, |overview, _| overview.state.clone());
     state.update(vcx, |state, _| state.set_test_engine(crate::state::EngineHandle::from_test_client(mast_rpc::RpcClient::new(out, inbound))));
-    let details = open_details_expanded(&overview, vcx, HOUSEKEEPING);
+    let details = open_details(&overview, vcx, HOUSEKEEPING);
+    details.update(vcx, |d, cx| d.store_section_choice("documentation", true, cx));
+    vcx.run_until_parked();
+    draw(vcx);
     let at = vcx.debug_bounds("project-document-inventory").unwrap().center();
     vcx.simulate_click(at, gpui::Modifiers::default());
     vcx.run_until_parked();
