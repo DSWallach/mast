@@ -535,9 +535,24 @@ fn space_root_first_visit_groups_and_all_closed(cx: &mut gpui::TestAppContext) {
     let (overview, _, vcx) = instruction_overview(cx, dir.path(), instruction_fixture::snapshot("s1"), reply_ok);
     vcx.simulate_resize(gpui::size(gpui::px(1200.0), gpui::px(9000.0)));
     let details = open_details(&overview, vcx, "");
-    for group in ["attention", "instructions", "automation", "models-review", "integrations"] {
-        assert!(row_bounds(vcx, format!("details-group-{group}")).is_some(), "the {group} group is drawn");
+    let groups: [(&str, &[&str]); 5] = [
+        ("attention", &["required-actions", "friction"]),
+        ("instructions", &["instructions", "execution", "templates"]),
+        ("automation", &["worker-automation", "worker-context-window", "worker-call-nudge", "approval-rules"]),
+        ("models-review", &["models", "review-launch", "pr-prompts"]),
+        ("integrations", &["linear", "pr-sync"]),
+    ];
+    let top = |vcx: &mut gpui::VisualTestContext, selector: String| {
+        f32::from(row_bounds(vcx, selector.clone()).unwrap_or_else(|| panic!("{selector} is drawn")).origin.y)
+    };
+    for (group, ids) in groups {
+        let label = top(vcx, format!("details-group-{group}"));
+        for id in ids {
+            assert!(label < top(vcx, format!("detail-section-{id}")), "{id} sits under the {group} label");
+        }
     }
+    let order: Vec<f32> = groups.iter().map(|(group, _)| top(vcx, format!("details-group-{group}"))).collect();
+    assert!(order.windows(2).all(|pair| pair[0] < pair[1]), "the groups are in order: {order:?}");
     for id in drawn_section_ids(vcx, DetailKind::SpaceRoot) {
         assert!(!details.read_with(vcx, |d, _| d.section_is_open(id)), "{id} starts closed on the Space root");
     }
@@ -594,4 +609,82 @@ fn section_header_toggles_from_the_keyboard(cx: &mut gpui::TestAppContext) {
     vcx.simulate_keystrokes("space");
     draw(vcx);
     assert_eq!(details.read_with(vcx, |d, _| d.section_is_open("instructions")), was, "Space toggles it back");
+}
+
+#[gpui::test]
+fn reopening_a_section_resets_its_children(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (overview, _, vcx) = instruction_overview(cx, dir.path(), instruction_fixture::snapshot("s1"), reply_ok);
+    vcx.simulate_resize(gpui::size(gpui::px(1200.0), gpui::px(9000.0)));
+    let details = open_details(&overview, vcx, "");
+    details.update(vcx, |d, cx| {
+        d.store_section_choice("instructions", true, cx);
+        d.store_section_choice("templates", true, cx);
+        d.expand_nested_for_test(cx);
+    });
+    draw(vcx);
+    assert!(details.read_with(vcx, |d, _| d.any_nested_expanded_for_test()), "a child is open");
+    for id in ["instructions", "templates"] {
+        let at = row_bounds(vcx, format!("detail-section-{id}-toggle")).unwrap_or_else(|| panic!("{id} toggle")).center();
+        vcx.simulate_click(at, gpui::Modifiers::default());
+        vcx.run_until_parked();
+        draw(vcx);
+        assert!(!details.read_with(vcx, |d, _| d.section_is_open(id)), "{id} closed");
+    }
+    assert!(!details.read_with(vcx, |d, _| d.any_nested_expanded_for_test()), "closing the parents folds the children");
+    for id in ["instructions", "templates"] {
+        let at = row_bounds(vcx, format!("detail-section-{id}-toggle")).unwrap().center();
+        vcx.simulate_click(at, gpui::Modifiers::default());
+        vcx.run_until_parked();
+        draw(vcx);
+        assert!(details.read_with(vcx, |d, _| d.section_is_open(id)), "{id} reopened");
+    }
+    assert!(!details.read_with(vcx, |d, _| d.any_nested_expanded_for_test()), "reopening shows the children collapsed");
+}
+
+#[gpui::test]
+fn a_reveal_opens_the_section_but_no_child(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut snapshot = instruction_fixture::snapshot("s1");
+    snapshot.items.iter_mut().find(|item| item.id == HOUSEKEEPING).unwrap().is_project = true;
+    let (overview, _, vcx) = instruction_overview(cx, dir.path(), snapshot, reply_ok);
+    vcx.simulate_resize(gpui::size(gpui::px(1200.0), gpui::px(9000.0)));
+    let details = open_details(&overview, vcx, "");
+    for id in ["instructions", "directives", "proposals"] {
+        assert!(!details.read_with(vcx, |d, _| d.section_is_open(id)), "{id} starts closed");
+        details.update(vcx, |d, cx| d.reveal_section_for_test(id, cx));
+        draw(vcx);
+        assert!(details.read_with(vcx, |d, _| d.section_is_open(id)), "{id} is revealed");
+    }
+    assert!(!details.read_with(vcx, |d, _| d.any_nested_expanded_for_test()), "no instruction fold or template row opened");
+    let stored = crate::overview_positions::load_string_set(dir.path(), crate::overview_positions::DETAILS_SECTIONS_FILE);
+    assert!(stored.is_empty(), "a reveal is never stored: {stored:?}");
+
+    let project = open_details(&overview, vcx, HOUSEKEEPING);
+    assert!(!project.read_with(vcx, |d, _| d.section_is_open("swarm")), "swarm starts closed");
+    project.update(vcx, |d, cx| d.reveal_section_for_test("swarm", cx));
+    assert!(project.read_with(vcx, |d, _| d.section_is_open("swarm")), "swarm is revealed");
+    assert!(!project.read_with(vcx, |d, _| d.any_nested_expanded_for_test()));
+}
+
+#[gpui::test]
+fn collapse_all_closes_a_revealed_section(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (overview, _, vcx) = instruction_overview(cx, dir.path(), instruction_fixture::snapshot("s1"), reply_ok);
+    vcx.simulate_resize(gpui::size(gpui::px(1200.0), gpui::px(9000.0)));
+    let details = open_details(&overview, vcx, "");
+    details.update(vcx, |d, cx| d.reveal_section_for_test("instructions", cx));
+    draw(vcx);
+    assert!(details.read_with(vcx, |d, _| d.section_is_open("instructions")));
+    details.update(vcx, |d, cx| d.set_all_sections_for_test(false, cx));
+    draw(vcx);
+    assert!(!details.read_with(vcx, |d, _| d.section_is_open("instructions")), "Collapse all closes the reveal");
+    let stored = crate::overview_positions::load_string_set(dir.path(), crate::overview_positions::DETAILS_SECTIONS_FILE);
+    assert!(
+        stored.iter().any(|entry| entry.starts_with("closed:") && entry.ends_with(":instructions")),
+        "the file holds an explicit closed entry: {stored:?}"
+    );
+    details.update(vcx, |d, cx| d.reveal_section_for_test("instructions", cx));
+    draw(vcx);
+    assert!(details.read_with(vcx, |d, _| d.section_is_open("instructions")), "a later reveal opens it again");
 }

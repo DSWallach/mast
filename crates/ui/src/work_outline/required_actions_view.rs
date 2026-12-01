@@ -1759,7 +1759,7 @@ impl RequiredActionsList {
                 .items_center()
                 .gap(px(4.0))
                 .child(div().flex_1())
-                .when(row.info.is_some() && !is_rule_proposal, |el| {
+                .when(row.info.is_some(), |el| {
                     let toggle = id.clone();
                     el.child(
                         Self::button(

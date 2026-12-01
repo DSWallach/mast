@@ -140,7 +140,8 @@ fn harness(cx: &mut TestAppContext, global: bool, extra: Extra) -> (Harness, &mu
     harness_in(cx, RequestScope::Global, global, extra)
 }
 
-fn harness_in(
+/// The list drawn once, with every card at its first-visit collapsed state.
+fn harness_unopened(
     cx: &mut TestAppContext,
     scope: RequestScope,
     global: bool,
@@ -215,6 +216,19 @@ fn harness_in(
     (Harness { list, calls, rows }, vcx)
 }
 
+/// The list with the project's card expanded, the state most tests start from.
+fn harness_in(
+    cx: &mut TestAppContext,
+    scope: RequestScope,
+    global: bool,
+    extra: Extra,
+) -> (Harness, &mut VisualTestContext) {
+    let (harness, vcx) = harness_unopened(cx, scope, global, extra);
+    harness.list.update(vcx, |list, cx| list.set_card_collapsed(API, false, cx));
+    draw(vcx);
+    (harness, vcx)
+}
+
 impl Harness {
     fn calls_of(&self, method: &str) -> Vec<Value> {
         self.calls.lock().unwrap().iter().filter(|(m, _)| m == method).map(|(_, p)| p.clone()).collect()
@@ -248,6 +262,24 @@ fn card_sel(name: &str) -> String {
 /// A row of the card: `directive-card-row-<project>-<suffix>`, suffix starting with the label.
 fn row_sel(suffix: &str) -> String {
     format!("directive-card-row-{API}-{suffix}")
+}
+
+#[gpui::test]
+fn directive_card_starts_collapsed(cx: &mut TestAppContext) {
+    let (_harness, vcx) = harness_unopened(cx, RequestScope::Global, true, quiet());
+    assert!(drawn(vcx, &card_selector()), "the card header is drawn");
+    assert!(drawn(vcx, &card_sel("expand")), "Review opens it");
+    assert!(!drawn(vcx, &card_sel("accept-all")), "its buttons stay hidden until it is opened");
+}
+
+#[gpui::test]
+fn reopening_directives_resets_the_card(cx: &mut TestAppContext) {
+    let (harness, vcx) = harness(cx, true, quiet());
+    assert!(drawn(vcx, &card_sel("accept-all")), "opened");
+    harness.list.update(vcx, |list, cx| list.collapse_nested(cx));
+    draw(vcx);
+    assert!(!drawn(vcx, &card_sel("accept-all")), "closing the section folds the card");
+    assert!(drawn(vcx, &card_sel("expand")), "and shows Review again");
 }
 
 #[gpui::test]
