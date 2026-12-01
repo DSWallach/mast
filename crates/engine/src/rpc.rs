@@ -346,6 +346,32 @@ impl EngineRpc {
         Ok(RpcReply::Value(reply))
     }
 
+    /// `GetModelRecommendations`: behind a plain fn returning a boxed future, so the arm adds
+    /// nothing to `handle`'s poll frame (see the STACK RULE on `handle`).
+    fn get_model_recommendations(
+        &self,
+        params: serde_json::Value,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<RpcReply, RpcError>> + Send + '_>> {
+        Box::pin(async move {
+            let p: mast_rpc::model_recommendations::ModelRecommendationsParams = parse_params(params)?;
+            self.workspace
+                .space(&p.space_id)
+                .map_err(|err| RpcError::Failed(err.to_string()))?
+                .ok_or_else(|| RpcError::Failed("Space not found".into()))?;
+            let snapshot = self.work_outline.snapshot(&p.space_id);
+            let prices_synced_at = crate::pricing::shared(&self.repos.data_dir().join("pricing"))
+                .snapshot()
+                .map(|prices| prices.fetched_at_ms());
+            let store_root = self.workspace.store_root().to_path_buf();
+            let reply = tokio::task::spawn_blocking(move || {
+                model_recommendations::compute(&store_root, &snapshot, &p, prices_synced_at)
+            })
+            .await
+            .map_err(|e| RpcError::Failed(e.to_string()))??;
+            RpcReply::value(&reply)
+        })
+    }
+
     /// A mutation the MCP server runs for an agent (`agent_rpc`): admitted here
     /// (a handed-off chat is refused), counted until the engine call it names
     /// has run, then dispatched like any other call, so a send or launch that
@@ -2745,24 +2771,7 @@ impl RpcService for EngineRpc {
                     .map_err(|e| RpcError::Failed(e.to_string()))?;
                 RpcReply::value(&stats)
             }
-            methods::GET_MODEL_RECOMMENDATIONS => {
-                let p: mast_rpc::model_recommendations::ModelRecommendationsParams = parse_params(params)?;
-                self.workspace
-                    .space(&p.space_id)
-                    .map_err(|err| RpcError::Failed(err.to_string()))?
-                    .ok_or_else(|| RpcError::Failed("Space not found".into()))?;
-                let snapshot = self.work_outline.snapshot(&p.space_id);
-                let prices_synced_at = crate::pricing::shared(&self.repos.data_dir().join("pricing"))
-                    .snapshot()
-                    .map(|prices| prices.fetched_at_ms());
-                let store_root = self.workspace.store_root().to_path_buf();
-                let reply = tokio::task::spawn_blocking(move || {
-                    model_recommendations::compute(&store_root, &snapshot, &p, prices_synced_at)
-                })
-                .await
-                .map_err(|e| RpcError::Failed(e.to_string()))??;
-                RpcReply::value(&reply)
-            }
+            methods::GET_MODEL_RECOMMENDATIONS => self.get_model_recommendations(params).await,
             methods::GET_PRICING_STATUS => RpcReply::value(&crate::pricing::status_json(
                 &crate::pricing::shared(&self.repos.data_dir().join("pricing")),
             )),
