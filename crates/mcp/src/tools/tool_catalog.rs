@@ -840,7 +840,7 @@ pub(crate) fn peer_catalog() -> Vec<ToolDef> {
     vec![
         ToolDef {
             name: "peer_push_branch",
-            description: "Send a local branch to this paired device over the peer link (no SSH): it is filed as `peer/<peer>/<branch>` in the repository of one of its Spaces, with a worktree Mast creates for it. Nothing else on the device is touched, and a branch someone has checked out is never overwritten. Returns `worktreePath` and `peerBranch`: start the worker there with create_chat (project, cwd = worktreePath, branch = peerBranch, parent = your own chat id), then bring its commits back with peer_fetch_branch. The device needs the `base` commit; omit `base` to send the whole history.",
+            description: "Send a local branch to this paired device over the peer link (no SSH): it is filed as `peer/<peer>/<branch>` in the repository of one of its Spaces, with a worktree Mast creates for it. A branch someone has checked out is never overwritten. Returns `worktreePath` and `peerBranch`: start the worker there with create_chat (project, cwd = worktreePath, branch = peerBranch, parent = your own chat id), then bring its commits back with peer_fetch_branch. The device needs the `base` commit; omit `base` to send the whole history.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -854,7 +854,7 @@ pub(crate) fn peer_catalog() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "peer_fetch_branch",
-            description: "Fetch the commits a worker made on a branch sent with peer_push_branch into a local branch, over the peer link. Nothing is merged or pushed: review and merge the local branch yourself. Pass `base` (the `head` peer_push_branch returned) so only new commits travel. The local branch (default `peer/<branch>`) is never one that is checked out, and never moves to unrelated history unless `force` is set.",
+            description: "Fetch the commits a worker made on a branch sent with peer_push_branch into a local branch, over the peer link. Nothing is merged: review the local branch yourself. Pass `base` (the `head` peer_push_branch returned) so only new commits travel. The local branch (default `peer/<branch>`) is never one that is checked out, and never moves to unrelated history unless `force` is set.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
