@@ -2975,7 +2975,7 @@ impl OutlineView {
                         .text_color(if selected {
                             theme.text
                         } else {
-                            theme.pinned_accent()
+                            theme.pinned_icon()
                         }),
                 )
                 .hint("Pinned", HintKey::None)
@@ -3357,6 +3357,18 @@ impl OutlineView {
         let drop_label = drop_zone.and_then(|_| self.drop_label_element(theme));
         let guides = self.guide_layer(ix, compact, theme, cx);
         let flash = self.move_flash_overlay(&key, theme);
+        use mast_theme::RoleColorKey;
+        let paint_key = if manager {
+            Some(RoleColorKey::ProjectManager)
+        } else if pinned {
+            Some(RoleColorKey::Pinned)
+        } else {
+            None
+        };
+        let role_border = (pinned && manager)
+            .then(|| theme.pinned_role_border())
+            .flatten()
+            .or_else(|| paint_key.and_then(|key| theme.role_border(key)));
         crate::components::outline_row(
             SharedString::from(format!("outline-row-{key}")),
             self.rendered_row_height(compact, theme.ui_style.tokens, cx),
@@ -3375,14 +3387,11 @@ impl OutlineView {
         })
         // A Manager keeps its own fill; pinning one adds the pinned accent as
         // its outline.
-        .when(manager && !(selected || in_group), |el| {
-            el.bg(theme.manager_wash())
+        .when_some(paint_key.filter(|_| !(selected || in_group)), |el, key| {
+            el.bg(theme.role_fill(key))
         })
-        .when(pinned && !manager && !(selected || in_group), |el| {
-            el.bg(theme.accent_wash)
-        })
-        .when(pinned && manager, |el| {
-            el.border_color(theme.pinned_accent())
+        .when_some(role_border, |el, border| {
+            el.border_color(border)
         })
         .when((selected || in_group) && focused, |el| {
             el.bg(theme.element_active)

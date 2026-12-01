@@ -1,5 +1,6 @@
 //! Fixed entry points to the assistant and selected chat, outside overview filters.
 use super::*;
+use mast_theme::RoleColorKey;
 
 impl Overview {
     pub(super) fn render_top_sessions(
@@ -173,7 +174,12 @@ impl Overview {
             .py(px(7.0))
             .rounded(px(6.0))
             .border_1()
-            .border_color(theme.border)
+            .when(id == "overview-assistant", |el| el.bg(theme.role_fill(RoleColorKey::MastManager)))
+            .border_color(if id == "overview-assistant" {
+                theme.assistant_slot_border()
+            } else {
+                theme.border
+            })
             .hover(|el| el.bg(theme.element_hover))
             .cursor_pointer()
             .on_click(
@@ -278,7 +284,8 @@ impl Overview {
             .py(px(7.0))
             .rounded(px(6.0))
             .border_1()
-            .border_color(theme.border)
+            .bg(theme.role_fill(RoleColorKey::MastManager))
+            .border_color(theme.assistant_slot_border())
             .cursor_pointer()
             .hover(|el| el.bg(theme.element_hover))
             .child("Personal assistant")

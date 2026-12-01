@@ -25,6 +25,8 @@ use crate::theme::{Appearance, Theme};
 use crate::theme_library;
 use crate::typography::{self, FontAvailability, UiFontFamily, UiFontSize};
 
+mod role_colours;
+
 struct ImportDialog {
     input: Entity<ComposerInput>,
     _events: Subscription,
@@ -189,6 +191,7 @@ impl Render for TranscriptWidthDrag {
 }
 
 pub struct AppearancePage {
+    role_colour_picker: Option<role_colours::Picker>,
     width_focus: FocusHandle,
     width_hovered: bool,
     width_pressed: bool,
@@ -470,6 +473,7 @@ impl AppearancePage {
             }
         });
         Self {
+            role_colour_picker: None,
             width_focus: cx.focus_handle(),
             width_hovered: false,
             width_pressed: false,
@@ -2562,6 +2566,7 @@ impl Render for AppearancePage {
                     ),
                 )
                 .id(SharedString::from(format!("appearance-{}", mode.label())))
+                .debug_selector(move || format!("appearance-{}", mode.label()))
                 .on_click(cx.listener(move |_, _, _, cx| {
                     appearance::set_mode(mode, cx);
                     cx.notify();
@@ -3152,6 +3157,7 @@ impl Render for AppearancePage {
                             .child(div().mt(px(24.0)).child(widgets::field_label(&theme, "Theme")))
                             .child(widgets::section_card(&theme).children(theme_rows))
                             .child(widgets::section_card(&theme).children(settings_rows))
+                            .child(self.render_role_colours(&theme, cx))
                             .child(font_section)
                             .when_some(library_warning, |page, warning| {
                                 page.child(

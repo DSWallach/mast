@@ -171,7 +171,7 @@ impl OutlineView {
             (None, true) => String::new(),
             (None, false) => "Starts on your first message".to_owned(),
         };
-        let label = theme.identity_foreground(theme.manager_accent());
+        let label = theme.project_manager_label();
         if self.sidebar {
             return self.quiet_group_body(key, manager.label(), summary, label, theme);
         }

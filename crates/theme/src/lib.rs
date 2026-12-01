@@ -341,6 +341,47 @@ impl AccentPreset {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub enum OutlineColor {
+    #[default]
+    ThemeDefault,
+    Off,
+    Preset(AccentPreset),
+    Custom { light: Color, dark: Color },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct RoleColors {
+    pub highlight: OutlineColor,
+    pub border: OutlineColor,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RoleColorKey {
+    Pinned,
+    ProjectManager,
+    ItemManager,
+    Coordinator,
+    SpaceManager,
+    MastManager,
+}
+
+impl RoleColorKey {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Pinned => "Pinned",
+            Self::ProjectManager => "Project Manager",
+            Self::ItemManager => "Item Manager",
+            Self::Coordinator => "Coordinator",
+            Self::SpaceManager => "Space Manager",
+            Self::MastManager => "Mast Manager",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum AccentSelection {
     #[default]
     ThemeDefault,

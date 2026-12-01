@@ -1,6 +1,7 @@
 use super::*;
 use crate::shell::sidebar_chat_rows::sidebar_delivery_status;
 use mast_proto::{SidebarPinChange, SidebarSectionChange};
+use mast_theme::RoleColorKey;
 
 const SCHEDULED_SECTION_KEY: &str = "scheduled-section";
 
@@ -425,7 +426,12 @@ impl Shell {
             .role(gpui::Role::Button)
             .aria_label(title.clone())
             .aria_selected(is_selected)
-            .when(pinned_row && !is_selected, |el| el.bg(row_theme.accent_wash))
+            .when(pinned_row && !is_selected, |el| {
+                el.bg(row_theme.role_fill(RoleColorKey::Pinned))
+                    .when_some(row_theme.role_border(RoleColorKey::Pinned), |el, border| {
+                        el.border_color(border)
+                    })
+            })
             .when(is_selected, |el| el.bg(row_theme.element_hover))
             .when(!is_selected, |el| {
                 el.hover(|el| el.bg(row_theme.element_hover.opacity(0.6)))
@@ -465,7 +471,7 @@ impl Shell {
                             .text_color(if is_selected {
                                 row_theme.text
                             } else {
-                                row_theme.pinned_accent()
+                                row_theme.pinned_icon()
                             }),
                     ),
                 )

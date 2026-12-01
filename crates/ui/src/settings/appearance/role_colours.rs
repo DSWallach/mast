@@ -1,0 +1,410 @@
+use super::*;
+use mast_theme::{Color, OutlineColor, RoleColorKey, RoleColors};
+
+use crate::settings::{self, SavePolicy};
+use crate::theme::{contrast_ratio, hue_distance};
+
+const VISIBLE_ROLES: [RoleColorKey; 4] = [
+    RoleColorKey::Pinned,
+    RoleColorKey::ProjectManager,
+    RoleColorKey::ItemManager,
+    RoleColorKey::Coordinator,
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Channel {
+    Highlight,
+    Border,
+}
+
+impl Channel {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Highlight => "Highlight",
+            Self::Border => "Border",
+        }
+    }
+
+    fn value(self, colors: &mut RoleColors) -> &mut OutlineColor {
+        match self {
+            Self::Highlight => &mut colors.highlight,
+            Self::Border => &mut colors.border,
+        }
+    }
+}
+
+pub(super) struct Picker {
+    key: RoleColorKey,
+    channel: Channel,
+    custom: Option<CustomEditor>,
+}
+
+struct CustomEditor {
+    light: Entity<ComposerInput>,
+    dark: Entity<ComposerInput>,
+    same: bool,
+    invalid: bool,
+}
+
+fn colour_label(colour: OutlineColor) -> &'static str {
+    match colour {
+        OutlineColor::ThemeDefault => "Theme default",
+        OutlineColor::Off => "Off",
+        OutlineColor::Preset(preset) => preset.label(),
+        OutlineColor::Custom { .. } => "Custom",
+    }
+}
+
+fn action(
+    theme: &Theme,
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<SharedString>,
+) -> gpui::Stateful<gpui::Div> {
+    widgets::ghost_action(theme)
+        .id(id)
+        .role(gpui::Role::Button)
+        .tab_index(0)
+        .focus(|style| style.bg(theme.element_active))
+        .hover(|style| widgets::ghost_hover(theme, style))
+        .child(label.into())
+}
+
+impl AppearancePage {
+    pub(super) fn render_role_colours(
+        &self,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let rows = VISIBLE_ROLES
+            .into_iter()
+            .map(|key| {
+                let mut colors = theme.role_colors(key);
+                let controls =
+                    [Channel::Highlight, Channel::Border].map(|channel| {
+                        let selected = *channel.value(&mut colors);
+                        let id = format!("role-colour-{key:?}-{}", channel.label());
+                        let label = format!("{} · {}", channel.label(), colour_label(selected));
+                        action(
+                            theme,
+                            SharedString::from(id.clone()),
+                            SharedString::from(label),
+                        )
+                        .debug_selector(move || id.clone())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.role_colour_picker.as_ref().is_some_and(|picker| {
+                                picker.key == key && picker.channel == channel
+                            }) {
+                                this.role_colour_picker = None;
+                            } else {
+                                this.role_colour_picker = Some(Picker {
+                                    key,
+                                    channel,
+                                    custom: None,
+                                });
+                            }
+                            cx.notify();
+                        }))
+                    });
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .px(px(12.0))
+                    .py(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .child(widgets::row_title(theme, key.label()))
+                            .child(div().flex().flex_wrap().children(controls)),
+                    )
+                    .when_some(
+                        self.role_colour_picker
+                            .as_ref()
+                            .filter(|picker| picker.key == key),
+                        |row, picker| row.child(self.render_role_colour_picker(theme, picker, cx)),
+                    )
+            })
+            .collect::<Vec<_>>();
+
+        let preview = div()
+            .flex()
+            .flex_col()
+            .gap(px(3.0))
+            .children(VISIBLE_ROLES.into_iter().map(|key| {
+                let id = format!("role-colour-preview-{key:?}");
+                div()
+                    .id(SharedString::from(id.clone()))
+                    .debug_selector(move || id.clone())
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(
+                        theme
+                            .role_border(key)
+                            .unwrap_or_else(|| theme.border.opacity(0.0)),
+                    )
+                    .bg(theme.role_fill(key))
+                    .text_color(theme.text)
+                    .child(key.label())
+            }));
+        let mut warnings = Vec::new();
+        for (index, key) in VISIBLE_ROLES.into_iter().enumerate() {
+            let fill = theme.role_fill(key);
+            for other in &VISIBLE_ROLES[..index] {
+                let other_fill = theme.role_fill(*other);
+                if fill.s >= 0.15 && other_fill.s >= 0.15 && hue_distance(fill, other_fill) < 0.12 {
+                    warnings.push(SharedString::from(format!(
+                        "{} and {} have similar highlights.",
+                        other.label(),
+                        key.label()
+                    )));
+                }
+            }
+            if theme
+                .role_border(key)
+                .is_some_and(|border| contrast_ratio(border, theme.bg) < 1.5)
+            {
+                warnings.push(SharedString::from(format!(
+                    "The {} border has low contrast.",
+                    key.label()
+                )));
+            }
+        }
+
+        div()
+            .id("role-colours")
+            .debug_selector(|| "role-colours".into())
+            .tab_group()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .child(widgets::field_label(theme, "Role colours"))
+                    .child(
+                        action(theme, "role-colours-reset", "Reset to defaults")
+                            .debug_selector(|| "role-colours-reset".into())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.role_colour_picker = None;
+                                settings::update(SavePolicy::Immediate, cx, |settings| {
+                                    settings.role_colors.clear();
+                                });
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(widgets::section_card(theme).children(rows))
+            .child(widgets::field_label(theme, "Preview"))
+            .child(preview)
+            .children(
+                warnings
+                    .into_iter()
+                    .map(|message| widgets::warning_strip(theme, message)),
+            )
+    }
+
+    fn render_role_colour_picker(
+        &self,
+        theme: &Theme,
+        picker: &Picker,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let Picker {
+            key,
+            channel,
+            ref custom,
+        } = *picker;
+        let selected = *channel.value(&mut theme.role_colors(key));
+        let choices = std::iter::once(OutlineColor::ThemeDefault)
+            .chain((channel == Channel::Border).then_some(OutlineColor::Off))
+            .chain(AccentPreset::ALL.map(OutlineColor::Preset));
+        let choices = choices
+            .map(|colour| {
+                let label = colour_label(colour);
+                let id = format!("role-colour-{key:?}-{}-{label}", channel.label());
+                action(theme, SharedString::from(id.clone()), label)
+                    .debug_selector(move || id.clone())
+                    .when(colour == selected, |el| el.bg(theme.element_active))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.save_role_colour(key, channel, colour, cx);
+                    }))
+            })
+            .collect::<Vec<_>>();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(
+                div().flex().flex_wrap().children(choices).child(
+                    action(theme, "role-colour-custom", "Custom")
+                        .when(
+                            matches!(selected, OutlineColor::Custom { .. }) || custom.is_some(),
+                            |el| el.bg(theme.element_active),
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            let (light, dark) = match selected {
+                                OutlineColor::Custom { light, dark } => (light, dark),
+                                _ => (
+                                    AccentPreset::Mast.color(mast_theme::Appearance::Light),
+                                    AccentPreset::Mast.color(mast_theme::Appearance::Dark),
+                                ),
+                            };
+                            let light_input = cx.new(|cx| {
+                                let mut input =
+                                    ComposerInput::with_context("#RRGGBB", "PaletteSearch", cx)
+                                        .with_single_line();
+                                input.set_text(light.to_string(), cx);
+                                input
+                            });
+                            let dark_input = cx.new(|cx| {
+                                let mut input =
+                                    ComposerInput::with_context("#RRGGBB", "PaletteSearch", cx)
+                                        .with_single_line();
+                                input.set_text(dark.to_string(), cx);
+                                input
+                            });
+                            light_input.read(cx).focus_handle(cx).focus(window, cx);
+                            if let Some(picker) = this.role_colour_picker.as_mut() {
+                                picker.custom = Some(CustomEditor {
+                                    light: light_input,
+                                    dark: dark_input,
+                                    same: light == dark,
+                                    invalid: false,
+                                });
+                            }
+                            cx.notify();
+                        })),
+                ),
+            )
+            .when_some(custom.as_ref(), |el, custom| {
+                el.child(self.render_custom_role_colour(theme, custom, cx))
+            })
+    }
+
+    fn render_custom_role_colour(
+        &self,
+        theme: &Theme,
+        editor: &CustomEditor,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let field = |label, input: &Entity<ComposerInput>| {
+            div()
+                .flex_1()
+                .min_w(px(100.0))
+                .child(widgets::field_label(theme, label))
+                .child(popover::search_input_frame(
+                    theme,
+                    input.clone().into_any_element(),
+                ))
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(8.0))
+                    .child(field(
+                        if editor.same {
+                            "Light and dark hex"
+                        } else {
+                            "Light hex"
+                        },
+                        &editor.light,
+                    ))
+                    .when(!editor.same, |el| el.child(field("Dark hex", &editor.dark))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        action(theme, "role-colour-same", "Same for both")
+                            .child(widgets::toggle_switch(theme, editor.same))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(editor) = this
+                                    .role_colour_picker
+                                    .as_mut()
+                                    .and_then(|picker| picker.custom.as_mut())
+                                {
+                                    editor.same = !editor.same;
+                                    editor.invalid = false;
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        action(theme, "role-colour-apply", "Apply").on_click(
+                            cx.listener(|this, _, _, cx| this.apply_custom_role_colour(cx)),
+                        ),
+                    ),
+            )
+            .when(editor.invalid, |el| {
+                el.child(widgets::error_strip(
+                    theme,
+                    "Enter a hex colour such as #5b43e8.",
+                ))
+            })
+    }
+
+    fn apply_custom_role_colour(&mut self, cx: &mut Context<Self>) {
+        let Some(Picker {
+            key,
+            channel,
+            custom: Some(editor),
+        }) = self.role_colour_picker.as_mut()
+        else {
+            return;
+        };
+        let parse = |input: &Entity<ComposerInput>| {
+            input
+                .read(cx)
+                .text()
+                .parse::<Color>()
+                .ok()
+                .map(|color| Color::rgb(color.r, color.g, color.b))
+        };
+        let light = parse(&editor.light);
+        let dark = if editor.same {
+            light
+        } else {
+            parse(&editor.dark)
+        };
+        let (Some(light), Some(dark)) = (light, dark) else {
+            editor.invalid = true;
+            cx.notify();
+            return;
+        };
+        let (key, channel) = (*key, *channel);
+        self.save_role_colour(key, channel, OutlineColor::Custom { light, dark }, cx);
+    }
+
+    fn save_role_colour(
+        &mut self,
+        key: RoleColorKey,
+        channel: Channel,
+        colour: OutlineColor,
+        cx: &mut Context<Self>,
+    ) {
+        settings::update(SavePolicy::Immediate, cx, |settings| {
+            let colors = settings.role_colors.entry(key).or_default();
+            *channel.value(colors) = colour;
+            if *colors == RoleColors::default() {
+                settings.role_colors.remove(&key);
+            }
+        });
+        self.role_colour_picker = None;
+        cx.notify();
+    }
+}
