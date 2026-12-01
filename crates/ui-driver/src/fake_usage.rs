@@ -9,7 +9,8 @@ use std::sync::OnceLock;
 
 use mast_engine::driver_hooks::{FakeUsage, use_fake_usage};
 
-const CLAUDE_USAGE: &str = r#"{"five_hour":{"utilization":62.0,"resets_at":null}}"#;
+// The broker needs both account-wide windows before it exposes a Claude reading.
+const CLAUDE_USAGE: &str = r#"{"five_hour":{"utilization":62.0,"resets_at":null},"seven_day":{"utilization":22.0,"resets_at":null}}"#;
 
 /// One local server per process; it lives as long as the driver.
 fn serve() -> std::io::Result<String> {

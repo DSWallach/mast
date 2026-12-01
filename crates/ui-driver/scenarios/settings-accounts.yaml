@@ -1,5 +1,6 @@
 # Settings → Accounts, Quota caps, on the embedded engine: move a provider's hard-cap slider, see
-# an unreachable notch ignored and an invalid cap refused, then save. The world seeds engine data only; every step below is a UI action.
+# a valid cap above the freeze cap accepted and an invalid cap refused, then save.
+# The world seeds engine data only; every step below is a UI action.
 # Provider usage comes from the driver's fake backend (no real sign-in, network or `agy`).
 # The page has no a11y text nodes, so state is read through selectors that carry it:
 # #quota-cap-value-<provider>-<percent> marks the shown cap, #quota-caps-error the refusal.
@@ -42,13 +43,18 @@ steps:
   - expect:
       visible: "#quota-cap-value-claude-code-85"
     caption: Claude Code stays on 85%.
-  # Notches above the freeze cap (90%) are not clickable, so 95% cannot be picked at all.
+  # The freeze cap limits pinned launches, independently of the selectable hard cap.
   - click: "#quota-cap-claude-code-95"
     caption: Click the 95% notch on Claude Code's slider, above the 90% freeze cap.
   - expect:
-      visible: "#quota-cap-value-claude-code-85"
+      visible: "#quota-cap-value-claude-code-95"
       not_visible: "#quota-caps-error"
-    caption: The notch is out of reach, so Claude Code stays on 85% with no message.
+    caption: Claude Code reads 95%, a valid hard cap.
+  - click: "#quota-cap-claude-code-85"
+    caption: Return Claude Code to its saved cap.
+  - expect:
+      visible: "#quota-cap-value-claude-code-85"
+    caption: Claude Code is back on 85% before saving the Codex change.
   # A reachable notch can still be refused: 50% is not above the 60% soft cap.
   - click: "#quota-cap-codex-50"
     caption: Click the 50% notch on Codex's slider, at or below the 60% soft cap.
