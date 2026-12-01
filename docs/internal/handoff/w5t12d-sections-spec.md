@@ -284,9 +284,19 @@ The single image shows, top to bottom:
 If one frame cannot hold all four, tall viewport (`simulate_resize` as in the tests), not two images.
 Needs W5-T11 merged first. Until it lands the preview waits, the code does not.
 
-## 10. Needs David
+## 10. Decisions (resolved by David, RA 46f1b91b, 2026-12-01)
 
-The grouping and default state is a real product choice. Recommendation: Option A.
+All three recommendations taken. Nothing in this section is open.
+
+1. **Option A.** Space-root group labels are not collapsible. Sections are the only collapsible
+   level. A first visit shows them mostly closed (defaults per section 3).
+2. **Collapse all clears nested children.** It also resets every nested card, fold and "Why" row to
+   closed (N4). A `forced_open` section stays open and keeps its nested state.
+3. **One device-wide layout**, shared across Spaces, keyed per (kind, id). No per-Space key.
+
+The option text below is kept as the record of what was weighed.
+
+### Options considered
 
 **Option A (recommended): labelled groups, collapsible sections, first-visit mostly closed.**
 Space root gets five non-collapsible group labels like item pages. Sections are the only collapsible
