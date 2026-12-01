@@ -391,6 +391,24 @@ fn harness_name(harness: HarnessId) -> Option<&'static str> {
 }
 
 fn short_label(label: &str) -> String {
+    if let Some((group, bucket)) = label.split_once(" · ") {
+        let g = group
+            .split_whitespace()
+            .next()
+            .unwrap_or(group)
+            .chars()
+            .take(3)
+            .collect::<String>()
+            .to_lowercase();
+        let b = match bucket {
+            "Session" | "5h" | "Five Hour Limit Remaining" => "5h".to_owned(),
+            "Week" | "Weekly" | "Weekly Limit Remaining" => "wk".to_owned(),
+            "Month" | "Monthly" => "mo".to_owned(),
+            "Daily" | "Daily Limit Remaining" => "1d".to_owned(),
+            other => other.chars().take(3).collect::<String>().to_lowercase(),
+        };
+        return format!("{g} {b}");
+    }
     match label {
         "Session" => "5h".to_owned(),
         "Week" => "wk".to_owned(),
@@ -400,9 +418,14 @@ fn short_label(label: &str) -> String {
 }
 
 fn windows_of(windows: &[mast_proto::AgentUsageWindow]) -> Vec<UsageWindow> {
+    let limit = if !windows.is_empty() && windows.iter().all(|w| w.label.contains(" · ")) {
+        4
+    } else {
+        2
+    };
     windows
         .iter()
-        .take(2)
+        .take(limit)
         .map(|window| UsageWindow {
             label: short_label(&window.label),
             fraction: window.used_fraction.clamp(0.0, 1.0),
@@ -607,7 +630,7 @@ impl Styled {
 }
 
 /// What a click does.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum MenuAction {
     OpenChat(String),
     OpenRequest { space_id: String, request_id: String },
@@ -620,7 +643,7 @@ pub enum MenuAction {
     Quit,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum RequestDecision {
     Approve,
     Decline,

@@ -67,6 +67,7 @@ fn quota_row_uses_the_fullest_window_and_falls_back_to_the_estimate() {
         resets_at: None,
         scope: UsageWindowScope::AccountWide,
         credit_budget_fraction: credit,
+        models: Vec::new(),
     };
     let headroom = QuotaHeadroom {
         providers: vec![

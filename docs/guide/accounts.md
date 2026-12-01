@@ -38,7 +38,7 @@ The **Space accounts** section of **Settings → Accounts** lists each account w
 Besides the 5-hour **Session** and **Week** windows, an account shows every other window its provider reports, each under its own label:
 
 - **Claude Code**: a weekly window per model family (for example **Opus Week**, **Sonnet Week**, or a Fable week), **Week (overage included)**, and **Extra usage** (your credit budget, as a fraction spent). A bucket the provider leaves empty is not shown. **Extra usage** appears only next to at least one rate window.
-- **Antigravity**: **Session** and **Week** for the account, plus a window for every model group (Carbon, Neon, Hydrogen, Argon, Flash). Groups that share a bucket name are labelled with the group, such as "Gemini 4 Carbon · Five Hour Limit Remaining".
+- **Antigravity**: a window for every model group `agy /usage` reports (such as **Gemini Models · 5h**, **Gemini Models · Week**, **Claude and GPT models · 5h**, **Claude and GPT models · Week**, or per-model groups if split further). Each group's windows are scoped to that group's models so one exhausted group does not block models in another group.
 
 ### When a chat hits a limit
 
@@ -54,7 +54,7 @@ A turn that is held says why, names the login by its label (never an email addre
 
 A held turn also leaves a notice in its chat with the same reason, so the transcript shows why nothing started. The message stays queued in its place and keeps its order: later messages in that chat wait behind it, and only stop, cancel and the controls that do not start a provider turn pass it. Mast keeps reading the held login's usage while anything is held, even when nothing else is running, and starts the turn once a fresh reading for that provider has room under the cap. Removing the queued message, cancelling the command, archiving the chat or moving it to another device drops the hold, and Mast stops reading that login for it.
 
-Chats on Cursor, Grok, Devin, Hermes, Pi and opencode have no quota reading to enforce, so their turns start without a quota check, and each such turn is marked in the chat: "Quota is not tracked for …". Antigravity is treated the same way until Mast can verify its login identity. Claude Code and Codex are always checked. A reading that fails, errors or can't be verified never counts as "not tracked": those turns are held.
+Chats on Cursor, Grok, Devin, Hermes, Pi and opencode have no quota reading to enforce, so their turns start without a quota check, and each such turn is marked in the chat: "Quota is not tracked for …". Claude Code, Codex and Antigravity are always checked: Antigravity is tracked as a single local default account (`~/.gemini`) with per-model-group quota enforcement, and managed pins or `GEMINI_*`/`GOOGLE_*` environment overrides fail closed. A reading that fails, errors or can't be verified never counts as "not tracked": those turns are held.
 
 ### Set the mode and caps
 

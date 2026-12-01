@@ -508,6 +508,7 @@ impl WorkItemDetails {
             resets_at: None,
             scope: UsageWindowScope::AccountWide,
             credit_budget_fraction: None,
+            models: Vec::new(),
         };
         let doc = |id: &str, status| LivingDocRow { doc_id: id.into(), drift_status: status, ..LivingDocRow::default() };
         let dir = self.state.read(cx).data_dir.clone();

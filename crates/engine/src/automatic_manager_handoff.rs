@@ -690,11 +690,18 @@ pub(crate) fn manager_prompt(
         mast_proto::HANDOFF_HISTORY_HEADER
     );
     if let Some(ledger) = ledger {
-        let rows = ledger.ledger(project).rows;
-        let digest = crate::living_docs::build_doc_ledger_summary(Default::default(), &rows, None);
+        let ledger = ledger.ledger(project);
+        let digest = crate::living_docs::build_doc_ledger_summary(Default::default(), &ledger.rows, None);
         if !digest.summary.pending_rows.is_empty() {
             prompt.push_str("\n\n");
             prompt.push_str(&crate::living_docs::render_handoff_section(&digest.summary));
+        }
+        let pointer = format!(".mast/artifacts/{project}/project-memory.md");
+        if let Some(section) =
+            crate::living_docs::dreaming::render_dream_section(ledger.last_dream.as_ref(), &pointer)
+        {
+            prompt.push_str("\n\n");
+            prompt.push_str(&section);
         }
     }
     prompt
@@ -829,6 +836,29 @@ mod prompt_tests {
         }
         // Another project's ledger, and a clean one, add nothing.
         assert!(!manager_prompt("S", reopened.living_docs().as_deref(), "other").contains("Documentation ledger"));
+    }
+
+    #[test]
+    fn the_prompt_names_the_last_dreaming_pass_and_re_reads_the_ledger_each_time() {
+        use crate::living_docs::dreaming::DreamRecord;
+        let dir = tempfile::tempdir().unwrap();
+        let pending = PendingHandoffs::default();
+        pending.open(dir.path().join("pending-handoffs.json")).unwrap();
+        let ledger = pending.living_docs().unwrap();
+        assert!(!manager_prompt("S", Some(&ledger), "proj").contains("Doc dreaming"));
+        ledger
+            .update("proj", |l| {
+                l.rows.push(row("repo:docs/mcp.md", DocDriftStatus::OwedUpdate, &[]));
+                l.last_dream = Some(DreamRecord { rejected_notes: 3, ignored_notes: 0, memory_entries: 4 });
+            })
+            .unwrap();
+        let first = manager_prompt("S", Some(&ledger), "proj");
+        assert!(first.contains("Doc dreaming: 3 note(s) rejected, 0 ignored; 4 rule(s) in .mast/artifacts/proj/project-memory.md."));
+        assert!(first.contains("[owed] repo:docs/mcp.md"));
+        // A retry after a cancelled hand-off sees the ledger as it is now.
+        ledger.update("proj", |l| l.rows.clear()).unwrap();
+        let retry = manager_prompt("S", Some(&ledger), "proj");
+        assert!(!retry.contains("[owed]") && retry.contains("Doc dreaming"));
     }
 
     #[test]

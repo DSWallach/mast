@@ -2160,9 +2160,12 @@ async fn hand_off_orchestrator_starts_successor_with_workers_and_actions() {
     let retry = tool(&rig, lease.token(), "hand_off_orchestrator", args).await.unwrap();
     assert_eq!(retry["chatId"], successor);
     assert_eq!(report_count(successor), 1);
-    assert!(tool(&rig, lease.token(), "hand_off_orchestrator", json!({
+    let chats = rig.core.workspace.read_chats().unwrap().len();
+    let conflict = tool(&rig, lease.token(), "hand_off_orchestrator", json!({
         "summary":"Changed summary", "idempotencyKey":"handoff-one"
-    })).await.is_err());
+    })).await.unwrap_err();
+    assert!(!conflict.is_empty());
+    assert_eq!(rig.core.workspace.read_chats().unwrap().len(), chats, "a conflicting replay creates no second successor");
     assert_eq!(rig.core.workspace.chat("handoff-worker").unwrap().unwrap().parent_chat_id.as_deref(), Some(successor));
     // The chat that handed itself off is ended: archived and marked, never left as a second owner.
     assert!(rig.core.workspace.chat(CHAT).unwrap().unwrap().archived);
@@ -2314,6 +2317,171 @@ async fn a_coordinator_hands_off_a_stalled_child_through_source_chat() {
     // A retry after the archive returns the same successor.
     let retry = hand_off("stalled-one", "stalled-worker").await.unwrap();
     assert_eq!(retry["chatId"], successor);
+}
+
+fn hand_off_test_config(auto_approve: bool) -> mast_proto::ChatConfig {
+    let mut config: mast_proto::ChatConfig = serde_json::from_value(
+        launch_args("unused", "unused", "workspace-write")["config"].clone(),
+    ).unwrap();
+    config.auto_approve = auto_approve;
+    config
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hand_off_refuses_auto_approve_the_caller_or_the_source_does_not_hold() {
+    let rig = rig().await;
+    let root = create_item(&rig, "auto-root", "Coordinator", None).await;
+    let step = create_item(&rig, "auto-step", "Step", Some(&root)).await;
+    assign_chat(&rig, "auto-root-assignment", CHAT, &root).await;
+    for id in ["auto-worker", "auto-worker-two"] {
+        rig.client.call(methods::MUTATE, json!({"op":"createChat", "chatId":id, "spaceId":SPACE,
+            "deviceId":rig.core.device_id, "parentChatId":CHAT})).await.unwrap();
+        assign_chat(&rig, &format!("{id}-assignment"), id, &step).await;
+    }
+    let workspace = &rig.core.workspace;
+    let lease = rig.core.sessions.agent_tokens().mint(CHAT, "run-auto", SPACE, &rig.core.device_id);
+    let hand_off = |key: &str, source: Option<&str>, auto: bool| {
+        let mut args = json!({ "summary": "Pick the work up", "idempotencyKey": key, "autoApprove": auto });
+        if let Some(source) = source {
+            args["sourceChat"] = json!(source);
+        }
+        tool(&rig, lease.token(), "hand_off_orchestrator", args)
+    };
+    let successor_of = |key: &str| mast_proto::derive_id(&mast_proto::agent_tools::operation_id(CHAT, key), mast_proto::roles::CHAT);
+    // A refusal creates no successor, moves no worker and archives nothing.
+    let assert_untouched = |key: &str, chats: usize| {
+        assert!(workspace.chat(&successor_of(key)).unwrap().is_none());
+        assert_eq!(workspace.read_chats().unwrap().len(), chats);
+        for worker in ["auto-worker", "auto-worker-two"] {
+            let row = workspace.chat(worker).unwrap().unwrap();
+            assert_eq!(row.parent_chat_id.as_deref(), Some(CHAT));
+            assert!(!row.archived);
+        }
+        assert!(!workspace.chat(CHAT).unwrap().unwrap().archived);
+    };
+    let chats = workspace.read_chats().unwrap().len();
+
+    // The caller is not on Auto: neither its own hand-off nor a delegated one may ask for it.
+    workspace.set_chat_config(CHAT, &hand_off_test_config(false)).unwrap();
+    workspace.set_chat_config("auto-worker", &hand_off_test_config(true)).unwrap();
+    workspace.set_chat_config("auto-worker-two", &hand_off_test_config(false)).unwrap();
+    let error = hand_off("auto-own", None, true).await.unwrap_err();
+    assert!(error.contains("autoApprove refused") && error.contains("calling chat is on Auto"), "{error}");
+    assert_untouched("auto-own", chats);
+    // Even a source that is on Auto does not lift the caller's own ceiling.
+    let error = hand_off("auto-caller", Some("auto-worker"), true).await.unwrap_err();
+    assert!(error.contains("autoApprove refused") && error.contains("calling chat is on Auto"), "{error}");
+    assert_untouched("auto-caller", chats);
+
+    // The caller is on Auto but the source is not: a delegated hand-off may not widen it.
+    workspace.set_chat_config(CHAT, &hand_off_test_config(true)).unwrap();
+    let error = hand_off("auto-source", Some("auto-worker-two"), true).await.unwrap_err();
+    assert!(error.contains("autoApprove refused") && error.contains("sourceChat must also be on Auto"), "{error}");
+    assert_untouched("auto-source", chats);
+
+    // A refusal wrote nothing, so the same key succeeds once the posture holds.
+    workspace.set_chat_config("auto-worker-two", &hand_off_test_config(true)).unwrap();
+    let reply = hand_off("auto-source", Some("auto-worker-two"), true).await.unwrap();
+    let successor = reply["chatId"].as_str().unwrap().to_owned();
+    assert_eq!(chats + 1, workspace.read_chats().unwrap().len());
+    assert!(workspace.chat_config(&successor).unwrap().auto_approve);
+    assert!(workspace.chat("auto-worker-two").unwrap().unwrap().archived);
+    // Asking for Ask on an Auto source clears the flag.
+    let reply = hand_off("auto-ask", Some("auto-worker"), false).await.unwrap();
+    assert!(!workspace.chat_config(reply["chatId"].as_str().unwrap()).unwrap().auto_approve);
+    // The caller's own refusal key also replays once the caller holds Auto.
+    let reply = hand_off("auto-own", None, true).await.unwrap();
+    assert!(workspace.chat_config(reply["chatId"].as_str().unwrap()).unwrap().auto_approve);
+}
+
+/// A coordinator with one worker whose report is held for it.
+async fn interrupted_hand_off_rig(prefix: &str) -> (Rig, String) {
+    let rig = rig().await;
+    let item = create_item(&rig, &format!("{prefix}-item"), "Coordinator", None).await;
+    assign_chat(&rig, &format!("{prefix}-assignment"), CHAT, &item).await;
+    let worker = format!("{prefix}-worker");
+    rig.client.call(methods::MUTATE, json!({"op":"createChat", "chatId":worker, "spaceId":SPACE,
+        "deviceId":rig.core.device_id, "parentChatId":CHAT})).await.unwrap();
+    assign_chat(&rig, &format!("{prefix}-worker-assignment"), &worker, &item).await;
+    // A user active in the coordinator holds the worker's report for it.
+    rig.core.orchestrator_wakes.note_user_activity(CHAT, Some(true)).await;
+    rig.client.call(methods::REPORT_TO_PARENT, json!({ "chatId": worker, "text": format!("{prefix} held report") })).await.unwrap();
+    assert_eq!(held_reports(&rig, CHAT, prefix), 1);
+    (rig, worker)
+}
+
+fn held_reports(rig: &Rig, chat: &str, prefix: &str) -> usize {
+    let text = format!("{prefix} held report");
+    rig.core.orchestrator_wakes.status(chat).held.iter().filter(|event| event.summary.contains(&text)).count()
+}
+
+fn turns_with(rig: &Rig, text: &str) -> usize {
+    rig.harness.requests.lock().unwrap().iter().filter(|request| request.prompt.contains(text)).count()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hand_off_interrupted_before_the_workers_move_keeps_the_source_and_replays_to_completion() {
+    use mast_engine::work_outline_launch::LaunchStep;
+    let (rig, worker) = interrupted_hand_off_rig("early").await;
+    let workspace = &rig.core.workspace;
+    let lease = rig.core.sessions.agent_tokens().mint(CHAT, "run-early", SPACE, &rig.core.device_id);
+    let args = json!({"summary":"Continue early", "idempotencyKey":"early-one"});
+    let successor = mast_proto::derive_id(&mast_proto::agent_tools::operation_id(CHAT, "early-one"), mast_proto::roles::CHAT);
+
+    rig.service.inject_launch_fault(Some(LaunchStep::BindingCaptured));
+    assert!(tool(&rig, lease.token(), "hand_off_orchestrator", args.clone()).await.is_err());
+    // The successor chat exists, but nothing moved: the source keeps ownership and its held wake.
+    assert!(workspace.chat(&successor).unwrap().is_some());
+    assert_eq!(workspace.chat(&worker).unwrap().unwrap().parent_chat_id.as_deref(), Some(CHAT));
+    assert_eq!(held_reports(&rig, CHAT, "early"), 1);
+    assert_eq!(held_reports(&rig, &successor, "early"), 0);
+    assert!(!workspace.chat(CHAT).unwrap().unwrap().archived);
+    assert!(workspace.superseded_by(CHAT).is_none());
+    assert!(!rig.core.sessions.has_live_run(&successor));
+    assert_eq!(turns_with(&rig, "Continue early"), 0);
+    let chats = workspace.read_chats().unwrap().len();
+
+    // The same operation finishes the hand-off on the same successor.
+    let reply = tool(&rig, lease.token(), "hand_off_orchestrator", args).await.unwrap();
+    assert_eq!(reply["chatId"], successor.as_str());
+    assert_eq!(workspace.read_chats().unwrap().len(), chats);
+    assert_eq!(workspace.chat(&worker).unwrap().unwrap().parent_chat_id.as_deref(), Some(successor.as_str()));
+    assert_eq!(held_reports(&rig, CHAT, "early"), 0);
+    assert_eq!(held_reports(&rig, &successor, "early"), 1);
+    assert!(workspace.chat(CHAT).unwrap().unwrap().archived);
+    assert_eq!(workspace.superseded_by(CHAT).as_deref(), Some(successor.as_str()));
+    wait_for(|| turns_with(&rig, "Continue early") > 0, "successor turn").await;
+    assert_eq!(turns_with(&rig, "Continue early"), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hand_off_interrupted_after_the_workers_move_replays_to_one_turn_and_an_ended_source() {
+    use mast_engine::work_outline_launch::LaunchStep;
+    let (rig, worker) = interrupted_hand_off_rig("late").await;
+    let workspace = &rig.core.workspace;
+    let lease = rig.core.sessions.agent_tokens().mint(CHAT, "run-late", SPACE, &rig.core.device_id);
+    let args = json!({"summary":"Continue late", "idempotencyKey":"late-one"});
+    let successor = mast_proto::derive_id(&mast_proto::agent_tools::operation_id(CHAT, "late-one"), mast_proto::roles::CHAT);
+
+    rig.service.inject_launch_fault(Some(LaunchStep::TurnQueued));
+    assert!(tool(&rig, lease.token(), "hand_off_orchestrator", args.clone()).await.is_err());
+    // Workers and wakes moved, but the hand-off did not commit: the source is not ended.
+    assert_eq!(workspace.chat(&worker).unwrap().unwrap().parent_chat_id.as_deref(), Some(successor.as_str()));
+    assert_eq!(held_reports(&rig, CHAT, "late"), 0);
+    assert_eq!(held_reports(&rig, &successor, "late"), 1);
+    assert!(!workspace.chat(CHAT).unwrap().unwrap().archived);
+    assert!(workspace.superseded_by(CHAT).is_none());
+    let chats = workspace.read_chats().unwrap().len();
+
+    let reply = tool(&rig, lease.token(), "hand_off_orchestrator", args).await.unwrap();
+    assert_eq!(reply["chatId"], successor.as_str());
+    assert_eq!(workspace.read_chats().unwrap().len(), chats);
+    assert_eq!(held_reports(&rig, &successor, "late"), 1);
+    assert!(workspace.chat(CHAT).unwrap().unwrap().archived);
+    assert_eq!(workspace.superseded_by(CHAT).as_deref(), Some(successor.as_str()));
+    wait_for(|| turns_with(&rig, "Continue late") > 0, "successor turn").await;
+    // The successor's turn ran once, so its first-dispatch hold was released.
+    assert_eq!(turns_with(&rig, "Continue late"), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -12609,27 +12777,151 @@ async fn an_unmatched_build_waits_for_approval_then_queues_and_is_scoped_to_its_
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_build_matching_a_space_rule_queues_at_once_and_counts_one_hit() {
-    use mast_proto::work_outline::{ApprovalRule, ApprovalRuleHarness, SetApprovalRuleParams, WorkOutlineMutation};
     let rig = rig().await;
-    build_queue(&rig);
+    let jobs = build_queue(&rig);
     configure_command_chat(&rig, CHAT, command_config(false, false, SandboxLevel::WorkspaceWrite));
-    let rule = ApprovalRule {
-        id: "rule-build".into(), label: "Checks".into(), created_by: "user".into(),
-        harness: ApprovalRuleHarness::Any, enabled: true, argv_prefix: vec!["cargo".into(), "check".into()],
-        command_regex: None, cwd_scope: None, require_isolated_home: false, constraints: None, hit_count: 0, last_used_at: None,
-    };
-    rig.core.workspace.work_outline_mutate(&WorkOutlineMutation::SetApprovalRule(SetApprovalRuleParams {
-        space_id: SPACE.into(), rule, operation_id: "build-rule".into(), edit_environment: false,
-    }), &user_actor(&rig), &[]).unwrap();
+    set_build_rule(&rig, "rule-build", "build-rule", true);
     let owner = rig.core.sessions.agent_tokens().mint(CHAT, "run-build", SPACE, &rig.core.device_id);
     let args = json!({ "idempotencyKey": "r1", "argv": ["cargo", "check", "--locked"] });
     let first = tool(&rig, owner.token(), "build_enqueue", args.clone()).await.unwrap();
     assert_eq!((first["job"]["state"].as_str(), first["matchedRule"].as_str()), (Some("queued"), Some("rule-build")));
     assert!(first["approvalRequestId"].is_null());
-    tool(&rig, owner.token(), "build_enqueue", args).await.unwrap();
+    let after_first = rule_use(&rig);
+    assert_eq!(after_first.0, 1);
+    let used_at = after_first.1.expect("the hit is stamped");
+    let again = tool(&rig, owner.token(), "build_enqueue", args).await.unwrap();
+    assert_eq!(again["job"]["jobId"], first["job"]["jobId"]);
+    // The replay is not a second use, and there is still one queued job.
+    assert_eq!(rule_use(&rig), (1, Some(used_at)));
+    assert_eq!(jobs.list(&mast_engine::build_jobs::ListFilter { chat_id: Some(CHAT.into()), space_id: Some(SPACE.into()), active_only: false, limit: None }).unwrap().len(), 1);
+}
+
+fn set_build_rule(rig: &Rig, id: &str, operation_id: &str, enabled: bool) {
+    use mast_proto::work_outline::{ApprovalRule, ApprovalRuleHarness, SetApprovalRuleParams, WorkOutlineMutation};
+    let rule = ApprovalRule {
+        id: id.into(), label: "Checks".into(), created_by: "user".into(),
+        harness: ApprovalRuleHarness::Any, enabled, argv_prefix: vec!["cargo".into(), "check".into()],
+        command_regex: None, cwd_scope: None, require_isolated_home: false, constraints: None, hit_count: 0, last_used_at: None,
+    };
+    rig.core.workspace.work_outline_mutate(&WorkOutlineMutation::SetApprovalRule(SetApprovalRuleParams {
+        space_id: SPACE.into(), rule, operation_id: operation_id.into(), edit_environment: false,
+    }), &user_actor(rig), &[]).unwrap();
+}
+
+/// `(hit_count, last_used_at)` of the Space's first approval rule.
+fn rule_use(rig: &Rig) -> (u64, Option<i64>) {
     let snapshot = mast_doc::materialize_work_outline(SPACE, &rig.core.workspace.work_outline_inputs(SPACE));
-    assert_eq!(snapshot.space_settings.approval_rules[0].hit_count, 1);
-    assert!(snapshot.space_settings.approval_rules[0].last_used_at.is_some());
+    let rule = &snapshot.space_settings.approval_rules[0];
+    (rule.hit_count as u64, rule.last_used_at)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_build_refuses_unknown_jobs_and_reads_past_the_end_of_a_log_as_empty() {
+    let (rig, _jobs, _) = build_rig().await;
+    let owner = build_token(&rig, CHAT);
+    for name in ["build_status", "build_log", "build_cancel", "build_wait"] {
+        let error = tool(&rig, owner.token(), name, json!({ "jobId": "no-such-job" })).await.unwrap_err();
+        assert!(!error.is_empty(), "{name}");
+        let missing = tool(&rig, owner.token(), name, json!({})).await.unwrap_err();
+        assert!(missing.contains("jobId is required"), "{name}: {missing}");
+    }
+    let queued = tool(&rig, owner.token(), "build_enqueue", json!({ "idempotencyKey": "log", "argv": ["cargo", "check"] })).await.unwrap();
+    let job = queued["job"]["jobId"].as_str().unwrap();
+    for offset in [0u64, 1, 1_000_000] {
+        let slice = tool(&rig, owner.token(), "build_log", json!({ "jobId": job, "offset": offset, "maxBytes": 64 })).await.unwrap();
+        assert_eq!(slice["text"], "", "offset {offset}");
+        assert_eq!(slice["nextOffset"], offset, "an empty slice does not move the offset back");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn approving_a_cancelled_build_queues_nothing() {
+    use mast_engine::build_jobs::JobState;
+    let (rig, jobs, _) = build_rig().await;
+    let owner = build_token(&rig, CHAT);
+    let queued = tool(&rig, owner.token(), "build_enqueue", json!({ "idempotencyKey": "c", "argv": ["cargo", "test", "c"] })).await.unwrap();
+    let job = queued["job"]["jobId"].as_str().unwrap().to_owned();
+    let request = queued["approvalRequestId"].as_str().unwrap().to_owned();
+    tool(&rig, owner.token(), "build_cancel", json!({ "jobId": job })).await.unwrap();
+    // The card is already closed; approving it is refused or a no-op, and the job never runs.
+    let _ = resolve_card(&rig, &request, &user_actor(&rig));
+    tool(&rig, owner.token(), "build_list", json!({})).await.unwrap();
+    assert_eq!(jobs.get(&job).unwrap().state, JobState::Cancelled);
+    assert_eq!(tool(&rig, owner.token(), "build_status", json!({ "jobId": job })).await.unwrap()["job"]["state"], "cancelled");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approval_waits_through_a_restart_and_queues_once_without_a_rule_hit() {
+    use mast_engine::build_jobs::JobState;
+    let (rig, _jobs, _) = build_rig().await;
+    let owner = build_token(&rig, CHAT);
+    let queued = tool(&rig, owner.token(), "build_enqueue", json!({ "idempotencyKey": "restart", "argv": ["cargo", "test", "r"] })).await.unwrap();
+    let job = queued["job"]["jobId"].as_str().unwrap().to_owned();
+    let request = queued["approvalRequestId"].as_str().unwrap().to_owned();
+    drop(owner);
+    let rig = restarted(rig, || {}).await;
+    let jobs = build_queue(&rig);
+    let owner = build_token(&rig, CHAT);
+    assert!(card(&rig, &request).is_open(), "the approval survives the restart");
+    assert_eq!(jobs.get(&job).unwrap().state, JobState::AwaitingApproval);
+    resolve_card(&rig, &request, &user_actor(&rig)).unwrap();
+    let status = tool(&rig, owner.token(), "build_status", json!({ "jobId": job })).await.unwrap();
+    assert_eq!(status["job"]["state"], "queued");
+    // Approving again, or replaying the enqueue, adds no second job and no rule use.
+    let _ = resolve_card(&rig, &request, &user_actor(&rig));
+    let again = tool(&rig, owner.token(), "build_enqueue", json!({ "idempotencyKey": "restart", "argv": ["cargo", "test", "r"] })).await.unwrap();
+    assert_eq!(again["job"]["jobId"], job);
+    let all = jobs.list(&mast_engine::build_jobs::ListFilter { chat_id: Some(CHAT.into()), space_id: Some(SPACE.into()), active_only: false, limit: None }).unwrap();
+    assert_eq!(all.len(), 1);
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_queued_by_a_rule_keeps_its_one_hit_when_the_rule_is_switched_off_and_mast_restarts() {
+    use mast_engine::build_jobs::JobState;
+    let (rig, _jobs, _) = build_rig().await;
+    set_build_rule(&rig, "rule-keep", "keep-rule", true);
+    let owner = build_token(&rig, CHAT);
+    let args = json!({ "idempotencyKey": "keep", "argv": ["cargo", "check", "keep"] });
+    let first = tool(&rig, owner.token(), "build_enqueue", args.clone()).await.unwrap();
+    assert_eq!(first["matchedRule"], "rule-keep");
+    let job = first["job"]["jobId"].as_str().unwrap().to_owned();
+    let used = rule_use(&rig);
+    assert_eq!(used.0, 1);
+    // Switching the rule off later neither un-queues the job nor re-evaluates the replay.
+    set_build_rule(&rig, "rule-keep", "keep-off", false);
+    let off = tool(&rig, owner.token(), "build_enqueue", args.clone()).await.unwrap();
+    assert_eq!(off["job"]["jobId"], job);
+    assert_eq!(rule_use(&rig).0, 1);
+    drop(owner);
+    let rig = restarted(rig, || {}).await;
+    let jobs = build_queue(&rig);
+    let owner = build_token(&rig, CHAT);
+    assert_eq!(jobs.get(&job).unwrap().state, JobState::Queued);
+    let after = tool(&rig, owner.token(), "build_enqueue", args).await.unwrap();
+    assert_eq!(after["job"]["jobId"], job);
+    assert_eq!(rule_use(&rig).0, 1, "a restart is not a second use");
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rule_added_or_removed_after_enqueue_does_not_count_a_use_for_a_job_it_did_not_match() {
+    let (rig, jobs, _) = build_rig().await;
+    let owner = build_token(&rig, CHAT);
+    let queued = tool(&rig, owner.token(), "build_enqueue", json!({ "idempotencyKey": "late", "argv": ["cargo", "check", "late"] })).await.unwrap();
+    assert_eq!(queued["job"]["state"], "awaiting_approval");
+    let job = queued["job"]["jobId"].as_str().unwrap().to_owned();
+    let request = queued["approvalRequestId"].as_str().unwrap().to_owned();
+    // A rule that would match now was not what queued this job: the user's approval did.
+    set_build_rule(&rig, "rule-late", "late-rule", true);
+    resolve_card(&rig, &request, &user_actor(&rig)).unwrap();
+    tool(&rig, owner.token(), "build_list", json!({})).await.unwrap();
+    assert_eq!(jobs.get(&job).unwrap().state, mast_engine::build_jobs::JobState::Queued);
+    assert_eq!(rule_use(&rig).0, 0);
+    // Disabling the rule leaves the queued job and the retry replays it without a use.
+    set_build_rule(&rig, "rule-late", "late-off", false);
+    let again = tool(&rig, owner.token(), "build_enqueue", json!({ "idempotencyKey": "late", "argv": ["cargo", "check", "late"] })).await.unwrap();
+    assert_eq!(again["job"]["jobId"], job);
 }
 
 // Build queue startup: what engine assembly does with `<data dir>/build-queue.json`.
@@ -13373,6 +13665,7 @@ async fn approved_rig(with_queue: bool) -> ApprovedRig {
         start_path: false,
         launch: None,
         reviewer: None,
+        pointers: Default::default(),
         state: mast_proto::DispatchState::Started { chat_id: REVIEWER.into() },
         updated_at: 1,
     });
