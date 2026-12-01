@@ -1006,17 +1006,17 @@ impl ToolCatalogProfile {
                 tool.description = "Read your work item's pinned plan, answers, open comments and picked options. Call at chat start and build on the pinned revision when present.";
             }
             agent_tool_names::CREATE_USER_ACTION_REQUEST => {
-                tool.description = "Ask the user in chat and in Required Actions when this item is blocked. Use a one-line request, detail for context and dedupeKey per topic (updates an open request; replaces idempotencyKey). Resolve after the user answers. Options use id and label. Link targets use type and id (artifact/chat), path and optional line (file), optional branch (diff), or url (pr/url).";
+                tool.description = "Ask the user in chat and in Required Actions when this item is blocked. Use a one-line request, detail for context and dedupeKey per topic (updates an open request; replaces idempotencyKey). Options use id and label. Link targets use type and id (artifact/chat), path and optional line (file), optional branch (diff), or url (pr/url).";
                 tool.input_schema["properties"]["links"]["items"]["properties"]["target"] = json!({"type": "object"});
             }
             agent_tool_names::ARTIFACT_RENDER_CHECK => {
                 tool.description = "Check a visual artifact by artifactId or path after edits. Inspect warnings and screenshots (set screenshots=true). Report renderUnavailable.";
             }
             agent_tool_names::RUN_COMMAND => {
-                tool.description = "Start an allowed long command or attach using its idempotencyKey. Returns the log path; end the turn and Mast wakes you on exit. Use command_status to check state. Read-only chats cannot start commands.";
+                tool.description = "Start an allowed long command or attach using its idempotencyKey. Returns the log path; end the turn and Mast wakes you on exit. Use command_status to check state.";
             }
             agent_tool_names::BIND_CHAT_WORKTREE => {
-                tool.description = "Call immediately after git worktree add and on resume. Pass the absolute git rev-parse --show-toplevel path once per repository or submodule worktree. Rebinding the same path is idempotent.";
+                tool.description = "Call immediately after git worktree add and on resume. Pass the absolute git rev-parse --show-toplevel path once per repository or submodule worktree.";
             }
             agent_tool_names::REVIEW_GET => {
                 tool.description = "Read this chat's published review, or null. Select with prUrl or target (kind pr or branch, headSha, repo, base fields); omit both for the latest.";
