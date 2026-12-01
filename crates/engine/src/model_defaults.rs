@@ -810,7 +810,7 @@ mod tests {
         stored.reasoning = Some(High);
         stored.model_options.insert("contextWindow".into(), "128000".into());
         let settings = snapshot(WorkOutlineSpaceSettings {
-            worker_context_window: Some(500_000),
+            worker_context_window: Some(1_000_000),
             ..role_setting(
                 LaunchRole::Worker,
                 RoleModelSetting { effort: FieldSetting::Value(Low), ..Default::default() },
