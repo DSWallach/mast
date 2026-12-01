@@ -52,15 +52,28 @@ pub(crate) fn offered_windows(models: &[Model], model: Option<&str>) -> Vec<(u64
     sizes
 }
 
-/// The offered size for a resolved default of `wanted` tokens: itself when
-/// offered, else the largest below it, else 200K when that is offered (the
-/// default, which may sit above a small role window). `None` when nothing fits.
-fn lowered_window(wanted: u64, offered: &[(u64, String)]) -> Option<&(u64, String)> {
-    offered
-        .iter()
-        .rev()
-        .find(|(size, _)| *size <= wanted)
-        .or_else(|| offered.iter().find(|(size, _)| *size == mast_proto::DEFAULT_WORKER_CONTEXT_WINDOW))
+/// What a resolved window default becomes on a model that offers `offered`.
+enum Window {
+    /// The model offers exactly the wanted size (its choice id).
+    Applied(String),
+    /// The wanted size is above the model's largest: the largest, with a note.
+    Clamped(u64, String),
+    /// The model offers no window option, so there is nothing to set.
+    NotOffered,
+    /// The model offers windows but not the wanted one: the launch must not
+    /// run with another size.
+    Unavailable,
+}
+
+fn applied_window(wanted: u64, offered: &[(u64, String)]) -> Window {
+    let Some((largest, largest_choice)) = offered.last() else { return Window::NotOffered };
+    if let Some((_, choice)) = offered.iter().find(|(size, _)| *size == wanted) {
+        Window::Applied(choice.clone())
+    } else if wanted > *largest {
+        Window::Clamped(*largest, largest_choice.clone())
+    } else {
+        Window::Unavailable
+    }
 }
 
 /// The role a launch plays: a standing role's own, a role the caller named, or
@@ -235,7 +248,7 @@ pub(crate) fn with_role_defaults(
     successor: bool,
     levels_of: HarnessLevels<'_>,
     choices_of: WindowChoices<'_>,
-) -> (CreateChatForWorkItemParams, Vec<String>) {
+) -> Result<(CreateChatForWorkItemParams, Vec<String>), String> {
     let mut p = p.clone();
     let mut notes = Vec::new();
     let role = launch_role(&p);
@@ -359,24 +372,34 @@ pub(crate) fn with_role_defaults(
         // After the model is final: the offered sizes belong to that model.
         let offered = choices_of(config.harness, config.model.as_deref());
         let harness = harness_name(config.harness);
-        match lowered_window(wanted, &offered) {
-            Some((size, choice)) => {
-                if *size != wanted {
-                    notes.push(format!(
-                        "The {} default context window {wanted} is not offered on {harness}; started at {choice}.",
-                        role.as_str()
-                    ));
-                }
-                config.model_options.insert(CONTEXT_WINDOW_OPTION.into(), choice.clone().into());
+        match applied_window(wanted, &offered) {
+            Window::Applied(choice) => {
+                config.model_options.insert(CONTEXT_WINDOW_OPTION.into(), choice.into());
             }
-            None => notes.push(format!(
+            Window::Clamped(size, choice) => {
+                notes.push(format!(
+                    "The {} default context window {wanted} is above what {} offers on {harness}; started at {size}.",
+                    role.as_str(),
+                    config.model.as_deref().unwrap_or("the default model"),
+                ));
+                config.model_options.insert(CONTEXT_WINDOW_OPTION.into(), choice.into());
+            }
+            Window::NotOffered => notes.push(format!(
                 "The {} default context window {wanted} is not offered on {harness}; no window is set, so it stays at the harness default (200K on Claude).",
                 role.as_str()
             )),
+            Window::Unavailable => {
+                return Err(format!(
+                    "The {} default context window {wanted} cannot be applied to {} on {harness}, which offers {}. The chat was not created.",
+                    role.as_str(),
+                    config.model.as_deref().unwrap_or("the default model"),
+                    offered.iter().map(|(size, _)| size.to_string()).collect::<Vec<_>>().join(", "),
+                ));
+            }
         }
     }
     p.config = Some(config);
-    (p, notes)
+    Ok((p, notes))
 }
 
 #[cfg(test)]
@@ -433,9 +456,23 @@ mod tests {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn with_role_defaults(
+        p: &CreateChatForWorkItemParams,
+        default_harness: HarnessId,
+        chat_id: &str,
+        snapshot: Option<&WorkOutlineSnapshot>,
+        stored: Option<&ChatConfig>,
+        successor: bool,
+        levels_of: HarnessLevels<'_>,
+        choices_of: WindowChoices<'_>,
+    ) -> (CreateChatForWorkItemParams, Vec<String>) {
+        super::with_role_defaults(p, default_harness, chat_id, snapshot, stored, successor, levels_of, choices_of).unwrap()
+    }
+
     fn windows(harness: HarnessId, _model: Option<&str>) -> Vec<(u64, String)> {
         let sizes: &[u64] = match harness {
-            HarnessId::Codex => &[128_000, 272_000],
+            HarnessId::Codex => &[128_000, 200_000, 272_000],
             HarnessId::ClaudeCode => &[200_000, 1_000_000],
             _ => &[],
         };
@@ -449,9 +486,16 @@ mod tests {
         p: &CreateChatForWorkItemParams,
         settings: Option<WorkOutlineSpaceSettings>,
     ) -> (ChatConfig, Vec<String>) {
+        try_run(p, settings).unwrap()
+    }
+
+    fn try_run(
+        p: &CreateChatForWorkItemParams,
+        settings: Option<WorkOutlineSpaceSettings>,
+    ) -> Result<(ChatConfig, Vec<String>), String> {
         let snapshot = settings.map(snapshot);
-        let (p, notes) = with_role_defaults(p, HarnessId::ClaudeCode, "chat", snapshot.as_ref(), None, false, &levels, &windows);
-        (p.config.unwrap(), notes)
+        let (p, notes) = super::with_role_defaults(p, HarnessId::ClaudeCode, "chat", snapshot.as_ref(), None, false, &levels, &windows)?;
+        Ok((p.config.unwrap(), notes))
     }
 
     fn role_setting(role: LaunchRole, setting: RoleModelSetting) -> WorkOutlineSpaceSettings {
@@ -570,23 +614,22 @@ mod tests {
         let (codex, notes) = run(&worker(HarnessId::Codex), Some(settings.clone()));
         assert_eq!(codex.model_options["contextWindow"], "128000");
         assert!(notes.is_empty());
-        let (claude, notes) = run(&worker(HarnessId::ClaudeCode), Some(settings));
-        assert_eq!(claude.model_options["contextWindow"], "200k", "below every offered size it starts at 200k");
-        assert_eq!(notes.len(), 1, "a lowered window is noted");
+        let refused = try_run(&worker(HarnessId::ClaudeCode), Some(settings)).unwrap_err();
+        assert!(refused.contains("128000") && refused.contains("The chat was not created"), "{refused}");
         let wide = WorkOutlineSpaceSettings { worker_context_window: Some(1_000_000), ..Default::default() };
         let (claude, notes) = run(&worker(HarnessId::ClaudeCode), Some(wide));
         assert_eq!(claude.model_options["contextWindow"], "1m", "an offered window is applied as set");
         assert!(notes.is_empty());
         let between = WorkOutlineSpaceSettings { worker_context_window: Some(500_000), ..Default::default() };
-        let (claude, notes) = run(&worker(HarnessId::ClaudeCode), Some(between));
-        assert_eq!(claude.model_options["contextWindow"], "200k", "an unoffered window is lowered to the one below");
-        assert_eq!(notes.len(), 1);
+        assert!(
+            try_run(&worker(HarnessId::ClaudeCode), Some(between)).is_err(),
+            "a window between offered sizes is refused, never another size"
+        );
         let item_level = role_setting(
             LaunchRole::Worker,
             RoleModelSetting { context_window: FieldSetting::Value(64_000), ..Default::default() },
         );
-        let (claude, _) = run(&worker(HarnessId::ClaudeCode), Some(item_level.clone()));
-        assert_eq!(claude.model_options["contextWindow"], "200k");
+        assert!(try_run(&worker(HarnessId::ClaudeCode), Some(item_level.clone())).is_err());
         let mut chosen = worker(HarnessId::ClaudeCode);
         chosen.config.as_mut().unwrap().model_options.insert("contextWindow".into(), "1m".into());
         assert_eq!(run(&chosen, Some(item_level.clone())).0.model_options["contextWindow"], "1m", "a chosen window wins");
@@ -623,9 +666,11 @@ mod tests {
             for model in &models {
                 let offered = offered_windows(&models, Some(&model.id));
                 assert!(!offered.is_empty(), "{harness} {} lists no contextWindow option", model.id);
-                let (size, choice) = lowered_window(mast_proto::DEFAULT_WORKER_CONTEXT_WINDOW, &offered)
-                    .unwrap_or_else(|| panic!("{harness} {} has no window for the default", model.id));
-                assert_eq!(*size, mast_proto::DEFAULT_WORKER_CONTEXT_WINDOW, "{harness} {}: {choice}", model.id);
+                assert!(
+                    matches!(applied_window(mast_proto::DEFAULT_WORKER_CONTEXT_WINDOW, &offered), Window::Applied(_)),
+                    "{harness} {} does not offer the default window",
+                    model.id
+                );
             }
         }
     }
@@ -659,9 +704,17 @@ mod tests {
         assert!(offered_windows(&catalog, Some("missing")).is_empty());
         assert_eq!(offered_windows(&catalog, None).len(), 2, "no model names the first one");
         let offered = offered_windows(&catalog, Some("wide"));
-        assert_eq!(lowered_window(500_000, &offered).map(|o| o.0), Some(200_000));
-        assert_eq!(lowered_window(64_000, &offered).map(|o| o.0), Some(200_000), "a small default starts at 200K");
-        assert_eq!(lowered_window(64_000, &[(272_000, "272000".into())]), None);
+        assert!(matches!(applied_window(1_000_000, &offered), Window::Applied(choice) if choice == "1m"));
+        assert!(matches!(applied_window(500_000, &offered), Window::Unavailable), "between sizes is never rounded");
+        assert!(matches!(applied_window(64_000, &offered), Window::Unavailable), "below the smallest is never rounded");
+        assert!(matches!(applied_window(64_000, &[]), Window::NotOffered));
+    }
+
+    #[test]
+    fn a_wanted_window_above_the_largest_clamps_to_it_and_nothing_else_does() {
+        let offered = vec![(200_000, "200k".to_string()), (272_000, "272000".to_string())];
+        assert!(matches!(applied_window(500_000, &offered), Window::Clamped(272_000, choice) if choice == "272000"));
+        assert!(matches!(applied_window(250_000, &offered), Window::Unavailable));
     }
 
     #[test]
@@ -671,18 +724,17 @@ mod tests {
             let offered = windows(harness, None);
             let (c, notes) = run(&worker(harness), Some(settings.clone()));
             let got = &c.model_options["contextWindow"];
-            let (size, _) = lowered_window(200_000, &offered).expect("offered");
-            let expected = offered.iter().find(|(n, _)| n == size).unwrap().1.clone();
+            let expected = offered.iter().find(|(n, _)| *n == 200_000).unwrap().1.clone();
             assert_eq!(got, &serde_json::Value::from(expected), "{harness:?}");
-            assert_eq!(notes.iter().filter(|n| n.contains("context window")).count(), usize::from(*size != 200_000), "{harness:?}");
+            assert!(notes.iter().all(|n| !n.contains("context window")), "{harness:?}");
         }
     }
 
     #[test]
-    fn an_unoffered_window_is_lowered_with_a_note() {
+    fn a_window_above_the_model_maximum_is_clamped_with_a_note() {
         let settings = WorkOutlineSpaceSettings { worker_context_window: Some(500_000), ..Default::default() };
         let (c, notes) = run(&worker(HarnessId::Codex), Some(settings));
-        assert_eq!(c.model_options["contextWindow"], "272000", "the nearest offered size below 500K");
+        assert_eq!(c.model_options["contextWindow"], "272000", "the largest the model offers");
         assert_eq!(notes.iter().filter(|n| n.contains("context window 500000")).count(), 1);
     }
 

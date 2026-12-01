@@ -50,6 +50,11 @@ struct Rig {
 }
 
 async fn rig() -> Rig {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../harness/tests/fixtures/fake-claude.sh");
+    rig_with(fixture).await
+}
+
+async fn rig_with(executable: std::path::PathBuf) -> Rig {
     let tmp = tempfile::Builder::new().prefix("mast-role-model-").tempdir().unwrap();
     let root = std::fs::canonicalize(tmp.path()).unwrap();
     let repo = root.join("repo");
@@ -57,9 +62,8 @@ async fn rig() -> Rig {
     let data = root.join("data");
     std::fs::create_dir_all(&data).unwrap();
     std::fs::write(data.join("device-id"), DEVICE).unwrap();
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../harness/tests/fixtures/fake-claude.sh");
     let harnesses = HarnessRegistry::new();
-    harnesses.register(Arc::new(mast_harness::ClaudeHarness::new().with_executable(fixture)));
+    harnesses.register(Arc::new(mast_harness::ClaudeHarness::new().with_executable(executable)));
     let core = EngineCore::assemble(&data, Arc::new(harnesses), HarnessId::ClaudeCode, None).unwrap();
     let client = mast_rpc::memory_client(core.rpc_service());
     client
@@ -417,5 +421,68 @@ async fn a_lost_reply_retried_under_a_new_operation_id_leaves_one_default_and_on
         .work_outline_inputs(SPACE);
     let snapshot = mast_doc::materialize_work_outline(SPACE, &snapshot);
     assert_eq!(snapshot.space_settings.worker_default_model.as_deref(), Some("claude-haiku-5-5"));
+    rig.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_window_the_model_cannot_take_refuses_the_launch() {
+    let rig = rig().await;
+    create_item(&rig, "w").await;
+    set_default(&rig, "narrow", None, "worker", json!({"contextWindow": {"value": 128_000}})).await;
+    let request = launch_params("w", "w", Some("manager"), None);
+    let refused = rig
+        .client
+        .call(methods::CREATE_CHAT_FOR_WORK_ITEM, serde_json::to_value(&request).unwrap())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("128000") && refused.contains("The chat was not created"), "{refused}");
+    let chat = derive_id(&request.operation_id, roles::CHAT);
+    assert!(rig.core.workspace.chat(&chat).unwrap().is_none(), "no chat was created");
+    rig.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_window_above_the_models_largest_launches_at_that_largest() {
+    let rig = rig().await;
+    create_item(&rig, "w").await;
+    set_default(&rig, "huge", None, "worker", json!({"contextWindow": {"value": 5_000_000}})).await;
+    let config = start(&rig, &launch_params("w", "w", Some("manager"), None)).await;
+    assert_eq!(config.model_options["contextWindow"], "1m");
+    rig.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_catalog_that_cannot_be_read_refuses_a_launch_that_needs_its_window() {
+    let rig = rig_with(std::path::PathBuf::from("/nonexistent/claude")).await;
+    create_item(&rig, "w").await;
+    let request = launch_params("w", "w", Some("manager"), None);
+    let refused = rig
+        .client
+        .call(methods::CREATE_CHAT_FOR_WORK_ITEM, serde_json::to_value(&request).unwrap())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("context window cannot be checked"), "{refused}");
+    rig.core.shutdown().await;
+}
+
+/// The model editor and the launch read one catalog: a window only the
+/// `models.json` overlay lists is the window a launch applies.
+#[tokio::test]
+async fn a_window_listed_only_by_the_models_file_is_the_window_a_launch_applies() {
+    let rig = rig().await;
+    create_item(&rig, "w").await;
+    let file = rig._tmp.path().join("data").join("models.json");
+    std::fs::write(
+        file,
+        r#"{"format":"mast.models/v1","harnesses":{"claude-code":{"models":[
+            {"id":"overlay-wide","label":"Overlay","options":[{"id":"contextWindow","label":"Context Window",
+              "choices":[{"id":"default","label":"Default (200K)"},{"id":"400k","label":"400K"}],"defaultChoice":"default"}]}]}}}"#,
+    )
+    .unwrap();
+    set_default(&rig, "wide", None, "worker", json!({"contextWindow": {"value": 400_000}})).await;
+    let config = start(&rig, &launch_params("w", "w", Some("manager"), Some("overlay-wide"))).await;
+    assert_eq!(config.model_options["contextWindow"], "400k");
     rig.core.shutdown().await;
 }

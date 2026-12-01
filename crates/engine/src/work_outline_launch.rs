@@ -749,7 +749,7 @@ impl WorkItemLaunchService {
                     config.reasoning = None;
                     config.model_options = Default::default();
                 }
-                let (moved, _) = self.with_role_defaults(&moved, harness, chat_id, Some(snapshot), None, false).await;
+                let (moved, _) = self.with_role_defaults(&moved, harness, chat_id, Some(snapshot), None, false).await?;
                 Ok(Some(moved))
             }
         }
@@ -1351,13 +1351,13 @@ impl WorkItemLaunchService {
         snapshot: Option<&mast_proto::work_outline::WorkOutlineSnapshot>,
         stored: Option<&ChatConfig>,
         successor: bool,
-    ) -> (CreateChatForWorkItemParams, Vec<String>) {
+    ) -> Result<(CreateChatForWorkItemParams, Vec<String>), WorkOutlineError> {
         let levels = |harness| self.sessions.reasoning_levels_of(harness);
         // The offered windows come from an async catalog, the defaults from a
         // synchronous pass: a first pass learns which harness the launch ends
         // on, the catalog is read for it, and the second pass uses it.
         let asked = Mutex::new(None);
-        crate::model_defaults::with_role_defaults(
+        let _ = crate::model_defaults::with_role_defaults(
             p, default_harness, chat_id, snapshot, stored, successor, &levels,
             &|harness, _| {
                 *asked.lock().unwrap_or_else(|e| e.into_inner()) = Some(harness);
@@ -1365,16 +1365,21 @@ impl WorkItemLaunchService {
             },
         );
         let asked = asked.into_inner().unwrap_or_else(|e| e.into_inner());
-        let catalog = match asked {
-            Some(harness) => self.sessions.window_catalog(harness).await,
-            None => Vec::new(),
-        };
+        // The first pass asks only when a window is wanted, so a catalog that
+        // cannot be read refuses that launch and no other.
+        let catalog = match (asked, self.doc_host.data_dir()) {
+            (Some(harness), Some(root)) => self.sessions.window_catalog(&root, harness).await,
+            (Some(_), None) => Err("the engine has no data directory to read the model catalog from".into()),
+            (None, _) => Ok(Vec::new()),
+        }
+        .map_err(|why| error(WorkOutlineErrorCode::Invalid, format!("The context window cannot be checked: {why}. The chat was not created.")))?;
         crate::model_defaults::with_role_defaults(
             p, default_harness, chat_id, snapshot, stored, successor, &levels,
             &|harness, model| {
                 if Some(harness) == asked { crate::model_defaults::offered_windows(&catalog, model) } else { Vec::new() }
             },
         )
+        .map_err(|why| error(WorkOutlineErrorCode::Invalid, why))
     }
 
     /// `p` with its model, effort and window filled from the role defaults
@@ -1386,10 +1391,10 @@ impl WorkItemLaunchService {
         chat_id: &str,
         snapshot: Option<&mast_proto::work_outline::WorkOutlineSnapshot>,
         successor: bool,
-    ) -> (CreateChatForWorkItemParams, Vec<String>) {
+    ) -> Result<(CreateChatForWorkItemParams, Vec<String>), WorkOutlineError> {
         let stored = self.workspace.chat(chat_id).ok().flatten().and_then(|chat| chat.config);
         let (mut filled, notes) =
-            self.with_role_defaults(p, self.doc_host.harness_for(chat_id), chat_id, snapshot, stored.as_ref(), successor).await;
+            self.with_role_defaults(p, self.doc_host.harness_for(chat_id), chat_id, snapshot, stored.as_ref(), successor).await?;
         let parent_rules = p.parent_chat_id.as_deref()
             .and_then(|id| self.workspace.chat_config(id))
             .is_some_and(|config| config.approval_rules && !config.auto_approve);
@@ -1398,7 +1403,7 @@ impl WorkItemLaunchService {
                 config.approval_rules = true;
             }
         }
-        (filled, notes)
+        Ok((filled, notes))
     }
 
     pub(crate) async fn prepare_automatic_handoff(
@@ -1407,7 +1412,7 @@ impl WorkItemLaunchService {
     ) -> Result<AutomaticHandoff, WorkOutlineError> {
         let request = self.handoff_successor_request(request, source)?;
         let successor = derive_id(&request.operation_id, roles::CHAT);
-        let (request, _) = self.prepare_launch_model(&request, &successor, None, true).await;
+        let (request, _) = self.prepare_launch_model(&request, &successor, None, true).await?;
         let execution = self.effective_configuration(&request, space).await?;
         let snapshot = mast_doc::materialize_work_outline(space, &self.workspace.work_outline_inputs(space));
         let instructions = snapshot.effective_instructions(&request.work_item_id);
@@ -1738,7 +1743,7 @@ No active workers.");
         // stored, so a later change to a default never reaches it.
         let mut launch_notes = Vec::new();
         let filled = if automatic.is_none() || (lead_launch && p.config.is_none()) {
-            let (filled, notes) = self.prepare_launch_model(p, &chat_id, Some(&snapshot), hand_off.is_some()).await;
+            let (filled, notes) = self.prepare_launch_model(p, &chat_id, Some(&snapshot), hand_off.is_some()).await?;
             launch_notes = notes;
             Some(filled)
         } else {

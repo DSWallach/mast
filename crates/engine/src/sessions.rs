@@ -1121,17 +1121,19 @@ impl SessionsEngine {
             .map(|d| d.reasoning_levels)
     }
 
-    /// The models a harness lists, for reading the context windows it offers.
-    /// The harness's own catalog (its in-memory cache once warm), bounded so a
-    /// slow discovery cannot hold a launch; its static list stands in when the
-    /// catalog is unavailable, and an unregistered harness lists nothing.
-    pub(crate) async fn window_catalog(&self, harness: HarnessId) -> Vec<mast_proto::Model> {
+    /// The models a harness lists, for reading the context windows it offers:
+    /// the catalog the model editor and picker show (cache, live discovery and
+    /// the `models.json` overlay), so a launch applies the window the editor
+    /// named. It waits for discovery, bounded, and fails rather than guess; an
+    /// unregistered harness lists nothing.
+    pub(crate) async fn window_catalog(&self, root: &std::path::Path, harness: HarnessId) -> Result<Vec<mast_proto::Model>, String> {
         let Ok(resolved) = self.inner.registry.resolve(harness) else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
-        match tokio::time::timeout(std::time::Duration::from_secs(5), resolved.model_catalog(false)).await {
-            Ok(Ok(catalog)) => catalog.models,
-            _ => resolved.fallback_models(),
+        match tokio::time::timeout(std::time::Duration::from_secs(60), crate::model_catalogs::list(root, resolved, false)).await {
+            Ok(Ok(models)) => Ok(models),
+            Ok(Err(error)) => Err(error.to_string()),
+            Err(_) => Err("the model catalog did not answer in time".into()),
         }
     }
 
