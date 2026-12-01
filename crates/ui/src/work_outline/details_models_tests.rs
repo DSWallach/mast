@@ -688,9 +688,10 @@ fn a_model_the_synced_price_table_lacks_shows_no_price_and_an_unsynced_table_sho
 }
 
 #[test]
-fn the_refetch_button_is_hidden_until_the_rpc_flag_is_on_and_the_prices_chip_is_read_only_off_the_space_root() {
-    const { assert!(!PRICE_REFETCH_AVAILABLE) };
-    assert!(!refetch_visible(PRICE_REFETCH_AVAILABLE, true));
+fn the_refetch_button_is_offered_on_the_space_root_only() {
+    const { assert!(PRICE_REFETCH_AVAILABLE) };
+    assert!(refetch_visible(PRICE_REFETCH_AVAILABLE, true));
+    assert!(!refetch_visible(PRICE_REFETCH_AVAILABLE, false));
     assert!(refetch_visible(true, true));
     assert!(!refetch_visible(true, false), "only the Space root can re-fetch");
 }

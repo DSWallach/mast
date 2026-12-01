@@ -2010,6 +2010,24 @@ impl RegistryDoc {
         Ok(true)
     }
 
+    /// Engine-owned: record how the chat was launched. The first value wins, so
+    /// a retry or a later role change never rewrites it.
+    pub fn set_chat_launch_role_if_absent(&mut self, chat_id: &str, role: &str) -> Result<bool, DocError> {
+        if !self.row_exists(KIND_CHATS, chat_id) {
+            return Ok(false);
+        }
+        if self.row(KIND_CHATS, chat_id).is_some_and(|row| row.fields.contains_key("launchRole")) {
+            return Ok(false);
+        }
+        self.write(
+            KIND_CHATS,
+            chat_id,
+            OpKind::Update,
+            fields([("launchRole", json!(role))]),
+        );
+        Ok(true)
+    }
+
     /// Engine-owned: the scheduled task an imported chat is a run of.
     pub fn set_chat_scheduled_task(&mut self, chat_id: &str, task: &str) -> Result<bool, DocError> {
         if !self.row_exists(KIND_CHATS, chat_id) {

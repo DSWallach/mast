@@ -262,6 +262,7 @@ fn stats_json_reads_local_ledger_and_leaves_a_fresh_home_untouched() {
         canary: false,
         experiment_pinned: false,
         link: None,
+        launch_role: None,
     };
     ledger.record_run(&run).unwrap();
     run.end = AttemptEnd::VerifiedGate {

@@ -64,6 +64,9 @@ pub(crate) use swarm_section::preview_snapshot as swarm_preview_snapshot;
 #[path = "details_models.rs"]
 mod models_section;
 
+#[path = "details_pricing.rs"]
+mod pricing_section;
+
 #[path = "details_sections.rs"]
 mod sections_support;
 
@@ -407,6 +410,8 @@ pub(crate) struct WorkItemDetails {
     pub(crate) swarm: swarm_section::SwarmState,
     /// Per-role model defaults: the table, its editor and the Undo toast (`details_models.rs`).
     models: models_section::ModelsState,
+    /// Cached model price status and the re-fetch control (`details_pricing.rs`).
+    pricing: pricing_section::PricingState,
     /// Container templates: the rules editor (`details_container_template.rs`).
     pub(crate) container_template: container_template_section::ContainerTemplateState,
     template_name_input: Entity<ComposerInput>,
@@ -675,6 +680,7 @@ impl WorkItemDetails {
             manager: Default::default(),
             swarm: Default::default(),
             models: Default::default(),
+            pricing: Default::default(),
             container_template: Default::default(),
             template_name_input,
             _subscriptions: subscriptions,

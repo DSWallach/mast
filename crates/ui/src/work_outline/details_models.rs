@@ -29,8 +29,8 @@ use crate::work_outline::hints::{HintKey, WithHint};
 
 /// Whether Auto can be chosen. It waits for the router.
 pub(super) const AUTO_SELECTABLE: bool = false;
-/// Whether the Space root offers "Re-fetch pricing". It waits for the price RPC.
-pub(super) const PRICE_REFETCH_AVAILABLE: bool = false;
+/// Whether the Space root offers "Re-fetch pricing" (the `RefetchPricing` RPC).
+pub(super) const PRICE_REFETCH_AVAILABLE: bool = true;
 
 /// How long the snapshot may take to show a written value before the row
 /// settles for "Saved" with no Undo.
@@ -1358,10 +1358,15 @@ impl WorkItemDetails {
         let item_id = self.item_id.clone();
         self.models.sync_scope(&item_id);
         self.models_sync_flows(cx);
+        self.ensure_pricing_status(cx);
         let space_root = item.is_none();
+        let price_state = match self.price_sync_date() {
+            Some(date) => PriceState::Synced { date },
+            None => PriceState::NotSynced,
+        };
         let summary = vec![
             super::super::section_summaries::models_custom_chip(count_custom(snapshot, &item_id, space_root)),
-            price_chip(&self.models.prices.state()),
+            price_chip(&price_state),
         ];
         Some(self.section("models", "Models", summary, false, theme, cx, |this, cx| {
             this.render_models_body(item, snapshot, theme, cx)
@@ -1413,7 +1418,11 @@ impl WorkItemDetails {
     fn render_prices_row(&self, space_root: bool, theme: &Theme, cx: &mut Context<Self>) -> Div {
         let mut row = crate::components::outline_detail_row(theme).flex_wrap();
         if refetch_visible(PRICE_REFETCH_AVAILABLE, space_root) {
-            row = row.child(small_button("models-refetch-prices".into(), "Re-fetch pricing", theme).on_click(cx.listener(|_, _, _, _| {})));
+            let label = if self.price_refetching() { "Fetching prices…" } else { "Re-fetch pricing" };
+            row = row.child(small_button("models-refetch-prices".into(), label, theme).on_click(cx.listener(|this, _, _, cx| this.refetch_pricing(cx))));
+            if let Some(message) = self.price_message() {
+                row = row.child(note_line(message.to_owned(), "models-prices-message", theme.text_faint, theme));
+            }
         }
         if !space_root {
             let space_id = self.space_id.clone();

@@ -68,6 +68,7 @@ pub mod merge_queue;
 pub mod manager_controls;
 pub mod manager_status;
 pub mod model_fit;
+pub mod pricing;
 pub(crate) mod model_defaults;
 mod model_catalogs;
 pub mod orchestrator_wakes;
@@ -559,6 +560,11 @@ impl EngineCore {
             .ok();
         if let Some(ledger) = &model_fit {
             orchestrator_wakes.set_model_fit(ledger.clone());
+            let prices = pricing::shared(&data_dir.join("pricing"));
+            ledger.set_price_store(prices.clone());
+            if !mast_harness::soak::enabled() {
+                pricing::start_background_sync(prices);
+            }
         }
         // Load device-local grants before wiring sessions: wiring starts queue
         // drains, and a recovered Assistant turn must see its designation.

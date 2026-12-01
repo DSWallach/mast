@@ -387,6 +387,16 @@ impl WorkOutlineActions {
         self.call(methods::LIST_MODELS, params, decode_json::<Vec<mast_proto::Model>>)
     }
 
+    /// The cached model price status on `target_device` (this device when `None`).
+    pub(crate) fn pricing_status(&self, target_device: Option<String>) -> Task<Result<serde_json::Value, WorkOutlineError>> {
+        self.call(methods::GET_PRICING_STATUS, targeted(target_device), decode_json::<serde_json::Value>)
+    }
+
+    /// Fetch the model price list now on `target_device`.
+    pub(crate) fn refetch_pricing(&self, target_device: Option<String>) -> Task<Result<serde_json::Value, WorkOutlineError>> {
+        self.call(methods::REFETCH_PRICING, targeted(target_device), decode_json::<serde_json::Value>)
+    }
+
     /// The harnesses `target_device` offers (this device when `None`), each
     /// with the reasoning ladder it advertises.
     pub(crate) fn list_harnesses(
@@ -862,6 +872,14 @@ fn mismatched_query() -> WorkOutlineError {
         WorkOutlineErrorCode::Invalid,
         "Work Outline query reply does not match the request",
     )
+}
+
+fn targeted(target_device: Option<String>) -> serde_json::Value {
+    let mut params = serde_json::json!({});
+    if let Some(target) = target_device {
+        params["targetDeviceId"] = serde_json::json!(target);
+    }
+    params
 }
 
 #[cfg(test)]

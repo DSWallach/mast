@@ -38,7 +38,7 @@ const DEMOTED_MODELS_TO_RAISE_FLOOR: u32 = 2;
 /// Clean canary passes in a row that lower a floor by one tier.
 pub const CANARY_PASSES_TO_DEESCALATE: u32 = 2;
 
-pub(super) const SCHEMA_VERSION: i64 = 5;
+pub(super) const SCHEMA_VERSION: i64 = 6;
 
 /// A model as launched: the harness and its model id.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -128,9 +128,12 @@ pub struct FloorState {
     pub canary_passes: u32,
 }
 
-/// Handle to the ledger. Clones share one connection.
+/// Handle to the ledger. Clones share one connection and one price store.
 #[derive(Clone)]
-pub struct ModelFitLedger(Arc<Mutex<Connection>>);
+pub struct ModelFitLedger(
+    Arc<Mutex<Connection>>,
+    Arc<Mutex<Option<Arc<crate::pricing::PriceStore>>>>,
+);
 
 impl ModelFitLedger {
     /// Open or create `model-fit.sqlite3` under the profile store `root`.
@@ -197,12 +200,29 @@ impl ModelFitLedger {
         if version < 5 {
             tx.execute_batch(super::runs::HANDOFF_SCHEMA)
                 .map_err(fail)?;
+        }
+        if version < 6 {
+            tx.execute_batch(super::runs::COST_ROLE_SCHEMA)
+                .map_err(fail)?;
             tx.execute_batch(super::runs::RUNS_VIEW).map_err(fail)?;
+        }
+        if version < SCHEMA_VERSION {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)
                 .map_err(fail)?;
         }
         tx.commit().map_err(fail)?;
-        Ok(Self(Arc::new(Mutex::new(db))))
+        Ok(Self(Arc::new(Mutex::new(db)), Arc::default()))
+    }
+
+    /// Price the runs this ledger records from `store`. Without one, cost stays empty.
+    pub fn set_price_store(&self, store: Arc<crate::pricing::PriceStore>) {
+        *self.1.lock().unwrap_or_else(|p| p.into_inner()) = Some(store);
+    }
+
+    /// The price snapshot to use for one record, read once before its transaction.
+    pub(super) fn price_snapshot(&self) -> Option<Arc<crate::pricing::PriceSnapshot>> {
+        let store = self.1.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        store?.snapshot()
     }
 
     pub(super) fn write<T>(

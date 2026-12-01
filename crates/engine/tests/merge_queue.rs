@@ -2466,6 +2466,7 @@ async fn model_fit_recovers_landed_review_pins_and_infrastructure_from_the_queue
         canary: false,
         experiment_pinned: false,
         link: None,
+        launch_role: None,
     };
     ledger.record_run(&run).unwrap();
     let request = land_for_completion(&workspace, &f.queue, &resolver, &event).unwrap().unwrap();
@@ -2688,6 +2689,7 @@ async fn model_fit_shares_gate_scores_and_scores_a_second_request_from_the_same_
         canary: false,
         experiment_pinned: false,
         link: None,
+        launch_role: None,
     };
     ledger.record_run(&run).unwrap();
     let retry = f.queue.submit(request()).unwrap();

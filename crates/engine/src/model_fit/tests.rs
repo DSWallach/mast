@@ -86,6 +86,7 @@ fn run(chat_id: &str, end: AttemptEnd) -> RunRecord {
         canary: false,
         experiment_pinned: false,
         link: None,
+        launch_role: None,
     }
 }
 
@@ -139,22 +140,85 @@ fn run_records_upgrade_v1_and_keep_its_outcomes_and_floors() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))
             .unwrap(),
-        5
+        6
     );
 }
 
+/// The runs view as schema v5 built it, before the launch role and price columns.
+fn v5_view() -> String {
+    super::runs::RUNS_VIEW.replace(
+        "COALESCE(usage.est_cost_micros,run.est_cost_micros) AS est_cost_micros,\n            COALESCE(usage.price_version,run.price_version) AS price_version,\n            COALESCE(usage.price_fetched_ms,run.price_fetched_ms) AS price_fetched_ms,\n            run.launch_role,run.quota_used_pct_start",
+        "run.est_cost_micros,run.quota_used_pct_start",
+    )
+}
+
+/// Put a freshly created ledger back to the v5 shape, which tests then lower further.
+fn downgrade_to_v5(db: &rusqlite::Connection) {
+    db.execute_batch(&format!(
+        "DROP VIEW model_fit_runs;
+         ALTER TABLE run_records DROP COLUMN launch_role;
+         ALTER TABLE run_records DROP COLUMN price_version;
+         ALTER TABLE run_records DROP COLUMN price_fetched_ms;
+         ALTER TABLE run_usage_snapshots DROP COLUMN est_cost_micros;
+         ALTER TABLE run_usage_snapshots DROP COLUMN price_version;
+         ALTER TABLE run_usage_snapshots DROP COLUMN price_fetched_ms;
+         {}
+         PRAGMA user_version=5;",
+        v5_view()
+    ))
+    .unwrap();
+}
+
 #[test]
-fn refuses_a_v6_model_fit_database() {
+fn refuses_a_v7_model_fit_database() {
     let (root, ledger) = ledger();
     drop(ledger);
     let db = rusqlite::Connection::open(root.path().join("model-fit.sqlite3")).unwrap();
-    db.pragma_update(None, "user_version", 6).unwrap();
+    db.pragma_update(None, "user_version", 7).unwrap();
     assert!(ModelFitLedger::open(root.path()).is_err());
     assert!(read_model_stats(root.path()).is_err());
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))
             .unwrap(),
-        6
+        7
+    );
+}
+
+#[test]
+fn stats_report_launch_role_and_null_for_a_chat_with_none() {
+    let (root, ledger) = ledger();
+    let mut tagged = run("worker", AttemptEnd::Reported("0123456".into()));
+    tagged.launch_role = Some("reviewer".into());
+    assert!(ledger.record_run(&tagged).unwrap());
+    assert!(ledger.record_run(&run("old", AttemptEnd::Reported("0123456".into()))).unwrap());
+    let stats = read_model_stats(root.path()).unwrap();
+    let role = |chat: &str| {
+        stats
+            .runs
+            .iter()
+            .find(|run| run["chat_id"] == chat)
+            .map(|run| run["launch_role"].clone())
+            .unwrap()
+    };
+    assert_eq!(role("worker"), "reviewer");
+    assert!(role("old").is_null());
+}
+
+#[test]
+fn read_only_stats_on_a_v5_ledger_leave_it_unupgraded_with_null_role_and_price() {
+    let (root, old) = ledger();
+    old.record_run(&run("worker", AttemptEnd::Reported("0123456".into()))).unwrap();
+    drop(old);
+    let db = rusqlite::Connection::open(root.path().join("model-fit.sqlite3")).unwrap();
+    downgrade_to_v5(&db);
+    let stats = read_model_stats(root.path()).unwrap();
+    assert!(stats.runs[0]["launch_role"].is_null());
+    assert!(stats.runs[0]["price_version"].is_null());
+    assert!(stats.runs[0]["estimated_cost_usd_micros"].is_null());
+    assert_eq!(stats.runs[0]["price_rate_date"], "unknown");
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0)).unwrap(),
+        5
     );
 }
 
@@ -164,6 +228,7 @@ fn run_records_upgrade_v2_preserves_runs_and_marks_unknown_build() {
     old.record_run(&run("worker", AttemptEnd::Reported("0123456".into()))).unwrap();
     drop(old);
     let db = rusqlite::Connection::open(root.path().join("model-fit.sqlite3")).unwrap();
+    downgrade_to_v5(&db);
     db.execute_batch(
         "DROP TABLE run_terminal_attempts;
          ALTER TABLE model_outcomes DROP COLUMN build;
@@ -193,6 +258,7 @@ fn terminal_metering_upgrade_v3_preserves_receipts_and_builds() {
     let (root, old) = ledger();
     drop(old);
     let db = rusqlite::Connection::open(root.path().join("model-fit.sqlite3")).unwrap();
+    downgrade_to_v5(&db);
     db.execute_batch(
         "ALTER TABLE run_terminal_attempts DROP COLUMN metering;
          ALTER TABLE run_observations DROP COLUMN handoff_operation_id;
@@ -224,7 +290,7 @@ fn terminal_metering_upgrade_v3_preserves_receipts_and_builds() {
     assert_eq!(
         db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
             .unwrap(),
-        5
+        6
     );
     assert_eq!(upgraded.outcome_count().unwrap(), 0);
 }
@@ -247,7 +313,9 @@ fn upgrade_rebuilds_a_v3_runs_view_that_duplicates_gate_results() {
     }
     drop(ledger);
     let db = rusqlite::Connection::open(root.path().join("model-fit.sqlite3")).unwrap();
-    let (select, joins) = super::runs::RUNS_VIEW
+    downgrade_to_v5(&db);
+    let view = v5_view();
+    let (select, joins) = view
         .split_once("LEFT JOIN run_observations gate ON")
         .unwrap();
     let (_, tail) = joins
@@ -279,6 +347,7 @@ fn handoff_observation_upgrade_v4_is_keyed_by_source_and_successor() {
     assert!(original.record_run(&source).unwrap());
     drop(original);
     let db = rusqlite::Connection::open(root.path().join("model-fit.sqlite3")).unwrap();
+    downgrade_to_v5(&db);
     db.execute_batch(
         "ALTER TABLE run_observations DROP COLUMN handoff_operation_id;
          UPDATE run_observations SET kind='interrupted', observation_key='' WHERE kind='handoff';
@@ -1419,4 +1488,250 @@ fn experiment_pinned_item_never_triggers_canary_or_model_change() {
         .unwrap_err();
     assert!(matches!(err, RouteError::ExperimentWithoutPin));
     assert_eq!(rig.rolls.get(), 0);
+}
+
+mod cost {
+    use super::*;
+    use crate::pricing::{Fetched, PriceClock, PriceSource, PriceStore};
+    use mast_proto::token_usage::{TokenCounts, UsageMeasurement};
+    use mast_proto::{AgentEvent, HarnessId, RunRequest, SandboxLevel};
+    use std::sync::Arc;
+
+    struct At(i64);
+
+    impl PriceClock for At {
+        fn now_ms(&self) -> i64 {
+            self.0
+        }
+    }
+
+    struct Prices(String);
+
+    impl PriceSource for Prices {
+        fn fetch(&self) -> Fetched<'_> {
+            Box::pin(async move { Ok(self.0.clone().into_bytes()) })
+        }
+    }
+
+    fn list(input: &str) -> Prices {
+        Prices(format!(
+            r#"{{"claude-sonnet-4-5": {{"input_cost_per_token": {input}, "output_cost_per_token": 1.5e-5,
+                "cache_read_input_token_cost": 3e-7, "cache_creation_input_token_cost": 3.75e-6}}}}"#
+        ))
+    }
+
+    async fn priced_ledger() -> (tempfile::TempDir, ModelFitLedger, Arc<PriceStore>) {
+        let (root, ledger) = ledger();
+        let store = Arc::new(PriceStore::with_clock(root.path().join("pricing"), Arc::new(At(T0))));
+        store.refresh(&list("3e-6")).await;
+        ledger.set_price_store(store.clone());
+        (root, ledger, store)
+    }
+
+    fn sonnet(chat: &str, usage: Option<RunUsage>) -> RunRecord {
+        RunRecord {
+            model: Some("claude-sonnet-4-5".into()),
+            usage,
+            ..run(chat, AttemptEnd::Reported("0123456".into()))
+        }
+    }
+
+    fn full_usage() -> RunUsage {
+        RunUsage {
+            input: Some(1000),
+            output: Some(200),
+            cache_read: Some(4000),
+            cache_write: Some(500),
+            reasoning: Some(50),
+            turns: 2,
+            tool_calls: 1,
+        }
+    }
+
+    #[tokio::test]
+    async fn cost_is_stored_with_its_price_version_and_a_replay_keeps_it() {
+        let (root, ledger, store) = priced_ledger().await;
+        assert!(ledger.record_run(&sonnet("worker", Some(full_usage()))).unwrap());
+        let version = store.snapshot().unwrap().version().to_owned();
+        let read = || read_model_stats(root.path()).unwrap().runs[0].clone();
+        let first = read();
+        assert_eq!(first["estimated_cost_usd_micros"], 9_075);
+        assert_eq!(first["price_version"], version.as_str());
+        assert_eq!(first["price_rate_date"], "2027-01-15");
+        // A refresh with new prices, then a replay of the same completion.
+        store.refresh(&list("9e-6")).await;
+        assert_ne!(store.snapshot().unwrap().version(), version);
+        assert!(!ledger.record_run(&sonnet("worker", Some(full_usage()))).unwrap());
+        assert_eq!(read(), first);
+    }
+
+    #[tokio::test]
+    async fn unknown_model_no_prices_and_unmeasured_counts_leave_cost_empty() {
+        let (root, ledger, _store) = priced_ledger().await;
+        let unknown = RunRecord { model: Some("mystery".into()), ..sonnet("a", Some(full_usage())) };
+        let partial = RunUsage { cache_write: None, ..full_usage() };
+        let no_model = RunRecord { model: None, ..sonnet("c", Some(full_usage())) };
+        for record in [unknown, sonnet("b", Some(partial)), no_model, sonnet("d", None)] {
+            assert!(ledger.record_run(&record).unwrap());
+        }
+        let (bare_root, bare) = super::ledger();
+        assert!(bare.record_run(&sonnet("e", Some(full_usage()))).unwrap());
+        for stats in [read_model_stats(root.path()).unwrap(), read_model_stats(bare_root.path()).unwrap()] {
+            for run in &stats.runs {
+                assert!(run["estimated_cost_usd_micros"].is_null(), "{run}");
+                assert!(run["price_version"].is_null());
+                assert_eq!(run["price_rate_date"], "unknown");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_priced_model_with_zero_counts_costs_a_real_zero() {
+        let (root, ledger, _store) = priced_ledger().await;
+        let zero = RunUsage {
+            input: Some(0),
+            output: Some(0),
+            cache_read: Some(0),
+            cache_write: Some(0),
+            ..full_usage()
+        };
+        assert!(ledger.record_run(&sonnet("worker", Some(zero))).unwrap());
+        let stats = read_model_stats(root.path()).unwrap();
+        assert_eq!(stats.runs[0]["estimated_cost_usd_micros"], 0);
+        assert!(stats.runs[0]["price_version"].is_string());
+    }
+
+    #[tokio::test]
+    async fn roles_split_runs_count_unpriced_apart_and_list_mixed_price_versions() {
+        let (root, ledger, store) = priced_ledger().await;
+        let tagged = |chat: &str, role: Option<&str>| RunRecord {
+            launch_role: role.map(Into::into),
+            ..sonnet(chat, Some(full_usage()))
+        };
+        assert!(ledger.record_run(&tagged("r1", Some("reviewer"))).unwrap());
+        store.refresh(&list("9e-6")).await;
+        assert!(ledger.record_run(&tagged("r2", Some("reviewer"))).unwrap());
+        let unpriced = RunRecord { model: Some("mystery".into()), ..tagged("r3", Some("reviewer")) };
+        assert!(ledger.record_run(&unpriced).unwrap());
+        assert!(ledger.record_run(&tagged("n1", None)).unwrap());
+
+        let roles = read_model_stats(root.path()).unwrap().roles;
+        let by = |role: Option<&str>| {
+            roles.iter().find(|r| r["launch_role"].as_str() == role).unwrap().clone()
+        };
+        let reviewer = by(Some("reviewer"));
+        assert_eq!(reviewer["runs"], 3);
+        assert_eq!(reviewer["priced_runs"], 2);
+        assert_eq!(reviewer["unpriced_runs"], 1);
+        assert_eq!(reviewer["input"], 3000);
+        assert_eq!(reviewer["input_known_runs"], 3);
+        assert_eq!(reviewer["price_versions"].as_array().unwrap().len(), 2);
+        assert_eq!(reviewer["estimated_cost_usd_micros"], 9_075 + 15_075);
+        let none = by(None);
+        assert_eq!(none["runs"], 1);
+        assert_eq!(none["unpriced_runs"], 0);
+        assert_eq!(roles.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn analytics_export_succeeds_with_cost_and_role_populated_and_carries_none_of_it() {
+        use crate::analytics::{bundle, export};
+        use mast_doc::registry::{REGISTRY_DOC_ID, RegistryDoc};
+
+        let (root, ledger, store) = priced_ledger().await;
+        let record = RunRecord { launch_role: Some("canary-role".into()), ..sonnet("worker", Some(full_usage())) };
+        assert!(ledger.record_run(&record).unwrap());
+        let version = store.snapshot().unwrap().version().to_owned();
+
+        let docs_path = root.path().join("docs.sqlite3");
+        let docs = rusqlite::Connection::open(&docs_path).unwrap();
+        docs.execute_batch("CREATE TABLE snapshots (doc_id TEXT PRIMARY KEY, bytes BLOB NOT NULL)").unwrap();
+        docs.execute(
+            "INSERT INTO snapshots VALUES(?1,?2)",
+            rusqlite::params![REGISTRY_DOC_ID, RegistryDoc::new("fixture-one").to_bytes().unwrap()],
+        )
+        .unwrap();
+        drop(docs);
+        let dest = root.path().join("bundle");
+        export::export_local(&dest, "fixture-one", &docs_path, &root.path().join("absent.sqlite3"), Some(vec![]))
+            .unwrap();
+        bundle::read(&dest).unwrap();
+        for entry in std::fs::read_dir(&dest).unwrap() {
+            let contents = std::fs::read_to_string(entry.unwrap().path()).unwrap();
+            for secret in ["canary-role", "launch_role", "price_version", "est_cost", version.as_str()] {
+                assert!(!contents.contains(secret), "{secret} leaked into the bundle");
+            }
+        }
+    }
+
+    fn request() -> RunRequest {
+        RunRequest {
+            prompt: "test".into(),
+            harness: Some(HarnessId::ClaudeCode),
+            model: None,
+            reasoning: None,
+            model_options: Default::default(),
+            cwd: "/test".into(),
+            sandbox: SandboxLevel::ReadOnly,
+            auto_approve: false,
+            approval_rules: false,
+            scheduled_task: None,
+            scheduled_notion_writes: None,
+            resume: None,
+            fork_from: None,
+            attachments: Vec::new(),
+            worktree: None,
+            instructions: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn late_usage_is_priced_on_the_snapshot_row_and_never_refilled() {
+        let (root, ledger, store) = priced_ledger().await;
+        let now = chrono::Utc::now().timestamp_millis();
+        let record = RunRecord {
+            record_id: super::super::runs::attempt_id("late"),
+            at_start: now - 60_000,
+            at_end: now + 60_000,
+            ..sonnet("late", None)
+        };
+        assert!(ledger.record_run(&record).unwrap());
+        let usage = crate::token_usage::TokenUsage::open(root.path()).unwrap();
+        usage.begin("late", "run", &request(), "Conversation");
+        usage.observe(
+            "late",
+            &AgentEvent::UsageMeasurement {
+                measurement: UsageMeasurement {
+                    id: "result".into(),
+                    model: Some("claude-sonnet-4-5".into()),
+                    scope: "turnIncludingChildren".into(),
+                    counts: TokenCounts {
+                        input: 1000,
+                        output: 200,
+                        cache_read: Some(4000),
+                        cache_write: Some(500),
+                        reasoning: Some(50),
+                    },
+                },
+            },
+        );
+        usage.observe(
+            "late",
+            &AgentEvent::Done {
+                status: mast_proto::DoneStatus::Completed,
+                result: None,
+                error: None,
+                session_id: None,
+            },
+        );
+        settle_task_usage(&ledger, &usage, "late").unwrap();
+        let version = store.snapshot().unwrap().version().to_owned();
+        let after = read_model_stats(root.path()).unwrap().runs[0].clone();
+        assert_eq!(after["estimated_cost_usd_micros"], 9_075, "{after}");
+        assert_eq!(after["price_version"], version.as_str());
+        // A refresh and a second settle change nothing.
+        store.refresh(&list("9e-6")).await;
+        settle_task_usage(&ledger, &usage, "late").unwrap();
+        assert_eq!(read_model_stats(root.path()).unwrap().runs[0], after);
+    }
 }

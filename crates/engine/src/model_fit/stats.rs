@@ -14,6 +14,8 @@ use std::path::Path;
 pub struct ModelStats {
     pub ledger_available: bool,
     pub runs: Vec<Value>,
+    /// Task runs grouped by launch role; `null` is a run with no recorded role.
+    pub roles: Vec<Value>,
     pub terminal_attempts: Vec<OutcomeProjection>,
     pub outcomes: Vec<Value>,
 }
@@ -137,12 +139,23 @@ pub fn read_model_stats(root: &Path) -> Result<ModelStats, EngineError> {
         } else {
             "NULL"
         };
+        let (cost, price_version, rate_date, role) = if version >= 6 {
+            (
+                "v.est_cost_micros",
+                "v.price_version",
+                "COALESCE(date(v.price_fetched_ms/1000,'unixepoch'),'unknown')",
+                "r.launch_role",
+            )
+        } else {
+            ("r.est_cost_micros", "NULL", "'unknown'", "NULL")
+        };
         json_rows(&tx, &format!(
             "SELECT json_object(
                 'record_id',r.record_id,'kind',r.kind,'work_item_id',r.work_item_id,'chat_id',r.chat_id,
                 'task_class',json(r.task_class),'harness',r.harness,'model',r.model,'effort',r.effort,
                 'input',v.input,'output',v.output,'cache_read',v.cache_read,'cache_write',v.cache_write,
-                'reasoning',v.reasoning,'estimated_cost_usd_micros',r.est_cost_micros,
+                'reasoning',v.reasoning,'estimated_cost_usd_micros',{cost},'price_version',{price_version},
+                'launch_role',{role},
                 'turns',v.turns,'tool_calls',v.tool_calls,'tested_sha',v.tested_sha,
                 'reviewed_sha',r.reviewed_sha,
                 'approved',json(CASE r.approved WHEN 1 THEN 'true' WHEN 0 THEN 'false' ELSE 'null' END),
@@ -153,7 +166,7 @@ pub fn read_model_stats(root: &Path) -> Result<ModelStats, EngineError> {
                 'task_role',CASE WHEN r.kind='review' THEN 'reviewer'
                                  ELSE COALESCE(json_extract(r.task_class,'$.role'),'unknown') END,
                 'context_window_tokens',r.context_window_tokens,'wall_ms',r.wall_ms,
-                'observed_at_ms',r.at_end,'price_rate_date','unknown',
+                'observed_at_ms',r.at_end,'price_rate_date',{rate_date},
                 'successor_chat_id',v.successor_chat_id,'link_kind',v.link_kind,
                 'handoff_operation_id',CASE WHEN v.link_kind='handoff' THEN COALESCE({handoff_operation},'unknown') END)
              FROM run_records r JOIN model_fit_runs v USING(record_id)
@@ -192,10 +205,49 @@ pub fn read_model_stats(root: &Path) -> Result<ModelStats, EngineError> {
     };
     Ok(ModelStats {
         ledger_available: true,
+        roles: aggregate_roles(&runs),
         runs,
         terminal_attempts,
         outcomes,
     })
+}
+
+/// Group task runs by launch role. Known token counts are summed and an unmeasured
+/// one is left out, so `*_known_runs` says how many runs each sum covers. Cost is
+/// the sum of stored per-run costs over `priced_runs`; runs without a price are
+/// counted in `unpriced_runs`, never as zero. Mixed price versions are listed.
+fn aggregate_roles(runs: &[Value]) -> Vec<Value> {
+    let mut groups: std::collections::BTreeMap<Option<String>, Vec<&Value>> = Default::default();
+    for run in runs.iter().filter(|run| run["kind"] == "task") {
+        let role = run["launch_role"].as_str().map(str::to_owned);
+        groups.entry(role).or_default().push(run);
+    }
+    let sum = |rows: &[&Value], key: &str| {
+        let known: Vec<u64> = rows.iter().filter_map(|run| run[key].as_u64()).collect();
+        (known.iter().sum::<u64>(), known.len())
+    };
+    groups
+        .into_iter()
+        .map(|(role, rows)| {
+            let (input, input_runs) = sum(&rows, "input");
+            let (output, output_runs) = sum(&rows, "output");
+            let (cost, priced) = sum(&rows, "estimated_cost_usd_micros");
+            let versions: std::collections::BTreeSet<&str> = rows
+                .iter()
+                .filter_map(|run| run["price_version"].as_str())
+                .collect();
+            serde_json::json!({
+                "launch_role": role,
+                "runs": rows.len(),
+                "input": input, "input_known_runs": input_runs,
+                "output": output, "output_known_runs": output_runs,
+                "estimated_cost_usd_micros": (priced > 0).then_some(cost),
+                "priced_runs": priced,
+                "unpriced_runs": rows.len() - priced,
+                "price_versions": versions,
+            })
+        })
+        .collect()
 }
 
 fn json_rows<T: serde::de::DeserializeOwned>(

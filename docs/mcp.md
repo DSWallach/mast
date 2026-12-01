@@ -83,6 +83,7 @@ may discard it when rewriting the options.
 | `get_chat` | Reads a reachable chat’s metadata and status, including the same `autoApprove` and `contextWindow` fields. |
 | `list_projects`, `list_devices` | Only the token's project / device. |
 | `whoami`, `list_harnesses`, `list_models` | Unscoped (this device's capabilities). |
+| `model_stats`, `refetch_pricing` | Unscoped, this profile's model-fit ledger and price cache; not offered to Workers or Verifiers. |
 
 ### Long commands: `run_command` / `command_status`
 
@@ -509,6 +510,8 @@ name (default: the local engine's device).
 | `list_projects`    | `WatchSpaces` snapshot                                    |
 | `list_harnesses`   | `ListHarnesses`                                           |
 | `list_models`      | `ListModels {harness}`                                    |
+| `model_stats`      | `GetModelStats` (read-only; every role but Worker and Verifier) |
+| `refetch_pricing`  | `RefetchPricing` (fetch the price list now)               |
 | `list_chats`       | `WatchChats` + `WatchSessions` snapshots (status merged)  |
 | `get_chat`         | above + `WatchDocMessages` opening frame (pending input)  |
 | `create_chat`      | `Mutate createChat` (+ `renameChat`; optional first send) |

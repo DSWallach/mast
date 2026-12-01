@@ -830,12 +830,12 @@ fn dismissing_a_suggestion_writes_its_fingerprint_and_hides_it(cx: &mut gpui::Te
 }
 
 #[gpui::test]
-fn prices_chip_is_read_only_off_the_space_root_and_refetch_is_not_rendered(cx: &mut gpui::TestAppContext) {
+fn prices_chip_is_read_only_off_the_space_root_and_refetch_is_offered_on_it(cx: &mut gpui::TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (overview, _calls, vcx) = pr_overview(cx, dir.path(), sync_snapshot(None), model_list_reply(Ok(claude_catalog())));
     open_models(&overview, vcx, "");
     assert!(has(vcx, "models-prices-chip"), "the chip sits in the section's summary row");
-    assert!(!has(vcx, "models-refetch-prices"), "the button waits for the price RPC");
+    assert!(has(vcx, "models-refetch-prices"), "the Space root can re-fetch");
     assert!(!has(vcx, "models-prices-open-space"), "the Space root is where prices live");
     open_details(&overview, vcx, API);
     vcx.simulate_resize(gpui::size(gpui::px(1200.0), gpui::px(5600.0)));
