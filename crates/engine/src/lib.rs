@@ -336,6 +336,13 @@ impl EngineCore {
     pub async fn test_work_item_launch_guard(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.work_item_launch.test_gate().await
     }
+    /// Skip the provider quota gate, for fake harnesses that have no provider to read.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn test_disable_quota_gate(&self) {
+        self.sessions.test_disable_quota();
+        self.work_item_launch.test_disable_quota();
+    }
     #[cfg(debug_assertions)]
     #[doc(hidden)]
     pub fn test_inject_work_item_launch_fault(&self, step: work_outline_launch::LaunchStep) {

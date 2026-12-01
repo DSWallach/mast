@@ -279,6 +279,8 @@ struct Inner {
     retry_claims: Mutex<std::collections::HashSet<(String, String)>>,
     dispatch_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     turn_quota: OnceLock<TurnGate>,
+    /// Set by integration tests whose fake harnesses have no provider to read.
+    quota_off: std::sync::atomic::AtomicBool,
     /// Harness-native session ids per chat (resume continuity across turns) —
     /// the live-process cache over the durable copy on the workspace chat row
     /// (zeron kept the same pair on `chats.harness_session_id`). An empty
@@ -528,6 +530,7 @@ impl SessionsEngine {
                 retry_claims: Mutex::new(std::collections::HashSet::new()),
                 dispatch_locks: Mutex::new(HashMap::new()),
                 turn_quota: OnceLock::new(),
+                quota_off: std::sync::atomic::AtomicBool::new(false),
                 harness_sessions: Mutex::new(HashMap::new()),
                 titles: OnceLock::new(),
                 token_usage: OnceLock::new(),
@@ -693,7 +696,7 @@ impl SessionsEngine {
                     return Err("the engine stopped".into());
                 };
                 let usage = inner.token_usage.get().cloned();
-                match inner.turn_quota.get() {
+                match inner.turn_gate() {
                     Some(gate) => gate.admit_optional(harness, account_id.as_deref(), usage).await,
                     None => Ok(None),
                 }
@@ -1320,7 +1323,12 @@ impl SessionsEngine {
     }
 
     pub(crate) fn has_turn_quota(&self) -> bool {
-        self.inner.turn_quota.get().is_some()
+        self.inner.turn_gate().is_some()
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn test_disable_quota(&self) {
+        self.inner.quota_off.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     pub(crate) fn quota_activity(&self, store: Arc<mast_sync::DocsStore>) -> Activity {
@@ -1567,7 +1575,7 @@ impl SessionsEngine {
             request.scheduled_notion_writes = scheduled.as_ref().and_then(|task| task.write_to_notion);
             request.scheduled_task = scheduled.map(|task| task.task_name).filter(|name| !name.is_empty());
         }
-        let quota = self.inner.turn_quota.get().filter(|_| harness_id != HarnessId::Mock);
+        let quota = self.inner.turn_gate().filter(|_| harness_id != HarnessId::Mock);
         let command_id = DELIVERY_COMMAND.try_with(Clone::clone).ok();
         let routed = lock(&self.inner.runs).get(chat_id).map(|h| {
             (h.run_id.clone(), h.steerable && h.runtime_config.can_route(harness_id, &request), h.quota_account)
@@ -2955,6 +2963,13 @@ impl SessionsEngine {
 }
 
 impl Inner {
+    fn turn_gate(&self) -> Option<&TurnGate> {
+        if self.quota_off.load(std::sync::atomic::Ordering::SeqCst) {
+            return None;
+        }
+        self.turn_quota.get()
+    }
+
     /// The visible label for a turn that started without a quota check
     /// because its harness has no quota provider.
     fn note_provider_untracked(&self, chat_id: &str, attempt_id: &str, harness_id: HarnessId) {

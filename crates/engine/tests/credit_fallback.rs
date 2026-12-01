@@ -118,6 +118,7 @@ async fn host(root: &Path, harnesses: &[HarnessId], limits: Limits, first_boot: 
         std::fs::write(data.join("device-id"), DEVICE).unwrap();
     }
     let core = EngineCore::assemble(&data, Arc::new(registry), HarnessId::ClaudeCode, None).unwrap();
+    core.test_disable_quota_gate();
     let client = mast_rpc::memory_client(core.rpc_service());
     if first_boot {
         client.call(methods::MUTATE, json!({"op":"createSpace","spaceId":SPACE,"deviceId":DEVICE,"path":repo})).await.unwrap();

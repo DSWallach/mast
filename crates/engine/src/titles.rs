@@ -928,7 +928,7 @@ mod tests {
             })
             .unwrap();
         core.workspace
-            .create_chat("chat-1", None, None, None, None)
+            .create_chat("chat-1", Some("space"), Some("device"), None, None)
             .unwrap();
         let generator = TitleGenerator::new(core.workspace.clone(), registry, core.repos.clone());
         generator.set_quota(Arc::new(|_: HarnessId, _: Option<String>| {

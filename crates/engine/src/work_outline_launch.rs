@@ -512,6 +512,8 @@ pub struct WorkItemLaunchService {
     /// Quota broker consulted before a worker launch (set once by the RPC
     /// surface; absent on bare services, where launches are never held back).
     quota: Arc<std::sync::OnceLock<Arc<dyn LaunchQuotaGate>>>,
+    /// Set by integration tests whose fake harnesses have no provider to read.
+    quota_off: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Asks the quota broker whether a worker may start on a harness.
@@ -574,7 +576,13 @@ impl WorkItemLaunchService {
             fault: Arc::new(Mutex::new(None)),
             peer_leads: Arc::new(Mutex::new(std::collections::HashMap::new())),
             quota: Arc::new(std::sync::OnceLock::new()),
+            quota_off: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn test_disable_quota(&self) {
+        self.quota_off.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Route worker launches through the quota broker. The first call wins.
@@ -593,7 +601,11 @@ impl WorkItemLaunchService {
         snapshot: &mast_proto::work_outline::WorkOutlineSnapshot,
         ticket: &mut QuotaTicket,
     ) -> Result<Option<CreateChatForWorkItemParams>, WorkOutlineError> {
-        let Some(gate) = self.quota.get() else {
+        let Some(gate) = self
+            .quota
+            .get()
+            .filter(|_| !self.quota_off.load(std::sync::atomic::Ordering::SeqCst))
+        else {
             return Ok(None);
         };
         if p.parent_chat_id.is_none() || p.standing_role.is_some() {
