@@ -12709,6 +12709,34 @@ async fn an_approval_waits_through_a_restart_and_queues_once_without_a_rule_hit(
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_job_queued_by_a_rule_keeps_its_one_hit_when_the_rule_is_switched_off_and_mast_restarts() {
+    use mast_engine::build_jobs::JobState;
+    let (rig, _jobs, _) = build_rig().await;
+    set_build_rule(&rig, "rule-keep", "keep-rule", true);
+    let owner = build_token(&rig, CHAT);
+    let args = json!({ "idempotencyKey": "keep", "argv": ["cargo", "check", "keep"] });
+    let first = tool(&rig, owner.token(), "build_enqueue", args.clone()).await.unwrap();
+    assert_eq!(first["matchedRule"], "rule-keep");
+    let job = first["job"]["jobId"].as_str().unwrap().to_owned();
+    let used = rule_use(&rig);
+    assert_eq!(used.0, 1);
+    // Switching the rule off later neither un-queues the job nor re-evaluates the replay.
+    set_build_rule(&rig, "rule-keep", "keep-off", false);
+    let off = tool(&rig, owner.token(), "build_enqueue", args.clone()).await.unwrap();
+    assert_eq!(off["job"]["jobId"], job);
+    assert_eq!(rule_use(&rig).0, 1);
+    drop(owner);
+    let rig = restarted(rig, || {}).await;
+    let jobs = build_queue(&rig);
+    let owner = build_token(&rig, CHAT);
+    assert_eq!(jobs.get(&job).unwrap().state, JobState::Queued);
+    let after = tool(&rig, owner.token(), "build_enqueue", args).await.unwrap();
+    assert_eq!(after["job"]["jobId"], job);
+    assert_eq!(rule_use(&rig).0, 1, "a restart is not a second use");
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_rule_added_or_removed_after_enqueue_does_not_count_a_use_for_a_job_it_did_not_match() {
     let (rig, jobs, _) = build_rig().await;
     let owner = build_token(&rig, CHAT);
