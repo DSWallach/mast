@@ -482,8 +482,7 @@ fn add_peer_property(def: &mut ToolDef) {
     };
     properties.entry("peer").or_insert_with(|| {
         json!({
-            "type": "string",
-            "description": "Saved name of a paired device to run this on."
+            "type": "string"
         })
     });
 }
