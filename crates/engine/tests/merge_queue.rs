@@ -36,6 +36,8 @@ struct Builder {
     free_gib: Mutex<Option<f64>>,
     /// The `CHANGELOG.md` (or empty) of every tree a job started in.
     trees: Mutex<Vec<(PathBuf, String)>>,
+    /// The report a finished job carries, e.g. cargo's `test result:` line.
+    summary: Mutex<Option<String>>,
 }
 
 impl DiskProbe for Builder {
@@ -63,6 +65,7 @@ impl Executor for Builder {
             Some(code) => Probe::Exited(ExitRecord {
                 version: 1,
                 exit_code: Some(code),
+                summary: self.summary.lock().unwrap().clone(),
                 ..ExitRecord::default()
             }),
             None => Probe::Running {
@@ -2892,6 +2895,375 @@ async fn model_fit_distinguishes_stale_refs_withdrawal_and_recovered_landing() {
                 receipt.review_record_id,
                 review["record_id"].as_str().unwrap()
             );
+        }
+    }
+}
+
+// ---- auto-landing (item 6ad8c8b1) ------------------------------------------
+
+use mast_engine::merge_queue::autoland::{ArmRequest, AutolandPolicy};
+use mast_engine::merge_queue::LandedRecord;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+const PASSING: &str = "test result: ok. 3 passed; 0 failed; 0 ignored";
+
+struct TestPolicy {
+    manager: AtomicBool,
+    action_open: AtomicBool,
+    landed: Mutex<Vec<String>>,
+}
+
+impl TestPolicy {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            manager: AtomicBool::new(true),
+            action_open: AtomicBool::new(false),
+            landed: Mutex::new(Vec::new()),
+        })
+    }
+}
+
+impl AutolandPolicy for TestPolicy {
+    fn manager_current(&self, _: &mast_engine::merge_queue::autoland::ArmRecord) -> bool {
+        self.manager.load(Ordering::SeqCst)
+    }
+    fn action_open(&self, _: &LandRequest) -> bool {
+        self.action_open.load(Ordering::SeqCst)
+    }
+    fn landed(&self, request: &LandRequest, _: &LandedRecord) {
+        self.landed.lock().unwrap().push(request.id.clone());
+    }
+}
+
+/// Plans every completion onto the armed lane, naming the one local branch at
+/// the tested commit, like the engine's resolver.
+struct AutoResolver {
+    repo: PathBuf,
+    base: String,
+}
+
+impl LandPlanResolver for AutoResolver {
+    fn resolve(&self, event: &CompletionEvent) -> Result<Option<LandPlan>, String> {
+        let branch = git(
+            &self.repo,
+            &["for-each-ref", "--points-at", &event.tested_sha, "--format=%(refname:short)", "refs/heads"],
+        );
+        let mut plan = FakeResolver { repo: self.repo.clone(), base: self.base.clone(), with_plan: true }
+            .resolve(event)?
+            .unwrap();
+        plan.branch = branch.lines().next().unwrap_or_default().to_owned();
+        plan.auto = true;
+        Ok(Some(plan))
+    }
+}
+
+/// One more completion in the workspace `completion_event` made: its own
+/// project item, Manager and worker.
+fn extra_event(workspace: &WorkspaceHost, n: usize, sha: &str) -> CompletionEvent {
+    let (worker, manager) = (format!("worker-x{n}"), format!("manager-x{n}"));
+    for chat in [&worker, &manager] {
+        workspace.create_chat(chat, Some("space"), Some("device"), None, None).unwrap();
+    }
+    let item = outline(workspace, json!({
+        "op": "createWorkItem", "spaceId": "space", "operationId": format!("extra-item-{n}"), "title": "Extra"
+    }))
+    .work_item_id
+    .unwrap();
+    outline(workspace, json!({
+        "op": "updateWorkItem", "workItemId": item, "operationId": format!("extra-project-{n}"),
+        "changes": {"isProject": true}
+    }));
+    workspace.adopt_standing_role(StandingRoleKind::Manager, &item, &manager, &[]).unwrap();
+    assign_completion_worker(workspace, &item, &worker, &format!("extra-assign-{n}"));
+    let snapshot = mast_doc::materialize_work_outline("space", &workspace.work_outline_inputs("space"));
+    let generation = snapshot.assignments.iter().find(|row| row.chat_id == worker).unwrap().generation.clone();
+    CompletionEvent {
+        worker_chat_id: worker,
+        work_item_id: item,
+        space_id: "space".into(),
+        assignment_generation: generation,
+        manager_chat_id: manager,
+        tested_sha: sha.into(),
+        evidence: "nextest: 12 passed".into(),
+        reviewer_chat_id: Some("reviewer-chat".into()),
+    }
+}
+
+fn arm_request(f: &Fixture) -> ArmRequest {
+    ArmRequest {
+        project_id: "proj".into(),
+        lead: "lead".into(),
+        repo: f.repo.clone(),
+        build: BuildSpec { argv: vec!["true".into()], timeout_secs: None, awaiting_approval: false },
+        armer_chat_id: "manager".into(),
+        accept_same_family_reviewer: false,
+    }
+}
+
+fn auto_drive(f: &Fixture) {
+    for _ in 0..4 {
+        f.queue.tick_auto();
+        f.builds.tick();
+        f.builds.tick();
+    }
+}
+
+fn auto_fixture() -> (Fixture, Arc<TestPolicy>, AutoResolver) {
+    let f = Fixture::new(&[]);
+    git(&f.repo, &["update-ref", LEAD_REF, &f.base]);
+    let policy = TestPolicy::new();
+    f.queue.set_autoland_policy(policy.clone());
+    let resolver = AutoResolver { repo: f.repo.clone(), base: f.base.clone() };
+    *f.builder.exit.lock().unwrap() = Some(0);
+    *f.builder.summary.lock().unwrap() = Some(PASSING.into());
+    (f, policy, resolver)
+}
+
+fn auto_request(f: &Fixture, resolver: &AutoResolver, workspace: &WorkspaceHost, event: &CompletionEvent) -> LandRequest {
+    let _ = f;
+    land_for_completion(workspace, &f.queue, resolver, event).unwrap().unwrap()
+}
+
+fn by_reviewer(sha: &str, reviewer: &str) -> ReviewVerdict {
+    ReviewVerdict { approved: true, reviewed_sha: sha.into(), reviewer_chat_id: reviewer.into(), summary: "ok".into() }
+}
+
+#[tokio::test]
+async fn an_unarmed_lane_never_auto_lands_and_an_armed_one_lands_once_and_tells_the_manager() {
+    let (f, policy, resolver) = auto_fixture();
+    let sha = f.branch("one", &[("one.txt", "1\n")]);
+    let (workspace, event) = completion_event(&f, "worker", &sha);
+    let request = auto_request(&f, &resolver, &workspace, &event);
+    assert!(request.auto);
+    auto_drive(&f);
+    assert_eq!(f.state(&request).state, LandState::Queued, "an unarmed lane is not stepped");
+    assert_eq!(f.target().as_deref(), Some(f.base.as_str()));
+
+    f.queue.arm(arm_request(&f)).unwrap();
+    auto_drive(&f);
+    f.queue.record_verdict(&request.id, by_reviewer(&sha, "reviewer-chat")).unwrap();
+    auto_drive(&f);
+    let landed = f.state(&request);
+    assert_eq!(landed.state, LandState::Landed, "{:?}", landed.reason);
+    assert_eq!(f.target(), landed.candidate_sha);
+    assert_eq!(*policy.landed.lock().unwrap(), vec![request.id.clone()]);
+    auto_drive(&f);
+    assert_eq!(policy.landed.lock().unwrap().len(), 1, "one notice per landing");
+}
+
+#[tokio::test]
+async fn a_non_auto_request_at_the_lane_head_does_not_starve_an_auto_request() {
+    let (f, _policy, resolver) = auto_fixture();
+    f.queue.arm(arm_request(&f)).unwrap();
+    let manual_sha = f.branch("manual", &[("manual.txt", "m\n")]);
+    let manual = f.queue.submit(f.request("manual-item", &manual_sha, None)).unwrap();
+    let sha = f.branch("one", &[("one.txt", "1\n")]);
+    let (workspace, event) = completion_event(&f, "worker", &sha);
+    let request = auto_request(&f, &resolver, &workspace, &event);
+    auto_drive(&f);
+    f.queue.record_verdict(&request.id, by_reviewer(&sha, "reviewer-chat")).unwrap();
+    auto_drive(&f);
+    assert_eq!(f.state(&request).state, LandState::Landed);
+    assert_eq!(f.state(&manual).state, LandState::Queued, "the driver never steps an explicit submit");
+}
+
+#[tokio::test]
+async fn three_failed_auto_attempts_disarm_the_lane_but_an_explicit_conflict_is_no_strike() {
+    let (f, _policy, resolver) = auto_fixture();
+    f.queue.arm(arm_request(&f)).unwrap();
+    // A conflicted explicit submit is recorded at once and counts nothing.
+    let target = f.branch("target", &[("a.txt", "target\n")]);
+    git(&f.repo, &["update-ref", LEAD_REF, &target]);
+    let conflicting = f.branch("conflicting", &[("a.txt", "worker\n")]);
+    let explicit = f.queue.submit(f.request("explicit", &conflicting, None)).unwrap();
+    assert_eq!(explicit.state, LandState::Conflicted);
+    assert_eq!(f.queue.arm_record("proj", "lead").unwrap().unwrap().strikes, 0);
+    git(&f.repo, &["update-ref", LEAD_REF, &f.base]);
+
+    *f.builder.exit.lock().unwrap() = Some(101);
+    let (workspace, first) = completion_event(&f, "worker", &f.branch("w0", &[("w0.txt", "0\n")]));
+    let mut events = vec![first];
+    for n in 1..3 {
+        let sha = f.branch(&format!("w{n}"), &[(&format!("w{n}.txt"), "x\n")]);
+        events.push(extra_event(&workspace, n, &sha));
+    }
+    for (n, event) in events.iter().enumerate() {
+        let request = auto_request(&f, &resolver, &workspace, event);
+        auto_drive(&f);
+        assert_eq!(f.state(&request).state, LandState::Failed);
+        let arm = f.queue.arm_record("proj", "lead").unwrap().unwrap();
+        assert_eq!(arm.armed, n < 2, "strike {}", n + 1);
+    }
+    let arm = f.queue.arm_record("proj", "lead").unwrap().unwrap();
+    assert!(arm.disarm_reason.unwrap().contains("three"));
+}
+
+#[tokio::test]
+async fn the_guards_hold_a_request_until_they_pass() {
+    let (f, policy, resolver) = auto_fixture();
+    f.queue.arm(arm_request(&f)).unwrap();
+    let sha = f.branch("one", &[("one.txt", "1\n")]);
+    let (workspace, event) = completion_event(&f, "worker", &sha);
+    let request = auto_request(&f, &resolver, &workspace, &event);
+    auto_drive(&f);
+    // The implementer cannot review its own change.
+    f.queue.record_verdict(&request.id, by_reviewer(&sha, "worker")).unwrap();
+    auto_drive(&f);
+    assert_eq!(f.state(&request).state, LandState::AwaitingReview);
+    assert_eq!(f.target().as_deref(), Some(f.base.as_str()));
+    f.queue.record_verdict(&request.id, by_reviewer(&sha, "reviewer-chat")).unwrap();
+
+    policy.manager.store(false, Ordering::SeqCst);
+    auto_drive(&f);
+    assert_eq!(f.state(&request).state, LandState::AwaitingReview, "a superseded Manager's arm does not land");
+    policy.manager.store(true, Ordering::SeqCst);
+    policy.action_open.store(true, Ordering::SeqCst);
+    auto_drive(&f);
+    assert_eq!(f.state(&request).state, LandState::AwaitingReview, "an open Required Action holds the land");
+    policy.action_open.store(false, Ordering::SeqCst);
+    auto_drive(&f);
+    assert_eq!(f.state(&request).state, LandState::Landed);
+}
+
+#[tokio::test]
+async fn a_build_without_passing_tests_does_not_land() {
+    let (f, _policy, resolver) = auto_fixture();
+    f.queue.arm(arm_request(&f)).unwrap();
+    *f.builder.summary.lock().unwrap() = Some("test result: ok. 0 passed; 0 failed; 0 ignored".into());
+    let sha = f.branch("one", &[("one.txt", "1\n")]);
+    let (workspace, event) = completion_event(&f, "worker", &sha);
+    let request = auto_request(&f, &resolver, &workspace, &event);
+    auto_drive(&f);
+    f.queue.record_verdict(&request.id, by_reviewer(&sha, "reviewer-chat")).unwrap();
+    auto_drive(&f);
+    assert_eq!(f.state(&request).state, LandState::AwaitingReview);
+    assert_eq!(f.target().as_deref(), Some(f.base.as_str()));
+}
+
+#[tokio::test]
+async fn a_branch_that_moved_after_testing_fails_the_land() {
+    let (f, _policy, resolver) = auto_fixture();
+    f.queue.arm(arm_request(&f)).unwrap();
+    let sha = f.branch("one", &[("one.txt", "1\n")]);
+    let (workspace, event) = completion_event(&f, "worker", &sha);
+    let request = auto_request(&f, &resolver, &workspace, &event);
+    auto_drive(&f);
+    f.queue.record_verdict(&request.id, by_reviewer(&sha, "reviewer-chat")).unwrap();
+    git(&f.repo, &["branch", "-f", "one", &f.base]);
+    auto_drive(&f);
+    assert_eq!(f.state(&request).state, LandState::Failed);
+    assert_eq!(f.target().as_deref(), Some(f.base.as_str()));
+}
+
+#[tokio::test]
+async fn an_ai_attribution_trailer_fails_the_land() {
+    let (f, _policy, resolver) = auto_fixture();
+    f.queue.arm(arm_request(&f)).unwrap();
+    git(&f.repo, &["checkout", "-q", "-b", "one", &f.base]);
+    let sha = commit(&f.repo, &[("one.txt", "1\n")], "change\n\nCo-Authored-By: Claude <noreply@anthropic.com>");
+    git(&f.repo, &["checkout", "-q", "main"]);
+    let (workspace, event) = completion_event(&f, "worker", &sha);
+    let request = auto_request(&f, &resolver, &workspace, &event);
+    auto_drive(&f);
+    f.queue.record_verdict(&request.id, by_reviewer(&sha, "reviewer-chat")).unwrap();
+    auto_drive(&f);
+    assert_eq!(f.state(&request).state, LandState::Failed);
+    assert_eq!(f.target().as_deref(), Some(f.base.as_str()));
+}
+
+#[tokio::test]
+async fn arming_is_refused_off_the_integration_branches_and_survives_a_reopen() {
+    let (f, _policy, _resolver) = auto_fixture();
+    let mut bad = arm_request(&f);
+    bad.lead = "a/b".into();
+    assert!(f.queue.arm(bad).is_err());
+    let mut awaiting = arm_request(&f);
+    awaiting.build.awaiting_approval = true;
+    assert!(f.queue.arm(awaiting).is_err());
+    let armed = f.queue.arm(arm_request(&f)).unwrap();
+    assert_eq!(armed.integration_ref, LEAD_REF);
+
+    let queue = MergeQueue::open(&f.root.join("queue"), f.builds.clone()).unwrap();
+    let again = queue.arm_record("proj", "lead").unwrap().unwrap();
+    assert!(again.armed);
+    assert_eq!(again.arm_generation, armed.arm_generation);
+    queue.disarm("proj", "lead", "done").unwrap();
+    assert!(!queue.arm_record("proj", "lead").unwrap().unwrap().armed);
+    // A repeat is a no-op.
+    queue.disarm("proj", "lead", "again").unwrap();
+}
+
+#[tokio::test]
+async fn an_explicit_submit_to_main_or_an_armed_ref_stays_queued() {
+    let (f, _policy, _resolver) = auto_fixture();
+    f.queue.arm(arm_request(&f)).unwrap();
+    let a = f.branch("a", &[("a1.txt", "1\n")]);
+    let b = f.branch("b", &[("b1.txt", "1\n")]);
+    let on_lead = f.queue.submit(f.request("item-a", &a, None)).unwrap();
+    let mut main = f.request("item-b", &b, None);
+    main.target_ref = "main".into();
+    let on_main = f.queue.submit(main).unwrap();
+    auto_drive(&f);
+    assert_eq!(f.state(&on_lead).state, LandState::Queued);
+    assert!(!on_lead.auto && !on_main.auto);
+    assert_eq!(f.state(&on_main).state, LandState::Queued);
+}
+
+#[tokio::test]
+async fn a_published_review_feeds_the_verdict_once() {
+    let (f, _policy, resolver) = auto_fixture();
+    f.queue.arm(arm_request(&f)).unwrap();
+    let sha = f.branch("one", &[("one.txt", "1\n")]);
+    let (workspace, event) = completion_event(&f, "worker", &sha);
+    let request = auto_request(&f, &resolver, &workspace, &event);
+    auto_drive(&f);
+    assert_eq!(f.state(&request).state, LandState::AwaitingReview);
+    let review = |hint: &str, head: &str| -> mast_proto::ReviewSidecar {
+        serde_json::from_value(json!({
+            "schema": "mast.review.v1",
+            "pr": {"repo": "o/r", "number": 1, "headSha": head, "baseSha": f.base},
+            "summary": "looks right",
+            "verdictHint": hint,
+            "steps": [], "highlights": [], "questions": [], "suggestedComments": []
+        }))
+        .unwrap()
+    };
+    // A review of some other commit and an unclear hint record nothing.
+    f.queue.feed_review("reviewer-chat", &review("approve", &f.base));
+    f.queue.feed_review("reviewer-chat", &review("maybe", &sha));
+    assert!(f.state(&request).verdict.is_none());
+    f.queue.feed_review("reviewer-chat", &review("approve", &sha));
+    let verdict = f.state(&request).verdict.unwrap();
+    assert!(verdict.approved);
+    assert_eq!(verdict.reviewer_chat_id, "reviewer-chat");
+    // A replay, even a contrary one, changes nothing.
+    f.queue.feed_review("reviewer-chat", &review("reject", &sha));
+    assert!(f.state(&request).verdict.unwrap().approved);
+}
+
+/// The auto-landing code names no push, no remote and no promotion target in
+/// a string literal. Comments and identifiers such as `completion_origin` do
+/// not count: only whole literals are compared.
+#[test]
+fn auto_landing_source_names_no_remote_operation() {
+    const FORBIDDEN: [&str; 12] = [
+        "push", "send-pack", "remote", "origin", "fetch", "refs/remotes/origin", "v0.3.0",
+        "david-rolling", "refs/heads/v0.3.0", "refs/heads/david-rolling", "pull", "origin/v0.3.0",
+    ];
+    for (name, source) in [
+        ("autoland.rs", include_str!("../src/merge_queue/autoland.rs")),
+        ("host.rs", include_str!("../src/merge_queue/host.rs")),
+    ] {
+        let code = source.split("#[cfg(test)]").next().unwrap();
+        for line in code.lines().filter(|line| !line.trim_start().starts_with("//")) {
+            let mut rest = line;
+            while let Some(start) = rest.find('"') {
+                let after = &rest[start + 1..];
+                let Some(end) = after.find('"') else { break };
+                let literal = &after[..end];
+                assert!(!FORBIDDEN.contains(&literal), "{name}: forbidden literal {literal:?} in {line:?}");
+                rest = &after[end + 1..];
+            }
         }
     }
 }
