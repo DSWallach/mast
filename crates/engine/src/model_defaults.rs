@@ -4,8 +4,8 @@
 //! launch path that has a work-item snapshot; a launch with nothing configured
 //! comes out as it did before role defaults existed. A resolved window is
 //! worked out from the sizes the harness's catalog offers for the launch's
-//! model. A harness whose catalog lists no window option starts without one,
-//! with a note. Where a model does offer windows, a wanted size above the
+//! model. A model whose catalog entry lists no window option starts without
+//! one, with a note. Where a model does offer windows, a wanted size above the
 //! largest launches at that largest with a note, an exact size is applied, and
 //! any other size is refused so the chat is not created (a default 200K the
 //! model does not offer is the one exception, see `applied_window`).
@@ -68,10 +68,16 @@ enum Window {
     Unavailable,
 }
 
-/// Whether the harness has a context-window mechanism Mast can apply, which
-/// is what makes an unreadable catalog a reason to refuse a launch.
-pub(crate) fn takes_a_window(harness: HarnessId) -> bool {
-    matches!(harness, HarnessId::ClaudeCode | HarnessId::Codex)
+/// Harnesses known to apply a context window, for which an unreadable catalog
+/// refuses a launch that wants one. Any other harness is judged by what its
+/// catalog lists (see `Sessions::window_catalog`).
+pub(crate) fn always_takes_a_window(harness: HarnessId) -> bool {
+    matches!(harness, HarnessId::ClaudeCode | HarnessId::Codex | HarnessId::Antigravity)
+}
+
+/// Whether any model in `models` lists a window option.
+pub(crate) fn lists_a_window(models: &[Model]) -> bool {
+    models.iter().any(|m| !offered_windows(models, Some(&m.id)).is_empty())
 }
 
 fn applied_window(wanted: u64, offered: &[(u64, String)]) -> Window {
@@ -484,7 +490,7 @@ mod tests {
     fn windows(harness: HarnessId, _model: Option<&str>) -> Vec<(u64, String)> {
         let sizes: &[u64] = match harness {
             HarnessId::Codex => &[128_000, 200_000, 272_000],
-            HarnessId::ClaudeCode => &[200_000, 1_000_000],
+            HarnessId::ClaudeCode | HarnessId::Antigravity => &[200_000, 1_000_000],
             _ => &[],
         };
         sizes
@@ -733,7 +739,7 @@ mod tests {
     #[test]
     fn an_unset_window_is_200k_on_every_harness() {
         let settings = WorkOutlineSpaceSettings::default();
-        for harness in [HarnessId::ClaudeCode, HarnessId::Codex] {
+        for harness in [HarnessId::ClaudeCode, HarnessId::Codex, HarnessId::Antigravity] {
             let offered = windows(harness, None);
             let (c, notes) = run(&worker(harness), Some(settings.clone()));
             let got = &c.model_options["contextWindow"];
@@ -741,6 +747,22 @@ mod tests {
             assert_eq!(got, &serde_json::Value::from(expected), "{harness:?}");
             assert!(notes.iter().all(|n| !n.contains("context window")), "{harness:?}");
         }
+    }
+
+    #[test]
+    fn an_antigravity_default_launch_is_held_to_200k_not_the_models_own_1m() {
+        let (c, notes) = run(&worker(HarnessId::Antigravity), Some(WorkOutlineSpaceSettings::default()));
+        assert_eq!(c.model_options["contextWindow"], "200k");
+        assert!(notes.is_empty());
+    }
+
+    #[test]
+    fn only_a_catalog_that_lists_a_window_makes_an_unreadable_one_fatal() {
+        for harness in [HarnessId::ClaudeCode, HarnessId::Codex, HarnessId::Antigravity] {
+            assert!(always_takes_a_window(harness), "{harness:?}");
+        }
+        assert!(!always_takes_a_window(HarnessId::Mock));
+        assert!(!lists_a_window(&[]));
     }
 
     #[test]
@@ -780,7 +802,7 @@ mod tests {
     #[test]
     fn a_successor_inherits_the_stored_window_on_every_harness() {
         let settings = snapshot(WorkOutlineSpaceSettings { worker_context_window: Some(64_000), ..Default::default() });
-        for harness in [HarnessId::ClaudeCode, HarnessId::Codex] {
+        for harness in [HarnessId::ClaudeCode, HarnessId::Codex, HarnessId::Antigravity] {
             let mut stored = config(harness);
             stored.model_options.insert("contextWindow".into(), "1m".into());
             let (p, notes) =

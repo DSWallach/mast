@@ -1130,11 +1130,19 @@ impl SessionsEngine {
         let Ok(resolved) = self.inner.registry.resolve(harness) else {
             return Ok(Vec::new());
         };
-        match tokio::time::timeout(std::time::Duration::from_secs(60), crate::model_catalogs::list(root, resolved, false)).await {
-            Ok(Ok(models)) => Ok(models),
-            Ok(Err(error)) => Err(error.to_string()),
-            Err(_) => Err("the model catalog did not answer in time".into()),
-        }
+        // A harness known to take a window, or whose saved catalog listed one,
+        // is waited for and refuses the launch when its catalog can't be read.
+        // Any other harness gets a short wait and launches as before without.
+        let strict = crate::model_defaults::always_takes_a_window(harness)
+            || crate::model_catalogs::cached(root, resolved.as_ref())
+                .is_some_and(|models| crate::model_defaults::lists_a_window(&models));
+        let wait = std::time::Duration::from_secs(if strict { 60 } else { 2 });
+        let read = match tokio::time::timeout(wait, crate::model_catalogs::list(root, resolved, false)).await {
+            Ok(Ok(models)) => return Ok(models),
+            Ok(Err(error)) => error.to_string(),
+            Err(_) => "the model catalog did not answer in time".into(),
+        };
+        if strict { Err(read) } else { Ok(Vec::new()) }
     }
 
     /// Whether this harness takes a prompt *during* a turn, rather than only at

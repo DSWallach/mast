@@ -73,6 +73,12 @@ fn unchanged(harness: &dyn Harness, context: &ModelContext) -> bool {
         .is_some_and(|now| now.hash == context.hash)
 }
 
+/// The catalog last saved to disk for this harness, without discovery.
+pub(crate) fn cached(root: &Path, harness: &dyn Harness) -> Option<Vec<Model>> {
+    let context = harness.model_context().ok().flatten()?;
+    read(&location(root, harness, &context), &context)
+}
+
 /// The catalog every consumer sees (picker, Manager worker settings, scheduled
 /// tasks, `list_models`, launch validation): built-ins and live discovery with
 /// the runtime config file layered on top.
