@@ -1,0 +1,1 @@
+- Balanced-failover worker launches no longer attach a misleading "was over its cap" note when the broker reroutes for routine load balancing while the requested provider is still below its soft cap; over-cap reroutes now report the actual soft or hard cap and usage percentage, while routine balancing stays recorded in diagnostics only.

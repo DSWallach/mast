@@ -404,6 +404,22 @@ pub enum Decision {
     },
 }
 
+/// Why balanced failover dispatched a launch to a provider other than the one
+/// requested.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RerouteReason {
+    /// The requested provider could not fit the launch under its hard cap.
+    OverHardCap { used: f32, cap: f32 },
+    /// The requested provider was at or past the soft cap.
+    OverSoftCap { used: f32, cap: f32 },
+    /// The requested provider was below its caps; the broker spread work across
+    /// providers (weighted round-robin or sticky current provider).
+    Balancing,
+    /// The requested provider was not eligible or had no dispatchable reading
+    /// (stale, missing, needs sign-in, or unmatched account).
+    Unavailable,
+}
+
 /// The source side of an automatic worker transfer. Both the boundary
 /// watcher and the durable transfer claimant need to check this under the
 /// chat's dispatch lock. A caller still has to check its destination.
@@ -1441,6 +1457,7 @@ impl QuotaBroker {
         let now = self.clock.now();
         let mut state = self.lock_state();
         self.decide_locked(&mut state, policy, pinned, None, 0.0, now, &Provider::ALL)
+            .0
     }
 
     /// Decide and, on dispatch, reserve `cost` under one lock, so a burst of
@@ -1452,7 +1469,7 @@ impl QuotaBroker {
         pinned: Provider,
         cost: f32,
     ) -> (Decision, Option<u64>) {
-        let (decision, reservation, _) =
+        let (decision, _, reservation, _) =
             self.dispatch_with_policy(Some(policy), pinned, None, cost, &Provider::ALL);
         (decision, reservation)
     }
@@ -1464,7 +1481,7 @@ impl QuotaBroker {
         pinned: Provider,
         cost: f32,
         eligible: &[Provider],
-    ) -> (Decision, Option<u64>, BrokerConfig) {
+    ) -> (Decision, Option<RerouteReason>, Option<u64>, BrokerConfig) {
         self.dispatch_with_policy(None, pinned, None, cost, eligible)
     }
 
@@ -1635,7 +1652,7 @@ impl QuotaBroker {
         model: Option<&str>,
         cost: f32,
         eligible: &[Provider],
-    ) -> Decision {
+    ) -> (Decision, Option<RerouteReason>) {
         let mut state = self.lock_state();
         self.decide_locked(
             &mut state,
@@ -1692,11 +1709,11 @@ impl QuotaBroker {
         model: Option<&str>,
         cost: f32,
         eligible: &[Provider],
-    ) -> (Decision, Option<u64>, BrokerConfig) {
+    ) -> (Decision, Option<RerouteReason>, Option<u64>, BrokerConfig) {
         let mut state = self.lock_state();
         let now = self.clock.now();
         let config = self.config();
-        let decision = self.decide_locked(
+        let (decision, reroute_reason) = self.decide_locked(
             &mut state,
             policy.unwrap_or(config.policy),
             pinned,
@@ -1725,7 +1742,7 @@ impl QuotaBroker {
             }
             _ => None,
         };
-        (decision, id, config)
+        (decision, reroute_reason, id, config)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1738,18 +1755,21 @@ impl QuotaBroker {
         cost: f32,
         now: DateTime<Utc>,
         eligible: &[Provider],
-    ) -> Decision {
+    ) -> (Decision, Option<RerouteReason>) {
         match policy {
-            ProviderQuotaPolicy::PinnedFreeze => self.decide_exact(
-                state,
-                BrokerConfig {
-                    policy,
-                    ..self.config()
-                },
-                pinned,
-                model,
-                cost,
-                now,
+            ProviderQuotaPolicy::PinnedFreeze => (
+                self.decide_exact(
+                    state,
+                    BrokerConfig {
+                        policy,
+                        ..self.config()
+                    },
+                    pinned,
+                    model,
+                    cost,
+                    now,
+                ),
+                None,
             ),
             ProviderQuotaPolicy::BalancedFailover => {
                 self.decide_balanced(state, pinned, model, cost, now, eligible)
@@ -1790,6 +1810,44 @@ impl QuotaBroker {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn reroute_reason(
+        &self,
+        state: &State,
+        cfg: BrokerConfig,
+        pinned: Provider,
+        chosen: Provider,
+        model: Option<&str>,
+        cost: f32,
+        now: DateTime<Utc>,
+        eligible: &[Provider],
+    ) -> Option<RerouteReason> {
+        if chosen == pinned {
+            return None;
+        }
+        if !eligible.contains(&pinned) {
+            return Some(RerouteReason::Unavailable);
+        }
+        let Some(used) = self.dispatchable_in_for_model(state, pinned, &Source::Default, model, now)
+        else {
+            return Some(RerouteReason::Unavailable);
+        };
+        let hard_cap = cfg.hard_cap_for(pinned);
+        if !fits(used, cost, hard_cap) {
+            Some(RerouteReason::OverHardCap {
+                used,
+                cap: hard_cap,
+            })
+        } else if used >= cfg.soft_cap {
+            Some(RerouteReason::OverSoftCap {
+                used,
+                cap: cfg.soft_cap,
+            })
+        } else {
+            Some(RerouteReason::Balancing)
+        }
+    }
+
     fn decide_balanced(
         &self,
         state: &mut State,
@@ -1798,7 +1856,7 @@ impl QuotaBroker {
         cost: f32,
         now: DateTime<Utc>,
         eligible: &[Provider],
-    ) -> Decision {
+    ) -> (Decision, Option<RerouteReason>) {
         let cfg = self.config();
         let model_for = |p: Provider| (p == pinned).then_some(model).flatten();
         let mut headroom: Vec<(Provider, f32)> = eligible
@@ -1817,7 +1875,7 @@ impl QuotaBroker {
                 .copied()
                 .filter_map(|p| self.room_again_at(state, p, model_for(p), cost, now))
                 .min();
-            return Decision::PauseAll { resume_at };
+            return (Decision::PauseAll { resume_at }, None);
         }
         // Sticky: leave the current provider only once it is at or past the
         // soft cap and another one with room is still below it, and then pick
@@ -1833,7 +1891,9 @@ impl QuotaBroker {
                     .is_some_and(|f| f < cfg.soft_cap)
             };
             if below_soft(current) || !headroom.iter().any(|(p, _)| below_soft(*p)) {
-                return Decision::Dispatch(current);
+                let reason =
+                    self.reroute_reason(state, cfg, pinned, current, model, cost, now, eligible);
+                return (Decision::Dispatch(current), reason);
             }
             headroom.retain(|(p, _)| below_soft(*p));
         }
@@ -1853,7 +1913,8 @@ impl QuotaBroker {
             .expect("headroom is non-empty");
         state.providers.entry(chosen).or_default().wrr -= total;
         state.current = Some(chosen);
-        Decision::Dispatch(chosen)
+        let reason = self.reroute_reason(state, cfg, pinned, chosen, model, cost, now, eligible);
+        (Decision::Dispatch(chosen), reason)
     }
 
     /// The earliest time a provider capped for `cost` may fit it. Every capped
@@ -2653,7 +2714,7 @@ mod tests {
         })
         .unwrap();
         let pinned = || b.dispatch_configured(Provider::ClaudeCode, 0.0, &Provider::ALL);
-        assert!(matches!(pinned(), (Decision::Freeze { .. }, None, _)));
+        assert!(matches!(pinned(), (Decision::Freeze { .. }, None, None, _)));
         assert_eq!(b.status_payload()["hard"].as_f64(), Some(0.85));
 
         b.set_config(BrokerConfig {
@@ -2665,7 +2726,7 @@ mod tests {
         clock.advance(b.config().agy_poll_interval);
         set(&readings, 0.90, 0.81, 0.90);
         assert_eq!(b.poll_due(), Provider::ALL);
-        assert!(matches!(pinned(), (Decision::Freeze { .. }, None, _)));
+        assert!(matches!(pinned(), (Decision::Freeze { .. }, None, None, _)));
         assert_eq!(b.status_payload()["hard"].as_f64(), Some(0.80));
         assert_eq!(balanced(&b), Decision::Dispatch(Provider::ClaudeCode));
     }
@@ -2708,15 +2769,106 @@ mod tests {
         broker.set_orchestration_active(true);
         broker.poll_due();
 
-        let (held, reservation, _) = broker.dispatch_configured(requested, 0.02, &[requested]);
+        let (held, reason, reservation, _) =
+            broker.dispatch_configured(requested, 0.02, &[requested]);
         assert!(matches!(held, Decision::PauseAll { .. }));
+        assert_eq!(reason, None);
         assert!(reservation.is_none());
 
-        let (admitted, reservation, _) =
+        let (admitted, reason, reservation, _) =
             broker.dispatch_configured(requested, 0.02, &[requested, Provider::Codex]);
         assert_eq!(admitted, Decision::Dispatch(Provider::Codex));
+        assert_eq!(
+            reason,
+            Some(RerouteReason::OverHardCap {
+                used: 0.93,
+                cap: 0.85,
+            })
+        );
         assert!(reservation.is_some());
         assert_eq!(broker.effective_fraction(Provider::Antigravity), Some(0.01));
+    }
+
+    #[test]
+    fn preview_launch_distinguishes_over_cap_from_routine_balancing() {
+        let (broker, clock, readings, _) = rig(None);
+        broker.set_orchestration_active(true);
+
+        // Claude at 71% is below soft cap (78%); Antigravity at 33% wins WRR
+        // and then stays sticky, both for routine balancing.
+        repoll(&broker, &clock, &readings, [0.33, 0.71, 0.71]);
+        assert_eq!(
+            broker.preview_launch(Provider::ClaudeCode, None, 0.02, &Provider::ALL),
+            (
+                Decision::Dispatch(Provider::Antigravity),
+                Some(RerouteReason::Balancing),
+            )
+        );
+        assert_eq!(
+            broker.preview_launch(Provider::ClaudeCode, None, 0.02, &Provider::ALL),
+            (
+                Decision::Dispatch(Provider::Antigravity),
+                Some(RerouteReason::Balancing),
+            )
+        );
+        // Requesting the chosen provider is not a reroute.
+        assert_eq!(
+            broker.preview_launch(Provider::Antigravity, None, 0.02, &Provider::ALL),
+            (Decision::Dispatch(Provider::Antigravity), None)
+        );
+
+        // Claude past its soft cap (80% >= 78%) reports OverSoftCap.
+        repoll(&broker, &clock, &readings, [0.33, 0.80, 0.71]);
+        assert_eq!(
+            broker.preview_launch(Provider::ClaudeCode, None, 0.02, &Provider::ALL),
+            (
+                Decision::Dispatch(Provider::Antigravity),
+                Some(RerouteReason::OverSoftCap {
+                    used: 0.80,
+                    cap: 0.78,
+                }),
+            )
+        );
+
+        // Claude at 84% with cost 0.02 exceeds the 85% hard cap.
+        repoll(&broker, &clock, &readings, [0.33, 0.84, 0.71]);
+        assert_eq!(
+            broker.preview_launch(Provider::ClaudeCode, None, 0.02, &Provider::ALL),
+            (
+                Decision::Dispatch(Provider::Antigravity),
+                Some(RerouteReason::OverHardCap {
+                    used: 0.84,
+                    cap: 0.85,
+                }),
+            )
+        );
+
+        // Claude past its hard cap (90% >= 85%) reports OverHardCap.
+        repoll(&broker, &clock, &readings, [0.33, 0.90, 0.71]);
+        assert_eq!(
+            broker.preview_launch(Provider::ClaudeCode, None, 0.02, &Provider::ALL),
+            (
+                Decision::Dispatch(Provider::Antigravity),
+                Some(RerouteReason::OverHardCap {
+                    used: 0.90,
+                    cap: 0.85,
+                }),
+            )
+        );
+
+        // An ineligible requested provider reports Unavailable, never OverHardCap.
+        assert_eq!(
+            broker.preview_launch(
+                Provider::ClaudeCode,
+                None,
+                0.02,
+                &[Provider::Antigravity, Provider::Codex],
+            ),
+            (
+                Decision::Dispatch(Provider::Antigravity),
+                Some(RerouteReason::Unavailable),
+            )
+        );
     }
 
     #[test]
