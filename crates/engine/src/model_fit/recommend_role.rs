@@ -356,7 +356,6 @@ struct Pick {
     key: ModelKey,
     n: u32,
     lower: f64,
-    upper: f64,
     overlap: bool,
     recent_share: f64,
     current_n: u32,
@@ -393,7 +392,6 @@ fn pick_from(
         key: chosen.key.clone(),
         n: chosen.n,
         lower: chosen.lower_bound,
-        upper: chosen.upper_bound,
         overlap: best.key != chosen.key && chosen.upper_bound >= best.lower_bound,
         recent_share: if t.weight > 0.0 { t.recent / t.weight } else { 0.0 },
         current_n: effective.model.as_ref().and_then(|key| tallies.get(key)).map_or(0, |t| t.n),
@@ -693,4 +691,169 @@ fn advise_window_only(
     let window = window_rule(&model_rows, &key, effective.window, inputs);
     let why = format!("{peaks} runs on {} with known context peaks", key.model);
     advice.suggest(None, None, window, confidence, why, Vec::new())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const NOW: i64 = 1_000_000_000_000;
+
+    fn run(id: usize, model: &str, attribution: &str) -> Value {
+        json!({
+            "record_id": format!("r{id}"), "launch_role": "worker", "harness": "claude-code",
+            "model": model, "work_item_id": format!("w{id}"), "observed_at_ms": NOW,
+            "scored_attribution": attribution, "tier": 2,
+        })
+    }
+
+    fn runs(model: &str, count: usize, first: usize) -> Vec<Value> {
+        (first..first + count).map(|i| run(i, model, "success")).collect()
+    }
+
+    fn advise_with(
+        runs: Vec<Value>,
+        effective: Effective,
+        project: Option<&str>,
+        project_of: &dyn Fn(&str) -> Option<String>,
+        role: LaunchRole,
+    ) -> RoleRecommendation {
+        let stats = ModelStats { runs, ..ModelStats::default() };
+        let inputs = Inputs {
+            now_ms: NOW,
+            project_id: project,
+            project_of,
+            effective: &|_| effective.clone(),
+            offered_windows: &|_| Vec::new(),
+        };
+        recommend(&stats, &inputs, Some(&[role])).items.remove(0)
+    }
+
+    fn worker(runs: Vec<Value>) -> RoleRecommendation {
+        advise_with(runs, Effective::default(), None, &|_| None, LaunchRole::Worker)
+    }
+
+    fn model_of(found: &RoleRecommendation) -> Option<String> {
+        match &found.state {
+            RecommendationState::Suggested { model, .. } => model.as_ref()?.model.clone(),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn fewer_than_five_runs_is_collecting() {
+        let found = worker(runs("a", 4, 0));
+        assert_eq!(found.state, RecommendationState::Collecting { have: 4, need: MIN_N });
+    }
+
+    #[test]
+    fn the_cheaper_model_within_the_margin_wins() {
+        let mut all = Vec::new();
+        for (i, (model, cost)) in [("dear", 10_000_000), ("cheap", 1_000_000)].into_iter().enumerate() {
+            for mut r in runs(model, 10, i * 100) {
+                r["estimated_cost_usd_micros"] = json!(cost);
+                all.push(r);
+            }
+        }
+        assert_eq!(model_of(&worker(all)).as_deref(), Some("cheap"));
+    }
+
+    #[test]
+    fn escalation_guard_keeps_exactly_twenty_percent_and_drops_more() {
+        let build = |escalated: usize| -> Vec<Value> {
+            (0..10)
+                .map(|i| {
+                    let mut r = run(i, "a", "success");
+                    if i < escalated {
+                        r["scored_result"] = json!("parent_quality_escalation");
+                    }
+                    r
+                })
+                .collect()
+        };
+        assert_eq!(model_of(&worker(build(2))).as_deref(), Some("a"));
+        assert!(matches!(worker(build(3)).state, RecommendationState::Collecting { .. }));
+    }
+
+    #[test]
+    fn canary_pinned_excluded_and_duplicate_rows_do_not_count() {
+        let mut all = runs("a", 3, 0);
+        let mut canary = run(10, "a", "success");
+        canary["canary"] = json!(true);
+        let mut excluded = run(11, "a", "excluded");
+        excluded["terminal_outcome"] = json!("infra");
+        all.extend([canary, excluded, run(0, "a", "success"), run(1, "a", "success")]);
+        assert_eq!(worker(all).state, RecommendationState::Collecting { have: 3, need: MIN_N });
+    }
+
+    #[test]
+    fn a_suggestion_equal_to_the_setting_is_none_and_a_dismissed_one_is_hidden() {
+        let set = Effective {
+            model: Some(ModelKey::new("claude-code", "a")),
+            ..Effective::default()
+        };
+        let same = advise_with(runs("a", 10, 0), set.clone(), None, &|_| None, LaunchRole::Worker);
+        assert_eq!(same.state, RecommendationState::None);
+
+        let fresh = worker(runs("a", 10, 0));
+        let RecommendationState::Suggested { fingerprint, .. } = &fresh.state else {
+            panic!("expected a suggestion, got {:?}", fresh.state);
+        };
+        let dismissed = Effective { dismissed: Some(fingerprint.clone()), ..Effective::default() };
+        let hidden = advise_with(runs("a", 10, 0), dismissed, None, &|_| None, LaunchRole::Worker);
+        assert_eq!(hidden.state, RecommendationState::None);
+    }
+
+    #[test]
+    fn a_project_with_too_little_data_falls_through_to_the_space() {
+        let of = |work_item: &str| (work_item == "w0" || work_item == "w1").then(|| "p".to_owned());
+        let found = advise_with(runs("a", 10, 0), Effective::default(), Some("p"), &of, LaunchRole::Worker);
+        assert!(found.from_all_projects);
+        let RecommendationState::Suggested { why, .. } = &found.state else { panic!("{:?}", found.state) };
+        assert!(why.starts_with("From all projects"), "{why}");
+
+        let all_in_project = |_: &str| Some("p".to_owned());
+        let own = advise_with(runs("a", 10, 0), Effective::default(), Some("p"), &all_in_project, LaunchRole::Worker);
+        assert!(!own.from_all_projects);
+    }
+
+    #[test]
+    fn why_is_capped_and_runner_ups_are_at_most_three() {
+        let mut all = Vec::new();
+        for (i, model) in ["m1", "m2", "m3", "m4", "m5"].into_iter().enumerate() {
+            all.extend(runs(&format!("{model}{}", "x".repeat(300)), 8, i * 100));
+        }
+        let found = worker(all);
+        let RecommendationState::Suggested { why, runner_ups, .. } = found.state else {
+            panic!("expected a suggestion");
+        };
+        assert!(why.chars().count() <= WHY_MAX_CHARS && why.ends_with('\u{2026}'));
+        assert!(runner_ups.len() <= RUNNER_UPS);
+    }
+
+    #[test]
+    fn lead_gets_window_advice_only() {
+        let all: Vec<Value> = (0..6)
+            .map(|i| {
+                let mut r = run(i, "a", "success");
+                r["launch_role"] = json!("lead");
+                r["peak_context_tokens"] = json!(1_000);
+                r["context_window_tokens"] = json!(200_000);
+                r
+            })
+            .collect();
+        let set = Effective { window: Some(500_000), ..Effective::default() };
+        let found = advise_with(all, set, None, &|_| None, LaunchRole::Lead);
+        let RecommendationState::Suggested { model, effort, window, .. } = found.state else {
+            panic!("expected a window suggestion");
+        };
+        assert_eq!((model, effort, window), (None, None, Some(200_000)));
+    }
+
+    #[test]
+    fn fingerprint_is_stable() {
+        assert_eq!(fingerprint(&["a", "b"]), fingerprint(&["a", "b"]));
+        assert_ne!(fingerprint(&["a", "b"]), fingerprint(&["ab"]));
+    }
 }

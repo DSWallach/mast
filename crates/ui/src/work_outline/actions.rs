@@ -392,6 +392,25 @@ impl WorkOutlineActions {
         self.call(methods::GET_PRICING_STATUS, targeted(target_device), decode_json::<serde_json::Value>)
     }
 
+    /// What the model-fit ledger on `target_device` suggests for each role of `item_id`'s project.
+    pub(crate) fn model_recommendations(
+        &self,
+        space_id: &str,
+        item_id: Option<&str>,
+        target_device: Option<String>,
+    ) -> Task<Result<mast_rpc::model_recommendations::ModelRecommendationsReply, WorkOutlineError>> {
+        let mut params = targeted(target_device);
+        params["spaceId"] = serde_json::json!(space_id);
+        if let Some(item_id) = item_id {
+            params["itemId"] = serde_json::json!(item_id);
+        }
+        self.call(
+            methods::GET_MODEL_RECOMMENDATIONS,
+            params,
+            decode_json::<mast_rpc::model_recommendations::ModelRecommendationsReply>,
+        )
+    }
+
     /// Fetch the model price list now on `target_device`.
     pub(crate) fn refetch_pricing(&self, target_device: Option<String>) -> Task<Result<serde_json::Value, WorkOutlineError>> {
         self.call(methods::REFETCH_PRICING, targeted(target_device), decode_json::<serde_json::Value>)
