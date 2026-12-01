@@ -928,6 +928,36 @@ pub(super) fn directive_catalog() -> Vec<ToolDef> {
     ]
 }
 
+/// Approved-build recovery. The verdict tool is listed to Workers (a reviewer on a Worker's item
+/// has that profile) and to Verifiers, and refused by the engine for anyone but the reviewer
+/// Mast started; the control tool is for Managers and is in neither catalog.
+pub(super) fn approved_build_catalog() -> Vec<ToolDef> {
+    vec![
+        ToolDef {
+            name: agent_tool_names::APPROVED_BUILD_VERDICT,
+            description: "Reviewers: record your verdict on the full 40-hex commit, so an approval builds after a restart.",
+            input_schema: json!({"type":"object","properties":{
+                "sha":{"type":"string"},
+                "approved":{"type":"boolean"}
+            },"required":["sha","approved"]}),
+        },
+        ToolDef {
+            name: agent_tool_names::APPROVED_BUILD_CONTROL,
+            description: "Managers: freeze the suite approved builds run for an item, retry a finished build, or withdraw one not yet queued.",
+            input_schema: json!({"type":"object","properties":{
+                "action":{"type":"string","enum":["freeze","retry","withdraw"]},
+                "item":{"type":"string"},
+                "suiteId":{"type":"string"},
+                "argv":{"type":"array","items":{"type":"string"}},
+                "host":{"type":"string"},
+                "timeoutSecs":{"type":"integer"},
+                "sha":{"type":"string"},
+                "idempotencyKey":{"type":"string"}
+            },"required":["action","item","idempotencyKey"]}),
+        },
+    ]
+}
+
 #[derive(Clone, Copy, Default)]
 pub(crate) enum ToolCatalogProfile {
     #[default]
@@ -935,7 +965,7 @@ pub(crate) enum ToolCatalogProfile {
     Compact,
 }
 
-const WORKER_TOOLS: [&str; 26] = mast_proto::context_slice::WORKER_TOOL_NAMES;
+const WORKER_TOOLS: [&str; 27] = mast_proto::context_slice::WORKER_TOOL_NAMES;
 
 pub(crate) fn worker_catalog(role: Option<AgentRoleProfile>) -> bool {
     role == Some(AgentRoleProfile::Worker)

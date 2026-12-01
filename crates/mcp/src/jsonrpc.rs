@@ -441,7 +441,9 @@ mod catalog_tests {
     async fn role_catalogs_fit_their_token_budgets() {
         let engine = Arc::new(CatalogEngine::default());
         let tools = agent_tools(engine.clone());
-        for (role, budget) in [(AgentRoleProfile::Worker, 4_000), (AgentRoleProfile::Verifier, 2_500)] {
+        // The budgets grew from 4_000 and 2_500 with the approved-build verdict tool, which a
+        // reviewer needs (Worker measured 4_049 and Verifier 2_565 with it).
+        for (role, budget) in [(AgentRoleProfile::Worker, 4_100), (AgentRoleProfile::Verifier, 2_600)] {
             *engine.role.lock().unwrap() = Some(role);
             for profile in [ToolCatalogProfile::Full, ToolCatalogProfile::Compact] {
                 let reply = handle_request_with_catalog(&tools, profile, json!(1), "tools/list", json!({})).await;
@@ -513,7 +515,7 @@ mod catalog_tests {
         }
         let response = request("tools/list", json!({})).await;
         let listed = response["result"]["tools"].as_array().unwrap();
-        assert_eq!(listed.len(), 26);
+        assert_eq!(listed.len(), 27);
         assert!(listed.iter().any(|tool| tool["name"] == "context_read_slice"));
         assert!(listed.iter().any(|tool| tool["name"] == "directive_propose"));
         let bind = listed
@@ -623,13 +625,41 @@ mod catalog_tests {
                 assert_eq!(tool_visible(role, name), visible, "{name} for {role:?}");
             }
         }
-        // The Verifier catalog is unchanged by the ledger.
-        assert_eq!(mast_proto::context_slice::VERIFIER_TOOL_NAMES.len(), 17);
+        // The Verifier catalog is unchanged by the ledger. It gains only the reviewer's verdict tool.
+        assert_eq!(mast_proto::context_slice::VERIFIER_TOOL_NAMES.len(), 18);
+        assert!(mast_proto::context_slice::VERIFIER_TOOL_NAMES.contains(&mast_proto::agent_tools::tools::APPROVED_BUILD_VERDICT));
+        assert!(!mast_proto::context_slice::VERIFIER_TOOL_NAMES.contains(&mast_proto::agent_tools::tools::APPROVED_BUILD_CONTROL));
         let tools = Tools::new(Arc::new(Mast::with_client(
             memory_client(Arc::new(CatalogEngine::default())),
             Some("fixture-token".into()),
         )));
         for tool in tools.list().into_iter().filter(|t| mast_proto::agent_tools::tools::DIRECTIVES.contains(&t.name)) {
+            assert!(tool.description.len() <= 200, "{} description grew", tool.name);
+        }
+    }
+
+    #[tokio::test]
+    async fn approved_build_tools_are_visible_to_the_roles_that_use_them() {
+        use AgentRoleProfile::*;
+        let verdict = mast_proto::agent_tools::tools::APPROVED_BUILD_VERDICT;
+        let control = mast_proto::agent_tools::tools::APPROVED_BUILD_CONTROL;
+        // A reviewer has the Worker or the Verifier profile; the engine's dispatch binding is what
+        // refuses everyone else. The control tool is the Manager's and in neither list.
+        for (role, verdict_visible, control_visible) in [
+            (None, true, true),
+            (Some(Worker), true, false),
+            (Some(Verifier), true, false),
+            (Some(Lead), true, true),
+            (Some(Manager), true, true),
+        ] {
+            assert_eq!(tool_visible(role, verdict), verdict_visible, "{verdict} for {role:?}");
+            assert_eq!(tool_visible(role, control), control_visible, "{control} for {role:?}");
+        }
+        let tools = Tools::new(Arc::new(Mast::with_client(
+            memory_client(Arc::new(CatalogEngine::default())),
+            Some("fixture-token".into()),
+        )));
+        for tool in tools.list().into_iter().filter(|t| mast_proto::agent_tools::tools::APPROVED_BUILDS.contains(&t.name)) {
             assert!(tool.description.len() <= 200, "{} description grew", tool.name);
         }
     }
