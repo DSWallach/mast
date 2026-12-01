@@ -280,6 +280,7 @@ async fn export_fills_task_evidence_from_the_registry_but_never_refills_a_confli
         items.push(core.workspace.ensure_chat_work_item(chat).unwrap());
     }
     core.workspace.persist_registry_now().unwrap();
+    let device_id = core.device_id.clone();
     drop(core);
     let profile = data.join("profiles").join("local");
     let row = |id: &str, item: &str| OutcomeProjection {
@@ -307,7 +308,7 @@ async fn export_fills_task_evidence_from_the_registry_but_never_refills_a_confli
     let output = root.path().join("bundle");
     export_local_with_gaps(
         &output,
-        "fixture-instance",
+        &device_id,
         &profile.join("docs.sqlite3"),
         &profile.join("token-usage.sqlite3"),
         Some(vec![row("o-steady", items[0].as_str()), row("o-split", items[1].as_str())]),
