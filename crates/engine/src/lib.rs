@@ -1309,6 +1309,9 @@ impl EngineCore {
         .with_review_dispatch(self.review_dispatch.clone())
         .with_orchestrator_wakes(self.orchestrator_wakes.clone());
         rpc = rpc.with_scheduled_tasks(self.scheduled_tasks.clone());
+        if let Some(queue) = &self.merge_queue {
+            rpc = rpc.with_merge_queue(queue.clone());
+        }
         rpc = match &self.build_queue {
             Ok(jobs) => rpc.with_build_jobs(jobs.clone()),
             Err(reason) => rpc.without_build_jobs(reason),

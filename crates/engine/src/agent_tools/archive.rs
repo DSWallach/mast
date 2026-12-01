@@ -42,6 +42,32 @@ impl AgentToolsService {
         *lock(&self.pr_ticket_cache) = Some(cache);
     }
 
+    pub fn set_merge_queue(&self, queue: crate::merge_queue::MergeQueue) {
+        *lock(&self.merge_queue) = Some(queue);
+    }
+
+    /// The refs the merge queue landed each `landed`-completion item on, for the work queue's
+    /// landed rule. Read before any registry lock is held. A store error reads as not landed
+    /// for this pass, as in the dispatcher.
+    pub(super) fn landing_refs(&self, snapshot: &mast_proto::WorkOutlineSnapshot) -> HashMap<String, Vec<String>> {
+        let Some(queue) = lock(&self.merge_queue).clone() else { return HashMap::new() };
+        let mut refs = HashMap::new();
+        for item in snapshot
+            .items
+            .iter()
+            .filter(|item| item.queue_completion == mast_proto::QueueCompletion::Landed && item.archived_at.is_none())
+        {
+            match queue.landings(&item.id) {
+                Ok(landings) if !landings.is_empty() => {
+                    refs.insert(item.id.clone(), landings.into_iter().map(|landing| landing.target_ref).collect());
+                }
+                Ok(_) => {}
+                Err(error) => tracing::warn!(%error, item = %item.id, "work queue: could not read the merge queue's landings"),
+            }
+        }
+        refs
+    }
+
     /// The finished rule for one chat, from live engine state.
     pub(super) fn archivable_verdict(
         &self,
@@ -399,8 +425,27 @@ fn owned_pr_states(links: &[ChatPrLink], state: impl Fn(&str) -> Option<String>)
         .collect()
 }
 
+/// Whether `refs` (from `landing_refs`) holds a landing that counts for `project`.
+pub(super) fn landed_in(refs: &HashMap<String, Vec<String>>, item: &str, project: &str) -> bool {
+    refs.get(item).is_some_and(|refs| refs.iter().any(|target| crate::merge_queue::lands_for_project(target, project)))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn landed_in_counts_main_and_the_projects_own_integration_branch_only() {
+        let refs = HashMap::from([
+            ("a".to_owned(), vec!["refs/heads/main".to_owned()]),
+            ("b".to_owned(), vec!["refs/heads/mast/int/other/lead".to_owned()]),
+            ("c".to_owned(), vec!["refs/heads/mast/int/p/lead".to_owned()]),
+        ]);
+        assert!(super::landed_in(&refs, "a", "p"));
+        assert!(!super::landed_in(&refs, "b", "p"));
+        assert!(super::landed_in(&refs, "c", "p"));
+        assert!(!super::landed_in(&refs, "missing", "p"));
+        assert!(!super::landed_in(&HashMap::new(), "a", "p"));
+    }
+
     use super::*;
     use mast_proto::ChatLinkSource;
 

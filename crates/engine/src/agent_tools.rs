@@ -1316,6 +1316,8 @@ pub struct AgentToolsService {
     diff_sync: Mutex<Option<crate::diff_sync::CheckoutDiffSync>>,
     /// PR state for the finished-worker rule.
     pr_ticket_cache: Mutex<Option<crate::pr_ticket_cache::PrTicketCache>>,
+    /// Landings for the work queue's `queueCompletion: landed` rule.
+    merge_queue: Mutex<Option<crate::merge_queue::MergeQueue>>,
     review_dispatch: Mutex<Option<crate::review_dispatch::ReviewDispatcher>>,
     external_runs: Mutex<Option<crate::external_runs::ExternalRuns>>,
     codespaces: Arc<Mutex<codespace::Launches>>,
@@ -1346,6 +1348,7 @@ impl AgentToolsService {
             artifacts: Mutex::new(None),
             scheduled_task_names: Mutex::new(None),
             pr_ticket_cache: Mutex::new(None),
+            merge_queue: Mutex::new(None),
             review_dispatch: Mutex::new(None),
             external_runs: Mutex::new(None),
             codespaces: Arc::default(),

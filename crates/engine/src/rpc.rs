@@ -1214,6 +1214,12 @@ impl EngineRpc {
         self
     }
 
+    /// Let the agent work-queue tools and the health probe see merge-queue landings.
+    pub fn with_merge_queue(self, queue: crate::merge_queue::MergeQueue) -> Self {
+        self.agent_tools.set_merge_queue(queue);
+        self
+    }
+
     /// Attach the PR/ticket linkage cache (ticket 002 phase 2). Every
     /// runtime has one (unconditional, like `external_import`) —
     /// `EngineCore::rpc_service` always calls this.

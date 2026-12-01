@@ -143,7 +143,8 @@ impl AgentToolsService {
         let snapshot = self.work_outline.snapshot(&context.grant.space_id);
         let now = chrono::Utc::now().timestamp_millis();
         let cache = super::lock(&self.pr_ticket_cache).clone();
-        let queue = snapshot.work_queue(
+        let landed = self.landing_refs(&snapshot);
+        let queue = snapshot.work_queue_with_landed(
             &project,
             now,
             &|url| match &cache {
@@ -151,6 +152,7 @@ impl AgentToolsService {
                 None => mast_proto::work_status::PullRequestFacts::default(),
             },
             &|chat| crate::work_queue::registry_chat_activity(&self.workspace, chat),
+            &|item| super::archive::landed_in(&landed, item, &project),
         );
         let entries: Vec<Value> = queue
             .iter()
