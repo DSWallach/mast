@@ -124,10 +124,10 @@ impl WorkItemDetails {
         !self.instructions_expanded.is_empty() || !self.templates.expanded.is_empty()
     }
 
-    /// Give a section header keyboard focus (tests); it must have been drawn.
+    /// A section header's focus handle (tests); it must have been drawn.
     #[cfg(test)]
-    pub(crate) fn focus_section_for_test(&self, id: &'static str, window: &mut gpui::Window) {
-        window.focus(self.section_focus.get(id).expect("the section header has been drawn"));
+    pub(crate) fn section_focus_for_test(&self, id: &'static str) -> gpui::FocusHandle {
+        self.section_focus.get(id).expect("the section header has been drawn").clone()
     }
 
     /// Expand Proposed instructions (the Outline / chat-header indicators).

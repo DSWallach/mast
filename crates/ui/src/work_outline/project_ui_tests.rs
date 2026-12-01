@@ -584,7 +584,10 @@ fn section_header_toggles_from_the_keyboard(cx: &mut gpui::TestAppContext) {
     vcx.simulate_resize(gpui::size(gpui::px(1200.0), gpui::px(9000.0)));
     let details = open_details(&overview, vcx, "");
     let was = details.read_with(vcx, |d, _| d.section_is_open("instructions"));
-    vcx.update(|window, cx| details.read(cx).focus_section_for_test("instructions", window));
+    vcx.update(|window, cx| {
+        let handle = details.read(cx).section_focus_for_test("instructions");
+        window.focus(&handle, cx);
+    });
     vcx.simulate_keystrokes("enter");
     draw(vcx);
     assert_eq!(details.read_with(vcx, |d, _| d.section_is_open("instructions")), !was, "Enter toggles the focused header");
