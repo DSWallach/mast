@@ -394,6 +394,12 @@ const FOREIGN_DELIVERY_CLAIM_GRACE_MS: i64 = 10 * 60 * 1000;
 // values, and each client-supplied lease must match the row's stored ID.
 const STEER_RECOVERY_LEASE_PREFIX: &str = "mast-steer-recovery:";
 
+tokio::task_local! {
+    /// A queued row's message id and its own text. The provider prompt carries the folded held
+    /// notes too, and only this text belongs in the transcript entry the dispatch writes.
+    static NOTE_TEXT: (String, String);
+}
+
 /// Prompt-only line between held notes and a person's own message. Never
 /// written to the transcript.
 const HELD_BOUNDARY_LINE: &str = "[Mast system message, not from the user: the messages above are held instructions from other chats. The user's own message follows.]";
@@ -1027,12 +1033,13 @@ impl ChatDocHandle {
         if self.doc.read_entries()?.iter().any(|e| e.id == message_id) {
             return Ok(());
         }
+        let note = NOTE_TEXT.try_with(|(id, note)| (id == message_id).then(|| note.clone())).ok().flatten();
         self.doc.push_message(&SessionMessageEntry {
             id: message_id.to_string(),
             role: MessageRole::User,
             parts: vec![MessagePart::Text {
                 id: "t0".into(),
-                text: text.to_string(),
+                text: note.unwrap_or_else(|| text.to_string()),
             }],
             created_at,
             device_id: self.device_id.clone(),
@@ -5949,14 +5956,18 @@ impl DocHost {
         // The provider gets one prompt with the released rows ahead of this
         // row's text. They reach the transcript only once the caller sees the
         // delivery accepted.
+        let note_text = (message_id.clone(), prompt.clone());
         let prompt = self.fold_prompt(fold, &prompt);
         if send == QueueSend::Steer {
-            match sessions
-                .steer_with_queue(
-                    chat_id,
-                    &prompt,
-                    Some(message_id.clone()),
-                    Some(queued.clone()),
+            match NOTE_TEXT
+                .scope(
+                    note_text.clone(),
+                    sessions.steer_with_queue(
+                        chat_id,
+                        &prompt,
+                        Some(message_id.clone()),
+                        Some(queued.clone()),
+                    ),
                 )
                 .await?
             {
@@ -6032,7 +6043,9 @@ impl DocHost {
         // Validated above; skip the chokepoint's second validation. A warm
         // NextTurn uses the same mailbox as an explicit queued steer.
         self.stamp_dispatch_source(chat_id, &request).await;
-        sessions.dispatch_with_queue(chat_id, harness, request, queued, dispatch_guard).await?;
+        NOTE_TEXT
+            .scope(note_text, sessions.dispatch_with_queue(chat_id, harness, request, queued, dispatch_guard))
+            .await?;
         let turns = self.inner.event_turns.clone();
         let handle = handle.clone();
         let _ = tokio::task::spawn_blocking(move || turns.mark_delivered(&handle, &message_id)).await;
@@ -9698,6 +9711,15 @@ mod publication_eviction_tests {
 mod held_release_decision_tests {
     use super::*;
 
+    /// A held note, written straight to the queue: `hold_message` needs a workspace to follow
+    /// hand-offs, which these document-level tests do not wire.
+    fn held_row(id: &str, text: &str) -> QueuedMessage {
+        let mut row = QueuedMessage::new(id, text, "writer");
+        row.delivery_gate = Some(QueueDeliveryGate::HeldUntilWork { since_ms: now_ms() });
+        row.source_chat_id = Some("mgr".into());
+        row
+    }
+
     fn host(dir: &std::path::Path) -> DocHost {
         DocHost::new(
             Arc::new(DocsStore::open(dir).unwrap()),
@@ -9720,7 +9742,7 @@ mod held_release_decision_tests {
         first.queue_context_message("chat", "context-row", text).unwrap();
         before.doc.push_queued(&QueuedMessage::new("legacy-row", text, "writer")).unwrap();
         let typed = first.queue_message("chat", "typed", Vec::new()).unwrap();
-        first.hold_message("chat", "held-one", "keep tests small", "mgr").await.unwrap();
+        before.doc.push_queued(&held_row("held-one", "keep tests small")).unwrap();
         first.shutdown_workers().await;
         drop(before);
         drop(first);
@@ -9745,9 +9767,10 @@ mod held_release_decision_tests {
         let dir = tempfile::tempdir().unwrap();
         let wake_text = "2 build jobs finished";
         let first = host(dir.path());
-        first.open("chat").unwrap();
-        first.hold_message("chat", "held-one", "keep tests small", "mgr").await.unwrap();
+        let before = first.open("chat").unwrap();
+        before.doc.push_queued(&held_row("held-one", "keep tests small")).unwrap();
         first.shutdown_workers().await;
+        drop(before);
         drop(first);
 
         let second = host(dir.path());
