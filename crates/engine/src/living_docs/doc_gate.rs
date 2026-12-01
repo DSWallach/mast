@@ -240,7 +240,7 @@ mod tests {
         assert_eq!(gate(&[change(src, "fn a() {}", "fn b() {}")], &runner).cargo_doc, CargoDocStatus::NotRequired);
         assert_eq!(runner.1.get(), 0);
         let report = gate(&[change(src, "pub fn a() {}", "pub fn b() {}")], &runner);
-        assert_eq!((report.cargo_doc, runner.1.get(), report.clear()), (CargoDocStatus::Passed, 1, true));
+        assert_eq!((report.cargo_doc.clone(), runner.1.get(), report.clear()), (CargoDocStatus::Passed, 1, true));
     }
 
     #[test]

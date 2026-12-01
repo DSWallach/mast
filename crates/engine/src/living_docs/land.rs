@@ -199,6 +199,52 @@ mod tests {
     }
 
     #[test]
+    fn the_same_land_twice_changes_nothing_the_second_time() {
+        let (repo, _data, store) = fixture();
+        let landed = commit(repo.path(), &[("crates/mcp/src/tools/echo.rs", "// echo 2\n")], "tool");
+        apply_landed_commit(&store, "p", repo.path(), &landed).unwrap();
+        let once = store.ledger("p");
+        assert!(apply_landed_commit(&store, "p", repo.path(), &landed).unwrap().is_empty());
+        assert_eq!(store.ledger("p"), once);
+    }
+
+    #[test]
+    fn a_failed_ledger_write_is_applied_once_when_the_land_is_replayed() {
+        let (repo, data, store) = fixture();
+        let landed = commit(repo.path(), &[("crates/mcp/src/tools/echo.rs", "// echo 2\n")], "tool");
+        let before = store.ledger("p");
+        // The directory is replaced by a file, so the write fails.
+        let ledger_dir = data.path().to_path_buf();
+        let moved = ledger_dir.with_extension("moved");
+        std::fs::rename(&ledger_dir, &moved).unwrap();
+        std::fs::write(&ledger_dir, "not a directory").unwrap();
+        assert!(apply_landed_commit(&store, "p", repo.path(), &landed).is_err());
+        assert_eq!(store.ledger("p"), before, "memory is unchanged when the write fails");
+        std::fs::remove_file(&ledger_dir).unwrap();
+        std::fs::rename(&moved, &ledger_dir).unwrap();
+        assert_eq!(apply_landed_commit(&store, "p", repo.path(), &landed).unwrap().len(), 1);
+        assert!(apply_landed_commit(&store, "p", repo.path(), &landed).unwrap().is_empty());
+        assert_eq!(status(&store, "repo:docs/mcp.md"), DocDriftStatus::OwedUpdate);
+    }
+
+    #[test]
+    fn a_land_that_cannot_be_read_leaves_the_rows_alone() {
+        let (repo, _data, store) = fixture();
+        let before = store.ledger("p");
+        assert!(apply_landed_commit(&store, "p", repo.path(), "0123456789012345678901234567890123456789").is_err());
+        assert_eq!(store.ledger("p"), before);
+    }
+
+    #[test]
+    fn a_renamed_or_deleted_watched_file_still_owes_the_doc() {
+        let (repo, _data, store) = fixture();
+        run(repo.path(), &["mv", "crates/mcp/src/tools/echo.rs", "crates/mcp/src/tools/echo2.rs"]);
+        let landed = commit(repo.path(), &[], "rename");
+        apply_landed_commit(&store, "p", repo.path(), &landed).unwrap();
+        assert_eq!(status(&store, "repo:docs/mcp.md"), DocDriftStatus::OwedUpdate);
+    }
+
+    #[test]
     fn landing_the_code_with_its_doc_keeps_the_doc_fresh() {
         let (repo, _data, store) = fixture();
         let landed = commit(

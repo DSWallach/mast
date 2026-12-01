@@ -839,6 +839,29 @@ mod prompt_tests {
     }
 
     #[test]
+    fn the_prompt_names_the_last_dreaming_pass_and_re_reads_the_ledger_each_time() {
+        use crate::living_docs::dreaming::DreamRecord;
+        let dir = tempfile::tempdir().unwrap();
+        let pending = PendingHandoffs::default();
+        pending.open(dir.path().join("pending-handoffs.json")).unwrap();
+        let ledger = pending.living_docs().unwrap();
+        assert!(!manager_prompt("S", Some(&ledger), "proj").contains("Doc dreaming"));
+        ledger
+            .update("proj", |l| {
+                l.rows.push(row("repo:docs/mcp.md", DocDriftStatus::OwedUpdate, &[]));
+                l.last_dream = Some(DreamRecord { rejected_notes: 3, ignored_notes: 0, memory_entries: 4 });
+            })
+            .unwrap();
+        let first = manager_prompt("S", Some(&ledger), "proj");
+        assert!(first.contains("Doc dreaming: 3 note(s) rejected, 0 ignored; 4 rule(s) in .mast/artifacts/proj/project-memory.md."));
+        assert!(first.contains("[owed] repo:docs/mcp.md"));
+        // A retry after a cancelled hand-off sees the ledger as it is now.
+        ledger.update("proj", |l| l.rows.clear()).unwrap();
+        let retry = manager_prompt("S", Some(&ledger), "proj");
+        assert!(!retry.contains("[owed]") && retry.contains("Doc dreaming"));
+    }
+
+    #[test]
     fn the_no_status_fallback_labels_what_it_quotes_as_history() {
         let text = no_status_body("User: do X", "do X now");
         assert!(text.starts_with(mast_proto::HANDOFF_HISTORY_HEADER));
