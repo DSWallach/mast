@@ -16,6 +16,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::StreamExt;
 use futures::stream::BoxStream;
+use mast_engine::peer_ledger::{Admit, KeyState, PairingState};
 use mast_engine::peer_link::{
     CLIENT_ENGINE_LINK, CLIENT_MCP, PAIRING_PREFIX, PEER_PAIR_METHOD, PeerRegistry,
 };
@@ -23,10 +24,11 @@ use mast_engine::peer_outbound::{Links, SavedPeer, save_links};
 use mast_engine::{EngineCore, HarnessRegistry};
 use mast_harness::{Harness, HarnessError, RunControls};
 use mast_mcp::{Mast, Tools};
+use mast_proto::peer_link::PEER_KEYED_CALL;
 use mast_proto::{
     AgentEvent, DoneStatus, HarnessId, Model, ReasoningLevel, RunRequest, SteeringMode,
 };
-use mast_rpc::methods;
+use mast_rpc::{RpcError, RpcReply, RpcService, methods};
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 
@@ -221,6 +223,84 @@ async fn space_and_chat(
     }
 }
 
+/// A loopback relay between A and B. Cutting it drops every open connection; taking
+/// it down also refuses new ones, which is what an unreachable peer looks like.
+struct Proxy {
+    port: u16,
+    upstream: Arc<Mutex<u16>>,
+    accept: Option<tokio::task::JoinHandle<()>>,
+    conns: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+}
+
+impl Proxy {
+    async fn start(upstream: u16) -> Proxy {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut proxy = Proxy {
+            port,
+            upstream: Arc::new(Mutex::new(upstream)),
+            accept: None,
+            conns: Arc::default(),
+        };
+        proxy.accept = Some(proxy.spawn_accept(listener));
+        proxy
+    }
+
+    fn spawn_accept(&self, listener: tokio::net::TcpListener) -> tokio::task::JoinHandle<()> {
+        let (upstream, conns) = (self.upstream.clone(), self.conns.clone());
+        tokio::spawn(async move {
+            while let Ok((mut inbound, _)) = listener.accept().await {
+                let port = *upstream.lock().unwrap();
+                let conn = tokio::spawn(async move {
+                    if let Ok(mut outbound) =
+                        tokio::net::TcpStream::connect(("127.0.0.1", port)).await
+                    {
+                        let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                    }
+                });
+                conns.lock().unwrap().push(conn);
+            }
+        })
+    }
+
+    fn url(&self) -> String {
+        format!("ws://127.0.0.1:{}", self.port)
+    }
+
+    /// Drop every open connection; new ones are still accepted.
+    fn cut(&self) {
+        for conn in self.conns.lock().unwrap().drain(..) {
+            conn.abort();
+        }
+    }
+
+    /// Drop every connection and refuse new ones.
+    async fn down(&mut self) {
+        if let Some(accept) = self.accept.take() {
+            accept.abort();
+            let _ = accept.await;
+        }
+        self.cut();
+    }
+
+    /// Relay new connections to `upstream` from now on, dropping the open ones.
+    fn repoint(&self, upstream: u16) {
+        *self.upstream.lock().unwrap() = upstream;
+        self.cut();
+    }
+
+    /// Accept again on the same port, relaying to `upstream`.
+    async fn up(&mut self, upstream: u16) {
+        *self.upstream.lock().unwrap() = upstream;
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", self.port))
+            .await
+            .unwrap();
+        self.accept = Some(self.spawn_accept(listener));
+    }
+}
+
 struct Fence {
     _tmp: tempfile::TempDir,
     harness: HarnessId,
@@ -233,6 +313,8 @@ struct Fence {
     a_release: Arc<Notify>,
     listener: Option<tokio::task::JoinHandle<()>>,
     url: String,
+    /// What A's saved link dials: a loopback relay in front of B that a test can cut.
+    proxy: Proxy,
     token: String,
     /// The Manager on A whose token makes the calls, its predecessor-to-be.
     manager: String,
@@ -281,7 +363,9 @@ impl Fence {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
             .unwrap();
-        let url = format!("ws://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let b_port = listener.local_addr().unwrap().port();
+        let url = format!("ws://127.0.0.1:{b_port}");
+        let proxy = Proxy::start(b_port).await;
         let listener = Some(tokio::spawn(mast_rpc::serve_ws_listener_authed(
             listener,
             registry.authenticator(b.rpc_service()),
@@ -311,6 +395,7 @@ impl Fence {
             a_release,
             listener,
             url,
+            proxy,
             token,
             manager: String::new(),
             project: String::new(),
@@ -326,7 +411,7 @@ impl Fence {
             &Links {
                 peers: vec![SavedPeer {
                     name: PEER.into(),
-                    url: self.url.clone(),
+                    url: self.proxy.url(),
                     token: self.token.clone(),
                 }],
             },
@@ -885,6 +970,699 @@ async fn peer_dispatch_works_through_both_injections_and_is_refused_after_hand_o
         assert!(tools.call("archive_chat", json!({ "peer": PEER, "chat": worker })).await.is_err());
         assert_eq!(fence.b_chat_count(), chats_before);
         fence.a_release.notify_waiters();
+    })
+    .await;
+}
+
+fn store(fence: &Fence) -> Arc<mast_engine::peer_call::PeerCallStore> {
+    fence
+        .a
+        .sessions
+        .agent_tokens()
+        .peer_call_store_for_test()
+        .expect("A opened its peer call store at startup")
+}
+
+/// Fast asks, so a test sees several of them in well under a second.
+fn fast_asks(fence: &Fence, call_timeout: Duration) {
+    store(fence).set_timing_for_test(
+        call_timeout,
+        Duration::from_millis(50),
+        Duration::from_millis(100),
+    );
+}
+
+fn b_port(fence: &Fence) -> u16 {
+    fence.url.rsplit(':').next().unwrap().parse().unwrap()
+}
+
+fn pairing_id(fence: &Fence) -> String {
+    fence.registry.list()[0].id.clone()
+}
+
+fn key_state(fence: &Fence, pairing: &str, key: &str) -> Option<KeyState> {
+    fence.registry.ledger().unwrap().key_state(pairing, key)
+}
+
+/// A restarted engine A: the old one shut down, a new one assembled on the same data
+/// folder, so it resumes whatever `peer-calls.json` holds. `records`, when given, is
+/// written to that file first, as a crash between the record and the send would leave it.
+async fn restarted(mut fence: Fence, records: Option<Value>) -> Fence {
+    let root = fence
+        .a_data
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    fence.a.shutdown().await;
+    if let Some(records) = records {
+        std::fs::write(
+            fence.a_data.join("peer-calls.json"),
+            serde_json::to_vec(&records).unwrap(),
+        )
+        .unwrap();
+    }
+    fence.a = engine(
+        &root,
+        "a",
+        fence.harness,
+        fence.a_prompts.clone(),
+        fence.a_release.clone(),
+    );
+    fence
+}
+
+fn record_for(fence: &Fence, key: &str) -> Value {
+    json!({ "records": [{ "key": key, "peer": PEER, "method": "Mutate", "chat": fence.manager, "startedAt": 0 }] })
+}
+
+/// A write whose answer never reaches A: it is held at B and A stops hearing about it
+/// (`cut`), or A's own timeout is short. The successor must stay held, the peer must
+/// still be running the call, and everything resolves once B finishes it.
+async fn unknown_outcome_holds_the_successor(fence: Fence, call_timeout: Duration, cut: bool) {
+    let store = store(&fence);
+    fast_asks(&fence, call_timeout);
+    let gate = Gate::closed();
+    fence.hold_b(&gate);
+    let chats_before = fence.b_chat_count();
+    let pairing = pairing_id(&fence);
+    let (old_tools, _lease) = fence.tools_for(&fence.manager, "run-old");
+    let old_tools = Arc::new(old_tools);
+    let call = spawn_create(&old_tools, "unknown-create");
+    wait_until("B to hold the call", || gate.entered() == 1).await;
+    if cut {
+        fence.proxy.cut();
+    }
+    let unknown = call.await.unwrap().unwrap_err();
+    assert!(unknown.contains("may or may not have landed"), "{unknown}");
+    let record = store.records().pop().expect("the record stays");
+    assert_eq!(fence.held_by(&fence.manager), 1);
+
+    let hand_off = spawn_hand_off(&old_tools, "hand-off-unknown");
+    settle_briefly().await;
+    settle_briefly().await;
+    assert_eq!(fence.a_turns_with("Continue as the successor"), 0);
+    assert_eq!(
+        key_state(&fence, &pairing, &record.key),
+        Some(KeyState::Running),
+        "B still runs the call: asking about it never tombstones it"
+    );
+    assert_eq!(fence.held_by(&fence.manager), 1);
+    assert_eq!(fence.b_chat_count(), chats_before);
+
+    gate.open();
+    hand_off.await.unwrap().unwrap();
+    wait_until("the record to clear", || store.records().is_empty()).await;
+    wait_until("the successor's first turn", || {
+        fence.a_turns_with("Continue as the successor") == 1
+    })
+    .await;
+    assert_eq!(
+        fence.b_chat_count(),
+        chats_before + 1,
+        "the write landed once"
+    );
+    assert_eq!(gate.entered(), 1);
+    fence.a_release.notify_waiters();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_link_cut_after_the_send_gets_pending_while_the_peer_still_runs_it_and_no_tombstone() {
+    for_both(|fence| unknown_outcome_holds_the_successor(fence, Duration::from_secs(30), true))
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_timeout_starts_asking_and_never_releases_the_successor() {
+    for_both(|fence| unknown_outcome_holds_the_successor(fence, Duration::from_millis(300), false))
+        .await;
+}
+
+fn copy_data_without_lock(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_name() == "peer-ledger.lock" {
+            continue;
+        }
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_data_without_lock(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_restart_while_a_call_was_running_answers_settled_and_nothing_lands_later() {
+    for_both(|fence| async move {
+        let store = store(&fence);
+        fast_asks(&fence, Duration::from_secs(30));
+        let gate = Gate::closed();
+        fence.hold_b(&gate);
+        let chats_before = fence.b_chat_count();
+        let pairing = pairing_id(&fence);
+        let (old_tools, _lease) = fence.tools_for(&fence.manager, "run-old");
+        let old_tools = Arc::new(old_tools);
+        let call = spawn_create(&old_tools, "peer-restart-create");
+        wait_until("B to hold the call", || gate.entered() == 1).await;
+        let key = store.records()[0].key.clone();
+        assert_eq!(key_state(&fence, &pairing, &key), Some(KeyState::Running));
+        fence.proxy.cut();
+        call.await.unwrap().unwrap_err();
+
+        // B's process restarts: a new ledger on a copy of its data folder, its lock
+        // file left behind, listening on a new port that A's link is moved to.
+        let b_data = fence
+            .a_data
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("b")
+            .join("data");
+        let b2_data = fence
+            .a_data
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("b2")
+            .join("data");
+        copy_data_without_lock(&b_data, &b2_data);
+        let registry2 = PeerRegistry::open(&b2_data).unwrap();
+        registry2.start_ledger().unwrap();
+        assert_eq!(
+            registry2.ledger().unwrap().key_state(&pairing, &key),
+            Some(KeyState::Settled),
+            "startup settles a running key before any connection is accepted"
+        );
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let _serving = tokio::spawn(mast_rpc::serve_ws_listener_authed(
+            listener,
+            registry2.authenticator(fence.b.rpc_service()),
+        ));
+        fence.proxy.repoint(port);
+
+        wait_until("the settled answer to clear the record", || {
+            store.records().is_empty()
+        })
+        .await;
+        settle_briefly().await;
+        assert_eq!(fence.b_chat_count(), chats_before, "the write never lands");
+        assert_eq!(fence.held_by(&fence.manager), 0);
+        fence.a_release.notify_waiters();
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unseen_call_is_tombstoned_and_a_late_arrival_is_refused() {
+    for_both(|fence| async move {
+        let chats_before = fence.b_chat_count();
+        let pairing = pairing_id(&fence);
+        let records = record_for(&fence, "never-arrived");
+        let fence = restarted(fence, Some(records)).await;
+        let store = store(&fence);
+        wait_until("the resumed ask to clear the record", || store.records().is_empty()).await;
+        assert_eq!(
+            key_state(&fence, &pairing, "never-arrived"),
+            Some(KeyState::Tombstoned),
+            "B tombstoned the key it never saw"
+        );
+
+        // The call itself arrives late, over the engine's own link: B refuses it.
+        let link = mast_rpc::connect_ws_peer(&fence.url, Some(&fence.token), Some(CLIENT_ENGINE_LINK))
+            .await
+            .unwrap();
+        let late = link
+            .call(
+                PEER_KEYED_CALL,
+                json!({ "key": "never-arrived", "method": "Mutate", "params": raw_create_chat(&fence, "late-chat") }),
+            )
+            .await;
+        assert!(late.is_err(), "a tombstoned key never runs");
+        assert_eq!(fence.b_chat_count(), chats_before);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pending_record_for_a_revoked_pairing_is_cleared_as_refused() {
+    for_both(|fence| async move {
+        let chats_before = fence.b_chat_count();
+        let records = record_for(&fence, "revoked-unseen");
+        assert_eq!(fence.registry.revoke("mac").unwrap(), 1);
+        let fence = restarted(fence, Some(records)).await;
+        let store = store(&fence);
+        wait_until("the revoked answer to clear the record", || {
+            store.records().is_empty()
+        })
+        .await;
+        assert_eq!(fence.b_chat_count(), chats_before);
+        assert_eq!(fence.held_by(&fence.manager), 0);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_with_a_peer_call_pending_holds_the_successor_until_the_peer_answers() {
+    for_both(|fence| async move {
+        let gate = Gate::closed();
+        fence.hold_b(&gate);
+        let chats_before = fence.b_chat_count();
+        let (old_tools, _lease) = fence.tools_for(&fence.manager, "run-old");
+        let old_tools = Arc::new(old_tools);
+        let call = spawn_create(&old_tools, "restart-create");
+        wait_until("B to hold the call", || gate.entered() == 1).await;
+        fence.proxy.cut();
+        call.await.unwrap().unwrap_err();
+
+        let fence = restarted(fence, None).await;
+        let store = store(&fence);
+        assert_eq!(store.records().len(), 1, "the record survives the restart");
+        assert_eq!(fence.held_by(&fence.manager), 1);
+
+        let (tools, _lease) = fence.tools_for(&fence.manager, "run-restarted");
+        let tools = Arc::new(tools);
+        let hand_off = spawn_hand_off(&tools, "hand-off-restart");
+        settle_briefly().await;
+        assert_eq!(fence.a_turns_with("Continue as the successor"), 0);
+        assert_eq!(fence.held_by(&fence.manager), 1);
+
+        gate.open();
+        hand_off.await.unwrap().unwrap();
+        wait_until("the record to clear", || store.records().is_empty()).await;
+        wait_until("the successor's first turn", || {
+            fence.a_turns_with("Continue as the successor") == 1
+        })
+        .await;
+        assert_eq!(
+            fence.b_chat_count(),
+            chats_before + 1,
+            "the call landed once"
+        );
+        assert_eq!(gate.entered(), 1, "it was never sent again");
+        fence.a_release.notify_waiters();
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreachable_peer_keeps_the_successor_held_and_the_required_action_never_releases_it() {
+    for_both(|mut fence| async move {
+        let store = store(&fence);
+        fast_asks(&fence, Duration::from_secs(30));
+        let gate = Gate::closed();
+        fence.hold_b(&gate);
+        let chats_before = fence.b_chat_count();
+        let (old_tools, _lease) = fence.tools_for(&fence.manager, "run-old");
+        let old_tools = Arc::new(old_tools);
+        let call = spawn_create(&old_tools, "unreachable-create");
+        wait_until("B to hold the call", || gate.entered() == 1).await;
+        let hand_off = spawn_hand_off(&old_tools, "hand-off-unreachable");
+        settle_briefly().await;
+        fence.proxy.down().await;
+        call.await.unwrap().unwrap_err();
+
+        wait_until("the Required Action", || {
+            let outline = mast_doc::materialize_work_outline(
+                SPACE_A,
+                &fence.a.workspace.work_outline_inputs(SPACE_A),
+            );
+            serde_json::to_string(&outline)
+                .unwrap()
+                .contains("Ask again now")
+        })
+        .await;
+        store.ask_again_now();
+        settle_briefly().await;
+        assert_eq!(fence.a_turns_with("Continue as the successor"), 0);
+        assert_eq!(
+            fence.held_by(&fence.manager),
+            1,
+            "asking again releases nothing"
+        );
+
+        let port = b_port(&fence);
+        fence.proxy.up(port).await;
+        gate.open();
+        hand_off.await.unwrap().unwrap();
+        wait_until("the record to clear", || store.records().is_empty()).await;
+        wait_until("the successor's first turn", || {
+            fence.a_turns_with("Continue as the successor") == 1
+        })
+        .await;
+        assert_eq!(fence.b_chat_count(), chats_before + 1);
+        fence.a_release.notify_waiters();
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revoked_pairing_drains_its_running_call_and_then_clears_the_record() {
+    for_both(|fence| async move {
+        let store = store(&fence);
+        fast_asks(&fence, Duration::from_secs(30));
+        let gate = Gate::closed();
+        fence.hold_b(&gate);
+        let chats_before = fence.b_chat_count();
+        let pairing = pairing_id(&fence);
+        let (old_tools, _lease) = fence.tools_for(&fence.manager, "run-old");
+        let old_tools = Arc::new(old_tools);
+        let call = spawn_create(&old_tools, "revoked-create");
+        wait_until("B to hold the call", || gate.entered() == 1).await;
+        fence.proxy.cut();
+        call.await.unwrap().unwrap_err();
+
+        assert_eq!(fence.registry.revoke("mac").unwrap(), 1);
+        let ledger = fence.registry.ledger().unwrap();
+        assert_eq!(ledger.pairing_state(&pairing), Some(PairingState::Revoking));
+        let hand_off = spawn_hand_off(&old_tools, "hand-off-revoked");
+        settle_briefly().await;
+        assert_eq!(
+            store.records().len(),
+            1,
+            "the draining write is still pending"
+        );
+        assert_eq!(fence.a_turns_with("Continue as the successor"), 0);
+
+        gate.open();
+        let successor = hand_off.await.unwrap().unwrap()["chatId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        wait_until("the record to clear", || store.records().is_empty()).await;
+        wait_until("the pairing to finish draining", || {
+            ledger.pairing_state(&pairing) == Some(PairingState::Revoked)
+        })
+        .await;
+        assert_eq!(
+            fence.b_chat_count(),
+            chats_before + 1,
+            "the admitted write drained"
+        );
+
+        let (tools, _lease) = fence.tools_for(&successor, "run-new");
+        assert!(
+            tools
+                .call("create_chat", create_on_b("after-revoke"))
+                .await
+                .is_err()
+        );
+        assert_eq!(fence.b_chat_count(), chats_before + 1);
+        fence.a_release.notify_waiters();
+    })
+    .await;
+}
+
+/// An engine that predates keyed calls: it answers `EngineInfo` without the
+/// capability and the keyed method as unknown, and counts how often it was sent one.
+struct OldPeer {
+    keyed: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl RpcService for OldPeer {
+    async fn handle(&self, method: &str, _params: Value) -> Result<RpcReply, RpcError> {
+        match method {
+            methods::ENGINE_INFO => Ok(RpcReply::Value(
+                json!({ "deviceId": "old-device", "workspaceScope": "local" }),
+            )),
+            methods::LIST_HARNESSES => Ok(RpcReply::Value(json!([]))),
+            PEER_KEYED_CALL => {
+                self.keyed.fetch_add(1, SeqCst);
+                Err(RpcError::UnknownMethod(method.into()))
+            }
+            _ => Err(RpcError::UnknownMethod(method.into())),
+        }
+    }
+}
+
+const OLD_PEER: &str = "oldy";
+
+/// The old peer saved next to `fedora` on A, and the count of keyed calls it was sent.
+async fn save_old_peer(fence: &Fence) -> (Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+    let keyed = Arc::new(AtomicUsize::new(0));
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let url = format!("ws://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let serving = tokio::spawn(mast_rpc::serve_ws_listener(
+        listener,
+        Arc::new(OldPeer {
+            keyed: keyed.clone(),
+        }),
+    ));
+    save_links(
+        &fence.a_data,
+        &Links {
+            peers: vec![
+                SavedPeer {
+                    name: PEER.into(),
+                    url: fence.proxy.url(),
+                    token: fence.token.clone(),
+                },
+                SavedPeer {
+                    name: OLD_PEER.into(),
+                    url,
+                    token: "unused".into(),
+                },
+            ],
+        },
+    )
+    .unwrap();
+    (keyed, serving)
+}
+
+/// The agent's own `peer_call` write, as the engine tool sees it.
+async fn peer_write(fence: &Fence, peer: &str, params: Value) -> Result<Value, String> {
+    let lease = fence.a.sessions.agent_tokens().mint(
+        &fence.manager,
+        "run-write",
+        SPACE_A,
+        &fence.a.device_id,
+    );
+    let mast = Mast::with_client(
+        mast_rpc::memory_client(fence.a.rpc_service()),
+        Some(lease.token().to_owned()),
+    );
+    mast.agent_tool(
+        mast_proto::agent_tools::tools::PEER_CALL,
+        json!({ "peer": peer, "method": "Mutate", "params": params, "snapshot": false }),
+    )
+    .await
+    .map_err(|e| format!("{e:#}"))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_without_keyed_call_support_serves_reads_and_refuses_agent_writes_with_an_upgrade_message()
+ {
+    for_both(|fence| async move {
+        let (keyed, _serving) = save_old_peer(&fence).await;
+        let read = fence.a.sessions.agent_tokens().mint(
+            &fence.manager,
+            "run-read",
+            SPACE_A,
+            &fence.a.device_id,
+        );
+        let mast = Mast::with_client(
+            mast_rpc::memory_client(fence.a.rpc_service()),
+            Some(read.token().to_owned()),
+        );
+        mast.agent_tool(
+            mast_proto::agent_tools::tools::PEER_CALL,
+            json!({ "peer": OLD_PEER, "method": "ListHarnesses", "params": {}, "snapshot": true }),
+        )
+        .await
+        .expect("a read still works");
+
+        let refused = peer_write(&fence, OLD_PEER, raw_create_chat(&fence, "old-chat"))
+            .await
+            .unwrap_err();
+        assert!(
+            refused.contains(&format!("Update Mast on {OLD_PEER}")),
+            "{refused}"
+        );
+        assert_eq!(keyed.load(SeqCst), 0, "no bare or keyed write was sent");
+        assert!(store(&fence).records().is_empty());
+        assert_eq!(fence.held_by(&fence.manager), 0);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stale_capability_on_an_old_peer_applies_nothing_and_clears_the_record_as_refused() {
+    for_both(|fence| async move {
+        let (keyed, _serving) = save_old_peer(&fence).await;
+        let store = store(&fence);
+        store.set_capability_for_test(OLD_PEER, true);
+
+        let refused = peer_write(&fence, OLD_PEER, raw_create_chat(&fence, "stale-cap"))
+            .await
+            .unwrap_err();
+        assert!(
+            refused.contains(&format!("Update Mast on {OLD_PEER}")),
+            "{refused}"
+        );
+        assert_eq!(
+            keyed.load(SeqCst),
+            1,
+            "the keyed call reached the old peer once"
+        );
+        assert!(
+            store.records().is_empty(),
+            "method-not-found clears the record as refused"
+        );
+        assert_eq!(fence.held_by(&fence.manager), 0);
+
+        // The capability was forgotten: the next write is refused before it is sent.
+        let again = peer_write(&fence, OLD_PEER, raw_create_chat(&fence, "stale-cap-2"))
+            .await
+            .unwrap_err();
+        assert!(again.contains("Update Mast on"), "{again}");
+        assert_eq!(keyed.load(SeqCst), 1, "nothing more was sent");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_old_connection_cannot_write_after_a_revocation_and_running_keys_drain_first() {
+    for_both(|fence| async move {
+        let chats_before = fence.b_chat_count();
+        let link = Arc::new(
+            mast_rpc::connect_ws_peer(&fence.url, Some(&fence.token), Some(CLIENT_ENGINE_LINK))
+                .await
+                .unwrap(),
+        );
+        let gate = Gate::closed();
+        fence.hold_b(&gate);
+        let pairing = pairing_id(&fence);
+        let running = {
+            let link = link.clone();
+            let call = json!({ "key": "running-key", "method": "Mutate", "params": raw_create_chat(&fence, "drained") });
+            tokio::spawn(async move { link.call(PEER_KEYED_CALL, call).await })
+        };
+        wait_until("B to hold the call", || gate.entered() == 1).await;
+        assert_eq!(fence.registry.revoke("mac").unwrap(), 1);
+        let ledger = fence.registry.ledger().unwrap();
+        assert_eq!(ledger.pairing_state(&pairing), Some(PairingState::Revoking));
+
+        // The connection opened before the revocation is refused a new key while the running one drains.
+        let raced = link
+            .call(
+                PEER_KEYED_CALL,
+                json!({ "key": "raced-key", "method": "Mutate", "params": raw_create_chat(&fence, "raced") }),
+            )
+            .await;
+        assert!(raced.is_err(), "a key arriving after the revocation is refused");
+        assert_eq!(key_state(&fence, &pairing, "raced-key"), None);
+
+        gate.open();
+        let _ = running.await.unwrap();
+        wait_until("the pairing to finish draining", || {
+            ledger.pairing_state(&pairing) == Some(PairingState::Revoked)
+        })
+        .await;
+        assert_eq!(fence.b_chat_count(), chats_before + 1, "only the admitted key ran");
+        assert_eq!(key_state(&fence, &pairing, "running-key"), Some(KeyState::Applied));
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revoked_pairing_is_never_pruned_and_never_admits_a_call_again() {
+    for_both(|fence| async move {
+        let pairing = pairing_id(&fence);
+        let token_hash = fence.registry.list()[0].token_hash.clone();
+        let ledger = fence.registry.ledger().unwrap();
+        assert!(matches!(
+            ledger.admit(&pairing, &token_hash, false, "k1"),
+            Admit::Run
+        ));
+        ledger.complete(&pairing, "k1", Ok(json!({})));
+        assert_eq!(fence.registry.revoke("mac").unwrap(), 1);
+        assert_eq!(ledger.pairing_state(&pairing), Some(PairingState::Revoked));
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        ledger.prune(now + 8 * 24 * 60 * 60 * 1000);
+        assert_eq!(
+            ledger.pairing_state(&pairing),
+            Some(PairingState::Revoked),
+            "a revoked pairing is kept past the retention window"
+        );
+        assert!(matches!(
+            ledger.admit(&pairing, &token_hash, false, "k2"),
+            Admit::Refused(_)
+        ));
+        assert_eq!(key_state(&fence, &pairing, "k2"), None);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn re_pairing_after_a_revocation_creates_a_new_scope_with_fresh_keys() {
+    for_both(|fence| async move {
+        let old = pairing_id(&fence);
+        let old_hash = fence.registry.list()[0].token_hash.clone();
+        let ledger = fence.registry.ledger().unwrap();
+        assert!(matches!(
+            ledger.admit(&old, &old_hash, false, "same-key"),
+            Admit::Run
+        ));
+        ledger.complete(&old, "same-key", Ok(json!({})));
+        assert_eq!(fence.registry.revoke("mac").unwrap(), 1);
+
+        let code = fence.registry.open_pairing().unwrap();
+        let pairing =
+            mast_rpc::connect_ws_bearer(&fence.url, Some(&format!("{PAIRING_PREFIX}{code}")))
+                .await
+                .unwrap();
+        pairing
+            .call(PEER_PAIR_METHOD, json!({ "label": "mac" }))
+            .await
+            .unwrap();
+        let fresh = pairing_id(&fence);
+        let fresh_hash = fence.registry.list()[0].token_hash.clone();
+        assert_ne!(fresh, old, "re-pairing is a new scope");
+        assert_eq!(
+            key_state(&fence, &fresh, "same-key"),
+            None,
+            "the old keys do not carry over"
+        );
+        assert!(matches!(
+            ledger.admit(&fresh, &fresh_hash, true, "same-key"),
+            Admit::Run
+        ));
+        assert_eq!(ledger.pairing_state(&old), Some(PairingState::Revoked));
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_peer_engine_on_the_same_data_folder_is_refused() {
+    for_both(|fence| async move {
+        let b_data = fence
+            .a_data
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("b")
+            .join("data");
+        let second = PeerRegistry::open(&b_data).unwrap();
+        assert!(
+            second.start_ledger().is_err(),
+            "one engine per data folder holds the ledger"
+        );
     })
     .await;
 }
