@@ -56,11 +56,28 @@ pub fn repo_doc_inventory(root: &Path) -> Vec<String> {
             found.push(name.to_owned());
         }
     }
-    walk(root, "docs", &mut found, is_inventoried_repo_doc);
-    walk(root, ARTIFACT_TREE, &mut found, |_| true);
+    if is_plain_dir_chain(root, "docs") {
+        walk(root, "docs", &mut found, is_inventoried_repo_doc);
+    }
+    if is_plain_dir_chain(root, ARTIFACT_TREE) {
+        walk(root, ARTIFACT_TREE, &mut found, |_| true);
+    }
     found.sort();
     found.dedup();
     found
+}
+
+/// Whether every component of `relative` under `root` is a real directory,
+/// not a symlink, so a walk cannot start outside `root`.
+fn is_plain_dir_chain(root: &Path, relative: &str) -> bool {
+    let mut path = root.to_path_buf();
+    for part in relative.split('/') {
+        path.push(part);
+        if !std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir()) {
+            return false;
+        }
+    }
+    true
 }
 
 fn is_plain_file(path: &Path) -> bool {
@@ -163,6 +180,19 @@ mod tests {
             listed,
             [".mast/artifacts/p/plan.md", "README.md", "docs/guide/a.md", "docs/mcp.md"].map(str::to_owned)
         );
+    }
+
+    #[test]
+    fn a_symlinked_docs_or_artifact_root_lists_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        touch(dir.path(), "outside/a.md");
+        touch(dir.path(), "outside2/p/plan.md");
+        std::os::unix::fs::symlink(dir.path().join("outside"), root.join("docs")).unwrap();
+        std::fs::create_dir_all(root.join(".mast")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("outside2"), root.join(".mast/artifacts")).unwrap();
+        assert!(repo_doc_inventory(&root).is_empty());
     }
 
     #[test]

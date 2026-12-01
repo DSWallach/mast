@@ -209,7 +209,11 @@ fn group_friction(friction: &[FrictionRecord], verifier: &dyn Verifier) -> Vec<G
         let text = records.iter().map(|r| one_line(&r.text, MAX_RULE_TEXT_CHARS)).min().unwrap_or_default();
         let scope = records.iter().map(|r| one_line(&r.scope_glob, 120)).min().unwrap_or_default();
         let by = records.iter().map(|r| one_line(&r.verified_by, 120)).min().unwrap_or_default();
-        let providers: BTreeSet<String> = records.iter().map(|r| r.provider.clone()).collect();
+        let providers: BTreeSet<String> = records
+            .iter()
+            .map(|r| r.provider.trim().to_owned())
+            .filter(|provider| !provider.is_empty())
+            .collect();
         groups.push(Group {
             entry: Entry { rule_id: rule_id(&scope, &text), scope_glob: scope, rule_text: text, verified_by: by },
             stats: Stats { providers: providers.len(), occurrences: records.len() },
@@ -222,9 +226,10 @@ fn group_friction(friction: &[FrictionRecord], verifier: &dyn Verifier) -> Vec<G
 
 fn verify_notes(notes: &[Note], verifier: &dyn Verifier) -> (Vec<VerifiedNote>, u32, u32) {
     let mut sorted: Vec<&Note> = notes.iter().collect();
-    sorted.sort_by(|a, b| {
-        (&a.work_item_id, a.source, &a.claim, &a.paths).cmp(&(&b.work_item_id, b.source, &b.claim, &b.paths))
-    });
+    let key = |n: &Note| {
+        (n.work_item_id.clone(), n.source, n.claim.clone(), n.paths.clone(), n.provider.clone(), n.claims_tests_passed, n.build_job.clone())
+    };
+    sorted.sort_by_key(|note| key(note));
     sorted.dedup();
     let (mut verified, mut rejected, mut ignored) = (Vec::new(), 0, 0);
     for note in sorted {

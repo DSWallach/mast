@@ -190,11 +190,17 @@ fn file_problem(root: &Path, path: &str, line: Option<usize>) -> Option<String> 
         return Some("the path leaves the repository".to_owned());
     }
     let full = root.join(relative);
-    let Ok(meta) = std::fs::symlink_metadata(&full) else {
-        return Some("no such file".to_owned());
-    };
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Some("not a regular file in the repository".to_owned());
+    let mut walked = root.to_path_buf();
+    let count = relative.components().count();
+    for (index, part) in relative.components().enumerate() {
+        walked.push(part);
+        let Ok(meta) = std::fs::symlink_metadata(&walked) else {
+            return Some("no such file".to_owned());
+        };
+        let last = index + 1 == count;
+        if meta.file_type().is_symlink() || (last && !meta.is_file()) || (!last && !meta.is_dir()) {
+            return Some("not a regular file in the repository".to_owned());
+        }
     }
     let line = line?;
     let lines = std::fs::read_to_string(&full).map(|text| text.lines().count()).unwrap_or(0);
@@ -271,6 +277,20 @@ mod tests {
                 LinkTarget::File { path: "z".into(), line: None },
             ]
         );
+    }
+
+    #[test]
+    fn a_link_through_a_symlinked_directory_is_broken() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        std::fs::create_dir_all(dir.path().join("outside")).unwrap();
+        std::fs::write(dir.path().join("outside/secret.md"), "x\n").unwrap();
+        std::os::unix::fs::symlink(dir.path().join("outside"), root.join("docs/escape")).unwrap();
+        let runner = Runner(DocRun::Passed, Cell::new(0));
+        let docs = [("docs/b.md".to_owned(), "file:docs/escape/secret.md:1".to_owned())];
+        let report = run_doc_gate(&root, &[], &docs, &|_| ArtifactState::Live, &runner);
+        assert_eq!(report.findings.len(), 1);
     }
 
     #[test]
