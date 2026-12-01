@@ -2916,6 +2916,19 @@ impl WorkspaceHost {
         }
     }
 
+    /// Record how the chat was launched, once. Later calls leave the first
+    /// value in place. Returns whether this call wrote it.
+    pub(crate) fn set_chat_launch_role_if_absent(&self, chat_id: &str, role: mast_proto::LaunchRole) -> Result<bool, EngineError> {
+        Ok(self.mutate(|doc| doc.set_chat_launch_role_if_absent(chat_id, role.as_str()))?)
+    }
+
+    /// The launch role stored on the chat row, if one was recorded. A chat
+    /// launched before roles were stored has none.
+    pub fn chat_launch_role(&self, chat_id: &str) -> Option<String> {
+        self.registry_row(mast_doc::KIND_CHATS, chat_id)
+            .and_then(|row| row.fields.get("launchRole").and_then(|v| v.as_str().map(str::to_owned)))
+    }
+
     /// Stamp the model the harness reported it ran the chat on. Best-effort.
     pub fn set_chat_actual_model(&self, chat_id: &str, model: &str) {
         if let Err(err) = self.mutate(|doc| doc.set_chat_actual_model(chat_id, model)) {

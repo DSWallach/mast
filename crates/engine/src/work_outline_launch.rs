@@ -2085,6 +2085,14 @@ No active workers.");
                 .pin_chat_account(&chat_id, config.harness, account_id)
                 .map_err(engine_error)?;
         }
+        // How the chat was launched, kept for the model statistics ledger. The
+        // first value wins, so a retry or a later role change keeps it. A user
+        // start names no role and records none.
+        let source_role = hand_off.and_then(|(_, source, _, _)| self.workspace.standing_role_of_chat(source))
+            .map(|standing| mast_proto::LaunchRole::of_standing_role(standing.role));
+        if let Some(role) = source_role.or_else(|| crate::model_defaults::launch_role(p)) {
+            self.workspace.set_chat_launch_role_if_absent(&chat_id, role).map_err(engine_error)?;
+        }
         self.checkpoint(LaunchStep::ChatCreated)?;
 
         // ── 4. assignment ──
@@ -3789,6 +3797,11 @@ mod launch_quota_tests {
         let started = launch.create_chat_for_work_item(&review).await.unwrap();
         let config = core.workspace.chat_config(&started.chat_id).unwrap();
         assert_eq!((config.harness, config.model.as_deref()), (HarnessId::Codex, Some("gpt-6.2-sol")));
+        // The launch role is stored on the chat once, and a replay keeps it.
+        assert_eq!(core.workspace.chat_launch_role(&started.chat_id).as_deref(), Some("reviewer"));
+        assert!(!core.workspace.set_chat_launch_role_if_absent(&started.chat_id, mast_proto::LaunchRole::Worker).unwrap());
+        assert_eq!(core.workspace.chat_launch_role(&started.chat_id).as_deref(), Some("reviewer"));
+        assert_eq!(core.workspace.chat_launch_role("no-such-chat"), None, "a chat with no stored role reads as none");
 
         // A row created before the first command was queued still needs a
         // new admission. A refused retry leaves the first command absent.
