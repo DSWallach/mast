@@ -127,6 +127,9 @@ fn render_check_content(mut value: Value, with_images: bool) -> (Value, Vec<Valu
     let Some(object) = value.as_object_mut() else {
         return (value, content);
     };
+    if object.contains_key("renderUnavailable") {
+        return (value, content);
+    }
     let single = object.remove("screenshot");
     if !with_images {
         // Images are the bulk of the reply; errors and warnings stay.

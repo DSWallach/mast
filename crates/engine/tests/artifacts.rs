@@ -1144,16 +1144,23 @@ async fn render_checks_route_to_the_ui_or_report_unavailable() {
     .await;
     let id = reply["artifactId"].as_str().unwrap().to_owned();
 
-    // No UI: renderUnavailable.
-    let err = tool(
+    // A missing UI returns the same compact shape.
+    let result = tool(
         &rig,
         &rig.token,
         "artifact_render_check",
         json!({ "artifactId": id }),
     )
     .await
-    .unwrap_err();
-    assert!(err.contains("artifact/renderUnavailable"), "{err}");
+    .unwrap();
+    assert_eq!(result["renderUnavailable"], true);
+    assert_eq!(result["screenshots"], json!([]));
+    assert!(
+        result["warnings"][0]
+            .as_str()
+            .unwrap()
+            .contains("no Mast window")
+    );
 
     // A fake headed UI subscribes and answers.
     let ui = mast_rpc::memory_client(rig.core.rpc_service());
@@ -1240,10 +1247,15 @@ async fn render_checks_route_to_the_ui_or_report_unavailable() {
     )
     .await
     .unwrap();
-    assert_eq!(result["artifactId"], id.as_str());
+    assert_eq!(result["renderUnavailable"], false);
     assert_eq!(result["warnings"][0], "horizontal overflow");
-    assert_eq!(result["screenshot"]["mimeType"], "image/png");
-    assert_eq!(result["screenshot"]["data"], "iVBORw0KGgo=");
+    let shot = &result["screenshots"][0];
+    assert_eq!(shot["width"], 900);
+    assert_eq!(shot["height"], 600);
+    assert_eq!(shot["bytes"], 8);
+    let path = Path::new(shot["path"].as_str().unwrap());
+    assert_eq!(std::fs::read(path).unwrap(), b"\x89PNG\r\n\x1a\n");
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     let result = tool(
         &rig,
         &rig.token,
@@ -1254,12 +1266,15 @@ async fn render_checks_route_to_the_ui_or_report_unavailable() {
     .unwrap();
     let shots = result["screenshots"].as_array().unwrap();
     assert_eq!(shots.len(), 2);
-    assert_eq!(shots[1]["viewport"], "wide");
-    assert_eq!(shots[1]["theme"], "dark");
-    assert_eq!(shots[1]["png"], "BBBB");
-    // The old single field is the first image.
-    assert_eq!(result["screenshot"]["data"], "AAAA");
-    assert_eq!(result["layoutWarnings"][0]["kind"], "clippedText");
+    assert_eq!(shots[1]["width"], 1440);
+    assert_eq!(shots[1]["height"], 900);
+    assert_eq!(shots[1]["bytes"], 3);
+    assert!(shots[1].get("png").is_none());
+    assert!(result.get("screenshot").is_none());
+    assert_eq!(result["warnings"][0], "clippedText (narrow, light): p.x");
+    let path = Path::new(shots[1]["path"].as_str().unwrap());
+    assert_eq!(std::fs::read(path).unwrap(), [4, 16, 65]);
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     let (_ui, _requests) = responder.await.unwrap();
 
     // Another item's chat may not check this artifact.

@@ -711,6 +711,9 @@ impl RenderBroker {
         let timeout = *lock(&self.timeout);
         match rx.recv_timeout(timeout) {
             Ok(Ok(result)) => Ok(result),
+            Ok(Err(error)) if error.starts_with("artifact/renderUnavailable:") => Err(
+                ArtifactError::new(ArtifactErrorCode::RenderUnavailable, error),
+            ),
             Ok(Err(error)) => Err(ArtifactError::new(
                 ArtifactErrorCode::RenderFailed,
                 format!("the renderer failed: {error}"),
@@ -3867,34 +3870,28 @@ impl ArtifactsService {
             }
         }
         self.inner.render.check_rate(&caller.run_id)?;
-        let artifact_id = request.artifact_id.clone();
-        let result = self.inner.render.request(request)?;
-        // `screenshot` stays the first image for older callers.
-        let first = result
-            .screenshots
-            .first()
-            .map(|shot| shot.png_base64.clone())
-            .or(result.screenshot_png_base64);
-        Ok(json!({
-            "artifactId": artifact_id,
-            "errors": result.errors,
-            "warnings": result.warnings,
-            "layoutWarnings": result.layout_warnings,
-            "screenshots": result.screenshots.iter().map(|shot| json!({
-                "viewport": shot.viewport,
-                "width": shot.width,
-                "height": shot.height,
-                "theme": shot.theme,
-                "png": shot.png_base64,
-            })).collect::<Vec<_>>(),
-            "screenshot": first.map(|data| json!({
-                "mimeType": "image/png",
-                "data": data,
-            })),
-            "note": "Layout warnings are heuristics and can be wrong or miss problems: fix \
-                     every error, look at every screenshot, and check again before you say \
-                     the artifact is done.",
-        }))
+        let viewport = request.viewport;
+        match self.inner.render.request(request) {
+            Ok(result) => {
+                let screenshots = save_render_screenshots(&result, viewport)?;
+                let warnings = result
+                    .errors
+                    .into_iter()
+                    .map(|error| format!("Error: {error}"))
+                    .chain(result.warnings)
+                    .chain(result.layout_warnings.into_iter().map(|warning| {
+                        format!(
+                            "{} ({}, {}): {}",
+                            warning.kind, warning.viewport, warning.theme, warning.selector
+                        )
+                    }));
+                Ok(render_check_reply(false, screenshots, warnings))
+            }
+            Err(error) if error.code == ArtifactErrorCode::RenderUnavailable => {
+                Ok(render_check_reply(true, Vec::new(), [error.message]))
+            }
+            Err(error) => Err(error),
+        }
     }
 
     // ── marker fallback ─────────────────────────────────────────────────────
@@ -4006,6 +4003,89 @@ impl ArtifactsService {
     }
 }
 
+const RENDER_CHECK_REPLY_MAX_BYTES: usize = 4 * 1024;
+const RENDER_CHECK_MAX_WARNINGS: usize = 20;
+const RENDER_CHECK_WARNING_MAX_CHARS: usize = 200;
+
+fn render_check_reply(
+    unavailable: bool,
+    screenshots: Vec<Value>,
+    warnings: impl IntoIterator<Item = String>,
+) -> Value {
+    let mut reply = json!({
+        "renderUnavailable": unavailable,
+        "screenshots": [],
+        "warnings": [],
+    });
+    let mut bytes = reply.to_string().len();
+    for (field, entries) in [
+        ("screenshots", screenshots),
+        (
+            "warnings",
+            warnings
+                .into_iter()
+                .take(RENDER_CHECK_MAX_WARNINGS)
+                .map(|warning| json!(clip_chars(&warning, RENDER_CHECK_WARNING_MAX_CHARS)))
+                .collect(),
+        ),
+    ] {
+        let array = reply[field]
+            .as_array_mut()
+            .expect("reply field is an array");
+        for entry in entries {
+            let entry_bytes = entry.to_string().len() + usize::from(!array.is_empty());
+            if bytes + entry_bytes > RENDER_CHECK_REPLY_MAX_BYTES {
+                break;
+            }
+            array.push(entry);
+            bytes += entry_bytes;
+        }
+    }
+    reply
+}
+
+fn save_render_screenshots(
+    result: &ArtifactRenderCheckResult,
+    viewport: ArtifactViewport,
+) -> Outcome<Vec<Value>> {
+    let mut images = result
+        .screenshots
+        .iter()
+        .take(artifact_limits::MAX_RENDER_IMAGES)
+        .map(|shot| (shot.png_base64.as_str(), shot.width, shot.height));
+    let first = images.next().or_else(|| {
+        result
+            .screenshot_png_base64
+            .as_deref()
+            .map(|png| (png, viewport.width, viewport.height))
+    });
+    let Some(first) = first else {
+        return Ok(Vec::new());
+    };
+    let dir = tempfile::Builder::new()
+        .prefix("mast-render-")
+        .tempdir()
+        .map_err(|error| ArtifactError::io(error.to_string()))?;
+    let mut screenshots = Vec::new();
+    for (index, (png, width, height)) in std::iter::once(first).chain(images).enumerate() {
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(png)
+            .map_err(|error| {
+                ArtifactError::new(ArtifactErrorCode::RenderFailed, error.to_string())
+            })?;
+        let path = dir.path().join(format!("{index}.png"));
+        std::fs::write(&path, &bytes).map_err(|error| io_error("write", &path, error))?;
+        let path = path
+            .to_str()
+            .ok_or_else(|| ArtifactError::io("screenshot path is not valid UTF-8"))?;
+        screenshots
+            .push(json!({ "path": path, "width": width, "height": height, "bytes": bytes.len() }));
+    }
+    // Keep the files available to the caller after this tool call returns.
+    let _ = dir.keep();
+    Ok(screenshots)
+}
+
 fn set_content(request: &mut ArtifactRenderRequest, bytes: Vec<u8>) {
     if request.kind.is_binary() {
         request.encoding = ArtifactContentEncoding::Base64;
@@ -4060,6 +4140,28 @@ fn clip_chars(text: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn render_check_reply_caps_serialized_bytes_and_warnings() {
+        let screenshots = vec![json!({
+            "path": "/tmp/render.png", "width": 800, "height": 800, "bytes": 200_000,
+        })];
+        let reply = render_check_reply(
+            false,
+            screenshots.clone(),
+            std::iter::repeat_n("\u{0000}🦀\"".repeat(200), 30),
+        );
+        assert!(reply.to_string().len() <= 4 * 1024);
+        assert_eq!(reply["screenshots"], json!(screenshots));
+        assert_eq!(reply["renderUnavailable"], false);
+        let warnings = reply["warnings"].as_array().unwrap();
+        assert!(!warnings.is_empty() && warnings.len() < 20);
+        assert_eq!(warnings[0].as_str().unwrap().chars().count(), 200);
+
+        let reply = render_check_reply(true, Vec::new(), std::iter::repeat_n("short".into(), 30));
+        assert_eq!(reply["warnings"].as_array().unwrap().len(), 20);
+        assert_eq!(reply["renderUnavailable"], true);
+    }
 
     fn git_init(dir: &Path) {
         std::fs::create_dir_all(dir).unwrap();
