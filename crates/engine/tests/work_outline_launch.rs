@@ -8633,7 +8633,7 @@ async fn manager_handoff_with_held_rows(rig: &Rig) -> (String, String) {
     (source.clone(), manager_chat(rig).unwrap())
 }
 
-fn queue_ids(rig: &Rig, chat: &str) -> Vec<String> {
+fn held_queue_ids(rig: &Rig, chat: &str) -> Vec<String> {
     rig.core.doc_host.open(chat).unwrap().doc().read_queue().unwrap().into_iter().map(|row| row.id).collect()
 }
 
@@ -8642,17 +8642,17 @@ fn queue_ids(rig: &Rig, chat: &str) -> Vec<String> {
 async fn a_successor_takes_each_held_row_exactly_once() {
     let rig = rig().await;
     let (source, successor) = manager_handoff_with_held_rows(&rig).await;
-    wait_for(|| queue_ids(&rig, &successor) == ["held-1", "held-2"], "the held rows at the successor").await;
+    wait_for(|| held_queue_ids(&rig,&successor) == ["held-1", "held-2"], "the held rows at the successor").await;
     let rows = rig.core.doc_host.open(&successor).unwrap().doc().read_queue().unwrap();
     assert!(rows.iter().all(|row| matches!(row.delivery_gate, Some(mast_doc::QueueDeliveryGate::HeldUntilWork { .. }))));
     assert_eq!(rows.iter().map(|row| row.text.as_str()).collect::<Vec<_>>(), ["held one", "held two"], "not wrapped in any answer-now text");
-    assert!(queue_ids(&rig, &source).is_empty());
+    assert!(held_queue_ids(&rig,&source).is_empty());
     // Another sweep of the predecessor adds nothing.
     let handle = rig.core.doc_host.open(&source).unwrap();
     rig.core.doc_host.drain_queue(&handle).await;
     rig.core.doc_host.drain_queue(&handle).await;
-    assert_eq!(queue_ids(&rig, &successor), ["held-1", "held-2"]);
-    assert!(queue_ids(&rig, &source).is_empty());
+    assert_eq!(held_queue_ids(&rig,&successor), ["held-1", "held-2"]);
+    assert!(held_queue_ids(&rig,&source).is_empty());
     rig.core.shutdown().await;
 }
 
@@ -8661,7 +8661,7 @@ async fn a_successor_takes_each_held_row_exactly_once() {
 async fn a_forwarded_held_row_does_not_wake_the_successor() {
     let rig = rig().await;
     let (_source, successor) = manager_handoff_with_held_rows(&rig).await;
-    wait_for(|| queue_ids(&rig, &successor) == ["held-1", "held-2"], "the held rows at the successor").await;
+    wait_for(|| held_queue_ids(&rig,&successor) == ["held-1", "held-2"], "the held rows at the successor").await;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     while rig.core.sessions.turn_in_flight(&successor) {
         assert!(tokio::time::Instant::now() < deadline, "successor did not settle");
@@ -8669,7 +8669,7 @@ async fn a_forwarded_held_row_does_not_wake_the_successor() {
     }
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!rig.mock.turns().iter().any(|turn| turn.prompt.contains("held one") || turn.prompt.contains("held two")));
-    assert_eq!(queue_ids(&rig, &successor), ["held-1", "held-2"]);
+    assert_eq!(held_queue_ids(&rig,&successor), ["held-1", "held-2"]);
     rig.core.shutdown().await;
 }
 
