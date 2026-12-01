@@ -3375,7 +3375,7 @@ fn instruction_overview<'a>(
                         return Ok(serde_json::json!({ "fetched_at_ms": null }));
                     }
                     if method == mast_rpc::methods::GET_MODEL_RECOMMENDATIONS {
-                        return Ok(serde_json::json!({ "recommendations": [], "ledgerAvailable": false }));
+                        return Err(mast_rpc::RpcError::Failed("unknown method".into()));
                     }
                     if method == mast_rpc::methods::LINEAR_LIST_ACCOUNTS {
                         return Ok(serde_json::json!([{ "id": "default", "label": "Default", "keySet": false }]));
