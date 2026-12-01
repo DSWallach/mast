@@ -11,7 +11,7 @@ use crate::components::shell_parts::section_label;
 
 use crate::chat_item::{CardTimer, ChatItemFacts, FactsInput, ItemSection, ManagerFacts, PathSegment, facts};
 use mast_proto::HarnessId;
-use crate::manager_models::{CatalogState, fallback_add_choices, harness_label, selectable_harnesses, worker_model_choices};
+use crate::manager_models::{CatalogState, fallback_add_choices};
 use crate::work_outline::details_panel::{ChainEdit, edit_fallback_chain, fallback_chain_lines, hand_off_log_lines};
 use crate::work_outline::hints::{HintKey, WithHint};
 use crate::work_outline::model::OutlineChat;
@@ -966,7 +966,7 @@ impl Shell {
         Some(block.into_any_element())
     }
 
-    /// The project Manager's read-only switch, worker model and hand-off log.
+    /// The project Manager's read-only switch, fallback chain and hand-off log.
     /// They write through the same user-only setters as the Details panel.
     pub(super) fn render_item_tab_manager(
         &mut self,
@@ -983,68 +983,10 @@ impl Shell {
         self.manager_pending.settle(&item_id, manager.role.as_ref(), revision, std::time::Instant::now());
         let settings = self.manager_pending.effective(&item_id, manager.role.as_ref());
         let read_only = settings.read_only;
-        // Models come from each harness's own catalog, listed by the device
-        // that owns the project's Space; only the harness shown is loaded.
+        // The chain chips come from the Claude Code catalog, listed by the
+        // device that owns the project's Space.
         let target = self.state.read(cx).space_row(&item.space_id).map(|space| space.device_id.clone());
-        let viewed = self.manager_models.viewed(&item_id, settings.worker_model.as_ref());
-        let default_harness = crate::manager_models::harness_of(&mast_proto::default_manager_worker_model().harness);
-        for harness in [Some(viewed), default_harness, Some(HarnessId::ClaudeCode)].into_iter().flatten() {
-            self.ensure_manager_models(&target, harness, false, cx);
-        }
-        let mut harnesses = div().debug_selector(|| "chat-item-manager-worker-harness".into()).flex().flex_wrap().gap(px(4.0));
-        for (ix, harness) in selectable_harnesses().into_iter().enumerate() {
-            let item_id = item_id.clone();
-            let selector = format!("chat-item-manager-worker-harness:{}", harness_label(harness));
-            harnesses = harnesses.child(
-                crate::components::outline_destination_choice(100 + ix, harness_label(harness).to_owned(), harness == viewed, theme)
-                    .debug_selector(move || selector.clone())
-                    .on_click(cx.listener(move |this, _, _, cx| this.show_manager_worker_harness(&item_id, harness, cx))),
-            );
-        }
-        let models = &self.manager_models;
-        let rows = worker_model_choices(settings.worker_model.as_ref(), viewed, |harness| models.models(&target, harness));
-        let mut choices = div().flex().flex_wrap().gap(px(4.0));
-        for (ix, (label, value, selected)) in rows.into_iter().enumerate() {
-            let item_id = item_id.clone();
-            let selector_label = label.clone();
-            choices = choices.child(
-                crate::components::outline_destination_choice(1000 + ix, label, selected, theme)
-                    .debug_selector(move || format!("chat-item-manager-worker-model:{selector_label}"))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        // Choosing a model keeps the harness it was picked on in view.
-                        this.manager_models.view(&item_id, viewed);
-                        this.set_manager_worker_model(&item_id, value.clone(), cx)
-                    })),
-            );
-        }
-        // A catalog can run to hundreds of models: the chips scroll in a box.
-        let choices = div()
-            .id(SharedString::from(format!("chat-item-manager-worker-model-list:{item_id}:{viewed:?}")))
-            .max_h(px(200.0))
-            .overflow_y_scroll()
-            .child(choices);
-        let catalog_note = match self.manager_models.state(&target, viewed) {
-            Some(CatalogState::Failed(error)) => {
-                let retry_target = target.clone();
-                Some(
-                    div()
-                        .debug_selector(|| "chat-item-manager-worker-model-error".into())
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(muted(format!("Could not list {} models: {}", harness_label(viewed), short_error(error))))
-                        .child(
-                            crate::work_outline::hints::details_button("chat-item-manager-worker-model-retry", "Retry", theme)
-                                .debug_selector(|| "chat-item-manager-worker-model-retry".into())
-                                .on_click(cx.listener(move |this, _, _, cx| this.retry_manager_models(&retry_target, viewed, cx))),
-                        ),
-                )
-            }
-            Some(CatalogState::Loading) | None => Some(
-                div().debug_selector(|| "chat-item-manager-worker-model-loading".into()).child(muted(format!("Loading {} models...", harness_label(viewed)))),
-            ),
-            Some(CatalogState::Ready(_)) => None,
-        };
+        self.ensure_manager_models(&target, HarnessId::ClaudeCode, false, cx);
         let chain = settings.fallback_chain;
         let mut chain_rows = div().debug_selector(|| "chat-item-manager-fallback".into()).flex().flex_col().gap(px(2.0));
         if chain.is_empty() {
@@ -1088,10 +1030,8 @@ impl Shell {
                     })),
             );
         }
-        // The chain chips come from the Claude Code catalog; when it failed and
-        // another harness is shown, the worker picker's note is not on screen.
         let claude_note = match self.manager_models.state(&target, HarnessId::ClaudeCode) {
-            Some(CatalogState::Failed(error)) if viewed != HarnessId::ClaudeCode => Some(
+            Some(CatalogState::Failed(error)) => Some(
                 div()
                     .debug_selector(|| "chat-item-manager-fallback-models-error".into())
                     .child(muted(format!("Could not list Claude Code models for the chain: {}", short_error(error)))),
@@ -1125,10 +1065,6 @@ impl Shell {
                     ),
             )
             .child(muted("A change applies from the Manager's next run.".into()))
-            .child(muted("Worker model".into()))
-            .child(harnesses)
-            .child(div().debug_selector(|| "chat-item-manager-worker-model".into()).child(choices))
-            .children(catalog_note)
             .child(muted("Fallback chain".into()))
             .child(muted("On a credit or usage limit the project moves to the first entry after the Manager's own that it can use.".into()))
             .child(chain_rows)
@@ -1176,27 +1112,6 @@ impl Shell {
         .detach();
     }
 
-    /// Show another harness's models in the project's worker model picker.
-    pub(crate) fn show_manager_worker_harness(&mut self, item_id: &str, harness: HarnessId, cx: &mut Context<Self>) {
-        self.manager_models.view(item_id, harness);
-        cx.notify();
-    }
-
-    /// Reload a harness's catalog after a failed load.
-    fn retry_manager_models(&mut self, target: &Option<String>, harness: HarnessId, cx: &mut Context<Self>) {
-        self.ensure_manager_models(target, harness, true, cx);
-        cx.notify();
-    }
-
-    /// Choose the model the project's Manager starts workers on; `None`
-    /// restores the built-in default.
-    pub(crate) fn set_manager_worker_model(&mut self, item_id: &str, worker_model: Option<mast_proto::StandingRoleModel>, cx: &mut Context<Self>) {
-        if let Some((ticket, value)) = self.manager_pending.start_worker_model(item_id, worker_model) {
-            self.send_manager_setting(item_id, ticket, value, cx);
-        }
-        cx.notify();
-    }
-
     /// Apply one edit to the project's Manager fallback chain, written as the
     /// whole new chain. `chain` is what the click saw; an edit already pending
     /// is the base instead, so a second click builds on the first. An edit
@@ -1227,13 +1142,6 @@ impl Shell {
                 mast_proto::work_outline::SetManagerReadOnlyParams {
                     work_item_id: item_id.to_owned(),
                     read_only,
-                    operation_id: crate::work_outline::actions::new_operation_id(),
-                },
-            ),
-            PendingValue::WorkerModel(worker_model) => mast_proto::WorkOutlineMutation::SetManagerWorkerModel(
-                mast_proto::work_outline::SetManagerWorkerModelParams {
-                    work_item_id: item_id.to_owned(),
-                    worker_model,
                     operation_id: crate::work_outline::actions::new_operation_id(),
                 },
             ),

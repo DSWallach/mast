@@ -1,4 +1,4 @@
-//! Optimistic echo of a project Manager's settings (read-only, worker model,
+//! Optimistic echo of a project Manager's settings (read-only and
 //! fallback chain) while their `WorkOutlineMutate` round trip and the watch
 //! frame that carries the result are on their way.
 //!
@@ -80,21 +80,19 @@ impl<T: PartialEq + Clone> Slot<T> {
 #[derive(Debug, Clone, Default, PartialEq)]
 struct ItemPending {
     read_only: Option<Slot<bool>>,
-    worker_model: Option<Slot<Option<StandingRoleModel>>>,
     fallback_chain: Option<Slot<Vec<StandingRoleModel>>>,
 }
 
 impl ItemPending {
     fn is_empty(&self) -> bool {
-        self.read_only.is_none() && self.worker_model.is_none() && self.fallback_chain.is_none()
+        self.read_only.is_none() && self.fallback_chain.is_none()
     }
 }
 
-/// The three settings as the Settings tab should draw them.
+/// The two settings as the Settings tab should draw them.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ManagerSettings {
     pub read_only: bool,
-    pub worker_model: Option<StandingRoleModel>,
     pub fallback_chain: Vec<StandingRoleModel>,
 }
 
@@ -102,7 +100,6 @@ pub(crate) struct ManagerSettings {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Setting {
     ReadOnly,
-    WorkerModel,
     FallbackChain,
 }
 
@@ -119,7 +116,6 @@ pub(crate) struct Ticket {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum PendingValue {
     ReadOnly(bool),
-    WorkerModel(Option<StandingRoleModel>),
     FallbackChain(Vec<StandingRoleModel>),
 }
 
@@ -159,14 +155,6 @@ impl ManagerPending {
         send.then(|| (Ticket { setting: Setting::ReadOnly, seq }, PendingValue::ReadOnly(value)))
     }
 
-    pub(crate) fn start_worker_model(&mut self, item_id: &str, value: Option<StandingRoleModel>) -> Option<Dispatch> {
-        let seq = self.next_seq();
-        let item = self.items.entry(item_id.to_owned()).or_default();
-        let (slot, send) = Slot::started(item.worker_model.take(), seq, value.clone());
-        item.worker_model = Some(slot);
-        send.then(|| (Ticket { setting: Setting::WorkerModel, seq }, PendingValue::WorkerModel(value)))
-    }
-
     pub(crate) fn start_fallback_chain(&mut self, item_id: &str, value: Vec<StandingRoleModel>) -> Option<Dispatch> {
         let seq = self.next_seq();
         let item = self.items.entry(item_id.to_owned()).or_default();
@@ -182,9 +170,6 @@ impl ManagerPending {
         let next = match ticket.setting {
             Setting::ReadOnly => {
                 finish_slot(&mut item.read_only, ticket, outcome, PendingValue::ReadOnly)
-            }
-            Setting::WorkerModel => {
-                finish_slot(&mut item.worker_model, ticket, outcome, PendingValue::WorkerModel)
             }
             Setting::FallbackChain => {
                 finish_slot(&mut item.fallback_chain, ticket, outcome, PendingValue::FallbackChain)
@@ -204,9 +189,6 @@ impl ManagerPending {
         if item.read_only.as_mut().is_some_and(|slot| slot.settled(&stored.read_only, revision, now)) {
             item.read_only = None;
         }
-        if item.worker_model.as_mut().is_some_and(|slot| slot.settled(&stored.worker_model, revision, now)) {
-            item.worker_model = None;
-        }
         if item.fallback_chain.as_mut().is_some_and(|slot| slot.settled(&stored.fallback_chain, revision, now)) {
             item.fallback_chain = None;
         }
@@ -221,9 +203,6 @@ impl ManagerPending {
         if let Some(item) = self.items.get(item_id) {
             if let Some(slot) = &item.read_only {
                 settings.read_only = slot.value;
-            }
-            if let Some(slot) = &item.worker_model {
-                settings.worker_model = slot.value.clone();
             }
             if let Some(slot) = &item.fallback_chain {
                 settings.fallback_chain = slot.value.clone();
@@ -277,7 +256,6 @@ fn finish_slot<T: PartialEq + Clone>(
 fn stored_settings(role: Option<&StandingRole>) -> ManagerSettings {
     ManagerSettings {
         read_only: StandingRole::manager_runs_read_only(role),
-        worker_model: role.and_then(|role| role.worker_model.clone()),
         fallback_chain: role.map(|role| role.fallback_chain.clone()).unwrap_or_default(),
     }
 }
@@ -296,7 +274,6 @@ mod tests {
             chain: vec!["c".into()],
             fallback_chain: Vec::new(),
             state: StandingRoleState::Idle,
-            worker_model: None,
             read_only: None,
         }
     }
@@ -434,9 +411,9 @@ mod tests {
     fn a_lost_reply_keeps_the_overlay_while_the_edit_is_in_flight() {
         let now = Instant::now();
         let mut pending = ManagerPending::default();
-        pending.start_worker_model("p", Some(model("cursor", Some("claude-sonnet-5-5")))).unwrap();
+        pending.start_fallback_chain("p", vec![model("cursor", Some("claude-sonnet-5-5"))]).unwrap();
         pending.settle("p", None, 5, now + HARD_CAP * 10);
-        assert_eq!(pending.effective("p", None).worker_model, Some(model("cursor", Some("claude-sonnet-5-5"))),
+        assert_eq!(pending.effective("p", None).fallback_chain, vec![model("cursor", Some("claude-sonnet-5-5"))],
             "no answer yet: the clock never drops it");
     }
 
@@ -466,20 +443,5 @@ mod tests {
         assert!(pending.effective("q", None).fallback_chain.is_empty(), "another project is unaffected");
         assert_eq!(pending.pending_fallback_chain("p"), Some(vec![model("codex", None)]));
         assert_eq!(pending.pending_read_only("p"), None);
-    }
-
-    #[test]
-    fn the_default_worker_model_is_a_value_too() {
-        let now = Instant::now();
-        let mut pending = ManagerPending::default();
-        let mut stored = role();
-        stored.worker_model = Some(model("cursor", None));
-        let (ticket, value) = pending.start_worker_model("p", None).unwrap();
-        assert_eq!(value, PendingValue::WorkerModel(None));
-        assert_eq!(pending.effective("p", Some(&stored)).worker_model, None, "Default clears the stored model at once");
-        ack(&mut pending, ticket, now);
-        stored.worker_model = None;
-        pending.settle("p", Some(&stored), 2, now);
-        assert!(!pending.has_pending("p"));
     }
 }

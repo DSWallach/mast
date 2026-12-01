@@ -14,7 +14,6 @@ fn role(holder: Option<&str>, chain: &[&str]) -> StandingRole {
         chain: chain.iter().map(|c| (*c).to_owned()).collect(),
         fallback_chain: Vec::new(),
         state: StandingRoleState::Idle,
-        worker_model: None,
         read_only: None,
     }
 }
@@ -41,7 +40,6 @@ fn an_occupied_slot_names_the_holder_its_state_settings_and_history() {
     let mut role = role(Some("c2"), &["c1", "c2"]);
     role.state = StandingRoleState::HandingOff;
     role.read_only = Some(false);
-    role.worker_model = Some(StandingRoleModel { harness: "codex".into(), model: None });
     role.fallback_chain = vec![StandingRoleModel { harness: "codex".into(), model: None }];
     let chats = [chat("c1", Some(SPACE)), chat("c2", Some(SPACE))];
     let view = manager_view(&snapshot_with(Some(role)), fixture_ids::API, &chats);
@@ -49,8 +47,6 @@ fn an_occupied_slot_names_the_holder_its_state_settings_and_history() {
     assert_eq!(view.holder_title.as_deref(), Some("Chat c2"));
     assert_eq!(view.state, "Hand-off in progress");
     assert!(!view.read_only);
-    assert_eq!(view.worker_model, "codex");
-    assert_eq!(view.worker_source, "Project");
     assert_eq!(view.fallback, ["1. codex"]);
     assert_eq!(view.history, ["2. Chat c2 (current)", "1. Chat c1"]);
 }
@@ -95,7 +91,11 @@ fn hand_off_keeps_the_holders_model_and_archives_it() {
 fn the_manager_worker_model_chip_matches_the_worker_row_including_a_space_default() {
     use mast_proto::{FieldSetting, LaunchRole, RoleModelSetting};
     let mut snapshot = snapshot_with(None);
-    snapshot.space_settings.worker_default_model = Some("claude-haiku-5-5".into());
+    let space = RoleModelSetting {
+        model: FieldSetting::Value(StandingRoleModel { harness: "claude-code".into(), model: Some("claude-haiku-5-5".into()) }),
+        ..Default::default()
+    };
+    snapshot.space_settings.role_model_defaults.set(LaunchRole::Worker, space);
     let view = manager_view(&snapshot, fixture_ids::API, &[]);
     assert_eq!((view.worker_model.as_str(), view.worker_source.as_str()), ("claude-code, claude-haiku-5-5", "Space"));
     let row = super::super::models_section::worker_model_chip(&snapshot, fixture_ids::API);

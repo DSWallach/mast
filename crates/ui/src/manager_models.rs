@@ -138,13 +138,12 @@ impl ManagerModels {
     }
 
     /// The harness shown for a project: the one last picked on its tab, else
-    /// the stored worker model's, else the built-in default's.
+    /// the chosen model's, else Claude Code.
     pub(crate) fn viewed(&self, item_id: &str, chosen: Option<&StandingRoleModel>) -> HarnessId {
         self.viewing
             .get(item_id)
             .copied()
             .or_else(|| chosen.and_then(|model| harness_of(&model.harness)))
-            .or_else(|| harness_of(&mast_proto::default_manager_worker_model().harness))
             .unwrap_or(HarnessId::ClaudeCode)
     }
 
@@ -188,80 +187,6 @@ pub(crate) fn selectable_harnesses() -> Vec<HarnessId> {
         .into_iter()
         .filter(|harness| *harness != HarnessId::Mock)
         .collect()
-}
-
-/// One model button: (label, value to set, selected).
-pub(crate) type WorkerModelRow = (String, Option<StandingRoleModel>, bool);
-
-/// Buttons for the Manager worker model while `viewed`'s models are shown. The
-/// first is the built-in default, selected for no stored model or one equal to
-/// it; then the viewed harness's own default model and each model its catalog
-/// lists. A stored model the rows do not show (another harness, or one the
-/// catalog does not list) gets its own selected button, so the stored choice
-/// is always visible. `catalog_of` gives a harness's loaded models.
-pub(crate) fn worker_model_choices<'a>(
-    chosen: Option<&StandingRoleModel>,
-    viewed: HarnessId,
-    catalog_of: impl Fn(HarnessId) -> Option<&'a [Model]>,
-) -> Vec<WorkerModelRow> {
-    let default = mast_proto::default_manager_worker_model();
-    let default_label = match (&default.model, harness_of(&default.harness)) {
-        (Some(id), Some(harness)) => catalog_of(harness)
-            .and_then(|models| models.iter().find(|m| &m.id == id))
-            .map_or(id.as_str(), |m| m.label.as_str()),
-        (Some(id), None) => id.as_str(),
-        (None, _) => "harness default",
-    };
-    let mut rows = vec![(
-        format!("Default ({default_label})"),
-        None,
-        chosen.is_none_or(|model| *model == default),
-    )];
-    let viewed_name = harness_name(viewed);
-    let offer = |label: String, model: Option<&str>, rows: &mut Vec<WorkerModelRow>| {
-        let value = StandingRoleModel {
-            harness: viewed_name.clone(),
-            model: model.map(str::to_owned),
-        };
-        if value != default {
-            let selected = chosen == Some(&value);
-            rows.push((label, Some(value), selected));
-        }
-    };
-    offer(
-        format!("{} default", harness_label(viewed)),
-        None,
-        &mut rows,
-    );
-    for model in catalog_of(viewed).unwrap_or_default() {
-        offer(model.label.clone(), Some(model.id.as_str()), &mut rows);
-    }
-    if let (false, Some(model)) = (rows.iter().any(|row| row.2), chosen) {
-        let label = match (&model.model, harness_of(&model.harness)) {
-            (Some(id), Some(harness)) if harness == viewed => id.clone(),
-            (Some(id), Some(harness)) => {
-                let shown = catalog_of(harness)
-                    .and_then(|models| models.iter().find(|m| &m.id == id))
-                    .map_or(id.as_str(), |m| m.label.as_str());
-                format!("{}: {shown}", harness_label(harness))
-            }
-            (Some(id), None) => format!("{}: {id}", model.harness),
-            (None, Some(harness)) => format!("{} default", harness_label(harness)),
-            (None, None) => model.harness.clone(),
-        };
-        rows.push((label, Some(model.clone()), true));
-    }
-    // The chips sit in a scrolling box: a selected row far down a long catalog
-    // would be out of sight, so it moves up beside Default.
-    if let Some(at) = rows
-        .iter()
-        .position(|row| row.2)
-        .filter(|at| *at >= SELECTED_PINNED_FROM)
-    {
-        let selected = rows.remove(at);
-        rows.insert(1, selected);
-    }
-    rows
 }
 
 /// Entries a Manager's chain can grow by: Claude Code on its own default, then
@@ -344,161 +269,6 @@ mod tests {
             HarnessId::Codex => Some(&*Box::leak(codex().into_boxed_slice())),
             _ => None,
         }
-    }
-
-    fn selected(rows: &[WorkerModelRow]) -> Vec<&str> {
-        rows.iter()
-            .filter(|row| row.2)
-            .map(|row| row.0.as_str())
-            .collect()
-    }
-
-    #[test]
-    fn the_rows_are_the_viewed_harnesss_own_catalog() {
-        let rows = worker_model_choices(None, HarnessId::Codex, catalogs);
-        let labels: Vec<_> = rows.iter().map(|row| row.0.as_str()).collect();
-        assert_eq!(
-            labels,
-            [
-                "Default (Sonnet 5.5)",
-                "Codex default",
-                "GPT-5 Codex",
-                "GPT-5 Mini"
-            ]
-        );
-        assert_eq!(
-            rows[2].1,
-            Some(entry("codex", Some("gpt-5-codex"))),
-            "a Codex model names the codex harness"
-        );
-        assert_eq!(
-            rows.iter().filter(|row| row.1.is_none()).count(),
-            1,
-            "only Default clears the setting"
-        );
-        assert_eq!(selected(&rows), ["Default (Sonnet 5.5)"]);
-    }
-
-    #[test]
-    fn the_default_model_is_not_offered_twice() {
-        let rows = worker_model_choices(None, HarnessId::ClaudeCode, catalogs);
-        let labels: Vec<_> = rows.iter().map(|row| row.0.as_str()).collect();
-        assert_eq!(
-            labels,
-            [
-                "Default (Sonnet 5.5)",
-                "Claude Code default",
-                "Opus 5.5",
-                "Haiku 5.5"
-            ]
-        );
-    }
-
-    #[test]
-    fn the_stored_choice_is_selected_on_its_harness_and_stays_visible_on_another() {
-        let codex_mini = entry("codex", Some("gpt-5-mini"));
-        let on_codex = worker_model_choices(Some(&codex_mini), HarnessId::Codex, catalogs);
-        assert_eq!(selected(&on_codex), ["GPT-5 Mini"]);
-        let on_claude = worker_model_choices(Some(&codex_mini), HarnessId::ClaudeCode, catalogs);
-        assert_eq!(
-            selected(&on_claude),
-            ["Codex: GPT-5 Mini"],
-            "viewing another harness still shows what is stored"
-        );
-        assert_eq!(on_claude.iter().filter(|row| row.2).count(), 1);
-        let opus = entry("claude-code", Some("claude-opus-5-5"));
-        assert_eq!(
-            selected(&worker_model_choices(
-                Some(&opus),
-                HarnessId::ClaudeCode,
-                catalogs
-            )),
-            ["Opus 5.5"]
-        );
-        assert_eq!(
-            selected(&worker_model_choices(
-                Some(&mast_proto::default_manager_worker_model()),
-                HarnessId::Codex,
-                catalogs
-            )),
-            ["Default (Sonnet 5.5)"],
-            "an explicit default is the default"
-        );
-    }
-
-    #[test]
-    fn a_selected_model_far_down_a_long_catalog_moves_up_beside_default() {
-        let long: Vec<Model> = (0..40)
-            .map(|n| model(&format!("m{n}"), &format!("Model {n}")))
-            .collect();
-        let long: &'static [Model] = Box::leak(long.into_boxed_slice());
-        let catalog = move |harness| (harness == HarnessId::Opencode).then_some(long);
-        let deep = entry("opencode", Some("m35"));
-        let rows = worker_model_choices(Some(&deep), HarnessId::Opencode, catalog);
-        assert_eq!(rows[1].0, "Model 35", "right after Default");
-        assert!(rows[1].2);
-        assert_eq!(rows.iter().filter(|row| row.2).count(), 1);
-        assert_eq!(rows.len(), 1 + 1 + 40, "nothing is dropped or doubled");
-        let near = entry("opencode", Some("m2"));
-        let rows = worker_model_choices(Some(&near), HarnessId::Opencode, catalog);
-        assert_eq!(
-            rows[1].0, "OpenCode default",
-            "a row already on screen keeps its place"
-        );
-        assert_eq!(rows.iter().position(|row| row.2), Some(4));
-        let unlisted = entry("opencode", Some("m99"));
-        let rows = worker_model_choices(Some(&unlisted), HarnessId::Opencode, catalog);
-        assert_eq!(
-            rows[1].0, "m99",
-            "an unlisted stored model is pulled up too"
-        );
-    }
-
-    #[test]
-    fn a_stored_model_the_catalog_does_not_list_stays_visible() {
-        let retired = entry("codex", Some("gpt-4-retired"));
-        let rows = worker_model_choices(Some(&retired), HarnessId::Codex, catalogs);
-        assert_eq!(selected(&rows), ["gpt-4-retired"]);
-        assert_eq!(rows.last().unwrap().1, Some(retired));
-        let harness_only = entry("cursor", None);
-        assert_eq!(
-            selected(&worker_model_choices(
-                Some(&harness_only),
-                HarnessId::Codex,
-                catalogs
-            )),
-            ["Cursor default"]
-        );
-        let unknown = entry("future-harness", Some("m1"));
-        assert_eq!(
-            selected(&worker_model_choices(
-                Some(&unknown),
-                HarnessId::Codex,
-                catalogs
-            )),
-            ["future-harness: m1"]
-        );
-    }
-
-    #[test]
-    fn without_a_catalog_the_harness_default_and_the_stored_choice_still_show() {
-        let none = |_: HarnessId| -> Option<&'static [Model]> { None };
-        let rows = worker_model_choices(None, HarnessId::Opencode, none);
-        let labels: Vec<_> = rows.iter().map(|row| row.0.as_str()).collect();
-        assert_eq!(
-            labels,
-            ["Default (claude-sonnet-5-5)", "OpenCode default"],
-            "the default shows its id until the catalog loads"
-        );
-        let stored = entry("opencode", Some("some/model"));
-        assert_eq!(
-            selected(&worker_model_choices(
-                Some(&stored),
-                HarnessId::Opencode,
-                none
-            )),
-            ["some/model"]
-        );
     }
 
     #[test]

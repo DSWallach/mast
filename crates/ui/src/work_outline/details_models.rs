@@ -5,17 +5,15 @@
 //!
 //! What is shown and what is sent is decided by pure functions and small
 //! state structs over a snapshot, so they are tested without a window. A
-//! level's current setting is always `layers_for(..)[0].setting`: that layer
-//! already folds in the legacy cells, where several of these values live.
+//! level's current setting is always `layers_for(..)[0].setting`.
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use gpui::{AnyElement, Context, Div, Hsla, SharedString, Stateful, Window, div, prelude::*, px};
 use mast_proto::{
-    DEFAULT_CLAUDE_MODEL, DEFAULT_WORKER_CONTEXT_WINDOW, ExplicitChoice, FieldPatch, FieldSetting, FieldSource, HarnessId,
-    LaunchRole, Model, ModelOptionChoice, ReasoningLevel, ResolvedField, RoleModelSetting, SetRoleModelDefaultParams,
-    StandingRoleModel, WORKER_CONTEXT_WINDOW_SIZES, WorkOutlineError, WorkOutlineMutation, default_manager_worker_model,
-    layers_for, resolve, resolve_layers,
+    DEFAULT_CLAUDE_MODEL, ExplicitChoice, FieldPatch, FieldSetting, FieldSource, HarnessId, LaunchRole, Model,
+    ModelOptionChoice, ReasoningLevel, ResolvedField, RoleModelSetting, SetRoleModelDefaultParams, StandingRoleModel,
+    WORKER_CONTEXT_WINDOW_SIZES, WorkOutlineError, WorkOutlineMutation, layers_for, resolve, resolve_layers,
 };
 
 use mast_rpc::model_recommendations::{ModelRecommendationsReply, RecommendationState};
@@ -112,16 +110,15 @@ fn model_text(model: &StandingRoleModel) -> String {
     }
 }
 
-/// The model a role starts on when nothing sets one; `None` for the
-/// Coordinator, which follows its chat.
+/// The model a standing role starts on when nothing sets one; `None` for the
+/// other roles, whose launch path picks it.
 fn built_in_model(role: LaunchRole) -> Option<StandingRoleModel> {
     match role {
-        LaunchRole::Coordinator => None,
         LaunchRole::Lead | LaunchRole::Manager | LaunchRole::Assistant => Some(StandingRoleModel {
             harness: "claude-code".into(),
             model: Some(DEFAULT_CLAUDE_MODEL.into()),
         }),
-        _ => Some(default_manager_worker_model()),
+        _ => None,
     }
 }
 
@@ -173,7 +170,11 @@ fn model_value_text(role: LaunchRole, field: &ResolvedField<StandingRoleModel>) 
     match (&field.value, &field.source) {
         (Some(model), _) => model_text(model),
         (None, FieldSource::Auto) => AUTO_TEXT.into(),
-        (None, _) => built_in_model(role).map_or_else(|| "Same as its chat".into(), |model| model_text(&model)),
+        (None, _) => match (built_in_model(role), role) {
+            (Some(model), _) => model_text(&model),
+            (None, LaunchRole::Coordinator) => "Same as its chat".into(),
+            (None, _) => "Default".into(),
+        },
     }
 }
 
@@ -258,8 +259,7 @@ fn inherit_label(snapshot: &WorkOutlineSnapshot, item_id: &str, role: LaunchRole
     }
 }
 
-/// The level's current setting: layer 0, which includes the legacy cells.
-/// `None` for an item that is not in the snapshot (layer 0 would then be the
+/// The level's current setting: layer 0. `None` for an item that is not in the snapshot (layer 0 would then be the
 /// Space's, which is not what was asked about).
 fn current_setting(snapshot: &WorkOutlineSnapshot, item_id: &str, role: LaunchRole) -> Option<RoleModelSetting> {
     if item_id != SPACE_ROOT_ITEM_ID && snapshot.item(item_id).is_none() {
@@ -268,20 +268,15 @@ fn current_setting(snapshot: &WorkOutlineSnapshot, item_id: &str, role: LaunchRo
     layers_for(snapshot, item_id, role).into_iter().next().map(|layer| layer.setting)
 }
 
-fn is_custom(role: LaunchRole, setting: &RoleModelSetting, space_root: bool) -> bool {
-    let window = match &setting.context_window {
-        FieldSetting::Inherit => false,
-        FieldSetting::Auto => true,
-        FieldSetting::Value(tokens) => !(space_root && role == LaunchRole::Worker && *tokens == DEFAULT_WORKER_CONTEXT_WINDOW),
-    };
-    !setting.model.is_inherit() || !setting.effort.is_inherit() || window
+fn is_custom(setting: &RoleModelSetting) -> bool {
+    !setting.model.is_inherit() || !setting.effort.is_inherit() || !setting.context_window.is_inherit()
 }
 
 /// Roles with a setting at this level (the "N custom" chip).
 fn count_custom(snapshot: &WorkOutlineSnapshot, item_id: &str, space_root: bool) -> usize {
     role_list(space_root)
         .into_iter()
-        .filter(|role| current_setting(snapshot, item_id, *role).is_some_and(|setting| is_custom(*role, &setting, space_root)))
+        .filter(|role| current_setting(snapshot, item_id, *role).is_some_and(|setting| is_custom(&setting)))
         .count()
 }
 

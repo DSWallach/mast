@@ -141,35 +141,34 @@ fn custom_count_counts_roles_with_a_setting_at_this_level() {
     });
     assert_eq!(count_custom(&snapshot, fixture_ids::API, false), 2);
     assert_eq!(count_custom(&snapshot, fixture_ids::UI, false), 0);
-    snapshot.space_settings.manager_default_model = Some("claude-haiku-5-5".into());
+    snapshot
+        .space_settings
+        .role_model_defaults
+        .set(LaunchRole::Manager, with_model(srm("claude-code", "claude-haiku-5-5")));
     assert_eq!(count_custom(&snapshot, SPACE_ROOT_ITEM_ID, true), 1);
 }
 
 #[test]
-fn current_setting_reads_the_composed_layer_for_a_project_worker_model_a_space_worker_model_and_a_space_worker_window() {
+fn current_setting_reads_the_layer_for_a_project_and_for_the_space() {
     let mut snapshot = fixture_snapshot(SPACE);
     mark_project(&mut snapshot, fixture_ids::LAUNCH);
-    snapshot.standing_roles.push(StandingRole {
-        id: "r".into(),
-        role: StandingRoleKind::Manager,
-        scope_item_id: fixture_ids::LAUNCH.into(),
-        current_chat_id: None,
-        chain: Vec::new(),
-        fallback_chain: Vec::new(),
-        state: StandingRoleState::Idle,
-        worker_model: Some(srm("codex", "gpt-5")),
-        read_only: None,
-    });
+    set(&mut snapshot, fixture_ids::LAUNCH, LaunchRole::Worker, with_model(srm("codex", "gpt-5")));
     let project = current_setting(&snapshot, fixture_ids::LAUNCH, LaunchRole::Worker).unwrap();
-    assert_eq!(project.model, FieldSetting::Value(srm("codex", "gpt-5")), "the Manager's workerModel is the project's Worker model");
+    assert_eq!(project.model, FieldSetting::Value(srm("codex", "gpt-5")));
 
-    snapshot.space_settings.worker_default_model = Some("claude-haiku-5-5".into());
-    snapshot.space_settings.worker_context_window = Some(128_000);
+    snapshot.space_settings.role_model_defaults.set(
+        LaunchRole::Worker,
+        RoleModelSetting {
+            model: FieldSetting::Value(srm("claude-code", "claude-haiku-5-5")),
+            context_window: FieldSetting::Value(128_000),
+            ..Default::default()
+        },
+    );
     let space = current_setting(&snapshot, SPACE_ROOT_ITEM_ID, LaunchRole::Worker).unwrap();
     assert_eq!(space.model, FieldSetting::Value(srm("claude-code", "claude-haiku-5-5")));
     assert_eq!(space.context_window, FieldSetting::Value(128_000));
     let manager = current_setting(&snapshot, SPACE_ROOT_ITEM_ID, LaunchRole::Manager).unwrap();
-    assert!(manager.model.is_inherit() && manager.context_window.is_inherit(), "the Worker's legacy cells are not the Manager's");
+    assert!(manager.model.is_inherit() && manager.context_window.is_inherit(), "the Worker's cells are not the Manager's");
 
     assert_eq!(current_setting(&snapshot, "w-gone", LaunchRole::Worker), None, "an item that is gone has no layer 0 of its own");
 }

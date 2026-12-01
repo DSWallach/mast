@@ -386,7 +386,6 @@ fn manager_slot_flow_adopts_a_chat_shows_its_settings_and_hands_it_off(cx: &mut 
         chain: vec![chat.into()],
         fallback_chain: Vec::new(),
         state: mast_proto::StandingRoleState::Idle,
-        worker_model: None,
         read_only: None,
     });
     set(vcx, &snapshot);
@@ -505,7 +504,6 @@ fn every_rendered_section_of_a_project_a_plain_item_and_the_space_root_uses_deta
                 "pr-sync",
                 "pr-prompts",
                 "worker-automation",
-                "worker-context-window",
                 "worker-call-nudge",
                 "models",
                 "review-launch",
@@ -541,7 +539,7 @@ fn space_root_first_visit_groups_and_all_closed(cx: &mut gpui::TestAppContext) {
     let groups: [(&str, &[&str]); 5] = [
         ("attention", &["required-actions", "friction"]),
         ("instructions", &["instructions", "execution", "templates"]),
-        ("automation", &["worker-automation", "worker-context-window", "worker-call-nudge", "approval-rules"]),
+        ("automation", &["worker-automation", "worker-call-nudge", "approval-rules"]),
         ("models-review", &["models", "review-launch", "pr-prompts"]),
         ("integrations", &["linear", "pr-sync"]),
     ];

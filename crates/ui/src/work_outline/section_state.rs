@@ -131,7 +131,6 @@ const SPACE_ROOT_SECTIONS: &[SectionSpec] = &[
     spec("execution", SpaceInstructions, false),
     spec("templates", SpaceInstructions, false),
     spec("worker-automation", SpaceAutomation, false),
-    spec("worker-context-window", SpaceAutomation, false),
     spec("worker-call-nudge", SpaceAutomation, false),
     spec("approval-rules", SpaceAutomation, false),
     spec("models", SpaceModels, false),

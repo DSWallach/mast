@@ -903,7 +903,6 @@ fn a_projects_settings_tab_shows_the_manager_settings_and_hand_off_log(cx: &mut 
         "chat-item-manager",
         "chat-item-manager-icon",
         "chat-item-manager-read-only-toggle",
-        "chat-item-manager-worker-model",
     ] {
         assert!(has(vcx, selector), "{selector}");
     }
@@ -1059,7 +1058,6 @@ fn api_manager_stored_off(snapshot: &mut WorkOutlineSnapshot) {
         chain: vec![CHAT_API.into()],
         fallback_chain: Vec::new(),
         state: mast_proto::StandingRoleState::Idle,
-        worker_model: None,
         read_only: Some(false),
     });
 }
@@ -1162,7 +1160,6 @@ fn a_chain_chip_toggles_its_entry_off_and_on_at_once(cx: &mut TestAppContext) {
             chain: vec![CHAT_API.into()],
             fallback_chain: chain,
             state: mast_proto::StandingRoleState::Idle,
-            worker_model: None,
             read_only: None,
         });
     });
@@ -1176,132 +1173,6 @@ fn a_chain_chip_toggles_its_entry_off_and_on_at_once(cx: &mut TestAppContext) {
     assert!(!has(vcx, "chat-item-manager-fallback-row:1. claude-code, claude-sonnet-5-5"), "stays off until the frame");
     click_selector(vcx, "chat-item-manager-fallback-add:Claude Code Sonnet 5.5");
     assert!(has(vcx, "chat-item-manager-fallback-row:1. claude-code, claude-sonnet-5-5"), "and on again");
-}
-
-fn manager_role_with_worker_model(worker_model: Option<mast_proto::StandingRoleModel>) -> impl FnOnce(&mut WorkOutlineSnapshot) {
-    move |snapshot| {
-        snapshot.standing_roles.push(mast_proto::StandingRole {
-            id: mast_proto::standing_role_id(mast_proto::StandingRoleKind::Manager, API),
-            role: mast_proto::StandingRoleKind::Manager,
-            scope_item_id: API.into(),
-            current_chat_id: Some(CHAT_API.into()),
-            chain: vec![CHAT_API.into()],
-            fallback_chain: Vec::new(),
-            state: mast_proto::StandingRoleState::Idle,
-            worker_model,
-            read_only: None,
-        });
-    }
-}
-
-fn loaded_harnesses(model_calls: &RecordedCalls) -> Vec<String> {
-    model_calls.lock().unwrap().iter().filter_map(|params| params["harness"].as_str().map(str::to_owned)).collect()
-}
-
-#[gpui::test]
-fn the_worker_model_picker_lists_each_harnesss_own_models(cx: &mut TestAppContext) {
-    let (_shell, calls, model_calls, gate, vcx) = manager_settings_with_models(cx, |_| Ok(serde_json::json!({})), |_| {});
-    // Opened on the default's harness: its catalog, not a list in the app.
-    assert_eq!(loaded_harnesses(&model_calls), ["claude-code"], "one load serves the picker and the fallback chips");
-    for selector in [
-        "chat-item-manager-worker-model:Default (Sonnet 5.5)",
-        "chat-item-manager-worker-model:Claude Code default",
-        "chat-item-manager-worker-model:Opus 5.5",
-        "chat-item-manager-worker-model:Haiku 5.5",
-        "chat-item-manager-worker-harness:Claude Code",
-        "chat-item-manager-worker-harness:Codex",
-    ] {
-        assert!(has(vcx, selector), "{selector}");
-    }
-    assert!(!has(vcx, "chat-item-manager-worker-model:Fable 5.1"), "a model the catalog does not list is not offered");
-    assert!(!has(vcx, "chat-item-manager-worker-model:GPT-5 Mini"), "another harness's models wait for its tab");
-    assert!(!has(vcx, "chat-item-manager-worker-model-loading"));
-
-    // Another harness loads on first view, with its default usable meanwhile.
-    click_selector(vcx, "chat-item-manager-worker-harness:Codex");
-    assert_eq!(loaded_harnesses(&model_calls), ["claude-code", "codex"]);
-    assert!(has(vcx, "chat-item-manager-worker-model-loading"));
-    assert!(has(vcx, "chat-item-manager-worker-model:Codex default"));
-    assert!(!has(vcx, "chat-item-manager-worker-model:Opus 5.5"), "the Claude Code models are not shown on Codex");
-    while gate.release_one() {}
-    vcx.run_until_parked();
-    draw(vcx);
-    assert!(!has(vcx, "chat-item-manager-worker-model-loading"));
-    assert!(has(vcx, "chat-item-manager-worker-model:GPT-5 Codex"));
-    assert!(has(vcx, "chat-item-manager-worker-model:GPT-5 Mini"));
-
-    // Going back does not load Claude Code again.
-    click_selector(vcx, "chat-item-manager-worker-harness:Claude Code");
-    click_selector(vcx, "chat-item-manager-worker-harness:Codex");
-    assert_eq!(loaded_harnesses(&model_calls), ["claude-code", "codex"]);
-
-    // A Codex model is stored with its harness.
-    click_selector(vcx, "chat-item-manager-worker-model:GPT-5 Mini");
-    let sent = calls.lock().unwrap().last().cloned().unwrap();
-    assert_eq!(sent["op"], "setManagerWorkerModel");
-    assert_eq!(sent["workerModel"], serde_json::json!({ "harness": "codex", "model": "gpt-5-mini" }));
-    assert_eq!(calls.lock().unwrap().len(), 1);
-    assert!(has(vcx, "chat-item-manager-worker-model:GPT-5 Codex"), "the harness the model was picked on stays in view");
-}
-
-#[gpui::test]
-fn a_stored_worker_model_opens_on_its_own_harness_and_stays_selected_elsewhere(cx: &mut TestAppContext) {
-    let stored = mast_proto::StandingRoleModel { harness: "codex".into(), model: Some("gpt-5-mini".into()) };
-    let (_shell, _calls, model_calls, _gate, vcx) =
-        manager_settings_with_models(cx, |_| Ok(serde_json::json!({})), manager_role_with_worker_model(Some(stored)));
-    let loaded = loaded_harnesses(&model_calls);
-    assert!(loaded.contains(&"codex".to_owned()), "the stored model's harness is the one shown: {loaded:?}");
-    assert!(has(vcx, "chat-item-manager-worker-model:GPT-5 Mini"));
-    assert!(has(vcx, "chat-item-manager-worker-model:GPT-5 Codex"));
-    // Looking at another harness keeps what is stored visible.
-    click_selector(vcx, "chat-item-manager-worker-harness:Claude Code");
-    assert!(has(vcx, "chat-item-manager-worker-model:Codex: GPT-5 Mini"), "the stored choice stays in view");
-    assert!(has(vcx, "chat-item-manager-worker-model:Opus 5.5"));
-}
-
-#[gpui::test]
-fn choosing_default_over_a_stored_model_keeps_its_harness_in_view(cx: &mut TestAppContext) {
-    let stored = mast_proto::StandingRoleModel { harness: "codex".into(), model: Some("gpt-5-mini".into()) };
-    let (_shell, calls, _model_calls, _gate, vcx) =
-        manager_settings_with_models(cx, |_| Ok(serde_json::json!({})), manager_role_with_worker_model(Some(stored)));
-    // The tab opened on Codex only because of the stored model; clearing it
-    // must not swing the list over to Claude Code under the click.
-    click_selector(vcx, "chat-item-manager-worker-model:Default (Sonnet 5.5)");
-    assert_eq!(calls.lock().unwrap().last().unwrap()["workerModel"], serde_json::Value::Null);
-    assert!(has(vcx, "chat-item-manager-worker-model:GPT-5 Codex"), "still on Codex");
-    assert!(!has(vcx, "chat-item-manager-worker-model:Opus 5.5"));
-}
-
-#[gpui::test]
-fn a_worker_model_stored_before_the_catalog_listed_it_is_kept_and_shown(cx: &mut TestAppContext) {
-    // Upgrade path: Fable 5.1 was in the app's own list; this device's
-    // catalog does not list it. The setting is neither cleared nor hidden.
-    let stored = mast_proto::StandingRoleModel { harness: "claude-code".into(), model: Some("claude-fable-5-1".into()) };
-    let (_shell, calls, _model_calls, _gate, vcx) =
-        manager_settings_with_models(cx, |_| Ok(serde_json::json!({})), manager_role_with_worker_model(Some(stored)));
-    assert!(has(vcx, "chat-item-manager-worker-model:claude-fable-5-1"), "still drawn, as the selected choice");
-    assert!(has(vcx, "chat-item-manager-worker-model:Opus 5.5"));
-    assert!(calls.lock().unwrap().is_empty(), "opening the tab writes nothing");
-}
-
-#[gpui::test]
-fn a_failed_model_list_says_so_keeps_the_harness_default_and_retries_on_a_click(cx: &mut TestAppContext) {
-    let (_shell, _calls, model_calls, gate, vcx) = manager_settings_with_models(cx, |_| Ok(serde_json::json!({})), |_| {});
-    click_selector(vcx, "chat-item-manager-worker-harness:Cursor");
-    while gate.release_one() {}
-    vcx.run_until_parked();
-    draw(vcx);
-    assert!(has(vcx, "chat-item-manager-worker-model-error"), "the failure is shown");
-    assert!(has(vcx, "chat-item-manager-worker-model:Cursor default"), "the harness default can still be chosen");
-    // Drawing again does not hammer the harness.
-    draw(vcx);
-    draw(vcx);
-    assert_eq!(loaded_harnesses(&model_calls), ["claude-code", "cursor"]);
-    click_selector(vcx, "chat-item-manager-worker-model-retry");
-    assert_eq!(loaded_harnesses(&model_calls), ["claude-code", "cursor", "cursor"], "a click retries once");
-    let forced: Vec<bool> = model_calls.lock().unwrap().iter().map(|params| params["force"] == true).collect();
-    assert_eq!(forced, [false, false, true], "only the retry bypasses the engine's cache and failure cooldown");
-    assert!(has(vcx, "chat-item-manager-worker-model-loading"));
 }
 
 #[gpui::test]
@@ -1339,7 +1210,6 @@ fn the_settings_tab_manager_settings_follow_a_role_that_hands_off(cx: &mut TestA
             chain: vec![CHAT_API.into(), CHAT_UI.into()],
             fallback_chain: Vec::new(),
             state: mast_proto::StandingRoleState::Idle,
-            worker_model: None,
             read_only: Some(false),
         });
     });

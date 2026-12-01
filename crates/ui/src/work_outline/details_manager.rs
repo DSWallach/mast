@@ -332,7 +332,6 @@ pub(crate) fn preview_snapshot(mut snapshot: WorkOutlineSnapshot) -> WorkOutline
             mast_proto::StandingRoleModel { harness: "claude-code".into(), model: Some("claude-sonnet-5-5".into()) },
         ],
         state: StandingRoleState::Idle,
-        worker_model: None,
         read_only: Some(false),
     }];
     snapshot

@@ -12,7 +12,6 @@ fn lead(scope: &str, chat: Option<&str>) -> StandingRole {
         chain: chat.map(str::to_owned).into_iter().collect(),
         fallback_chain: Vec::new(),
         state: StandingRoleState::Idle,
-        worker_model: None,
         read_only: None,
     }
 }

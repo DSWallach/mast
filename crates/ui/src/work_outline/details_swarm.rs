@@ -489,7 +489,6 @@ pub(crate) fn preview_snapshot(mut snapshot: WorkOutlineSnapshot) -> WorkOutline
         chain: vec![chat.into()],
         fallback_chain: Vec::new(),
         state: StandingRoleState::Idle,
-        worker_model: None,
         read_only: None,
     };
     snapshot.standing_roles = vec![lead(API, "lead-api"), lead(UI, "lead-ui")];

@@ -213,33 +213,6 @@ fn approval_suggestion_enables_from_space_settings(cx: &mut gpui::TestAppContext
 }
 
 #[gpui::test]
-fn worker_context_window_control_sends_each_choice(cx: &mut gpui::TestAppContext) {
-    let dir = tempfile::tempdir().unwrap();
-    let (overview, calls, vcx) = pr_overview(cx, dir.path(), sync_snapshot(None), default_reply);
-    open_details_expanded(&overview, vcx, "");
-    // The control sits below the other Space settings; make room for it.
-    vcx.simulate_resize(gpui::size(gpui::px(1200.0), gpui::px(3000.0)));
-    draw(vcx);
-    assert!(vcx.debug_bounds("worker-context-window").is_some());
-    assert!(vcx.debug_bounds("worker-window-effective").is_some());
-    for (id, tokens) in [
-        ("worker-window-no-cap", Some(0)),
-        ("worker-window-128000", Some(128_000)),
-        ("worker-window-500000", Some(500_000)),
-        ("worker-window-default", None),
-    ] {
-        press(vcx, id.into());
-        let sent = mutations(&calls, "setWorkerContextWindow");
-        let last = sent.last().unwrap();
-        assert_eq!(last["spaceId"], "s1", "{id}");
-        assert_eq!(last["tokens"].as_u64(), tokens, "{id}");
-    }
-    assert_eq!(mutations(&calls, "setWorkerContextWindow").len(), 4);
-    // 200K is the Default; it has no chip of its own.
-    assert!(vcx.debug_bounds("worker-window-200000").is_none());
-}
-
-#[gpui::test]
 fn worker_call_nudge_control_sends_each_choice(cx: &mut gpui::TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (overview, calls, vcx) = pr_overview(cx, dir.path(), sync_snapshot(None), default_reply);
@@ -339,7 +312,16 @@ fn haiku_value() -> serde_json::Value {
 fn models_table_lists_every_role_and_the_editor_sends_only_the_touched_field(cx: &mut gpui::TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let mut snapshot = sync_snapshot(None);
-    snapshot.space_settings.manager_default_model = Some("claude-sonnet-5-5".into());
+    snapshot.space_settings.role_model_defaults.set(
+        mast_proto::LaunchRole::Manager,
+        mast_proto::RoleModelSetting {
+            model: mast_proto::FieldSetting::Value(mast_proto::StandingRoleModel {
+                harness: "claude-code".into(),
+                model: Some("claude-sonnet-5-5".into()),
+            }),
+            ..Default::default()
+        },
+    );
     let (overview, calls, vcx) = pr_overview(cx, dir.path(), snapshot, model_list_reply(Ok(claude_catalog())));
     open_models(&overview, vcx, "");
     assert!(has(vcx, "models-section"));

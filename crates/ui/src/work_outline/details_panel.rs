@@ -1430,7 +1430,6 @@ mod manager_settings_tests {
             chain: chain.iter().map(|c| (*c).to_owned()).collect(),
             fallback_chain: Vec::new(),
             state: StandingRoleState::Idle,
-            worker_model: None,
             read_only: None,
         }
     }

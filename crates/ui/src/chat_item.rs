@@ -579,16 +579,13 @@ mod tests {
             chain: vec![CHAT_API.into()],
             fallback_chain: Vec::new(),
             state: mast_proto::StandingRoleState::Idle,
-            worker_model: None,
             read_only: None,
         });
         let manager = manager_of(&snapshot).unwrap();
         assert!(manager.read_only());
-        assert_eq!(manager.role.as_ref().unwrap().worker_model, None);
         // Stored choices come through.
         let role = snapshot.standing_roles.last_mut().unwrap();
         role.read_only = Some(false);
-        role.worker_model = Some(mast_proto::default_manager_worker_model());
         let manager = manager_of(&snapshot).unwrap();
         assert!(!manager.read_only());
         assert_eq!(manager.role.unwrap().chain, [CHAT_API]);

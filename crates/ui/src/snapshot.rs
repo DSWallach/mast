@@ -886,7 +886,6 @@ fn outline_with_requests(space: &str) -> mast_proto::WorkOutlineSnapshot {
             chain: vec!["fixture-design".into(), "fixture-chat".into()],
             fallback_chain,
             state: mast_proto::StandingRoleState::Idle,
-            worker_model: None,
             read_only: None,
         });
     }
