@@ -14,6 +14,7 @@
 - [Accounts](accounts.md)
 - [Token usage](token-usage.md)
 - [Scheduled tasks](scheduled-tasks.md)
+- [Model config file](model-config.md)
 - [Permission rules](permissions.md)
 - [Keyboard](keyboard.md)
 - [Updating](updating-to-mast.md)
