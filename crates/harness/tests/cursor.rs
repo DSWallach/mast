@@ -547,7 +547,7 @@ fn instruction_request(
 fn tools_injection() -> mast_harness::AgentToolsInjection {
     mast_harness::AgentToolsInjection {
         server_name: "mast-agent".into(),
-        command: PathBuf::from("/opt/zeron/bin/zeron"),
+        command: PathBuf::from("/opt/mast/bin/mast"),
         args: vec!["mcp".into()],
         env: [("MAST_AGENT_TOKEN".to_owned(), "secret".to_owned())].into(),
     }

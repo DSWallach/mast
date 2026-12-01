@@ -2083,7 +2083,7 @@ async fn manager_context_threshold_starts_successor_with_project_status() {
     assert_eq!(rig.core.workspace.chat_assigned_work_item(&successor, SPACE).as_deref(), Some(rig.item.as_str()));
     // The transferred wake is held for one wake window, so it must not have reached the
     // successor yet. Then move the wake clock past the window instead of sleeping the
-    // real 45 s and evaluate the successor. The hook exists only in debug builds and the
+    // real 120 s and evaluate the successor. The hook exists only in debug builds and the
     // shift lasts for the rest of the test.
     assert!(!rig.mock.turns().iter().any(|turn| turn.prompt.contains("pending handoff wake")),
         "the transferred wake must stay held until the wake window elapses");
@@ -2446,9 +2446,13 @@ async fn manager_status_request_is_not_repeated_after_restart_and_still_hands_of
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn manager_checkpoint_of_an_archived_chat_is_pruned_and_an_unknown_chat_is_kept() {
+async fn manager_checkpoint_of_an_archived_chat_is_pruned_and_unknown_and_role_less_chats_are_kept() {
     let rig = rig().await;
     let (source, _) = manager_asked_for_status(&rig, "pruned-checkpoint").await;
+    // A known chat that never held a role, as one whose role row has not
+    // synced yet looks.
+    let role_less = launch(&rig, &params(&rig, "role-less-checkpoint", "Plain chat")).await.unwrap().chat_id;
+    assert!(rig.core.workspace.standing_role_of_chat(&role_less).is_none());
     let Rig { _tmp, core, mock, client, root, .. } = rig;
     drop(client);
     core.shutdown().await;
@@ -2456,6 +2460,7 @@ async fn manager_checkpoint_of_an_archived_chat_is_pruned_and_an_unknown_chat_is
     // A record whose chat the registry does not know yet, as before a sync.
     let mut records = checkpoint_records(&root);
     records.insert("not-synced-yet".into(), json!({ "turn": "t", "revision": 2 }));
+    records.insert(role_less.clone(), json!({ "turn": "t", "revision": 2 }));
     std::fs::write(root.join("data/automatic-manager-checkpoints.json"), serde_json::to_vec(&records).unwrap()).unwrap();
     let registry = HarnessRegistry::new();
     registry.register(Arc::new(mock.clone()));
@@ -2464,6 +2469,7 @@ async fn manager_checkpoint_of_an_archived_chat_is_pruned_and_an_unknown_chat_is
     restarted.workspace.set_chat_archived(&source, true).unwrap();
     wait_for(|| !checkpoint_records(&root).contains_key(&source), "archived chat's checkpoint pruned").await;
     assert!(checkpoint_records(&root).contains_key("not-synced-yet"), "an unknown chat keeps its record");
+    assert!(checkpoint_records(&root).contains_key(&role_less), "a known chat without a role keeps its record");
     restarted.shutdown().await;
 }
 
@@ -2505,8 +2511,10 @@ async fn manager_checkpoint_is_dropped_when_context_falls_below_the_threshold() 
     let rig = rig().await;
     let (source, evaluations) = manager_asked_for_status(&rig, "falling-checkpoint").await;
 
-    // A reset or compaction: a newer status no longer hands the Manager off.
-    rig.core.doc_host.open(&source).unwrap().doc().update_context_usage(Some(40), Some(100)).unwrap();
+    // A fresh harness session: a newer status no longer hands the Manager off.
+    let doc = rig.core.doc_host.open(&source).unwrap();
+    doc.doc().clear_context_usage().unwrap();
+    doc.doc().update_context_usage(Some(40), Some(100)).unwrap();
     publish_manager_status(&rig.core, &rig.client, &source, "falling-checkpoint-status").await;
     let judged = evaluations.count();
     continue_chat(&rig, &source, "falling-low", "Work at low usage").await.unwrap();
@@ -2521,6 +2529,62 @@ async fn manager_checkpoint_is_dropped_when_context_falls_below_the_threshold() 
     continue_chat(&rig, &source, "falling-high", "Work at high usage").await.unwrap();
     wait_for(|| status_nudges(&rig.mock) == 2, "second status request after the context fell").await;
     assert_eq!(manager_chat(&rig).as_deref(), Some(source.as_str()));
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_manager_the_harness_compacted_after_the_status_request_hands_off_without_one() {
+    let rig = rig().await;
+    let (source, _) = manager_asked_for_status(&rig, "compacted-checkpoint").await;
+
+    // The CLI compacted mid-turn: usage falls, the session's peak stays.
+    rig.core.doc_host.open(&source).unwrap().doc().update_context_usage(Some(20), Some(100)).unwrap();
+    continue_chat(&rig, &source, "compacted-low", "Work after compaction").await.unwrap();
+    wait_for(|| manager_chat(&rig).is_some_and(|chat| chat != source), "successor after the compaction").await;
+    // With no status published, the successor's prompt quotes the source's
+    // transcript, request included: count only what the source's session was asked.
+    let turns = rig.mock.turns();
+    let runs = rig.mock.runs();
+    let session = runs.iter().find(|run| run.prompt.contains("Start managing")).map(|run| run.session_id.clone()).unwrap();
+    let asked = turns.iter()
+        .filter(|turn| runs[turn.run_index].session_id == session)
+        .filter(|turn| turn.prompt.contains("Your last turn changed state"))
+        .count();
+    assert_eq!(asked, 1, "no second status request");
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resume_answered_with_a_fresh_session_drops_the_old_peak() {
+    let rig = rig().await;
+    let chat = settled_manager(&rig).await;
+    let peak = || rig.core.doc_host.open(&chat).unwrap().doc().context_peak();
+    let compacted = || {
+        let doc = rig.core.doc_host.open(&chat).unwrap();
+        // Below the status threshold, so the Manager is never asked or handed off.
+        doc.doc().update_context_usage(Some(70), Some(100)).unwrap();
+        doc.doc().update_context_usage(Some(20), Some(100)).unwrap();
+    };
+
+    // Resumed into the same session: the peak is still that session's.
+    crash_turn(&rig, &chat, "[crash] same session").await;
+    compacted();
+    steer(&rig, &chat, "resumed same");
+    wait_for(|| rig.mock.turns().iter().any(|turn| turn.prompt.contains("resumed same")), "the resumed turn").await;
+    settle(&rig, &chat).await;
+    let same = follow_up_run(&rig, "resumed same");
+    assert_eq!(same.resume.as_deref(), Some(same.session_id.as_str()));
+    assert_eq!(peak(), Some(70));
+
+    // The harness fell back to a fresh session: nothing of the old one counts.
+    crash_turn(&rig, &chat, "[crash] fresh session").await;
+    rig.mock.set_fresh_on_resume(true);
+    steer(&rig, &chat, "resumed fresh");
+    wait_for(|| rig.mock.turns().iter().any(|turn| turn.prompt.contains("resumed fresh")), "the fresh turn").await;
+    settle(&rig, &chat).await;
+    let fresh = follow_up_run(&rig, "resumed fresh");
+    assert!(fresh.resume.is_some_and(|resume| resume != fresh.session_id));
+    assert_eq!(peak(), None);
     rig.core.shutdown().await;
 }
 
@@ -2589,12 +2653,18 @@ async fn message_sent_after_the_hand_off_intent_is_saved_runs_once() {
     rig.core.sessions.agent_tokens().manager_status().set_test_hook(Some(Arc::new(move |event, _| {
         event == "automatic_handoff_attempt" && blocking.load(SeqCst)
     })));
+    // Cleared on any exit, so a failed assert cannot leave the hook blocking.
+    struct ClearHook(Arc<mast_engine::agent_tools::AgentTokens>);
+    impl Drop for ClearHook {
+        fn drop(&mut self) { self.0.manager_status().set_test_hook(None); }
+    }
+    let _clear_hook = ClearHook(rig.core.sessions.agent_tokens());
     publish_manager_status(&rig.core, &rig.client, &source, "warm-intent-status").await;
     continue_chat(&rig, &source, "warm-intent-publish", "Publish turn").await.unwrap();
     let intents_path = rig.root.join("data/automatic-manager-handoffs.json");
     wait_for(|| std::fs::read_to_string(&intents_path).is_ok_and(|text| text.contains(&source)), "durable hand-off intent").await;
     settle(&rig, &source).await;
-    assert_eq!(manager_chat(&rig).as_deref(), Some(source.as_str()), "the attempt is held");
+    assert_eq!(manager_chat(&rig).as_deref(), Some(source.as_str()), "the blocked attempt has not moved the role off the source");
 
     rig.client.call(methods::QUEUE_MESSAGE, json!({
         "chatId": source, "messageId": "after-intent-steer", "text": "Sent after the intent",
@@ -2611,7 +2681,6 @@ async fn message_sent_after_the_hand_off_intent_is_saved_runs_once() {
     let turns = rig.mock.turns();
     assert_eq!(turns.iter().filter(|turn| turn.prompt.contains("Sent after the intent")).count(), 1, "{turns:?}");
     assert_eq!(turns.iter().filter(|turn| turn.prompt.contains("checkpoint evidence")).count(), 1);
-    rig.core.sessions.agent_tokens().manager_status().set_test_hook(None);
     rig.core.shutdown().await;
 }
 
@@ -5208,6 +5277,18 @@ async fn add_item_instruction(rig: &Rig, op: &str, text: &str) {
         .unwrap();
 }
 
+async fn move_item(rig: &Rig, op: &str, parent: Option<&str>) {
+    rig.client
+        .call(
+            methods::WORK_OUTLINE_MUTATE,
+            json!({ "op": "moveWorkItem", "workItemId": rig.item,
+                    "destinationParentWorkItemId": parent,
+                    "placement": { "type": "last" }, "operationId": op }),
+        )
+        .await
+        .unwrap();
+}
+
 /// An ordinary chat on the project (it predates Manager role instructions)
 /// that the Manager role then adopts.
 async fn pre_upgrade_manager(rig: &Rig, op: &str) -> String {
@@ -5437,8 +5518,42 @@ async fn existing_manager_upgrade_refuses_unsupported_harness_without_mutation()
 #[tokio::test(flavor = "multi_thread")]
 async fn existing_manager_failed_upgrade_does_not_send_or_change_selection() {
     let rig = rig_with(InstructionMockHarness::default(), false).await;
-    overflow_the_manager_envelope(&rig).await;
-    let chat = pre_upgrade_manager(&rig, "op-overflow-upgrade").await;
+    // Adopting an over-budget Manager is refused, so the project text reaches
+    // the Manager only after adoption, as it does when it grows on another
+    // device: the rules sit on a parent the item is moved under afterwards.
+    rig.client
+        .call(
+            methods::WORK_OUTLINE_MUTATE,
+            json!({ "op": "createWorkItem", "spaceId": SPACE, "title": "Big parent",
+                    "operationId": "op-big-parent" }),
+        )
+        .await
+        .unwrap();
+    let parent = derive_id("op-big-parent", roles::ITEM);
+    for (op, text) in [("op-parent-big-1", "a".repeat(6_000)), ("op-parent-big-2", "b".repeat(2_950))] {
+        rig.client
+            .call(
+                methods::WORK_OUTLINE_MUTATE,
+                json!({ "op": "createWorkItemInstruction", "spaceId": SPACE,
+                        "scope": { "type": "workItem", "workItemId": parent },
+                        "text": text, "operationId": op }),
+            )
+            .await
+            .unwrap();
+    }
+    // The chat starts under the parent, so its selected revision holds the
+    // rules; the item steps out while the role is adopted, then back under.
+    move_item(&rig, "op-move-under-1", Some(&parent)).await;
+    mark_project(&rig).await;
+    let launched = launch(&rig, &params(&rig, "op-overflow-upgrade", "start")).await.unwrap();
+    let chat = launched.chat_id;
+    settle(&rig, &chat).await;
+    move_item(&rig, "op-move-out", None).await;
+    rig.core
+        .workspace
+        .adopt_standing_role(mast_proto::StandingRoleKind::Manager, &rig.item, &chat, &[])
+        .unwrap();
+    move_item(&rig, "op-move-under-2", Some(&parent)).await;
     let old = rig.core.workspace.selected_instruction_revision(&chat).unwrap();
     let before = commands(&rig, &chat).len();
     let cwd = rig.repo.to_string_lossy().into_owned();

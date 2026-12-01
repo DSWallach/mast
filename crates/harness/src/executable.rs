@@ -23,7 +23,7 @@ pub(crate) fn model_discovery_cwd(
     configured: Option<&Path>,
 ) -> Result<PathBuf, crate::HarnessError> {
     let cwd = configured.map(Path::to_path_buf).unwrap_or_else(|| {
-        std::env::temp_dir().join(format!("zeron-model-discovery-{}", std::process::id()))
+        std::env::temp_dir().join(format!("mast-model-discovery-{}", std::process::id()))
     });
     std::fs::create_dir_all(&cwd).map_err(crate::HarnessError::Io)?;
     Ok(cwd)

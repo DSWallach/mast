@@ -503,6 +503,9 @@ pub struct WorkItemLaunchService {
     /// Serializes launches so two concurrent calls with one operation id
     /// cannot interleave their steps.
     gate: Arc<tokio::sync::Mutex<()>>,
+    /// Sources whose automatic hand-off is mid-launch, including its one-second
+    /// settle wait. A second automatic order for one of them is ignored.
+    settling: Arc<Mutex<std::collections::HashSet<String>>>,
     /// Test hook: fail right after this step.
     fault: Arc<Mutex<Option<LaunchStep>>>,
     /// The work items of the Leads each paired device last reported holding.
@@ -550,6 +553,26 @@ struct ProvisionalRole {
     keeps_parent: bool,
 }
 
+/// Marks a source as mid-launch until dropped.
+struct SettlingSource {
+    set: Arc<Mutex<std::collections::HashSet<String>>>,
+    source: String,
+}
+
+impl SettlingSource {
+    /// `None` when the source is already marked.
+    fn enter(set: &Arc<Mutex<std::collections::HashSet<String>>>, source: &str) -> Option<Self> {
+        set.lock().unwrap_or_else(|e| e.into_inner()).insert(source.to_owned())
+            .then(|| Self { set: set.clone(), source: source.to_owned() })
+    }
+}
+
+impl Drop for SettlingSource {
+    fn drop(&mut self) {
+        self.set.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.source);
+    }
+}
+
 impl WorkItemLaunchService {
     pub(crate) async fn lock_launch(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.gate.lock().await
@@ -570,6 +593,7 @@ impl WorkItemLaunchService {
             sessions,
             execution_scope,
             gate: Arc::new(tokio::sync::Mutex::new(())),
+            settling: Arc::default(),
             fault: Arc::new(Mutex::new(None)),
             peer_leads: Arc::new(Mutex::new(std::collections::HashMap::new())),
             quota: Arc::new(std::sync::OnceLock::new()),
@@ -812,7 +836,7 @@ impl WorkItemLaunchService {
                 mast_proto::ScheduledTaskRefresh::Weekly =>
                     run.created_at.saturating_sub(chat.created_at.timestamp_millis()) >= 7 * 24 * 60 * 60 * 1000,
                 mast_proto::ScheduledTaskRefresh::ContextHeavy => self.doc_host.open(&target).ok()
-                    .and_then(|handle| handle.doc().context_usage())
+                    .and_then(|handle| handle.doc().context_usage_at_peak())
                     .map(|usage| usage.within_limit(
                         self.workspace.chat_config(&target)
                             .and_then(|config| mast_proto::context_limit_tokens(&config.model_options)),
@@ -886,7 +910,7 @@ impl WorkItemLaunchService {
                 launch_role: None,
             };
             self.create_orchestrator_successor_locked(&params, wakes, source,
-                HandOffOrigin::User { archive: Some(true), observed_roles: &observed, automatic: false }, Some((&run.snapshot, generation.as_deref())), true).await
+                HandOffOrigin::User { archive: Some(true), observed_roles: &observed, automatic: true }, Some((&run.snapshot, generation.as_deref())), true).await
                 .map_err(|e| EngineError::Other(e.message))?;
         } else if target == candidate && current.is_none() {
             let params = CreateChatForWorkItemParams {
@@ -1293,6 +1317,12 @@ impl WorkItemLaunchService {
     pub(crate) async fn resume_automatic_handoff(
         &self, intent: &AutomaticHandoff, wakes: &crate::orchestrator_wakes::OrchestratorWakes,
     ) -> Result<WorkItemLaunchState, WorkOutlineError> {
+        // A second order for a source already resuming (including its settle
+        // wait) is ignored, not queued behind the launch gate: the intent stays
+        // saved and the order in flight owns the outcome.
+        let Some(_resuming) = SettlingSource::enter(&self.settling, &intent.source) else {
+            return Ok(WorkItemLaunchState::Queued);
+        };
         let operation = &intent.request.operation_id;
         let successor = derive_id(operation, roles::CHAT);
         wakes.hold_automatic_manager_handoff(&successor, operation);
@@ -3276,6 +3306,79 @@ fn request_matches_prompt(request: &RunRequest, prompt: &WorkItemPrompt) -> bool
 }
 
 #[cfg(test)]
+mod settling_source_tests {
+    use super::*;
+
+    #[test]
+    fn a_second_order_for_a_settling_source_is_ignored_until_the_first_ends() {
+        let set = Arc::default();
+        let first = SettlingSource::enter(&set, "manager").expect("first order enters");
+        assert!(SettlingSource::enter(&set, "manager").is_none(), "second order during the window");
+        // The ignored order holds nothing: it queued no launch and left no
+        // guard whose drop could release the first order's mark.
+        assert_eq!(set.lock().unwrap().len(), 1);
+        assert!(SettlingSource::enter(&set, "other").is_some(), "another source is unaffected");
+        drop(first);
+        assert!(set.lock().unwrap().is_empty(), "nothing is left to launch later");
+        assert!(SettlingSource::enter(&set, "manager").is_some(), "a later order is not ignored");
+    }
+
+    fn intent(source: &str) -> crate::handoff_roles::AutomaticHandoff {
+        serde_json::from_value(serde_json::json!({
+            "source": source,
+            "request": { "workItemId": "item", "initialPrompt": { "text": "go" }, "operationId": "op" },
+            "execution": {
+                "spaceId": "space",
+                "configuration": { "executionRoot": "/tmp" },
+                "sourceScope": { "type": "implicitSpaceRoot", "spaceId": "space" },
+            },
+            "instructions": { "workItemId": "item" },
+            "worker_appendix": "",
+            "observations": {},
+        })).expect("a minimal intent")
+    }
+
+    /// The call site: with the launch gate held and the source already
+    /// resuming, a second `resume_automatic_handoff` returns at once without
+    /// taking, waiting on or leaving anything behind, and the same intent is
+    /// attempted once the mark is released.
+    #[tokio::test]
+    async fn a_second_resume_for_a_settling_source_returns_at_once_and_leaves_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = crate::EngineCore::assemble(
+            dir.path(), Arc::new(crate::registry::HarnessRegistry::new()), mast_proto::HarnessId::Mock, None,
+        ).unwrap();
+        let launch = core.work_item_launch.clone();
+        let first = SettlingSource::enter(&launch.settling, "manager").unwrap();
+        let held_gate = launch.test_gate().await;
+
+        let second = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            launch.resume_automatic_handoff(&intent("manager"), &core.orchestrator_wakes),
+        ).await.expect("the second order is not queued behind the launch gate");
+        assert_eq!(second.unwrap(), WorkItemLaunchState::Queued);
+        assert!(launch.settling.lock().unwrap().contains("manager"), "the first order keeps its mark");
+
+        drop(held_gate);
+        drop(first);
+        assert!(launch.settling.lock().unwrap().is_empty(), "nothing is left to launch later");
+        // The gate was never taken on the second order's behalf.
+        let gate = tokio::time::timeout(std::time::Duration::from_millis(100), launch.test_gate()).await
+            .expect("the ignored order left the gate free");
+        drop(gate);
+
+        // The drop is not permanent: with the mark released, the same intent
+        // goes past the guard. This host has no such chat or item, so the
+        // launch fails, which is not the ignored order's `Queued`; the mark
+        // is released again on that exit.
+        let again = launch.resume_automatic_handoff(&intent("manager"), &core.orchestrator_wakes).await;
+        assert!(!matches!(again, Ok(WorkItemLaunchState::Queued)), "the same intent is attempted: {again:?}");
+        assert!(launch.settling.lock().unwrap().is_empty(), "the attempt released its mark");
+        core.shutdown().await;
+    }
+}
+
+#[cfg(test)]
 mod credit_successor_tests {
     use std::sync::Arc;
 
@@ -3382,7 +3485,8 @@ mod credit_successor_tests {
             .await.unwrap().chat_id;
         assert_eq!(again, same);
 
-        // Back to Claude from a Codex chat: nothing of Codex's settings carries.
+        // Back to Claude from a Codex chat: nothing of Codex's settings carries,
+        // and the fresh Claude launch takes the 200k default window.
         let mut codex = stalled_config.clone();
         codex.harness = HarnessId::Codex;
         codex.model = Some("gpt-5".into());
@@ -3393,7 +3497,10 @@ mod credit_successor_tests {
         assert_eq!(fresh.harness, HarnessId::ClaudeCode);
         assert_eq!(fresh.model.as_deref(), Some(DEFAULT_WORKER_CLAUDE_MODEL));
         assert_eq!(fresh.reasoning, None);
-        assert!(fresh.model_options.is_empty(), "{:?}", fresh.model_options);
+        assert_eq!(
+            fresh.model_options,
+            [("contextWindow".to_owned(), serde_json::json!("200k"))].into_iter().collect::<serde_json::Map<_, _>>(),
+        );
         core.shutdown().await;
     }
 }
