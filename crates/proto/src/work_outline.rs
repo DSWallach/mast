@@ -638,6 +638,9 @@ pub enum MergedPrCompletion {
     Automatic,
 }
 
+/// `createdBy` of the suggested rules Mast ships.
+pub const BUILT_IN_RULE_PROVENANCE: &str = "built-in";
+
 /// A user-configured command approval rule. Evaluation must fail closed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "ApprovalRuleWire", into = "ApprovalRuleWire")]
@@ -886,7 +889,7 @@ pub fn suggested_approval_rules(space_id: &str) -> Vec<ApprovalRule> {
     .map(|(key, label, pattern, isolated)| ApprovalRule {
         id: crate::derive_id(space_id, key),
         label: label.into(),
-        created_by: "built-in".into(),
+        created_by: BUILT_IN_RULE_PROVENANCE.into(),
         harness: ApprovalRuleHarness::Any,
         enabled: false,
         argv_prefix: Vec::new(),

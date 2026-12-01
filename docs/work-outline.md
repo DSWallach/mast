@@ -54,7 +54,24 @@ The generic request tools refuse the marker and any title that starts "Review
 proposed approval rule", so an agent cannot dress up another request as a
 proposal. The same chat proposing the same rule again, for example after its
 script changed, updates its one open card with the new digest. Another chat gets
-its own card. A pending card from before the
+its own card. The marker is only text, so
+the Space's host also keeps its own record of every proposal the tool makes
+(`approval-proposals.json` in the engine data directory: the card's rule id, the
+Space, the proposing Chat and a fingerprint of the rule the card shows; it is
+never synced, entries older than 30 days are dropped). Accepting saves an
+agent-made rule only if the host finds a matching entry, so a card an agent
+wrote without the tool, a card whose rule was changed, or another Chat's copy of
+a rule is refused with "not made by the proposal tool" and stays open to
+decline. An entry older than 30 days no longer verifies. Only the Space's host
+can check, so Accept on any other device is refused: the app turns Accept off
+there and names the host. Turning an accepted rule on or off, or saving it again
+unchanged, needs no new proposal. Saving a rule in the Settings editor takes it
+over: it is stored as the user's own and is not checked, even when an agent
+proposed it. Any save still marked as the agent's is checked, whatever else it
+changes. If the file is lost or unreadable (the host logs a warning), open cards
+are refused until the agent proposes the rule again. The file is plain JSON in
+the engine data directory, so it stops cards forged through tools and the
+registry, not an agent that can edit files on the host. A pending card from before the
 marker existed shows a notice instead of Accept: ask the agent to propose the
 rule again, or decline it. Both the Mast app and the host's engine need this
 version for Accept to appear.
@@ -62,7 +79,28 @@ version for Accept to appear.
 A rule may pin a **repository executable**, a relative path such as
 `scripts/<name>.sh` inside a checkout. The Space's host device fingerprints the
 file when you save the rule, and a proposal from an agent shows the same
-digest, size and first lines for you to review. Saving again in the editor
+digest, size and as many whole lines as fit in the card. The card holds 4,000
+characters in all, and nothing the user relies on is cut silently: the rule is
+shown whole or the proposal is refused (any proposal whose rule, script or not,
+displays over 1,200 characters, and any label with a hidden character, which
+would sit raw in the card's title), the agent's note is collapsed to one line so
+it cannot imitate the card's own lines, capped at 400 characters and says when
+it was cut, and the
+script preview gets the room left (at most about 2,000 characters) and says how
+many lines are shown, or that the first line itself is cut. The rest is pinned
+but unseen until you open the file. Invisible and direction-changing characters
+(controls, soft hyphen, bidirectional and tag characters, variation selectors,
+fillers and line separators) are spelled out as `\u{..}` in the script and as
+JSON `\uXXXX` in the rule, which still parses to the same value.
+
+The pin covers only the script file. Every script card says so: anything the
+script sources, runs or reads can change after you accept. The card also lists
+files the script reads with `source` or `.` (eight names of 60 characters at
+most, then "and N more"). That scan is a best-effort heuristic. It misses
+`eval "$(cat x)"`, running another script with `sh other.sh`, and `elif`
+conditions, so no warning is not proof that the script reads nothing else.
+
+Saving again in the editor
 fingerprints the current contents. If the file's contents change, the rule
 stops matching until you save it again. Files over 1 MiB are never pinned. A
 device that does not host the Space cannot fingerprint, so it rejects a save

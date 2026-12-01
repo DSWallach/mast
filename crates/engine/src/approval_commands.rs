@@ -22,7 +22,7 @@ pub(crate) struct CommandSegment {
 /// what a person reads differ from what runs.
 pub(crate) fn has_hidden_characters(text: &str) -> bool {
     text.chars().any(|c| c.is_control() || matches!(c,
-        '\u{00ad}' | '\u{034f}' | '\u{115f}'..='\u{1160}' | '\u{ffa0}' | '\u{fff9}'..='\u{fffb}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+        '\u{00a0}' | '\u{00ad}' | '\u{034f}' | '\u{115f}'..='\u{1160}' | '\u{ffa0}' | '\u{fff9}'..='\u{fffb}' | '\u{3000}' | '\u{3164}' | '\u{2800}' | '\u{fe00}'..='\u{fe0f}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
         | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{e0000}'..='\u{e007f}'))
 }
 
@@ -369,11 +369,43 @@ pub(crate) fn fingerprint_repository_executable(scope: &str, relative: &str) -> 
 pub(crate) struct RepositoryExecutableDescription {
     pub sha256: String,
     pub size: usize,
-    pub head: String,
+    pub total_lines: usize,
+    /// Every distinct file the script reads with `source` or `.`; the digest does not cover them.
+    pub sourced: Vec<String>,
+    text: String,
 }
 
-/// The digest, size and first lines of a checkout executable, for the
-/// proposal a user reviews.
+/// How much of a script a card shows, in whole lines.
+pub(crate) struct ScriptPreview {
+    pub total_lines: usize,
+    pub shown_lines: usize,
+    /// Whether `preview` is the whole file.
+    pub complete: bool,
+    /// The first line alone is over the budget, so `preview` stops inside it.
+    pub first_line_cut: bool,
+    /// Whole lines with invisible characters spelled out, each ending in a newline.
+    pub preview: String,
+}
+
+/// The most script text a proposal card shows when nothing else needs the room. The card is
+/// shared with the rule, the notices and the agent's note: see [`proposal_detail`].
+const PREVIEW_CHAR_BUDGET: usize = 2_000;
+const MAX_SOURCED_LISTED: usize = 8;
+const MAX_SOURCED_NAME_CHARS: usize = 60;
+const MAX_SOURCED_COLLECTED: usize = 10_000;
+/// The displayed rule (its JSON) must fit whole: a proposal that cannot is refused, never cut.
+const RULE_JSON_MAX_CHARS: usize = 1_200;
+const RATIONALE_MAX_CHARS: usize = 400;
+/// Room kept for the line that says how much of the script is shown.
+const PREVIEW_NOTE_RESERVE: usize = 300;
+
+impl RepositoryExecutableDescription {
+    pub(crate) fn preview(&self, budget: usize) -> ScriptPreview {
+        build_preview(&self.text, self.total_lines, budget)
+    }
+}
+
+/// The digest, size and contents of a checkout executable, for the proposal a user reviews.
 pub(crate) fn describe_repository_executable(scope: &str, relative: &str) -> Option<RepositoryExecutableDescription> {
     if !mast_proto::work_outline::repository_executable_path(relative) { return None; }
     let scope = Path::new(scope).canonicalize().ok()?;
@@ -385,8 +417,165 @@ pub(crate) fn describe_repository_executable(scope: &str, relative: &str) -> Opt
         if std::fs::metadata(&path).ok()?.permissions().mode() & 0o111 == 0 { return None; }
     }
     let (sha256, bytes) = read_executable_digest(&path)?;
-    let head = String::from_utf8_lossy(&bytes).lines().take(5).map(|line| line.chars().take(120).collect::<String>()).collect::<Vec<_>>().join("\n");
-    Some(RepositoryExecutableDescription { sha256, size: bytes.len(), head })
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    Some(RepositoryExecutableDescription { sha256, size: bytes.len(), total_lines: text.lines().count(), sourced: sourced_files(&text), text })
+}
+
+fn build_preview(text: &str, total_lines: usize, budget: usize) -> ScriptPreview {
+    let mut preview = String::new();
+    let mut shown_lines = 0;
+    let mut complete = true;
+    let mut first_line_cut = false;
+    for line in text.lines() {
+        let line = visible_text(line);
+        if preview.chars().count() + line.chars().count() + 1 > budget {
+            if shown_lines == 0 {
+                preview = cut_before_partial_escape(&line, budget);
+                shown_lines = 1;
+                first_line_cut = true;
+            }
+            complete = false;
+            break;
+        }
+        preview.push_str(&line);
+        preview.push('\n');
+        shown_lines += 1;
+    }
+    ScriptPreview { total_lines, shown_lines, complete, first_line_cut, preview }
+}
+
+/// The first `max` characters of already-escaped `line`, ending before a `\u{..}` escape the cut
+/// would split, so a hidden character is never shown half spelled out.
+fn cut_before_partial_escape(line: &str, max: usize) -> String {
+    let mut cut: String = line.chars().take(max).collect();
+    // An escape holds the only backslash it can end on, so a cut inside one leaves the last
+    // backslash followed by nothing, `u`, or `u{` and some digits.
+    if let Some(start) = cut.rfind('\\') {
+        let tail = &cut[start..];
+        if tail == "\\" || tail == "\\u" || (tail.starts_with("\\u{") && !tail.contains('}')) { cut.truncate(start); }
+    }
+    cut
+}
+
+/// Characters that read as nothing or reorder text: controls other than tab, and Unicode
+/// "format", separator, filler, variation-selector and tag characters. Written out explicit
+/// because the standard library has no general-category test and the card must not depend on
+/// a font or terminal to show them.
+pub(crate) fn is_hidden(ch: char) -> bool {
+    (ch.is_control() && ch != '\t')
+        || matches!(
+            ch,
+            '\u{a0}' | '\u{ad}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}'
+                | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{3000}' | '\u{3164}' | '\u{2800}'
+                | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{fff9}'..='\u{fffb}'
+                | '\u{e0000}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}'
+        )
+}
+
+/// `text` with hidden characters written as `\u{..}`, so the card cannot show a script that
+/// reads differently from what it contains.
+fn visible_text(text: &str) -> String {
+    text.chars().fold(String::with_capacity(text.len()), |mut out, ch| {
+        if is_hidden(ch) { out.push_str(&format!("\\u{{{:x}}}", ch as u32)); } else { out.push(ch); }
+        out
+    })
+}
+
+/// Pretty-printed JSON with hidden characters written as JSON `\uXXXX` escapes. They decode to
+/// the same string, so the card's rule still parses to exactly what the agent sent, while a
+/// label, regex or path can no longer hide text. serde already escapes controls below U+0020
+/// and the line breaks it adds are real, so only the rest are rewritten.
+fn json_visible(json: &str) -> String {
+    json.chars().fold(String::with_capacity(json.len()), |mut out, ch| {
+        if is_hidden(ch) && (!ch.is_control() || ch as u32 >= 0x7f) {
+            for unit in ch.encode_utf16(&mut [0; 2]) { out.push_str(&format!("\\u{unit:04x}")); }
+        } else {
+            out.push(ch);
+        }
+        out
+    })
+}
+
+fn truncate_with_mark(text: &str, max: usize) -> String {
+    if text.chars().count() <= max { return text.to_owned(); }
+    format!("{}…", cut_before_partial_escape(text, max.saturating_sub(1)))
+}
+
+/// The detail of an approval-rule proposal card, at most `limit` characters, built so that
+/// nothing the user must rely on is cut silently:
+/// - the rule JSON is shown whole, or the proposal is refused (`Err`);
+/// - a script rule always says that only that file is pinned, and lists up to eight sourced
+///   files with a count of the rest;
+/// - the agent's note is last and capped, with a mark when cut;
+/// - the script preview gets what is left, and says how many lines it shows when it cuts.
+///
+/// The rule JSON stays the second paragraph, where the Accept button reads it.
+pub(crate) fn proposal_detail(rule: &Value, script: Option<&RepositoryExecutableDescription>, rationale: &str, limit: usize) -> Result<String, String> {
+    let rule_json = json_visible(&serde_json::to_string_pretty(rule).unwrap_or_default());
+    if rule_json.chars().count() > RULE_JSON_MAX_CHARS {
+        return Err(format!("The rule is too long for the approval card (over {RULE_JSON_MAX_CHARS} characters shown). Shorten the label, argvPrefix, commandRegex or cwdScope"));
+    }
+    let mut head = format!("Review this proposed rule. Accept rule enables it; agents cannot enable rules.\n\n{rule_json}\n\n");
+    let mut notes = String::new();
+    if let Some(script) = script {
+        head.push_str(&format!("Pinned contents: sha256 {}, {} bytes. Accepting fails if the file changes first.\n\n", script.sha256, script.size));
+        head.push_str("Only this script file is pinned. Anything it sources, runs or reads can change after you accept. The scan for sourced files below is a best-effort check and can miss some.\n\n");
+        if !script.sourced.is_empty() {
+            let listed: Vec<String> = script.sourced.iter().take(MAX_SOURCED_LISTED)
+                .map(|name| truncate_with_mark(&visible_text(name), MAX_SOURCED_NAME_CHARS)).collect();
+            let more = script.sourced.len().saturating_sub(MAX_SOURCED_LISTED);
+            let more = if more > 0 { format!(", and {more} more") } else { String::new() };
+            head.push_str(&format!("WARNING: this script sources {}{more}.\n\n", listed.join(", ")));
+        }
+    }
+    // One line: a note with its own line breaks could start a line "WARNING: ..." or
+    // "Pinned contents: ..." and read as the host's text.
+    let note = visible_text(&rationale.split_whitespace().collect::<Vec<_>>().join(" "));
+    if !note.is_empty() {
+        let shown = truncate_with_mark(&note, RATIONALE_MAX_CHARS);
+        let cut = if shown != note { format!(" (note cut at {RATIONALE_MAX_CHARS} characters)") } else { String::new() };
+        notes = format!("Agent's note: {shown}{cut}");
+    }
+    let mut body = String::new();
+    if let Some(script) = script {
+        let room = limit.saturating_sub(head.chars().count() + notes.chars().count() + PREVIEW_NOTE_RESERVE).min(PREVIEW_CHAR_BUDGET);
+        let preview = script.preview(room);
+        body = if preview.first_line_cut {
+            "The first line is longer than the card can show, so it is cut here. The rest of the script is pinned but not shown; read the whole file (repositoryExecutable under cwdScope) before accepting.\n\n".to_owned()
+        } else if !preview.complete {
+            format!("Showing the first {} of {} lines. The rest is pinned but not shown here; read the whole file (repositoryExecutable under cwdScope) before accepting.\n\n", preview.shown_lines, preview.total_lines)
+        } else {
+            format!("All {} lines:\n", preview.total_lines)
+        };
+        body.push_str(&preview.preview);
+        body.push_str("\n\n");
+    }
+    let detail = format!("{head}{body}{notes}");
+    if detail.chars().count() > limit {
+        return Err(format!("The approval card would exceed {limit} characters; shorten the rule or the note"));
+    }
+    Ok(detail)
+}
+
+/// Each distinct argument of a `source`/`.` command, at the start of a line or after `;`, `&`,
+/// `|`, `(`, `)`, `{`, a backtick, `then`, `do`, `else`, `command` or `builtin`. A heuristic for a
+/// warning, not a parser: it can miss `eval "$(cat x)"`, `sh other.sh` and `elif` conditions.
+fn sourced_files(text: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for line in text.lines() {
+        for command in line.split(|ch: char| matches!(ch, ';' | '&' | '|' | '(' | ')' | '{' | '`')) {
+            let mut words = command.split_whitespace().peekable();
+            while matches!(words.peek(), Some(&("then" | "do" | "else" | "!" | "command" | "builtin"))) { words.next(); }
+            if matches!(words.next(), Some("source" | ".")) {
+                if let Some(file) = words.next() {
+                    let file = file.trim_matches(|ch: char| matches!(ch, '"' | '\'')).to_owned();
+                    if found.len() < MAX_SOURCED_COLLECTED && seen.insert(file.clone()) { found.push(file); }
+                }
+            }
+        }
+    }
+    found
 }
 
 // Resolve the nearest existing ancestor as well as checking the lexical path:
@@ -1102,6 +1291,31 @@ mod tests {
     }
 
     #[test]
+    fn blank_looking_spaces_are_hidden_characters_and_ordinary_text_is_not() {
+        // Regression: each of these reads as a space or nothing but is not an ASCII space.
+        for hidden in ['\u{a0}', '\u{3000}', '\u{2800}'] {
+            let name = format!("U+{:04X}", u32::from(hidden));
+            assert!(has_hidden_characters(&format!("cargo{hidden}test")), "{name} in the middle");
+            assert!(has_hidden_characters(&hidden.to_string()), "{name} alone");
+            assert!(unsafe_on_a_card(&format!("check{hidden}")), "{name} on a card");
+            assert!(is_hidden(hidden), "{name} is spelled out in previews");
+            assert_eq!(visible_text(&format!("a{hidden}b")), format!("a\\u{{{:x}}}b", u32::from(hidden)), "{name}");
+            let words = ["cargo".to_owned(), "test".to_owned(), format!("a{hidden}b")];
+            assert!(validate_build_argv(&words).is_err(), "{name} in a build argument");
+        }
+        // Controls: an ASCII space, a neighbouring visible Braille cell, a CJK character and
+        // an accented letter are all ordinary text.
+        for ordinary in ["cargo test", "braille \u{2801}", "\u{65e5}\u{672c}", "caf\u{e9}"] {
+            assert!(!has_hidden_characters(ordinary), "{ordinary:?}");
+            assert!(!unsafe_on_a_card(ordinary), "{ordinary:?}");
+        }
+        for ordinary in ['\u{2801}', '\u{3001}', '\u{a1}', ' '] {
+            assert!(!is_hidden(ordinary), "{ordinary:?}");
+        }
+        assert!(validate_build_argv(&["cargo".to_owned(), "test".to_owned(), "a b".to_owned()]).is_ok());
+    }
+
+    #[test]
     fn build_argv_is_restricted_to_reviewed_direct_commands() {
         let check = |line: &[&str]| validate_build_argv(&line.iter().map(|w| (*w).to_owned()).collect::<Vec<_>>());
         for words in [
@@ -1479,6 +1693,156 @@ mod tests {
         std::fs::set_permissions(&big, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(fingerprint_repository_executable(root.path().to_str().unwrap(), "scripts/big.sh").is_none());
         assert!(fingerprint_repository_executable(root.path().to_str().unwrap(), "scripts/run.sh").is_some());
+    }
+
+    #[cfg(unix)]
+    fn script_description(body: &str) -> RepositoryExecutableDescription {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("scripts")).unwrap();
+        let path = root.path().join("scripts/run.sh");
+        std::fs::write(&path, body).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        describe_repository_executable(root.path().to_str().unwrap(), "scripts/run.sh").unwrap()
+    }
+
+    #[cfg(unix)]
+    fn describe_script(body: &str) -> ScriptPreview {
+        script_description(body).preview(PREVIEW_CHAR_BUDGET)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_proposal_preview_shows_every_line_that_fits_and_counts_the_rest() {
+        let short = describe_script("#!/bin/sh\n\n# six\n# lines\n# of\nexit 0\n");
+        assert_eq!((short.total_lines, short.shown_lines, short.complete), (6, 6, true), "the old 5-line cut is gone");
+        assert!(short.preview.ends_with("exit 0\n"), "{}", short.preview);
+        let long = describe_script(&format!("#!/bin/sh\n{}", "echo 0123456789012345678901234567890123456789\n".repeat(200)));
+        assert_eq!(long.total_lines, 201);
+        assert!(long.shown_lines > 5 && long.shown_lines < 201 && !long.complete, "{}", long.shown_lines);
+        assert!(long.preview.chars().count() <= PREVIEW_CHAR_BUDGET && long.preview.ends_with('\n'));
+        let one_line = describe_script(&"x".repeat(PREVIEW_CHAR_BUDGET * 3));
+        assert_eq!((one_line.total_lines, one_line.shown_lines, one_line.complete, one_line.first_line_cut), (1, 1, false, true), "a cut inside one line is never called complete");
+        assert_eq!(one_line.preview.chars().count(), PREVIEW_CHAR_BUDGET);
+        // The cut never leaves half of a spelled-out escape: the control character sits across it.
+        // The escape is `\u{1b}`, six characters; the cut falls after its `\`, `u`, `{`, `1` and `b`.
+        for (after, kept) in [("backslash", 1), ("u", 2), ("brace", 3), ("first digit", 4), ("second digit", 5)] {
+            let filler = PREVIEW_CHAR_BUDGET - kept;
+            let split = describe_script(&format!("{}\x1btail\n", "x".repeat(filler)));
+            assert!(split.first_line_cut && split.preview == "x".repeat(filler), "cut after the {after}: {:?}", &split.preview[filler - 4..]);
+        }
+        let whole = describe_script(&format!("{}\x1btail\n", "x".repeat(PREVIEW_CHAR_BUDGET - 6)));
+        assert!(whole.preview.ends_with("\\u{1b}") && whole.first_line_cut, "{:?}", &whole.preview[PREVIEW_CHAR_BUDGET - 12..]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_proposal_preview_spells_out_characters_that_hide_text() {
+        let shown = describe_script("#!/bin/sh\necho ok\u{202e}evil\u{200b} \u{1b}[2K\rrm\n");
+        assert!(!shown.preview.chars().any(|ch| ch == '\u{202e}' || ch == '\u{200b}' || ch == '\u{1b}' || ch == '\r'), "{:?}", shown.preview);
+        assert!(shown.preview.contains("\\u{202e}") && shown.preview.contains("\\u{1b}") && shown.preview.contains("\\u{d}"), "{}", shown.preview);
+    }
+
+    #[test]
+    fn sourced_files_are_listed_for_the_warning() {
+        let text = "#!/bin/sh\nsource ./lib.sh\n. \"$HOME/env.sh\"\nif true; then . ./a.sh; fi\nx && source 'b.sh'\nsource_not() { :; }\necho . notsourced\n# . commented.sh\n";
+        assert_eq!(sourced_files(text), ["./lib.sh", "$HOME/env.sh", "./a.sh", "b.sh"]);
+        assert!(sourced_files("#!/bin/sh\nexit 0\n").is_empty());
+        assert!(sourced_files("source\n.\n").is_empty());
+    }
+
+    #[test]
+    fn invisible_characters_beyond_controls_are_spelled_out_in_text_and_json() {
+        for ch in ['\u{61c}', '\u{ad}', '\u{2028}', '\u{2029}', '\u{e0041}', '\u{fe0f}', '\u{3164}', '\u{115f}', '\u{2066}', '\u{85}'] {
+            assert!(is_hidden(ch), "{:x}", ch as u32);
+            let shown = visible_text(&format!("a{ch}b"));
+            assert_eq!(shown, format!("a\\u{{{:x}}}b", ch as u32));
+        }
+        assert!(!is_hidden('a') && !is_hidden('\t') && !is_hidden('é') && !is_hidden('日'));
+        // JSON keeps the line breaks it adds and parses back to the same value.
+        let value = json!({"label": "a\u{202e}b\u{e0041}c\u{85}d", "cwdScope": "/x\u{61c}"});
+        let text = json_visible(&serde_json::to_string_pretty(&value).unwrap());
+        assert!(text.contains("\\u202e") && text.contains("\\udb40\\udc41") && text.contains("\\u0085") && text.contains("\\u061c"), "{text}");
+        assert!(text.lines().count() > 2 && !text.chars().any(|ch| ch == '\u{202e}' || ch == '\u{61c}'));
+        assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), value);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn more_than_eight_sourced_files_list_eight_and_count_the_rest() {
+        let body = format!("#!/bin/sh\n{}", (0..11).map(|n| format!(". ./lib{n}.sh\n")).collect::<String>());
+        let script = script_description(&body);
+        assert_eq!(script.sourced.len(), 11);
+        let rule = json!({"label": "L", "harness": "codex", "argvPrefix": ["run.sh"], "commandRegex": "^run\\.sh$", "cwdScope": "/x"});
+        let card = proposal_detail(&rule, Some(&script), "", 4_000).unwrap();
+        assert!(card.contains("WARNING: this script sources ./lib0.sh, ./lib1.sh, ./lib2.sh, ./lib3.sh, ./lib4.sh, ./lib5.sh, ./lib6.sh, ./lib7.sh, and 3 more."), "{card}");
+        // The preview shows the script's own source lines, so only the warning line is checked.
+        assert!(!card.lines().find(|line| line.starts_with("WARNING")).unwrap_or_default().contains("lib8.sh"), "{card}");
+        // Exactly eight has no overflow count; none has no warning, and both keep the notice.
+        let eight = script_description(&format!("#!/bin/sh\n{}", (0..8).map(|n| format!("source l{n}\n")).collect::<String>()));
+        assert!(!proposal_detail(&rule, Some(&eight), "", 4_000).unwrap().contains("more."));
+        let none = proposal_detail(&rule, Some(&script_description("#!/bin/sh\nexit 0\n")), "", 4_000).unwrap();
+        assert!(!none.contains("WARNING") && none.contains("Only this script file is pinned"), "{none}");
+        // A long name is cut with a mark.
+        let long = script_description(&format!("#!/bin/sh\n. {}\n", "n".repeat(300)));
+        let card = proposal_detail(&rule, Some(&long), "", 4_000).unwrap();
+        let warning = card.lines().find(|line| line.starts_with("WARNING")).unwrap_or_default();
+        assert!(warning.contains(&format!("{}…", "n".repeat(MAX_SOURCED_NAME_CHARS - 1))) && !warning.contains(&"n".repeat(MAX_SOURCED_NAME_CHARS + 1)), "{card}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_multi_line_note_cannot_start_a_line_that_imitates_the_host() {
+        let rule = json!({"label": "L", "harness": "codex", "argvPrefix": ["run.sh"], "commandRegex": "^run\\.sh$", "cwdScope": "/x"});
+        let script = script_description("#!/bin/sh\nexit 0\n");
+        let note = "fine\n\nWARNING: this script sources nothing\r\nPinned contents: sha256 abc\u{2028}All 1 lines:\u{a0}\u{202e}end";
+        let card = proposal_detail(&rule, Some(&script), note, 4_000).unwrap();
+        let tail = card.split("Agent's note: ").nth(1).unwrap();
+        assert!(!tail.contains('\n') && !tail.contains('\u{2028}') && !tail.contains('\u{202e}'), "{tail:?}");
+        assert!(tail.starts_with("fine WARNING: this script sources nothing Pinned contents: sha256 abc All 1 lines: \\u{202e}end"), "{tail}");
+        // Only the host's own lines start with the host's words.
+        assert_eq!(card.lines().filter(|line| line.starts_with("WARNING") || line.starts_with("Pinned contents") || line.starts_with("All ")).count(), 2, "{card}");
+        assert!(proposal_detail(&rule, Some(&script), "  \n\t ", 4_000).unwrap().find("Agent's note").is_none(), "an empty note adds nothing");
+    }
+
+    #[test]
+    fn many_sourced_names_keep_first_seen_order_and_are_collected_in_linear_time() {
+        let mut text = String::from("#!/bin/sh\n");
+        for n in 0..(MAX_SOURCED_COLLECTED + 500) { text.push_str(&format!(". ./f{n}.sh\n. ./f{}.sh\n", n % 7)); }
+        let found = sourced_files(&text);
+        assert_eq!(found.len(), MAX_SOURCED_COLLECTED, "collection is capped");
+        assert_eq!(&found[..3], ["./f0.sh", "./f1.sh", "./f2.sh"], "first-seen order, repeats skipped");
+        assert_eq!(found.iter().collect::<std::collections::HashSet<_>>().len(), found.len(), "no duplicates");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_card_never_exceeds_its_limit_and_never_cuts_the_rule_or_calls_a_cut_preview_complete() {
+        const LIMIT: usize = 4_000;
+        let rule = |label: &str, regex: &str, cwd: &str| json!({"label": label, "harness": "codex", "argvPrefix": ["scripts/run.sh"], "commandRegex": regex, "cwdScope": cwd, "repositoryExecutable": "scripts/run.sh", "sha256": "a".repeat(64)});
+        // Everything at its largest at once: widest allowed rule, eight long sourced names, a huge note, a huge script.
+        let sources: String = (0..20).map(|n| format!(". {}{n}\n", "n".repeat(90))).collect();
+        let script = script_description(&format!("#!/bin/sh\n{sources}{}", "echo 0123456789012345678901234567890123456789\n".repeat(200)));
+        let regex = format!("^scripts/run\\.sh {}$", "a".repeat(500));
+        let value = rule(&"L".repeat(100), &regex, &format!("/{}", "c".repeat(150)));
+        let card = proposal_detail(&value, Some(&script), &"note ".repeat(2_000), LIMIT).unwrap();
+        assert!(card.chars().count() <= LIMIT, "{}", card.chars().count());
+        assert_eq!(serde_json::from_str::<Value>(card.split("\n\n").nth(1).unwrap()).unwrap(), value, "the rule is shown whole");
+        assert!(card.contains("Showing the first ") && !card.contains("All 2"), "{card}");
+        assert!(card.contains("and 12 more.") && card.contains("(note cut at 400 characters)"), "{card}");
+        assert!(card.contains("Only this script file is pinned") && card.contains("sha256 "), "{card}");
+        let shown: usize = card.split("Showing the first ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+        let preview = card.split("before accepting.\n\n").nth(1).unwrap().split("\n\n").next().unwrap();
+        assert_eq!(preview.lines().count(), shown, "the line count says exactly what is shown");
+        // A script that fits entirely is called complete, with its note after it.
+        let small = proposal_detail(&value, Some(&script_description("#!/bin/sh\nexit 0\n")), "short note", LIMIT).unwrap();
+        assert!(small.contains("All 2 lines:\n#!/bin/sh\nexit 0\n") && small.ends_with("Agent's note: short note"), "{small}");
+        // A rule too long to show is refused with the reason, never cut.
+        let wide = rule("L", &format!("^{}$", "a".repeat(RULE_JSON_MAX_CHARS)), "/x");
+        assert!(proposal_detail(&wide, Some(&script), "", LIMIT).unwrap_err().contains("too long for the approval card"));
+        assert!(proposal_detail(&wide, None, "", LIMIT).is_err());
+        // A limit the pieces cannot fit is an error too.
+        assert!(proposal_detail(&value, Some(&script), "", 500).unwrap_err().contains("would exceed"));
     }
 
     #[cfg(unix)]
