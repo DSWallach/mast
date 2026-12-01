@@ -1626,7 +1626,12 @@ mod cost {
     async fn late_usage_is_priced_on_the_snapshot_row_and_never_refilled() {
         let (root, ledger, store) = priced_ledger().await;
         let now = chrono::Utc::now().timestamp_millis();
-        let record = RunRecord { at_start: now - 60_000, at_end: now + 60_000, ..sonnet("late", None) };
+        let record = RunRecord {
+            record_id: super::super::runs::attempt_id("late"),
+            at_start: now - 60_000,
+            at_end: now + 60_000,
+            ..sonnet("late", None)
+        };
         assert!(ledger.record_run(&record).unwrap());
         let usage = crate::token_usage::TokenUsage::open(root.path()).unwrap();
         usage.begin("late", "run", &request(), "Conversation");
