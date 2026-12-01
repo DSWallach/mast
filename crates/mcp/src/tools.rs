@@ -646,6 +646,10 @@ impl Tools {
     async fn call_normalized(&self, name: &str, mut args: Value) -> Result<Value, String> {
         // `peer` runs the tool against a paired device through this server's own
         // engine: the Run token is checked there, and a write is recorded there.
+        let names_peer = PEER_ROUTED_TOOLS.contains(&name) && args.get("peer").is_some_and(|peer| !peer.is_null());
+        if names_peer && self.catalog_role().await.map_err(|e| e.to_string())? == Some(mast_proto::AgentRoleProfile::Verifier) {
+            return Err("a Verifier reads on this device only: it cannot use the `peer` argument".into());
+        }
         if let Some(peer) = take_peer_argument(name, &mut args)? {
             let view = Mast::peer_view(self.mast.clone(), &peer).map_err(|e| e.to_string())?;
             return Box::pin(Tools::new(Arc::new(view)).call_normalized(name, args)).await;
