@@ -62,6 +62,8 @@ struct GatedHarness {
     warm: Option<Arc<Warm>>,
     /// The run whose prompt matches waits on this gate instead of `release`.
     run_gate: Arc<Mutex<Option<RunGate>>>,
+    /// A cancelled run ends its stream with an interrupted turn, as a real harness does.
+    honor_interrupt: bool,
 }
 
 /// One run's own gate: it waits for `arm` before it waits for `release`, and
@@ -270,7 +272,9 @@ impl Harness for GatedHarness {
             tools,
         });
         self.requests.lock().unwrap().push(request.clone());
-        // Like a real harness, a cancelled run ends its stream with an interrupted turn.
+        if !self.honor_interrupt {
+            return Ok(self.stream(&request));
+        }
         let interrupt = controls.interrupt.clone();
         Ok(futures::stream::unfold(Some(self.stream(&request)), move |inner| {
             let interrupt = interrupt.clone();
@@ -1941,7 +1945,8 @@ async fn role_hand_off_rotates_the_role_replays_and_refuses_a_second_successor()
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hand_off_replays_after_its_successor_handed_off_again() {
     use mast_proto::StandingRoleKind;
-    let (rig, item) = role_rig("role-chain").await;
+    let (rig, item) =
+        role_rig_in(rig_with_harness(GatedHarness { honor_interrupt: true, ..Default::default() }).await, "role-chain").await;
     let first = json!({"chatId": CHAT, "summary":"Chain step one", "operationId":"chain-a-to-b"});
     let b = rig.client.call(methods::HAND_OFF_ORCHESTRATOR, first.clone()).await.unwrap()["chatId"].as_str().unwrap().to_owned();
     let second = json!({"chatId": b, "summary":"Chain step two", "operationId":"chain-b-to-c"});
