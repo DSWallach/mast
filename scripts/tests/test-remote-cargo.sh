@@ -47,6 +47,7 @@ ok) echo "test result: ok. 1 passed" ;;
 fail) echo "error: boom"; exit 3 ;;
 exit-code) exit "$2" ;;
 sleep) sleep 60 & echo $! > "$FAKE_CARGO_DIR/sleep.pid"; wait ;;
+stubborn) trap "" TERM; sleep 60 & echo $! > "$FAKE_CARGO_DIR/sleep.pid"; wait ;;
 env) echo "INC=${CARGO_INCREMENTAL-} TGT=${CARGO_TARGET_DIR-}" ;;
 jobs) echo "JOBS=${CARGO_BUILD_JOBS-} NT=${NEXTEST_TEST_THREADS-} RT=${RUST_TEST_THREADS-}" ;;
 daemon) sleep 30 & echo $! > "$FAKE_CARGO_DIR/daemon.pid"; echo "test result: ok. 1 passed" ;;
@@ -463,6 +464,16 @@ check "wait after the orphan" 0 "exit 0" -- rc wait h $tag-after-orphan2 20s
     && pass "the next job built its own tree" || fail "the orphan changed the next job's tree"
 rm -f "$tmp/bin/git"
 
+# select counts after the checkout, under the slot lock, and never moves a busy slot's tree.
+sel() { rc select --checkout Work/repo "$1" Work/mast-target-a 1 h Work/mast-wt-build-a a - -- cargo list; }
+check "select checks out the commit before counting" 0 "selected 3" -- sel "$one"
+[ "$(head_of)" = "$one" ] && pass "select moved the idle slot to the commit" || fail "select did not check out the commit"
+check "start a job on the slot" 0 "started" -- co "$three" $tag-sel1 sleep
+check "select refuses to move a busy slot" 1 "slot a busy" -- sel "$one"
+[ "$(head_of)" = "$three" ] && pass "a refused select left the busy tree alone" || fail "select moved a busy slot"
+check "select refuses a commit the host lacks" 1 "is not on this host" -- sel 0123456789012345678901234567890123456789
+check "stop the busy job" 0 "stopped" -- rc stop h $tag-sel1
+
 check "--checkout refuses a path outside HOME" 2 "Usage" -- rc start --checkout ../repo "$one" t 0 h wt a $tag-co6 -- cargo ok
 check "--checkout refuses an option-like commit" 2 "Usage" -- rc start --checkout Work/repo --force t 0 h wt a $tag-co7 -- cargo ok
 unset FAKE_FLOCK_REAL REMOTE_CARGO_SLOT_PREFIX REMOTE_CARGO_QUIET_LOCK REMOTE_CARGO_ADMIT_LOCK REMOTE_CARGO_DEVICE_LOCK REMOTE_CARGO_MIN_MEM_KIB
@@ -517,5 +528,21 @@ check "the lost job gets a lost receipt" 0 "done.exit=lost" -- rc receipt h $tag
 check "a replayed status keeps the one receipt" 1 "died" -- rc status h $tag-lost
 check "the lost receipt is consumed once" 0 "done.exit=lost" -- rc consume h $tag-lost owner-a
 check "and not again" 3 "already consumed" -- rc consume h $tag-lost owner-b
+
+# A job that ignores TERM is killed: its receipt says 137, and two stops racing to kill it leave one.
+check "start a job that ignores TERM" 0 "started" -- rc start h "$tmp/wt" ${tag}k $tag-kill -- cargo stubborn
+sleep 1
+rc stop h $tag-kill > "$tmp/kill1.out" 2>&1 &
+k1=$!
+rc stop h $tag-kill > "$tmp/kill2.out" 2>&1 &
+k2=$!
+wait $k1 $k2
+kill -KILL "$(cat "$tmp/sleep.pid")" 2>/dev/null
+grep -q "killed: exit 137" "$tmp/kill1.out" "$tmp/kill2.out" && pass "a stop killed the stubborn job" || fail "no stop reported the kill"
+check "the killed job has a 137 receipt" 0 "done.exit=137" -- rc receipt h $tag-kill
+[ "$(ls /tmp/$tag-kill.done* | wc -l | tr -d ' ')" = 1 ] && pass "a racing kill left exactly one receipt" || fail "a racing kill left $(ls /tmp/$tag-kill.done*)"
+check "wait reports the killed exit" 1 "exit 137" -- rc wait h $tag-kill 20s
+check "the killed job is consumed once" 0 "done.exit=137" -- rc consume h $tag-kill owner-a
+check "and not again after a kill" 3 "already consumed" -- rc consume h $tag-kill owner-b
 
 [ "$failures" = 0 ] && echo "all passed" || echo "$failures failed"

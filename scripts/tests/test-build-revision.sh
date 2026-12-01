@@ -30,4 +30,6 @@ check "outside a checkout the stamp is unknown" "$(sh "$tmp/repo/scripts/build-r
 for s in package-macos.sh run-macos-dev.sh dev-demo.sh e2e-smoke.sh check-installed-clean.sh remote-cargo.sh; do
     if grep -q "build-revision.sh" "$root/scripts/$s"; then echo "ok   $s stamps its build"; else echo "FAIL $s does not stamp its build"; failures=1; fi
 done
-if grep -q "unknown" "$root/scripts/package-macos.sh"; then echo "ok   package refuses unknown"; else echo "FAIL package accepts unknown"; failures=1; fi
+for s in package-macos.sh check-installed-clean.sh; do
+    if grep -q "unknown" "$root/scripts/$s"; then echo "ok   $s refuses unknown"; else echo "FAIL $s accepts unknown"; failures=1; fi
+done

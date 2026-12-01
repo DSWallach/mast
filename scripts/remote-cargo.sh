@@ -10,7 +10,8 @@ Usage:
   scripts/remote-cargo.sh start [--device-serial <serial> | --admit | --quiet-window] [--owner <name>]
                                 [--checkout <repo> <sha> <target dir> <0|1>]
                                 <host> <remote worktree> <slot> <name> -- cargo <args...>
-  scripts/remote-cargo.sh select <host> <remote worktree> <slot> <expected|-> -- cargo <list command...>
+  scripts/remote-cargo.sh select [--checkout <repo> <sha> <target dir> <0|1>]
+                                 <host> <remote worktree> <slot> <expected|-> -- cargo <list command...>
   scripts/remote-cargo.sh receipt <host> <name>
   scripts/remote-cargo.sh consume <host> <name> <who>
   scripts/remote-cargo.sh wait <host> <name> <minutes|Ns>
@@ -24,8 +25,9 @@ and the job. It writes ~/Work/mast-slot-<slot>.env (CARGO_TARGET_DIR ~/<target d
 fence: settle a start whose answer was lost. Prints "fenced" when the job has not started and now never
 will, "started" when its runner claimed it, "exit <code>" for a process result, or "infrastructure <reason>"
 for a wrapper failure or ambiguous shell exit. The name stays used either way.
-select: runs the listing command in the slot checkout and counts its non-blank stdout lines; refuses a
-failing command, zero tests, or a count other than <expected>. start --selected <n> records that count.
+select: runs the listing command in the slot checkout and counts its non-blank stdout lines, under the slot
+lock and after --checkout; refuses a failing command, zero tests, a count other than <expected>, or a busy
+slot when it has to check out. start --selected <n> records that count.
 Receipts: /tmp/<name>.receipt (start: slot, target, SHA, pid, command, selected) and /tmp/<name>.done
 (exit, passed, failed, skipped; exit=lost when the job died unseen), both written by temp file and rename
 and the completion receipt before the exit marker. consume prints the completion receipt once and marks
@@ -88,13 +90,16 @@ job_result() {
         printf 'exit %s\n' "$marker"
     fi
 }
-lost_receipt() {
+# exit_receipt <name> <exit>: the completion receipt for a job whose runner cannot write it. Create-once
+# via ln, so it never replaces a receipt the runner (or another caller) already wrote.
+exit_receipt() {
     lf=/tmp/$1
     [ ! -e "$lf.done" ] || return 0
-    { echo "name=$1"; echo "exit=lost"; echo "finished_epoch=$(date +%s)"; } > "$lf.done.lost.$$" &&
-        { ln "$lf.done.lost.$$" "$lf.done" 2>/dev/null || true; }
-    rm -f "$lf.done.lost.$$"
+    { echo "name=$1"; echo "exit=$2"; echo "finished_epoch=$(date +%s)"; } > "$lf.done.x.$$" &&
+        { ln "$lf.done.x.$$" "$lf.done" 2>/dev/null || true; }
+    rm -f "$lf.done.x.$$"
 }
+lost_receipt() { exit_receipt "$1" lost; }
 alive() {
     [ -n "$1" ] || return 1
     p=$(cat "/tmp/$1.pid" 2>/dev/null) || return 1
@@ -290,12 +295,14 @@ tally() {
     for n in $(grep -aE "test result|Summary" "$f.log" 2>/dev/null | grep -aoE "[0-9]+ ($1)([;,. ]|\$)" | cut -d" " -f1); do t=$((t + n)); done
     echo $t
 }
-# The completion receipt lands before the exit marker, so a finished job always has one.
+# The completion receipt lands before the exit marker, so a finished job always has one. Create-once
+# (ln), so a stop that already wrote the receipt for a killed job keeps the single receipt.
 write_done() {
     {
         echo "name=$name"; echo "slot=$slot"; echo "finished_epoch=$(date +%s)"; echo "exit=$1"
         echo "passed=$(tally passed)"; echo "failed=$(tally failed)"; echo "skipped=$(tally "ignored|skipped")"
-    } > "$f.done.tmp" && PATH=$wrapper_path mv "$f.done.tmp" "$f.done"
+    } > "$f.done.tmp" && { ln "$f.done.tmp" "$f.done" 2>/dev/null || true; }
+    rm -f "$f.done.tmp"
 }
 save_result() {
     write_done "$1"
@@ -360,6 +367,10 @@ if [ "$(cat "$f.pid")" = "$$" ]; then
     fi
 fi
 starttime "$(cat "$f.pid")" > "$f.start.tmp" && mv "$f.start.tmp" "$f.start"
+# The target the runner's cargo uses: the slot env's, else the slot default (as in run_logged).
+if [ -z "${tgt:-}" ]; then
+    tgt=$(if [ -f "$HOME/Work/mast-slot-$slot.env" ]; then . "$HOME/Work/mast-slot-$slot.env" >/dev/null 2>&1 || true; else CARGO_TARGET_DIR=$HOME/Work/mast-target-$slot; fi; printf %s "${CARGO_TARGET_DIR-}") || tgt=
+fi
 {
     echo "name=$name"; echo "slot=$slot"; echo "target=${tgt:-${CARGO_TARGET_DIR:-unset}}"
     echo "sha=$(git -C "$dir" rev-parse HEAD 2>/dev/null || echo unknown)"
@@ -398,13 +409,32 @@ report
 EOF
 )
 
-# select <dir> <slot> <expected|-> cargo ...: run a test-listing command in the slot checkout and
-# count its non-blank stdout lines. Refuses a failing command, zero tests, or a count that differs
-# from <expected>. Prints "selected <n>" on success.
+# select [--checkout <repo> <sha> ...] <dir> <slot> <expected|-> cargo ...: run a test-listing command
+# in the slot checkout and count its non-blank stdout lines. The count is taken under the slot lock,
+# after the checkout, so it describes the tree a start at that SHA would build. Refuses a failing
+# command, zero tests, a count that differs from <expected>, or a busy slot when it has to check out.
+# Prints "selected <n>" on success.
 SELECT=$(cat <<'EOF'
-dir=$1 slot=$2 expected=$3
-shift 3
+dir=$1 slot=$2 expected=$3 repo=$4 sha=$5
+shift 5
+pfx=${REMOTE_CARGO_SLOT_PREFIX:-/tmp/remote-cargo-slot-}
 case $dir in (/*) ;; (*) dir=$HOME/$dir ;; esac
+exec 9> "$pfx$slot.lock"
+flock -w 10 9 || { echo "refused: slot $slot lock timeout"; exit 1; }
+if [ "$sha" != - ]; then
+    old=$(cat "$pfx$slot.job" 2>/dev/null || true)
+    if [ -n "$old" ] && [ ! -e "/tmp/$old.exit" ] && alive "$old"; then echo "refused: slot $slot busy: $old"; exit 1; fi
+    repo=$HOME/$repo
+    [ -e "$repo/.git" ] || { echo "refused: no repository at $repo on this host"; exit 1; }
+    git -C "$repo" cat-file -e "$sha^{commit}" 2>/dev/null || { echo "refused: commit $sha is not on this host"; exit 1; }
+    slotgit() {
+        git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c gc.auto=0 -c maintenance.auto=false "$@" >/dev/null 2>&1
+    }
+    if [ ! -e "$dir/.git" ]; then
+        slotgit -C "$repo" worktree add --detach "$dir" "$sha" || { echo "refused: could not create the slot checkout $dir"; exit 1; }
+    fi
+    slotgit -C "$dir" checkout --detach --force "$sha" || { echo "refused: could not check out $sha in $dir"; exit 1; }
+fi
 [ -d "$dir" ] || { echo "refused: no such directory on host: $dir"; exit 1; }
 out=$(mktemp "${TMPDIR:-/tmp}/rc-select.XXXXXX") || { echo "infrastructure select"; exit 1; }
 PATH=$HOME/.cargo/bin:$PATH
@@ -504,7 +534,10 @@ if [ -e "$f.exit" ]; then echo "stopped: $(job_result "$f")"; exit 0; fi
 # TERM was not enough: kill the group, then write the marker the runner can no longer write.
 kill -s KILL -- "-$p" 2>/dev/null || true
 sleep 1
-if [ ! -e "$f.exit" ]; then echo 137 > "$f.exit.tmp" && mv "$f.exit.tmp" "$f.exit"; fi
+if [ ! -e "$f.exit" ]; then
+    exit_receipt "$name" 137
+    echo 137 > "$f.exit.tmp" && mv "$f.exit.tmp" "$f.exit"
+fi
 echo "killed: $(job_result "$f")"
 EOF
 )
@@ -602,7 +635,7 @@ select)
     [ "$1" = -- ] && [ "$#" -ge 2 ] || usage
     shift
     [ "$1" = cargo ] || { echo "only a cargo command runs on the build host" >&2; exit 2; }
-    run_remote "$host" "$SELECT" "$dir" "$slot" "$expected" "$@"
+    run_remote "$host" "$SELECT" "$dir" "$slot" "$expected" "$repo" "$sha" "$@"
     ;;
 receipt)
     [ "$#" -eq 1 ] || usage

@@ -223,6 +223,9 @@ impl AgentToolsService {
                         }).archivable
                 }).map_err(|e| e.to_string())?;
                 archived += usize::from(changed);
+                if changed {
+                    self.cancel_archived_builds(&chat.id);
+                }
             }
         }
         Ok(archived)
@@ -519,11 +522,27 @@ mod tests {
         sessions.set_test_status_time("awaiting", now - chrono::Duration::days(4));
         sessions.set_test_status("recently-idle", mast_proto::SessionStatus::Idle);
         service.set_sessions(sessions.clone());
+        let jobs = crate::build_jobs::BuildJobs::builder(crate::build_jobs::BuildJobsConfig::new(
+            directory.path().join("builds"),
+            vec![crate::build_jobs::HostProfile::desktop("fakehost")],
+        ))
+        .open()
+        .unwrap();
+        service.set_build_jobs(jobs.clone());
+        let queued = |chat: &str| jobs.enqueue(crate::build_jobs::NewJob {
+            op_id: format!("{chat}-job"), chat_id: chat.into(), space_id: "space".into(), device_id: "device".into(),
+            worktree_key: format!("/wt/{chat}"), cwd: format!("/wt/{chat}"), head_sha: Some("abc123".into()),
+            argv: ["cargo", "check"].map(String::from).to_vec(), ..Default::default()
+        }).unwrap().job;
+        let (eligible_job, recent_job) = (queued("eligible"), queued("recent"));
         let dispatch = sessions.lock_dispatch("eligible").await;
         assert_eq!(service.auto_archive_workers(now).unwrap(), 0);
         drop(dispatch);
+        assert_eq!(jobs.get(&eligible_job.id).unwrap().state, crate::build_jobs::JobState::Queued);
         assert_eq!(service.auto_archive_workers(now).unwrap(), 1);
         assert!(workspace.chat("eligible").unwrap().unwrap().archived);
+        assert_eq!(jobs.get(&eligible_job.id).unwrap().state, crate::build_jobs::JobState::Cancelled);
+        assert_eq!(jobs.get(&recent_job.id).unwrap().state, crate::build_jobs::JobState::Queued);
         assert!(!workspace.chat("recent").unwrap().unwrap().archived);
         assert!(!workspace.chat("request").unwrap().unwrap().archived);
         assert!(!workspace.chat("system-request").unwrap().unwrap().archived);

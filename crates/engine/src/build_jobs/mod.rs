@@ -720,8 +720,8 @@ impl BuildJobs {
     /// Cancel a job. A queued job is cancelled at once; a running job gets SIGTERM to its own
     /// process group (SIGKILL after 10 s) and ends `cancelled`. `requester` restricts the call to
     /// a waiting chat (`None` is the user acting from the UI). A chat that only shares another
-    /// chat's job is detached from it and the job carries on: the owner, or the last chat still
-    /// waiting, cancels it.
+    /// chat's job, and the owner while others still wait, is detached from it and the job
+    /// carries on: only the last chat still waiting cancels it.
     pub fn cancel(&self, job_id: &str, requester: Option<&str>) -> Result<Job, BuildJobError> {
         let job = self.get(job_id)?;
         if let Some(chat) = requester

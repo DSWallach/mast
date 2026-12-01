@@ -55,7 +55,7 @@ Cases: R = replay of the same operation id/event; S = engine restart mid-operati
 - R: archiving an already-archived chat cancels nothing further and does not error.
 - S: restart after archive but before cancel completes: recovery or startup sweep cancels any Queued/AwaitingApproval job whose owner is archived; Running jobs reach `cancelled` through the existing stop path (stop_reason "cancel", reaper retry).
 - X: job id already finished or missing: skip with no error. Owner chat missing: treat as archived.
-- C: archive vs a user/waiter cancel on the same job: `cancel_from` already re-reads, so the job ends Cancelled once. Archive vs job start: a job that started meanwhile is stopped, not left running. Hand-off: the successor chat takes over as owner before the old chat is archived, so its jobs survive. Jobs shared with another waiting chat only detach the archived chat. A merge-queue build job is cancelled with the queue request failing as Cancelled (Decision 2 adopted the owner-chat ownership rule).
+- C: archive vs a user/waiter cancel on the same job: `cancel_from` already re-reads, so the job ends Cancelled once. Archive vs job start: a job that started meanwhile is stopped, not left running. Hand-off: the successor chat takes over as owner before the old chat is archived, so its jobs survive. A job shared with another waiting chat only detaches the archived chat, the owner included (`detach_waiter` has no owner exception); the job is cancelled only when no waiter is left, so archiving the owner of a coalesced job never cancels it for the others. Archive paths: `archive_chat`, the UI archive RPCs, the automatic worker archive (`auto_archive_workers`) and the startup sweep, which runs on its own thread after open so a build host that is slow to answer cannot block engine start. A merge-queue build job is cancelled with the queue request failing as Cancelled (Decision 2 adopted the owner-chat ownership rule).
 
 ### E. quota replay (item 5, f15d6571)
 - R: same operation id after a successful enqueue: no extra reservation, no second enqueue, no provider start; returns the first outcome.
@@ -66,6 +66,7 @@ Cases: R = replay of the same operation id/event; S = engine restart mid-operati
 Disposition (implementation): already covered. `replayed_create_is_free_but_a_new_turn_in_the_same_chat_requires_admission` (quota_probes/entry_point_tests.rs) replays the same operation after a successful enqueue and asserts the same chat, message and command ids, one provider start and an unchanged `reservations_issued`; `submission_replay_is_free_and_a_new_attempt_on_the_same_chat_is_gated` (quota_admission.rs) covers the restart replay. No new code.
 
 ### F. build stamping (item 6)
+- Entry points: `package-macos.sh` and `check-installed-clean.sh` refuse an unknown revision; `install-linux-app.sh` installs a prebuilt binary, so it prints the stamped build command instead. Follow-up (not done): `test-build-revision.sh` checks the entry points by grep, not by running them, because each one starts a full Cargo build; a behavioral check needs a stub `cargo` on PATH per script.
 - R: stamping is pure derivation from the checkout; repeated runs give the same value for the same tree.
 - S/X: not a git checkout, or git fails: value is `unknown` in dev builds and a hard failure in release packaging and installs ("a release build never reports unknown"). Dirty tree appends `-dirty`; untracked files are excluded, as now.
 - C: Cargo cache shared across worktrees: build.rs reruns on env change (already `rerun-if-env-changed`); a build with no env set must not reuse another checkout's value.
@@ -76,7 +77,9 @@ Disposition (implementation): already covered. `replayed_create_is_free_but_a_ne
 - R: a second `start` with the same name is refused (existing "name in use"); receipt is written once per start, completion receipt once per exit.
 - S: runner or host restart mid-job: the start receipt exists, no completion receipt, the job reads lost via the pid and start-time check; the completion receipt is written at reap with exit "lost", never invented.
 - X: selection command fails or lists zero: refuse the start with the reason; a count differing from the declared selection refuses. Missing target dir or slot is refused before any receipt.
-- C: two parallel jobs on different slots write separate receipt files keyed by name; `kill`/`stop` racing normal exit writes one completion receipt with the final state.
+- C: two parallel jobs on different slots write separate receipt files keyed by name; `kill`/`stop` racing normal exit writes one completion receipt. Every writer (the runner, the stop path's KILL branch with exit 137, the lost-job reap) creates `.done` once with `ln`, so the first one wins and a later writer changes nothing. Tested with two stops racing to kill a job that ignores TERM.
+- Selection: `select --checkout` counts under the slot lock after the checkout, and refuses to move a busy slot; without `--checkout` it still takes the lock and counts the tree as it is.
+- The start receipt's `target` is the slot env's CARGO_TARGET_DIR (or the slot default), on admit and non-admit starts alike.
 
 ## Decisions to raise (none are David's unless noted)
 

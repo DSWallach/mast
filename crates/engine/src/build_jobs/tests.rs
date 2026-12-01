@@ -596,6 +596,25 @@ fn archiving_one_waiter_of_a_shared_job_only_detaches_it() {
 }
 
 #[test]
+fn archiving_the_owner_of_a_shared_job_detaches_it_and_the_last_waiter_cancels() {
+    let fx = Fixture::new(desktop(1));
+    fx.jobs.enqueue(job("busy", "other", "x")).unwrap();
+    fx.jobs.tick();
+    let first = fx.jobs.enqueue(job("owner", "tree", "t")).unwrap();
+    let second = fx.jobs.enqueue(job("chat-2", "tree", "t")).unwrap();
+    assert_eq!(first.job.id, second.job.id);
+    assert_eq!(fx.jobs.cancel_for_archived_chat("owner"), 1);
+    assert_eq!(fx.jobs.get(&first.job.id).unwrap().state, JobState::Queued);
+    assert_eq!(fx.jobs.active_job_count("owner"), 0);
+    assert_eq!(fx.jobs.active_job_count("chat-2"), 1);
+    // A replay finds nothing; the last waiter leaving cancels the job.
+    assert_eq!(fx.jobs.cancel_for_archived_chat("owner"), 0);
+    assert_eq!(fx.jobs.get(&first.job.id).unwrap().state, JobState::Queued);
+    assert_eq!(fx.jobs.cancel_for_archived_chat("chat-2"), 1);
+    assert_eq!(fx.jobs.get(&first.job.id).unwrap().state, JobState::Cancelled);
+}
+
+#[test]
 fn archiving_the_owner_stops_a_running_job_and_the_sweep_finds_archived_owners() {
     let fx = Fixture::new(desktop(2));
     let running = fx.jobs.enqueue(job("owner", "A", "1")).unwrap().job;
@@ -1672,7 +1691,12 @@ fn a_waiters_cancel_detaches_and_the_owner_or_last_waiter_cancels() {
         assert!(!fx.jobs.is_waiter(&id, "second").unwrap());
         assert!(fx.jobs.cancel(&id, Some("second")).is_err(), "it no longer owns it");
         assert!(fx.exec.stopped.lock().unwrap().is_empty());
-        let ended = fx.jobs.cancel(&id, Some("owner")).unwrap();
+        // The owner leaves while another chat still waits: the job carries on for it.
+        let left = fx.jobs.cancel(&id, Some("owner")).unwrap();
+        assert!(!left.state.is_terminal() && left.stop_reason.is_none(), "{left:?}");
+        assert!(!fx.jobs.is_waiter(&id, "owner").unwrap());
+        assert!(fx.exec.stopped.lock().unwrap().is_empty());
+        let ended = fx.jobs.cancel(&id, Some("third")).unwrap();
         if running {
             assert_eq!(ended.stop_reason.as_deref(), Some("cancel"), "{ended:?}");
         } else {

@@ -35,6 +35,9 @@ fi
 # refuses to lower the build priority.
 MAST_USAGE_BUILD_REVISION="$(sh scripts/build-revision.sh)"
 export MAST_USAGE_BUILD_REVISION
+case "$MAST_USAGE_BUILD_REVISION" in
+  unknown*) echo "refusing to build: could not read this checkout's revision" >&2; exit 1 ;;
+esac
 python3 -c 'import os; os.nice(10); os.execvp("cargo", ["cargo", "build", "--profile", "installed", "-p", "mast", "--bin", "mast", "--locked"])'
 binary="${CARGO_TARGET_DIR:-target}/installed/mast"
 nm "$binary" > "$symbol_file"
