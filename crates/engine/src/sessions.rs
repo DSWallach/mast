@@ -1371,6 +1371,11 @@ impl SessionsEngine {
         self.inner.quota_off.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
+    #[cfg(debug_assertions)]
+    pub(crate) fn test_enable_quota(&self) {
+        self.inner.quota_off.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
     pub(crate) fn quota_activity(&self, store: Arc<mast_sync::DocsStore>) -> Activity {
         let sessions = Arc::downgrade(&self.inner);
         Arc::new(move || {

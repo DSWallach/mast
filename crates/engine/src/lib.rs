@@ -349,10 +349,12 @@ impl EngineCore {
         self.sessions.test_disable_quota();
         self.work_item_launch.test_disable_quota();
     }
-    /// Skip only the launch-time quota check, so the per-turn gate still reads the offline fixture.
+    /// Skip only the launch-time quota check and turn the per-turn gate back on (the
+    /// test isolation env switches it off), so turns read the offline fixture.
     #[cfg(debug_assertions)]
     #[doc(hidden)]
     pub fn test_disable_launch_quota_gate(&self) {
+        self.sessions.test_enable_quota();
         self.work_item_launch.test_disable_quota();
     }
     #[cfg(debug_assertions)]
