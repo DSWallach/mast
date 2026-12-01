@@ -23,6 +23,9 @@ fn default_reply(
     method: &str,
     params: &serde_json::Value,
 ) -> Result<serde_json::Value, mast_rpc::RpcError> {
+    if method == mast_rpc::methods::GET_MODEL_RECOMMENDATIONS {
+        return Err(mast_rpc::RpcError::Failed("unknown method".into()));
+    }
     Ok(match method {
         "PrStatus" => {
             let repo = params["repo"].as_str().unwrap_or("launch");
@@ -756,6 +759,92 @@ fn accept_writes_at_the_viewed_item_and_undo_restores_it_through_a_toast(cx: &mu
     assert_eq!(sent[1]["model"], "inherit", "Undo restores an unset field by clearing it");
     assert_ne!(sent[0]["operationId"], sent[1]["operationId"]);
     assert!(!has(vcx, "models-undo-toast"), "the toast goes when Undo is acknowledged");
+}
+
+fn engine_recommendations() -> serde_json::Value {
+    serde_json::to_value(mast_rpc::model_recommendations::ModelRecommendationsReply {
+        recommendations: vec![mast_rpc::model_recommendations::RoleRecommendation {
+            role: mast_proto::LaunchRole::Worker,
+            from_all_projects: false,
+            state: mast_rpc::model_recommendations::RecommendationState::Suggested {
+                model: Some(mast_proto::StandingRoleModel {
+                    harness: "claude-code".into(),
+                    model: Some("claude-haiku-5-5".into()),
+                }),
+                effort: None,
+                window: None,
+                confidence: mast_rpc::model_recommendations::Confidence::Medium,
+                fingerprint: "fp-engine".into(),
+                why: "12 runs on claude-haiku-5-5: 92% passed the gate without escalation".into(),
+                runner_ups: Vec::new(),
+            },
+        }],
+        ledger_available: true,
+        data_as_of: Some(1_000),
+        prices_synced_at: None,
+    })
+    .unwrap()
+}
+
+#[gpui::test]
+fn engine_suggestions_are_fetched_accepted_and_asked_for_again_after_the_write(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let base = sync_snapshot(None);
+    let rest = model_list_reply(Ok(claude_catalog()));
+    let reply = move |method: &str, params: &serde_json::Value| {
+        if method == mast_rpc::methods::GET_MODEL_RECOMMENDATIONS {
+            return Ok(engine_recommendations());
+        }
+        rest(method, params)
+    };
+    let (overview, calls, vcx) = pr_overview(cx, dir.path(), base, reply);
+    open_models(&overview, vcx, API);
+    assert_eq!(calls_to(&calls, mast_rpc::methods::GET_MODEL_RECOMMENDATIONS).len(), 1, "fetched once for the scope");
+    draw(vcx);
+    assert_eq!(calls_to(&calls, mast_rpc::methods::GET_MODEL_RECOMMENDATIONS).len(), 1, "not again on a redraw");
+    assert!(has(vcx, "models-worker-accept"), "the engine's suggestion can be accepted");
+
+    press(vcx, "models-worker-accept".into());
+    let sent = role_model_calls(&calls);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0]["model"], haiku_value());
+    assert_eq!(
+        calls_to(&calls, mast_rpc::methods::GET_MODEL_RECOMMENDATIONS).len(),
+        2,
+        "a successful write asks the engine again"
+    );
+}
+
+#[gpui::test]
+fn accept_on_a_suggestion_equal_to_the_setting_writes_nothing(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut base = sync_snapshot(None);
+    let haiku = mast_proto::StandingRoleModel { harness: "claude-code".into(), model: Some("claude-haiku-5-5".into()) };
+    base.items.iter_mut().find(|item| item.id == API).unwrap().model_defaults.set(
+        mast_proto::LaunchRole::Worker,
+        mast_proto::RoleModelSetting { model: mast_proto::FieldSetting::Value(haiku.clone()), ..Default::default() },
+    );
+    let (overview, calls, vcx) = pr_overview(cx, dir.path(), base, model_list_reply(Ok(claude_catalog())));
+    let details = open_models(&overview, vcx, API);
+    details.update(vcx, |details, _| {
+        details.seed_suggestion_for_test(mast_proto::LaunchRole::Worker, Some(haiku.clone()), None, None, "fp-1")
+    });
+    draw(vcx);
+    press(vcx, "models-worker-accept".into());
+    assert!(role_model_calls(&calls).is_empty(), "the setting already holds the suggestion");
+}
+
+#[gpui::test]
+fn a_failed_recommendations_fetch_keeps_the_collecting_state_and_is_not_retried(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    // `default_reply` answers `unknown method`, as an older host does.
+    let (overview, calls, vcx) = pr_overview(cx, dir.path(), sync_snapshot(None), model_list_reply(Ok(claude_catalog())));
+    open_models(&overview, vcx, API);
+    draw(vcx);
+    draw(vcx);
+    assert_eq!(calls_to(&calls, mast_rpc::methods::GET_MODEL_RECOMMENDATIONS).len(), 1, "no retry loop");
+    assert!(has(vcx, "models-worker-suggestion"), "it still says it is collecting data");
+    assert!(!has(vcx, "models-worker-accept"));
 }
 
 #[gpui::test]

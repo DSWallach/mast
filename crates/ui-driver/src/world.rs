@@ -122,6 +122,9 @@ impl SmallWorld {
     /// The small world with a project and a Space Worker model default (see
     /// `materialize::seed_model_defaults`): item 3 is marked a project.
     pub const ITEM_MODEL_DEFAULTS: &'static str = "item-model-defaults";
+    /// `item-model-defaults` plus a model-fit ledger whose runs make the engine suggest a Worker model
+    /// for the project (see `materialize::seed_model_fit_ledger`).
+    pub const MODEL_SUGGESTIONS: &'static str = "model-suggestions";
     /// Index in `items` of the project the `item-model-defaults` preset marks.
     pub const ITEM_MODEL_DEFAULTS_PROJECT: usize = 3;
     /// The small world with two projects whose directive sets await review (see
@@ -146,6 +149,7 @@ impl SmallWorld {
             Self::BUILDS => Ok(Self::BUILDS),
             Self::ITEM_MODEL_DEFAULTS => Ok(Self::ITEM_MODEL_DEFAULTS),
             Self::HANDOFF_DIRECTIVES => Ok(Self::HANDOFF_DIRECTIVES),
+            Self::MODEL_SUGGESTIONS => Ok(Self::MODEL_SUGGESTIONS),
             _ => Err(format!("unknown preset {preset:?}")),
         }
     }

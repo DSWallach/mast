@@ -14,6 +14,7 @@ mast-rpc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml = "0.9"
+rusqlite.workspace = true
 sha2.workspace = true
 tokio.workspace = true
 mast-ui = { workspace = true, features = ["ui-driver"] }
@@ -30,6 +31,5 @@ tracing-subscriber.workspace = true
 [dev-dependencies]
 ctor = "1"
 tempfile.workspace = true
-rusqlite.workspace = true
 loro.workspace = true
 libc.workspace = true

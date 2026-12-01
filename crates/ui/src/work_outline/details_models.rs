@@ -18,6 +18,8 @@ use mast_proto::{
     layers_for, resolve, resolve_layers,
 };
 
+use mast_rpc::model_recommendations::{ModelRecommendationsReply, RecommendationState};
+
 use super::super::actions::{OperationSlot, TRANSPORT_FAILURE_PREFIX, is_transport_failure};
 use super::super::store::{WorkItemView, WorkOutlineSnapshot};
 use super::{DetailsEvent, SPACE_ROOT_ITEM_ID, WorkItemDetails};
@@ -777,6 +779,8 @@ struct Suggestion {
     window: Option<u64>,
     fingerprint: String,
     why: String,
+    /// Built from every project's runs, because this project had too few.
+    from_all_projects: bool,
 }
 
 impl Suggestion {
@@ -795,7 +799,8 @@ impl Suggestion {
         parts.extend(self.model.as_ref().map(model_text));
         parts.extend(self.effort.map(|level| reasoning_label(level).to_owned()));
         parts.extend(self.window.map(window_label));
-        parts.join(" \u{b7} ")
+        let text = parts.join(" \u{b7} ");
+        if self.from_all_projects { format!("{text} (from all projects)") } else { text }
     }
 }
 
@@ -810,13 +815,56 @@ trait SuggestionSource {
     fn suggestion(&self, scope: &SuggestionScope, role: LaunchRole) -> SuggestionState;
 }
 
-/// The production source until recommendations exist: nothing to suggest yet.
+/// Runs a role needs before the engine suggests anything; shown until a reply arrives.
+const COLLECTING_NEED: u32 = 5;
+
+/// The production source before a reply arrives, and for a scope it has no
+/// reply for: nothing to suggest yet.
 struct CollectingSuggestions;
 
 impl SuggestionSource for CollectingSuggestions {
     fn suggestion(&self, _scope: &SuggestionScope, _role: LaunchRole) -> SuggestionState {
-        SuggestionState::Collecting { have: 0, need: 20 }
+        SuggestionState::Collecting { have: 0, need: COLLECTING_NEED }
     }
+}
+
+/// The engine's last reply for one scope.
+struct EngineSuggestions {
+    scope: SuggestionScope,
+    reply: ModelRecommendationsReply,
+}
+
+impl SuggestionSource for EngineSuggestions {
+    fn suggestion(&self, scope: &SuggestionScope, role: LaunchRole) -> SuggestionState {
+        if *scope != self.scope {
+            return SuggestionState::Collecting { have: 0, need: COLLECTING_NEED };
+        }
+        let Some(found) = self.reply.recommendations.iter().find(|found| found.role == role) else {
+            return SuggestionState::None;
+        };
+        match &found.state {
+            RecommendationState::Collecting { have, need } => SuggestionState::Collecting { have: *have, need: *need },
+            RecommendationState::Suggested { model, effort, window, fingerprint, why, .. } => {
+                SuggestionState::Suggested(Suggestion {
+                    model: model.clone(),
+                    effort: *effort,
+                    window: *window,
+                    fingerprint: fingerprint.clone(),
+                    why: why.clone(),
+                    from_all_projects: found.from_all_projects,
+                })
+            }
+            RecommendationState::None | RecommendationState::Unknown => SuggestionState::None,
+        }
+    }
+}
+
+/// The recommendation request in flight or answered for one (scope, device).
+#[derive(Default)]
+struct RecommendationFetch {
+    requested_for: Option<(SuggestionScope, Option<String>)>,
+    /// Bumped per request so a late reply for an old scope is dropped.
+    generation: u64,
 }
 
 /// A dismissed suggestion stays hidden until its fingerprint changes.
@@ -942,6 +990,7 @@ pub(super) struct ModelsState {
     /// A definitive host error, shown as one line under the section.
     error: Option<String>,
     suggestions: Box<dyn SuggestionSource>,
+    recommendations: RecommendationFetch,
     prices: Box<dyn PriceLookup>,
 }
 
@@ -957,6 +1006,7 @@ impl Default for ModelsState {
             why_open: HashSet::new(),
             error: None,
             suggestions: Box::new(CollectingSuggestions),
+            recommendations: RecommendationFetch::default(),
             prices: Box::new(NoPrices),
         }
     }
@@ -1028,6 +1078,40 @@ impl WorkItemDetails {
     fn models_editability(&self, cx: &Context<Self>) -> Editability {
         let archived = self.item().is_some_and(|item| item.archived_at.is_some());
         editability(archived, self.models_supported(cx))
+    }
+
+    /// Ask the engine that owns the Space for suggestions, once per (scope,
+    /// device). A failed reply, including `unknown method` from an older peer,
+    /// keeps what is shown and is not retried until the scope changes.
+    fn ensure_recommendations(&mut self, cx: &mut Context<Self>) {
+        let scope = self.models_scope();
+        let target = self.state.read(cx).space_row(&self.space_id).map(|space| space.device_id.clone());
+        let wanted = (scope.clone(), target.clone());
+        if self.models.recommendations.requested_for.as_ref() == Some(&wanted) {
+            return;
+        }
+        self.models.recommendations.requested_for = Some(wanted);
+        self.models.recommendations.generation += 1;
+        let generation = self.models.recommendations.generation;
+        let task = self.state.read(cx).work_outline_actions().model_recommendations(
+            &scope.space_id,
+            scope.item_id.as_deref(),
+            target,
+        );
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                if this.models.recommendations.generation != generation {
+                    return;
+                }
+                if let Ok(reply) = result {
+                    this.models.suggestions = Box::new(EngineSuggestions { scope, reply });
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn models_scope(&self) -> SuggestionScope {
@@ -1314,6 +1398,11 @@ impl WorkItemDetails {
         if let Some(op) = self.models.ops.get_mut(&(self.item_id.clone(), role)) {
             op.finish(kind, outcome);
         }
+        // A setting changed, so what the engine suggests against it may have too;
+        // the next render asks again.
+        if result.is_ok() {
+            self.models.recommendations.requested_for = None;
+        }
         match (result, kind) {
             (Ok(()), OpKind::Save) => {
                 if self.models.editor.as_ref().is_some_and(|editor| editor.role == role) {
@@ -1359,6 +1448,7 @@ impl WorkItemDetails {
         self.models.sync_scope(&item_id);
         self.models_sync_flows(cx);
         self.ensure_pricing_status(cx);
+        self.ensure_recommendations(cx);
         let space_root = item.is_none();
         let price_state = match self.price_sync_date() {
             Some(date) => PriceState::Synced { date },
@@ -1841,7 +1931,14 @@ impl WorkItemDetails {
         window: Option<u64>,
         fingerprint: &str,
     ) {
-        let suggestion = Suggestion { model, effort, window, fingerprint: fingerprint.into(), why: "Seeded for the test".into() };
+        let suggestion = Suggestion {
+            model,
+            effort,
+            window,
+            fingerprint: fingerprint.into(),
+            why: "Seeded for the test".into(),
+            from_all_projects: false,
+        };
         self.models.suggestions = Box::new(FixtureSuggestions(HashMap::from([(role, suggestion)])));
     }
 }
