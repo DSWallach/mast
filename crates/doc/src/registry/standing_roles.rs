@@ -32,11 +32,13 @@ struct RawStandingRole {
     fallback_chain: Vec<StandingRoleModel>,
     #[serde(default)]
     state: StandingRoleState,
+    /// Read only to migrate a model an older build stored here; see
+    /// [`RegistryDoc::legacy_manager_worker_model`].
     #[serde(default)]
     worker_model: Option<StandingRoleModel>,
     #[serde(default)]
     read_only: Option<bool>,
-    /// Recent Manager setting operation ids (`setManagerReadOnly`, `setManagerWorkerModel`), so a retry replays once.
+    /// Recent Manager setting operation ids (`setManagerReadOnly`, `setManagerFallbackChain`), so a retry replays once.
     #[serde(default)]
     read_only_ops: Vec<String>,
     #[serde(default)]
@@ -53,7 +55,6 @@ impl From<RawStandingRole> for StandingRole {
             chain: raw.chain,
             fallback_chain: raw.fallback_chain,
             state: raw.state,
-            worker_model: raw.worker_model,
             read_only: raw.read_only,
         }
     }
@@ -188,40 +189,37 @@ impl RegistryDoc {
         self.set_manager_setting(scope_item_id, operation_id, "readOnly", json!(read_only))
     }
 
-    /// Set the model a project's Manager starts workers on (`None` restores
-    /// the built-in default); same placeholder and replay rules as
-    /// [`Self::set_manager_read_only`].
-    pub fn set_manager_worker_model(
-        &mut self,
-        scope_item_id: &str,
-        worker_model: Option<&StandingRoleModel>,
-        operation_id: &str,
-    ) -> Result<(), String> {
+    /// The Worker model an older build stored on a project's Manager record,
+    /// folded into the project's Worker default when that is unset.
+    pub(crate) fn legacy_manager_worker_model(&self, scope_item_id: &str) -> Option<StandingRoleModel> {
         let id = standing_role_id(StandingRoleKind::Manager, scope_item_id);
-        let existing = self.standing_role_by_id(&id);
-        let replayed = self
-            .overlay_row(KIND_STANDING_ROLES, &id)
+        self.overlay_row(KIND_STANDING_ROLES, &id)
             .and_then(|row| row_to::<RawStandingRole>(&row))
-            .is_some_and(|raw| raw.read_only_ops.iter().any(|seen| seen == operation_id));
-        if !replayed {
-            // The role text follows the worker model, so the item must still
-            // fit its budget with the resulting model. A rejected change
-            // writes nothing.
-            let mut role = existing.unwrap_or_else(|| StandingRole {
-                id,
-                role: StandingRoleKind::Manager,
-                scope_item_id: scope_item_id.to_owned(),
-                current_chat_id: None,
-                chain: Vec::new(),
-                fallback_chain: Vec::new(),
-                state: StandingRoleState::Idle,
-                worker_model: None,
-                read_only: None,
-            });
-            role.worker_model = worker_model.cloned();
-            self.check_manager_role_budget(scope_item_id, &role, "Changing the worker model")?;
+            .and_then(|raw| raw.worker_model)
+    }
+
+    /// Every such stored model, by the project it belongs to.
+    pub(crate) fn legacy_manager_worker_models(&self) -> BTreeMap<String, StandingRoleModel> {
+        self.read_kind::<RawStandingRole>(KIND_STANDING_ROLES)
+            .into_iter()
+            .filter(|raw| raw.role == StandingRoleKind::Manager)
+            .filter_map(|raw| raw.worker_model.map(|model| (raw.scope_item_id, model)))
+            .collect()
+    }
+
+    /// Clear that stored model once a Worker default is written for the
+    /// project, so resetting the default does not bring it back. Writes
+    /// nothing when none is stored.
+    pub(crate) fn clear_legacy_manager_worker_model(&mut self, scope_item_id: &str) -> Result<(), String> {
+        if self.legacy_manager_worker_model(scope_item_id).is_none() {
+            return Ok(());
         }
-        self.set_manager_setting(scope_item_id, operation_id, "workerModel", json!(worker_model))
+        self.commit_rows(vec![(
+            KIND_STANDING_ROLES,
+            standing_role_id(StandingRoleKind::Manager, scope_item_id),
+            OpKind::Update,
+            fields([("workerModel", Value::Null)]),
+        )])
     }
 
     /// Replace a Manager's credit fallback chain; same placeholder and replay
@@ -427,7 +425,6 @@ impl RegistryDoc {
                 chain: Vec::new(),
                 fallback_chain: fallback_chain.to_vec(),
                 state: StandingRoleState::Idle,
-                worker_model: None,
                 read_only: None,
             },
         };
@@ -446,7 +443,7 @@ impl RegistryDoc {
         // revision (role included) that the launch checked before writing, so
         // activating it never re-checks text that grew since.
         if role == StandingRoleKind::Manager && !activate_provisional {
-            self.check_manager_role_budget(scope_item_id, &record, "Adopting this chat as the Manager")?;
+            self.check_manager_role_budget(scope_item_id, "Adopting this chat as the Manager")?;
         }
         let mut role_set = holder_fields(&record);
         if !existed && !record.fallback_chain.is_empty() {
@@ -850,31 +847,6 @@ impl RegistryDoc {
             ),
             (KIND_CHATS, from.to_owned(), OpKind::Update, source_set),
         ]
-    }
-
-    /// Set the model a Manager's workers start on; `None` restores the
-    /// default. The role must already have a record.
-    pub fn set_standing_role_worker_model(
-        &mut self,
-        role: StandingRoleKind,
-        scope_item_id: &str,
-        worker_model: Option<StandingRoleModel>,
-    ) -> Result<(), String> {
-        if let Some(model) = &worker_model {
-            StandingRoleModel::validate_chain(std::slice::from_ref(model))?;
-        }
-        let id = standing_role_id(role, scope_item_id);
-        let mut record = self.standing_role_by_id(&id).ok_or("role does not exist")?;
-        if role == StandingRoleKind::Manager {
-            record.worker_model = worker_model.clone();
-            self.check_manager_role_budget(scope_item_id, &record, "Changing the worker model")?;
-        }
-        self.commit_rows(vec![(
-            KIND_STANDING_ROLES,
-            id,
-            OpKind::Update,
-            fields([("workerModel", json!(worker_model))]),
-        )])
     }
 
     pub fn set_standing_role_state(

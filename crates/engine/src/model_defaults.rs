@@ -9,12 +9,14 @@
 //! largest launches at that largest with a note, an exact size is applied, and
 //! any other size at or below the largest is rounded up to the smallest size
 //! offered above it, with a note.
-//! The built-in default (200K) lives in `mast_proto`, not here.
+//! The built-in default (200K) lives in `mast_proto`, not here, and no role
+//! reads another role's default: a reviewer or coordinator with none of its own
+//! gets the built-ins, never the Worker's.
 
 use mast_proto::work_outline::WorkOutlineSnapshot;
 use mast_proto::{
-    ChatConfig, CreateChatForWorkItemParams, ExplicitChoice, HarnessId, LaunchRole, Model, ReasoningLevel,
-    SandboxLevel, StandingRoleModel, resolve_layers,
+    ChatConfig, CreateChatForWorkItemParams, ExplicitChoice, FieldSource, HarnessId, LaunchRole, Model, ReasoningLevel,
+    SandboxLevel, StandingRoleModel, resolve, resolve_layers,
 };
 
 const CONTEXT_WINDOW_OPTION: &str = "contextWindow";
@@ -186,25 +188,6 @@ fn successor_chain(chats: &[(String, Option<String>)], from: &str) -> Vec<String
     chain
 }
 
-/// The layers of `role` for `item_id`, nearest first. A reviewer with no
-/// default of its own follows the worker's Space default, and so does a
-/// coordinator with a parent (`worker_fallback`), which launched as a worker
-/// before the coordinator role existed.
-pub(crate) fn role_layers(
-    snapshot: &WorkOutlineSnapshot,
-    item_id: &str,
-    role: LaunchRole,
-    worker_fallback: bool,
-) -> Vec<mast_proto::ModelLayer> {
-    let mut layers = mast_proto::layers_for(snapshot, item_id, role);
-    if (role == LaunchRole::Reviewer || (role == LaunchRole::Coordinator && worker_fallback))
-        && let Some(worker_space) = mast_proto::layers_for(snapshot, item_id, LaunchRole::Worker).pop()
-    {
-        layers.push(worker_space);
-    }
-    layers
-}
-
 /// The model a configured Reviewer default resolves to for `item_id`, as a
 /// harness and model. `None` when nothing is configured: the launch then picks
 /// its own harness, exactly as before role defaults. The one reviewer-config
@@ -213,7 +196,7 @@ pub(crate) fn reviewer_default(
     snapshot: &WorkOutlineSnapshot,
     item_id: &str,
 ) -> Option<(HarnessId, Option<String>)> {
-    let resolved = resolve_layers(&role_layers(snapshot, item_id, LaunchRole::Reviewer, false), &ExplicitChoice::default());
+    let resolved = resolve(snapshot, item_id, LaunchRole::Reviewer, &ExplicitChoice::default());
     let model = resolved.model.value?;
     harness_of(&model).map(|harness| (harness, model.model))
 }
@@ -271,16 +254,13 @@ pub(crate) fn with_role_defaults(
     let unconfigured_harness = match (stored, role, snapshot) {
         _ if p.config.is_some() => default_harness,
         (Some(stored), _, _) => stored.harness,
-        (None, Some(role), Some(snapshot)) => resolve_layers(
-            &role_layers(snapshot, &p.work_item_id, role, p.parent_chat_id.is_some()),
-            &ExplicitChoice::default(),
-        )
-        .model
-        .value
-        .as_ref()
-        .and_then(harness_of)
-        .filter(|harness| levels_of(*harness).is_some())
-        .unwrap_or(default_harness),
+        (None, Some(role), Some(snapshot)) => resolve(snapshot, &p.work_item_id, role, &ExplicitChoice::default())
+            .model
+            .value
+            .as_ref()
+            .and_then(harness_of)
+            .filter(|harness| levels_of(*harness).is_some())
+            .unwrap_or(default_harness),
         _ => default_harness,
     };
     let mut config = p.config.take().unwrap_or_else(|| ChatConfig {
@@ -295,6 +275,7 @@ pub(crate) fn with_role_defaults(
     let model_requested = config.model.as_deref().is_some_and(|m| !m.trim().is_empty());
     let stored = stored.filter(|stored| stored.harness == config.harness);
     let mut window_default = None;
+    let mut window_is_built_in = false;
 
     if let Some(stored) = stored {
         if !model_requested {
@@ -309,7 +290,6 @@ pub(crate) fn with_role_defaults(
             config.model_options.insert(CONTEXT_WINDOW_OPTION.into(), window.clone());
         }
     } else if let (Some(role), Some(snapshot)) = (role, snapshot) {
-        let layers = role_layers(snapshot, &p.work_item_id, role, p.parent_chat_id.is_some());
         let explicit = ExplicitChoice {
             model: model_requested.then(|| StandingRoleModel {
                 harness: harness_name(config.harness),
@@ -322,7 +302,7 @@ pub(crate) fn with_role_defaults(
                 .and_then(|v| v.as_str().and_then(|s| s.parse().ok()).or_else(|| v.as_u64())),
             experiment_pin: None,
         };
-        let resolved = resolve_layers(&layers, &explicit);
+        let resolved = resolve(snapshot, &p.work_item_id, role, &explicit);
         if !successor {
             if config.reasoning.is_none()
                 && let Some(wanted) = resolved.effort.value
@@ -347,6 +327,7 @@ pub(crate) fn with_role_defaults(
             }
             if !config.model_options.contains_key(CONTEXT_WINDOW_OPTION) {
                 window_default = resolved.context_window.value;
+                window_is_built_in = resolved.context_window.source == FieldSource::BuiltIn;
             }
         }
         if !model_requested
@@ -405,6 +386,9 @@ pub(crate) fn with_role_defaults(
                 ));
                 config.model_options.insert(CONTEXT_WINDOW_OPTION.into(), choice.into());
             }
+            // The built-in 200K is not a choice the user made, so a model that
+            // lists no window just starts at its own default, without a note.
+            Window::NotOffered if window_is_built_in => {}
             Window::NotOffered => notes.push(format!(
                 "The {} default context window {wanted} is not offered on {harness}; no window is set, so it stays at the harness default (200K on Claude).",
                 role.as_str()
@@ -517,6 +501,13 @@ mod tests {
         settings
     }
 
+    fn worker_window(tokens: u64) -> WorkOutlineSpaceSettings {
+        role_setting(
+            LaunchRole::Worker,
+            RoleModelSetting { context_window: FieldSetting::Value(tokens), ..Default::default() },
+        )
+    }
+
     fn model(name: &str) -> FieldSetting<StandingRoleModel> {
         FieldSetting::Value(StandingRoleModel { harness: "claude-code".into(), model: Some(name.into()) })
     }
@@ -557,11 +548,10 @@ mod tests {
 
     #[test]
     fn configured_defaults_apply_and_an_explicit_model_wins() {
-        let settings = WorkOutlineSpaceSettings {
-            worker_default_model: Some("claude-haiku-5-5".into()),
-            manager_default_model: Some("claude-sonnet-5-5".into()),
-            ..Default::default()
-        };
+        let mut settings = role_setting(LaunchRole::Worker, RoleModelSetting { model: model("claude-haiku-5-5"), ..Default::default() });
+        settings
+            .role_model_defaults
+            .set(LaunchRole::Manager, RoleModelSetting { model: model("claude-sonnet-5-5"), ..Default::default() });
         assert_eq!(run(&worker(HarnessId::ClaudeCode), Some(settings.clone())).0.model.as_deref(), Some("claude-haiku-5-5"));
         let mut manager = worker(HarnessId::ClaudeCode);
         manager.standing_role = Some(StandingRoleKind::Manager);
@@ -572,13 +562,23 @@ mod tests {
     }
 
     #[test]
-    fn a_reviewer_takes_its_own_default_else_the_workers_else_the_built_in() {
+    fn a_reviewer_and_a_coordinator_take_their_own_default_else_the_built_in_never_the_workers() {
         let mut reviewer = worker(HarnessId::ClaudeCode);
         reviewer.launch_role = Some(LaunchRole::Reviewer);
+        let mut coordinator = worker(HarnessId::ClaudeCode);
+        coordinator.launch_role = Some(LaunchRole::Coordinator);
         let none = WorkOutlineSpaceSettings::default();
         assert_eq!(run(&reviewer, Some(none.clone())).0.model.as_deref(), Some(mast_proto::DEFAULT_WORKER_CLAUDE_MODEL));
-        let worker_only = WorkOutlineSpaceSettings { worker_default_model: Some("w".into()), ..none };
-        assert_eq!(run(&reviewer, Some(worker_only.clone())).0.model.as_deref(), Some("w"));
+        let worker_only = role_setting(LaunchRole::Worker, RoleModelSetting {
+            model: model("w"),
+            context_window: FieldSetting::Value(1_000_000),
+            ..Default::default()
+        });
+        for launch in [&reviewer, &coordinator] {
+            let (c, _) = run(launch, Some(worker_only.clone()));
+            assert_eq!(c.model.as_deref(), Some(mast_proto::DEFAULT_WORKER_CLAUDE_MODEL), "the Worker's model is not inherited");
+            assert_eq!(c.model_options["contextWindow"], "200k", "the Worker's window is not inherited");
+        }
         let mut both = worker_only;
         both.role_model_defaults.set(
             LaunchRole::Reviewer,
@@ -623,7 +623,7 @@ mod tests {
 
     #[test]
     fn a_role_window_is_applied_on_every_harness() {
-        let settings = WorkOutlineSpaceSettings { worker_context_window: Some(128_000), ..Default::default() };
+        let settings = worker_window(128_000);
         let (codex, notes) = run(&worker(HarnessId::Codex), Some(settings.clone()));
         assert_eq!(codex.model_options["contextWindow"], "128000");
         assert!(notes.is_empty());
@@ -631,12 +631,10 @@ mod tests {
         let (rounded, notes) = run(&worker(HarnessId::ClaudeCode), Some(settings));
         assert_eq!(rounded.model_options["contextWindow"], serde_json::Value::from(claude_200k.clone()));
         assert!(notes.iter().any(|n| n.contains("128000") && n.contains("200000")), "{notes:?}");
-        let wide = WorkOutlineSpaceSettings { worker_context_window: Some(1_000_000), ..Default::default() };
-        let (claude, notes) = run(&worker(HarnessId::ClaudeCode), Some(wide));
+        let (claude, notes) = run(&worker(HarnessId::ClaudeCode), Some(worker_window(1_000_000)));
         assert_eq!(claude.model_options["contextWindow"], "1m", "an offered window is applied as set");
         assert!(notes.is_empty());
-        let between = WorkOutlineSpaceSettings { worker_context_window: Some(500_000), ..Default::default() };
-        let (up, notes) = run(&worker(HarnessId::ClaudeCode), Some(between));
+        let (up, notes) = run(&worker(HarnessId::ClaudeCode), Some(worker_window(500_000)));
         assert_eq!(up.model_options["contextWindow"], "1m", "a window between offered sizes rounds up");
         assert!(notes.iter().any(|n| n.contains("500000") && n.contains("1000000")), "{notes:?}");
         let item_level = role_setting(
@@ -783,15 +781,14 @@ mod tests {
 
     #[test]
     fn a_window_above_the_model_maximum_is_clamped_with_a_note() {
-        let settings = WorkOutlineSpaceSettings { worker_context_window: Some(500_000), ..Default::default() };
-        let (c, notes) = run(&worker(HarnessId::Codex), Some(settings));
+        let (c, notes) = run(&worker(HarnessId::Codex), Some(worker_window(500_000)));
         assert_eq!(c.model_options["contextWindow"], "272000", "the largest the model offers");
         assert_eq!(notes.iter().filter(|n| n.contains("context window 500000")).count(), 1);
     }
 
     #[test]
     fn an_unlisted_harness_uses_the_generic_window_path() {
-        let settings = snapshot(WorkOutlineSpaceSettings { worker_context_window: Some(300_000), ..Default::default() });
+        let settings = snapshot(worker_window(300_000));
         let fake = |harness: HarnessId, _: Option<&str>| match harness {
             HarnessId::Mock => vec![(100_000, "small".to_string()), (250_000, "mid".to_string())],
             _ => Vec::new(),
@@ -817,7 +814,7 @@ mod tests {
 
     #[test]
     fn a_successor_inherits_the_stored_window_on_every_harness() {
-        let settings = snapshot(WorkOutlineSpaceSettings { worker_context_window: Some(64_000), ..Default::default() });
+        let settings = snapshot(worker_window(64_000));
         for harness in [HarnessId::ClaudeCode, HarnessId::Codex, HarnessId::Antigravity] {
             let mut stored = config(harness);
             stored.model_options.insert("contextWindow".into(), "1m".into());
@@ -830,10 +827,16 @@ mod tests {
 
     #[test]
     fn a_harness_with_no_window_option_starts_without_one_and_says_so() {
-        let settings = WorkOutlineSpaceSettings { worker_context_window: Some(200_000), ..Default::default() };
-        let (c, notes) = run(&worker(HarnessId::Mock), Some(settings));
+        let (c, notes) = run(&worker(HarnessId::Mock), Some(worker_window(200_000)));
         assert!(!c.model_options.contains_key("contextWindow"));
         assert!(notes.iter().any(|n| n.contains("context window") && n.contains("stays at the harness default")));
+    }
+
+    #[test]
+    fn the_built_in_window_on_a_harness_with_no_window_option_is_not_noted() {
+        let (c, notes) = run(&worker(HarnessId::Mock), Some(WorkOutlineSpaceSettings::default()));
+        assert!(!c.model_options.contains_key("contextWindow"));
+        assert!(notes.is_empty(), "{notes:?}");
     }
 
     #[test]
@@ -856,13 +859,14 @@ mod tests {
         stored.model = Some("gpt-first".into());
         stored.reasoning = Some(High);
         stored.model_options.insert("contextWindow".into(), "128000".into());
-        let settings = snapshot(WorkOutlineSpaceSettings {
-            worker_context_window: Some(1_000_000),
-            ..role_setting(
-                LaunchRole::Worker,
-                RoleModelSetting { effort: FieldSetting::Value(Low), ..Default::default() },
-            )
-        });
+        let settings = snapshot(role_setting(
+            LaunchRole::Worker,
+            RoleModelSetting {
+                effort: FieldSetting::Value(Low),
+                context_window: FieldSetting::Value(1_000_000),
+                ..Default::default()
+            },
+        ));
         let (p, notes) = with_role_defaults(
             &worker(HarnessId::Codex), HarnessId::Codex, "chat", Some(&settings), Some(&stored), false, &levels, &windows,
         );
@@ -961,8 +965,8 @@ mod tests {
     }
 
     #[test]
-    fn a_coordinator_with_a_parent_keeps_the_worker_space_default() {
-        let settings = WorkOutlineSpaceSettings { worker_default_model: Some("claude-haiku-5-5".into()), ..Default::default() };
+    fn a_coordinator_with_a_parent_gets_the_built_in_worker_model_not_the_worker_default() {
+        let settings = role_setting(LaunchRole::Worker, RoleModelSetting { model: model("claude-haiku-5-5"), ..Default::default() });
         let mut coordinator = params(Some(config(HarnessId::ClaudeCode)));
         coordinator.launch_role = Some(LaunchRole::Coordinator);
         coordinator.parent_chat_id = Some("parent".into());
@@ -970,7 +974,7 @@ mod tests {
         let fill = |p: &CreateChatForWorkItemParams| {
             with_role_defaults(p, HarnessId::ClaudeCode, "c", Some(&snapshot), None, true, &levels, &windows).0.config.unwrap().model
         };
-        assert_eq!(fill(&coordinator).as_deref(), Some("claude-haiku-5-5"));
+        assert_eq!(fill(&coordinator).as_deref(), Some(mast_proto::DEFAULT_WORKER_CLAUDE_MODEL));
         coordinator.parent_chat_id = None;
         assert_eq!(fill(&coordinator).as_deref(), Some("claude-opus-5-5"), "without a parent it never launched as a worker");
     }

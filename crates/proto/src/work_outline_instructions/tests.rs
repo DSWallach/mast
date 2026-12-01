@@ -1473,7 +1473,7 @@ fn the_manager_role_stacks_ahead_of_the_projects_own_instructions() {
         entry("i-root", InstructionSourceKind::SpaceRoot, "space", "Space root", "Use Cargo."),
         entry("i-proj", InstructionSourceKind::WorkItem, "w-proj", "Project", "Be careful."),
     ];
-    let stacked = stack_manager_role_entry(project.clone(), None);
+    let stacked = stack_manager_role_entry(project.clone());
     assert_eq!(stacked.len(), 3);
     assert_eq!(stacked[0].instruction_id, crate::MANAGER_ROLE_INSTRUCTION_ID);
     let ids = |entries: &[InstructionRevisionEntry]| {
@@ -1499,48 +1499,30 @@ fn the_manager_role_stacks_ahead_of_the_projects_own_instructions() {
     let root = rendered.find("Use Cargo.").unwrap();
     let own = rendered.find("Be careful.").unwrap();
     assert!(role < root && root < own, "{rendered}");
-    assert!(rendered.contains("claude-sonnet-5-5"));
 
     // A Manager with no project instructions still gets its role.
-    assert_eq!(stack_manager_role_entry(Vec::new(), None).len(), 1);
+    assert_eq!(stack_manager_role_entry(Vec::new()).len(), 1);
 }
 
 #[test]
-fn the_manager_role_text_follows_the_projects_worker_model() {
-    let role = crate::StandingRole {
-        id: "manager:p".into(),
-        role: crate::StandingRoleKind::Manager,
-        scope_item_id: "p".into(),
-        current_chat_id: None,
-        chain: Vec::new(),
-        fallback_chain: Vec::new(),
-        state: crate::StandingRoleState::Idle,
-        worker_model: Some(crate::StandingRoleModel {
-            harness: "codex".into(),
-            model: Some("gpt-codex".into()),
-        }),
-        read_only: None,
-    };
-    let stacked = stack_manager_role_entry(Vec::new(), Some(&role));
-    assert!(stacked[0].text.contains("gpt-codex"));
-    assert!(!stacked[0].text.contains("claude-sonnet-5-5"));
+fn the_manager_role_text_names_no_worker_model() {
+    let text = &stack_manager_role_entry(Vec::new())[0].text;
+    assert!(!text.contains("claude-sonnet-5-5"), "{text}");
+    assert!(text.contains("Mast applies the Space's Worker defaults"), "{text}");
 }
 
 // ── Manager role in the budget meter ────────────────────────────────────────
 
-fn role_chars_of(role: Option<&crate::StandingRole>) -> usize {
-    stack_manager_role_entry(Vec::new(), role)[0]
-        .text
-        .chars()
-        .count()
+fn role_chars() -> usize {
+    stack_manager_role_entry(Vec::new())[0].text.chars().count()
 }
 
 #[test]
 fn the_meter_puts_the_manager_role_first_and_recounts_the_totals() {
     let (items, instructions) = fixture(true, true);
     let bare = resolve_effective_instructions_in("w-leaf", &items, &instructions);
-    let metered = bare.clone().with_manager_role(None);
-    let role = role_chars_of(None);
+    let metered = bare.clone().with_manager_role();
+    let role = role_chars();
 
     assert_eq!(metered.entry_count, bare.entry_count + 1);
     assert_eq!(metered.rendered_chars, bare.rendered_chars + role as u32);
@@ -1564,37 +1546,8 @@ fn the_meter_puts_the_manager_role_first_and_recounts_the_totals() {
     };
     assert_eq!(
         texts(metered.revision_entries()),
-        texts(stack_manager_role_entry(bare.revision_entries(), None))
+        texts(stack_manager_role_entry(bare.revision_entries()))
     );
-}
-
-#[test]
-fn the_meter_counts_the_role_of_the_projects_worker_model() {
-    let (items, instructions) = fixture(true, true);
-    let bare = resolve_effective_instructions_in("w-leaf", &items, &instructions);
-    let role = crate::StandingRole {
-        id: "manager:w-root".into(),
-        role: crate::StandingRoleKind::Manager,
-        scope_item_id: "w-root".into(),
-        current_chat_id: None,
-        chain: Vec::new(),
-        fallback_chain: Vec::new(),
-        state: crate::StandingRoleState::Idle,
-        worker_model: Some(crate::StandingRoleModel {
-            harness: "claude-code".into(),
-            model: Some("a-worker-model-with-a-long-name".into()),
-        }),
-        read_only: None,
-    };
-    let default_chars = role_chars_of(None);
-    let model_chars = role_chars_of(Some(&role));
-    assert!(model_chars > default_chars);
-
-    let metered = bare.clone().with_manager_role(Some(&role));
-    assert_eq!(metered.rendered_chars, bare.rendered_chars + model_chars as u32);
-    assert!(metered.entries[0]
-        .text
-        .contains("a-worker-model-with-a-long-name"));
 }
 
 #[test]
@@ -1610,7 +1563,7 @@ fn the_meter_flags_the_role_entry_as_the_one_that_tips_the_entry_count() {
     instructions.extend(extra(25));
     let bare = resolve_effective_instructions_in("w-leaf", &items, &instructions);
     assert_eq!(bare.entry_count, 31);
-    let at_limit = bare.with_manager_role(None);
+    let at_limit = bare.with_manager_role();
     assert_eq!(at_limit.entry_count, 32);
     assert!(at_limit.within_budget, "{:?}", at_limit.budget_error);
 
@@ -1619,7 +1572,7 @@ fn the_meter_flags_the_role_entry_as_the_one_that_tips_the_entry_count() {
     }));
     let bare = resolve_effective_instructions_in("w-leaf", &items, &instructions);
     assert!(bare.within_budget);
-    let over = bare.with_manager_role(None);
+    let over = bare.with_manager_role();
     assert_eq!(over.entry_count, 33);
     assert!(!over.within_budget);
     let error = over.budget_error.unwrap();
@@ -1630,7 +1583,7 @@ fn the_meter_flags_the_role_entry_as_the_one_that_tips_the_entry_count() {
 #[test]
 fn the_meter_flags_the_role_text_as_the_characters_that_tip_the_budget() {
     let (items, mut instructions) = fixture(true, true);
-    let role = role_chars_of(None);
+    let role = role_chars();
     let bare = resolve_effective_instructions_in("w-leaf", &items, &instructions);
     let limit = crate::limits::MAX_EFFECTIVE_INSTRUCTION_CHARS;
     let room = limit - bare.rendered_chars as usize - role;
@@ -1651,7 +1604,7 @@ fn the_meter_flags_the_role_text_as_the_characters_that_tip_the_budget() {
     // Exactly filling the budget beside the role is within it.
     fill(&mut instructions, room);
     let fits = resolve_effective_instructions_in("w-leaf", &items, &instructions)
-        .with_manager_role(None);
+        .with_manager_role();
     assert_eq!(fits.rendered_chars as usize, limit);
     assert!(fits.within_budget, "{:?}", fits.budget_error);
 
@@ -1660,7 +1613,7 @@ fn the_meter_flags_the_role_text_as_the_characters_that_tip_the_budget() {
     fill(&mut instructions, room + 1);
     let alone = resolve_effective_instructions_in("w-leaf", &items, &instructions);
     assert!(alone.within_budget);
-    let over = alone.with_manager_role(None);
+    let over = alone.with_manager_role();
     assert!(!over.within_budget);
     let error = over.budget_error.unwrap();
     assert!(

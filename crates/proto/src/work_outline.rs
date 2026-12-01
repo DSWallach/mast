@@ -567,25 +567,11 @@ pub struct WorkOutlineSpaceSettings {
         skip_serializing_if = "is_true"
     )]
     pub resolve_merged_handoffs: bool,
-    /// Context window in tokens for workers started without one (Codex
-    /// only); `None` leaves the model's own window.
-    #[serde(
-        default = "default_worker_context_window",
-        skip_serializing_if = "is_default_worker_context_window"
-    )]
-    pub worker_context_window: Option<u64>,
-    /// Model a Manager starts on when its launch names none; absent uses
-    /// the built-in ([`crate::DEFAULT_CLAUDE_MODEL`]). Claude Code only.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub manager_default_model: Option<String>,
-    /// Model a worker starts on when its launch names none; absent uses
-    /// the built-in ([`crate::DEFAULT_WORKER_CLAUDE_MODEL`]). Claude Code only.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub worker_default_model: Option<String>,
     /// Per-role model, effort and context window at the Space level
-    /// (`modelDefault:<role>` fields of the settings row). The manager and
-    /// worker model and the worker window live in the legacy fields above
-    /// when a Claude Code model or a window size can express them.
+    /// (`modelDefault:<role>` fields of the settings row): the one stored
+    /// source of these defaults. Values an older build kept in
+    /// `managerDefaultModel`, `workerDefaultModel` and `workerContextWindow`
+    /// are folded in when the row is read.
     #[serde(default, skip_serializing_if = "crate::RoleModelDefaults::is_empty")]
     pub role_model_defaults: crate::RoleModelDefaults,
     /// Tool calls in one worker turn between checkpoint nudges; `0` = off.
@@ -908,19 +894,14 @@ pub fn suggested_approval_rules(space_id: &str) -> Vec<ApprovalRule> {
     .collect()
 }
 
-/// The window workers get when a Space has not chosen one.
+/// The built-in context window: what a launch gets when no level of the
+/// role's defaults sets one.
 pub const DEFAULT_WORKER_CONTEXT_WINDOW: u64 = 200_000;
 
 /// Fixed window sizes Mast offers for Codex. A model's own list keeps those
-/// within its limit. The Space setting accepts these, Default (200K) and no cap.
+/// within its limit. A role's default accepts these, Default (200K) and no cap.
 pub const WORKER_CONTEXT_WINDOW_SIZES: [u64; 5] = [64_000, 128_000, 200_000, 272_000, 500_000];
 
-fn default_worker_context_window() -> Option<u64> {
-    Some(DEFAULT_WORKER_CONTEXT_WINDOW)
-}
-fn is_default_worker_context_window(value: &Option<u64>) -> bool {
-    *value == default_worker_context_window()
-}
 /// Tool calls in one worker turn before the first checkpoint nudge, and the
 /// spacing of later ones, when a Space has not chosen a count.
 pub const DEFAULT_WORKER_CALL_NUDGE: u32 = 150;
@@ -959,9 +940,6 @@ impl Default for WorkOutlineSpaceSettings {
             merged_pr_completion_since: None,
             archive_workers_after_days: None,
             resolve_merged_handoffs: true,
-            worker_context_window: default_worker_context_window(),
-            manager_default_model: None,
-            worker_default_model: None,
             role_model_defaults: Default::default(),
             worker_call_nudge: DEFAULT_WORKER_CALL_NUDGE,
             coordinator_handoff_tokens: DEFAULT_COORDINATOR_HANDOFF_TOKENS,
@@ -1655,7 +1633,7 @@ impl WorkOutlineSnapshot {
     pub fn budgeted_instructions(&self, work_item_id: &str) -> EffectiveInstructions {
         let effective = self.effective_instructions(work_item_id);
         match self.standing_role(crate::StandingRoleKind::Manager, work_item_id) {
-            Some(role) => effective.with_manager_role(Some(role)),
+            Some(_) => effective.with_manager_role(),
             None => effective,
         }
     }
@@ -2202,18 +2180,6 @@ pub struct SetResolveMergedHandoffsParams {
     pub operation_id: String,
 }
 
-/// Choose the Space's worker context window (`workOutlineSpaceSettings.workerContextWindow`).
-/// `tokens`: absent = Default ([`DEFAULT_WORKER_CONTEXT_WINDOW`]), `0` = no cap,
-/// otherwise one of [`WORKER_CONTEXT_WINDOW_SIZES`]. User action only.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SetWorkerContextWindowParams {
-    pub space_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tokens: Option<u64>,
-    pub operation_id: String,
-}
-
 /// Choose the Space's worker tool-call nudge (`workOutlineSpaceSettings.workerCallNudge`).
 /// `calls`: absent = Default ([`DEFAULT_WORKER_CALL_NUDGE`]), `0` = off,
 /// otherwise one of [`WORKER_CALL_NUDGE_CHOICES`]. User action only.
@@ -2239,40 +2205,16 @@ pub struct SetCoordinatorHandoffTokensParams {
     pub operation_id: String,
 }
 
-/// Which chats a default model applies to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum DefaultModelRole {
-    Manager,
-    Worker,
-}
-
-/// Choose the model a role starts on when its launch names none
-/// (`workOutlineSpaceSettings.managerDefaultModel` / `workerDefaultModel`).
-/// `model`: absent or empty = the built-in default. User action only. Applied
-/// as a [`SetRoleModelDefaultParams`] on the Space for the same role, so the
-/// effort and window of the role stay as they are.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SetRoleDefaultModelParams {
-    pub space_id: String,
-    pub role: DefaultModelRole,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    pub operation_id: String,
-}
-
 /// Set a role's model, effort and context window at the Space (no
 /// `workItemId`), on a project or on any item (it applies to the item's
 /// descendants). A field left out is unchanged; `inherit` clears it. User
 /// action only (hosts with [`crate::capabilities::ROLE_MODEL_DEFAULTS_V1`]); a
 /// retried operation id applies once, even after a later change.
 ///
-/// A Claude Code model for the Manager or Worker, and a Worker window, at the
-/// Space also go to `managerDefaultModel` / `workerDefaultModel` /
-/// `workerContextWindow`; a project's Worker model also goes to its Manager's
-/// `workerModel`. Each such value lives in one place, so the two never
-/// disagree and an older client reads the same value.
+/// This is the only writer of these defaults. It also clears the value an
+/// older build kept in `managerDefaultModel` / `workerDefaultModel` /
+/// `workerContextWindow` (Space) or a Manager's `workerModel` (project) for the
+/// field it sets, so a cleared field does not read the old value back.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetRoleModelDefaultParams {
@@ -2316,19 +2258,6 @@ pub struct SetManagerReadOnlyParams {
 pub struct SetDirectiveAutoAcceptParams {
     pub work_item_id: String,
     pub enabled: bool,
-    pub operation_id: String,
-}
-
-/// Choose the model a project's Manager starts its workers on (the Manager
-/// role record's `workerModel`; `None` clears it back to the built-in
-/// default). Applies from the Manager's next `create_chat`. A retried
-/// operation id applies once, even after a later change. User action only.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SetManagerWorkerModelParams {
-    pub work_item_id: String,
-    #[serde(default)]
-    pub worker_model: Option<crate::StandingRoleModel>,
     pub operation_id: String,
 }
 
@@ -2478,15 +2407,12 @@ pub enum WorkOutlineMutation {
     SetSpaceLinearEnabled(SetSpaceLinearEnabledParams),
     SetSpaceLinearAccount(SetSpaceLinearAccountParams),
     SetResolveMergedHandoffs(SetResolveMergedHandoffsParams),
-    SetWorkerContextWindow(SetWorkerContextWindowParams),
     SetWorkerCallNudge(SetWorkerCallNudgeParams),
     SetCoordinatorHandoffTokens(SetCoordinatorHandoffTokensParams),
-    SetRoleDefaultModel(SetRoleDefaultModelParams),
     SetRoleModelDefault(SetRoleModelDefaultParams),
     SetWorkerAutomation(SetWorkerAutomationParams),
     SetExternalRunSettings(crate::external_run_state::SetExternalRunSettingsParams),
     SetManagerReadOnly(SetManagerReadOnlyParams),
-    SetManagerWorkerModel(SetManagerWorkerModelParams),
     SetManagerFallbackChain(SetManagerFallbackChainParams),
     CreateWorkItemFromLinear(CreateWorkItemFromLinearParams),
     LinkLinearProject(LinkLinearProjectParams),
@@ -2553,15 +2479,12 @@ impl WorkOutlineMutation {
             Self::SetSpaceLinearEnabled(p) => &p.operation_id,
             Self::SetSpaceLinearAccount(p) => &p.operation_id,
             Self::SetResolveMergedHandoffs(p) => &p.operation_id,
-            Self::SetWorkerContextWindow(p) => &p.operation_id,
             Self::SetWorkerCallNudge(p) => &p.operation_id,
             Self::SetCoordinatorHandoffTokens(p) => &p.operation_id,
-            Self::SetRoleDefaultModel(p) => &p.operation_id,
             Self::SetRoleModelDefault(p) => &p.operation_id,
             Self::SetWorkerAutomation(p) => &p.operation_id,
             Self::SetExternalRunSettings(p) => &p.operation_id,
             Self::SetManagerReadOnly(p) => &p.operation_id,
-            Self::SetManagerWorkerModel(p) => &p.operation_id,
             Self::SetManagerFallbackChain(p) => &p.operation_id,
             Self::CreateWorkItemFromLinear(p) => &p.operation_id,
             Self::LinkLinearProject(p) => &p.operation_id,
@@ -2620,15 +2543,12 @@ impl WorkOutlineMutation {
             Self::SetSpaceLinearEnabled(_) => "setSpaceLinearEnabled",
             Self::SetSpaceLinearAccount(_) => "setSpaceLinearAccount",
             Self::SetResolveMergedHandoffs(_) => "setResolveMergedHandoffs",
-            Self::SetWorkerContextWindow(_) => "setWorkerContextWindow",
             Self::SetWorkerCallNudge(_) => "setWorkerCallNudge",
             Self::SetCoordinatorHandoffTokens(_) => "setCoordinatorHandoffTokens",
-            Self::SetRoleDefaultModel(_) => "setRoleDefaultModel",
             Self::SetRoleModelDefault(_) => "setRoleModelDefault",
             Self::SetWorkerAutomation(_) => "setWorkerAutomation",
             Self::SetExternalRunSettings(_) => "setExternalRunSettings",
             Self::SetManagerReadOnly(_) => "setManagerReadOnly",
-            Self::SetManagerWorkerModel(_) => "setManagerWorkerModel",
             Self::SetManagerFallbackChain(_) => "setManagerFallbackChain",
             Self::CreateWorkItemFromLinear(_) => "createWorkItemFromLinear",
             Self::LinkLinearProject(_) => "linkLinearProject",
@@ -3615,7 +3535,7 @@ mod tests {
 
     #[test]
     fn a_change_to_a_standing_role_alone_is_a_change_of_content() {
-        // A Manager setting (read-only, worker model, fallback chain) changes
+        // A Manager setting (read-only, fallback chain) changes
         // only the role row. The watch stream and the UI store drop a frame
         // whose content is the same, so this must not compare as the same.
         let role = crate::StandingRole {
@@ -3626,14 +3546,12 @@ mod tests {
             chain: vec!["c".into()],
             fallback_chain: Vec::new(),
             state: crate::StandingRoleState::Idle,
-            worker_model: None,
             read_only: None,
         };
         let mut a = WorkOutlineSnapshot::unavailable("s", true, 1);
         a.standing_roles = vec![role.clone()];
-        let edits: [fn(&mut crate::StandingRole); 3] = [
+        let edits: [fn(&mut crate::StandingRole); 2] = [
             |role| role.read_only = Some(false),
-            |role| role.worker_model = Some(crate::StandingRoleModel { harness: "cursor".into(), model: Some("m".into()) }),
             |role| role.fallback_chain = vec![crate::StandingRoleModel { harness: "codex".into(), model: None }],
         ];
         for edit in edits {
@@ -4096,22 +4014,6 @@ mod tests {
     }
 
     #[test]
-    fn worker_context_window_defaults_to_200k_and_stays_off_the_wire_until_changed() {
-        let defaults = WorkOutlineSpaceSettings::default();
-        assert_eq!(defaults.worker_context_window, Some(DEFAULT_WORKER_CONTEXT_WINDOW));
-        assert!(serde_json::to_value(&defaults).unwrap().get("workerContextWindow").is_none());
-        // A peer that predates the field sends none and gets the default.
-        let old: WorkOutlineSpaceSettings = serde_json::from_value(json!({})).unwrap();
-        assert_eq!(old.worker_context_window, Some(200_000));
-        let custom = WorkOutlineSpaceSettings { worker_context_window: Some(128_000), ..defaults.clone() };
-        assert_eq!(serde_json::to_value(&custom).unwrap()["workerContextWindow"], 128_000);
-        let off = WorkOutlineSpaceSettings { worker_context_window: None, ..defaults };
-        let wire = serde_json::to_value(&off).unwrap();
-        assert!(wire["workerContextWindow"].is_null());
-        assert_eq!(serde_json::from_value::<WorkOutlineSpaceSettings>(wire).unwrap(), off);
-    }
-
-    #[test]
     fn worker_call_nudge_defaults_to_150_and_stays_off_the_wire_until_changed() {
         let defaults = WorkOutlineSpaceSettings::default();
         assert_eq!(defaults.worker_call_nudge, DEFAULT_WORKER_CALL_NUDGE);
@@ -4144,20 +4046,15 @@ mod tests {
     fn role_default_models_are_absent_by_default_and_stay_off_the_wire() {
         let defaults = WorkOutlineSpaceSettings::default();
         let wire = serde_json::to_value(&defaults).unwrap();
-        assert!(
-            wire.get("workerDefaultModel").is_none()
-                && wire.get("managerDefaultModel").is_none()
-                && wire.get("roleModelDefaults").is_none()
-        );
+        assert!(wire.get("roleModelDefaults").is_none());
         let old: WorkOutlineSpaceSettings = serde_json::from_value(json!({})).unwrap();
-        assert_eq!(
-            (old.worker_default_model, old.manager_default_model, old.role_model_defaults.is_empty()),
-            (None, None, true)
-        );
-        let set = WorkOutlineSpaceSettings { worker_default_model: Some("m".into()), ..defaults };
-        let wire = serde_json::to_value(&set).unwrap();
-        assert_eq!(wire["workerDefaultModel"], "m");
-        assert_eq!(serde_json::from_value::<WorkOutlineSpaceSettings>(wire).unwrap(), set);
+        assert!(old.role_model_defaults.is_empty());
+        // A snapshot from a peer that still sends the removed fields decodes and drops them.
+        let legacy: WorkOutlineSpaceSettings = serde_json::from_value(
+            json!({ "workerDefaultModel": "m", "managerDefaultModel": "n", "workerContextWindow": 128_000 }),
+        )
+        .unwrap();
+        assert_eq!(legacy, defaults);
     }
 
     #[test]

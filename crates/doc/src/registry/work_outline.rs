@@ -424,6 +424,7 @@ impl RegistryDoc {
             chat_execution_bindings,
             execution_space,
             standing_roles: self.standing_roles(),
+            legacy_worker_models: self.legacy_manager_worker_models(),
             space_live: self.row_state(KIND_SPACES, space_id) == RowState::Live,
             synced,
             items: self.overlay_rows(KIND_WORK_ITEMS),
@@ -820,17 +821,8 @@ impl RegistryDoc {
                 "Only a user may change approval rules",
             ));
         }
-        if matches!(mutation, WorkOutlineMutation::SetWorkerContextWindow(_))
+        if matches!(mutation, WorkOutlineMutation::SetRoleModelDefault(_))
             && actor.kind != WorkOutlineActorKind::User
-        {
-            return Err(WorkOutlineError::unauthorized(
-                "Only a user may change the worker context window",
-            ));
-        }
-        if matches!(
-            mutation,
-            WorkOutlineMutation::SetRoleDefaultModel(_) | WorkOutlineMutation::SetRoleModelDefault(_)
-        ) && actor.kind != WorkOutlineActorKind::User
         {
             return Err(WorkOutlineError::unauthorized(
                 "Only a user may change a role's default model",
@@ -838,9 +830,7 @@ impl RegistryDoc {
         }
         if matches!(
             mutation,
-            WorkOutlineMutation::SetManagerReadOnly(_)
-                | WorkOutlineMutation::SetManagerWorkerModel(_)
-                | WorkOutlineMutation::SetManagerFallbackChain(_)
+            WorkOutlineMutation::SetManagerReadOnly(_) | WorkOutlineMutation::SetManagerFallbackChain(_)
         ) && actor.kind != WorkOutlineActorKind::User
         {
             return Err(WorkOutlineError::unauthorized(
@@ -1042,12 +1032,6 @@ impl RegistryDoc {
             WorkOutlineMutation::SetResolveMergedHandoffs(p) => {
                 self.set_resolve_merged_handoffs(p, now_ms).map(|_| empty)
             }
-            WorkOutlineMutation::SetWorkerContextWindow(p) => {
-                self.set_worker_context_window(p, now_ms).map(|_| empty)
-            }
-            WorkOutlineMutation::SetRoleDefaultModel(p) => {
-                self.set_role_default_model(p, now_ms).map(|_| empty)
-            }
             WorkOutlineMutation::SetRoleModelDefault(p) => {
                 self.set_role_model_default(p, now_ms).map(|_| empty)
             }
@@ -1059,9 +1043,6 @@ impl RegistryDoc {
             }
             WorkOutlineMutation::SetManagerReadOnly(p) => {
                 self.set_manager_read_only_setting(p).map(|_| empty)
-            }
-            WorkOutlineMutation::SetManagerWorkerModel(p) => {
-                self.set_manager_worker_model_setting(p, now_ms).map(|_| empty)
             }
             WorkOutlineMutation::SetManagerFallbackChain(p) => {
                 self.set_manager_fallback_chain_setting(p).map(|_| empty)
@@ -1669,27 +1650,6 @@ impl RegistryDoc {
         }
         self.set_manager_read_only(&p.work_item_id, p.read_only, &p.operation_id)
             .map_err(|message| invalid(&message))
-    }
-
-    /// `setManagerWorkerModel`: a project's worker model, from its Manager's next spawn.
-    pub fn set_manager_worker_model_setting(&mut self, p: &mast_proto::work_outline::SetManagerWorkerModelParams, now_ms: i64) -> Outcome<()> {
-        check_id("work item", &p.work_item_id)?;
-        let item = self.live_item(&p.work_item_id)?;
-        self.require_space(&item.space_id)?;
-        if !item.is_project {
-            return Err(invalid("Only a project has a Manager"));
-        }
-        if let Some(model) = &p.worker_model {
-            mast_proto::StandingRoleModel::validate_chain(std::slice::from_ref(model))
-                .map_err(|message| invalid(&message))?;
-            // The spawn path parses the harness the same way and silently drops one it can't.
-            serde_json::from_value::<mast_proto::HarnessId>(serde_json::Value::String(model.harness.clone()))
-                .map_err(|_| invalid(&format!("Unknown harness {:?}", model.harness)))?;
-        }
-        self.set_manager_worker_model(&p.work_item_id, p.worker_model.as_ref(), &p.operation_id)
-            .map_err(|message| invalid(&message))?;
-        // A written value takes the cell back from `auto`.
-        self.reset_project_worker_model_cell(&p.work_item_id, now_ms)
     }
 
     /// `setManagerFallbackChain`: a project's credit fallback chain, read when

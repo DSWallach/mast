@@ -3,10 +3,12 @@
 //! roles never overwrite each other, plus a short ring of applied operation
 //! ids so a replayed operation applies once.
 //!
-//! A value the legacy fields can hold lives only there (the Space's manager
-//! and worker model and worker window, a project's Manager's worker model),
-//! so a legacy writer and `SetRoleModelDefault` change the same cell and the
-//! two never disagree.
+//! `SetRoleModelDefault` is the only writer. Values an older build kept in
+//! the Space's `managerDefaultModel`, `workerDefaultModel` and
+//! `workerContextWindow`, or in a project Manager's `workerModel`, are folded
+//! into the role's cell when the row is read and that cell is still inherit.
+//! A write of a field clears the old value for it, so resetting a field to
+//! inherit does not bring the old value back.
 
 use std::collections::BTreeMap;
 
@@ -52,6 +54,56 @@ pub(crate) fn decode_role_model_defaults(row: Option<&RegistryRow>) -> RoleModel
     defaults
 }
 
+/// A model id an older build stored as a bare Claude Code model name.
+fn legacy_claude_model(model: &str) -> FieldSetting<StandingRoleModel> {
+    let model = model.trim();
+    if model.is_empty() {
+        return FieldSetting::Inherit;
+    }
+    FieldSetting::Value(StandingRoleModel { harness: "claude-code".into(), model: Some(model.to_owned()) })
+}
+
+/// The Space's role defaults as launches read them: the stored cells, with
+/// each legacy field filling the matching cell that is still inherit. A stored
+/// window of 0 meant no cap, which is `auto`.
+pub(crate) fn decode_space_role_model_defaults(row: Option<&RegistryRow>) -> RoleModelDefaults {
+    let mut defaults = decode_role_model_defaults(row);
+    let Some(row) = row else { return defaults };
+    for (field, role) in [("managerDefaultModel", LaunchRole::Manager), ("workerDefaultModel", LaunchRole::Worker)] {
+        if let Some(model) = row.fields.get(field).and_then(Value::as_str) {
+            fold(&mut defaults, role, |setting| {
+                if setting.model.is_inherit() {
+                    setting.model = legacy_claude_model(model);
+                }
+            });
+        }
+    }
+    if let Some(tokens) = row.fields.get("workerContextWindow").and_then(Value::as_u64) {
+        fold(&mut defaults, LaunchRole::Worker, |setting| {
+            if setting.context_window.is_inherit() {
+                setting.context_window = if tokens == 0 { FieldSetting::Auto } else { FieldSetting::Value(tokens) };
+            }
+        });
+    }
+    defaults
+}
+
+/// A project's Worker model cell with the Manager's legacy `workerModel`
+/// filled in when the cell is still inherit.
+pub(crate) fn fold_project_worker_model(defaults: &mut RoleModelDefaults, legacy: &StandingRoleModel) {
+    fold(defaults, LaunchRole::Worker, |setting| {
+        if setting.model.is_inherit() {
+            setting.model = FieldSetting::Value(legacy.clone());
+        }
+    });
+}
+
+fn fold(defaults: &mut RoleModelDefaults, role: LaunchRole, apply: impl FnOnce(&mut RoleModelSetting)) {
+    let mut setting = defaults.get(role).cloned().unwrap_or_default();
+    apply(&mut setting);
+    defaults.set(role, setting);
+}
+
 fn recent_ops(row: Option<&RegistryRow>) -> Vec<String> {
     row.and_then(|row| row.fields.get(OPS_FIELD))
         .and_then(Value::as_array)
@@ -61,14 +113,6 @@ fn recent_ops(row: Option<&RegistryRow>) -> Vec<String> {
 
 fn stored_value(setting: &RoleModelSetting) -> Value {
     if setting.is_empty() { Value::Null } else { json!(setting) }
-}
-
-/// A Claude Code model the legacy Space fields can hold.
-fn legacy_expressible(model: &StandingRoleModel) -> Option<&str> {
-    if model.harness != "claude-code" {
-        return None;
-    }
-    model.model.as_deref().map(str::trim).filter(|m| !m.is_empty())
 }
 
 fn check_params(p: &SetRoleModelDefaultParams) -> Outcome<()> {
@@ -122,57 +166,24 @@ fn patch_plain_fields(stored: &mut RoleModelSetting, p: &SetRoleModelDefaultPara
     }
 }
 
-/// `p` applied to a Space's stored setting of the role, with the legacy fields
-/// that hold the mirrored cells added to `set`.
+/// `p` applied to a Space's stored setting of the role. A field it sets also
+/// clears the legacy field that held that value, added to `set`.
 fn patch_space(stored: &mut RoleModelSetting, set: &mut BTreeMap<String, Value>, p: &SetRoleModelDefaultParams) {
-    let legacy_model_field = match p.role {
-        LaunchRole::Manager => Some("managerDefaultModel"),
-        LaunchRole::Worker => Some("workerDefaultModel"),
-        _ => None,
-    };
     if let Some(model) = &p.model {
-        match (model, legacy_model_field) {
-            (FieldSetting::Value(value), Some(field)) if legacy_expressible(value).is_some() => {
-                stored.model = FieldSetting::Inherit;
-                set.insert(field.to_owned(), json!(legacy_expressible(value)));
-            }
-            (other, Some(field)) => {
-                stored.model = other.clone();
-                set.insert(field.to_owned(), Value::Null);
-            }
-            (other, None) => stored.model = other.clone(),
-        }
+        stored.model = model.clone();
+        match p.role {
+            LaunchRole::Manager => set.insert("managerDefaultModel".to_owned(), Value::Null),
+            LaunchRole::Worker => set.insert("workerDefaultModel".to_owned(), Value::Null),
+            _ => None,
+        };
     }
     if let Some(window) = &p.context_window {
-        let worker = p.role == LaunchRole::Worker;
-        match window {
-            FieldSetting::Value(tokens) if worker && WORKER_CONTEXT_WINDOW_SIZES.contains(tokens) => {
-                stored.context_window = FieldSetting::Inherit;
-                set.insert("workerContextWindow".to_owned(), json!(tokens));
-            }
-            other => {
-                stored.context_window = other.clone();
-                if worker {
-                    set.insert("workerContextWindow".to_owned(), Value::Null);
-                }
-            }
+        stored.context_window = window.clone();
+        if p.role == LaunchRole::Worker {
+            set.insert("workerContextWindow".to_owned(), Value::Null);
         }
     }
     patch_plain_fields(stored, p);
-}
-
-/// The field update that turns one cell of `role`'s stored setting back to
-/// inherit, for a legacy writer that just took the cell over. `None` when the
-/// cell was already inherit.
-pub(crate) fn reset_cell(
-    row: Option<&RegistryRow>,
-    role: LaunchRole,
-    reset: impl FnOnce(&mut RoleModelSetting),
-) -> Option<(String, Value)> {
-    let before = decode_role_model_defaults(row).get(role).cloned()?;
-    let mut after = before.clone();
-    reset(&mut after);
-    (after != before).then(|| (field_name(role), stored_value(&after)))
 }
 
 impl RegistryDoc {
@@ -239,17 +250,11 @@ impl RegistryDoc {
         let mut stored = decode_role_model_defaults(row.as_ref()).get(p.role).cloned().unwrap_or_default();
         if let Some(model) = &p.model {
             if item.is_project && p.role == LaunchRole::Worker {
-                // A project's Worker model is its Manager's `workerModel`, the
-                // field the Manager's spawn path and older clients read.
-                let standing = match model {
-                    FieldSetting::Value(value) => Some(value),
-                    _ => None,
-                };
-                self.set_manager_worker_model(item_id, standing, &p.operation_id).map_err(invalid)?;
-                stored.model = if matches!(model, FieldSetting::Auto) { FieldSetting::Auto } else { FieldSetting::Inherit };
-            } else {
-                stored.model = model.clone();
+                // Written before the cell, so a retry after a crash in between
+                // clears it again and never leaves the old value shadowing it.
+                self.clear_legacy_manager_worker_model(item_id).map_err(invalid)?;
             }
+            stored.model = model.clone();
         }
         if let Some(window) = &p.context_window {
             stored.context_window = window.clone();
@@ -260,19 +265,6 @@ impl RegistryDoc {
             (OPS_FIELD.to_owned(), json!(ops)),
             ("updatedAt".to_owned(), json!(now_ms)),
         ]);
-        self.commit(vec![Planned::update(KIND_WORK_ITEMS, item_id, set)], &[])
-    }
-
-    /// After a legacy write of a project's worker model, take the new store's
-    /// cell back from `auto` so the written value shows.
-    pub(crate) fn reset_project_worker_model_cell(&mut self, item_id: &str, now_ms: i64) -> Outcome<()> {
-        let row = self.overlay_row(KIND_WORK_ITEMS, item_id);
-        let Some((field, value)) =
-            reset_cell(row.as_ref(), LaunchRole::Worker, |setting| setting.model = FieldSetting::Inherit)
-        else {
-            return Ok(());
-        };
-        let set = BTreeMap::from([(field, value), ("updatedAt".to_owned(), json!(now_ms))]);
         self.commit(vec![Planned::update(KIND_WORK_ITEMS, item_id, set)], &[])
     }
 }

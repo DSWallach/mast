@@ -106,6 +106,9 @@ pub struct WorkOutlineInputs {
     /// Every live standing role (every Space; the reader keeps those scoped
     /// to an item of this Space).
     pub standing_roles: Vec<mast_proto::StandingRole>,
+    /// The Worker model an older build stored on each project's Manager
+    /// record, by project id; folded into the project's Worker default.
+    pub legacy_worker_models: std::collections::BTreeMap<String, mast_proto::StandingRoleModel>,
 }
 
 // ── lenient row decoding ────────────────────────────────────────────────────
@@ -788,10 +791,9 @@ fn manager_effective_hash<'a>(
     work_item_id: &str,
     items_by_id: impl Fn(&str) -> Option<&'a WorkItemView>,
     instructions: &[WorkItemInstructionView],
-    role: &mast_proto::StandingRole,
 ) -> (String, usize, String) {
     let effective = resolve_effective_instructions(work_item_id, items_by_id, instructions);
-    let entries = mast_proto::stack_manager_role_entry(effective.revision_entries(), Some(role));
+    let entries = mast_proto::stack_manager_role_entry(effective.revision_entries());
     (
         canonical_revision_hash(&entries, INSTRUCTION_ENVELOPE_VERSION),
         entries.len(),
@@ -1127,7 +1129,15 @@ pub fn materialize_work_outline(space_id: &str, inputs: &WorkOutlineInputs) -> W
             external_sync_state: item.external_sync_state.clone(),
             is_project: item.is_project,
             worker_destination_id: item.worker_destination_id.clone(),
-            model_defaults: item.model_defaults.clone(),
+            model_defaults: {
+                let mut defaults = item.model_defaults.clone();
+                if item.is_project
+                    && let Some(legacy) = inputs.legacy_worker_models.get(item.id.as_str())
+                {
+                    super::role_model_defaults::fold_project_worker_model(&mut defaults, legacy);
+                }
+                defaults
+            },
             queue_order_key: item.queue_order_key.clone(),
             queue_prerequisites: item.queue_prerequisites.clone(),
             queue_completion: item.queue_completion,
@@ -1380,11 +1390,10 @@ fn materialize_instructions(
             })
         });
         let current = item.map(|item| match manager_role {
-            Some(role) => manager_effective_hash(
+            Some(_) => manager_effective_hash(
                 item,
                 |id| views_by_id.get(id).copied(),
                 &instructions,
-                role,
             ),
             None => effective
                 .entry(item)

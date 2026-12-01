@@ -328,9 +328,8 @@ impl EffectiveInstructions {
 
     /// These instructions as a Manager's revision carries them: the built-in
     /// role entry first, with the totals and budget check recomputed over it.
-    /// `role` supplies the worker model; `None` uses the default.
-    pub fn with_manager_role(mut self, role: Option<&crate::StandingRole>) -> Self {
-        let role_entry = stack_manager_role_entry(Vec::new(), role).remove(0);
+    pub fn with_manager_role(mut self) -> Self {
+        let role_entry = stack_manager_role_entry(Vec::new()).remove(0);
         let role_chars = role_entry.text.chars().count();
         self.entries.insert(
             0,
@@ -1107,21 +1106,14 @@ pub fn instruction_content_key(entries: &[InstructionRevisionEntry]) -> String {
 
 /// The Manager's built-in instructions as a revision entry, placed before
 /// every effective entry so the project's own instructions, which come later,
-/// take precedence under the envelope's precedence rule. `role` supplies the
-/// worker model; `None` (no role record yet) uses the default.
-pub fn stack_manager_role_entry(
-    entries: Vec<InstructionRevisionEntry>,
-    role: Option<&crate::StandingRole>,
-) -> Vec<InstructionRevisionEntry> {
-    let worker_model = role
-        .and_then(|role| role.worker_model.clone())
-        .unwrap_or_else(crate::default_manager_worker_model);
+/// take precedence under the envelope's precedence rule.
+pub fn stack_manager_role_entry(entries: Vec<InstructionRevisionEntry>) -> Vec<InstructionRevisionEntry> {
     let mut stacked = vec![InstructionRevisionEntry {
         instruction_id: crate::MANAGER_ROLE_INSTRUCTION_ID.to_owned(),
         source_kind: InstructionSourceKind::WorkItem,
         scope_id: crate::MANAGER_ROLE_INSTRUCTION_ID.to_owned(),
         scope_title: "Manager role".to_owned(),
-        text: crate::manager_role_instructions(&worker_model),
+        text: crate::manager_role_instructions(),
         order: 0,
         provenance: InstructionProvenance::default(),
     }];

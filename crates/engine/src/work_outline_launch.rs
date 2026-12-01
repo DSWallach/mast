@@ -1936,14 +1936,10 @@ No active workers.");
         // so project instructions edited since cannot block recovery after
         // workers moved.
         if manager_role.is_some() && existing_revision.is_none() {
-            let role = self
-                .workspace
-                .standing_role(mast_proto::StandingRoleKind::Manager, &p.work_item_id);
             let entries = mast_proto::stack_manager_role_entry(
                 snapshot
                     .effective_instructions(&p.work_item_id)
                     .revision_entries(),
-                role.as_ref(),
             );
             let body = mast_proto::build_revision_body(entries)?;
             let envelope = mast_proto::InstructionEnvelope::from_revision("preflight", &body)

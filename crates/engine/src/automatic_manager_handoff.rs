@@ -302,7 +302,6 @@ fn start_inner(
                             chain: Vec::new(),
                             fallback_chain: Vec::new(),
                             state: StandingRoleState::Idle,
-                            worker_model: None,
                             read_only: None,
                         }
                     }
@@ -652,7 +651,6 @@ fn roleless_coordinator(
         chain: Vec::new(),
         fallback_chain: Vec::new(),
         state: StandingRoleState::Idle,
-        worker_model: None,
         read_only: None,
     })
 }

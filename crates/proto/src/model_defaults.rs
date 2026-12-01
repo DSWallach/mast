@@ -180,16 +180,17 @@ pub struct ModelLayer {
     pub setting: RoleModelSetting,
 }
 
-/// A Claude Code model named by a legacy Space default.
-fn legacy_model(model: &str) -> StandingRoleModel {
-    StandingRoleModel { harness: "claude-code".into(), model: Some(model.to_owned()) }
+/// Whether `role` launches with the built-in context window when no level
+/// sets one: the roles that took the Worker's 200K before (a Reviewer and a
+/// Coordinator through the Worker fallback, now their own built-in).
+fn has_builtin_window(role: LaunchRole) -> bool {
+    matches!(role, LaunchRole::Worker | LaunchRole::Reviewer | LaunchRole::Coordinator)
 }
 
 /// The layers of `role` for `item_id`, nearest first: the item and each
-/// ancestor (a project counts as the project default), then the Space. A
-/// level's legacy fields stand in for what the new field leaves to inherit:
-/// the Space's manager and worker model and worker window, and a project's
-/// Manager's worker model.
+/// ancestor (a project counts as the project default), the Space, then the
+/// built-in. The role's own `role_model_defaults` entry is the only stored
+/// source at every level.
 pub fn layers_for(snapshot: &WorkOutlineSnapshot, item_id: &str, role: LaunchRole) -> Vec<ModelLayer> {
     let mut layers = Vec::new();
     let mut next = Some(item_id.to_owned());
@@ -197,16 +198,7 @@ pub fn layers_for(snapshot: &WorkOutlineSnapshot, item_id: &str, role: LaunchRol
     for _ in 0..256 {
         let Some(id) = next.take() else { break };
         let Some(item) = snapshot.item(&id) else { break };
-        let mut setting = item.model_defaults.get(role).cloned().unwrap_or_default();
-        if item.is_project
-            && role == LaunchRole::Worker
-            && setting.model.is_inherit()
-            && let Some(model) = snapshot
-                .standing_role(StandingRoleKind::Manager, &item.id)
-                .and_then(|manager| manager.worker_model.clone())
-        {
-            setting.model = FieldSetting::Value(model);
-        }
+        let setting = item.model_defaults.get(role).cloned().unwrap_or_default();
         let source = if item.is_project {
             FieldSource::Project { id: item.id.clone() }
         } else {
@@ -215,25 +207,19 @@ pub fn layers_for(snapshot: &WorkOutlineSnapshot, item_id: &str, role: LaunchRol
         layers.push(ModelLayer { source, setting });
         next = item.parent_work_item_id.clone();
     }
-    let space = &snapshot.space_settings;
-    let mut setting = space.role_model_defaults.get(role).cloned().unwrap_or_default();
-    let legacy_model_of = match role {
-        LaunchRole::Manager => space.manager_default_model.as_deref(),
-        LaunchRole::Worker => space.worker_default_model.as_deref(),
-        _ => None,
-    };
-    if setting.model.is_inherit()
-        && let Some(model) = legacy_model_of
-    {
-        setting.model = FieldSetting::Value(legacy_model(model));
+    layers.push(ModelLayer {
+        source: FieldSource::Space,
+        setting: snapshot.space_settings.role_model_defaults.get(role).cloned().unwrap_or_default(),
+    });
+    if has_builtin_window(role) {
+        layers.push(ModelLayer {
+            source: FieldSource::BuiltIn,
+            setting: RoleModelSetting {
+                context_window: FieldSetting::Value(crate::work_outline::DEFAULT_WORKER_CONTEXT_WINDOW),
+                ..Default::default()
+            },
+        });
     }
-    if role == LaunchRole::Worker
-        && setting.context_window.is_inherit()
-        && let Some(tokens) = space.worker_context_window.filter(|n| *n > 0)
-    {
-        setting.context_window = FieldSetting::Value(tokens);
-    }
-    layers.push(ModelLayer { source: FieldSource::Space, setting });
     layers
 }
 
@@ -402,5 +388,35 @@ mod tests {
         let none = resolve_layers(&[layer(FieldSource::Space, RoleModelSetting::default())], &ExplicitChoice::default());
         assert_eq!(none.model.source, FieldSource::BuiltIn);
         assert_eq!(none.context_window.source, FieldSource::BuiltIn);
+    }
+
+    #[test]
+    fn the_built_in_window_is_200k_for_worker_reviewer_and_coordinator_and_never_comes_from_worker() {
+        let snapshot = WorkOutlineSnapshot::unavailable("s", true, 1);
+        for role in [LaunchRole::Worker, LaunchRole::Reviewer, LaunchRole::Coordinator] {
+            let resolved = resolve(&snapshot, "none", role, &ExplicitChoice::default());
+            assert_eq!(
+                resolved.context_window,
+                ResolvedField { value: Some(crate::work_outline::DEFAULT_WORKER_CONTEXT_WINDOW), source: FieldSource::BuiltIn },
+                "{role:?}"
+            );
+        }
+        let manager = resolve(&snapshot, "none", LaunchRole::Manager, &ExplicitChoice::default());
+        assert_eq!(manager.context_window, ResolvedField { value: None, source: FieldSource::BuiltIn });
+
+        // A Worker default at the Space does not reach the Reviewer or the Coordinator.
+        let mut snapshot = snapshot;
+        snapshot.space_settings.role_model_defaults.set(LaunchRole::Worker, RoleModelSetting {
+            model: FieldSetting::Value(model("worker-model")),
+            context_window: FieldSetting::Value(128_000),
+            ..Default::default()
+        });
+        let worker = resolve(&snapshot, "none", LaunchRole::Worker, &ExplicitChoice::default());
+        assert_eq!(worker.context_window, ResolvedField { value: Some(128_000), source: FieldSource::Space });
+        for role in [LaunchRole::Reviewer, LaunchRole::Coordinator] {
+            let resolved = resolve(&snapshot, "none", role, &ExplicitChoice::default());
+            assert_eq!(resolved.model, ResolvedField { value: None, source: FieldSource::BuiltIn }, "{role:?}");
+            assert_eq!(resolved.context_window.source, FieldSource::BuiltIn, "{role:?}");
+        }
     }
 }

@@ -1526,9 +1526,7 @@ fn a_managers_revision_stacks_the_role_ahead_of_the_projects_instructions() {
 }
 
 fn default_role_chars() -> usize {
-    mast_proto::manager_role_instructions(&mast_proto::default_manager_worker_model())
-        .chars()
-        .count()
+    mast_proto::manager_role_instructions().chars().count()
 }
 
 fn adopt_manager(doc: &mut RegistryDoc, scope: &str) {
@@ -1581,49 +1579,6 @@ fn the_edit_time_budget_counts_the_manager_role_text() {
     assert_eq!(managed.entry_count, bare.entry_count + 1);
     assert_eq!(managed.entries[0].instruction_id, mast_proto::MANAGER_ROLE_INSTRUCTION_ID);
     assert_eq!(snapshot.budgeted_instructions(&plain), snapshot.effective_instructions(&plain));
-}
-
-#[test]
-fn the_budget_check_tells_apart_managers_whose_role_text_differs_in_length() {
-    use mast_proto::{StandingRoleKind::Manager, StandingRoleModel};
-    let role_chars = |model: Option<&StandingRoleModel>| {
-        let model = model.cloned().unwrap_or_else(mast_proto::default_manager_worker_model);
-        mast_proto::manager_role_instructions(&model).chars().count()
-    };
-    let long = StandingRoleModel {
-        harness: "claude-code".into(),
-        model: Some("a-worker-model-with-a-long-name".into()),
-    };
-    let (short_chars, long_chars) = (role_chars(None), role_chars(Some(&long)));
-    assert!(long_chars > short_chars);
-    // The shorter role fits with this Space-root text; the longer one does
-    // not. Both projects share the same contributing scopes (none).
-    let root_text = limits::MAX_EFFECTIVE_INSTRUCTION_CHARS - long_chars + 1;
-    assert!(root_text + short_chars <= limits::MAX_EFFECTIVE_INSTRUCTION_CHARS);
-
-    // Either project order, so the check cannot pass by visiting the longer
-    // role first.
-    for long_first in [true, false] {
-        let mut doc = doc_with_spaces("dev-a");
-        let p1 = item(&mut doc, "op-p1", None, "P1");
-        let p2 = item(&mut doc, "op-p2", None, "P2");
-        for (n, project) in [&p1, &p2].into_iter().enumerate() {
-            make_project(&mut doc, &format!("op-proj-{n}"), project);
-            let chat = format!("mgr-{n}");
-            doc.upsert_chat(&space_chat(&chat, Some(SPACE))).unwrap();
-            assign(&mut doc, &format!("as-{n}"), &chat, project);
-            doc.adopt_standing_role(Manager, project, &chat, &[]).unwrap();
-        }
-        let long_project = if long_first { &p1 } else { &p2 };
-        doc.set_standing_role_worker_model(Manager, long_project, Some(long.clone()))
-            .unwrap();
-        instruct(&mut doc, "root-1", None, &"r".repeat(4_000));
-        let error =
-            try_instruct(&mut doc, "root-2", None, &"r".repeat(root_text - 4_000)).unwrap_err();
-        assert_eq!(error.code, WorkOutlineErrorCode::LimitExceeded);
-        let title = if long_first { "\"P1\"" } else { "\"P2\"" };
-        assert!(error.message.contains(title), "{}", error.message);
-    }
 }
 
 #[test]
@@ -1856,18 +1811,6 @@ fn fill_instructions(doc: &mut RegistryDoc, scope: &str, tag: &str, total: usize
     last
 }
 
-fn long_worker_model() -> mast_proto::StandingRoleModel {
-    mast_proto::StandingRoleModel {
-        harness: "claude-code".into(),
-        model: Some("a-worker-model-with-a-long-name".into()),
-    }
-}
-
-fn role_chars_for(model: Option<&mast_proto::StandingRoleModel>) -> usize {
-    let model = model.cloned().unwrap_or_else(mast_proto::default_manager_worker_model);
-    mast_proto::manager_role_instructions(&model).chars().count()
-}
-
 #[test]
 fn adopting_a_manager_is_checked_against_the_budget_with_the_role() {
     use mast_proto::StandingRoleKind::Manager;
@@ -1899,79 +1842,3 @@ fn adopting_a_manager_is_checked_against_the_budget_with_the_role() {
     doc.adopt_standing_role(Manager, &a, "mgr", &[]).unwrap();
 }
 
-#[test]
-fn a_worker_model_change_is_checked_with_the_resulting_role_text() {
-    use mast_proto::StandingRoleKind::Manager;
-    let max = limits::MAX_EFFECTIVE_INSTRUCTION_CHARS;
-    let long = long_worker_model();
-    let (short_chars, long_chars) = (role_chars_for(None), role_chars_for(Some(&long)));
-    assert!(long_chars > short_chars);
-    let (mut doc, a, _b, _c) = three_levels();
-    make_project(&mut doc, "op-proj", &a);
-    // Fits with the default role exactly, but not with the longer one.
-    let (last, chunk) = fill_instructions(&mut doc, &a, "fill", max - short_chars);
-    adopt_manager(&mut doc, &a);
-    let before = doc.standing_role(Manager, &a).unwrap();
-
-    // Over budget: rejected on every path, and the record is unchanged.
-    let error = doc
-        .set_standing_role_worker_model(Manager, &a, Some(long.clone()))
-        .unwrap_err();
-    assert!(error.contains("worker model") && error.contains("\"A\"") && error.contains("budget"), "{error}");
-    let error = doc.set_manager_worker_model(&a, Some(&long), "wm-1").unwrap_err();
-    assert!(error.contains("budget"), "{error}");
-    let params = mast_proto::work_outline::SetManagerWorkerModelParams {
-        work_item_id: a.clone(),
-        worker_model: Some(long.clone()),
-        operation_id: "wm-2".into(),
-    };
-    let error = doc.set_manager_worker_model_setting(&params, NOW).unwrap_err();
-    assert!(error.message.contains("budget"), "{}", error.message);
-    assert_eq!(doc.standing_role(Manager, &a).unwrap(), before);
-    assert_eq!(snap(&doc).budgeted_instructions(&a).rendered_chars as usize, max);
-
-    // Shortening the instructions makes the same model (and a replayed
-    // operation id of the rejected change) valid, right up to the boundary.
-    edit(&mut doc, "trim", &last, &"x".repeat(chunk - (long_chars - short_chars))).unwrap();
-    doc.set_manager_worker_model(&a, Some(&long), "wm-1").unwrap();
-    assert_eq!(doc.standing_role(Manager, &a).unwrap().worker_model, Some(long.clone()));
-    assert!(snap(&doc).budgeted_instructions(&a).within_budget);
-    assert_eq!(snap(&doc).budgeted_instructions(&a).rendered_chars as usize, max);
-
-    // Going back to the shorter default is always valid.
-    doc.set_standing_role_worker_model(Manager, &a, None).unwrap();
-    assert!(doc.standing_role(Manager, &a).unwrap().worker_model.is_none());
-}
-
-#[test]
-fn a_rejected_project_worker_model_leaves_an_unadopted_project_and_its_defaults_unchanged() {
-    use mast_proto::StandingRoleKind::Manager;
-    let max = limits::MAX_EFFECTIVE_INSTRUCTION_CHARS;
-    let long = long_worker_model();
-    let (short_chars, long_chars) = (role_chars_for(None), role_chars_for(Some(&long)));
-    let (mut doc, a, _b, _c) = three_levels();
-    make_project(&mut doc, "op-proj", &a);
-    // Fits the default role but not the long one; no Manager record yet.
-    let (last, chunk) = fill_instructions(&mut doc, &a, "fill", max - short_chars);
-    let set = |op: &str| {
-        WorkOutlineMutation::SetRoleModelDefault(mast_proto::work_outline::SetRoleModelDefaultParams {
-            space_id: SPACE.into(),
-            work_item_id: Some(a.clone()),
-            role: mast_proto::LaunchRole::Worker,
-            model: Some(mast_proto::FieldSetting::Value(long.clone())),
-            effort: None,
-            context_window: None,
-            dismissed: Default::default(),
-            operation_id: op.into(),
-        })
-    };
-    let error = apply(&mut doc, set("rd-1")).unwrap_err();
-    assert!(error.message.contains("budget"), "{}", error.message);
-    // No placeholder record was written, so the project stays unmanaged.
-    assert!(doc.standing_role(Manager, &a).is_none());
-
-    // The same operation id succeeds once the instructions fit.
-    edit(&mut doc, "trim", &last, &"x".repeat(chunk - (long_chars - short_chars))).unwrap();
-    apply(&mut doc, set("rd-1")).unwrap();
-    assert_eq!(doc.standing_role(Manager, &a).unwrap().worker_model, Some(long));
-}

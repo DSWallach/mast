@@ -51,8 +51,7 @@ pub fn operations() -> Value {
             {"op":"createWorkItem", "spaceId":"SPACE", "title":"Title", "operationId":"UNIQUE"},
             {"op":"updateWorkItem", "workItemId":"ITEM", "changes":{"title":"New title", "description":"Details"}, "operationId":"UNIQUE"},
             {"op":"moveWorkItem", "workItemId":"ITEM", "destinationParentWorkItemId":null, "placement":{"type":"last"}, "operationId":"UNIQUE"},
-            {"op":"setManagerReadOnly", "workItemId":"PROJECT", "readOnly":false, "operationId":"UNIQUE"},
-            {"op":"setManagerWorkerModel", "workItemId":"PROJECT", "workerModel":{"harness":"claude-code","model":"claude-opus-5-5"}, "operationId":"UNIQUE"}
+            {"op":"setManagerReadOnly", "workItemId":"PROJECT", "readOnly":false, "operationId":"UNIQUE"}
         ]},
         "AdoptManagerChat": {"section":"work outline", "notes":"Put an existing, ordinary chat into a project's vacant Manager slot; it keeps its transcript and gets Manager instructions on its next turn. Refused when the slot has a live holder (hand it off instead), the chat holds a role or is a worker, or the project is not a project. A retry with the same chat succeeds without change.", "params":{"projectItemId":"PROJECT", "chatId":"CHAT", "operationId":"UNIQUE"}},
         "WorkOutlineQuery": {"section":"work outline", "params":{"query":"resolveEffectiveInstructions", "workItemId":"ITEM"}},

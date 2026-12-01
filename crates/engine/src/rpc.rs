@@ -6432,8 +6432,16 @@ impl RpcService for EngineRpc {
                 #[serde(rename_all = "camelCase")]
                 struct Params { space_id: String, project_id: String, action: String, #[serde(default)] proposal_hash: Option<String> }
                 let p: Params = parse_params(params)?;
-                let model = self.work_outline.snapshot(&p.space_id).space_settings.worker_default_model
-                    .clone().unwrap_or_else(|| mast_proto::DEFAULT_WORKER_CLAUDE_MODEL.to_owned());
+                let model = mast_proto::resolve(
+                    &self.work_outline.snapshot(&p.space_id),
+                    &p.project_id,
+                    mast_proto::LaunchRole::Worker,
+                    &mast_proto::ExplicitChoice::default(),
+                )
+                .model
+                .value
+                .and_then(|m| m.model)
+                .unwrap_or_else(|| mast_proto::DEFAULT_WORKER_CLAUDE_MODEL.to_owned());
                 let service = std::sync::Arc::new(crate::project_resync::ResyncService::new(
                     self.workspace.clone(),
                     self.work_outline.clone(),

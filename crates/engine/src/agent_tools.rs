@@ -982,45 +982,28 @@ fn effective_rank(level: SandboxLevel, auto_approve: bool) -> u8 {
 
 /// The config of a worker a Manager starts: the resolved Worker default
 /// (`worker_default`, see [`mast_proto::resolve`]) fills in what the Manager
-/// left unsaid. A caller that named neither harness
-/// nor model gets the default harness and model; one that named only the
-/// harness gets the default model when it is the default harness. An explicit
-/// model is always kept. With no config at all the worker takes the default
-/// harness and model, capped at the Manager's own stored sandbox and
-/// inheriting its Auto and Rules modes, so it passes [`check_child_config`].
+/// left unsaid. A caller that named neither harness nor model gets the
+/// default's harness and model; one that named only the harness gets the
+/// default model when it is that harness. An explicit model is always kept,
+/// and with no default configured the config is left for the launch to fill.
 fn manager_worker_config(
-    caller: Option<&mast_proto::ChatConfig>,
     worker_default: Option<mast_proto::StandingRoleModel>,
-    config: Option<mast_proto::ChatConfig>,
+    mut config: mast_proto::ChatConfig,
     harness_omitted: bool,
     model_omitted: bool,
-) -> Option<mast_proto::ChatConfig> {
-    let default = worker_default.unwrap_or_else(mast_proto::default_manager_worker_model);
-    let default_harness: Option<mast_proto::HarnessId> =
-        serde_json::from_value(Value::String(default.harness.clone())).ok();
-    match config {
-        Some(mut config) => {
-            let model_empty = config.model.as_deref().is_none_or(|m| m.trim().is_empty());
-            if let Some(harness) = default_harness {
-                if harness_omitted && model_omitted {
-                    config.harness = harness;
-                    config.model = default.model;
-                } else if (model_omitted || model_empty) && config.harness == harness {
-                    config.model = default.model;
-                }
-            }
-            Some(config)
-        }
-        None => Some(mast_proto::ChatConfig {
-            harness: default_harness?,
-            model: default.model,
-            reasoning: None,
-            model_options: Default::default(),
-            sandbox: caller.map_or(SandboxLevel::WorkspaceWrite, |c| c.sandbox),
-            auto_approve: caller.is_some_and(|c| c.auto_approve),
-            approval_rules: caller.is_some_and(|c| c.approval_rules),
-        }),
+) -> mast_proto::ChatConfig {
+    let Some(default) = worker_default else { return config };
+    let Ok(harness) = serde_json::from_value::<mast_proto::HarnessId>(Value::String(default.harness.clone())) else {
+        return config;
+    };
+    let model_empty = config.model.as_deref().is_none_or(|m| m.trim().is_empty());
+    if harness_omitted && model_omitted {
+        config.harness = harness;
+        config.model = default.model;
+    } else if (model_omitted || model_empty) && config.harness == harness {
+        config.model = default.model;
     }
+    config
 }
 
 fn check_child_auto_approve(
@@ -2675,8 +2658,7 @@ impl AgentToolsService {
                     .model
                     .value
                 });
-                let default = resolved.unwrap_or_else(mast_proto::default_manager_worker_model);
-                if let Ok(default) = serde_json::from_value(Value::String(default.harness)) {
+                if let Some(default) = resolved.and_then(|m| serde_json::from_value(Value::String(m.harness)).ok()) {
                     harness = default;
                 }
             }
@@ -4449,20 +4431,21 @@ impl AgentToolsService {
             .standing_role_of_chat(&context.grant.chat_id)
             .filter(|role| role.role == mast_proto::StandingRoleKind::Manager)
         {
-            Some(_) => manager_worker_config(
-                caller.config.as_ref(),
-                mast_proto::resolve(
-                    &snapshot,
-                    &args.work_item_id,
-                    mast_proto::LaunchRole::Worker,
-                    &mast_proto::ExplicitChoice::default(),
+            Some(_) => args.config.map(|config| {
+                manager_worker_config(
+                    mast_proto::resolve(
+                        &snapshot,
+                        &args.work_item_id,
+                        mast_proto::LaunchRole::Worker,
+                        &mast_proto::ExplicitChoice::default(),
+                    )
+                    .model
+                    .value,
+                    config,
+                    args.harness_omitted,
+                    args.model_omitted,
                 )
-                .model
-                .value,
-                args.config,
-                args.harness_omitted,
-                args.model_omitted,
-            ),
+            }),
             None => args.config,
         };
         if let Some(config) = &config {
@@ -5316,58 +5299,40 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_manager_workers_default_to_sonnet_and_stay_within_the_managers_cap() {
-        let mut caller = worker_config(Some("claude-opus-5-5"));
-        caller.sandbox = SandboxLevel::ReadOnly;
-        let config = manager_worker_config(Some(&caller), None, None, true, true).unwrap();
-        assert_eq!(config.harness, mast_proto::HarnessId::ClaudeCode);
-        assert_eq!(config.model.as_deref(), Some("claude-sonnet-5-5"));
-        assert!(!config.auto_approve);
-        check_child_config(Some(&caller), &config).unwrap();
+    fn worker_default(harness: &str, model: &str) -> Option<mast_proto::StandingRoleModel> {
+        Some(mast_proto::StandingRoleModel {
+            harness: harness.into(),
+            model: Some(model.into()),
+        })
     }
 
     #[test]
-    fn a_manager_worker_without_a_config_inherits_the_managers_auto_mode() {
-        let mut caller = worker_config(Some("claude-opus-5-5"));
-        caller.auto_approve = true;
-        let config = manager_worker_config(Some(&caller), None, None, true, true).unwrap();
-        assert!(config.auto_approve);
-        check_child_config(Some(&caller), &config).unwrap();
-        caller.auto_approve = false;
-        let config = manager_worker_config(Some(&caller), None, None, true, true).unwrap();
-        assert!(!config.auto_approve);
+    fn a_manager_worker_without_a_resolved_default_keeps_the_supplied_config() {
+        let supplied = worker_config(Some("claude-opus-5-5"));
+        let config = manager_worker_config(None, supplied.clone(), true, true);
+        assert_eq!(config.model, supplied.model);
+        assert_eq!(config.harness, supplied.harness);
     }
 
     #[test]
-    fn a_manager_workers_take_the_projects_worker_model_but_keep_an_explicit_one() {
-        let role = Some(mast_proto::StandingRoleModel {
-            harness: "claude-code".into(),
-            model: Some("claude-haiku-5-5".into()),
-        });
-        let filled = manager_worker_config(None, role.clone(), Some(worker_config(None)), false, false).unwrap();
+    fn a_manager_workers_take_the_resolved_worker_model_but_keep_an_explicit_one() {
+        let role = worker_default("claude-code", "claude-haiku-5-5");
+        let filled = manager_worker_config(role.clone(), worker_config(None), true, true);
         assert_eq!(filled.model.as_deref(), Some("claude-haiku-5-5"));
-        let explicit =
-            manager_worker_config(None, role, Some(worker_config(Some("claude-opus-5-5"))), false, false).unwrap();
+        let explicit = manager_worker_config(role, worker_config(Some("claude-opus-5-5")), true, false);
         assert_eq!(explicit.model.as_deref(), Some("claude-opus-5-5"));
     }
 
     #[test]
-    fn a_public_create_chat_that_omits_the_model_gets_the_worker_default_but_an_explicit_one_wins() {
-        // The MCP layer fills in the Mast default model whatever the caller said.
-        let role: Option<mast_proto::StandingRoleModel> = None;
-        let filled = worker_config(Some("claude-opus-5-5"));
-        let omitted = manager_worker_config(None, role.clone(), Some(filled.clone()), true, true).unwrap();
-        assert_eq!(omitted.model.as_deref(), Some("claude-sonnet-5-5"));
-        let explicit = manager_worker_config(None, role.clone(), Some(filled.clone()), true, false).unwrap();
-        assert_eq!(explicit.model.as_deref(), Some("claude-opus-5-5"));
-        // A named harness other than the default keeps its filled-in model.
-        let mut other = filled;
-        other.harness = mast_proto::HarnessId::Codex;
-        other.model = Some("gpt-codex".into());
-        let kept = manager_worker_config(None, role, Some(other), false, true).unwrap();
-        assert_eq!(kept.harness, mast_proto::HarnessId::Codex);
-        assert_eq!(kept.model.as_deref(), Some("gpt-codex"));
+    fn an_omitted_harness_and_model_take_the_resolved_default_harness_too() {
+        let role = worker_default("codex", "gpt-codex");
+        let config = manager_worker_config(role.clone(), worker_config(Some("claude-sonnet-5-5")), true, true);
+        assert_eq!(config.harness, mast_proto::HarnessId::Codex);
+        assert_eq!(config.model.as_deref(), Some("gpt-codex"));
+        // A named harness other than the default's keeps its own model.
+        let kept = manager_worker_config(role, worker_config(Some("claude-opus-5-5")), false, true);
+        assert_eq!(kept.harness, mast_proto::HarnessId::ClaudeCode);
+        assert_eq!(kept.model.as_deref(), Some("claude-opus-5-5"));
     }
 
     #[test]
