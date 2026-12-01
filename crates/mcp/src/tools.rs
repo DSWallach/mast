@@ -66,6 +66,14 @@ const MAX_RESULT_BYTES: usize = 48_000;
 /// (the UI's staleness window): a crashed host must not read as busy forever.
 const SESSION_STALE: chrono::Duration = chrono::Duration::seconds(45);
 
+/// Where a delivery came from: the operation that makes a retry idempotent and
+/// the agent chat that sent it.
+#[derive(Clone, Copy, Default)]
+struct DeliveryTrail<'a> {
+    operation_id: Option<&'a str>,
+    source: Option<&'a str>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolDef {
@@ -1743,7 +1751,7 @@ impl Tools {
                     })
                 }
                 None => {
-                    self.deliver(&chat, space.as_ref(), &harnesses, None, prompt, "run", None, None)
+                    self.deliver(&chat, space.as_ref(), &harnesses, None, prompt, "run", DeliveryTrail::default())
                         .await?
                 }
             };
@@ -1975,7 +1983,10 @@ impl Tools {
             "title": chat.title,
         });
         result["sent"] = self
-            .deliver(&chat, space, &harnesses, baseline.as_ref(), body, mode, operation_id.as_deref(), origin.map(|o| o.chat_id.as_str()))
+            .deliver(
+                &chat, space, &harnesses, baseline.as_ref(), body, mode,
+                DeliveryTrail { operation_id: operation_id.as_deref(), source: origin.map(|o| o.chat_id.as_str()) },
+            )
             .await?;
         if args.wait {
             result["turn"] = self
@@ -2476,9 +2487,9 @@ impl Tools {
         session: Option<&Session>,
         text: String,
         mode: &str,
-        operation_id: Option<&str>,
-        source: Option<&str>,
+        trail: DeliveryTrail<'_>,
     ) -> anyhow::Result<Value> {
+        let DeliveryTrail { operation_id, source } = trail;
         let harness = chat
             .config
             .as_ref()
