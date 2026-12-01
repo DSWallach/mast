@@ -11494,7 +11494,12 @@ async fn a_chat_may_have_only_a_few_commands_running_but_can_still_attach_to_the
     }
     let extra = unique_key("limit-extra");
     let refused = tool(&rig, lease.token(), "run_command", json!({ "idempotencyKey": extra, "command": "sleep 2" })).await.unwrap_err();
-    assert!(refused.contains("limit is 4"), "{refused}");
+    assert!(refused.contains("already has 4 commands running") && refused.contains("limit is 4"), "{refused}");
+    // Runs in another runs directory are not counted against this one.
+    let elsewhere = rig().await;
+    configure_command_chat(&elsewhere, CHAT, command_config(true, false, SandboxLevel::WorkspaceWrite));
+    let elsewhere_lease = elsewhere.core.sessions.agent_tokens().mint(CHAT, "run-limit-elsewhere", SPACE, &elsewhere.core.device_id);
+    tool(&elsewhere, elsewhere_lease.token(), "run_command", json!({ "idempotencyKey": unique_key("limit-elsewhere"), "command": "true" })).await.unwrap();
     // The refused command was never started, so its key stays free.
     let unknown = tool(&rig, lease.token(), "command_status", json!({ "idempotencyKey": extra })).await.unwrap_err();
     assert!(unknown.contains("no run was started"), "{unknown}");
