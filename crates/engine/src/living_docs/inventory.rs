@@ -56,7 +56,7 @@ pub fn repo_doc_inventory(root: &Path) -> Vec<String> {
             found.push(name.to_owned());
         }
     }
-    walk(root, "docs", &mut found, |path| is_inventoried_repo_doc(path));
+    walk(root, "docs", &mut found, is_inventoried_repo_doc);
     walk(root, ARTIFACT_TREE, &mut found, |_| true);
     found.sort();
     found.dedup();

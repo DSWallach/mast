@@ -277,7 +277,7 @@ fn build_memory(existing: Vec<Entry>, groups: &[Group], verifier: &dyn Verifier)
     let (mut kept, mut dropped) = (0u32, 0u32);
     for (_, entry) in ranked {
         let line = entry.line();
-        if lines + 1 <= MAX_MEMORY_LINES && text.len() + line.len() <= MAX_MEMORY_BYTES {
+        if lines < MAX_MEMORY_LINES && text.len() + line.len() <= MAX_MEMORY_BYTES {
             text.push_str(&line);
             lines += 1;
             kept += 1;
