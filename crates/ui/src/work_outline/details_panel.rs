@@ -2025,6 +2025,7 @@ impl Render for WorkItemDetails {
                 .into_any_element()
         };
 
+        let price_chip = self.render_price_chip(&theme, cx);
         // Status: base picker, effective state when an action is required.
         let status_pills = [
             WorkItemStatus::Pending,
@@ -2053,7 +2054,6 @@ impl Render for WorkItemDetails {
                 Some((chat_id.clone(), exists))
             })
         });
-        let price_chip = self.render_price_chip(&theme, cx);
         let status_row = div()
             .flex()
             .items_center()
