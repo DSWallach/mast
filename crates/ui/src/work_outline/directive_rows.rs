@@ -434,6 +434,7 @@ pub(crate) fn chips_row(chips: &DiffChips, suffix: &str, theme: &Theme) -> gpui:
 /// repeat across surfaces or cards.
 pub(crate) fn row_body(row: &DiffRow, meta: &RowMeta, base: &str, theme: &Theme) -> gpui::Div {
     let mut wording = div()
+        .min_w_0()
         .flex()
         .flex_wrap()
         .items_baseline()
@@ -449,7 +450,7 @@ pub(crate) fn row_body(row: &DiffRow, meta: &RowMeta, base: &str, theme: &Theme)
         );
     }
     if !row.text.is_empty() {
-        wording = wording.child(div().child(SharedString::from(row.text.clone())));
+        wording = wording.child(div().min_w_0().child(SharedString::from(row.text.clone())));
     }
     for (replacer_label, replacer_text) in &row.replacers {
         wording = wording.child(div().text_color(theme.text_muted).child(SharedString::from(format!(

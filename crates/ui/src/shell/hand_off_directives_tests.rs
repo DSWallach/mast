@@ -224,7 +224,10 @@ fn long_directive_text_stays_bounded_in_a_small_window(cx: &mut gpui::TestAppCon
         assert!(button.bottom() <= window.height && button.right() <= window.width, "{selector} is outside the window");
         assert!(button.bottom() <= dialog.bottom() && button.top() >= dialog.top(), "{selector} is outside the dialog");
     }
-    assert!(rows.right() <= dialog.right(), "long lines wrap inside the dialog");
+    assert!(rows.right() <= dialog.right(), "the list stays inside the dialog");
+    let first = bounds(vcx, "hand-off-directive-row-D-30");
+    assert!(first.right() <= rows.right(), "long lines wrap inside the list: row ends at {:?}, list at {:?}", first.right(), rows.right());
+    assert!(first.size.height > gpui::px(40.0), "a long directive wraps onto several lines");
 }
 
 #[gpui::test]
