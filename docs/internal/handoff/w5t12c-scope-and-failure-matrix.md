@@ -30,9 +30,8 @@ Read at `be10fd154`:
 
 Not present at `be10fd154`, and the spec assumes it:
 
-- The **(d) cheapest-within-margin core** ("W5-T11 (d)", which also adds
-  `RouteRequest.use_recommendations`). `rg` finds no `within_margin`, `Wilson`, or `use_recommendations`
-  in `crates/`. It is a dependency, not code I can reuse yet. See open question Q1.
+- The **(d) cheapest-within-margin core**. `rg` finds no `within_margin`, `Wilson`, or `use_recommendations`
+  in `crates/`, and the landing W5-T11 lane does not carry it. Decided (Q1): T12c writes it (section 4).
 - A Wilson interval helper, a per-run `peak_context_tokens` projection, and a per-run model
   version projection.
 
@@ -52,10 +51,16 @@ Touched:
 
 - `model_fit/mod.rs`: `mod recommend_role;` and re-exports.
 - `model_fit/stats.rs`: add the `recommendations` section to `ModelStats` (reads rows already
-  loaded; no second query). Add `peak_context_tokens`, `canary`, `model_version` to the per-run JSON
-  (additive; a column that is absent at an old schema version reads as `null`, like `launch_role`).
-- The shared (d) core in `model_fit/` (see section 4): at most a visibility change (`pub(super)`) and a
-  doc comment. No behaviour change in W5-T11's code.
+  loaded; no second query). Approved (Q2): add `peak_context_tokens`, `canary`, `model_version` to the per-run JSON,
+  additive, `serde(default)` on every typed reader. The edit happens only after W5-T11 has landed and I have merged
+  `origin/v0.3.0`, so I edit the landed file. Fallbacks when a value is absent (older schema, or a run recorded
+  before the field existed):
+  - `peak_context_tokens` → `null`; the window rule skips the run and it never counts as an overload.
+  - `model_version` → `null`; treated as the latest version (section 6).
+  - `canary` → looked up in `model_outcomes.canary` by `record_id`; if still unknown the run is kept at weight 1 and
+    flagged `canary_unknown`, because dropping real rows would cost more than one missed canary.
+  See rows 54-57.
+- New `model_fit/within_margin.rs`: the shared core of section 4.
 - `crates/rpc/src/lib.rs`: `methods::GET_MODEL_RECOMMENDATIONS = "GetModelRecommendations"`.
 - `crates/engine/src/rpc.rs`: one thin `Box::pin` arm that calls `recommend_for_rpc(&self, params)`
   in a helper (not inline), next to `GET_MODEL_STATS`.
@@ -90,14 +95,24 @@ scoring Lead/Manager/Coordinator outcomes; changing `CHEAPEST_CLAUDE_MODEL`; the
   it the scope is Space-wide and "effective" is the Space default.
 - The arm does not hold a lock across the read; the computation runs on `spawn_blocking`.
 
-## 4. Reusing (d) instead of copying
+## 4. The shared cheapest-within-margin core (decided, Q1)
 
-Once W5-T11 (d) lands, `recommend_role` imports its cheapest-within-margin function
-(candidates with `(wilson_lower, est_cost_per_landed, tier, tokens)` → chosen candidate, margin 5 pp,
-n ≥ 5, price-missing fallback "lower tier, then fewer tokens"). I add no second copy and no second margin
-constant. If (d)'s signature is router-shaped (takes `RouteRequest`), I extract a pure function over
-`&[ScoredCandidate]` in its module and have both call it, in a separate commit that the W5-T11 owner
-sees. If (d) has not landed when I start code, the plan is to stop and ask (Q1), not to write a private one.
+Coordinator decision: the W5-T11 lane that is landing covers only (c)+(b2), so (d) does not exist and
+**W5-T12c owns the core**. It is written once so that a later (d) calls it and does not copy it.
+
+- Location: `crates/engine/src/model_fit/within_margin.rs` (new), `pub(crate)`, re-exported from `model_fit/mod.rs`
+  only as `pub(crate)`. `recommend_role.rs` is its first caller.
+- Signature (narrow, pure, no ledger or router types):
+  `pub(crate) fn cheapest_within_margin<'a>(candidates: &'a [Scored], margin_pp: f64, price: &dyn Fn(&ModelKey) -> Option<Cost>, fallback: &dyn Fn(&ModelKey) -> TierTokens) -> Option<&'a Scored>`,
+  where `Scored { key: ModelKey, lower_bound: f64, upper_bound: f64, n: u32 }`.
+  Rules: drop candidates with `n < MIN_N (5)`; take the best `lower_bound`; keep those whose `lower_bound` is within
+  `margin_pp` (default `MARGIN_PP = 5.0`) of the best; choose the cheapest by price; a candidate without a price ranks
+  after priced ones and falls back to lower tier, then fewer tokens; ties go to the lower `ModelKey`.
+- Constants `MIN_N` and `MARGIN_PP` live in that file and nowhere else.
+- No `RouteRequest.use_recommendations` and no routing flag is added here. That flag belongs to (d), and there is only
+  ever one. `router.rs` is not touched.
+- The Wilson interval helper (`wilson_bounds(successes, n) -> (lower, upper)`, z = 1.96) is added in the same file as
+  a `pub(crate)` fn with its own unit tests (rows 51-52).
 
 ## 5. Exclusion rules
 
@@ -176,10 +191,13 @@ required minimum is.
 
 ## 11. Failure matrix
 
-Test target shorthand: `ENG-LIB` = `cargo test -p mast-engine --lib model_fit::recommend_role`;
-`ENG-INT` = `-p mast-engine --test engine`; `ENG-RPC` = `-p mast-engine --test rpc` (or the existing target that drives
-`dispatch`; to confirm); `UI-LIB` = `-p mast-ui --lib work_outline::details_models`; `RPC-LIB` = `-p mast-rpc --lib`.
-Builds run later on the Fedora desktop only.
+Test target shorthand (Q3 resolved: `crates/engine/tests` has no `engine` or `rpc` target, and no existing test
+drives `GetModelStats`, so I add one integration target and reuse `device_routing.rs` for forwarding):
+`ENG-LIB` = `-p mast-engine --lib model_fit::` (the `recommend_role` and `within_margin` modules);
+`ENG-INT` and `ENG-RPC` = `-p mast-engine --test model_recommendations` (new file `crates/engine/tests/model_recommendations.rs`,
+modelled on `quota_settings.rs` and `token_usage_rpc.rs`; ledger-level and dispatch-level tests live together);
+`ENG-FWD` = `-p mast-engine --test device_routing` (existing, extended); `UI-LIB` = `-p mast-ui --lib work_outline::details_models`;
+`RPC-LIB` = `-p mast-rpc --lib`. Builds run later on the Fedora desktop only.
 
 | # | Case | Expected behaviour | Test (kind, target) |
 |---|------|--------------------|---------------------|
@@ -220,7 +238,7 @@ Builds run later on the Fedora desktop only.
 | 35 | Fewer than 5 known peaks | No window suggestion; unknown peaks never count as overloads | unit, ENG-LIB: `unknown_peaks_give_no_window_suggestion` |
 | 36 | Lead, Manager, Coordinator with strong model stats | Window-only suggestion, never a model or effort | unit, ENG-LIB: `standing_roles_get_window_only` |
 | 37 | Forwarding to a peer without the RPC | Peer answers `unknown method`; UI keeps the last value or "Collecting data", no retry storm, no error toast | integration, UI-LIB: `unknown_method_from_peer_leaves_collecting` |
-| 38 | Forwarding to a peer that has it | Reply decodes; `data_as_of` and `prices_synced_at` are the peer's, not the caller's | integration, ENG-RPC: `forwarded_recommendations_report_the_owner_ledger` |
+| 38 | Forwarding to a peer that has it | Reply decodes; `data_as_of` and `prices_synced_at` are the peer's, not the caller's | integration, ENG-FWD: `forwarded_recommendations_report_the_owner_ledger` |
 | 39 | Method is registered as forwardable and read-only | Present in `forwardable`; handler opens no write connection | unit, ENG-LIB: `get_model_recommendations_is_forwardable` (extends the forwarding_policy test) |
 | 40 | Project and Space scope tie (same candidate, same score) | Project scope wins and is labelled project; no "from all projects" text | unit, ENG-LIB: `project_scope_wins_a_tie` |
 | 41 | Project has n < 5, Space has n ≥ 5 | Space result with the "from all projects" label | unit, ENG-LIB: `space_scope_fills_a_thin_project` |
@@ -233,6 +251,16 @@ Builds run later on the Fedora desktop only.
 | 48 | Competing action: user changes the setting while a reply is in flight | UI recomputes suppression against the current setting on render; Accept re-reads the suggestion and writes only if still valid | unit, UI-LIB: `accept_after_setting_changed_does_not_write_a_stale_patch` |
 | 49 | Redaction: `model_stats` recommendations section | Contains no prompts, paths, chat ids or the `canary-role` marker | unit, ENG-LIB: `recommendations_section_leaks_nothing` (extends the existing redaction test) |
 | 50 | MCP `model_stats` | Returns the section additively; old fields unchanged | integration, ENG-INT: `model_stats_gains_recommendations_additively` |
+
+| 51 | Shared core: candidates with n < 5 | Never chosen, even if cheapest; empty input or all n < 5 gives `None` | unit, ENG-LIB: `within_margin::ignores_candidates_below_min_n` |
+| 52 | Shared core: margin edge | A candidate exactly 5 pp below the best lower bound is eligible; 5.01 pp is not; cheapest eligible wins; price tie goes to the lower `ModelKey`; input order never matters | unit, ENG-LIB: `within_margin::margin_boundary_and_tie_break` |
+| 53 | Shared core: unpriced candidate | Ranks after every priced eligible candidate; among unpriced, lower tier then fewer tokens; no routing flag or router type is referenced | unit, ENG-LIB: `within_margin::unpriced_candidates_fall_back_by_tier_then_tokens` |
+| 54 | `stats.rs` run without `peak_context_tokens` (older schema or pre-field row) | JSON `null`; window rule skips it, no overload counted, no panic; typed reader accepts the missing key | unit, ENG-LIB: `stats_absent_peak_context_is_null_and_skipped` |
+| 55 | `stats.rs` run without `model_version` | `null`; treated as latest version (row 23); typed reader accepts the missing key | unit, ENG-LIB: `stats_absent_model_version_is_null_and_not_decayed` |
+| 56 | `stats.rs` run without a `canary` value | Falls back to `model_outcomes.canary` by `record_id`; if still unknown the row is kept at weight 1 and flagged `canary_unknown` | integration, ENG-INT: `stats_absent_canary_falls_back_then_keeps_row` |
+| 57 | Old consumer reads new stats JSON (additive fields) | Existing fields and `roles` output unchanged byte for byte for a fixture ledger; extra keys ignored by a typed reader without `deny_unknown_fields` | integration, ENG-INT: `stats_new_fields_are_additive` |
+| 58 | Worker success needs "not escalated": run has a `parent_quality_escalation` outcome for the same work item and model | Counted as a failure; a clean pass with no escalation outcome counts as success; a run with no terminal outcome yet is skipped (neither) | unit, ENG-LIB: `worker_signal_joins_escalation_by_work_item` |
+| 59 | Escalation outcome belongs to a different model on the same item (worker was swapped up) | Counts against the original model only, never the replacement | unit, ENG-LIB: `escalation_counts_against_the_swapped_out_model` |
 
 Rows 22, 43 and 44 are the replay/restart cases; 46 and 47 are the stale-ref cases; 48 is the competing-action case
 (Batch E2 rule). There is no cancellation path because the RPC is a read; row 45 is the closest analogue.
@@ -250,10 +278,15 @@ Rows 22, 43 and 44 are the replay/restart cases; 46 and 47 are the stale-ref cas
 
 ## 13. Open questions
 
-- Q1: (d)'s cheapest-within-margin core is not in `be10fd154`. I need W5-T11's final function and signature, or
-  agreement to extract it as in section 4.
-- Q2: `stats.rs` does not project `peak_context_tokens`, `canary` or the per-run model version. I plan to add them
-  as additive JSON fields (section 2). Confirm with the W5-T11 owner, because it is their file.
-- Q3: Which existing integration target drives `dispatch` for RPC tests (`ENG-RPC`)? I will confirm when code starts.
-- Q4: Is "escalated" (Worker/Verifier success) available per run as `ParentQualityEscalation` in the ledger outcomes,
-  joined by `work_item_id`? The plan assumes yes.
+Resolved (coordinator, 2026-12-01, and my own calls):
+
+- Q1 (decided): T12c owns the shared core in `model_fit/within_margin.rs`, `pub(crate)`, narrow signature, no routing
+  flag. See section 4.
+- Q2 (approved): additive `peak_context_tokens`, `canary`, `model_version` with `serde(default)`, edited only after W5-T11
+  lands and `origin/v0.3.0` is merged. Fallbacks are rows 54-57.
+- Q3 (my call): one new integration target `model_recommendations` (ENG-INT and ENG-RPC), plus `device_routing` for
+  forwarding. No existing target drives `GetModelStats`.
+- Q4 (my call): `FailureKind::ParentQualityEscalation` is recorded in `model_outcomes.result` (`parent_quality_escalation`),
+  not on `run_records`, so escalation is joined by `work_item_id` and `(harness, model)`. Rows 58-59.
+
+Still open: none. Start gate: the coordinator's reviewer CLEAR plus W5-T11 landed and `origin/v0.3.0` merged.
