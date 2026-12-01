@@ -13265,7 +13265,7 @@ async fn a_worker_and_its_reviewer_on_one_item_get_different_catalogs_by_the_cha
     rig.core.workspace.set_chat_launch_role_if_absent("odd-stamp", LaunchRole::Unknown).unwrap();
     let catalog = |chat: &str| {
         let lease = build_token(&rig, chat);
-        let client = rig.client.clone();
+        let client = &rig.client;
         async move {
             let origin = client
                 .call(mast_proto::agent_tools::AUTHENTICATE_METHOD, json!({ "token": lease.token() }))
