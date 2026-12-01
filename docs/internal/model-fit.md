@@ -125,7 +125,9 @@ infrastructure failure, which changes nothing.
 Schema v2 adds run storage. Schema v3 adds terminal attempts and `build` and
 `build_revision` provenance. Schema v4 adds terminal metering evidence.
 Schema v5 gives hand-offs a separate observation keyed by successor and
-rebuilds the run view. Upgrades preserve existing outcomes, receipts and floors. Older rows have
+rebuilds the run view. Schema v6 adds `launch_role` and the cost columns
+(`est_cost_micros`, `price_version`, `price_fetched_ms`) to runs and usage
+snapshots and rebuilds the view again. Upgrades preserve existing outcomes, receipts and floors. Older rows have
 gaps in the new evidence. Missing provenance is `unknown`. Build revision
 identifies the Mast build that observed the event. The tested and landing
 SHAs identify commits in the project's repository.
@@ -141,6 +143,42 @@ score key per attempt. Pinned and infrastructure attempts stay visible with
 Token totals use the local token-usage ledger and its existing measurement
 precedence. If the chat is still running when it reports, usage is sampled
 when that turn settles. Cost is null when no estimate is available.
+
+### Cost and launch role
+
+`launch_role` is how the chat was launched (`worker`, `reviewer`, `coordinator`
+and so on), stored once on the registry chat row as the raw field `launchRole`
+(first writer wins, not a typed `Chat` field) and copied into
+`run_records.launch_role` at the first insert. A chat launched without one
+records NULL; the role is never inferred.
+
+Cost is tokens times the cached price at record time, in integer millionths of
+a US dollar, stored with the `price_version` and `price_fetched_ms` it used.
+A NULL token count gives a NULL cost. A zero count for a priced model is a real
+zero. Rounding is half up, applied once to the sum. Reasoning tokens are not
+billed separately. An unpriced model, or no price cache yet, leaves cost empty.
+A later price refresh never rewrites a stored cost.
+
+The record that prices is the complete observation: the run's own insert when
+it carries usage, otherwise the `run_usage_snapshots` row written when the turn
+settles. The view takes the snapshot's cost over the run's, the same way it
+takes its tokens. A record is priced at most once.
+
+Prices come from LiteLLM's public price list, fetched anonymously, with a small
+model-id override table, and cached under `<data dir>/pricing` (`prices.json`,
+`status.json`, `fetch.lock`). The cache is written to a temp file, synced,
+renamed, and the directory synced. The engine syncs on first use and weekly; a
+failed fetch keeps the last good cache and backs off. `MAST_PRICE_SYNC=off`
+disables the background sync. `RefetchPricing` (the Space root's "Re-fetch
+pricing" button, the `refetch_pricing` MCP tool) fetches now, and
+`GetPricingStatus` reports the cached version and last outcome.
+
+`mast stats` and the `model_stats` MCP tool also return `roles`: task runs
+grouped by `launch_role` (null for none) with run counts, summed known tokens
+(`*_known_runs` say how many runs each covers), summed cost over `priced_runs`,
+`unpriced_runs`, and the `price_versions` involved. `mast stats --bundle <dir>...`
+compares exported analytics bundles without resolving a profile. Bundles carry
+no cost, price or role data.
 
 `mast stats --format json` reads the active profile's ledger without upgrading
 it. The report includes `ledger_available`, `runs` (task runs and review
@@ -169,8 +207,8 @@ the completion created the attempt, its operation ID. An older terminal marker
 without these fields leaves them `unknown`. A later binding to an
 existing attempt leaves the original evidence intact. Package identity remains
 `unknown` until the producer supplies it. Elapsed values and receipt times
-are in milliseconds. Cost remains null and the rate date stays `unknown`
-until dated pricing is available.
+are in milliseconds. The rate date is the day the price list was fetched, and
+stays `unknown` when the run has no price.
 
 The acceptance receipt references the active approved review and its exact
 reviewed SHA. A rebuild can reuse approval of the tested commit. A review of
