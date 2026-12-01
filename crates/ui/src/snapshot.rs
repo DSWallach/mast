@@ -1275,7 +1275,13 @@ fn outline_fixture_with(data_dir: PathBuf, preview: DetailsPreview, cx: &mut App
     let variant = match preview {
         DetailsPreview::Project | DetailsPreview::ModelsEditor | DetailsPreview::Collapsed => Some(project_details_snapshot("s1")),
         DetailsPreview::Directives => Some(directives_details_snapshot("s1")),
-        DetailsPreview::ModelsSpace | DetailsPreview::ModelsSpaceEditor => Some(model_defaults_snapshot(outline_with_requests("s1"), None)),
+        DetailsPreview::ModelsSpace => Some(model_defaults_snapshot(outline_with_requests("s1"), None)),
+        DetailsPreview::ModelsSpaceEditor => {
+            // No required actions, so the open editor sits inside the window.
+            let mut snapshot = model_defaults_snapshot(outline_with_requests("s1"), None);
+            snapshot.user_action_requests.clear();
+            Some(snapshot)
+        }
         DetailsPreview::Plain | DetailsPreview::Swarm | DetailsPreview::Tracker => None,
     };
     let sections_dir = preview.open_sections().map(|(kind, open)| {
