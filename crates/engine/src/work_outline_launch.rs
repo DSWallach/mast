@@ -510,6 +510,9 @@ pub struct WorkItemLaunchService {
     /// Serializes launches so two concurrent calls with one operation id
     /// cannot interleave their steps.
     gate: Arc<tokio::sync::Mutex<()>>,
+    /// Sources whose automatic hand-off is mid-launch, including its one-second
+    /// settle wait. A second automatic order for one of them is ignored.
+    settling: Arc<Mutex<std::collections::HashSet<String>>>,
     /// Test hook: fail right after this step.
     fault: Arc<Mutex<Option<LaunchStep>>>,
     /// The work items of the Leads each paired device last reported holding.
@@ -518,7 +521,9 @@ pub struct WorkItemLaunchService {
     peer_leads: Arc<Mutex<std::collections::HashMap<String, Vec<String>>>>,
     /// Quota broker consulted before a worker launch (set once by the RPC
     /// surface; absent on bare services, where launches are never held back).
-    quota: Arc<std::sync::OnceLock<Arc<dyn LaunchQuotaGate>>>,
+    quota: Arc<Mutex<Option<Arc<dyn LaunchQuotaGate>>>>,
+    /// Set by integration tests whose fake harnesses have no provider to read.
+    quota_off: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Asks the quota broker whether a worker may start on a harness.
@@ -528,6 +533,7 @@ pub(crate) trait LaunchQuotaGate: Send + Sync {
     async fn admit(
         &self,
         harness: mast_proto::HarnessId,
+        allow_reroute: bool,
         read_only: bool,
     ) -> (crate::quota_probes::LaunchQuota, Option<crate::quota_probes::LaunchReservation>);
 }
@@ -558,6 +564,26 @@ struct ProvisionalRole {
     keeps_parent: bool,
 }
 
+/// Marks a source as mid-launch until dropped.
+struct SettlingSource {
+    set: Arc<Mutex<std::collections::HashSet<String>>>,
+    source: String,
+}
+
+impl SettlingSource {
+    /// `None` when the source is already marked.
+    fn enter(set: &Arc<Mutex<std::collections::HashSet<String>>>, source: &str) -> Option<Self> {
+        set.lock().unwrap_or_else(|e| e.into_inner()).insert(source.to_owned())
+            .then(|| Self { set: set.clone(), source: source.to_owned() })
+    }
+}
+
+impl Drop for SettlingSource {
+    fn drop(&mut self) {
+        self.set.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.source);
+    }
+}
+
 impl WorkItemLaunchService {
     pub(crate) async fn lock_launch(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.gate.lock().await
@@ -578,22 +604,37 @@ impl WorkItemLaunchService {
             sessions,
             execution_scope,
             gate: Arc::new(tokio::sync::Mutex::new(())),
+            settling: Arc::default(),
             fault: Arc::new(Mutex::new(None)),
             peer_leads: Arc::new(Mutex::new(std::collections::HashMap::new())),
-            quota: Arc::new(std::sync::OnceLock::new()),
+            quota: Arc::new(Mutex::new(None)),
+            quota_off: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn test_disable_quota(&self) {
+        self.quota_off.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Route worker launches through the quota broker. The first call wins.
     pub(crate) fn set_quota_gate(&self, gate: Arc<dyn LaunchQuotaGate>) {
-        let _ = self.quota.set(gate);
+        self.quota
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert(gate);
+    }
+
+    /// Replace the engine's own gate, which `assemble` already installed.
+    #[cfg(test)]
+    pub(crate) fn force_quota_gate(&self, gate: Arc<dyn LaunchQuotaGate>) {
+        *self.quota.lock().unwrap_or_else(|e| e.into_inner()) = Some(gate);
     }
 
     /// The quota broker's say on a plain worker launch (a child chat: no role,
     /// hand-off or schedule). Over the cap, `BalancedFailover` moves the launch
-    /// to the provider with the most headroom and `PinnedFreeze` refuses it.
-    /// Runs before the launch claims anything, so a refused launch can be
-    /// retried under the same operation id.
+    /// to the provider with the most headroom if the route is still unbound.
+    /// A refused launch can be retried under the same operation id.
     async fn quota_checked(
         &self,
         p: &CreateChatForWorkItemParams,
@@ -601,22 +642,59 @@ impl WorkItemLaunchService {
         snapshot: &mast_proto::work_outline::WorkOutlineSnapshot,
         ticket: &mut QuotaTicket,
     ) -> Result<Option<CreateChatForWorkItemParams>, WorkOutlineError> {
-        let (Some(gate), Some(config)) = (self.quota.get(), p.config.as_ref()) else {
+        let Some(gate) = self
+            .quota
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .filter(|_| !self.quota_off.load(std::sync::atomic::Ordering::SeqCst))
+        else {
             return Ok(None);
         };
         if p.parent_chat_id.is_none() || p.standing_role.is_some() {
             return Ok(None);
         }
+        let existing = self.workspace.chat(chat_id).map_err(engine_error)?;
+        let allow_reroute = existing.is_none() && p.account_id.is_none();
+        let mut resumed = None;
+        if let Some(chat) = existing {
+            // A registry row can survive a failure before the first command
+            // was queued. A replay that won't reissue its command is free.
+            let message_id = derive_id(&p.operation_id, roles::MESSAGE);
+            let (command, landed) = self
+                .doc_host
+                .message_command_state(chat_id, &message_id)
+                .map_err(engine_error)?;
+            if landed
+                || command.is_some_and(|entry| {
+                    !matches!(
+                        entry.status,
+                        SessionCommandStatus::Rejected | SessionCommandStatus::Expired
+                    )
+                })
+            {
+                return Ok(None);
+            }
+            if let Some(config) = chat.config {
+                let mut retry = p.clone();
+                retry.config = Some(config);
+                resumed = Some(retry);
+            }
+        }
+        let Some(config) = resumed.as_ref().unwrap_or(p).config.as_ref() else {
+            return Ok(None);
+        };
         // An unsupported read-only request is a capability error, not a quota
         // one: refuse it before the broker is asked or a reservation is taken.
         let read_only = config.sandbox == SandboxLevel::ReadOnly;
         if read_only && !mast_harness::capabilities(config.harness).read_only {
             return Err(read_only_unsupported(config.harness));
         }
-        let (quota, reservation) = gate.admit(config.harness, read_only).await;
+        let (quota, reservation) = gate.admit(config.harness, allow_reroute, read_only).await;
         ticket.reservation = reservation;
         match quota {
-            crate::quota_probes::LaunchQuota::Proceed => Ok(None),
+            crate::quota_probes::LaunchQuota::Proceed => Ok(resumed),
+            #[cfg(test)]
             crate::quota_probes::LaunchQuota::Refuse(why) => {
                 Err(error(WorkOutlineErrorCode::LimitExceeded, why))
             }
@@ -826,7 +904,7 @@ impl WorkItemLaunchService {
                 mast_proto::ScheduledTaskRefresh::Weekly =>
                     run.created_at.saturating_sub(chat.created_at.timestamp_millis()) >= 7 * 24 * 60 * 60 * 1000,
                 mast_proto::ScheduledTaskRefresh::ContextHeavy => self.doc_host.open(&target).ok()
-                    .and_then(|handle| handle.doc().context_usage())
+                    .and_then(|handle| handle.doc().context_usage_at_peak())
                     .map(|usage| usage.within_limit(
                         self.workspace.chat_config(&target)
                             .and_then(|config| mast_proto::context_limit_tokens(&config.model_options)),
@@ -900,7 +978,7 @@ impl WorkItemLaunchService {
                 launch_role: None,
             };
             self.create_orchestrator_successor_locked(&params, wakes, source,
-                HandOffOrigin::User { archive: Some(true), observed_roles: &observed, automatic: false }, Some((&run.snapshot, generation.as_deref())), true).await
+                HandOffOrigin::User { archive: Some(true), observed_roles: &observed, automatic: true }, Some((&run.snapshot, generation.as_deref())), true).await
                 .map_err(|e| EngineError::Other(e.message))?;
         } else if target == candidate && current.is_none() {
             let params = CreateChatForWorkItemParams {
@@ -960,10 +1038,30 @@ impl WorkItemLaunchService {
         source: &str,
         origin: HandOffOrigin<'_>,
     ) -> Result<CreateChatForWorkItemReply, WorkOutlineError> {
+        // A replay of a finished hand-off must not end a turn the user has
+        // since restarted on a chat they chose to keep.
+        let requested = derive_id(&p.operation_id, roles::CHAT);
+        let finished_before = self.workspace.chat(source).ok().flatten().is_some_and(|chat| {
+            chat.space_id.as_deref().is_some_and(|space| {
+                self.workspace
+                    .completed_user_hand_off_to(source, &requested, &chat.device_id, space, origin.archive_choice())
+                    .is_some()
+            })
+        });
         let reply = {
             let _gate = self.gate.lock().await;
             self.create_orchestrator_successor_locked(p, wakes, source, origin, None, true).await?
         };
+        // A hand-off that archived nothing (the dialog's archive declined)
+        // still ends the running turn, once, when this call made it. The
+        // terminal ones end theirs inside the launch.
+        if reply.state != WorkItemLaunchState::Rejected
+            && !finished_before
+            && origin.archive_choice() == Some(false)
+            && self.workspace.superseded_by(source).is_none()
+        {
+            self.doc_host.end_handed_off_turn_soon(source);
+        }
         use crate::model_fit::{AttemptEnd, RunLink, RunLinkKind};
         if reply.state != WorkItemLaunchState::Rejected {
             wakes.capture_model_fit_attempt(source, AttemptEnd::Interrupted(None),
@@ -1226,11 +1324,27 @@ impl WorkItemLaunchService {
     pub(crate) fn raise_request(
         &self, work_item_id: &str, text: &str, info: &str, dedupe_key: &str,
     ) -> Result<(), WorkOutlineError> {
+        self.raise_request_with_options(work_item_id, text, info, dedupe_key, Vec::new())
+    }
+
+    /// Whether the request raised under `dedupe_key` in `space` is still open;
+    /// `None` when there is no such request.
+    pub(crate) fn request_is_open(&self, space: &str, dedupe_key: &str) -> Option<bool> {
+        let snapshot = mast_doc::materialize_work_outline(space, &self.workspace.work_outline_inputs(space));
+        snapshot.user_action_requests.iter()
+            .find(|action| action.dedupe_key.as_deref() == Some(dedupe_key))
+            .map(|action| action.is_open())
+    }
+
+    pub(crate) fn raise_request_with_options(
+        &self, work_item_id: &str, text: &str, info: &str, dedupe_key: &str,
+        options: Vec<mast_proto::work_outline_user_actions::RequestOption>,
+    ) -> Result<(), WorkOutlineError> {
         use mast_proto::work_outline_user_actions::{
             CreateUserActionRequestParams, UserActionKind, UserActionOriginKind, UserActionRequestOrigin,
         };
         let mutation = WorkOutlineMutation::CreateUserActionRequest(CreateUserActionRequestParams {
-            options: Vec::new(),
+            options,
             links: Vec::new(),
             facts: Vec::new(),
             kind: Some(UserActionKind::Ask),
@@ -1271,6 +1385,12 @@ impl WorkItemLaunchService {
     pub(crate) async fn resume_automatic_handoff(
         &self, intent: &AutomaticHandoff, wakes: &crate::orchestrator_wakes::OrchestratorWakes,
     ) -> Result<WorkItemLaunchState, WorkOutlineError> {
+        // A second order for a source already resuming (including its settle
+        // wait) is ignored, not queued behind the launch gate: the intent stays
+        // saved and the order in flight owns the outcome.
+        let Some(_resuming) = SettlingSource::enter(&self.settling, &intent.source) else {
+            return Ok(WorkItemLaunchState::Queued);
+        };
         let operation = &intent.request.operation_id;
         let successor = derive_id(operation, roles::CHAT);
         wakes.hold_automatic_manager_handoff(&successor, operation);
@@ -1399,6 +1519,11 @@ No active workers.");
         )>,
         automatic: Option<&AutomaticHandoff>,
     ) -> Result<CreateChatForWorkItemReply, WorkOutlineError> {
+        // Test seam: a launch held after it was prepared and before it runs. It waits
+        // before the gate, so a held launch does not block the hand-off's own launch.
+        while self.sessions.agent_tokens().manager_status().test_hook("launch_hold", &p.operation_id) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
         let _gate = self.gate.lock().await;
         self.launch_chat_for_work_item_locked(p, hand_off, automatic, None).await
     }
@@ -1412,9 +1537,11 @@ No active workers.");
     ) -> Result<CreateChatForWorkItemReply, WorkOutlineError> {
         let mut ticket = QuotaTicket::default();
         let result = self.launch_chat_for_work_item_attempt(p, hand_off, automatic, scheduled, &mut ticket).await;
-        // Any error gives the share back, even one after the chat exists: the
-        // retry replays without admission, and the broker's next poll reads
-        // the real usage in place of the reservation.
+        // The launch a tool call prepared has run (or failed): its call leaves
+        // the chat's in-flight count.
+        self.sessions.agent_tokens().release_prepared(&p.operation_id);
+        // Return a failed launch's share. If the first command was never
+        // queued, a retry must earn a fresh reservation on the saved route.
         if result.is_err() {
             ticket.release();
         }
@@ -1502,16 +1629,12 @@ No active workers.");
             filled
         });
         let p = filled.as_ref().unwrap_or(p);
-        // A replay of an operation whose chat already exists was admitted the
-        // first time: it takes no second reservation and is never refused or
-        // moved to another provider after the fact.
-        let replay = self.workspace.chat(&chat_id).map_err(engine_error)?.is_some();
-        let quota_moved;
-        let p = if hand_off.is_none() && automatic.is_none() && scheduled.is_none() && !replay {
+        let admitted;
+        let p = if hand_off.is_none() && automatic.is_none() && scheduled.is_none() {
             match self.quota_checked(p, &chat_id, &snapshot, ticket).await? {
-                Some(moved) => {
-                    quota_moved = moved;
-                    &quota_moved
+                Some(effective) => {
+                    admitted = effective;
+                    &admitted
                 }
                 None => p,
             }
@@ -2053,6 +2176,15 @@ No active workers.");
         if let Some(intent) = automatic {
             self.check_automatic_handoff(intent, &chat_id)?;
         }
+        // A hand-off's successor does not start its first turn until the
+        // predecessor's has ended (released below, after the commit). An
+        // automatic hand-off needs none: its source is idle.
+        let mut first_dispatch_hold = hand_off
+            .filter(|_| automatic.is_none())
+            .map(|_| self.doc_host.hold_first_dispatch(&chat_id));
+        self.doc_host.quota_store()
+            .bind_quota_operation(&chat_id, &message_id, op)
+            .map_err(|error| engine_error(error.into()))?;
         self.ensure_turn_queued(&chat_id, &command_id, &message_id, payload)?;
         self.checkpoint(LaunchStep::TurnQueued)?;
 
@@ -2113,16 +2245,51 @@ No active workers.");
             if automatic.is_some() && source_is_assistant {
                 self.doc_host.kick_drains();
             }
+            let to_assistant = self.workspace.standing_role_of_chat(&chat_id)
+                .is_some_and(|role| role.role == mast_proto::StandingRoleKind::Assistant);
             if automatic.is_none() {
-                wakes.finish_orchestrator_hand_off(&chat_id);
-                wakes.evaluate(&chat_id, false).await;
-                if self.workspace.standing_role_of_chat(&chat_id)
-                    .is_some_and(|role| role.role == mast_proto::StandingRoleKind::Assistant)
-                {
-                    self.doc_host.kick_drains();
+                if state != WorkItemLaunchState::Rejected && self.workspace.superseded_by(source).is_some() {
+                    // The order is: commit (done), end the predecessor's turn
+                    // and confirm it stopped, then let the successor start and
+                    // its wakes flow. From the commit on the registry holds the
+                    // successor (the in-memory hold only covered the window
+                    // before it), and the hold survives a restart. The
+                    // confirmation is detached because the hand-off's own tool
+                    // call may belong to the chat being ended, and it has no
+                    // timeout: refusing new calls does not stop a call or write
+                    // already in flight. A replay lands here too and finishes a
+                    // hand-off that committed but did not get this far.
+                    drop(first_dispatch_hold.take());
+                    let host = self.doc_host.clone();
+                    let wakes = wakes.clone();
+                    let (ended, successor, first_turn) = (source.to_owned(), chat_id.clone(), message_id.clone());
+                    self.doc_host.spawn_worker(async move {
+                        host.confirm_handed_off_stopped(&ended).await;
+                        wakes.finish_orchestrator_hand_off(&successor);
+                        wakes.evaluate(&successor, false).await;
+                        if to_assistant {
+                            host.kick_drains();
+                        }
+                        // A first turn the successor could not start is retried
+                        // on the successor, never on the predecessor.
+                        host.retry_rejected_first_turn(&successor, &first_turn).await;
+                    });
+                } else {
+                    wakes.finish_orchestrator_hand_off(&chat_id);
+                    wakes.evaluate(&chat_id, false).await;
+                    if to_assistant {
+                        self.doc_host.kick_drains();
+                    }
                 }
+            } else if self.workspace.superseded_by(source).is_some() {
+                // An automatic hand-off's source is idle: record its stop so
+                // the successor is not held.
+                self.doc_host.confirm_handed_off_stopped_soon(source);
             }
         }
+        // Nothing left to wait for (no hand-off, one that archived nothing, or
+        // one that failed): the successor's turn may run.
+        drop(first_dispatch_hold);
         let detail = launch_notes.into_iter().fold(detail, |detail, note| {
             Some(match detail {
                 Some(existing) => format!("{existing} {note}"),
@@ -2163,11 +2330,22 @@ No active workers.");
     ) -> Result<(), WorkOutlineError> {
         let invalid = |detail: String| error(WorkOutlineErrorCode::Invalid, detail);
         let HandOffOrigin::User { archive, automatic, .. } = origin else {
-            return self
+            let rotated = self
                 .workspace
                 .rotate_standing_role_for_chat(source, successor)
-                .map(drop)
-                .map_err(invalid);
+                .map_err(invalid)?;
+            // An agent's own hand-off of a chat with no role ends that chat
+            // too: archived and marked in one batch, saved before returning.
+            if rotated.is_none() {
+                self.workspace
+                    .end_chat_by_hand_off(source, successor)
+                    .map_err(invalid)?;
+                self.workspace
+                    .persist_registry_now()
+                    .map_err(engine_error)?;
+                self.doc_host.forward_handed_off_queue_soon(source);
+            }
+            return Ok(());
         };
         let chat = |id| {
             self.workspace
@@ -3056,6 +3234,9 @@ No active workers.");
             request,
             message_id: message_id.clone(),
         };
+        self.doc_host.quota_store()
+            .bind_quota_operation(&p.chat_id, &message_id, &p.operation_id)
+            .map_err(|error| engine_error(error.into()))?;
         self.doc_host
             .queue_command_with_id(&p.chat_id, &command_id, payload)
             .map_err(|err| match err {
@@ -3200,6 +3381,79 @@ fn request_matches_prompt(request: &RunRequest, prompt: &WorkItemPrompt) -> bool
 }
 
 #[cfg(test)]
+mod settling_source_tests {
+    use super::*;
+
+    #[test]
+    fn a_second_order_for_a_settling_source_is_ignored_until_the_first_ends() {
+        let set = Arc::default();
+        let first = SettlingSource::enter(&set, "manager").expect("first order enters");
+        assert!(SettlingSource::enter(&set, "manager").is_none(), "second order during the window");
+        // The ignored order holds nothing: it queued no launch and left no
+        // guard whose drop could release the first order's mark.
+        assert_eq!(set.lock().unwrap().len(), 1);
+        assert!(SettlingSource::enter(&set, "other").is_some(), "another source is unaffected");
+        drop(first);
+        assert!(set.lock().unwrap().is_empty(), "nothing is left to launch later");
+        assert!(SettlingSource::enter(&set, "manager").is_some(), "a later order is not ignored");
+    }
+
+    fn intent(source: &str) -> crate::handoff_roles::AutomaticHandoff {
+        serde_json::from_value(serde_json::json!({
+            "source": source,
+            "request": { "workItemId": "item", "initialPrompt": { "text": "go" }, "operationId": "op" },
+            "execution": {
+                "spaceId": "space",
+                "configuration": { "executionRoot": "/tmp" },
+                "sourceScope": { "type": "implicitSpaceRoot", "spaceId": "space" },
+            },
+            "instructions": { "workItemId": "item" },
+            "worker_appendix": "",
+            "observations": {},
+        })).expect("a minimal intent")
+    }
+
+    /// The call site: with the launch gate held and the source already
+    /// resuming, a second `resume_automatic_handoff` returns at once without
+    /// taking, waiting on or leaving anything behind, and the same intent is
+    /// attempted once the mark is released.
+    #[tokio::test]
+    async fn a_second_resume_for_a_settling_source_returns_at_once_and_leaves_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = crate::EngineCore::assemble(
+            dir.path(), Arc::new(crate::registry::HarnessRegistry::new()), mast_proto::HarnessId::Mock, None,
+        ).unwrap();
+        let launch = core.work_item_launch.clone();
+        let first = SettlingSource::enter(&launch.settling, "manager").unwrap();
+        let held_gate = launch.test_gate().await;
+
+        let second = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            launch.resume_automatic_handoff(&intent("manager"), &core.orchestrator_wakes),
+        ).await.expect("the second order is not queued behind the launch gate");
+        assert_eq!(second.unwrap(), WorkItemLaunchState::Queued);
+        assert!(launch.settling.lock().unwrap().contains("manager"), "the first order keeps its mark");
+
+        drop(held_gate);
+        drop(first);
+        assert!(launch.settling.lock().unwrap().is_empty(), "nothing is left to launch later");
+        // The gate was never taken on the second order's behalf.
+        let gate = tokio::time::timeout(std::time::Duration::from_millis(100), launch.test_gate()).await
+            .expect("the ignored order left the gate free");
+        drop(gate);
+
+        // The drop is not permanent: with the mark released, the same intent
+        // goes past the guard. This host has no such chat or item, so the
+        // launch fails, which is not the ignored order's `Queued`; the mark
+        // is released again on that exit.
+        let again = launch.resume_automatic_handoff(&intent("manager"), &core.orchestrator_wakes).await;
+        assert!(!matches!(again, Ok(WorkItemLaunchState::Queued)), "the same intent is attempted: {again:?}");
+        assert!(launch.settling.lock().unwrap().is_empty(), "the attempt released its mark");
+        core.shutdown().await;
+    }
+}
+
+#[cfg(test)]
 mod credit_successor_tests {
     use std::sync::Arc;
 
@@ -3306,7 +3560,8 @@ mod credit_successor_tests {
             .await.unwrap().chat_id;
         assert_eq!(again, same);
 
-        // Back to Claude from a Codex chat: nothing of Codex's settings carries.
+        // Back to Claude from a Codex chat: nothing of Codex's settings carries,
+        // and the fresh Claude launch takes the 200k default window.
         let mut codex = stalled_config.clone();
         codex.harness = HarnessId::Codex;
         codex.model = Some("gpt-5".into());
@@ -3317,7 +3572,10 @@ mod credit_successor_tests {
         assert_eq!(fresh.harness, HarnessId::ClaudeCode);
         assert_eq!(fresh.model.as_deref(), Some(DEFAULT_WORKER_CLAUDE_MODEL));
         assert_eq!(fresh.reasoning, None);
-        assert!(fresh.model_options.is_empty(), "{:?}", fresh.model_options);
+        assert_eq!(
+            fresh.model_options,
+            [("contextWindow".to_owned(), serde_json::json!("200k"))].into_iter().collect::<serde_json::Map<_, _>>(),
+        );
         core.shutdown().await;
     }
 }
@@ -3365,7 +3623,7 @@ mod launch_quota_tests {
 
     #[async_trait]
     impl LaunchQuotaGate for FakeGate {
-        async fn admit(&self, _: HarnessId, _: bool) -> (LaunchQuota, Option<LaunchReservation>) {
+        async fn admit(&self, _: HarnessId, _: bool, _: bool) -> (LaunchQuota, Option<LaunchReservation>) {
             self.admissions.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let (quota, id) = self.script.lock().unwrap().pop_front().expect("one scripted answer per admission");
             let released = self.released.clone();
@@ -3412,7 +3670,7 @@ mod launch_quota_tests {
         let core = EngineCore::assemble(&data, Arc::new(registry), HarnessId::ClaudeCode, None).unwrap();
         // Installed before the RPC surface is built, so the engine's own gate loses.
         let gate = Arc::new(FakeGate::default());
-        core.work_item_launch.set_quota_gate(gate.clone());
+        core.work_item_launch.force_quota_gate(gate.clone());
         let client = mast_rpc::memory_client(core.rpc_service());
         for params in [
             json!({"op":"createSpace","spaceId":"space-1","deviceId":"dev-a","path":repo}),
@@ -3455,15 +3713,31 @@ mod launch_quota_tests {
         let config = core.workspace.chat_config(&started.chat_id).unwrap();
         assert_eq!((config.harness, config.model.as_deref()), (HarnessId::Codex, Some("gpt-6.2-sol")));
 
-        // A launch that fails after the broker said yes gives its share back;
-        // the retry under the same operation id replays without a new admission.
-        script(vec![(LaunchQuota::Proceed, Some(3))]);
-        core.test_inject_work_item_launch_fault(LaunchStep::ChatCreated);
-        launch.create_chat_for_work_item(&params("quota-fail", HarnessId::ClaudeCode)).await.unwrap_err();
+        // A row created before the first command was queued still needs a
+        // new admission. A refused retry leaves the first command absent.
+        script(vec![
+            (LaunchQuota::Reroute(HarnessId::Codex), Some(3)),
+            (LaunchQuota::Refuse("no room".into()), None),
+            (LaunchQuota::Proceed, Some(4)),
+        ]);
+        core.test_inject_work_item_launch_fault(LaunchStep::RegistryPersisted);
+        let incomplete = params("quota-fail", HarnessId::ClaudeCode);
+        launch.create_chat_for_work_item(&incomplete).await.unwrap_err();
         assert_eq!(*gate.released.lock().unwrap(), vec![3]);
         let admitted = gate.admissions.load(std::sync::atomic::Ordering::SeqCst);
-        launch.create_chat_for_work_item(&params("quota-fail", HarnessId::ClaudeCode)).await.unwrap();
-        assert_eq!(gate.admissions.load(std::sync::atomic::Ordering::SeqCst), admitted, "the replay is not admitted again");
+        let refused = launch.create_chat_for_work_item(&incomplete).await.unwrap_err();
+        assert_eq!(refused.code, WorkOutlineErrorCode::LimitExceeded);
+        let incomplete_chat = derive_id("quota-fail", roles::CHAT);
+        let command = derive_id("quota-fail", roles::COMMAND);
+        assert!(!core.doc_host.has_launch_command(&incomplete_chat, &command).unwrap());
+        let resumed = launch.create_chat_for_work_item(&incomplete).await.unwrap();
+        assert_eq!(resumed.chat_id, incomplete_chat);
+        assert_eq!(resumed.command_id, command);
+        assert_eq!(core.workspace.chat_config(&incomplete_chat).unwrap().harness, HarnessId::Codex);
+        assert_eq!(
+            gate.admissions.load(std::sync::atomic::Ordering::SeqCst),
+            admitted + 2
+        );
         assert_eq!(*gate.released.lock().unwrap(), vec![3]);
 
         // Replaying an operation that already started takes no second

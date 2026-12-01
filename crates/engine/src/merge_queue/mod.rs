@@ -41,7 +41,7 @@ pub mod completion;
 mod git;
 mod store;
 pub mod terminal;
-use terminal::{BuildProvenance, SavedTerminal, SavedVerdict};
+use terminal::{BuildProvenance, RetryCause, SavedRetry, SavedTerminal, SavedVerdict};
 
 use crate::build_jobs::{BuildJobError, BuildJobs, JobState, NewJob};
 use crate::review_dispatch::ReviewerChoice;
@@ -255,6 +255,12 @@ pub struct LandRequest {
     pub(crate) terminal: Option<SavedTerminal>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) saved_verdicts: Vec<SavedVerdict>,
+    /// The operation that created this attempt. Later adoption of a manual
+    /// request does not rewrite the origin of that request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) completion_operation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) retry: Option<SavedRetry>,
     /// Times the request was requeued because the target moved.
     pub attempts: u32,
     pub created_at: i64,
@@ -295,6 +301,10 @@ impl LandRequest {
             outcome,
             landed_sha,
             build: BuildProvenance::current(),
+            operation_id: self.completion_operation_id.clone(),
+            device_id: Some(&self.owner.device_id)
+                .filter(|id| !id.is_empty())
+                .cloned(),
         });
     }
 
@@ -683,6 +693,7 @@ impl MergeQueue {
         let pin_lock = completion
             .map(|_| lock_pin_intents(&self.inner.root))
             .transpose()?;
+        let mut retry = None;
         let existing = if let Some(completion) = completion {
             // Another report could have bound this operation during resolution.
             if let Some(bound) = self.inner.store.for_completion(completion.operation_id)? {
@@ -692,15 +703,30 @@ impl MergeQueue {
                 &repo_key, &target_ref, &new.work_item_id, &tested,
             )?
         } else {
-            self.inner
-                .store
-                .latest_matching(&repo_key, &target_ref, &new.work_item_id, &tested)?
-                .filter(|request| {
-                    !matches!(
-                        request.state,
-                        LandState::Conflicted | LandState::Failed | LandState::Cancelled
-                    )
-                })
+            let previous = self.inner.store.latest_matching(
+                &repo_key,
+                &target_ref,
+                &new.work_item_id,
+                &tested,
+            )?;
+            previous.filter(|request| {
+                let new_attempt = matches!(
+                    request.state,
+                    LandState::Conflicted | LandState::Failed | LandState::Cancelled
+                );
+                if new_attempt && request.owner == new.owner {
+                    let cause = match request.terminal.as_ref().map(|terminal| terminal.outcome) {
+                        Some(TerminalOutcome::GateFailed) => Some(RetryCause::GateFailure),
+                        Some(TerminalOutcome::Infra(_)) => Some(RetryCause::Infrastructure),
+                        _ => None,
+                    };
+                    retry = cause.map(|cause| SavedRetry {
+                        attempt_id: request.id.clone(),
+                        cause,
+                    });
+                }
+                !new_attempt
+            })
         };
         if let Some(existing) = existing {
             let same_inputs = existing.project_id == new.project_id
@@ -769,6 +795,9 @@ impl MergeQueue {
             verdict: None,
             terminal: None,
             saved_verdicts: Vec::new(),
+            completion_operation_id: completion
+                .map(|submission| submission.operation_id.to_owned()),
+            retry,
             attempts: 0,
             created_at: now,
             updated_at: now,

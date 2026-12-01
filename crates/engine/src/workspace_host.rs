@@ -260,6 +260,8 @@ struct WorkspaceHostInner {
     /// durable snapshot; claimed together with the next snapshot save.
     /// Lock order: `reg` before this.
     pending_ledger_marks: Mutex<Vec<String>>,
+    /// The approval rules `propose_approval_rule` proposed on this device; Accept checks it.
+    approval_proposals: crate::approval_proposals::ProposalLedger,
     /// No registry server will ever ack this replica's writes (no edge is
     /// configured and no test room is attached): the local table is the
     /// whole truth, so local writes settle into it instead of queueing
@@ -518,6 +520,7 @@ impl WorkspaceHost {
                 presence_watch: Mutex::new(PresenceWatch::default()),
                 room_joined_at: std::sync::atomic::AtomicI64::new(0),
                 pending_ledger_marks: Mutex::new(Vec::new()),
+                approval_proposals: Default::default(),
                 local_authority: std::sync::atomic::AtomicBool::new(local_authority),
             }),
         };
@@ -821,6 +824,14 @@ impl WorkspaceHost {
             .is_some_and(|room| room.stats().connected)
     }
 
+    pub(crate) fn open_approval_proposals(&self, path: std::path::PathBuf) {
+        self.inner.approval_proposals.open(path);
+    }
+
+    pub(crate) fn approval_proposals(&self) -> &crate::approval_proposals::ProposalLedger {
+        &self.inner.approval_proposals
+    }
+
     /// True once this replica has applied a server state this process (WS
     /// hello answer or HTTPS pull) — or when no edge is configured at all
     /// (local-only: the local table IS the whole truth). Destructive repair
@@ -944,6 +955,49 @@ impl WorkspaceHost {
     /// The chat a recorded hand-off made out of `chat_id`, if any.
     pub fn handed_off_to(&self, chat_id: &str) -> Option<String> {
         self.read(|doc| doc.hand_off_successor(chat_id))
+    }
+
+    /// The chat a terminal hand-off made out of `chat_id`: set only when the
+    /// hand-off ended the chat (archived it or rotated its role), read from the
+    /// chat's own marker. Unlike [`Self::handed_off_to`] it never matches a
+    /// hand-off that archived nothing, and it does not need the successor's row.
+    pub fn superseded_by(&self, chat_id: &str) -> Option<String> {
+        self.read(|doc| doc.superseded_by(chat_id))
+    }
+
+    /// Whether this device is the chat's host: its row exists and names this
+    /// device. Unlike [`Self::is_host`], an unknown chat or an unreadable row is
+    /// not ours, so nothing is confirmed on a guess.
+    pub fn hosted_here(&self, chat_id: &str) -> bool {
+        matches!(self.read(|doc| doc.chat(chat_id)), Ok(Some(chat)) if chat.device_id == self.inner.config.device_id)
+    }
+
+    /// The predecessor `chat_id` waits on, when it is the successor of a
+    /// hand-off whose predecessor is not yet confirmed stopped (its turns wait;
+    /// durable across restarts).
+    pub fn hand_off_awaiting_stop(&self, chat_id: &str) -> Option<String> {
+        self.read(|doc| doc.hand_off_awaiting_stop(chat_id))
+    }
+
+    /// The newest successors of terminal hand-offs whose predecessor is
+    /// confirmed stopped, newest first.
+    pub fn recent_terminal_hand_off_successors(&self, limit: usize) -> Vec<String> {
+        self.read(|doc| doc.recent_terminal_hand_off_successors(limit))
+    }
+
+    /// Chats a terminal hand-off ended whose stop is not confirmed yet.
+    pub fn hand_off_stops_pending(&self) -> Vec<String> {
+        self.read(|doc| doc.hand_off_stops_pending())
+    }
+
+    /// Record, durably, that a handed-off chat is confirmed stopped.
+    pub fn mark_hand_off_stopped(&self, chat_id: &str) -> Result<bool, String> {
+        self.mutate(|doc| doc.mark_hand_off_stopped(chat_id))
+    }
+
+    /// Archive a chat with no standing role and mark it handed off to `to`.
+    pub(crate) fn end_chat_by_hand_off(&self, from: &str, to: &str) -> Result<(), String> {
+        self.mutate(|doc| doc.end_chat_by_hand_off(from, to))
     }
 
     /// Point chats left under an archived hand-off predecessor at its live
@@ -1833,6 +1887,23 @@ impl WorkspaceHost {
                 }
             }
         }
+        // A user save of a rule still marked agent-made (Accepting a card) needs the host's
+        // record of the proposal, whatever else the save changes. The Settings editor takes a
+        // rule over by saving it as `user`, which is the user's own edit and is not checked.
+        let vouched_rule = match &prepared {
+            mast_proto::WorkOutlineMutation::SetApprovalRule(params)
+                if actor.kind == mast_proto::WorkOutlineActorKind::User && params.rule.created_by.starts_with("agent:") => Some(params.clone()),
+            _ => None,
+        };
+        let mut proposal_host_error = None;
+        if let Some(params) = &vouched_rule {
+            let hosted = self.space(&params.space_id).ok().flatten().map(|space| space.device_id);
+            if hosted.as_deref() != Some(self.inner.config.device_id.as_str()) {
+                let host = hosted.and_then(|id| self.read_devices().ok()?.into_iter().find(|device| device.id == id).map(|device| device.name)).unwrap_or_else(|| "the device that hosts this Space".into());
+                proposal_host_error = Some(mast_proto::WorkOutlineError::new(mast_proto::WorkOutlineErrorCode::Invalid,
+                    format!("Accept this rule on {host}; only the Space's host can check who proposed it")));
+            }
+        }
         self.mutate(|doc| {
             if let mast_proto::WorkOutlineMutation::SetApprovalRule(params) = &mut prepared {
                 if actor.kind == mast_proto::WorkOutlineActorKind::User {
@@ -1853,6 +1924,21 @@ impl WorkspaceHost {
                             Some(sent) if fresh_digest.as_deref() == Some(sent) => {}
                             Some(_) => return Err(not_host_error.clone().unwrap_or_else(invalid)),
                         }
+                    }
+                }
+            }
+            // After the digest checks above, so a wrong digest still reports itself. Saving an
+            // agent-made rule again with only its toggle changed needs no proposal.
+            if let (Some(params), mast_proto::WorkOutlineMutation::SetApprovalRule(saved)) = (&vouched_rule, &prepared) {
+                let snapshot = doc.work_outline_snapshot(&params.space_id, synced);
+                let unchanged = snapshot.space_settings.approval_rules.iter().find(|rule| rule.id == saved.rule.id)
+                    .is_some_and(|existing| crate::approval_proposals::same_material(existing, &saved.rule));
+                if !unchanged {
+                    if let Some(error) = proposal_host_error.clone() { return Err(error); }
+                    let chat = saved.rule.created_by.strip_prefix("agent:").unwrap_or_default();
+                    if !self.inner.approval_proposals.verify(&saved.rule.id, &saved.space_id, chat, &crate::approval_proposals::rule_fingerprint(&saved.rule), now) {
+                        return Err(mast_proto::WorkOutlineError::new(mast_proto::WorkOutlineErrorCode::Invalid,
+                            "This approval card was not made by the proposal tool, or its rule has changed since. Decline it and ask the agent to propose the rule again"));
                     }
                 }
             }

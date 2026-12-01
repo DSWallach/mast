@@ -272,7 +272,7 @@ impl EngineRpc {
                 let reply = match required {
                     Some((name, client)) if name == other.name => client.call(wire::PEER_LEADS, serde_json::json!({})).await,
                     _ => {
-                        let client = mast_rpc::connect_ws_bearer(&other.url, Some(&other.token)).await.map_err(|e| RpcError::Failed(e.to_string()))?;
+                        let client = mast_rpc::connect_ws_peer(&other.url, Some(&other.token), Some(crate::peer_link::CLIENT_ENGINE_LINK)).await.map_err(|e| RpcError::Failed(e.to_string()))?;
                         client.call(wire::PEER_LEADS, serde_json::json!({})).await
                     }
                 }
@@ -345,6 +345,71 @@ impl EngineRpc {
         Ok(RpcReply::Value(reply))
     }
 
+    /// A mutation the MCP server runs for an agent (`agent_rpc`): admitted here
+    /// (a handed-off chat is refused), counted until the engine call it names
+    /// has run, then dispatched like any other call, so a send or launch that
+    /// reaches a chat on another device is counted until it is forwarded and
+    /// answered. Behind a plain fn returning a boxed future, like
+    /// `launch_peer_lead`, because it nests a whole `handle` call.
+    fn agent_rpc(
+        &self,
+        p: mast_proto::agent_tools::AgentToolCallParams,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<serde_json::Value, RpcError>> + Send + '_>> {
+        Box::pin(self.agent_rpc_inner(p))
+    }
+
+    async fn agent_rpc_inner(
+        &self,
+        p: mast_proto::agent_tools::AgentToolCallParams,
+    ) -> Result<serde_json::Value, RpcError> {
+        let service = self.agent_tools.clone();
+        let (call, chat, method, params) = tokio::task::spawn_blocking(move || service.admit_rpc(&p))
+            .await
+            .map_err(|e| RpcError::Failed(e.to_string()))?
+            .map_err(|e| RpcError::Failed(e.to_wire_message()))?;
+        // Test seam: a request held after it was admitted.
+        while self.agent_tools.tokens().manager_status().test_hook("agent_rpc_admitted", &chat) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let reply = self.handle(&method, params).await;
+        drop(call);
+        match reply? {
+            RpcReply::Value(value) => Ok(value),
+            RpcReply::Stream(_) => Err(RpcError::Failed("agent_rpc runs unary calls only".into())),
+        }
+    }
+
+    /// `peer_call`: one call to a paired device for an agent, admitted here
+    /// (a handed-off chat is refused before anything is sent) and run on a
+    /// detached task that owns the count and the durable record. Behind a plain
+    /// fn returning a boxed future, like `agent_rpc`.
+    fn peer_call(
+        &self,
+        p: mast_proto::agent_tools::AgentToolCallParams,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<serde_json::Value, RpcError>> + Send + '_>> {
+        Box::pin(self.peer_call_inner(p))
+    }
+
+    async fn peer_call_inner(&self, p: mast_proto::agent_tools::AgentToolCallParams) -> Result<serde_json::Value, RpcError> {
+        let service = self.agent_tools.clone();
+        let (guard, chat, args) = tokio::task::spawn_blocking(move || service.admit_peer_call(&p))
+            .await
+            .map_err(|e| RpcError::Failed(e.to_string()))?
+            .map_err(|e| RpcError::Failed(e.to_wire_message()))?;
+        // Test seam: a request held after it was admitted.
+        while self.agent_tools.tokens().manager_status().test_hook("peer_call_admitted", &chat) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let ctx = crate::peer_call::PeerCallCtx::new(
+            self.repos.data_dir(),
+            self.workspace.clone(),
+            self.launch.clone(),
+            self.agent_tools.tokens(),
+        )
+        .map_err(|e| RpcError::Failed(format!("peer-calls.json is unavailable: {e}")))?;
+        ctx.run(guard, chat, args).await
+    }
+
     /// Start a Lead on a paired device for the calling Manager. This engine
     /// is the authority: it runs the same admission as a local Lead (Manager
     /// parent, limits counted across local Leads and the Leads every paired
@@ -375,7 +440,7 @@ impl EngineRpc {
         let dial = |p: &crate::peer_outbound::SavedPeer| {
             let (url, token, name) = (p.url.clone(), p.token.clone(), p.name.clone());
             async move {
-                mast_rpc::connect_ws_bearer(&url, Some(&token))
+                mast_rpc::connect_ws_peer(&url, Some(&token), Some(crate::peer_link::CLIENT_ENGINE_LINK))
                     .await
                     .map_err(|e| fail(format!("paired device {name:?} is unreachable: {e}")))
             }
@@ -711,6 +776,7 @@ impl EngineRpc {
             &launch,
             &agent_accounts,
             &sessions,
+            &doc_host,
             &workspace,
         );
         Self {
@@ -2230,7 +2296,11 @@ impl EngineRpc {
                 .workspace
                 .set_chat_archived(&chat_id, archived)
                 .map_err(failed)
-                .map(drop),
+                .map(|_| {
+                    if archived {
+                        self.sessions.stop_archived_chat(&chat_id);
+                    }
+                }),
             MutateParams::ChangeSidebarPin { change } => {
                 self.workspace.change_sidebar_pin(&change).map_err(failed)
             }
@@ -3946,6 +4016,10 @@ impl RpcService for EngineRpc {
                 let result: Result<serde_json::Value, RpcError> =
                     if p.tool == mast_proto::mast_management::TOOL {
                         boxed_future(|| self.assistant_manage(&p)).await
+                    } else if p.tool == mast_proto::agent_tools::tools::AGENT_RPC {
+                        boxed_future(|| self.agent_rpc(p)).await
+                    } else if p.tool == mast_proto::agent_tools::tools::PEER_CALL {
+                        boxed_future(|| self.peer_call(p)).await
                     } else if p.tool == mast_proto::agent_tools::tools::QUOTA_STATUS {
                         boxed_future(|| self.quota_status(&p)).await
                     } else if p.tool == mast_proto::agent_tools::tools::FINAL_HANDBACK {
@@ -4002,13 +4076,15 @@ impl RpcService for EngineRpc {
                                 launch.config = boxed_future(|| hand_off_config(&self.registry, self.repos.data_dir(), config, self.doc_host.harness_for(&source), harness, model, reasoning, model_options)).await?;
                                 // A chat handed off for another one cannot keep running its
                                 // turn, so the predecessor is archived once the successor
-                                // starts, as a hand-off from the dialog does.
+                                // starts, as a hand-off from the dialog does. No dialog
+                                // recorded a pin intent, so the shell moves the pin as
+                                // it does for an automatic hand-off.
                                 let observed = (delegated)
                                     .then(|| self.workspace.chat(&source).ok().flatten())
                                     .flatten()
                                     .map(|chat| crate::handoff_roles::RoleObservations::capture(&self.workspace, &self.sessions.agent_tokens(), &chat));
                                 let origin = match observed.as_ref() {
-                                    Some(observed_roles) => crate::work_outline_launch::HandOffOrigin::User { archive: Some(true), observed_roles, automatic: false },
+                                    Some(observed_roles) => crate::work_outline_launch::HandOffOrigin::User { archive: Some(true), observed_roles, automatic: true },
                                     None => crate::work_outline_launch::HandOffOrigin::Agent,
                                 };
                                 boxed_future(|| self.launch.create_orchestrator_successor(&launch, &self.orchestrator_wakes, &source, origin))
@@ -4766,7 +4842,12 @@ impl RpcService for EngineRpc {
                 // rather than failing the close-out.
                 if let Some(chat_id) = p.chat_id.as_deref() {
                     match self.workspace.set_chat_archived(chat_id, true) {
-                        Ok(archived) => outcome.archived = archived,
+                        Ok(archived) => {
+                            outcome.archived = archived;
+                            if archived {
+                                self.sessions.stop_archived_chat(chat_id);
+                            }
+                        }
                         Err(err) => tracing::warn!(
                             chat = %chat_id,
                             error = %err,

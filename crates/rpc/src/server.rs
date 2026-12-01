@@ -220,10 +220,11 @@ const PEER_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_se
 /// Most peer sockets served at once; more are dropped at accept.
 const MAX_PEER_CONNECTIONS: usize = 16;
 
-/// Decides a peer handshake from its `Authorization: Bearer` token. `None`
-/// refuses the connection with 401. The decision is synchronous because it
-/// runs inside the WebSocket handshake callback.
-pub type PeerAuthenticator = Arc<dyn Fn(Option<&str>) -> Option<PeerSession> + Send + Sync>;
+/// Decides a peer handshake from its `Authorization: Bearer` token and its
+/// `X-Mast-Peer-Client` tag. `None` refuses the connection with 401. The
+/// decision is synchronous because it runs inside the WebSocket handshake
+/// callback.
+pub type PeerAuthenticator = Arc<dyn Fn(Option<&str>, Option<&str>) -> Option<PeerSession> + Send + Sync>;
 
 /// Accept WebSocket connections forever, admitting only callers that present a
 /// token `authenticate` accepts. Unlike [`serve_ws_listener`] this listener is
@@ -267,7 +268,11 @@ async fn serve_ws_socket_authed(stream: TcpStream, authenticate: PeerAuthenticat
             .get("authorization")
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.strip_prefix("Bearer "));
-        match authenticate(token) {
+        let tag = req
+            .headers()
+            .get(crate::client::PEER_CLIENT_HEADER)
+            .and_then(|value| value.to_str().ok());
+        match authenticate(token, tag) {
             Some(admitted) => {
                 session = Some(admitted);
                 Ok(resp)

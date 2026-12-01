@@ -1058,9 +1058,10 @@ fn review_launch(
          Use {sha} as the review head. Find the intended integration base from the work item or PR, \
          confirm it with the Manager if unclear, and inspect the full diff with `git diff <base>...{sha}`. \
          A tip-only diff misses earlier commits in the range. Report findings with report_to_parent, ending \
-         with the commit you reviewed and a clear verdict.\n\n{flow_review}",
+         with the commit you reviewed and a clear verdict.\n\n{no_subagents}\n\n{flow_review}",
         sha = completion.tested_sha,
         evidence = completion.evidence,
+        no_subagents = crate::pr_review_launch::REVIEW_NO_SUBAGENTS_NOTE,
         flow_review = crate::pr_review_launch::MAST_FLOW_REVIEW_NOTE,
     );
     CreateChatForWorkItemParams {

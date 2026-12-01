@@ -440,14 +440,14 @@ fn harness_from_env() -> mast_engine::HarnessId {
     }
 }
 
-/// `zeron sync`: dial the running engine's IPC and print per-room sync state.
+/// `mast sync`: dial the running engine's IPC and print per-room sync state.
 /// The introspection surface every 2026-08 incident was missing — "is this
 /// device's workspace room actually receiving?" as a one-liner.
 async fn sync_cli(ipc_port: u16) -> anyhow::Result<()> {
     let client = mast_rpc::connect_ws(&format!("ws://127.0.0.1:{ipc_port}"))
         .await
         .map_err(|e| {
-            anyhow::anyhow!("no engine listening on 127.0.0.1:{ipc_port} ({e}) — is zeron running?")
+            anyhow::anyhow!("no engine listening on 127.0.0.1:{ipc_port} ({e}) — is mast running?")
         })?;
     let status = client
         .call(mast_rpc::methods::SYNC_STATUS, serde_json::json!({}))

@@ -638,6 +638,9 @@ pub enum MergedPrCompletion {
     Automatic,
 }
 
+/// `createdBy` of the suggested rules Mast ships.
+pub const BUILT_IN_RULE_PROVENANCE: &str = "built-in";
+
 /// A user-configured command approval rule. Evaluation must fail closed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "ApprovalRuleWire", into = "ApprovalRuleWire")]
@@ -886,7 +889,7 @@ pub fn suggested_approval_rules(space_id: &str) -> Vec<ApprovalRule> {
     .map(|(key, label, pattern, isolated)| ApprovalRule {
         id: crate::derive_id(space_id, key),
         label: label.into(),
-        created_by: "built-in".into(),
+        created_by: BUILT_IN_RULE_PROVENANCE.into(),
         harness: ApprovalRuleHarness::Any,
         enabled: false,
         argv_prefix: Vec::new(),
@@ -1638,6 +1641,18 @@ impl WorkOutlineSnapshot {
     /// repaired tree and instructions.
     pub fn effective_instructions(&self, work_item_id: &str) -> EffectiveInstructions {
         resolve_effective_instructions_in(work_item_id, &self.items, &self.instructions)
+    }
+
+    /// [`Self::effective_instructions`] as the item's budget is judged: a
+    /// project with a Manager record also carries the built-in Manager role,
+    /// which its Manager's revisions include. For display and budget checks
+    /// only; revisions and drift hashes stack the role themselves.
+    pub fn budgeted_instructions(&self, work_item_id: &str) -> EffectiveInstructions {
+        let effective = self.effective_instructions(work_item_id);
+        match self.standing_role(crate::StandingRoleKind::Manager, work_item_id) {
+            Some(role) => effective.with_manager_role(Some(role)),
+            None => effective,
+        }
     }
 
     pub fn chat_instruction_state(&self, chat_id: &str) -> Option<&ChatInstructionState> {

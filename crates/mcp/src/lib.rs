@@ -44,6 +44,9 @@ pub struct McpConfig {
     /// pairing (`MAST_PEER_TOKEN`). When set, this server proxies that engine
     /// instead of the local one and presents no Run token.
     pub peer: Option<(String, String)>,
+    /// With a peer, the Run token kept only to admit this server's mutations
+    /// at the local engine; it is never presented to the peer.
+    pub local_token: Option<String>,
 }
 
 impl std::fmt::Debug for McpConfig {
@@ -76,6 +79,7 @@ impl McpConfig {
         Self {
             ipc_port,
             token: if peer.is_some() { None } else { token_from_env() },
+            local_token: if peer.is_some() { token_from_env() } else { None },
             peer,
         }
     }
@@ -83,11 +87,17 @@ impl McpConfig {
 
 /// Run the MCP server on this process's stdin/stdout until stdin closes.
 pub async fn run(config: McpConfig) -> anyhow::Result<()> {
-    let zeron = match config.peer {
-        Some((url, bearer)) => Mast::new_peer(url, bearer),
+    let mast = match config.peer {
+        Some((url, bearer)) => {
+            let peer = Mast::new_peer(url, bearer);
+            match config.local_token {
+                Some(token) => peer.with_admission(format!("ws://127.0.0.1:{}", config.ipc_port), token),
+                None => peer,
+            }
+        }
         None => Mast::new(format!("ws://127.0.0.1:{}", config.ipc_port), config.token),
     };
-    let tools = Tools::new(std::sync::Arc::new(zeron));
+    let tools = Tools::new(std::sync::Arc::new(mast));
     serve_stdio(std::sync::Arc::new(tools)).await
 }
 

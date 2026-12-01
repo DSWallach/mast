@@ -5,7 +5,7 @@
 #   scripts/rename-map.sh            rewrite the working tree (and git mv paths)
 #   scripts/rename-map.sh < a.patch  rewrite a patch on stdout (git format-patch)
 #
-# Covers the crate/module/path renames (docs/plans/rename-migration.md §7).
+# Covers the crate/module/path renames (docs/internal/plans/rename-migration.md §7).
 # Runtime names that kept an alias (env vars, artifact scheme, ...) are NOT
 # mapped: upstream spells them the old way and Mast still reads that spelling.
 set -euo pipefail

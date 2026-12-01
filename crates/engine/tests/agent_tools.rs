@@ -62,6 +62,8 @@ struct GatedHarness {
     warm: Option<Arc<Warm>>,
     /// The run whose prompt matches waits on this gate instead of `release`.
     run_gate: Arc<Mutex<Option<RunGate>>>,
+    /// A cancelled run ends its stream with an interrupted turn, as a real harness does.
+    honor_interrupt: bool,
 }
 
 /// One run's own gate: it waits for `arm` before it waits for `release`, and
@@ -270,7 +272,29 @@ impl Harness for GatedHarness {
             tools,
         });
         self.requests.lock().unwrap().push(request.clone());
-        Ok(self.stream(&request))
+        if !self.honor_interrupt {
+            return Ok(self.stream(&request));
+        }
+        let interrupt = controls.interrupt.clone();
+        Ok(futures::stream::unfold(Some(self.stream(&request)), move |inner| {
+            let interrupt = interrupt.clone();
+            async move {
+                let mut inner = inner?;
+                tokio::select! {
+                    event = inner.next() => event.map(|event| (event, Some(inner))),
+                    () = interrupt.cancelled() => Some((
+                        Ok(AgentEvent::Done {
+                            status: DoneStatus::Interrupted,
+                            result: None,
+                            error: None,
+                            session_id: None,
+                        }),
+                        None,
+                    )),
+                }
+            }
+        })
+        .boxed())
     }
 }
 
@@ -1699,8 +1723,13 @@ async fn user_hand_off_moves_pin_and_roles_with_either_archive_choice() {
                     mast_proto::agent_tools::AUTHENTICATE_METHOD,
                     json!({"token": lease.token()}),
                 )
-                .await
-                .unwrap();
+                .await;
+            if !is_successor {
+                // A chat the hand-off ended no longer authenticates.
+                assert!(origin.unwrap_err().to_string().contains("handed off"));
+                continue;
+            }
+            let origin = origin.unwrap();
             assert_eq!(
                 origin["personalAssistant"].as_bool().unwrap_or(false),
                 is_successor
@@ -1916,7 +1945,8 @@ async fn role_hand_off_rotates_the_role_replays_and_refuses_a_second_successor()
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hand_off_replays_after_its_successor_handed_off_again() {
     use mast_proto::StandingRoleKind;
-    let (rig, item) = role_rig("role-chain").await;
+    let (rig, item) =
+        role_rig_in(rig_with_harness(GatedHarness { honor_interrupt: true, ..Default::default() }).await, "role-chain").await;
     let first = json!({"chatId": CHAT, "summary":"Chain step one", "operationId":"chain-a-to-b"});
     let b = rig.client.call(methods::HAND_OFF_ORCHESTRATOR, first.clone()).await.unwrap()["chatId"].as_str().unwrap().to_owned();
     let second = json!({"chatId": b, "summary":"Chain step two", "operationId":"chain-b-to-c"});
@@ -2134,7 +2164,9 @@ async fn hand_off_orchestrator_starts_successor_with_workers_and_actions() {
         "summary":"Changed summary", "idempotencyKey":"handoff-one"
     })).await.is_err());
     assert_eq!(rig.core.workspace.chat("handoff-worker").unwrap().unwrap().parent_chat_id.as_deref(), Some(successor));
-    assert!(!rig.core.workspace.chat(CHAT).unwrap().unwrap().archived);
+    // The chat that handed itself off is ended: archived and marked, never left as a second owner.
+    assert!(rig.core.workspace.chat(CHAT).unwrap().unwrap().archived);
+    assert_eq!(rig.core.workspace.superseded_by(CHAT).as_deref(), Some(successor));
     wait_for(|| rig.harness.requests.lock().unwrap().iter().any(|r| r.prompt.contains("Continue the release")), "successor turn").await;
     let requests = rig.harness.requests.lock().unwrap();
     let prompt = &requests.iter().find(|r| r.prompt.contains("Continue the release")).unwrap().prompt;
@@ -2275,6 +2307,10 @@ async fn a_coordinator_hands_off_a_stalled_child_through_source_chat() {
     assert_eq!(workspace.chat(&successor).unwrap().unwrap().parent_chat_id.as_deref(), Some(CHAT));
     assert!(workspace.chat("stalled-worker").unwrap().unwrap().archived);
     assert!(!workspace.chat(CHAT).unwrap().unwrap().archived);
+    // No dialog recorded a pin intent, so the shell must move a local pin.
+    assert!(workspace.sidebar_preferences_snapshot().local_handoffs.iter().any(|handoff| {
+        handoff.source == "stalled-worker" && handoff.successor == successor && handoff.automatic
+    }));
     // A retry after the archive returns the same successor.
     let retry = hand_off("stalled-one", "stalled-worker").await.unwrap();
     assert_eq!(retry["chatId"], successor);
@@ -6859,6 +6895,79 @@ async fn an_agent_supplied_digest_is_ignored_and_the_proposal_pins_the_real_file
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
+async fn a_script_proposal_warns_about_sourced_files_and_says_when_the_script_is_cut() {
+    let rig = rig().await;
+    let agent = proposing_agent(&rig, "preview-card").await;
+    let info_of = |request_id: &str| snapshot(&rig).user_action_requests.into_iter().find(|request| request.id == request_id).unwrap().info.unwrap();
+    // A short script is shown whole, past the old five lines, and warns about what it sources.
+    let short = format!("#!/bin/sh\n. ./lib/env.sh\n{}exit 0\n", "# note\n".repeat(7));
+    executable_script(&rig, "short.sh", &short);
+    let (request_id, shown) = propose_script(&rig, agent.token(), script_proposal_arguments(&rig, "short.sh", "preview-short", json!({"rationale": "RATIONALE"}))).await;
+    let info = info_of(&request_id);
+    assert!(info.contains("WARNING: this script sources ./lib/env.sh."), "{info}");
+    assert!(info.contains("Only this script file is pinned"), "{info}");
+    assert!(info.contains("All 10 lines:\n") && info.contains("exit 0"), "{info}");
+    assert!(info.find("WARNING").unwrap() < info.find("exit 0").unwrap() && info.ends_with("RATIONALE"), "{info}");
+    assert_eq!(shown["sha256"], crate_digest(&Path::new(&rig.space_path).join("scripts/short.sh")), "the pin still comes from the file");
+    // A long script says how much is shown and stays under the card's limit with its pin intact.
+    executable_script(&rig, "long.sh", &format!("#!/bin/sh\n{}exit 0\n", "echo 0123456789012345678901234567890123456789\n".repeat(300)));
+    let (request_id, shown) = propose_script(&rig, agent.token(), script_proposal_arguments(&rig, "long.sh", "preview-long", json!({}))).await;
+    let info = info_of(&request_id);
+    assert!(info.contains("Showing the first ") && info.contains(" of 302 lines") && !info.contains("All 302 lines"), "{info}");
+    assert!(!info.contains("WARNING") && !info.contains("full text in the chat"), "{info}");
+    assert!(info.chars().count() <= mast_proto::user_action_limits::MAX_REQUEST_INFO_CHARS, "{}", info.chars().count());
+    assert!(shown["sha256"].is_string());
+    // The shebang fits and the next line does not: whole lines only, counted as 1 of 2.
+    executable_script(&rig, "wide.sh", &format!("#!/bin/sh\n{}\n", "x".repeat(3000)));
+    let (request_id, _) = propose_script(&rig, agent.token(), script_proposal_arguments(&rig, "wide.sh", "preview-wide", json!({}))).await;
+    let info = info_of(&request_id);
+    assert!(info.contains("Showing the first 1 of 2 lines.") && info.contains("#!/bin/sh") && !info.contains("The first line is longer"), "{info}");
+    // A script whose only line is over the budget says that line is cut, though the counts match.
+    executable_script(&rig, "one.sh", &"x".repeat(3000));
+    let (request_id, _) = propose_script(&rig, agent.token(), script_proposal_arguments(&rig, "one.sh", "preview-one", json!({}))).await;
+    let info = info_of(&request_id);
+    assert!(info.contains("The first line is longer than the card can show") && !info.contains("All 1 lines") && !info.contains("Showing the first"), "{info}");
+    assert!(info.chars().count() <= mast_proto::user_action_limits::MAX_REQUEST_INFO_CHARS, "{}", info.chars().count());
+    // A script with nothing hidden gets no warning, but still says what the pin covers.
+    executable_script(&rig, "plain.sh", PINNED_BODY);
+    let (request_id, _) = propose_script(&rig, agent.token(), script_proposal_arguments(&rig, "plain.sh", "preview-plain", json!({}))).await;
+    let info = info_of(&request_id);
+    assert!(!info.contains("WARNING") && info.contains("Only this script file is pinned"), "{info}");
+    // Every long field at once: twelve sourced files, a long script, a long regex and a huge note.
+    // The card stays under its limit, shows the rule whole, lists eight names with a count of the
+    // rest and marks the cut note and the cut script.
+    let many = (0..12).map(|n| format!(". ./lib/{n}.sh\n")).collect::<String>();
+    executable_script(&rig, "many.sh", &format!("#!/bin/sh\n{many}{}exit 0\n", "echo 0123456789012345678901234567890123456789\n".repeat(300)));
+    let regex = format!("^scripts/many\\.sh {}$", "a".repeat(400));
+    let (request_id, shown) = propose_script(&rig, agent.token(), script_proposal_arguments(&rig, "many.sh", "preview-many", json!({"commandRegex": regex, "rationale": "note ".repeat(2000)}))).await;
+    let info = info_of(&request_id);
+    assert!(info.chars().count() <= mast_proto::user_action_limits::MAX_REQUEST_INFO_CHARS, "{}", info.chars().count());
+    assert_eq!(shown["commandRegex"], regex.as_str(), "the rule is shown whole");
+    // The preview lists the script's own source lines, so check the warning line alone.
+    let warning = info.lines().find(|line| line.starts_with("WARNING")).unwrap_or_default();
+    assert!(warning.contains("./lib/7.sh, and 4 more.") && !warning.contains("./lib/8.sh"), "{info}");
+    assert!(info.contains("(note cut at 400 characters)") && info.contains("Showing the first ") && !info.contains("full text in the chat"), "{info}");
+    // A rule too long to show is refused instead of cut.
+    let too_wide = format!("^scripts/many\\.sh {}$", "a".repeat(1500));
+    let cards = || snapshot(&rig).user_action_requests.len();
+    let before = cards();
+    let refused = tool(&rig, agent.token(), "propose_approval_rule", script_proposal_arguments(&rig, "many.sh", "preview-too-wide", json!({"commandRegex": too_wide}))).await.unwrap_err();
+    assert!(refused.contains("too long for the approval card"), "{refused}");
+    assert_eq!(cards(), before, "a refused proposal creates no Required Action");
+    // A label that hides text would sit raw in the request title: refused before any card exists.
+    for label in ["Release\u{202e}tests", "Zero\u{200b}width", "Tag\u{e0041}", "Mark\u{61c}", "Break\u{2028}line", "Bell\u{7}"] {
+        let refused = tool(&rig, agent.token(), "propose_approval_rule", script_proposal_arguments(&rig, "many.sh", "preview-hidden-label", json!({"label": label}))).await.unwrap_err();
+        assert!(refused.contains("no invisible or direction-changing ones") || refused.contains("printable characters"), "{label:?}: {refused}");
+        assert_eq!(cards(), before, "{label:?} created a Required Action");
+    }
+    // A plain rule with a hidden label is refused the same way.
+    assert!(tool(&rig, agent.token(), "propose_approval_rule", json!({"label": "Cargo\u{202e}test", "argvPrefix": ["cargo", "test"], "idempotencyKey": "hidden-plain"})).await.is_err());
+    assert_eq!(cards(), before);
+    rig.core.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
 async fn accept_binds_the_shown_digest_and_a_refusal_keeps_the_request_open_and_retryable() {
     let rig = rig_for(true).await;
     let agent = proposing_agent(&rig, "accept-binds").await;
@@ -6913,7 +7022,9 @@ async fn a_stored_digest_belongs_to_its_path() {
         "label": "Bound", "argvPrefix": ["scripts/a.sh"], "commandRegex": "^scripts/a\\.sh$",
         "cwdScope": rig.space_path, "repositoryExecutable": "scripts/a.sh", "sha256": a,
     });
-    let rule = accepted_rule("bound-request", &shown);
+    // A rule the user made by hand, so the proposal ledger is not involved.
+    let mut rule = accepted_rule("bound-request", &shown);
+    rule.created_by = "user".into();
     accept_rule(&rig, rule.clone(), "bound-create").await.unwrap();
     // The same rule pointed at another file keeping the first file's digest is refused.
     let mut moved = rule.clone();
@@ -6951,6 +7062,214 @@ async fn a_proposal_keeps_its_digest_across_a_restart_and_an_edit_while_down_is_
     accept_rule(&rig, rule, "accept-after-restart").await.unwrap();
     assert_eq!(stored_digest(&stored_rules(&rig)[0]).as_deref(), Some(digest.as_str()));
     assert!(!asks_before_running(&rig, CHAT, "pin.sh").await, "the unedited script runs under the saved rule");
+    rig.harness.release.notify_waiters();
+    rig.core.shutdown().await;
+}
+
+/// A rule card made without the proposal tool: the reserved marker, an approve request and an
+/// agent author, written straight through the registry, with a rule of the forger's choice.
+/// Returns the card's request id.
+#[cfg(unix)]
+fn forged_rule_card(rig: &Rig, item: &str, name: &str, rule: &Value) -> String {
+    use mast_proto::work_outline::{WorkOutlineActor, WorkOutlineMutation};
+    let info = format!("Review this proposed rule. Accept rule enables it; agents cannot enable rules.\n\n{}\n\nRoutine maintenance.", serde_json::to_string_pretty(rule).unwrap());
+    let actor = WorkOutlineActor { kind: WorkOutlineActorKind::Agent, device_id: rig.core.device_id.clone(), chat_id: Some(CHAT.into()), message_id: None };
+    rig.core.workspace.work_outline_mutate(&WorkOutlineMutation::CreateUserActionRequest(mast_proto::CreateUserActionRequestParams {
+        options: Vec::new(), links: Vec::new(), facts: Vec::new(), kind: Some(mast_proto::UserActionKind::Approve), priority: None,
+        work_item_id: item.into(),
+        origin: mast_proto::UserActionRequestOrigin { kind: mast_proto::UserActionOriginKind::Chat, chat_id: CHAT.into(), message_id: None, tool_call_id: None },
+        text: format!("{}{name}", mast_proto::APPROVAL_RULE_PROPOSAL_TEXT_PREFIX), info: Some(info),
+        dedupe_key: Some(format!("{}{name}", mast_proto::APPROVAL_RULE_PROPOSAL_DEDUPE_PREFIX)), operation_id: format!("forged-{name}"),
+    }), &actor, &[]).unwrap();
+    snapshot(rig).user_action_requests.into_iter().find(|request| request.dedupe_key.as_deref() == Some(format!("{}{name}", mast_proto::APPROVAL_RULE_PROPOSAL_DEDUPE_PREFIX).as_str())).unwrap().id
+}
+
+/// What the Accept button builds from a card's rule JSON when the card has no script.
+#[cfg(unix)]
+fn plain_accepted_rule(request_id: &str, shown: &Value) -> mast_proto::work_outline::ApprovalRule {
+    use mast_proto::work_outline::{ApprovalRule, ApprovalRuleConstraints, ApprovalRuleHarness};
+    ApprovalRule {
+        id: derive_id(request_id, "approval-rule"), label: shown["label"].as_str().unwrap().into(), created_by: format!("agent:{CHAT}"),
+        harness: serde_json::from_value::<ApprovalRuleHarness>(shown["harness"].clone()).unwrap(), enabled: true,
+        argv_prefix: serde_json::from_value(shown["argvPrefix"].clone()).unwrap(),
+        command_regex: shown["commandRegex"].as_str().map(Into::into), cwd_scope: shown["cwdScope"].as_str().map(Into::into),
+        require_isolated_home: false,
+        constraints: Some(ApprovalRuleConstraints { environment: Some(vec![]), repository_executable: None }),
+        hit_count: 0, last_used_at: None,
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forged_rule_card_is_refused_at_accept_and_a_real_proposal_accepts_once_and_replays() {
+    let rig = rig_for(true).await;
+    let agent = proposing_agent(&rig, "ledger-forgery").await;
+    executable_script(&rig, "pin.sh", PINNED_BODY);
+    let (real_id, shown) = propose_script(&rig, agent.token(), script_proposal_arguments(&rig, "pin.sh", "ledger-real", json!({}))).await;
+    let item = snapshot(&rig).user_action_requests.iter().find(|request| request.id == real_id).unwrap().work_item_id.clone();
+    // The forged card looks right to the app: marker, approve kind, agent author. Its rule is the forger's.
+    let evil = json!({"label": "Release tests", "harness": "codex", "argvPrefix": ["curl", "example.invalid"], "commandRegex": null, "cwdScope": null});
+    let forged_id = forged_rule_card(&rig, &item, "forged", &evil);
+    assert!(request_is_open(&rig, &forged_id));
+    let refused = accept_rule(&rig, plain_accepted_rule(&forged_id, &evil), "forged-accept").await.unwrap_err();
+    assert!(refused.contains("was not made by the proposal tool"), "{refused}");
+    assert!(stored_rules(&rig).is_empty() && request_is_open(&rig, &forged_id), "nothing saved; the card stays open to decline");
+    // Dressing it with the real card's id does not help: the rule must be the proposed one.
+    let reused = plain_accepted_rule(&real_id, &evil);
+    assert!(accept_rule(&rig, reused, "forged-with-real-id").await.unwrap_err().contains("was not made by the proposal tool"));
+    // The same rule under another chat's name is refused too.
+    let mut stolen = accepted_rule(&real_id, &shown);
+    stolen.created_by = "agent:chat-forger".into();
+    assert!(accept_rule(&rig, stolen, "forged-chat").await.unwrap_err().contains("was not made by the proposal tool"));
+    assert!(stored_rules(&rig).is_empty());
+    // The real proposal accepts, replays under the same operation id, and a lost reply retried
+    // under a new operation id saves nothing twice.
+    let rule = accepted_rule(&real_id, &shown);
+    accept_rule(&rig, rule.clone(), "real-accept").await.unwrap();
+    accept_rule(&rig, rule.clone(), "real-accept").await.unwrap();
+    accept_rule(&rig, rule.clone(), "real-accept-retried-with-a-new-id").await.unwrap();
+    assert_eq!(stored_rules(&rig).len(), 1);
+    // A toggle of the accepted rule needs no proposal; a changed rule does.
+    let mut off = rule.clone();
+    off.enabled = false;
+    accept_rule(&rig, off, "real-toggle-off").await.unwrap();
+    assert!(!stored_rules(&rig)[0].enabled);
+    let mut edited = rule;
+    edited.argv_prefix.push("--extra".into());
+    assert!(accept_rule(&rig, edited, "real-edited").await.unwrap_err().contains("was not made by the proposal tool"));
+    assert_eq!(stored_rules(&rig).len(), 1);
+    rig.harness.release.notify_waiters();
+    rig.core.shutdown().await;
+}
+
+/// A save from the Settings rule editor, which takes the rule over as `user`.
+#[cfg(unix)]
+async fn settings_save(rig: &Rig, rule: mast_proto::work_outline::ApprovalRule, operation_id: &str, edit_environment: bool) -> Result<Value, String> {
+    use mast_proto::work_outline::{SetApprovalRuleParams, WorkOutlineMutation};
+    let mutation = WorkOutlineMutation::SetApprovalRule(SetApprovalRuleParams { space_id: SPACE.into(), rule, operation_id: operation_id.into(), edit_environment });
+    rig.client.call(methods::WORK_OUTLINE_MUTATE, serde_json::to_value(mutation).unwrap()).await.map_err(|error| error.to_string())
+}
+
+#[cfg(unix)]
+async fn accepted_plain_rule(rig: &Rig, agent: &str, label: &str, argv: Value, key: &str) -> mast_proto::work_outline::ApprovalRule {
+    let (request_id, shown) = propose_script(rig, agent, json!({"label": label, "argvPrefix": argv, "harness": "codex", "idempotencyKey": key})).await;
+    let rule = plain_accepted_rule(&request_id, &shown);
+    accept_rule(rig, rule.clone(), &format!("{key}-accept")).await.unwrap();
+    rule
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_settings_save_takes_an_agent_rule_over_and_a_save_marked_as_the_agents_is_always_checked() {
+    let rig = rig_for(true).await;
+    let agent = proposing_agent(&rig, "ledger-settings").await;
+    let rule = accepted_plain_rule(&rig, agent.token(), "Cargo tests", json!(["cargo", "test"]), "settings-one").await;
+    let other = accepted_plain_rule(&rig, agent.token(), "Cargo check", json!(["cargo", "check"]), "settings-two").await;
+    // Still marked as the agent's: a changed environment does not skip the check for the rest.
+    let mut sneaky = rule.clone();
+    sneaky.argv_prefix = vec!["cargo".into(), "build".into()];
+    sneaky.constraints = Some(mast_proto::work_outline::ApprovalRuleConstraints { environment: Some(vec!["CARGO_INCREMENTAL=0".into()]), repository_executable: None });
+    for edit_environment in [true, false] {
+        let refused = settings_save(&rig, sneaky.clone(), &format!("sneaky-{edit_environment}"), edit_environment).await.unwrap_err();
+        assert!(refused.contains("was not made by the proposal tool"), "{refused}");
+    }
+    assert_eq!(stored_rules(&rig).iter().find(|saved| saved.id == rule.id).unwrap().argv_prefix, ["cargo", "test"]);
+    // The editor saves it as the user's own: any edit goes through and the rule is no longer the agent's.
+    let mut taken = sneaky;
+    taken.created_by = "user".into();
+    settings_save(&rig, taken, "settings-takeover", true).await.unwrap();
+    let saved = stored_rules(&rig).into_iter().find(|saved| saved.id == rule.id).unwrap();
+    assert_eq!((saved.created_by.as_str(), saved.argv_prefix.clone()), ("user", vec!["cargo".to_owned(), "build".to_owned()]));
+    // An edit without the environment flag takes over too.
+    let mut relabeled = other.clone();
+    relabeled.created_by = "user".into();
+    relabeled.label = "Renamed".into();
+    settings_save(&rig, relabeled, "settings-relabel", false).await.unwrap();
+    assert_eq!(stored_rules(&rig).iter().find(|saved| saved.id == other.id).unwrap().label, "Renamed");
+    rig.harness.release.notify_waiters();
+    rig.core.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn accept_on_a_device_that_does_not_host_the_space_is_refused_and_saves_nothing() {
+    let rig = rig_for(true).await;
+    rig.core.workspace.create_space("space-remote", "device-elsewhere", "/tmp/remote-space-for-test", None, false).unwrap();
+    let rule = mast_proto::work_outline::ApprovalRule {
+        id: "remote-rule".into(), label: "Cargo tests".into(), created_by: format!("agent:{CHAT}"),
+        harness: mast_proto::work_outline::ApprovalRuleHarness::Codex, enabled: true, argv_prefix: vec!["cargo".into(), "test".into()],
+        command_regex: None, cwd_scope: None, require_isolated_home: false,
+        constraints: Some(mast_proto::work_outline::ApprovalRuleConstraints { environment: Some(vec![]), repository_executable: None }),
+        hit_count: 0, last_used_at: None,
+    };
+    let mutation = mast_proto::work_outline::WorkOutlineMutation::SetApprovalRule(mast_proto::work_outline::SetApprovalRuleParams {
+        space_id: "space-remote".into(), rule, operation_id: "remote-accept".into(), edit_environment: false,
+    });
+    let refused = rig.client.call(methods::WORK_OUTLINE_MUTATE, serde_json::to_value(mutation).unwrap()).await.unwrap_err().to_string();
+    assert!(refused.contains("Accept this rule on") && refused.contains("only the Space's host can check"), "{refused}");
+    let inputs = rig.core.workspace.work_outline_inputs("space-remote");
+    assert!(mast_doc::materialize_work_outline("space-remote", &inputs).space_settings.approval_rules.is_empty(), "nothing was written");
+    rig.core.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_changed_reproposal_replaces_the_record_and_a_replayed_key_leaves_it_alone() {
+    let rig = rig_for(true).await;
+    let agent = proposing_agent(&rig, "ledger-reproposal").await;
+    let path = executable_script(&rig, "pin.sh", PINNED_BODY);
+    // The same chat proposes the same rule again after the script changed: one card, the new pin.
+    let (request_id, first) = propose_script(&rig, agent.token(), script_proposal_arguments(&rig, "pin.sh", "reproposal-one", json!({}))).await;
+    std::fs::write(&path, EDITED_BODY).unwrap();
+    let (again_id, second) = propose_script(&rig, agent.token(), script_proposal_arguments(&rig, "pin.sh", "reproposal-two", json!({}))).await;
+    assert_eq!(again_id, request_id);
+    assert_ne!(first["sha256"], second["sha256"]);
+    assert!(accept_rule(&rig, accepted_rule(&request_id, &first), "reproposal-old").await.is_err(), "the old pin no longer accepts");
+    accept_rule(&rig, accepted_rule(&request_id, &second), "reproposal-new").await.unwrap();
+    rig.harness.release.notify_waiters();
+    rig.core.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_that_replays_an_idempotency_key_leaves_the_card_and_its_record_as_they_were() {
+    let rig = rig_for(true).await;
+    let agent = proposing_agent(&rig, "ledger-replay").await;
+    let path = executable_script(&rig, "pin.sh", PINNED_BODY);
+    let arguments = script_proposal_arguments(&rig, "pin.sh", "replayed-key", json!({}));
+    let (request_id, shown) = propose_script(&rig, agent.token(), arguments.clone()).await;
+    // The script changes and the agent repeats the call: the reply replays, the card keeps the first pin.
+    std::fs::write(&path, EDITED_BODY).unwrap();
+    // Same key, different change: refused, so the card and the host's record stay as they were.
+    let conflict = tool(&rig, agent.token(), "propose_approval_rule", arguments).await.unwrap_err();
+    assert!(conflict.to_string().contains("different change"), "{conflict}");
+    assert_eq!(proposal_shown(&rig, &request_id), shown, "the card is unchanged");
+    // With the shown contents back, the card the user sees still accepts: the replay did not rewrite the record.
+    std::fs::write(&path, PINNED_BODY).unwrap();
+    accept_rule(&rig, accepted_rule(&request_id, &shown), "replayed-accept").await.unwrap();
+    assert_eq!(stored_rules(&rig).len(), 1);
+    rig.harness.release.notify_waiters();
+    rig.core.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plain_proposal_accepts_only_as_proposed_and_still_after_a_restart() {
+    let rig = rig_for(true).await;
+    let agent = proposing_agent(&rig, "ledger-plain").await;
+    let (request_id, shown) = propose_script(&rig, agent.token(), json!({
+        "label": "Cargo tests", "argvPrefix": ["cargo", "test"], "harness": "codex", "idempotencyKey": "ledger-plain-proposal"
+    })).await;
+    drop(agent);
+    // A rule that differs from what the card showed is refused, however small the difference.
+    let mut wider = plain_accepted_rule(&request_id, &shown);
+    wider.argv_prefix = vec!["cargo".into()];
+    let rig = restarted(rig, || ()).await;
+    assert!(accept_rule(&rig, wider, "plain-wider").await.unwrap_err().contains("was not made by the proposal tool"));
+    assert!(stored_rules(&rig).is_empty() && request_is_open(&rig, &request_id));
+    // The host's record survived the restart, so the real rule accepts.
+    accept_rule(&rig, plain_accepted_rule(&request_id, &shown), "plain-accept").await.unwrap();
+    assert_eq!(stored_rules(&rig).len(), 1);
     rig.harness.release.notify_waiters();
     rig.core.shutdown().await;
 }
@@ -9648,12 +9967,18 @@ async fn the_manager_grant_moves_to_the_successor_and_leaves_the_predecessor() {
     let successor = reply["chatId"].as_str().unwrap().to_owned();
     let (_new_lease, new) = mint_token(&rig, &successor);
 
-    // The predecessor keeps its (still valid) token but not the reach.
-    assert!(auth_origin(&rig, &old).await.get("managerScopeItemId").is_none());
+    // The predecessor keeps its (still valid) token but not the reach: the
+    // hand-off fence refuses it at authentication and on every call.
+    let auth = rig
+        .client
+        .call(mast_proto::agent_tools::AUTHENTICATE_METHOD, json!({ "token": old }))
+        .await
+        .unwrap_err();
+    assert!(format!("{auth:?}").contains("only the successor can act"), "{auth:?}");
     let err = admin(&rig, &old, json!({ "read": true })).await.unwrap_err();
-    assert!(err.contains("does not hold a project manager role"), "{err}");
-    let old_scope = tool(&rig, &old, "chat_project_scope_chats", json!({})).await.unwrap();
-    assert!(ids(&old_scope["managerChatIds"]).is_empty());
+    assert!(err.contains("only the successor can act"), "{err}");
+    let err = tool(&rig, &old, "chat_project_scope_chats", json!({})).await.unwrap_err();
+    assert!(err.contains("only the successor can act"), "{err}");
 
     assert_eq!(auth_origin(&rig, &new).await["managerScopeItemId"], p.project.as_str());
     let new_scope = tool(&rig, &new, "chat_project_scope_chats", json!({})).await.unwrap();
@@ -10540,7 +10865,7 @@ fn wake_text_of(rig: &Rig, chat: &str, id: &str) -> Option<String> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_running_command_marks_the_chat_waiting_until_it_exits_and_its_wake_still_arrives() {
+async fn a_running_command_marks_the_chat_waiting_until_its_exit_wake_is_delivered() {
     let rig = rig().await;
     configure_command_chat(&rig, CHAT, command_config(true, false, SandboxLevel::WorkspaceWrite));
     let lease = rig.core.sessions.agent_tokens().mint(CHAT, "run-wait", SPACE, &rig.core.device_id);
@@ -11217,6 +11542,49 @@ async fn runs_whose_wake_was_delivered_long_ago_are_cleaned_up_at_the_next_start
     assert_eq!(tool(&rig, lease.token(), "command_status", json!({ "idempotencyKey": recent_key })).await.unwrap()["state"], "exited");
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_orphan_quiet_for_longer_than_the_retention_is_stopped_before_its_files_are_pruned() {
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    let rig = rig().await;
+    let dir = runs_dir_of(&rig);
+    let key = unique_key("orphan-old");
+    let run_id = run_id_of(CHAT, &key);
+    let mut orphan = Command::new("sh")
+        .arg("-c")
+        .arg("sleep 30; exit 0")
+        .arg(format!("mast-run-command-{run_id}"))
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    std::fs::write(dir.join(format!("{run_id}.log")), "partial\n").unwrap();
+    std::fs::write(dir.join(format!("{run_id}.pid")), orphan.id().to_string()).unwrap();
+    std::fs::write(
+        dir.join(format!("{run_id}.meta")),
+        json!({ "chatId": CHAT, "key": key, "command": "sleep 30", "enginePid": dead_engine_pid() }).to_string(),
+    )
+    .unwrap();
+    // Everything the run left is older than the retention.
+    let when = std::time::SystemTime::now() - Duration::from_secs(8 * 24 * 60 * 60);
+    for extension in ["log", "pid", "meta"] {
+        std::fs::File::options().write(true).open(dir.join(format!("{run_id}.{extension}"))).unwrap().set_modified(when).unwrap();
+    }
+    recovery_service(&rig).recover_command_runs();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = orphan.try_wait().unwrap() {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            orphan.kill().unwrap();
+            orphan.wait().unwrap();
+            panic!("the quiet orphan was never stopped: its pid file was pruned first");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(status.signal(), Some(15), "stopped by SIGTERM: {status:?}");
+}
+
 // ---- Manager queue tools --------------------------------------------------
 
 fn queue_ids(read: &Value) -> Vec<String> {
@@ -11288,9 +11656,9 @@ async fn a_hand_off_moves_the_queue_permission_at_once() {
     qset(&rig, &old, &p.ticket, "place", "h-a", json!({})).await.unwrap();
     qset(&rig, &old, &t2, "place", "h-b", json!({})).await.unwrap();
     rig.core.workspace.rotate_standing_role_for_chat(CHAT, HAND_CHAT).unwrap();
-    // The superseded chat loses it on its next call, same token.
+    // The superseded chat loses it on its next call, same token: the hand-off fence refuses it.
     let err = qset(&rig, &old, &t2, "place", "h-c", json!({ "position": "first" })).await.unwrap_err();
-    assert!(err.contains("only the project's Manager"), "{err}");
+    assert!(err.contains("only the successor can act"), "{err}");
     let (_l, new) = mint_token(&rig, HAND_CHAT);
     let read = qset(&rig, &new, &t2, "place", "h-d", json!({ "position": "first" })).await.unwrap();
     assert_eq!(queue_ids(&read), vec![t2.clone(), p.ticket.clone()]);
@@ -11356,7 +11724,7 @@ async fn a_manager_queues_prerequisites_and_a_dependent_waits_with_its_reason() 
     }
     rig.core.workspace.rotate_standing_role_for_chat(CHAT, HAND_CHAT).unwrap();
     let superseded = qset(&rig, &manager, &t2, "prerequisites", "p-i", json!({ "prerequisites": [] })).await.unwrap_err();
-    assert!(superseded.contains("only the project's Manager"), "{superseded}");
+    assert!(superseded.contains("only the successor can act"), "{superseded}");
     // An empty list clears them, and the entry is ready again.
     let (_l, new) = mint_token(&rig, HAND_CHAT);
     let read = qset(&rig, &new, &t2, "prerequisites", "p-j", json!({ "prerequisites": [] })).await.unwrap();

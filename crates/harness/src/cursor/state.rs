@@ -17,12 +17,21 @@ pub(super) fn state_root() -> PathBuf {
     let root = mast_proto::env::var_os("MAST_CURSOR_STATE_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| crate::executable::home_or_current_dir().join(".zeron/cursor-state"));
+        .unwrap_or_else(|| default_state_root(&crate::executable::home_or_current_dir()));
     if root.is_absolute() {
         root
     } else {
         std::env::current_dir().unwrap_or_default().join(root)
     }
+}
+
+/// `~/.mast/cursor-state`, unless only the pre-rename `~/.zeron/cursor-state`
+/// exists: then keep using it so existing resumable agent state is not
+/// orphaned.
+fn default_state_root(home: &Path) -> PathBuf {
+    let current = home.join(".mast/cursor-state");
+    let legacy = home.join(".zeron/cursor-state");
+    if !current.exists() && legacy.exists() { legacy } else { current }
 }
 
 impl Lease {
@@ -94,6 +103,17 @@ impl Lease {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_state_root_is_mast_and_keeps_a_legacy_only_store() {
+        let home = tempfile::tempdir().unwrap();
+        assert_eq!(default_state_root(home.path()), home.path().join(".mast/cursor-state"));
+        std::fs::create_dir_all(home.path().join(".zeron/cursor-state")).unwrap();
+        assert_eq!(default_state_root(home.path()), home.path().join(".zeron/cursor-state"));
+        std::fs::create_dir_all(home.path().join(".mast/cursor-state")).unwrap();
+        assert_eq!(default_state_root(home.path()), home.path().join(".mast/cursor-state"));
+    }
+
     #[tokio::test]
     async fn overlapping_resume_waits_for_previous_owner_to_release() {
         let root = tempfile::tempdir().unwrap();
