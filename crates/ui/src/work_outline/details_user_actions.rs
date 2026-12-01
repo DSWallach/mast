@@ -112,6 +112,24 @@ impl WorkItemDetails {
         self.set_all_sections(open, cx);
     }
 
+    /// Whether a section is forced open by its page state right now (tests).
+    #[cfg(test)]
+    pub(crate) fn forced_sections_for_test(&self) -> &std::collections::HashSet<&'static str> {
+        &self.forced_sections
+    }
+
+    /// Whether any expander inside a section is open (tests).
+    #[cfg(test)]
+    pub(crate) fn any_nested_expanded_for_test(&self) -> bool {
+        !self.instructions_expanded.is_empty() || !self.templates.expanded.is_empty()
+    }
+
+    /// Give a section header keyboard focus (tests); it must have been drawn.
+    #[cfg(test)]
+    pub(crate) fn focus_section_for_test(&self, id: &'static str, window: &mut gpui::Window) {
+        window.focus(self.section_focus.get(id).expect("the section header has been drawn"));
+    }
+
     /// Expand Proposed instructions (the Outline / chat-header indicators).
     pub(crate) fn open_proposals(&mut self, cx: &mut Context<Self>) {
         self.reveal_section("proposals", cx);
