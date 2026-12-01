@@ -789,11 +789,12 @@ fn claude_tool_list(tool_set: &crate::agent_tools::ClaudeToolSet) -> String {
     }
     for tool in &tool_set.extra_tools {
         // Claude treats separators and the literal "default" specially.
-        if !tool.is_empty()
+        let valid = !tool.is_empty()
             && tool != "default"
-            && tool.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-            && !tools.contains(&tool.as_str())
-        {
+            && tool.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
+        if !valid {
+            tracing::warn!(tool = %tool, "ignoring extra_tools entry: only plain built-in tool names are supported");
+        } else if !tools.contains(&tool.as_str()) {
             tools.push(tool);
         }
     }
@@ -1838,6 +1839,18 @@ mod tests {
         assert_eq!(args_for(true, Some(&tools)), title_baseline);
         assert_eq!(title_baseline[baseline.len() + 2], "--tools");
         assert_eq!(title_baseline[baseline.len() + 3], "");
+    }
+
+    #[test]
+    fn extra_tools_drops_default_empty_and_non_builtin_names() {
+        let list = |extra: &[&str]| {
+            claude_tool_list(&crate::agent_tools::ClaudeToolSet {
+                role: mast_proto::LaunchRole::Worker,
+                extra_tools: extra.iter().map(|tool| tool.to_string()).collect(),
+            })
+        };
+        let core = CORE_TOOLS.join(",");
+        assert_eq!(list(&["default", "", "mcp__a-b__c", "Bash(ls)", "WebSearch", "WebSearch"]), format!("{core},WebSearch"));
     }
 
     #[test]
