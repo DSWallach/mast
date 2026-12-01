@@ -1451,6 +1451,11 @@ No active workers.");
         )>,
         automatic: Option<&AutomaticHandoff>,
     ) -> Result<CreateChatForWorkItemReply, WorkOutlineError> {
+        // Test seam: a launch held after it was prepared and before it runs. It waits
+        // before the gate, so a held launch does not block the hand-off's own launch.
+        while self.sessions.agent_tokens().manager_status().test_hook("launch_hold", &p.operation_id) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
         let _gate = self.gate.lock().await;
         self.launch_chat_for_work_item_locked(p, hand_off, automatic, None).await
     }
@@ -1462,10 +1467,6 @@ No active workers.");
         automatic: Option<&AutomaticHandoff>,
         scheduled: Option<(&mast_proto::ScheduledTaskDraft, Option<&str>)>,
     ) -> Result<CreateChatForWorkItemReply, WorkOutlineError> {
-        // Test seam: a launch held after it was prepared and before it runs.
-        while self.sessions.agent_tokens().manager_status().test_hook("launch_hold", &p.operation_id) {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
         let mut ticket = QuotaTicket::default();
         let result = self.launch_chat_for_work_item_attempt(p, hand_off, automatic, scheduled, &mut ticket).await;
         // The launch a tool call prepared has run (or failed): its call leaves

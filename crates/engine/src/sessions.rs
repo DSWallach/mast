@@ -4688,12 +4688,22 @@ async fn drive_run(
                 }
                 _ = tokio::time::sleep_until(
                     interrupt_deadline.unwrap_or_else(tokio::time::Instant::now)
-                ), if interrupt_deadline.is_some() => AgentEvent::Done {
-                    status: DoneStatus::Interrupted,
-                    result: None,
-                    error: None,
-                    session_id: None,
-                },
+                ), if interrupt_deadline.is_some() => {
+                    // A handed-off chat's turn ends only when its harness stream
+                    // ends (the harness reaps the process group, escalating to
+                    // SIGKILL): a synthesized Done here would report it stopped
+                    // while its process may still be writing.
+                    if inner.workspace().is_some_and(|workspace| workspace.superseded_by(&chat_id).is_some()) {
+                        interrupt_deadline = None;
+                        continue;
+                    }
+                    AgentEvent::Done {
+                        status: DoneStatus::Interrupted,
+                        result: None,
+                        error: None,
+                        session_id: None,
+                    }
+                }
                 _ = live_heartbeat.tick() => {
                     // Catch-all for any archive path that did not stop the
                     // run directly: a PARKED session of an archived chat ends.
