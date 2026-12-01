@@ -3511,7 +3511,7 @@ async fn a_manager_hand_off_holds_the_land_until_the_successor_arms_and_the_noti
     auto_drive(&f);
     f.queue.record_verdict(&request.id, by_reviewer(&sha, "reviewer-chat")).unwrap();
 
-    workspace.adopt_standing_role(StandingRoleKind::Manager, &project, "next-manager", &[]).unwrap();
+    workspace.rotate_standing_role_for_chat("manager", "next-manager").unwrap().expect("the Manager role rotates");
     assert!(!workspace.chat_is_manager("manager"), "the old Manager no longer holds the role");
     auto_drive(&f);
     let held = f.state(&request);
