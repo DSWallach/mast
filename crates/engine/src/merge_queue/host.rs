@@ -188,7 +188,6 @@ pub fn install(
         notifier.notify_chat(chat, key, text).map_err(|error| error.to_string())
     });
     queue.set_autoland_policy(Arc::new(HostPolicy::new(workspace.clone(), notice)));
-    queue.replay_auto_notices();
     let resolver = Arc::new(HostResolver::new(workspace.clone(), queue.clone(), dispatch.clone()));
     dispatch.set_completion_hook(completion_hook(workspace.clone(), queue.clone(), resolver));
     let feed = queue.clone();
@@ -200,5 +199,9 @@ pub fn install(
             Err(_) => run(),
         }
     })));
-    drop(super::autoland::spawn_driver(queue.clone(), cancel));
+    if tokio::runtime::Handle::try_current().is_ok() {
+        drop(super::autoland::spawn_driver(queue.clone(), cancel));
+    } else {
+        tracing::warn!("merge queue: no async runtime; the auto-land driver is not running");
+    }
 }

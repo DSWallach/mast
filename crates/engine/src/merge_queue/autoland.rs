@@ -549,6 +549,8 @@ pub fn spawn_driver(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut landings = queue.watch_landings();
+        let replay = queue.clone();
+        drop(tokio::task::spawn_blocking(move || replay.replay_auto_notices()).await);
         loop {
             if cancel.is_cancelled() {
                 return;
