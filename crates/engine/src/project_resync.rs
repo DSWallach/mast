@@ -18,7 +18,7 @@ use mast_proto::project_document_inventory::{
     DocumentationInventory, LivingDocClass, ResyncJob, ResyncStatus,
 };
 use mast_proto::work_outline_instructions::{TextDiffLine, diff_lines};
-use mast_proto::{WorkOutlineActor, WorkOutlineActorKind};
+use mast_proto::{ArtifactKind, WorkOutlineActor, WorkOutlineActorKind};
 use serde::{Deserialize, Serialize};
 
 use crate::artifacts::ArtifactsService;
@@ -80,6 +80,10 @@ pub struct ResyncView {
     pub job: Option<ResyncJob>,
     pub coverage_complete: bool,
     pub diff: Vec<TextDiffLine>,
+}
+
+fn is_plain_digest(hash: &str) -> bool {
+    !hash.is_empty() && hash.chars().all(|c| c.is_ascii_hexdigit())
 }
 
 /// The hash an approval is bound to.
@@ -307,9 +311,17 @@ impl ResyncService {
         std::fs::rename(&tmp, self.proposal_path(&proposal.hash)).map_err(|e| e.to_string())
     }
 
+    /// Drop a proposal body once no review or apply can need it. Best effort:
+    /// a file that stays behind is only unreferenced, never acted on.
+    fn forget_proposal(&self, hash: Option<&str>) {
+        if let Some(hash) = hash.filter(|hash| is_plain_digest(hash)) {
+            let _ = std::fs::remove_file(self.proposal_path(hash));
+        }
+    }
+
     fn load_proposal(&self, hash: &str) -> Option<StoredProposal> {
         // The hash comes from a client; it must be a plain digest.
-        if hash.is_empty() || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+        if !is_plain_digest(hash) {
             return None;
         }
         let bytes = std::fs::read(self.proposal_path(hash)).ok()?;
@@ -440,6 +452,9 @@ impl ResyncService {
             // Same inputs, same open or declined proposal: nothing new to ask.
             return Ok(Begun::Done(self.view(&current)));
         }
+        // Every path below starts a new run or ends this one, so a proposal
+        // left from the last run is stale once the new state is stored.
+        let stale_proposal = job.proposal_hash.clone();
         let aligned = current.coverage_complete
             && current.reviewed_fingerprint.as_deref() == Some(current.fingerprint.as_str());
         if aligned {
@@ -449,6 +464,7 @@ impl ResyncService {
             job.proposal_hash = None;
             current.job = Some(job);
             self.store(space_id, &current)?;
+            self.forget_proposal(stale_proposal.as_deref());
             return Ok(Begun::Done(self.view(&current)));
         }
         let plans: Vec<_> = current.artifacts.iter().filter(|a| a.primary_plan).collect();
@@ -456,10 +472,26 @@ impl ResyncService {
             job.status = ResyncStatus::Failed;
             job.fingerprint = current.fingerprint.clone();
             job.failure = Some("Pin exactly one primary plan before re-syncing".into());
+            job.proposal_hash = None;
             current.job = Some(job);
             self.store(space_id, &current)?;
+            self.forget_proposal(stale_proposal.as_deref());
             return Ok(Begun::Done(self.view(&current)));
         };
+        // The proposal is Markdown written over the plan, so a pinned image,
+        // diagram, HTML page or structured Plan is refused before any model call.
+        if let Some(kind) = self.workspace.artifact(&plan.id).map(|view| view.kind)
+            && kind != ArtifactKind::Markdown
+        {
+            job.status = ResyncStatus::Failed;
+            job.fingerprint = current.fingerprint.clone();
+            job.failure = Some(format!("The pinned primary plan is a {} artifact; re-sync only revises Markdown plans", kind.as_str()));
+            job.proposal_hash = None;
+            current.job = Some(job);
+            self.store(space_id, &current)?;
+            self.forget_proposal(stale_proposal.as_deref());
+            return Ok(Begun::Done(self.view(&current)));
+        }
         let (plan_id, base_revision, base_hash) = (plan.id.clone(), plan.revision, plan.content_hash.clone());
         job.status = ResyncStatus::Checking;
         job.fingerprint = current.fingerprint.clone();
@@ -474,6 +506,7 @@ impl ResyncService {
         job.base_hash = base_hash.clone();
         current.job = Some(job);
         self.store(space_id, &current)?;
+        self.forget_proposal(stale_proposal.as_deref());
         let live = CheckingGuard::new(&current.task_id);
         Ok(Begun::Run { row: current, plan_id, base_revision, base_hash, live })
     }
@@ -594,6 +627,7 @@ impl ResyncService {
         let mut next = row;
         next.job = Some(job);
         self.store(space_id, &next)?;
+        self.forget_proposal(Some(proposal_hash));
         Ok(self.view(&next))
     }
 
@@ -619,6 +653,8 @@ impl ResyncService {
             job.failure = Some(message);
             current.job = Some(job);
             this.store(space_id, &current)?;
+            // A failed approval is not retried: the next start checks afresh.
+            this.forget_proposal(Some(proposal_hash));
             Ok(this.view(&current))
         };
         // The pin must still name the plan the user reviewed. A resumed apply
@@ -663,6 +699,7 @@ impl ResyncService {
                 }
                 after.job = Some(job);
                 self.store(space_id, &after)?;
+                self.forget_proposal(Some(proposal_hash));
                 Ok(self.view(&after))
             }
             Err(error) if matches!(

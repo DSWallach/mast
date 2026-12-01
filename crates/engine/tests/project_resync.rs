@@ -369,6 +369,87 @@ async fn a_scan_after_a_job_exists_keeps_the_job() {
     assert_eq!(status["job"]["status"], "readyForReview");
 }
 
+fn proposal_files(rig: &Rig) -> usize {
+    std::fs::read_dir(rig.root.join("data").join("project-resync")).map(|dir| dir.count()).unwrap_or(0)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_pinned_markdown_plan_passes_the_guard() {
+    // (file, content, role, kind, expected kind label in the refusal)
+    let refused = [
+        ("flow.mmd", "graph TD\n  A-->B\n", "diagram", "mermaid", "mermaid"),
+        ("page.html", "<html><body><p>x</p></body></html>", "plan", "html-page", "html"),
+        ("plan.json", include_str!("../../../docs/artifact-kit/plan-example.json"), "plan", "plan", "plan"),
+    ];
+    for (file, content, role, kind, label) in refused {
+        let rig = rig().await;
+        std::fs::write(rig.space_path.join(file), content).unwrap();
+        let registered: Value = rig
+            .client
+            .call(methods::ARTIFACT_REGISTER, json!({"spaceId": SPACE, "workItemId": rig.project, "path": file, "kind": kind, "role": role}))
+            .await
+            .unwrap();
+        let id = registered["artifactId"].as_str().unwrap();
+        rig.client.call(methods::ARTIFACT_PIN, json!({"artifactId": id, "pinned": true})).await.unwrap();
+        rig.inventory().await;
+        let outcome = rig.resync("start", None).await.unwrap();
+        assert_eq!(outcome["job"]["status"], "failed", "{file}: {outcome}");
+        assert!(outcome["job"]["failure"].as_str().is_some_and(|text| text.contains(label)), "{file}: {outcome}");
+        assert_eq!(rig.calls.load(Ordering::SeqCst), 0, "{file}: no model call for a plan it cannot revise");
+        assert_eq!(proposal_files(&rig), 0, "{file}");
+    }
+    // Control: the Markdown plan reaches the model and yields a proposal.
+    let rig = rig().await;
+    rig.inventory().await;
+    rig.set_answer(proposal("# Plan\n\nTwo Cargo slots.\n"));
+    let ready = rig.resync("start", None).await.unwrap();
+    assert_eq!(ready["job"]["status"], "readyForReview");
+    assert_eq!(rig.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn proposal_files_are_removed_once_nothing_can_use_them() {
+    let rig = rig().await;
+    rig.inventory().await;
+    rig.set_answer(proposal("# Plan\n\nTwo Cargo slots.\n"));
+    let ready = rig.resync("start", None).await.unwrap();
+    assert_eq!(proposal_files(&rig), 1);
+    let hash = ready["job"]["proposalHash"].as_str().unwrap().to_owned();
+    rig.resync("decline", Some(&hash)).await.unwrap();
+    assert_eq!(proposal_files(&rig), 0, "declined");
+
+    // A plan edit makes the next check a new run with a new proposal.
+    rig.edit_plan("# Plan\n\nOne Cargo slot, edited.\n").await;
+    rig.set_answer(proposal("# Plan\n\nTwo Cargo slots, edited.\n"));
+    let ready = rig.resync("start", None).await.unwrap();
+    assert_eq!(proposal_files(&rig), 1);
+    let hash = ready["job"]["proposalHash"].as_str().unwrap().to_owned();
+    // The plan moves again before approval: the proposal is stale and removed.
+    rig.edit_plan("# Plan\n\nOne Cargo slot, edited twice.\n").await;
+    let failed = rig.resync("approve", Some(&hash)).await.unwrap();
+    assert_eq!(failed["job"]["status"], "failed");
+    assert_eq!(proposal_files(&rig), 0, "stale approval");
+
+    rig.set_answer(proposal("# Plan\n\nThree Cargo slots.\n"));
+    let ready = rig.resync("start", None).await.unwrap();
+    assert_eq!(proposal_files(&rig), 1);
+    let hash = ready["job"]["proposalHash"].as_str().unwrap().to_owned();
+    // The inputs change while the proposal awaits review: a new start supersedes it.
+    rig.edit_plan("# Plan\n\nOne Cargo slot, edited thrice.\n").await;
+    rig.set_answer(no_change());
+    let again = rig.resync("start", None).await.unwrap();
+    assert_eq!(again["job"]["status"], "aligned");
+    assert_eq!(proposal_files(&rig), 0, "superseded by a new run");
+    assert!(rig.resync("approve", Some(&hash)).await.is_err());
+
+    rig.set_answer(proposal("# Plan\n\nFour Cargo slots.\n"));
+    rig.edit_plan("# Plan\n\nOne Cargo slot, edited again.\n").await;
+    let ready = rig.resync("start", None).await.unwrap();
+    let hash = ready["job"]["proposalHash"].as_str().unwrap().to_owned();
+    rig.resync("approve", Some(&hash)).await.unwrap();
+    assert_eq!(proposal_files(&rig), 0, "applied");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_review_whose_proposal_file_is_gone_is_checked_again() {
     let rig = rig().await;
