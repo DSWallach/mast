@@ -607,7 +607,7 @@ impl Styled {
 }
 
 /// What a click does.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum MenuAction {
     OpenChat(String),
     OpenRequest { space_id: String, request_id: String },
@@ -620,7 +620,7 @@ pub enum MenuAction {
     Quit,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum RequestDecision {
     Approve,
     Decline,
