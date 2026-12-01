@@ -172,6 +172,7 @@ async fn worker(
         parent_chat_id: parent.map(str::to_owned),
         target_device_id: None,
         account_id: None,
+        launch_role: None,
         standing_role: None,
     };
     let reply: CreateChatForWorkItemReply = serde_json::from_value(
