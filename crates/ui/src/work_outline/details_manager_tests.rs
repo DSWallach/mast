@@ -30,7 +30,7 @@ fn a_vacant_slot_reads_vacant_with_defaults_and_no_history() {
     let view = manager_view(&snapshot_with(None), fixture_ids::API, &[]);
     assert_eq!((view.holder, view.state), (None, "Vacant"));
     assert!(view.read_only, "a project that never chose runs read-only");
-    assert_eq!(view.worker_model, "claude-code, claude-sonnet-5-5");
+    assert_eq!(view.worker_model, "Default");
     assert_eq!(view.worker_source, "Built-in");
     assert!(view.fallback.is_empty() && view.history.is_empty());
 }

@@ -250,7 +250,15 @@ mod tests {
             ..Default::default()
         });
         let prefill = plan(&space_window, LAUNCH, None).expect("seeded");
-        assert_eq!(prefill.label, "model from Space default", "the engine drops a Space window silently");
+        assert_eq!(
+            prefill.label,
+            "model from Space default · context window not prefilled (Codex only)",
+            "a window set on the Space is noted like any other"
+        );
+
+        let built_in = snapshot_with(RoleModelSetting { model: model("claude-sonnet-5-5"), ..Default::default() });
+        let prefill = plan(&built_in, LAUNCH, None).expect("seeded");
+        assert_eq!(prefill.label, "model from Space default", "the built-in 200K is not noted");
 
         let codex = snapshot_with(RoleModelSetting {
             model: codex_model("gpt-5.4"),

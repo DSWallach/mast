@@ -610,7 +610,7 @@ mod tests {
         assert!(notes.is_empty());
         let (c, notes) = run(&worker(HarnessId::Mock), Some(settings));
         assert_eq!(c.reasoning, None);
-        assert_eq!(notes.len(), 2, "no effort and no window option on a harness that lists neither");
+        assert_eq!(notes.len(), 1, "an effort note only: the built-in 200K window is not noted on a harness that lists none");
         assert!(!c.model_options.contains_key("contextWindow"));
         let mut explicit = worker(HarnessId::Codex);
         explicit.config.as_mut().unwrap().reasoning = Some(Low);

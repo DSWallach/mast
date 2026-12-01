@@ -323,7 +323,7 @@ mod tests {
             let unique: BTreeSet<&str> = ids.iter().copied().collect();
             assert_eq!(ids.len(), unique.len(), "{kind:?} lists an id twice");
         }
-        assert_eq!(registry(DetailKind::SpaceRoot).len(), 16);
+        assert_eq!(registry(DetailKind::SpaceRoot).len(), 15);
         assert_eq!(registry(DetailKind::Project).len(), 21);
         assert_eq!(registry(DetailKind::Item).len(), 17);
         assert!(registry(DetailKind::Project).iter().any(|s| s.id == "manager"));
