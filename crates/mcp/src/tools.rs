@@ -228,6 +228,9 @@ struct CreateChatArgs {
     /// `"lead"`: start the child as a Lead of `workItemId` (Manager only).
     #[serde(default, alias = "standingRole")]
     standing_role: Option<String>,
+    /// `"verifier"` or `"reviewer"`: the child reads the Verifier catalog. Narrowing only.
+    #[serde(default)]
+    role: Option<String>,
     /// With `standingRole: "lead"`: run the Lead on this paired device (its
     /// saved name). Your own engine admits it against the whole project.
     peer: Option<String>,
@@ -1455,7 +1458,16 @@ impl Tools {
             Some("lead") => anyhow::bail!("standingRole lead needs a workItemId"),
             Some(other) => anyhow::bail!("standingRole must be \"lead\", not {other:?}"),
         };
-        let candidate = if !args.new_chat && !lead && let (Some(origin), Some(item)) = (origin, work_item_id.as_deref()) {
+        let review_role: Option<&'static str> = match args.role.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
+            None => None,
+            Some("verifier" | "reviewer") if lead => anyhow::bail!("role cannot be combined with standingRole"),
+            Some("verifier") if work_item_id.is_some() => Some("verifier"),
+            Some("reviewer") if work_item_id.is_some() => Some("reviewer"),
+            Some("verifier" | "reviewer") => anyhow::bail!("role needs a workItemId"),
+            Some(other) => anyhow::bail!("role must be \"verifier\" or \"reviewer\", not {other:?}"),
+        };
+        let review = review_role.is_some();
+        let candidate = if !args.new_chat && !lead && !review && let (Some(origin), Some(item)) = (origin, work_item_id.as_deref()) {
             Box::pin(self.reusable_chat(origin, item, &harnesses, &pins)).await?
         } else { None };
 
@@ -1503,6 +1515,7 @@ impl Tools {
                 }
                 if args.new_chat { inputs["newChat"] = json!(true); }
                 if lead { inputs["standingRole"] = json!("lead"); }
+                if let Some(role) = review_role { inputs["role"] = json!(role); }
                 let mut legacy_inputs_hash = None;
                 if work_item_id.is_some() && !args.new_chat && !lead {
                     // Old reuse hashes conflated omitted and explicit false, so
@@ -1590,8 +1603,9 @@ impl Tools {
                             // A new chat the caller forced is a separate (reviewer or
                             // parallel) assignment; otherwise the engine continues the
                             // item's existing worker as a hand-off.
-                            "separate": args.new_chat || lead,
+                            "separate": args.new_chat || lead || review,
                             "standingRole": lead.then_some("lead"),
+                            "launchRole": review_role,
                             "sandboxRequested": requested_sandbox.is_some(),
                             "autoApproveRequested": args.auto_approve.is_some(),
                             // The engine authorizes it against this chat's own pin.
@@ -3201,6 +3215,45 @@ fn has_isolated_approval_home(assignments: &[String]) -> bool {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod model_stats_tool_tests {
+    use super::*;
+    use async_trait::async_trait;
+    use mast_rpc::{RpcError, RpcReply, RpcService, memory_client};
+
+    struct StatsWorld(Value);
+
+    #[async_trait]
+    impl RpcService for StatsWorld {
+        async fn handle(&self, method: &str, _params: Value) -> Result<RpcReply, RpcError> {
+            match method {
+                methods::GET_MODEL_STATS => Ok(RpcReply::Value(self.0.clone())),
+                other => Err(RpcError::Failed(format!("unexpected method {other}"))),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn model_stats_tool_returns_recommendations_additively() {
+        let reply = json!({
+            "ledgerAvailable": true,
+            "models": [{"model": "m", "runs": 3}],
+            "recommendations": {
+                "ledgerAvailable": true,
+                "dataAsOf": 1,
+                "recommendations": [{"role": "worker", "model": "m"}]
+            }
+        });
+        let tools = Tools::new(Arc::new(Mast::with_client(
+            memory_client(Arc::new(StatsWorld(reply.clone()))),
+            None,
+        )));
+        let got = tools.call("model_stats", json!({})).await.unwrap();
+        assert_eq!(got["models"], reply["models"], "existing fields are untouched");
+        assert_eq!(got["recommendations"], reply["recommendations"]);
+    }
+}
 
 #[cfg(test)]
 mod respond_to_input_posture_tests {

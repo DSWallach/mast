@@ -129,6 +129,8 @@ mod managed_usage;
 mod merge_queue;
 #[path = "../message_queue.rs"]
 mod message_queue;
+#[path = "../model_recommendations.rs"]
+mod model_recommendations;
 #[path = "../orchestrator_wakes.rs"]
 mod orchestrator_wakes;
 #[path = "../perf_bench.rs"]

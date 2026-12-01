@@ -455,6 +455,26 @@ mod catalog_tests {
     }
 
     #[tokio::test]
+    async fn the_create_chat_role_argument_is_one_short_line_and_the_verifier_cannot_create_chats() {
+        let engine = Arc::new(CatalogEngine::default());
+        let tools = agent_tools(engine.clone());
+        for role in [Some(AgentRoleProfile::Manager), None] {
+            *engine.role.lock().unwrap() = role;
+            let reply = handle_request_with_catalog(&tools, ToolCatalogProfile::Full, json!(1), "tools/list", json!({})).await;
+            let listed = reply["result"]["tools"].as_array().unwrap();
+            let create = listed.iter().find(|tool| tool["name"] == "create_chat").expect("create_chat is listed");
+            let property = &create["inputSchema"]["properties"]["role"];
+            assert_eq!(property["enum"], json!(["verifier", "reviewer"]), "{role:?}");
+            assert!(property["description"].as_str().unwrap().len() <= 100, "{role:?}");
+            let cost = mast_proto::standing_role::approx_tokens(&property.to_string());
+            assert!(cost <= 60, "{role:?}: the role argument costs {cost} tokens");
+        }
+        *engine.role.lock().unwrap() = Some(AgentRoleProfile::Verifier);
+        let reply = handle_request_with_catalog(&tools, ToolCatalogProfile::Full, json!(1), "tools/list", json!({})).await;
+        assert!(reply["result"]["tools"].as_array().unwrap().iter().all(|tool| tool["name"] != "create_chat"));
+    }
+
+    #[tokio::test]
     async fn only_a_verifier_loses_the_peer_argument() {
         let engine = Arc::new(CatalogEngine::default());
         let tools = agent_tools(engine.clone());

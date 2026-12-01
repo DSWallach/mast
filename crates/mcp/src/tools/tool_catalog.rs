@@ -108,6 +108,7 @@ pub(super) fn catalog() -> Vec<ToolDef> {
                     "idempotency_key": { "type": "string", "description": "Stable key for this request (required inside a Mast chat). The same key returns the same chat; a new chat needs a new key." },
                     "newChat": { "type": "boolean", "default": false, "description": "Start a separate assignment (a reviewer or a parallel worker) instead of reusing or continuing the item's existing worker. Without it, a worker of yours that stopped is continued as a hand-off that keeps its assignment, worktree and settings." },
                     "standingRole": { "type": "string", "enum": ["lead"], "description": "Manager only: start the child as a Lead of workItemId." },
+                    "role": { "type": "string", "enum": ["verifier", "reviewer"], "description": "Start a review chat on the narrower Verifier tool catalog; needs workItemId." },
                     "peer": { "type": "string", "description": "With standingRole lead: run the Lead on this paired device (its saved name). Your engine counts it with your local Leads and checks its lease, then creates it there; send its first prompt with the paired device's send_message." },
                     "peerProject": { "type": "string", "description": "With peer: the Space id on the paired device (its list_projects)." },
                     "workItemId": { "type": "string", "description": "Start the child for your chat's item, a descendant, or any item inside your project. Requires prompt; incompatible with cwd and branch." },

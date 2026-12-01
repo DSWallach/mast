@@ -18,12 +18,14 @@
 mod capture;
 mod classify;
 mod failure;
+mod recommend_role;
 mod router;
 mod runs;
 mod stats;
 mod store;
 #[cfg(test)]
 mod tests;
+mod within_margin;
 
 pub use classify::{classify_domain, task_class};
 pub use failure::{
@@ -33,11 +35,12 @@ pub use router::{
     CANARY_MAX_USAGE, CANARY_PROBABILITY, Candidate, Clock, Headroom, ModelRouter, Rejected,
     Rejection, RouteError, RouteRequest, SeededRng, Selection, SystemClock, UniformRng,
 };
+pub(crate) use recommend_role::{Effective, Inputs, recommend};
 pub use runs::{AttemptEnd, RunLink, RunLinkKind, RunRecord, RunUsage};
 pub(crate) use runs::{capture_task_run, pending_task_usage, settle_task_usage};
 pub use stats::{
     AcceptanceReceipt, LandingReceipt, Metered, ModelStats, OutcomeProjection, RetryEvidence,
-    TerminalMetering, Unknown, read_model_stats,
+    StatsRecommendations, TerminalMetering, Unknown, read_model_stats,
 };
 pub use store::{
     CANARY_PASSES_TO_DEESCALATE, DEMOTE_CONSECUTIVE, DEMOTE_FAIL_RATE, DEMOTE_MIN_TRIALS,

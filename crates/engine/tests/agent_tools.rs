@@ -13220,9 +13220,8 @@ async fn a_verifier_reads_the_builds_of_its_own_work_item_only() {
     let owner = build_token(&rig, CHAT);
     let queued = tool(&rig, owner.token(), "build_enqueue", json!({ "idempotencyKey": "v", "argv": ["cargo", "check"] })).await.unwrap();
     let job = queued["job"]["jobId"].as_str().unwrap().to_owned();
-    // This covers the scope rule only, not a dispatched review: a role comes from the item's one
-    // taskSpec, so the test turns the builder's item into a reviewer item after the build. A
-    // reviewer dispatched onto a Worker's item is itself a Worker.
+    // This covers the scope rule only: the test turns the builder's item into a reviewer item after
+    // the build. A stamped reviewer on a Worker's item is covered by the catalog-role test below.
     update_item(&rig, "review-spec", &item, json!({ "taskSpec": { "requiredReport": true, "taskClass": { "role": "reviewer" } } })).await.unwrap();
     // A Verifier is a child chat; one on another item sees nothing.
     let config = command_config(false, false, SandboxLevel::WorkspaceWrite);
@@ -13245,6 +13244,89 @@ async fn a_verifier_reads_the_builds_of_its_own_work_item_only() {
         let refused = tool(&rig, here.token(), name, json!({ "jobId": job })).await.unwrap_err();
         assert!(refused.contains("not available to this role"), "{name}: {refused}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_and_its_reviewer_on_one_item_get_different_catalogs_by_the_chats_own_role() {
+    use mast_proto::LaunchRole;
+
+    let (rig, _, item) = build_rig().await;
+    update_item(&rig, "worker-spec", &item, json!({ "taskSpec": { "requiredReport": true, "taskClass": { "role": "implementer" } } })).await.unwrap();
+    let config = command_config(false, false, SandboxLevel::WorkspaceWrite);
+    let chats = ["the-worker", "the-reviewer", "unstamped", "odd-stamp", "stale-worker"];
+    for chat in chats {
+        rig.core.workspace.create_chat_with_parent(chat, Some(SPACE), Some(&rig.core.device_id), Some(config.clone()),
+            Some(rig.space_path.clone()), Some(OTHER_CHAT.into())).unwrap();
+        assign_chat(&rig, &format!("assign-{chat}"), chat, &item).await;
+    }
+    rig.core.workspace.set_chat_launch_role_if_absent("the-worker", LaunchRole::Worker).unwrap();
+    rig.core.workspace.set_chat_launch_role_if_absent("the-reviewer", LaunchRole::Reviewer).unwrap();
+    rig.core.workspace.set_chat_launch_role_if_absent("stale-worker", LaunchRole::Worker).unwrap();
+    rig.core.workspace.set_chat_launch_role_if_absent("odd-stamp", LaunchRole::Unknown).unwrap();
+    let catalog = |chat: &str| {
+        let lease = build_token(&rig, chat);
+        let client = &rig.client;
+        async move {
+            let origin = client
+                .call(mast_proto::agent_tools::AUTHENTICATE_METHOD, json!({ "token": lease.token() }))
+                .await
+                .unwrap();
+            origin["catalogRole"].as_str().map(str::to_owned)
+        }
+    };
+    assert_eq!(catalog("the-worker").await.as_deref(), Some("worker"));
+    assert_eq!(catalog("the-reviewer").await.as_deref(), Some("verifier"));
+    // No stamp (an older chat) and an unreadable one read the item's spec, as before.
+    assert_eq!(catalog("unstamped").await.as_deref(), Some("worker"));
+    assert_eq!(catalog("odd-stamp").await.as_deref(), Some("worker"));
+    // The reviewer is refused what a Worker may call; the Worker is not.
+    let reviewer = build_token(&rig, "the-reviewer");
+    let refused = tool(&rig, reviewer.token(), "build_enqueue", json!({ "idempotencyKey": "r", "argv": ["cargo", "check"] })).await.unwrap_err();
+    assert!(refused.contains("not available to this role"), "{refused}");
+    // The item turns into a Reviewer item: a stale `worker` stamp never widens the chat.
+    update_item(&rig, "reviewer-spec", &item, json!({ "taskSpec": { "requiredReport": true, "taskClass": { "role": "reviewer" } } })).await.unwrap();
+    assert_eq!(catalog("stale-worker").await.as_deref(), Some("verifier"));
+    assert_eq!(catalog("the-worker").await.as_deref(), Some("verifier"));
+    // The reviewer stays a Verifier whatever the item's spec becomes.
+    assert_eq!(catalog("the-reviewer").await.as_deref(), Some("verifier"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_coordinator_can_only_narrow_a_child_to_a_review_and_a_replay_keeps_it() {
+    let rig = rig().await;
+    let item = create_item(&rig, "review-parent", "Reviews", None).await;
+    assign_chat(&rig, "review-parent-assign", CHAT, &item).await;
+    let lease = rig.core.sessions.agent_tokens().mint(CHAT, "run-narrow", SPACE, &rig.core.device_id);
+    let launch = |key: &str, role: Value| {
+        let mut args = launch_args(key, &item, "workspace-write");
+        args["separate"] = json!(true);
+        args["launchRole"] = role;
+        args
+    };
+    // Only reviewer or verifier narrows; anything wider or unknown is refused, and nothing starts.
+    for role in ["worker", "manager", "lead", "coordinator", "assistant"] {
+        let error = tool(&rig, lease.token(), "chat_launch_child_for_item", launch(&format!("wide-{role}"), json!(role))).await.unwrap_err();
+        assert!(error.contains("agent-tools/invalid"), "{role}: {error}");
+    }
+    let mut with_standing = launch("standing", json!("verifier"));
+    with_standing["standingRole"] = json!("lead");
+    assert!(tool(&rig, lease.token(), "chat_launch_child_for_item", with_standing).await.is_err());
+
+    let first = tool(&rig, lease.token(), "chat_launch_child_for_item", launch("narrow", json!("verifier"))).await.unwrap();
+    let chat = first["chatId"].as_str().unwrap().to_owned();
+    assert_eq!(rig.core.workspace.chat_launch_role(&chat).as_deref(), Some("verifier"));
+    // The replay returns the same chat, still a Verifier, and a reviewer alias reads the same.
+    let again = tool(&rig, lease.token(), "chat_launch_child_for_item", launch("narrow", json!("verifier"))).await.unwrap();
+    assert_eq!(again["chatId"], chat.as_str());
+    assert_eq!(rig.core.workspace.chat_launch_role(&chat).as_deref(), Some("verifier"));
+    let reviewer = tool(&rig, lease.token(), "chat_launch_child_for_item", launch("narrow-reviewer", json!("reviewer"))).await.unwrap();
+    assert_eq!(rig.core.workspace.chat_launch_role(reviewer["chatId"].as_str().unwrap()).as_deref(), Some("reviewer"));
+    let child = build_token(&rig, &chat);
+    let origin = rig.client
+        .call(mast_proto::agent_tools::AUTHENTICATE_METHOD, json!({ "token": child.token() }))
+        .await
+        .unwrap();
+    assert_eq!(origin["catalogRole"], "verifier");
 }
 
 #[tokio::test(flavor = "multi_thread")]

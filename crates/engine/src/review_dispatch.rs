@@ -845,7 +845,7 @@ fn spec_audit_launch(
         target_device_id: None,
         account_id: None,
         standing_role: None,
-        launch_role: None,
+        launch_role: Some(mast_proto::LaunchRole::Verifier),
     }
 }
 

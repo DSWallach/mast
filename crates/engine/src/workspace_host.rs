@@ -2948,7 +2948,7 @@ impl WorkspaceHost {
 
     /// Record how the chat was launched, once. Later calls leave the first
     /// value in place. Returns whether this call wrote it.
-    pub(crate) fn set_chat_launch_role_if_absent(&self, chat_id: &str, role: mast_proto::LaunchRole) -> Result<bool, EngineError> {
+    pub fn set_chat_launch_role_if_absent(&self, chat_id: &str, role: mast_proto::LaunchRole) -> Result<bool, EngineError> {
         Ok(self.mutate(|doc| doc.set_chat_launch_role_if_absent(chat_id, role.as_str()))?)
     }
 

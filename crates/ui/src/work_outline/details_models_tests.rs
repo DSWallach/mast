@@ -1,6 +1,7 @@
 use super::*;
 use crate::work_outline::store::{fixture_ids, fixture_snapshot};
 use mast_proto::{StandingRole, StandingRoleKind, StandingRoleState};
+use mast_rpc::model_recommendations::{Confidence, RoleRecommendation};
 use serde_json::json;
 
 const SPACE: &str = "s1";
@@ -507,6 +508,7 @@ fn accept_writes_one_mutation_at_the_viewed_scope() {
         window: Some(128_000),
         fingerprint: "fp".into(),
         why: "because".into(),
+        from_all_projects: false,
     };
     let patch = suggestion.patch();
     assert_eq!(patch.model, Some(FieldSetting::Value(srm("claude-code", "claude-haiku-5-5"))));
@@ -679,6 +681,7 @@ fn dismiss_hides_a_suggestion_until_its_fingerprint_changes() {
         window: None,
         fingerprint: fingerprint.into(),
         why: String::new(),
+        from_all_projects: false,
     };
     assert!(suggestion_visible(None, &suggestion("a")));
     assert!(!suggestion_visible(Some("a"), &suggestion("a")));
@@ -696,10 +699,75 @@ fn the_stub_source_reports_collecting_and_shows_no_accept() {
     }
     let fixture = FixtureSuggestions(HashMap::from([(
         LaunchRole::Worker,
-        Suggestion { model: None, effort: Some(ReasoningLevel::Low), window: None, fingerprint: "f".into(), why: String::new() },
+        Suggestion {
+            model: None,
+            effort: Some(ReasoningLevel::Low),
+            window: None,
+            fingerprint: "f".into(),
+            why: String::new(),
+            from_all_projects: false,
+        },
     )]));
     assert!(matches!(fixture.suggestion(&scope, LaunchRole::Worker), SuggestionState::Suggested(_)));
     assert!(matches!(fixture.suggestion(&scope, LaunchRole::Lead), SuggestionState::None));
+}
+
+fn engine_reply(role: LaunchRole, from_all_projects: bool, state: RecommendationState) -> ModelRecommendationsReply {
+    ModelRecommendationsReply {
+        recommendations: vec![RoleRecommendation { role, from_all_projects, state }],
+        ledger_available: true,
+        data_as_of: None,
+        prices_synced_at: None,
+    }
+}
+
+fn suggested(why: &str) -> RecommendationState {
+    RecommendationState::Suggested {
+        model: None,
+        effort: Some(ReasoningLevel::Low),
+        window: None,
+        confidence: Confidence::Medium,
+        fingerprint: "fp".into(),
+        why: why.into(),
+        runner_ups: Vec::new(),
+    }
+}
+
+#[test]
+fn space_scope_suggestion_shows_from_all_projects() {
+    let scope = SuggestionScope { space_id: SPACE.into(), item_id: Some(fixture_ids::UI.into()) };
+    let source = |from_all| EngineSuggestions {
+        scope: scope.clone(),
+        reply: engine_reply(LaunchRole::Worker, from_all, suggested("From all projects: 12 runs")),
+    };
+    let SuggestionState::Suggested(wide) = source(true).suggestion(&scope, LaunchRole::Worker) else {
+        panic!("a suggestion was expected");
+    };
+    assert!(wide.text().contains("from all projects") && wide.why.contains("From all projects"));
+    let SuggestionState::Suggested(narrow) = source(false).suggestion(&scope, LaunchRole::Worker) else {
+        panic!("a suggestion was expected");
+    };
+    assert!(!narrow.text().contains("all projects"));
+}
+
+#[test]
+fn unknown_method_from_peer_leaves_collecting() {
+    let scope = SuggestionScope { space_id: SPACE.into(), item_id: None };
+    // A failed fetch never replaces the source, so a fresh state keeps collecting.
+    let state = ModelsState::default();
+    assert_eq!(
+        state.suggestions.suggestion(&scope, LaunchRole::Worker),
+        SuggestionState::Collecting { have: 0, need: COLLECTING_NEED }
+    );
+    assert_eq!(COLLECTING_NEED, 5);
+    // A reply for another scope is not shown for this one.
+    let other = EngineSuggestions {
+        scope: SuggestionScope { space_id: SPACE.into(), item_id: Some(fixture_ids::UI.into()) },
+        reply: engine_reply(LaunchRole::Worker, false, suggested("x")),
+    };
+    assert!(matches!(other.suggestion(&scope, LaunchRole::Worker), SuggestionState::Collecting { .. }));
+    let unknown = EngineSuggestions { scope: scope.clone(), reply: engine_reply(LaunchRole::Worker, false, RecommendationState::Unknown) };
+    assert_eq!(unknown.suggestion(&scope, LaunchRole::Worker), SuggestionState::None);
 }
 
 // ---- prices ----

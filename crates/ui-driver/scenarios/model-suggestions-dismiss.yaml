@@ -1,0 +1,32 @@
+# The same project and suggestion as model-suggestions.yaml, but Dismiss it: the suggestion goes away
+# and stays away. Seeds engine data only; every step is a UI action.
+name: model-suggestions-dismiss
+world: { preset: model-suggestions, seed: 1 }
+screenshot: every-step
+steps:
+  - click: "button[name='Review the workspace']"
+    caption: Open the Review the workspace chat, which belongs to the project.
+  - click: "#chat-header-crumb-1"
+    caption: Click the project in the chat's breadcrumb, which selects it in the Overview's outline.
+  - key: "mod-i"
+    caption: Open the project's details.
+  - expect:
+      visible: "#work-item-start-chat"
+      timeout_ms: 10000
+    caption: The project's details are open.
+  - click: "#details-collapse-all"
+    caption: Collapse every section.
+  - click: "#detail-section-models-toggle"
+    caption: Open Models.
+  - expect:
+      visible: "#models-worker-suggestion"
+      timeout_ms: 15000
+    criterion: model-suggestions-dismiss.1
+    caption: The Worker row shows the engine's suggestion.
+  - click: "#models-worker-dismiss"
+    caption: Dismiss the suggestion.
+  - expect:
+      not_visible: "#models-worker-suggestion"
+      timeout_ms: 10000
+    criterion: model-suggestions-dismiss.2
+    caption: The dismissed suggestion is hidden.
