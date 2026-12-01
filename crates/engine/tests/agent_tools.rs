@@ -272,16 +272,25 @@ impl Harness for GatedHarness {
         self.requests.lock().unwrap().push(request.clone());
         // Like a real harness, a cancelled run ends its stream with an interrupted turn.
         let interrupt = controls.interrupt.clone();
-        let interrupted = futures::stream::once(async move {
-            interrupt.is_cancelled().then(|| Ok(AgentEvent::Done {
-                status: DoneStatus::Interrupted,
-                result: None,
-                error: None,
-                session_id: None,
-            }))
+        Ok(futures::stream::unfold(Some(self.stream(&request)), move |inner| {
+            let interrupt = interrupt.clone();
+            async move {
+                let mut inner = inner?;
+                tokio::select! {
+                    event = inner.next() => event.map(|event| (event, Some(inner))),
+                    () = interrupt.cancelled() => Some((
+                        Ok(AgentEvent::Done {
+                            status: DoneStatus::Interrupted,
+                            result: None,
+                            error: None,
+                            session_id: None,
+                        }),
+                        None,
+                    )),
+                }
+            }
         })
-        .filter_map(|event| async move { event });
-        Ok(self.stream(&request).take_until(controls.interrupt.clone().cancelled_owned()).chain(interrupted).boxed())
+        .boxed())
     }
 }
 
