@@ -141,6 +141,8 @@ async fn an_unreachable_peer_tells_the_parent_once_per_outage() {
 async fn start_orch_turn(rig: &Rig) {
     rig.core.doc_host.queue_message(ORCH, "opening", Vec::new()).unwrap();
     rig.wait_for(|| rig.core.sessions.turn_in_flight(ORCH), "the orchestrator's turn").await;
+    // The harness subscribes to `finish` before the prompt is visible; a `finish` sent earlier is lost.
+    rig.wait_for_prompt(|prompt| prompt == "opening").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
