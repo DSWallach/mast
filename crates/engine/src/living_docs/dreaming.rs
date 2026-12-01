@@ -610,7 +610,7 @@ mod tests {
         let many: Vec<FrictionRecord> = (0..300)
             .flat_map(|i| {
                 let tool = format!("tool{i:03}");
-                [friction("claude", &tool, "short"), friction("codex", &tool, "short")]
+                [friction("claude", &tool, &format!("short {tool}")), friction("codex", &tool, &format!("short {tool}"))]
             })
             .collect();
         let env = env();
@@ -622,7 +622,7 @@ mod tests {
         let bulky: Vec<FrictionRecord> = (0..60)
             .flat_map(|i| {
                 let tool = format!("tool{i:03}");
-                [friction("claude", &tool, &long), friction("codex", &tool, &long)]
+                [friction("claude", &tool, &format!("{tool} {long}")), friction("codex", &tool, &format!("{tool} {long}"))]
             })
             .collect();
         let env = self::env();
