@@ -185,6 +185,7 @@ struct LiveProbe {
     /// The runtime of the latest caller; see [`Inner::runtime`].
     runtime: Arc<Mutex<Option<tokio::runtime::Handle>>>,
     estimator: Arc<Estimator>,
+    offline: Arc<OnceLock<OfflineReadings>>,
     /// Set when the engine wires per-project accounts; without it a managed
     /// source cannot be probed and holds.
     managed: Arc<OnceLock<crate::managed_accounts::ManagedAccounts>>,
@@ -200,6 +201,9 @@ impl UsageProbe for LiveProbe {
         &self,
         provider: Provider,
     ) -> Result<(ProbeReading, Option<ProbeAccount>), ProbeError> {
+        if self.offline.get().is_some() {
+            return Err(ProbeError::Unavailable("offline quota fixture".into()));
+        }
         let runtime = lock(&self.runtime)
             .clone()
             .ok_or_else(|| ProbeError::Unavailable("no runtime".into()))?;
@@ -222,6 +226,9 @@ impl UsageProbe for LiveProbe {
         let Source::Managed(account_id) = source else {
             return self.probe_bound(provider);
         };
+        if self.offline.get().is_some() {
+            return Err(ProbeError::Unavailable("offline quota fixture".into()));
+        }
         let managed = self.managed.get().ok_or_else(|| {
             ProbeError::Unavailable("per-project accounts are not available".into())
         })?;
@@ -309,6 +316,7 @@ struct Inner {
     wake_held: OnceLock<WakeHeld>,
     held_sources: OnceLock<HeldSources>,
     last_dispatch: Mutex<Option<Instant>>,
+    offline: Arc<OnceLock<OfflineReadings>>,
     /// Per-project accounts, shared with the probe.
     managed: Arc<OnceLock<crate::managed_accounts::ManagedAccounts>>,
     #[cfg(test)]
@@ -381,6 +389,7 @@ impl QuotaService {
             accounts: accounts.clone(),
             runtime: self.0.runtime.clone(),
             estimator: estimator.clone(),
+            offline: self.0.offline.clone(),
             managed: self.0.managed.clone(),
         };
         let broker = QuotaBroker::new(
@@ -736,6 +745,16 @@ impl TurnGate {
         let Some(provider) = provider_of(harness_id) else {
             return self.hold_unavailable(&attempt, harness_id, None);
         };
+        if let Some(readings) = self.service.0.offline.get() {
+            // The offline fixture stands in for the broker: a turn is admitted
+            // while its harness reads under the cap, and held otherwise.
+            let room = lock(readings).get(&harness_id).is_some_and(|&(used, cap)| used < cap);
+            return if room {
+                self.record_untracked(&attempt, harness_id)
+            } else {
+                self.hold_unavailable(&attempt, harness_id, Some(provider))
+            };
+        }
         let Ok(broker) = self.service.broker(&self.accounts, usage, &self.store_root) else {
             return self.hold_unavailable(&attempt, harness_id, Some(provider));
         };
@@ -995,6 +1014,68 @@ pub(crate) fn wire_launch_quota(
         sessions: sessions.clone(),
         store_root: workspace.store_root().to_path_buf(),
     }));
+}
+
+type OfflineReadings = Mutex<HashMap<HarnessId, (f64, f64)>>;
+
+/// Device-local quota fixture for integration tests. It suppresses live
+/// probes, and unsupplied readings stay unknown.
+#[doc(hidden)]
+pub struct OfflineQuotaFixture(QuotaService);
+
+impl OfflineQuotaFixture {
+    pub(crate) fn new(store_root: &Path) -> Self {
+        let service = QuotaService::shared(store_root);
+        let _ = service.0.offline.set(Mutex::default());
+        Self(service)
+    }
+
+    pub fn set_reading(&self, harness: HarnessId, used: f64, cap: f64) {
+        lock(self.0.0.offline.get().expect("offline quota fixture installed")).insert(harness, (used, cap));
+    }
+}
+
+/// What credit fallback and the hard-cap drain read of the broker. It never
+/// builds or polls the broker (the launch and status paths do that): with none
+/// yet, or no reading for a provider, everything is unknown. Each answer is
+/// an in-memory read of the broker's last readings and the reservations
+/// launches hold (see [`LaunchReservation`]), so nothing here touches the disk.
+pub(crate) struct QuotaView(QuotaService);
+
+impl QuotaView {
+    pub(crate) fn new(service: QuotaService) -> Self {
+        Self(service)
+    }
+
+    /// The provider `harness` runs on, its used share (reservations included)
+    /// and its hard cap, as fractions of the account's quota.
+    fn reading(&self, harness: HarnessId) -> Option<(Option<f64>, f64)> {
+        if let Some(readings) = self.0.0.offline.get() {
+            return lock(readings).get(&harness).map(|&(used, cap)| (Some(used), cap));
+        }
+        let provider = provider_of(harness)?;
+        let broker = lock(&self.0.0.broker).as_ref().map(|(_, broker)| broker.clone())?;
+        let cap = f64::from(broker.config().hard_cap_for(provider));
+        Some((broker.effective_fraction(provider).map(f64::from), cap))
+    }
+}
+
+impl crate::credit_fallback::Headroom for QuotaView {
+    /// The share left under the hard cap on a harness's Default login. The
+    /// broker reads one account per provider, so a managed account is unknown.
+    fn headroom(&self, account: crate::credit_fallback::AccountRef<'_>, _model: Option<&str>) -> Option<f64> {
+        if account.account_id.is_some() {
+            return None;
+        }
+        let (used, cap) = self.reading(account.harness)?;
+        Some(cap - used?)
+    }
+}
+
+impl crate::worker_swap::DrainQuota for QuotaView {
+    fn used_and_cap(&self, harness: HarnessId) -> Option<(Option<f64>, Option<f64>)> {
+        self.reading(harness).map(|(used, cap)| (used, Some(cap)))
+    }
 }
 
 /// The share of a provider a launch holds until it starts. Dropping it keeps

@@ -526,6 +526,39 @@ impl DocsStore {
         })
     }
 
+    /// Find the keys in a bounded ledger range that still need finalization.
+    pub fn unfinished_commands_with_prefix(&self, prefix: &str) -> Result<Vec<String>, StoreError> {
+        store_blocking(|| {
+            let upper = format!("{prefix}\u{10ffff}");
+            let conn = self.conn();
+            let mut stmt = conn.prepare(
+                "SELECT request.command_id FROM processed_commands AS request
+                 WHERE request.command_id >= ?1 AND request.command_id < ?2
+                 AND NOT EXISTS (SELECT 1 FROM processed_commands AS terminal
+                    WHERE terminal.command_id = 'terminal:' || request.command_id)",
+            )?;
+            let rows = stmt.query_map(params![prefix, upper], |row| row.get(0))?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+    }
+
+    /// Claim an empty key range with one atomic insert. The suffix is the
+    /// winning payload or transition. A terminal receipt uses the full
+    /// winning key with a `terminal:` prefix.
+    pub fn claim_processed_prefix(&self, prefix: &str, suffix: &str) -> Result<bool, StoreError> {
+        store_blocking(|| {
+            let upper = format!("{prefix}\u{10ffff}");
+            let key = format!("{prefix}{suffix}");
+            let changed = self.conn().execute(
+                "INSERT INTO processed_commands (command_id, processed_at)
+                 SELECT ?3, ?4 WHERE NOT EXISTS (SELECT 1 FROM processed_commands
+                     WHERE command_id >= ?1 AND command_id < ?2)",
+                params![prefix, upper, key, now_ms()],
+            )?;
+            Ok(changed > 0)
+        })
+    }
+
     /// The full command ledger — profile-import reads the source's claims so
     /// imported pending commands can never re-execute under the new profile.
     pub fn processed_commands(&self) -> Result<Vec<(String, i64)>, StoreError> {
@@ -1120,6 +1153,37 @@ mod tests {
         a.await.unwrap();
         b.await.unwrap();
         holding.join().unwrap();
+    }
+
+    #[test]
+    fn concurrent_ledger_claims_select_one_transition_and_recover_the_winner() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DocsStore::open(dir.path()).unwrap();
+        let prefix = "worker-swap-request:example:";
+        let barrier = std::sync::Barrier::new(2);
+        let (started, cancelled) = std::thread::scope(|scope| {
+            let claim = |state: &'static str| {
+                let store = &store;
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    store.claim_processed_prefix(prefix, state).unwrap()
+                })
+            };
+            let started = claim("started");
+            let cancelled = claim("cancelled");
+            (started.join().unwrap(), cancelled.join().unwrap())
+        });
+        assert_ne!(started, cancelled);
+        let state = if started { "started" } else { "cancelled" };
+        let key = format!("{prefix}{state}");
+        drop(store);
+        let store = DocsStore::open(dir.path()).unwrap();
+        assert_eq!(store.unfinished_commands_with_prefix(prefix).unwrap(), vec![key.clone()]);
+        assert!(!store.claim_processed_prefix(prefix, "other").unwrap());
+        assert!(store.mark_processed(&format!("terminal:{key}")).unwrap());
+        assert!(store.unfinished_commands_with_prefix(prefix).unwrap().is_empty());
+        assert_eq!(store.processed_command_with_prefix(prefix).unwrap(), Some(key));
     }
 
     #[test]

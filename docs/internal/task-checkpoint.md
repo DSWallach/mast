@@ -48,28 +48,24 @@ A failed or over-limit checkpoint is recorded as `none` and does not block the s
 repository rooted at the home folder is never checkpointed. Manager fallback chains are
 unchanged.
 
+## Swaps and the hard-cap drain
+
+`credit_fallback::CreditFallback::request_swap` moves a worker without an error: the `swap_worker` tool (Manager or Lead) and the hard-cap drain (`worker_swap.rs`) both call it. It reuses `apply_successor` (pin the account, checkpoint once, `create_swap_successor`, settle the old chat) under the record entry `swap`, so a chat has one swap: the first `requested:<kind>:<harness>:<account>:<model>:<reason hex>` key wins and a later request, manual or drain, replays the same successor. `swap_blocker` refuses archived, remote, parentless, standing-role and already-continued chats and a pending automatic hand-off. A swap whose turn is still running is kept in `PENDING_SWAPS`; the `worker_swap` loop finishes it when the turn ends (`now` interrupts instead).
+
+The drain watches `last_completed_turn` on the session list. At a boundary it asks the quota source (`DrainQuota`, implemented by `quota_probes::QuotaView`) for the harness's used share and hard cap and calls `proactive_drain`. When it says to swap, `drain_plan` runs the usual `plan()` with code `usage_limit` (same lineage rules: never back to a harness the chain used) and only a `Switch` or `Successor` is carried out; `Report` means no provider has room and nothing happens.
+
 ## Wiring a quota source
 
-`credit_fallback::start` uses `UnknownHeadroom`, so behaviour matches the order used before
-this change (step-down, then Claude-first successor). To enable steps 1 and 3 by quota,
-call `start_with_headroom` from `lib.rs` with a `Headroom` implementation:
-
-- `accounts(harness)`: ids of managed accounts that are signed in
-  (`ManagedAccounts::snapshot`, `signed_in`).
-- `headroom(account, model)`: share left up to the user's cap; `None` when unknown.
-  `account_id: None` is the Default login.
-
-`proactive_drain(used, hard_cap)` answers whether to finish the turn and then swap. Nothing
-calls it yet.
+`lib.rs` passes `quota_probes::QuotaView` to `credit_fallback::start_with_headroom` and the drain. It only peeks at the broker the launch and status paths build (no broker yet, or no reading for a provider, is unknown), and reads in-memory state only. `headroom(account, model)` is the hard cap minus the used share (reservations included) for a harness's Default login; the broker reads one login per provider, so a managed account is unknown and step 1 (another account of the same harness) is never taken from quota yet. `accounts(harness)` is still empty for the same reason.
 
 ## Not done here
 
-- The `swap_worker` tool and the `reusable_chat` account/model pin fix.
+- The `reusable_chat` account/model pin fix.
 - Hydrating checkpoints into `AutomaticHandoff`.
-- A successor, including one on another account of the same harness, starts on the default
-  model: `create_credit_successor` clears the model, reasoning level and model options.
-  Keeping them needs a change in `work_outline_launch.rs`. Before a quota source is wired,
-  fix this together with what headroom is judged on: step 1 asks about the stalled model and
-  step 3 about the harness default model, and either may differ from the model launch uses.
-  Step 3 also judges "unknown" on the Default login, while a successor chosen that way is
-  not pinned and runs on the project's default account.
+- A successor on another harness starts on that harness's default model (a same-harness successor
+  keeps the chat's model and options; a swap may name a model). Step 3 of the fallback order judges
+  headroom on the harness default model, which may differ from the model the launch uses, and judges
+  "unknown" on the Default login, while a successor chosen that way is not pinned and runs on the
+  project's default account.
+- Per-account quota: the broker reads one login per provider, so the drain and fallback step 1 cannot
+  pick between managed accounts of one harness by quota.

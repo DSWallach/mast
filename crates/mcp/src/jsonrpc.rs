@@ -635,6 +635,24 @@ mod catalog_tests {
     }
 
     #[test]
+    fn swap_worker_is_visible_only_to_coordinators_and_costs_no_worker_budget() {
+        use AgentRoleProfile::*;
+        for (role, visible) in [
+            (None, false),
+            (Some(Worker), false),
+            (Some(Verifier), false),
+            (Some(Admin), false),
+            (Some(Lead), true),
+            (Some(Manager), true),
+        ] {
+            assert_eq!(tool_visible(role, "swap_worker"), visible, "{role:?}");
+        }
+        // The budgeted catalogs are explicit lists; the tool is in neither.
+        assert!(!mast_proto::context_slice::WORKER_TOOL_NAMES.contains(&"swap_worker"));
+        assert!(!mast_proto::context_slice::VERIFIER_TOOL_NAMES.contains(&"swap_worker"));
+    }
+
+    #[test]
     fn quota_status_is_visible_only_to_coordinators() {
         use AgentRoleProfile::*;
         for (role, visible) in [

@@ -1088,12 +1088,13 @@ impl WorkItemLaunchService {
         // A hand-off that stopped after workers moved is finished by asking
         // again with the same summary and settings, even from a reopened
         // dialog or after a restart that minted a fresh operation id.
-        if let Some(operation) = self
+        let swap = crate::credit_fallback::worker_swap_holds_turn(&self.workspace, source);
+        if !swap && let Some(operation) = self
             .workspace
             .completed_hand_off_retry_operation(source, &requested_successor)
         {
             successor.operation_id = operation;
-        } else if let Some(pending) = self.workspace.part_done_hand_off_from(source)
+        } else if !swap && let Some(pending) = self.workspace.part_done_hand_off_from(source)
             && pending.operation_id != successor.operation_id
         {
             let hash = mast_doc::registry::work_outline::inputs_hash(&LaunchInputs {
@@ -1131,16 +1132,40 @@ impl WorkItemLaunchService {
         &self, stalled: &str, operation_id: &str, harness: mast_proto::HarnessId, prompt: String,
         wakes: &crate::orchestrator_wakes::OrchestratorWakes,
     ) -> Result<CreateChatForWorkItemReply, WorkOutlineError> {
-        let work_item_id = self.workspace
-            .registry_row(mast_doc::KIND_WORK_ITEM_CHAT_ASSIGNMENTS, stalled)
-            .filter(|row| !row.deleted)
-            .and_then(|row| row.fields.get("workItemId").and_then(|v| v.as_str()).map(str::to_owned))
+        self.create_swap_successor(stalled, operation_id, harness, None, prompt, wakes, None).await
+    }
+
+    /// [`Self::create_credit_successor`] on a chosen `model` (an orchestrator's
+    /// swap). A model the chat does not already run drops its reasoning level
+    /// and model options, which belong to the old model; `None` keeps the
+    /// chat's own on the same harness.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn create_swap_successor(
+        &self, stalled: &str, operation_id: &str, harness: mast_proto::HarnessId, model: Option<&str>, prompt: String,
+        wakes: &crate::orchestrator_wakes::OrchestratorWakes, swap_item: Option<&str>,
+    ) -> Result<CreateChatForWorkItemReply, WorkOutlineError> {
+        let _gate = self.gate.lock().await;
+        let successor = derive_id(operation_id, roles::CHAT);
+        if swap_item.is_some() {
+            self.check_worker_swap_source(stalled, &successor, operation_id, swap_item)?;
+        } else if crate::credit_fallback::worker_swap_holds_turn(&self.workspace, stalled) {
+            return Err(conflict("a swap already owns this worker's next turn"));
+        }
+        let work_item_id = swap_item.map(str::to_owned)
+            .or_else(|| crate::credit_fallback::swap_source_item(&self.workspace, stalled))
             .ok_or_else(|| error(WorkOutlineErrorCode::NotFound, "The stalled chat has no work item"))?;
         let mut config = self.workspace.chat_config(stalled)
             .ok_or_else(|| error(WorkOutlineErrorCode::NotFound, "The stalled chat has no configuration"))?;
         if config.harness != harness {
             config.harness = harness;
             config.model = None;
+            config.reasoning = None;
+            config.model_options.clear();
+        }
+        if let Some(model) = model.map(str::trim).filter(|m| !m.is_empty())
+            && config.model.as_deref() != Some(model)
+        {
+            config.model = Some(model.to_owned());
             config.reasoning = None;
             config.model_options.clear();
         }
@@ -1162,25 +1187,24 @@ impl WorkItemLaunchService {
         // and the stalled chat is kept (it may run again once its limit
         // resets). A chat that already handed off to another successor, or
         // that holds a standing role, is launched as a plain successor.
-        let successor = derive_id(operation_id, roles::CHAT);
         let handed_off_elsewhere = self.workspace.handed_off_to(stalled).is_some_and(|to| to != successor);
         let source_chat = self.workspace.chat(stalled).map_err(engine_error)?;
         let real_hand_off = !handed_off_elsewhere
             && !self.workspace.chat_in_standing_role(stalled)
             && source_chat.as_ref().is_some_and(|chat| !chat.archived);
         let Some(source_chat) = source_chat.filter(|_| real_hand_off) else {
+            if swap_item.is_some() { return Err(conflict("the worker became ineligible for the swap")); }
             let mut request = self.handoff_successor_request(&request, stalled)?;
             // The stalled chat's account pin is always dropped, on its own harness
             // too: a successor never inherits it.
             request.account_id = None;
-            let reply = self.create_chat_for_work_item(&request).await?;
+            let reply = self.launch_chat_for_work_item_locked(&request, None, None, None).await?;
             self.mark_continued(&reply.chat_id, stalled);
             return Ok(reply);
         };
         let observed = crate::handoff_roles::RoleObservations::capture(
             &self.workspace, &self.sessions.agent_tokens(), &source_chat,
         );
-        let _gate = self.gate.lock().await;
         let reply = self.create_orchestrator_successor_locked(
             &request, wakes, stalled,
             HandOffOrigin::User { archive: Some(false), observed_roles: &observed, automatic: false },
@@ -1213,6 +1237,33 @@ impl WorkItemLaunchService {
         self.doc_host.message_command_state(chat_id, &derive_id(operation_id, roles::MESSAGE))
             .map(|(command, landed)| command.is_some() || landed)
             .unwrap_or(false)
+    }
+
+    pub(crate) fn credit_successor_turn_started(&self, chat: &str, operation: &str) -> bool {
+        self.turn_state(chat, &derive_id(operation, roles::MESSAGE))
+            .is_ok_and(|(state, _)| state == WorkItemLaunchState::Started)
+    }
+
+    fn check_worker_swap_source(
+        &self, source: &str, successor: &str, operation: &str, item: Option<&str>,
+    ) -> Result<(), WorkOutlineError> {
+        if self.credit_successor_turn_started(successor, operation) {
+            return Ok(());
+        }
+        if let Some(blocker) = crate::credit_fallback::swap_source_blocker(
+            &self.workspace, &self.sessions, source, Some(successor),
+        ) {
+            return Err(conflict(blocker));
+        }
+        if self.sessions.turn_in_flight(source) {
+            return Err(conflict("the worker has a turn in flight"));
+        }
+        if let Some(item) = item
+            && crate::credit_fallback::swap_source_item(&self.workspace, source).as_deref() != Some(item)
+        {
+            return Err(conflict("the worker changed work items during the swap"));
+        }
+        Ok(())
     }
 
     fn handoff_successor_request(
@@ -1566,6 +1617,12 @@ No active workers.");
         check_prompt(&p.initial_prompt)?;
         let op = p.operation_id.as_str();
         let chat_id = derive_id(op, roles::CHAT);
+        let swap_source = hand_off.and_then(|(_, source, _, _)| {
+            crate::credit_fallback::worker_swap_holds_turn(&self.workspace, source).then_some(source)
+        });
+        if swap_source.is_some_and(|source| crate::credit_fallback::worker_swap_successor(source) != chat_id) {
+            return Err(conflict("a swap already owns this worker's next turn"));
+        }
         let message_id = derive_id(op, roles::MESSAGE);
         let command_id = derive_id(op, roles::COMMAND);
         let inputs_hash = mast_doc::registry::work_outline::inputs_hash(&LaunchInputs {
@@ -1833,6 +1890,9 @@ No active workers.");
                 .map_err(|message| error(WorkOutlineErrorCode::Capability, message))?;
         }
 
+        if let Some(source) = swap_source {
+            self.check_worker_swap_source(source, &chat_id, op, Some(&p.work_item_id))?;
+        }
         self.claim_inputs(op, &inputs_hash)?;
         if let Some((
             _,
@@ -2079,8 +2139,14 @@ No active workers.");
             if let Some(intent) = automatic {
                 request.prompt.push_str(&intent.worker_appendix);
             } else {
-                let workers = wakes.hand_off_orchestrator_without_delivery(source, &chat_id, source).await
-                    .map_err(|detail| error(WorkOutlineErrorCode::Invalid, detail))?;
+                let workers = if swap_source.is_some() {
+                    self.workspace.read_chats().map_err(engine_error)?.into_iter()
+                        .filter(|chat| !chat.archived && chat.parent_chat_id.as_deref() == Some(source))
+                        .map(|chat| chat.id).collect()
+                } else {
+                    wakes.hand_off_orchestrator_without_delivery(source, &chat_id, source).await
+                        .map_err(|detail| error(WorkOutlineErrorCode::Invalid, detail))?
+                };
                 request.prompt.push_str(&self.handoff_worker_appendix(&space_id, workers)?);
             }
         }
@@ -2176,11 +2242,15 @@ No active workers.");
         if let Some(intent) = automatic {
             self.check_automatic_handoff(intent, &chat_id)?;
         }
+        if let Some(source) = swap_source {
+            self.check_worker_swap_source(source, &chat_id, op, Some(&p.work_item_id))?;
+        }
         // A hand-off's successor does not start its first turn until the
         // predecessor's has ended (released below, after the commit). An
-        // automatic hand-off needs none: its source is idle.
+        // automatic hand-off or a worker swap needs none: its source is idle,
+        // and a swap commits only after the successor's turn has started.
         let mut first_dispatch_hold = hand_off
-            .filter(|_| automatic.is_none())
+            .filter(|_| automatic.is_none() && swap_source.is_none())
             .map(|_| self.doc_host.hold_first_dispatch(&chat_id));
         self.doc_host.quota_store()
             .bind_quota_operation(&chat_id, &message_id, op)
@@ -2208,7 +2278,9 @@ No active workers.");
             self.workspace.standing_role_of_chat(source)
                 .is_some_and(|role| role.role == mast_proto::StandingRoleKind::Assistant)
         });
-        if automatic.is_some() && !source_is_assistant && state == WorkItemLaunchState::Queued {
+        if (automatic.is_some() || swap_source.is_some())
+            && !source_is_assistant && state == WorkItemLaunchState::Queued
+        {
             // During the normal fast path, keep the source send gate until
             // rotation commits. A stalled or rejected successor is retried
             // from its durable intent without blocking the source indefinitely.
@@ -2227,10 +2299,15 @@ No active workers.");
         }
         if let Some((wakes, source, origin, requested)) = hand_off
             && (automatic.is_none() || source_is_assistant || state == WorkItemLaunchState::Started)
+            && (swap_source.is_none() || state == WorkItemLaunchState::Started)
         {
             if state != WorkItemLaunchState::Rejected {
                 if let Some(intent) = automatic {
                     self.check_automatic_handoff(intent, &chat_id)?;
+                }
+                if swap_source.is_some() {
+                    wakes.hand_off_orchestrator_without_delivery(source, &chat_id, source).await
+                        .map_err(|detail| error(WorkOutlineErrorCode::Invalid, detail))?;
                 }
                 let handle = self.doc_host.open(source).map_err(engine_error)?;
                 handle

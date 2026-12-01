@@ -205,6 +205,8 @@ mod work_outline_user_actions_rpc;
 mod workspace_files;
 #[path = "../worker_context_window.rs"]
 mod worker_context_window;
+#[path = "../worker_swap.rs"]
+mod worker_swap;
 #[path = "../role_default_model.rs"]
 mod role_default_model;
 #[path = "../credit_fallback.rs"]

@@ -4734,6 +4734,74 @@ impl AgentToolsService {
         })
     }
 
+    /// Authorize a `swap_worker` call: a current Manager or Lead moving one of
+    /// its workers, a chat it created or one on an item in its item's subtree
+    /// or project. The swap itself (checkpoint, successor) is the engine's.
+    pub(crate) fn prepare_worker_swap(&self, params: &AgentToolCallParams) -> Result<WorkerSwap, AgentToolError> {
+        let context = self.call_context(params)?;
+        let snapshot = self.work_outline.snapshot(&context.grant.space_id);
+        let role = self.workspace.standing_role_of_chat(&context.grant.chat_id)
+            .filter(|role| matches!(role.role, mast_proto::StandingRoleKind::Manager | mast_proto::StandingRoleKind::Lead))
+            .filter(|role| snapshot.item(&role.scope_item_id).is_some_and(|item| item.archived_at.is_none()))
+            .ok_or_else(|| AgentToolError::refused(
+                AgentToolErrorCode::Forbidden, "swap_worker requires a current Manager or Lead role"))?;
+        context.operation_id(&params.arguments)?;
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Args {
+            chat: String,
+            harness: Option<mast_proto::HarnessId>,
+            model: Option<String>,
+            account_id: Option<String>,
+            when: Option<String>,
+            reason: Option<String>,
+        }
+        let args: Args = parse_args(&params.arguments)?;
+        let clean = |what: &str, value: Option<String>| -> Result<Option<String>, AgentToolError> {
+            let Some(value) = value.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty()) else { return Ok(None) };
+            if value.len() > 128 || value.contains(':') || value.chars().any(char::is_control) {
+                return Err(AgentToolError::invalid(format!("{what} must be a plain id of at most 128 characters")));
+            }
+            Ok(Some(value))
+        };
+        let (model, account) = (clean("model", args.model)?, clean("accountId", args.account_id)?);
+        let now = match args.when.as_deref().map(str::trim).filter(|w| !w.is_empty()) {
+            None | Some("after_turn") => false,
+            Some("now") => true,
+            Some(other) => return Err(AgentToolError::invalid(format!("when must be after_turn or now, not {other}"))),
+        };
+        let reason: String = args.reason.unwrap_or_default().chars().filter(|c| !c.is_control()).take(200).collect();
+        let chats = self.workspace.read_chats().map_err(|e| AgentToolError::invalid(e.to_string()))?;
+        let worker = resolve_id(&args.chat, chats.iter().map(|chat| chat.id.as_str()), "chat")?;
+        let caller = &context.grant.chat_id;
+        if worker == *caller {
+            return Err(AgentToolError::invalid("a chat cannot swap itself; hand off with hand_off_orchestrator"));
+        }
+        let row = chats.iter().find(|chat| chat.id == worker).ok_or_else(AgentToolError::unauthenticated)?;
+        let own_item = context.current_item_id().unwrap_or_else(|| role.scope_item_id.clone());
+        let item = self.workspace.chat_assigned_work_item(&worker, &context.grant.space_id);
+        let created = row.parent_chat_id.as_deref() == Some(caller.as_str());
+        let scoped = item.as_deref().is_some_and(|item| in_agent_scope(&snapshot, &own_item, item));
+        if row.space_id.as_deref() != Some(context.grant.space_id.as_str()) || !(created || scoped) {
+            return Err(WorkOutlineError::unauthorized(
+                "chat must be a worker you created or one on an item in your own item's subtree or project",
+            ).into());
+        }
+        if row.device_id != self.workspace.device_id() {
+            return Err(AgentToolError::invalid("the worker runs on another device; swap it from that device"));
+        }
+        let current = self.workspace.chat_config(&worker).map(|config| config.harness)
+            .ok_or_else(|| AgentToolError::invalid("the worker has no configuration"))?;
+        let harness = args.harness.unwrap_or(current);
+        if harness == mast_proto::HarnessId::Mock {
+            return Err(AgentToolError::invalid("harness is not available"));
+        }
+        if account.is_some() && !crate::managed_accounts::supports_managed_accounts(harness) {
+            return Err(AgentToolError::invalid("accountId needs a harness with managed accounts"));
+        }
+        Ok(WorkerSwap { worker, harness: args.harness, model, account, reason, now })
+    }
+
     /// The chat `sourceChat` names and its work item, when the caller may hand
     /// it off: a chat the caller created, or one on an item in the caller's
     /// subtree or project. Never the caller itself, a standing-role chat (a
@@ -4804,6 +4872,17 @@ pub struct OrchestratorSuccessor {
     pub model: Option<String>,
     pub reasoning: Option<mast_proto::ReasoningLevel>,
     pub model_options: serde_json::Map<String, Value>,
+}
+
+/// An authorized `swap_worker` call.
+pub(crate) struct WorkerSwap {
+    pub worker: String,
+    pub harness: Option<mast_proto::HarnessId>,
+    pub model: Option<String>,
+    pub account: Option<String>,
+    pub reason: String,
+    /// Interrupt a running turn instead of waiting for it to end.
+    pub now: bool,
 }
 
 /// One `work_outline_read_subtree` walk.

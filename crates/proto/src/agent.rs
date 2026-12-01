@@ -1453,6 +1453,9 @@ pub mod agent_tools {
         pub const CALL_ADMIT: &str = "call_admit";
         pub const CALL_RELEASE: &str = "call_release";
         pub const HAND_OFF_ORCHESTRATOR: &str = "hand_off_orchestrator";
+        /// Move one of your workers to a new chat on another harness, model or
+        /// account, continuing its work from a checkpoint (Manager and Lead).
+        pub const SWAP_WORKER: &str = "swap_worker";
 
         /// The planning artifact tools, in catalog order.
         pub const ARTIFACTS: [&str; 8] = [
@@ -2101,6 +2104,18 @@ pub mod agent_tools {
             example: r#"{"summary": "Current work and next steps", "idempotencyKey": "orchestrator-handoff"}"#,
         },
         ToolUsage {
+            tool: tools::SWAP_WORKER,
+            required: &[p("chat", "a worker you created or one in your item's subtree"), p("idempotencyKey", "stable key for this swap")],
+            optional: &[
+                p("harness", "target harness id; omit to keep the worker's"),
+                p("model", "target model id; omit to keep the worker's"),
+                p("accountId", "managed account of the target harness"),
+                p("when", "after_turn (default) or now, which interrupts the running turn"),
+                p("reason", "short reason recorded with the request, at most 200 characters"),
+            ],
+            example: r#"{"chat": "<worker chat id>", "harness": "codex", "idempotencyKey": "swap-worker-1"}"#,
+        },
+        ToolUsage {
             tool: "respond_to_input",
             required: &[p("chat", "target chat"), p("answers", "labels and question_id; id may be omitted for one question")],
             optional: &[p("request_id", "defaults to the pending request")],
@@ -2164,6 +2179,7 @@ pub mod agent_tools {
             || tool == tools::PEER_COMMAND_STATUS
             || tool == tools::AWAIT_BACKGROUND
             || tool == tools::HAND_OFF_ORCHESTRATOR
+            || tool == tools::SWAP_WORKER
     }
 
     /// `snake_case` -> `camelCase`; other names unchanged.
@@ -2429,7 +2445,7 @@ pub mod agent_tools {
             let mut names: Vec<&str> = tools::WORK_OUTLINE.to_vec();
             names.extend(tools::ARTIFACTS);
             names.extend(tools::DIRECTIVES);
-            names.extend([tools::BIND_CHAT_WORKTREE, tools::REPORT_FRICTION, tools::LIST_FRICTION, tools::DISMISS_FRICTION, tools::RUN_COMMAND, tools::COMMAND_STATUS, tools::PEER_COMMAND_STATUS, tools::AWAIT_BACKGROUND, tools::HAND_OFF_ORCHESTRATOR, "create_chat", "respond_to_input"]);
+            names.extend([tools::BIND_CHAT_WORKTREE, tools::REPORT_FRICTION, tools::LIST_FRICTION, tools::DISMISS_FRICTION, tools::RUN_COMMAND, tools::COMMAND_STATUS, tools::PEER_COMMAND_STATUS, tools::AWAIT_BACKGROUND, tools::HAND_OFF_ORCHESTRATOR, tools::SWAP_WORKER, "create_chat", "respond_to_input"]);
             for name in names {
                 let usage = usage_text(name).unwrap_or_else(|| panic!("no usage for {name}"));
                 assert!(usage.contains(&format!("Usage of {name}:")), "{usage}");

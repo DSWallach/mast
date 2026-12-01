@@ -763,6 +763,10 @@ impl ManagedAccounts {
         Ok(Some(ResolvedAccount { id: pinned, home }))
     }
 
+    pub(crate) fn has_account(&self, harness: HarnessId, account_id: &str) -> bool {
+        lock(&self.store).accounts.iter().any(|account| account.id == account_id && account.harness == harness)
+    }
+
     /// Pin a chat to `account_id` before its first run (Start Chat's account
     /// chip). An empty `account_id` pins Default. Never repins: a chat that
     /// already has a pin keeps it, so a retried launch is a no-op.

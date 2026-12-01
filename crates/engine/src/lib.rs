@@ -74,6 +74,7 @@ pub mod orchestrator_wakes;
 mod automatic_manager_handoff;
 mod coordinator_handoff;
 mod credit_fallback;
+mod worker_swap;
 mod stale_needs_you;
 pub mod quota_admission;
 pub mod quota_broker;
@@ -183,6 +184,8 @@ pub enum EngineError {
     Io(#[from] std::io::Error),
     #[error("{0}")]
     Other(String),
+    #[error("a worker swap is starting a successor")]
+    WorkerSwapInProgress,
     #[error("{0}")]
     QuotaHeld(String),
     #[error("Waiting for the active provider turn to finish")]
@@ -344,6 +347,14 @@ impl EngineCore {
     #[doc(hidden)]
     pub fn test_disable_quota_gate(&self) {
         self.sessions.test_disable_quota();
+        self.work_item_launch.test_disable_quota();
+    }
+    /// Skip only the launch-time quota check and turn the per-turn gate back on (the
+    /// test isolation env switches it off), so turns read the offline fixture.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn test_disable_launch_quota_gate(&self) {
+        self.sessions.test_enable_quota();
         self.work_item_launch.test_disable_quota();
     }
     #[cfg(debug_assertions)]
@@ -950,10 +961,21 @@ impl EngineCore {
             // Later changes arrive as events (a successor, an archive).
             let (reconcile_workspace, reconcile_sessions) = (workspace.clone(), sessions.clone());
             tokio::task::spawn_blocking(move || stale_needs_you::reconcile(&reconcile_workspace, &reconcile_sessions));
-            credit_fallback::start(
+            // Fallback and the drain read the broker's last readings; without
+            // a broker (nothing launched yet) everything is unknown, as before.
+            let quota = Arc::new(quota_probes::QuotaView::new(quota_probes::QuotaService::shared(&workspace.store_root())));
+            let cancel = credit_fallback::start_with_headroom(
                 workspace.clone(), sessions.clone(), work_item_launch.clone(), orchestrator_wakes.clone(),
-                doc_host.clone(), artifacts.clone(),
-            )
+                doc_host.clone(), artifacts.clone(), quota.clone(),
+            );
+            worker_swap::start(
+                credit_fallback::swapper(
+                    workspace.clone(), sessions.clone(), work_item_launch.clone(), orchestrator_wakes.clone(),
+                    doc_host.clone(), artifacts.clone(), quota.clone(),
+                ),
+                sessions.clone(), quota, cancel.child_token(),
+            );
+            cancel
         };
         let context_swap = (!soak).then(|| {
             let hook = context_usage::swap::live_hook(
@@ -1353,6 +1375,11 @@ impl EngineCore {
         }
         self.doc_host.disconnect_edge();
         self.workspace.disconnect_edge();
+    }
+
+    #[doc(hidden)]
+    pub fn offline_quota_fixture(&self) -> quota_probes::OfflineQuotaFixture {
+        quota_probes::OfflineQuotaFixture::new(&self.workspace.store_root())
     }
 
     /// Graceful teardown: settle live runs (streaming entries stamped `aborted`),

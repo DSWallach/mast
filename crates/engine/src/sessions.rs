@@ -282,6 +282,7 @@ struct Inner {
     side_fork_failed: Mutex<std::collections::HashSet<String>>,
     /// Error entries already claimed by a retry, including dispatches in flight.
     retry_claims: Mutex<std::collections::HashSet<(String, String)>>,
+    dispatch_reservations: Mutex<HashMap<String, usize>>,
     dispatch_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     turn_quota: OnceLock<TurnGate>,
     /// Set by integration tests whose fake harnesses have no provider to read.
@@ -362,6 +363,24 @@ fn retry_prompt_attachments(prompt: &str) -> Vec<String> {
 pub struct SessionsEngine {
     inner: Arc<Inner>,
 }
+
+/// The command ledger claims the send before the dispatch code acquires its
+/// own lock. Keep that claim visible to the worker swap until dispatch returns.
+pub(crate) struct DispatchReservation {
+    inner: Arc<Inner>,
+    chat: String,
+}
+
+impl Drop for DispatchReservation {
+    fn drop(&mut self) {
+        let mut reservations = lock(&self.inner.dispatch_reservations);
+        if let std::collections::hash_map::Entry::Occupied(mut entry) = reservations.entry(self.chat.clone()) {
+            *entry.get_mut() -= 1;
+            if *entry.get() == 0 { entry.remove(); }
+        }
+    }
+}
+
 
 /// A side chat reads, never writes, and never waits on a person: read-only
 /// sandbox with approvals off, on every run whatever its config says.
@@ -533,6 +552,7 @@ impl SessionsEngine {
                 last_requests: Mutex::new(HashMap::new()),
                 side_fork_failed: Mutex::new(std::collections::HashSet::new()),
                 retry_claims: Mutex::new(std::collections::HashSet::new()),
+                dispatch_reservations: Mutex::new(HashMap::new()),
                 dispatch_locks: Mutex::new(HashMap::new()),
                 turn_quota: OnceLock::new(),
                 quota_off: std::sync::atomic::AtomicBool::new(false),
@@ -739,6 +759,26 @@ impl SessionsEngine {
                 "per-project accounts are not available here".into(),
             )),
         }
+    }
+
+    pub(crate) fn has_managed_account(&self, harness: HarnessId, account: &str) -> bool {
+        self.inner.managed_accounts.get().is_some_and(|accounts| accounts.has_account(harness, account))
+    }
+
+    pub(crate) async fn reserve_dispatch(&self, chat: &str) -> Option<DispatchReservation> {
+        let _dispatch = self.lock_dispatch(chat).await;
+        if self.worker_swap_holds_turn(chat) { return None; }
+        *lock(&self.inner.dispatch_reservations).entry(chat.to_owned()).or_default() += 1;
+        Some(DispatchReservation { inner: self.inner.clone(), chat: chat.to_owned() })
+    }
+
+    /// Read while holding the source dispatch lock.
+    pub(crate) fn dispatch_reserved(&self, chat: &str) -> bool {
+        lock(&self.inner.dispatch_reservations).contains_key(chat)
+    }
+
+    pub(crate) fn worker_swap_holds_turn(&self, chat: &str) -> bool {
+        self.inner.workspace().is_some_and(|workspace| crate::credit_fallback::worker_swap_holds_turn(&workspace, chat))
     }
 
     pub(crate) fn managed_accounts(&self) -> Option<crate::managed_accounts::ManagedAccounts> {
@@ -1336,6 +1376,11 @@ impl SessionsEngine {
         self.inner.quota_off.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
+    #[cfg(debug_assertions)]
+    pub(crate) fn test_enable_quota(&self) {
+        self.inner.quota_off.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
     pub(crate) fn quota_activity(&self, store: Arc<mast_sync::DocsStore>) -> Activity {
         let sessions = Arc::downgrade(&self.inner);
         Arc::new(move || {
@@ -1484,6 +1529,9 @@ impl SessionsEngine {
         queued: Option<QueuedSteer>,
         retrying_run: Option<&str>,
     ) -> Result<String, EngineError> {
+        if self.worker_swap_holds_turn(chat_id) {
+            return Err(EngineError::WorkerSwapInProgress);
+        }
         if let Some(run_id) = retrying_run && !self.inner.is_retired_run(chat_id, run_id) {
             return Ok(run_id.to_owned());
         }
