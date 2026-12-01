@@ -1063,7 +1063,7 @@ impl EngineCore {
             spaces_sync.set_space_holds(Arc::new(move || scheduled_tasks.task_space_ids()));
         }
         // Integration binaries drive fake harnesses with no provider to read.
-        #[cfg(debug_assertions)]
+        #[cfg(all(debug_assertions, not(test)))]
         if std::env::var_os("MAST_TEST_QUOTA_GATE_OFF").is_some() {
             sessions.test_disable_quota();
             work_item_launch.test_disable_quota();
