@@ -176,6 +176,8 @@ pub(crate) struct DecodedItem {
     pub is_project: bool,
     /// `workerDestinationId` (project templates).
     pub worker_destination_id: Option<String>,
+    /// `modelDefault:<role>` fields: per-role model, effort and window.
+    pub model_defaults: mast_proto::RoleModelDefaults,
     /// `queueOrderKey` (project work queue).
     pub queue_order_key: Option<String>,
     /// `queuePrerequisites` (project work queue): ids of items that must be
@@ -195,6 +197,8 @@ pub(crate) struct DecodedItem {
     /// `containerTemplate` / `templateNodeId` (container templates).
     pub container_template: Option<mast_proto::work_outline_container_templates::ContainerTemplate>,
     pub template_node_id: Option<String>,
+    /// `directiveAutoAccept` (the per-project rule for changes citing the user).
+    pub directive_auto_accept: bool,
 }
 
 impl DecodedItem {
@@ -258,6 +262,7 @@ pub(crate) fn decode_item(row: &RegistryRow) -> Result<DecodedItem, WorkOutlineR
             .and_then(Value::as_bool)
             .unwrap_or(false),
         worker_destination_id: str_field(row, "workerDestinationId").filter(|id| !id.is_empty()),
+        model_defaults: super::role_model_defaults::decode_role_model_defaults(Some(row)),
         queue_order_key: str_field(row, "queueOrderKey").filter(|key| !key.is_empty()),
         queue_prerequisites: row
             .fields
@@ -305,6 +310,11 @@ pub(crate) fn decode_item(row: &RegistryRow) -> Result<DecodedItem, WorkOutlineR
             .filter(|v| v.is_object())
             .and_then(|v| serde_json::from_value(v.clone()).ok()),
         template_node_id: str_field(row, "templateNodeId").filter(|id| !id.is_empty()),
+        directive_auto_accept: row
+            .fields
+            .get("directiveAutoAccept")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
     })
 }
 
@@ -555,6 +565,7 @@ fn empty_revision_body() -> InstructionRevisionBody {
         envelope_version: 0,
         envelope_sha256: String::new(),
         hash: String::new(),
+        directives: None,
     }
 }
 
@@ -738,6 +749,7 @@ pub(crate) fn bare_view(
         external_sync_state: None,
         is_project: false,
         worker_destination_id: None,
+        model_defaults: Default::default(),
         queue_order_key: None,
         queue_prerequisites: Vec::new(),
         queue_completion: mast_proto::QueueCompletion::default(),
@@ -748,6 +760,7 @@ pub(crate) fn bare_view(
         template_revision: None,
         container_template: None,
         template_node_id: None,
+        directive_auto_accept: false,
     }
 }
 
@@ -1114,6 +1127,7 @@ pub fn materialize_work_outline(space_id: &str, inputs: &WorkOutlineInputs) -> W
             external_sync_state: item.external_sync_state.clone(),
             is_project: item.is_project,
             worker_destination_id: item.worker_destination_id.clone(),
+            model_defaults: item.model_defaults.clone(),
             queue_order_key: item.queue_order_key.clone(),
             queue_prerequisites: item.queue_prerequisites.clone(),
             queue_completion: item.queue_completion,
@@ -1124,6 +1138,7 @@ pub fn materialize_work_outline(space_id: &str, inputs: &WorkOutlineInputs) -> W
             template_revision: item.template_revision,
             container_template: item.container_template.clone(),
             template_node_id: item.template_node_id.clone(),
+            directive_auto_accept: item.directive_auto_accept,
         });
     }
     for index in (0..views.len()).rev() {

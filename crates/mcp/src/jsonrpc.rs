@@ -226,6 +226,12 @@ async fn handle_request_with_catalog(
             };
             for tool in &mut definitions {
                 profile.shape(tool);
+                // A Verifier reads on this device only: `call_normalized` refuses its `peer`.
+                if role == Some(mast_proto::AgentRoleProfile::Verifier)
+                    && let Some(properties) = tool.input_schema.get_mut("properties").and_then(Value::as_object_mut)
+                {
+                    properties.remove("peer");
+                }
             }
             ok_response(id, json!({ "tools": definitions }))
         }
@@ -435,7 +441,9 @@ mod catalog_tests {
     async fn role_catalogs_fit_their_token_budgets() {
         let engine = Arc::new(CatalogEngine::default());
         let tools = agent_tools(engine.clone());
-        for (role, budget) in [(AgentRoleProfile::Worker, 4_000), (AgentRoleProfile::Verifier, 2_500)] {
+        // The budgets grew from 4_000 and 2_500 with the approved-build verdict tool, which a
+        // reviewer needs (Worker measured 4_049 and Verifier 2_565 with it).
+        for (role, budget) in [(AgentRoleProfile::Worker, 4_100), (AgentRoleProfile::Verifier, 2_600)] {
             *engine.role.lock().unwrap() = Some(role);
             for profile in [ToolCatalogProfile::Full, ToolCatalogProfile::Compact] {
                 let reply = handle_request_with_catalog(&tools, profile, json!(1), "tools/list", json!({})).await;
@@ -444,6 +452,36 @@ mod catalog_tests {
                 assert!(estimate <= budget, "{role:?}: estimated {estimate} tokens, budget {budget}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn only_a_verifier_loses_the_peer_argument() {
+        let engine = Arc::new(CatalogEngine::default());
+        let tools = agent_tools(engine.clone());
+        let has_peer = |catalog: &Value, tool: &str| {
+            let found = catalog.as_array().unwrap().iter().find(|t| t["name"] == tool);
+            found.is_some_and(|t| t["inputSchema"]["properties"].get("peer").is_some())
+        };
+        *engine.role.lock().unwrap() = Some(AgentRoleProfile::Verifier);
+        let reply = handle_request_with_catalog(&tools, ToolCatalogProfile::Full, json!(1), "tools/list", json!({})).await;
+        let verifier = &reply["result"]["tools"];
+        assert!(!verifier.as_array().unwrap().is_empty());
+        assert!(verifier.as_array().unwrap().iter().all(|tool| tool["inputSchema"]["properties"].get("peer").is_none()));
+        *engine.role.lock().unwrap() = Some(AgentRoleProfile::Worker);
+        let reply = handle_request_with_catalog(&tools, ToolCatalogProfile::Full, json!(1), "tools/list", json!({})).await;
+        assert!(has_peer(&reply["result"]["tools"], "get_chat"));
+    }
+
+    #[tokio::test]
+    async fn a_verifier_cannot_route_a_call_to_a_peer() {
+        let engine = Arc::new(CatalogEngine::default());
+        let tools = agent_tools(engine.clone());
+        *engine.role.lock().unwrap() = Some(AgentRoleProfile::Verifier);
+        let params = json!({"name": "get_chat", "arguments": {"chatId": "child", "peer": "fedora"}});
+        let reply = handle_request_with_catalog(&tools, ToolCatalogProfile::Full, json!(1), "tools/call", params).await;
+        assert_eq!(reply["result"]["isError"], true);
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("Verifier") && text.contains("`peer`"), "{text}");
     }
 
     #[tokio::test]
@@ -477,8 +515,9 @@ mod catalog_tests {
         }
         let response = request("tools/list", json!({})).await;
         let listed = response["result"]["tools"].as_array().unwrap();
-        assert_eq!(listed.len(), 25);
+        assert_eq!(listed.len(), 27);
         assert!(listed.iter().any(|tool| tool["name"] == "context_read_slice"));
+        assert!(listed.iter().any(|tool| tool["name"] == "directive_propose"));
         let bind = listed
             .iter()
             .find(|tool| tool["name"] == "bind_chat_worktree")
@@ -567,6 +606,80 @@ mod catalog_tests {
         .to_string()
         .len();
         assert!(bytes < 550, "{bytes} bytes");
+    }
+
+    #[tokio::test]
+    async fn directive_tools_are_in_role_catalogs_but_not_the_verifiers() {
+        use AgentRoleProfile::*;
+        for name in mast_proto::agent_tools::tools::DIRECTIVES {
+            // Workers only propose; the Worker catalog has a token budget.
+            let worker = name == mast_proto::agent_tools::tools::DIRECTIVE_PROPOSE;
+            for (role, visible) in [
+                (None, true),
+                (Some(Worker), worker),
+                (Some(Lead), true),
+                (Some(Manager), true),
+                (Some(Admin), true),
+                (Some(Verifier), false),
+            ] {
+                assert_eq!(tool_visible(role, name), visible, "{name} for {role:?}");
+            }
+        }
+        // The Verifier catalog is unchanged by the ledger. It gains only the reviewer's verdict tool.
+        assert_eq!(mast_proto::context_slice::VERIFIER_TOOL_NAMES.len(), 18);
+        assert!(mast_proto::context_slice::VERIFIER_TOOL_NAMES.contains(&mast_proto::agent_tools::tools::APPROVED_BUILD_VERDICT));
+        assert!(!mast_proto::context_slice::VERIFIER_TOOL_NAMES.contains(&mast_proto::agent_tools::tools::APPROVED_BUILD_CONTROL));
+        let tools = Tools::new(Arc::new(Mast::with_client(
+            memory_client(Arc::new(CatalogEngine::default())),
+            Some("fixture-token".into()),
+        )));
+        for tool in tools.list().into_iter().filter(|t| mast_proto::agent_tools::tools::DIRECTIVES.contains(&t.name)) {
+            assert!(tool.description.len() <= 200, "{} description grew", tool.name);
+        }
+    }
+
+    #[tokio::test]
+    async fn approved_build_tools_are_visible_to_the_roles_that_use_them() {
+        use AgentRoleProfile::*;
+        let verdict = mast_proto::agent_tools::tools::APPROVED_BUILD_VERDICT;
+        let control = mast_proto::agent_tools::tools::APPROVED_BUILD_CONTROL;
+        // A reviewer has the Worker or the Verifier profile; the engine's dispatch binding is what
+        // refuses everyone else. The control tool is the Manager's and in neither list.
+        for (role, verdict_visible, control_visible) in [
+            (None, true, true),
+            (Some(Worker), true, false),
+            (Some(Verifier), true, false),
+            (Some(Lead), true, true),
+            (Some(Manager), true, true),
+        ] {
+            assert_eq!(tool_visible(role, verdict), verdict_visible, "{verdict} for {role:?}");
+            assert_eq!(tool_visible(role, control), control_visible, "{control} for {role:?}");
+        }
+        let tools = Tools::new(Arc::new(Mast::with_client(
+            memory_client(Arc::new(CatalogEngine::default())),
+            Some("fixture-token".into()),
+        )));
+        for tool in tools.list().into_iter().filter(|t| mast_proto::agent_tools::tools::APPROVED_BUILDS.contains(&t.name)) {
+            assert!(tool.description.len() <= 200, "{} description grew", tool.name);
+        }
+    }
+
+    #[test]
+    fn swap_worker_is_visible_only_to_coordinators_and_costs_no_worker_budget() {
+        use AgentRoleProfile::*;
+        for (role, visible) in [
+            (None, false),
+            (Some(Worker), false),
+            (Some(Verifier), false),
+            (Some(Admin), false),
+            (Some(Lead), true),
+            (Some(Manager), true),
+        ] {
+            assert_eq!(tool_visible(role, "swap_worker"), visible, "{role:?}");
+        }
+        // The budgeted catalogs are explicit lists; the tool is in neither.
+        assert!(!mast_proto::context_slice::WORKER_TOOL_NAMES.contains(&"swap_worker"));
+        assert!(!mast_proto::context_slice::VERIFIER_TOOL_NAMES.contains(&"swap_worker"));
     }
 
     #[test]

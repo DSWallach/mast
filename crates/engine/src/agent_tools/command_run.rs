@@ -36,7 +36,8 @@ const MAX_RUNS_PER_CHAT: usize = 4;
 const LOG_SEGMENT_BYTES: u64 = 16 * 1024 * 1024;
 /// How long the exit wake waits for the last output to reach the log.
 const PUMP_DRAIN_GRACE: Duration = Duration::from_secs(2);
-/// A run's files are removed this long after its wake was delivered.
+/// A run's files are removed once nothing has touched them for this long,
+/// whether or not its wake was delivered.
 const RUN_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// How long an orphaned command gets to stop after SIGTERM before SIGKILL.
 #[cfg(unix)]
@@ -47,6 +48,10 @@ const EXIT_SIGPIPE: i32 = 141;
 /// hand-off still completing is the usual reason) before the next start.
 const SEND_RETRIES: usize = 5;
 const SEND_RETRY_DELAY: Duration = Duration::from_secs(2);
+
+/// How long a running command keeps its chat exempt from auto-continue
+/// nudges. Its own cap, separate from a declared wait's.
+const RUNNING_COMMAND_MUTE_CAP_MINUTES: i64 = 60;
 
 /// A run this process started and has not seen finish.
 struct LiveEntry {
@@ -98,7 +103,7 @@ pub fn chat_has_running_command(chat_id: &str) -> bool {
 
 /// [`chat_has_running_command`] at an explicit time.
 pub fn chat_has_running_command_at(chat_id: &str, now_ms: i64) -> bool {
-    let limit_ms = (super::await_background::MAX_MINUTES as i64) * 60_000;
+    let limit_ms = RUNNING_COMMAND_MUTE_CAP_MINUTES * 60_000;
     lock(live_runs())
         .values()
         .any(|run| run.chat_id == chat_id && now_ms.saturating_sub(run.started_ms) < limit_ms)
@@ -367,11 +372,41 @@ fn pump_log(mut source: impl Read, log: std::fs::File, paths: &RunPaths, segment
     }
 }
 
-/// Removes the files of finished runs: those whose wake was delivered (or
-/// that have no record at all) and that nothing has touched for `retention`.
-/// A run this process is running, or one still waiting for a wake retry, is
-/// never removed.
+/// Removes the files of runs that nothing has touched for `retention`. A run
+/// still owed a wake keeps being retried until then; after that the wake is
+/// given up on, so a delivery that can never succeed does not leave its files
+/// behind for good. A run this process is running is never removed, nor is
+/// one whose recorded pid is still its wrapper shell (an orphan the recovery
+/// that follows is about to stop), nor one with a file whose time cannot be
+/// read, which may be fresh.
 fn prune_runs(dir: &Path, now: SystemTime, retention: Duration) {
+    static UNREADABLE: OnceLock<Mutex<HashMap<PathBuf, SystemTime>>> = OnceLock::new();
+    let mut unreadable = lock(UNREADABLE.get_or_init(Default::default));
+    prune_runs_with(dir, now, retention, |file| std::fs::symlink_metadata(file).ok()?.modified().ok(), &mut unreadable);
+}
+
+/// A run's pid file names its wrapper shell, still running.
+#[cfg(unix)]
+fn has_live_wrapper(paths: &RunPaths, run_id: &str) -> bool {
+    std::fs::read_to_string(&paths.pid)
+        .ok()
+        .and_then(|text| text.trim().parse::<i32>().ok())
+        .is_some_and(|pid| pid > 1 && is_run_wrapper(pid, run_id))
+}
+
+#[cfg(not(unix))]
+fn has_live_wrapper(_paths: &RunPaths, _run_id: &str) -> bool {
+    false
+}
+
+/// [`prune_runs`] with the way a file's modification time is read supplied.
+fn prune_runs_with(
+    dir: &Path,
+    now: SystemTime,
+    retention: Duration,
+    modified: impl Fn(&Path) -> Option<SystemTime>,
+    unreadable: &mut HashMap<PathBuf, SystemTime>,
+) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     let mut runs: HashMap<String, Vec<PathBuf>> = HashMap::new();
     for entry in entries.flatten() {
@@ -381,18 +416,28 @@ fn prune_runs(dir: &Path, now: SystemTime, retention: Duration) {
         }
     }
     for (run_id, files) in runs {
-        let paths = RunPaths::new(dir, &run_id);
-        if lock(live_runs()).contains_key(&run_id)
-            || (paths.meta.exists() && !paths.woken.exists() && paths.meta().is_none_or(|meta| meta.launch_failure(&paths, false).is_none()))
-        {
+        if lock(live_runs()).contains_key(&run_id) {
             continue;
         }
+        // A time that cannot be read may belong to the freshest file, so such
+        // a file counts as touched when it was first seen unreadable. A run
+        // that never becomes readable is then pruned once that is old enough,
+        // and one that is merely briefly unreadable is not.
         let newest = files
             .iter()
-            .filter_map(|file| std::fs::symlink_metadata(file).ok()?.modified().ok())
+            .map(|file| match modified(file) {
+                Some(time) => {
+                    unreadable.remove(file);
+                    time
+                }
+                None => *unreadable.entry(file.clone()).or_insert(now),
+            })
             .max();
-        if newest.is_some_and(|newest| now.duration_since(newest).is_ok_and(|age| age >= retention)) {
+        if newest.is_some_and(|newest| now.duration_since(newest).is_ok_and(|age| age >= retention))
+            && !has_live_wrapper(&RunPaths::new(dir, &run_id), &run_id)
+        {
             for file in files {
+                unreadable.remove(&file);
                 let _ = std::fs::remove_file(file);
             }
         }
@@ -410,6 +455,48 @@ fn is_run_wrapper(pid: i32, run_id: &str) -> bool {
         .args(["-ww", "-o", "command=", "-p", &pid.to_string()])
         .output()
         .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).contains(&wrapper_name(run_id)))
+}
+
+/// The wrapper shell: `$0` names the run, `$1` is the command, `$2` the exit
+/// file and `$3` the pid file. It publishes its own pid first (temp file in a
+/// no-clobber subshell, then rename, so a reader never sees half a pid and a
+/// planted file is never followed), and a pid it cannot write never keeps the
+/// command from running. `$$` is the wrapper's pid even in the subshell.
+const WRAPPER_SCRIPT: &str = r#"(set -C; echo $$ > "$3.tmp") 2>/dev/null && mv "$3.tmp" "$3" 2>/dev/null; sh -c "$1" 2>&1; code=$?; echo $code > "$2.tmp"; mv "$2.tmp" "$2"; exit $code"#;
+
+/// How often, and how many times, the engine looks for the wrapper's own pid
+/// file while that file's atomic move is still pending.
+const PID_PUBLISH_POLL: Duration = Duration::from_millis(50);
+const PID_PUBLISH_POLLS: u32 = 20;
+
+/// Makes sure the run's pid file exists. The wrapper normally publishes it
+/// itself; this covers a wrapper that has not got there yet or could not.
+/// The wrapper's temp file already being there means its rename is still
+/// pending, which is waited out (up to `polls` checks, `sleep`ing `interval`
+/// between them) rather than reported; only a pid file that still is not there
+/// after that is an error.
+fn ensure_pid_file(paths: &RunPaths, pid: u32, polls: u32, interval: Duration, sleep: impl Fn(Duration)) -> std::io::Result<()> {
+    let pid_tmp = paths.pid.with_extension("pid.tmp");
+    let mut last = None;
+    for attempt in 0..=polls {
+        if paths.pid.exists() {
+            return Ok(());
+        }
+        match create_new(&pid_tmp)
+            .and_then(|mut file| file.write_all(pid.to_string().as_bytes()))
+            .and_then(|()| std::fs::rename(&pid_tmp, &paths.pid))
+        {
+            Ok(()) => return Ok(()),
+            Err(error) => last = Some(error),
+        }
+        if attempt < polls {
+            sleep(interval);
+        }
+    }
+    if paths.pid.exists() {
+        return Ok(());
+    }
+    Err(last.unwrap_or_else(|| std::io::Error::other("pid file never appeared")))
 }
 
 /// `$0` of a run's wrapper shell.
@@ -733,16 +820,18 @@ impl AgentToolsService {
             let _ = std::fs::remove_file(&paths.meta);
             return Err(error);
         }
+        let _ = std::fs::remove_file(paths.pid.with_extension("pid.tmp"));
         let mut child = mast_harness::command("sh");
         child
             .arg("-c")
             // The command's stdout and stderr go through a pipe to `pump_log`,
             // which caps the log. `$0` names the run, so a later engine can
             // tell this wrapper from a recycled pid.
-            .arg(r#"sh -c "$1" 2>&1; code=$?; echo $code > "$2.tmp"; mv "$2.tmp" "$2"; exit $code"#)
+            .arg(WRAPPER_SCRIPT)
             .arg(wrapper_name(&run_id))
             .arg(&command)
             .arg(&paths.exit)
+            .arg(&paths.pid)
             .current_dir(&cwd)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
@@ -756,12 +845,11 @@ impl AgentToolsService {
         }
         let mut child = paths.spawn(&mut child, &mut meta)?;
         let live = LiveRun::track(&run_id, &meta.chat_id, chrono::Utc::now().timestamp_millis());
-        let pid_tmp = paths.pid.with_extension("pid.tmp");
-        let _ = std::fs::remove_file(&pid_tmp);
-        if let Err(error) = create_new(&pid_tmp)
-            .and_then(|mut file| file.write_all(child.id().to_string().as_bytes()))
-            .and_then(|()| std::fs::rename(&pid_tmp, &paths.pid))
-        {
+        // The wrapper publishes its own pid as its first act, so an engine that
+        // dies right after the spawn still leaves it. This write only covers a
+        // wrapper that has not got there yet or could not write it, and a
+        // pid that appears meanwhile is the same one.
+        if let Err(error) = ensure_pid_file(&paths, child.id(), PID_PUBLISH_POLLS, PID_PUBLISH_POLL, std::thread::sleep) {
             tracing::warn!(%error, run = %run_id, "command-run pid file was not written; an engine restart cannot stop this command");
         }
         if meta.launch_unconfirmed {
@@ -835,7 +923,7 @@ impl AgentToolsService {
         let handle = tokio::runtime::Handle::try_current().map_err(|_| AgentToolError::invalid("the peer connection is unavailable"))?;
         handle.block_on(async {
             tokio::time::timeout(Duration::from_secs(10), async {
-                let client = mast_rpc::connect_ws_bearer(&link.url, Some(&link.token)).await
+                let client = mast_rpc::connect_ws_peer(&link.url, Some(&link.token), Some(crate::peer_link::CLIENT_ENGINE_LINK)).await
                     .map_err(|_| AgentToolError::invalid("the saved peer could not be reached or refused the pairing"))?;
                 let result = client.call(peer_wire::PEER_COMMAND_STATUS, json!(params)).await
                     .map_err(|err| AgentToolError::invalid(err.to_string()))?;
@@ -919,7 +1007,7 @@ impl AgentToolsService {
                     let result = if provisional {
                         handle.block_on(doc_host.queue_message_with_id(&recipient, &message_id, &text, Vec::new(), true))
                     } else {
-                        handle.block_on(doc_host.queue_user_message(&recipient, Some(message_id.as_str()), &text, Vec::new(), true))
+                        handle.block_on(doc_host.queue_user_message(&recipient, Some(message_id.as_str()), &text, Vec::new(), true, None))
                     };
                     // A hand-off still in flight refuses the send for a moment.
                     if result.is_err() && attempt < SEND_RETRIES {
@@ -1148,6 +1236,43 @@ mod tests {
         assert!(lines.len() <= SUMMARY_MATCH_LINES + SUMMARY_TAIL_LINES + 1);
     }
 
+    #[allow(clippy::disallowed_methods)]
+    fn run_wrapper(dir: &Path, command: &str) -> (RunPaths, String) {
+        let paths = RunPaths::new(dir, "wrapped");
+        let out = std::process::Command::new("sh")
+            .args(["-c", WRAPPER_SCRIPT, &wrapper_name("wrapped"), command])
+            .arg(&paths.exit)
+            .arg(&paths.pid)
+            .output()
+            .unwrap();
+        (paths, String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_wrapper_publishes_its_own_pid_before_the_command_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        // The command's parent is the wrapper shell.
+        let (paths, parent) = run_wrapper(dir.path(), "echo $PPID");
+        let published = std::fs::read_to_string(&paths.pid).unwrap();
+        assert_eq!(published.trim(), parent, "the pid file names the wrapper");
+        assert_eq!(paths.exit_code(), Some(0));
+        assert!(!paths.pid.with_extension("pid.tmp").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pid_the_wrapper_cannot_write_does_not_stop_the_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RunPaths::new(dir.path(), "wrapped");
+        // A directory squats on the temp name, so the no-clobber write fails.
+        std::fs::create_dir(paths.pid.with_extension("pid.tmp")).unwrap();
+        let (paths, output) = run_wrapper(dir.path(), "echo ran; exit 7");
+        assert_eq!(output, "ran");
+        assert_eq!(paths.exit_code(), Some(7));
+        assert!(!paths.pid.exists(), "nothing was published, and the engine's own write is the fallback");
+    }
+
     fn run_files(dir: &Path, run_id: &str, extensions: &[&str]) -> RunPaths {
         for extension in extensions {
             std::fs::write(dir.join(format!("{run_id}.{extension}")), "x").unwrap();
@@ -1187,7 +1312,7 @@ mod tests {
     }
 
     #[test]
-    fn old_finished_runs_are_removed_and_live_or_unwoken_ones_are_kept() {
+    fn old_runs_are_removed_even_when_unwoken_but_live_and_recent_ones_are_kept() {
         let dir = tempfile::tempdir().unwrap();
         let woken = run_files(dir.path(), "woken", &["log", "log.old", "meta", "exit", "pid", "woken"]);
         let unwoken = run_files(dir.path(), "unwoken", &["log", "meta", "exit"]);
@@ -1198,11 +1323,153 @@ mod tests {
         // Nothing is old enough yet.
         prune_runs(dir.path(), SystemTime::now(), RUN_RETENTION);
         assert!(woken.log.exists() && stray.log.exists());
+        assert!(unwoken.meta.exists() && unwoken.log.exists(), "a run still owed a wake is retried until it is old");
         prune_runs(dir.path(), later, RUN_RETENTION);
         assert!(!woken.log.exists() && !woken.log_old.exists() && !woken.meta.exists() && !woken.pid.exists() && !woken.woken.exists());
         assert!(!stray.log.exists(), "files with no run record go too");
-        assert!(unwoken.meta.exists() && unwoken.log.exists(), "a run still owed a wake is kept");
+        assert!(!unwoken.meta.exists() && !unwoken.log.exists() && !unwoken.exit.exists(), "an undeliverable wake is given up on after the retention");
         assert!(live.meta.exists() && live.log.exists(), "a running run is kept");
+    }
+
+    fn prune_at(dir: &Path, now: SystemTime, times: &[(&str, SystemTime)]) {
+        prune_runs_with(dir, now, RUN_RETENTION, |file| {
+            let name = file.file_name()?.to_str()?;
+            times.iter().find(|(extension, _)| name.ends_with(extension)).map(|(_, time)| *time)
+        }, &mut HashMap::new());
+    }
+
+    #[test]
+    fn a_run_goes_exactly_at_the_retention_and_not_a_second_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = run_files(dir.path(), "edge", &["log", "meta", "exit"]);
+        let touched = SystemTime::now();
+        let all = [(".log", touched), (".meta", touched), (".exit", touched)];
+        prune_at(dir.path(), touched + RUN_RETENTION - Duration::from_secs(1), &all);
+        assert!(run.log.exists() && run.meta.exists() && run.exit.exists());
+        prune_at(dir.path(), touched + RUN_RETENTION, &all);
+        assert!(!run.log.exists() && !run.meta.exists() && !run.exit.exists());
+    }
+
+    #[test]
+    fn one_fresh_file_keeps_the_whole_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = run_files(dir.path(), "mixed", &["log", "meta", "exit"]);
+        let old = SystemTime::now();
+        let now = old + RUN_RETENTION + Duration::from_secs(60);
+        prune_at(dir.path(), now, &[(".log", old), (".meta", old), (".exit", now - Duration::from_secs(5))]);
+        assert!(run.log.exists() && run.meta.exists() && run.exit.exists(), "the newest file sets the age");
+    }
+
+    #[test]
+    fn a_file_whose_time_cannot_be_read_keeps_the_run_until_it_has_been_unreadable_for_the_retention() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = run_files(dir.path(), "unreadable", &["log", "meta", "exit"]);
+        let old = SystemTime::now();
+        let first = old + RUN_RETENTION + Duration::from_secs(60);
+        // The exit file's time is unreadable, so it may be the freshest.
+        let read = |file: &Path| (!file.to_str().unwrap().ends_with(".exit")).then_some(old);
+        let mut seen = HashMap::new();
+        prune_runs_with(dir.path(), first, RUN_RETENTION, read, &mut seen);
+        assert!(run.log.exists() && run.meta.exists() && run.exit.exists(), "first seen unreadable just now");
+        prune_runs_with(dir.path(), first + RUN_RETENTION - Duration::from_secs(1), RUN_RETENTION, read, &mut seen);
+        assert!(run.log.exists() && run.exit.exists(), "a second short of the retention");
+        prune_runs_with(dir.path(), first + RUN_RETENTION, RUN_RETENTION, read, &mut seen);
+        assert!(!run.log.exists() && !run.meta.exists() && !run.exit.exists(), "permanently unreadable: pruned");
+        assert!(seen.is_empty());
+    }
+
+    #[test]
+    fn a_file_that_becomes_readable_restarts_the_unreadable_clock() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = run_files(dir.path(), "flaky", &["log", "exit"]);
+        let old = SystemTime::now();
+        let first = old + RUN_RETENTION + Duration::from_secs(60);
+        let mut seen = HashMap::new();
+        prune_runs_with(dir.path(), first, RUN_RETENTION, |file| (!file.to_str().unwrap().ends_with(".exit")).then_some(old), &mut seen);
+        assert_eq!(seen.len(), 1);
+        // Readable again, and fresh.
+        let later = first + RUN_RETENTION;
+        prune_runs_with(dir.path(), later, RUN_RETENTION, |_| Some(later - Duration::from_secs(5)), &mut seen);
+        assert!(seen.is_empty() && run.log.exists() && run.exit.exists());
+    }
+
+    #[test]
+    fn an_unreadable_file_never_prunes_a_run_that_is_live() {
+        let dir = tempfile::tempdir().unwrap();
+        let _live = LiveRun::track("unreadable-live", "live-chat", 0);
+        let run = run_files(dir.path(), "unreadable-live", &["log", "meta"]);
+        let now = SystemTime::now();
+        let mut seen = HashMap::new();
+        prune_runs_with(dir.path(), now, RUN_RETENTION, |_| None, &mut seen);
+        prune_runs_with(dir.path(), now + RUN_RETENTION * 2, RUN_RETENTION, |_| None, &mut seen);
+        assert!(run.log.exists() && run.meta.exists());
+    }
+
+    fn pid_paths(dir: &Path) -> RunPaths {
+        RunPaths::new(dir, "pidwait")
+    }
+
+    #[test]
+    fn a_pending_pid_move_is_waited_out_without_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = pid_paths(dir.path());
+        // The wrapper's temp file is there; its rename lands on the third wait.
+        std::fs::write(paths.pid.with_extension("pid.tmp"), "4242").unwrap();
+        let sleeps = std::cell::Cell::new(0);
+        let result = ensure_pid_file(&paths, 1, 20, Duration::ZERO, |_| {
+            sleeps.set(sleeps.get() + 1);
+            if sleeps.get() == 3 {
+                std::fs::rename(paths.pid.with_extension("pid.tmp"), &paths.pid).unwrap();
+            }
+        });
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(sleeps.get(), 3);
+        assert_eq!(std::fs::read_to_string(&paths.pid).unwrap(), "4242", "the wrapper's pid is not replaced");
+    }
+
+    #[test]
+    fn a_pid_file_that_can_never_be_written_is_reported_after_the_polls() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = pid_paths(dir.path());
+        // A directory squats on the temp name, so neither side can publish.
+        std::fs::create_dir(paths.pid.with_extension("pid.tmp")).unwrap();
+        let sleeps = std::cell::Cell::new(0);
+        let result = ensure_pid_file(&paths, 1, 5, Duration::ZERO, |_| sleeps.set(sleeps.get() + 1));
+        assert!(result.is_err());
+        assert_eq!(sleeps.get(), 5, "exactly the budget is waited");
+        assert!(!paths.pid.exists());
+    }
+
+    #[test]
+    fn the_engine_writes_the_pid_itself_when_the_wrapper_did_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = pid_paths(dir.path());
+        ensure_pid_file(&paths, 77, 5, Duration::ZERO, |_| panic!("nothing to wait for")).unwrap();
+        assert_eq!(std::fs::read_to_string(&paths.pid).unwrap(), "77");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn an_old_run_whose_pid_is_still_its_wrapper_is_kept_until_the_wrapper_is_gone() {
+        use std::os::unix::process::CommandExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mut wrapper = std::process::Command::new("sh")
+            .args(["-c", "sleep 30; exit 0", &wrapper_name("orphan")])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let run = run_files(dir.path(), "orphan", &["log", "meta"]);
+        std::fs::write(&run.pid, wrapper.id().to_string()).unwrap();
+        let old = SystemTime::now();
+        let later = old + RUN_RETENTION + Duration::from_secs(60);
+        let times = [(".log", old), (".meta", old), (".pid", old)];
+        prune_at(dir.path(), later, &times);
+        assert!(run.log.exists() && run.meta.exists() && run.pid.exists(), "an orphan still running is kept");
+        wrapper.kill().unwrap();
+        wrapper.wait().unwrap();
+        prune_at(dir.path(), later, &times);
+        assert!(!run.log.exists() && !run.meta.exists() && !run.pid.exists(), "a dead wrapper's run goes");
     }
 
     #[test]

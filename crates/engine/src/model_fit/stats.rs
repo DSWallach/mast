@@ -3,6 +3,8 @@
 
 use super::{fail, store::SCHEMA_VERSION};
 use crate::EngineError;
+use crate::merge_queue::terminal::{InfraKind, RetryCause};
+use mast_proto::TaskRole;
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -38,6 +40,70 @@ pub struct OutcomeProjection {
     pub experiment_pinned: Option<bool>,
     pub build: String,
     pub build_revision: String,
+    #[serde(default)]
+    pub metering: TerminalMetering,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum Metered<T> {
+    Missing(Unknown),
+    Known(T),
+}
+
+impl<T> Default for Metered<T> {
+    fn default() -> Self {
+        Self::Missing(Unknown::Unknown)
+    }
+}
+
+impl<T> From<Option<T>> for Metered<T> {
+    fn from(value: Option<T>) -> Self {
+        value.map_or_else(Self::default, Self::Known)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Unknown {
+    Unknown,
+}
+
+/// Evidence saved with a terminal observation. A missing receipt is distinct
+/// from a recorded review decision, and a same-commit rerun proves no repair.
+#[derive(Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct TerminalMetering {
+    pub operation_id: Metered<String>,
+    pub package_id: Metered<String>,
+    pub device_id: Metered<String>,
+    pub task_role: Metered<TaskRole>,
+    pub context_window_tokens: Option<u64>,
+    pub acceptance_receipt: Option<AcceptanceReceipt>,
+    pub landing_receipt: Option<LandingReceipt>,
+    pub retry: Option<RetryEvidence>,
+    pub target_requeues: Option<u32>,
+    pub infrastructure_failure: Option<InfraKind>,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct AcceptanceReceipt {
+    pub review_record_id: String,
+    pub reviewed_sha: String,
+    pub at_ms: i64,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct LandingReceipt {
+    pub sha: String,
+    pub target_ref: String,
+    pub at_ms: i64,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct RetryEvidence {
+    pub previous_attempt_id: String,
+    pub cause: RetryCause,
 }
 
 pub fn read_model_stats(root: &Path) -> Result<ModelStats, EngineError> {
@@ -64,6 +130,13 @@ pub fn read_model_stats(root: &Path) -> Result<ModelStats, EngineError> {
         ("'unknown'", "'unknown'")
     };
     let runs = if version >= 2 {
+        let handoff_operation = if version >= 5 {
+            "(SELECT handoff_operation_id FROM run_observations handoff
+              WHERE handoff.kind='handoff' AND handoff.record_id=r.record_id
+                AND handoff.observation_key=v.successor_chat_id)"
+        } else {
+            "NULL"
+        };
         json_rows(&tx, &format!(
             "SELECT json_object(
                 'record_id',r.record_id,'kind',r.kind,'work_item_id',r.work_item_id,'chat_id',r.chat_id,
@@ -76,7 +149,13 @@ pub fn read_model_stats(root: &Path) -> Result<ModelStats, EngineError> {
                 'cross_family',json(CASE r.cross_family WHEN 1 THEN 'true' WHEN 0 THEN 'false' ELSE 'null' END),
                 'findings_high',r.findings_high,'findings_medium',r.findings_medium,
                 'findings_low',r.findings_low,'findings_other',r.findings_other,
-                'build',{build},'build_revision',{revision})
+                'build',{build},'build_revision',{revision},
+                'task_role',CASE WHEN r.kind='review' THEN 'reviewer'
+                                 ELSE COALESCE(json_extract(r.task_class,'$.role'),'unknown') END,
+                'context_window_tokens',r.context_window_tokens,'wall_ms',r.wall_ms,
+                'observed_at_ms',r.at_end,'price_rate_date','unknown',
+                'successor_chat_id',v.successor_chat_id,'link_kind',v.link_kind,
+                'handoff_operation_id',CASE WHEN v.link_kind='handoff' THEN COALESCE({handoff_operation},'unknown') END)
              FROM run_records r JOIN model_fit_runs v USING(record_id)
              ORDER BY r.at_end,r.record_id"
         ))?
@@ -84,7 +163,8 @@ pub fn read_model_stats(root: &Path) -> Result<ModelStats, EngineError> {
         Vec::new()
     };
     let terminal_attempts = if version >= 3 {
-        json_rows(&tx,
+        let metering = if version >= 4 { "metering" } else { "NULL" };
+        json_rows(&tx, &format!(
             "SELECT json_object(
                 'attempt_id',attempt_id,'record_id',record_id,'work_item_id',work_item_id,'chat_id',chat_id,
                 'branch',branch,'tested_sha',tested_sha,'landed_sha',landed_sha,'terminal_outcome',terminal_outcome,
@@ -92,9 +172,10 @@ pub fn read_model_stats(root: &Path) -> Result<ModelStats, EngineError> {
                 'attribution',attribution,'scored_outcome_id',scored_outcome_id,
                 'harness',harness,'model',model,'effort',effort,
                 'experiment_pinned',json(CASE experiment_pinned WHEN 1 THEN 'true' WHEN 0 THEN 'false' ELSE 'null' END),
-                'build',build,'build_revision',build_revision)
+                'build',build,'build_revision',build_revision,
+                'metering',json(COALESCE({metering},'{{}}')))
              FROM run_terminal_attempts ORDER BY at,attempt_id"
-        )?
+        ))?
     } else {
         Vec::new()
     };

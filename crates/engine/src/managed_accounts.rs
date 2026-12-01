@@ -368,6 +368,15 @@ pub struct ManagedAccounts {
     logins: Arc<Mutex<BTreeMap<String, Login>>>,
 }
 
+/// Why a managed login's sign-in could not be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CredentialsGap {
+    /// No such account: it was removed.
+    Removed,
+    /// The account exists but its secret is not readable. Never the secret.
+    Unreadable(String),
+}
+
 /// What a chat's run resolved to.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedAccount {
@@ -482,12 +491,25 @@ impl ManagedAccounts {
         &self,
         account_id: &str,
     ) -> Result<(HarnessId, serde_json::Value), String> {
+        self.credentials_checked(account_id)
+            .map_err(|gap| match gap {
+                CredentialsGap::Removed => "unknown account".to_string(),
+                CredentialsGap::Unreadable(reason) => reason,
+            })
+    }
+
+    /// [`Self::credentials_or_reason`] with the failure typed, so quota
+    /// admission can tell a removed login from an unreadable one.
+    pub fn credentials_checked(
+        &self,
+        account_id: &str,
+    ) -> Result<(HarnessId, serde_json::Value), CredentialsGap> {
         let harness = lock(&self.store)
             .accounts
             .iter()
             .find(|a| a.id == account_id)
             .map(|a| a.harness)
-            .ok_or_else(|| "unknown account".to_string())?;
+            .ok_or(CredentialsGap::Removed)?;
         let home = self.home_of(harness, account_id);
         let value = match harness {
             HarnessId::ClaudeCode => {
@@ -500,9 +522,9 @@ impl ManagedAccounts {
                     Some(value) => value,
                     None => {
                         tracing::debug!(target: "usage", account = account_id, "no Keychain item or .credentials.json readable for the managed Claude home");
-                        return Err(
+                        return Err(CredentialsGap::Unreadable(
                             "sign-in not readable (Keychain item missing or access denied)".into(),
-                        );
+                        ));
                     }
                 }
             }
@@ -510,12 +532,30 @@ impl ManagedAccounts {
                 Some(value) => value,
                 None => {
                     tracing::debug!(target: "usage", account = account_id, "no auth.json in the managed Codex home");
-                    return Err("sign-in not readable (no auth.json in the account's home)".into());
+                    return Err(CredentialsGap::Unreadable(
+                        "sign-in not readable (no auth.json in the account's home)".into(),
+                    ));
                 }
             },
-            _ => return Err("usage is not available for this harness".into()),
+            _ => {
+                return Err(CredentialsGap::Unreadable(
+                    "usage is not available for this harness".into(),
+                ));
+            }
         };
         Ok((harness, value))
+    }
+
+    /// The label the person gave a login, for a receipt. A label that is an
+    /// email address (the default when none is typed) is replaced.
+    pub fn label_of(&self, account_id: &str) -> Option<String> {
+        let store = lock(&self.store);
+        let label = &store.accounts.iter().find(|a| a.id == account_id)?.label;
+        Some(if label.contains('@') {
+            "an unnamed login".to_string()
+        } else {
+            label.clone()
+        })
     }
 
     fn view_by_id(&self, id: &str) -> Option<ManagedAccount> {
@@ -723,6 +763,10 @@ impl ManagedAccounts {
         Ok(Some(ResolvedAccount { id: pinned, home }))
     }
 
+    pub(crate) fn has_account(&self, harness: HarnessId, account_id: &str) -> bool {
+        lock(&self.store).accounts.iter().any(|account| account.id == account_id && account.harness == harness)
+    }
+
     /// Pin a chat to `account_id` before its first run (Start Chat's account
     /// chip). An empty `account_id` pins Default. Never repins: a chat that
     /// already has a pin keeps it, so a retried launch is a no-op.
@@ -774,6 +818,15 @@ impl ManagedAccounts {
     /// A chat's raw account pin for `harness` (empty = Default), if decided.
     pub fn chat_pin(&self, chat_id: &str, harness: HarnessId) -> Option<String> {
         lock(&self.store).chat_pins.get(&key(chat_id, harness)).cloned()
+    }
+
+    /// The id of the managed account a chat is already pinned to (no side
+    /// effects), `None` for the Default login or a pin to a removed account.
+    pub fn pinned_account(&self, chat_id: &str, harness: HarnessId) -> Option<String> {
+        let store = lock(&self.store);
+        let pinned = store.chat_pins.get(&key(chat_id, harness))?;
+        (!pinned.is_empty() && store.accounts.iter().any(|a| &a.id == pinned))
+            .then(|| pinned.clone())
     }
 
     /// The home a chat is already pinned to (no side effects): for work that
@@ -1224,5 +1277,43 @@ mod home_env_tests {
         assert!(accounts.home_env_of(HarnessId::Opencode, "d4").is_empty());
         assert!(!supports_managed_accounts(HarnessId::Antigravity));
         assert!(accounts.create(HarnessId::Antigravity, "x").is_err());
+    }
+}
+
+#[cfg(test)]
+mod credentials_gap_tests {
+    use super::*;
+
+    #[test]
+    fn a_removed_account_and_an_unreadable_one_are_told_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let accounts = ManagedAccounts::new(ManagedAccountsConfig::new(
+            dir.path(),
+            dir.path().join(".claude"),
+            dir.path().join(".codex"),
+        ));
+        assert_eq!(
+            accounts.credentials_checked("never-created"),
+            Err(CredentialsGap::Removed)
+        );
+        // A Codex home with no auth.json is unreadable, and says nothing of
+        // the secret.
+        let account = accounts.create(HarnessId::Codex, "Work").unwrap();
+        assert!(matches!(
+            accounts.credentials_checked(&account.id),
+            Err(CredentialsGap::Unreadable(_))
+        ));
+        assert_eq!(accounts.label_of(&account.id).as_deref(), Some("Work"));
+        let mail = accounts.create(HarnessId::Codex, "someone@example.com").unwrap();
+        assert_eq!(
+            accounts.label_of(&mail.id).as_deref(),
+            Some("an unnamed login")
+        );
+        accounts.remove(&account.id).unwrap();
+        assert_eq!(
+            accounts.credentials_checked(&account.id),
+            Err(CredentialsGap::Removed)
+        );
+        assert_eq!(accounts.label_of(&account.id), None);
     }
 }

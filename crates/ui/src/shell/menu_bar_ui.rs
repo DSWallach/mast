@@ -23,7 +23,9 @@ pub(super) struct MenuBarUi {
     usage: Option<Vec<menu_bar::UsageAccount>>,
     pub(super) last_accounts_snapshot: Option<mast_proto::AgentAccountsSnapshot>,
     /// Why the last probe failed outright; shown only while there is no data.
-    usage_error: Option<String>,
+    usage_error: Option<menu_bar::StaleReason>,
+    /// Each login's last complete sample, shown stale when a refresh fails.
+    last_good: menu_bar::LastGoodUsage,
     schedule: menu_bar::UsageSchedule,
     task: Option<gpui::Task<()>>,
 }
@@ -59,7 +61,7 @@ impl Shell {
         let interrupted = self.interrupted_block(cx);
         let usage = match (&self.menu_bar.usage, &self.menu_bar.usage_error) {
             (Some(accounts), _) => menu_bar::UsageView::Accounts(accounts),
-            (None, Some(reason)) => menu_bar::UsageView::Failed(reason),
+            (None, Some(reason)) => menu_bar::UsageView::Failed(*reason),
             (None, None) => menu_bar::UsageView::Loading,
         };
         let mut view = menu_bar::build_usage_menu(
@@ -252,18 +254,47 @@ impl Shell {
             if let Ok(global_snap) = &global {
                 self.menu_bar.last_accounts_snapshot = Some(global_snap.clone());
             }
-            let hard_cap = |harness| {
+            let effective_cap = |harness| {
                 let key = crate::settings::quota_caps::provider_key(harness)?;
-                caps.as_ref().map(|settings| settings.hard_cap_for(key))
+                caps.as_ref()
+                    .map(|settings| settings.effective_cap_for(key))
             };
-            self.menu_bar.usage = Some(menu_bar::usage_accounts_with_caps(
+            let fresh = menu_bar::usage_accounts_with_caps(
                 global.as_ref().ok(),
                 managed.as_ref().ok(),
-                &hard_cap,
+                &effective_cap,
+            );
+            // One list failing keeps that list's rows, marked stale.
+            let failed = global.as_ref().err().map(|e| (true, e))
+                .or(managed.as_ref().err().map(|e| (false, e)));
+            let carried = failed
+                .and_then(|(default_login, _)| {
+                    self.menu_bar.usage.as_ref().map(|shown| {
+                        shown
+                            .iter()
+                            .filter(|row| row.default_login == default_login)
+                            .cloned()
+                            .collect()
+                    })
+                })
+                .unwrap_or_default();
+            let reason = failed.map_or(menu_bar::StaleReason::RefreshFailed, |(_, error)| {
+                menu_bar::StaleReason::of_error(error)
+            });
+            self.menu_bar.usage = Some(self.menu_bar.last_good.apply(
+                fresh,
+                carried,
+                reason,
+                Utc::now(),
             ));
         } else {
-            // Keep what was shown; with nothing shown, say why.
-            self.menu_bar.usage_error = global.err().or(managed.err());
+            // Keep what was shown, marked stale; with nothing shown, say why.
+            let error = global.err().or(managed.err()).unwrap_or_default();
+            let reason = menu_bar::StaleReason::of_error(&error);
+            if let Some(shown) = self.menu_bar.usage.as_mut() {
+                self.menu_bar.last_good.failed(shown, reason, Utc::now());
+            }
+            self.menu_bar.usage_error = Some(reason);
         }
         self.sync_menu_bar(true, cx);
         self.check_quota_and_override(cx);
@@ -557,6 +588,34 @@ mod tests {
     }
 
     #[gpui::test]
+    fn the_menu_marks_a_lower_pinned_freeze_cap(cx: &mut gpui::TestAppContext) {
+        use mast_engine::quota_settings::QuotaSettings;
+        use mast_proto::ProviderQuotaPolicy;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (shell, cx) = test_shell(cx, dir.path());
+        let mut caps = QuotaSettings {
+            policy: ProviderQuotaPolicy::PinnedFreeze,
+            freeze_cap: 0.82,
+            ..QuotaSettings::default()
+        };
+        caps.provider_hard_caps.insert("claude-code".into(), 0.90);
+        shell.update(cx, |shell, cx| {
+            shell.finish_usage(
+                Ok(serde_json::from_value(global()).unwrap()),
+                Ok(serde_json::from_value(managed()).unwrap()),
+                Some(caps),
+                cx,
+            );
+        });
+        let lines = lines(&shell, cx);
+        assert!(
+            lines.iter().any(|line| line.contains("28%  cap 82%")),
+            "{lines:?}"
+        );
+    }
+
+    #[gpui::test]
     fn the_menu_leaves_bars_unmarked_when_the_caps_cannot_be_read(cx: &mut gpui::TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let (shell, cx) = test_shell(cx, dir.path());
@@ -649,7 +708,7 @@ mod tests {
         shell.update(cx, |shell, cx| shell.sync_menu_bar(true, cx));
         cx.run_until_parked();
         assert!(
-            lines(&shell, cx).contains(&"usage unavailable \u{2014} boom".to_string()),
+            lines(&shell, cx).contains(&"usage unavailable \u{2014} refresh failed".to_string()),
             "{:?}",
             lines(&shell, cx)
         );
@@ -675,5 +734,75 @@ mod tests {
         cx.run_until_parked();
         assert!(calls.lock().unwrap().len() > before);
         assert!(lines(&shell, cx).contains(&"Default \u{b7} Claude Code".to_string()));
+    }
+
+    #[gpui::test]
+    fn menu_usage_keeps_last_good_only_for_the_same_signed_in_account(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (shell, cx) = test_shell(cx, dir.path());
+        let response = Arc::new(Mutex::new(Ok(global())));
+        let scripted = response.clone();
+        shell.update(cx, |shell, cx| {
+            shell.state.update(cx, |state, _| {
+                state.accounts_rpc_override = Some(Arc::new(move |method, params| match method {
+                    methods::LIST_AGENT_ACCOUNTS => {
+                        assert_eq!(params["forceUsage"], true);
+                        scripted.lock().unwrap().clone()
+                    }
+                    methods::LIST_MANAGED_ACCOUNTS => Ok(managed()),
+                    methods::GET_QUOTA_SETTINGS => Ok(quota_settings()),
+                    other => Err(format!("unexpected {other}")),
+                }));
+            });
+        });
+        let refresh = |cx: &mut gpui::VisualTestContext| {
+            age_last_probe(&shell, cx, menu_bar::USAGE_STALE_SECS + 1);
+            shell.update(cx, |shell, cx| {
+                shell.handle_menu_bar_event(MenuEvent::WillOpen, cx)
+            });
+            cx.run_until_parked();
+            lines(&shell, cx).join("\n").to_lowercase()
+        };
+        assert!(refresh(cx).contains("28%"));
+
+        let mut snapshot: AgentAccountsSnapshot = serde_json::from_value(global()).unwrap();
+        let good = snapshot.accounts[0].usage_windows.clone();
+        snapshot.accounts[0].usage_windows.clear();
+        let unavailable = serde_json::to_value(&snapshot).unwrap();
+        for update in [Err("429".into()), Ok(unavailable.clone())] {
+            *response.lock().unwrap() = update;
+            let view = refresh(cx);
+            assert!(view.contains("28%") && view.contains("stale"), "{view}");
+        }
+
+        snapshot.accounts[0].usage_windows = good;
+        snapshot.accounts[0].usage_windows[0].used_fraction = 0.42;
+        *response.lock().unwrap() = Ok(serde_json::to_value(&snapshot).unwrap());
+        let recovered = refresh(cx);
+        assert!(
+            recovered.contains("42%") && !recovered.contains("28%"),
+            "{recovered}"
+        );
+
+        snapshot.accounts[0].id = "different-account".into();
+        snapshot.accounts[0].usage_windows.clear();
+        *response.lock().unwrap() = Ok(serde_json::to_value(&snapshot).unwrap());
+        assert!(
+            !refresh(cx).contains("42%"),
+            "old account's usage survived a switch"
+        );
+
+        *response.lock().unwrap() = Ok(global());
+        assert!(refresh(cx).contains("28%"));
+        snapshot.accounts.clear();
+        *response.lock().unwrap() = Ok(serde_json::to_value(&snapshot).unwrap());
+        assert!(!refresh(cx).contains("28%"), "usage survived sign-out");
+        *response.lock().unwrap() = Ok(unavailable);
+        assert!(
+            !refresh(cx).contains("28%"),
+            "sign-in recovered a cleared value"
+        );
     }
 }

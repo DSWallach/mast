@@ -7,6 +7,7 @@
 #![allow(clippy::disallowed_methods)] // spawn sites here are tests
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -38,6 +39,8 @@ struct Scripted {
     id: HarnessId,
     runs: Runs,
     limits: Limits,
+    /// Runs wait until this is true, so a test can act while a turn is held.
+    gate: Arc<AtomicBool>,
 }
 
 #[async_trait]
@@ -60,6 +63,9 @@ impl Harness for Scripted {
     ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
         mast_harness::require_instruction_support(self.id, &self.instruction_support(), &request)?;
         self.runs.lock().unwrap().push((self.id, request.model.clone(), request.prompt.clone()));
+        while !self.gate.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         let mut events = Vec::new();
         let limit = (self.limits)(self.id, request.model.as_deref());
         if let Some(code) = limit {
@@ -101,6 +107,7 @@ struct Rig {
     core: EngineCore,
     client: RpcClient,
     runs: Runs,
+    gate: Arc<AtomicBool>,
 }
 
 /// One host over `root`'s data directory (call again for a restart).
@@ -108,9 +115,10 @@ async fn host(root: &Path, harnesses: &[HarnessId], limits: Limits, first_boot: 
     let repo = root.join("repo");
     let data = root.join("data");
     let runs: Runs = Arc::default();
+    let gate = Arc::new(AtomicBool::new(true));
     let registry = HarnessRegistry::new();
     for id in harnesses {
-        registry.register(Arc::new(Scripted { id: *id, runs: runs.clone(), limits: limits.clone() }));
+        registry.register(Arc::new(Scripted { id: *id, runs: runs.clone(), limits: limits.clone(), gate: gate.clone() }));
     }
     if first_boot {
         init_repo(&repo);
@@ -118,6 +126,7 @@ async fn host(root: &Path, harnesses: &[HarnessId], limits: Limits, first_boot: 
         std::fs::write(data.join("device-id"), DEVICE).unwrap();
     }
     let core = EngineCore::assemble(&data, Arc::new(registry), HarnessId::ClaudeCode, None).unwrap();
+    core.test_disable_quota_gate();
     let client = mast_rpc::memory_client(core.rpc_service());
     if first_boot {
         client.call(methods::MUTATE, json!({"op":"createSpace","spaceId":SPACE,"deviceId":DEVICE,"path":repo})).await.unwrap();
@@ -125,7 +134,7 @@ async fn host(root: &Path, harnesses: &[HarnessId], limits: Limits, first_boot: 
         client.call(methods::WORK_OUTLINE_MUTATE,
             json!({"op":"createWorkItem","spaceId":SPACE,"title":"w","operationId":"item-w"})).await.unwrap();
     }
-    Rig { core, client, runs }
+    Rig { core, client, runs, gate }
 }
 
 fn limits(rule: impl Fn(HarnessId, Option<&str>) -> Option<&'static str> + Send + Sync + 'static) -> Limits {
@@ -153,6 +162,7 @@ async fn worker(rig: &Rig, harness: HarnessId, model: &str) -> String {
         target_device_id: None,
         account_id: None,
         standing_role: None,
+        launch_role: None,
     };
     let reply: CreateChatForWorkItemReply = serde_json::from_value(
         rig.client.call(methods::CREATE_CHAT_FOR_WORK_ITEM, serde_json::to_value(request).unwrap()).await.unwrap(),
@@ -307,6 +317,10 @@ async fn a_codex_credits_error_yields_one_sonnet_successor_through_a_restart() {
     assert_eq!(prompts.iter().filter(|p| p.contains(&format!("Chat {stalled} was working"))).count(), 1);
     // The stalled chat is kept, not archived.
     assert!(!second.core.workspace.chat(&stalled).unwrap().unwrap().archived);
+    // A credit-limit hand-off is not terminal: no marker on the stalled chat, and the
+    // successor is not held for it (it ran the recovery prompt above).
+    assert!(second.core.workspace.superseded_by(&stalled).is_none());
+    assert!(second.core.workspace.hand_off_awaiting_stop(&successor).is_none());
     assert_eq!(reports(&second, &stalled), 1);
 
     // A manual Retry of the stalled chat does not start a second successor.
@@ -637,6 +651,7 @@ async fn manager_on(rig: &Rig, harness: HarnessId, model: &str) -> String {
         target_device_id: None,
         account_id: None,
         standing_role: Some(mast_proto::StandingRoleKind::Manager),
+        launch_role: None,
     };
     let reply: CreateChatForWorkItemReply = serde_json::from_value(
         rig.client.call(methods::CREATE_CHAT_FOR_WORK_ITEM, serde_json::to_value(request).unwrap()).await.unwrap(),
@@ -797,6 +812,7 @@ async fn the_assistants_chain_is_ignored_and_the_assistant_stays_errored() {
         target_device_id: None,
         account_id: None,
         standing_role: None,
+        launch_role: None,
     };
     let reply: CreateChatForWorkItemReply = serde_json::from_value(
         rig.client.call(methods::CREATE_CHAT_FOR_WORK_ITEM, serde_json::to_value(request).unwrap()).await.unwrap(),
@@ -869,6 +885,7 @@ async fn a_parked_hand_off_that_cannot_finish_tells_the_user_once() {
         target_device_id: None,
         account_id: None,
         standing_role: None,
+        launch_role: None,
     };
     rig.client.call(methods::CREATE_CHAT_FOR_WORK_ITEM, serde_json::to_value(squatter).unwrap()).await.unwrap();
     release(&rig);
@@ -910,6 +927,38 @@ async fn a_message_queued_after_the_intent_was_saved_reaches_the_successor_once(
         .filter(|(harness, _, prompt)| *harness == HarnessId::Codex && prompt.contains("Late user question"))
         .count();
     assert_eq!(carried, 1, "carried once");
+}
+
+/// H11, intent-carried path: a note held for the stalled Manager is not text the user typed, so
+/// the intent never carries it into the successor's prompt. The hand-off forwards the row still
+/// held, and it starts no turn on the successor.
+#[tokio::test]
+async fn a_held_note_for_the_stalled_manager_is_forwarded_held_not_carried_into_the_prompt() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    let all = [HarnessId::ClaudeCode, HarnessId::Codex];
+    let rig = host(&root, &all, limits(|harness, _| (harness == HarnessId::ClaudeCode).then_some("usage_weekly")), true).await;
+    set_chain(&rig, json!([{ "harness": "codex" }]), "chain-1").await;
+    hold(&rig, "automatic_handoff_attempt");
+    let manager = manager_on(&rig, HarnessId::ClaudeCode, OPUS).await;
+    until("the intent to be saved", || record_base(&rig, &manager)
+        .is_some_and(|base| rig.core.workspace.ledger_holds(&format!("{base}:created")))).await;
+    rig.core.doc_host.hold_message(&manager, "held-for-manager", "Held instruction from a peer", "peer-chat").await.unwrap();
+    release(&rig);
+
+    until("the role to move", || role_chat(&rig).is_some_and(|chat| chat != manager)).await;
+    let successor = role_chat(&rig).unwrap();
+    settle().await;
+    let queue = rig.core.doc_host.open(&successor).unwrap().doc().read_queue().unwrap();
+    let forwarded = queue.iter().find(|row| row.id == "held-for-manager").expect("the held row reached the successor");
+    assert!(matches!(forwarded.delivery_gate, Some(mast_doc::QueueDeliveryGate::HeldUntilWork { .. })));
+    assert_eq!(forwarded.source_chat_id.as_deref(), Some("peer-chat"));
+    let ran = rig.runs.lock().unwrap().iter()
+        .filter(|(_, _, prompt)| prompt.contains("Held instruction from a peer"))
+        .count();
+    assert_eq!(ran, 0, "a held note starts no turn and is not carried into the prompt");
+    let left = rig.core.doc_host.open(&manager).unwrap().doc().read_queue().unwrap();
+    assert!(left.iter().all(|row| row.id != "held-for-manager"), "the predecessor keeps no copy");
 }
 
 // ---------------------------------------------------------------------------
@@ -1078,4 +1127,63 @@ async fn a_start_leaves_a_stalled_chat_alone_when_its_only_successor_is_archived
     settle().await;
     // Nothing carries its work on, so the start must not hide it.
     assert_ne!(session_status(&second, &stalled), Some(mast_proto::SessionStatus::Idle));
+}
+
+// ---- directive enforcement (IS-T2, case C2/C8) ---------------------------------------
+
+const PM_007_RULE: &str = "One job per slot a/b/c, cap 3 total.";
+const SLOT_RULE: &str = "Desktop slots a\u{2013}f; heavy cap 2 in a\u{2013}d, 1 in e/f.";
+
+/// PM-007's wording was a rule David approved; the slot rule then replaces it.
+/// Returns the labels the ledger allocated, `(old, new)`.
+async fn seed_slot_supersession(core: &EngineCore, client: &RpcClient) -> (String, String) {
+    let mut ids = Vec::new();
+    for (text, op) in [(PM_007_RULE, "pm-007"), (SLOT_RULE, "slot-rule")] {
+        let supersedes: Vec<String> = ids.clone();
+        let reply = client
+            .call(
+                methods::PROPOSE_DIRECTIVE,
+                json!({ "spaceId": SPACE, "scope": { "scope": "spaceRoot" }, "kind": "rule",
+                        "topic": "cargo.slots", "text": text, "supersedes": supersedes, "operationId": op }),
+            )
+            .await
+            .unwrap();
+        ids.push(reply["directiveId"].as_str().unwrap().to_owned());
+    }
+    let views = core.workspace.directive_views(SPACE, chrono::Utc::now().timestamp_millis());
+    let label = |id: &str| views.iter().find(|view| view.id == id).unwrap().label.clone();
+    (label(&ids[0]), label(&ids[1]))
+}
+
+/// The successor must read the slot rule under In force and the old wording
+/// only on its Retired line.
+fn assert_supersession(prompt: &str, old: &str, new: &str) {
+    let in_force = prompt.find("In force:").expect("an In force section");
+    let retired = prompt.find("Retired \u{2014} ignore this wording").expect("a Retired section");
+    assert!(in_force < retired, "{prompt}");
+    assert!(prompt[in_force..retired].contains(&format!("{new} [rule \u{b7} cargo.slots] {SLOT_RULE}")), "{prompt}");
+    assert!(prompt[retired..].contains(&format!("{old} \"{PM_007_RULE}\" \u{2192} {new}.")), "{prompt}");
+    assert_eq!(prompt.matches("cap 3").count(), 1, "\"cap 3\" only on the Retired line:\n{prompt}");
+}
+
+#[tokio::test]
+async fn a_credit_fallback_successor_gets_the_directive_list() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    let rule = limits(|harness, _| (harness == HarnessId::Codex).then_some("usage_limit"));
+    let rig = host(&root, &[HarnessId::ClaudeCode, HarnessId::Codex], rule, true).await;
+    // The Retired list is what changed since the predecessor started, so the
+    // supersession lands while the stalled chat's first run is held.
+    rig.gate.store(false, Ordering::SeqCst);
+    let stalled = worker(&rig, HarnessId::Codex, "gpt-5").await;
+    until("the stalled run to start", || !rig.runs.lock().unwrap().is_empty()).await;
+    let (old, new) = seed_slot_supersession(&rig.core, &rig.client).await;
+    rig.gate.store(true, Ordering::SeqCst);
+    until("the successor", || children_of_manager(&rig).len() == 2).await;
+    settle().await;
+    let prompts: Vec<String> = rig.runs.lock().unwrap().iter().map(|(_, _, p)| p.clone()).collect();
+    let recovery: Vec<&String> = prompts.iter().filter(|p| p.contains(&format!("Chat {stalled} was working"))).collect();
+    assert_eq!(recovery.len(), 1, "{prompts:?}");
+    assert_supersession(recovery[0], &old, &new);
+    assert_eq!(recovery[0].matches("<mast_directives").count(), 1, "added once:\n{}", recovery[0]);
 }

@@ -1,0 +1,2263 @@
+//! Script usage readings while exercising the engine's normal create/continue RPCs.
+
+use std::collections::BTreeMap;
+
+use async_trait::async_trait;
+use futures::StreamExt;
+use futures::stream::BoxStream;
+use mast_doc::SessionCommandStatus;
+use mast_harness::{Harness, HarnessError, RunControls};
+use mast_proto::{
+    AgentEvent, ChatConfig, CreateChatForWorkItemParams, CreateChatForWorkItemReply, DoneStatus,
+    Model, ProviderQuotaPolicy, ReasoningLevel, RunRequest, SandboxLevel, WorkItemPrompt,
+    derive_id, roles,
+};
+use mast_rpc::{RpcClient, methods};
+use serde_json::{Value, json};
+use tokio::sync::Notify;
+
+use super::*;
+use crate::quota_broker::{IDLE_SOURCE_INTERVALS, MockClock};
+use crate::work_outline_launch::LaunchStep;
+use crate::{EngineCore, HarnessRegistry};
+
+struct SharedClock(Arc<MockClock>);
+
+impl Clock for SharedClock {
+    fn now(&self) -> DateTime<Utc> {
+        self.0.now()
+    }
+}
+
+type Readings = Arc<Mutex<[Result<ProbeReading, ProbeError>; 3]>>;
+/// What a managed login's probe returns, by account id.
+type ManagedScript = Arc<Mutex<BTreeMap<String, Result<(ProbeReading, ProbeAccount), ProbeError>>>>;
+/// The login each provider's Default probe reports.
+type ProbeAccounts = Arc<Mutex<[ProbeAccount; 3]>>;
+
+fn fixture_account(index: usize) -> ProbeAccount {
+    ProbeAccount::new([index as u8 + 1; 32], [index as u8 + 4; 32])
+}
+
+struct ScriptedProbe {
+    readings: Readings,
+    managed: ManagedScript,
+    accounts: ProbeAccounts,
+}
+
+impl UsageProbe for ScriptedProbe {
+    fn probe(&self, provider: Provider) -> Result<ProbeReading, ProbeError> {
+        lock(&self.readings)[provider as usize].clone()
+    }
+
+    fn probe_bound(
+        &self,
+        provider: Provider,
+    ) -> Result<(ProbeReading, Option<ProbeAccount>), ProbeError> {
+        self.probe(provider)
+            .map(|reading| (reading, Some(lock(&self.accounts)[provider as usize])))
+    }
+
+    fn probe_source(
+        &self,
+        provider: Provider,
+        source: &Source,
+    ) -> Result<(ProbeReading, Option<ProbeAccount>), ProbeError> {
+        match source {
+            Source::Default => self.probe_bound(provider),
+            Source::Managed(id) => lock(&self.managed)
+                .get(id)
+                .cloned()
+                .unwrap_or_else(|| Err(ProbeError::Unavailable("fixture: unscripted login".into())))
+                .map(|(reading, account)| (reading, Some(account))),
+        }
+    }
+}
+
+struct Estimate;
+
+impl LocalUsageFallback for Estimate {
+    fn local_fraction(&self, _: Provider) -> Option<f32> {
+        Some(0.12)
+    }
+}
+
+#[derive(Default)]
+struct Submissions {
+    prompts: Mutex<Vec<(HarnessId, String)>>,
+    changed: Notify,
+    release_first: Notify,
+}
+
+struct RecordingHarness {
+    id: HarnessId,
+    submissions: Arc<Submissions>,
+}
+
+#[async_trait]
+impl Harness for RecordingHarness {
+    fn id(&self) -> HarnessId {
+        self.id
+    }
+
+    fn display_name(&self) -> &str {
+        "Recording test harness"
+    }
+
+    fn reasoning_levels(&self) -> &[ReasoningLevel] {
+        &[ReasoningLevel::Medium]
+    }
+
+    fn supports_steering(&self) -> bool {
+        false
+    }
+
+    fn deterministic_turn_end(&self) -> bool {
+        true
+    }
+
+    async fn models(&self) -> Result<Vec<Model>, HarnessError> {
+        Ok(Vec::new())
+    }
+
+    async fn run(
+        &self,
+        request: RunRequest,
+        _controls: RunControls,
+    ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
+        if request
+            .prompt
+            .contains("quota fixture unavailable before start")
+        {
+            return Err(HarnessError::NotInstalled("fixture".into()));
+        }
+        let hold = request.prompt.contains("quota fixture hold first");
+        let fail_once = {
+            let mut prompts = lock(&self.submissions.prompts);
+            let fail = request.prompt.contains("quota fixture manual retry")
+                && !prompts
+                    .iter()
+                    .any(|(_, sent)| sent.contains("quota fixture manual retry"));
+            prompts.push((self.id, request.prompt));
+            fail
+        };
+        self.submissions.changed.notify_one();
+        if fail_once {
+            return Err(HarnessError::Protocol("synthetic startup error".into()));
+        }
+        let submissions = self.submissions.clone();
+        Ok(futures::stream::once(async move {
+            if hold {
+                submissions.release_first.notified().await;
+            }
+            Ok(AgentEvent::Done {
+                status: DoneStatus::Completed,
+                result: None,
+                error: None,
+                session_id: Some("quota-fixture-session".into()),
+            })
+        })
+        .boxed())
+    }
+}
+
+/// A step-boundary steering harness: its turn stays open until it has taken one
+/// steer, and it pauses on that steer until the test lets it go.
+struct SteeringHarness {
+    id: HarnessId,
+    steer_seen: Arc<Notify>,
+    proceed: Arc<Notify>,
+}
+
+#[async_trait]
+impl Harness for SteeringHarness {
+    fn id(&self) -> HarnessId {
+        self.id
+    }
+
+    fn display_name(&self) -> &str {
+        "Steering test harness"
+    }
+
+    fn reasoning_levels(&self) -> &[ReasoningLevel] {
+        &[ReasoningLevel::Medium]
+    }
+
+    fn supports_steering(&self) -> bool {
+        true
+    }
+
+    fn steering_mode(&self) -> mast_proto::SteeringMode {
+        mast_proto::SteeringMode::StepBoundary
+    }
+
+    fn deterministic_turn_end(&self) -> bool {
+        true
+    }
+
+    async fn models(&self) -> Result<Vec<Model>, HarnessError> {
+        Ok(Vec::new())
+    }
+
+    async fn run(
+        &self,
+        _request: RunRequest,
+        mut controls: RunControls,
+    ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
+        let (seen, proceed) = (self.steer_seen.clone(), self.proceed.clone());
+        Ok(futures::stream::once(async move {
+            controls.steering.recv().await;
+            seen.notify_one();
+            proceed.notified().await;
+            Ok(AgentEvent::Done {
+                status: DoneStatus::Completed,
+                result: None,
+                error: None,
+                session_id: Some("quota-fixture-session".into()),
+            })
+        })
+        .boxed())
+    }
+}
+
+struct Fixture {
+    core: EngineCore,
+    client: RpcClient,
+    _quota: QuotaService,
+    broker: Arc<QuotaBroker>,
+    clock: Arc<MockClock>,
+    readings: Readings,
+    managed_script: ManagedScript,
+    probe_accounts: ProbeAccounts,
+    data_dir: std::path::PathBuf,
+    repo: std::path::PathBuf,
+    submissions: Arc<Submissions>,
+    _dir: tempfile::TempDir,
+}
+
+impl Fixture {
+    async fn new(policy: ProviderQuotaPolicy) -> Self {
+        Self::with_saved_peers(policy, &[]).await
+    }
+
+    /// `peers` are saved before the engine starts, as `mast peer add` leaves them.
+    async fn with_saved_peers(
+        policy: ProviderQuotaPolicy,
+        peers: &[crate::peer_outbound::SavedPeer],
+    ) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let data = root.join("engine");
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(data.join("device-id"), "fixture-device").unwrap();
+        if !peers.is_empty() {
+            crate::peer_outbound::save_links(
+                &data,
+                &crate::peer_outbound::Links {
+                    peers: peers.to_vec(),
+                },
+            )
+            .unwrap();
+        }
+        let registry = HarnessRegistry::new();
+        let submissions = Arc::new(Submissions::default());
+        for id in [HarnessId::ClaudeCode, HarnessId::Codex] {
+            registry.register(Arc::new(RecordingHarness {
+                id,
+                submissions: submissions.clone(),
+            }));
+        }
+        // Default logins live under the temp dir, so managed logins link their
+        // shared config from there and never from the real ~/.claude.
+        let default_claude = root.join("default-claude");
+        let accounts = crate::agent_accounts::AgentAccountsConfig {
+            data_dir: data.clone(),
+            claude_config_file: default_claude.join(".claude.json"),
+            claude_config_dir: default_claude,
+            codex_home: root.join("default-codex"),
+            cursor_sdk_auth_file: root.join("default-cursor.json"),
+        };
+        let core = EngineCore::assemble_with_accounts(
+            &data,
+            Arc::new(registry),
+            HarnessId::ClaudeCode,
+            None,
+            accounts,
+        )
+        .unwrap();
+        let settings = QuotaSettings {
+            policy,
+            ..QuotaSettings::default()
+        };
+        let store = core.workspace.store_root();
+        quota_settings::save(&store, &settings).unwrap();
+        let readings = Arc::new(Mutex::new(std::array::from_fn(|_| {
+            Err(ProbeError::Unavailable("fixture: no reading".into()))
+        })));
+        let clock = Arc::new(MockClock::new(Utc::now()));
+        let managed_script = ManagedScript::default();
+        let probe_accounts: ProbeAccounts =
+            Arc::new(Mutex::new(std::array::from_fn(fixture_account)));
+        let mut config = BrokerConfig::default();
+        settings.apply_to(&mut config);
+        let broker = Arc::new(
+            QuotaBroker::new(
+                config,
+                Box::new(SharedClock(clock.clone())),
+                Box::new(ScriptedProbe {
+                    readings: readings.clone(),
+                    managed: managed_script.clone(),
+                    accounts: probe_accounts.clone(),
+                }),
+                Box::new(Estimate),
+            )
+            .unwrap(),
+        );
+        let quota = QuotaService::shared(&store);
+        *lock(&quota.0.broker) = Some((settings, broker.clone()));
+        *lock(&quota.0.test_accounts) = Some(std::array::from_fn(fixture_account));
+        let client = mast_rpc::memory_client(core.rpc_service());
+        for args in [
+            json!({"op":"createSpace","spaceId":"quota-space","deviceId":"fixture-device","path":repo}),
+            json!({"op":"createChat","chatId":"quota-parent","spaceId":"quota-space","deviceId":"fixture-device"}),
+        ] {
+            client.call(methods::MUTATE, args).await.unwrap();
+        }
+        client
+            .call(
+                methods::WORK_OUTLINE_MUTATE,
+                json!({"op":"createWorkItem","spaceId":"quota-space","title":"Quota fixture","operationId":"quota-item"}),
+            )
+            .await
+            .unwrap();
+        Self {
+            core,
+            client,
+            _quota: quota,
+            broker,
+            clock,
+            readings,
+            managed_script,
+            probe_accounts,
+            data_dir: data,
+            repo,
+            submissions,
+            _dir: dir,
+        }
+    }
+
+    /// A managed login on this host. The probe and the gate both see
+    /// `account`; script either one afterwards to model a change.
+    fn managed_account(&self, label: &str, pool: u8) -> (String, ProbeAccount) {
+        let id = self
+            .core
+            .managed_accounts
+            .create(HarnessId::ClaudeCode, label)
+            .unwrap()
+            .id;
+        let account = ProbeAccount::new([pool; 32], [pool + 100; 32]);
+        lock(&self._quota.0.test_managed).insert(id.clone(), Ok(account));
+        (id, account)
+    }
+
+    fn managed_reading(&self, id: &str, account: ProbeAccount, used: f32) {
+        let reading = ProbeReading {
+            windows: vec![ScopedUsageWindow {
+                label: "Session".into(),
+                used_fraction: used,
+                ..Default::default()
+            }],
+            credit_budget_fraction: None,
+        };
+        lock(&self.managed_script).insert(id.into(), Ok((reading, account)));
+    }
+
+    /// The Default login the next claim verifies; the probe is unchanged.
+    fn gate_sees_default(&self, account: ProbeAccount) {
+        *lock(&self._quota.0.test_accounts) = Some([account; 3]);
+    }
+
+    /// The Default login the next probe reads; the gate is unchanged.
+    fn probe_reads_default(&self, account: ProbeAccount) {
+        *lock(&self.probe_accounts) = [account; 3];
+    }
+
+    /// Create a chat and run its create command to the gate.
+    async fn submit(
+        &self,
+        operation: &str,
+        prompt: &str,
+        account: Option<&str>,
+    ) -> CreateChatForWorkItemReply {
+        let reply = self
+            .create(&Self::args_on(operation, prompt, account))
+            .await
+            .unwrap();
+        self.drain(&reply.chat_id).await;
+        reply
+    }
+
+    fn gate(&self) -> TurnGate {
+        let root = self._dir.path();
+        TurnGate {
+            service: self._quota.clone(),
+            accounts: AgentAccounts::new(crate::agent_accounts::AgentAccountsConfig {
+                data_dir: root.join("gate-data"),
+                claude_config_dir: root.join("gate-claude"),
+                claude_config_file: root.join("gate-claude/.claude.json"),
+                codex_home: root.join("gate-codex"),
+                cursor_sdk_auth_file: root.join("gate-cursor.json"),
+            }),
+            store_root: self.core.workspace.store_root().to_path_buf(),
+            store: self.core.doc_host.quota_store(),
+            managed: Some(self.core.managed_accounts.clone()),
+        }
+    }
+
+    fn reading(&self, provider: Provider, used: f32) {
+        self.windows(provider, &[("Session", used, None)]);
+    }
+
+    fn windows(&self, provider: Provider, windows: &[(&str, f32, Option<DateTime<Utc>>)]) {
+        lock(&self.readings)[provider as usize] = Ok(ProbeReading {
+            windows: windows
+                .iter()
+                .map(|(label, used, reset)| ScopedUsageWindow {
+                    label: (*label).into(),
+                    used_fraction: *used,
+                    resets_at: *reset,
+                    ..Default::default()
+                })
+                .collect(),
+            credit_budget_fraction: None,
+        });
+    }
+
+    fn poll(&self) {
+        self.broker.set_orchestration_active(true);
+        let polled = self._quota.poll_sources(&self.broker);
+        self._quota.notify_fresh_headroom(&self.broker, polled);
+    }
+
+    fn args(operation: &str, prompt: &str) -> Value {
+        Self::args_on(operation, prompt, None)
+    }
+
+    fn args_on(operation: &str, prompt: &str, account_id: Option<&str>) -> Value {
+        serde_json::to_value(CreateChatForWorkItemParams {
+            work_item_id: derive_id("quota-item", roles::ITEM),
+            initial_prompt: WorkItemPrompt {
+                text: prompt.into(),
+                attachments: Vec::new(),
+            },
+            config: Some(ChatConfig {
+                approval_rules: false,
+                harness: HarnessId::ClaudeCode,
+                model: None,
+                reasoning: None,
+                model_options: Default::default(),
+                sandbox: SandboxLevel::WorkspaceWrite,
+                auto_approve: false,
+            }),
+            execution_override: None,
+            worktree_choice: None,
+            operation_id: operation.into(),
+            parent_chat_id: Some("quota-parent".into()),
+            target_device_id: None,
+            account_id: account_id.map(str::to_owned),
+            standing_role: None,
+            launch_role: None,
+        })
+        .unwrap()
+    }
+
+    /// A `Run` another device issued for a chat on this host.
+    fn relayed_run(&self, id: &str, prompt: &str) -> mast_doc::SessionCommandEntry {
+        mast_doc::SessionCommandEntry {
+            id: id.into(),
+            payload: mast_doc::SessionCommandPayload::Run {
+                request: RunRequest {
+                    scheduled_task: None,
+                    scheduled_notion_writes: None,
+                    approval_rules: false,
+                    prompt: prompt.into(),
+                    harness: Some(HarnessId::ClaudeCode),
+                    model: None,
+                    reasoning: None,
+                    model_options: Default::default(),
+                    cwd: self.repo.to_string_lossy().into_owned(),
+                    sandbox: SandboxLevel::WorkspaceWrite,
+                    auto_approve: false,
+                    attachments: Vec::new(),
+                    worktree: None,
+                    resume: None,
+                    fork_from: None,
+                    instructions: None,
+                },
+                message_id: format!("{id}-message"),
+            },
+            issued_by: "other-device".into(),
+            issued_at: crate::now_ms(),
+            based_on: None,
+            expires_at: None,
+            status: SessionCommandStatus::Pending,
+            resolution: None,
+            source_chat_id: None,
+        }
+    }
+
+    /// Deliver a command through the host side of `RELAY_COMMAND`.
+    async fn relay(&self, chat: &str, entry: &mast_doc::SessionCommandEntry) -> Value {
+        self.client
+            .call(
+                methods::RELAY_COMMAND,
+                json!({"chatId": chat, "entry": entry}),
+            )
+            .await
+            .unwrap()
+    }
+
+    async fn create(&self, args: &Value) -> Result<CreateChatForWorkItemReply, String> {
+        self.client
+            .call(methods::CREATE_CHAT_FOR_WORK_ITEM, args.clone())
+            .await
+            .map(|value| serde_json::from_value(value).unwrap())
+            .map_err(|error| error.to_string())
+    }
+
+    fn starts(&self, prompt: &str) -> Vec<HarnessId> {
+        lock(&self.submissions.prompts)
+            .iter()
+            .filter_map(|(id, sent)| sent.contains(prompt).then_some(*id))
+            .collect()
+    }
+
+    async fn wait_for_start(&self, prompt: &str) {
+        self.wait_for_starts(prompt, 1).await;
+    }
+
+    async fn wait_for_starts(&self, prompt: &str, count: usize) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while self.starts(prompt).len() < count {
+                self.submissions.changed.notified().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("fewer than {count} fake harness submissions for {prompt:?}"));
+    }
+
+    async fn wait_for_first_completion(&self, chat: &str) {
+        let mut sessions = self.core.sessions.watch_sessions();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !sessions
+                .borrow_and_update()
+                .iter()
+                .any(|state| state.chat_id == chat && state.last_completed_turn.is_some())
+            {
+                sessions.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("the initial turn reaches its boundary");
+    }
+
+    async fn drain(&self, chat: &str) -> Vec<mast_doc::SessionCommandEntry> {
+        let handle = self.core.doc_host.open(chat).unwrap();
+        self.core.doc_host.drain_commands(&handle).await;
+        handle.doc().read_commands().unwrap()
+    }
+
+    fn receipt(&self, attempt: &str) -> Value {
+        let store = self.core.doc_host.quota_store();
+        let receipt = store.quota_receipt(attempt).unwrap().unwrap();
+        serde_json::from_str(&receipt).unwrap()
+    }
+
+    async fn wait_for_verdict(&self, attempt: &str, verdict: &str) -> Value {
+        let store = self.core.doc_host.quota_store();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(receipt) = store.quota_receipt(attempt).unwrap() {
+                    let receipt: Value = serde_json::from_str(&receipt).unwrap();
+                    if receipt["admission"]["verdict"] == verdict {
+                        return receipt;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("attempt {attempt:?} did not reach {verdict:?}"))
+    }
+
+    /// The turn's own reservation, once a title turn's brief one is released.
+    async fn wait_for_reservation(&self, expected: f64) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while self.reservation_fraction() != expected {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "reservation stayed at {}, not {expected}",
+                self.reservation_fraction()
+            )
+        });
+    }
+
+    fn reservation_fraction(&self) -> f64 {
+        self.broker.status_payload()["providers"]["claude"]["inflight"]
+            .as_f64()
+            .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn create_worker_holds_failed_empty_and_reset_expired_readings() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    let prompt = "quota fixture cold start";
+    let args = Fixture::args("cold-start", prompt);
+
+    let reply = fixture.create(&args).await.unwrap();
+    fixture.drain(&reply.chat_id).await;
+    let status = fixture.broker.status_payload();
+    assert_eq!(status["providers"]["claude"]["estimated"], true);
+    let receipt = fixture
+        .wait_for_verdict(&reply.command_id, "reading_missing")
+        .await;
+    assert_eq!(receipt["provider"], "claude");
+    assert!(receipt["admission"]["usage_fraction"].is_null());
+    assert!(receipt["admission"]["reservation"].is_null());
+    assert_eq!(fixture.reservation_fraction(), 0.0);
+
+    fixture.windows(Provider::ClaudeCode, &[]);
+    fixture.clock.advance(Duration::from_secs(90));
+    fixture.poll();
+    fixture.drain(&reply.chat_id).await;
+    assert!(fixture.broker.status_payload()["providers"]["claude"]["used"].is_null());
+    assert_eq!(fixture.reservation_fraction(), 0.0);
+
+    lock(&fixture.readings)[Provider::ClaudeCode as usize] = Err(ProbeError::Incomplete);
+    fixture.clock.advance(Duration::from_secs(90));
+    fixture.poll();
+    fixture.drain(&reply.chat_id).await;
+    fixture
+        .wait_for_verdict(&reply.command_id, "reading_incomplete")
+        .await;
+    assert_eq!(fixture.reservation_fraction(), 0.0);
+
+    // A capped reading remains authoritative until it reaches its reset.
+    let reset = fixture.clock.now() + chrono::Duration::seconds(112);
+    fixture.windows(Provider::ClaudeCode, &[("Session", 0.85, Some(reset))]);
+    fixture.clock.advance(Duration::from_secs(90));
+    fixture.poll();
+    fixture.clock.advance(Duration::from_secs(22));
+    assert_eq!(
+        fixture.broker.status_payload()["providers"]["claude"]["stale"],
+        true
+    );
+    assert_eq!(fixture.reservation_fraction(), 0.0);
+    assert!(fixture.starts(prompt).is_empty());
+
+    fixture.reading(Provider::ClaudeCode, 0.10);
+    fixture.poll();
+    fixture.wait_for_start(prompt).await;
+    assert_eq!(fixture.starts(prompt), [HarnessId::ClaudeCode]);
+    fixture.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn two_concurrent_worker_creates_share_the_same_reservation_budget() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    fixture.reading(Provider::ClaudeCode, 0.82);
+    fixture.poll();
+    let a = Fixture::args("burst-a", "quota fixture burst A");
+    let b = Fixture::args("burst-b", "quota fixture burst B");
+    let (ar, br) = tokio::join!(fixture.create(&a), fixture.create(&b));
+    fixture.wait_for_start("quota fixture burst").await;
+    let (winner, args) = if fixture.starts("quota fixture burst A").is_empty() {
+        (br.unwrap(), b)
+    } else {
+        (ar.unwrap(), a)
+    };
+    for operation in ["burst-a", "burst-b"] {
+        let chat = derive_id(operation, roles::CHAT);
+        if fixture.core.workspace.chat(&chat).unwrap().is_some() {
+            fixture.drain(&chat).await;
+        }
+    }
+    assert_eq!(
+        fixture.starts("quota fixture burst"),
+        [HarnessId::ClaudeCode]
+    );
+    assert_eq!(fixture.reservation_fraction(), 0.02);
+    let replay = fixture.create(&args).await.unwrap();
+    assert_eq!(replay.chat_id, winner.chat_id);
+    fixture.drain(&winner.chat_id).await;
+    assert_eq!(
+        fixture.starts("quota fixture burst"),
+        [HarnessId::ClaudeCode]
+    );
+    assert_eq!(fixture.reservation_fraction(), 0.02);
+    fixture.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn replayed_create_is_free_but_a_new_turn_in_the_same_chat_requires_admission() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    fixture.reading(Provider::ClaudeCode, 0.30);
+    let first_prompt = "quota fixture first submit for replay";
+    let args = Fixture::args("replay-existing", first_prompt);
+    let first = fixture.create(&args).await.unwrap();
+    fixture.wait_for_start(first_prompt).await;
+    fixture.wait_for_first_completion(&first.chat_id).await;
+    let issued = fixture.broker.reservations_issued();
+    let receipt = fixture.receipt(&first.command_id);
+    assert_eq!(receipt["admission"]["verdict"], "reserved");
+    assert!(receipt["admission"]["reservation"].as_u64().is_some());
+    assert_eq!(fixture.reservation_fraction(), 0.02);
+
+    // Replay once with headroom and again under a fresh capped reading. Check
+    // the counter so a reservation taken and immediately released still fails.
+    for used in [0.30_f64, 0.85] {
+        fixture.reading(Provider::ClaudeCode, used as f32);
+        fixture.clock.advance(Duration::from_secs(90));
+        fixture.poll();
+        let status = fixture.broker.status_payload();
+        let claude = &status["providers"]["claude"];
+        assert_eq!(claude["used"].as_f64(), Some(used));
+        assert!(!claude["stale"].as_bool().unwrap_or_default());
+        assert_eq!(fixture.reservation_fraction(), 0.0);
+        let replay = fixture.create(&args).await.unwrap();
+        assert_eq!(replay.chat_id, first.chat_id);
+        assert_eq!(replay.message_id, first.message_id);
+        assert_eq!(replay.command_id, first.command_id);
+        fixture.drain(&first.chat_id).await;
+        assert_eq!(fixture.starts(first_prompt), [HarnessId::ClaudeCode]);
+        assert_eq!(
+            fixture.broker.reservations_issued(),
+            issued,
+            "create replay"
+        );
+    }
+
+    let new_prompt = "quota fixture new turn in existing chat";
+    let followup = json!({
+        "chatId": first.chat_id.as_str(),
+        "prompt": {"text": new_prompt},
+        "operationId": "new-turn-in-existing-chat"
+    });
+    let accepted = fixture
+        .client
+        .call(methods::CONTINUE_CHAT_FOR_WORK_ITEM, followup.clone())
+        .await
+        .unwrap();
+    assert_ne!(
+        accepted["commandId"].as_str(),
+        Some(first.command_id.as_str())
+    );
+    fixture.drain(&first.chat_id).await;
+    let held = fixture
+        .client
+        .call(methods::CONTINUE_CHAT_FOR_WORK_ITEM, followup)
+        .await
+        .unwrap();
+    assert_eq!(held["commandId"], accepted["commandId"]);
+    assert_eq!(held["state"], "queued");
+    let receipt = fixture
+        .wait_for_verdict(held["commandId"].as_str().unwrap(), "capped")
+        .await;
+    assert_eq!(receipt["provider"], "claude");
+    assert!(receipt["admission"]["reservation"].is_null());
+    assert!(fixture.starts(new_prompt).is_empty(), "capped new turn");
+    assert_eq!(
+        fixture.broker.reservations_issued(),
+        issued,
+        "capped new turn"
+    );
+
+    fixture.reading(Provider::ClaudeCode, 0.30);
+    fixture.clock.advance(Duration::from_secs(90));
+    fixture.poll();
+    fixture.wait_for_start(new_prompt).await;
+    fixture.drain(&first.chat_id).await;
+    assert_eq!(fixture.starts(first_prompt), [HarnessId::ClaudeCode]);
+    assert_eq!(fixture.starts(new_prompt), [HarnessId::ClaudeCode]);
+    assert_eq!(
+        fixture.broker.reservations_issued(),
+        issued + 1,
+        "admitted new turn"
+    );
+    assert_eq!(fixture.reservation_fraction(), 0.02);
+    fixture.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn persisted_worker_without_first_command_rechecks_quota_on_retry() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    fixture.reading(Provider::ClaudeCode, 0.82);
+    let prompt = "quota fixture persisted row";
+    let args = Fixture::args("persisted-row", prompt);
+    let chat = derive_id("persisted-row", roles::CHAT);
+    fixture
+        .core
+        .test_inject_work_item_launch_fault(LaunchStep::RegistryPersisted);
+    let fault = fixture.create(&args).await.unwrap_err();
+    assert!(fault.contains("RegistryPersisted"), "{fault}");
+    assert!(fixture.core.workspace.chat(&chat).unwrap().is_some());
+    assert!(fixture.drain(&chat).await.is_empty());
+    assert_eq!(fixture.reservation_fraction(), 0.0);
+
+    fixture.reading(Provider::ClaudeCode, 0.85);
+    fixture.clock.advance(Duration::from_secs(90));
+    fixture.poll();
+    let held = fixture.create(&args).await.unwrap();
+    let commands = fixture.drain(&chat).await;
+    assert!(commands.iter().any(|command| command.id == held.command_id));
+    assert!(
+        commands
+            .iter()
+            .all(|command| command.status == SessionCommandStatus::Pending),
+        "{commands:?}"
+    );
+    assert_eq!(fixture.reservation_fraction(), 0.0);
+    assert!(fixture.starts(prompt).is_empty());
+
+    fixture.reading(Provider::ClaudeCode, 0.82);
+    fixture.clock.advance(Duration::from_secs(90));
+    fixture.poll();
+    let reply = fixture.create(&args).await.unwrap();
+    assert_eq!(reply.chat_id, chat);
+    fixture.wait_for_start(prompt).await;
+    assert_eq!(fixture.starts(prompt), [HarnessId::ClaudeCode]);
+    assert_eq!(fixture.reservation_fraction(), 0.02);
+    let replay = fixture.create(&args).await.unwrap();
+    assert_eq!(replay.chat_id, chat);
+    fixture.drain(&chat).await;
+    assert_eq!(fixture.starts(prompt), [HarnessId::ClaudeCode]);
+    assert_eq!(fixture.reservation_fraction(), 0.02);
+    fixture.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn active_worker_keeps_queued_continuation_until_every_window_has_headroom() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    let source = "quota fixture hold first";
+    let reset = fixture.clock.now() + chrono::Duration::seconds(120);
+    let week = reset + chrono::Duration::days(3);
+    fixture.windows(
+        Provider::ClaudeCode,
+        &[("Session", 0.30, Some(reset)), ("Week", 0.10, Some(week))],
+    );
+    let chat = fixture
+        .create(&Fixture::args("active-worker", source))
+        .await
+        .unwrap()
+        .chat_id;
+    fixture.wait_for_start(source).await;
+
+    fixture.clock.advance(Duration::from_secs(90));
+    fixture.windows(
+        Provider::ClaudeCode,
+        &[("Session", 0.96, Some(reset)), ("Week", 0.10, Some(week))],
+    );
+    fixture.poll();
+
+    let prompt = "quota fixture queued payload";
+    let followup = json!({"chatId":chat,"prompt":{"text":prompt},"operationId":"queued-work"});
+    fixture
+        .client
+        .call(methods::CONTINUE_CHAT_FOR_WORK_ITEM, followup.clone())
+        .await
+        .unwrap();
+    fixture.submissions.release_first.notify_one();
+    fixture.wait_for_first_completion(&chat).await;
+
+    let pending = fixture.drain(&chat).await;
+    let queued = fixture
+        .core
+        .doc_host
+        .queued_message(&chat, &derive_id("queued-work", roles::MESSAGE))
+        .unwrap();
+    assert!(
+        queued.is_some_and(|row| row.text == prompt)
+            || pending.iter().any(|command| {
+                command.status == SessionCommandStatus::Pending
+                    && serde_json::to_string(&command.payload)
+                        .unwrap()
+                        .contains(prompt)
+            }),
+        "queued payload was lost: {pending:?}"
+    );
+    assert!(fixture.starts(prompt).is_empty());
+
+    fixture.clock.advance(Duration::from_secs(30));
+    fixture.drain(&chat).await;
+    assert!(
+        fixture.starts(prompt).is_empty(),
+        "elapsed reset cannot grant admission"
+    );
+
+    let next_reset = reset + chrono::Duration::hours(5);
+    fixture.windows(
+        Provider::ClaudeCode,
+        &[
+            ("Session", 0.03, Some(next_reset)),
+            ("Week", 0.90, Some(week)),
+        ],
+    );
+    fixture.poll();
+    fixture.drain(&chat).await;
+    assert!(
+        fixture.starts(prompt).is_empty(),
+        "the other limiting window still holds"
+    );
+
+    fixture.clock.advance(Duration::from_secs(90));
+    fixture.windows(
+        Provider::ClaudeCode,
+        &[
+            ("Session", 0.03, Some(next_reset)),
+            ("Week", 0.10, Some(week)),
+        ],
+    );
+    fixture.poll();
+    fixture.wait_for_start(prompt).await;
+    fixture
+        .client
+        .call(methods::CONTINUE_CHAT_FOR_WORK_ITEM, followup)
+        .await
+        .unwrap();
+    fixture.drain(&chat).await;
+    assert_eq!(fixture.starts(prompt), [HarnessId::ClaudeCode]);
+    fixture.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn worker_create_switches_to_a_fresh_eligible_provider() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::BalancedFailover).await;
+    fixture.reading(Provider::ClaudeCode, 0.85);
+    fixture.reading(Provider::Codex, 0.30);
+    let prompt = "quota fixture eligible fallback";
+    fixture
+        .create(&Fixture::args("eligible-fallback", prompt))
+        .await
+        .unwrap();
+    fixture.wait_for_start(prompt).await;
+    assert_eq!(fixture.starts(prompt), [HarnessId::Codex]);
+    assert_eq!(fixture.reservation_fraction(), 0.0);
+    assert_eq!(
+        fixture.broker.status_payload()["providers"]["codex"]["inflight"].as_f64(),
+        Some(0.02)
+    );
+    fixture.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn worker_create_waits_when_pinned_or_all_providers_are_capped() {
+    for (policy, codex) in [
+        (ProviderQuotaPolicy::PinnedFreeze, 0.30),
+        (ProviderQuotaPolicy::BalancedFailover, 0.85),
+    ] {
+        let fixture = Fixture::new(policy).await;
+        fixture.reading(Provider::ClaudeCode, 0.85);
+        fixture.reading(Provider::Codex, codex);
+        fixture.reading(Provider::Antigravity, 0.85);
+        let prompt = "quota fixture capped routes";
+        let args = Fixture::args("capped-routes", prompt);
+        let chat = derive_id("capped-routes", roles::CHAT);
+        let _blocked = fixture.create(&args).await;
+        if fixture.core.workspace.chat(&chat).unwrap().is_some() {
+            fixture.drain(&chat).await;
+        }
+        assert!(fixture.starts(prompt).is_empty());
+        let status = fixture.broker.status_payload();
+        for provider in Provider::ALL {
+            assert_eq!(status["providers"][provider.slug()]["inflight"], 0.0);
+        }
+
+        fixture.reading(Provider::ClaudeCode, 0.30);
+        fixture.clock.advance(Duration::from_secs(90));
+        let _resumed = fixture.create(&args).await;
+        fixture.wait_for_start(prompt).await;
+        assert_eq!(fixture.starts(prompt), [HarnessId::ClaudeCode]);
+        fixture.core.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn parentless_worker_create_also_holds_at_the_cap() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    fixture.reading(Provider::ClaudeCode, 0.85);
+    fixture.poll();
+    let prompt = "quota fixture parentless";
+    let mut args = Fixture::args("parentless", prompt);
+    args["parentChatId"] = Value::Null;
+    let chat = derive_id("parentless", roles::CHAT);
+    let _held = fixture.create(&args).await;
+    if fixture.core.workspace.chat(&chat).unwrap().is_some() {
+        fixture.drain(&chat).await;
+    }
+    assert!(fixture.starts(prompt).is_empty());
+    assert_eq!(fixture.reservation_fraction(), 0.0);
+
+    fixture.reading(Provider::ClaudeCode, 0.30);
+    fixture.clock.advance(Duration::from_secs(90));
+    fixture.poll();
+    fixture.create(&args).await.unwrap();
+    fixture.wait_for_start(prompt).await;
+    assert_eq!(fixture.starts(prompt), [HarnessId::ClaudeCode]);
+    fixture.wait_for_reservation(0.02).await;
+    fixture.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn worker_start_releases_reserved_capacity_after_a_known_pre_send_failure() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    fixture.reading(Provider::ClaudeCode, 0.82);
+    let unavailable = "quota fixture unavailable before start";
+    let request = Fixture::args("failed-start", unavailable);
+    let mut states = fixture.core.sessions.watch_sessions();
+    let failed = fixture.create(&request).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if states.borrow_and_update().iter().any(|session| {
+                session.chat_id == failed.chat_id
+                    && session.status == mast_proto::SessionStatus::Errored
+            }) {
+                break;
+            }
+            states.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("pre-send failure settles");
+    assert!(fixture.starts(unavailable).is_empty());
+    assert_eq!(fixture.broker.reservations_issued(), 1);
+    assert_eq!(fixture.reservation_fraction(), 0.0);
+    let replacement = "quota fixture replacement after failure";
+    fixture
+        .create(&Fixture::args("replacement", replacement))
+        .await
+        .unwrap();
+    fixture.wait_for_start(replacement).await;
+    assert_eq!(fixture.reservation_fraction(), 0.02);
+    fixture.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn manual_retry_is_held_once_and_resumes_with_the_original_user_message() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    fixture.reading(Provider::ClaudeCode, 0.30);
+    let mut states = fixture.core.sessions.watch_sessions();
+    let prompt = "quota fixture manual retry";
+    let original = fixture
+        .create(&Fixture::args("retry-original", prompt))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if states.borrow_and_update().iter().any(|session| {
+                session.chat_id == original.chat_id
+                    && session.status == mast_proto::SessionStatus::Errored
+            }) {
+                break;
+            }
+            states.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("the synthetic failure settles");
+    let handle = fixture.core.doc_host.open(&original.chat_id).unwrap();
+    let error = handle
+        .doc()
+        .read_entries()
+        .unwrap()
+        .into_iter()
+        .rev()
+        .find(|entry| {
+            entry
+                .parts
+                .iter()
+                .any(|part| matches!(part, mast_doc::MessagePart::Error { .. }))
+        })
+        .expect("the failed turn has an error entry");
+
+    fixture.reading(Provider::ClaudeCode, 0.85);
+    fixture.clock.advance(Duration::from_secs(90));
+    fixture.poll();
+    let reply = fixture
+        .client
+        .call(
+            methods::RETRY_ERRORED_TURN,
+            json!({"chatId":original.chat_id,"errorEntryId":error.id}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply["retried"], true);
+    let commands = fixture.drain(&original.chat_id).await;
+    let retry = commands.iter().find(|command| matches!(
+        &command.payload, mast_doc::SessionCommandPayload::RetryProviderTurn { message_id, .. }
+            if message_id == &original.message_id
+    )).unwrap();
+    assert_eq!(retry.status, SessionCommandStatus::Pending);
+    fixture.wait_for_verdict(&retry.id, "capped").await;
+    assert_eq!(fixture.starts(prompt), [HarnessId::ClaudeCode]);
+    assert_eq!(fixture.broker.reservations_issued(), 1);
+
+    fixture.reading(Provider::ClaudeCode, 0.30);
+    fixture.clock.advance(Duration::from_secs(90));
+    fixture.poll();
+    fixture.wait_for_starts(prompt, 2).await;
+    assert_eq!(
+        fixture.starts(prompt),
+        [HarnessId::ClaudeCode, HarnessId::ClaudeCode]
+    );
+    assert_eq!(fixture.broker.reservations_issued(), 2);
+    let messages = handle.doc().read_entries().unwrap();
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|entry| entry.id == original.message_id)
+            .count(),
+        1
+    );
+    fixture.core.shutdown().await;
+}
+
+/// Run a sender's Run command at the quota cap with one row waiting, then lift the cap. The row
+/// is folded into the command, so the hold must give it back untouched and unwritten, and the
+/// resumed command must deliver it exactly once.
+async fn quota_held_fold(held: bool) {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    fixture.reading(Provider::ClaudeCode, 0.30);
+    let first = if held { "quota fixture first turn" } else { "quota fixture hold first" };
+    let chat = fixture.create(&Fixture::args("fold-chat", first)).await.unwrap().chat_id;
+    if held {
+        fixture.wait_for_first_completion(&chat).await;
+    } else {
+        fixture.wait_for_start(first).await;
+    }
+    let row = if held { "h1" } else { "n1" };
+    let host = &fixture.core.doc_host;
+    if held {
+        host.hold_message(&chat, row, "held one", "mgr").await.unwrap();
+    } else {
+        host.queue_user_message(&chat, Some(row), "note one", Vec::new(), true, Some("mgr".into()))
+            .await
+            .unwrap();
+    }
+    let handle = host.open(&chat).unwrap();
+    let in_transcript = || handle.doc().read_entries().unwrap().iter().filter(|entry| entry.id == row).count();
+    let queued = || handle.doc().read_queue().unwrap();
+
+    fixture.reading(Provider::ClaudeCode, 0.85);
+    fixture.clock.advance(Duration::from_secs(90));
+    fixture.poll();
+    let prompt = "quota fixture folded run";
+    let request: RunRequest = serde_json::from_value(json!({
+        "prompt": prompt, "model": null, "reasoning": null, "cwd": "/tmp",
+        "sandbox": "workspace-write", "resume": null
+    }))
+    .unwrap();
+    host.queue_command_from_sender(
+        &chat,
+        "fold-run",
+        mast_doc::SessionCommandPayload::Run { request, message_id: "fold-run-message".into() },
+        Vec::new(),
+        Some("mgr".into()),
+    )
+    .unwrap();
+    let commands = fixture.drain(&chat).await;
+    let command = commands.iter().find(|command| command.id == "fold-run").unwrap();
+    assert_eq!(command.status, SessionCommandStatus::Pending);
+    fixture.wait_for_verdict("fold-run", "capped").await;
+    assert!(fixture.starts(prompt).is_empty());
+    assert_eq!(in_transcript(), 0, "a held delivery writes no transcript entry for its folded row");
+    assert!(handle.doc().delivery_claims().unwrap().is_empty());
+    let rows = queued();
+    assert_eq!(rows.iter().filter(|queued| queued.id == row).count(), 1, "the row is back in the queue once");
+    if held {
+        assert!(matches!(
+            rows.iter().find(|queued| queued.id == row).unwrap().delivery_gate,
+            Some(mast_doc::QueueDeliveryGate::HeldUntilWork { .. })
+        ));
+    }
+
+    fixture.reading(Provider::ClaudeCode, 0.30);
+    fixture.clock.advance(Duration::from_secs(90));
+    fixture.poll();
+    fixture.submissions.release_first.notify_one();
+    fixture.wait_for_starts(prompt, 1).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while in_transcript() != 1 || !queued().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the resumed delivery writes the folded row once and empties the queue");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(in_transcript(), 1, "the row is delivered exactly once");
+    fixture.core.shutdown().await;
+}
+
+/// H15, quota variant: a held row folded into a command that quota holds goes back gated and
+/// unwritten, and the resumed command delivers it once.
+#[tokio::test]
+async fn held_release_under_a_quota_hold_restores_and_refolds_once() {
+    quota_held_fold(true).await;
+}
+
+/// §4.3 outcome 8: a sender's ordinary queued note folded into a command that quota holds goes
+/// back at the head with no transcript entry, and the resumed command delivers it once.
+#[tokio::test]
+async fn a_quota_held_fold_restores_the_sender_rows_and_refolds_once() {
+    quota_held_fold(false).await;
+}
+
+#[tokio::test]
+async fn direct_branch_review_uses_the_same_quota_hold_and_resumes_once() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    let repo = fixture._dir.path().join("repo");
+    let git = |args: &[&str]| {
+        let output = mast_harness::git_command()
+            .current_dir(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr),
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    git(&["init", "--quiet"]);
+    git(&[
+        "-c",
+        "user.email=quota-fixture@example.invalid",
+        "-c",
+        "user.name=Quota Fixture",
+        "-c",
+        "commit.gpgSign=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "commit",
+        "--allow-empty",
+        "--message=fixture",
+    ]);
+    let head = git(&["rev-parse", "HEAD"]);
+    fixture.reading(Provider::ClaudeCode, 0.85);
+    fixture.poll();
+    let operation = "branch-review-quota";
+    let args = json!({
+        "spaceId": "quota-space",
+        "target": { "kind": "branch", "checkoutPath": repo, "baseSha": head, "headSha": head },
+        "config": Fixture::args("unused", "unused")["config"],
+        "operationId": operation,
+    });
+    let reply: mast_proto::StartBranchReviewReply = serde_json::from_value(
+        fixture
+            .client
+            .call(methods::START_BRANCH_REVIEW, args.clone())
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let attempt = derive_id(operation, "branch-review:command");
+    fixture.drain(&reply.chat_id).await;
+    let receipt = fixture.wait_for_verdict(&attempt, "capped").await;
+    assert_eq!(receipt["provider"], "claude");
+    assert_eq!(receipt["admission"]["account_matched"], true);
+    assert!(receipt["admission"]["reservation"].is_null());
+    assert!(fixture.starts(&reply.prompt).is_empty());
+
+    fixture.drain(&reply.chat_id).await;
+    fixture.drain(&reply.chat_id).await;
+    let notices = fixture
+        .core
+        .doc_host
+        .open(&reply.chat_id)
+        .unwrap()
+        .doc()
+        .read_entries()
+        .unwrap();
+    assert_eq!(
+        notices
+            .iter()
+            .filter(|entry| entry.id == format!("provider-quota-hold:{attempt}"))
+            .count(),
+        1
+    );
+
+    fixture.reading(Provider::ClaudeCode, 0.30);
+    fixture.clock.advance(Duration::from_secs(90));
+    fixture.poll();
+    fixture.wait_for_start(&reply.prompt).await;
+    let replay = fixture
+        .client
+        .call(methods::START_BRANCH_REVIEW, args)
+        .await
+        .unwrap();
+    assert_eq!(replay["chatId"], reply.chat_id);
+    assert_eq!(fixture.starts(&reply.prompt), [HarnessId::ClaudeCode]);
+    assert_eq!(fixture.broker.reservations_issued(), 1);
+    fixture.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn different_logins_on_one_host_keep_separate_budgets() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    let (id, account) = fixture.managed_account("Work", 9);
+    fixture.reading(Provider::ClaudeCode, 0.84);
+    fixture.managed_reading(&id, account, 0.30);
+    let default_prompt = "quota fixture default login turn";
+    let managed_prompt = "quota fixture managed login turn";
+
+    let held = fixture.submit("default-login", default_prompt, None).await;
+    let started = fixture
+        .submit("managed-login", managed_prompt, Some(&id))
+        .await;
+    fixture.wait_for_start(managed_prompt).await;
+
+    let receipt = fixture.wait_for_verdict(&held.command_id, "capped").await;
+    assert_eq!(receipt["source"], "default");
+    assert!(fixture.starts(default_prompt).is_empty());
+    let receipt = fixture.receipt(&started.command_id);
+    assert_eq!(receipt["admission"]["verdict"], "reserved");
+    assert_eq!(receipt["source"], format!("managed:{id}"));
+    assert_eq!(receipt["login"], "Work");
+    assert_eq!(fixture.broker.reservations_issued(), 1);
+    assert_eq!(
+        fixture.reservation_fraction(),
+        0.0,
+        "the managed turn reserved against its own pool, not the Default login's"
+    );
+    fixture.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_account_switch_needs_a_fresh_reading_and_leaves_old_reservations_behind() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    fixture.reading(Provider::ClaudeCode, 0.82);
+    let before = "quota fixture before the switch";
+    fixture.submit("before-switch", before, None).await;
+    fixture.wait_for_start(before).await;
+    assert_eq!(fixture.reservation_fraction(), 0.02);
+
+    // The login changes. The last reading still belongs to the old one.
+    let new_login = ProbeAccount::new([40; 32], [41; 32]);
+    fixture.gate_sees_default(new_login);
+    let after = "quota fixture after the switch";
+    let held = fixture.submit("after-switch", after, None).await;
+    fixture
+        .wait_for_verdict(&held.command_id, "account_mismatch")
+        .await;
+    assert!(fixture.starts(after).is_empty());
+
+    // A fresh reading from the new login admits it, once, and the old
+    // login's reservation does not count against the new pool.
+    fixture.probe_reads_default(new_login);
+    fixture.clock.advance(Duration::from_secs(90));
+    fixture.poll();
+    fixture.wait_for_start(after).await;
+    assert_eq!(fixture.starts(after), [HarnessId::ClaudeCode]);
+    assert_eq!(fixture.reservation_fraction(), 0.02);
+    fixture.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_saved_disconnected_peer_does_not_change_local_admission() {
+    let fixture = Fixture::with_saved_peers(
+        ProviderQuotaPolicy::PinnedFreeze,
+        &[crate::peer_outbound::SavedPeer {
+            name: "offline".into(),
+            url: "ws://127.0.0.1:9".into(),
+            token: "unused".into(),
+        }],
+    )
+    .await;
+    // The engine started with the peer saved, and its peer loop dials it.
+    let peer_state = || {
+        crate::peer_outbound::load_status(&fixture.data_dir)
+            .get("offline")
+            .map(|status| status.state.clone())
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while peer_state().as_deref() != Some("unreachable") {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the saved peer is dialed and found unreachable");
+
+    fixture.reading(Provider::ClaudeCode, 0.30);
+    let prompt = "quota fixture with a saved peer";
+    let reply = fixture.submit("saved-peer", prompt, None).await;
+    fixture.wait_for_start(prompt).await;
+    assert_eq!(fixture.starts(prompt), [HarnessId::ClaudeCode]);
+    assert_eq!(
+        fixture.receipt(&reply.command_id)["admission"]["verdict"],
+        "reserved"
+    );
+    assert_eq!(fixture.broker.reservations_issued(), 1);
+    assert_eq!(peer_state().as_deref(), Some("unreachable"));
+    fixture.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn work_relayed_from_another_device_is_held_and_admitted_once_by_the_local_gate() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    fixture.reading(Provider::ClaudeCode, 0.30);
+    let base = "quota fixture relay base";
+    let chat = fixture
+        .create(&Fixture::args("relay-base", base))
+        .await
+        .unwrap()
+        .chat_id;
+    fixture.wait_for_start(base).await;
+    fixture.wait_for_first_completion(&chat).await;
+    assert_eq!(fixture.broker.reservations_issued(), 1);
+
+    // Another device sends a turn for this chat over the relay. It runs here,
+    // under this host's own reading, which is capped.
+    fixture.reading(Provider::ClaudeCode, 0.90);
+    fixture.clock.advance(Duration::from_secs(90));
+    fixture.poll();
+    let prompt = "quota fixture issued by another device";
+    let entry = fixture.relayed_run("relayed-run", prompt);
+    let reply = fixture.relay(&chat, &entry).await;
+    assert_eq!(reply["outcome"], "held");
+    let receipt = fixture.wait_for_verdict("relayed-run", "capped").await;
+    assert_eq!(receipt["source"], "default");
+    assert!(fixture.starts(prompt).is_empty());
+    assert_eq!(fixture.broker.reservations_issued(), 1);
+
+    // The sender retries the same entry. It stays held; it is not a duplicate.
+    assert_eq!(fixture.relay(&chat, &entry).await["outcome"], "held");
+    assert_eq!(fixture.broker.reservations_issued(), 1);
+
+    // Headroom returns: the held turn starts once under the local gate.
+    fixture.reading(Provider::ClaudeCode, 0.30);
+    fixture.clock.advance(Duration::from_secs(90));
+    fixture.poll();
+    fixture.wait_for_start(prompt).await;
+    assert_eq!(fixture.relay(&chat, &entry).await["outcome"], "duplicate");
+    fixture.drain(&chat).await;
+    assert_eq!(fixture.starts(prompt), [HarnessId::ClaudeCode]);
+    assert_eq!(fixture.broker.reservations_issued(), 2);
+    fixture.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_unverifiable_managed_login_holds_without_starting() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    let (id, account) = fixture.managed_account("Work", 9);
+    fixture.managed_reading(&id, account, 0.10);
+    lock(&fixture._quota.0.test_managed).insert(
+        id.clone(),
+        Err(ProbeError::Unavailable("could not verify".into())),
+    );
+    let prompt = "quota fixture unverifiable login";
+    let held = fixture.submit("unverifiable", prompt, Some(&id)).await;
+    let receipt = fixture
+        .wait_for_verdict(&held.command_id, "account_unverified")
+        .await;
+    assert_eq!(receipt["login"], "Work");
+    assert!(fixture.starts(prompt).is_empty());
+    assert_eq!(fixture.broker.reservations_issued(), 0);
+    fixture.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_held_managed_turn_wakes_after_its_reset_past_the_idle_aging_window() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    let (id, account) = fixture.managed_account("Work", 9);
+    let aging = Duration::from_secs(90 * (IDLE_SOURCE_INTERVALS as u64 + 1));
+    let reset = fixture.clock.now() + chrono::Duration::from_std(aging * 2).unwrap();
+    lock(&fixture.managed_script).insert(
+        id.clone(),
+        Ok((
+            ProbeReading {
+                windows: vec![ScopedUsageWindow {
+                    label: "Session".into(),
+                    used_fraction: 0.95,
+                    resets_at: Some(reset),
+                    ..Default::default()
+                }],
+                credit_budget_fraction: None,
+            },
+            account,
+        )),
+    );
+    let prompt = "quota fixture held past the aging window";
+    let held = fixture.submit("held-managed", prompt, Some(&id)).await;
+    fixture.wait_for_verdict(&held.command_id, "capped").await;
+    assert!(fixture.starts(prompt).is_empty());
+
+    // The hold outlasts the idle window: nothing claims the source again,
+    // but the held turn keeps it in the poll set.
+    fixture.clock.advance(Duration::from_secs(90));
+    fixture.poll();
+    fixture.clock.advance(aging);
+    fixture.poll();
+    assert!(fixture.starts(prompt).is_empty(), "still before the reset");
+    assert!(
+        fixture
+            .broker
+            .source_outcome(Provider::ClaudeCode, &Source::Managed(id.clone()))
+            .is_some(),
+        "the held source is still being probed"
+    );
+
+    // The window resets and the login reads fresh headroom.
+    fixture.managed_reading(&id, account, 0.05);
+    fixture.clock.advance(aging);
+    fixture.poll();
+    fixture.wait_for_start(prompt).await;
+    assert_eq!(fixture.starts(prompt), [HarnessId::ClaudeCode]);
+    assert_eq!(fixture.broker.reservations_issued(), 1);
+    fixture.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_expired_token_holds_with_its_own_reason_and_wakes_after_a_fresh_probe() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    let (id, account) = fixture.managed_account("Work", 9);
+    lock(&fixture.managed_script).insert(id.clone(), Err(ProbeError::TokenExpired));
+    let prompt = "quota fixture expired token";
+    let held = fixture.submit("expired-token", prompt, Some(&id)).await;
+    let receipt = fixture
+        .wait_for_verdict(&held.command_id, "token_expired")
+        .await;
+    assert_eq!(receipt["login"], "Work");
+    assert_eq!(receipt["source"], format!("managed:{id}"));
+    assert_eq!(receipt["admission"]["probe_outcome"], "tokenExpired");
+    assert!(
+        receipt["recovery"]
+            .as_str()
+            .is_some_and(|step| step.contains("Sign in"))
+    );
+    let text = receipt.to_string();
+    assert!(
+        !text.contains('@') && !text.to_lowercase().contains("accesstoken"),
+        "{text}"
+    );
+    assert!(fixture.starts(prompt).is_empty());
+    assert_eq!(fixture.broker.reservations_issued(), 0);
+
+    // The login is signed in again; the next successful probe wakes the hold.
+    fixture.managed_reading(&id, account, 0.30);
+    fixture.clock.advance(Duration::from_secs(90));
+    fixture.poll();
+    fixture.wait_for_start(prompt).await;
+    assert_eq!(fixture.starts(prompt), [HarnessId::ClaudeCode]);
+    assert_eq!(fixture.broker.reservations_issued(), 1);
+    fixture.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_warm_steer_after_a_mid_run_token_refresh_admits_on_the_same_pool_only() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    fixture.reading(Provider::ClaudeCode, 0.30);
+    let before = ProbeAccount::new([7; 32], [1; 32]);
+    fixture.gate_sees_default(before);
+    fixture.probe_reads_default(before);
+    let gate = fixture.gate();
+    fn attempt(id: &str) -> SubmissionAttempt<'_> {
+        SubmissionAttempt {
+            attempt_id: id,
+            operation_id: id,
+            chat_id: "warm-chat",
+            command_id: None,
+        }
+    }
+    let started = gate
+        .claim(attempt("warm-1"), HarnessId::ClaudeCode, None, None, None)
+        .await
+        .unwrap()
+        .expect("the first turn is admitted");
+    assert!(started.account == before);
+    started.release();
+
+    // The running CLI refreshed its token: same pool, new generation.
+    let after = ProbeAccount::new([7; 32], [2; 32]);
+    fixture.gate_sees_default(after);
+    fixture.probe_reads_default(after);
+    let steer = gate
+        .claim(
+            attempt("warm-2"),
+            HarnessId::ClaudeCode,
+            None,
+            Some(before),
+            None,
+        )
+        .await
+        .unwrap()
+        .expect("a warm steer on the same pool is admitted");
+    assert!(steer.account == after);
+    steer.release();
+
+    // A different pool is not the run's login.
+    fixture.gate_sees_default(ProbeAccount::new([8; 32], [3; 32]));
+    let held = gate
+        .claim(
+            attempt("warm-3"),
+            HarnessId::ClaudeCode,
+            None,
+            Some(before),
+            None,
+        )
+        .await;
+    assert!(matches!(held, Err(EngineError::QuotaHeld(_))));
+    assert_eq!(
+        fixture.receipt("warm-3")["admission"]["verdict"],
+        "account_mismatch"
+    );
+    fixture.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_re_login_to_a_new_pool_wakes_the_hold() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    let (id, old) = fixture.managed_account("Work", 9);
+    fixture.managed_reading(&id, old, 0.30);
+    let first = "quota fixture before the re-login";
+    fixture.submit("before-relogin", first, Some(&id)).await;
+    fixture.wait_for_start(first).await;
+
+    // The login now belongs to another account; its probe still reports the old one.
+    let new = ProbeAccount::new([10; 32], [110; 32]);
+    lock(&fixture._quota.0.test_managed).insert(id.clone(), Ok(new));
+    let prompt = "quota fixture after the re-login";
+    let held = fixture.submit("after-relogin", prompt, Some(&id)).await;
+    fixture
+        .wait_for_verdict(&held.command_id, "account_mismatch")
+        .await;
+    assert!(fixture.starts(prompt).is_empty());
+
+    fixture.managed_reading(&id, new, 0.30);
+    fixture.clock.advance(Duration::from_secs(90));
+    fixture.poll();
+    fixture.wait_for_start(prompt).await;
+    assert_eq!(fixture.starts(prompt), [HarnessId::ClaudeCode]);
+    fixture.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_keychain_error_or_a_removed_account_holds_with_its_own_reason() {
+    for (script, verdict) in [
+        (ProbeError::KeychainUnreadable, "keychain_unreadable"),
+        (ProbeError::AccountRemoved, "account_removed"),
+    ] {
+        let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+        let (id, account) = fixture.managed_account("Work", 9);
+        fixture.managed_reading(&id, account, 0.10);
+        lock(&fixture._quota.0.test_managed).insert(id.clone(), Err(script));
+        let prompt = format!("quota fixture {verdict}");
+        let held = fixture.submit(verdict, &prompt, Some(&id)).await;
+        let receipt = fixture.wait_for_verdict(&held.command_id, verdict).await;
+        assert_eq!(receipt["login"], "Work");
+        assert!(receipt["recovery"].as_str().is_some());
+        assert!(fixture.starts(&prompt).is_empty());
+        assert_eq!(fixture.broker.reservations_issued(), 0);
+        fixture.core.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn a_changed_pin_holds_and_names_the_login() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    let (id, account) = fixture.managed_account("Work", 9);
+    fixture.managed_reading(&id, account, 0.10);
+    let held = fixture
+        .gate()
+        .claim(
+            SubmissionAttempt {
+                attempt_id: "pin-1",
+                operation_id: "pin-1",
+                chat_id: "unpinned-chat",
+                command_id: None,
+            },
+            HarnessId::ClaudeCode,
+            Some(&id),
+            None,
+            None,
+        )
+        .await;
+    let Err(EngineError::QuotaHeld(message)) = held else {
+        panic!("the claim must hold");
+    };
+    assert!(message.contains("Work"), "{message}");
+    assert_eq!(
+        fixture.receipt("pin-1")["admission"]["verdict"],
+        "pin_cleared"
+    );
+    assert_eq!(fixture.broker.reservations_issued(), 0);
+    fixture.core.shutdown().await;
+}
+
+fn plain_attempt(id: &str) -> SubmissionAttempt<'_> {
+    SubmissionAttempt {
+        attempt_id: id,
+        operation_id: id,
+        chat_id: "untracked-chat",
+        command_id: None,
+    }
+}
+
+#[tokio::test]
+async fn a_harness_with_no_quota_provider_starts_once_with_an_untracked_receipt() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    let gate = fixture.gate();
+    // Every provider read fails, which must not matter for these harnesses.
+    for (index, harness_id) in [
+        HarnessId::Cursor,
+        HarnessId::Grok,
+        HarnessId::Pi,
+        HarnessId::Opencode,
+        HarnessId::Devin,
+        HarnessId::Hermes,
+        HarnessId::Antigravity,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(provider_untracked(harness_id));
+        let attempt = format!("untracked-{index}");
+        let permit = gate
+            .claim(plain_attempt(&attempt), harness_id, None, None, None)
+            .await
+            .expect("a harness with no quota provider is not held");
+        assert!(permit.is_none());
+        let receipt = fixture.receipt(&attempt);
+        assert_eq!(receipt["verdict"], "provider_untracked");
+        assert!(receipt["provider"].is_null());
+        assert!(receipt.get("source").is_none() && receipt.get("login").is_none());
+        // The claim is durable: a replay is not a second start.
+        let replay = gate
+            .claim(plain_attempt(&attempt), harness_id, None, None, None)
+            .await;
+        assert!(matches!(replay, Err(EngineError::QuotaAlreadyClaimed)));
+    }
+    assert_eq!(fixture.broker.reservations_issued(), 0);
+    let store = fixture.core.doc_host.quota_store();
+    assert!(!store.has_held_quota_attempts().unwrap());
+    fixture.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn only_a_static_lack_of_a_provider_is_exempt() {
+    // Claude and Codex always have a provider, and a read never exempts them.
+    for harness_id in [HarnessId::ClaudeCode, HarnessId::Codex, HarnessId::Mock] {
+        assert!(!provider_untracked(harness_id), "{harness_id:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_claude_or_codex_probe_error_still_holds_and_a_title_is_deferred() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    let gate = fixture.gate();
+    for (index, (harness_id, provider)) in [
+        (HarnessId::ClaudeCode, Provider::ClaudeCode),
+        (HarnessId::Codex, Provider::Codex),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        lock(&fixture.readings)[provider as usize] =
+            Err(ProbeError::Unavailable("fixture: probe failed".into()));
+        let attempt = format!("probe-error-{index}");
+        let held = gate
+            .claim(plain_attempt(&attempt), harness_id, None, None, None)
+            .await;
+        assert!(
+            matches!(held, Err(EngineError::QuotaHeld(_))),
+            "{harness_id:?}"
+        );
+        let receipt = fixture.receipt(&attempt);
+        assert_ne!(receipt["admission"]["verdict"], "provider_untracked");
+        assert_ne!(receipt["verdict"], "provider_untracked");
+        assert!(gate.admit_optional(harness_id, None, None).await.is_err());
+    }
+    assert_eq!(fixture.broker.reservations_issued(), 0);
+    fixture.core.shutdown().await;
+}
+
+fn held_attempts(fixture: &Fixture) -> bool {
+    fixture
+        .core
+        .doc_host
+        .quota_store()
+        .has_held_quota_attempts()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_cancelled_command_drops_its_hold_and_stops_polling_and_redrain() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    let prompt = "quota fixture cancelled while held";
+    let held = fixture.submit("cancel-held", prompt, None).await;
+    fixture
+        .wait_for_verdict(&held.command_id, "reading_missing")
+        .await;
+    assert!(held_attempts(&fixture));
+    let store = fixture.core.doc_host.quota_store();
+    assert_eq!(store.quota_held_sources().unwrap().len(), 1);
+
+    let handle = fixture.core.doc_host.open(&held.chat_id).unwrap();
+    handle
+        .doc()
+        .set_command_status(&held.command_id, SessionCommandStatus::Cancelled, None)
+        .unwrap();
+    // The polling loop's own activity check is what drops it.
+    let activity = fixture.core.sessions.quota_activity(store.clone());
+    assert!(
+        !activity(),
+        "a cancelled hold no longer keeps polling alive"
+    );
+    assert!(!held_attempts(&fixture));
+    assert!(store.quota_held_sources().unwrap().is_empty());
+    assert!(store.quota_held_chats(None).unwrap().is_empty());
+
+    // Headroom arrives: nothing is left to wake or start.
+    fixture.reading(Provider::ClaudeCode, 0.10);
+    fixture.poll();
+    fixture.drain(&held.chat_id).await;
+    assert!(fixture.starts(prompt).is_empty());
+    assert_eq!(fixture.broker.reservations_issued(), 0);
+    fixture.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn archiving_a_chat_drops_its_holds() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    let held = fixture
+        .submit("archive-held", "quota fixture archived while held", None)
+        .await;
+    fixture
+        .wait_for_verdict(&held.command_id, "reading_missing")
+        .await;
+    assert!(held_attempts(&fixture));
+
+    fixture
+        .core
+        .workspace
+        .set_chat_archived(&held.chat_id, true)
+        .unwrap();
+    let store = fixture.core.doc_host.quota_store();
+    assert!(!fixture.core.sessions.quota_activity(store)());
+    assert!(!held_attempts(&fixture));
+    fixture.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_resolved_command_drops_its_hold() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    let held = fixture
+        .submit("resolve-held", "quota fixture rejected while held", None)
+        .await;
+    fixture
+        .wait_for_verdict(&held.command_id, "reading_missing")
+        .await;
+    assert!(held_attempts(&fixture));
+    let handle = fixture.core.doc_host.open(&held.chat_id).unwrap();
+    fixture.core.doc_host.resolve_command(
+        &handle,
+        &held.command_id,
+        SessionCommandStatus::Rejected,
+        Some("replaced"),
+    );
+    assert!(!held_attempts(&fixture));
+    fixture.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_attempt_id_reused_for_another_chat_is_a_mismatch_not_a_replay() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    let gate = fixture.gate();
+    let attempt = |chat_id| SubmissionAttempt {
+        attempt_id: "reused-attempt",
+        operation_id: "reused-operation",
+        chat_id,
+        command_id: None,
+    };
+    // No reading yet: the first claim holds, and the hold belongs to chat one.
+    let first = gate
+        .claim(attempt("chat-one"), HarnessId::ClaudeCode, None, None, None)
+        .await;
+    assert!(matches!(first, Err(EngineError::QuotaHeld(_))));
+    let held = gate
+        .claim(attempt("chat-two"), HarnessId::ClaudeCode, None, None, None)
+        .await;
+    assert!(matches!(held, Err(EngineError::QuotaMismatch)));
+
+    // The same mismatch on the claim path releases what it reserved.
+    fixture.reading(Provider::ClaudeCode, 0.10);
+    fixture.poll();
+    let claimed = gate
+        .claim(attempt("chat-two"), HarnessId::ClaudeCode, None, None, None)
+        .await;
+    assert!(matches!(claimed, Err(EngineError::QuotaMismatch)));
+    assert_eq!(fixture.reservation_fraction(), 0.0);
+    assert!(fixture.starts("").is_empty());
+    fixture.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_held_optional_admission_leaves_no_hold_no_reservation_and_no_wake() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    fixture.reading(Provider::ClaudeCode, 0.96);
+    let gate = fixture.gate();
+    let refused = gate.admit_optional(HarnessId::ClaudeCode, None, None).await;
+    assert!(refused.is_err(), "a title over the cap is deferred");
+    assert!(
+        !held_attempts(&fixture),
+        "a deferral never writes a hold row"
+    );
+    let store = fixture.core.doc_host.quota_store();
+    assert!(store.quota_held_sources().unwrap().is_empty());
+    assert!(store.quota_held_chats(None).unwrap().is_empty());
+    assert_eq!(fixture.broker.reservations_issued(), 0);
+
+    // Headroom arrives: with nothing held there is nothing to wake.
+    fixture.reading(Provider::ClaudeCode, 0.10);
+    fixture.poll();
+    assert!(store.quota_held_sources().unwrap().is_empty());
+    assert!(!held_attempts(&fixture));
+    assert_eq!(fixture.broker.reservations_issued(), 0);
+    fixture.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_keychain_denial_on_the_default_login_holds_with_its_own_reason() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    fixture.reading(Provider::ClaudeCode, 0.10);
+    *lock(&fixture._quota.0.test_default_error) = Some(ProbeError::KeychainUnreadable);
+    let prompt = "quota fixture default keychain";
+    let held = fixture.submit("default-keychain", prompt, None).await;
+    let receipt = fixture
+        .wait_for_verdict(&held.command_id, "keychain_unreadable")
+        .await;
+    assert_eq!(receipt["login"], "Default login");
+    assert!(fixture.starts(prompt).is_empty());
+    assert_eq!(fixture.broker.reservations_issued(), 0);
+    fixture.core.shutdown().await;
+}
+
+fn notices(fixture: &Fixture, chat: &str, id: &str) -> Vec<String> {
+    let handle = fixture.core.doc_host.open(chat).unwrap();
+    handle
+        .doc()
+        .read_entries()
+        .unwrap()
+        .into_iter()
+        .filter(|entry| entry.id == id)
+        .flat_map(|entry| entry.parts)
+        .filter_map(|part| match part {
+            mast_doc::MessagePart::Text { text, .. } => Some(text),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn an_exempt_harness_turn_writes_one_untracked_notice_into_the_transcript() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    fixture.core.registry.register(Arc::new(RecordingHarness {
+        id: HarnessId::Pi,
+        submissions: fixture.submissions.clone(),
+    }));
+    let prompt = "quota fixture untracked notice";
+    let mut args = Fixture::args("untracked-notice", prompt);
+    args["config"]["harness"] = json!("pi");
+    let reply = fixture.create(&args).await.unwrap();
+    fixture.drain(&reply.chat_id).await;
+    fixture.wait_for_start(prompt).await;
+    assert_eq!(fixture.starts(prompt), [HarnessId::Pi]);
+    let notice = format!("provider-untracked:{}", reply.command_id);
+    assert_eq!(
+        notices(&fixture, &reply.chat_id, &notice),
+        [
+            "Quota is not tracked for Recording test harness; this turn will start without a quota check."
+        ]
+    );
+    assert_eq!(
+        fixture.receipt(&reply.command_id)["verdict"],
+        "provider_untracked"
+    );
+
+    // A replay neither starts the turn again nor writes a second notice.
+    fixture.drain(&reply.chat_id).await;
+    assert_eq!(notices(&fixture, &reply.chat_id, &notice).len(), 1);
+    assert_eq!(fixture.starts(prompt).len(), 1);
+    fixture.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_unverifiable_claude_or_codex_login_holds_and_is_never_untracked() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    let gate = fixture.gate();
+    *lock(&fixture._quota.0.test_default_error) = Some(ProbeError::Unavailable(
+        "fixture: the account could not be verified".into(),
+    ));
+    for (index, (harness_id, provider)) in [
+        (HarnessId::ClaudeCode, Provider::ClaudeCode),
+        (HarnessId::Codex, Provider::Codex),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        fixture.reading(provider, 0.10);
+        let attempt = format!("unverifiable-{index}");
+        let held = gate
+            .claim(plain_attempt(&attempt), harness_id, None, None, None)
+            .await;
+        assert!(
+            matches!(held, Err(EngineError::QuotaHeld(_))),
+            "{harness_id:?}"
+        );
+        let receipt = fixture.receipt(&attempt);
+        assert_ne!(receipt["admission"]["verdict"], "provider_untracked");
+        assert_ne!(receipt["verdict"], "provider_untracked");
+        assert!(held_attempts(&fixture));
+    }
+    assert_eq!(fixture.broker.reservations_issued(), 0);
+    fixture.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_mid_turn_steer_is_marked_processed_before_it_is_delivered() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    fixture.reading(Provider::ClaudeCode, 0.30);
+    let steer_seen = Arc::new(Notify::new());
+    let proceed = Arc::new(Notify::new());
+    fixture.core.registry.register(Arc::new(SteeringHarness {
+        id: HarnessId::ClaudeCode,
+        steer_seen: steer_seen.clone(),
+        proceed: proceed.clone(),
+    }));
+    let chat = fixture
+        .create(&Fixture::args("steer-base", "quota fixture steer base"))
+        .await
+        .unwrap()
+        .chat_id;
+    fixture.drain(&chat).await;
+    let steer = fixture
+        .core
+        .doc_host
+        .queue_command(
+            &chat,
+            mast_doc::SessionCommandPayload::Steer {
+                prompt: "quota fixture steer".into(),
+                message_id: None,
+            },
+        )
+        .unwrap();
+    fixture.drain(&chat).await;
+    tokio::time::timeout(Duration::from_secs(10), steer_seen.notified())
+        .await
+        .expect("the live turn receives the steer");
+    // The harness has the steer and is paused on it: a crash here replays
+    // nothing, because the command was already recorded.
+    let store = fixture.core.doc_host.quota_store();
+    assert!(store.is_processed(&steer).unwrap());
+    proceed.notify_one();
+    fixture.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn retiring_a_held_queue_row_drops_its_hold() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    fixture.reading(Provider::ClaudeCode, 0.30);
+    let prompt = "quota fixture retire base";
+    let chat = fixture
+        .create(&Fixture::args("retire-base", prompt))
+        .await
+        .unwrap()
+        .chat_id;
+    fixture.wait_for_start(prompt).await;
+    fixture.wait_for_first_completion(&chat).await;
+    fixture.reading(Provider::ClaudeCode, 0.96);
+    fixture.clock.advance(Duration::from_secs(90));
+    fixture.poll();
+
+    let row = fixture
+        .core
+        .doc_host
+        .queue_message(&chat, "quota fixture retired row", Vec::new())
+        .unwrap();
+    let held = fixture
+        .gate()
+        .claim(
+            SubmissionAttempt {
+                attempt_id: &row,
+                operation_id: &row,
+                chat_id: &chat,
+                command_id: None,
+            },
+            HarnessId::ClaudeCode,
+            None,
+            None,
+            None,
+        )
+        .await;
+    assert!(matches!(held, Err(EngineError::QuotaHeld(_))));
+    let store = fixture.core.doc_host.quota_store();
+    let holds = |store: &mast_sync::DocsStore| {
+        store
+            .quota_held_attempts()
+            .unwrap()
+            .into_iter()
+            .any(|(attempt, _)| attempt == row)
+    };
+    assert!(holds(&store));
+
+    let handle = fixture.core.doc_host.open(&chat).unwrap();
+    // A delivery attempt may hold the row for a moment; retire it once it is back.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !fixture
+            .core
+            .doc_host
+            .retire_queued_wake_row(&handle, &row)
+            .unwrap()
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the queued row is retired");
+    assert!(!holds(&store), "the retired row left its hold behind");
+    fixture.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn emptying_a_held_queued_message_drops_its_hold() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    fixture.reading(Provider::ClaudeCode, 0.30);
+    let prompt = "quota fixture empty base";
+    let chat = fixture
+        .create(&Fixture::args("empty-base", prompt))
+        .await
+        .unwrap()
+        .chat_id;
+    fixture.wait_for_start(prompt).await;
+    fixture.wait_for_first_completion(&chat).await;
+    fixture.reading(Provider::ClaudeCode, 0.96);
+    fixture.clock.advance(Duration::from_secs(90));
+    fixture.poll();
+
+    let row = fixture
+        .core
+        .doc_host
+        .queue_message(&chat, "quota fixture emptied row", Vec::new())
+        .unwrap();
+    let held = fixture
+        .gate()
+        .claim(
+            SubmissionAttempt {
+                attempt_id: &row,
+                operation_id: &row,
+                chat_id: &chat,
+                command_id: None,
+            },
+            HarnessId::ClaudeCode,
+            None,
+            None,
+            None,
+        )
+        .await;
+    assert!(matches!(held, Err(EngineError::QuotaHeld(_))));
+    let store = fixture.core.doc_host.quota_store();
+    assert!(store.has_held_quota_attempts().unwrap());
+
+    let handle = fixture.core.doc_host.open(&chat).unwrap();
+    let _drain = handle.drain_lock.lock().await;
+    assert!(
+        fixture
+            .core
+            .doc_host
+            .update_queued_message_locked(&handle, &row, "  ")
+            .unwrap()
+    );
+    assert!(
+        !store.has_held_quota_attempts().unwrap(),
+        "the emptied message left its hold behind"
+    );
+    drop(_drain);
+    fixture.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn finishing_a_queue_edit_with_blank_text_or_discard_drops_the_hold() {
+    use crate::doc_host::{BeginQueueEditOutcome, FinishQueueEditAction, queue_text_hash};
+    for discard in [false, true] {
+        let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+        fixture.reading(Provider::ClaudeCode, 0.30);
+        let prompt = "quota fixture finish base";
+        let chat = fixture
+            .create(&Fixture::args("finish-base", prompt))
+            .await
+            .unwrap()
+            .chat_id;
+        fixture.wait_for_start(prompt).await;
+        fixture.wait_for_first_completion(&chat).await;
+        fixture.reading(Provider::ClaudeCode, 0.96);
+        fixture.clock.advance(Duration::from_secs(90));
+        fixture.poll();
+
+        let row = fixture
+            .core
+            .doc_host
+            .queue_message(&chat, "quota fixture finished row", Vec::new())
+            .unwrap();
+        let held = fixture
+            .gate()
+            .claim(
+                SubmissionAttempt {
+                    attempt_id: &row,
+                    operation_id: &row,
+                    chat_id: &chat,
+                    command_id: None,
+                },
+                HarnessId::ClaudeCode,
+                None,
+                None,
+                None,
+            )
+            .await;
+        assert!(matches!(held, Err(EngineError::QuotaHeld(_))));
+        let store = fixture.core.doc_host.quota_store();
+        assert!(store.has_held_quota_attempts().unwrap());
+
+        let BeginQueueEditOutcome::Acquired { lease_id, .. } = fixture
+            .core
+            .doc_host
+            .begin_queued_message_edit(&chat, &row, "device", "view")
+            .await
+            .unwrap()
+        else {
+            panic!("edit must be acquired");
+        };
+        let hash = queue_text_hash("quota fixture finished row");
+        let (action, text) = if discard {
+            (FinishQueueEditAction::Discard, None)
+        } else {
+            (FinishQueueEditAction::Commit, Some("  "))
+        };
+        fixture
+            .core
+            .doc_host
+            .finish_queued_message_edit(&chat, &row, &lease_id, action, text, Some(&hash))
+            .await
+            .unwrap();
+        assert!(
+            !store.has_held_quota_attempts().unwrap(),
+            "finishing the edit (discard: {discard}) left the hold behind"
+        );
+        fixture.core.shutdown().await;
+    }
+}

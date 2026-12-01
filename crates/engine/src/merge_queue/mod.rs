@@ -41,7 +41,7 @@ pub mod completion;
 mod git;
 mod store;
 pub mod terminal;
-use terminal::{BuildProvenance, SavedTerminal, SavedVerdict};
+use terminal::{BuildProvenance, RetryCause, SavedRetry, SavedTerminal, SavedVerdict};
 
 use crate::build_jobs::{BuildJobError, BuildJobs, JobState, NewJob};
 use crate::review_dispatch::ReviewerChoice;
@@ -255,6 +255,12 @@ pub struct LandRequest {
     pub(crate) terminal: Option<SavedTerminal>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) saved_verdicts: Vec<SavedVerdict>,
+    /// The operation that created this attempt. Later adoption of a manual
+    /// request does not rewrite the origin of that request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) completion_operation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) retry: Option<SavedRetry>,
     /// Times the request was requeued because the target moved.
     pub attempts: u32,
     pub created_at: i64,
@@ -295,6 +301,10 @@ impl LandRequest {
             outcome,
             landed_sha,
             build: BuildProvenance::current(),
+            operation_id: self.completion_operation_id.clone(),
+            device_id: Some(&self.owner.device_id)
+                .filter(|id| !id.is_empty())
+                .cloned(),
         });
     }
 
@@ -362,6 +372,8 @@ struct Inner {
     /// Called once per terminal transition; see [`terminal`].
     terminal_sink: Mutex<Option<Arc<dyn TerminalSink>>>,
     model_fit_sink: Mutex<Option<tokio::sync::mpsc::UnboundedSender<LandRequest>>>,
+    /// Set while a [`MergeQueue::tick`] runs, so an overlapping tick does nothing.
+    ticking: std::sync::atomic::AtomicBool,
     /// Counts landings, so a watcher wakes on each one.
     landings: tokio::sync::watch::Sender<u64>,
 }
@@ -370,6 +382,14 @@ struct Inner {
 struct Changes {
     pending: VecDeque<Pending>,
     draining: bool,
+}
+
+/// What [`MergeQueue::cancel_checked`] did. Additive: [`MergeQueue::cancel`] is unchanged.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CancelOutcome {
+    Cancelled(LandRequest),
+    /// The change is already in the target; nothing was changed.
+    AlreadyLanded(LandRequest),
 }
 
 /// A notification waiting for the change lock to be released.
@@ -493,6 +513,7 @@ impl MergeQueue {
                 land_hook: Mutex::new(None),
                 terminal_sink: Mutex::new(None),
                 model_fit_sink: Mutex::new(None),
+                ticking: std::sync::atomic::AtomicBool::new(false),
                 landings: tokio::sync::watch::channel(0).0,
             }),
         })
@@ -683,6 +704,7 @@ impl MergeQueue {
         let pin_lock = completion
             .map(|_| lock_pin_intents(&self.inner.root))
             .transpose()?;
+        let mut retry = None;
         let existing = if let Some(completion) = completion {
             // Another report could have bound this operation during resolution.
             if let Some(bound) = self.inner.store.for_completion(completion.operation_id)? {
@@ -692,15 +714,30 @@ impl MergeQueue {
                 &repo_key, &target_ref, &new.work_item_id, &tested,
             )?
         } else {
-            self.inner
-                .store
-                .latest_matching(&repo_key, &target_ref, &new.work_item_id, &tested)?
-                .filter(|request| {
-                    !matches!(
-                        request.state,
-                        LandState::Conflicted | LandState::Failed | LandState::Cancelled
-                    )
-                })
+            let previous = self.inner.store.latest_matching(
+                &repo_key,
+                &target_ref,
+                &new.work_item_id,
+                &tested,
+            )?;
+            previous.filter(|request| {
+                let new_attempt = matches!(
+                    request.state,
+                    LandState::Conflicted | LandState::Failed | LandState::Cancelled
+                );
+                if new_attempt && request.owner == new.owner {
+                    let cause = match request.terminal.as_ref().map(|terminal| terminal.outcome) {
+                        Some(TerminalOutcome::GateFailed) => Some(RetryCause::GateFailure),
+                        Some(TerminalOutcome::Infra(_)) => Some(RetryCause::Infrastructure),
+                        _ => None,
+                    };
+                    retry = cause.map(|cause| SavedRetry {
+                        attempt_id: request.id.clone(),
+                        cause,
+                    });
+                }
+                !new_attempt
+            })
         };
         if let Some(existing) = existing {
             let same_inputs = existing.project_id == new.project_id
@@ -769,6 +806,9 @@ impl MergeQueue {
             verdict: None,
             terminal: None,
             saved_verdicts: Vec::new(),
+            completion_operation_id: completion
+                .map(|submission| submission.operation_id.to_owned()),
+            retry,
             attempts: 0,
             created_at: now,
             updated_at: now,
@@ -934,6 +974,24 @@ impl MergeQueue {
         Ok(request)
     }
 
+    /// [`Self::cancel`] that reports a request already in the target as a typed outcome: the
+    /// request and the ref stay unchanged, and a replay returns the same outcome.
+    pub fn cancel_checked(&self, id: &str, reason: &str) -> Result<CancelOutcome, MergeQueueError> {
+        let existing = self.get(id)?;
+        if existing.state == LandState::Landed {
+            return Ok(CancelOutcome::AlreadyLanded(existing));
+        }
+        match self.cancel(id, reason) {
+            Ok(request) if request.state == LandState::Landed => Ok(CancelOutcome::AlreadyLanded(request)),
+            Ok(request) => Ok(CancelOutcome::Cancelled(request)),
+            Err(error) => match self.get(id) {
+                // Landed between the read and the cancel.
+                Ok(request) if request.state == LandState::Landed => Ok(CancelOutcome::AlreadyLanded(request)),
+                _ => Err(error),
+            },
+        }
+    }
+
     /// [`Self::cancel`] for a lane that is stuck because the repository cannot
     /// be read (moved or deleted). When whether the change landed cannot be
     /// checked, the request is cancelled and its reason says so. Any other
@@ -961,7 +1019,20 @@ impl MergeQueue {
     }
 
     /// Advance every lane as far as it can go now.
+    ///
+    /// Single-flight: a tick that starts while another runs returns at once with no outcomes.
     pub fn tick(&self) -> Vec<StepOutcome> {
+        use std::sync::atomic::Ordering;
+        if self.inner.ticking.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            return Vec::new();
+        }
+        struct Release<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for Release<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _release = Release(&self.inner.ticking);
         self.sweep_worktrees();
         let lanes = match self.inner.store.open_lanes() {
             Ok(lanes) => lanes,

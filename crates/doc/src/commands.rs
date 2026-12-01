@@ -18,6 +18,7 @@ use crate::constants::COMMAND_DEFAULT_TTL_MS;
 #[serde(rename_all = "camelCase")]
 pub enum SessionCommandKind {
     Run,
+    RetryProviderTurn,
     Steer,
     AutoMessage,
     Interrupt,
@@ -47,6 +48,15 @@ pub enum SessionCommandPayload {
         request: RunRequest,
         /// Client-minted message id for the optimistic user entry (dedup key).
         message_id: String,
+    },
+    /// Host-owned retry of the existing user entry. Older hosts skip this
+    /// kind rather than treating the retry as an ordinary new instruction.
+    #[serde(rename_all = "camelCase")]
+    RetryProviderTurn {
+        request: RunRequest,
+        message_id: String,
+        error_entry_id: Option<String>,
+        force_fresh: bool,
     },
     #[serde(rename_all = "camelCase")]
     Steer {
@@ -119,6 +129,7 @@ impl SessionCommandPayload {
     pub fn kind(&self) -> SessionCommandKind {
         match self {
             SessionCommandPayload::Run { .. } => SessionCommandKind::Run,
+            SessionCommandPayload::RetryProviderTurn { .. } => SessionCommandKind::RetryProviderTurn,
             SessionCommandPayload::Steer { .. } => SessionCommandKind::Steer,
             SessionCommandPayload::AutoMessage { .. } => SessionCommandKind::AutoMessage,
             SessionCommandPayload::Interrupt {} => SessionCommandKind::Interrupt,
@@ -160,6 +171,11 @@ pub struct SessionCommandEntry {
     pub status: SessionCommandStatus,
     #[serde(default)]
     pub resolution: Option<String>,
+    /// The agent chat that sent this message, when it came from `send_message`.
+    /// Absent on user commands and on entries written by older peers, which
+    /// never fold queued notes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_chat_id: Option<String>,
 }
 
 impl SessionCommandEntry {
@@ -245,6 +261,7 @@ pub fn evaluate_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use loro::ToJson;
 
     #[test]
     fn confirm_instruction_context_reset_wire_shape_is_pinned() {
@@ -330,6 +347,7 @@ mod tests {
             expires_at: None,
             status: SessionCommandStatus::Pending,
             resolution: None,
+            source_chat_id: None,
         }
     }
 
@@ -489,6 +507,143 @@ mod tests {
         let mut applied = e.clone();
         applied.status = SessionCommandStatus::Applied;
         assert!(!can_composer_cancel(&applied, "device-a"));
+    }
+
+    #[test]
+    fn retry_provider_turn_wire_shape_is_pinned() {
+        let payload = SessionCommandPayload::RetryProviderTurn {
+            request: run_request(),
+            message_id: "m1".into(),
+            error_entry_id: Some("e1".into()),
+            force_fresh: true,
+        };
+        let value = serde_json::to_value(&payload).unwrap();
+        assert_eq!(value["kind"], "retryProviderTurn");
+        assert_eq!(value["messageId"], "m1");
+        assert_eq!(value["errorEntryId"], "e1");
+        assert_eq!(value["forceFresh"], true);
+        assert_eq!(value["request"]["prompt"], "hello");
+        let mut keys: Vec<_> = value.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            ["errorEntryId", "forceFresh", "kind", "messageId", "request"]
+        );
+        assert_eq!(payload.kind(), SessionCommandKind::RetryProviderTurn);
+        assert_eq!(
+            serde_json::to_value(SessionCommandKind::RetryProviderTurn).unwrap(),
+            "retryProviderTurn"
+        );
+        assert_eq!(
+            serde_json::from_value::<SessionCommandPayload>(value).unwrap(),
+            payload
+        );
+
+        // No error entry: the key is still written, as null.
+        let bare = SessionCommandPayload::RetryProviderTurn {
+            request: run_request(),
+            message_id: "m2".into(),
+            error_entry_id: None,
+            force_fresh: false,
+        };
+        let value = serde_json::to_value(&bare).unwrap();
+        assert!(value["errorEntryId"].is_null());
+        assert_eq!(value["forceFresh"], false);
+        assert_eq!(
+            serde_json::from_value::<SessionCommandPayload>(value).unwrap(),
+            bare
+        );
+    }
+
+    /// A host from before `RetryProviderTurn` knows only the older kinds.
+    #[derive(Debug, Deserialize)]
+    #[serde(tag = "kind", rename_all = "camelCase")]
+    enum OlderPayload {
+        #[serde(rename_all = "camelCase")]
+        Run {
+            #[allow(dead_code)]
+            request: Box<RunRequest>,
+            message_id: String,
+        },
+        #[allow(dead_code)]
+        Interrupt {},
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct OlderEntry {
+        id: String,
+        payload: OlderPayload,
+    }
+
+    #[test]
+    fn an_older_decoder_skips_a_retry_and_keeps_the_commands_around_it() {
+        let doc = crate::SessionDoc::init("retry-chat").unwrap();
+        let entry = |id: &str, payload| SessionCommandEntry {
+            id: id.into(),
+            payload,
+            issued_by: "device".into(),
+            issued_at: 1_000,
+            based_on: None,
+            expires_at: None,
+            status: SessionCommandStatus::Pending,
+            resolution: None,
+            source_chat_id: None,
+        };
+        let run = |id: &str| {
+            entry(
+                id,
+                SessionCommandPayload::Run {
+                    request: run_request(),
+                    message_id: format!("{id}-message"),
+                },
+            )
+        };
+        let retry = entry(
+            "retry",
+            SessionCommandPayload::RetryProviderTurn {
+                request: run_request(),
+                message_id: "retry-message".into(),
+                error_entry_id: None,
+                force_fresh: false,
+            },
+        );
+        for queued in [run("before"), retry, run("after")] {
+            doc.queue_command(&queued).unwrap();
+        }
+
+        // This build reads all three, in order.
+        let ids: Vec<_> = doc
+            .read_commands()
+            .unwrap()
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(ids, ["before", "retry", "after"]);
+
+        // The older build applies the same skip-on-malformed rule to the raw
+        // ledger: the retry fails to decode and is dropped, never run as an
+        // ordinary new instruction, and its neighbours are untouched.
+        let raw: Vec<serde_json::Value> = serde_json::from_value(
+            doc.doc()
+                .get_list("commands")
+                .get_deep_value()
+                .to_json_value(),
+        )
+        .unwrap();
+        assert!(serde_json::from_value::<OlderEntry>(raw[1].clone()).is_err());
+        let older: Vec<_> = raw
+            .into_iter()
+            .filter_map(|value| serde_json::from_value::<OlderEntry>(value).ok())
+            .collect();
+        assert_eq!(
+            older.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+            ["before", "after"]
+        );
+        assert!(older.iter().all(|c| matches!(
+            &c.payload,
+            OlderPayload::Run { message_id, .. } if message_id.ends_with("-message")
+        )));
     }
 
     fn run_request() -> RunRequest {

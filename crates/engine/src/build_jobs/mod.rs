@@ -51,7 +51,7 @@
 //! - A slot stays occupied for the whole job, test phase included, because the job owns the slot,
 //!   not because Cargo's lock is held.
 //!
-//! # Store schema (version 1)
+//! # Store schema (version 2)
 //!
 //! W3-T2 (tools), W3-T5 (merge queue) and W3-T6 (UI) read these tables; do not change a column
 //! without bumping `PRAGMA user_version` and adding a migration.
@@ -68,7 +68,19 @@
 //!         wake_next_at, PK(job_id, chat_id))                       -- the owner and every coalesced chat
 //! meta(key PK, value)                                -- last_ran:<host>
 //! quiet_windows(host PK, lease_id, owner, requested_at, granted_at NULL, expires_at)
+//! frozen_suites(item PK, space_id, suite_id, argv_hash, spec_json, frozen_by, frozen_at)   -- version 2
+//! approved_builds(id PK, item, space_id, sha, suite_id, argv_hash, generation, spec_json,
+//!                 repo_dir, decided_by, rule_id, needs_card, owner_chat, wake_target, job_id NULL,
+//!                 state, reason, order_started_at, order_op, flagged, cancelled_by_withdraw,
+//!                 created_at, updated_at, UNIQUE(item, sha, suite_id, argv_hash, generation))
+//! approved_build_approvers(row_id, dispatch_op_id, reviewer_chat, dispatch_started_at, PK(row_id, dispatch_op_id))
+//! dispatch_verdicts(dispatch_op_id PK, outcome approved|rejected, row_id, at)
+//! approval_refusals(id PK, caller_chat, at, reason, detail)  -- bounded audit, no uniqueness
 //! ```
+//!
+//! The version-2 tables are the approved-build recovery of [`approved`]
+//! (`docs/internal/approved-build-recovery-matrix.md`). A version-1 database opens and gains them;
+//! an older Mast refuses a version-2 database.
 //!
 //! `state` is `awaiting_approval | queued | running | succeeded | failed | cancelled | timed_out |
 //! lost`. Timestamps are epoch milliseconds.
@@ -85,6 +97,7 @@
 //! backoff (`wake_next_at`: 1 s, 2 s, 4 s ... capped at 60 s) and given up as `failed` after
 //! 20 attempts.
 
+pub mod approved;
 mod recovery;
 mod remote_executor;
 mod runner;
@@ -516,6 +529,8 @@ struct Inner {
     probe_backoff: Mutex<HashMap<String, i64>>,
     /// Host id -> (until, error): a failed free-space probe is reused until this time.
     disk_backoff: Mutex<HashMap<String, (i64, String)>>,
+    /// Becomes `true` once [`BuildJobs::serve`] has finished recovery, whatever its outcome.
+    recovered: tokio::sync::watch::Sender<bool>,
 }
 
 #[derive(Clone)]
@@ -602,6 +617,7 @@ impl BuildJobsBuilder {
                 host_backoff: Mutex::new(HashMap::new()),
                 probe_backoff: Mutex::new(HashMap::new()),
                 disk_backoff: Mutex::new(HashMap::new()),
+                recovered: tokio::sync::watch::channel(false).0,
             }),
         })
     }
@@ -648,6 +664,15 @@ impl BuildJobs {
 
     /// Queue a job (or return the job an idempotent retry or an identical queued job already has).
     pub fn enqueue(&self, new: NewJob) -> Result<Enqueued, BuildJobError> {
+        self.enqueue_with(new, &store::InsertExtras::default())
+    }
+
+    /// [`Self::enqueue`] with what the approved-build sweep adds (see [`store::InsertExtras`]).
+    pub(crate) fn enqueue_with(
+        &self,
+        new: NewJob,
+        extras: &store::InsertExtras<'_>,
+    ) -> Result<Enqueued, BuildJobError> {
         let host = new
             .host
             .clone()
@@ -691,6 +716,7 @@ impl BuildJobs {
             self.now(),
             self.inner.cfg.per_chat_limit,
             self.inner.cfg.per_space_limit,
+            extras,
         )?;
         self.inner.notify.notify_one();
         Ok(out)
@@ -720,8 +746,8 @@ impl BuildJobs {
     /// Cancel a job. A queued job is cancelled at once; a running job gets SIGTERM to its own
     /// process group (SIGKILL after 10 s) and ends `cancelled`. `requester` restricts the call to
     /// a waiting chat (`None` is the user acting from the UI). A chat that only shares another
-    /// chat's job is detached from it and the job carries on: the owner, or the last chat still
-    /// waiting, cancels it.
+    /// chat's job, and the owner while others still wait, is detached from it and the job
+    /// carries on: only the last chat still waiting cancels it.
     pub fn cancel(&self, job_id: &str, requester: Option<&str>) -> Result<Job, BuildJobError> {
         let job = self.get(job_id)?;
         if let Some(chat) = requester
@@ -737,6 +763,41 @@ impl BuildJobs {
             return self.get(job_id);
         }
         self.cancel_from(job)
+    }
+
+    /// Cancel what an archived chat still waits on: its queued and awaiting-approval jobs end
+    /// `cancelled`, a running job is stopped, and a job another chat also waits on only loses
+    /// this waiter. Replay-safe: a second call finds nothing active. A hand-off successor
+    /// takes over before the old chat is archived, so the caller skips superseded chats.
+    pub fn cancel_for_archived_chat(&self, chat_id: &str) -> usize {
+        let filter = ListFilter { chat_id: Some(chat_id.to_owned()), active_only: true, ..Default::default() };
+        let jobs = match self.inner.store.list(&filter) {
+            Ok(jobs) => jobs,
+            Err(error) => {
+                tracing::warn!(chat = %chat_id, %error, "could not list build jobs of an archived chat");
+                return 0;
+            }
+        };
+        let mut cancelled = 0;
+        for job in jobs {
+            match self.cancel(&job.id, Some(chat_id)) {
+                Ok(_) => cancelled += 1,
+                // Already ended, or this chat stopped waiting between the read and the cancel.
+                Err(BuildJobError::Invalid(_)) => {}
+                Err(error) => tracing::warn!(chat = %chat_id, job = %job.id, %error, "could not cancel a build job of an archived chat"),
+            }
+        }
+        cancelled
+    }
+
+    /// [`Self::cancel_for_archived_chat`] for every owner of an active job that `archived`
+    /// reports archived (a missing chat reads as archived). The startup sweep for an archive
+    /// that happened while the engine was down or before the cancel ran.
+    pub fn cancel_for_archived_owners(&self, archived: &dyn Fn(&str) -> bool) -> usize {
+        let filter = ListFilter { active_only: true, ..Default::default() };
+        let Ok(jobs) = self.inner.store.list(&filter) else { return 0 };
+        let owners: std::collections::BTreeSet<String> = jobs.into_iter().map(|job| job.chat_id).collect();
+        owners.iter().filter(|chat| archived(chat)).map(|chat| self.cancel_for_archived_chat(chat)).sum()
     }
 
     /// The job `op_id` (an idempotency key) was first used for, if any.
@@ -886,6 +947,13 @@ impl BuildJobs {
         recovery::recover(self)
     }
 
+    /// Resolves once [`serve`](Self::serve) has reconciled `running` rows, so work that reads or
+    /// links jobs (the approved-build sweep) never runs against rows recovery has yet to settle.
+    pub async fn wait_recovered(&self) {
+        let mut recovered = self.inner.recovered.subscribe();
+        let _ = recovered.wait_for(|done| *done).await;
+    }
+
     /// One scheduling pass: reap, enforce timeouts and the abort gate, start, deliver wakes.
     pub fn tick(&self) {
         // One pass at a time: a second pass must not probe (and fence) a start still in flight.
@@ -931,6 +999,7 @@ impl BuildJobs {
                 Ok(Err(error)) => tracing::warn!(%error, "build queue recovery failed"),
                 Err(error) => tracing::warn!(%error, "build queue recovery panicked"),
             }
+            this.inner.recovered.send_replace(true);
             while !this.stopping() {
                 let (pass, hook) = (this.clone(), before_pass.clone());
                 let _ = tokio::task::spawn_blocking(move || {

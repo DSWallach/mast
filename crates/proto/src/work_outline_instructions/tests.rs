@@ -48,6 +48,7 @@ fn item(id: &str, parent: Option<&str>, title: &str, inherit: bool) -> WorkItemV
         external_sync_state: None,
         is_project: false,
         worker_destination_id: None,
+        model_defaults: Default::default(),
         queue_order_key: None,
         queue_prerequisites: Vec::new(),
         queue_completion: Default::default(),
@@ -58,6 +59,7 @@ fn item(id: &str, parent: Option<&str>, title: &str, inherit: bool) -> WorkItemV
         template_revision: None,
         container_template: None,
         template_node_id: None,
+        directive_auto_accept: false,
     }
 }
 
@@ -414,12 +416,66 @@ fn pre_rename_revision_preserves_its_pinned_envelope_bytes() {
     verify_revision_body(&body).unwrap();
     let envelope = InstructionEnvelope::from_revision("pre-rename", &body).unwrap();
     assert_eq!(envelope.revision_hash, GOLDEN_V1_HASH);
-    assert_eq!(envelope_sha256(&envelope.rendered), body.envelope_sha256);
-    assert!(
-        envelope
-            .rendered
-            .ends_with("</zeron_work_outline_instructions>\n")
+    let stored = verified_revision_envelope(&body).unwrap();
+    assert_eq!(envelope_sha256(&stored), body.envelope_sha256);
+    assert!(stored.ends_with("</zeron_work_outline_instructions>\n"));
+    assert_eq!(
+        envelope.rendered,
+        format!("{stored}\n{PRECEDENCE_LADDER_GUIDANCE}")
     );
+}
+
+#[test]
+fn the_ladder_is_host_owned_and_no_synced_field_changes_what_is_delivered() {
+    let fresh = build_revision_body(golden_entries()).unwrap();
+    // The stored digest and hash are what the build before the ladder wrote,
+    // so a host that predates it verifies the synced revision unchanged.
+    assert_eq!(fresh.hash, GOLDEN_V1_HASH);
+    assert_eq!(fresh.envelope_sha256, GOLDEN_V1_ENVELOPE_SHA256);
+    verify_revision_body(&fresh).unwrap();
+    let delivered = InstructionEnvelope::from_revision("r", &fresh).unwrap();
+    let stored = verified_revision_envelope(&fresh).unwrap();
+    assert_eq!(
+        delivered.rendered,
+        format!("{stored}\n{PRECEDENCE_LADDER_GUIDANCE}")
+    );
+    assert!(delivered.rendered.contains("5. History:"));
+
+    // A revision pinned before the ladder: its own bytes re-render exactly,
+    // and the delivered text is those bytes plus the same host block.
+    for (tag, closing) in [
+        (ENVELOPE_TAG, "</mast_work_outline_instructions>\n"),
+        (LEGACY_ENVELOPE_TAG, "</zeron_work_outline_instructions>\n"),
+    ] {
+        let mut pinned = fresh.clone();
+        let bytes = render_v1_envelope(&pinned.entries, &pinned.hash, tag);
+        pinned.envelope_sha256 = envelope_sha256(&bytes);
+        verify_revision_body(&pinned).unwrap();
+        let envelope = InstructionEnvelope::from_revision("pinned", &pinned).unwrap();
+        assert!(bytes.ends_with(closing));
+        assert_eq!(envelope.rendered, format!("{bytes}\n{PRECEDENCE_LADDER_GUIDANCE}"));
+    }
+
+    // Nothing in the synced row selects the rendering. A body that carries an
+    // extra field, whatever its value, delivers the same prompt under the
+    // same pin.
+    let wire = serde_json::to_value(&fresh).unwrap();
+    for flag in [true, false] {
+        let mut with = wire.clone();
+        with["ladder"] = json!(flag);
+        let body: InstructionRevisionBody = serde_json::from_value(with).unwrap();
+        let again = InstructionEnvelope::from_revision("r", &body).unwrap();
+        assert_eq!(again, delivered);
+    }
+    assert!(wire.get("ladder").is_none());
+
+    // A digest that names neither of the revision's renderings is refused.
+    let mut tampered = fresh;
+    tampered.envelope_sha256 = "0".repeat(64);
+    assert!(matches!(
+        InstructionEnvelope::from_revision("r", &tampered),
+        Err(IntegrityError::EnvelopeMismatch { .. })
+    ));
 }
 
 #[test]
@@ -625,7 +681,10 @@ fn envelope_from_revision_verifies_and_pins() {
     let body = build_revision_body(golden_entries()).unwrap();
     let envelope = InstructionEnvelope::from_revision("rev-1", &body).unwrap();
     assert_eq!(envelope.revision_hash, GOLDEN_V1_HASH);
-    assert_eq!(envelope.envelope_sha256, GOLDEN_V1_ENVELOPE_SHA256);
+    // The stored digest names the revision's own bytes; the delivered digest
+    // also covers the host's ladder.
+    assert_eq!(body.envelope_sha256, GOLDEN_V1_ENVELOPE_SHA256);
+    assert_ne!(envelope.envelope_sha256, GOLDEN_V1_ENVELOPE_SHA256);
     assert_eq!(
         envelope_sha256(&envelope.rendered),
         envelope.envelope_sha256
@@ -876,6 +935,7 @@ fn revision_wire_names_are_pinned() {
         envelope_version: 1,
         envelope_sha256: "e".into(),
         hash: "h".into(),
+        directives: None,
     };
     let body_json = json!({
         "entries":[{"instructionId":"i","sourceKind":"workItem","scopeId":"w","scopeTitle":"W",
@@ -1167,6 +1227,7 @@ fn instruction_mutation_wire_names_are_pinned() {
                 operation_id: "op".into(),
                 role: None,
                 base_revision_id: None,
+                directives: false,
             }),
             json!({"op":"createInstructionRevision","workItemId":"w","operationId":"op"}),
         ),
@@ -1463,4 +1524,248 @@ fn the_manager_role_text_follows_the_projects_worker_model() {
     let stacked = stack_manager_role_entry(Vec::new(), Some(&role));
     assert!(stacked[0].text.contains("gpt-codex"));
     assert!(!stacked[0].text.contains("claude-sonnet-5-5"));
+}
+
+// ── Manager role in the budget meter ────────────────────────────────────────
+
+fn role_chars_of(role: Option<&crate::StandingRole>) -> usize {
+    stack_manager_role_entry(Vec::new(), role)[0]
+        .text
+        .chars()
+        .count()
+}
+
+#[test]
+fn the_meter_puts_the_manager_role_first_and_recounts_the_totals() {
+    let (items, instructions) = fixture(true, true);
+    let bare = resolve_effective_instructions_in("w-leaf", &items, &instructions);
+    let metered = bare.clone().with_manager_role(None);
+    let role = role_chars_of(None);
+
+    assert_eq!(metered.entry_count, bare.entry_count + 1);
+    assert_eq!(metered.rendered_chars, bare.rendered_chars + role as u32);
+    assert_eq!(
+        metered.entries[0].instruction_id,
+        crate::MANAGER_ROLE_INSTRUCTION_ID
+    );
+    assert_eq!(&ids(&metered)[1..], ids(&bare).as_slice());
+    assert_eq!(
+        metered.entries.iter().map(|e| e.order).collect::<Vec<_>>(),
+        (0..metered.entry_count).collect::<Vec<_>>()
+    );
+    assert!(metered.within_budget);
+    assert!(metered.budget_error.is_none());
+    // The role text is the same one a Manager's revision stacks.
+    let texts = |entries: Vec<InstructionRevisionEntry>| {
+        entries
+            .into_iter()
+            .map(|e| (e.instruction_id, e.text))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        texts(metered.revision_entries()),
+        texts(stack_manager_role_entry(bare.revision_entries(), None))
+    );
+}
+
+#[test]
+fn the_meter_counts_the_role_of_the_projects_worker_model() {
+    let (items, instructions) = fixture(true, true);
+    let bare = resolve_effective_instructions_in("w-leaf", &items, &instructions);
+    let role = crate::StandingRole {
+        id: "manager:w-root".into(),
+        role: crate::StandingRoleKind::Manager,
+        scope_item_id: "w-root".into(),
+        current_chat_id: None,
+        chain: Vec::new(),
+        fallback_chain: Vec::new(),
+        state: crate::StandingRoleState::Idle,
+        worker_model: Some(crate::StandingRoleModel {
+            harness: "claude-code".into(),
+            model: Some("a-worker-model-with-a-long-name".into()),
+        }),
+        read_only: None,
+    };
+    let default_chars = role_chars_of(None);
+    let model_chars = role_chars_of(Some(&role));
+    assert!(model_chars > default_chars);
+
+    let metered = bare.clone().with_manager_role(Some(&role));
+    assert_eq!(metered.rendered_chars, bare.rendered_chars + model_chars as u32);
+    assert!(metered.entries[0]
+        .text
+        .contains("a-worker-model-with-a-long-name"));
+}
+
+#[test]
+fn the_meter_flags_the_role_entry_as_the_one_that_tips_the_entry_count() {
+    let (items, mut instructions) = fixture(true, true);
+    // The fixture leaf carries six entries; 25 more make 31, which fits
+    // with the role as the 32nd.
+    let extra = |count: usize| -> Vec<WorkItemInstructionView> {
+        (0..count)
+            .map(|n| instruction(&format!("i-z{n:02}"), Some("w-leaf"), "b0", "x"))
+            .collect()
+    };
+    instructions.extend(extra(25));
+    let bare = resolve_effective_instructions_in("w-leaf", &items, &instructions);
+    assert_eq!(bare.entry_count, 31);
+    let at_limit = bare.with_manager_role(None);
+    assert_eq!(at_limit.entry_count, 32);
+    assert!(at_limit.within_budget, "{:?}", at_limit.budget_error);
+
+    instructions.extend((25..26).map(|n| {
+        instruction(&format!("i-z{n:02}"), Some("w-leaf"), "b0", "x")
+    }));
+    let bare = resolve_effective_instructions_in("w-leaf", &items, &instructions);
+    assert!(bare.within_budget);
+    let over = bare.with_manager_role(None);
+    assert_eq!(over.entry_count, 33);
+    assert!(!over.within_budget);
+    let error = over.budget_error.unwrap();
+    assert!(error.contains("at most 32"), "{error}");
+    assert!(error.contains("built-in Manager role"), "{error}");
+}
+
+#[test]
+fn the_meter_flags_the_role_text_as_the_characters_that_tip_the_budget() {
+    let (items, mut instructions) = fixture(true, true);
+    let role = role_chars_of(None);
+    let bare = resolve_effective_instructions_in("w-leaf", &items, &instructions);
+    let limit = crate::limits::MAX_EFFECTIVE_INSTRUCTION_CHARS;
+    let room = limit - bare.rendered_chars as usize - role;
+    // The room can exceed one instruction's limit, so it is split into chunks.
+    let base = instructions.len();
+    let fill = |instructions: &mut Vec<_>, chars: usize| {
+        instructions.truncate(base);
+        let mut left = chars;
+        let mut n = 0;
+        while left > 0 {
+            let part = left.min(3_000);
+            instructions.push(instruction(&format!("i-fill{n}"), Some("w-leaf"), "b0", &"y".repeat(part)));
+            left -= part;
+            n += 1;
+        }
+    };
+
+    // Exactly filling the budget beside the role is within it.
+    fill(&mut instructions, room);
+    let fits = resolve_effective_instructions_in("w-leaf", &items, &instructions)
+        .with_manager_role(None);
+    assert_eq!(fits.rendered_chars as usize, limit);
+    assert!(fits.within_budget, "{:?}", fits.budget_error);
+
+    // One more character fits alone but not beside the role, and the error
+    // reports the role's own length.
+    fill(&mut instructions, room + 1);
+    let alone = resolve_effective_instructions_in("w-leaf", &items, &instructions);
+    assert!(alone.within_budget);
+    let over = alone.with_manager_role(None);
+    assert!(!over.within_budget);
+    let error = over.budget_error.unwrap();
+    assert!(
+        error.contains(&format!("the total includes the {role}-character built-in Manager role")),
+        "{error}"
+    );
+}
+
+// ── envelope version 2 (directive section) ──────────────────────────────────
+
+const GOLDEN_V2_HASH: &str = "231ab81ca11ab5860ac22ac1aaa9c08101157e15a1ba1a54b283f455493724d9";
+
+fn v2_entries() -> Vec<InstructionRevisionEntry> {
+    vec![entry("i-1", InstructionSourceKind::SpaceRoot, "s-1", "Space root", "Rule one.")]
+}
+
+fn v2_section() -> DirectivesSection {
+    DirectivesSection {
+        block: "<mast_directives project=\"P\" key=\"abcdef012345\">\nIn force:\nD-1 [rule] Keep it small.\n</mast_directives>\n".into(),
+        delivery_key: "dk-1".into(),
+        retired_set_hash: "rh-1".into(),
+        retired_count: 2,
+    }
+}
+
+#[test]
+fn v2_hash_is_pinned_and_covers_the_section() {
+    let section = v2_section();
+    assert_eq!(canonical_revision_hash_v2(&v2_entries(), &section), GOLDEN_V2_HASH);
+    let mut changed = section.clone();
+    changed.retired_set_hash = "rh-2".into();
+    assert_ne!(canonical_revision_hash_v2(&v2_entries(), &changed), GOLDEN_V2_HASH);
+    // Not the version 1 hash of the same entries.
+    assert_ne!(canonical_revision_hash(&v2_entries(), 1), GOLDEN_V2_HASH);
+}
+
+#[test]
+fn v2_renders_the_instructions_then_the_directive_block() {
+    let body = build_revision_body_with(v2_entries(), Some(v2_section())).unwrap();
+    assert_eq!(body.envelope_version, INSTRUCTION_ENVELOPE_VERSION_DIRECTIVES);
+    assert_eq!(body.hash, GOLDEN_V2_HASH);
+    let rendered = verified_revision_envelope(&body).unwrap();
+    let expected = format!(
+        "<mast_work_outline_instructions version=\"2\" hash=\"{}\">\n\
+         {ENVELOPE_V1_PREAMBLE}\n\
+         \n\
+         [Space root]\n\
+         1. Rule one.\n\
+         </mast_work_outline_instructions>\n\
+         {}",
+        &GOLDEN_V2_HASH[..12],
+        v2_section().block
+    );
+    assert_eq!(rendered, expected);
+    assert_eq!(body.envelope_sha256, envelope_sha256(&rendered));
+    assert_eq!(verify_revision_body(&body), Ok(()));
+    // The delivered envelope carries the block before the host's ladder.
+    let envelope = InstructionEnvelope::from_revision("r", &body).unwrap();
+    let block_at = envelope.rendered.find("<mast_directives").unwrap();
+    let ladder_at = envelope.rendered.find(PRECEDENCE_LADDER_GUIDANCE).unwrap();
+    assert!(block_at < ladder_at);
+}
+
+#[test]
+fn v2_detects_tampering_with_the_section() {
+    let mut body = build_revision_body_with(v2_entries(), Some(v2_section())).unwrap();
+    body.directives.as_mut().unwrap().block.push_str("D-9 [rule] injected\n");
+    assert!(matches!(
+        verify_revision_body(&body),
+        Err(IntegrityError::HashMismatch { .. })
+    ));
+    let mut stripped = build_revision_body_with(v2_entries(), Some(v2_section())).unwrap();
+    stripped.directives = None;
+    assert_eq!(
+        verify_revision_body(&stripped),
+        Err(IntegrityError::UnsupportedEnvelopeVersion(2))
+    );
+}
+
+#[test]
+fn v1_bodies_are_unchanged_by_the_directive_field() {
+    // A version 1 body serializes without a `directives` key, so its wire
+    // form, hash and rendered bytes are exactly what they were.
+    let body = build_revision_body(golden_entries()).unwrap();
+    let json = serde_json::to_value(&body).unwrap();
+    assert!(json.get("directives").is_none());
+    assert_eq!(body.hash, GOLDEN_V1_HASH);
+    assert_eq!(body.envelope_sha256, GOLDEN_V1_ENVELOPE_SHA256);
+    assert_eq!(verify_revision_body(&body), Ok(()));
+    let decoded: InstructionRevisionBody = serde_json::from_value(json).unwrap();
+    assert_eq!(decoded, body);
+    // `build_revision_body_with(None)` is the same builder.
+    assert_eq!(build_revision_body_with(golden_entries(), None).unwrap(), body);
+}
+
+#[test]
+fn v2_bodies_compare_with_their_directive_lines() {
+    let v1 = build_revision_body(v2_entries()).unwrap();
+    let v2 = build_revision_body_with(v2_entries(), Some(v2_section())).unwrap();
+    let comparison = compare_instruction_revisions(&v1, &v2).unwrap();
+    assert!(
+        comparison
+            .line_diff
+            .iter()
+            .any(|line| line.kind == TextDiffKind::Added && line.text.contains("D-1 [rule]")),
+        "{comparison:?}"
+    );
 }

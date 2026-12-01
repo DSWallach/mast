@@ -9,6 +9,9 @@ use super::{DocDriftStatus, DocLedgerSummary, LivingDocRow, needs_attention};
 /// Most bytes [`DocLedgerSummary::text`] takes.
 pub const MAX_SUMMARY_TEXT_BYTES: usize = 1536;
 
+/// Deltas a hand-off prompt lists per document before "N more".
+pub const MAX_DELTAS_PER_DOC: usize = 32;
+
 /// Bytes kept free for the "more rows" line.
 const TAIL_RESERVE: usize = 96;
 /// Bytes, so even four-byte characters cannot push the header past the cap.
@@ -48,7 +51,10 @@ pub fn build_doc_ledger_summary(
         .filter(|job| {
             matches!(
                 job.status,
-                ResyncStatus::Checking | ResyncStatus::ReadyForReview | ResyncStatus::Applying
+                ResyncStatus::Checking
+                    | ResyncStatus::ReadyForReview
+                    | ResyncStatus::Applying
+                    | ResyncStatus::NeedsDecision
             )
         })
         .cloned();
@@ -72,13 +78,17 @@ pub fn build_doc_ledger_summary(
 pub fn render_handoff_section(summary: &DocLedgerSummary) -> String {
     let (mut text, _) = render(summary, usize::MAX);
     for row in &summary.pending_rows {
-        for delta in &row.pending_deltas {
+        for delta in row.pending_deltas.iter().take(MAX_DELTAS_PER_DOC) {
             text.push_str(&format!(
                 "  delta for {}: from {}: {}\n",
                 field(&row.doc_id),
                 field(&delta.work_item_id),
                 field(&delta.summary)
             ));
+        }
+        let more = row.pending_deltas.len().saturating_sub(MAX_DELTAS_PER_DOC);
+        if more > 0 {
+            text.push_str(&format!("  {more} more deltas for {}\n", field(&row.doc_id)));
         }
     }
     text
@@ -123,6 +133,7 @@ fn render(pins: &DocLedgerSummary, cap: usize) -> (String, usize) {
         let status = match status {
             ResyncStatus::Checking => "checking",
             ResyncStatus::ReadyForReview => "ready for review",
+            ResyncStatus::NeedsDecision => "needs a decision",
             _ => "applying",
         };
         text.push_str(&format!("Re-sync: {status}\n"));
@@ -228,6 +239,39 @@ mod tests {
         assert!(first.text.contains("Plan: artifact:plan rev 4"));
         assert!(first.text.contains("[deltas] repo:q.md (1 pending deltas)"));
         assert_eq!(first.omitted_from_text, 0);
+    }
+
+    fn owed(doc: &str, count: usize) -> LivingDocRow {
+        let mut owed = row(doc, DocDriftStatus::Fresh);
+        owed.pending_deltas = (0..count)
+            .map(|n| DocDeltaRef {
+                work_item_id: "proj".into(),
+                summary: format!("D-{n} is replaced by D-99: replace 'old {n}' with 'new {n}'"),
+                key: format!("directive:d{n}"),
+            })
+            .collect();
+        owed
+    }
+
+    #[test]
+    fn the_hand_off_section_lists_an_owed_directive_update() {
+        let summary = build_doc_ledger_summary(pins(), &[owed("repo:docs/slots.md", 1)], None).summary;
+        let text = render_handoff_section(&summary);
+        assert!(
+            text.contains("delta for repo:docs/slots.md: from proj: D-0 is replaced by D-99: replace 'old 0' with 'new 0'"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn the_hand_off_section_shows_the_first_deltas_and_counts_the_rest() {
+        let count = MAX_DELTAS_PER_DOC + 1;
+        let summary = build_doc_ledger_summary(pins(), &[owed("repo:docs/slots.md", count)], None).summary;
+        let text = render_handoff_section(&summary);
+        assert_eq!(text.matches("  delta for repo:docs/slots.md").count(), MAX_DELTAS_PER_DOC);
+        assert!(text.contains("  1 more deltas for repo:docs/slots.md"), "{text}");
+        let exactly = build_doc_ledger_summary(pins(), &[owed("repo:docs/slots.md", MAX_DELTAS_PER_DOC)], None).summary;
+        assert!(!render_handoff_section(&exactly).contains("more deltas"));
     }
 
     #[test]

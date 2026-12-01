@@ -403,6 +403,10 @@ impl Composer {
             Some(QueueDeliveryGate::ReviewRequired { .. }) if !being_edited => {
                 SharedString::from("Needs review")
             }
+            Some(QueueDeliveryGate::HeldUntilWork { .. }) => SharedString::from(format!(
+                "Held until work \u{b7} {}",
+                one_line(&queue_visible_text(&item.text, &item.attachments))
+            )),
             Some(QueueDeliveryGate::InstructionContextResetRequired { .. }) if !being_edited => {
                 SharedString::from(format!(
                     "{} \u{b7} {}",
@@ -434,7 +438,8 @@ impl Composer {
             "edit",
             "Edit",
             icons::PEN,
-            !being_removed,
+            !being_removed
+                && !matches!(item.delivery_gate, Some(QueueDeliveryGate::HeldUntilWork { .. })),
             theme,
             cx.listener(move |this, _, _, cx| {
                 this.begin_queue_edit(edit_id.clone(), cx);

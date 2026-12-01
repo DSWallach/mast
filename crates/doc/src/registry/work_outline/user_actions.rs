@@ -341,6 +341,7 @@ pub(crate) fn decode_proposal(
         base_text: str_field(row, "baseText"),
         base_updated_at: i64_field(row, "baseUpdatedAt").unwrap_or(0),
         rationale: str_field(row, "rationale"),
+        supersedes_proposal_id: str_field(row, "supersedesProposalId"),
         review,
         status,
     })
@@ -552,6 +553,25 @@ impl RegistryDoc {
                 .and_then(|row| decode_instruction(&row).ok())
         })
         .ok()
+    }
+
+    /// Every live proposal that names `instruction_id` (edits and removes),
+    /// with its effective status, oldest first.
+    pub fn instruction_proposals_of(&self, instruction_id: &str) -> Vec<WorkItemInstructionProposalView> {
+        let mut found: Vec<WorkItemInstructionProposalView> = self
+            .overlay_rows(KIND_WORK_ITEM_INSTRUCTION_PROPOSALS)
+            .iter()
+            .filter(|row| str_field(row, "instructionId").as_deref() == Some(instruction_id))
+            .filter_map(|row| {
+                decode_proposal(row, |id| {
+                    self.overlay_row(KIND_WORK_ITEM_INSTRUCTIONS, id)
+                        .and_then(|row| decode_instruction(&row).ok())
+                })
+                .ok()
+            })
+            .collect();
+        found.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
+        found
     }
 
     /// Resolution writes for every open request in `requests` (one op each).
@@ -1244,6 +1264,34 @@ impl RegistryDoc {
         if let Some(rationale) = p.rationale.as_ref().filter(|r| !r.is_empty()) {
             set.insert("rationale".to_owned(), json!(rationale));
         }
+        if let Some(replaced) = &p.supersedes_proposal_id {
+            check_id("superseded proposal", replaced)?;
+            let old = self
+                .instruction_proposal(replaced)
+                .ok_or_else(|| not_found("The superseded proposal was not found"))?;
+            if *replaced == id || old.space_id != space_id {
+                return Err(invalid("A proposal can only supersede another proposal in its Space"));
+            }
+            if old.status != InstructionProposalStatus::Pending {
+                return Err(invalid("The superseded proposal was already reviewed"));
+            }
+            // Only a proposal about the same thing, or the proposer's own.
+            let same_target = old.target.scope == target.scope
+                && old.target.work_item_id == target.work_item_id
+                && old.instruction_id.is_none()
+                && existing.is_none();
+            let same_instruction = existing
+                .as_ref()
+                .is_some_and(|i| old.instruction_id.as_deref() == Some(i.id.as_str()));
+            let same_proposer =
+                origin.chat_id.is_some() && old.source_ref.chat_id == origin.chat_id;
+            if !(same_target || same_instruction || same_proposer) {
+                return Err(invalid(
+                    "A proposal can only supersede one for the same target or instruction, or one from the same chat",
+                ));
+            }
+            set.insert("supersedesProposalId".to_owned(), json!(replaced));
+        }
         let extra: Vec<(&str, &str)> = target
             .work_item_id
             .as_deref()
@@ -1349,6 +1397,7 @@ impl RegistryDoc {
                 }),
             )]),
         ));
+        plan.extend(self.plan_superseded_proposal(&proposal, actor, now_ms));
         let extra: Vec<(&str, &str)> = work_item_id
             .as_deref()
             .map(|w| (KIND_WORK_ITEMS, w))
@@ -1429,6 +1478,7 @@ impl RegistryDoc {
         };
         plan.push(Planned::update(KIND_WORK_ITEM_INSTRUCTION_PROPOSALS, &proposal.id,
             BTreeMap::from([("review".to_owned(), json!({"state": "approved", "by": actor_row_value(actor), "at": now_ms, "instructionId": result_id}))])));
+        plan.extend(self.plan_superseded_proposal(proposal, actor, now_ms));
         self.commit(plan, &[(KIND_WORK_ITEMS, container)])?;
         Ok(result_id)
     }
@@ -1497,6 +1547,7 @@ impl RegistryDoc {
                 }),
             )]),
         ));
+        plan.extend(self.plan_superseded_proposal(proposal, actor, now_ms));
         let extra: Vec<(&str, &str)> = instruction
             .work_item_id
             .as_deref()
@@ -1505,6 +1556,35 @@ impl RegistryDoc {
             .collect();
         self.commit(plan, &extra)?;
         Ok(instruction_id)
+    }
+
+    /// The rejection of the pending proposal `proposal` replaces, written in
+    /// the approval's batch; `None` when it names none or that one was
+    /// reviewed since.
+    fn plan_superseded_proposal(
+        &self,
+        proposal: &WorkItemInstructionProposalView,
+        actor: &WorkOutlineActor,
+        now_ms: i64,
+    ) -> Option<Planned> {
+        let replaced = proposal.supersedes_proposal_id.as_deref()?;
+        let old = self.instruction_proposal(replaced)?;
+        if old.status != InstructionProposalStatus::Pending {
+            return None;
+        }
+        Some(Planned::update(
+            KIND_WORK_ITEM_INSTRUCTION_PROPOSALS,
+            replaced,
+            BTreeMap::from([(
+                "review".to_owned(),
+                json!({
+                    "state": "rejected",
+                    "by": actor_row_value(actor),
+                    "at": now_ms,
+                    "reason": mast_proto::work_outline_user_actions::superseded_proposal_reason(&proposal.id),
+                }),
+            )]),
+        ))
     }
 
     /// `rejectWorkItemInstructionProposal`: writes the `review`. An approved
@@ -2194,6 +2274,9 @@ impl RegistryDoc {
                         Ok(())
                     }
                 }
+            }
+            WorkOutlineMutation::ProposeDirective(_) | WorkOutlineMutation::RecordDirectiveCopy(_) => {
+                self.authorize_agent_directive(chat_id, &space, mutation)
             }
             other => Err(unauthorized(format!(
                 "Agents cannot {} (ask the user)",

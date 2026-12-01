@@ -109,6 +109,9 @@ pub(crate) struct RequiredActionRow {
     /// "GitHub", Resolve only.
     pub system: bool,
     pub merged_pr_completion: bool,
+    /// The per-project directive review card (`directives:<project>`): drawn by
+    /// the directive card, with no Approve, Decline or Dismiss of its own.
+    pub directive_review: bool,
     /// Made by the engine's `propose_approval_rule` tool: an agent's approve
     /// request under the reserved proposal `dedupeKey`. Only such a card may
     /// offer Accept; the title alone proves nothing.
@@ -385,6 +388,8 @@ fn row_for(
             && request.created_by.as_ref().is_some_and(|actor| actor.kind == WorkOutlineActorKind::Agent)
             && request.dedupe_key.as_deref().is_some_and(mast_proto::is_approval_rule_proposal_key),
         merged_pr_completion: system && request.dedupe_key.as_deref().is_some_and(|key| key.starts_with("merged-pr-completion:")),
+        directive_review: system
+            && request.dedupe_key.as_deref().is_some_and(|key| key.starts_with(mast_proto::directives::DIRECTIVE_CARD_KEY_PREFIX)),
         pr_url,
         created_at: request.created_at,
         duplicates,
@@ -586,6 +591,32 @@ pub(crate) fn proposal_target_item(proposal: &WorkItemInstructionProposalView) -
         ProposalTargetScope::WorkItem | ProposalTargetScope::ChildTemplate => proposal.target.work_item_id.as_deref(),
         _ => None,
     }
+}
+
+/// The card note of a proposal that replaces an earlier one: its text when
+/// the snapshot has it, else its short id.
+pub(crate) fn superseded_proposal_note(
+    snapshot: &WorkOutlineSnapshot,
+    proposal: &WorkItemInstructionProposalView,
+) -> Option<String> {
+    let replaced = proposal.supersedes_proposal_id.as_deref()?;
+    let text = snapshot
+        .instruction_proposals
+        .iter()
+        .find(|p| p.id == replaced)
+        .map(|p| p.text.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|t| !t.is_empty());
+    Some(match text {
+        Some(text) if text.chars().count() > 80 => {
+            let cut: String = text.chars().take(79).collect();
+            format!("Replaces the earlier proposal \u{201c}{}\u{2026}\u{201d}; approving this dismisses it.", cut.trim_end())
+        }
+        Some(text) => format!("Replaces the earlier proposal \u{201c}{text}\u{201d}; approving this dismisses it."),
+        None => format!(
+            "Replaces proposal {}; approving this dismisses it.",
+            &replaced[..replaced.len().min(8)]
+        ),
+    })
 }
 
 pub(crate) enum ProposalReviewTarget<'a> {
@@ -993,6 +1024,7 @@ pub(crate) mod fixture {
             base_text: None,
             base_updated_at: 0,
             rationale: None,
+            supersedes_proposal_id: None,
             review: None,
             status: InstructionProposalStatus::Pending,
         }
@@ -1384,6 +1416,42 @@ mod tests {
         let notices = notifier.observe("s1", &with(vec![action, fyi]));
         assert_eq!(notices.iter().filter(|notice| notice.allows_banner()).count(), 1);
         assert!(notices.iter().any(|notice| notice.allows_banner() && notice.body() == "Review this"));
+    }
+
+    #[test]
+    fn directive_card_classification() {
+        use mast_proto::work_outline_user_actions::{UserActionKind, UserActionPriority};
+        let card = |id: &str, key: &str, system: bool| {
+            let mut card = request(id, "s1", API, CHAT_API, "Hand-off contents: API");
+            card.kind = Some(UserActionKind::Review);
+            card.priority = Some(UserActionPriority::Fyi);
+            card.dedupe_key = Some(key.to_owned());
+            if system {
+                card.origin_kind = mast_proto::UserActionOriginKind::System;
+            }
+            card
+        };
+        let mut snapshot = fixture_snapshot("s1");
+        snapshot.user_action_requests = vec![
+            card("card", "directives:api", true),
+            card("lookalike", "directives:api", false),
+            card("other", "directives-overflow:api", true),
+            request("plain", "s1", UI, CHAT_UI, "Plain question"),
+        ];
+        let rows = collect_rows(&spaces(snapshot), &[], &RequestScope::Global);
+        let row = |id: &str| rows.open.iter().find(|row| row.request_id == id).unwrap();
+        assert!(row("card").directive_review, "the engine's card is a directive review row");
+        assert_eq!(row("card").group, NeedsGroup::Fyi, "it sits in the FYI group, never under Ready");
+        assert!(!row("lookalike").directive_review, "only a system request is the card");
+        assert!(!row("other").directive_review, "the overflow notice is not the card");
+        assert!(!row("plain").directive_review);
+        assert_eq!(row("plain").group, NeedsGroup::Blocking, "any other request is classified as before");
+
+        let mut notifier = UserActionNotifier::default();
+        notifier.observe("s1", &with(vec![]));
+        let notices = notifier.observe("s1", &with(vec![card("card", "directives:api", true)]));
+        assert_eq!(notices.len(), 1, "it is announced once like any request");
+        assert!(!notices[0].allows_banner(), "a directive card never banners");
     }
 
     #[test]

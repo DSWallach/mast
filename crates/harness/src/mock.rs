@@ -666,6 +666,7 @@ struct InstructionMockState {
     turns: Vec<RecordedInstructionTurn>,
     next_session: usize,
     session_fork: bool,
+    fresh_on_resume: bool,
     hold_matching: Option<String>,
 }
 
@@ -739,6 +740,11 @@ impl InstructionMockHarness {
     pub fn set_session_fork(&self, on: bool) {
         self.state().session_fork = on;
     }
+
+    /// Answer a resume with a fresh session, like ACP's `session/load` fallback.
+    pub fn set_fresh_on_resume(&self, on: bool) {
+        self.state().fresh_on_resume = on;
+    }
 }
 
 #[async_trait]
@@ -777,8 +783,8 @@ impl Harness for InstructionMockHarness {
         let (run_index, session_id) = {
             let mut state = self.state();
             let session_id = match &request.resume {
-                Some(resume) => resume.clone(),
-                None => {
+                Some(resume) if !state.fresh_on_resume => resume.clone(),
+                _ => {
                     state.next_session += 1;
                     format!("mock-session-{}", state.next_session)
                 }

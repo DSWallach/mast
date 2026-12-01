@@ -106,6 +106,7 @@ async fn launch(rig: &Rig, name: &str, parent: Option<&str>, options: Value) -> 
         target_device_id: None,
         account_id: None,
         standing_role: None,
+        launch_role: None,
     };
     let reply: CreateChatForWorkItemReply = serde_json::from_value(
         rig.client

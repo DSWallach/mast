@@ -480,6 +480,10 @@ pub struct WorkItemView {
     /// project go (`workItems.workerDestinationId`), e.g. its "Tickets" child.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_destination_id: Option<String>,
+    /// Per-role model, effort and context window set on this item; they apply
+    /// to its descendants too (`workItems.modelDefault:<role>`).
+    #[serde(default, skip_serializing_if = "crate::RoleModelDefaults::is_empty")]
+    pub model_defaults: crate::RoleModelDefaults,
     /// Project work queue: the item's sort key in its project's queue
     /// (`workItems.queueOrderKey`). Set = queued. The queue is the project's
     /// queued items ordered by `(queueOrderKey, id)`.
@@ -522,6 +526,11 @@ pub struct WorkItemView {
     /// (`workItems.templateNodeId`); `None` = doesn't follow a template.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template_node_id: Option<String>,
+    /// Directives: changes citing the user raise no review card for this
+    /// project (`workItems.directiveAutoAccept`). They stay in force and
+    /// confirm by the clock; no approval is ever written for them.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub directive_auto_accept: bool,
 }
 
 impl WorkItemView {
@@ -573,6 +582,12 @@ pub struct WorkOutlineSpaceSettings {
     /// the built-in ([`crate::DEFAULT_WORKER_CLAUDE_MODEL`]). Claude Code only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_default_model: Option<String>,
+    /// Per-role model, effort and context window at the Space level
+    /// (`modelDefault:<role>` fields of the settings row). The manager and
+    /// worker model and the worker window live in the legacy fields above
+    /// when a Claude Code model or a window size can express them.
+    #[serde(default, skip_serializing_if = "crate::RoleModelDefaults::is_empty")]
+    pub role_model_defaults: crate::RoleModelDefaults,
     /// Tool calls in one worker turn between checkpoint nudges; `0` = off.
     #[serde(
         default = "default_worker_call_nudge",
@@ -627,6 +642,9 @@ pub enum MergedPrCompletion {
     Ask,
     Automatic,
 }
+
+/// `createdBy` of the suggested rules Mast ships.
+pub const BUILT_IN_RULE_PROVENANCE: &str = "built-in";
 
 /// A user-configured command approval rule. Evaluation must fail closed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -876,7 +894,7 @@ pub fn suggested_approval_rules(space_id: &str) -> Vec<ApprovalRule> {
     .map(|(key, label, pattern, isolated)| ApprovalRule {
         id: crate::derive_id(space_id, key),
         label: label.into(),
-        created_by: "built-in".into(),
+        created_by: BUILT_IN_RULE_PROVENANCE.into(),
         harness: ApprovalRuleHarness::Any,
         enabled: false,
         argv_prefix: Vec::new(),
@@ -944,6 +962,7 @@ impl Default for WorkOutlineSpaceSettings {
             worker_context_window: default_worker_context_window(),
             manager_default_model: None,
             worker_default_model: None,
+            role_model_defaults: Default::default(),
             worker_call_nudge: DEFAULT_WORKER_CALL_NUDGE,
             coordinator_handoff_tokens: DEFAULT_COORDINATOR_HANDOFF_TOKENS,
             linear_enabled: false,
@@ -1629,6 +1648,18 @@ impl WorkOutlineSnapshot {
         resolve_effective_instructions_in(work_item_id, &self.items, &self.instructions)
     }
 
+    /// [`Self::effective_instructions`] as the item's budget is judged: a
+    /// project with a Manager record also carries the built-in Manager role,
+    /// which its Manager's revisions include. For display and budget checks
+    /// only; revisions and drift hashes stack the role themselves.
+    pub fn budgeted_instructions(&self, work_item_id: &str) -> EffectiveInstructions {
+        let effective = self.effective_instructions(work_item_id);
+        match self.standing_role(crate::StandingRoleKind::Manager, work_item_id) {
+            Some(role) => effective.with_manager_role(Some(role)),
+            None => effective,
+        }
+    }
+
     pub fn chat_instruction_state(&self, chat_id: &str) -> Option<&ChatInstructionState> {
         self.chat_instruction_states
             .iter()
@@ -2108,6 +2139,11 @@ pub struct CreateInstructionRevisionParams {
     /// selection without adopting unrelated drift. Needs `role`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_revision_id: Option<String>,
+    /// Build an envelope version 2 revision carrying the project's directive
+    /// block when its set has directives (IS-T2). Set only for a host that
+    /// advertises `directive-ledger-v1`; otherwise the revision is version 1.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub directives: bool,
 }
 
 /// `applyInstructionRevision`: select a revision for a Chat (an immutable
@@ -2213,7 +2249,9 @@ pub enum DefaultModelRole {
 
 /// Choose the model a role starts on when its launch names none
 /// (`workOutlineSpaceSettings.managerDefaultModel` / `workerDefaultModel`).
-/// `model`: absent or empty = the built-in default. User action only.
+/// `model`: absent or empty = the built-in default. User action only. Applied
+/// as a [`SetRoleModelDefaultParams`] on the Space for the same role, so the
+/// effort and window of the role stay as they are.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetRoleDefaultModelParams {
@@ -2221,6 +2259,36 @@ pub struct SetRoleDefaultModelParams {
     pub role: DefaultModelRole,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    pub operation_id: String,
+}
+
+/// Set a role's model, effort and context window at the Space (no
+/// `workItemId`), on a project or on any item (it applies to the item's
+/// descendants). A field left out is unchanged; `inherit` clears it. User
+/// action only (hosts with [`crate::capabilities::ROLE_MODEL_DEFAULTS_V1`]); a
+/// retried operation id applies once, even after a later change.
+///
+/// A Claude Code model for the Manager or Worker, and a Worker window, at the
+/// Space also go to `managerDefaultModel` / `workerDefaultModel` /
+/// `workerContextWindow`; a project's Worker model also goes to its Manager's
+/// `workerModel`. Each such value lives in one place, so the two never
+/// disagree and an older client reads the same value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetRoleModelDefaultParams {
+    pub space_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_item_id: Option<String>,
+    pub role: crate::LaunchRole,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<crate::FieldSetting<crate::StandingRoleModel>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<crate::FieldSetting<crate::ReasoningLevel>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<crate::FieldSetting<u64>>,
+    /// The suggestion fingerprint the user dismissed; `null` clears it.
+    #[serde(default, skip_serializing_if = "FieldPatch::is_unchanged")]
+    pub dismissed: FieldPatch<String>,
     pub operation_id: String,
 }
 
@@ -2233,6 +2301,21 @@ pub struct SetRoleDefaultModelParams {
 pub struct SetManagerReadOnlyParams {
     pub work_item_id: String,
     pub read_only: bool,
+    pub operation_id: String,
+}
+
+/// Turn the per-project rule for directives that cite the user on or off
+/// (`workItems.directiveAutoAccept`). While it is on, such directives raise no
+/// review card and no auto-confirm notice for the project; they stay in force
+/// and confirm by the clock, and no approval is ever written for them. Works
+/// for any project, with or without a Manager. Each toggle carries its own
+/// operation id: a retried id applies once, so a delayed retry of an earlier
+/// toggle cannot override a later one. User action only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetDirectiveAutoAcceptParams {
+    pub work_item_id: String,
+    pub enabled: bool,
     pub operation_id: String,
 }
 
@@ -2399,6 +2482,7 @@ pub enum WorkOutlineMutation {
     SetWorkerCallNudge(SetWorkerCallNudgeParams),
     SetCoordinatorHandoffTokens(SetCoordinatorHandoffTokensParams),
     SetRoleDefaultModel(SetRoleDefaultModelParams),
+    SetRoleModelDefault(SetRoleModelDefaultParams),
     SetWorkerAutomation(SetWorkerAutomationParams),
     SetExternalRunSettings(crate::external_run_state::SetExternalRunSettingsParams),
     SetManagerReadOnly(SetManagerReadOnlyParams),
@@ -2419,6 +2503,19 @@ pub enum WorkOutlineMutation {
     // ── Container templates ──
     SetContainerTemplate(crate::work_outline_container_templates::SetContainerTemplateParams),
     ApplyContainerTemplate(crate::work_outline_container_templates::ApplyContainerTemplateParams),
+    // ── Directive ledger (capability `directive-ledger-v1`) ──
+    // Boxed so the variants add only a pointer to the debug-build frames of
+    // this enum's deserializer, which runs inside `EngineRpc::handle`.
+    ProposeDirective(Box<crate::directives::ProposeDirectiveParams>),
+    ReviewDirectives(Box<crate::directives::ReviewDirectivesParams>),
+    RecordDirectiveCopy(Box<crate::directives::RecordDirectiveCopyParams>),
+    RecordDirectiveSetRevision(Box<crate::directives::RecordDirectiveSetRevisionParams>),
+    ExpireDirective(Box<crate::directives::ExpireDirectiveParams>),
+    // Copy retirement (capability `directive-retire-v1`), boxed for the same reason.
+    RetireDirectiveCopy(Box<crate::directives::RetireDirectiveCopyParams>),
+    DismissDirectiveCopy(Box<crate::directives::DismissDirectiveCopyParams>),
+    // Per-project rule for changes citing the user (user only), boxed likewise.
+    SetDirectiveAutoAccept(Box<SetDirectiveAutoAcceptParams>),
 }
 
 impl WorkOutlineMutation {
@@ -2460,6 +2557,7 @@ impl WorkOutlineMutation {
             Self::SetWorkerCallNudge(p) => &p.operation_id,
             Self::SetCoordinatorHandoffTokens(p) => &p.operation_id,
             Self::SetRoleDefaultModel(p) => &p.operation_id,
+            Self::SetRoleModelDefault(p) => &p.operation_id,
             Self::SetWorkerAutomation(p) => &p.operation_id,
             Self::SetExternalRunSettings(p) => &p.operation_id,
             Self::SetManagerReadOnly(p) => &p.operation_id,
@@ -2477,6 +2575,14 @@ impl WorkOutlineMutation {
             Self::DeleteWorkItemTemplate(p) => &p.operation_id,
             Self::SetContainerTemplate(p) => &p.operation_id,
             Self::ApplyContainerTemplate(p) => &p.operation_id,
+            Self::ProposeDirective(p) => &p.operation_id,
+            Self::ReviewDirectives(p) => &p.operation_id,
+            Self::RecordDirectiveCopy(p) => &p.operation_id,
+            Self::RecordDirectiveSetRevision(p) => &p.operation_id,
+            Self::ExpireDirective(p) => &p.operation_id,
+            Self::RetireDirectiveCopy(p) => &p.operation_id,
+            Self::DismissDirectiveCopy(p) => &p.operation_id,
+            Self::SetDirectiveAutoAccept(p) => &p.operation_id,
         }
     }
 
@@ -2518,6 +2624,7 @@ impl WorkOutlineMutation {
             Self::SetWorkerCallNudge(_) => "setWorkerCallNudge",
             Self::SetCoordinatorHandoffTokens(_) => "setCoordinatorHandoffTokens",
             Self::SetRoleDefaultModel(_) => "setRoleDefaultModel",
+            Self::SetRoleModelDefault(_) => "setRoleModelDefault",
             Self::SetWorkerAutomation(_) => "setWorkerAutomation",
             Self::SetExternalRunSettings(_) => "setExternalRunSettings",
             Self::SetManagerReadOnly(_) => "setManagerReadOnly",
@@ -2535,6 +2642,14 @@ impl WorkOutlineMutation {
             Self::DeleteWorkItemTemplate(_) => "deleteWorkItemTemplate",
             Self::SetContainerTemplate(_) => "setContainerTemplate",
             Self::ApplyContainerTemplate(_) => "applyContainerTemplate",
+            Self::ProposeDirective(_) => "proposeDirective",
+            Self::ReviewDirectives(_) => "reviewDirectives",
+            Self::RecordDirectiveCopy(_) => "recordDirectiveCopy",
+            Self::RecordDirectiveSetRevision(_) => "recordDirectiveSetRevision",
+            Self::ExpireDirective(_) => "expireDirective",
+            Self::RetireDirectiveCopy(_) => "retireDirectiveCopy",
+            Self::DismissDirectiveCopy(_) => "dismissDirectiveCopy",
+            Self::SetDirectiveAutoAccept(_) => "setDirectiveAutoAccept",
         }
     }
 
@@ -2599,6 +2714,15 @@ pub struct WorkOutlineMutateReply {
     /// `upsertExternalRun`: the run's content-derived row id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_run_id: Option<String>,
+    /// `proposeDirective` / `expireDirective`: the directive's id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directive_id: Option<String>,
+    /// `recordDirectiveCopy`: the copy row's id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directive_copy_id: Option<String>,
+    /// `recordDirectiveSetRevision`: the new revision's id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directive_set_revision_id: Option<String>,
 }
 
 impl WorkOutlineMutateReply {
@@ -3193,6 +3317,26 @@ mod tests {
     }
 
     #[test]
+    fn an_old_work_item_row_decodes_with_the_directive_rule_off() {
+        let old: WorkItemView = serde_json::from_value(json!({"id": "w-1", "spaceId": "s"})).unwrap();
+        assert!(!old.directive_auto_accept);
+        assert!(serde_json::to_value(&old).unwrap().get("directiveAutoAccept").is_none());
+        let on: WorkItemView =
+            serde_json::from_value(json!({"id": "w-1", "spaceId": "s", "directiveAutoAccept": true})).unwrap();
+        assert!(on.directive_auto_accept);
+        assert_eq!(serde_json::to_value(&on).unwrap()["directiveAutoAccept"], json!(true));
+    }
+
+    #[test]
+    fn set_directive_auto_accept_wire_shape_is_pinned() {
+        let wire = json!({"op": "setDirectiveAutoAccept", "workItemId": "p-1", "enabled": true, "operationId": "op-1"});
+        let mutation: WorkOutlineMutation = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(mutation.op_name(), "setDirectiveAutoAccept");
+        assert_eq!(mutation.operation_id(), "op-1");
+        assert_eq!(serde_json::to_value(&mutation).unwrap(), wire);
+    }
+
+    #[test]
     fn snapshot_json_field_names_are_pinned() {
         let snapshot = WorkOutlineSnapshot {
             space_id: "space-1".into(),
@@ -3236,6 +3380,7 @@ mod tests {
                 external_sync_state: None,
                 is_project: false,
                 worker_destination_id: None,
+                model_defaults: Default::default(),
                 queue_order_key: None,
                 queue_prerequisites: Vec::new(),
                 queue_completion: QueueCompletion::default(),
@@ -3246,6 +3391,7 @@ mod tests {
                 template_revision: None,
                 container_template: None,
                 template_node_id: None,
+                directive_auto_accept: false,
             }],
             assignments: vec![WorkItemChatAssignmentView {
                 chat_id: "chat-1".into(),
@@ -3998,12 +4144,39 @@ mod tests {
     fn role_default_models_are_absent_by_default_and_stay_off_the_wire() {
         let defaults = WorkOutlineSpaceSettings::default();
         let wire = serde_json::to_value(&defaults).unwrap();
-        assert!(wire.get("workerDefaultModel").is_none() && wire.get("managerDefaultModel").is_none());
+        assert!(
+            wire.get("workerDefaultModel").is_none()
+                && wire.get("managerDefaultModel").is_none()
+                && wire.get("roleModelDefaults").is_none()
+        );
         let old: WorkOutlineSpaceSettings = serde_json::from_value(json!({})).unwrap();
-        assert_eq!((old.worker_default_model, old.manager_default_model), (None, None));
+        assert_eq!(
+            (old.worker_default_model, old.manager_default_model, old.role_model_defaults.is_empty()),
+            (None, None, true)
+        );
         let set = WorkOutlineSpaceSettings { worker_default_model: Some("m".into()), ..defaults };
         let wire = serde_json::to_value(&set).unwrap();
         assert_eq!(wire["workerDefaultModel"], "m");
         assert_eq!(serde_json::from_value::<WorkOutlineSpaceSettings>(wire).unwrap(), set);
+    }
+
+    #[test]
+    fn a_role_model_default_mutation_round_trips_and_a_field_left_out_stays_unchanged() {
+        let wire = json!({
+            "op": "setRoleModelDefault",
+            "spaceId": "s", "workItemId": "w", "role": "worker",
+            "effort": { "value": "high" }, "contextWindow": "inherit",
+            "dismissed": null, "operationId": "op"
+        });
+        let WorkOutlineMutation::SetRoleModelDefault(p) = serde_json::from_value(wire).unwrap() else {
+            panic!("a setRoleModelDefault mutation")
+        };
+        assert_eq!(p.role, crate::LaunchRole::Worker);
+        assert_eq!(p.model, None, "a field left out is unchanged");
+        assert_eq!(p.effort, Some(crate::FieldSetting::Value(crate::ReasoningLevel::High)));
+        assert_eq!(p.context_window, Some(crate::FieldSetting::Inherit));
+        assert_eq!(p.dismissed, FieldPatch::Clear);
+        let item = WorkOutlineMutation::SetRoleModelDefault(p).operation_id().to_owned();
+        assert_eq!(item, "op");
     }
 }

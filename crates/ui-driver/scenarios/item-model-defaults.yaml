@@ -1,0 +1,118 @@
+# A project's Models section, on the embedded engine: open the project's details, edit the Worker model,
+# save it, cancel an edit with Escape, put the model back to Inherit, then start a chat from the project
+# and read where its model came from. The world seeds engine data only; every step below is a UI action.
+# The preset marks "Add search to the sidebar" a project and gives the Space a Worker model (Opus 5.5) and
+# effort (High), so the project starts on "Space" and Inherit has something to fall back to.
+# The details page has no a11y text nodes (see settings-accounts.yaml), so a chip's text is not readable
+# from a locator. Where a step wants the chip text or the badge, it is written as `text:` and marked
+# UNVERIFIED: if the Fedora run reports "text not found" the page exposes no text, and the Models chips
+# need a selector that carries their value (`#models-worker-model:<text>`, `#models-worker-model-source:<badge>`).
+name: item-model-defaults
+world: { preset: item-model-defaults, seed: 1 }
+screenshot: every-step
+steps:
+  # Item rows have no stable selector (their ids are derived), so reach the project through its chat:
+  # the chat "Review the workspace" is assigned to "Add search to the sidebar", the project.
+  - click: "button[name='Review the workspace']"
+    caption: Open the Review the workspace chat, which belongs to the project.
+  # UNVERIFIED: needs a run on Fedora: the header shows the last two breadcrumb segments, so
+  # #chat-header-crumb-1 is assumed to be the project and #chat-header-crumb-0 its parent "Features".
+  - click: "#chat-header-crumb-1"
+    caption: Click the project in the chat's breadcrumb, which selects it in the Overview's outline.
+  # UNVERIFIED: needs a run on Fedora: assumes the breadcrumb click leaves the outline focused with the
+  # project selected, so mod-i (Open details) acts on it.
+  - key: "mod-i"
+    caption: Open the project's details.
+  - expect:
+      visible: "#work-item-start-chat"
+      timeout_ms: 10000
+    caption: The project's details are open.
+  # Models is open by default; collapsing the rest keeps its rows on screen whatever the window height.
+  - click: "#details-collapse-all"
+    caption: Collapse every section.
+  - click: "#detail-section-models-toggle"
+    caption: Open Models.
+  - expect:
+      visible: "#models-worker-model"
+    criterion: item-model-defaults.1
+    caption: The Worker row shows its model chip, with where the model comes from beside it.
+  - expect:
+      visible: "#models-worker-model-source"
+    caption: The model's source badge is shown.
+  # UNVERIFIED: needs a run on Fedora: reads the page's text (see the note at the top). Before the edit
+  # the chip reads the Space's "claude-code, claude-opus-5-5" and the badge "Space"; Opus 4.8 is on no row.
+  # The Space's model is not checked as text, because the Manager row's built-in model reads the same.
+  - expect:
+      not_text: "claude-code, claude-opus-4-8"
+    caption: Before the edit no row reads Opus 4.8.
+  - click: "#models-worker-model"
+    caption: Click the Worker model chip.
+  - expect:
+      visible: "#models-edit-worker"
+    criterion: item-model-defaults.2
+    caption: The Worker editor opens under its row.
+  # UNVERIFIED: needs a run on Fedora: the list is the engine's Claude Code catalog; when the sandbox
+  # cannot discover models it falls back to the curated list (crates/harness/src/claude/catalog.rs),
+  # which has claude-opus-4-8. If the catalog fails to load the editor shows a Retry instead of rows.
+  - expect:
+      visible: "#models-edit-model-claude-opus-4-8"
+      timeout_ms: 15000
+    caption: The catalog has loaded and lists Opus 4.8.
+  - click: "#models-edit-model-claude-opus-4-8"
+    caption: Pick Opus 4.8.
+  - click: "#models-save"
+    caption: Save.
+  - expect:
+      not_visible: "#models-edit-worker"
+      timeout_ms: 10000
+    criterion: item-model-defaults.3
+    caption: The editor closes once the host has saved.
+  # UNVERIFIED: needs a run on Fedora: reads the chip's text (see the note at the top). The badge now
+  # reads "Project" (the page is the project itself) where it read "Space".
+  - expect:
+      text: "claude-code, claude-opus-4-8"
+      timeout_ms: 10000
+    criterion: item-model-defaults.4
+    caption: The Worker model chip reads Opus 4.8 and its source reads Project.
+  - expect:
+      visible: "#models-worker-model-source"
+    caption: The source badge is still shown beside the chip.
+  - click: "#models-worker-model"
+    caption: Reopen the Worker editor.
+  - expect:
+      visible: "#models-edit-worker"
+    caption: The editor is open again.
+  - key: "escape"
+    caption: Press Escape.
+  - expect:
+      not_visible: "#models-edit-worker"
+    criterion: item-model-defaults.5
+    caption: Escape closes the editor and discards the draft.
+  # UNVERIFIED: needs a run on Fedora: reads the chip's text (see the note at the top). Nothing changed.
+  - expect:
+      text: "claude-code, claude-opus-4-8"
+    caption: The chip still reads Opus 4.8.
+  - click: "#models-worker-model"
+    caption: Open the Worker editor once more.
+  - click: "#models-edit-model-inherit"
+    caption: Choose Inherit for the model, which takes the Space's.
+  - click: "#models-save"
+    caption: Save.
+  - expect:
+      not_visible: "#models-edit-worker"
+      timeout_ms: 10000
+    caption: The editor closes.
+  # UNVERIFIED: needs a run on Fedora: reads the page's text (see the note at the top). The chip is back
+  # on the Space's Opus 5.5 and the badge on "Space"; only the absence of Opus 4.8 can be told apart.
+  - expect:
+      not_text: "claude-code, claude-opus-4-8"
+      timeout_ms: 10000
+    criterion: item-model-defaults.6
+    caption: After Inherit no row reads Opus 4.8; the chip is back on the Space's model and its source reads Space.
+  - click: "#work-item-start-chat"
+    caption: Start a chat from the project.
+  - expect:
+      visible: "#start-chat-model-source"
+      timeout_ms: 10000
+    criterion: item-model-defaults.7
+    caption: The Start Chat dialog seeds its picker from the Space default and names where it came from.

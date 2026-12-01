@@ -387,6 +387,23 @@ impl WorkOutlineActions {
         self.call(methods::LIST_MODELS, params, decode_json::<Vec<mast_proto::Model>>)
     }
 
+    /// The harnesses `target_device` offers (this device when `None`), each
+    /// with the reasoning ladder it advertises.
+    pub(crate) fn list_harnesses(
+        &self,
+        target_device: Option<String>,
+    ) -> Task<Result<Vec<mast_engine::registry::HarnessDescriptor>, WorkOutlineError>> {
+        let mut params = serde_json::json!({});
+        if let Some(target) = target_device {
+            params["targetDeviceId"] = serde_json::json!(target);
+        }
+        self.call(
+            methods::LIST_HARNESSES,
+            params,
+            decode_json::<Vec<mast_engine::registry::HarnessDescriptor>>,
+        )
+    }
+
     pub(crate) fn get_friction_settings(&self) -> Task<Result<mast_proto::FrictionSettings, WorkOutlineError>> {
         self.call(methods::GET_FRICTION_SETTINGS, serde_json::json!({}), decode_json::<mast_proto::FrictionSettings>)
     }
@@ -1043,6 +1060,7 @@ mod tests {
                 operation_id: "op-r".into(),
                 role: None,
                 base_revision_id: None,
+                directives: false,
             },
         ))
         .unwrap();

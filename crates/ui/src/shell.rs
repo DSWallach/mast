@@ -94,6 +94,7 @@ mod create_item_ui;
 mod file_navigation;
 mod files_panel;
 mod github_ui;
+mod hand_off_directives;
 mod hand_off_ui;
 mod notice;
 mod instructions_ui;
@@ -118,6 +119,8 @@ use pane_geometry::{
 use pane_geometry::{right_panel_content_width, sidebar_drag_sample};
 #[cfg(test)]
 mod perf_tests;
+#[cfg(test)]
+mod sidebar_settings_tests;
 mod pr_review_ui;
 mod right_tab_strip;
 use right_tab_strip::{RightTabDrag, RightTabDragState, SurfaceTabTooltip};
@@ -156,6 +159,7 @@ use sidebar_chat_rows::{ChatRowArgs, ChatRowView, SidebarPane};
 mod popout_host;
 mod sidebar_sections;
 pub(crate) mod spaces;
+mod start_chat_prefill;
 mod start_chat_ui;
 mod tabs;
 mod titlebar;
@@ -780,6 +784,10 @@ pub struct Shell {
     unobserved_local_handoff_pins: std::collections::HashSet<String>,
     sidebar_pin_write_generation: u64,
     sidebar_pin_write_notice: Option<SharedString>,
+    #[cfg(feature = "ui-driver")]
+    sidebar_pin_restart_error: Option<SharedString>,
+    #[cfg(feature = "ui-driver")]
+    sidebar_pin_restart_frozen: bool,
     /// `settings.last_space_id` applied once after the first spaces frame.
     space_boot_applied: bool,
     /// Last seen session status per chat — the chime trigger compares against
@@ -1358,6 +1366,10 @@ impl Shell {
             unobserved_local_handoff_pins: std::collections::HashSet::new(),
             sidebar_pin_write_generation: 0,
             sidebar_pin_write_notice: None,
+            #[cfg(feature = "ui-driver")]
+            sidebar_pin_restart_error: None,
+            #[cfg(feature = "ui-driver")]
+            sidebar_pin_restart_frozen: false,
             space_boot_applied: false,
             sound_prev: std::collections::HashMap::new(),
             user_action_notifier: Default::default(),

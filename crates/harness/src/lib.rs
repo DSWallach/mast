@@ -322,6 +322,7 @@ pub mod cursor;
 pub(crate) mod executable;
 pub(crate) mod jsonrpc;
 pub mod mock;
+pub mod model_config;
 mod model_context;
 pub mod opencode;
 pub mod process;

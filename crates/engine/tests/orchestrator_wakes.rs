@@ -10,7 +10,9 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use futures::stream::BoxStream;
 
-use mast_engine::orchestrator_wakes::{Clock, OrchestratorWakes, USER_QUIET_MS, WAKE_WINDOW_MS};
+use mast_engine::orchestrator_wakes::{
+    Clock, DRAFT_STALE_MS, OrchestratorWakes, USER_HOLD_MAX_MS, USER_QUIET_MS, WAKE_WINDOW_MS,
+};
 use mast_engine::{EngineCore, HarnessRegistry};
 use mast_harness::{Harness, HarnessError, RunControls};
 use mast_proto::{
@@ -57,7 +59,7 @@ async fn discarded_wake_row_is_reclaimed_again_after_crash_and_unarchive() {
     // Recovery owns the synthetic rows until both crash states are checked.
     let drain = handle.test_queue_drain_guard().await;
     let row = mast_doc::QueuedMessage { id: "discarded-row".into(), text: "Worker updates".into(), attachments: vec![],
-        hold_for_turn_end: false, issued_by: rig.core.device_id.clone(), issued_at: 1, edited_at: None, delivery_gate: None };
+        hold_for_turn_end: false, issued_by: rig.core.device_id.clone(), issued_at: 1, edited_at: None, delivery_gate: None, source_chat_id: None };
     handle.doc().push_queued(&row).unwrap();
     rig.core.workspace.set_chat_archived(ORCH, true).unwrap();
     std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
@@ -117,9 +119,119 @@ async fn an_unreachable_peer_tells_the_parent_once_per_outage() {
     let again = rig.wakes.note_peer_unreachable("fedora", "outage-1", &parents, "connection refused").await;
     assert_eq!(again, 0, "the same outage is not announced twice");
     assert_eq!(rig.wakes.status(ORCH).held.len(), 1);
-    rig.advance(2 * USER_QUIET_MS);
+    // An idle parent is not woken for it, even when forced.
+    rig.advance(10 * WAKE_WINDOW_MS + 2 * USER_QUIET_MS);
     rig.wakes.evaluate(ORCH, true).await;
-    rig.wait_for(|| rig.wake_prompts().iter().any(|p| p.contains("fedora") && p.contains("is down")), "the unreachable notice reaching the parent").await;
+    rig.wakes.deliver_now(ORCH).await;
+    rig.settle().await;
+    assert!(rig.wake_prompts().is_empty(), "a link-down notice never starts a turn on an idle chat");
+    assert_eq!(rig.wakes.status(ORCH).held.len(), 1);
+    // A real event wakes the parent, and the notice rides along in that one turn.
+    rig.worker_errors("w1").await;
+    // One window is enough for the real event; more would age the notice past
+    // its 30-minute lifetime.
+    rig.advance(WAKE_WINDOW_MS);
+    rig.wakes.evaluate(ORCH, false).await;
+    rig.wait_for(|| rig.wake_prompts().iter().any(|p| p.contains("fedora") && p.contains("is down") && p.contains("Title w1")), "the notice riding a real wake").await;
+    assert_eq!(rig.wake_prompts().len(), 1, "one turn, not a second one for the notice");
+    let _ = rig.finish.send(());
+    rig.core.shutdown().await;
+}
+
+async fn start_orch_turn(rig: &Rig) {
+    rig.core.doc_host.queue_message(ORCH, "opening", Vec::new()).unwrap();
+    rig.wait_for(|| rig.core.sessions.turn_in_flight(ORCH), "the orchestrator's turn").await;
+    // The harness subscribes to `finish` before the prompt is visible; a `finish` sent earlier is lost.
+    rig.wait_for_prompt(|prompt| prompt == "opening").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_link_down_notice_for_an_active_parent_waits_and_rides_the_next_real_wake() {
+    let rig = Rig::new().await;
+    start_orch_turn(&rig).await;
+    let parents = vec![ORCH.to_string()];
+    assert_eq!(rig.wakes.note_peer_unreachable("fedora", "o1", &parents, "refused").await, 1);
+    rig.advance(10 * WAKE_WINDOW_MS);
+    rig.wakes.evaluate(ORCH, false).await;
+    rig.settle().await;
+    assert!(rig.wake_prompts().is_empty(), "never delivered into a running turn");
+    // State change racing delivery: the turn ends, the chat is idle, the notice stays held.
+    let _ = rig.finish.send(());
+    rig.wait_for(|| !rig.core.sessions.turn_in_flight(ORCH), "the turn to end").await;
+    rig.wakes.evaluate(ORCH, false).await;
+    rig.settle().await;
+    assert!(rig.wake_prompts().is_empty(), "the turn ending does not turn the notice into a wake");
+    assert_eq!(rig.wakes.status(ORCH).held.len(), 1);
+    // The chat's own next real event carries it.
+    rig.worker_errors("w2").await;
+    // One window is enough for the real event; more would age the notice past
+    // its 30-minute lifetime.
+    rig.advance(WAKE_WINDOW_MS);
+    rig.wakes.evaluate(ORCH, false).await;
+    rig.wait_for(|| rig.wake_prompts().iter().any(|p| p.contains("is down") && p.contains("Title w2")), "the carried notice").await;
+    let _ = rig.finish.send(());
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn link_down_notices_never_wake_a_finished_chat() {
+    let rig = Rig::new().await;
+    start_orch_turn(&rig).await;
+    let _ = rig.finish.send(());
+    rig.wait_for(|| !rig.core.sessions.turn_in_flight(ORCH), "the turn to finish").await;
+    rig.wakes.ingest_sessions(&[session(ORCH, SessionStatus::Idle)]).await;
+    let parents = vec![ORCH.to_string()];
+    rig.wakes.note_peer_unreachable("fedora", "o1", &parents, "refused").await;
+    rig.advance(10 * WAKE_WINDOW_MS + 2 * USER_QUIET_MS);
+    rig.wakes.evaluate(ORCH, false).await;
+    rig.wakes.evaluate(ORCH, true).await;
+    rig.settle().await;
+    assert!(rig.wake_prompts().is_empty());
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn link_down_notices_are_dropped_for_an_archived_parent_even_racing_delivery() {
+    let rig = Rig::new().await;
+    let parents = vec![ORCH.to_string()];
+    // Archived before the disconnect: nobody is told.
+    rig.core.workspace.set_chat_archived(ORCH, true).unwrap();
+    assert_eq!(rig.wakes.note_peer_unreachable("fedora", "o1", &parents, "refused").await, 0);
+    rig.core.workspace.set_chat_archived(ORCH, false).unwrap();
+    // Held while live, then archived before delivery: the notice is discarded, not woken.
+    assert_eq!(rig.wakes.note_peer_unreachable("fedora", "o2", &parents, "refused").await, 1);
+    rig.core.workspace.set_chat_archived(ORCH, true).unwrap();
+    rig.advance(10 * WAKE_WINDOW_MS + 2 * USER_QUIET_MS);
+    rig.wakes.evaluate(ORCH, false).await;
+    rig.settle().await;
+    assert!(rig.wake_prompts().is_empty());
+    assert!(rig.wakes.status(ORCH).held.is_empty());
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repeated_disconnects_keep_one_current_notice_and_recovery_withdraws_it() {
+    let rig = Rig::new().await;
+    let parents = vec![ORCH.to_string()];
+    for outage in ["o1", "o2", "o3"] {
+        assert_eq!(rig.wakes.note_peer_unreachable("fedora", outage, &parents, "refused").await, 1);
+    }
+    assert_eq!(rig.wakes.status(ORCH).held.len(), 1, "a newer outage replaces the older notice");
+    rig.advance(10 * WAKE_WINDOW_MS + 2 * USER_QUIET_MS);
+    rig.wakes.evaluate(ORCH, false).await;
+    rig.settle().await;
+    assert!(rig.wake_prompts().is_empty());
+    assert!(rig.wakes.note_peer_reachable("fedora").await);
+    assert!(rig.wakes.status(ORCH).held.is_empty(), "a recovered link is not reported later");
+    // Stale notices expire instead of riding a much later wake.
+    rig.wakes.note_peer_unreachable("fedora", "o4", &parents, "refused").await;
+    rig.advance(31 * 60_000);
+    rig.worker_errors("w1").await;
+    rig.advance(10 * WAKE_WINDOW_MS);
+    rig.wakes.evaluate(ORCH, false).await;
+    rig.wait_for(|| !rig.wake_prompts().is_empty(), "the real wake").await;
+    assert!(rig.wake_prompts().iter().all(|p| !p.contains("is down")));
+    let _ = rig.finish.send(());
     rig.core.shutdown().await;
 }
 
@@ -231,7 +343,7 @@ async fn restart_reclaims_only_wake_rows() {
             hold_for_turn_end: false, issued_by: rig.core.device_id.clone(), issued_at: 1, edited_at: None,
             delivery_gate: (id == "user-row").then(|| mast_doc::QueueDeliveryGate::ReviewRequired {
                 previous_lease_id: "lease".into(), owner_device_id: rig.core.device_id.clone(), since_ms: 1, base_text_hash: "hash".into(),
-            }) }).unwrap();
+            }), source_chat_id: None }).unwrap();
     }
     let tick = rig.clock.clone();
     let restarted = OrchestratorWakes::new(rig.core.sessions.clone(), rig.core.doc_host.clone(),
@@ -242,7 +354,7 @@ async fn restart_reclaims_only_wake_rows() {
     // The first removal might not have reached the session snapshot before a
     // second crash; recovery must reclaim the same old row again.
     handle.doc().push_queued(&mast_doc::QueuedMessage { id: "wake-row".into(), text: "Worker updates".into(), attachments: vec![],
-        hold_for_turn_end: false, issued_by: rig.core.device_id.clone(), issued_at: 1, edited_at: None, delivery_gate: None }).unwrap();
+        hold_for_turn_end: false, issued_by: rig.core.device_id.clone(), issued_at: 1, edited_at: None, delivery_gate: None, source_chat_id: None }).unwrap();
     let tick = rig.clock.clone();
     let restarted_again = OrchestratorWakes::new(rig.core.sessions.clone(), rig.core.doc_host.clone(),
         rig.core.workspace.clone(), Some(rig.store.clone()), Arc::new(move || tick.load(Ordering::SeqCst)));
@@ -263,7 +375,7 @@ async fn restart_with_reports_off_drops_a_pulled_back_ordinary_report() {
     saved["orchestrators"][ORCH][0]["retired_messages"] = serde_json::json!([{"chat_id": ORCH, "message_id": "wake-row"}]);
     let handle = rig.core.doc_host.open(ORCH).unwrap();
     handle.doc().push_queued(&mast_doc::QueuedMessage { id: "wake-row".into(), text: "Worker updates".into(), attachments: vec![],
-        hold_for_turn_end: false, issued_by: rig.core.device_id.clone(), issued_at: 1, edited_at: None, delivery_gate: None }).unwrap();
+        hold_for_turn_end: false, issued_by: rig.core.device_id.clone(), issued_at: 1, edited_at: None, delivery_gate: None, source_chat_id: None }).unwrap();
     let mut settings = rig.wakes.settings(ORCH);
     settings.worker_reports = false;
     rig.wakes.set_settings(ORCH, settings).await;
@@ -359,9 +471,9 @@ async fn hand_off_reclaims_a_source_row_that_returns_after_restart() {
     handle.doc().push_queued(&mast_doc::QueuedMessage { id: "user-row".into(), text: "user message".into(), attachments: vec![],
         hold_for_turn_end: false, issued_by: rig.core.device_id.clone(), issued_at: 1, edited_at: None,
         delivery_gate: Some(mast_doc::QueueDeliveryGate::ReviewRequired { previous_lease_id: "lease".into(),
-            owner_device_id: rig.core.device_id.clone(), since_ms: 1, base_text_hash: "hash".into() }) }).unwrap();
+            owner_device_id: rig.core.device_id.clone(), since_ms: 1, base_text_hash: "hash".into() }), source_chat_id: None }).unwrap();
     let queued = mast_doc::QueuedMessage { id: "retired-row".into(), text: "Worker updates".into(), attachments: vec![],
-        hold_for_turn_end: false, issued_by: rig.core.device_id.clone(), issued_at: 1, edited_at: None, delivery_gate: None };
+        hold_for_turn_end: false, issued_by: rig.core.device_id.clone(), issued_at: 1, edited_at: None, delivery_gate: None, source_chat_id: None };
     handle.doc().push_queued(&queued).unwrap();
     let tick = rig.clock.clone();
     let restarted = OrchestratorWakes::new(rig.core.sessions.clone(), rig.core.doc_host.clone(), rig.core.workspace.clone(),
@@ -424,13 +536,13 @@ async fn hand_off_reclaims_a_queued_worker_report() {
     handle.doc().push_queued(&mast_doc::QueuedMessage {
         id: "queued-wake".into(), text: "Worker updates: queued report".into(), attachments: vec![],
         hold_for_turn_end: true, issued_by: rig.core.device_id.clone(), issued_at: 1,
-        edited_at: None, delivery_gate: None,
+        edited_at: None, delivery_gate: None, source_chat_id: None,
     }).unwrap();
     rig.core.doc_host.event_turns().register("queued-source", "queued-wake".into(), vec![
         mast_engine::orchestrator_wakes::WakeEvent {
             id: "event-1".into(), key: "report-1".into(), worker_chat_id: "queued-worker".into(),
             worker_title: None, kind: WakeEventKind::WorkerReport, summary: "queued report".into(),
-            report: Some("report body".into()), final_handback: None, at_ms: 1, repeats: 0, urgent: false,
+            report: Some("report body".into()), final_handback: None, at_ms: 1, repeats: 0, urgent: false, advisory: false,
         }
     ]);
     rig.wakes.hand_off_orchestrator("queued-source", "queued-successor", "queued-source").await.unwrap();
@@ -585,9 +697,57 @@ async fn hand_off_retry_after_settings_write_failure() {
     rig.core.shutdown().await;
 }
 
+/// Ends held turns. A `send` that arrives before the run has subscribed is kept
+/// for the next run, so a test that finishes a turn the moment it is in flight
+/// does not lose the signal.
+#[derive(Clone)]
+struct FinishSignal {
+    tx: tokio::sync::broadcast::Sender<()>,
+    pending: Arc<Mutex<usize>>,
+}
+
+struct FinishWait {
+    early: bool,
+    rx: tokio::sync::broadcast::Receiver<()>,
+}
+
+impl FinishSignal {
+    fn new() -> Self {
+        let (tx, _) = tokio::sync::broadcast::channel(16);
+        Self { tx, pending: Arc::new(Mutex::new(0)) }
+    }
+
+    /// Whether a run was already waiting for it.
+    fn send(&self, _: ()) -> bool {
+        let mut pending = self.pending.lock().unwrap();
+        if self.tx.receiver_count() == 0 {
+            *pending += 1;
+            return false;
+        }
+        let _ = self.tx.send(());
+        true
+    }
+
+    fn subscribe(&self) -> FinishWait {
+        let rx = self.tx.subscribe();
+        let mut pending = self.pending.lock().unwrap();
+        let early = *pending > 0;
+        *pending = pending.saturating_sub(1);
+        FinishWait { early, rx }
+    }
+}
+
+impl FinishWait {
+    async fn recv(&mut self) {
+        if !self.early {
+            let _ = self.rx.recv().await;
+        }
+    }
+}
+
 /// A turn that ends only when the test says so.
 struct HeldHarness {
-    finish: tokio::sync::broadcast::Sender<()>,
+    finish: FinishSignal,
     prompts: Arc<Mutex<Vec<String>>>,
     prompt_ready: Arc<tokio::sync::Notify>,
     /// Answers to the approvals runs asked for (`ask:<command>` prompts).
@@ -659,7 +819,7 @@ impl Harness for HeldHarness {
             message: "limit".into(), code: Some("usage_weekly".into()), resets_at: Some(1_000_500),
         })));
         let done = futures::stream::once(async move {
-            let _ = finish.recv().await;
+            finish.recv().await;
             Ok(AgentEvent::Done {
                 status: if limited { DoneStatus::Errored } else { DoneStatus::Completed },
                 result: None,
@@ -675,7 +835,7 @@ struct Rig {
     core: EngineCore,
     wakes: OrchestratorWakes,
     clock: Arc<AtomicI64>,
-    finish: tokio::sync::broadcast::Sender<()>,
+    finish: FinishSignal,
     prompts: Arc<Mutex<Vec<String>>>,
     prompt_ready: Arc<tokio::sync::Notify>,
     answers: Arc<Mutex<Vec<Vec<mast_proto::UserInputAnswer>>>>,
@@ -686,7 +846,7 @@ impl Rig {
     async fn new() -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.keep();
-        let (finish, _) = tokio::sync::broadcast::channel(16);
+        let finish = FinishSignal::new();
         let prompts = Arc::new(Mutex::new(Vec::new()));
         let prompt_ready = Arc::new(tokio::sync::Notify::new());
         let answers = Arc::new(Mutex::new(Vec::new()));
@@ -806,6 +966,22 @@ impl Rig {
 
     async fn settle(&self) {
         tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+
+    /// Whether an auto-continue nudge was issued to `chat`. The decision has
+    /// finished when `ingest_sessions` returns, so any nudge is queued by now
+    /// (`continue_worker` is awaited there, and `continue_worker_ready` calls
+    /// `queue_event_message` before returning); delivering the queue first
+    /// puts it in the transcript, with nothing to guess a wait for.
+    async fn nudge_issued(&self, chat: &str) -> bool {
+        let handle = self.core.doc_host.open(chat).unwrap();
+        self.core.doc_host.drain_queue(&handle).await;
+        let is_nudge = |text: &str| text.contains("auto-continue");
+        let queued = handle.doc().read_queue().unwrap().iter().any(|row| is_nudge(&row.text));
+        let written = handle.doc().read_entries().unwrap().iter().any(|entry| {
+            entry.parts.iter().any(|part| matches!(part, mast_doc::MessagePart::Text { text, .. } if is_nudge(text)))
+        });
+        queued || written || self.prompts.lock().unwrap().iter().any(|prompt| is_nudge(prompt))
     }
 }
 
@@ -946,8 +1122,7 @@ async fn worker_waiting_on_a_running_command_is_not_nudged_but_a_stopped_one_is(
             rig.wakes.ingest_sessions(&[session("cmd-worker", SessionStatus::Working)]).await;
             rig.wakes.ingest_sessions(&[done]).await;
         }
-        rig.settle().await;
-        assert!(!nudged(), "a worker waiting on a command gets no nudge");
+        assert!(!rig.nudge_issued("cmd-worker").await, "a worker waiting on a command gets no nudge");
     }
     auto_continue_finish(&rig, "cmd-worker").await;
     rig.wait_for(nudged, "nudge once nothing is pending").await;
@@ -982,8 +1157,7 @@ async fn worker_waiting_on_a_declared_background_wait_is_nudged_only_after_its_n
     rig.wakes.ingest_sessions(&[turn_started("bg-worker", now)]).await;
     mast_engine::agent_tools::declare_awaiting_background("bg-worker", now + 5, 30);
     finish_turn(&rig, "bg-worker", "bg-1").await;
-    rig.settle().await;
-    assert!(!nudged(), "a declared wait gets no nudge");
+    assert!(!rig.nudge_issued("bg-worker").await, "a declared wait gets no nudge");
     assert!(mast_engine::agent_tools::is_awaiting_background("bg-worker", now + 10));
     // The wake that ends the wait starts the next turn, which clears it; that
     // turn stopping with the item open is nudged.
@@ -1007,8 +1181,7 @@ async fn a_background_wait_declared_before_the_engine_saw_the_turn_begin_still_m
     rig.wakes.ingest_sessions(&[turn_started("early-worker", now)]).await;
     assert!(mast_engine::agent_tools::is_awaiting_background("early-worker", now + 10));
     finish_turn(&rig, "early-worker", "early-1").await;
-    rig.settle().await;
-    assert!(!nudged(), "the early declaration survives the late turn-start clear");
+    assert!(!rig.nudge_issued("early-worker").await, "the early declaration survives the late turn-start clear");
     // A declaration older than the turn that starts is cleared.
     rig.wakes.ingest_sessions(&[turn_started("early-worker", now + 1_000)]).await;
     assert!(!mast_engine::agent_tools::is_awaiting_background("early-worker", now + 1_001));
@@ -1028,8 +1201,7 @@ async fn a_command_running_for_over_an_hour_no_longer_mutes_its_worker() {
         let _within_the_hour = mast_engine::agent_tools::track_running_command_since_for_test("long-worker", "run-fresh", now - 59 * 60_000);
         rig.wakes.ingest_sessions(&[turn_started("long-worker", now)]).await;
         finish_turn(&rig, "long-worker", "long-1").await;
-        rig.settle().await;
-        assert!(!nudged(), "a command within the hour mutes");
+        assert!(!rig.nudge_issued("long-worker").await, "a command within the hour mutes");
     }
     let _past_the_hour = mast_engine::agent_tools::track_running_command_since_for_test("long-worker", "run-old", now - 61 * 60_000);
     rig.wakes.ingest_sessions(&[turn_started("long-worker", now + 1_000)]).await;
@@ -1386,21 +1558,18 @@ async fn a_running_turn_holds_the_batch_until_it_ends() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_draft_and_recent_activity_hold_delivery() {
+async fn a_fresh_draft_and_recent_activity_hold_delivery() {
     let rig = Rig::new().await;
     rig.worker_errors("w1").await;
     rig.wakes.note_user_activity(ORCH, Some(true)).await;
-    rig.advance(10 * USER_QUIET_MS);
+    let typed = rig.clock.load(Ordering::SeqCst);
+    rig.advance(2 * USER_QUIET_MS);
     rig.wakes.evaluate(ORCH, false).await;
     rig.settle().await;
-    assert!(
-        rig.wake_prompts().is_empty(),
-        "a draft holds however long it sits"
-    );
-    assert_eq!(
-        rig.wakes.status(ORCH).hold_reason,
-        Some(mast_proto::WakeHoldReason::Draft)
-    );
+    assert!(rig.wake_prompts().is_empty(), "a fresh draft holds");
+    let status = rig.wakes.status(ORCH);
+    assert_eq!(status.hold_reason, Some(mast_proto::WakeHoldReason::Draft));
+    assert_eq!(status.next_delivery_at_ms, Some(typed + DRAFT_STALE_MS), "on a timer");
 
     rig.advance(1_000);
     rig.wakes.note_user_activity(ORCH, Some(false)).await;
@@ -1642,8 +1811,12 @@ async fn a_tool_call_open_too_long_in_a_working_worker_is_told_to_the_manager_on
         assert!(!text.lines().any(|line| line.contains(quiet) && line.contains("no result for")), "{quiet} was flagged: {text}");
     }
 
-    // Told once: later ticks add nothing, even much later.
+    // Told once: later ticks add nothing, even much later. A held event is
+    // delivered during these ticks once the batch window ends, so wait for that
+    // delivery to land before counting.
     run_ticks(&rig, LONG_TOOL_CALL_MS).await;
+    rig.wait_for(|| rig.wake_prompts().join("\n").contains("no result for 20 min"), "the held event delivered").await;
+    rig.settle().await;
     assert_eq!(told(&rig).matches("no result for 20 min").count(), 1, "{}", told(&rig));
     assert!(rig.wakes.status(ORCH).settings.wakes_for(WakeEventKind::LongToolCall));
     rig.core.shutdown().await;
@@ -1796,7 +1969,7 @@ async fn queued_wake_is_discarded_if_coordinator_is_archived_before_dispatch() {
     handle.doc().push_queued(&mast_doc::QueuedMessage {
         id: "archive-queued-wake".into(), text: "Worker updates: queued report".into(), attachments: vec![],
         hold_for_turn_end: false, issued_by: rig.core.device_id.clone(), issued_at: 1,
-        edited_at: None, delivery_gate: None,
+        edited_at: None, delivery_gate: None, source_chat_id: None,
     }).unwrap();
     rig.core.doc_host.event_turns().register(ORCH, "archive-queued-wake".into(), vec![]);
     rig.core.workspace.set_chat_archived(ORCH, true).unwrap();
@@ -2003,7 +2176,7 @@ async fn concurrent_evaluations_queue_one_report() {
 async fn worker_reports_follow_the_user_first_holds() {
     let rig = Rig::new().await;
     rig.wakes.note_user_activity(ORCH, Some(true)).await;
-    rig.advance(10 * USER_QUIET_MS);
+    rig.advance(USER_QUIET_MS);
     let sent = rig.wakes.report_to_parent("w1", "all done").await.unwrap();
     assert_eq!(sent.held_reason, Some(mast_proto::WakeHoldReason::Draft));
     rig.settle().await;
@@ -2016,6 +2189,291 @@ async fn worker_reports_follow_the_user_first_holds() {
         "delivery after the draft",
     )
     .await;
+    let _ = rig.finish.send(());
+    rig.core.shutdown().await;
+}
+
+/// The 2026-11-30 incident: the user left text in the Manager's composer and
+/// never touched the chat again; three workers reported `heldReason: draft`
+/// and the Manager heard nothing for two hours. The report now says when it
+/// goes out, a timer is always pending, and the reports go out once the
+/// draft is stale, as one batch, once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_forgotten_draft_cannot_strand_worker_reports() {
+    let rig = Rig::new().await;
+    rig.wakes.note_user_activity(ORCH, Some(true)).await;
+    let typed = rig.clock.load(Ordering::SeqCst);
+    rig.advance(USER_QUIET_MS);
+    let sent = rig.wakes.report_to_parent("w1", "first worker done").await.unwrap();
+    assert_eq!(sent.delivery, "queuedForParent");
+    assert_eq!(sent.held_reason, Some(mast_proto::WakeHoldReason::Draft));
+    assert_eq!(sent.next_delivery_at_ms, Some(typed + DRAFT_STALE_MS));
+    rig.advance(60_000);
+    rig.wakes.report_to_parent("w2", "second worker done").await.unwrap();
+    let status = rig.wakes.status(ORCH);
+    assert_eq!(status.held.len(), 2);
+    assert_eq!(status.next_delivery_at_ms, Some(typed + DRAFT_STALE_MS), "a timer is pending");
+    rig.settle().await;
+    assert!(rig.wake_prompts().is_empty());
+    // Nobody comes back. The pending timer fires at the stale point.
+    rig.clock.store(typed + DRAFT_STALE_MS, Ordering::SeqCst);
+    rig.wakes.evaluate(ORCH, false).await;
+    rig.wait_for(|| !rig.wake_prompts().is_empty(), "the stranded reports").await;
+    rig.settle().await;
+    let prompts = rig.wake_prompts();
+    assert_eq!(prompts.len(), 1, "one batch");
+    assert!(prompts[0].contains("first worker done") && prompts[0].contains("second worker done"));
+    assert!(rig.wakes.status(ORCH).held.is_empty());
+    let _ = rig.finish.send(());
+    rig.core.shutdown().await;
+}
+
+/// The armed one-shot timer itself releases a draft-held report: nothing
+/// calls `evaluate` by hand. The stale point is set one real second away.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_draft_hold_timer_releases_the_report_by_itself() {
+    let rig = Rig::new().await;
+    rig.wakes.note_user_activity(ORCH, Some(true)).await;
+    rig.advance(DRAFT_STALE_MS - 1_000);
+    let sent = rig.wakes.report_to_parent("w1", "timer released report").await.unwrap();
+    assert_eq!(sent.held_reason, Some(mast_proto::WakeHoldReason::Draft));
+    // Fake time moves past the stale point and the batch window at once;
+    // the timer armed for one real second later then delivers.
+    rig.advance(WAKE_WINDOW_MS);
+    rig.wait_for(|| !rig.wake_prompts().is_empty(), "the timer's delivery").await;
+    rig.settle().await;
+    assert_eq!(rig.wake_prompts().iter().filter(|p| p.contains("timer released report")).count(), 1);
+    let _ = rig.finish.send(());
+    rig.core.shutdown().await;
+}
+
+/// Control: nobody in the chat, so the report goes out after the batch window.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn control_a_report_to_an_unattended_idle_parent_goes_out_after_the_window() {
+    let rig = Rig::new().await;
+    let now = rig.clock.load(Ordering::SeqCst);
+    let sent = rig.wakes.report_to_parent("w1", "plain report").await.unwrap();
+    assert_eq!(sent.held_reason, Some(mast_proto::WakeHoldReason::Window));
+    assert_eq!(sent.next_delivery_at_ms, Some(now + WAKE_WINDOW_MS));
+    rig.advance(WAKE_WINDOW_MS);
+    rig.wakes.evaluate(ORCH, false).await;
+    rig.wait_for(|| !rig.wake_prompts().is_empty(), "the report").await;
+    rig.settle().await;
+    assert_eq!(rig.wake_prompts().iter().filter(|p| p.contains("plain report")).count(), 1);
+    let _ = rig.finish.send(());
+    rig.core.shutdown().await;
+}
+
+/// A user who keeps typing in the Manager holds reports at most the cap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_active_user_holds_reports_at_most_the_cap() {
+    let rig = Rig::new().await;
+    let start = rig.clock.load(Ordering::SeqCst);
+    rig.wakes.report_to_parent("w1", "capped report").await.unwrap();
+    while rig.clock.load(Ordering::SeqCst) < start + USER_HOLD_MAX_MS - 60_000 {
+        rig.advance(60_000);
+        rig.wakes.note_user_activity(ORCH, Some(true)).await;
+        let status = rig.wakes.status(ORCH);
+        assert_eq!(status.held.len(), 1);
+        assert!(status.next_delivery_at_ms.is_some_and(|at| at <= start + USER_HOLD_MAX_MS));
+    }
+    rig.settle().await;
+    assert!(rig.wake_prompts().is_empty(), "held while the user is typing");
+    rig.clock.store(start + USER_HOLD_MAX_MS, Ordering::SeqCst);
+    rig.wakes.note_user_activity(ORCH, Some(true)).await;
+    rig.wait_for(|| !rig.wake_prompts().is_empty(), "delivery at the cap").await;
+    rig.settle().await;
+    assert_eq!(rig.wake_prompts().iter().filter(|p| p.contains("capped report")).count(), 1);
+    let _ = rig.finish.send(());
+    rig.core.shutdown().await;
+}
+
+/// The user is in the chat, then leaves: delivered once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn user_present_then_leaving_delivers_the_report_once() {
+    let rig = Rig::new().await;
+    rig.wakes.note_user_activity(ORCH, None).await;
+    let sent = rig.wakes.report_to_parent("w1", "while you were here").await.unwrap();
+    assert_eq!(sent.held_reason, Some(mast_proto::WakeHoldReason::RecentActivity));
+    rig.advance(USER_QUIET_MS);
+    rig.wakes.evaluate(ORCH, false).await;
+    rig.wait_for(|| !rig.wake_prompts().is_empty(), "delivery after the user left").await;
+    for _ in 0..3 {
+        rig.advance(USER_HOLD_MAX_MS);
+        rig.wakes.evaluate(ORCH, false).await;
+    }
+    rig.settle().await;
+    assert_eq!(rig.wake_prompts().iter().filter(|p| p.contains("while you were here")).count(), 1);
+    let _ = rig.finish.send(());
+    rig.core.shutdown().await;
+}
+
+/// The engine restarts with a held report, and the UI (a separate process)
+/// reports its stale draft again: the report still goes out, once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_report_survives_restart_and_a_stale_draft_cannot_hold_it() {
+    let rig = Rig::new().await;
+    rig.wakes.note_user_activity(ORCH, Some(true)).await;
+    rig.wakes.report_to_parent("w1", "report across restart").await.unwrap();
+    let tick = rig.clock.clone();
+    let restarted = OrchestratorWakes::new(rig.core.sessions.clone(), rig.core.doc_host.clone(),
+        rig.core.workspace.clone(), Some(rig.store.clone()), Arc::new(move || tick.load(Ordering::SeqCst)));
+    restarted.note_user_activity(ORCH, Some(true)).await;
+    let status = restarted.status(ORCH);
+    assert_eq!(status.held.len(), 1);
+    assert_eq!(status.hold_reason, Some(mast_proto::WakeHoldReason::Draft));
+    assert!(status.next_delivery_at_ms.is_some(), "a timer is pending after restart");
+    rig.advance(DRAFT_STALE_MS);
+    restarted.evaluate(ORCH, false).await;
+    rig.wait_for(|| rig.wake_prompts().iter().any(|p| p.contains("report across restart")), "restored report").await;
+    rig.settle().await;
+    assert_eq!(rig.wake_prompts().iter().filter(|p| p.contains("report across restart")).count(), 1);
+    let _ = rig.finish.send(());
+    rig.core.shutdown().await;
+}
+
+/// The Manager is mid-turn past the cap while two workers report; when the
+/// turn ends both go out in one batch, though the user is typing again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_busy_parent_gets_one_batch_when_it_goes_idle() {
+    let rig = Rig::new().await;
+    rig.core.doc_host.queue_message(ORCH, "opening", Vec::new()).unwrap();
+    rig.wait_for(|| rig.core.sessions.turn_in_flight(ORCH), "the orchestrator's turn").await;
+    let sent = rig.wakes.report_to_parent("w1", "busy report one").await.unwrap();
+    assert_eq!(sent.held_reason, Some(mast_proto::WakeHoldReason::Busy));
+    assert_eq!(sent.next_delivery_at_ms, None);
+    rig.advance(60_000);
+    rig.wakes.report_to_parent("w2", "busy report two").await.unwrap();
+    rig.advance(USER_HOLD_MAX_MS);
+    rig.wakes.note_user_activity(ORCH, Some(true)).await;
+    rig.wakes.evaluate(ORCH, false).await;
+    rig.settle().await;
+    assert!(rig.wake_prompts().is_empty(), "never mid-turn");
+    let _ = rig.finish.send(());
+    rig.wait_for(|| !rig.core.sessions.turn_in_flight(ORCH), "the turn to end").await;
+    rig.wakes.evaluate(ORCH, false).await;
+    rig.wait_for(|| !rig.wake_prompts().is_empty(), "the batch").await;
+    rig.settle().await;
+    let prompts = rig.wake_prompts();
+    assert_eq!(prompts.len(), 1);
+    assert!(prompts[0].contains("busy report one") && prompts[0].contains("busy report two"));
+    let _ = rig.finish.send(());
+    rig.core.shutdown().await;
+}
+
+/// Reports arrive while the user types and sends: whatever the interleaving
+/// (delivered, pulled back by the user's send, held), each report reaches
+/// the Manager exactly once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reports_racing_a_user_turn_are_delivered_exactly_once() {
+    let rig = Rig::new().await;
+    let texts: Vec<String> = (0..6).map(|n| format!("racing report {n}")).collect();
+    let mut tasks = Vec::new();
+    for (n, text) in texts.iter().cloned().enumerate() {
+        let wakes = rig.wakes.clone();
+        let worker = if n % 2 == 0 { "w1" } else { "w2" };
+        tasks.push(tokio::spawn(async move { wakes.report_to_parent(worker, &text).await.unwrap() }));
+        if n == 2 {
+            rig.wakes.note_user_activity(ORCH, Some(true)).await;
+            rig.advance(WAKE_WINDOW_MS);
+            rig.wakes.evaluate(ORCH, true).await;
+            rig.core.doc_host.queue_message(ORCH, "user message mid-race", Vec::new()).unwrap();
+            rig.wakes.note_user_activity(ORCH, Some(false)).await;
+        }
+    }
+    for task in tasks {
+        task.await.unwrap();
+    }
+    let handle = rig.core.doc_host.open(ORCH).unwrap();
+    let mut drained = false;
+    for _ in 0..60 {
+        let _ = rig.finish.send(());
+        rig.advance(USER_HOLD_MAX_MS);
+        rig.wakes.evaluate(ORCH, false).await;
+        rig.settle().await;
+        if !rig.core.sessions.turn_in_flight(ORCH)
+            && handle.doc().read_queue().unwrap().is_empty()
+            && rig.wakes.status(ORCH).held.is_empty()
+        {
+            drained = true;
+            break;
+        }
+    }
+    assert!(drained, "held: {:?}", rig.wakes.status(ORCH).held);
+    let prompts = rig.wake_prompts();
+    for text in &texts {
+        assert_eq!(prompts.iter().filter(|p| p.contains(text.as_str())).count(), 1, "{text}: {prompts:#?}");
+    }
+    assert!(rig.prompts.lock().unwrap().iter().any(|p| p == "user message mid-race"));
+    rig.core.shutdown().await;
+}
+
+/// A user send pulls a queued wake row back before it runs. Nothing calls
+/// `evaluate` afterwards: the session updates of the user's turn alone put
+/// the report back out once that turn ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_report_pulled_back_by_a_user_send_goes_out_after_that_turn() {
+    let rig = Rig::new().await;
+    let handle = rig.core.doc_host.open(ORCH).unwrap();
+    rig.wakes.report_to_parent("w1", "pulled back report").await.unwrap();
+    rig.advance(WAKE_WINDOW_MS);
+    {
+        // Hold the drain so the wake row is still queued when the user sends.
+        let _drain = handle.test_queue_drain_guard().await;
+        rig.wakes.evaluate(ORCH, false).await;
+        let queue = handle.doc().read_queue().unwrap();
+        assert!(queue.iter().any(|row| row.text.contains("pulled back report")), "{queue:?}");
+        rig.core.doc_host.queue_message(ORCH, "user message", Vec::new()).unwrap();
+        let queue = handle.doc().read_queue().unwrap();
+        assert_eq!(queue.iter().map(|row| row.text.as_str()).collect::<Vec<_>>(), vec!["user message"]);
+    }
+    assert!(rig.wakes.status(ORCH).held.is_empty(), "pulled-back events wait outside the core");
+    rig.wait_for_prompt(|prompt| prompt == "user message").await;
+    rig.wakes.ingest_sessions(&[session(ORCH, SessionStatus::Working)]).await;
+    assert!(rig.wake_prompts().is_empty());
+    // The pulled-back row counted as a delivery: one wake per window still
+    // applies, so the user's turn outlasts that window here.
+    rig.advance(WAKE_WINDOW_MS);
+    let _ = rig.finish.send(());
+    // With the window and the user's quiet period both over, the report may
+    // start its own turn as soon as the user's ends.
+    let reported = |rig: &Rig| rig.wake_prompts().iter().any(|p| p.contains("pulled back report"));
+    rig.wait_for(|| !rig.core.sessions.turn_in_flight(ORCH) || reported(&rig), "the user's turn to end").await;
+    rig.wakes.ingest_sessions(&[session(ORCH, SessionStatus::Idle)]).await;
+    rig.wait_for(|| rig.wake_prompts().iter().any(|p| p.contains("pulled back report")), "the pulled-back report").await;
+    rig.settle().await;
+    assert_eq!(rig.wake_prompts().iter().filter(|p| p.contains("pulled back report")).count(), 1);
+    let _ = rig.finish.send(());
+    rig.core.shutdown().await;
+}
+
+/// Reviewer → worker → Manager: the reviewer's report wakes only the worker,
+/// the worker's report reaches the Manager despite a forgotten draft, and
+/// neither is told twice or to the wrong chat.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nested_reviewer_worker_manager_reports_each_reach_their_parent_once() {
+    let rig = Rig::new().await;
+    rig.chat("r1", Some("w1"));
+    rig.wakes.note_user_activity(ORCH, Some(true)).await;
+    let to_worker = rig.wakes.report_to_parent("r1", "Merge gate: CLEAR @ abc123").await.unwrap();
+    assert_eq!(to_worker.parent_chat_id, "w1");
+    assert!(rig.wakes.status(ORCH).held.is_empty(), "the Manager never holds a grandchild's report");
+    rig.advance(WAKE_WINDOW_MS);
+    rig.wakes.evaluate("w1", false).await;
+    rig.wait_for(|| rig.wake_prompts().iter().any(|p| p.contains("Merge gate: CLEAR @ abc123")), "the worker's wake").await;
+    let _ = rig.finish.send(());
+    rig.wait_for(|| !rig.core.sessions.turn_in_flight("w1"), "the worker's turn to end").await;
+    let to_manager = rig.wakes.report_to_parent("w1", "STATUS: done, review CLEAR").await.unwrap();
+    assert_eq!(to_manager.parent_chat_id, ORCH);
+    assert_eq!(to_manager.held_reason, Some(mast_proto::WakeHoldReason::Draft));
+    rig.advance(DRAFT_STALE_MS);
+    rig.wakes.evaluate(ORCH, false).await;
+    rig.wait_for(|| rig.wake_prompts().iter().any(|p| p.contains("STATUS: done, review CLEAR")), "the Manager's wake").await;
+    rig.settle().await;
+    let prompts = rig.wake_prompts();
+    assert_eq!(prompts.iter().filter(|p| p.contains("Merge gate: CLEAR @ abc123")).count(), 1);
+    assert_eq!(prompts.iter().filter(|p| p.contains("STATUS: done, review CLEAR")).count(), 1);
+    assert!(rig.wakes.status("w1").held.is_empty() && rig.wakes.status(ORCH).held.is_empty());
     let _ = rig.finish.send(());
     rig.core.shutdown().await;
 }
@@ -2467,5 +2925,52 @@ async fn an_autonomous_worker_auto_continues_by_default_and_a_plain_child_does_n
     rig.wait_for(|| nudged("ac-auto-w"), "the autonomous worker's continuation").await;
     assert!(!nudged("ac-plain-w"));
     let _ = rig.finish.send(());
+    rig.core.shutdown().await;
+}
+
+fn stored_events(rig: &Rig) -> serde_json::Value {
+    let path = rig.store.with_file_name("orchestrator-wake-events.json");
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn advisory_expiry_is_saved_and_survives_a_restart() {
+    let rig = Rig::new().await;
+    let parents = vec![ORCH.to_string()];
+    assert_eq!(rig.wakes.note_peer_unreachable("fedora", "o1", &parents, "refused").await, 1);
+    assert!(stored_events(&rig)["orchestrators"][ORCH].as_array().is_some_and(|e| e.len() == 1));
+    // Past its lifetime; an evaluation drops it from the held set and the store.
+    rig.advance(31 * 60_000);
+    rig.wakes.evaluate(ORCH, false).await;
+    assert!(rig.wakes.status(ORCH).held.is_empty());
+    assert!(stored_events(&rig)["orchestrators"].get(ORCH).is_none_or(|e| e.as_array().unwrap().is_empty()), "the expired notice left the saved record");
+    let tick = rig.clock.clone();
+    let restarted = OrchestratorWakes::new(rig.core.sessions.clone(), rig.core.doc_host.clone(),
+        rig.core.workspace.clone(), Some(rig.store.clone()), Arc::new(move || tick.load(Ordering::SeqCst)));
+    assert!(restarted.status(ORCH).held.is_empty());
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unexpired_advisory_survives_a_restart_and_expires_after_it() {
+    let rig = Rig::new().await;
+    let parents = vec![ORCH.to_string()];
+    rig.wakes.note_peer_unreachable("fedora", "o1", &parents, "refused").await;
+    rig.advance(10 * 60_000);
+    let tick = rig.clock.clone();
+    let restarted = OrchestratorWakes::new(rig.core.sessions.clone(), rig.core.doc_host.clone(),
+        rig.core.workspace.clone(), Some(rig.store.clone()), Arc::new(move || tick.load(Ordering::SeqCst)));
+    assert_eq!(restarted.status(ORCH).held.len(), 1);
+    rig.advance(21 * 60_000);
+    restarted.evaluate(ORCH, false).await;
+    assert!(restarted.status(ORCH).held.is_empty());
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_withdrawal_is_saved_even_when_no_notice_was_held() {
+    let rig = Rig::new().await;
+    assert!(!rig.wakes.note_peer_reachable("fedora").await);
+    assert!(stored_events(&rig)["withdrawn_advisories"]["peer:fedora"].is_i64());
     rig.core.shutdown().await;
 }

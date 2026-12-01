@@ -11,8 +11,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{
-    ARTIFACT_PREFIX, DocDriftStatus, DocStatusChange, DriftFinding, DriftKind, KnownSymbols,
-    LivingDocClass, LivingDocRow, RepoTree, check_markdown, repo_path, staleness::apply_land,
+    ARTIFACT_PREFIX, DocDeltaRef, DocDriftStatus, DocStatusChange, DriftFinding, DriftKind,
+    FILE_PREFIX, KnownSymbols, LivingDocClass, LivingDocRow, RepoTree, check_markdown, repo_path,
+    staleness::apply_land,
 };
 
 /// File name inside the directory given to [`LivingDocStore::open`].
@@ -218,6 +219,94 @@ impl LivingDocStore {
         })?
     }
 
+    /// Record that a retired directive leaves `doc_id` holding stale text:
+    /// one delta per `key`, so repeating the call (a retry, a distinct
+    /// operation id, another trigger) changes nothing. An untracked document
+    /// gets a row; a tracked one keeps its status and class. Returns whether
+    /// anything changed.
+    pub fn owe_update(
+        &self,
+        project: &str,
+        doc_id: &str,
+        owner_scope_item_id: &str,
+        key: &str,
+        summary: &str,
+    ) -> Result<bool, String> {
+        if doc_id.is_empty() || key.is_empty() {
+            return Err("an owed update needs a document and a key".to_owned());
+        }
+        self.update(project, |ledger| {
+            if !ledger.rows.iter().any(|row| row.doc_id == doc_id) {
+                ledger.rows.push(LivingDocRow {
+                    doc_id: doc_id.to_owned(),
+                    owner_scope_item_id: owner_scope_item_id.to_owned(),
+                    ..LivingDocRow::default()
+                });
+            }
+            let Some(row) = ledger.rows.iter_mut().find(|row| row.doc_id == doc_id) else {
+                return false;
+            };
+            match row.pending_deltas.iter_mut().find(|delta| delta.key == key) {
+                Some(existing) if existing.summary == summary => false,
+                Some(existing) => {
+                    existing.summary = summary.to_owned();
+                    true
+                }
+                None => {
+                    row.pending_deltas.push(DocDeltaRef {
+                        work_item_id: owner_scope_item_id.to_owned(),
+                        summary: summary.to_owned(),
+                        key: key.to_owned(),
+                    });
+                    true
+                }
+            }
+        })
+    }
+
+    /// Remove the delta `key` from `doc_id` (the document was updated, the
+    /// supersession was reversed, or the user dismissed it). A row that only
+    /// existed to carry deltas goes with its last one. Returns whether a delta
+    /// was removed.
+    pub fn clear_delta(&self, project: &str, doc_id: &str, key: &str) -> Result<bool, String> {
+        self.update(project, |ledger| {
+            let Some(index) = ledger.rows.iter().position(|row| row.doc_id == doc_id) else {
+                return false;
+            };
+            let row = &mut ledger.rows[index];
+            let before = row.pending_deltas.len();
+            row.pending_deltas.retain(|delta| delta.key != key);
+            let removed = row.pending_deltas.len() != before;
+            let bare = row.pending_deltas.is_empty()
+                && row.watch_globs.is_empty()
+                && row.linked_req_ids.is_empty()
+                && row.current_hash.is_empty()
+                && row.verified_at_commit.is_none()
+                && row.owed_since_commit.is_none()
+                && row.drift_status == DocDriftStatus::Fresh;
+            if removed && bare {
+                ledger.rows.remove(index);
+            }
+            removed
+        })
+    }
+
+    /// The keys of the deltas `doc_id` carries (empty when untracked).
+    pub fn delta_keys(&self, project: &str, doc_id: &str) -> Vec<String> {
+        self.ledger(project)
+            .rows
+            .iter()
+            .find(|row| row.doc_id == doc_id)
+            .map(|row| {
+                row.pending_deltas
+                    .iter()
+                    .filter(|delta| !delta.key.is_empty())
+                    .map(|delta| delta.key.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Run the structural check over every row `read_doc` can read as text
     /// (it gets the `doc_id`). Changelogs are history and are skipped. Rows
     /// with findings become `DriftDetected`; a drifted row that now checks
@@ -243,6 +332,10 @@ impl LivingDocStore {
                     continue;
                 }
                 if repo_path(row).is_some_and(|path| !path.ends_with(".md")) {
+                    continue;
+                }
+                // A `file:` row's id is never handed to `read_doc`.
+                if row.doc_id.starts_with(FILE_PREFIX) {
                     continue;
                 }
                 let Some(text) = read_doc(&row.doc_id) else {
@@ -522,6 +615,110 @@ mod tests {
             .check_drift("p", "c2", &KnownSymbols::default(), &tree, text)
             .unwrap();
         assert_eq!(store.ledger("p"), before);
+    }
+
+    #[test]
+    fn an_owed_update_is_idempotent_on_its_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LivingDocStore::open(dir.path()).unwrap();
+        assert!(store.owe_update("p", "", "p", "k", "s").is_err(), "a document is needed");
+        assert!(store.owe_update("p", "repo:a.md", "p", "", "s").is_err(), "a key is needed");
+        assert_eq!(store.owe_update("p", "repo:a.md", "proj", "directive:d1", "D-1 is replaced"), Ok(true));
+        // A retry, another trigger or a new operation id: no second delta, no change.
+        assert_eq!(store.owe_update("p", "repo:a.md", "proj", "directive:d1", "D-1 is replaced"), Ok(false));
+        let before = store.ledger("p");
+        assert_eq!(before.rows.len(), 1);
+        assert_eq!(before.rows[0].pending_deltas.len(), 1);
+        assert_eq!(before.rows[0].pending_deltas[0].key, "directive:d1");
+        assert_eq!(before.rows[0].owner_scope_item_id, "proj", "an untracked document gets a bare row");
+        // A changed summary updates the delta in place; another directive adds one.
+        assert_eq!(store.owe_update("p", "repo:a.md", "proj", "directive:d1", "D-1 is replaced by D-4"), Ok(true));
+        assert_eq!(store.owe_update("p", "repo:a.md", "proj", "directive:d2", "D-2 expired"), Ok(true));
+        let rows = store.ledger("p").rows;
+        assert_eq!(rows[0].pending_deltas.len(), 2);
+        assert_eq!(rows[0].pending_deltas[0].summary, "D-1 is replaced by D-4");
+        assert_eq!(store.delta_keys("p", "repo:a.md"), ["directive:d1", "directive:d2"]);
+        // The write survives a reopen.
+        drop(store);
+        let reopened = LivingDocStore::open(dir.path()).unwrap();
+        assert_eq!(reopened.delta_keys("p", "repo:a.md").len(), 2);
+    }
+
+    #[test]
+    fn a_tracked_document_keeps_its_status_and_class_when_it_is_owed_an_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LivingDocStore::open(dir.path()).unwrap();
+        track(
+            &store,
+            LivingDocRow {
+                class: LivingDocClass::Arch,
+                drift_status: DocDriftStatus::OwedUpdate,
+                owed_since_commit: Some("c0".into()),
+                ..doc("repo:a.md")
+            },
+        );
+        store.owe_update("p", "repo:a.md", "proj", "directive:d1", "s").unwrap();
+        let row = &store.ledger("p").rows[0];
+        assert_eq!((row.class, row.drift_status), (LivingDocClass::Arch, DocDriftStatus::OwedUpdate));
+        assert_eq!(row.owed_since_commit.as_deref(), Some("c0"));
+    }
+
+    #[test]
+    fn clearing_the_last_delta_removes_a_bare_row_and_keeps_a_tracked_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LivingDocStore::open(dir.path()).unwrap();
+        store.owe_update("p", "repo:bare.md", "proj", "directive:d1", "s").unwrap();
+        store.owe_update("p", "repo:bare.md", "proj", "directive:d2", "s").unwrap();
+        assert_eq!(store.clear_delta("p", "repo:bare.md", "directive:d1"), Ok(true));
+        assert_eq!(store.clear_delta("p", "repo:bare.md", "directive:d1"), Ok(false), "a repeat removes nothing");
+        assert_eq!(store.ledger("p").rows.len(), 1, "one delta left, so the row stays");
+        assert_eq!(store.clear_delta("p", "repo:bare.md", "directive:d2"), Ok(true));
+        assert!(store.ledger("p").rows.is_empty(), "a row that only carried deltas goes with its last one");
+        assert_eq!(store.clear_delta("p", "repo:nothing.md", "directive:d1"), Ok(false));
+
+        track(
+            &store,
+            LivingDocRow { watch_globs: vec!["crates/**".into()], current_hash: "h".into(), ..doc("artifact:plan") },
+        );
+        store.owe_update("p", "artifact:plan", "proj", "directive:d1", "s").unwrap();
+        assert_eq!(store.clear_delta("p", "artifact:plan", "directive:d1"), Ok(true));
+        assert_eq!(store.ledger("p").rows.len(), 1, "a tracked row is never removed");
+        assert!(store.delta_keys("p", "artifact:plan").is_empty());
+    }
+
+    #[test]
+    fn a_worker_note_without_a_key_is_not_a_directive_delta() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LivingDocStore::open(dir.path()).unwrap();
+        track(
+            &store,
+            LivingDocRow {
+                pending_deltas: vec![DocDeltaRef { work_item_id: "w".into(), summary: "note".into(), key: String::new() }],
+                ..doc("repo:a.md")
+            },
+        );
+        store.owe_update("p", "repo:a.md", "proj", "directive:d1", "s").unwrap();
+        assert_eq!(store.delta_keys("p", "repo:a.md"), ["directive:d1"], "a note has no key to list");
+        store.clear_delta("p", "repo:a.md", "directive:d1").unwrap();
+        assert_eq!(store.ledger("p").rows[0].pending_deltas.len(), 1, "the worker note stays");
+    }
+
+    #[test]
+    fn the_drift_check_never_hands_a_file_row_to_the_reader() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LivingDocStore::open(dir.path()).unwrap();
+        let file_id = crate::living_docs::file_doc_id("dev-1", "C:\\notes\\a.md");
+        store.owe_update("p", &file_id, "proj", "directive:d1", "s").unwrap();
+        track(&store, doc("repo:a.md"));
+        let tree = FsRepoTree::new(dir.path());
+        let seen = std::sync::Mutex::new(Vec::new());
+        store
+            .check_drift("p", "c1", &KnownSymbols::default(), &tree, |id| {
+                seen.lock().unwrap().push(id.to_owned());
+                Some("fine".into())
+            })
+            .unwrap();
+        assert_eq!(*seen.lock().unwrap(), ["repo:a.md"]);
     }
 
     #[test]

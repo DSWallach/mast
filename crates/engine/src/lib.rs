@@ -25,6 +25,8 @@ pub mod human_only;
 pub mod lead_role;
 pub mod path_leases;
 pub mod peer_git;
+pub mod peer_call;
+pub mod peer_ledger;
 pub mod peer_link;
 pub mod peer_outbound;
 pub mod artifact_questions;
@@ -41,6 +43,7 @@ pub mod chat_workspace_plan;
 pub mod context_slice;
 pub mod context_usage;
 pub mod diff_sync;
+pub mod directives;
 pub mod provenance;
 pub mod diff_targets;
 pub mod doc_host;
@@ -51,6 +54,7 @@ pub mod friction_import;
 pub mod git_gate;
 mod http_error;
 pub mod instance_lock;
+mod approval_proposals;
 mod handoff_role_file;
 mod handoff_roles;
 pub mod instruction_delivery;
@@ -64,12 +68,15 @@ pub mod merge_queue;
 pub mod manager_controls;
 pub mod manager_status;
 pub mod model_fit;
+pub(crate) mod model_defaults;
 mod model_catalogs;
 pub mod orchestrator_wakes;
 mod automatic_manager_handoff;
 mod coordinator_handoff;
 mod credit_fallback;
+mod worker_swap;
 mod stale_needs_you;
+pub mod quota_admission;
 pub mod quota_broker;
 pub mod quota_probes;
 pub mod quota_settings;
@@ -177,12 +184,24 @@ pub enum EngineError {
     Io(#[from] std::io::Error),
     #[error("{0}")]
     Other(String),
+    #[error("a worker swap is starting a successor")]
+    WorkerSwapInProgress,
+    #[error("{0}")]
+    QuotaHeld(String),
+    #[error("Waiting for the active provider turn to finish")]
+    ProviderTurnBusy,
+    #[error("This provider submission has already been claimed")]
+    QuotaAlreadyClaimed,
+    /// The submission's attempt id belongs to another operation or chat. The
+    /// command is refused, never treated as a claimed replay.
+    #[error("This provider submission does not match the operation or chat it was recorded for")]
+    QuotaMismatch,
     /// A typed Work Outline instruction-delivery refusal. Its display is the
     /// wire form (`instruction-delivery/{json}`), so RPC failures carry the
     /// typed outcome; command resolutions use `message` and store the
     /// outcome on the command row.
     #[error(transparent)]
-    InstructionDelivery(mast_proto::InstructionDeliveryRejection),
+    InstructionDelivery(Box<mast_proto::InstructionDeliveryRejection>),
 }
 
 /// Epoch millis now — the doc/journal timestamp base.
@@ -323,6 +342,21 @@ impl EngineCore {
     pub async fn test_work_item_launch_guard(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.work_item_launch.test_gate().await
     }
+    /// Skip the provider quota gate, for fake harnesses that have no provider to read.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn test_disable_quota_gate(&self) {
+        self.sessions.test_disable_quota();
+        self.work_item_launch.test_disable_quota();
+    }
+    /// Skip only the launch-time quota check and turn the per-turn gate back on (the
+    /// test isolation env switches it off), so turns read the offline fixture.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn test_disable_launch_quota_gate(&self) {
+        self.sessions.test_enable_quota();
+        self.work_item_launch.test_disable_quota();
+    }
     #[cfg(debug_assertions)]
     #[doc(hidden)]
     pub fn test_inject_work_item_launch_fault(&self, step: work_outline_launch::LaunchStep) {
@@ -398,6 +432,37 @@ impl EngineCore {
         edge: Option<EdgeConfig>,
         lock: InstanceLock,
     ) -> Result<Self, EngineError> {
+        Self::assemble_locked(profile, registry, default_harness, edge, lock, None)
+    }
+
+    /// [`Self::assemble`] with explicit agent-account dirs, so a test never
+    /// reads or links the real default logins.
+    #[cfg(test)]
+    pub(crate) fn assemble_with_accounts(
+        data_dir: &Path,
+        registry: Arc<HarnessRegistry>,
+        default_harness: HarnessId,
+        edge: Option<EdgeConfig>,
+        accounts: AgentAccountsConfig,
+    ) -> Result<Self, EngineError> {
+        let org_id = env_or("MAST_ORG_ID", DEFAULT_ORG_ID);
+        let user_id = env_or("MAST_USER_ID", DEFAULT_USER_ID);
+        let profile = EngineProfile::development(data_dir, &org_id, &user_id);
+        mast_proto::env::assert_test_home_isolated(data_dir);
+        std::fs::create_dir_all(data_dir)?;
+        let lock = InstanceLock::acquire(data_dir)?;
+        Self::assemble_locked(profile, registry, default_harness, edge, lock, Some(accounts))
+    }
+
+    /// `accounts` overrides the environment-resolved default logins.
+    fn assemble_locked(
+        profile: EngineProfile,
+        registry: Arc<HarnessRegistry>,
+        default_harness: HarnessId,
+        edge: Option<EdgeConfig>,
+        lock: InstanceLock,
+        accounts: Option<AgentAccountsConfig>,
+    ) -> Result<Self, EngineError> {
         let data_dir = profile.device_root();
         mast_proto::env::assert_test_home_isolated(data_dir);
         mast_proto::env::assert_test_home_isolated(profile.store_root());
@@ -407,6 +472,8 @@ impl EngineCore {
         // This device's harness enablement (Settings → Agents) rides the
         // engine data dir — per-device, like the CLI installs it gates.
         registry.load_prefs(data_dir);
+        // Runtime model catalog (`models.json`), re-read on each catalog read.
+        mast_harness::model_config::install(data_dir);
         #[cfg(feature = "startup-bench")]
         let store_started = std::time::Instant::now();
         let store = Arc::new(DocsStore::open(profile.store_root())?);
@@ -463,6 +530,23 @@ impl EngineCore {
             workspace.clone(), doc_host.clone(), sessions.clone(),
             doc_host.execution_scope().expect("repos wired").clone(),
         );
+        let agent_accounts_config =
+            accounts.unwrap_or_else(|| AgentAccountsConfig::detect(data_dir));
+        let managed_accounts = ManagedAccounts::new(ManagedAccountsConfig::new(
+            data_dir,
+            agent_accounts_config.claude_config_dir.clone(),
+            agent_accounts_config.codex_home.clone(),
+        ));
+        sessions.set_managed_accounts(managed_accounts.clone());
+        let agent_accounts = AgentAccounts::new(agent_accounts_config.clone());
+        quota_probes::wire_launch_quota(
+            &quota_probes::QuotaService::shared(&workspace.store_root()),
+            &work_item_launch,
+            &agent_accounts,
+            &sessions,
+            &doc_host,
+            &workspace,
+        );
         let orchestrator_wakes = orchestrator_wakes::OrchestratorWakes::new(
             sessions.clone(),
             doc_host.clone(),
@@ -481,6 +565,7 @@ impl EngineCore {
         sessions.agent_tokens().admin().set_store(data_dir.join("admin-grants.json"));
         sessions.agent_tokens().personal_assistant().set_store(data_dir.join("personal-assistant.json"));
         sessions.agent_tokens().pending_handoffs.open(data_dir.join("pending-role-handoffs.json"))?;
+        workspace.open_approval_proposals(data_dir.join("approval-proposals.json"));
         doc_host.set_sessions(sessions.clone());
         sessions.set_doc_host(doc_host.clone());
         // Before recovery, so a side chat interrupted by the restart is
@@ -490,6 +575,7 @@ impl EngineCore {
             archived => tracing::info!(archived, "archived side chats left without a pane"),
         }
         doc_host.spawn_side_chat_reaper();
+        doc_host.quota_waker()(None);
         let soak = mast_harness::soak::enabled();
         match if soak {
             Ok(0)
@@ -530,7 +616,6 @@ impl EngineCore {
         // Queued-attachment support: the doc host resolves `pending://` refs
         // against this store and pushes staged bytes to remote hosts.
         doc_host.set_uploads(uploads.clone());
-        let agent_accounts_config = AgentAccountsConfig::detect(data_dir);
         sessions.set_generated_images(
             uploads.clone(),
             agent_accounts_config.codex_home.join("generated_images"),
@@ -547,7 +632,7 @@ impl EngineCore {
                 uploads.clone(),
             )
         });
-        let scheduled_tasks = scheduled_tasks::ScheduledTasks::open(profile.store_root(), workspace.clone(), doc_host.clone(), sessions.clone(), registry.clone(), work_item_launch.clone(), orchestrator_wakes.clone())?;
+        let scheduled_tasks = scheduled_tasks::ScheduledTasks::open(profile.store_root(), profile.device_root(), workspace.clone(), doc_host.clone(), sessions.clone(), registry.clone(), work_item_launch.clone(), orchestrator_wakes.clone())?;
         let external_import = external_import::ExternalSessionImporter::new(
             store_for_import.clone(),
             &device_id,
@@ -794,14 +879,7 @@ impl EngineCore {
                 }
             });
         }
-        let managed_accounts = ManagedAccounts::new(ManagedAccountsConfig::new(
-            data_dir,
-            agent_accounts_config.claude_config_dir.clone(),
-            agent_accounts_config.codex_home.clone(),
-        ));
-        sessions.set_managed_accounts(managed_accounts.clone());
         context_usage.set_managed_accounts(managed_accounts.clone());
-        let agent_accounts = AgentAccounts::new(agent_accounts_config);
         let titles = TitleGenerator::new(workspace.clone(), registry.clone(), repos.clone());
         if let Some(usage) = sessions.token_usage() { titles.set_token_usage(usage); }
         titles.set_managed_accounts(managed_accounts.clone());
@@ -883,10 +961,21 @@ impl EngineCore {
             // Later changes arrive as events (a successor, an archive).
             let (reconcile_workspace, reconcile_sessions) = (workspace.clone(), sessions.clone());
             tokio::task::spawn_blocking(move || stale_needs_you::reconcile(&reconcile_workspace, &reconcile_sessions));
-            credit_fallback::start(
+            // Fallback and the drain read the broker's last readings; without
+            // a broker (nothing launched yet) everything is unknown, as before.
+            let quota = Arc::new(quota_probes::QuotaView::new(quota_probes::QuotaService::shared(&workspace.store_root())));
+            let cancel = credit_fallback::start_with_headroom(
                 workspace.clone(), sessions.clone(), work_item_launch.clone(), orchestrator_wakes.clone(),
-                doc_host.clone(), artifacts.clone(),
-            )
+                doc_host.clone(), artifacts.clone(), quota.clone(),
+            );
+            worker_swap::start(
+                credit_fallback::swapper(
+                    workspace.clone(), sessions.clone(), work_item_launch.clone(), orchestrator_wakes.clone(),
+                    doc_host.clone(), artifacts.clone(), quota.clone(),
+                ),
+                sessions.clone(), quota, cancel.child_token(),
+            );
+            cancel
         };
         let context_swap = (!soak).then(|| {
             let hook = context_usage::swap::live_hook(
@@ -900,9 +989,11 @@ impl EngineCore {
             workspace.clone(),
             work_item_launch.clone(),
             Some(data_dir.join("review-dispatches.json")),
-        );
+        )
+        .with_agent_accounts(agent_accounts.clone());
         let work_queue_cancel = tokio_util::sync::CancellationToken::new();
         let build_queue = build_jobs::startup::open(data_dir, Arc::new(BuildWake(doc_host.clone())));
+        let review_dispatch = review_dispatch.with_approved_build_verdicts(build_queue.is_ok());
         match &build_queue {
             Ok(_) => {}
             Err(reason @ build_jobs::startup::Unavailable::Invalid(_)) => {
@@ -915,6 +1006,17 @@ impl EngineCore {
             let workspace = workspace.clone();
             jobs.serve(move |jobs| agent_tools::apply_build_approvals(jobs, &workspace))
         });
+        if let (Ok(jobs), false) = (&build_queue, soak) {
+            // An archive that happened while the engine was down, or before its cancel ran.
+            // Stopping a running job reaches the build host, so it runs on its own thread.
+            let (jobs, workspace) = (jobs.clone(), workspace.clone());
+            std::thread::spawn(move || {
+                let cancelled = jobs.cancel_for_archived_owners(&|chat| workspace.archived_without_successor(chat));
+                if cancelled > 0 {
+                    tracing::info!(cancelled, "cancelled build jobs owned by archived chats");
+                }
+            });
+        }
         let merge_queue = match (&build_queue, sessions.agent_tokens().pending_handoffs.living_docs()) {
             (Ok(jobs), Some(ledger)) => spec_orchestrator::open_merge_queue(data_dir, jobs.clone(), ledger)
                 .inspect_err(|error| tracing::warn!(%error, "merge queue is unavailable"))
@@ -932,6 +1034,13 @@ impl EngineCore {
         if !soak {
             // Worker reports queued for chats here by devices this one paired with.
             peer_outbound::spawn(data_dir.to_path_buf(), orchestrator_wakes.clone(), peer_outbound_cancel.clone());
+        }
+        // Writes a previous run sent to a paired device and never saw answered stay on
+        // their chat's count; asking what became of them resumes here, and never resends.
+        match peer_call::PeerCallCtx::new(data_dir, workspace.clone(), work_item_launch.clone(), &sessions.agent_tokens()) {
+            Ok(ctx) if !soak => ctx.resume(),
+            Ok(_) => {}
+            Err(error) => tracing::warn!(%error, "peer-calls.json is unavailable; unresolved peer writes are not counted"),
         }
         if !soak {
         let mut work_queue_dispatcher = work_queue::WorkQueueDispatcher::new(
@@ -990,11 +1099,32 @@ impl EngineCore {
             });
         }
         if !soak {
+            // Retires the copies of replaced directives this device owns.
+            directives::retire::spawn(
+                workspace.clone(),
+                sessions.agent_tokens().pending_handoffs.living_docs(),
+                artifacts.clone(),
+                data_dir.to_path_buf(),
+                work_queue_cancel.clone(),
+            );
+        }
+        // The embedded driver runs under soak and needs the card closed by the engine like a live one.
+        if !soak || cfg!(feature = "ui-driver-hooks") {
+            // Raises and closes each project's directive review card and notices.
+            directives::card::spawn(workspace.clone(), work_queue_cancel.clone());
+        }
+        if !soak {
             scheduled_tasks.start();
         }
         {
             let scheduled_tasks = scheduled_tasks.clone();
             spaces_sync.set_space_holds(Arc::new(move || scheduled_tasks.task_space_ids()));
+        }
+        // Integration binaries drive fake harnesses with no provider to read.
+        #[cfg(all(debug_assertions, not(test)))]
+        if std::env::var_os("MAST_TEST_QUOTA_GATE_OFF").is_some() {
+            sessions.test_disable_quota();
+            work_item_launch.test_disable_quota();
         }
         Ok(Self {
             scheduled_tasks,
@@ -1062,6 +1192,34 @@ impl EngineCore {
 
     #[cfg(test)]
     pub fn start_external_runs(&self) {}
+
+    /// Start the approved-build sweep: every few seconds it turns an approving review verdict
+    /// into its one build job, whatever happened to the notification (matrix R2 to R14). It
+    /// needs no chat, so a restart or a lost wake only delays it.
+    #[cfg(not(test))]
+    pub fn start_approved_build_sweep(&self) {
+        let Ok(jobs) = &self.build_queue else { return };
+        let (tools, jobs, cancel) =
+            (self.rpc_service().agent_tools().clone(), jobs.clone(), self.work_queue_cancel.clone());
+        tokio::spawn(async move {
+            // The sweep links jobs, so it waits for recovery to settle `running` rows first.
+            tokio::select! {
+                _ = cancel.cancelled() => return,
+                _ = jobs.wait_recovered() => {}
+            }
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
+                }
+                let (tools, jobs) = (tools.clone(), jobs.clone());
+                let _ = tokio::task::spawn_blocking(move || tools.sweep_approved_builds(&jobs)).await;
+            }
+        });
+    }
+
+    #[cfg(test)]
+    pub fn start_approved_build_sweep(&self) {}
 
     /// Attach the auth service (before building the RPC service / relays).
     pub fn set_auth(&self, auth: Auth) {
@@ -1206,6 +1364,9 @@ impl EngineCore {
         .with_review_dispatch(self.review_dispatch.clone())
         .with_orchestrator_wakes(self.orchestrator_wakes.clone());
         rpc = rpc.with_scheduled_tasks(self.scheduled_tasks.clone());
+        if let Some(queue) = &self.merge_queue {
+            rpc = rpc.with_merge_queue(queue.clone());
+        }
         rpc = match &self.build_queue {
             Ok(jobs) => rpc.with_build_jobs(jobs.clone()),
             Err(reason) => rpc.without_build_jobs(reason),
@@ -1274,10 +1435,22 @@ impl EngineCore {
         self.workspace.disconnect_edge();
     }
 
+    #[doc(hidden)]
+    pub fn offline_quota_fixture(&self) -> quota_probes::OfflineQuotaFixture {
+        quota_probes::OfflineQuotaFixture::new(&self.workspace.store_root())
+    }
+
     /// Graceful teardown: settle live runs (streaming entries stamped `aborted`),
     /// kill live PTYs, stamp our workspace `lastSeenAt`, and flush every open doc
     /// snapshot.
     pub async fn shutdown(&self) {
+        self.drain_workers().await;
+        self.workspace.shutdown();
+        // Break the sessions ⇄ doc-host retain cycle after shutdown.
+        self.sessions.clear_doc_host();
+    }
+
+    async fn drain_workers(&self) {
         self.automatic_manager_handoff.cancel();
         self.credit_fallback.cancel();
         let retention=self.token_usage_retention.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
@@ -1343,10 +1516,6 @@ impl EngineCore {
         self.doc_host.shutdown_workers().await;
         self.doc_host.flush_all();
         self.orchestrator_wakes.flush_receipts().await;
-        self.workspace.shutdown();
-        // Break the sessions ⇄ doc-host retain cycle so the replaced graph can
-        // actually be freed once the last handle drops.
-        self.sessions.clear_doc_host();
     }
 }
 
@@ -1668,6 +1837,7 @@ impl Engine {
         core.previews.start(projects, preview_signaling).await;
         if !mast_harness::soak::enabled() {
             core.start_external_runs();
+            core.start_approved_build_sweep();
         }
         // Mast is built from source; do not poll the upstream release feed.
         tracing::info!(device_id = %core.device_id, "engine core assembled");

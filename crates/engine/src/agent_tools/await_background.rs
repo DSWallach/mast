@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use super::{AgentToolError, AgentToolsService, CallContext, lock, parse_args};
 
-/// The longest any mute lasts, for a declaration and for a running command.
+/// The longest a declared background wait mutes auto-continue.
 pub(super) const MAX_MINUTES: u64 = 60;
 
 #[derive(Debug, Clone, Copy)]

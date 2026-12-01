@@ -27,6 +27,8 @@ pub(crate) fn require_process_per_test(test: &str) {
 
 #[path = "../acp_lifecycle.rs"]
 mod acp_lifecycle;
+#[path = "../archived_wake.rs"]
+mod archived_wake;
 #[path = "../actual_model.rs"]
 mod actual_model;
 #[path = "../agent_tools.rs"]
@@ -63,6 +65,8 @@ mod diff_sync_repair;
 mod diff_targets;
 #[path = "../diff_targets_sync.rs"]
 mod diff_targets_sync;
+#[path = "../directive_retire_rpc.rs"]
+mod directive_retire_rpc;
 #[path = "../e2e.rs"]
 mod e2e;
 #[path = "../external_import.rs"]
@@ -203,6 +207,8 @@ mod work_outline_user_actions_rpc;
 mod workspace_files;
 #[path = "../worker_context_window.rs"]
 mod worker_context_window;
+#[path = "../worker_swap.rs"]
+mod worker_swap;
 #[path = "../role_default_model.rs"]
 mod role_default_model;
 #[path = "../credit_fallback.rs"]

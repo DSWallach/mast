@@ -367,6 +367,7 @@ fn write_foreign_command(core: &EngineCore, id: &str, payload: SessionCommandPay
             expires_at: None,
             status: SessionCommandStatus::Pending,
             resolution: None,
+            source_chat_id: None,
         })
         .unwrap();
 }
@@ -588,6 +589,7 @@ async fn an_unsupported_harness_rejects_without_writing_the_user_message() {
             expires_at: None,
             status: SessionCommandStatus::Pending,
             resolution: None,
+            source_chat_id: None,
         })
         .unwrap();
     rig.core.doc_host.drain_commands(&handle).await;
@@ -1319,8 +1321,8 @@ fn host_rejection(error: mast_engine::EngineError) -> mast_proto::InstructionDel
         .unwrap_or_else(|| panic!("not a typed rejection: {wire}"));
     match error {
         mast_engine::EngineError::InstructionDelivery(rejection) => {
-            assert_eq!(rejection, parsed);
-            rejection
+            assert_eq!(*rejection, parsed);
+            *rejection
         }
         other => panic!("{other:?}"),
     }

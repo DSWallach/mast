@@ -819,6 +819,12 @@ impl Shell {
                     RequiredActionsEvent::OpenItem { space_id, item_id } => {
                         this.open_work_item_in_overview(space_id.clone(), item_id.clone(), cx)
                     }
+                    RequiredActionsEvent::OpenDirectiveDiff { space_id, item_id } => {
+                        this.open_directive_diff(space_id.clone(), item_id.clone(), cx)
+                    }
+                    RequiredActionsEvent::OpenDirectives { space_id, item_id } => {
+                        this.open_work_item_in_overview(space_id.clone(), item_id.clone(), cx)
+                    }
                     RequiredActionsEvent::OpenProposals { .. } | RequiredActionsEvent::Close => {}
                 });
                 self.item_needs = Some(ItemNeeds {

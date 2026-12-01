@@ -54,7 +54,24 @@ The generic request tools refuse the marker and any title that starts "Review
 proposed approval rule", so an agent cannot dress up another request as a
 proposal. The same chat proposing the same rule again, for example after its
 script changed, updates its one open card with the new digest. Another chat gets
-its own card. A pending card from before the
+its own card. The marker is only text, so
+the Space's host also keeps its own record of every proposal the tool makes
+(`approval-proposals.json` in the engine data directory: the card's rule id, the
+Space, the proposing Chat and a fingerprint of the rule the card shows; it is
+never synced, entries older than 30 days are dropped). Accepting saves an
+agent-made rule only if the host finds a matching entry, so a card an agent
+wrote without the tool, a card whose rule was changed, or another Chat's copy of
+a rule is refused with "not made by the proposal tool" and stays open to
+decline. An entry older than 30 days no longer verifies. Only the Space's host
+can check, so Accept on any other device is refused: the app turns Accept off
+there and names the host. Turning an accepted rule on or off, or saving it again
+unchanged, needs no new proposal. Saving a rule in the Settings editor takes it
+over: it is stored as the user's own and is not checked, even when an agent
+proposed it. Any save still marked as the agent's is checked, whatever else it
+changes. If the file is lost or unreadable (the host logs a warning), open cards
+are refused until the agent proposes the rule again. The file is plain JSON in
+the engine data directory, so it stops cards forged through tools and the
+registry, not an agent that can edit files on the host. A pending card from before the
 marker existed shows a notice instead of Accept: ask the agent to propose the
 rule again, or decline it. Both the Mast app and the host's engine need this
 version for Accept to appear.
@@ -62,7 +79,28 @@ version for Accept to appear.
 A rule may pin a **repository executable**, a relative path such as
 `scripts/<name>.sh` inside a checkout. The Space's host device fingerprints the
 file when you save the rule, and a proposal from an agent shows the same
-digest, size and first lines for you to review. Saving again in the editor
+digest, size and as many whole lines as fit in the card. The card holds 4,000
+characters in all, and nothing the user relies on is cut silently: the rule is
+shown whole or the proposal is refused (any proposal whose rule, script or not,
+displays over 1,200 characters, and any label with a hidden character, which
+would sit raw in the card's title), the agent's note is collapsed to one line so
+it cannot imitate the card's own lines, capped at 400 characters and says when
+it was cut, and the
+script preview gets the room left (at most about 2,000 characters) and says how
+many lines are shown, or that the first line itself is cut. The rest is pinned
+but unseen until you open the file. Invisible and direction-changing characters
+(controls, soft hyphen, bidirectional and tag characters, variation selectors,
+fillers and line separators) are spelled out as `\u{..}` in the script and as
+JSON `\uXXXX` in the rule, which still parses to the same value.
+
+The pin covers only the script file. Every script card says so: anything the
+script sources, runs or reads can change after you accept. The card also lists
+files the script reads with `source` or `.` (eight names of 60 characters at
+most, then "and N more"). That scan is a best-effort heuristic. It misses
+`eval "$(cat x)"`, running another script with `sh other.sh`, and `elif`
+conditions, so no warning is not proof that the script reads nothing else.
+
+Saving again in the editor
 fingerprints the current contents. If the file's contents change, the rule
 stops matching until you save it again. Files over 1 MiB are never pinned. A
 device that does not host the Space cannot fingerprint, so it rejects a save
@@ -418,6 +456,25 @@ returns the job already running. While a job is awaiting review the button reads
   propose a revised plan with its evidence. The panel shows a summary, the evidence
   and a diff of the plan. The proposal is held on the owner device; nothing is
   written yet. A change too long to show in full cannot be applied from the panel.
+- **Needs your decision.** When the model finds a discrepancy but cannot tell who
+  approved the change, what scope it has, or whether it supersedes the pinned plan,
+  it asks instead of guessing, even when it proposes no edit. Each question becomes
+  one Required Action on the project (and appears under **Re-sync documentation**
+  with its sources), showing the conflicting sources, the decision needed and what
+  happens next. Answer it in Needs You. The next re-sync reads your answer as
+  decision evidence, with the question and the time you answered. The pinned plan
+  stays as it is until a specific proposed edit is shown here and you apply it. A
+  request stays open until you answer it, or until a check that succeeds no longer
+  asks it, or an edit is applied; Mast then closes it as superseded, and that never
+  counts as your answer. A failed check keeps every open question. While a question
+  is open, re-syncing again with the same documents asks nothing new, and the same
+  question is never raised twice. Questions are matched by their wording, ignoring
+  case and spacing, so a check that rewords a question raises a new request and
+  closes the old one. Closing a request without an answer means you chose not to
+  decide, and that question is not asked again. A run with no change and no
+  question raises no Required Action. **Re-sync documentation** (not "View
+  re-sync") is the button while questions are open; it runs a new check only once
+  every question has been answered or closed.
 - **Apply or Decline.** Apply is tied to exactly the proposal you saw. It publishes
   a new revision of the same plan artifact, and only if the plan is still at the
   revision the proposal was based on and still pinned as primary; otherwise nothing
@@ -429,7 +486,7 @@ returns the job already running. While a job is awaiting review the button reads
 
 This release changes only the primary plan. Other documents, repository files and
 instructions are read but not edited, and decisions are taken from document text
-only, not from instruction history.
+and from your answers to re-sync questions, not from instruction history.
 
 ## Work Item Details
 
@@ -442,7 +499,7 @@ Chat. Sections stay collapsed until you open them.
 | Header | Breadcrumb, title, status, **Start Chat**, **Archive…** or **Restore**. |
 | Description | Free text. |
 | Instructions | This scope's own instructions, the inheritance toggle (non-root items), reordering, and **Save** / **Cancel**. |
-| Effective instructions | What a Chat launched here receives, in order, marked Local or Inherited with the source item, plus the precedence rule and the size budget. |
+| Effective instructions | What a Chat launched here receives, in order, marked Local or Inherited with the source item, plus the precedence rule and the size budget. For a project with a Manager record, the budget also counts the built-in Manager role, which is listed first. |
 | Execution | The resolved setup and its source (this item, an ancestor, the Space default, or the Space folder), **Edit**, **Validate**, and **Reset to inherited**. Chats running with a different setup are listed as exceptions. |
 | External references | PR, ticket, and URL links. They open according to your web-link preference. |
 | Chats | Associated Chats. Use **Associate…** to add one or **Disassociate** to remove one. |
@@ -457,8 +514,9 @@ instructions. It also holds the Space settings below.
 
 | Setting | Choices | Effect |
 | --- | --- | --- |
-| Worker default model | **Default (Sonnet 5.5)** or any Claude Code model the device lists | The Claude Code model a worker chat starts on when its launch names none. An explicit model wins. Chosen in the Space root's **Default models** section, which offers only models `list_models` reports for Claude Code; once the list has loaded, a stored model it no longer has stays visible, flagged, until replaced. |
+| Worker default model | **Default (Sonnet 5.5)** or any Claude Code model the device lists | The Claude Code model a worker chat starts on when its launch names none. An explicit model wins. Chosen in the **Models** section (the Worker row of the Space root), whose editor offers only models `list_models` reports for the harness shown; once the list has loaded, a stored model it no longer has stays visible, flagged, until replaced. |
 | Manager default model | **Default (Opus 5.5)** or any Claude Code model the device lists | The same for a Manager launch (including queue auto-start). Both are also set with the user-only `setRoleDefaultModel` mutation. |
+| Per-role model defaults | Inherit, Auto (read-only for now) or a value, per field | A model, reasoning effort and context window for each launch role (`worker`, `reviewer`, `verifier`, `lead`, `manager`, `coordinator`, and `assistant` on the Space root only), set on the Space, on a project, or on any item, where it also applies to the item's descendants. Each field resolves on its own, in this order: experiment pin, the launch's own choice, the nearest item override, the project default, the Space default, Auto, then the built-in. Set with the user-only `setRoleModelDefault` mutation (hosts that advertise `role-model-defaults-v1`; agents, the assistant and the system are refused, and a retried operation id applies once). The Worker and Manager models above, the Worker window below and a project Manager's worker model are the same cells: setting one through either mutation changes the other. A reviewer with no default of its own takes the Worker's Space default. At launch an effort the harness lacks is lowered to the nearest one it offers, a window is applied to Codex only, and either change is noted in the launch reply. When the Reviewer default shares the implementer's model family and another family is signed in, review dispatch swaps it and records the swap and any fallback reason on the dispatch. A retried launch keeps the config its first attempt stored, and a hand-off successor keeps its own config. A launch that names no config runs on the harness of its resolved model default when the device offers that harness, and a review always launches on the reviewer it records. A context window must be one of the offered sizes at every level, and the assistant's default can be set on the Space root only. Each role's setting at one level is one last-writer-wins value, so two devices editing different fields of the same role at the same time keep only one of the edits. Setting the Space Worker window to Inherit writes null, which reads back as the 200K default. With nothing set, every launch is as before. The **Models** section of the Space root, a project and an item shows one row per role with each field's value and where it comes from; its editor sends only the fields that were changed, and is read-only for an archived item or a host without the capability. |
 | Worker context window | **Default (200K)**, 64K, 128K, 272K, 500K, **No cap** | The context window a new Codex worker chat starts with when its launch names none. |
 | Worker tool-call checkpoint | **Default (150)**, 100, 250, 400, **Off** | How many tool calls one worker turn makes between checkpoint nudges. |
 
@@ -533,7 +591,9 @@ so the model's limit applies.
 - Turning off inheritance on an item starts a new boundary. Ancestor work-item
   instructions stop there, but Space-root instructions still apply.
 - A Chat launch records an immutable **revision** of its effective instructions.
-  A revision allows at most 9,000 characters and 32 entries.
+  A revision allows at most 9,000 characters and 32 entries. For a project
+  with a Manager record, the built-in Manager role counts toward both limits,
+  at edit time and in the budget meter.
 - If the instructions change after launch, the Chat shows **Instructions
   changed** in its header, on its Outline row, and on List rows. The
   Chat continues to use its applied revision until you act. Click **Compare** to

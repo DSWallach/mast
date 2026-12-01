@@ -336,6 +336,27 @@ impl SessionDoc {
         serde_json::from_str(&value).ok()
     }
 
+    /// The most tokens the current harness session has reported. A harness
+    /// that compacts mid-turn lowers [`Self::context_usage`] before any
+    /// turn-end check reads it; the peak keeps the crossing visible.
+    pub fn context_peak(&self) -> Option<u64> {
+        match self.doc.get_map("meta").get("contextPeak")? {
+            loro::ValueOrContainer::Value(LoroValue::I64(n)) => u64::try_from(n).ok(),
+            _ => None,
+        }
+    }
+
+    /// [`Self::context_usage`] with its tokens raised to [`Self::context_peak`]:
+    /// what a context-limit hand-off judges.
+    pub fn context_usage_at_peak(&self) -> Option<mast_proto::ContextUsage> {
+        let usage = self.context_usage()?;
+        let tokens = match (usage.tokens, self.context_peak()) {
+            (Some(now), Some(peak)) => Some(now.max(peak)),
+            (now, peak) => now.or(peak),
+        };
+        Some(mast_proto::ContextUsage { tokens, ..usage })
+    }
+
     pub fn update_context_usage(
         &self,
         tokens: Option<u64>,
@@ -346,17 +367,26 @@ impl SessionDoc {
             tokens: tokens.or(previous.tokens),
             window: window.filter(|n| *n > 0).or(previous.window),
         };
+        let peak = tokens
+            .filter(|n| *n <= i64::MAX as u64 && self.context_peak().is_none_or(|peak| *n > peak));
+        if let Some(peak) = peak {
+            self.doc.get_map("meta").insert("contextPeak", peak as i64)?;
+        }
         if next != previous {
             self.doc
                 .get_map("meta")
                 .insert("contextUsage", serde_json::to_string(&next)?)?;
+        }
+        if next != previous || peak.is_some() {
             self.doc.commit();
         }
         Ok(())
     }
 
     pub fn clear_context_usage(&self) -> Result<(), DocError> {
-        self.doc.get_map("meta").delete("contextUsage")?;
+        let meta = self.doc.get_map("meta");
+        meta.delete("contextUsage")?;
+        meta.delete("contextPeak")?;
         self.doc.commit();
         Ok(())
     }
@@ -371,12 +401,94 @@ impl SessionDoc {
     /// Insert a complete message entry (user/system messages, command-side inserts).
     /// Streaming assistant entries go through [`SegmentWriter`].
     pub fn push_message(&self, entry: &SessionMessageEntry) -> Result<(), DocError> {
+        self.push_message_uncommitted(entry)?;
+        self.doc.commit();
+        Ok(())
+    }
+
+    /// [`Self::push_message`] without the commit, for a caller that commits
+    /// the message together with another change. Atomic on failure: a partly
+    /// written entry is removed again, so the caller's pending changes never
+    /// carry half a message into the next commit.
+    pub(crate) fn push_message_uncommitted(&self, entry: &SessionMessageEntry) -> Result<(), DocError> {
         let messages = self.doc.get_list("messages");
-        let map = messages.push_container(LoroMap::new())?;
-        write_entry_scalar_fields(&map, entry)?;
-        let parts = map.insert_container("parts", LoroList::new())?;
-        for part in &entry.parts {
-            push_part(&parts, part)?;
+        let written = (|| -> Result<(), DocError> {
+            let map = messages.push_container(LoroMap::new())?;
+            write_entry_scalar_fields(&map, entry)?;
+            #[cfg(test)]
+            fault::hit(fault::Point::PushMessagePartial)?;
+            let parts = map.insert_container("parts", LoroList::new())?;
+            for part in &entry.parts {
+                push_part(&parts, part)?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = written {
+            return Err(match self.remove_uncommitted_message(&entry.id) {
+                Ok(()) => error,
+                Err(rollback) => DocError::Schema(format!(
+                    "writing message {} failed ({error}) and so did removing the partial entry ({rollback})",
+                    entry.id
+                )),
+            });
+        }
+        Ok(())
+    }
+
+    /// Delete the entries with this id (found by id, not position, so a
+    /// concurrent append cannot shift the target). Used to undo an uncommitted
+    /// [`Self::push_message_uncommitted`].
+    pub(crate) fn remove_uncommitted_message(&self, id: &str) -> Result<(), DocError> {
+        let messages = self.doc.get_list("messages");
+        let id_of = |index: usize| match messages.get(index) {
+            Some(loro::ValueOrContainer::Container(loro::Container::Map(map))) => match map.get("id") {
+                Some(loro::ValueOrContainer::Value(LoroValue::String(s))) => Some(Some(s.to_string())),
+                _ => Some(None),
+            },
+            _ => None,
+        };
+        // Newest first. An entry whose id was never written is the partial
+        // push itself, when it is the last one.
+        for index in (0..messages.len()).rev() {
+            match id_of(index) {
+                Some(Some(found)) if found == id => return Ok(messages.delete(index, 1)?),
+                Some(None) if index + 1 == messages.len() => return Ok(messages.delete(index, 1)?),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Insert complete entries immediately before the entry with id `anchor`,
+    /// in the given order and in one commit, so a delivery's earlier messages
+    /// read ahead of the message that carried them even when that message was
+    /// written first and the turn has already streamed output after it. An
+    /// entry whose id is already present is skipped. With no such anchor the
+    /// entries are appended.
+    pub fn insert_messages_before(&self, anchor: &str, entries: &[SessionMessageEntry]) -> Result<(), DocError> {
+        let messages = self.doc.get_list("messages");
+        let id_at = |index: usize| match messages.get(index) {
+            Some(loro::ValueOrContainer::Container(loro::Container::Map(map))) => match map.get("id") {
+                Some(loro::ValueOrContainer::Value(LoroValue::String(id))) => Some(id.to_string()),
+                _ => None,
+            },
+            _ => None,
+        };
+        let present: std::collections::HashSet<String> = (0..messages.len()).filter_map(id_at).collect();
+        let mut at = (0..messages.len()).find(|index| id_at(*index).as_deref() == Some(anchor));
+        for entry in entries.iter().filter(|entry| !present.contains(&entry.id)) {
+            let map = match at {
+                Some(index) => {
+                    at = Some(index + 1);
+                    messages.insert_container(index, LoroMap::new())?
+                }
+                None => messages.push_container(LoroMap::new())?,
+            };
+            write_entry_scalar_fields(&map, entry)?;
+            let parts = map.insert_container("parts", LoroList::new())?;
+            for part in &entry.parts {
+                push_part(&parts, part)?;
+            }
         }
         self.doc.commit();
         Ok(())
@@ -641,6 +753,9 @@ impl SessionDoc {
         }
         if let Some(expires_at) = entry.expires_at {
             map.insert("expiresAt", expires_at)?;
+        }
+        if let Some(source) = &entry.source_chat_id {
+            map.insert("sourceChatId", source.as_str())?;
         }
         map.insert(
             "status",
@@ -2174,6 +2289,7 @@ mod tests {
             expires_at: None,
             status: SessionCommandStatus::Pending,
             resolution: None,
+            source_chat_id: None,
         };
         doc.queue_command(&entry).unwrap();
         doc.set_command_status("c1", SessionCommandStatus::Applied, None)
@@ -2207,6 +2323,7 @@ mod tests {
             expires_at: None,
             status: SessionCommandStatus::Pending,
             resolution: None,
+            source_chat_id: None,
         }
     }
 
@@ -2474,5 +2591,55 @@ mod context_usage_tests {
         assert_eq!(rebuilt.context_usage(), host.context_usage());
         rebuilt.clear_context_usage().unwrap();
         assert_eq!(rebuilt.context_usage(), None);
+    }
+
+    #[test]
+    fn the_peak_outlives_a_compaction_until_the_session_is_cleared() {
+        let host = SessionDoc::init("peak-chat").unwrap();
+        host.update_context_usage(Some(218_000), Some(1_000_000)).unwrap();
+        // The harness compacted mid-turn: current usage drops, the peak holds.
+        host.update_context_usage(Some(17_000), None).unwrap();
+        assert_eq!(host.context_usage().unwrap().tokens, Some(17_000));
+        assert_eq!(host.context_peak(), Some(218_000));
+        assert_eq!(host.context_usage_at_peak().unwrap().tokens, Some(218_000));
+        assert_eq!(host.context_usage_at_peak().unwrap().window, Some(1_000_000));
+        let replica = SessionDoc::from_doc(LoroDoc::new());
+        replica.doc().import(&host.export_snapshot().unwrap()).unwrap();
+        assert_eq!(replica.context_peak(), Some(218_000));
+        let rebuilt = crate::rebuild_thin_doc(&host).unwrap().doc;
+        assert_eq!(rebuilt.context_peak(), Some(218_000));
+        assert_eq!(rebuilt.context_usage().unwrap().tokens, Some(17_000));
+        // A fresh harness session starts a fresh peak.
+        rebuilt.clear_context_usage().unwrap();
+        assert_eq!(rebuilt.context_peak(), None);
+        assert_eq!(rebuilt.context_usage_at_peak(), None);
+    }
+}
+
+/// Test-only fault injection for the uncommitted write paths.
+#[cfg(test)]
+pub(crate) mod fault {
+    use std::cell::Cell;
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(crate) enum Point {
+        PushMessagePartial,
+        QueueRowWrite,
+        ClaimSettle,
+    }
+
+    thread_local!(static ARMED: Cell<Option<Point>> = const { Cell::new(None) });
+
+    /// Fail the next pass through `point` (once).
+    pub(crate) fn arm(point: Point) {
+        ARMED.with(|armed| armed.set(Some(point)));
+    }
+
+    pub(crate) fn hit(point: Point) -> Result<(), crate::DocError> {
+        if ARMED.with(|armed| armed.get()) == Some(point) {
+            ARMED.with(|armed| armed.set(None));
+            return Err(crate::DocError::Schema(format!("injected fault at {point:?}")));
+        }
+        Ok(())
     }
 }

@@ -23,19 +23,14 @@ use gpui::{
     AnyElement, Context, Entity, EventEmitter, FocusHandle, Focusable, SharedString, Subscription,
     WeakEntity, Window, div, prelude::*, px,
 };
-use mast_proto::{
-    ArchiveWorkItemParams, CreateWorkItemExternalReferenceParams, FieldPatch,
-    RemoveWorkItemExternalReferenceParams, RestoreWorkItemParams, UpdateWorkItemParams,
-    WorkItemChanges,
-};
+use mast_proto::{ArchiveWorkItemParams, RestoreWorkItemParams, UpdateWorkItemParams, WorkItemChanges};
 
 use super::actions::{ActionTask, new_operation_id};
-use super::chips::{self, TextTooltip};
 use super::command::{
     WorkOutlineArchiveRequest, WorkOutlineConfirmRequest, WorkOutlineParentChoice,
 };
 use super::model::{self, OutlineChat};
-use super::store::{WorkItemEffectiveStatus, WorkItemStatus, WorkItemView, WorkOutlineSnapshot};
+use super::store::{WorkItemStatus, WorkItemView, WorkOutlineSnapshot};
 use crate::composer::skill_completion::{SkillCompletion, SkillInsertion, SkillSource};
 use crate::composer::{ComposerInput, ComposerInputEvent};
 use crate::shell::Shell;
@@ -66,8 +61,41 @@ mod swarm_section;
 #[cfg(feature = "snapshot")]
 pub(crate) use swarm_section::preview_snapshot as swarm_preview_snapshot;
 
-#[path = "details_role_models.rs"]
-mod role_models_section;
+#[path = "details_models.rs"]
+mod models_section;
+
+#[path = "details_sections.rs"]
+mod sections_support;
+
+#[path = "details_header.rs"]
+mod header_section;
+
+#[path = "details_chats.rs"]
+mod chats_section;
+
+#[path = "details_queue.rs"]
+mod queue_section;
+
+#[path = "details_waiting.rs"]
+mod waiting_section;
+
+#[path = "details_description.rs"]
+mod description_section;
+
+#[path = "details_references.rs"]
+mod references_section;
+
+#[path = "details_directives.rs"]
+mod directives_section;
+
+#[path = "details_documentation.rs"]
+mod documentation_section;
+
+#[path = "details_project.rs"]
+mod project_section;
+
+#[path = "details_resync.rs"]
+mod resync_section;
 
 #[path = "details_manager.rs"]
 mod manager_section;
@@ -214,6 +242,11 @@ pub(crate) enum DetailsEvent {
         text: String,
         error: bool,
     },
+    /// "Open diff" on the Directives section: the project's hand-off contents.
+    OpenDirectiveDiff {
+        space_id: String,
+        item_id: String,
+    },
 }
 
 /// A parsed external-reference URL.
@@ -274,93 +307,6 @@ pub(crate) fn parse_reference(raw: &str) -> Option<ParsedReference> {
     }
 }
 
-fn inventory_with_owner_error(mut value: serde_json::Value, error: &str) -> serde_json::Value {
-    if let Some(items) = value.get_mut("pending").and_then(|p| p.as_array_mut()) {
-        items.push(format!("Owner unavailable: {error}").into());
-    }
-    value
-}
-
-fn inventory_from_read_reply(reply: serde_json::Value, expected_project: &str) -> Result<serde_json::Value, String> {
-    let value = reply.get("inventory").ok_or("Invalid documentation inventory reply")?;
-    if value.is_null() { return Ok(serde_json::Value::Null); }
-    let inventory: mast_proto::project_document_inventory::DocumentationInventory = serde_json::from_value(value.clone())
-        .map_err(|_| "Invalid documentation inventory reply")?;
-    if inventory.project_id != expected_project || [&inventory.project_id, &inventory.task_id, &inventory.destination_id, &inventory.owner_device_id].iter().any(|id| id.trim().is_empty())
-        || inventory.artifacts.iter().any(|item| item.id.trim().is_empty() || item.owner_item_id.trim().is_empty())
-    {
-        return Err("Invalid documentation inventory reply".into());
-    }
-    Ok(value.clone())
-}
-
-/// How a queue entry reads in the compact queue list. This view has no pull
-/// request cache, so a linked PR it cannot see points at the Tracker instead
-/// of claiming a lookup is in progress.
-fn queue_state_label(entry: &mast_proto::QueueEntry) -> String {
-    use mast_proto::QueueEntryState;
-    match entry.state {
-        QueueEntryState::Ready if entry.facts_pending => "PR status: see Tracker".into(),
-        QueueEntryState::Ready => "ready".into(),
-        QueueEntryState::Running => "running".into(),
-        QueueEntryState::Blocked => "blocked".into(),
-        QueueEntryState::Stalled => match entry.stall {
-            Some(stall) => format!("stalled: {}", crate::queue_activity::stall_text(stall)),
-            None => "stalled".into(),
-        },
-        QueueEntryState::Done => "done".into(),
-        // This compact view has no pull request cache, so a wait that depends on a
-        // merge cannot be told from here.
-        QueueEntryState::Waiting => "waiting: see Tracker".into(),
-    }
-}
-
-#[cfg(test)]
-mod queue_label_tests {
-    use mast_proto::{QueueEntry, QueueEntryState, QueueStall};
-
-    fn entry(state: QueueEntryState, facts_pending: bool) -> QueueEntry {
-        QueueEntry { work_item_id: "w".into(), title: "T".into(), state, facts_pending, stall: None, waiting_on: Vec::new() }
-    }
-
-    #[test]
-    fn a_stalled_item_says_why() {
-        let stalled = QueueEntry {
-            stall: Some(QueueStall::Idle { minutes: Some(45) }),
-            ..entry(QueueEntryState::Stalled, false)
-        };
-        assert_eq!(super::queue_state_label(&stalled), "stalled: idle 45m");
-        let errored = QueueEntry { stall: Some(QueueStall::Errored), ..stalled };
-        assert_eq!(super::queue_state_label(&errored), "stalled: errored");
-    }
-
-    #[test]
-    fn a_linked_pr_this_view_cannot_see_points_at_the_tracker() {
-        assert_eq!(super::queue_state_label(&entry(QueueEntryState::Ready, true)), "PR status: see Tracker");
-        assert_eq!(super::queue_state_label(&entry(QueueEntryState::Ready, false)), "ready");
-        assert_eq!(super::queue_state_label(&entry(QueueEntryState::Done, false)), "done");
-    }
-}
-
-#[cfg(test)]
-mod inventory_tests {
-    #[test]
-    fn owner_failure_keeps_pending_task_link() {
-        let reservation = serde_json::json!({"taskId": "task", "observedAt": 0, "pending": ["Creation pending"]});
-        let shown = super::inventory_with_owner_error(reservation, "offline");
-        assert_eq!(shown["taskId"], "task");
-        assert!(shown["pending"].as_array().unwrap().iter().any(|v| v == "Owner unavailable: offline"));
-    }
-
-    #[test]
-    fn unexpected_read_reply_is_an_error_not_an_absent_inventory() {
-        assert!(super::inventory_from_read_reply(serde_json::json!({"taskId": "legacy"}), "p").is_err());
-        assert!(super::inventory_from_read_reply(serde_json::json!({"inventory": {}}), "p").is_err());
-        assert!(super::inventory_from_read_reply(serde_json::json!({"inventory": {"taskId": "x", "observedAt": 0}}), "p").is_err());
-        assert!(super::inventory_from_read_reply(serde_json::json!({"inventory": null}), "p").unwrap().is_null());
-    }
-}
-
 pub(crate) struct WorkItemDetails {
     state: Entity<AppState>,
     shell: WeakEntity<Shell>,
@@ -371,11 +317,11 @@ pub(crate) struct WorkItemDetails {
     focus: FocusHandle,
     title_input: Entity<ComposerInput>,
     editing_title: bool,
-    description_open: bool,
+    /// Which sections are open, per item kind (`section_state`).
+    sections: super::section_state::SectionStore,
     description_input: Entity<ComposerInput>,
     waiting_input: Entity<ComposerInput>,
     editing_description: bool,
-    references_open: bool,
     reference_input: Entity<ComposerInput>,
     adding_reference: bool,
     associate_open: bool,
@@ -389,8 +335,6 @@ pub(crate) struct WorkItemDetails {
     /// (`job`, `diff`, `taskId`).
     resync: Option<serde_json::Value>,
     resync_busy: bool,
-    /// Collapsed until opened (Space-root variant: open).
-    pub(crate) instructions_open: bool,
     /// The one instruction being written or edited (explicit Save/Cancel).
     pub(crate) instruction_draft: Option<InstructionDraft>,
     instruction_input: Entity<ComposerInput>,
@@ -426,10 +370,6 @@ pub(crate) struct WorkItemDetails {
     /// clipped to [`details_instructions::COLLAPSED_LINES`].
     instructions_expanded: HashSet<String>,
     instructions_error: Option<String>,
-    /// Effective Instructions: collapsed until opened.
-    pub(crate) effective_open: bool,
-    /// Execution: collapsed until opened.
-    pub(crate) execution_open: bool,
     /// The open execution editor (explicit Save/Cancel).
     pub(crate) execution_draft: Option<super::execution::ExecutionDraft>,
     execution_root_input: Entity<ComposerInput>,
@@ -442,10 +382,6 @@ pub(crate) struct WorkItemDetails {
     /// Milestone 4: the Space-level Required Actions list (this item's
     /// subtree, or the whole Space on the Space-root variant).
     required_actions: Entity<super::required_actions_view::RequiredActionsList>,
-    /// `None` = open while something is open.
-    pub(crate) required_actions_open: Option<bool>,
-    /// Proposed instructions: collapsed until opened.
-    pub(crate) proposals_open: bool,
     pub(crate) template_proposals_open: bool,
     pub(crate) proposal_review: Option<ProposalReview>,
     proposal_input: Entity<ComposerInput>,
@@ -463,12 +399,14 @@ pub(crate) struct WorkItemDetails {
     /// Project templates (`details_templates.rs`).
     pub(crate) templates: templates_section::TemplatesDetailsState,
     friction: friction_section::FrictionDetailsState,
+    /// The Directives section (`details_directives.rs`).
+    pub(crate) directives: directives_section::DirectivesDetailsState,
     /// The project's Manager section (`details_manager.rs`).
     manager: manager_section::ManagerState,
     /// The collapsed Swarm section of a project item (W5-T4).
     pub(crate) swarm: swarm_section::SwarmState,
-    /// Space default models for the Manager and worker roles (`details_role_models.rs`).
-    role_models: role_models_section::RoleModelsState,
+    /// Per-role model defaults: the table, its editor and the Undo toast (`details_models.rs`).
+    models: models_section::ModelsState,
     /// Container templates: the rules editor (`details_container_template.rs`).
     pub(crate) container_template: container_template_section::ContainerTemplateState,
     template_name_input: Entity<ComposerInput>,
@@ -572,7 +510,6 @@ impl WorkItemDetails {
             .with_single_line()
             .with_text_metrics(12.0, 18.0)
         });
-        let is_space_root = item_id == SPACE_ROOT_ITEM_ID;
         // Generic composer context (Shift+Enter breaks a line); Approve is
         // explicit (button only), blur never approves.
         let proposal_input = cx.new(|cx| {
@@ -676,17 +613,15 @@ impl WorkItemDetails {
             focus: cx.focus_handle(),
             title_input,
             editing_title: false,
-            description_open: false,
+            sections: super::section_state::SectionStore::default(),
             description_input,
             waiting_input,
             editing_description: false,
-            references_open: false,
             reference_input,
             adding_reference: false,
             associate_open: false,
             in_flight: HashSet::new(),
             error: None,
-            instructions_open: is_space_root,
             instruction_draft: None,
             instruction_input,
             pr_review_input,
@@ -713,8 +648,6 @@ impl WorkItemDetails {
             excerpts_open: HashSet::new(),
             instructions_expanded: HashSet::new(),
             instructions_error: None,
-            effective_open: false,
-            execution_open: false,
             execution_draft: None,
             execution_root_input,
             execution_ref_inputs: Vec::new(),
@@ -722,8 +655,6 @@ impl WorkItemDetails {
             execution_validation: Default::default(),
             execution_error: None,
             required_actions,
-            required_actions_open: None,
-            proposals_open: false,
             template_proposals_open: false,
             proposal_review: None,
             proposal_input,
@@ -740,9 +671,10 @@ impl WorkItemDetails {
             resync_busy: false,
             templates: Default::default(),
             friction: Default::default(),
+            directives: Default::default(),
             manager: Default::default(),
             swarm: Default::default(),
-            role_models: Default::default(),
+            models: Default::default(),
             container_template: Default::default(),
             template_name_input,
             _subscriptions: subscriptions,
@@ -884,7 +816,6 @@ impl WorkItemDetails {
     /// Open the description editor (tests).
     #[cfg(test)]
     pub(crate) fn begin_description_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.description_open = true;
         self.begin_description_edit(window, cx);
     }
 
@@ -993,481 +924,6 @@ impl WorkItemDetails {
         self.run_logged(key, task, change, cx, on_ok);
     }
 
-    /// Mark or unmark this item as a project.
-    pub(crate) fn set_project(&mut self, is_project: bool, cx: &mut Context<Self>) {
-        self.update_item(
-            "project",
-            WorkItemChanges {
-                is_project: Some(is_project),
-                ..Default::default()
-            },
-            cx,
-            |_| {},
-        );
-    }
-
-    fn scan_documentation(&mut self, cx: &mut Context<Self>) {
-        if self.documentation_inventory_loading { return; }
-        let Some(engine) = self.state.read(cx).engine().cloned() else {
-            self.error = Some("Engine not connected".into());
-            cx.notify();
-            return;
-        };
-        self.documentation_inventory_loading = true;
-        let device_id = self.snapshot.as_ref().and_then(|snapshot| snapshot.execution_space.as_ref()).map(|space| space.device_id.clone()).filter(|id| !id.is_empty());
-        let device_available = device_id.is_some();
-        let params = serde_json::json!({"spaceId": self.space_id, "projectId": self.item_id, "targetDeviceId": device_id});
-        let local_params = serde_json::json!({"spaceId": self.space_id, "projectId": self.item_id});
-        let expected_project = self.item_id.clone();
-        cx.spawn(async move |this, cx| {
-            let read = engine.client().call_as::<serde_json::Value>(mast_rpc::methods::READ_PROJECT_DOCUMENT_INVENTORY, local_params).await
-                .map_err(|e| e.to_string()).and_then(|reply| inventory_from_read_reply(reply, &expected_project));
-            let result = match read {
-                Ok(value) if (value.is_null() || value["observedAt"].as_i64() == Some(0)) && device_available => {
-                    let mut scan = params;
-                    scan["scan"] = true.into();
-                    match engine.client().call_as::<serde_json::Value>(mast_rpc::methods::PROJECT_DOCUMENT_INVENTORY, scan).await {
-                        Ok(completed) => Ok(completed),
-                        Err(error) if !value.is_null() => Ok(inventory_with_owner_error(value, &error.to_string())),
-                        Err(error) => Err(error.to_string()),
-                    }
-                }
-                Ok(value) if value.is_null() => Err("Project owner unavailable; inventory is pending".to_owned()),
-                result => result,
-            };
-            this.update(cx, |this, cx| {
-                this.documentation_inventory_loading = false;
-                match result {
-                    Ok(value) => this.documentation_inventory = Some(value),
-                    Err(error) => this.error = Some(error.to_string()),
-                }
-                cx.notify();
-            }).ok();
-        }).detach();
-        cx.notify();
-    }
-
-    #[cfg(feature = "snapshot")]
-    pub(crate) fn set_preview_resync(&mut self, resync: serde_json::Value, cx: &mut Context<Self>) {
-        self.resync = Some(resync);
-        cx.notify();
-    }
-
-    fn resync_status_of(&self) -> &str {
-        self.resync.as_ref().and_then(|value| value["job"]["status"].as_str()).unwrap_or("idle")
-    }
-
-    /// The re-sync button. With a job already running or awaiting review it
-    /// only opens that job; otherwise it makes sure the inventory exists and
-    /// starts one. The engine answers a repeated start with the same job.
-    fn start_resync(&mut self, cx: &mut Context<Self>) {
-        if self.resync_busy { return; }
-        let Some(engine) = self.state.read(cx).engine().cloned() else {
-            self.error = Some("Engine not connected".into());
-            cx.notify();
-            return;
-        };
-        self.resync_busy = true;
-        let owner = self.snapshot.as_ref().and_then(|snapshot| snapshot.execution_space.as_ref()).map(|space| space.device_id.clone()).filter(|id| !id.is_empty());
-        let local = serde_json::json!({"spaceId": self.space_id, "projectId": self.item_id, "action": "status"});
-        let scan = serde_json::json!({"spaceId": self.space_id, "projectId": self.item_id, "targetDeviceId": owner, "scan": true});
-        let start = serde_json::json!({"spaceId": self.space_id, "projectId": self.item_id, "targetDeviceId": owner, "action": "start"});
-        cx.spawn(async move |this, cx| {
-            let client = engine.client();
-            let status = client.call_as::<serde_json::Value>(mast_rpc::methods::PROJECT_RESYNC, local).await;
-            let result = match status {
-                Ok(saved) if saved["job"]["status"].as_str() == Some("readyForReview") => Ok(saved),
-                _ => match client.call_as::<serde_json::Value>(mast_rpc::methods::PROJECT_DOCUMENT_INVENTORY, scan).await {
-                    Ok(_) => client.call_as::<serde_json::Value>(mast_rpc::methods::PROJECT_RESYNC, start).await.map_err(|e| e.to_string()),
-                    Err(error) => Err(error.to_string()),
-                },
-            };
-            this.update(cx, |this, cx| {
-                this.resync_busy = false;
-                match result {
-                    Ok(value) => this.resync = Some(value),
-                    Err(error) => {
-                        // The old review may no longer be valid; start over from the saved state.
-                        this.resync = None;
-                        this.error = Some(error);
-                    }
-                }
-                cx.notify();
-            }).ok();
-        }).detach();
-        cx.notify();
-    }
-
-    /// Approve or decline exactly the proposal on screen.
-    fn answer_resync(&mut self, approve: bool, proposal_hash: String, cx: &mut Context<Self>) {
-        if self.resync_busy { return; }
-        let Some(engine) = self.state.read(cx).engine().cloned() else {
-            self.error = Some("Engine not connected".into());
-            cx.notify();
-            return;
-        };
-        self.resync_busy = true;
-        let owner = self.snapshot.as_ref().and_then(|snapshot| snapshot.execution_space.as_ref()).map(|space| space.device_id.clone()).filter(|id| !id.is_empty());
-        let params = serde_json::json!({
-            "spaceId": self.space_id, "projectId": self.item_id, "targetDeviceId": owner,
-            "action": if approve { "approve" } else { "decline" }, "proposalHash": proposal_hash,
-        });
-        cx.spawn(async move |this, cx| {
-            let result = engine.client().call_as::<serde_json::Value>(mast_rpc::methods::PROJECT_RESYNC, params).await.map_err(|e| e.to_string());
-            this.update(cx, |this, cx| {
-                this.resync_busy = false;
-                match result {
-                    Ok(value) => this.resync = Some(value),
-                    Err(error) => {
-                        // The old review may no longer be valid; start over from the saved state.
-                        this.resync = None;
-                        this.error = Some(error);
-                    }
-                }
-                cx.notify();
-            }).ok();
-        }).detach();
-        cx.notify();
-    }
-
-    /// The re-sync result under the inventory: the job's state and, when a
-    /// change awaits review, its summary, evidence and diff with Apply and
-    /// Decline.
-    fn render_resync(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<gpui::Div> {
-        let resync = self.resync.as_ref()?;
-        let job = resync.get("job").filter(|job| !job.is_null())?;
-        let status = job["status"].as_str().unwrap_or("idle");
-        let headline = match status {
-            "checking" => "Checking documents…".to_owned(),
-            "aligned" if resync["coverageComplete"].as_bool() == Some(true) => "Already aligned".to_owned(),
-            "aligned" => "No change proposed. Some sources were not inspected, so this is not an all-clear.".to_owned(),
-            "readyForReview" => "Ready for review".to_owned(),
-            "applying" => match job["failure"].as_str().filter(|text| !text.is_empty()) {
-                Some(failure) => format!("Applying the reviewed change: {failure}"),
-                None => "Applying the reviewed change…".to_owned(),
-            },
-            "applied" => format!("Applied as revision {}", job["appliedRevision"].as_u64().unwrap_or(0)),
-            "declined" => "Declined. Nothing was changed.".to_owned(),
-            "failed" => format!("Not applied: {}", job["failure"].as_str().unwrap_or("The re-sync failed")),
-            _ => return None,
-        };
-        let mut section = crate::components::outline_detail_section(theme)
-            .debug_selector(|| "project-resync".into())
-            .child(crate::components::outline_list_heading("Re-sync documentation".into(), theme))
-            .child(crate::components::outline_secondary_text(headline, theme));
-        if status != "readyForReview" {
-            return Some(section);
-        }
-        if let Some(summary) = job["summary"].as_str().filter(|text| !text.is_empty()) {
-            section = section.child(crate::components::outline_secondary_text(summary.to_owned(), theme));
-        }
-        for line in job["evidence"].as_array().into_iter().flatten().filter_map(|line| line.as_str()) {
-            section = section.child(crate::components::outline_secondary_text(format!("Evidence: {line}"), theme));
-        }
-        let (shown, hidden) = fold_resync_diff(resync["diff"].as_array().map(Vec::as_slice).unwrap_or(&[]));
-        for (mark, text) in &shown {
-            section = section.child(crate::components::outline_secondary_text(format!("{mark}{text}"), theme));
-        }
-        if hidden > 0 {
-            // Never offer Apply for a change the reader cannot see in full.
-            section = section.child(crate::components::outline_secondary_text(format!("{hidden} more lines are not shown, so this change cannot be applied from here. Decline it or edit the plan directly."), theme));
-        }
-        if let Some(hash) = job["proposalHash"].as_str().map(str::to_owned) {
-            let decline_hash = hash.clone();
-            if hidden == 0 {
-                section = section.child(crate::work_outline::hints::details_button("project-resync-apply", "Apply this change", theme)
-                    .debug_selector(|| "project-resync-apply".into())
-                    .on_click(cx.listener(move |this, _, _, cx| this.answer_resync(true, hash.clone(), cx))));
-            }
-            section = section
-                .child(crate::work_outline::hints::details_button("project-resync-decline", "Decline", theme)
-                    .debug_selector(|| "project-resync-decline".into())
-                    .on_click(cx.listener(move |this, _, _, cx| this.answer_resync(false, decline_hash.clone(), cx))));
-        }
-        Some(section)
-    }
-
-    /// Choose (or clear) the project's worker destination.
-    pub(crate) fn set_worker_destination(
-        &mut self,
-        destination: Option<String>,
-        cx: &mut Context<Self>,
-    ) {
-        self.update_item(
-            "worker-destination",
-            WorkItemChanges {
-                worker_destination: match destination {
-                    Some(id) => FieldPatch::Set(id),
-                    None => FieldPatch::Clear,
-                },
-                ..Default::default()
-            },
-            cx,
-            |_| {},
-        );
-    }
-
-    /// Add, move or remove `item_id` in its project's work queue.
-    fn set_queue(
-        &mut self,
-        item_id: String,
-        change: mast_proto::QueueChange,
-        cx: &mut Context<Self>,
-    ) {
-        let task = self.state.read(cx).work_outline_actions().set_queue_position(
-            mast_proto::SetQueuePositionParams {
-                work_item_id: item_id.clone(),
-                change,
-                operation_id: new_operation_id(),
-            },
-        );
-        self.run_logged(format!("queue-{item_id}"), task, None, cx, |_| {});
-    }
-
-    fn set_queue_paused(&mut self, paused: bool, cx: &mut Context<Self>) {
-        let task = self.state.read(cx).work_outline_actions().set_queue_paused(
-            mast_proto::SetQueuePausedParams {
-                by: None,
-                reason: None,
-                work_item_id: self.item_id.clone(),
-                paused,
-                operation_id: new_operation_id(),
-            },
-        );
-        self.run_logged("queue-paused", task, None, cx, |_| {});
-    }
-
-    /// "Work queue": on a project, its ordered queue (the Manager starts the
-    /// next ready item); on an item inside a project, add it to that queue.
-    fn render_queue_section(
-        &self,
-        item: &WorkItemView,
-        snapshot: &mast_proto::WorkOutlineSnapshot,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> Option<gpui::Div> {
-        use mast_proto::{QueueChange, QueueEntryState, WorkOutlinePlacement};
-        let heading = || crate::components::outline_list_heading("Work queue".into(), theme);
-        if !item.is_project {
-            let project = snapshot.project_root(&item.id)?;
-            let queued = item.queue_order_key.is_some();
-            let id = item.id.clone();
-            let label = if queued { "Remove from project queue" } else { "Add to project queue" };
-            return Some(
-                crate::components::outline_detail_section(theme).child(
-                    crate::components::outline_detail_row(theme)
-                        .child(heading())
-                        .child(
-                            crate::work_outline::hints::details_button("work-item-queue-toggle", label, theme)
-                                .debug_selector(|| "work-item-queue-toggle".into())
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    let change = if queued {
-                                        QueueChange::Remove
-                                    } else {
-                                        QueueChange::Place { placement: WorkOutlinePlacement::Last }
-                                    };
-                                    this.set_queue(id.clone(), change, cx)
-                                })),
-                        ),
-                ).child(crate::components::outline_secondary_text(
-                    format!("Queued work is handed to the Manager of {}.", project.title),
-                    theme,
-                )),
-            );
-        }
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis() as i64);
-        // This compact view has no pull request cache; the Tracker shows the
-        // order with merged PRs applied. A queued item with a linked PR is
-        // labelled as such here rather than guessed at.
-        let queue = {
-            let state = self.state.read(cx);
-            let chats = crate::queue_activity::chat_activity_lookup(&state.chats, &state.sessions);
-            snapshot.work_queue(&item.id, now, &|_| Default::default(), &chats)
-        };
-        let paused = item.queue_paused;
-        let mut section = crate::components::outline_detail_section(theme).child(
-            crate::components::outline_detail_row(theme)
-                .child(heading())
-                .child(
-                    crate::work_outline::hints::details_button(
-                        "work-queue-pause-toggle",
-                        if paused { "Resume auto-start" } else { "Pause auto-start" },
-                        theme,
-                    )
-                    .debug_selector(|| "work-queue-pause-toggle".into())
-                    .on_click(cx.listener(move |this, _, _, cx| this.set_queue_paused(!paused, cx))),
-                ),
-        );
-        if paused {
-            section = section.child(crate::components::outline_secondary_text(
-                "Auto-start is paused: the Manager is not offered queued work. A running worker continues.".into(),
-                theme,
-            ));
-            if let Some(note) = item.queue_pause.as_ref() {
-                section = section.child(
-                    crate::components::outline_secondary_text(crate::queue_activity::pause_note_text(note), theme)
-                        .debug_selector(|| "work-queue-pause-note".into()),
-                );
-            }
-        }
-        if queue.is_empty() {
-            return Some(section.child(crate::components::outline_secondary_text(
-                "Nothing queued. Open an item in this project and choose Add to project queue; the Manager starts it, and starts itself if it is not running.".into(),
-                theme,
-            )));
-        }
-        // Up and Down skip finished entries: the registry only places an item
-        // relative to queued items that are still live.
-        let ids: Vec<String> = queue
-            .iter()
-            .filter(|entry| entry.state != QueueEntryState::Done)
-            .map(|entry| entry.work_item_id.clone())
-            .collect();
-        for (ix, entry) in queue.iter().enumerate() {
-            let state = queue_state_label(entry);
-            let id = entry.work_item_id.clone();
-            let live_ix = ids.iter().position(|other| *other == id);
-            let up_to = live_ix.and_then(|i| i.checked_sub(1)).map(|i| ids[i].clone());
-            let down_to = live_ix.and_then(|i| ids.get(i + 1)).cloned();
-            let (up_id, down_id, remove_id) = (id.clone(), id.clone(), id.clone());
-            section = section.child(
-                crate::components::outline_detail_row(theme)
-                    .child(crate::components::outline_detail_row_text(
-                        format!("{}. {} \u{2014} {state}", ix + 1, entry.title),
-                        theme,
-                    ))
-                    .when(live_ix.is_some(), |row| {
-                        row.child(
-                            crate::work_outline::hints::details_button(("work-queue-up", ix), "Up", theme)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Some(anchor) = up_to.clone() {
-                                        this.set_queue(
-                                            up_id.clone(),
-                                            QueueChange::Place {
-                                                placement: WorkOutlinePlacement::Before { sibling_work_item_id: anchor },
-                                            },
-                                            cx,
-                                        );
-                                    }
-                                })),
-                        )
-                        .child(
-                            crate::work_outline::hints::details_button(("work-queue-down", ix), "Down", theme)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Some(anchor) = down_to.clone() {
-                                        this.set_queue(
-                                            down_id.clone(),
-                                            QueueChange::Place {
-                                                placement: WorkOutlinePlacement::After { sibling_work_item_id: anchor },
-                                            },
-                                            cx,
-                                        );
-                                    }
-                                })),
-                        )
-                    })
-                    .child(
-                        crate::work_outline::hints::details_button(("work-queue-remove", ix), "Remove", theme)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.set_queue(remove_id.clone(), QueueChange::Remove, cx)
-                            })),
-                    ),
-            );
-        }
-        Some(section)
-    }
-
-    /// "Project": whether the item is one, and which child gets the workers
-    /// agents create without naming a parent (e.g. "Tickets").
-    fn render_project_section(
-        &self,
-        item: &WorkItemView,
-        snapshot: &mast_proto::WorkOutlineSnapshot,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> gpui::Div {
-        let is_project = item.is_project;
-        let mut section = crate::components::outline_detail_section(theme).child(
-            crate::components::outline_detail_row(theme)
-                .child(crate::components::outline_list_heading("Project".into(), theme))
-                .child(
-                    crate::work_outline::hints::details_button(
-                        "work-item-project-toggle",
-                        if is_project {
-                            "Not a project"
-                        } else {
-                            "Mark as project"
-                        },
-                        theme,
-                    )
-                    .debug_selector(|| "work-item-project-toggle".into())
-                    .on_click(cx.listener(move |this, _, _, cx| this.set_project(!is_project, cx))),
-                )
-                .when(!is_project, |row| {
-                    row.child(
-                        crate::work_outline::hints::details_button(
-                            "work-item-convert-project",
-                            "Convert to project\u{2026}",
-                            theme,
-                        )
-                        .debug_selector(|| "work-item-convert-project".into())
-                        .on_click(cx.listener(|this, _, _, cx| this.begin_convert(cx))),
-                    )
-                })
-                .child(
-                    crate::work_outline::hints::details_button(
-                        "work-item-save-template",
-                        "Save as blueprint\u{2026}",
-                        theme,
-                    )
-                    .debug_selector(|| "work-item-save-template".into())
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.begin_save_template(window, cx)),
-                    ),
-                ),
-        );
-        for element in self.render_convert(item, theme, cx) {
-            section = section.child(element);
-        }
-        // Any item can be saved as a template; the prompt shows here.
-        for element in self.render_save_template(item, theme, cx) {
-            section = section.child(element);
-        }
-        if !is_project {
-            return section.child(
-                crate::components::outline_secondary_text("Chats inside a project can create and read items anywhere in it.".into(), theme),
-            );
-        }
-        for element in self.render_template_review(item, theme, cx) {
-            section = section.child(element);
-        }
-        section = section.child(self.render_manager_section(snapshot, theme, cx));
-        let current = item.worker_destination_id.clone();
-        let mut buttons = div().flex().flex_wrap().gap(px(4.0));
-        for (ix, child_id) in item.child_ids.iter().take(12).enumerate() {
-            let Some(child) = snapshot.item(child_id) else {
-                continue;
-            };
-            let selected = current.as_deref() == Some(child_id.as_str());
-            let id = child_id.clone();
-            buttons = buttons.child(
-                crate::components::outline_destination_choice(ix, child.title.clone(), selected, theme)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let next = (!selected).then(|| id.clone());
-                        this.set_worker_destination(next, cx)
-                    })),
-            );
-        }
-        section = section
-            .child(
-                crate::components::outline_secondary_text("Worker destination: where workers created by chats on this project go.".into(), theme),
-            )
-            .child(buttons);
-        section
-    }
-
     fn begin_title_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let title = self
             .item()
@@ -1506,44 +962,6 @@ impl WorkItemDetails {
         );
     }
 
-    fn begin_description_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self
-            .item()
-            .and_then(|item| item.description.clone())
-            .unwrap_or_default();
-        self.editing_description = true;
-        self.description_input
-            .update(cx, |input, cx| input.set_text(text, cx));
-        let handle = self.description_input.read(cx).focus_handle(cx);
-        window.focus(&handle, cx);
-        cx.notify();
-    }
-
-    fn save_description(&mut self, cx: &mut Context<Self>) {
-        let text: String = self
-            .description_input
-            .read(cx)
-            .text()
-            .trim()
-            .chars()
-            .take(mast_proto::limits::MAX_DESCRIPTION_CHARS)
-            .collect();
-        let patch = if text.is_empty() {
-            FieldPatch::Clear
-        } else {
-            FieldPatch::Set(text)
-        };
-        self.update_item(
-            "description",
-            WorkItemChanges {
-                description: patch,
-                ..Default::default()
-            },
-            cx,
-            |this| this.editing_description = false,
-        );
-    }
-
     pub(crate) fn set_status(&mut self, status: WorkItemStatus, cx: &mut Context<Self>) {
         // Re-completing an item that gained a request is gated too.
         let open = self
@@ -1573,121 +991,6 @@ impl WorkItemDetails {
             cx,
             |_| {},
         );
-    }
-
-    fn set_waiting_until(&mut self, until: Option<i64>, cx: &mut Context<Self>) {
-        self.update_item("waiting", WorkItemChanges {
-            waiting_until: until.map_or(FieldPatch::Clear, FieldPatch::Set),
-            waiting_reason: if until.is_none() { FieldPatch::Clear } else { FieldPatch::Unchanged },
-            ..Default::default()
-        }, cx, |_| {});
-    }
-
-    fn save_waiting_date(&mut self, cx: &mut Context<Self>) {
-        use chrono::TimeZone;
-        let text = self.waiting_input.read(cx).text().trim().to_owned();
-        let until = chrono::NaiveDate::parse_from_str(&text, "%Y-%m-%d").ok()
-            .and_then(|date| date.and_hms_opt(9, 0, 0))
-            .and_then(|date| chrono::Local.from_local_datetime(&date).single())
-            .map(|date| date.timestamp_millis());
-        if let Some(until) = until { self.set_waiting_until(Some(until), cx); }
-        else { self.error = Some("Enter a date as YYYY-MM-DD".into()); cx.notify(); }
-    }
-
-    pub(crate) fn disassociate(&mut self, chat_id: String, cx: &mut Context<Self>) {
-        cx.emit(DetailsEvent::ReassociateChat {
-            space_id: self.space_id.clone(),
-            chat_id,
-            work_item_id: None,
-        });
-    }
-
-    fn associate(&mut self, chat_id: String, cx: &mut Context<Self>) {
-        self.associate_open = false;
-        cx.emit(DetailsEvent::ReassociateChat {
-            space_id: self.space_id.clone(),
-            chat_id,
-            work_item_id: Some(self.item_id.clone()),
-        });
-        cx.notify();
-    }
-
-    fn add_reference(&mut self, cx: &mut Context<Self>) {
-        let raw = self.reference_input.read(cx).text().to_string();
-        let Some(parsed) = parse_reference(&raw) else {
-            self.error = Some("Enter an http(s) URL".into());
-            cx.notify();
-            return;
-        };
-        let Some(parsed) = self.linear_gate_reference(parsed, cx) else {
-            return;
-        };
-        let change = self.snapshot.as_deref().map(|snapshot| {
-            super::action_log::link_entry(
-                snapshot,
-                super::action_log::ReferenceData {
-                    work_item_id: self.item_id.clone(),
-                    provider: parsed.provider.clone(),
-                    reference_type: parsed.reference_type.clone(),
-                    external_id: parsed.external_id.clone(),
-                    url: parsed.url.clone(),
-                    cached_title: None,
-                },
-                None,
-            )
-        });
-        let task = self
-            .state
-            .read(cx)
-            .work_outline_actions()
-            .create_external_reference(CreateWorkItemExternalReferenceParams {
-                work_item_id: self.item_id.clone(),
-                provider: parsed.provider,
-                reference_type: parsed.reference_type,
-                external_id: parsed.external_id,
-                url: parsed.url,
-                cached_title: None,
-                operation_id: new_operation_id(),
-            });
-        let input = self.reference_input.clone();
-        self.run_logged("reference:add", task, change, cx, move |this| {
-            this.adding_reference = false;
-            let _ = input;
-        });
-    }
-
-    fn remove_reference(&mut self, reference_id: String, cx: &mut Context<Self>) {
-        let change = self
-            .snapshot
-            .as_deref()
-            .and_then(|snapshot| super::action_log::unlink_entry(snapshot, &reference_id, None));
-        let task = self
-            .state
-            .read(cx)
-            .work_outline_actions()
-            .remove_external_reference(RemoveWorkItemExternalReferenceParams {
-                reference_id: reference_id.clone(),
-                operation_id: new_operation_id(),
-            });
-        self.run_logged(
-            format!("reference:{reference_id}"),
-            task,
-            change,
-            cx,
-            |_| {},
-        );
-    }
-
-    fn open_reference(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
-        if self
-            .shell
-            .update(cx, |shell, cx| {
-                shell.open_work_item_reference(&url, window, cx)
-            })
-            .is_err()
-        {
-            cx.open_url(&url);
-        }
     }
 
     /// "Archive…": the Shell's archive confirmation, which for an item with
@@ -1828,108 +1131,34 @@ impl WorkItemDetails {
             .debug_selector(move || selector.into())
             .child(skills.clone())
     }
-
-
 }
 
-/// Changed lines with up to three unchanged lines of context around each
-/// change, and how many displayed lines were cut by the cap. Long unchanged
-/// runs fold to nothing, so the cap applies to what actually differs.
-fn fold_resync_diff(diff: &[serde_json::Value]) -> (Vec<(&'static str, String)>, usize) {
-    const CONTEXT: usize = 3;
-    const MAX_SHOWN: usize = 600;
-    let kinds: Vec<&str> = diff.iter().map(|line| line["kind"].as_str().unwrap_or("same")).collect();
-    let mut keep = vec![false; diff.len()];
-    for (index, kind) in kinds.iter().enumerate() {
-        if *kind == "added" || *kind == "removed" {
-            let (from, to) = (index.saturating_sub(CONTEXT), (index + CONTEXT + 1).min(diff.len()));
-            keep[from..to].iter_mut().for_each(|slot| *slot = true);
-        }
+/// A group label and its sections, or nothing when the group has none.
+fn section_group(
+    selector: &'static str,
+    label: &'static str,
+    sections: Vec<Option<AnyElement>>,
+    theme: &Theme,
+) -> Vec<AnyElement> {
+    let mut group: Vec<AnyElement> = sections.into_iter().flatten().collect();
+    if !group.is_empty() {
+        group.insert(0, crate::components::detail_group_label(selector, label, theme).into_any_element());
     }
-    let mut shown = Vec::new();
-    let mut hidden = 0;
-    let mut gap = false;
-    for (index, line) in diff.iter().enumerate() {
-        if !keep[index] {
-            gap = true;
-            continue;
-        }
-        if shown.len() + usize::from(gap && !shown.is_empty()) >= MAX_SHOWN {
-            hidden += 1;
-            continue;
-        }
-        if gap && !shown.is_empty() {
-            shown.push(("  ", "…".to_owned()));
-        }
-        gap = false;
-        let mark = match kinds[index] {
-            "added" => "+ ",
-            "removed" => "- ",
-            _ => "  ",
-        };
-        shown.push((mark, line["text"].as_str().unwrap_or("").to_owned()));
-    }
-    (shown, hidden)
+    group
 }
 
-impl Render for WorkItemDetails {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = Theme::of(cx).clone();
-        self.sync_skill_sources(cx);
-        let shell_frame = crate::components::outline_details_frame(&theme)
-            .track_focus(&self.focus)
-            .children(crate::ui_style::help_card("item-details", "Use item details to manage instructions, references, and work status.", &theme, cx))
-            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-                if event.keystroke.key != "escape" {
-                    return;
-                }
-                if this.instruction_draft.is_some() {
-                    if this.instruction_draft_dirty(cx) {
-                        this.confirm_discard(cx, |_| {});
-                    } else {
-                        this.instruction_draft = None;
-                    }
-                } else if this.proposal_review.is_some() {
-                    if this.proposal_review_dirty(cx) {
-                        this.confirm_discard(cx, |_| {});
-                    } else {
-                        this.cancel_proposal_review(cx);
-                    }
-                } else if this.execution_draft.is_some() {
-                    if this.execution_draft_dirty(cx) {
-                        this.confirm_discard(cx, |_| {});
-                    } else {
-                        this.cancel_execution(cx);
-                    }
-                } else if this.editing_title {
-                    this.editing_title = false;
-                } else if this.editing_description {
-                    this.editing_description = false;
-                } else if this.adding_reference {
-                    this.adding_reference = false;
-                } else {
-                    this.request_close(cx);
-                }
-                window.focus(&this.focus, cx);
-                cx.stop_propagation();
-                cx.notify();
-            }));
-        let close = crate::components::outline_details_close(&theme)
-            .on_click(cx.listener(|this, _, _, cx| this.request_close(cx)));
-        if self.is_space_root() {
-            return self.render_space_root(shell_frame, close, &theme, cx);
-        }
-        let Some(item) = self.item().cloned() else {
-            return shell_frame
-                .child(div().flex().justify_end().p(px(8.0)).child(close))
-                .child(
-                    crate::components::outline_detail_text(if self.snapshot.is_some() { "This work item no longer exists." } else { "Loading…" }.into(), 12.0, theme.text_muted, &theme).px(px(16.0)),
-                );
-        };
-        let snapshot = self.snapshot.clone().expect("item implies snapshot");
-
-        // Breadcrumbs: ancestors are links.
-        let path = model::item_path(&snapshot, &item.id);
+impl WorkItemDetails {
+    /// Breadcrumbs (the Space root, then each ancestor as a link), the panel
+    /// marks and Close.
+    fn render_breadcrumb_header(
+        &self,
+        item: &WorkItemView,
+        snapshot: &WorkOutlineSnapshot,
+        close: gpui::Stateful<gpui::Div>,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let path = model::item_path(snapshot, &item.id);
         let root_space = self.space_id.clone();
         let root_crumb = [
             div()
@@ -1978,21 +1207,21 @@ impl Render for WorkItemDetails {
                     }),
             )
             .collect::<Vec<AnyElement>>();
-        let header = div()
+        div()
             .flex_none()
             .flex()
             .items_center()
             .gap(px(6.0))
             .px(px(14.0))
             .pt(px(10.0))
-            .child(
-                crate::components::outline_breadcrumbs(&theme)
-                    .children(crumbs),
-            )
-            .children(crate::components::outline_panel_marks(&theme))
-            .child(close);
+            .child(crate::components::outline_breadcrumbs(theme).children(crumbs))
+            .children(crate::components::outline_panel_marks(theme))
+            .child(close)
+    }
 
-        let title: AnyElement = if self.editing_title {
+    /// The title, or its editor (Enter saves).
+    fn render_title(&self, item: &WorkItemView, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        if self.editing_title {
             div()
                 .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                     if event.keystroke.key == "enter" {
@@ -2001,391 +1230,112 @@ impl Render for WorkItemDetails {
                         window.prevent_default();
                     }
                 }))
-                .child(crate::components::outline_input_frame(&self.title_input, &theme))
+                .child(crate::components::outline_input_frame(&self.title_input, theme))
                 .into_any_element()
         } else {
-            crate::components::outline_details_title(item.title.clone(), &theme)
+            crate::components::outline_details_title(item.title.clone(), theme)
                 .on_click(cx.listener(|this, _, window, cx| this.begin_title_edit(window, cx)))
                 .into_any_element()
-        };
-
-        // Status: base picker, effective state when an action is required.
-        let status_pills = [
-            WorkItemStatus::Pending,
-            WorkItemStatus::Active,
-            WorkItemStatus::Completed,
-        ]
-        .into_iter()
-        .map(|status| {
-            let active = item.status == status;
-            crate::components::outline_status_segment(chips::base_status_label(status), active, status == WorkItemStatus::Completed, &theme)
-                .on_click(cx.listener(move |this, _, _, cx| this.set_status(status, cx)))
-        });
-        let attention = (item.effective_status == WorkItemEffectiveStatus::UserActionRequired
-            || item.rollup.unresolved_user_action_count > 0)
-            .then(|| {
-                let (glyph, label, color) =
-                    chips::status_style(WorkItemEffectiveStatus::UserActionRequired, &theme);
-                let count = item.rollup.unresolved_user_action_count;
-                crate::components::outline_details_attention(glyph, label, color, count, &theme)
-            });
-        let branch_review = self.shell.upgrade().and_then(|shell| {
-            let shell = shell.read(cx);
-            item.chat_ids.iter().find_map(|chat_id| {
-                let target = shell.branch_review_target(chat_id)?;
-                let exists = shell.existing_branch_review(chat_id, target, cx).is_some();
-                Some((chat_id.clone(), exists))
-            })
-        });
-        let status_row = div()
-            .flex()
-            .items_center()
-            .gap(px(8.0))
-            .children(crate::components::outline_status_readout(chips::base_status_label(item.status), &theme))
-            .child(crate::components::outline_status_group(&theme).children(status_pills))
-            .when_some(attention, |el, attention| el.child(attention))
-            .when_some(self.pinned_plan_id(&item.id, cx), |el, plan_id| {
-                el.child(
-                    crate::work_outline::hints::details_button("work-item-open-plan", "Open plan", &theme)
-                        .debug_selector(|| "work-item-open-plan".into())
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.open_artifact(plan_id.clone(), window, cx)
-                        })),
-                )
-            })
-            .when(item.is_project, |el| el.child(
-                crate::work_outline::hints::details_button("project-document-inventory", if self.documentation_inventory_loading { "Checking documents…" } else { "View documentation inventory" }, &theme)
-                    .debug_selector(|| "project-document-inventory".into())
-                    .on_click(cx.listener(|this, _, _, cx| this.scan_documentation(cx)))
-            ))
-            .when(item.is_project, |el| el.child(
-                crate::work_outline::hints::details_button("project-resync-start", if self.resync_busy || self.resync_status_of() == "checking" { "Checking documents…" } else if matches!(self.resync_status_of(), "readyForReview" | "applying") { "View re-sync" } else { "Re-sync documentation" }, &theme)
-                    .debug_selector(|| "project-resync-start".into())
-                    .on_click(cx.listener(|this, _, _, cx| this.start_resync(cx)))
-            ))
-            .child(div().flex_1())
-            .when_some(branch_review, |el, (chat_id, exists)| {
-                el.child(crate::work_outline::hints::details_button("work-item-review-work", if exists { "Open review" } else { "Review this work" }, &theme)
-                    .debug_selector(|| "work-item-review-work".into())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.shell.update(cx, |shell, cx| shell.open_branch_review_for_chat(chat_id.clone(), cx)).ok();
-                    })))
-            })
-            .when(item.archived_at.is_none(), |el| {
-                let space_id = self.space_id.clone();
-                let item_id = item.id.clone();
-                el.child(
-                    crate::work_outline::hints::details_button("work-item-start-chat", "Start Chat", &theme)
-                        .debug_selector(|| "work-item-start-chat".into())
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            cx.emit(DetailsEvent::StartChat {
-                                space_id: space_id.clone(),
-                                item_id: item_id.clone(),
-                            })
-                        })),
-                )
-            });
-
-        // Description (collapsed until opened).
-        let description_open = self.description_open || self.editing_description;
-        let mut description = crate::components::outline_detail_section(&theme).child(
-            crate::components::outline_section_header(
-                "work-item-description-toggle",
-                "Description".into(),
-                description_open,
-                &theme,
-            )
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.description_open = !this.description_open;
-                cx.notify();
-            })),
-        );
-        if description_open {
-            if self.editing_description {
-                description = description
-                    .child(
-                        crate::components::outline_input_frame(&self.description_input, &theme)
-                            .debug_selector(|| "work-item-description-editor".into()),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(6.0))
-                            .child(
-                                crate::work_outline::hints::details_button("work-item-description-save", "Save", &theme)
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.save_description(cx)),
-                                    ),
-                            )
-                            .child(
-                                crate::work_outline::hints::details_button(
-                                    "work-item-description-cancel",
-                                    "Cancel",
-                                    &theme,
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.editing_description = false;
-                                        cx.notify();
-                                    },
-                                )),
-                            ),
-                    );
-            } else {
-                let text = item.description.clone().filter(|d| !d.trim().is_empty());
-                description = description.child(
-                    crate::components::outline_description(text.clone().unwrap_or_else(|| "No description".into()), text.is_some(), &theme)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.begin_description_edit(window, cx)
-                        })),
-                );
-            }
         }
+    }
+}
 
-        let description = description.children(self.linear_sync_marker(
-            &item,
-            &snapshot,
-            mast_proto::linear::SYNC_FIELD_DESCRIPTION,
-            &theme,
-        ));
-        let title_synced = self.linear_sync_marker(
-            &item,
-            &snapshot,
-            mast_proto::linear::SYNC_FIELD_TITLE,
-            &theme,
-        );
-        let linear = self.render_linear_section(&item, &snapshot, &theme, cx);
-        let pull_request = self.render_pr_section(&item, &snapshot, &theme, cx);
-        let artifacts = self.render_artifacts_section(&item, &snapshot, &theme, cx);
-        let linear_hint = self.render_linear_paste_hint(&theme, cx);
-
-        // Associated chats.
-        let chat_rows = item.chat_ids.iter().enumerate().map(|(ix, chat_id)| {
-            let chat = self.chats.iter().find(|chat| &chat.id == chat_id);
-            let label =
-                chat.map_or_else(|| format!("Missing chat · {chat_id}"), |c| c.title.clone());
-            let indicator = chat.map(|c| {
-                let status = crate::status_style::Status::from(c.status);
-                crate::components::outline_chat_indicator(status, format!("work-item-chat-status-{ix}"), crate::status_style::status_style(status, theme.appearance).color, &theme, cx.entity_id(), cx)
-            });
-            let open_id = chat_id.clone();
-            let remove_id = chat_id.clone();
-            let missing = chat.is_none();
-            crate::components::outline_details_list_row(("work-item-chat", ix), 24.0, &theme)
-                .debug_selector(move || format!("work-item-chat-{ix}"))
-                .when_some(indicator, |el, indicator| el.child(indicator))
-                .child(
-                    crate::components::outline_details_chat_label(ix, label, missing, &theme)
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            if !missing {
-                                cx.emit(DetailsEvent::OpenChat(open_id.clone()));
-                            }
-                        })),
-                )
-                .child(
-                    crate::work_outline::hints::details_button(("work-item-chat-remove", ix), "Disassociate", &theme)
-                        .debug_selector(move || format!("work-item-chat-remove-{ix}"))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.disassociate(remove_id.clone(), cx)
-                        })),
-                )
-        }).collect::<Vec<_>>();
-        let associated: HashSet<&str> = snapshot
-            .items
-            .iter()
-            .flat_map(|item| item.chat_ids.iter().map(String::as_str))
-            .collect();
-        let candidates: Vec<(String, String)> = if self.associate_open {
-            self.chats
-                .iter()
-                .filter(|chat| {
-                    chat.visible
-                        && chat.space_id.as_deref() == Some(self.space_id.as_str())
-                        && !associated.contains(chat.id.as_str())
-                })
-                .map(|chat| (chat.id.clone(), chat.title.clone()))
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let associate_list = self.associate_open.then(|| {
-            div()
-                .debug_selector(|| "work-item-associate-list".into())
-                .flex()
-                .flex_col()
-                .pl(px(8.0))
-                .when(candidates.is_empty(), |el| {
-                    el.child(
-                        crate::components::outline_detail_text("No unassociated chats in this Space".into(), 11.0, theme.text_faint, &theme),
-                    )
-                })
-                .children(candidates.into_iter().enumerate().map(|(ix, (id, title))| {
-                    crate::components::outline_associate_chat(ix, title, &theme)
-                        .on_click(cx.listener(move |this, _, _, cx| this.associate(id.clone(), cx)))
-                }))
-        });
-        let chats_section = crate::components::outline_details_list(&theme)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        crate::components::outline_list_heading(format!("Chats ({})", item.chat_ids.len()), &theme),
-                    )
-                    .child(
-                        crate::work_outline::hints::details_button("work-item-associate-toggle", "Associate…", &theme)
-                            .debug_selector(|| "work-item-associate-toggle".into())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.associate_open = !this.associate_open;
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .children(chat_rows)
-            .when_some(associate_list, |el, list| el.child(list));
-
-        // Immediate children.
-        let children: Vec<WorkItemView> = item
-            .child_ids
-            .iter()
-            .filter_map(|id| snapshot.item(id).cloned())
-            .filter(|child| child.archived_at.is_none())
-            .collect();
-        let children_section = (!children.is_empty()).then(|| {
-            crate::components::outline_details_list(&theme)
-                .child(crate::components::outline_list_heading(format!("Items ({})", children.len()), &theme))
-                .children(children.into_iter().enumerate().map(|(ix, child)| {
-                    let (glyph, _, color) = chips::status_style(child.effective_status, &theme);
-                    let space_id = self.space_id.clone();
-                    let item_id = child.id.clone();
-                    crate::components::outline_details_list_row(("work-item-child", ix), 22.0, &theme)
-                        .cursor_pointer()
-                        .child(div().w(px(12.0)).text_color(color).child(crate::components::outline_item_indicator(glyph, color, &theme)))
-                        .child(crate::components::outline_child_title(child.title, &theme))
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            cx.emit(DetailsEvent::OpenItem {
-                                space_id: space_id.clone(),
-                                item_id: item_id.clone(),
-                            })
-                        }))
-                }))
-        });
-
-        // External references (collapsed until opened).
-        let references: Vec<_> = snapshot
-            .external_references
-            .iter()
-            .filter(|reference| reference.work_item_id == item.id)
-            .cloned()
-            .collect();
-        let refs_open = self.references_open || self.adding_reference;
-        let mut refs_section = crate::components::outline_details_list(&theme).child(
-            crate::components::outline_section_header(
-                "work-item-references-toggle",
-                format!("External references ({})", references.len()),
-                refs_open,
-                &theme,
-            )
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.references_open = !this.references_open;
+impl Render for WorkItemDetails {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::of(cx).clone();
+        self.sync_skill_sources(cx);
+        let shell_frame = crate::components::outline_details_frame(&theme)
+            .track_focus(&self.focus)
+            .children(crate::ui_style::help_card("item-details", "Use item details to manage instructions, references, and work status.", &theme, cx))
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                if event.keystroke.key != "escape" {
+                    return;
+                }
+                if this.models_escape() {
+                    window.focus(&this.focus, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                if this.instruction_draft.is_some() {
+                    if this.instruction_draft_dirty(cx) {
+                        this.confirm_discard(cx, |_| {});
+                    } else {
+                        this.instruction_draft = None;
+                    }
+                } else if this.proposal_review.is_some() {
+                    if this.proposal_review_dirty(cx) {
+                        this.confirm_discard(cx, |_| {});
+                    } else {
+                        this.cancel_proposal_review(cx);
+                    }
+                } else if this.execution_draft.is_some() {
+                    if this.execution_draft_dirty(cx) {
+                        this.confirm_discard(cx, |_| {});
+                    } else {
+                        this.cancel_execution(cx);
+                    }
+                } else if this.editing_title {
+                    this.editing_title = false;
+                } else if this.editing_description {
+                    this.editing_description = false;
+                } else if this.adding_reference {
+                    this.adding_reference = false;
+                } else if this.directive_edit_open() {
+                    this.cancel_directive_edit(cx);
+                } else {
+                    this.request_close(cx);
+                }
+                window.focus(&this.focus, cx);
+                cx.stop_propagation();
                 cx.notify();
-            })),
-        );
-        if refs_open {
-            refs_section =
-                refs_section.children(references.into_iter().enumerate().map(|(ix, reference)| {
-                    let label = reference
-                        .cached_title
-                        .clone()
-                        .unwrap_or_else(|| reference.external_id.clone());
-                    let tip: SharedString =
-                        format!("{} · {}", reference.provider, reference.url).into();
-                    let url = reference.url.clone();
-                    let id = reference.id.clone();
-                    crate::components::outline_reference_row(&theme)
-                        .child(
-                            crate::icons::icon(crate::icons::GLOBAL)
-                                .size(px(10.0))
-                                .text_color(theme.text_faint),
-                        )
-                        .child(
-                            crate::components::outline_reference_link(ix, label, &theme)
-                                .tooltip(move |_, cx| cx.new(|_| TextTooltip(tip.clone())).into())
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.open_reference(url.clone(), window, cx)
-                                })),
-                        )
-                        .child(
-                            crate::work_outline::hints::details_button(
-                                ("work-item-reference-remove", ix),
-                                "Remove",
-                                &theme,
-                            )
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| this.remove_reference(id.clone(), cx),
-                            )),
-                        )
-                }));
-            if self.adding_reference {
-                refs_section = refs_section
-                    .child(
-                        div()
-                            .on_key_down(cx.listener(
-                                |this, event: &gpui::KeyDownEvent, window, cx| {
-                                    if event.keystroke.key == "enter" {
-                                        this.add_reference(cx);
-                                        cx.stop_propagation();
-                                        window.prevent_default();
-                                    }
-                                },
-                            ))
-                            .child(crate::components::outline_input_frame(&self.reference_input, &theme)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(6.0))
-                            .child(
-                                crate::work_outline::hints::details_button("work-item-reference-save", "Add", &theme)
-                                    .on_click(cx.listener(|this, _, _, cx| this.add_reference(cx))),
-                            )
-                            .child(
-                                crate::work_outline::hints::details_button("work-item-reference-cancel", "Cancel", &theme)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.adding_reference = false;
-                                        cx.notify();
-                                    })),
-                            ),
-                    );
-            } else {
-                refs_section = refs_section.child(
-                    div().child(
-                        crate::work_outline::hints::details_button("work-item-reference-add", "Add reference", &theme)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.adding_reference = true;
-                                this.reference_input
-                                    .update(cx, |input, cx| input.set_text("", cx));
-                                let handle = this.reference_input.read(cx).focus_handle(cx);
-                                window.focus(&handle, cx);
-                                cx.notify();
-                            })),
-                    ),
-                );
-            }
+            }));
+        let close = crate::components::outline_details_close(&theme)
+            .on_click(cx.listener(|this, _, _, cx| this.request_close(cx)));
+        self.watch_directives_focus(window, cx);
+        if self.is_space_root() {
+            return self.render_space_root(shell_frame, close, &theme, cx);
         }
-
-        // Project (templates): the project flag and its worker destination.
-        let project_section = self.render_project_section(&item, &snapshot, &theme, cx);
-        let swarm_section = self.render_swarm_section(&snapshot, &theme, cx);
-        let queue_section = self.render_queue_section(&item, &snapshot, &theme, cx);
-        let resync_section = if item.is_project { self.render_resync(&theme, cx) } else { None };
-
-        // Container templates: rules, follow state and Apply.
-        let container_template_section =
-            self.render_container_template_section(&item, &snapshot, &theme, cx);
-
-        // Archive / restore.
+        let Some(item) = self.item().cloned() else {
+            return shell_frame
+                .child(div().flex().justify_end().p(px(8.0)).child(close))
+                .child(
+                    crate::components::outline_detail_text(if self.snapshot.is_some() { "This work item no longer exists." } else { "Loading…" }.into(), 12.0, theme.text_muted, &theme).px(px(16.0)),
+                );
+        };
+        let snapshot = self.snapshot.clone().expect("item implies snapshot");
+        let header = self.render_breadcrumb_header(&item, &snapshot, close, &theme, cx);
+        let title = self.render_title(&item, &theme, cx);
+        let title_synced = self.linear_sync_marker(&item, &snapshot, mast_proto::linear::SYNC_FIELD_TITLE, &theme);
+        let status_chips = self.render_header_chips(&item, &snapshot, &theme, cx);
+        let action_bar = self.render_action_bar(&item, &snapshot, &theme, cx);
+        let work = vec![
+            self.render_required_actions_section(&snapshot, &theme, cx),
+            self.render_chats_section(&item, &snapshot, &theme, cx),
+            self.render_items_section(&item, &snapshot, &theme, cx),
+            self.render_queue_section(&item, &snapshot, &theme, cx),
+            self.render_swarm_section(&snapshot, &theme, cx),
+            self.render_waiting_section(&item, &snapshot, &theme, window, cx),
+        ];
+        let models = vec![self.render_models_section(Some(&item), &snapshot, &theme, cx)];
+        let context = vec![
+            self.render_description_section(&item, &snapshot, &theme, cx),
+            self.render_instructions_section(Some(&item), &snapshot, &theme, cx),
+            self.render_directives_section(Some(&item), &snapshot, &theme, cx),
+            self.render_proposals_section(&snapshot, &theme, cx),
+            self.render_effective_section(&item, &snapshot, &theme, cx),
+            self.render_artifacts_section(&item, &snapshot, &theme, cx),
+            self.render_documentation_section(&item, &snapshot, &theme, cx),
+            self.render_references_section(&item, &snapshot, &theme, cx),
+            self.render_integrations_section(&item, &snapshot, &theme, cx),
+        ];
+        let project = vec![
+            self.render_project_section(&item, &snapshot, &theme, cx),
+            self.render_manager_section(&snapshot, &theme, cx),
+            self.render_execution_section(&snapshot, &theme, cx),
+            self.render_container_template_section(&item, &snapshot, &theme, cx),
+            self.render_resync_section(&item, &snapshot, &theme, cx),
+        ];
         let footer = if item.archived_at.is_some() {
             crate::components::outline_details_footer(true, &theme).child(
                 crate::work_outline::hints::details_button("work-item-restore", "Restore", &theme)
@@ -2397,75 +1347,17 @@ impl Render for WorkItemDetails {
                     .on_click(cx.listener(|this, _, _, cx| this.request_archive(cx))),
             )
         };
-
-        let created_by = self.render_created_by(&item, &theme, cx);
-        let required_actions = self.render_required_actions_section(&snapshot, &theme, cx);
-        let proposals = self.render_proposals_section(&snapshot, &theme, cx);
         let error = self.error.clone();
         shell_frame.child(header).child(
             crate::components::outline_details_body(&theme)
                 .child(title)
                 .children(title_synced)
-                .when_some(created_by, |el, line| el.child(line))
-                .child(status_row)
-                .when_some(self.documentation_inventory.as_ref(), |el, inventory| {
-                    let artifacts = inventory.get("artifacts").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-                    let pending = inventory.get("pending").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-                    let claims = inventory.get("claims").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-                    let task_id = inventory.get("taskId").and_then(|v| v.as_str()).map(str::to_owned);
-                    let space_id = self.space_id.clone();
-                    let observed_at = inventory.get("observedAt").and_then(|v| v.as_i64()).filter(|at| *at > 0).and_then(chrono::DateTime::from_timestamp_millis).map(|time| time.with_timezone(&chrono::Local).format("%b %-d, %Y at %H:%M").to_string()).unwrap_or_else(|| "Not yet checked".into());
-                    el.child(div().child("Documentation inventory")
-                        .child(SharedString::from(format!("Recorded: {observed_at}")))
-                        .when_some(task_id, |el, task_id| el.child(crate::work_outline::hints::details_button("project-document-task", "Open inventory task", &theme)
-                            .debug_selector(|| "project-document-task".into())
-                            .on_click(cx.listener(move |_, _, _, cx| {
-                                cx.emit(DetailsEvent::OpenItem { space_id: space_id.clone(), item_id: task_id.clone() });
-                            }))))
-                        .children(artifacts.into_iter().filter_map(|a| a.get("title").and_then(|v| v.as_str()).map(|s| div().child(SharedString::from(s.to_owned())))))
-                        .children(pending.into_iter().filter_map(|p| p.as_str().map(|s| div().child(SharedString::from(format!("Pending: {s}")))))))
-                        .when(claims.len() > 1, |el| el.children(claims.into_iter().map(|claim| {
-                            let owner = claim["ownerDeviceId"].as_str().unwrap_or("Unknown owner");
-                            let when = claim["observedAt"].as_i64().filter(|at| *at > 0).and_then(chrono::DateTime::from_timestamp_millis).map(|time| time.with_timezone(&chrono::Local).format("%b %-d, %Y at %H:%M").to_string()).unwrap_or_else(|| "Not yet checked".into());
-                            let titles = claim["artifacts"].as_array().into_iter().flatten().filter_map(|a| a["title"].as_str()).collect::<Vec<_>>().join(", ");
-                            let gaps = claim["pending"].as_array().into_iter().flatten().filter_map(|p| p.as_str()).collect::<Vec<_>>().join("; ");
-                            div().child(SharedString::from(format!("Owner {owner} · {when}"))).child(SharedString::from(format!("Documents: {titles}"))).child(SharedString::from(format!("Pending: {gaps}")))
-                        })))
-                })
-                .children(resync_section)
-                .child(crate::components::outline_waiting_section(&theme)
-                    .when_some(item.waiting_until, |el, until| {
-                        let date = chrono::DateTime::from_timestamp_millis(until)
-                            .map(|date| date.with_timezone(&chrono::Local).format("%b %-d, %Y").to_string()).unwrap_or_default();
-                        let reason = item.waiting_reason.as_deref().filter(|reason| !reason.is_empty())
-                            .map(|reason| format!(" · {reason}")).unwrap_or_default();
-                        el.child(div().text_color(theme.text_muted).child(SharedString::from(format!("{date}{reason}"))))
-                    })
-                    .child(crate::components::outline_action_row(&theme)
-                        .child(crate::work_outline::hints::details_button("waiting-tomorrow", "Tomorrow", &theme).debug_selector(|| "waiting-tomorrow".into()).on_click(cx.listener(|this, _, _, cx| this.set_waiting_until(Some(chrono::Utc::now().timestamp_millis() + 86_400_000), cx))))
-                        .child(crate::work_outline::hints::details_button("waiting-week", "1 week", &theme).on_click(cx.listener(|this, _, _, cx| this.set_waiting_until(Some(chrono::Utc::now().timestamp_millis() + 604_800_000), cx))))
-                        .child(crate::work_outline::hints::details_button("waiting-clear", "Clear", &theme).on_click(cx.listener(|this, _, _, cx| this.set_waiting_until(None, cx))))
-                    )
-                    .child(crate::components::outline_action_row(&theme).child(crate::components::outline_date_input_frame(&self.waiting_input, &theme, gpui::Focusable::focus_handle(self.waiting_input.read(cx), cx).is_focused(window)))
-                        .child(crate::work_outline::hints::details_button("waiting-custom", "Set date", &theme).on_click(cx.listener(|this, _, _, cx| this.save_waiting_date(cx)))))
-                )
-                .child(required_actions)
-                .when_some(swarm_section, |el, section| el.child(section))
-                .children(linear)
-                .children(pull_request)
-                .child(artifacts)
-                .child(description)
-                .child(self.render_instructions_section(Some(&item), &snapshot, &theme, cx))
-                .when_some(proposals, |el, section| el.child(section))
-                .child(self.render_effective_section(&item, &snapshot, &theme, cx))
-                .child(self.render_execution_section(&snapshot, &theme, cx))
-                .child(chats_section)
-                .when_some(children_section, |el, section| el.child(section))
-                .child(refs_section)
-                .child(project_section)
-                .when_some(queue_section, |el, section| el.child(section))
-                .child(container_template_section)
-                .children(linear_hint)
+                .child(status_chips)
+                .child(action_bar)
+                .children(section_group("details-group-work", "Work", work, &theme))
+                .children(section_group("details-group-models", "Models", models, &theme))
+                .children(section_group("details-group-context", "Context", context, &theme))
+                .children(section_group("details-group-project", "Project", project, &theme))
                 .when_some(error, |el, error| {
                     el.child(
                         crate::components::outline_detail_text(error, 11.0, theme.warning, &theme)
@@ -2480,6 +1372,17 @@ impl Render for WorkItemDetails {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn render_stays_under_the_line_budget() {
+        let src = include_str!("details_panel.rs");
+        let start = src.find("fn render(&mut self, window: &mut Window").expect("render is in this file");
+        let body = &src[start..];
+        let end = body.find("\n    }\n").expect("render ends");
+        assert!(body[..end].lines().count() <= 150, "render() grew to {} lines", body[..end].lines().count());
+        let non_test = src.split("#[cfg(test)]\nmod ").next().expect("a first part");
+        assert!(non_test.lines().count() <= 1700, "details_panel.rs grew to {} lines", non_test.lines().count());
+    }
 
     #[test]
     fn references_parse_github_linear_and_plain_links() {
@@ -2566,7 +1469,7 @@ mod manager_settings_tests {
         let chain = vec![sonnet.clone(), opus.clone()];
         assert_eq!(edit_fallback_chain(&chain, &ChainEdit::Toggle(sonnet.clone())).unwrap(), vec![opus.clone()],
             "a chip already in the chain removes it");
-        let off = edit_fallback_chain(&[opus.clone()], &ChainEdit::Toggle(opus.clone())).unwrap();
+        let off = edit_fallback_chain(std::slice::from_ref(&opus), &ChainEdit::Toggle(opus.clone())).unwrap();
         assert!(off.is_empty(), "toggling the last entry off sends an empty chain: the fallback is off");
         assert_eq!(edit_fallback_chain(&off, &ChainEdit::Toggle(opus.clone())).unwrap(), vec![opus.clone()], "and on again");
         assert_eq!(edit_fallback_chain(&chain, &ChainEdit::Toggle(entry("codex", None))).unwrap().last(), Some(&entry("codex", None)));
@@ -2587,51 +1490,5 @@ mod manager_settings_tests {
     fn fallback_chain_lines_number_each_entry() {
         let chain = vec![entry("codex", None), entry("claude-code", Some("claude-opus-5-5"))];
         assert_eq!(fallback_chain_lines(&chain), ["1. codex", "2. claude-code, claude-opus-5-5"]);
-    }
-}
-
-#[cfg(test)]
-mod resync_diff_tests {
-    use super::fold_resync_diff;
-    use serde_json::json;
-
-    fn line(kind: &str, text: &str) -> serde_json::Value {
-        json!({"kind": kind, "text": text})
-    }
-
-    #[test]
-    fn a_change_near_the_end_of_a_long_plan_is_shown_with_context() {
-        let mut diff: Vec<_> = (0..1000).map(|n| line("same", &format!("line {n}"))).collect();
-        diff.push(line("removed", "old end"));
-        diff.push(line("added", "new end"));
-        let (shown, hidden) = fold_resync_diff(&diff);
-        assert_eq!(hidden, 0);
-        assert!(shown.iter().any(|(mark, text)| *mark == "+ " && text == "new end"));
-        assert!(shown.iter().any(|(mark, text)| *mark == "- " && text == "old end"));
-        assert!(shown.len() < 20, "unchanged runs fold away: {}", shown.len());
-    }
-
-    #[test]
-    fn separators_count_against_the_cap() {
-        // 200 single-line changes, each far from the next, so every kept
-        // group is followed by a folding separator.
-        let mut diff = Vec::new();
-        for n in 0..200 {
-            diff.push(line("added", &format!("new {n}")));
-            diff.extend((0..20).map(|k| line("same", &format!("same {n}-{k}"))));
-        }
-        let (shown, hidden) = fold_resync_diff(&diff);
-        assert!(shown.len() <= 600, "shown {}", shown.len());
-        assert!(hidden > 0);
-        // Seven lines are kept around each change, so most are cut.
-        assert!(hidden > 700, "hidden {hidden}");
-    }
-
-    #[test]
-    fn more_changed_lines_than_the_cap_are_counted_as_hidden() {
-        let diff: Vec<_> = (0..700).map(|n| line("added", &format!("new {n}"))).collect();
-        let (shown, hidden) = fold_resync_diff(&diff);
-        assert_eq!(shown.len(), 600);
-        assert_eq!(hidden, 100);
     }
 }

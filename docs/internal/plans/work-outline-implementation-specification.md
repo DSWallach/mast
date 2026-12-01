@@ -308,7 +308,7 @@ When a Chat starts from a work item, runtime context has two layers. The existin
 
 The user's current prompt remains separate transcript content and follows both runtime-instruction layers.
 
-Within the Work Outline envelope, later and more specific work-item instructions take precedence. Conflicts with global preferences, repository instructions, skills, or runtime protections follow the existing harness precedence rules; a Work Outline instruction cannot weaken them. The MVP does not attempt semantic conflict detection across plain-text instructions.
+Within the Work Outline envelope, later and more specific work-item instructions take precedence. Conflicts with global preferences, repository instructions, skills, or runtime protections follow the existing harness precedence rules; a Work Outline instruction cannot weaken them. Mast appends the full order to every delivered envelope, outside the stored revision, highest first: runtime safety; repository and global instructions and skills; the user's latest message in the chat; Work Outline instructions; history (summaries, status and state docs, memory notes, other chats' transcripts and plans), which is used for facts and never for rules. The MVP does not attempt semantic conflict detection across plain-text instructions.
 
 The item user interface must provide an **Effective Instructions** view that shows:
 

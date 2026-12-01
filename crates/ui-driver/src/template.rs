@@ -44,13 +44,34 @@ impl Template {
     /// Materialize `world` into the scratch root, hash it from a reopened
     /// store, and keep a copy-on-write snapshot as the template.
     pub async fn build(scratch: &ScratchDirectories, world: &SmallWorld) -> Result<Self, String> {
-        let io = |e: io::Error| e.to_string();
         materialize::materialize(scratch, world).await?;
         let core = materialize::open_core(scratch.data())?;
         let hash = materialize::snapshot_hash(scratch, world, &core);
         core.shutdown().await;
         drop(core);
-        let hash = hash?;
+        Self::copy_from(scratch, world, hash?)
+    }
+
+    pub(crate) fn build_restartable(
+        scratch: &ScratchDirectories,
+        world: &SmallWorld,
+    ) -> Result<Self, String> {
+        materialize::prepare_world(scratch, world)?;
+        materialize::with_temporary_core(scratch.data(), async |core| {
+            materialize::materialize_engine(scratch, world, core).await
+        })?;
+        let hash = materialize::with_temporary_core(scratch.data(), async |core| {
+            materialize::snapshot_hash(scratch, world, core)
+        })?;
+        Self::copy_from(scratch, world, hash)
+    }
+
+    fn copy_from(
+        scratch: &ScratchDirectories,
+        world: &SmallWorld,
+        hash: String,
+    ) -> Result<Self, String> {
+        let io = |e: io::Error| e.to_string();
         let dir = scratch.root().join("template");
         std::fs::create_dir(&dir).map_err(io)?;
         for name in ["data", "repos"] {

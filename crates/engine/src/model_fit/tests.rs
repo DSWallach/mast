@@ -99,6 +99,13 @@ fn run_records_upgrade_v1_and_keep_its_outcomes_and_floors() {
     // Restore the v1 schema while keeping the fixture's real v1-format rows.
     db.execute_batch("DROP VIEW model_fit_runs; DROP TABLE run_usage_snapshots; DROP TABLE run_observations; DROP TABLE run_records; DROP TABLE run_terminal_attempts; ALTER TABLE model_outcomes DROP COLUMN build; ALTER TABLE model_outcomes DROP COLUMN build_revision; PRAGMA user_version=1;")
         .unwrap();
+    let before = read_model_stats(root.path()).unwrap();
+    assert_eq!(before.outcomes.len(), 4);
+    assert_eq!(
+        db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
     let upgraded = ModelFitLedger::open(root.path()).unwrap();
     assert_eq!(upgraded.outcome_count().unwrap(), 4);
     assert_eq!(upgraded.floor(&class()).unwrap(), previous_floor);
@@ -132,21 +139,22 @@ fn run_records_upgrade_v1_and_keep_its_outcomes_and_floors() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))
             .unwrap(),
-        3
+        5
     );
 }
 
 #[test]
-fn refuses_a_v4_model_fit_database() {
+fn refuses_a_v6_model_fit_database() {
     let (root, ledger) = ledger();
     drop(ledger);
     let db = rusqlite::Connection::open(root.path().join("model-fit.sqlite3")).unwrap();
-    db.pragma_update(None, "user_version", 4).unwrap();
+    db.pragma_update(None, "user_version", 6).unwrap();
     assert!(ModelFitLedger::open(root.path()).is_err());
+    assert!(read_model_stats(root.path()).is_err());
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))
             .unwrap(),
-        4
+        6
     );
 }
 
@@ -162,6 +170,7 @@ fn run_records_upgrade_v2_preserves_runs_and_marks_unknown_build() {
          ALTER TABLE model_outcomes DROP COLUMN build_revision;
          ALTER TABLE run_records DROP COLUMN build;
          ALTER TABLE run_records DROP COLUMN build_revision;
+         ALTER TABLE run_observations DROP COLUMN handoff_operation_id;
          PRAGMA user_version=2;",
     ).unwrap();
     let before = read_model_stats(root.path()).unwrap();
@@ -172,7 +181,126 @@ fn run_records_upgrade_v2_preserves_runs_and_marks_unknown_build() {
     let upgraded = ModelFitLedger::open(root.path()).unwrap();
     let after = read_model_stats(root.path()).unwrap();
     assert_eq!(before.runs, after.runs);
-    assert!(!upgraded.record_run(&run("worker", AttemptEnd::Reported("0123456".into()))).unwrap());
+    assert!(
+        !upgraded
+            .record_run(&run("worker", AttemptEnd::Reported("0123456".into())))
+            .unwrap()
+    );
+}
+
+#[test]
+fn terminal_metering_upgrade_v3_preserves_receipts_and_builds() {
+    let (root, old) = ledger();
+    drop(old);
+    let db = rusqlite::Connection::open(root.path().join("model-fit.sqlite3")).unwrap();
+    db.execute_batch(
+        "ALTER TABLE run_terminal_attempts DROP COLUMN metering;
+         ALTER TABLE run_observations DROP COLUMN handoff_operation_id;
+         INSERT INTO run_terminal_attempts(
+            attempt_id,work_item_id,chat_id,project_id,space_id,at,branch,tested_sha,landed_sha,
+            accepted,terminal_outcome,attribution,build,build_revision
+         ) VALUES('attempt','item','chat','project','space',1,'branch','tested','landed',
+                  1,'landed','success','0.3.0','original');
+         PRAGMA user_version=3;",
+    )
+    .unwrap();
+    let before = serde_json::to_value(read_model_stats(root.path()).unwrap()).unwrap();
+    let row = &before["terminal_attempts"][0];
+    assert_eq!(row["accepted"], true);
+    assert_eq!(row["landed_sha"], "landed");
+    assert_eq!(row["build_revision"], "original");
+    assert_eq!(row["metering"]["operation_id"], "unknown");
+    assert_eq!(row["metering"]["task_role"], "unknown");
+    assert!(row["metering"]["landing_receipt"].is_null());
+    assert_eq!(
+        db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+            .unwrap(),
+        3
+    );
+
+    let upgraded = ModelFitLedger::open(root.path()).unwrap();
+    let after = serde_json::to_value(read_model_stats(root.path()).unwrap()).unwrap();
+    assert_eq!(before, after);
+    assert_eq!(
+        db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+            .unwrap(),
+        5
+    );
+    assert_eq!(upgraded.outcome_count().unwrap(), 0);
+}
+
+#[test]
+fn upgrade_rebuilds_a_v3_runs_view_that_duplicates_gate_results() {
+    let (root, ledger) = ledger();
+    for (attempt_id, result) in [("failed", FAILED), ("passed", PASS)] {
+        assert!(
+            ledger
+                .record_run(&run(
+                    "worker",
+                    AttemptEnd::VerifiedGate {
+                        attempt_id: attempt_id.into(),
+                        result,
+                    }
+                ))
+                .unwrap()
+        );
+    }
+    drop(ledger);
+    let db = rusqlite::Connection::open(root.path().join("model-fit.sqlite3")).unwrap();
+    let (select, joins) = super::runs::RUNS_VIEW
+        .split_once("LEFT JOIN run_observations gate ON")
+        .unwrap();
+    let (_, tail) = joins
+        .split_once("LEFT JOIN run_observations interrupted")
+        .unwrap();
+    // Restore the early v3 view, which joined every gate row to its run.
+    db.execute_batch(&format!(
+        "ALTER TABLE run_terminal_attempts DROP COLUMN metering;
+         ALTER TABLE run_observations DROP COLUMN handoff_operation_id;
+         DROP VIEW model_fit_runs;
+         {select} LEFT JOIN run_observations gate ON gate.record_id=run.record_id AND gate.kind='gate'
+         LEFT JOIN run_observations interrupted {tail}
+         PRAGMA user_version=3;"
+    )).unwrap();
+    assert_eq!(read_model_stats(root.path()).unwrap().runs.len(), 2);
+    let upgraded = ModelFitLedger::open(root.path()).unwrap();
+    assert_eq!(read_model_stats(root.path()).unwrap().runs.len(), 1);
+    assert_eq!(upgraded.outcome_count().unwrap(), 2);
+}
+
+#[test]
+fn handoff_observation_upgrade_v4_is_keyed_by_source_and_successor() {
+    let (root, original) = ledger();
+    let mut source = run("source", AttemptEnd::Interrupted(None));
+    source.link = Some(RunLink {
+        kind: RunLinkKind::Handoff,
+        successor_chat_id: "next".into(),
+    });
+    assert!(original.record_run(&source).unwrap());
+    drop(original);
+    let db = rusqlite::Connection::open(root.path().join("model-fit.sqlite3")).unwrap();
+    db.execute_batch(
+        "ALTER TABLE run_observations DROP COLUMN handoff_operation_id;
+         UPDATE run_observations SET kind='interrupted', observation_key='' WHERE kind='handoff';
+         PRAGMA user_version=4;",
+    )
+    .unwrap();
+    let ledger = ModelFitLedger::open(root.path()).unwrap();
+    assert!(!ledger.record_run(&source).unwrap());
+    source.link.as_mut().unwrap().successor_chat_id = "different".into();
+    assert!(ledger.record_run(&source).unwrap());
+    assert!(!ledger.record_run(&source).unwrap());
+    let mut successors = db
+        .prepare("SELECT observation_key FROM run_observations WHERE kind='handoff' ORDER BY observation_key")
+        .unwrap();
+    let rows: Vec<String> = successors
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(rows, ["different", "next"]);
+    assert_eq!(read_model_stats(root.path()).unwrap().runs.len(), 1);
+    assert_eq!(ledger.outcome_count().unwrap(), 0);
 }
 
 #[test]

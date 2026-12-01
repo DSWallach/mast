@@ -244,6 +244,7 @@ fn queue_as_viewer(doc: &SessionDoc, id: &str, payload: SessionCommandPayload) {
         expires_at: None,
         status: SessionCommandStatus::Pending,
         resolution: None,
+        source_chat_id: None,
     })
     .expect("queue command");
 }

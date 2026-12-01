@@ -33,6 +33,7 @@ fn run_request_attachments_survive_command_round_trip() {
         expires_at: None,
         status: SessionCommandStatus::Pending,
         resolution: None,
+        source_chat_id: None,
     })
     .unwrap();
     match &doc.read_commands().unwrap()[0].payload {

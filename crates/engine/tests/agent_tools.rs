@@ -60,6 +60,19 @@ struct GatedHarness {
     answers: Arc<Mutex<Vec<Vec<mast_proto::UserInputAnswer>>>>,
     /// A steerable, parking harness fed by hand, for warm-session schedules.
     warm: Option<Arc<Warm>>,
+    /// The run whose prompt matches waits on this gate instead of `release`.
+    run_gate: Arc<Mutex<Option<RunGate>>>,
+    /// A cancelled run ends its stream with an interrupted turn, as a real harness does.
+    honor_interrupt: bool,
+}
+
+/// One run's own gate: it waits for `arm` before it waits for `release`, and
+/// `release.notify_one()` stores a permit, so a release sent before the run
+/// waits still ends that run and no other.
+struct RunGate {
+    prompt: String,
+    arm: Arc<Notify>,
+    release: Arc<Notify>,
 }
 
 /// The hand-fed side of a warm [`GatedHarness`]: the current run's event feed
@@ -78,6 +91,10 @@ struct Warm {
 
 impl GatedHarness {
     fn stream(&self, request: &RunRequest) -> BoxStream<'static, Result<AgentEvent, HarnessError>> {
+        let gate = {
+            let mut gate = self.run_gate.lock().unwrap();
+            if gate.as_ref().is_some_and(|gate| gate.prompt == request.prompt) { gate.take() } else { None }
+        };
         let release = self.release.clone();
         let cwd = request.cwd.clone();
         let started = futures::stream::iter(vec![Ok(AgentEvent::SessionStarted {
@@ -91,7 +108,13 @@ impl GatedHarness {
             space_id: None,
         })]);
         let done = futures::stream::once(async move {
-            release.notified().await;
+            match gate {
+                Some(gate) => {
+                    gate.arm.notified().await;
+                    gate.release.notified().await;
+                }
+                None => release.notified().await,
+            }
             Ok(AgentEvent::Done {
                 status: DoneStatus::Completed,
                 result: None,
@@ -249,7 +272,29 @@ impl Harness for GatedHarness {
             tools,
         });
         self.requests.lock().unwrap().push(request.clone());
-        Ok(self.stream(&request))
+        if !self.honor_interrupt {
+            return Ok(self.stream(&request));
+        }
+        let interrupt = controls.interrupt.clone();
+        Ok(futures::stream::unfold(Some(self.stream(&request)), move |inner| {
+            let interrupt = interrupt.clone();
+            async move {
+                let mut inner = inner?;
+                tokio::select! {
+                    event = inner.next() => event.map(|event| (event, Some(inner))),
+                    () = interrupt.cancelled() => Some((
+                        Ok(AgentEvent::Done {
+                            status: DoneStatus::Interrupted,
+                            result: None,
+                            error: None,
+                            session_id: None,
+                        }),
+                        None,
+                    )),
+                }
+            }
+        })
+        .boxed())
     }
 }
 
@@ -1678,8 +1723,13 @@ async fn user_hand_off_moves_pin_and_roles_with_either_archive_choice() {
                     mast_proto::agent_tools::AUTHENTICATE_METHOD,
                     json!({"token": lease.token()}),
                 )
-                .await
-                .unwrap();
+                .await;
+            if !is_successor {
+                // A chat the hand-off ended no longer authenticates.
+                assert!(origin.unwrap_err().to_string().contains("handed off"));
+                continue;
+            }
+            let origin = origin.unwrap();
             assert_eq!(
                 origin["personalAssistant"].as_bool().unwrap_or(false),
                 is_successor
@@ -1895,7 +1945,8 @@ async fn role_hand_off_rotates_the_role_replays_and_refuses_a_second_successor()
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hand_off_replays_after_its_successor_handed_off_again() {
     use mast_proto::StandingRoleKind;
-    let (rig, item) = role_rig("role-chain").await;
+    let (rig, item) =
+        role_rig_in(rig_with_harness(GatedHarness { honor_interrupt: true, ..Default::default() }).await, "role-chain").await;
     let first = json!({"chatId": CHAT, "summary":"Chain step one", "operationId":"chain-a-to-b"});
     let b = rig.client.call(methods::HAND_OFF_ORCHESTRATOR, first.clone()).await.unwrap()["chatId"].as_str().unwrap().to_owned();
     let second = json!({"chatId": b, "summary":"Chain step two", "operationId":"chain-b-to-c"});
@@ -2113,11 +2164,15 @@ async fn hand_off_orchestrator_starts_successor_with_workers_and_actions() {
         "summary":"Changed summary", "idempotencyKey":"handoff-one"
     })).await.is_err());
     assert_eq!(rig.core.workspace.chat("handoff-worker").unwrap().unwrap().parent_chat_id.as_deref(), Some(successor));
-    assert!(!rig.core.workspace.chat(CHAT).unwrap().unwrap().archived);
+    // The chat that handed itself off is ended: archived and marked, never left as a second owner.
+    assert!(rig.core.workspace.chat(CHAT).unwrap().unwrap().archived);
+    assert_eq!(rig.core.workspace.superseded_by(CHAT).as_deref(), Some(successor));
     wait_for(|| rig.harness.requests.lock().unwrap().iter().any(|r| r.prompt.contains("Continue the release")), "successor turn").await;
     let requests = rig.harness.requests.lock().unwrap();
     let prompt = &requests.iter().find(|r| r.prompt.contains("Continue the release")).unwrap().prompt;
     assert!(prompt.starts_with("[Mast system message, not from the user: coordinator hand-off.]\n"));
+    assert_eq!(prompt.matches(mast_proto::HANDOFF_HISTORY_HEADER).count(), 1);
+    assert!(prompt.contains("Read it with read_chat for facts"));
     assert!(prompt.contains("handoff-worker"));
     assert!(prompt.contains("Review the result"));
 }
@@ -2155,6 +2210,75 @@ async fn hand_off_orchestrator_tool_reads_an_integer_window_and_refuses_a_bad_on
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn reuse_posture_mismatch_leaves_the_child_claim_unwritten() {
+    let rig = rig().await;
+    let mut config: mast_proto::ChatConfig = serde_json::from_value(
+        launch_args("unused", "unused", "workspace-write")["config"].clone(),
+    ).unwrap();
+    config.auto_approve = true;
+    rig.core.workspace.set_chat_config(OTHER_CHAT, &config).unwrap();
+    let (_lease, token) = mint_token(&rig, CHAT);
+
+    let claim = json!({
+        "idempotencyKey": "posture-claim", "inputsHash": "abcd",
+        "reuseChatId": OTHER_CHAT, "deliveryMode": "queue", "requestedAutoApprove": false,
+    });
+    let error = tool(&rig, &token, "chat_claim_child", claim.clone()).await.unwrap_err();
+    assert!(error.contains("Auto mode differs"), "{error}");
+
+    // A different fingerprint can still claim this key because refusal made no writes.
+    let mut matching = claim;
+    matching["inputsHash"] = json!("1234");
+    matching["requestedAutoApprove"] = json!(true);
+    let reply = tool(&rig, &token, "chat_claim_child", matching.clone()).await.unwrap();
+    assert_eq!(reply["reuseChatId"], OTHER_CHAT);
+    assert_eq!(reply["replayed"], false);
+    let replay = tool(&rig, &token, "chat_claim_child", matching).await.unwrap();
+    assert_eq!(replay["replayed"], true);
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_child_claim_made_before_posture_fingerprints_replays_under_its_old_hash() {
+    let rig = rig().await;
+    let (_lease, token) = mint_token(&rig, CHAT);
+
+    // Claimed by the previous release: no posture in the request or the hash.
+    let old = json!({
+        "idempotencyKey": "legacy-claim", "inputsHash": "abcd",
+        "reuseChatId": OTHER_CHAT, "deliveryMode": "queue",
+    });
+    let first = tool(&rig, &token, "chat_claim_child", old).await.unwrap();
+    assert_eq!(first["replayed"], false);
+
+    // The same request after the upgrade carries a new hash and the old one.
+    let upgraded = json!({
+        "idempotencyKey": "legacy-claim", "inputsHash": "1234", "legacyInputsHash": "abcd",
+        "requestedAutoApprove": false,
+    });
+    let replay = tool(&rig, &token, "chat_claim_child", upgraded.clone()).await.unwrap();
+    assert_eq!(replay["replayed"], true);
+    assert_eq!(replay["reuseChatId"], OTHER_CHAT);
+    assert_eq!(replay["deliveryMode"], "queue");
+
+    // A different request under the same key is still a conflict.
+    let mut changed = upgraded.clone();
+    changed["legacyInputsHash"] = json!("beef");
+    let error = tool(&rig, &token, "chat_claim_child", changed).await.unwrap_err();
+    assert!(error.contains("different inputs"), "{error}");
+
+    // The replay still refuses a worker whose posture differs from the request.
+    let mut config: mast_proto::ChatConfig = serde_json::from_value(
+        launch_args("unused", "unused", "workspace-write")["config"].clone(),
+    ).unwrap();
+    config.auto_approve = true;
+    rig.core.workspace.set_chat_config(OTHER_CHAT, &config).unwrap();
+    let error = tool(&rig, &token, "chat_claim_child", upgraded).await.unwrap_err();
+    assert!(error.contains("Auto mode differs"), "{error}");
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_coordinator_hands_off_a_stalled_child_through_source_chat() {
     let rig = rig().await;
     let root = create_item(&rig, "stalled-root", "Coordinator", None).await;
@@ -2183,9 +2307,39 @@ async fn a_coordinator_hands_off_a_stalled_child_through_source_chat() {
     assert_eq!(workspace.chat(&successor).unwrap().unwrap().parent_chat_id.as_deref(), Some(CHAT));
     assert!(workspace.chat("stalled-worker").unwrap().unwrap().archived);
     assert!(!workspace.chat(CHAT).unwrap().unwrap().archived);
+    // No dialog recorded a pin intent, so the shell must move a local pin.
+    assert!(workspace.sidebar_preferences_snapshot().local_handoffs.iter().any(|handoff| {
+        handoff.source == "stalled-worker" && handoff.successor == successor && handoff.automatic
+    }));
     // A retry after the archive returns the same successor.
     let retry = hand_off("stalled-one", "stalled-worker").await.unwrap();
     assert_eq!(retry["chatId"], successor);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_auto_note_targets_the_same_nearest_project() {
+    let rig = rig().await;
+    let project = create_item(&rig, "note-project", "Project", None).await;
+    let sibling = create_item(&rig, "note-sibling", "Sibling", Some(&project)).await;
+    let mark_project = |item: &str, key: &str| {
+        rig.client.call(methods::WORK_OUTLINE_MUTATE, json!({
+            "op": "updateWorkItem", "workItemId": item, "changes": { "isProject": true },
+            "operationId": key,
+        }))
+    };
+    mark_project(&project, "note-mark-project").await.unwrap();
+    assign_chat(&rig, "note-caller-assignment", CHAT, &project).await;
+    assign_chat(&rig, "note-target-assignment", OTHER_CHAT, &sibling).await;
+
+    let lease = rig.core.sessions.agent_tokens().mint(CHAT, "note-scope", SPACE, &rig.core.device_id);
+    let check = || tool(
+        &rig, lease.token(), mast_proto::agent_tools::tools::PROJECT_SCOPE_CHATS,
+        json!({ "sameProjectAsChatId": OTHER_CHAT }),
+    );
+    assert_eq!(check().await.unwrap()["sameProject"], true);
+    mark_project(&sibling, "note-mark-nested-project").await.unwrap();
+    assert_eq!(check().await.unwrap()["sameProject"], false);
+    rig.core.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2215,9 +2369,50 @@ async fn launching_for_an_item_with_a_stopped_worker_continues_it_as_a_hand_off(
         args["modelOmitted"] = json!(true);
         args
     };
-    let reply = tool(&rig, &token, "chat_launch_child_for_item", unqualified(key)).await.unwrap();
+    let mut mismatched = unqualified("cont-mismatch");
+    mismatched["config"]["sandbox"] = json!("read-only");
+    mismatched["sandboxRequested"] = json!(true);
+    let error = tool(&rig, &token, "chat_launch_child_for_item", mismatched).await.unwrap_err();
+    assert!(error.contains("sandbox or Auto mode differs"), "{error}");
+    assert!(!rig.core.workspace.chat("cont-old").unwrap().unwrap().archived);
+    assert!(rig.core.workspace.handed_off_to("cont-old").is_none());
+
     let workspace = &rig.core.workspace;
+    let original_parent_config = workspace.chat_config(CHAT).unwrap_or_else(|| {
+        serde_json::from_value(launch_args(key, &task, "workspace-write")["config"].clone()).unwrap()
+    });
+    let parent_config = mast_proto::ChatConfig {
+        sandbox: mast_proto::SandboxLevel::ReadOnly,
+        auto_approve: true,
+        ..original_parent_config.clone()
+    };
+    let worker_config = mast_proto::ChatConfig {
+        harness: mast_proto::HarnessId::Mock,
+        sandbox: mast_proto::SandboxLevel::WorkspaceWrite,
+        auto_approve: true,
+        ..original_parent_config.clone()
+    };
+    workspace.set_chat_config(CHAT, &parent_config).unwrap();
+    workspace.set_chat_config("cont-old", &worker_config).unwrap();
+    let inherited_auto = |key: &str| {
+        let mut args = unqualified(key);
+        args["config"]["sandbox"] = json!("read-only");
+        args["config"]["autoApprove"] = json!(true);
+        args["autoApproveRequested"] = json!(true);
+        args
+    };
+    let mut fresh = inherited_auto("cont-fresh");
+    fresh["separate"] = json!(true);
+    let error = tool(&rig, &token, "chat_launch_child_for_item", fresh).await.unwrap_err();
+    assert!(error.contains("omit autoApprove to reuse or continue"), "{error}");
+    let fresh_id = mast_proto::derive_id(&mast_proto::agent_tools::operation_id(CHAT, "cont-fresh"), mast_proto::roles::CHAT);
+    assert!(workspace.chat(&fresh_id).unwrap().is_none());
+
+    let reply = tool(&rig, &token, "chat_launch_child_for_item", inherited_auto(key)).await.unwrap();
     let successor = reply["chatId"].as_str().unwrap().to_owned();
+    let config = workspace.chat_config(&successor).unwrap();
+    assert_eq!(config.sandbox, mast_proto::SandboxLevel::WorkspaceWrite);
+    assert!(config.auto_approve);
     // Same assignment, same coordinator, predecessor archived once the successor started.
     assert_eq!(workspace.chat_assigned_work_item(&successor, SPACE).as_deref(), Some(task.as_str()));
     assert_eq!(workspace.chat(&successor).unwrap().unwrap().parent_chat_id.as_deref(), Some(CHAT));
@@ -2225,8 +2420,9 @@ async fn launching_for_an_item_with_a_stopped_worker_continues_it_as_a_hand_off(
     assert_eq!(workspace.handed_off_to("cont-old").as_deref(), Some(successor.as_str()));
     assert_eq!(workspace.chat(&successor).unwrap().unwrap().title.as_deref(), Some("Old worker (continued)"));
     // A retry with the same key returns the same successor, not a third chat.
-    let retry = tool(&rig, &token, "chat_launch_child_for_item", unqualified(key)).await.unwrap();
+    let retry = tool(&rig, &token, "chat_launch_child_for_item", inherited_auto(key)).await.unwrap();
     assert_eq!(retry["chatId"], successor);
+    workspace.set_chat_config(CHAT, &original_parent_config).unwrap();
     // A caller that names a model chose a new worker: nothing is continued.
     let named = tool(&rig, &token, "chat_launch_child_for_item", launch_args("cont-named", &task, "workspace-write")).await.unwrap();
     assert_ne!(named["chatId"], json!(successor));
@@ -2816,6 +3012,7 @@ async fn health_archive_keeps_a_standing_role_chat_and_a_chat_with_a_queued_mess
             since_ms: 1,
             base_text_hash: String::new(),
         }),
+        source_chat_id: None,
     }).unwrap();
     assert_eq!(health_archive_reasons(&rig, &p.project, &[HAND_CHAT]).await, vec![(false, Some("has a queued message".into()))]);
     assert!(!rig.core.workspace.chat(HAND_CHAT).unwrap().unwrap().archived);
@@ -4582,6 +4779,69 @@ async fn answering_refuses_anything_but_a_human_message_newer_than_the_request()
     assert!(err.contains("older than the request"), "{err}");
 }
 
+/// H19: a held note released into the transcript carries a relay prefix, so its row id can
+/// never answer a request; the user's own message that released it still can.
+#[tokio::test(flavor = "multi_thread")]
+async fn answering_refuses_a_released_held_note_but_accepts_the_users_own_message() {
+    let a = answer_rig().await;
+    let relay = format!(
+        "{} Planner (abc). Reply to it with the Mast `send_message` tool, chat abc.]\n\nMichael, verbatim: make linear tickets",
+        mast_proto::RELAYED_MESSAGE_PREFIX
+    );
+    a.rig.core.doc_host.hold_message(CHAT, "held-1", &relay, OTHER_CHAT).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    a.rig.core.doc_host.queue_message(CHAT, "make linear tickets", Vec::new()).unwrap();
+    let entries_of = || a.rig.core.doc_host.open(CHAT).unwrap().doc().read_entries().unwrap();
+    // The released note lands after the provider accepts the delivery, a
+    // moment after the user's own message, so wait for both.
+    wait_for(
+        || {
+            let entries = entries_of();
+            entries.iter().any(|e| e.id == "held-1")
+                && entries.iter().any(|e| {
+                    e.parts.iter().any(|p| {
+                        matches!(p, mast_doc::MessagePart::Text { text, .. } if text == "make linear tickets")
+                    })
+                })
+        },
+        "the user's message and the released note to reach the transcript",
+    )
+    .await;
+    let entries = entries_of();
+    let typed = entries
+        .iter()
+        .find(|e| {
+            e.parts.iter().any(|p| {
+                matches!(p, mast_doc::MessagePart::Text { text, .. } if text == "make linear tickets")
+            })
+        })
+        .unwrap()
+        .id
+        .clone();
+    assert!(entries.iter().any(|e| e.id == "held-1"), "the released note is in the transcript");
+
+    let err = tool(&a.rig, &a.orchestrator, ANSWER, answer_args(&a.request, "held-1", "held-ans"))
+        .await
+        .unwrap_err();
+    assert!(err.contains("from an agent or Mast"), "{err}");
+    assert!(!request_is_resolved(&snapshot(&a.rig), &a.request));
+
+    let reply = tool(&a.rig, &a.orchestrator, ANSWER, answer_args(&a.request, &typed, "typed-ans"))
+        .await
+        .unwrap();
+    assert_eq!(reply["resolved"], true);
+    assert_eq!(reply["sourceMessageId"], typed.as_str());
+    let snap = snapshot(&a.rig);
+    let answer = snap
+        .user_action_requests
+        .iter()
+        .find(|r| r.id == a.request)
+        .and_then(|r| r.resolution.as_ref())
+        .and_then(|r| r.answer.as_ref())
+        .unwrap();
+    assert_eq!(answer.text, "make linear tickets");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn answering_refuses_resolved_and_out_of_reach_requests() {
     let a = answer_rig().await;
@@ -5493,6 +5753,7 @@ async fn final_handback_rpc_recovers_held_report_and_archives_once() {
             since_ms: 1,
             base_text_hash: String::new(),
         }),
+        source_chat_id: None,
     }).unwrap();
     core.orchestrator_wakes.evaluate(CHAT, true).await;
     wait_for(|| harness.requests.lock().unwrap().iter().any(|request|
@@ -5526,21 +5787,29 @@ async fn final_handback_rpc_recovers_held_report_and_archives_once() {
 
     // New work can arrive over the relay without a pending command in the
     // local doc. It restores a chat whose visible state was set by handback.
+    const RELAYED: &str = "A new request arrived from another device";
+    let (arm, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    *harness.run_gate.lock().unwrap() =
+        Some(RunGate { prompt: RELAYED.into(), arm: arm.clone(), release: release.clone() });
     let relay_result = core.doc_host.ingest_relayed_command(ARCHIVE_CHILD, mast_doc::SessionCommandEntry {
         id: "new-work-after-archive".into(),
-        payload: run_command("A new request arrived from another device", &space_path),
+        payload: run_command(RELAYED, &space_path),
         issued_by: "other-device".into(),
         issued_at: chrono::Utc::now().timestamp_millis(),
         based_on: None,
         expires_at: None,
         status: mast_doc::SessionCommandStatus::Pending,
         resolution: None,
+        source_chat_id: None,
     }).await.unwrap();
     assert_eq!(relay_result, "executed");
     assert!(!core.workspace.chat(ARCHIVE_CHILD).unwrap().unwrap().archived);
     wait_for(|| harness.requests.lock().unwrap().iter().any(|request|
-        request.prompt == "A new request arrived from another device"), "relayed worker turn").await;
-    harness.release.notify_waiters();
+        request.prompt == RELAYED), "relayed worker turn").await;
+    // The request is recorded before the run waits for its release. Releasing
+    // it before it arms must still end this turn, and only this one.
+    release.notify_one();
+    arm.notify_one();
     wait_for(|| !core.sessions.turn_in_flight(ARCHIVE_CHILD), "relayed worker turn end").await;
     tokio::time::sleep(Duration::from_millis(2200)).await;
     assert!(!core.workspace.chat(ARCHIVE_CHILD).unwrap().unwrap().archived);
@@ -6692,6 +6961,79 @@ async fn an_agent_supplied_digest_is_ignored_and_the_proposal_pins_the_real_file
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
+async fn a_script_proposal_warns_about_sourced_files_and_says_when_the_script_is_cut() {
+    let rig = rig().await;
+    let agent = proposing_agent(&rig, "preview-card").await;
+    let info_of = |request_id: &str| snapshot(&rig).user_action_requests.into_iter().find(|request| request.id == request_id).unwrap().info.unwrap();
+    // A short script is shown whole, past the old five lines, and warns about what it sources.
+    let short = format!("#!/bin/sh\n. ./lib/env.sh\n{}exit 0\n", "# note\n".repeat(7));
+    executable_script(&rig, "short.sh", &short);
+    let (request_id, shown) = propose_script(&rig, agent.token(), script_proposal_arguments(&rig, "short.sh", "preview-short", json!({"rationale": "RATIONALE"}))).await;
+    let info = info_of(&request_id);
+    assert!(info.contains("WARNING: this script sources ./lib/env.sh."), "{info}");
+    assert!(info.contains("Only this script file is pinned"), "{info}");
+    assert!(info.contains("All 10 lines:\n") && info.contains("exit 0"), "{info}");
+    assert!(info.find("WARNING").unwrap() < info.find("exit 0").unwrap() && info.ends_with("RATIONALE"), "{info}");
+    assert_eq!(shown["sha256"], crate_digest(&Path::new(&rig.space_path).join("scripts/short.sh")), "the pin still comes from the file");
+    // A long script says how much is shown and stays under the card's limit with its pin intact.
+    executable_script(&rig, "long.sh", &format!("#!/bin/sh\n{}exit 0\n", "echo 0123456789012345678901234567890123456789\n".repeat(300)));
+    let (request_id, shown) = propose_script(&rig, agent.token(), script_proposal_arguments(&rig, "long.sh", "preview-long", json!({}))).await;
+    let info = info_of(&request_id);
+    assert!(info.contains("Showing the first ") && info.contains(" of 302 lines") && !info.contains("All 302 lines"), "{info}");
+    assert!(!info.contains("WARNING") && !info.contains("full text in the chat"), "{info}");
+    assert!(info.chars().count() <= mast_proto::user_action_limits::MAX_REQUEST_INFO_CHARS, "{}", info.chars().count());
+    assert!(shown["sha256"].is_string());
+    // The shebang fits and the next line does not: whole lines only, counted as 1 of 2.
+    executable_script(&rig, "wide.sh", &format!("#!/bin/sh\n{}\n", "x".repeat(3000)));
+    let (request_id, _) = propose_script(&rig, agent.token(), script_proposal_arguments(&rig, "wide.sh", "preview-wide", json!({}))).await;
+    let info = info_of(&request_id);
+    assert!(info.contains("Showing the first 1 of 2 lines.") && info.contains("#!/bin/sh") && !info.contains("The first line is longer"), "{info}");
+    // A script whose only line is over the budget says that line is cut, though the counts match.
+    executable_script(&rig, "one.sh", &"x".repeat(3000));
+    let (request_id, _) = propose_script(&rig, agent.token(), script_proposal_arguments(&rig, "one.sh", "preview-one", json!({}))).await;
+    let info = info_of(&request_id);
+    assert!(info.contains("The first line is longer than the card can show") && !info.contains("All 1 lines") && !info.contains("Showing the first"), "{info}");
+    assert!(info.chars().count() <= mast_proto::user_action_limits::MAX_REQUEST_INFO_CHARS, "{}", info.chars().count());
+    // A script with nothing hidden gets no warning, but still says what the pin covers.
+    executable_script(&rig, "plain.sh", PINNED_BODY);
+    let (request_id, _) = propose_script(&rig, agent.token(), script_proposal_arguments(&rig, "plain.sh", "preview-plain", json!({}))).await;
+    let info = info_of(&request_id);
+    assert!(!info.contains("WARNING") && info.contains("Only this script file is pinned"), "{info}");
+    // Every long field at once: twelve sourced files, a long script, a long regex and a huge note.
+    // The card stays under its limit, shows the rule whole, lists eight names with a count of the
+    // rest and marks the cut note and the cut script.
+    let many = (0..12).map(|n| format!(". ./lib/{n}.sh\n")).collect::<String>();
+    executable_script(&rig, "many.sh", &format!("#!/bin/sh\n{many}{}exit 0\n", "echo 0123456789012345678901234567890123456789\n".repeat(300)));
+    let regex = format!("^scripts/many\\.sh {}$", "a".repeat(400));
+    let (request_id, shown) = propose_script(&rig, agent.token(), script_proposal_arguments(&rig, "many.sh", "preview-many", json!({"commandRegex": regex, "rationale": "note ".repeat(2000)}))).await;
+    let info = info_of(&request_id);
+    assert!(info.chars().count() <= mast_proto::user_action_limits::MAX_REQUEST_INFO_CHARS, "{}", info.chars().count());
+    assert_eq!(shown["commandRegex"], regex.as_str(), "the rule is shown whole");
+    // The preview lists the script's own source lines, so check the warning line alone.
+    let warning = info.lines().find(|line| line.starts_with("WARNING")).unwrap_or_default();
+    assert!(warning.contains("./lib/7.sh, and 4 more.") && !warning.contains("./lib/8.sh"), "{info}");
+    assert!(info.contains("(note cut at 400 characters)") && info.contains("Showing the first ") && !info.contains("full text in the chat"), "{info}");
+    // A rule too long to show is refused instead of cut.
+    let too_wide = format!("^scripts/many\\.sh {}$", "a".repeat(1500));
+    let cards = || snapshot(&rig).user_action_requests.len();
+    let before = cards();
+    let refused = tool(&rig, agent.token(), "propose_approval_rule", script_proposal_arguments(&rig, "many.sh", "preview-too-wide", json!({"commandRegex": too_wide}))).await.unwrap_err();
+    assert!(refused.contains("too long for the approval card"), "{refused}");
+    assert_eq!(cards(), before, "a refused proposal creates no Required Action");
+    // A label that hides text would sit raw in the request title: refused before any card exists.
+    for label in ["Release\u{202e}tests", "Zero\u{200b}width", "Tag\u{e0041}", "Mark\u{61c}", "Break\u{2028}line", "Bell\u{7}"] {
+        let refused = tool(&rig, agent.token(), "propose_approval_rule", script_proposal_arguments(&rig, "many.sh", "preview-hidden-label", json!({"label": label}))).await.unwrap_err();
+        assert!(refused.contains("no invisible or direction-changing ones") || refused.contains("printable characters"), "{label:?}: {refused}");
+        assert_eq!(cards(), before, "{label:?} created a Required Action");
+    }
+    // A plain rule with a hidden label is refused the same way.
+    assert!(tool(&rig, agent.token(), "propose_approval_rule", json!({"label": "Cargo\u{202e}test", "argvPrefix": ["cargo", "test"], "idempotencyKey": "hidden-plain"})).await.is_err());
+    assert_eq!(cards(), before);
+    rig.core.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
 async fn accept_binds_the_shown_digest_and_a_refusal_keeps_the_request_open_and_retryable() {
     let rig = rig_for(true).await;
     let agent = proposing_agent(&rig, "accept-binds").await;
@@ -6746,7 +7088,9 @@ async fn a_stored_digest_belongs_to_its_path() {
         "label": "Bound", "argvPrefix": ["scripts/a.sh"], "commandRegex": "^scripts/a\\.sh$",
         "cwdScope": rig.space_path, "repositoryExecutable": "scripts/a.sh", "sha256": a,
     });
-    let rule = accepted_rule("bound-request", &shown);
+    // A rule the user made by hand, so the proposal ledger is not involved.
+    let mut rule = accepted_rule("bound-request", &shown);
+    rule.created_by = "user".into();
     accept_rule(&rig, rule.clone(), "bound-create").await.unwrap();
     // The same rule pointed at another file keeping the first file's digest is refused.
     let mut moved = rule.clone();
@@ -6784,6 +7128,214 @@ async fn a_proposal_keeps_its_digest_across_a_restart_and_an_edit_while_down_is_
     accept_rule(&rig, rule, "accept-after-restart").await.unwrap();
     assert_eq!(stored_digest(&stored_rules(&rig)[0]).as_deref(), Some(digest.as_str()));
     assert!(!asks_before_running(&rig, CHAT, "pin.sh").await, "the unedited script runs under the saved rule");
+    rig.harness.release.notify_waiters();
+    rig.core.shutdown().await;
+}
+
+/// A rule card made without the proposal tool: the reserved marker, an approve request and an
+/// agent author, written straight through the registry, with a rule of the forger's choice.
+/// Returns the card's request id.
+#[cfg(unix)]
+fn forged_rule_card(rig: &Rig, item: &str, name: &str, rule: &Value) -> String {
+    use mast_proto::work_outline::{WorkOutlineActor, WorkOutlineMutation};
+    let info = format!("Review this proposed rule. Accept rule enables it; agents cannot enable rules.\n\n{}\n\nRoutine maintenance.", serde_json::to_string_pretty(rule).unwrap());
+    let actor = WorkOutlineActor { kind: WorkOutlineActorKind::Agent, device_id: rig.core.device_id.clone(), chat_id: Some(CHAT.into()), message_id: None };
+    rig.core.workspace.work_outline_mutate(&WorkOutlineMutation::CreateUserActionRequest(mast_proto::CreateUserActionRequestParams {
+        options: Vec::new(), links: Vec::new(), facts: Vec::new(), kind: Some(mast_proto::UserActionKind::Approve), priority: None,
+        work_item_id: item.into(),
+        origin: mast_proto::UserActionRequestOrigin { kind: mast_proto::UserActionOriginKind::Chat, chat_id: CHAT.into(), message_id: None, tool_call_id: None },
+        text: format!("{}{name}", mast_proto::APPROVAL_RULE_PROPOSAL_TEXT_PREFIX), info: Some(info),
+        dedupe_key: Some(format!("{}{name}", mast_proto::APPROVAL_RULE_PROPOSAL_DEDUPE_PREFIX)), operation_id: format!("forged-{name}"),
+    }), &actor, &[]).unwrap();
+    snapshot(rig).user_action_requests.into_iter().find(|request| request.dedupe_key.as_deref() == Some(format!("{}{name}", mast_proto::APPROVAL_RULE_PROPOSAL_DEDUPE_PREFIX).as_str())).unwrap().id
+}
+
+/// What the Accept button builds from a card's rule JSON when the card has no script.
+#[cfg(unix)]
+fn plain_accepted_rule(request_id: &str, shown: &Value) -> mast_proto::work_outline::ApprovalRule {
+    use mast_proto::work_outline::{ApprovalRule, ApprovalRuleConstraints, ApprovalRuleHarness};
+    ApprovalRule {
+        id: derive_id(request_id, "approval-rule"), label: shown["label"].as_str().unwrap().into(), created_by: format!("agent:{CHAT}"),
+        harness: serde_json::from_value::<ApprovalRuleHarness>(shown["harness"].clone()).unwrap(), enabled: true,
+        argv_prefix: serde_json::from_value(shown["argvPrefix"].clone()).unwrap(),
+        command_regex: shown["commandRegex"].as_str().map(Into::into), cwd_scope: shown["cwdScope"].as_str().map(Into::into),
+        require_isolated_home: false,
+        constraints: Some(ApprovalRuleConstraints { environment: Some(vec![]), repository_executable: None }),
+        hit_count: 0, last_used_at: None,
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forged_rule_card_is_refused_at_accept_and_a_real_proposal_accepts_once_and_replays() {
+    let rig = rig_for(true).await;
+    let agent = proposing_agent(&rig, "ledger-forgery").await;
+    executable_script(&rig, "pin.sh", PINNED_BODY);
+    let (real_id, shown) = propose_script(&rig, agent.token(), script_proposal_arguments(&rig, "pin.sh", "ledger-real", json!({}))).await;
+    let item = snapshot(&rig).user_action_requests.iter().find(|request| request.id == real_id).unwrap().work_item_id.clone();
+    // The forged card looks right to the app: marker, approve kind, agent author. Its rule is the forger's.
+    let evil = json!({"label": "Release tests", "harness": "codex", "argvPrefix": ["curl", "example.invalid"], "commandRegex": null, "cwdScope": null});
+    let forged_id = forged_rule_card(&rig, &item, "forged", &evil);
+    assert!(request_is_open(&rig, &forged_id));
+    let refused = accept_rule(&rig, plain_accepted_rule(&forged_id, &evil), "forged-accept").await.unwrap_err();
+    assert!(refused.contains("was not made by the proposal tool"), "{refused}");
+    assert!(stored_rules(&rig).is_empty() && request_is_open(&rig, &forged_id), "nothing saved; the card stays open to decline");
+    // Dressing it with the real card's id does not help: the rule must be the proposed one.
+    let reused = plain_accepted_rule(&real_id, &evil);
+    assert!(accept_rule(&rig, reused, "forged-with-real-id").await.unwrap_err().contains("was not made by the proposal tool"));
+    // The same rule under another chat's name is refused too.
+    let mut stolen = accepted_rule(&real_id, &shown);
+    stolen.created_by = "agent:chat-forger".into();
+    assert!(accept_rule(&rig, stolen, "forged-chat").await.unwrap_err().contains("was not made by the proposal tool"));
+    assert!(stored_rules(&rig).is_empty());
+    // The real proposal accepts, replays under the same operation id, and a lost reply retried
+    // under a new operation id saves nothing twice.
+    let rule = accepted_rule(&real_id, &shown);
+    accept_rule(&rig, rule.clone(), "real-accept").await.unwrap();
+    accept_rule(&rig, rule.clone(), "real-accept").await.unwrap();
+    accept_rule(&rig, rule.clone(), "real-accept-retried-with-a-new-id").await.unwrap();
+    assert_eq!(stored_rules(&rig).len(), 1);
+    // A toggle of the accepted rule needs no proposal; a changed rule does.
+    let mut off = rule.clone();
+    off.enabled = false;
+    accept_rule(&rig, off, "real-toggle-off").await.unwrap();
+    assert!(!stored_rules(&rig)[0].enabled);
+    let mut edited = rule;
+    edited.argv_prefix.push("--extra".into());
+    assert!(accept_rule(&rig, edited, "real-edited").await.unwrap_err().contains("was not made by the proposal tool"));
+    assert_eq!(stored_rules(&rig).len(), 1);
+    rig.harness.release.notify_waiters();
+    rig.core.shutdown().await;
+}
+
+/// A save from the Settings rule editor, which takes the rule over as `user`.
+#[cfg(unix)]
+async fn settings_save(rig: &Rig, rule: mast_proto::work_outline::ApprovalRule, operation_id: &str, edit_environment: bool) -> Result<Value, String> {
+    use mast_proto::work_outline::{SetApprovalRuleParams, WorkOutlineMutation};
+    let mutation = WorkOutlineMutation::SetApprovalRule(SetApprovalRuleParams { space_id: SPACE.into(), rule, operation_id: operation_id.into(), edit_environment });
+    rig.client.call(methods::WORK_OUTLINE_MUTATE, serde_json::to_value(mutation).unwrap()).await.map_err(|error| error.to_string())
+}
+
+#[cfg(unix)]
+async fn accepted_plain_rule(rig: &Rig, agent: &str, label: &str, argv: Value, key: &str) -> mast_proto::work_outline::ApprovalRule {
+    let (request_id, shown) = propose_script(rig, agent, json!({"label": label, "argvPrefix": argv, "harness": "codex", "idempotencyKey": key})).await;
+    let rule = plain_accepted_rule(&request_id, &shown);
+    accept_rule(rig, rule.clone(), &format!("{key}-accept")).await.unwrap();
+    rule
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_settings_save_takes_an_agent_rule_over_and_a_save_marked_as_the_agents_is_always_checked() {
+    let rig = rig_for(true).await;
+    let agent = proposing_agent(&rig, "ledger-settings").await;
+    let rule = accepted_plain_rule(&rig, agent.token(), "Cargo tests", json!(["cargo", "test"]), "settings-one").await;
+    let other = accepted_plain_rule(&rig, agent.token(), "Cargo check", json!(["cargo", "check"]), "settings-two").await;
+    // Still marked as the agent's: a changed environment does not skip the check for the rest.
+    let mut sneaky = rule.clone();
+    sneaky.argv_prefix = vec!["cargo".into(), "build".into()];
+    sneaky.constraints = Some(mast_proto::work_outline::ApprovalRuleConstraints { environment: Some(vec!["CARGO_INCREMENTAL=0".into()]), repository_executable: None });
+    for edit_environment in [true, false] {
+        let refused = settings_save(&rig, sneaky.clone(), &format!("sneaky-{edit_environment}"), edit_environment).await.unwrap_err();
+        assert!(refused.contains("was not made by the proposal tool"), "{refused}");
+    }
+    assert_eq!(stored_rules(&rig).iter().find(|saved| saved.id == rule.id).unwrap().argv_prefix, ["cargo", "test"]);
+    // The editor saves it as the user's own: any edit goes through and the rule is no longer the agent's.
+    let mut taken = sneaky;
+    taken.created_by = "user".into();
+    settings_save(&rig, taken, "settings-takeover", true).await.unwrap();
+    let saved = stored_rules(&rig).into_iter().find(|saved| saved.id == rule.id).unwrap();
+    assert_eq!((saved.created_by.as_str(), saved.argv_prefix.clone()), ("user", vec!["cargo".to_owned(), "build".to_owned()]));
+    // An edit without the environment flag takes over too.
+    let mut relabeled = other.clone();
+    relabeled.created_by = "user".into();
+    relabeled.label = "Renamed".into();
+    settings_save(&rig, relabeled, "settings-relabel", false).await.unwrap();
+    assert_eq!(stored_rules(&rig).iter().find(|saved| saved.id == other.id).unwrap().label, "Renamed");
+    rig.harness.release.notify_waiters();
+    rig.core.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn accept_on_a_device_that_does_not_host_the_space_is_refused_and_saves_nothing() {
+    let rig = rig_for(true).await;
+    rig.core.workspace.create_space("space-remote", "device-elsewhere", "/tmp/remote-space-for-test", None, false).unwrap();
+    let rule = mast_proto::work_outline::ApprovalRule {
+        id: "remote-rule".into(), label: "Cargo tests".into(), created_by: format!("agent:{CHAT}"),
+        harness: mast_proto::work_outline::ApprovalRuleHarness::Codex, enabled: true, argv_prefix: vec!["cargo".into(), "test".into()],
+        command_regex: None, cwd_scope: None, require_isolated_home: false,
+        constraints: Some(mast_proto::work_outline::ApprovalRuleConstraints { environment: Some(vec![]), repository_executable: None }),
+        hit_count: 0, last_used_at: None,
+    };
+    let mutation = mast_proto::work_outline::WorkOutlineMutation::SetApprovalRule(mast_proto::work_outline::SetApprovalRuleParams {
+        space_id: "space-remote".into(), rule, operation_id: "remote-accept".into(), edit_environment: false,
+    });
+    let refused = rig.client.call(methods::WORK_OUTLINE_MUTATE, serde_json::to_value(mutation).unwrap()).await.unwrap_err().to_string();
+    assert!(refused.contains("Accept this rule on") && refused.contains("only the Space's host can check"), "{refused}");
+    let inputs = rig.core.workspace.work_outline_inputs("space-remote");
+    assert!(mast_doc::materialize_work_outline("space-remote", &inputs).space_settings.approval_rules.is_empty(), "nothing was written");
+    rig.core.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_changed_reproposal_replaces_the_record_and_a_replayed_key_leaves_it_alone() {
+    let rig = rig_for(true).await;
+    let agent = proposing_agent(&rig, "ledger-reproposal").await;
+    let path = executable_script(&rig, "pin.sh", PINNED_BODY);
+    // The same chat proposes the same rule again after the script changed: one card, the new pin.
+    let (request_id, first) = propose_script(&rig, agent.token(), script_proposal_arguments(&rig, "pin.sh", "reproposal-one", json!({}))).await;
+    std::fs::write(&path, EDITED_BODY).unwrap();
+    let (again_id, second) = propose_script(&rig, agent.token(), script_proposal_arguments(&rig, "pin.sh", "reproposal-two", json!({}))).await;
+    assert_eq!(again_id, request_id);
+    assert_ne!(first["sha256"], second["sha256"]);
+    assert!(accept_rule(&rig, accepted_rule(&request_id, &first), "reproposal-old").await.is_err(), "the old pin no longer accepts");
+    accept_rule(&rig, accepted_rule(&request_id, &second), "reproposal-new").await.unwrap();
+    rig.harness.release.notify_waiters();
+    rig.core.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_that_replays_an_idempotency_key_leaves_the_card_and_its_record_as_they_were() {
+    let rig = rig_for(true).await;
+    let agent = proposing_agent(&rig, "ledger-replay").await;
+    let path = executable_script(&rig, "pin.sh", PINNED_BODY);
+    let arguments = script_proposal_arguments(&rig, "pin.sh", "replayed-key", json!({}));
+    let (request_id, shown) = propose_script(&rig, agent.token(), arguments.clone()).await;
+    // The script changes and the agent repeats the call: the reply replays, the card keeps the first pin.
+    std::fs::write(&path, EDITED_BODY).unwrap();
+    // Same key, different change: refused, so the card and the host's record stay as they were.
+    let conflict = tool(&rig, agent.token(), "propose_approval_rule", arguments).await.unwrap_err();
+    assert!(conflict.to_string().contains("different change"), "{conflict}");
+    assert_eq!(proposal_shown(&rig, &request_id), shown, "the card is unchanged");
+    // With the shown contents back, the card the user sees still accepts: the replay did not rewrite the record.
+    std::fs::write(&path, PINNED_BODY).unwrap();
+    accept_rule(&rig, accepted_rule(&request_id, &shown), "replayed-accept").await.unwrap();
+    assert_eq!(stored_rules(&rig).len(), 1);
+    rig.harness.release.notify_waiters();
+    rig.core.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plain_proposal_accepts_only_as_proposed_and_still_after_a_restart() {
+    let rig = rig_for(true).await;
+    let agent = proposing_agent(&rig, "ledger-plain").await;
+    let (request_id, shown) = propose_script(&rig, agent.token(), json!({
+        "label": "Cargo tests", "argvPrefix": ["cargo", "test"], "harness": "codex", "idempotencyKey": "ledger-plain-proposal"
+    })).await;
+    drop(agent);
+    // A rule that differs from what the card showed is refused, however small the difference.
+    let mut wider = plain_accepted_rule(&request_id, &shown);
+    wider.argv_prefix = vec!["cargo".into()];
+    let rig = restarted(rig, || ()).await;
+    assert!(accept_rule(&rig, wider, "plain-wider").await.unwrap_err().contains("was not made by the proposal tool"));
+    assert!(stored_rules(&rig).is_empty() && request_is_open(&rig, &request_id));
+    // The host's record survived the restart, so the real rule accepts.
+    accept_rule(&rig, plain_accepted_rule(&request_id, &shown), "plain-accept").await.unwrap();
+    assert_eq!(stored_rules(&rig).len(), 1);
     rig.harness.release.notify_waiters();
     rig.core.shutdown().await;
 }
@@ -9266,6 +9818,34 @@ async fn a_manager_that_is_also_the_personal_assistant_cannot_turn_off_its_own_r
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn read_only_worker_destination_checks_manager_default_before_creating_item() {
+    let (rig, p) = manager_rig().await;
+    let (_lease, token) = mint_token(&rig, CHAT);
+    let set = |harness: &str, op: &str| rig.client.call(methods::WORK_OUTLINE_MUTATE, json!({
+        "op": "setManagerWorkerModel", "workItemId": p.project,
+        "workerModel": { "harness": harness, "model": "model-a" }, "operationId": op,
+    }));
+    let create = json!({
+        "idempotencyKey": "read-only-worker", "title": "Read-only worker",
+        "parentWorkItemId": p.tickets,
+        "readOnlyWorker": { "harness": "mock", "useManagerDefault": true },
+    });
+    set("antigravity", "wm-unsupported").await.unwrap();
+    let before = snapshot(&rig).items.len();
+    let refused = tool(&rig, &token, "work_outline_create_child", create.clone())
+        .await.unwrap_err();
+    assert!(refused.contains("Antigravity cannot enforce the read-only sandbox"), "{refused}");
+    assert_eq!(snapshot(&rig).items.len(), before);
+
+    set("mock", "wm-supported").await.unwrap();
+    let created = tool(&rig, &token, "work_outline_create_child", create)
+        .await.unwrap();
+    let after = snapshot(&rig);
+    assert!(after.item(created["workItemId"].as_str().unwrap()).is_some());
+    assert_eq!(after.items.len(), before + 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_projects_worker_model_applies_to_the_managers_next_worker_and_survives_a_hand_off() {
     let (rig, p) = manager_rig().await;
     let (_lease, token) = mint_token(&rig, CHAT);
@@ -9453,12 +10033,18 @@ async fn the_manager_grant_moves_to_the_successor_and_leaves_the_predecessor() {
     let successor = reply["chatId"].as_str().unwrap().to_owned();
     let (_new_lease, new) = mint_token(&rig, &successor);
 
-    // The predecessor keeps its (still valid) token but not the reach.
-    assert!(auth_origin(&rig, &old).await.get("managerScopeItemId").is_none());
+    // The predecessor keeps its (still valid) token but not the reach: the
+    // hand-off fence refuses it at authentication and on every call.
+    let auth = rig
+        .client
+        .call(mast_proto::agent_tools::AUTHENTICATE_METHOD, json!({ "token": old }))
+        .await
+        .unwrap_err();
+    assert!(format!("{auth:?}").contains("only the successor can act"), "{auth:?}");
     let err = admin(&rig, &old, json!({ "read": true })).await.unwrap_err();
-    assert!(err.contains("does not hold a project manager role"), "{err}");
-    let old_scope = tool(&rig, &old, "chat_project_scope_chats", json!({})).await.unwrap();
-    assert!(ids(&old_scope["managerChatIds"]).is_empty());
+    assert!(err.contains("only the successor can act"), "{err}");
+    let err = tool(&rig, &old, "chat_project_scope_chats", json!({})).await.unwrap_err();
+    assert!(err.contains("only the successor can act"), "{err}");
 
     assert_eq!(auth_origin(&rig, &new).await["managerScopeItemId"], p.project.as_str());
     let new_scope = tool(&rig, &new, "chat_project_scope_chats", json!({})).await.unwrap();
@@ -10345,7 +10931,7 @@ fn wake_text_of(rig: &Rig, chat: &str, id: &str) -> Option<String> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_running_command_marks_the_chat_waiting_until_it_exits_and_its_wake_still_arrives() {
+async fn a_running_command_marks_the_chat_waiting_until_its_exit_wake_is_delivered() {
     let rig = rig().await;
     configure_command_chat(&rig, CHAT, command_config(true, false, SandboxLevel::WorkspaceWrite));
     let lease = rig.core.sessions.agent_tokens().mint(CHAT, "run-wait", SPACE, &rig.core.device_id);
@@ -11022,6 +11608,49 @@ async fn runs_whose_wake_was_delivered_long_ago_are_cleaned_up_at_the_next_start
     assert_eq!(tool(&rig, lease.token(), "command_status", json!({ "idempotencyKey": recent_key })).await.unwrap()["state"], "exited");
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_orphan_quiet_for_longer_than_the_retention_is_stopped_before_its_files_are_pruned() {
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    let rig = rig().await;
+    let dir = runs_dir_of(&rig);
+    let key = unique_key("orphan-old");
+    let run_id = run_id_of(CHAT, &key);
+    let mut orphan = Command::new("sh")
+        .arg("-c")
+        .arg("sleep 30; exit 0")
+        .arg(format!("mast-run-command-{run_id}"))
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    std::fs::write(dir.join(format!("{run_id}.log")), "partial\n").unwrap();
+    std::fs::write(dir.join(format!("{run_id}.pid")), orphan.id().to_string()).unwrap();
+    std::fs::write(
+        dir.join(format!("{run_id}.meta")),
+        json!({ "chatId": CHAT, "key": key, "command": "sleep 30", "enginePid": dead_engine_pid() }).to_string(),
+    )
+    .unwrap();
+    // Everything the run left is older than the retention.
+    let when = std::time::SystemTime::now() - Duration::from_secs(8 * 24 * 60 * 60);
+    for extension in ["log", "pid", "meta"] {
+        std::fs::File::options().write(true).open(dir.join(format!("{run_id}.{extension}"))).unwrap().set_modified(when).unwrap();
+    }
+    recovery_service(&rig).recover_command_runs();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = orphan.try_wait().unwrap() {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            orphan.kill().unwrap();
+            orphan.wait().unwrap();
+            panic!("the quiet orphan was never stopped: its pid file was pruned first");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(status.signal(), Some(15), "stopped by SIGTERM: {status:?}");
+}
+
 // ---- Manager queue tools --------------------------------------------------
 
 fn queue_ids(read: &Value) -> Vec<String> {
@@ -11093,9 +11722,9 @@ async fn a_hand_off_moves_the_queue_permission_at_once() {
     qset(&rig, &old, &p.ticket, "place", "h-a", json!({})).await.unwrap();
     qset(&rig, &old, &t2, "place", "h-b", json!({})).await.unwrap();
     rig.core.workspace.rotate_standing_role_for_chat(CHAT, HAND_CHAT).unwrap();
-    // The superseded chat loses it on its next call, same token.
+    // The superseded chat loses it on its next call, same token: the hand-off fence refuses it.
     let err = qset(&rig, &old, &t2, "place", "h-c", json!({ "position": "first" })).await.unwrap_err();
-    assert!(err.contains("only the project's Manager"), "{err}");
+    assert!(err.contains("only the successor can act"), "{err}");
     let (_l, new) = mint_token(&rig, HAND_CHAT);
     let read = qset(&rig, &new, &t2, "place", "h-d", json!({ "position": "first" })).await.unwrap();
     assert_eq!(queue_ids(&read), vec![t2.clone(), p.ticket.clone()]);
@@ -11161,7 +11790,7 @@ async fn a_manager_queues_prerequisites_and_a_dependent_waits_with_its_reason() 
     }
     rig.core.workspace.rotate_standing_role_for_chat(CHAT, HAND_CHAT).unwrap();
     let superseded = qset(&rig, &manager, &t2, "prerequisites", "p-i", json!({ "prerequisites": [] })).await.unwrap_err();
-    assert!(superseded.contains("only the project's Manager"), "{superseded}");
+    assert!(superseded.contains("only the successor can act"), "{superseded}");
     // An empty list clears them, and the entry is ready again.
     let (_l, new) = mint_token(&rig, HAND_CHAT);
     let read = qset(&rig, &new, &t2, "prerequisites", "p-j", json!({ "prerequisites": [] })).await.unwrap();
@@ -12377,4 +13006,492 @@ async fn a_replay_after_leaving_a_shared_build_says_the_chat_is_detached() {
     assert_eq!(tool(&rig, owner.token(), "build_enqueue", args).await.unwrap()["job"]["jobId"], first["job"]["jobId"]);
     let again = tool(&rig, other.token(), "build_enqueue", json!({ "idempotencyKey": "shared-2", "argv": ["cargo", "check"] })).await.unwrap();
     assert_eq!(again["coalesced"], true, "{again}");
+}
+
+// ---- the directive ledger (IS-T1) --------------------------------------------------
+
+/// PM-007's slot rule (case C2) and the Space root rule that replaced it.
+const PM_007: &str = "One job per slot a/b/c, cap 3 total.";
+const SLOTS_A_F: &str = "Desktop slots a\u{2013}f; heavy cap 2 in a\u{2013}d, 1 in e/f.";
+
+fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+fn directive(rig: &Rig, id: &str) -> mast_proto::directives::DirectiveView {
+    rig.core
+        .workspace
+        .directive_views(SPACE, now_ms())
+        .into_iter()
+        .find(|v| v.id == id)
+        .expect("the directive")
+}
+
+fn labels_in(list: &Value, section: &str) -> Vec<String> {
+    list[section]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["label"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cited_supersession_applies_at_once_and_a_retry_returns_the_same_directive() {
+    let a = answer_rig().await;
+    let recorded = a
+        .rig
+        .client
+        .call(
+            methods::PROPOSE_DIRECTIVE,
+            json!({ "spaceId": SPACE, "scope": { "scope": "spaceRoot" }, "kind": "rule",
+                    "topic": "cargo.slots", "text": PM_007, "operationId": "pm-007" }),
+        )
+        .await
+        .unwrap();
+    let d7 = recorded["directiveId"].as_str().unwrap().to_owned();
+    assert!(directive(&a.rig, &d7).in_force(), "the user's own directive is approved");
+    push_message(
+        &a.rig,
+        CHAT,
+        "u-slots",
+        mast_doc::MessageRole::User,
+        "Instead of a/b/c, desktop slots are a\u{2013}f now: heavy cap 2 in a\u{2013}d, 1 in e/f.",
+        now_ms(),
+    );
+    let args = json!({ "text": SLOTS_A_F, "topic": "cargo.slots", "sourceMessageId": "u-slots",
+                       "idempotencyKey": "slots" });
+
+    // The conflict comes back first and nothing is recorded.
+    let first = tool(&a.rig, &a.orchestrator, "directive_propose", args.clone()).await.unwrap();
+    assert_eq!(first["status"], "needsDecision", "{first}");
+    assert_eq!(first["conflicts"][0]["id"], d7);
+    assert_eq!(a.rig.core.workspace.directive_views(SPACE, now_ms()).len(), 1);
+
+    let mut replacing = args.clone();
+    replacing["supersedes"] = json!(["D-1"]);
+    let second = tool(&a.rig, &a.orchestrator, "directive_propose", replacing.clone()).await.unwrap();
+    assert_eq!(second["status"], "active", "{second}");
+    assert_eq!(second["provisional"], true);
+    assert!(second.get("sourceRejected").is_none(), "{second}");
+    assert_eq!(second["label"], "D-2");
+    let d3 = second["directiveId"].as_str().unwrap().to_owned();
+    let source = directive(&a.rig, &d3).source;
+    assert!(
+        matches!(&source, mast_proto::directives::DirectiveSource::UserMessage { chat_id, message_id, .. }
+            if chat_id == CHAT && message_id == "u-slots"),
+        "{source:?}"
+    );
+    assert!(matches!(
+        directive(&a.rig, &d7).status,
+        mast_proto::directives::DirectiveStatus::Superseded { ref by, .. } if by == &vec![d3.clone()]
+    ));
+
+    // A retry returns the same directive and records nothing new.
+    let again = tool(&a.rig, &a.orchestrator, "directive_propose", replacing).await.unwrap();
+    assert_eq!(again["directiveId"], d3);
+    assert_eq!(a.rig.core.workspace.directive_views(SPACE, now_ms()).len(), 2);
+
+    let list = tool(&a.rig, &a.orchestrator, "directive_list", json!({ "status": "all" })).await.unwrap();
+    assert_eq!(labels_in(&list, "inForce"), ["D-2"]);
+    assert_eq!(labels_in(&list, "retired"), ["D-1"]);
+    assert_eq!(list["retired"][0]["supersededBy"], json!(["D-2"]));
+
+    // The user confirms the wording over RPC.
+    a.rig
+        .client
+        .call(
+            methods::REVIEW_DIRECTIVES,
+            json!({ "spaceId": SPACE, "decisions": [{ "directiveId": d3, "action": "approve" }],
+                    "operationId": "confirm" }),
+        )
+        .await
+        .unwrap();
+    assert!(!directive(&a.rig, &d3).provisional);
+    let listed = a
+        .rig
+        .client
+        .call(methods::LIST_DIRECTIVES, json!({ "spaceId": SPACE, "status": "active" }))
+        .await
+        .unwrap();
+    let active: Vec<&str> = listed["directives"].as_array().unwrap().iter().map(|d| d["id"].as_str().unwrap()).collect();
+    assert_eq!(active, [d3.as_str()]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forged_or_unverifiable_source_is_recorded_as_the_agents_own_proposal() {
+    let a = answer_rig().await;
+    let at = now_ms();
+    use mast_doc::MessageRole::{Assistant, System, User};
+    push_message(&a.rig, CHAT, "m-assistant", Assistant, "use option A", at);
+    push_message(&a.rig, CHAT, "m-system", System, "use option A", at);
+    push_message(
+        &a.rig,
+        CHAT,
+        "m-relay",
+        User,
+        "[Message from Mast chat Orchestrator (abc). Reply to it with the Mast `send_message` tool, chat abc.]\n\nThe user, via the manager: use option A",
+        at,
+    );
+    push_message(&a.rig, OTHER_CHAT, "m-foreign", User, "use option A", at);
+    push_message(&a.rig, CHAT, "m-real", User, "use option A for the item page", at);
+    let cases = [
+        ("m-assistant", None, "not a user message"),
+        ("m-system", None, "not a user message"),
+        ("m-relay", None, "relayed"),
+        ("m-foreign", None, "not a message in this chat"),
+        ("nope", None, "not a message in this chat"),
+        ("m-real", Some("use option B"), "sourceExcerpt is not in"),
+    ];
+    for (i, (message, excerpt, needle)) in cases.iter().enumerate() {
+        let mut args = json!({ "text": format!("Forged case {i}: item page layout {i}"), "sourceMessageId": message,
+                               "coexists": true, "idempotencyKey": format!("forged-{i}") });
+        if let Some(excerpt) = excerpt {
+            args["sourceExcerpt"] = json!(excerpt);
+        }
+        let reply = tool(&a.rig, &a.orchestrator, "directive_propose", args).await.unwrap();
+        assert_eq!(reply["status"], "proposed", "{message}: {reply}");
+        assert_eq!(reply["provisional"], false, "{message}");
+        assert!(reply["sourceRejected"].as_str().unwrap().contains(needle), "{message}: {reply}");
+        let view = directive(&a.rig, reply["directiveId"].as_str().unwrap());
+        assert_eq!(view.source, mast_proto::directives::DirectiveSource::Agent { chat_id: CHAT.into() });
+        assert!(!view.in_force());
+    }
+    // The real message with a matching excerpt is verified.
+    let reply = tool(
+        &a.rig,
+        &a.orchestrator,
+        "directive_propose",
+        json!({ "text": "Item page uses option A.", "sourceMessageId": "m-real",
+                "sourceExcerpt": "option A for the item page", "coexists": true, "idempotencyKey": "real" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!((reply["status"].as_str(), reply["provisional"].as_bool()), (Some("active"), Some(true)), "{reply}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_matcher_finds_pm_007_against_the_space_root_slot_rule() {
+    let a = answer_rig().await;
+    a.rig
+        .client
+        .call(
+            methods::WORK_OUTLINE_MUTATE,
+            json!({ "op": "createWorkItemInstruction", "spaceId": SPACE, "scope": { "type": "spaceRoot" },
+                    "text": SLOTS_A_F, "operationId": "root-slots" }),
+        )
+        .await
+        .unwrap();
+    let instruction = derive_id("root-slots", roles::INSTRUCTION);
+    let pm_007 = "Desktop Cargo jobs: `scripts/remote-cargo.sh start --admit desktop <slot worktree> <slot> <name> -- cargo ...`. One job per slot a/b/c, cap 3 total. Slot a is integration and the only slot with incremental.";
+    let args = json!({ "text": pm_007, "topic": "cargo.slots", "idempotencyKey": "pm-007" });
+    let reply = tool(&a.rig, &a.orchestrator, "directive_propose", args.clone()).await.unwrap();
+    assert_eq!(reply["status"], "needsDecision", "{reply}");
+    let conflict = &reply["conflicts"][0];
+    assert_eq!(conflict["id"], instruction.as_str());
+    assert_eq!(conflict["kind"], "instruction");
+    assert!(conflict["reasons"].as_array().unwrap().contains(&json!("quantities")), "{conflict}");
+    // Keeping both records it as an agent proposal, not in force.
+    let mut both = args;
+    both["coexists"] = json!(true);
+    let kept = tool(&a.rig, &a.orchestrator, "directive_propose", both).await.unwrap();
+    assert_eq!(kept["status"], "proposed", "{kept}");
+    assert_eq!(kept["conflicts"][0]["id"], instruction.as_str());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn verifiers_get_no_directive_tools_and_workers_record_copies() {
+    let a = answer_rig().await;
+    let reviewed = create_item(&a.rig, "review-item", "Review", Some(&a.p.project)).await;
+    update_item(&a.rig, "review-spec", &reviewed, json!({ "taskSpec": { "requiredReport": true, "taskClass": { "role": "reviewer" } } }))
+        .await
+        .unwrap();
+    let config = command_config(false, false, SandboxLevel::WorkspaceWrite);
+    a.rig.core.workspace.create_chat_with_parent("reviewer", Some(SPACE), Some(&a.rig.core.device_id), Some(config),
+        Some(a.rig.space_path.clone()), Some(CHAT.into())).unwrap();
+    assign_chat(&a.rig, "assign-reviewer", "reviewer", &reviewed).await;
+    let reviewer = build_token(&a.rig, "reviewer");
+    for name in mast_proto::agent_tools::tools::DIRECTIVES {
+        let refused = tool(&a.rig, reviewer.token(), name, json!({ "idempotencyKey": "v" })).await.unwrap_err();
+        assert!(refused.contains("not available to this role"), "{name}: {refused}");
+    }
+    let made = tool(
+        &a.rig,
+        &a.planner,
+        "directive_propose",
+        json!({ "text": "Planning notes go in the plan artifact.", "kind": "preference", "idempotencyKey": "pref" }),
+    )
+    .await
+    .unwrap();
+    let id = made["directiveId"].as_str().unwrap().to_owned();
+    let copy = tool(
+        &a.rig,
+        &a.planner,
+        "directive_record_copy",
+        json!({ "directiveId": made["label"], "kind": "repoDoc", "locator": "docs/plan.md", "idempotencyKey": "copy" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(copy["directiveId"], id.as_str());
+    assert_eq!(directive(&a.rig, &id).copies.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_citation_must_state_the_directive_and_may_not_widen_it() {
+    let a = answer_rig().await;
+    let recorded = a
+        .rig
+        .client
+        .call(
+            methods::PROPOSE_DIRECTIVE,
+            json!({ "spaceId": SPACE, "scope": { "scope": "workItem", "workItemId": a.p.planning },
+                    "kind": "rule", "topic": "cargo.slots", "text": PM_007, "operationId": "pm-007" }),
+        )
+        .await
+        .unwrap();
+    let narrow = recorded["directiveId"].as_str().unwrap().to_owned();
+    let at = now_ms();
+    use mast_doc::MessageRole::User;
+    push_message(&a.rig, CHAT, "m-ok", User, "ok", at);
+    push_message(&a.rig, CHAT, "m-mixed", User, "Item page uses option A. Separately, desktop slots are a\u{2013}f with heavy cap 2 in a\u{2013}d, 1 in e/f.", at);
+    let propose = |text: &str, message: &str, extra: Value, key: &str| {
+        let mut args = json!({ "text": text, "sourceMessageId": message, "coexists": true, "idempotencyKey": key });
+        for (k, v) in extra.as_object().unwrap() {
+            args[k] = v.clone();
+        }
+        args
+    };
+    let adverse = [
+        ("bare ok", propose(SLOTS_A_F, "m-ok", json!({}), "bad-ok"), "too short"),
+        ("unrelated excerpt", propose(SLOTS_A_F, "m-mixed", json!({ "sourceExcerpt": "Item page uses option A" }), "bad-excerpt"), "text"),
+        ("paraphrase", propose("Desktop slots a\u{2013}f; heavy cap 3 in a\u{2013}d, 1 in e/f.", "m-mixed", json!({}), "bad-paraphrase"), "quantities"),
+        ("Space root", propose(SLOTS_A_F, "m-mixed", json!({ "scope": "spaceRoot" }), "bad-root"), "Space-root"),
+        // The project rule is wider than the planning rule it would replace.
+        ("wider replacement", propose(SLOTS_A_F, "m-mixed", json!({ "supersedes": [narrow] }), "bad-wider"), "widen"),
+    ];
+    for (case, args, needle) in adverse {
+        let reply = tool(&a.rig, &a.orchestrator, "directive_propose", args).await.unwrap();
+        assert_eq!(reply["status"], "proposed", "{case}: {reply}");
+        assert!(reply["sourceRejected"].as_str().unwrap().contains(needle), "{case}: {reply}");
+    }
+    assert!(directive(&a.rig, &narrow).in_force(), "nothing provisional replaced the approved rule");
+
+    // An excerpt that states the directive is in force at once.
+    let stated = tool(
+        &a.rig,
+        &a.orchestrator,
+        "directive_propose",
+        propose(SLOTS_A_F, "m-mixed", json!({ "sourceExcerpt": "desktop slots are a\u{2013}f with heavy cap 2 in a\u{2013}d, 1 in e/f" }), "good"),
+    )
+    .await
+    .unwrap();
+    assert_eq!((stated["status"].as_str(), stated["provisional"].as_bool()), (Some("active"), Some(true)), "{stated}");
+
+    // The wider replacement waits for the user, and their approval applies it.
+    let pending = tool(&a.rig, &a.orchestrator, "directive_propose", propose(SLOTS_A_F, "m-mixed", json!({ "supersedes": [narrow] }), "bad-wider"))
+        .await
+        .unwrap();
+    let pending = pending["directiveId"].as_str().unwrap().to_owned();
+    a.rig
+        .client
+        .call(
+            methods::REVIEW_DIRECTIVES,
+            json!({ "spaceId": SPACE, "decisions": [{ "directiveId": pending, "action": "approve" }], "operationId": "approve-wider" }),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        directive(&a.rig, &narrow).status,
+        mast_proto::directives::DirectiveStatus::Superseded { ref by, .. } if by == &vec![pending.clone()]
+    ));
+}
+
+// Approved-build recovery tools (docs/internal/approved-build-recovery-matrix.md) ----------------
+
+const REVIEWER: &str = "chat-ab-reviewer";
+
+struct ApprovedRig {
+    rig: Rig,
+    item: String,
+    sha: String,
+    /// The repository's directory.
+    _repo: String,
+    manager: String,
+    reviewer: String,
+    other: String,
+    jobs: mast_engine::build_jobs::BuildJobs,
+    _dirs: (tempfile::TempDir, tempfile::TempDir),
+    _leases: Vec<mast_engine::agent_tools::AgentTokenLease>,
+}
+
+/// A Manager (`CHAT`), a worker, a reviewer on the same item with a Started dispatch record, a
+/// real repository with one commit, and a build queue on a fake remote host.
+async fn approved_rig(with_queue: bool) -> ApprovedRig {
+    let (rig, item) = role_rig("ab").await;
+    let repo = tempfile::tempdir().unwrap();
+    git(repo.path(), &["init", "-q"]);
+    git(repo.path(), &["commit", "-q", "--allow-empty", "-m", "first"]);
+    let sha = git(repo.path(), &["rev-parse", "HEAD"]);
+    let repo_dir = std::fs::canonicalize(repo.path()).unwrap().to_string_lossy().into_owned();
+    rig.client
+        .call(methods::MUTATE, json!({"op":"createChat", "chatId":REVIEWER, "spaceId":SPACE,
+            "deviceId":rig.core.device_id, "parentChatId":CHAT}))
+        .await
+        .unwrap();
+    assign_chat(&rig, "ab-reviewer-assignment", REVIEWER, &item).await;
+    for chat in [CHAT, REVIEWER] {
+        rig.core.workspace.set_chat_cwd(chat, &repo_dir).unwrap();
+    }
+    let queue_dir = tempfile::tempdir().unwrap();
+    let jobs = mast_engine::build_jobs::BuildJobs::builder(mast_engine::build_jobs::BuildJobsConfig::new(
+        queue_dir.path().to_path_buf(),
+        vec![mast_engine::build_jobs::HostProfile::desktop("fakehost")],
+    ))
+    .open()
+    .unwrap();
+    if with_queue {
+        rig.service.set_build_jobs(jobs.clone());
+    }
+    let tokens = rig.core.sessions.agent_tokens();
+    let leases: Vec<_> = [(CHAT, "run-m"), (REVIEWER, "run-r"), (OTHER_CHAT, "run-o")]
+        .into_iter()
+        .map(|(chat, run)| tokens.mint(chat, run, SPACE, &rig.core.device_id))
+        .collect();
+    let (manager, reviewer, other) =
+        (leases[0].token().to_owned(), leases[1].token().to_owned(), leases[2].token().to_owned());
+    rig.core.review_dispatch.test_put_record(mast_proto::DispatchRecord {
+        kind: mast_proto::DispatchKind::Review,
+        work_item_id: item.clone(),
+        commit_sha: sha.clone(),
+        operation_id: "review-op-1".into(),
+        worker_chat_id: "ab-worker".into(),
+        manager_chat_id: CHAT.into(),
+        evidence: String::new(),
+        queue_key: None,
+        attempt: 0,
+        boot_id: String::new(),
+        start_path: false,
+        launch: None,
+        reviewer: None,
+        state: mast_proto::DispatchState::Started { chat_id: REVIEWER.into() },
+        updated_at: 1,
+    });
+    ApprovedRig { rig, item, sha, _repo: repo_dir, manager, reviewer, other, jobs, _dirs: (repo, queue_dir), _leases: leases }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_verdict_tool_binds_to_the_reviewer_and_the_control_tool_to_the_manager() {
+    let a = approved_rig(true).await;
+    // Anyone but the reviewer Mast started is refused, and a refusal is audited, not recorded.
+    let stranger = tool(&a.rig, &a.other, "approved_build_verdict", json!({"sha": a.sha, "approved": true})).await.unwrap();
+    assert_eq!(stranger["outcome"], "refused", "{stranger}");
+    let short = tool(&a.rig, &a.reviewer, "approved_build_verdict", json!({"sha": a.sha[..12], "approved": true})).await.unwrap();
+    assert_eq!((short["outcome"].as_str(), short["reason"].as_str()), (Some("refused"), Some("not a full commit id")));
+    let manager_as_reviewer = tool(&a.rig, &a.manager, "approved_build_verdict", json!({"sha": a.sha, "approved": true})).await.unwrap();
+    assert_eq!(manager_as_reviewer["reason"], "not the reviewer", "{manager_as_reviewer}");
+    assert!(a.jobs.approved_builds_for_item(&a.item).unwrap().is_empty(), "no refusal took a slot");
+
+    // The reviewer's approval with no frozen suite is kept, blocked, until the Manager freezes one.
+    let first = tool(&a.rig, &a.reviewer, "approved_build_verdict", json!({"sha": a.sha, "approved": true})).await.unwrap();
+    assert_eq!(first["outcome"], "recorded", "{first}");
+    assert_eq!(first["build"]["state"], "blocked");
+    assert_eq!(first["build"]["reason"], "no frozen suite");
+
+    // Only the item's Manager freezes a suite.
+    let freeze = json!({"action": "freeze", "item": a.item, "suiteId": "full", "argv": ["cargo", "test"], "idempotencyKey": "freeze-1"});
+    for token in [&a.reviewer, &a.other] {
+        let err = tool(&a.rig, token, "approved_build_control", freeze.clone()).await.unwrap_err();
+        assert!(err.contains("only the Manager"), "{err}");
+    }
+    let frozen = tool(&a.rig, &a.manager, "approved_build_control", freeze).await.unwrap();
+    assert_eq!(frozen["frozen"], true, "{frozen}");
+
+    // The sweep binds the blocked row to the suite and builds it once, behind one approval card.
+    let tools = a.rig.service.agent_tools().clone();
+    for _ in 0..3 {
+        tools.sweep_approved_builds(&a.jobs);
+    }
+    let rows = a.jobs.approved_builds_for_item(&a.item).unwrap();
+    assert_eq!(rows.len(), 1);
+    let jobs = a.jobs.list(&Default::default()).unwrap();
+    assert_eq!(jobs.len(), 1, "{jobs:?}");
+    assert_eq!(jobs[0].head_sha.as_deref(), Some(a.sha.as_str()));
+    let key = format!("build:{}", jobs[0].id);
+    let cards = snapshot(&a.rig).user_action_requests.iter().filter(|r| r.dedupe_key.as_deref() == Some(key.as_str())).count();
+    assert_eq!(cards, 1, "one card, raised under the Manager chat");
+
+    // The same verdict again is the first result, not a second build.
+    let again = tool(&a.rig, &a.reviewer, "approved_build_verdict", json!({"sha": a.sha, "approved": true})).await.unwrap();
+    assert_eq!(again["replay"], true, "{again}");
+    assert_eq!(a.jobs.list(&Default::default()).unwrap().len(), 1);
+
+    // The Manager calls the request off while its job still waits for approval: the job is
+    // cancelled, its card is closed, and the request cannot be built.
+    let withdrawn = tool(&a.rig, &a.manager, "approved_build_control", json!({"action": "withdraw", "item": a.item, "sha": a.sha, "idempotencyKey": "w-1"})).await.unwrap();
+    assert_eq!(withdrawn["withdrawn"], 1, "{withdrawn}");
+    assert_eq!(a.jobs.get(&jobs[0].id).unwrap().state, mast_engine::build_jobs::JobState::Cancelled);
+    let open = snapshot(&a.rig).user_action_requests.iter().filter(|r| r.dedupe_key.as_deref() == Some(key.as_str()) && r.is_open()).count();
+    assert_eq!(open, 0, "its card is closed");
+    // Calling it off again changes nothing.
+    let again = tool(&a.rig, &a.manager, "approved_build_control", json!({"action": "withdraw", "item": a.item, "sha": a.sha, "idempotencyKey": "w-2"})).await.unwrap();
+    assert_eq!(again["withdrawn"], 0, "{again}");
+
+    // A full commit that is not the one the dispatch reviewed is refused, resolvable or not.
+    git(Path::new(&a._repo), &["commit", "-q", "--allow-empty", "-m", "second"]);
+    let second = git(Path::new(&a._repo), &["rev-parse", "HEAD"]);
+    let other_commit = tool(&a.rig, &a.reviewer, "approved_build_verdict", json!({"sha": second, "approved": true})).await.unwrap();
+    assert_eq!(other_commit["reason"], "not the reviewer", "{other_commit}");
+    let nowhere = tool(&a.rig, &a.reviewer, "approved_build_verdict", json!({"sha": "1".repeat(40), "approved": true})).await.unwrap();
+    assert_eq!(nowhere["reason"], "unresolvable commit", "{nowhere}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_approved_build_tools_accept_old_shapes_and_extra_fields_and_refuse_unknown_actions() {
+    let a = approved_rig(true).await;
+    // An old-shape payload (the required fields only) and a newer caller's extra fields both work.
+    let plain = tool(&a.rig, &a.reviewer, "approved_build_verdict", json!({"sha": a.sha, "approved": true})).await.unwrap();
+    let extra = tool(
+        &a.rig,
+        &a.reviewer,
+        "approved_build_verdict",
+        json!({"sha": a.sha, "approved": true, "summary": "looks right", "idempotencyKey": "k", "fromTheFuture": {"x": 1}}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(plain["outcome"], "recorded");
+    assert_eq!((extra["outcome"].as_str(), extra["replay"].as_bool()), (Some("recorded"), Some(true)));
+    let control = tool(
+        &a.rig,
+        &a.manager,
+        "approved_build_control",
+        json!({"action": "freeze", "item": a.item, "suiteId": "full", "argv": ["cargo", "test"], "idempotencyKey": "f", "fromTheFuture": true}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(control["frozen"], true, "{control}");
+    // A caller from a newer engine asking for an action this one lacks gets an error and no effect.
+    let unknown = tool(&a.rig, &a.manager, "approved_build_control", json!({"action": "reshuffle", "item": a.item, "idempotencyKey": "r"})).await.unwrap_err();
+    assert!(unknown.contains("unknown action"), "{unknown}");
+    // A payload that lacks a required field is an argument error, never a half-recorded verdict.
+    let missing = tool(&a.rig, &a.reviewer, "approved_build_verdict", json!({"sha": a.sha})).await.unwrap_err();
+    assert!(missing.contains("invalid arguments"), "{missing}");
+    // An engine that lacks a tool answers it with an error, which a reviewer's prompt allows for.
+    let absent = tool(&a.rig, &a.reviewer, "approved_build_from_the_future", json!({})).await.unwrap_err();
+    assert!(absent.contains("agent-tools/unsupported"), "{absent}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn both_approved_build_tools_say_so_when_the_engine_has_no_build_queue() {
+    let a = approved_rig(false).await;
+    let verdict = tool(&a.rig, &a.reviewer, "approved_build_verdict", json!({"sha": a.sha, "approved": true})).await.unwrap_err();
+    assert!(verdict.contains("build queue is unavailable"), "{verdict}");
+    let control = tool(
+        &a.rig,
+        &a.manager,
+        "approved_build_control",
+        json!({"action": "freeze", "item": a.item, "suiteId": "full", "argv": ["cargo", "test"], "idempotencyKey": "f"}),
+    )
+    .await
+    .unwrap_err();
+    assert!(control.contains("build queue is unavailable"), "{control}");
 }

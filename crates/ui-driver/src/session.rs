@@ -51,6 +51,15 @@ pub struct Timing {
     pub notifies: Option<u64>,
 }
 
+#[cfg(test)]
+pub(crate) struct CancelShutdownWait {
+    pub cancel_first: tokio::sync::oneshot::Receiver<()>,
+    pub second_started: tokio::sync::oneshot::Sender<()>,
+}
+
+#[cfg(test)]
+type ShutdownProgress = Arc<dyn Fn(&'static str) + Send + Sync>;
+
 pub struct Session {
     // Field order matters: the shell handle must drop before the context, or
     // gpui reports it as a leaked handle.
@@ -60,8 +69,18 @@ pub struct Session {
     render: bool,
     frame: Frame,
     header: String,
-    // Keeps the tokio runtime alive for the engine.
+    // Drives the UI tasks and restart coordination.
     _runtime: Arc<tokio::runtime::Runtime>,
+    #[cfg(test)]
+    pub(crate) drain_pending: Option<tokio::sync::oneshot::Sender<()>>,
+    #[cfg(test)]
+    pub(crate) cancel_shutdown_wait: Option<CancelShutdownWait>,
+    #[cfg(test)]
+    pub(crate) pin_drain_timeout: Duration,
+    #[cfg(test)]
+    pub(crate) advance_pin_ack_clock: Option<Duration>,
+    #[cfg(test)]
+    pub(crate) shutdown_progress: Option<ShutdownProgress>,
 }
 
 fn init_app(
@@ -138,8 +157,10 @@ impl Session {
         runtime: Arc<tokio::runtime::Runtime>,
         render: bool,
         flow: bool,
+        restartable: bool,
     ) -> Result<Self, String> {
-        let _guard = runtime.enter();
+        let handle = runtime.handle().clone();
+        let _guard = handle.enter();
         let native = gpui_platform::current_platform(true);
         let renderer: fn() -> Option<Box<dyn gpui::PlatformHeadlessRenderer>> = if render {
             gpui_platform::current_headless_renderer
@@ -152,7 +173,6 @@ impl Session {
             renderer,
         );
         cx.set_a11y_enabled(true);
-        let handle = runtime.handle().clone();
         cx.update(|cx| init_app(cx, data, &handle, flow));
         let dir = data.to_path_buf();
         let shell = std::rc::Rc::new(std::cell::RefCell::new(None));
@@ -175,25 +195,150 @@ impl Session {
             frame: Frame::default(),
             header: header_prefix,
             _runtime: runtime,
+            #[cfg(test)]
+            drain_pending: None,
+            #[cfg(test)]
+            cancel_shutdown_wait: None,
+            #[cfg(test)]
+            pin_drain_timeout: Duration::from_secs(20),
+            #[cfg(test)]
+            advance_pin_ack_clock: None,
+            #[cfg(test)]
+            shutdown_progress: None,
         };
         session.draw();
         session.draw();
         let shell = session.shell.clone();
-        session
-            .cx
-            .update(|cx| mast_ui::snapshot::world_boot_engine(&shell, cx));
-        session.wait_for_engine(Duration::from_secs(20))?;
+        session.cx.update(|cx| {
+            if restartable {
+                mast_ui::snapshot::world_boot_restartable_engine(&shell, cx);
+            } else {
+                mast_ui::snapshot::world_boot_engine(&shell, cx);
+            }
+        });
+        session.wait_for_engine(Duration::from_secs(20), restartable)?;
         Ok(session)
     }
 
-    fn engine_ready(&mut self) -> bool {
-        self.cx.update(|cx| self.shell.read(cx).fixture_engine_ready(cx))
+    /// Pump the UI until pin writes are acknowledged, then wait on the engine.
+    pub fn shutdown_engine(&mut self) -> Result<(), String> {
+        #[cfg(test)]
+        let shutdown_progress = self.shutdown_progress.clone();
+        let progress = move |phase: &'static str| {
+            #[cfg(test)]
+            if let Some(report) = &shutdown_progress {
+                report(phase);
+            }
+            #[cfg(not(test))]
+            let _ = phase;
+        };
+        progress("freezing fixture pin submission");
+        let restart = self
+            .cx
+            .update(|cx| mast_ui::snapshot::world_begin_restart(&self.shell, cx))?;
+        progress("draining sidebar pin acknowledgements");
+        if let Err(error) = self.drain_pin_writes(&restart) {
+            self.cx
+                .update(|cx| mast_ui::snapshot::world_cancel_restart(&self.shell, cx));
+            return Err(error);
+        }
+        progress("pin acknowledgements drained; dispatching owned shutdown");
+        #[cfg(test)]
+        let cancel_wait = self.cancel_shutdown_wait.take();
+        let task = self._runtime.spawn(async move {
+            #[cfg(test)]
+            if let Some(cancel) = cancel_wait {
+                let first = tokio::spawn(restart.clone().shutdown());
+                cancel
+                    .cancel_first
+                    .await
+                    .map_err(|error| error.to_string())?;
+                first.abort();
+                if !first
+                    .await
+                    .expect_err("first shutdown waiter must cancel")
+                    .is_cancelled()
+                {
+                    return Err("first shutdown waiter did not cancel".into());
+                }
+                let mut second = std::pin::pin!(restart.shutdown());
+                let mut started = Some(cancel.second_started);
+                return std::future::poll_fn(|cx| {
+                    let result = std::future::Future::poll(second.as_mut(), cx);
+                    if let Some(started) = started.take() {
+                        let _ = started.send(());
+                    }
+                    result
+                })
+                .await;
+            }
+            restart.shutdown_with_progress(progress).await
+        });
+        // Closing RPC streams can wake foreground redraws. Once the writes
+        // are acknowledged, shutdown needs only the owned Tokio task.
+        self._runtime
+            .block_on(task)
+            .map_err(|error| error.to_string())?
+    }
+
+    fn drain_pin_writes(
+        &mut self,
+        restart: &mast_ui::snapshot::WorldRestart,
+    ) -> Result<(), String> {
+        #[cfg(test)]
+        let timeout = self.pin_drain_timeout;
+        #[cfg(not(test))]
+        let timeout = Duration::from_secs(20);
+        let started = Instant::now();
+        while self
+            .cx
+            .update(|cx| restart.pin_writes_pending(&self.shell, cx))?
+        {
+            #[cfg(test)]
+            if let Some(pending) = self.drain_pending.take() {
+                let _ = pending.send(());
+            }
+            #[cfg(test)]
+            if let Some(elapsed) = self.advance_pin_ack_clock.take() {
+                self.cx.advance_clock(elapsed);
+                self.run_ready_ui_tasks();
+            }
+            if started.elapsed() >= timeout {
+                return Err("timed out waiting for sidebar pin acknowledgements".into());
+            }
+            self.pump(Duration::from_millis(20));
+            if started.elapsed() >= timeout {
+                return Err("timed out waiting for sidebar pin acknowledgements".into());
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn restart_owner(&mut self) -> mast_ui::snapshot::WorldRestart {
+        self.cx
+            .update(|cx| mast_ui::snapshot::world_restart_owner(&self.shell, cx).unwrap())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pin_writes_pending(&mut self) -> Result<bool, String> {
+        let owner = self.restart_owner();
+        self.cx
+            .update(|cx| owner.pin_writes_pending(&self.shell, cx))
+    }
+
+    fn engine_ready(&mut self, restartable: bool) -> bool {
+        self.cx.update(|cx| {
+            self.shell.read(cx).fixture_engine_ready(cx)
+                && (!restartable
+                    || mast_ui::snapshot::world_sidebar_preferences_observed(&self.shell, cx))
+        })
     }
 
     /// Pump until the engine is attached and its first frames have settled.
-    fn wait_for_engine(&mut self, limit: Duration) -> Result<(), String> {
+    fn wait_for_engine(&mut self, limit: Duration, restartable: bool) -> Result<(), String> {
         let started = Instant::now();
-        while !self.engine_ready() {
+        while !self.engine_ready(restartable) {
             if started.elapsed() > limit {
                 let status = self.status();
                 return Err(format!("engine did not attach in time ({status})"));
@@ -210,7 +355,25 @@ impl Session {
     fn pump(&mut self, wall: Duration) {
         std::thread::sleep(wall);
         self.cx.advance_clock(wall);
+        self.run_ready_ui_tasks();
+    }
+
+    #[track_caller]
+    fn run_ready_ui_tasks(&self) {
+        #[cfg(not(test))]
         self.cx.run_until_parked();
+        #[cfg(test)]
+        {
+            // The headless dispatcher normally ticks until idle. A task that keeps
+            // scheduling work can otherwise spin inside one iteration of settle.
+            const MAX_READY_TICKS: usize = 4096;
+            for _ in 0..MAX_READY_TICKS {
+                if !self.cx.background_executor().tick() {
+                    return;
+                }
+            }
+            panic!("headless UI did not park after {MAX_READY_TICKS} scheduler ticks");
+        }
     }
 
     /// Draw once and deliver the next frame. Returns the draw time and how
@@ -219,7 +382,7 @@ impl Session {
     /// scrolls the prompt up and the reply into view, the follow spring) ever
     /// advances.
     fn draw(&mut self) -> (Duration, usize) {
-        self.cx.run_until_parked();
+        self.run_ready_ui_tasks();
         let started = Instant::now();
         let ran = self
             .cx
@@ -366,6 +529,12 @@ impl Session {
                 }
             })
             .map_err(|e| e.to_string())
+    }
+
+    /// Let the restart regression distinguish dispatch from the following settle.
+    #[cfg(test)]
+    pub(crate) fn dispatch_test_click(&mut self, locator: &str) -> Result<(), String> {
+        self.pointer(locator, &[MouseButton::Left])
     }
 
     /// Resolve against the current frame, so an ambiguous locator fails here

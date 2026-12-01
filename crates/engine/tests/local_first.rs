@@ -527,32 +527,73 @@ async fn explicit_dev_bearer_keeps_online_routing_enabled() {
     runtime.shutdown().await;
 }
 
+/// A headless daemon on a free loopback port. The port is probed and released
+/// before the engine binds it, so another process can take it in between; a
+/// start that loses that race is retried on a fresh port and data directory.
+struct Headless {
+    _dir: tempfile::TempDir,
+    port: u16,
+    daemon: tokio::task::JoinHandle<anyhow::Result<()>>,
+    client: mast_rpc::RpcClient,
+}
+
+async fn start_headless(edge_url: &str, session: Option<&str>) -> Headless {
+    let mut last_exit = String::new();
+    for _ in 0..5 {
+        let dir = tempfile::tempdir().unwrap();
+        if let Some(session) = session {
+            std::fs::write(dir.path().join("session.json"), session).unwrap();
+        }
+        let port = {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let mut engine_config = config(dir.path(), edge_url.to_owned(), Some("client_test"), None);
+        engine_config.ipc_port = port;
+        let mut daemon = tokio::spawn(Engine::new(engine_config).run());
+        let url = format!("ws://127.0.0.1:{port}");
+        let started = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                tokio::select! {
+                    biased;
+                    exited = &mut daemon => return Err(format!("{exited:?}")),
+                    connected = connect_ws(&url) => {
+                        if let Ok(client) = connected {
+                            return Ok(client);
+                        }
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("headless IPC did not start");
+        match started {
+            Ok(client) => return Headless { _dir: dir, port, daemon, client },
+            Err(exit) => last_exit = exit,
+        }
+    }
+    panic!("headless engine kept exiting at startup: {last_exit}");
+}
+
+/// The port must come free again after shutdown. A short retry absorbs another
+/// process briefly holding it; a leaked listener would still fail.
+async fn assert_port_released(port: u16, message: &str) {
+    let mut last = None;
+    for _ in 0..100 {
+        match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
+            Ok(_) => return,
+            Err(error) => last = Some(error),
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("{message}: {last:?}");
+}
+
 #[tokio::test]
 async fn headless_stop_rpc_drains_the_daemon_and_releases_ipc() {
-    let dir = tempfile::tempdir().unwrap();
-    let port = {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        listener.local_addr().unwrap().port()
-    };
-    let mut engine_config = config(
-        dir.path(),
-        "http://127.0.0.1:1".into(),
-        Some("client_test"),
-        None,
-    );
-    engine_config.ipc_port = port;
-    let daemon = tokio::spawn(Engine::new(engine_config).run());
-
-    let client = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            if let Ok(client) = connect_ws(&format!("ws://127.0.0.1:{port}")).await {
-                break client;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("headless IPC did not start");
+    let Headless { _dir, port, daemon, client } =
+        start_headless("http://127.0.0.1:1", None).await;
 
     assert_eq!(
         client
@@ -567,38 +608,17 @@ async fn headless_stop_rpc_drains_the_daemon_and_releases_ipc() {
         .expect("headless task panicked")
         .expect("headless shutdown failed");
 
-    tokio::net::TcpListener::bind(("127.0.0.1", port))
-        .await
-        .expect("headless IPC port remained occupied after shutdown");
+    assert_port_released(port, "headless IPC port remained occupied after shutdown").await;
 }
 
 #[tokio::test]
 async fn headless_sign_out_closes_joined_edge_rooms_and_stops_daemon() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(
-        dir.path().join("session.json"),
-        r#"{"refreshToken":"still-valid","user":{"id":"user_1","email":"u@example.com"},"orgId":"org_1"}"#,
-    )
-    .unwrap();
     let edge = DaemonEdge::start().await;
-    let port = {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        listener.local_addr().unwrap().port()
-    };
-    let mut engine_config = config(dir.path(), edge.url.clone(), Some("client_test"), None);
-    engine_config.ipc_port = port;
-    let daemon = tokio::spawn(Engine::new(engine_config).run());
-
-    let client = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            if let Ok(client) = connect_ws(&format!("ws://127.0.0.1:{port}")).await {
-                break client;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("headless IPC did not start");
+    let Headless { _dir, port, daemon, client } = start_headless(
+        &edge.url,
+        Some(r#"{"refreshToken":"still-valid","user":{"id":"user_1","email":"u@example.com"},"orgId":"org_1"}"#),
+    )
+    .await;
     wait_until(
         || edge.active_matching("/registry/") > 0,
         "registry room did not connect",
@@ -628,9 +648,7 @@ async fn headless_sign_out_closes_joined_edge_rooms_and_stops_daemon() {
     )
     .await;
 
-    tokio::net::TcpListener::bind(("127.0.0.1", port))
-        .await
-        .expect("headless IPC port remained occupied after sign-out");
+    assert_port_released(port, "headless IPC port remained occupied after sign-out").await;
 }
 
 /// Replacing a synced/online runtime must be a real ownership boundary: after

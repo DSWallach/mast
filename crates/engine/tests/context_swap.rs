@@ -130,6 +130,7 @@ async fn rig(policy: bool) -> Rig {
     let registry = HarnessRegistry::new();
     registry.register(Arc::new(Scripted { prompts: prompts.clone(), gate: gate.clone() }));
     let core = EngineCore::assemble(&data, Arc::new(registry), HarnessId::ClaudeCode, None).unwrap();
+    core.test_disable_quota_gate();
     let client = mast_rpc::memory_client(core.rpc_service());
     client
         .call(methods::MUTATE, json!({"op":"createSpace","spaceId":SPACE,"deviceId":DEVICE,"path":repo}))
@@ -185,6 +186,7 @@ async fn worker_as(
         target_device_id: None,
         account_id: None,
         standing_role,
+        launch_role: None,
     };
     let reply: CreateChatForWorkItemReply = serde_json::from_value(
         rig.client.call(methods::CREATE_CHAT_FOR_WORK_ITEM, serde_json::to_value(request).unwrap()).await.unwrap(),
@@ -328,4 +330,62 @@ async fn a_standing_role_chat_is_never_swapped() {
     assert_eq!(chat_count(&rig), 1);
     assert_eq!(wip_refs(&rig), 0);
     assert!(successor_prompts(&rig).is_empty());
+}
+
+// ---- directive enforcement (IS-T2, case C2/C8) ---------------------------------------
+
+const PM_007_RULE: &str = "One job per slot a/b/c, cap 3 total.";
+const SLOT_RULE: &str = "Desktop slots a\u{2013}f; heavy cap 2 in a\u{2013}d, 1 in e/f.";
+
+/// PM-007's wording was a rule David approved; the slot rule then replaces it.
+/// Returns the labels the ledger allocated, `(old, new)`.
+async fn seed_slot_supersession(core: &EngineCore, client: &RpcClient) -> (String, String) {
+    let mut ids = Vec::new();
+    for (text, op) in [(PM_007_RULE, "pm-007"), (SLOT_RULE, "slot-rule")] {
+        let supersedes: Vec<String> = ids.clone();
+        let reply = client
+            .call(
+                methods::PROPOSE_DIRECTIVE,
+                json!({ "spaceId": SPACE, "scope": { "scope": "spaceRoot" }, "kind": "rule",
+                        "topic": "cargo.slots", "text": text, "supersedes": supersedes, "operationId": op }),
+            )
+            .await
+            .unwrap();
+        ids.push(reply["directiveId"].as_str().unwrap().to_owned());
+    }
+    let views = core.workspace.directive_views(SPACE, chrono::Utc::now().timestamp_millis());
+    let label = |id: &str| views.iter().find(|view| view.id == id).unwrap().label.clone();
+    (label(&ids[0]), label(&ids[1]))
+}
+
+/// The successor must read the slot rule under In force and the old wording
+/// only on its Retired line.
+fn assert_supersession(prompt: &str, old: &str, new: &str) {
+    let in_force = prompt.find("In force:").expect("an In force section");
+    let retired = prompt.find("Retired \u{2014} ignore this wording").expect("a Retired section");
+    assert!(in_force < retired, "{prompt}");
+    assert!(prompt[in_force..retired].contains(&format!("{new} [rule \u{b7} cargo.slots] {SLOT_RULE}")), "{prompt}");
+    assert!(prompt[retired..].contains(&format!("{old} \"{PM_007_RULE}\" \u{2192} {new}.")), "{prompt}");
+    assert_eq!(prompt.matches("cap 3").count(), 1, "\"cap 3\" only on the Retired line:\n{prompt}");
+}
+
+#[tokio::test]
+async fn a_swap_successor_gets_the_directive_list() {
+    let rig = rig(true).await;
+    // The Retired list is what changed since the predecessor started, so the
+    // supersession lands while its first turn is held.
+    rig.gate.store(false, Ordering::SeqCst);
+    let chat = worker(&rig, "launch-w", Some("manager")).await;
+    until("the worker's turn to start", || !rig.prompts.lock().unwrap().is_empty()).await;
+    let (old, new) = seed_slot_supersession(&rig.core, &rig.client).await;
+    rig.gate.store(true, Ordering::SeqCst);
+    let successor = derive_id(&derive_id(&chat, "context-swap-successor"), roles::CHAT);
+    until("the successor to be created", || rig.core.workspace.chat(&successor).unwrap().is_some()).await;
+    settle().await;
+    let prompts = successor_prompts(&rig);
+    assert_eq!(prompts.len(), 1, "the successor ran once");
+    assert_supersession(&prompts[0], &old, &new);
+    assert_eq!(prompts[0].matches("<mast_directives").count(), 1, "added once:\n{}", prompts[0]);
+    // The hand-off recorded one generation for the successor.
+    assert_eq!(rig.core.workspace.directive_set_revisions(SPACE).len(), 1);
 }

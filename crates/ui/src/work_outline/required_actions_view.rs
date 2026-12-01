@@ -52,6 +52,9 @@ use crate::composer::{ComposerInput, ComposerInputEvent, Wizard, WizardStep};
 use crate::state::{AppState, Indicator};
 use crate::theme::Theme;
 
+#[path = "directive_card.rs"]
+mod directive_card;
+
 /// Re-reads of a reply Turn the host still lists as queued before it counts
 /// as accepted (a remote or offline host drains it later).
 const REPLY_PROBES: usize = 6;
@@ -400,6 +403,10 @@ pub(crate) enum RequiredActionsEvent {
     OpenItem { space_id: String, item_id: String },
     /// Review proposals in the owning item's or Space's details.
     OpenProposals { space_id: String, item_id: String },
+    /// "Open diff" on a project's directive card: the hand-off contents.
+    OpenDirectiveDiff { space_id: String, item_id: String },
+    /// The compact directive line of an item page: reveal its Directives section.
+    OpenDirectives { space_id: String, item_id: String },
     /// The global surface's close button.
     Close,
 }
@@ -424,6 +431,8 @@ pub(crate) struct RequiredActionsList {
     handoff_chat_links_pending: HashSet<String>,
     /// The request whose resolve note is open (one at a time).
     pub(crate) resolving: Option<String>,
+    /// The directive cards drawn here, by project item id.
+    directive_cards: HashMap<String, directive_card::CardState>,
     decision: Option<String>,
     /// Explicit detail visibility choices for open requests.
     info_visibility: HashMap<String, bool>,
@@ -459,6 +468,18 @@ pub(crate) struct RequiredActionsList {
 }
 
 impl EventEmitter<RequiredActionsEvent> for RequiredActionsList {}
+
+/// The card's detail with the warning a rule proposal needs in front: a lookalike cannot be
+/// accepted at all, and a card for a Space hosted elsewhere is accepted on the host.
+fn proposal_source(source: impl std::fmt::Display, unverified_proposal: bool, host_notice: Option<&str>) -> String {
+    if unverified_proposal {
+        format!("**This card was not made by Mast\u{2019}s rule proposal tool, so it cannot be accepted.** Ask the agent to propose the rule again, or decline this card.\n\n{source}")
+    } else if let Some(host) = host_notice {
+        format!("**Accept this rule on {host}.** Only the Space\u{2019}s host device can check who proposed it.\n\n{source}")
+    } else {
+        source.to_string()
+    }
+}
 
 impl RequiredActionsList {
     fn accept_approval_proposal(&mut self, row: RequiredActionRow, rule: mast_proto::work_outline::ApprovalRule, cx: &mut Context<Self>) {
@@ -526,6 +547,7 @@ impl RequiredActionsList {
             handoff_chat_links: HashMap::new(),
             handoff_chat_links_pending: HashSet::new(),
             resolving: None,
+            directive_cards: HashMap::new(),
             decision: None,
             info_visibility: HashMap::new(),
             single_open: false,
@@ -1340,8 +1362,8 @@ impl RequiredActionsList {
             );
         }
         Some(div().flex().flex_col().gap(px(4.0))
-            .child(SharedString::from(format!("Question {counter}")))
-            .child(SharedString::from(prompt))
+            .child(crate::markdown::render::plain_text(format!("Question {counter}"), theme))
+            .child(crate::markdown::render::plain_text(prompt, theme))
             .child(options)
             .children(accepts_typed.then(|| self.native_answer_input.clone()))
             .child(div().flex().gap(px(4.0))
@@ -1489,12 +1511,26 @@ impl RequiredActionsList {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if row.directive_review && row.resolution.is_none() {
+            return directive_card::render(self, &row, theme, cx);
+        }
         let id = row.request_id.clone();
         let open = row.resolution.is_none();
         // A card with a proposal's title but without the marker is a lookalike: Accept stays off.
         let is_rule_proposal = row.rule_proposal || mast_proto::is_reserved_request_text(&row.text);
         let unverified_proposal = is_rule_proposal && !row.rule_proposal;
-        let approval_rule = proposed_approval_rule(&row);
+        // Only the Space's host holds the record of its proposals, so Accept is off elsewhere.
+        let host_notice = if row.rule_proposal {
+            let state = self.state.read(cx);
+            state.local_device_id.as_deref().and_then(|local| {
+                let space = state.space_row(&row.space_id).filter(|space| space.device_id != local)?;
+                Some(state.devices.iter().find(|device| device.id == space.device_id).map(|device| device.name.clone())
+                    .unwrap_or_else(|| "the device that hosts this Space".into()))
+            })
+        } else {
+            None
+        };
+        let approval_rule = proposed_approval_rule(&row).filter(|_| host_notice.is_none());
         let detail_default = !row.options.is_empty()
             || self.single_open
             || self.selected_request.as_deref() == Some(id.as_str());
@@ -2044,7 +2080,7 @@ impl RequiredActionsList {
                 .gap(px(6.0))
                 .text_size(crate::typography::ui_rems(10.5))
                 .text_color(theme.text_faint)
-                .child(div().min_w_0().child(SharedString::from(line)))
+                .child(div().min_w_0().child(crate::markdown::render::plain_text(line, theme)))
                 .when_some(replied_chat.clone(), |el, chat_id| {
                     el.child(self.open_chat_link(
                         format!("required-actions-history-open-chat-{id}"),
@@ -2123,11 +2159,7 @@ impl RequiredActionsList {
         let request_links = self.render_request_links(&id, &row, theme, cx);
         let detail = row.info.as_deref().map(|source| {
             let source = link_legacy_artifacts(source);
-            let source = if unverified_proposal {
-                format!("**This card was not made by Mast\u{2019}s rule proposal tool, so it cannot be accepted.** Ask the agent to propose the rule again, or decline this card.\n\n{source}")
-            } else {
-                source.to_string()
-            };
+            let source = proposal_source(source, unverified_proposal, host_notice.as_deref());
             let tree = crate::markdown::parser::parse_full(&source);
             let mut options = crate::markdown::render::RenderOptions::settled(
                 format!("required-actions-info-{id}").into(),
@@ -2458,20 +2490,21 @@ impl RequiredActionsList {
                 (Some(details), None) => details.original_command().into_owned(),
                 (None, None) => question.question.clone(),
             };
-            let mut card = crate::components::outline_approval_card(selector, theme)
-                .child(div().text_color(theme.text).child(SharedString::from(worker)))
-                .child(div().text_color(theme.text).child(SharedString::from(question.header.clone())))
-                .child(div().text_color(theme.text_muted).child(SharedString::from(display)))
+            let mut card = crate::components::outline_approval_card(selector.clone(), theme)
+                .id(SharedString::from(selector))
+                .child(div().text_color(theme.text).child(crate::markdown::render::plain_text(worker, theme)))
+                .child(div().text_color(theme.text).child(crate::markdown::render::plain_text(question.header.clone(), theme)))
+                .child(div().text_color(theme.text_muted).child(crate::markdown::render::plain_text(display, theme)))
                 .child(Self::button(SharedString::from(format!("approval-open-{id}")), "Open chat", true, theme)
                     .on_click(cx.listener(move |_, _, _, cx| cx.emit(RequiredActionsEvent::OpenChat(chat_id.clone())))));
             if let Some(cwd) = command.and_then(|details| details.cwd.as_ref()) {
-                card = card.child(div().text_color(theme.text_muted).child(SharedString::from(format!("Working directory: {cwd}"))));
+                card = card.child(div().text_color(theme.text_muted).child(crate::markdown::render::plain_text(format!("Working directory: {cwd}"), theme)));
             }
             if let Some(reason) = command.and_then(|details| details.review_reason()) {
-                card = card.child(div().text_color(theme.text_muted).child(SharedString::from(format!("Reason: {reason}"))));
+                card = card.child(div().text_color(theme.text_muted).child(crate::markdown::render::plain_text(format!("Reason: {reason}"), theme)));
             }
             if let Some(permissions) = command.and_then(|details| details.sandbox_permissions.as_ref()) {
-                card = card.child(div().text_color(theme.text_muted).child(SharedString::from(format!("Sandbox permissions: {permissions}"))));
+                card = card.child(div().text_color(theme.text_muted).child(crate::markdown::render::plain_text(format!("Sandbox permissions: {permissions}"), theme)));
             }
             if let Some(details) = command.filter(|_| headline.is_some()) {
                 let details_id = format!("approval-command-details-{id}");
@@ -2487,7 +2520,7 @@ impl RequiredActionsList {
                     .when(expanded, |card| card.child(div()
                         .debug_selector(move || raw_id.clone())
                         .text_color(theme.text_muted)
-                        .child(SharedString::from(details.original_command().into_owned()))));
+                        .child(crate::markdown::render::plain_text(details.original_command().into_owned(), theme))));
             }
             let supported = native_answer_supported(self.state.read(cx), &row.chat_id);
             let busy = self.in_flight.contains(request_id);
@@ -2750,6 +2783,7 @@ fn group_heading(group: ActionGroup, count: usize, theme: &Theme) -> gpui::Div {
 impl Render for RequiredActionsList {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(cx).clone();
+        self.watch_directive_focus(window, cx);
         let rows = self.rows();
         let pending =
             pending_native_inputs(self.state.read(cx), &self.spaces, &self.chats, &self.scope);
@@ -2804,5 +2838,20 @@ mod link_tests {
         );
         let tree = crate::markdown::parser::parse_full(&format!("**Review** {linked}"));
         assert!(!tree.blocks.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod proposal_source_tests {
+    use super::proposal_source;
+
+    #[test]
+    fn a_card_for_a_remote_space_names_the_host_and_a_local_or_lookalike_card_is_otherwise_plain() {
+        let remote = proposal_source("rule", false, Some("Desktop"));
+        assert!(remote.starts_with("**Accept this rule on Desktop.**") && remote.ends_with("\n\nrule"), "{remote}");
+        assert_eq!(proposal_source("rule", false, None), "rule", "the host's own card has no notice");
+        // A lookalike is refused outright, whatever device shows it.
+        let lookalike = proposal_source("rule", true, Some("Desktop"));
+        assert!(lookalike.contains("cannot be accepted") && !lookalike.contains("Desktop"), "{lookalike}");
     }
 }

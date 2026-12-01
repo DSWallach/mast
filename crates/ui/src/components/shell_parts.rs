@@ -1794,11 +1794,6 @@ pub(crate) fn tracker_action(theme: &Theme, id: String, label: &'static str, pri
     super::button(id, label, if primary { super::ButtonVariant::Primary } else { super::ButtonVariant::Secondary }, super::ButtonSize::Sm, theme)
 }
 
-pub(crate) fn tracker_group_heading(theme: &Theme, label: &str, count: usize) -> gpui::Div {
-    div().pt(px(Theme::SPACE_SM)).text_size(crate::typography::ui_rems(11.0))
-        .text_color(theme.text_faint).child(format!("{}  {count}", label.to_uppercase()))
-}
-
 pub(crate) fn worker_title(theme: &Theme, title: String) -> gpui::Div {
     div()
         .flex_1()

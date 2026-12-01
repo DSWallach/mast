@@ -27,6 +27,63 @@ pub const PEER_LEAD_CREATE: &str = "PeerLeadCreate";
 /// The Leads this device holds for the calling peer that still count against
 /// the project's Lead limit.
 pub const PEER_LEADS: &str = "PeerLeads";
+/// Run one write under an engine-minted key the peer records durably, so the
+/// caller can later ask whether it landed. Only the paired engine's own link
+/// sends it.
+pub const PEER_KEYED_CALL: &str = "PeerKeyedCall";
+/// Ask what became of a key sent with [`PEER_KEYED_CALL`].
+pub const PEER_CALL_OUTCOME: &str = "PeerCallOutcome";
+/// Tell the peer a key's answer was read, so it may forget an applied or settled key.
+pub const PEER_CALL_ACK: &str = "PeerCallAck";
+
+/// The writes a keyed call may carry; each is also recorded on the caller.
+pub const PEER_KEYED_METHODS: &[&str] = &["Mutate", "QueueCommand", "QueueMessage", "ReportToParent", PEER_GIT_APPLY];
+
+/// What [`PEER_KEYED_CALL`] carries.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerKeyedCallParams {
+    pub key: String,
+    pub method: String,
+    #[serde(default)]
+    pub params: serde_json::Value,
+}
+
+/// What [`PEER_CALL_OUTCOME`] and [`PEER_CALL_ACK`] carry.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerCallKeyParams {
+    pub key: String,
+}
+
+/// The peer's answer to [`PEER_CALL_OUTCOME`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PeerCallState {
+    /// The call finished; `reply` is what it answered.
+    Applied,
+    /// The call may still be running: ask again.
+    Pending,
+    /// The call never ran and now never will (a tombstone).
+    Refused,
+    /// The peer restarted with the call running: it cannot land any more, and its effect is unknown.
+    Settled,
+    /// The pairing is being revoked and its running calls are draining: ask again.
+    PairingRevoking,
+    /// The pairing is revoked and nothing of it is running: terminal.
+    PairingRevoked,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerCallOutcomeReply {
+    pub state: PeerCallState,
+    /// The stored reply of an applied call: its value, or its error text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
 
 /// What [`PEER_LEAD_CREATE`] carries: a `createChat` plus the Lead's identity.
 #[derive(Debug, Clone, Serialize, Deserialize)]

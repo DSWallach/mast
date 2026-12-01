@@ -33,11 +33,16 @@ variables are ignored). It is launched with:
 To dispatch workers to a saved paired device, explicitly register a separate
 stdio server in Claude Code or Codex. In both, set the command to your
 installed Mast executable and the arguments to `["mcp", "--peer", "NAME"]`.
-The paired server offers `peer_push_branch`, `create_chat` and `peer_fetch_branch`
-within the pairing's remote scope. When launching a runner, set `parent` to
-your local chat ID so reports and later results can reach you. The regular
-injected `mast-agent` server can then read an owned runner's engine-command
-result by run key with `peer_command_status`. See [Peer link](internal/peer-link.md).
+The paired server is read-only: it offers the read tools and `peer_fetch_branch`
+within the pairing's remote scope, and no write tools. Writes to a paired device
+go through the regular injected `mast-agent` server with a `peer` argument:
+`peer_push_branch` and `create_chat` (with `peer: "NAME"`), `send_message` and
+the other write tools. A chat that has been handed off is refused these calls.
+A Verifier cannot use the `peer` argument: it is dropped from its catalog and
+`call_normalized` refuses it.
+When launching a runner, set `parent` to your local chat ID so reports and later
+results can reach you. The same `mast-agent` server reads an owned runner's
+engine-command result by run key with `peer_command_status`. See [Peer link](internal/peer-link.md).
 
 Every tool call re-authenticates the token (`AgentAuthenticate`); the engine
 answers with the Chat the token was minted for. `MAST_CHAT_ID` is no longer
@@ -67,12 +72,12 @@ may discard it when rewriting the options.
 
 | Tool | With a token |
 | --- | --- |
-| `create_chat` | Requires `idempotency_key` (or `idempotencyKey`) in a Mast chat. With `workItemId`, reuses a live chat on that item and sends the prompt with the composer's auto delivery (a running worker is steered, unlike an agent's plain `send_message` note); `newChat: true` forces a new chat. The item must be the caller's, a descendant, or inside its project. A new item chat requires `prompt` and rejects `cwd` and `branch`; it uses the item's instructions and execution setup. If a project has a worker destination, it is used. Without `workItemId`, a prompt in such a project starts a worker on a new item there. A child has a sandbox no wider than the caller's and uses Ask unless `autoApprove: true` is requested by a caller on Auto. A Manager's worker started without an explicit config inherits the Manager's Auto and Rules modes. Optional `contextWindow` (`default`, or a choice such as `250k`, `500k`, `750k`, `1m` for Claude or a token count for Codex) must be one of the choices `list_models` shows for the model; it is ignored when an existing chat is reused. A Codex worker started for a work item without it gets the Space's worker context window (200K; the Space's **Worker context window** setting overrides it, and **No cap** (stored as 0) removes it; see Space settings in `docs/work-outline.md`), dropped when the model's cached limit is lower. A Codex chat with no `model` is not clamped. Claude workers and chats that are not workers get no default. Without `model`, a Claude Code worker started for a work item gets the Space's worker default model (`claude-sonnet-5-5` unless the Space chose another; passing `contextWindow` without `model` keeps Mast's `claude-opus-5-5`); an explicit `model` always wins. An explicit `accountId` (with `workItemId`) runs the chat on that managed account only when it is the caller's own pinned account for that harness; the engine refuses any other account and never falls back to the default login. A reusable chat is kept only when its own pin is that account; otherwise a fresh chat starts on it. Omitting `accountId` leaves reuse unchanged, and `accountId` without `workItemId` is refused. Pi, Grok, Devin, Hermes and opencode carry Work Outline instructions on the first prompt of a new session (instruction channel `FirstTurnPrompt`); a `/command` first turn that needs instructions is refused. A revision change on those harnesses needs the user's confirmed context reset (`FreshSession`): the transcript stays, and nothing is discarded automatically. Reusing a key with different inputs is an error. |
+| `create_chat` | Requires `idempotency_key` (or `idempotencyKey`) in a Mast chat. With `workItemId`, reuses a live chat on that item and sends the prompt with the composer's auto delivery (a running worker is steered, unlike an agent's plain `send_message` note); `newChat: true` forces a new chat. The item must be the caller's, a descendant, or inside its project. A new item chat requires `prompt` and rejects `cwd` and `branch`; it uses the item's instructions and execution setup. If a project has a worker destination, it is used. Without `workItemId`, a prompt in such a project starts a worker on a new item there. A child has a sandbox no wider than the caller's and uses Ask unless `autoApprove: true` is requested by a caller on Auto. If the requested sandbox cannot be enforced or an existing worker has a different explicitly requested sandbox or approval mode, the launch is refused. A fresh Auto worker that would inherit read-only must request that sandbox explicitly. Reuse and continuation keep the stored configuration. Leads always run read-only. A Manager's worker started without an explicit config inherits the Manager's Auto and Rules modes. Optional `contextWindow` (`default`, or a choice such as `200k`, `250k`, `500k`, `750k`, `1m` for Claude or a token count for Codex) must be one of the choices `list_models` shows for the model; it is ignored when an existing chat is reused. A Codex worker started for a work item without it gets the Space's worker context window (200K; the Space's **Worker context window** setting overrides it, and **No cap** (stored as 0) removes it; see Space settings in `docs/work-outline.md`), dropped when the model's cached limit is lower. A Codex chat with no `model` is not clamped. A Claude worker, reviewer or role chat started for a work item without it starts at a 200k window; chats that are not work-item launches keep the model's window. Without `model`, a Claude Code worker started for a work item gets the Space's worker default model (`claude-sonnet-5-5` unless the Space chose another; passing `contextWindow` without `model` keeps Mast's `claude-opus-5-5`); an explicit `model` always wins. An explicit `accountId` (with `workItemId`) runs the chat on that managed account only when it is the caller's own pinned account for that harness; the engine refuses any other account and never falls back to the default login. A reusable chat is kept only when its own pin is that account; otherwise a fresh chat starts on it. Omitting `accountId` leaves reuse unchanged, and `accountId` without `workItemId` is refused. Pi, Grok, Devin, Hermes and opencode carry Work Outline instructions on the first prompt of a new session (instruction channel `FirstTurnPrompt`); a `/command` first turn that needs instructions is refused. A revision change on those harnesses needs the user's confirmed context reset (`FreshSession`): the transcript stays, and nothing is discarded automatically. Reusing a key with different inputs is an error. Keys recorded before reuse began checking explicit posture still replay under their earlier fingerprint, and a reused worker is still checked against any explicit sandbox or approval mode the retry names. |
 | `interrupt_chat`, `respond_to_input` | Only chats the caller created. On approval prompts, an agent caller may always answer `"No"`, while `"Yes"` requires caller `Auto` (`autoApprove` with a writable sandbox, never `read-only`) or caller `Rules` matching an enabled Space approval rule on the command; `"Always allow"` is always refused for agents. |
 | `wait_for_turn`, `read_chat` | Chats the caller created, plus non-archived chats on items in its subtree or project; `read_chat` also reads the caller and recorded handoff predecessors in scope even after archiving. |
-| `archive_chat` | Chats the caller created; eligible project workers can also be archived. |
-| `send_message` | Chats the caller created, its parent, or non-archived chats on items in its subtree or project. A non-child, non-parent target cannot have a wider sandbox or auto-approval when the caller is on Ask. |
-| `report_to_parent` | Needs a parent chat. Optional `completion` (`testedSha`, `evidence`) starts one reviewer on that commit; the reply gains `reviewDispatch`. Not combinable with `finalHandback`. |
+| `archive_chat` | Chats the caller created; eligible project workers can also be archived. Archiving also cancels the build jobs the chat waits on (a job another chat still waits on only drops this chat), unless a hand-off successor took over. |
+| `send_message` | Chats the caller created, its parent, or non-archived chats on items in its subtree or project. A non-child, non-parent target cannot have a wider sandbox. An Ask chat can send a plain note to an Auto chat in the same nearest project using the default delivery or queue mode without waiting. Unknown argument fields now return an error. |
+| `report_to_parent` | Needs a parent chat. Optional `completion` (`testedSha`, `evidence`) starts one reviewer for the full diff against the integration base, ending at that commit. The reviewer cannot change the reviewed item's status or use final handback for that item. The reply gains `reviewDispatch`. Not combinable with `finalHandback`. |
 | `hand_off_orchestrator` | Starts a successor on the same work item and transfers worker chats, including idle and archived workers. Use the same `idempotencyKey` to retry. Pass `autoApprove: true` only from an Auto chat. Omitting it keeps the source's approval settings. Pass `false` to turn off Auto. A delegated hand-off also requires the source chat to be on Auto when explicitly requesting Auto. |
 | `list_chats` | Lists the caller and its child chats. `workers: true` also lists workers in project scope. Each summary includes `autoApprove` and the configured `contextWindow` option, or `null` when no window is configured. |
 | `get_chat` | Reads a reachable chat’s metadata and status, including the same `autoApprove` and `contextWindow` fields. |
@@ -99,7 +104,7 @@ rule covers the command (outside the sandbox the harness would have used, so Rul
 
 To wait for a job on the Fedora desktop or the laptop, run the waiting call itself as the command: `run_command {command: "scripts/remote-cargo.sh wait <host> <name> 40"}` (or `ssh <host> ...`). The engine tracks that local process, so the chat ends its turn and is woken with the trimmed result (the helper's failure lines and tail) instead of blocking in the harness shell or polling. The exit codes of `remote-cargo.sh` and `ssh` mean something other than "the command failed", so when the command is the helper or `ssh` itself (no pipe, `&&` or other shell syntax) the wake and `command_status` add a `Note:`: `wait` exit 124 says the job is still running and the same wait should be started again under a new `idempotencyKey`, 125 says it died without a marker, 255 says ssh could not reach the host (the job may still be running), and so on. A wait longer than 60 minutes still wakes the chat but stops muting auto-continue after the first hour.
 
-Output goes to the log through the engine, which caps it: at 16 MiB the log moves to `<run>.log.old` (replacing the earlier one) and a new `<run>.log` starts, so a run keeps at most about 32 MiB and the exit wake and `failureSummary` read the newest output. The files of a run are removed seven days after its wake was delivered (at the next `run_command` or engine start); after that `command_status` for its key reports no run. Runs still owed a wake are never removed. In a local Space, `run_command` replays a recorded denial or launch error for seven days. While Approvals history retains the original decision, starting another attempt requires a new key. When both records expire, a new attempt with that key is authorized under the current settings.
+Output goes to the log through the engine, which caps it: at 16 MiB the log moves to `<run>.log.old` (replacing the earlier one) and a new `<run>.log` starts, so a run keeps at most about 32 MiB and the exit wake and `failureSummary` read the newest output. The files of a run are removed once nothing has touched them for seven days (at the next `run_command` or engine start), whether or not its wake was delivered, so a wake that can never be delivered is given up on after that; then `command_status` for its key reports no run. A run still executing, or whose recorded pid is still its wrapper shell, is never removed. In a local Space, `run_command` replays a recorded denial or launch error for seven days. While Approvals history retains the original decision, starting another attempt requires a new key. When both records expire, a new attempt with that key is authorized under the current settings.
 
 If the engine restarts before the command finishes, the run is marked `interrupted` (no exit code is promised) and the chat gets one wake saying so (a run whose exit was recorded while the engine was down wakes with that result instead). The new engine also stops a command it finds still running: its process group gets SIGTERM, then SIGKILL after two seconds, but only when the recorded pid is still that run's wrapper shell. The command's output goes to the engine, so a command that writes after its engine has exited is stopped by SIGPIPE (a background process meant to outlive the engine does not survive that); a run recorded as exit 141 under a dead engine is reported as interrupted, not as a failure. A wake that fails is retried at the next engine start. An archived chat is never woken; its command still runs to the end. A chat that has handed its Manager role over (it has a successor, normally archived by the hand-off) is not the one to wake: its wake goes to the role's current holder along the committed hand-off chain, the same route a user's message takes, once (and not at all when that holder is archived), with a note naming the chat that started the command; a hand-off still completing is retried for about ten seconds, then at the next engine start; `command_status` still answers only the chat that started it, so the successor reads the log.
 Wire compatibility: the tools are new names; an older `mast mcp` binary simply
@@ -123,7 +128,7 @@ A worker whose single tool call stays open (a hung wait loop, an ssh that never 
 
 **Autonomous workers.** A worker is autonomous when it is a child chat (it has a `parentChatId`) and its work item's task spec sets `requiredReport: true`. Only autonomous workers get the rails below. A chat without a parent, including an interactive chat whose item has a task spec, and a child whose task does not require a report keep the behavior described above: no approval deadline, the usual wake holds, and auto-continue only when the Manager turns it on.
 
-- **Approvals wake the Manager at once.** An approval prompt from an autonomous worker becomes a `workerAwaitingApproval` event: "<worker> — is waiting for approval: <command> — auto-declined in 10 min unless answered (respond_to_input, or Needs You)". It skips the batch window and the recent-activity hold. It still waits while the Manager is mid-turn (it goes out as soon as that turn ends), while a user message is queued, or while the user has a draft. It follows the `awaitingInput` setting. When the worker runs in Ask mode, including a worker launched without `autoApprove`, the line adds "The worker runs in Ask mode: if this work is authorized, retry or relaunch it with autoApprove: true".
+- **Approvals wake the Manager at once.** An approval prompt from an autonomous worker becomes a `workerAwaitingApproval` event: "<worker> — is waiting for approval: <command> — auto-declined in 10 min unless answered (respond_to_input, or Needs You)". It skips the batch window and the recent-activity hold. It still waits while the Manager is mid-turn (it goes out as soon as that turn ends), while a user message is queued, or while the user has a draft they touched in the last 5 minutes (at most 10 minutes). It follows the `awaitingInput` setting. When the worker runs in Ask mode, including a worker launched without `autoApprove`, the line adds "The worker runs in Ask mode: if this work is authorized, retry or relaunch it with autoApprove: true".
 - **Approval deadline.** An unanswered approval is declined after the task spec's `approvalTimeoutSecs` (default 600; `0` turns the deadline off). The prompt is answered No, the approvals history records it as denied by `auto`, and the Manager gets "approval auto-declined: nobody answered it before its deadline". A request that was answered meanwhile, or whose run has ended, is left alone. A repeated signal for the same request keeps its first deadline. Host-administration prompts (`sudo`, `doas`, `pkexec`, `su`, `run0`, system package managers such as `dnf`, `rpm-ostree` and `apt`, user and group tools, and `systemctl` changes other than `--user`) are never declined. Their line says "host-admin prompt: only the user can answer it, so it is never auto-declined".
 - **Stall wakes** (`workerStalled`, notify-only, master wake switch only). A worker that shows as working but has streamed nothing for 5 minutes gets one event per quiet stretch: "<worker> — shows as working but has streamed nothing for 5 min with no tool call, command or child chat running; it may be wedged". This needs no tool call open (including calls that block by design), no `run_command` or `await_background` wait, and no child chat in flight. Three identical consecutive errors from the same tool call raise one `workerStalled` event: "hit the same tool error 3 times in a row (<error>); it may be looping".
 - **Per-kind long-call limits.** The `longToolCall` limit for an autonomous worker is 60 minutes for a build command (`cargo`, `remote-cargo.sh`, `make`, `ninja`, …), 20 minutes for other shell commands and ACP tools, and 4 minutes for an MCP, file, search or web tool. Other workers keep 20 minutes for every call.
@@ -191,11 +196,12 @@ The queue is off until `<engine data dir>/build-queue.json` enables it and descr
 The tool catalog a chat sees depends on its live role. A Worker sees a short list
 (its own reads, `report_to_parent`, `send_message`, user action requests, artifact
 publishing, `review_publish`, friction, the `build_*` tools, `run_command`,
-`command_status`, `await_background`). A Verifier (a reviewer or spec auditor)
+`command_status`, `await_background`, `directive_propose`, and `approved_build_verdict`). A Verifier (a reviewer or spec auditor)
 sees a read-and-review list: chat and plan reads, `report_to_parent`,
 `review_get`, `review_publish`, friction, `bind_chat_worktree`,
-`command_status`, `await_background`, and `build_list`, `build_status` and
-`build_log`. Deliberately, it cannot start commands (`run_command`) or builds,
+`command_status`, `await_background`, `build_list`, `build_status` and
+`build_log`, and `approved_build_verdict` (a reviewer with this profile records
+its verdict too). Deliberately, it cannot start commands (`run_command`) or builds,
 start or message chats, publish artifacts, raise user action requests or change
 the Work Outline.
 
@@ -220,6 +226,102 @@ with no role sees the ordinary catalog. The role is re-read from the engine on
 each listing, so a hand-off or an archived scope changes what a chat sees without
 a restart. Schemas are compact, and visibility never replaces the engine's own
 authorization of a call.
+
+### Directive ledger tools
+
+Directives are the rules, decisions and preferences the user states, stored
+once with an id (`D-n`), a source and a status (the model is in
+`docs/internal/directives.md`). Leads, Managers and coordinators get three
+tools; Workers get `directive_propose` only (their catalog has a token budget),
+and the Verifier catalog gets none. `sourceExcerpt`, `expiresWhen` and
+`rationale` are accepted but left out of the listed schema to keep it small. Only the user approves, edits,
+rejects or retires a directive, so there is no review tool. For the same
+reason `mast_manage` and the `admin` tool refuse `proposeDirective`,
+`reviewDirectives`, `recordDirectiveCopy`, `recordDirectiveSetRevision`,
+`expireDirective` and `setDirectiveAutoAccept` (the per-project rule that
+stops a review card being raised for changes citing the user): an agent
+cannot silence the card for its own proposals.
+
+- `directive_propose {text, idempotencyKey, kind?, topic?, scope?,
+  sourceMessageId?, sourceExcerpt?, supersedes?, coexists?, expiresWhen?,
+  rationale?}` records one. `kind` is `rule` (default), `decision` or
+  `preference`; `topic` is a lowercase slug such as `cargo.slots`; `scope` is
+  `project` (default: the nearest project above the caller's item, else the
+  item, else the Space root), `item` or `spaceRoot`. `sourceMessageId` cites the
+  user's own message in the caller's chat: the engine checks it is a user-role
+  message the human typed (not a relay or a Mast system message) and that it
+  contains `sourceExcerpt` (default: its first 200 characters), and that
+  those words state the directive's text, slots and quantities without
+  widening its scope (no Space-root scope from a chat with a work item, no
+  replacing a narrower or unrelated directive). A verified
+  directive is in force at once (provisional) and confirms itself after 24
+  hours; anything else is the agent's proposal, NOT in force until the user
+  approves it, and lapses unreviewed after 7 days. A citation that fails the
+  check is not an error: the reply carries `sourceRejected` with the reason.
+  `supersedes` names the directives (ids or labels) it replaces; they retire
+  while it is in force. When the text conflicts with a current directive or a
+  live instruction (same topic, token Jaccard of at least 0.35, or the same
+  subject with contradicting quantities) and neither `supersedes` nor
+  `coexists: true` is given, nothing is recorded and the reply is `{status:
+  "needsDecision", conflicts: [{id, label?, kind, text, topic?, score,
+  reasons}]}`. Otherwise it replies `{directiveId, label, status, provisional,
+  supersedes, note, sourceRejected?, conflicts?}`. A `supersedes` cycle is
+  refused. `expiresWhen` is `{kind: "itemCompleted", workItemId}`, `{kind:
+  "at", at}` or `{kind: "commitLanded", sha}`. `commitLanded` never fires on
+  its own yet: the directive stays in force until the user or the engine
+  calls `expireDirective`.
+- `directive_list {status?, topic?, workItemId?}` returns the directives that
+  apply to the item (default: the caller's), Space-root ones included, as
+  `{inForce, proposedNotInForce, retiredCount}`; `status: "retired"` lists
+  `retired` instead of the count, and `status: "all"` adds `rejected`.
+- `directive_record_copy {directiveId, kind, locator, idempotencyKey, hash?}`
+  records where the directive's text was copied (`instruction`, `claudeMemory`,
+  `artifact`, `repoDoc` or `chatPacket`) so the copy can be retired when the
+  directive is.
+
+`work_outline_propose_instruction` also takes `supersedesProposalId`: a pending
+instruction proposal in the same Space that the new one replaces. Approving the
+new proposal rejects the old one in the same write ("Superseded by proposal
+…"), so it leaves Needs You without a separate dismissal.
+
+`directive_propose` and `directive_record_copy` count as state-changing for the
+Manager status nudge.
+
+### Approved-build recovery tools
+
+An approving review verdict is stored with a pending build request, so the build
+starts once even after a restart or a lost notification (design and failure
+matrix: `docs/internal/approved-build-recovery-matrix.md`). Two tools:
+
+- `approved_build_verdict {sha, approved}` is the reviewer's (it is naturally idempotent per dispatch).
+  It is in the Worker and the Verifier catalog because a reviewer has whichever
+  profile its item gives it (a reviewer Mast starts on a Worker's item has the
+  Worker profile); the engine refuses any chat that is not the reviewer
+  of a review Mast started for this item and commit, and the caller is the
+  token's chat, never an input. `sha` must be the full 40 hex digits and resolve
+  in the item's repository. A refusal is `{outcome: "refused", reason}`: it is
+  audited, takes no slot and changes nothing. An approval needs a suite frozen
+  by the item's Manager; without one it is stored `blocked` ("no frozen
+  suite") and starts when one is frozen. A rejection is final for its dispatch.
+  The review prompt names the tool only when the engine has a build queue, and
+  never makes it required: `review_publish` still completes a review.
+- `approved_build_control {action, item, idempotencyKey, suiteId?, argv?, host?,
+  timeoutSecs?, sha?}` is the Manager's, in neither the Worker nor the Verifier
+  list and refused for any other chat. `freeze` (with `suiteId`) records the
+  command approved builds run for the item (`validate_build_argv`, no env, the
+  host must be a remote host that can fence, and a remote host runs `cargo`
+  only). A suite is its command, host and timeout, so a successor that freezes
+  the same command from elsewhere blocks no approval. `retry` (with `suiteId`
+  and `sha`) runs a finished build again as the next generation; a build the
+  host refused to start reads `blocked` until it is retried. `withdraw` (with
+  `sha`) calls off a request that has no job yet; a request that has a job is
+  cancelled with `build_cancel`. A build rejected by a review is not retried: it
+  needs a fresh approval from a new review.
+
+Approved builds run on a remote host only, and a `queued`, `running` or
+`succeeded` job with the same host, Space, directory, command and commit is
+adopted rather than duplicated (a manual build of a short sha or from another
+directory does not match, and a second build runs).
 
 `quota_status {}` returns this device's cached account quota windows and any
 token totals recorded for the calling chat. It also carries `broker`, the quota
@@ -505,9 +607,16 @@ A message to the parent chat (and `report_to_parent`) is not a direct send: the
 engine queues a "worker report" wake event (text capped at 4 KB, cut text marked)
 and delivers it in the parent's next "Worker updates:" batch, only while the
 parent is idle and the user is not drafting or recently active there (a user
-send interrupts a wake turn). Replies `{delivery: "queuedForParent",
-heldReason?}`, or `parentReportsOff` when the parent switched worker reports off
-in its Tracker tab (on by default). Only the device that hosts the parent delivers,
+send interrupts a wake turn). Holds on the user are bounded: a draft holds only
+while the user acted in the chat within the last 5 minutes, and a draft or
+recent activity holds a batch at most 10 minutes from when its window opened.
+After that the batch goes out at the parent's next idle moment, even while the
+user is typing. A running turn or a queued user message still go first. Replies
+`{delivery: "queuedForParent", heldReason?, nextDeliveryAtMs?}`
+(`nextDeliveryAtMs` is when a timed hold ends), or `parentReportsOff` when the
+parent switched worker reports off in its Tracker tab (on by default).
+`get_chat` on the parent shows what is still held as `heldUpdates: {count,
+reports, reason, oldestAgeSecs, nextDeliveryAtMs}`. Only the device that hosts the parent delivers,
 so a worker on another device than its parent gets an error and should rely on
 `read_chat` / Required Actions.
 
@@ -525,6 +634,23 @@ A working row older than 45 s is treated as idle (the UI's staleness window).
 A `send_message` to a finished scheduled run continues in that run chat; only
 the composer opens a follow-up chat for a reply (see the scheduled tasks guide).
 A per-task default for this is deferred (work item 9f302516).
+
+`send_message` with `holdUntilWork: true` sends a held note: instructions for
+the recipient that must not start a turn. It needs an `idempotencyKey` and a
+caller that Mast started in a chat, and it is refused with `wait`, `mode: "run"`
+or `mode: "steer"` and for a message to your parent. The call returns
+`delivery: "held"`, and no turn starts and no provider quota is requested, even
+when the recipient is idle. The note waits in the recipient's queue until the
+next delivery that starts or steers a turn for it, whether a person's message,
+a queued note from an agent or a `run` or `steer` from any sender. That
+delivery carries every held note, oldest first, ahead of its own message in one
+provider prompt, and each note is its own transcript entry under its own header
+and id. The user's own message is never prefixed or merged. A note kept past a
+turn end, a restart or an instruction revision is still held, and a wake, a
+context row or a revival never releases one. A recipient holds at most 32 held
+notes and 96,000 bytes; a send over that is refused and says to send actionable
+work instead, which delivers every held note first. Retrying with the same
+`idempotencyKey` is safe.
 
 `wait_for_turn` after a send is edge-triggered on the `Session` row captured
 before the send: it returns on a new `last_completed_turn`, an

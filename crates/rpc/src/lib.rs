@@ -22,7 +22,7 @@ mod client;
 pub mod device_room;
 mod server;
 
-pub use client::{RpcClient, RpcSubscription, connect_ws, connect_ws_bearer};
+pub use client::{PEER_CLIENT_HEADER, RpcClient, RpcSubscription, connect_ws, connect_ws_bearer, connect_ws_peer};
 pub use device_room::{
     DeviceFrameHeader, DeviceLink, HostRelay, HostRelayConfig, LinkCache, LinkCacheConfig,
     NudgeHandler, PeerLiveness, PeerLivenessProbe, StaticToken, TokenError, TokenSource,
@@ -232,6 +232,34 @@ pub mod methods {
     /// so — like `WorkOutlineMutate` — handled locally and NOT forwardable.
     /// Failures use the same `work-outline/<code>: <message>` strings.
     pub const WORK_OUTLINE_QUERY: &str = "WorkOutlineQuery";
+    /// The directive ledger (`directive-ledger-v1`). Writes are the local
+    /// user's registry writes (`mast_proto::directives::ProposeDirectiveParams`,
+    /// `ReviewDirectivesParams`, `RecordDirectiveCopyParams` →
+    /// `WorkOutlineMutateReply`); only the user reviews. Reads answer from the
+    /// local replica: `ListDirectivesParams` → `ListDirectivesReply`,
+    /// `GetDirectiveSetParams` → `DirectiveSetReply`,
+    /// `CompareDirectiveSetsParams` → `DirectiveDiff`. `ProposeDirective`
+    /// without `scope` targets the Space root. Forwardable with
+    /// `targetDeviceId`; failures use `work-outline/<code>: <message>`.
+    pub const PROPOSE_DIRECTIVE: &str = "ProposeDirective";
+    pub const REVIEW_DIRECTIVES: &str = "ReviewDirectives";
+    pub const LIST_DIRECTIVES: &str = "ListDirectives";
+    pub const GET_DIRECTIVE_SET: &str = "GetDirectiveSet";
+    pub const COMPARE_DIRECTIVE_SETS: &str = "CompareDirectiveSets";
+    pub const RECORD_DIRECTIVE_COPY: &str = "RecordDirectiveCopy";
+    /// Copy retirement (`directive-retire-v1`), reached only by an
+    /// authenticated user or relay session (an agent token reaches the
+    /// agent-tool path, which exposes none of these). Forwardable with
+    /// `targetDeviceId`: `DismissDirectiveCopyParams` →
+    /// `WorkOutlineMutateReply` (the user leaves a copy as it is);
+    /// `DismissOwedUpdateParams` → `{removed}` (acts on the engine hosting the
+    /// document's ledger; "not hosted here" elsewhere);
+    /// `ImportDirectivesParams` → `ImportDirectivesReply` (reads this device's
+    /// sources; the rows are written by the system actor, so they land
+    /// `proposed`).
+    pub const DISMISS_DIRECTIVE_COPY: &str = "DismissDirectiveCopy";
+    pub const DISMISS_OWED_UPDATE: &str = "DismissOwedUpdate";
+    pub const IMPORT_DIRECTIVES: &str = "ImportDirectives";
     /// Validate a Work Outline execution configuration on the Space's owning
     /// device: `mast_proto::ValidateExecutionConfigurationParams` (`{scope}`
     /// | `{chatId}` | `{resolved}`, `hostCapabilities`) →

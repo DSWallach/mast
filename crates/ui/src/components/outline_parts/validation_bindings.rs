@@ -464,7 +464,7 @@ pub fn outline_required_text(
         ))
         .text_color(if open { theme.text } else { theme.text_muted })
         .when(open && !expanded, |el| el.line_clamp(2))
-        .child(SharedString::from(text))
+        .child(crate::markdown::render::plain_text(text, theme))
 }
 pub fn outline_required_lifecycle(selector: String, label: String, theme: &Theme) -> Div {
     div()
@@ -496,7 +496,7 @@ pub fn outline_required_fact(
             el.text_color(theme.text)
                 .font_weight(gpui::FontWeight::SEMIBOLD)
         })
-        .child(SharedString::from(text))
+        .child(crate::markdown::render::plain_text(text, theme))
 }
 pub fn outline_required_info(selector: String) -> Div {
     div()

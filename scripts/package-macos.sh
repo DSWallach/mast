@@ -27,6 +27,9 @@ DMG="$OUT_DIR/mast-$VERSION-macos-$ARCH.dmg"
 APP_TARBALL="$OUT_DIR/mast-$VERSION-macos-$ARCH-app.tar.gz"
 
 export MAST_USAGE_BUILD_REVISION="$(sh "$ROOT/scripts/build-revision.sh")"
+case "$MAST_USAGE_BUILD_REVISION" in
+  unknown*) echo "refusing to package: could not read this checkout's revision" >&2; exit 1 ;;
+esac
 BINARY="$(cargo build --release -p mast --message-format=json-render-diagnostics | python3 -c '
 import json, sys
 binary = None

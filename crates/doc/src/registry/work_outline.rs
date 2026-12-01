@@ -44,11 +44,13 @@ use sha2::{Digest, Sha256};
 use super::*;
 
 pub mod container_templates;
+pub mod directives;
 pub mod execution;
 pub mod instructions;
 pub mod linear;
 mod materialize;
 pub mod pr_review_sync;
+mod role_model_defaults;
 pub mod templates;
 pub mod user_actions;
 
@@ -68,6 +70,7 @@ pub use execution::{KIND_CHAT_EXECUTION_BINDINGS, KIND_EXECUTION_CONFIGURATIONS}
 pub use linear::KIND_WORK_OUTLINE_SPACE_SETTINGS;
 pub use templates::KIND_WORK_ITEM_TEMPLATES;
 pub use user_actions::{KIND_USER_ACTION_REQUESTS, KIND_WORK_ITEM_INSTRUCTION_PROPOSALS};
+pub use directives::{KIND_DIRECTIVES, KIND_DIRECTIVE_COPIES, KIND_DIRECTIVE_SET_REVISIONS};
 
 /// Every outline kind this build writes: the `delete_space` cascade and the
 /// orphan sweep cover exactly these. Later milestones append their kinds.
@@ -91,6 +94,9 @@ pub const WORK_OUTLINE_KINDS: &[&str] = &[
     // Planning artifacts carry `spaceId` too: the Space cascade and the
     // orphan sweep cover them.
     mast_proto::artifacts::KIND_ARTIFACTS,
+    KIND_DIRECTIVES,
+    KIND_DIRECTIVE_COPIES,
+    KIND_DIRECTIVE_SET_REVISIONS,
 ];
 
 /// Additive schema version stamped on every outline row (`v`).
@@ -821,8 +827,10 @@ impl RegistryDoc {
                 "Only a user may change the worker context window",
             ));
         }
-        if matches!(mutation, WorkOutlineMutation::SetRoleDefaultModel(_))
-            && actor.kind != WorkOutlineActorKind::User
+        if matches!(
+            mutation,
+            WorkOutlineMutation::SetRoleDefaultModel(_) | WorkOutlineMutation::SetRoleModelDefault(_)
+        ) && actor.kind != WorkOutlineActorKind::User
         {
             return Err(WorkOutlineError::unauthorized(
                 "Only a user may change a role's default model",
@@ -851,6 +859,43 @@ impl RegistryDoc {
         {
             return Err(WorkOutlineError::unauthorized(
                 "Only a user may change the coordinator hand-off limit",
+            ));
+        }
+        if matches!(mutation, WorkOutlineMutation::ReviewDirectives(_))
+            && actor.kind != WorkOutlineActorKind::User
+        {
+            return Err(WorkOutlineError::unauthorized(
+                "Only the user can review directives",
+            ));
+        }
+        if matches!(mutation, WorkOutlineMutation::DismissDirectiveCopy(_))
+            && actor.kind != WorkOutlineActorKind::User
+        {
+            return Err(WorkOutlineError::unauthorized(
+                "Only the user can dismiss a directive copy",
+            ));
+        }
+        if matches!(mutation, WorkOutlineMutation::SetDirectiveAutoAccept(_))
+            && actor.kind != WorkOutlineActorKind::User
+        {
+            return Err(WorkOutlineError::unauthorized(
+                "Only the user can change a project's directive review rule",
+            ));
+        }
+        if matches!(mutation, WorkOutlineMutation::RetireDirectiveCopy(_))
+            && actor.kind != WorkOutlineActorKind::System
+        {
+            return Err(WorkOutlineError::unauthorized(
+                "Only the engine that owns a copy can retire it",
+            ));
+        }
+        if matches!(
+            mutation,
+            WorkOutlineMutation::RecordDirectiveSetRevision(_) | WorkOutlineMutation::ExpireDirective(_)
+        ) && actor.kind == WorkOutlineActorKind::Agent
+        {
+            return Err(WorkOutlineError::unauthorized(
+                "Agents cannot expire directives or record directive sets",
             ));
         }
         if actor.kind == WorkOutlineActorKind::Agent {
@@ -1003,6 +1048,9 @@ impl RegistryDoc {
             WorkOutlineMutation::SetRoleDefaultModel(p) => {
                 self.set_role_default_model(p, now_ms).map(|_| empty)
             }
+            WorkOutlineMutation::SetRoleModelDefault(p) => {
+                self.set_role_model_default(p, now_ms).map(|_| empty)
+            }
             WorkOutlineMutation::SetWorkerCallNudge(p) => {
                 self.set_worker_call_nudge(p, now_ms).map(|_| empty)
             }
@@ -1013,7 +1061,7 @@ impl RegistryDoc {
                 self.set_manager_read_only_setting(p).map(|_| empty)
             }
             WorkOutlineMutation::SetManagerWorkerModel(p) => {
-                self.set_manager_worker_model_setting(p).map(|_| empty)
+                self.set_manager_worker_model_setting(p, now_ms).map(|_| empty)
             }
             WorkOutlineMutation::SetManagerFallbackChain(p) => {
                 self.set_manager_fallback_chain_setting(p).map(|_| empty)
@@ -1078,6 +1126,54 @@ impl RegistryDoc {
             WorkOutlineMutation::ApplyContainerTemplate(p) => self
                 .apply_container_template(p, actor, now_ms)
                 .map(|_| empty),
+            WorkOutlineMutation::ProposeDirective(p) => {
+                let id = self.propose_directive(p, actor, now_ms)?;
+                Ok(WorkOutlineMutateReply {
+                    directive_id: Some(id),
+                    ..Default::default()
+                })
+            }
+            WorkOutlineMutation::ReviewDirectives(p) => {
+                self.review_directives(p, actor, now_ms).map(|_| empty)
+            }
+            WorkOutlineMutation::RecordDirectiveCopy(p) => {
+                let id = self.record_directive_copy(p, actor, now_ms)?;
+                Ok(WorkOutlineMutateReply {
+                    directive_copy_id: Some(id),
+                    ..Default::default()
+                })
+            }
+            WorkOutlineMutation::RecordDirectiveSetRevision(p) => {
+                let id = self.record_directive_set_revision(p, actor, now_ms)?;
+                Ok(WorkOutlineMutateReply {
+                    directive_set_revision_id: Some(id),
+                    ..Default::default()
+                })
+            }
+            WorkOutlineMutation::ExpireDirective(p) => {
+                let id = self.expire_directive(p, actor, now_ms)?;
+                Ok(WorkOutlineMutateReply {
+                    directive_id: Some(id),
+                    ..Default::default()
+                })
+            }
+            WorkOutlineMutation::RetireDirectiveCopy(p) => {
+                let id = self.retire_directive_copy(p, actor, now_ms)?;
+                Ok(WorkOutlineMutateReply {
+                    directive_copy_id: Some(id),
+                    ..Default::default()
+                })
+            }
+            WorkOutlineMutation::DismissDirectiveCopy(p) => {
+                let id = self.dismiss_directive_copy(p, actor, now_ms)?;
+                Ok(WorkOutlineMutateReply {
+                    directive_copy_id: Some(id),
+                    ..Default::default()
+                })
+            }
+            WorkOutlineMutation::SetDirectiveAutoAccept(p) => {
+                self.set_directive_auto_accept(p, now_ms).map(|_| empty)
+            }
         }
     }
 
@@ -1576,7 +1672,7 @@ impl RegistryDoc {
     }
 
     /// `setManagerWorkerModel`: a project's worker model, from its Manager's next spawn.
-    pub fn set_manager_worker_model_setting(&mut self, p: &mast_proto::work_outline::SetManagerWorkerModelParams) -> Outcome<()> {
+    pub fn set_manager_worker_model_setting(&mut self, p: &mast_proto::work_outline::SetManagerWorkerModelParams, now_ms: i64) -> Outcome<()> {
         check_id("work item", &p.work_item_id)?;
         let item = self.live_item(&p.work_item_id)?;
         self.require_space(&item.space_id)?;
@@ -1591,7 +1687,9 @@ impl RegistryDoc {
                 .map_err(|_| invalid(&format!("Unknown harness {:?}", model.harness)))?;
         }
         self.set_manager_worker_model(&p.work_item_id, p.worker_model.as_ref(), &p.operation_id)
-            .map_err(|message| invalid(&message))
+            .map_err(|message| invalid(&message))?;
+        // A written value takes the cell back from `auto`.
+        self.reset_project_worker_model_cell(&p.work_item_id, now_ms)
     }
 
     /// `setManagerFallbackChain`: a project's credit fallback chain, read when

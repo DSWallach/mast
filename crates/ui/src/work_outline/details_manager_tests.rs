@@ -21,6 +21,7 @@ fn role(holder: Option<&str>, chain: &[&str]) -> StandingRole {
 
 fn snapshot_with(role: Option<StandingRole>) -> WorkOutlineSnapshot {
     let mut snapshot = fixture_snapshot(SPACE);
+    snapshot.items.iter_mut().find(|item| item.id == fixture_ids::API).unwrap().is_project = true;
     snapshot.standing_roles.extend(role);
     snapshot
 }
@@ -31,6 +32,7 @@ fn a_vacant_slot_reads_vacant_with_defaults_and_no_history() {
     assert_eq!((view.holder, view.state), (None, "Vacant"));
     assert!(view.read_only, "a project that never chose runs read-only");
     assert_eq!(view.worker_model, "claude-code, claude-sonnet-5-5");
+    assert_eq!(view.worker_source, "Built-in");
     assert!(view.fallback.is_empty() && view.history.is_empty());
 }
 
@@ -48,6 +50,7 @@ fn an_occupied_slot_names_the_holder_its_state_settings_and_history() {
     assert_eq!(view.state, "Hand-off in progress");
     assert!(!view.read_only);
     assert_eq!(view.worker_model, "codex");
+    assert_eq!(view.worker_source, "Project");
     assert_eq!(view.fallback, ["1. codex"]);
     assert_eq!(view.history, ["2. Chat c2 (current)", "1. Chat c1"]);
 }
@@ -86,4 +89,23 @@ fn hand_off_keeps_the_holders_model_and_archives_it() {
     assert_eq!((params.chat_id.as_str(), params.operation_id.as_str(), params.archive), ("c2", "op-1", Some(true)));
     assert!(params.harness.is_none() && params.model.is_none() && params.reasoning.is_none());
     assert!(params.summary.contains("Release 4") && params.summary.contains("manager-status"));
+}
+
+#[test]
+fn the_manager_worker_model_chip_matches_the_worker_row_including_a_space_default() {
+    use mast_proto::{FieldSetting, LaunchRole, RoleModelSetting};
+    let mut snapshot = snapshot_with(None);
+    snapshot.space_settings.worker_default_model = Some("claude-haiku-5-5".into());
+    let view = manager_view(&snapshot, fixture_ids::API, &[]);
+    assert_eq!((view.worker_model.as_str(), view.worker_source.as_str()), ("claude-code, claude-haiku-5-5", "Space"));
+    let row = super::super::models_section::worker_model_chip(&snapshot, fixture_ids::API);
+    assert_eq!((row.text, row.badge), (view.worker_model, view.worker_source), "the chip and the Worker row agree");
+
+    let own = RoleModelSetting {
+        model: FieldSetting::Value(StandingRoleModel { harness: "codex".into(), model: Some("gpt-5".into()) }),
+        ..Default::default()
+    };
+    snapshot.items.iter_mut().find(|item| item.id == fixture_ids::API).unwrap().model_defaults.set(LaunchRole::Worker, own);
+    let view = manager_view(&snapshot, fixture_ids::API, &[]);
+    assert_eq!((view.worker_model.as_str(), view.worker_source.as_str()), ("codex, gpt-5", "Project"));
 }

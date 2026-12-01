@@ -139,7 +139,6 @@ fn parse_harness(text: &str) -> Option<HarnessId> {
 }
 
 /// One login of one harness: a managed account, or the Default login.
-#[cfg_attr(not(test), allow(dead_code))] // Read by a quota source once wired.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AccountRef<'a> {
     pub(crate) harness: HarnessId,
@@ -157,11 +156,6 @@ pub(crate) trait Headroom: Send + Sync {
     /// Ids of the signed-in managed accounts of `harness`.
     fn accounts(&self, _harness: HarnessId) -> Vec<String> { Vec::new() }
 }
-
-/// No quota source is wired.
-pub(crate) struct UnknownHeadroom;
-
-impl Headroom for UnknownHeadroom {}
 
 /// A quota answer, with a number that means nothing read as unknown.
 fn known(headroom: &dyn Headroom, harness: HarnessId, account: &str, model: Option<&str>) -> Option<f64> {
@@ -242,7 +236,6 @@ fn plan(limit: &WorkerLimit<'_>, headroom: &dyn Headroom) -> Option<Decision> {
 }
 
 /// What to do with an account whose usage is being watched.
-#[cfg_attr(not(test), allow(dead_code))] // Called once a quota source is wired.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DrainDecision {
     Continue,
@@ -253,7 +246,6 @@ pub(crate) enum DrainDecision {
 /// The proactive turn-boundary drain: `used` and `hard_cap` are fractions of
 /// the account's quota, `used` including any reserve for turns in flight.
 /// Reaching the cap drains; a missing or meaningless number never does.
-#[cfg_attr(not(test), allow(dead_code))] // Called once a quota source is wired.
 pub(crate) fn proactive_drain(used: Option<f64>, hard_cap: Option<f64>) -> DrainDecision {
     match (used, hard_cap) {
         (Some(used), Some(cap)) if used.is_finite() && cap.is_finite() && cap > 0.0 && used >= cap => {
@@ -373,14 +365,16 @@ pub(crate) struct CreditFallback {
     headroom: Arc<dyn Headroom>,
 }
 
-pub(crate) fn start(
+/// The service without its loop, for a swap asked for outside the fallback
+/// loop (the `swap_worker` tool, the hard-cap drain).
+pub(crate) fn swapper(
     workspace: WorkspaceHost, sessions: SessionsEngine, launch: WorkItemLaunchService,
-    wakes: OrchestratorWakes, host: DocHost, artifacts: ArtifactsService,
-) -> CancellationToken {
-    start_with_headroom(workspace, sessions, launch, wakes, host, artifacts, Arc::new(UnknownHeadroom))
+    wakes: OrchestratorWakes, host: DocHost, artifacts: ArtifactsService, headroom: Arc<dyn Headroom>,
+) -> CreditFallback {
+    CreditFallback { workspace, sessions, launch, wakes, host, artifacts, headroom }
 }
 
-/// [`start`] with a quota source.
+/// Start the credit fallback loop with a quota source.
 pub(crate) fn start_with_headroom(
     workspace: WorkspaceHost, sessions: SessionsEngine, launch: WorkItemLaunchService,
     wakes: OrchestratorWakes, host: DocHost, artifacts: ArtifactsService, headroom: Arc<dyn Headroom>,
@@ -551,6 +545,10 @@ impl CreditFallback {
     }
 
     fn decide(&self, chat: &str, code: &str, manager: Option<&StandingRole>) -> Option<Decision> {
+        self.decide_with_headroom(chat, code, manager, self.headroom.as_ref())
+    }
+
+    fn decide_with_headroom(&self, chat: &str, code: &str, manager: Option<&StandingRole>, headroom: &dyn Headroom) -> Option<Decision> {
         if self.hooked("credit_fallback_decide", chat) { return None; }
         // A chat already continued elsewhere is not handed off a second time.
         if has_successor(&self.workspace, chat) { return None; }
@@ -578,7 +576,7 @@ impl CreditFallback {
                 code, harness: config.harness, model: ran.as_deref(), account: &account,
                 used_accounts: &used_accounts, used_harnesses: &used_harnesses, enabled: &enabled,
             },
-            self.headroom.as_ref(),
+            headroom,
         )
     }
 
@@ -661,12 +659,12 @@ impl CreditFallback {
                 Ok(line) => line,
                 Err(outcome) => return outcome,
             },
-            Decision::Successor(harness) => match self.apply_successor(chat_id, &entry, &base, *harness, None, &code).await {
+            Decision::Successor(harness) => match self.apply_successor(chat_id, &entry, &base, *harness, None, None, &code, None).await {
                 Ok(line) => line,
                 Err(outcome) => return outcome,
             },
             Decision::Switch { harness, account } => {
-                match self.apply_successor(chat_id, &entry, &base, *harness, Some(account), &code).await {
+                match self.apply_successor(chat_id, &entry, &base, *harness, Some(account), None, &code, None).await {
                     Ok(line) => line,
                     Err(outcome) => return outcome,
                 }
@@ -727,6 +725,11 @@ impl CreditFallback {
     /// Switch the model (unless the chat is already on `to` or cheaper), report
     /// and requeue.
     async fn apply_step(&self, chat_id: &str, entry: &str, base: &str, to: &str) -> Result<Option<String>, Outcome> {
+        let _claim = SwapClaim::take(&self.workspace, chat_id).ok_or(Outcome::Retry)?;
+        if worker_swap_holds_turn(&self.workspace, chat_id) { return Err(Outcome::Retry); }
+        if successor_of(&self.workspace, chat_id).as_deref() == Some(worker_swap_successor(chat_id).as_str()) {
+            return Err(Outcome::Ignore);
+        }
         let switched = format!("{base}:switched");
         if !self.holds(&switched) {
             let Some(mut config) = self.workspace.chat_config(chat_id) else { return Err(Outcome::Ignore) };
@@ -757,47 +760,82 @@ impl CreditFallback {
         Ok(Some(line))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn apply_successor(
-        &self, chat_id: &str, entry: &str, base: &str, harness: HarnessId, account: Option<&str>, code: &str,
+        &self, chat_id: &str, entry: &str, base: &str, harness: HarnessId, account: Option<&str>,
+        model: Option<&str>, code: &str, swap_item: Option<&str>,
     ) -> Result<Option<String>, Outcome> {
         let operation = successor_operation(chat_id, entry);
         let successor = derive_id(&operation, roles::CHAT);
         let created = format!("{base}:created");
         let same_harness = self.workspace.chat_config(chat_id).is_some_and(|config| config.harness == harness);
         if !self.holds(&created) {
-            // Recorded before the launch so the new chat's own fallback never
-            // returns to a harness this lineage already used.
-            self.mark(&format!("{}{chat_id}", lineage_prefix(&successor)));
-            // Pinned before the launch: a chat keeps its first pin, ahead of
-            // its project's default account.
-            if let Some(account) = account.filter(|_| supports_managed_accounts(harness))
-                && let Err(error) = self.sessions.pin_chat_account(&successor, harness, account)
-            {
-                tracing::warn!(chat = %chat_id, %error, "credit fallback account could not be pinned yet");
-                return Err(Outcome::Retry);
-            }
-            if self.hooked("credit_fallback_successor", chat_id) { return Err(Outcome::Retry); }
-            let saved = self.checkpoint_once(chat_id, base, code).await?;
-            let mut prompt = successor_prompt(chat_id);
-            if let Some((commit, repository)) = saved {
-                prompt.push_str(&checkpoint_note(&commit, &repository));
-            }
-            match self.launch.create_credit_successor(chat_id, &operation, harness, prompt, &self.wakes).await {
-                Ok(_) => {}
-                // The same operation with different inputs (the stalled chat's
-                // settings changed): fine only if the first attempt got its turn in.
-                Err(error) if error.code == WorkOutlineErrorCode::OperationConflict
-                    && self.launch.credit_successor_turn_queued(&successor, &operation) => {}
-                Err(error) => {
-                    tracing::warn!(chat = %chat_id, %error, "credit fallback successor was not created yet");
+            let _reactive = if is_swap(code) {
+                if !self.launch.credit_successor_turn_started(&successor, &operation)
+                    && (swap_source_blocker(&self.workspace, &self.sessions, chat_id, Some(&successor)).is_some()
+                        || swap_source_item(&self.workspace, chat_id).as_deref() != swap_item)
+                {
                     return Err(Outcome::Retry);
+                }
+                None
+            } else {
+                let claim = SwapClaim::take(&self.workspace, chat_id).ok_or(Outcome::Retry)?;
+                if worker_swap_holds_turn(&self.workspace, chat_id) { return Err(Outcome::Retry); }
+                if successor_of(&self.workspace, chat_id).as_deref() == Some(worker_swap_successor(chat_id).as_str()) {
+                    return Err(Outcome::Ignore);
+                }
+                Some(claim)
+            };
+            let swap_committed = is_swap(code)
+                && self.workspace.chat(chat_id).ok().flatten().and_then(|chat| chat.space_id)
+                    .is_some_and(|space| self.workspace.completed_user_hand_off_to(
+                        chat_id, &successor, self.workspace.device_id(), &space, Some(false),
+                    ).as_deref() == Some(successor.as_str()));
+            if !swap_committed {
+                // Recorded before the launch so the new chat's own fallback never
+                // returns to a harness this lineage already used.
+                self.mark(&format!("{}{chat_id}", lineage_prefix(&successor)));
+                // Pinned before the launch: a chat keeps its first pin, ahead of
+                // its project's default account.
+                if let Some(account) = account.filter(|_| supports_managed_accounts(harness))
+                    && let Err(error) = self.sessions.pin_chat_account(&successor, harness, account)
+                {
+                    tracing::warn!(chat = %chat_id, %error, "credit fallback account could not be pinned yet");
+                    return Err(Outcome::Retry);
+                }
+                if self.hooked("credit_fallback_successor", chat_id) { return Err(Outcome::Retry); }
+                let saved = self.checkpoint_once(chat_id, base, code).await?;
+                let mut prompt = successor_prompt(chat_id, code);
+                if let Some((commit, repository)) = saved {
+                    prompt.push_str(&checkpoint_note(&commit, &repository));
+                }
+                match self.launch.create_swap_successor(chat_id, &operation, harness, model, prompt, &self.wakes, swap_item).await {
+                    Ok(reply) if is_swap(code) && reply.state != mast_proto::WorkItemLaunchState::Started => return Err(Outcome::Retry),
+                    Ok(_) => {}
+                    // The same operation with different inputs (the stalled chat's
+                    // settings changed): fine only if the first attempt got its turn in.
+                    Err(error) if !is_swap(code) && error.code == WorkOutlineErrorCode::OperationConflict
+                        && self.launch.credit_successor_turn_queued(&successor, &operation) => {}
+                    Err(error) => {
+                        tracing::warn!(chat = %chat_id, %error, "credit fallback successor was not created yet");
+                        return Err(Outcome::Retry);
+                    }
                 }
             }
             // After the launch, so a failed one never blocks the stalled chat.
-            self.mark(&format!("{}{successor}", successor_prefix(chat_id)));
-            self.mark(&created);
+            if is_swap(code) && self.hooked("worker_swap_provenance", chat_id) { return Err(Outcome::Retry); }
+            if !self.mark(&format!("{}{successor}", successor_prefix(chat_id))) || !self.mark(&created) {
+                return Err(Outcome::Retry);
+            }
         }
-        self.settle_stalled(chat_id, base, &successor);
+        if is_swap(code) && self.hooked("worker_swap_created", chat_id) { return Err(Outcome::Retry); }
+        self.settle_stalled(chat_id, base, &successor, is_swap(code))?;
+        if is_swap(code) {
+            let login = if account.is_some() { " on another account" } else { "" };
+            return Ok(Some(format!(
+                "Swap: chat {chat_id} {}; continued as chat {successor} on {}{login}. The old chat is kept.",
+                limit_label(code), harness_name(harness))));
+        }
         use crate::model_fit::{AttemptEnd, FailureKind, RunLink, RunLinkKind, TaskResult};
         self.wakes.capture_model_fit_attempt(
             chat_id, AttemptEnd::Interrupted(Some(TaskResult::Failed(FailureKind::QuotaOrRateLimit))),
@@ -813,16 +851,22 @@ impl CreditFallback {
     /// needing the user (its error text stays), says where it continued, and
     /// its open requests follow the work. Once per record, and every step is
     /// safe to repeat, so a restart that lost the marker finishes the rest.
-    fn settle_stalled(&self, chat_id: &str, base: &str, successor: &str) {
+    fn settle_stalled(&self, chat_id: &str, base: &str, successor: &str, strict: bool) -> Result<(), Outcome> {
         let settled = format!("{base}:settled");
-        if self.holds(&settled) { return; }
+        if self.holds(&settled) { return Ok(()); }
         let line = crate::stale_needs_you::continued_line(&self.workspace, successor);
         if let Err(error) = self.launch.notify_chat(chat_id, &derive_id(base, "credit-fallback-continued-notice"), &line) {
             // The status and the requests matter more than the line: settle anyway.
             tracing::warn!(chat = %chat_id, %error, "credit fallback continuation notice was not written");
+            if strict { return Err(Outcome::Retry); }
         }
         crate::stale_needs_you::settle(&self.workspace, &self.sessions, chat_id, successor);
-        self.mark(&settled);
+        if strict {
+            self.host.persist_chat_now(chat_id).map_err(|_| Outcome::Retry)?;
+            self.workspace.persist_registry_now().map_err(|_| Outcome::Retry)?;
+        }
+        if !self.mark(&settled) && strict { return Err(Outcome::Retry); }
+        Ok(())
     }
 
     /// Save the stalled chat's worktree, once per record: the commit and the
@@ -887,7 +931,11 @@ impl CreditFallback {
             harness: harness_name(config.harness),
             model,
             reason: code.to_owned(),
-            note: format!("Chat {chat_id} stopped on {}.", limit_label(code)),
+            note: if is_swap(code) {
+                format!("Chat {chat_id} {}.", limit_label(code))
+            } else {
+                format!("Chat {chat_id} stopped on {}.", limit_label(code))
+            },
         };
         Some((PathBuf::from(worktree), request))
     }
@@ -958,20 +1006,12 @@ impl CreditFallback {
         // Only what the user typed: Mast's own queued rows (a status nudge) are not theirs.
         let queued: Vec<_> = self.host.open(chat_id).ok().and_then(|handle| handle.doc().read_queue().ok())
             .unwrap_or_default().into_iter()
-            .filter(|message| !message.text.starts_with(mast_proto::SYSTEM_MESSAGE_PREFIX))
+            .filter(|message| !message.text.starts_with(mast_proto::SYSTEM_MESSAGE_PREFIX)
+                && !crate::doc_host::is_held_row(message))
             .collect();
-        let mut text = format!(
-            "Continue this project. The previous Manager, chat {chat_id}, stopped because its harness ran out of credits or hit a usage limit. \
-Use the latest Manager status:\n\n{status}");
-        if !queued.is_empty() {
-            text.push_str("\n\nThe user had queued these messages for the previous Manager. It never read them, so answer them now:");
-            for message in &queued {
-                text.push_str(&format!("\n- {}", message.text.chars().take(2000).collect::<String>()));
-                if !message.attachments.is_empty() {
-                    text.push_str(&format!(" ({} attachment(s) stayed in chat {chat_id})", message.attachments.len()));
-                }
-            }
-        }
+        let shown: Vec<(String, usize)> = queued.iter()
+            .map(|message| (message.text.clone(), message.attachments.len())).collect();
+        let text = manager_successor_text(chat_id, &status, &shown);
         let request = CreateChatForWorkItemParams {
             work_item_id: role.scope_item_id.clone(),
             initial_prompt: WorkItemPrompt { text, attachments: Vec::new() },
@@ -983,6 +1023,7 @@ Use the latest Manager status:\n\n{status}");
             target_device_id: None,
             account_id: None,
             standing_role: None,
+            launch_role: None,
         };
         let tokens = self.sessions.agent_tokens();
         let observations = RoleObservations::capture(&self.workspace, &tokens, &chat);
@@ -993,6 +1034,372 @@ Use the latest Manager status:\n\n{status}");
     }
 }
 
+/// The record entry a worker's swap lives under. A chat has one: the
+/// `swap_worker` tool, the hard-cap drain and a repeat of either all read and
+/// write the same keys, so only the first request for a chat is carried out.
+const SWAP_ENTRY: &str = "swap";
+
+/// A swap asked for by an orchestrator or by the hard-cap drain.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct SwapRequest {
+    /// `None` keeps the chat's harness.
+    pub(crate) harness: Option<HarnessId>,
+    /// A managed account of the target harness; `None` is the project's default.
+    pub(crate) account: Option<String>,
+    /// `None` keeps the chat's model (on the same harness).
+    pub(crate) model: Option<String>,
+    /// Asked for by the drain, not by an orchestrator.
+    pub(crate) drain: bool,
+    pub(crate) reason: String,
+}
+
+impl SwapRequest {
+    fn encode(&self) -> String {
+        let hex: String = self.reason.bytes().map(|b| format!("{b:02x}")).collect();
+        format!(
+            "{}:{}:{}:{}:{hex}",
+            if self.drain { "drain" } else { "manual" },
+            self.harness.map(harness_name).unwrap_or_default(),
+            self.account.as_ref().map_or_else(String::new, |id| format!("={id}")),
+            self.model.as_deref().unwrap_or_default(),
+        )
+    }
+
+    fn decode(text: &str) -> Option<Self> {
+        let mut parts = text.splitn(5, ':');
+        let drain = match parts.next()? { "drain" => true, "manual" => false, _ => return None };
+        let harness = match parts.next()? { "" => None, name => Some(parse_harness(name)?) };
+        let some = |text: &str| Some(text.to_owned()).filter(|text| !text.is_empty());
+        let account = parts.next()?.strip_prefix('=').map(str::to_owned);
+        let model = some(parts.next()?);
+        let hex = parts.next()?;
+        let bytes = (0..hex.len()).step_by(2)
+            .map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok())
+            .collect::<Option<Vec<u8>>>()?;
+        Some(Self { harness, account, model, drain, reason: String::from_utf8(bytes).ok()? })
+    }
+}
+
+/// How a swap request ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SwapOutcome {
+    /// The successor exists. `checkpoint` is the saved commit and its checkout.
+    Swapped { successor: String, checkpoint: Option<(String, String)>, replayed: bool },
+    /// Recorded; it runs at the chat's next turn boundary.
+    Scheduled,
+}
+
+const SWAP_REQUESTS: &str = "work-outline:worker-swap-request:";
+
+fn swap_request_prefix(chat: &str, replacement: bool) -> String {
+    let slot = if replacement { "manual" } else { "first" };
+    format!("{SWAP_REQUESTS}{}:{chat}:{slot}:", chat.len())
+}
+
+fn recorded_swap(workspace: &WorkspaceHost, chat: &str, replacement: bool) -> Result<Option<String>, crate::EngineError> {
+    workspace.ledger_find_prefix(&swap_request_prefix(chat, replacement))
+}
+
+#[derive(PartialEq, Eq)]
+enum SwapTransition {
+    Started(String),
+    Cancelled,
+}
+
+fn swap_transition(workspace: &WorkspaceHost, key: &str) -> Result<Option<SwapTransition>, crate::EngineError> {
+    let prefix = format!("{LEDGER_KEY_PREFIX}worker-swap-transition:{key}:");
+    let Some(value) = workspace.ledger_find_prefix(&prefix)? else { return Ok(None) };
+    match &value[prefix.len()..] {
+        "cancelled" => Ok(Some(SwapTransition::Cancelled)),
+        value => value.strip_prefix("started:").map(|item| Some(SwapTransition::Started(item.to_owned())))
+            .ok_or_else(|| crate::EngineError::Other("invalid worker swap transition".into())),
+    }
+}
+
+pub(crate) fn swap_source_item(workspace: &WorkspaceHost, chat: &str) -> Option<String> {
+    workspace.registry_row(mast_doc::KIND_WORK_ITEM_CHAT_ASSIGNMENTS, chat)
+        .filter(|row| !row.deleted)
+        .and_then(|row| row.fields.get("workItemId").and_then(|value| value.as_str()).map(str::to_owned))
+}
+
+fn swap_progress_key(request: &str) -> String {
+    format!("{LEDGER_KEY_PREFIX}worker-swap-progress:{request}")
+}
+
+fn terminal_swap_key(key: &str) -> String {
+    format!("terminal:{key}")
+}
+
+fn active_swap(workspace: &WorkspaceHost, chat: &str) -> Result<Option<String>, crate::EngineError> {
+    let Some(key) = recorded_swap(workspace, chat, false)? else { return Ok(None) };
+    if swap_transition(workspace, &key)? == Some(SwapTransition::Cancelled) {
+        return recorded_swap(workspace, chat, true);
+    }
+    Ok(Some(key))
+}
+
+/// Derive the successor from the source, including on restart after a claim.
+pub(crate) fn worker_swap_successor(chat: &str) -> String {
+    derive_id(&successor_operation(chat, SWAP_ENTRY), roles::CHAT)
+}
+
+/// A started swap owns the source's next-turn boundary until its successor
+/// starts and settlement finishes. The claim is made under the dispatch lock.
+pub(crate) fn worker_swap_holds_turn(workspace: &WorkspaceHost, chat: &str) -> bool {
+    let check = || -> Result<bool, crate::EngineError> {
+        let Some(key) = active_swap(workspace, chat)? else { return Ok(false) };
+        Ok(!workspace.ledger_holds(&terminal_swap_key(&key))
+            && matches!(swap_transition(workspace, &key)?, Some(SwapTransition::Started(_))))
+    };
+    check().unwrap_or_else(|error| {
+        tracing::warn!(%chat, %error, "worker swap state could not be read");
+        true
+    })
+}
+
+pub(crate) fn swap_source_blocker(workspace: &WorkspaceHost, sessions: &SessionsEngine, chat: &str, own: Option<&str>) -> Option<String> {
+    let row = match workspace.chat(chat) {
+        Ok(Some(row)) => row,
+        _ => return Some("the chat was not found".into()),
+    };
+    if row.archived { return Some("the chat is archived".into()); }
+    if row.device_id != workspace.device_id() {
+        return Some("the chat runs on another device; swap it from that device".into());
+    }
+    if row.parent_chat_id.is_none() || workspace.chat_in_standing_role(chat) {
+        return Some("only a worker chat can be swapped; a Manager or assistant hands off through its own role".into());
+    }
+    if swap_source_item(workspace, chat).is_none() {
+        return Some("the chat has no work item".into());
+    }
+    for successor in [successor_of(workspace, chat), workspace.handed_off_to(chat)].into_iter().flatten() {
+        if Some(successor.as_str()) != own {
+            return Some(format!("the chat was already continued as chat {successor}"));
+        }
+    }
+    if sessions.agent_tokens().pending_handoffs.automatic_intents().iter().any(|intent| intent.source == chat) {
+        return Some("a hand-off of the chat is already pending".into());
+    }
+    None
+}
+
+/// One in-process continuation at a time per source and profile. Durable
+/// request and transition records, rather than this lock, drive replay.
+type RunningSwaps = std::sync::Mutex<HashSet<(PathBuf, String)>>;
+static RUNNING_SWAPS: std::sync::LazyLock<RunningSwaps> =
+    std::sync::LazyLock::new(Default::default);
+
+struct SwapClaim((PathBuf, String));
+
+impl SwapClaim {
+    fn take(workspace: &WorkspaceHost, chat: &str) -> Option<Self> {
+        let key = (workspace.store_root(), chat.to_owned());
+        RUNNING_SWAPS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key.clone()).then(|| Self(key))
+    }
+}
+
+impl Drop for SwapClaim {
+    fn drop(&mut self) {
+        RUNNING_SWAPS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&self.0);
+    }
+}
+
+impl CreditFallback {
+    /// The harness `chat` runs on.
+    pub(crate) fn chat_harness(&self, chat: &str) -> Option<HarnessId> {
+        self.workspace.chat_config(chat).map(|config| config.harness)
+    }
+
+    pub(crate) fn pending_swaps(&self) -> Vec<String> {
+        let mut chats = HashSet::new();
+        match self.workspace.ledger_unfinished(SWAP_REQUESTS) {
+            Ok(keys) => for key in keys {
+                if let Some((length, chat_and_payload)) = key[SWAP_REQUESTS.len()..].split_once(':')
+                    && let Ok(length) = length.parse::<usize>()
+                    && let Some(chat) = chat_and_payload.get(..length)
+                {
+                    // A crash between cancellation and closing the index
+                    // leaves an unfinished row whose outcome is already final.
+                    if matches!(swap_transition(&self.workspace, &key), Ok(Some(SwapTransition::Cancelled))) {
+                        if !self.hooked("worker_swap_cancelled", chat) {
+                            self.mark(&terminal_swap_key(&key));
+                        }
+                        continue;
+                    }
+                    chats.insert(chat.to_owned());
+                }
+            },
+            Err(error) => tracing::warn!(%error, "worker swap requests could not be recovered"),
+        }
+        chats.into_iter().collect()
+    }
+
+    fn finished_swap(&self, chat: &str, base: &str, replayed: bool) -> Result<SwapOutcome, String> {
+        if self.holds(&format!("{base}:failed")) {
+            return Err("the worker became ineligible before the successor could start".into());
+        }
+        let successor = worker_swap_successor(chat);
+        let prefix = format!("{base}:checkpoint:");
+        let checkpoint = self.workspace.ledger_find_prefix(&prefix).map_err(|error| error.to_string())?
+            .and_then(|key| key.strip_prefix(&prefix).and_then(|saved| saved.split_once(':'))
+                .map(|(commit, repository)| (commit.to_owned(), repository.to_owned())));
+        Ok(SwapOutcome::Swapped { successor, checkpoint, replayed })
+    }
+
+    /// The swap the hard-cap drain would make for `chat`, if a destination
+    /// has known positive headroom.
+    pub(crate) fn drain_plan(&self, chat: &str) -> Option<SwapRequest> {
+        if swap_source_blocker(&self.workspace, &self.sessions, chat, None).is_some()
+            || recorded_swap(&self.workspace, chat, false).ok()?.is_some()
+        {
+            return None;
+        }
+        let Decision::Switch { harness, account } = self.decide_with_headroom(
+            chat, "usage_limit", None, &KnownHeadroom(self.headroom.as_ref(), self.chat_harness(chat)?),
+        )? else { return None };
+        Some(SwapRequest { harness: Some(harness), account: Some(account), model: None, drain: true, reason: "provider at its hard cap".into() })
+    }
+
+    pub(crate) async fn request_swap(&self, chat: &str, mut request: SwapRequest, now: bool) -> Result<SwapOutcome, String> {
+        {
+            let _gate = self.launch.lock_gate().await;
+            if active_swap(&self.workspace, chat).map_err(|error| error.to_string())?.is_none() {
+                if let Some(blocker) = swap_source_blocker(&self.workspace, &self.sessions, chat, None) {
+                    return Err(blocker);
+                }
+                let harness = request.harness.or_else(|| self.chat_harness(chat)).ok_or("the chat has no configuration")?;
+                if harness == HarnessId::Mock || !self.sessions.enabled_harnesses().contains(&harness) {
+                    return Err(format!("harness {} is not enabled on this device", harness_name(harness)));
+                }
+                if let Some(account) = request.account.as_deref().filter(|account| !account.is_empty())
+                    && !self.sessions.has_managed_account(harness, account)
+                {
+                    return Err("unknown account for this agent".into());
+                }
+                request.harness = Some(harness);
+                let replacement = recorded_swap(&self.workspace, chat, false).map_err(|error| error.to_string())?.is_some();
+                if replacement && request.drain { return Ok(SwapOutcome::Scheduled); }
+                // A started swap cannot be cancelled, so a target already over its cap would
+                // hold the source until the provider recovers: refuse before the slot is claimed.
+                let account = request.account.as_deref().unwrap_or("");
+                if known(self.headroom.as_ref(), harness, account, request.model.as_deref()).is_some_and(|share| share <= 0.0) {
+                    return Err(format!("{} is at its usage cap; swap again once it has room", harness_name(harness)));
+                }
+                self.workspace.ledger_claim(&swap_request_prefix(chat, replacement), &request.encode())
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+        if now && self.sessions.turn_in_flight(chat) {
+            let active = active_swap(&self.workspace, chat).map_err(|error| error.to_string())?;
+            if active.is_some_and(|key| !self.holds(&terminal_swap_key(&key))) {
+                self.sessions.interrupt(chat).await.map_err(|error| format!("the running turn could not be interrupted: {error}"))?;
+                for _ in 0..50 {
+                    if !self.sessions.turn_in_flight(chat) { break; }
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+            }
+        }
+        self.run_swap(chat).await
+    }
+
+    pub(crate) async fn finish_pending_swap(&self, chat: &str) {
+        if let Err(error) = self.run_swap(chat).await {
+            tracing::debug!(%chat, %error, "worker swap is waiting for recovery");
+        }
+    }
+
+    async fn run_swap(&self, chat: &str) -> Result<SwapOutcome, String> {
+        let Some(_claim) = SwapClaim::take(&self.workspace, chat) else { return Ok(SwapOutcome::Scheduled) };
+        let (key, item) = {
+            let _gate = self.launch.lock_gate().await;
+            let Some(key) = active_swap(&self.workspace, chat).map_err(|error| error.to_string())? else { return Ok(SwapOutcome::Scheduled) };
+            let transition = swap_transition(&self.workspace, &key).map_err(|error| error.to_string())?;
+            if transition == Some(SwapTransition::Cancelled) {
+                return Err("the swap was cancelled before starting".into());
+            }
+            if self.holds(&terminal_swap_key(&key)) { return self.finished_swap(chat, &swap_progress_key(&key), true); }
+            if transition.is_none() && self.hooked("worker_swap_before_claim", chat) {
+                return Ok(SwapOutcome::Scheduled);
+            }
+            let Some(_dispatch) = self.sessions.try_lock_dispatch(chat) else { return Ok(SwapOutcome::Scheduled) };
+            if self.sessions.turn_in_flight(chat) || self.sessions.dispatch_reserved(chat) {
+                return Ok(SwapOutcome::Scheduled);
+            }
+            let item = if let Some(SwapTransition::Started(item)) = transition {
+                item
+            } else {
+                let prefix = format!("{LEDGER_KEY_PREFIX}worker-swap-transition:{key}:");
+                if let Some(blocker) = swap_source_blocker(&self.workspace, &self.sessions, chat, None) {
+                    if self.workspace.ledger_claim(&prefix, "cancelled").map_err(|error| error.to_string())?
+                        && !self.hooked("worker_swap_cancelled", chat)
+                    {
+                        self.mark(&terminal_swap_key(&key));
+                    }
+                    return Err(blocker);
+                }
+                let Some(item) = swap_source_item(&self.workspace, chat) else { return Ok(SwapOutcome::Scheduled) };
+                if !self.workspace.ledger_claim(&prefix, &format!("started:{item}")).map_err(|error| error.to_string())? {
+                    return Ok(SwapOutcome::Scheduled);
+                }
+                item
+            };
+            (key, item)
+        };
+        if self.hooked("worker_swap_started", chat) { return Ok(SwapOutcome::Scheduled); }
+        let base = swap_progress_key(&key);
+        let operation = successor_operation(chat, SWAP_ENTRY);
+        let successor = worker_swap_successor(chat);
+        let blocker = swap_source_blocker(&self.workspace, &self.sessions, chat, Some(&successor)).or_else(|| {
+            (swap_source_item(&self.workspace, chat).as_deref() != Some(item.as_str()))
+                .then(|| "the worker changed work items during the swap".into())
+        });
+        if !self.holds(&format!("{base}:created"))
+            && !self.launch.credit_successor_turn_queued(&successor, &operation)
+            && let Some(blocker) = blocker
+        {
+            if self.mark(&format!("{base}:failed")) {
+                self.mark(&terminal_swap_key(&key));
+            }
+            self.host.kick_drains();
+            return Err(blocker);
+        }
+        let replacement = key.starts_with(&swap_request_prefix(chat, true));
+        let prefix = swap_request_prefix(chat, replacement);
+        let request = key.strip_prefix(&prefix).and_then(SwapRequest::decode).ok_or("the recorded swap request could not be read")?;
+        let harness = request.harness.ok_or("the recorded swap has no target harness")?;
+        let code = if request.drain { DRAIN_CODE } else { SWAP_CODE };
+        let line = match self.apply_successor(
+            chat, SWAP_ENTRY, &base, harness, request.account.as_deref(), request.model.as_deref(), code, Some(&item),
+        ).await {
+            Ok(line) => line,
+            Err(Outcome::Retry) => return Ok(SwapOutcome::Scheduled),
+            Err(_) => return Err("the swap does not apply to this chat".into()),
+        };
+        if let Some(line) = line { self.report(chat, &base, &line).await; }
+        if !self.holds(&format!("{base}:settled")) || !self.holds(&format!("{base}:reported"))
+            || !self.mark(&terminal_swap_key(&key))
+        {
+            return Ok(SwapOutcome::Scheduled);
+        }
+        self.host.kick_drains();
+        self.finished_swap(chat, &base, false)
+    }
+}
+
+struct KnownHeadroom<'a>(&'a dyn Headroom, HarnessId);
+
+impl Headroom for KnownHeadroom<'_> {
+    fn headroom(&self, account: AccountRef<'_>, model: Option<&str>) -> Option<f64> {
+        if account.harness == self.1 { return Some(0.0); }
+        Some(self.0.headroom(account, model).filter(|value| value.is_finite()).unwrap_or(0.0))
+    }
+
+    fn accounts(&self, harness: HarnessId) -> Vec<String> {
+        self.0.accounts(harness)
+    }
+}
+
 /// Where a Claude model sits on the fallback ladder; higher is dearer. A model
 /// that is not on it counts as dearest, so a step down always applies to it.
 fn rung(model: &str) -> u8 {
@@ -1000,8 +1407,19 @@ fn rung(model: &str) -> u8 {
     if model.contains("haiku") { 0 } else if model.contains("sonnet") { 1 } else { 2 }
 }
 
+/// The codes a swap (an orchestrator's `swap_worker` or the hard-cap drain)
+/// uses where a usage limit's code would be.
+pub(crate) const SWAP_CODE: &str = "swap";
+pub(crate) const DRAIN_CODE: &str = "drain";
+
+fn is_swap(code: &str) -> bool {
+    code == SWAP_CODE || code == DRAIN_CODE
+}
+
 fn limit_label(code: &str) -> &'static str {
     match code {
+        SWAP_CODE => "was swapped to a new chat by its orchestrator",
+        DRAIN_CODE => "was moved off its provider before the hard cap",
         "usage_5h" => "its 5-hour usage limit",
         "usage_weekly" | "usage_weekly_model" => "its weekly usage limit",
         _ => "out of credits or at its usage limit",
@@ -1034,18 +1452,114 @@ Keep using that checkout as it is. Only if it is gone or damaged, restore the co
     )
 }
 
-fn successor_prompt(stalled: &str) -> String {
+/// The Manager successor's first prompt after a credit stop: the status as
+/// history, then the messages the user had queued, which are current.
+fn manager_successor_text(chat_id: &str, status: &str, queued: &[(String, usize)]) -> String {
+    let status = crate::automatic_manager_handoff::without_history_header(status);
+    let mut text = format!(
+        "{}\n\nContinue this project. The previous Manager, chat {chat_id}, stopped because its harness ran out of credits or hit a usage limit. \
+Use the latest Manager status:\n\n{status}",
+        mast_proto::HANDOFF_HISTORY_HEADER);
+    if !queued.is_empty() {
+        text.push_str("\n\nCurrent messages from the user, not history: the user had queued these for the previous Manager. It never read them, so answer them now:");
+        for (message, attachments) in queued {
+            text.push_str(&format!("\n- {}", message.chars().take(2000).collect::<String>()));
+            if *attachments > 0 {
+                text.push_str(&format!(" ({attachments} attachment(s) stayed in chat {chat_id})"));
+            }
+        }
+    }
+    text
+}
+
+fn successor_prompt(stalled: &str, code: &str) -> String {
+    if is_swap(code) {
+        return format!(
+            "{header}\n\nChat {stalled} was working on this work item and was swapped to this chat ({}). \
+Continue its work. {facts} Use the read_chat tool for that. \
+Then call bind_chat_worktree for the worktree. Do not redo work that is already committed. \
+Leave chat {stalled} as it is.",
+            if code == DRAIN_CODE { "its provider is at the hard usage cap" } else { "its orchestrator asked for a swap" },
+            header = mast_proto::HANDOFF_HISTORY_HEADER,
+            facts = mast_proto::HANDOFF_READ_FOR_FACTS);
+    }
     format!(
-        "Chat {stalled} was working on this work item and stopped because its harness ran out of credits or hit a usage limit. \
-Continue its work. Read that chat (read_chat) to recover the branch, the worktree and the remaining task, \
-then call bind_chat_worktree for the worktree. Do not redo work that is already committed. \
-Leave chat {stalled} as it is."
+        "{header}\n\nChat {stalled} was working on this work item and stopped because its harness ran out of credits or hit a usage limit. \
+Continue its work. {facts} Use the read_chat tool for that. \
+Then call bind_chat_worktree for the worktree. Do not redo work that is already committed. \
+Leave chat {stalled} as it is.",
+        header = mast_proto::HANDOFF_HISTORY_HEADER,
+        facts = mast_proto::HANDOFF_READ_FOR_FACTS,
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct UnknownHeadroom;
+
+    impl Headroom for UnknownHeadroom {}
+
+    #[test]
+    fn a_swap_request_round_trips_through_its_ledger_key() {
+        for request in [
+            SwapRequest::default(),
+            SwapRequest { harness: Some(HarnessId::Codex), drain: true, reason: "provider at its hard cap".into(), ..Default::default() },
+            SwapRequest {
+                harness: Some(HarnessId::ClaudeCode), account: Some("acct-1".into()), model: Some("claude-sonnet-5-5".into()),
+                drain: false, reason: "a: reason, with : colons and ünïcode".into(),
+            },
+        ] {
+            assert_eq!(SwapRequest::decode(&request.encode()), Some(request));
+        }
+        assert_eq!(SwapRequest::decode("later:::: "), None);
+        assert_eq!(SwapRequest::decode("manual:nonsense:::"), None);
+        assert_eq!(SwapRequest::decode("manual::::zz"), None);
+    }
+
+    #[test]
+    fn a_swap_is_told_apart_from_a_usage_limit() {
+        assert!(is_swap(SWAP_CODE) && is_swap(DRAIN_CODE) && !is_swap("usage_limit"));
+        assert!(successor_prompt("chat-a", DRAIN_CODE).contains("hard usage cap"));
+        assert!(successor_prompt("chat-a", SWAP_CODE).contains("asked for a swap"));
+        assert!(successor_prompt("chat-a", "usage_limit").contains("ran out of credits"));
+        // A swap never reads as a usage-limit step.
+        assert_eq!(plan_code_for_swap(), None);
+    }
+
+    fn plan_code_for_swap() -> Option<Decision> {
+        let (used_accounts, used_harnesses) = (HashSet::new(), HashSet::new());
+        let enabled = [HarnessId::ClaudeCode, HarnessId::Codex];
+        plan(
+            &WorkerLimit {
+                code: SWAP_CODE, harness: HarnessId::ClaudeCode, model: None, account: "",
+                used_accounts: &used_accounts, used_harnesses: &used_harnesses, enabled: &enabled,
+            },
+            &UnknownHeadroom,
+        )
+    }
+
+    #[test]
+    fn queued_user_messages_are_labelled_current_below_the_history_header() {
+        let text = manager_successor_text("chat-a", "STATUS", &[("Do the thing".to_owned(), 1)]);
+        assert!(text.starts_with(mast_proto::HANDOFF_HISTORY_HEADER));
+        let history = text.find("STATUS").unwrap();
+        let current = text.find("Current messages from the user, not history").unwrap();
+        assert!(history < current);
+        assert!(text[current..].contains("- Do the thing (1 attachment(s) stayed in chat chat-a)"));
+        assert!(!manager_successor_text("chat-a", "STATUS", &[]).contains("Current messages"));
+    }
+
+    #[test]
+    fn the_successor_prompt_is_history_and_keeps_its_working_rules() {
+        let text = successor_prompt("chat-a", "usage_limit");
+        assert!(text.starts_with(mast_proto::HANDOFF_HISTORY_HEADER));
+        assert!(text.contains(mast_proto::HANDOFF_READ_FOR_FACTS));
+        assert!(text.contains("bind_chat_worktree"));
+        assert!(text.contains("Do not redo work that is already committed"));
+        assert!(!text.contains("remaining task"));
+    }
 
     #[test]
     fn a_decision_round_trips_through_its_ledger_key() {
