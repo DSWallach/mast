@@ -327,6 +327,8 @@ pub(crate) struct WorkItemDetails {
     section_focus: std::collections::HashMap<&'static str, FocusHandle>,
     /// Sections that were forced open on the last render.
     forced_sections: HashSet<&'static str>,
+    /// The page `forced_sections` was recorded for; a different page starts it over.
+    forced_page: Option<(super::section_state::DetailKind, String)>,
     description_input: Entity<ComposerInput>,
     waiting_input: Entity<ComposerInput>,
     editing_description: bool,
@@ -626,6 +628,7 @@ impl WorkItemDetails {
             sections: super::section_state::SectionStore::default(),
             section_focus: std::collections::HashMap::new(),
             forced_sections: HashSet::new(),
+            forced_page: None,
             description_input,
             waiting_input,
             editing_description: false,

@@ -272,12 +272,14 @@ async fn a_space_with_nothing_configured_launches_every_role_exactly_as_before()
         sandbox: SandboxLevel::WorkspaceWrite,
         auto_approve: false,
     };
-    // A role launch takes the 200k default window when the catalog offers it
-    // for the model. The offline Claude catalog does not list the built-in
-    // worker model, so that launch keeps the harness default, and a model it
-    // does list gets the 200k window. A chat the user starts keeps its window.
-    assert_eq!(start(&rig, &launch_params("w", "w", Some("manager"), None)).await, expected("claude-sonnet-5-5", None));
-    assert_eq!(start(&rig, &reviewer("r", "r", None)).await, expected("claude-sonnet-5-5", None));
+    // A role launch takes the 200k default window the model's catalog lists,
+    // and the offline Claude catalog lists it for the built-in worker model
+    // too. A chat the user starts keeps its window.
+    assert_eq!(
+        start(&rig, &launch_params("w", "w", Some("manager"), None)).await,
+        expected("claude-sonnet-5-5", Some("200k"))
+    );
+    assert_eq!(start(&rig, &reviewer("r", "r", None)).await, expected("claude-sonnet-5-5", Some("200k")));
     assert_eq!(
         start(&rig, &launch_params("w2", "w2", Some("manager"), Some("claude-opus-5-5"))).await,
         expected("claude-opus-5-5", Some("200k"))

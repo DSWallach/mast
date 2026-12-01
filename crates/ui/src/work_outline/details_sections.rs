@@ -74,7 +74,7 @@ impl WorkItemDetails {
             crate::work_outline::section_state::registry(kind)
                 .iter()
                 .map(|spec| spec.id)
-                .filter(|id| self.sections.is_open(kind, id, false))
+                .filter(|id| self.sections.is_open(kind, id, false) && !self.forced_sections.contains(id))
                 .collect()
         };
         self.sections.set_all(kind, open, dir.as_deref());
@@ -102,6 +102,12 @@ impl WorkItemDetails {
     /// Track a section's forcing rule across renders: when it ends and the
     /// section closes without a toggle, its children fold too.
     fn note_forced_open(&mut self, id: &'static str, forced_open: bool, open: bool, cx: &mut Context<Self>) {
+        // A forcing rule recorded on another page says nothing about this one.
+        let page = (self.detail_kind(), self.item_id.clone());
+        if self.forced_page.as_ref() != Some(&page) {
+            self.forced_sections.clear();
+            self.forced_page = Some(page);
+        }
         if forced_open {
             self.forced_sections.insert(id);
         } else if self.forced_sections.remove(id) && !open {

@@ -370,7 +370,7 @@ pub(crate) fn with_role_defaults(
                 config.model_options.insert(CONTEXT_WINDOW_OPTION.into(), choice.clone().into());
             }
             None => notes.push(format!(
-                "The {} default context window {wanted} is not offered on {harness}; started without one.",
+                "The {} default context window {wanted} is not offered on {harness}; no window is set, so it stays at the harness default (200K on Claude).",
                 role.as_str()
             )),
         }
@@ -595,6 +595,41 @@ mod tests {
         assert_eq!(run(&named, Some(item_level)).0.model_options["contextWindow"], "500000");
     }
 
+    /// Every model in the catalogs a harness falls back to lists a window, the
+    /// 200K launch default is among the sizes, and the default resolves to it.
+    /// Codex lists windows only from the account's model metadata, so its
+    /// fallback is read with a metadata cache that names every model.
+    #[test]
+    fn the_real_fallback_catalogs_resolve_the_200k_default_for_every_model() {
+        use mast_harness::{AcpHarness, ClaudeHarness, CodexHarness, Harness};
+
+        let home = tempfile::tempdir().unwrap();
+        let codex_ids: Vec<String> =
+            CodexHarness::default().fallback_models().into_iter().map(|m| m.id).collect();
+        let cache = serde_json::json!({
+            "models": codex_ids
+                .iter()
+                .map(|id| serde_json::json!({"slug": id, "context_window": 272_000, "max_context_window": 272_000}))
+                .collect::<Vec<_>>()
+        });
+        std::fs::write(home.path().join("models_cache.json"), cache.to_string()).unwrap();
+        let catalogs = [
+            ("claude-code", ClaudeHarness::default().fallback_models()),
+            ("codex", CodexHarness::default().with_account_home(home.path()).fallback_models()),
+            ("antigravity", AcpHarness::antigravity().fallback_models()),
+        ];
+        for (harness, models) in catalogs {
+            assert!(!models.is_empty(), "{harness} lists no models");
+            for model in &models {
+                let offered = offered_windows(&models, Some(&model.id));
+                assert!(!offered.is_empty(), "{harness} {} lists no contextWindow option", model.id);
+                let (size, choice) = lowered_window(mast_proto::DEFAULT_WORKER_CONTEXT_WINDOW, &offered)
+                    .unwrap_or_else(|| panic!("{harness} {} has no window for the default", model.id));
+                assert_eq!(*size, mast_proto::DEFAULT_WORKER_CONTEXT_WINDOW, "{harness} {}: {choice}", model.id);
+            }
+        }
+    }
+
     #[test]
     fn offered_windows_are_read_from_the_catalog_with_no_provider_list() {
         use mast_proto::{ModelOption, ModelOptionChoice};
@@ -663,7 +698,7 @@ mod tests {
         assert_eq!(notes.iter().filter(|n| n.contains("context window")).count(), 1);
         let (p, notes) = with_role_defaults(&worker(HarnessId::Mock), HarnessId::Mock, "c", Some(&settings), None, false, &levels, &|_, _| Vec::new());
         assert!(!p.config.unwrap().model_options.contains_key("contextWindow"));
-        assert!(notes.iter().any(|n| n.contains("started without one") && n.contains("context window")));
+        assert!(notes.iter().any(|n| n.contains("stays at the harness default") && n.contains("context window")));
     }
 
     #[test]
@@ -695,7 +730,7 @@ mod tests {
         let settings = WorkOutlineSpaceSettings { worker_context_window: Some(200_000), ..Default::default() };
         let (c, notes) = run(&worker(HarnessId::Mock), Some(settings));
         assert!(!c.model_options.contains_key("contextWindow"));
-        assert!(notes.iter().any(|n| n.contains("context window") && n.contains("started without one")));
+        assert!(notes.iter().any(|n| n.contains("context window") && n.contains("stays at the harness default")));
     }
 
     #[test]

@@ -144,6 +144,14 @@ pub(crate) fn cli_context_window() -> ModelOption {
     }
 }
 
+/// The select for a model whose window is 200K: Default (200K) and the 200K
+/// pick, with nothing above it. The launch default still finds 200K to store.
+pub(crate) fn cli_context_window_200k() -> ModelOption {
+    let mut option = cli_context_window();
+    option.choices.retain(|c| matches!(c.id.as_str(), "default" | "200k"));
+    option
+}
+
 const FULL_LADDER: &[ReasoningLevel] = &[
     ReasoningLevel::Low,
     ReasoningLevel::Medium,
@@ -413,14 +421,21 @@ pub fn static_models() -> Vec<Model> {
             "Opus 4.8",
             "Previous generation Opus",
             FULL_LADDER,
-            vec![toggle("fastMode", "Fast Mode")],
+            vec![cli_context_window_200k(), toggle("fastMode", "Fast Mode")],
         ),
         model(
             "claude-opus-4-7",
             "Opus 4.7",
             "Older generation Opus",
             XHIGH_LADDER,
-            vec![toggle("fastMode", "Fast Mode")],
+            vec![cli_context_window_200k(), toggle("fastMode", "Fast Mode")],
+        ),
+        model(
+            "claude-sonnet-5-5",
+            "Sonnet 5.5",
+            "Balanced speed and intelligence",
+            XHIGH_LADDER,
+            vec![cli_context_window()],
         ),
         model(
             "claude-sonnet-5",
@@ -434,7 +449,7 @@ pub fn static_models() -> Vec<Model> {
             "Haiku 4.5",
             "Fastest model for everyday tasks",
             &[],
-            vec![toggle("thinking", "Thinking")],
+            vec![cli_context_window_200k(), toggle("thinking", "Thinking")],
         ),
         model(
             HAIKU_5_5,
@@ -469,7 +484,11 @@ mod tests {
             offered += 1;
             assert_eq!(option.default_choice, "default", "{}", model.id);
             let choices: Vec<_> = option.choices.iter().map(|c| c.id.as_str()).collect();
-            assert_eq!(choices, ["default", "200k", "250k", "500k", "750k", "1m"], "{}", model.id);
+            if matches!(model.id.as_str(), "claude-opus-4-8" | "claude-opus-4-7" | "claude-haiku-4-5") {
+                assert_eq!(choices, ["default", "200k"], "{} has a 200K window only", model.id);
+            } else {
+                assert_eq!(choices, ["default", "200k", "250k", "500k", "750k", "1m"], "{}", model.id);
+            }
             assert_eq!(option.choices[0].label, "Default (200K)");
         }
         assert!(offered > 0);
