@@ -591,6 +591,22 @@ impl Fixture {
         .unwrap_or_else(|_| panic!("attempt {attempt:?} did not reach {verdict:?}"))
     }
 
+    /// The turn's own reservation, once a title turn's brief one is released.
+    async fn wait_for_reservation(&self, expected: f64) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while self.reservation_fraction() != expected {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "reservation stayed at {}, not {expected}",
+                self.reservation_fraction()
+            )
+        });
+    }
+
     fn reservation_fraction(&self) -> f64 {
         self.broker.status_payload()["providers"]["claude"]["inflight"]
             .as_f64()
@@ -750,9 +766,10 @@ async fn replayed_create_is_free_but_a_new_turn_in_the_same_chat_requires_admiss
         .unwrap();
     assert_eq!(held["commandId"], accepted["commandId"]);
     assert_eq!(held["state"], "queued");
-    let receipt = fixture.receipt(held["commandId"].as_str().unwrap());
+    let receipt = fixture
+        .wait_for_verdict(held["commandId"].as_str().unwrap(), "capped")
+        .await;
     assert_eq!(receipt["provider"], "claude");
-    assert_eq!(receipt["admission"]["verdict"], "capped");
     assert!(receipt["admission"]["reservation"].is_null());
     assert!(fixture.starts(new_prompt).is_empty(), "capped new turn");
     assert_eq!(
@@ -992,7 +1009,7 @@ async fn parentless_worker_create_also_holds_at_the_cap() {
     fixture.create(&args).await.unwrap();
     fixture.wait_for_start(prompt).await;
     assert_eq!(fixture.starts(prompt), [HarnessId::ClaudeCode]);
-    assert_eq!(fixture.reservation_fraction(), 0.02);
+    fixture.wait_for_reservation(0.02).await;
     fixture.core.shutdown().await;
 }
 
@@ -1974,6 +1991,8 @@ async fn retiring_a_held_queue_row_drops_its_hold() {
     fixture.wait_for_start(prompt).await;
     fixture.wait_for_first_completion(&chat).await;
     fixture.reading(Provider::ClaudeCode, 0.96);
+    fixture.clock.advance(Duration::from_secs(90));
+    fixture.poll();
 
     let row = fixture
         .core
@@ -2007,13 +2026,19 @@ async fn retiring_a_held_queue_row_drops_its_hold() {
     assert!(holds(&store));
 
     let handle = fixture.core.doc_host.open(&chat).unwrap();
-    assert!(
-        fixture
+    // A delivery attempt may hold the row for a moment; retire it once it is back.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !fixture
             .core
             .doc_host
             .retire_queued_wake_row(&handle, &row)
             .unwrap()
-    );
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the queued row is retired");
     assert!(!holds(&store), "the retired row left its hold behind");
     fixture.core.shutdown().await;
 }

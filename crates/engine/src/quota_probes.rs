@@ -1213,7 +1213,7 @@ mod tests {
                     let _ = asked.send(());
                     continue;
                 }
-                let body = r#"{"rate_limit":{"primary_window":{"used_percent":25.0}}}"#;
+                let body = r#"{"rate_limit":{"primary_window":{"used_percent":25.0,"limit_window_seconds":18000},"secondary_window":{"used_percent":10.0,"limit_window_seconds":604800}}}"#;
                 let response = format!(
                     "HTTP/1.1 200 X\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                     body.len()
@@ -1357,7 +1357,7 @@ mod tests {
 
     #[tokio::test]
     async fn reads_are_throttled_and_wake_only_above_the_soft_cap() {
-        const CLAUDE_HIGH: &str = r#"{"five_hour":{"utilization":80.0,"resets_at":null}}"#;
+        const CLAUDE_HIGH: &str = r#"{"five_hour":{"utilization":80.0,"resets_at":null},"seven_day":{"utilization":10.0,"resets_at":null}}"#;
         let root = tempfile::tempdir().unwrap();
         let (accounts, _) = signed_in(root.path());
         let (url, requests) = fake_usage(Arc::new(Mutex::new((200, CLAUDE_HIGH)))).await;

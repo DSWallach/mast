@@ -928,6 +928,9 @@ mod tests {
             })
             .unwrap();
         core.workspace
+            .create_space("space", "device", &dir.path().to_string_lossy(), None, false)
+            .unwrap();
+        core.workspace
             .create_chat("chat-1", Some("space"), Some("device"), None, None)
             .unwrap();
         let generator = TitleGenerator::new(core.workspace.clone(), registry, core.repos.clone());

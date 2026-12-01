@@ -511,7 +511,7 @@ pub struct WorkItemLaunchService {
     peer_leads: Arc<Mutex<std::collections::HashMap<String, Vec<String>>>>,
     /// Quota broker consulted before a worker launch (set once by the RPC
     /// surface; absent on bare services, where launches are never held back).
-    quota: Arc<std::sync::OnceLock<Arc<dyn LaunchQuotaGate>>>,
+    quota: Arc<Mutex<Option<Arc<dyn LaunchQuotaGate>>>>,
     /// Set by integration tests whose fake harnesses have no provider to read.
     quota_off: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -575,7 +575,7 @@ impl WorkItemLaunchService {
             gate: Arc::new(tokio::sync::Mutex::new(())),
             fault: Arc::new(Mutex::new(None)),
             peer_leads: Arc::new(Mutex::new(std::collections::HashMap::new())),
-            quota: Arc::new(std::sync::OnceLock::new()),
+            quota: Arc::new(Mutex::new(None)),
             quota_off: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
@@ -587,7 +587,16 @@ impl WorkItemLaunchService {
 
     /// Route worker launches through the quota broker. The first call wins.
     pub(crate) fn set_quota_gate(&self, gate: Arc<dyn LaunchQuotaGate>) {
-        let _ = self.quota.set(gate);
+        self.quota
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert(gate);
+    }
+
+    /// Replace the engine's own gate, which `assemble` already installed.
+    #[cfg(test)]
+    pub(crate) fn force_quota_gate(&self, gate: Arc<dyn LaunchQuotaGate>) {
+        *self.quota.lock().unwrap_or_else(|e| e.into_inner()) = Some(gate);
     }
 
     /// The quota broker's say on a plain worker launch (a child chat: no role,
@@ -603,7 +612,9 @@ impl WorkItemLaunchService {
     ) -> Result<Option<CreateChatForWorkItemParams>, WorkOutlineError> {
         let Some(gate) = self
             .quota
-            .get()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
             .filter(|_| !self.quota_off.load(std::sync::atomic::Ordering::SeqCst))
         else {
             return Ok(None);
@@ -3441,7 +3452,7 @@ mod launch_quota_tests {
         let core = EngineCore::assemble(&data, Arc::new(registry), HarnessId::ClaudeCode, None).unwrap();
         // Installed before the RPC surface is built, so the engine's own gate loses.
         let gate = Arc::new(FakeGate::default());
-        core.work_item_launch.set_quota_gate(gate.clone());
+        core.work_item_launch.force_quota_gate(gate.clone());
         let client = mast_rpc::memory_client(core.rpc_service());
         for params in [
             json!({"op":"createSpace","spaceId":"space-1","deviceId":"dev-a","path":repo}),
