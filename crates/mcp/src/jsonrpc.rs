@@ -226,6 +226,12 @@ async fn handle_request_with_catalog(
             };
             for tool in &mut definitions {
                 profile.shape(tool);
+                // A Verifier reads on this device only; its tight budget has no room for `peer`.
+                if role == Some(mast_proto::AgentRoleProfile::Verifier) {
+                    if let Some(properties) = tool.input_schema.get_mut("properties").and_then(Value::as_object_mut) {
+                        properties.remove("peer");
+                    }
+                }
             }
             ok_response(id, json!({ "tools": definitions }))
         }
