@@ -68,6 +68,18 @@ pub(super) const SCHEMA: &str = "
     );
 ";
 
+/// Schema v6: how the chat was launched, and the price a record's cost used.
+/// The view is built here and nowhere else, after every column it reads exists.
+pub(super) const COST_ROLE_SCHEMA: &str = "
+    ALTER TABLE run_records ADD COLUMN launch_role TEXT;
+    ALTER TABLE run_records ADD COLUMN price_version TEXT;
+    ALTER TABLE run_records ADD COLUMN price_fetched_ms INTEGER;
+    ALTER TABLE run_usage_snapshots ADD COLUMN est_cost_micros INTEGER;
+    ALTER TABLE run_usage_snapshots ADD COLUMN price_version TEXT;
+    ALTER TABLE run_usage_snapshots ADD COLUMN price_fetched_ms INTEGER;
+    DROP VIEW IF EXISTS model_fit_runs;
+";
+
 pub(super) const HANDOFF_SCHEMA: &str = "
     ALTER TABLE run_observations ADD COLUMN handoff_operation_id TEXT;
     UPDATE run_observations
@@ -88,7 +100,10 @@ pub(super) const RUNS_VIEW: &str = "
             COALESCE(usage.reasoning,run.reasoning) AS reasoning,
             COALESCE(usage.turns,run.turns) AS turns,
             COALESCE(usage.tool_calls,run.tool_calls) AS tool_calls,
-            run.est_cost_micros,run.quota_used_pct_start,run.quota_used_pct_end,run.wall_ms AS wall_ms_to_first_observation,
+            COALESCE(usage.est_cost_micros,run.est_cost_micros) AS est_cost_micros,
+            COALESCE(usage.price_version,run.price_version) AS price_version,
+            COALESCE(usage.price_fetched_ms,run.price_fetched_ms) AS price_fetched_ms,
+            run.launch_role,run.quota_used_pct_start,run.quota_used_pct_end,run.wall_ms AS wall_ms_to_first_observation,
             run.reviewed_sha,run.reviewer_harness,run.reviewer_model,run.reviewer_effort,
             run.cross_family,run.implementer_record_id,run.approved,run.findings_high,
             run.findings_medium,run.findings_low,run.findings_other,
@@ -225,6 +240,8 @@ pub struct RunRecord {
     pub canary: bool,
     pub experiment_pinned: bool,
     pub link: Option<RunLink>,
+    /// The role the chat was launched in, as the registry row recorded it at launch.
+    pub launch_role: Option<String>,
 }
 
 fn observation_exists(
@@ -268,9 +285,9 @@ impl ModelFitLedger {
                 "INSERT INTO run_records(
                     record_id,kind,work_item_id,chat_id,parent_chat_id,at_start,at_end,
                     task_class,harness,model,version,effort,context_window_tokens,tier,
-                    input,output,cache_read,cache_write,reasoning,wall_ms,turns,tool_calls,experiment_pinned,build,build_revision)
+                    input,output,cache_read,cache_write,reasoning,wall_ms,turns,tool_calls,experiment_pinned,build,build_revision,launch_role)
                  VALUES(?1,'task',?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,
-                    ?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24)
+                    ?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25)
                  ON CONFLICT(record_id) DO NOTHING",
                 params![
                     run.record_id, run.work_item_id, run.chat_id, run.parent_chat_id,
@@ -281,7 +298,7 @@ impl ModelFitLedger {
                     run.at_end.saturating_sub(run.at_start).max(0),
                     run.usage.map(|usage| sql_count(usage.turns)),
                     run.usage.map(|usage| sql_count(usage.tool_calls)),
-                    run.experiment_pinned, build.build, build.build_revision,
+                    run.experiment_pinned, build.build, build.build_revision, run.launch_role,
                 ],
             )?;
             let pinned: bool = tx.query_row(
@@ -491,6 +508,7 @@ pub(super) fn capture_task_run_with_build(
         canary: false,
         experiment_pinned: spec.experiment_pinned,
         link,
+        launch_role: workspace.chat_launch_role(chat_id),
     };
     let build = terminal.map_or_else(
         crate::merge_queue::terminal::BuildProvenance::current,

@@ -38,7 +38,7 @@ const DEMOTED_MODELS_TO_RAISE_FLOOR: u32 = 2;
 /// Clean canary passes in a row that lower a floor by one tier.
 pub const CANARY_PASSES_TO_DEESCALATE: u32 = 2;
 
-pub(super) const SCHEMA_VERSION: i64 = 5;
+pub(super) const SCHEMA_VERSION: i64 = 6;
 
 /// A model as launched: the harness and its model id.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -197,7 +197,13 @@ impl ModelFitLedger {
         if version < 5 {
             tx.execute_batch(super::runs::HANDOFF_SCHEMA)
                 .map_err(fail)?;
+        }
+        if version < 6 {
+            tx.execute_batch(super::runs::COST_ROLE_SCHEMA)
+                .map_err(fail)?;
             tx.execute_batch(super::runs::RUNS_VIEW).map_err(fail)?;
+        }
+        if version < SCHEMA_VERSION {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)
                 .map_err(fail)?;
         }

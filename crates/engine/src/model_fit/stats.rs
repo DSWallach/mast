@@ -137,12 +137,23 @@ pub fn read_model_stats(root: &Path) -> Result<ModelStats, EngineError> {
         } else {
             "NULL"
         };
+        let (cost, price_version, rate_date, role) = if version >= 6 {
+            (
+                "v.est_cost_micros",
+                "v.price_version",
+                "COALESCE(date(v.price_fetched_ms/1000,'unixepoch'),'unknown')",
+                "r.launch_role",
+            )
+        } else {
+            ("r.est_cost_micros", "NULL", "'unknown'", "NULL")
+        };
         json_rows(&tx, &format!(
             "SELECT json_object(
                 'record_id',r.record_id,'kind',r.kind,'work_item_id',r.work_item_id,'chat_id',r.chat_id,
                 'task_class',json(r.task_class),'harness',r.harness,'model',r.model,'effort',r.effort,
                 'input',v.input,'output',v.output,'cache_read',v.cache_read,'cache_write',v.cache_write,
-                'reasoning',v.reasoning,'estimated_cost_usd_micros',r.est_cost_micros,
+                'reasoning',v.reasoning,'estimated_cost_usd_micros',{cost},'price_version',{price_version},
+                'launch_role',{role},
                 'turns',v.turns,'tool_calls',v.tool_calls,'tested_sha',v.tested_sha,
                 'reviewed_sha',r.reviewed_sha,
                 'approved',json(CASE r.approved WHEN 1 THEN 'true' WHEN 0 THEN 'false' ELSE 'null' END),
@@ -153,7 +164,7 @@ pub fn read_model_stats(root: &Path) -> Result<ModelStats, EngineError> {
                 'task_role',CASE WHEN r.kind='review' THEN 'reviewer'
                                  ELSE COALESCE(json_extract(r.task_class,'$.role'),'unknown') END,
                 'context_window_tokens',r.context_window_tokens,'wall_ms',r.wall_ms,
-                'observed_at_ms',r.at_end,'price_rate_date','unknown',
+                'observed_at_ms',r.at_end,'price_rate_date',{rate_date},
                 'successor_chat_id',v.successor_chat_id,'link_kind',v.link_kind,
                 'handoff_operation_id',CASE WHEN v.link_kind='handoff' THEN COALESCE({handoff_operation},'unknown') END)
              FROM run_records r JOIN model_fit_runs v USING(record_id)

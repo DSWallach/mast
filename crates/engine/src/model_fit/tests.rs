@@ -86,6 +86,7 @@ fn run(chat_id: &str, end: AttemptEnd) -> RunRecord {
         canary: false,
         experiment_pinned: false,
         link: None,
+        launch_role: None,
     }
 }
 
@@ -139,22 +140,85 @@ fn run_records_upgrade_v1_and_keep_its_outcomes_and_floors() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))
             .unwrap(),
-        5
+        6
     );
 }
 
+/// The runs view as schema v5 built it, before the launch role and price columns.
+fn v5_view() -> String {
+    super::runs::RUNS_VIEW.replace(
+        "COALESCE(usage.est_cost_micros,run.est_cost_micros) AS est_cost_micros,\n            COALESCE(usage.price_version,run.price_version) AS price_version,\n            COALESCE(usage.price_fetched_ms,run.price_fetched_ms) AS price_fetched_ms,\n            run.launch_role,run.quota_used_pct_start",
+        "run.est_cost_micros,run.quota_used_pct_start",
+    )
+}
+
+/// Put a freshly created ledger back to the v5 shape, which tests then lower further.
+fn downgrade_to_v5(db: &rusqlite::Connection) {
+    db.execute_batch(&format!(
+        "DROP VIEW model_fit_runs;
+         ALTER TABLE run_records DROP COLUMN launch_role;
+         ALTER TABLE run_records DROP COLUMN price_version;
+         ALTER TABLE run_records DROP COLUMN price_fetched_ms;
+         ALTER TABLE run_usage_snapshots DROP COLUMN est_cost_micros;
+         ALTER TABLE run_usage_snapshots DROP COLUMN price_version;
+         ALTER TABLE run_usage_snapshots DROP COLUMN price_fetched_ms;
+         {}
+         PRAGMA user_version=5;",
+        v5_view()
+    ))
+    .unwrap();
+}
+
 #[test]
-fn refuses_a_v6_model_fit_database() {
+fn refuses_a_v7_model_fit_database() {
     let (root, ledger) = ledger();
     drop(ledger);
     let db = rusqlite::Connection::open(root.path().join("model-fit.sqlite3")).unwrap();
-    db.pragma_update(None, "user_version", 6).unwrap();
+    db.pragma_update(None, "user_version", 7).unwrap();
     assert!(ModelFitLedger::open(root.path()).is_err());
     assert!(read_model_stats(root.path()).is_err());
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))
             .unwrap(),
-        6
+        7
+    );
+}
+
+#[test]
+fn stats_report_launch_role_and_null_for_a_chat_with_none() {
+    let (root, ledger) = ledger();
+    let mut tagged = run("worker", AttemptEnd::Reported("0123456".into()));
+    tagged.launch_role = Some("reviewer".into());
+    assert!(ledger.record_run(&tagged).unwrap());
+    assert!(ledger.record_run(&run("old", AttemptEnd::Reported("0123456".into()))).unwrap());
+    let stats = read_model_stats(root.path()).unwrap();
+    let role = |chat: &str| {
+        stats
+            .runs
+            .iter()
+            .find(|run| run["chat_id"] == chat)
+            .map(|run| run["launch_role"].clone())
+            .unwrap()
+    };
+    assert_eq!(role("worker"), "reviewer");
+    assert!(role("old").is_null());
+}
+
+#[test]
+fn read_only_stats_on_a_v5_ledger_leave_it_unupgraded_with_null_role_and_price() {
+    let (root, old) = ledger();
+    old.record_run(&run("worker", AttemptEnd::Reported("0123456".into()))).unwrap();
+    drop(old);
+    let db = rusqlite::Connection::open(root.path().join("model-fit.sqlite3")).unwrap();
+    downgrade_to_v5(&db);
+    let stats = read_model_stats(root.path()).unwrap();
+    assert!(stats.runs[0]["launch_role"].is_null());
+    assert!(stats.runs[0]["price_version"].is_null());
+    assert!(stats.runs[0]["estimated_cost_usd_micros"].is_null());
+    assert_eq!(stats.runs[0]["price_rate_date"], "unknown");
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0)).unwrap(),
+        5
     );
 }
 
@@ -164,6 +228,7 @@ fn run_records_upgrade_v2_preserves_runs_and_marks_unknown_build() {
     old.record_run(&run("worker", AttemptEnd::Reported("0123456".into()))).unwrap();
     drop(old);
     let db = rusqlite::Connection::open(root.path().join("model-fit.sqlite3")).unwrap();
+    downgrade_to_v5(&db);
     db.execute_batch(
         "DROP TABLE run_terminal_attempts;
          ALTER TABLE model_outcomes DROP COLUMN build;
@@ -193,6 +258,7 @@ fn terminal_metering_upgrade_v3_preserves_receipts_and_builds() {
     let (root, old) = ledger();
     drop(old);
     let db = rusqlite::Connection::open(root.path().join("model-fit.sqlite3")).unwrap();
+    downgrade_to_v5(&db);
     db.execute_batch(
         "ALTER TABLE run_terminal_attempts DROP COLUMN metering;
          ALTER TABLE run_observations DROP COLUMN handoff_operation_id;
@@ -224,7 +290,7 @@ fn terminal_metering_upgrade_v3_preserves_receipts_and_builds() {
     assert_eq!(
         db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
             .unwrap(),
-        5
+        6
     );
     assert_eq!(upgraded.outcome_count().unwrap(), 0);
 }
@@ -247,7 +313,9 @@ fn upgrade_rebuilds_a_v3_runs_view_that_duplicates_gate_results() {
     }
     drop(ledger);
     let db = rusqlite::Connection::open(root.path().join("model-fit.sqlite3")).unwrap();
-    let (select, joins) = super::runs::RUNS_VIEW
+    downgrade_to_v5(&db);
+    let view = v5_view();
+    let (select, joins) = view
         .split_once("LEFT JOIN run_observations gate ON")
         .unwrap();
     let (_, tail) = joins
@@ -279,6 +347,7 @@ fn handoff_observation_upgrade_v4_is_keyed_by_source_and_successor() {
     assert!(original.record_run(&source).unwrap());
     drop(original);
     let db = rusqlite::Connection::open(root.path().join("model-fit.sqlite3")).unwrap();
+    downgrade_to_v5(&db);
     db.execute_batch(
         "ALTER TABLE run_observations DROP COLUMN handoff_operation_id;
          UPDATE run_observations SET kind='interrupted', observation_key='' WHERE kind='handoff';
