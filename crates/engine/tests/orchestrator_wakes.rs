@@ -807,6 +807,22 @@ impl Rig {
     async fn settle(&self) {
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
+
+    /// Whether an auto-continue nudge was issued to `chat`. The decision has
+    /// finished when `ingest_sessions` returns, so any nudge is queued by now
+    /// (`continue_worker` is awaited there, and `continue_worker_ready` calls
+    /// `queue_event_message` before returning); delivering the queue first
+    /// puts it in the transcript, with nothing to guess a wait for.
+    async fn nudge_issued(&self, chat: &str) -> bool {
+        let handle = self.core.doc_host.open(chat).unwrap();
+        self.core.doc_host.drain_queue(&handle).await;
+        let is_nudge = |text: &str| text.contains("auto-continue");
+        let queued = handle.doc().read_queue().unwrap().iter().any(|row| is_nudge(&row.text));
+        let written = handle.doc().read_entries().unwrap().iter().any(|entry| {
+            entry.parts.iter().any(|part| matches!(part, mast_doc::MessagePart::Text { text, .. } if is_nudge(text)))
+        });
+        queued || written || self.prompts.lock().unwrap().iter().any(|prompt| is_nudge(prompt))
+    }
 }
 
 fn session(chat: &str, status: SessionStatus) -> Session {
@@ -946,8 +962,7 @@ async fn worker_waiting_on_a_running_command_is_not_nudged_but_a_stopped_one_is(
             rig.wakes.ingest_sessions(&[session("cmd-worker", SessionStatus::Working)]).await;
             rig.wakes.ingest_sessions(&[done]).await;
         }
-        rig.settle().await;
-        assert!(!nudged(), "a worker waiting on a command gets no nudge");
+        assert!(!rig.nudge_issued("cmd-worker").await, "a worker waiting on a command gets no nudge");
     }
     auto_continue_finish(&rig, "cmd-worker").await;
     rig.wait_for(nudged, "nudge once nothing is pending").await;
@@ -982,8 +997,7 @@ async fn worker_waiting_on_a_declared_background_wait_is_nudged_only_after_its_n
     rig.wakes.ingest_sessions(&[turn_started("bg-worker", now)]).await;
     mast_engine::agent_tools::declare_awaiting_background("bg-worker", now + 5, 30);
     finish_turn(&rig, "bg-worker", "bg-1").await;
-    rig.settle().await;
-    assert!(!nudged(), "a declared wait gets no nudge");
+    assert!(!rig.nudge_issued("bg-worker").await, "a declared wait gets no nudge");
     assert!(mast_engine::agent_tools::is_awaiting_background("bg-worker", now + 10));
     // The wake that ends the wait starts the next turn, which clears it; that
     // turn stopping with the item open is nudged.
@@ -1007,8 +1021,7 @@ async fn a_background_wait_declared_before_the_engine_saw_the_turn_begin_still_m
     rig.wakes.ingest_sessions(&[turn_started("early-worker", now)]).await;
     assert!(mast_engine::agent_tools::is_awaiting_background("early-worker", now + 10));
     finish_turn(&rig, "early-worker", "early-1").await;
-    rig.settle().await;
-    assert!(!nudged(), "the early declaration survives the late turn-start clear");
+    assert!(!rig.nudge_issued("early-worker").await, "the early declaration survives the late turn-start clear");
     // A declaration older than the turn that starts is cleared.
     rig.wakes.ingest_sessions(&[turn_started("early-worker", now + 1_000)]).await;
     assert!(!mast_engine::agent_tools::is_awaiting_background("early-worker", now + 1_001));
@@ -1028,8 +1041,7 @@ async fn a_command_running_for_over_an_hour_no_longer_mutes_its_worker() {
         let _within_the_hour = mast_engine::agent_tools::track_running_command_since_for_test("long-worker", "run-fresh", now - 59 * 60_000);
         rig.wakes.ingest_sessions(&[turn_started("long-worker", now)]).await;
         finish_turn(&rig, "long-worker", "long-1").await;
-        rig.settle().await;
-        assert!(!nudged(), "a command within the hour mutes");
+        assert!(!rig.nudge_issued("long-worker").await, "a command within the hour mutes");
     }
     let _past_the_hour = mast_engine::agent_tools::track_running_command_since_for_test("long-worker", "run-old", now - 61 * 60_000);
     rig.wakes.ingest_sessions(&[turn_started("long-worker", now + 1_000)]).await;

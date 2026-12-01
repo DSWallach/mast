@@ -644,6 +644,25 @@ impl SessionDoc {
         Ok(out)
     }
 
+    /// Keys of claims whose row cannot be read back (no id, or no text), which
+    /// [`Self::delivery_claims`] skips. Read-only: the rows stay in the
+    /// document, so a payload this build cannot read survives for a build that
+    /// can. The keys are the queue row ids; payloads are never returned.
+    pub fn unreadable_delivery_claim_ids(&self) -> Vec<String> {
+        let raw = self.doc().get_map(DELIVERY_CLAIMS_KEY).get_deep_value().to_json_value();
+        let mut ids: Vec<String> = raw
+            .as_object()
+            .map(|rows| {
+                rows.iter()
+                    .filter(|(_, row)| queued_from_json((*row).clone()).is_none())
+                    .map(|(id, _)| id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        ids.sort();
+        ids
+    }
+
     /// Settle a claim: the dispatch finished, or the row is back in the queue.
     /// `false` when there was none.
     pub fn clear_delivery_claim(&self, id: &str) -> Result<bool, DocError> {
@@ -658,36 +677,93 @@ impl SessionDoc {
     }
 
     /// Put an interrupted delivery back at the head of the queue behind
-    /// `gate` and settle its claim in one commit. Idempotent: when the row is
-    /// already queued only the claim is settled. `true` when a row was
-    /// inserted.
+    /// `gate` and settle its claim in one commit, together with `notice`
+    /// (skipped when a message with its id is already in the transcript), so a
+    /// crash cannot leave a restored row without its notice. Idempotent: when
+    /// the row is already queued only the claim is settled. `true` when a row
+    /// was inserted. All-or-nothing: when any write fails part way, the notice,
+    /// the row and the claim settle are all undone and the claim stays for the
+    /// next pass.
     pub fn restore_interrupted_delivery(
         &self,
         id: &str,
         gate: &QueueDeliveryGate,
+        notice: &crate::schema::SessionMessageEntry,
     ) -> Result<bool, DocError> {
         let _queue = self.queue_mutation.lock().unwrap_or_else(|e| e.into_inner());
         let Some(claim) = self.delivery_claims()?.into_iter().find(|claim| claim.item.id == id) else {
             return Ok(false);
         };
         let queue = self.doc().get_movable_list("queue");
-        let mut inserted = false;
         if index_of(&queue, id).is_none() {
+            // Reads and the serialized pin come before the first change, so a
+            // failure there leaves the document as it was. Every write after
+            // that can still fail part way (the notice, the row's fields, the
+            // claim settle), so the writes run as one unit: any failure
+            // removes what this call added, and nothing half-written is left
+            // for the next commit to publish. The claim stays for the retry.
+            let notice_written = self.read_entries()?.iter().any(|entry| entry.id == notice.id);
+            let pin = claim
+                .pin
+                .as_ref()
+                .map(|pin| serde_json::to_value(pin).map(|json| crate::schema::loro_value_from_json(&json)))
+                .transpose()?;
             let mut item = claim.item.clone();
             item.delivery_gate = Some(gate.clone());
-            let map = queue.insert_container(0, loro::LoroMap::new())?;
-            write_queued_map(&map, &item)?;
-            if let Some(pin) = &claim.pin {
-                map.insert(QUEUED_INSTRUCTIONS_KEY, crate::schema::loro_value_from_json(&serde_json::to_value(pin)?))?;
+            let mut notice_pushed = false;
+            let mut row_inserted = false;
+            let written = (|| -> Result<(), DocError> {
+                // Skipped when already in the transcript, so a retry never
+                // writes it twice.
+                if !notice_written {
+                    self.push_message_uncommitted(notice)?;
+                    notice_pushed = true;
+                }
+                let map = queue.insert_container(0, loro::LoroMap::new())?;
+                row_inserted = true;
+                write_queued_map(&map, &item)?;
+                #[cfg(test)]
+                crate::schema::fault::hit(crate::schema::fault::Point::QueueRowWrite)?;
+                if let Some(pin) = pin {
+                    map.insert(QUEUED_INSTRUCTIONS_KEY, pin)?;
+                }
+                if claim.reset_confirmed {
+                    map.insert(QUEUED_CONTEXT_RESET_CONFIRMED_KEY, true)?;
+                }
+                #[cfg(test)]
+                crate::schema::fault::hit(crate::schema::fault::Point::ClaimSettle)?;
+                self.doc().get_map(DELIVERY_CLAIMS_KEY).delete(id)?;
+                Ok(())
+            })();
+            if let Err(error) = written {
+                let mut failures = Vec::new();
+                if row_inserted {
+                    // By id: a concurrent insert at the head cannot shift the target.
+                    if let Some(at) = index_of(&queue, id) {
+                        if let Err(e) = queue.delete(at, 1) {
+                            failures.push(format!("removing the restored row: {e}"));
+                        }
+                    }
+                }
+                if notice_pushed {
+                    if let Err(e) = self.remove_uncommitted_message(&notice.id) {
+                        failures.push(format!("removing the notice: {e}"));
+                    }
+                }
+                if failures.is_empty() {
+                    return Err(error);
+                }
+                return Err(DocError::Schema(format!(
+                    "restoring an interrupted delivery failed ({error}) and so did undoing it ({})",
+                    failures.join("; ")
+                )));
             }
-            if claim.reset_confirmed {
-                map.insert(QUEUED_CONTEXT_RESET_CONFIRMED_KEY, true)?;
-            }
-            inserted = true;
+            self.doc().commit();
+            return Ok(true);
         }
         self.doc().get_map(DELIVERY_CLAIMS_KEY).delete(id)?;
         self.doc().commit();
-        Ok(inserted)
+        Ok(false)
     }
 
     /// Append a row that captured a Work Outline instruction revision at
@@ -1375,6 +1451,18 @@ mod tests {
         assert!(left.iter().any(|i| i.text == "b-edited"));
     }
 
+    fn notice(id: &str) -> crate::schema::SessionMessageEntry {
+        crate::schema::SessionMessageEntry {
+            id: id.into(),
+            role: crate::schema::MessageRole::System,
+            parts: vec![crate::MessagePart::Text { id: "t0".into(), text: "interrupted".into() }],
+            created_at: 1,
+            device_id: "dev".into(),
+            status: Some(crate::MessageStatus::Complete),
+            continuation_of: None,
+        }
+    }
+
     #[test]
     fn a_delivery_take_leaves_a_claim_that_survives_a_snapshot_and_restores_once() {
         let doc = super::SessionDoc::init("chat").unwrap();
@@ -1413,8 +1501,10 @@ mod tests {
         let gate = super::QueueDeliveryGate::ReviewRequired {
             previous_lease_id: "l".into(), owner_device_id: "dev".into(), since_ms: 1, base_text_hash: "x".into(),
         };
-        assert!(reopened.restore_interrupted_delivery("q1", &gate).unwrap());
-        assert!(!reopened.restore_interrupted_delivery("q1", &gate).unwrap(), "idempotent");
+        assert!(reopened.restore_interrupted_delivery("q1", &gate, &notice("n1")).unwrap());
+        assert!(!reopened.restore_interrupted_delivery("q1", &gate, &notice("n1")).unwrap(), "idempotent");
+        let notices = |doc: &super::SessionDoc| doc.read_entries().unwrap().into_iter().filter(|e| e.id == "n1").count();
+        assert_eq!(notices(&reopened), 1, "the notice is written once, with the restore");
         let rows = reopened.read_queue().unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].delivery_gate, Some(gate));
@@ -1434,10 +1524,122 @@ mod tests {
         let gate = super::QueueDeliveryGate::ReviewRequired {
             previous_lease_id: "l".into(), owner_device_id: "dev".into(), since_ms: 1, base_text_hash: "x".into(),
         };
-        assert!(!doc.restore_interrupted_delivery("q1", &gate).unwrap());
+        assert!(!doc.restore_interrupted_delivery("q1", &gate, &notice("n1")).unwrap());
+        assert!(doc.read_entries().unwrap().is_empty(), "a row that was already queued gets no notice");
         assert_eq!(doc.read_queue().unwrap().len(), 1);
         assert_eq!(doc.read_queue().unwrap()[0].delivery_gate, None);
         assert!(!doc.clear_delivery_claim("q1").unwrap());
+    }
+
+    #[test]
+    fn a_claim_that_cannot_be_read_back_is_reported_and_left_in_place() {
+        let doc = super::SessionDoc::init("chat").unwrap();
+        doc.push_queued(&super::QueuedMessage::new("good", "send me", "dev")).unwrap();
+        doc.take_queued_for_delivery_claimed("good", "dev", 1).unwrap();
+        let claims = doc.doc().get_map(super::DELIVERY_CLAIMS_KEY);
+        for (id, row) in [
+            ("no-text", serde_json::json!({ "id": "no-text", "text": "  " })),
+            ("no-id", serde_json::json!({ "text": "orphan" })),
+        ] {
+            claims.insert(id, crate::schema::loro_value_from_json(&row)).unwrap();
+        }
+        doc.doc().commit();
+        assert_eq!(doc.delivery_claims().unwrap().len(), 1, "the unreadable rows are skipped");
+
+        assert_eq!(doc.unreadable_delivery_claim_ids(), vec!["no-id", "no-text"]);
+        assert_eq!(doc.unreadable_delivery_claim_ids(), vec!["no-id", "no-text"], "reporting removes nothing");
+
+        // A readable claim still restores beside them, and they stay put.
+        let gate = super::QueueDeliveryGate::ReviewRequired {
+            previous_lease_id: "l".into(), owner_device_id: "dev".into(), since_ms: 1, base_text_hash: "x".into(),
+        };
+        assert!(doc.restore_interrupted_delivery("good", &gate, &notice("n1")).unwrap());
+        assert!(doc.delivery_claims().unwrap().is_empty());
+        assert_eq!(doc.unreadable_delivery_claim_ids(), vec!["no-id", "no-text"]);
+    }
+
+    fn restore_fixture() -> (super::SessionDoc, super::QueueDeliveryGate) {
+        let doc = super::SessionDoc::init("chat").unwrap();
+        doc.push_queued(&super::QueuedMessage::new("q1", "send me", "dev")).unwrap();
+        doc.take_queued_for_delivery_claimed("q1", "dev", 1).unwrap();
+        let gate = super::QueueDeliveryGate::ReviewRequired {
+            previous_lease_id: "l".into(), owner_device_id: "dev".into(), since_ms: 1, base_text_hash: "x".into(),
+        };
+        (doc, gate)
+    }
+
+    /// After a failed restore the committed document must carry neither a
+    /// notice nor a row, and the claim must remain; a later unrelated commit
+    /// must not publish any leftovers; a retry succeeds exactly once.
+    fn assert_rolled_back_then_retry(point: crate::schema::fault::Point) {
+        let (doc, gate) = restore_fixture();
+        crate::schema::fault::arm(point);
+        let error = doc.restore_interrupted_delivery("q1", &gate, &notice("n1")).unwrap_err();
+        assert!(error.to_string().contains("injected fault"), "{error}");
+        // The next change commits whatever was left pending.
+        doc.push_message(&notice("unrelated")).unwrap();
+        let ids: Vec<_> = doc.read_entries().unwrap().into_iter().map(|e| e.id).collect();
+        assert_eq!(ids, vec!["unrelated"], "no notice without its row ({point:?})");
+        assert!(doc.read_queue().unwrap().is_empty(), "no row ({point:?})");
+        assert_eq!(doc.delivery_claims().unwrap().len(), 1, "claim kept ({point:?})");
+        // Also true of a snapshot round trip (what a restart reads).
+        let reopened = super::SessionDoc::from_doc({
+            let raw = loro::LoroDoc::new();
+            raw.import(&doc.export_snapshot().unwrap()).unwrap();
+            raw
+        });
+        assert!(reopened.read_queue().unwrap().is_empty());
+        assert_eq!(reopened.delivery_claims().unwrap().len(), 1);
+
+        assert!(doc.restore_interrupted_delivery("q1", &gate, &notice("n1")).unwrap());
+        assert!(!doc.restore_interrupted_delivery("q1", &gate, &notice("n1")).unwrap());
+        let n1 = doc.read_entries().unwrap().iter().filter(|e| e.id == "n1").count();
+        assert_eq!(n1, 1, "the retry writes the notice once ({point:?})");
+        assert_eq!(doc.read_queue().unwrap().len(), 1);
+        assert!(doc.delivery_claims().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_failed_row_write_rolls_back_the_notice_too() {
+        assert_rolled_back_then_retry(crate::schema::fault::Point::QueueRowWrite);
+    }
+
+    #[test]
+    fn a_partial_notice_push_leaves_nothing_behind() {
+        assert_rolled_back_then_retry(crate::schema::fault::Point::PushMessagePartial);
+    }
+
+    #[test]
+    fn a_failed_claim_settle_rolls_back_the_row_and_notice() {
+        assert_rolled_back_then_retry(crate::schema::fault::Point::ClaimSettle);
+    }
+
+    #[test]
+    fn a_restore_with_the_notice_already_present_still_rolls_back_only_the_row() {
+        let (doc, gate) = restore_fixture();
+        doc.push_message(&notice("n1")).unwrap();
+        crate::schema::fault::arm(crate::schema::fault::Point::QueueRowWrite);
+        doc.restore_interrupted_delivery("q1", &gate, &notice("n1")).unwrap_err();
+        doc.push_message(&notice("unrelated")).unwrap();
+        let ids: Vec<_> = doc.read_entries().unwrap().into_iter().map(|e| e.id).collect();
+        assert_eq!(ids, vec!["n1", "unrelated"], "the committed notice is not removed by the undo");
+        assert!(doc.read_queue().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_restore_after_its_notice_was_already_written_does_not_write_it_again() {
+        let doc = super::SessionDoc::init("chat").unwrap();
+        doc.push_queued(&super::QueuedMessage::new("q1", "send me", "dev")).unwrap();
+        doc.take_queued_for_delivery_claimed("q1", "dev", 1).unwrap();
+        // The state a failed row insert leaves: the notice, no row, the claim.
+        doc.push_message(&notice("n1")).unwrap();
+        let gate = super::QueueDeliveryGate::ReviewRequired {
+            previous_lease_id: "l".into(), owner_device_id: "dev".into(), since_ms: 1, base_text_hash: "x".into(),
+        };
+        assert!(doc.restore_interrupted_delivery("q1", &gate, &notice("n1")).unwrap());
+        assert_eq!(doc.read_entries().unwrap().iter().filter(|e| e.id == "n1").count(), 1);
+        assert_eq!(doc.read_queue().unwrap().len(), 1);
+        assert!(doc.delivery_claims().unwrap().is_empty());
     }
 
     #[test]

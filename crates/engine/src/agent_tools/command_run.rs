@@ -48,6 +48,10 @@ const EXIT_SIGPIPE: i32 = 141;
 const SEND_RETRIES: usize = 5;
 const SEND_RETRY_DELAY: Duration = Duration::from_secs(2);
 
+/// How long a running command keeps its chat exempt from auto-continue
+/// nudges. Its own cap, separate from a declared wait's.
+const RUNNING_COMMAND_MUTE_CAP_MINUTES: i64 = 60;
+
 /// A run this process started and has not seen finish.
 struct LiveEntry {
     chat_id: String,
@@ -98,7 +102,7 @@ pub fn chat_has_running_command(chat_id: &str) -> bool {
 
 /// [`chat_has_running_command`] at an explicit time.
 pub fn chat_has_running_command_at(chat_id: &str, now_ms: i64) -> bool {
-    let limit_ms = (super::await_background::MAX_MINUTES as i64) * 60_000;
+    let limit_ms = RUNNING_COMMAND_MUTE_CAP_MINUTES * 60_000;
     lock(live_runs())
         .values()
         .any(|run| run.chat_id == chat_id && now_ms.saturating_sub(run.started_ms) < limit_ms)
