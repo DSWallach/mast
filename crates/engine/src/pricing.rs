@@ -195,7 +195,7 @@ fn build_cache(models: BTreeMap<String, ModelPrice>, fetched_at_ms: i64) -> Cach
     }
 }
 
-type Fetched<'a> = Pin<Box<dyn Future<Output = Result<Vec<u8>, String>> + Send + 'a>>;
+pub type Fetched<'a> = Pin<Box<dyn Future<Output = Result<Vec<u8>, String>> + Send + 'a>>;
 
 /// Where the price list comes from. Tests supply a fixture.
 pub trait PriceSource: Send + Sync {

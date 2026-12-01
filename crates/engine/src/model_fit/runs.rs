@@ -133,6 +133,15 @@ pub(super) const RUNS_VIEW: &str = "
         );
 ";
 
+pub(crate) fn token_counts(usage: &RunUsage) -> crate::pricing::TokenCounts {
+    crate::pricing::TokenCounts {
+        input: usage.input,
+        output: usage.output,
+        cache_read: usage.cache_read,
+        cache_write: usage.cache_write,
+    }
+}
+
 /// Provider totals on this device. Optional counts preserve missing measurements.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RunUsage {
@@ -275,6 +284,12 @@ impl ModelFitLedger {
         handoff_operation_id: Option<&str>,
     ) -> Result<bool, EngineError> {
         let class = class_key(&run.task_class)?;
+        // The record is the complete observation of its usage only when it carries
+        // usage; a record without it gets its cost from the late-usage snapshot.
+        let priced = run.usage.and_then(|usage| {
+            self.price_snapshot()?
+                .cost(run.model.as_deref(), &token_counts(&usage))
+        });
         self.write(|tx| {
             let (kind, observation_key) = run.end.observation_identity(run.link.as_ref());
             if observation_exists(tx, &run.record_id, kind, observation_key)? {
@@ -285,9 +300,9 @@ impl ModelFitLedger {
                 "INSERT INTO run_records(
                     record_id,kind,work_item_id,chat_id,parent_chat_id,at_start,at_end,
                     task_class,harness,model,version,effort,context_window_tokens,tier,
-                    input,output,cache_read,cache_write,reasoning,wall_ms,turns,tool_calls,experiment_pinned,build,build_revision,launch_role)
+                    input,output,cache_read,cache_write,reasoning,wall_ms,turns,tool_calls,experiment_pinned,build,build_revision,launch_role,est_cost_micros,price_version,price_fetched_ms)
                  VALUES(?1,'task',?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,
-                    ?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25)
+                    ?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28)
                  ON CONFLICT(record_id) DO NOTHING",
                 params![
                     run.record_id, run.work_item_id, run.chat_id, run.parent_chat_id,
@@ -299,6 +314,9 @@ impl ModelFitLedger {
                     run.usage.map(|usage| sql_count(usage.turns)),
                     run.usage.map(|usage| sql_count(usage.tool_calls)),
                     run.experiment_pinned, build.build, build.build_revision, run.launch_role,
+                    priced.as_ref().map(|cost| cost.micros),
+                    priced.as_ref().map(|cost| cost.price_version.as_str()),
+                    priced.as_ref().map(|cost| cost.price_fetched_ms),
                 ],
             )?;
             let pinned: bool = tx.query_row(
@@ -364,25 +382,34 @@ pub(crate) fn settle_task_usage(
     let record_id = attempt_id(chat_id);
     let period = ledger.read(|db| {
         db.query_row(
-            "SELECT at_start,at_end FROM run_records WHERE record_id=?1 AND turns IS NULL
+            "SELECT at_start,at_end,model FROM run_records WHERE record_id=?1 AND turns IS NULL
              AND NOT EXISTS(SELECT 1 FROM run_usage_snapshots WHERE record_id=?1)",
             [&record_id],
-            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, Option<String>>(2)?)),
         )
         .optional()
     })?;
-    let Some((start, end)) = period else {
+    let Some((start, end, model)) = period else {
         return Ok(());
     };
     let totals = usage.attempt_usage(chat_id, start, end.saturating_add(1))?;
+    // The snapshot current when the usage lands prices it; a later refresh
+    // never rewrites it.
+    let priced = ledger
+        .price_snapshot()
+        .and_then(|prices| prices.cost(model.as_deref(), &token_counts(&totals)));
     ledger.write(|tx| {
         tx.execute(
-            "INSERT INTO run_usage_snapshots(record_id,input,output,cache_read,cache_write,reasoning,turns,tool_calls)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(record_id) DO NOTHING",
+            "INSERT INTO run_usage_snapshots(record_id,input,output,cache_read,cache_write,reasoning,turns,tool_calls,
+                est_cost_micros,price_version,price_fetched_ms)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11) ON CONFLICT(record_id) DO NOTHING",
             params![
                 record_id, totals.input.map(sql_count), totals.output.map(sql_count),
                 totals.cache_read.map(sql_count), totals.cache_write.map(sql_count),
                 totals.reasoning.map(sql_count), sql_count(totals.turns), sql_count(totals.tool_calls),
+                priced.as_ref().map(|cost| cost.micros),
+                priced.as_ref().map(|cost| cost.price_version.as_str()),
+                priced.as_ref().map(|cost| cost.price_fetched_ms),
             ],
         )?;
         Ok(())

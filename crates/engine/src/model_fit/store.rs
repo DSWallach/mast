@@ -128,9 +128,12 @@ pub struct FloorState {
     pub canary_passes: u32,
 }
 
-/// Handle to the ledger. Clones share one connection.
+/// Handle to the ledger. Clones share one connection and one price store.
 #[derive(Clone)]
-pub struct ModelFitLedger(Arc<Mutex<Connection>>);
+pub struct ModelFitLedger(
+    Arc<Mutex<Connection>>,
+    Arc<Mutex<Option<Arc<crate::pricing::PriceStore>>>>,
+);
 
 impl ModelFitLedger {
     /// Open or create `model-fit.sqlite3` under the profile store `root`.
@@ -208,7 +211,18 @@ impl ModelFitLedger {
                 .map_err(fail)?;
         }
         tx.commit().map_err(fail)?;
-        Ok(Self(Arc::new(Mutex::new(db))))
+        Ok(Self(Arc::new(Mutex::new(db)), Arc::default()))
+    }
+
+    /// Price the runs this ledger records from `store`. Without one, cost stays empty.
+    pub fn set_price_store(&self, store: Arc<crate::pricing::PriceStore>) {
+        *self.1.lock().unwrap_or_else(|p| p.into_inner()) = Some(store);
+    }
+
+    /// The price snapshot to use for one record, read once before its transaction.
+    pub(super) fn price_snapshot(&self) -> Option<Arc<crate::pricing::PriceSnapshot>> {
+        let store = self.1.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        store?.snapshot()
     }
 
     pub(super) fn write<T>(
