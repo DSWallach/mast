@@ -11485,6 +11485,7 @@ fn dead_engine_pid() -> u32 {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_chat_may_have_only_a_few_commands_running_but_can_still_attach_to_them() {
+    let elsewhere = rig().await;
     let rig = rig().await;
     configure_command_chat(&rig, CHAT, command_config(true, false, SandboxLevel::WorkspaceWrite));
     let lease = rig.core.sessions.agent_tokens().mint(CHAT, "run-limit", SPACE, &rig.core.device_id);
@@ -11496,7 +11497,6 @@ async fn a_chat_may_have_only_a_few_commands_running_but_can_still_attach_to_the
     let refused = tool(&rig, lease.token(), "run_command", json!({ "idempotencyKey": extra, "command": "sleep 2" })).await.unwrap_err();
     assert!(refused.contains("already has 4 commands running") && refused.contains("limit is 4"), "{refused}");
     // Runs in another runs directory are not counted against this one.
-    let elsewhere = rig().await;
     configure_command_chat(&elsewhere, CHAT, command_config(true, false, SandboxLevel::WorkspaceWrite));
     let elsewhere_lease = elsewhere.core.sessions.agent_tokens().mint(CHAT, "run-limit-elsewhere", SPACE, &elsewhere.core.device_id);
     tool(&elsewhere, elsewhere_lease.token(), "run_command", json!({ "idempotencyKey": unique_key("limit-elsewhere"), "command": "true" })).await.unwrap();
