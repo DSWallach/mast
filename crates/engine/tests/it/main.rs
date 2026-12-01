@@ -65,6 +65,8 @@ mod diff_sync_repair;
 mod diff_targets;
 #[path = "../diff_targets_sync.rs"]
 mod diff_targets_sync;
+#[path = "../directive_retire_rpc.rs"]
+mod directive_retire_rpc;
 #[path = "../e2e.rs"]
 mod e2e;
 #[path = "../external_import.rs"]
