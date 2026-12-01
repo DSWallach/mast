@@ -534,6 +534,19 @@ mod ledger_projection {
     }
 
     #[test]
+    fn a_missing_ledger_file_is_unavailable_and_reading_it_creates_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(crate::analytics::ledger::read_ledger(root.path(), "instance").unwrap().is_none());
+        assert!(!root.path().join("model-fit.sqlite3").exists());
+        let ledger = model_fit::ModelFitLedger::open(root.path()).unwrap();
+        drop(ledger);
+        assert_eq!(
+            crate::analytics::ledger::read_ledger(root.path(), "instance").unwrap(),
+            Some(vec![])
+        );
+    }
+
+    #[test]
     fn unknown_build_and_untyped_roles_stay_none_and_ids_are_instance_scoped() {
         let mut row = run("a", "task", ITEM, Some(1));
         row["build"] = "unknown".into();

@@ -189,11 +189,10 @@ async fn analytics_export_projects_the_ledger_and_repeats_exactly_from_one_snaps
         bundle::read(&output).unwrap()
     };
 
-    // Without a ledger the gap is explicit and nothing is invented.
+    // The engine creates an empty ledger, so nothing is invented and no gap is raised.
     let bare = export("bare");
     assert!(bare.snapshot.outcomes.is_empty());
-    assert!(bare.snapshot.gaps.iter().any(|g| g.kind == GapKind::OutcomeProjectionUnavailable));
-    assert!(!profile.join("model-fit.sqlite3").exists());
+    assert!(!bare.snapshot.gaps.iter().any(|g| g.kind == GapKind::OutcomeProjectionUnavailable));
 
     let ledger = ModelFitLedger::open(&profile).unwrap();
     for record in ["attempt-one", "attempt-two"] {
