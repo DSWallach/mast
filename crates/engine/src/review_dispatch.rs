@@ -1069,6 +1069,22 @@ pub async fn signed_in_reviewers(accounts: &AgentAccounts) -> Vec<ReviewerCandid
     candidates
 }
 
+/// The file pointers a worker reported, one line each, ending in a blank line;
+/// empty when it reported none.
+fn pointer_lines(completion: &ReportCompletion) -> String {
+    let mut lines = Vec::new();
+    if let Some(path) = &completion.changelog_fragment_path {
+        lines.push(format!("Changelog fragment: {path}"));
+    }
+    if !completion.doc_delta_paths.is_empty() {
+        lines.push(format!("Docs changed: {}", completion.doc_delta_paths.join(", ")));
+    }
+    if !completion.artifact_refs.is_empty() {
+        lines.push(format!("Artifacts: {}", completion.artifact_refs.join(", ")));
+    }
+    if lines.is_empty() { String::new() } else { format!("{}\n\n", lines.join("\n")) }
+}
+
 /// The launch of a review. `config` is the chosen reviewer's
 /// ([`reviewer_config`]); without one the launch resolves the Reviewer role
 /// default itself.
@@ -1081,13 +1097,15 @@ fn review_launch(
 ) -> CreateChatForWorkItemParams {
     let text = format!(
         "Review commit {sha} of work item {item}. A worker tested it and reported this evidence:\n\n\
-         {evidence}\n\n\
+         {evidence}\n\n{pointers}\
+
          Use {sha} as the review head. Find the intended integration base from the work item or PR, \
          confirm it with the Manager if unclear, and inspect the full diff with `git diff <base>...{sha}`. \
          A tip-only diff misses earlier commits in the range. Report findings with report_to_parent, ending \
          with the commit you reviewed and a clear verdict.\n\n{no_subagents}\n\n{flow_review}",
         sha = completion.tested_sha,
         evidence = completion.evidence,
+        pointers = pointer_lines(completion),
         no_subagents = crate::pr_review_launch::REVIEW_NO_SUBAGENTS_NOTE,
         flow_review = crate::pr_review_launch::MAST_FLOW_REVIEW_NOTE,
     );
@@ -1377,7 +1395,7 @@ mod tests {
         let snapshot = reviewer_snapshot(Some(("codex", "gpt-6.2-sol")));
         let claude_worker = implementer(HarnessId::ClaudeCode, "claude-sonnet-5-5");
         let (recorded, config) = reviewer_config(&snapshot, "item", &claude_worker, codex_signed_in()).unwrap();
-        let completion = ReportCompletion { tested_sha: "abcdef1".into(), evidence: "ok".into() };
+        let completion = ReportCompletion { tested_sha: "abcdef1".into(), evidence: "ok".into(), ..Default::default() };
         let launch = review_launch("item", &completion, "manager", "op", Some(config));
         let config = launch.config.as_ref().expect("the review names its reviewer's config");
         assert_eq!((config.harness, config.model.as_deref()), (HarnessId::Codex, Some("gpt-6.2-sol")));
@@ -1392,6 +1410,23 @@ mod tests {
         assert_eq!(filled.config.unwrap().harness, HarnessId::Codex);
         let unchosen = review_launch("item", &completion, "manager", "op", None);
         assert!(unchosen.config.is_none(), "no reviewer config, no change to the launch");
+    }
+
+    #[test]
+    fn the_review_prompt_lists_the_pointers_a_worker_reported() {
+        let bare = ReportCompletion { tested_sha: "abcdef1".into(), evidence: "ok".into(), ..Default::default() };
+        let text = |c: &ReportCompletion| review_launch("item", c, "manager", "op", None).initial_prompt.text;
+        assert!(!text(&bare).contains("Docs changed"));
+        let full = ReportCompletion {
+            changelog_fragment_path: Some("docs/changelog.d/x.md".into()),
+            doc_delta_paths: vec!["docs/mcp.md".into()],
+            artifact_refs: vec!["mast-artifact:a1".into()],
+            ..bare
+        };
+        let prompt = text(&full);
+        for needle in ["Changelog fragment: docs/changelog.d/x.md", "Docs changed: docs/mcp.md", "Artifacts: mast-artifact:a1"] {
+            assert!(prompt.contains(needle), "{needle}");
+        }
     }
 
     #[test]

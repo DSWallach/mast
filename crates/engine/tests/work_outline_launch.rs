@@ -5928,7 +5928,7 @@ fn records_at(rig: &Rig, path: Option<PathBuf>) -> mast_engine::review_dispatch:
 }
 
 fn completion(sha: &str) -> mast_proto::ReportCompletion {
-    mast_proto::ReportCompletion { tested_sha: sha.into(), evidence: "nextest: 120 passed".into() }
+    mast_proto::ReportCompletion { tested_sha: sha.into(), evidence: "nextest: 120 passed".into(), ..Default::default() }
 }
 
 async fn report_completion(rig: &Rig, worker: &str, sha: &str) -> Value {
@@ -7832,7 +7832,7 @@ async fn a_completed_lead_report_digests_as_done() {
     let lead = start_lead(&rig, &slice, "lead", Some(&manager)).await.unwrap();
     let chats = rig.core.workspace.read_chats().unwrap();
     rig.core.orchestrator_wakes.ingest_chats(&chats).await;
-    let completion = mast_proto::ReportCompletion { tested_sha: "abcdef1".into(), evidence: "ok".into() };
+    let completion = mast_proto::ReportCompletion { tested_sha: "abcdef1".into(), evidence: "ok".into(), ..Default::default() };
     rig.core.orchestrator_wakes.report_to_parent_with(&lead, "All merged.", Some(&completion)).await.unwrap();
     let held = rig.core.orchestrator_wakes.status(&manager).held;
     let report = held.iter().find(|e| e.worker_chat_id == lead && e.report.is_some()).and_then(|e| e.report.clone()).expect("a digest");
