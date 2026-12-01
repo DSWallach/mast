@@ -58,6 +58,8 @@ Cases: R = replay of the same operation id/event; S = engine restart mid-operati
 - X: operation id with a reservation whose chat or window is gone: released, not leaked; replay returns the recorded outcome.
 - C: replay racing a cancel of the turn: one terminal outcome; the reservation is released exactly once.
 
+Disposition (implementation): already covered. `replayed_create_is_free_but_a_new_turn_in_the_same_chat_requires_admission` (quota_probes/entry_point_tests.rs) replays the same operation after a successful enqueue and asserts the same chat, message and command ids, one provider start and an unchanged `reservations_issued`; `submission_replay_is_free_and_a_new_attempt_on_the_same_chat_is_gated` (quota_admission.rs) covers the restart replay. No new code.
+
 ### F. build stamping (item 6)
 - R: stamping is pure derivation from the checkout; repeated runs give the same value for the same tree.
 - S/X: not a git checkout, or git fails: value is `unknown` in dev builds and a hard failure in release packaging and installs ("a release build never reports unknown"). Dirty tree appends `-dirty`; untracked files are excluded, as now.
