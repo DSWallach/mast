@@ -3933,7 +3933,10 @@ mod launch_quota_tests {
         ] {
             client.call(mast_rpc::methods::MUTATE, params).await.unwrap();
         }
-        core.workspace.adopt_standing_role(mast_proto::StandingRoleKind::Manager, "scope-item", "manager", &[]).unwrap();
+        client.call(mast_rpc::methods::WORK_OUTLINE_MUTATE,
+            json!({"op":"createWorkItem","spaceId":"space-1","title":"w","operationId":"item-w"})).await.unwrap();
+        let scope = derive_id("item-w", roles::ITEM);
+        core.workspace.adopt_standing_role(mast_proto::StandingRoleKind::Manager, &scope, "manager", &[]).unwrap();
         let launch = params("successor", HarnessId::ClaudeCode);
 
         // The standing-role case: the source holds a role, the hand-off names none for
