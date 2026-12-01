@@ -1659,7 +1659,7 @@ mod cost {
         settle_task_usage(&ledger, &usage, "late").unwrap();
         let version = store.snapshot().unwrap().version().to_owned();
         let after = read_model_stats(root.path()).unwrap().runs[0].clone();
-        assert_eq!(after["estimated_cost_usd_micros"], 9_075);
+        assert_eq!(after["estimated_cost_usd_micros"], 9_075, "{after}");
         assert_eq!(after["price_version"], version.as_str());
         // A refresh and a second settle change nothing.
         store.refresh(&list("9e-6")).await;
