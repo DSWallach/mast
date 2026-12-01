@@ -635,6 +635,9 @@ impl PeerRegistry {
                 Ok(())
             })
             .map_err(|e| format!("could not save the pairing: {e}"))?;
+        // The ledger learns the pairing now, so a revocation before its first call still ends it
+        // there and its asks get a terminal answer instead of a bare 401.
+        self.reconcile_ledger();
         outcome.map(|()| token)
     }
 
