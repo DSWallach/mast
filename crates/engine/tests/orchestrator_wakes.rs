@@ -697,9 +697,57 @@ async fn hand_off_retry_after_settings_write_failure() {
     rig.core.shutdown().await;
 }
 
+/// Ends held turns. A `send` that arrives before the run has subscribed is kept
+/// for the next run, so a test that finishes a turn the moment it is in flight
+/// does not lose the signal.
+#[derive(Clone)]
+struct FinishSignal {
+    tx: tokio::sync::broadcast::Sender<()>,
+    pending: Arc<Mutex<usize>>,
+}
+
+struct FinishWait {
+    early: bool,
+    rx: tokio::sync::broadcast::Receiver<()>,
+}
+
+impl FinishSignal {
+    fn new() -> Self {
+        let (tx, _) = tokio::sync::broadcast::channel(16);
+        Self { tx, pending: Arc::new(Mutex::new(0)) }
+    }
+
+    /// Whether a run was already waiting for it.
+    fn send(&self, _: ()) -> bool {
+        let mut pending = self.pending.lock().unwrap();
+        if self.tx.receiver_count() == 0 {
+            *pending += 1;
+            return false;
+        }
+        let _ = self.tx.send(());
+        true
+    }
+
+    fn subscribe(&self) -> FinishWait {
+        let rx = self.tx.subscribe();
+        let mut pending = self.pending.lock().unwrap();
+        let early = *pending > 0;
+        *pending = pending.saturating_sub(1);
+        FinishWait { early, rx }
+    }
+}
+
+impl FinishWait {
+    async fn recv(&mut self) {
+        if !self.early {
+            let _ = self.rx.recv().await;
+        }
+    }
+}
+
 /// A turn that ends only when the test says so.
 struct HeldHarness {
-    finish: tokio::sync::broadcast::Sender<()>,
+    finish: FinishSignal,
     prompts: Arc<Mutex<Vec<String>>>,
     prompt_ready: Arc<tokio::sync::Notify>,
     /// Answers to the approvals runs asked for (`ask:<command>` prompts).
@@ -771,7 +819,7 @@ impl Harness for HeldHarness {
             message: "limit".into(), code: Some("usage_weekly".into()), resets_at: Some(1_000_500),
         })));
         let done = futures::stream::once(async move {
-            let _ = finish.recv().await;
+            finish.recv().await;
             Ok(AgentEvent::Done {
                 status: if limited { DoneStatus::Errored } else { DoneStatus::Completed },
                 result: None,
@@ -787,7 +835,7 @@ struct Rig {
     core: EngineCore,
     wakes: OrchestratorWakes,
     clock: Arc<AtomicI64>,
-    finish: tokio::sync::broadcast::Sender<()>,
+    finish: FinishSignal,
     prompts: Arc<Mutex<Vec<String>>>,
     prompt_ready: Arc<tokio::sync::Notify>,
     answers: Arc<Mutex<Vec<Vec<mast_proto::UserInputAnswer>>>>,
@@ -798,7 +846,7 @@ impl Rig {
     async fn new() -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.keep();
-        let (finish, _) = tokio::sync::broadcast::channel(16);
+        let finish = FinishSignal::new();
         let prompts = Arc::new(Mutex::new(Vec::new()));
         let prompt_ready = Arc::new(tokio::sync::Notify::new());
         let answers = Arc::new(Mutex::new(Vec::new()));
