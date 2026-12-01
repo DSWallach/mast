@@ -7,8 +7,8 @@
 //! model. A model whose catalog entry lists no window option starts without
 //! one, with a note. Where a model does offer windows, a wanted size above the
 //! largest launches at that largest with a note, an exact size is applied, and
-//! any other size is refused so the chat is not created (a default 200K the
-//! model does not offer is the one exception, see `applied_window`).
+//! any other size at or below the largest is rounded up to the smallest size
+//! offered above it, with a note.
 //! The built-in default (200K) lives in `mast_proto`, not here.
 
 use mast_proto::work_outline::WorkOutlineSnapshot;
@@ -63,9 +63,9 @@ enum Window {
     Clamped(u64, String),
     /// The model offers no window option, so there is nothing to set.
     NotOffered,
-    /// The model offers windows but not the wanted one: the launch must not
-    /// run with another size.
-    Unavailable,
+    /// The wanted size is between offered sizes or below the smallest: the
+    /// smallest offered size above it, with a note.
+    RoundedUp(u64, String),
 }
 
 /// Harnesses known to apply a context window, for which an unreadable catalog
@@ -82,14 +82,10 @@ pub(crate) fn lists_a_window(models: &[Model]) -> bool {
 
 fn applied_window(wanted: u64, offered: &[(u64, String)]) -> Window {
     let Some((largest, largest_choice)) = offered.last() else { return Window::NotOffered };
-    if let Some((_, choice)) = offered.iter().find(|(size, _)| *size == wanted) {
-        Window::Applied(choice.clone())
-    } else if wanted > *largest {
-        Window::Clamped(*largest, largest_choice.clone())
-    } else if wanted == mast_proto::DEFAULT_WORKER_CONTEXT_WINDOW {
-        Window::NotOffered
-    } else {
-        Window::Unavailable
+    match offered.iter().find(|(size, _)| *size >= wanted) {
+        Some((size, choice)) if *size == wanted => Window::Applied(choice.clone()),
+        Some((size, choice)) => Window::RoundedUp(*size, choice.clone()),
+        None => Window::Clamped(*largest, largest_choice.clone()),
     }
 }
 
@@ -401,18 +397,18 @@ pub(crate) fn with_role_defaults(
                 ));
                 config.model_options.insert(CONTEXT_WINDOW_OPTION.into(), choice.into());
             }
+            Window::RoundedUp(size, choice) => {
+                notes.push(format!(
+                    "The {} default context window {wanted} is not offered by {} on {harness}; started at the next size up, {size}.",
+                    role.as_str(),
+                    config.model.as_deref().unwrap_or("the default model"),
+                ));
+                config.model_options.insert(CONTEXT_WINDOW_OPTION.into(), choice.into());
+            }
             Window::NotOffered => notes.push(format!(
                 "The {} default context window {wanted} is not offered on {harness}; no window is set, so it stays at the harness default (200K on Claude).",
                 role.as_str()
             )),
-            Window::Unavailable => {
-                return Err(format!(
-                    "The {} default context window {wanted} cannot be applied to {} on {harness}, which offers {}. The chat was not created.",
-                    role.as_str(),
-                    config.model.as_deref().unwrap_or("the default model"),
-                    offered.iter().map(|(size, _)| size.to_string()).collect::<Vec<_>>().join(", "),
-                ));
-            }
         }
     }
     p.config = Some(config);
@@ -722,8 +718,8 @@ mod tests {
         assert_eq!(offered_windows(&catalog, None).len(), 2, "no model names the first one");
         let offered = offered_windows(&catalog, Some("wide"));
         assert!(matches!(applied_window(1_000_000, &offered), Window::Applied(choice) if choice == "1m"));
-        assert!(matches!(applied_window(500_000, &offered), Window::Unavailable), "between sizes is never rounded");
-        assert!(matches!(applied_window(64_000, &offered), Window::Unavailable), "below the smallest is never rounded");
+        assert!(matches!(applied_window(500_000, &offered), Window::RoundedUp(1_000_000, choice) if choice == "1m"));
+        assert!(matches!(applied_window(64_000, &offered), Window::RoundedUp(200_000, choice) if choice == "200k"));
         assert!(matches!(applied_window(64_000, &[]), Window::NotOffered));
     }
 
@@ -731,9 +727,27 @@ mod tests {
     fn a_wanted_window_above_the_largest_clamps_to_it_and_nothing_else_does() {
         let offered = vec![(200_000, "200k".to_string()), (272_000, "272000".to_string())];
         assert!(matches!(applied_window(500_000, &offered), Window::Clamped(272_000, choice) if choice == "272000"));
-        assert!(matches!(applied_window(250_000, &offered), Window::Unavailable));
-        let no_200k = vec![(128_000, "128000".to_string()), (272_000, "272000".to_string())];
-        assert!(matches!(applied_window(200_000, &no_200k), Window::NotOffered), "an unoffered default is a note, not a failure");
+        assert!(matches!(applied_window(272_000, &offered), Window::Applied(_)), "the largest itself is exact, not clamped");
+        assert!(!matches!(applied_window(250_000, &offered), Window::Clamped(..)));
+    }
+
+    #[test]
+    fn a_wanted_window_that_is_not_offered_rounds_up_to_the_next_size() {
+        let no_200k = vec![
+            (128_000, "128000".to_string()),
+            (272_000, "272000".to_string()),
+            (500_000, "500000".to_string()),
+        ];
+        let default = mast_proto::DEFAULT_WORKER_CONTEXT_WINDOW;
+        assert!(
+            matches!(applied_window(default, &no_200k), Window::RoundedUp(272_000, choice) if choice == "272000"),
+            "an unoffered default rounds up"
+        );
+        assert!(
+            matches!(applied_window(300_000, &no_200k), Window::RoundedUp(500_000, choice) if choice == "500000"),
+            "so does a size the user chose"
+        );
+        assert!(matches!(applied_window(64_000, &no_200k), Window::RoundedUp(128_000, _)), "below the smallest too");
     }
 
     #[test]
