@@ -250,6 +250,7 @@ pub fn render(
                 "details-project" => mast_ui::snapshot::project_details_fixture(data_dir, cx).into(),
                 "details-models-space" => mast_ui::snapshot::models_space_fixture(data_dir, cx).into(),
                 "details-models-editor" => mast_ui::snapshot::models_editor_fixture(data_dir, cx).into(),
+                "details-models-space-editor" => mast_ui::snapshot::models_space_editor_fixture(data_dir, cx).into(),
                 "details-collapsed" => mast_ui::snapshot::collapsed_details_fixture(data_dir, cx).into(),
                 "tracker-docked-narrow" => mast_ui::snapshot::tracker_docked_narrow_fixture(data_dir, cx).into(),
                 "start-chat-prefill" => mast_ui::snapshot::start_chat_prefill_fixture(data_dir, cx).into(),

@@ -149,6 +149,7 @@ fn render_preview(request: Option<&serde_json::Value>) -> anyhow::Result<std::pa
         "details-project",
         "details-models-space",
         "details-models-editor",
+        "details-models-space-editor",
         "details-collapsed",
         "tracker-docked-narrow",
         "start-chat-prefill",
