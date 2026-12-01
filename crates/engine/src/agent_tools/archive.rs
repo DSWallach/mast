@@ -353,6 +353,11 @@ impl AgentToolsService {
         self.workspace
             .set_chat_archived(&chat.id, args.archived)
             .map_err(|e| AgentToolError::invalid(e.to_string()))?;
+        if args.archived
+            && let Some(sessions) = lock(&self.sessions).clone()
+        {
+            sessions.stop_archived_chat(&chat.id);
+        }
         if args.archived {
             let orchestrator_title = chats
                 .iter()

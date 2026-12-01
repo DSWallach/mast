@@ -22,6 +22,9 @@ pub const MANAGER_STATUS_SECTIONS: [&str; 6] = [
     "Recent user requests",
 ];
 
+const STATUS_DATE_PLACEHOLDER: &str = "<date and time>";
+const STATUS_SECTION_PLACEHOLDER: &str = "<Content from the current record>";
+
 /// Whether `role` names the status record, in any case.
 pub fn is_manager_status_role(role: &str) -> bool {
     role.trim().eq_ignore_ascii_case(MANAGER_STATUS_ROLE)
@@ -39,16 +42,22 @@ pub fn validate_manager_status(content: &str) -> Result<(), String> {
             MANAGER_STATUS_MAX_BYTES / 1024
         ));
     }
-    let stamped = content
+    let updated = content
         .lines()
         .map(str::trim)
         .find(|line| !line.is_empty())
         .and_then(|line| line.strip_prefix("Updated:"))
-        .is_some_and(|rest| !rest.trim().is_empty());
-    if !stamped {
+        .map(str::trim)
+        .filter(|rest| !rest.is_empty());
+    let Some(updated) = updated else {
         return Err(
             "start the document with `Updated: <date and time>` using the current date and time, for example `Updated: 2026-11-29 09:30 UTC`. An unchanged document records no revision"
                 .into(),
+        );
+    };
+    if updated == STATUS_DATE_PLACEHOLDER {
+        return Err(
+            "replace the example's `Updated:` placeholder with the current date and time".into(),
         );
     }
     let headings: Vec<&str> = content
@@ -59,8 +68,11 @@ pub fn validate_manager_status(content: &str) -> Result<(), String> {
     let expected = MANAGER_STATUS_SECTIONS;
     if headings != expected {
         let sections =
-            expected.map(|heading| format!("## {heading}\n<Content from the current record>"));
-        let example = format!("Updated: <date and time>\n\n{}", sections.join("\n\n"));
+            expected.map(|heading| format!("## {heading}\n{STATUS_SECTION_PLACEHOLDER}"));
+        let example = format!(
+            "Updated: {STATUS_DATE_PLACEHOLDER}\n\n{}",
+            sections.join("\n\n")
+        );
         return Err(format!(
             "the status document needs exactly these level-two headings, in order: {}. Found: {}. Fill each section from the current record and update what changed. Write `None` only where a section is genuinely empty. Replace all placeholders before publishing.\nExample status document:\n{example}",
             expected.join(" | "),
@@ -70,6 +82,12 @@ pub fn validate_manager_status(content: &str) -> Result<(), String> {
                 headings.join(" | ")
             }
         ));
+    }
+    if content
+        .lines()
+        .any(|line| line.trim() == STATUS_SECTION_PLACEHOLDER)
+    {
+        return Err("replace the example's section placeholders with the current record. Write `None` only for a genuinely empty section".into());
     }
     Ok(())
 }
@@ -94,7 +112,10 @@ the user stated a goal, decision or preference), call `artifact_publish` once wi
 `title: \"Manager status\"` and the whole document as inline `content` (no `path`; you cannot write files). \
 Start with a line `Updated: <current date and time>`, then use exactly these level-two sections in order: Goals and priorities; Active work items and workers; Decisions; \
 Open questions; Standing preferences; Recent user requests (the last 5, quoted verbatim). Write \"None\" for an \
-empty section. Rewrite the whole document each time so it stands alone for a successor.";
+empty section. End every Decisions and Standing preferences bullet with \"(user, <date>)\". Delete a bullet \
+the user reversed; do not keep it or append a correction. Mark a request under Recent user requests that is done \
+or superseded with \"(done <date>)\" or \"(superseded <date>)\". Rewrite the whole document each time so it \
+stands alone for a successor.";
 
 /// What Mast sends when a state-changing turn ended without a new revision.
 /// It stands alone: a manager whose instructions predate the status rule can
@@ -109,7 +130,8 @@ pub fn manager_status_nudge_text(baseline_revision: u32) -> String {
         "{} for the Manager status record]\nYour last turn changed state but did not publish a new Manager status ({basis}). \
 Publish it now with `artifact_publish`: `role: \"manager-status\"`, `title: \"Manager status\"`, the whole document as inline `content` (no `path`), a one-line `note` and an `idempotencyKey`. \
 Start the document with a line `Updated: <current date and time>`, then exactly these level-two sections in order: {sections}. \
-Put the last {recent} user requests word for word under the last one, and write \"None\" under an empty section. Then stop; do not do other work in this turn.",
+Put the last {recent} user requests word for word under the last one, and write \"None\" under an empty section. \
+End every Decisions and Standing preferences bullet with \"(user, <date>)\", delete a bullet the user reversed, and mark a done or superseded request \"(done <date>)\" or \"(superseded <date>)\". Then stop; do not do other work in this turn.",
         crate::SYSTEM_MESSAGE_PREFIX,
         sections = MANAGER_STATUS_SECTIONS.join("; "),
         recent = MANAGER_STATUS_RECENT_REQUESTS,
@@ -159,6 +181,30 @@ mod tests {
     }
 
     #[test]
+    fn literal_manager_status_example_placeholders_are_refused() {
+        let good = document();
+        let placeholder_date =
+            good.replacen("Updated: 2026-11-18 09:00", "Updated: <date and time>", 1);
+        assert!(
+            validate_manager_status(&placeholder_date)
+                .unwrap_err()
+                .contains("`Updated:` placeholder")
+        );
+        let placeholder_body = good.replacen("None", "  <Content from the current record>  ", 1);
+        assert!(
+            validate_manager_status(&placeholder_body)
+                .unwrap_err()
+                .contains("section placeholders")
+        );
+        let mentions_placeholder = good.replacen(
+            "None",
+            "Discussed the label `<Content from the current record>`.",
+            1,
+        );
+        assert_eq!(validate_manager_status(&mentions_placeholder), Ok(()));
+    }
+
+    #[test]
     fn an_oversized_document_is_refused() {
         let big = format!("{}{}", document(), "x".repeat(MANAGER_STATUS_MAX_BYTES));
         assert!(validate_manager_status(&big).unwrap_err().contains("KB"));
@@ -201,5 +247,29 @@ mod tests {
             assert!(text.contains(section), "{section}");
         }
         assert!(text.contains("Updated:") && text.contains("inline `content`"));
+        assert!(text.contains("(user, <date>)") && text.contains("(superseded <date>)"));
+    }
+
+    #[test]
+    fn the_rule_dates_decisions_deletes_reversals_and_marks_requests() {
+        assert!(MANAGER_STATUS_RULE.contains("\"(user, <date>)\""));
+        assert!(MANAGER_STATUS_RULE.contains("Delete a bullet the user reversed"));
+        assert!(MANAGER_STATUS_RULE.contains("\"(done <date>)\""));
+        assert!(MANAGER_STATUS_RULE.contains("\"(superseded <date>)\""));
+    }
+
+    #[test]
+    fn markers_and_dates_do_not_change_what_the_validator_accepts() {
+        let marked = document()
+            .replace(
+                "## Decisions\nNone\n",
+                "## Decisions\n- Use option A (user, 2026-11-29)\n",
+            )
+            .replace(
+                "## Recent user requests\nNone\n",
+                "## Recent user requests\n- \"start a worker\" (done 2026-11-29)\n",
+            );
+        assert_ne!(marked, document());
+        assert_eq!(validate_manager_status(&marked), Ok(()));
     }
 }

@@ -1,0 +1,873 @@
+//! Directive ledger rows (instruction supersession, IS-T1): `directives`,
+//! `directiveCopies` and `directiveSetRevisions`.
+//!
+//! Mechanism layer, same write rules as the other outline kinds
+//! (create-if-absent that never revives a tombstone, `update` ops without
+//! immutable fields, clock observation, size gate, one batch per logical
+//! mutation):
+//!
+//! - directives: id `derive_id(operationId, "directive")`; `spaceId`,
+//!   `projectItemId`, `seq`, `scope`, `kind`, `topic`, `text`, `source`,
+//!   `supersedes`, `expiresWhen`, `rationale`, `createdBy`, `createdAt` and
+//!   `inputsHash` are written once. `approval`, `rejection` and `expiry` are
+//!   ONE last-writer-wins field each; the status is derived at read time by
+//!   [`mast_proto::directives::resolve_directives`] (an approval beats any
+//!   rejection, so concurrent reviews converge to approved).
+//! - copies and set revisions are immutable rows (`derive_id(operationId,
+//!   "directiveCopy" / "directiveSetRevision")`).
+//!
+//! Only a user actor writes `approval` or `rejection`; the system writes
+//! only `expiry` and set revisions; agents propose and record copies. The
+//! engine verifies a `userMessage` source before an agent's proposal gets
+//! here; this layer only checks that the cited Chat is the agent's own.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use mast_proto::directives::{
+    DirectiveAcceptScope, DirectiveCopy, DirectiveCopyKind, DirectiveDecisionAction,
+    DirectiveExpiry, DirectiveKind, DirectiveRecord, DirectiveScopeKind,
+    DirectiveSetRevision, DirectiveSource, DirectiveStatus, DirectiveView, ExpireDirectiveParams,
+    ProposeDirectiveParams, RecordDirectiveCopyParams, RecordDirectiveSetRevisionParams,
+    ReviewDirectivesParams, current_entries, in_project_set, label_for, limits as dlimits,
+    resolve_directives, roles as droles, set_hash, supersedes_cycle,
+};
+use mast_proto::work_outline::{WorkItemStatus, WorkOutlineActorKind};
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+
+use super::materialize::{actor_field, i64_field, str_field};
+use super::*;
+
+pub const KIND_DIRECTIVES: &str = "directives";
+pub const KIND_DIRECTIVE_COPIES: &str = "directiveCopies";
+pub const KIND_DIRECTIVE_SET_REVISIONS: &str = "directiveSetRevisions";
+
+fn unauthorized(message: impl Into<String>) -> WorkOutlineError {
+    WorkOutlineError::unauthorized(message)
+}
+
+fn field<T: DeserializeOwned>(row: &RegistryRow, key: &str) -> Option<T> {
+    row.fields
+        .get(key)
+        .filter(|v| !v.is_null())
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+}
+
+/// One `directives` row, every field decoded on its own (an unreadable
+/// field degrades to its default instead of dropping the row).
+fn decode_directive(row: &RegistryRow) -> Option<DirectiveRecord> {
+    Some(DirectiveRecord {
+        id: row.id.clone(),
+        space_id: str_field(row, "spaceId").filter(|s| !s.is_empty())?,
+        project_item_id: str_field(row, "projectItemId"),
+        seq: field(row, "seq").unwrap_or(0),
+        scope: field(row, "scope").unwrap_or_default(),
+        kind: field(row, "kind").unwrap_or(DirectiveKind::Unknown),
+        topic: str_field(row, "topic").unwrap_or_default(),
+        text: str_field(row, "text").unwrap_or_default(),
+        source: field(row, "source").unwrap_or_default(),
+        supersedes: field(row, "supersedes").unwrap_or_default(),
+        expires_when: field(row, "expiresWhen"),
+        rationale: str_field(row, "rationale"),
+        created_by: actor_field(row, "createdBy"),
+        created_at: i64_field(row, "createdAt").unwrap_or(0),
+        approval: field(row, "approval"),
+        rejection: field(row, "rejection"),
+        expiry: field(row, "expiry"),
+    })
+}
+
+fn decode_copy(row: &RegistryRow) -> Option<DirectiveCopy> {
+    Some(DirectiveCopy {
+        id: row.id.clone(),
+        directive_id: str_field(row, "directiveId")?,
+        kind: field(row, "kind").unwrap_or(DirectiveCopyKind::Unknown),
+        locator: str_field(row, "locator").unwrap_or_default(),
+        device_id: str_field(row, "deviceId"),
+        hash: str_field(row, "hash"),
+        retired_at: i64_field(row, "retiredAt"),
+        recorded_by: actor_field(row, "recordedBy"),
+        recorded_at: i64_field(row, "recordedAt").unwrap_or(0),
+    })
+}
+
+fn decode_set_revision(row: &RegistryRow) -> Option<DirectiveSetRevision> {
+    Some(DirectiveSetRevision {
+        id: row.id.clone(),
+        space_id: str_field(row, "spaceId")?,
+        project_item_id: str_field(row, "projectItemId"),
+        generation: field(row, "generation").unwrap_or(0),
+        entries: field(row, "entries").unwrap_or_default(),
+        hash: str_field(row, "hash").unwrap_or_default(),
+        approved_by: actor_field(row, "approvedBy"),
+        approved_at: i64_field(row, "approvedAt"),
+        holder_chat_id: str_field(row, "holderChatId"),
+        created_by: actor_field(row, "createdBy"),
+        created_at: i64_field(row, "createdAt").unwrap_or(0),
+    })
+}
+
+fn check_topic(topic: &str) -> Outcome<()> {
+    if topic.chars().count() > dlimits::MAX_TOPIC_CHARS {
+        return Err(err(
+            WorkOutlineErrorCode::LimitExceeded,
+            format!("The topic is limited to {} characters", dlimits::MAX_TOPIC_CHARS),
+        ));
+    }
+    let valid = topic
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b));
+    if !valid {
+        return Err(invalid("A topic is a lowercase slug such as cargo.slots"));
+    }
+    Ok(())
+}
+
+fn check_directive_text(text: &str) -> Outcome<()> {
+    check_text("The directive text", text, dlimits::MAX_TEXT_CHARS, true)
+}
+
+fn is_hex(value: &str, min: usize, max: usize) -> bool {
+    (min..=max).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+impl RegistryDoc {
+    // ── reads ──────────────────────────────────────────────────────────────
+
+    /// The stored directive rows of `space_id`.
+    pub fn directive_records(&self, space_id: &str) -> Vec<DirectiveRecord> {
+        self.overlay_rows(KIND_DIRECTIVES)
+            .iter()
+            .filter_map(decode_directive)
+            .filter(|r| r.space_id == space_id)
+            .collect()
+    }
+
+    /// The copy rows of `space_id`'s directives.
+    pub fn directive_copies(&self, space_id: &str) -> Vec<DirectiveCopy> {
+        let ids: BTreeSet<String> =
+            self.directive_records(space_id).into_iter().map(|r| r.id).collect();
+        self.overlay_rows(KIND_DIRECTIVE_COPIES)
+            .iter()
+            .filter_map(decode_copy)
+            .filter(|c| ids.contains(&c.directive_id))
+            .collect()
+    }
+
+    /// The set revisions of `space_id`, oldest generation first.
+    pub fn directive_set_revisions(&self, space_id: &str) -> Vec<DirectiveSetRevision> {
+        let mut revisions: Vec<DirectiveSetRevision> = self
+            .overlay_rows(KIND_DIRECTIVE_SET_REVISIONS)
+            .iter()
+            .filter_map(decode_set_revision)
+            .filter(|r| r.space_id == space_id)
+            .collect();
+        revisions.sort_by(|a, b| (a.generation, a.created_at, &a.id).cmp(&(b.generation, b.created_at, &b.id)));
+        revisions
+    }
+
+    /// Ids of `space_id`'s completed work items (the `itemCompleted` expiry).
+    pub fn completed_work_items(&self, space_id: &str) -> BTreeSet<String> {
+        self.outline_tree(space_id)
+            .items
+            .values()
+            .filter(|item| item.status == WorkItemStatus::Completed)
+            .map(|item| item.id.clone())
+            .collect()
+    }
+
+    /// `space_id`'s directives resolved at `now_ms`.
+    pub fn directive_views(&self, space_id: &str, now_ms: i64) -> Vec<DirectiveView> {
+        resolve_directives(
+            &self.directive_records(space_id),
+            &self.directive_copies(space_id),
+            &self.completed_work_items(space_id),
+            now_ms,
+        )
+    }
+
+    /// The nearest project (an `isProject` item) at or above `work_item_id`.
+    pub fn project_of_item(&self, space_id: &str, work_item_id: &str) -> Option<String> {
+        let tree = self.outline_tree(space_id);
+        let mut current = Some(work_item_id.to_owned());
+        let mut seen = BTreeSet::new();
+        while let Some(id) = current {
+            if !seen.insert(id.clone()) {
+                return None;
+            }
+            if tree.items.get(&id).is_some_and(|item| item.is_project) {
+                return Some(id);
+            }
+            current = tree.parent.get(&id).cloned().flatten();
+        }
+        None
+    }
+
+    /// `item` and its effective ancestors, nearest first (empty for an item
+    /// not in the Space).
+    pub fn item_ancestry(&self, space_id: &str, item: &str) -> Vec<String> {
+        let tree = self.outline_tree(space_id);
+        let mut chain = Vec::new();
+        let mut current = Some(item.to_owned()).filter(|id| tree.items.contains_key(id));
+        while let Some(id) = current {
+            if chain.contains(&id) {
+                break;
+            }
+            current = tree.parent.get(&id).cloned().flatten();
+            chain.push(id);
+        }
+        chain
+    }
+
+    /// Whether `ancestor` is `item` or one of its effective ancestors.
+    pub(super) fn item_or_ancestor(&self, space_id: &str, item: &str, ancestor: &str) -> bool {
+        self.item_ancestry(space_id, item).iter().any(|id| id == ancestor)
+    }
+
+    fn live_directive(&self, id: &str) -> Outcome<DirectiveRecord> {
+        check_id("directive", id)?;
+        let row = self
+            .overlay_row(KIND_DIRECTIVES, id)
+            .ok_or_else(|| not_found("Directive not found"))?;
+        decode_directive(&row).ok_or_else(|| invalid("Directive row is malformed"))
+    }
+
+    /// `Ok(Some(id))` when `id` is live with the same inputs (a replay),
+    /// `Ok(None)` when absent.
+    fn created_replay(&self, kind: &str, id: &str, hash: &str, what: &str) -> Outcome<Option<String>> {
+        match self.row_state(kind, id) {
+            RowState::Live => {
+                let stored = self
+                    .overlay_row(kind, id)
+                    .and_then(|row| row.fields.get("inputsHash").cloned());
+                if stored == Some(json!(hash)) {
+                    Ok(Some(id.to_owned()))
+                } else {
+                    Err(err(
+                        WorkOutlineErrorCode::OperationConflict,
+                        format!("operationId was already used for a different {what}"),
+                    ))
+                }
+            }
+            RowState::Tombstoned => Err(not_found(format!("This {what} was deleted"))),
+            RowState::Absent => Ok(None),
+        }
+    }
+
+    // ── mutations ──────────────────────────────────────────────────────────
+
+    /// `proposeDirective`. A user's directive is approved in the same batch.
+    pub fn propose_directive(
+        &mut self,
+        p: &ProposeDirectiveParams,
+        actor: &WorkOutlineActor,
+        now_ms: i64,
+    ) -> Outcome<String> {
+        check_operation_id(&p.operation_id)?;
+        check_directive_text(&p.text)?;
+        check_topic(&p.topic)?;
+        if p.kind == DirectiveKind::Unknown {
+            return Err(invalid("Unknown directive kind"));
+        }
+        if let Some(rationale) = &p.rationale {
+            check_text("The rationale", rationale, dlimits::MAX_REASON_CHARS, false)?;
+        }
+        if p.supersedes.len() > dlimits::MAX_SUPERSEDES {
+            return Err(err(
+                WorkOutlineErrorCode::LimitExceeded,
+                format!("A directive supersedes at most {} others", dlimits::MAX_SUPERSEDES),
+            ));
+        }
+        let id = derive_id(&p.operation_id, droles::DIRECTIVE);
+        let hash = inputs_hash(p);
+        if let Some(id) = self.created_replay(KIND_DIRECTIVES, &id, &hash, "directive")? {
+            return Ok(id);
+        }
+
+        let actor_space = match &actor.chat_id {
+            Some(chat) if actor.kind == WorkOutlineActorKind::Agent => self
+                .chat(chat)
+                .ok()
+                .flatten()
+                .and_then(|c| c.space_id)
+                .filter(|s| !s.is_empty()),
+            _ => None,
+        };
+        let (space_id, work_item_id) = match p.scope.scope {
+            DirectiveScopeKind::SpaceRoot => {
+                if p.scope.work_item_id.is_some() {
+                    return Err(invalid("A Space-root directive cannot name a work item"));
+                }
+                let space = p
+                    .space_id
+                    .clone()
+                    .or_else(|| actor_space.clone())
+                    .ok_or_else(|| invalid("A Space-root directive needs a spaceId"))?;
+                (space, None)
+            }
+            DirectiveScopeKind::WorkItem => {
+                let item_id = p
+                    .scope
+                    .work_item_id
+                    .as_deref()
+                    .ok_or_else(|| invalid("A work-item directive needs a workItemId"))?;
+                let item = self.live_item(item_id)?;
+                if item.archived() {
+                    return Err(err(WorkOutlineErrorCode::Archived, "The work item is archived"));
+                }
+                if p.space_id.as_ref().is_some_and(|s| *s != item.space_id) {
+                    return Err(err(
+                        WorkOutlineErrorCode::CrossSpace,
+                        "The work item belongs to another Space",
+                    ));
+                }
+                (item.space_id, Some(item_id.to_owned()))
+            }
+            DirectiveScopeKind::Unknown => return Err(invalid("Unknown directive scope")),
+        };
+        self.require_space(&space_id)?;
+        if actor_space.as_ref().is_some_and(|s| *s != space_id) {
+            return Err(err(
+                WorkOutlineErrorCode::CrossSpace,
+                "The agent's Chat belongs to another Space",
+            ));
+        }
+
+        let source = self.checked_directive_source(p.source.as_ref(), actor, &space_id)?;
+        if let Some(expiry) = &p.expires_when {
+            match expiry {
+                DirectiveExpiry::ItemCompleted { work_item_id } => {
+                    if self.live_item(work_item_id).map(|i| i.space_id).ok().as_deref()
+                        != Some(space_id.as_str())
+                    {
+                        return Err(not_found("The expiry's work item is not in this Space"));
+                    }
+                }
+                DirectiveExpiry::At { at } if *at <= 0 => {
+                    return Err(invalid("An expiry time must be a positive timestamp"));
+                }
+                DirectiveExpiry::At { .. } => {}
+                DirectiveExpiry::CommitLanded { sha } if !is_hex(sha, 7, 64) => {
+                    return Err(invalid("A commit expiry needs a hex SHA"));
+                }
+                DirectiveExpiry::CommitLanded { .. } => {}
+                DirectiveExpiry::Unknown => return Err(invalid("Unknown expiry condition")),
+            }
+        }
+
+        let records = self.directive_records(&space_id);
+        let mut supersedes: Vec<String> = Vec::new();
+        for target in &p.supersedes {
+            check_id("superseded directive", target)?;
+            if !records.iter().any(|r| r.id == *target) {
+                return Err(not_found(format!("Superseded directive {target} is not in this Space")));
+            }
+            if !supersedes.contains(target) {
+                supersedes.push(target.clone());
+            }
+        }
+        let links: Vec<(String, String)> =
+            supersedes.iter().map(|t| (id.clone(), t.clone())).collect();
+        if let Some((from, to)) = supersedes_cycle(&records, &links, now_ms) {
+            return Err(invalid(format!(
+                "Refused: {} superseding {} would create a supersedes cycle",
+                label_or_id(&records, &from),
+                label_or_id(&records, &to),
+            )));
+        }
+
+        let project_item_id = work_item_id
+            .as_deref()
+            .and_then(|item| self.project_of_item(&space_id, item));
+        let seq = records.iter().map(|r| r.seq).max().unwrap_or(0) + 1;
+        let mut set = BTreeMap::from([
+            ("spaceId".to_owned(), json!(space_id)),
+            ("seq".to_owned(), json!(seq)),
+            ("scope".to_owned(), serde_json::to_value(&p.scope).unwrap_or(Value::Null)),
+            ("kind".to_owned(), json!(p.kind.as_str())),
+            ("topic".to_owned(), json!(p.topic)),
+            ("text".to_owned(), json!(p.text.trim())),
+            ("source".to_owned(), serde_json::to_value(&source).unwrap_or(Value::Null)),
+            ("createdBy".to_owned(), actor_row_value(actor)),
+            ("createdAt".to_owned(), json!(now_ms)),
+            ("inputsHash".to_owned(), json!(hash)),
+            ("v".to_owned(), json!(WORK_OUTLINE_ROW_VERSION)),
+        ]);
+        if let Some(project) = &project_item_id {
+            set.insert("projectItemId".to_owned(), json!(project));
+        }
+        if !supersedes.is_empty() {
+            set.insert("supersedes".to_owned(), json!(supersedes));
+        }
+        if let Some(expiry) = &p.expires_when {
+            set.insert("expiresWhen".to_owned(), serde_json::to_value(expiry).unwrap_or(Value::Null));
+        }
+        if let Some(rationale) = p.rationale.as_ref().filter(|r| !r.trim().is_empty()) {
+            set.insert("rationale".to_owned(), json!(rationale));
+        }
+        if actor.kind == WorkOutlineActorKind::User {
+            set.insert(
+                "approval".to_owned(),
+                json!({ "by": actor_row_value(actor), "at": now_ms }),
+            );
+        }
+        let extra: Vec<(&str, &str)> =
+            work_item_id.as_deref().map(|w| (KIND_WORK_ITEMS, w)).into_iter().collect();
+        self.commit(vec![Planned::upsert(KIND_DIRECTIVES, &id, set)], &extra)?;
+        Ok(id)
+    }
+
+    /// The source a proposal is stored with: the default for the actor, or
+    /// the given one when that actor may claim it.
+    fn checked_directive_source(
+        &self,
+        source: Option<&DirectiveSource>,
+        actor: &WorkOutlineActor,
+        space_id: &str,
+    ) -> Outcome<DirectiveSource> {
+        let own_chat = actor.chat_id.clone().unwrap_or_default();
+        let source = match (actor.kind, source) {
+            (WorkOutlineActorKind::User, None) => return Ok(DirectiveSource::User {}),
+            (WorkOutlineActorKind::Agent, None) => {
+                return Ok(DirectiveSource::Agent { chat_id: own_chat });
+            }
+            (WorkOutlineActorKind::System, None) => {
+                return Err(invalid("A system directive needs a source"));
+            }
+            (_, Some(source)) => source,
+        };
+        match source {
+            DirectiveSource::UserMessage { chat_id, message_id, excerpt, content_hash } => {
+                if actor.kind == WorkOutlineActorKind::System {
+                    return Err(unauthorized("The system cannot cite a user message"));
+                }
+                if actor.kind == WorkOutlineActorKind::Agent && *chat_id != own_chat {
+                    return Err(unauthorized("Agents may only cite a message in their own Chat"));
+                }
+                check_id("cited Chat", chat_id)?;
+                check_text("The cited message id", message_id, 256, true)?;
+                check_text("The excerpt", excerpt, dlimits::MAX_EXCERPT_CHARS, true)?;
+                if !is_hex(content_hash, 64, 64) {
+                    return Err(invalid("The cited message needs a sha256 content hash"));
+                }
+            }
+            DirectiveSource::Agent { chat_id } => {
+                if actor.kind != WorkOutlineActorKind::Agent || *chat_id != own_chat {
+                    return Err(unauthorized("An agent source names the proposing agent's own Chat"));
+                }
+            }
+            DirectiveSource::Instruction { instruction_id } => {
+                let instruction = self.live_instruction(instruction_id)?;
+                if instruction.space_id != space_id {
+                    return Err(err(
+                        WorkOutlineErrorCode::CrossSpace,
+                        "The instruction belongs to another Space",
+                    ));
+                }
+            }
+            DirectiveSource::Import { locator } => {
+                if actor.kind == WorkOutlineActorKind::Agent {
+                    return Err(unauthorized("Agents cannot record imported directives"));
+                }
+                check_text("The import locator", locator, dlimits::MAX_LOCATOR_CHARS, true)?;
+            }
+            DirectiveSource::User {} => {
+                if actor.kind != WorkOutlineActorKind::User {
+                    return Err(unauthorized("Only the user can record a directive as their own"));
+                }
+            }
+            DirectiveSource::Unknown => return Err(invalid("Unknown directive source")),
+        }
+        Ok(source.clone())
+    }
+
+    /// `reviewDirectives` (user only; checked by the dispatcher). Decisions
+    /// first, then `acceptAll` for the pending directives no decision names.
+    /// One batch.
+    pub fn review_directives(
+        &mut self,
+        p: &ReviewDirectivesParams,
+        actor: &WorkOutlineActor,
+        now_ms: i64,
+    ) -> Outcome<()> {
+        check_operation_id(&p.operation_id)?;
+        self.require_space(&p.space_id)?;
+        if p.decisions.len() > dlimits::MAX_DECISIONS {
+            return Err(err(
+                WorkOutlineErrorCode::LimitExceeded,
+                format!("At most {} decisions per review", dlimits::MAX_DECISIONS),
+            ));
+        }
+        if let Some(project) = &p.project_item_id
+            && self.live_item(project)?.space_id != p.space_id
+        {
+            return Err(err(WorkOutlineErrorCode::CrossSpace, "The project belongs to another Space"));
+        }
+        let records = self.directive_records(&p.space_id);
+        let views = resolve_directives(&records, &[], &self.completed_work_items(&p.space_id), now_ms);
+        let record_of = |id: &str| records.iter().find(|r| r.id == id);
+        let view_of = |id: &str| views.iter().find(|v| v.id == id);
+        let by = actor_row_value(actor);
+        let mut plan = Vec::new();
+        let mut named = BTreeSet::new();
+        let mut new_links: Vec<(String, String)> = Vec::new();
+        for decision in &p.decisions {
+            let record = record_of(&decision.directive_id)
+                .ok_or_else(|| not_found(format!("Directive {} is not in this Space", decision.directive_id)))?;
+            let view = view_of(&record.id).ok_or_else(|| not_found("Directive not found"))?;
+            if !named.insert(record.id.clone()) {
+                return Err(invalid(format!("{} is named twice in one review", view.label)));
+            }
+            if let Some(reason) = &decision.reason {
+                check_text("The reason", reason, dlimits::MAX_REASON_CHARS, false)?;
+            }
+            match decision.action {
+                DirectiveDecisionAction::Approve | DirectiveDecisionAction::Edit => {
+                    let text = match decision.action {
+                        DirectiveDecisionAction::Edit => {
+                            let text = decision
+                                .text
+                                .as_deref()
+                                .ok_or_else(|| invalid("An edit needs the new text"))?;
+                            check_directive_text(text)?;
+                            Some(text.trim().to_owned())
+                        }
+                        _ => None,
+                    };
+                    if view.status.is_retired() {
+                        return Err(invalid(format!(
+                            "{} is {}; propose a new directive instead",
+                            view.label,
+                            view.status.as_str()
+                        )));
+                    }
+                    let previous = record.approval.as_ref();
+                    if text.is_none() && decision.supersedes.is_none() && previous.is_some() {
+                        continue;
+                    }
+                    let supersedes = match &decision.supersedes {
+                        Some(targets) => {
+                            if targets.len() > dlimits::MAX_SUPERSEDES {
+                                return Err(err(
+                                    WorkOutlineErrorCode::LimitExceeded,
+                                    format!("A directive supersedes at most {} others", dlimits::MAX_SUPERSEDES),
+                                ));
+                            }
+                            let mut unique: Vec<String> = Vec::new();
+                            for target in targets {
+                                if record_of(target).is_none() {
+                                    return Err(not_found(format!("Superseded directive {target} is not in this Space")));
+                                }
+                                if !unique.contains(target) {
+                                    unique.push(target.clone());
+                                }
+                            }
+                            new_links.extend(unique.iter().map(|t| (record.id.clone(), t.clone())));
+                            Some(unique)
+                        }
+                        None => previous.and_then(|a| a.supersedes.clone()),
+                    };
+                    let text = text.or_else(|| previous.and_then(|a| a.text.clone()));
+                    let mut approval = json!({ "by": by, "at": now_ms });
+                    if let Some(text) = text {
+                        approval["text"] = json!(text);
+                    }
+                    if let Some(supersedes) = supersedes {
+                        approval["supersedes"] = json!(supersedes);
+                    }
+                    plan.push(Planned::update(
+                        KIND_DIRECTIVES,
+                        &record.id,
+                        BTreeMap::from([("approval".to_owned(), approval)]),
+                    ));
+                }
+                DirectiveDecisionAction::Reject => {
+                    if record.approval.is_some() {
+                        return Err(invalid(format!(
+                            "{} was already approved; retire it instead",
+                            view.label
+                        )));
+                    }
+                    if record.rejection.is_some() {
+                        continue;
+                    }
+                    let mut mark = json!({ "by": by, "at": now_ms });
+                    if let Some(reason) = decision.reason.as_ref().filter(|r| !r.trim().is_empty()) {
+                        mark["reason"] = json!(reason);
+                    }
+                    plan.push(Planned::update(
+                        KIND_DIRECTIVES,
+                        &record.id,
+                        BTreeMap::from([("rejection".to_owned(), mark)]),
+                    ));
+                }
+                DirectiveDecisionAction::Retire => {
+                    if !view.in_force() {
+                        return Err(invalid(format!(
+                            "{} is {}, not in force",
+                            view.label,
+                            view.status.as_str()
+                        )));
+                    }
+                    let reason = decision
+                        .reason
+                        .clone()
+                        .filter(|r| !r.trim().is_empty())
+                        .unwrap_or_else(|| "retired by the user".to_owned());
+                    plan.push(Planned::update(
+                        KIND_DIRECTIVES,
+                        &record.id,
+                        BTreeMap::from([("expiry".to_owned(), json!({ "by": by, "at": now_ms, "reason": reason }))]),
+                    ));
+                }
+                DirectiveDecisionAction::Unknown => {
+                    return Err(invalid("Unknown review action"));
+                }
+            }
+        }
+        if let Some((from, to)) = supersedes_cycle(&records, &new_links, now_ms) {
+            return Err(invalid(format!(
+                "Refused: {} superseding {} would create a supersedes cycle",
+                label_or_id(&records, &from),
+                label_or_id(&records, &to),
+            )));
+        }
+        match p.accept_all {
+            None => {}
+            Some(DirectiveAcceptScope::Unknown) => return Err(invalid("Unknown acceptAll scope")),
+            Some(scope) => {
+                for view in &views {
+                    let in_set = match &p.project_item_id {
+                        Some(project) => in_project_set(view, Some(project)),
+                        None => true,
+                    };
+                    let pending = match scope {
+                        DirectiveAcceptScope::All => {
+                            view.status == DirectiveStatus::Proposed || view.provisional
+                        }
+                        _ => view.provisional,
+                    };
+                    if !in_set || !pending || named.contains(&view.id) {
+                        continue;
+                    }
+                    plan.push(Planned::update(
+                        KIND_DIRECTIVES,
+                        &view.id,
+                        BTreeMap::from([("approval".to_owned(), json!({ "by": by, "at": now_ms }))]),
+                    ));
+                }
+            }
+        }
+        self.commit(plan, &[])
+    }
+
+    /// `recordDirectiveCopy`.
+    pub fn record_directive_copy(
+        &mut self,
+        p: &RecordDirectiveCopyParams,
+        actor: &WorkOutlineActor,
+        now_ms: i64,
+    ) -> Outcome<String> {
+        check_operation_id(&p.operation_id)?;
+        let directive = self.live_directive(&p.directive_id)?;
+        if p.kind == DirectiveCopyKind::Unknown {
+            return Err(invalid("Unknown copy kind"));
+        }
+        check_text("The copy locator", &p.locator, dlimits::MAX_LOCATOR_CHARS, true)?;
+        if let Some(hash) = &p.hash {
+            check_text("The copy hash", hash, 128, true)?;
+        }
+        let id = derive_id(&p.operation_id, droles::COPY);
+        let hash = inputs_hash(p);
+        if let Some(id) = self.created_replay(KIND_DIRECTIVE_COPIES, &id, &hash, "copy")? {
+            return Ok(id);
+        }
+        let device = p.device_id.clone().unwrap_or_else(|| actor.device_id.clone());
+        let mut set = BTreeMap::from([
+            ("directiveId".to_owned(), json!(directive.id)),
+            ("spaceId".to_owned(), json!(directive.space_id)),
+            ("kind".to_owned(), serde_json::to_value(p.kind).unwrap_or(Value::Null)),
+            ("locator".to_owned(), json!(p.locator.trim())),
+            ("deviceId".to_owned(), json!(device)),
+            ("recordedBy".to_owned(), actor_row_value(actor)),
+            ("recordedAt".to_owned(), json!(now_ms)),
+            ("inputsHash".to_owned(), json!(hash)),
+            ("v".to_owned(), json!(WORK_OUTLINE_ROW_VERSION)),
+        ]);
+        if let Some(hash) = &p.hash {
+            set.insert("hash".to_owned(), json!(hash));
+        }
+        self.commit(vec![Planned::upsert(KIND_DIRECTIVE_COPIES, &id, set)], &[(KIND_DIRECTIVES, directive.id.as_str())])?;
+        Ok(id)
+    }
+
+    /// `recordDirectiveSetRevision` (user or system; checked by the
+    /// dispatcher): the next generation of the project's set.
+    pub fn record_directive_set_revision(
+        &mut self,
+        p: &RecordDirectiveSetRevisionParams,
+        actor: &WorkOutlineActor,
+        now_ms: i64,
+    ) -> Outcome<String> {
+        check_operation_id(&p.operation_id)?;
+        self.require_space(&p.space_id)?;
+        if let Some(project) = &p.project_item_id
+            && self.live_item(project)?.space_id != p.space_id
+        {
+            return Err(err(WorkOutlineErrorCode::CrossSpace, "The project belongs to another Space"));
+        }
+        if let Some(chat) = &p.holder_chat_id {
+            check_id("holder Chat", chat)?;
+        }
+        let id = derive_id(&p.operation_id, droles::SET_REVISION);
+        let hash = inputs_hash(p);
+        if let Some(id) = self.created_replay(KIND_DIRECTIVE_SET_REVISIONS, &id, &hash, "directive set revision")? {
+            return Ok(id);
+        }
+        let entries = current_entries(&self.directive_views(&p.space_id, now_ms), p.project_item_id.as_deref());
+        if entries.len() > dlimits::MAX_REVISION_ENTRIES {
+            return Err(err(
+                WorkOutlineErrorCode::LimitExceeded,
+                format!(
+                    "The directive set has {} entries, over the {} limit; consolidate it first",
+                    entries.len(),
+                    dlimits::MAX_REVISION_ENTRIES
+                ),
+            ));
+        }
+        let generation = self
+            .directive_set_revisions(&p.space_id)
+            .iter()
+            .filter(|r| r.project_item_id == p.project_item_id)
+            .map(|r| r.generation)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let mut set = BTreeMap::from([
+            ("spaceId".to_owned(), json!(p.space_id)),
+            ("generation".to_owned(), json!(generation)),
+            ("hash".to_owned(), json!(set_hash(&entries))),
+            ("entries".to_owned(), serde_json::to_value(&entries).unwrap_or(Value::Null)),
+            ("createdBy".to_owned(), actor_row_value(actor)),
+            ("createdAt".to_owned(), json!(now_ms)),
+            ("inputsHash".to_owned(), json!(hash)),
+            ("v".to_owned(), json!(WORK_OUTLINE_ROW_VERSION)),
+        ]);
+        if let Some(project) = &p.project_item_id {
+            set.insert("projectItemId".to_owned(), json!(project));
+        }
+        if let Some(chat) = &p.holder_chat_id {
+            set.insert("holderChatId".to_owned(), json!(chat));
+        }
+        if p.approved {
+            if actor.kind != WorkOutlineActorKind::User {
+                return Err(unauthorized("Only the user can approve a directive set"));
+            }
+            set.insert("approvedBy".to_owned(), actor_row_value(actor));
+            set.insert("approvedAt".to_owned(), json!(now_ms));
+        }
+        self.commit(vec![Planned::upsert(KIND_DIRECTIVE_SET_REVISIONS, &id, set)], &[])?;
+        Ok(id)
+    }
+
+    /// `expireDirective` (user or system; checked by the dispatcher). An
+    /// already expired directive is a no-op.
+    pub fn expire_directive(
+        &mut self,
+        p: &ExpireDirectiveParams,
+        actor: &WorkOutlineActor,
+        now_ms: i64,
+    ) -> Outcome<String> {
+        check_operation_id(&p.operation_id)?;
+        check_text("The expiry reason", &p.reason, dlimits::MAX_REASON_CHARS, true)?;
+        let directive = self.live_directive(&p.directive_id)?;
+        if directive.expiry.is_none() {
+            let value = json!({ "by": actor_row_value(actor), "at": now_ms, "reason": p.reason.trim() });
+            self.commit(
+                vec![Planned::update(KIND_DIRECTIVES, &directive.id, BTreeMap::from([("expiry".to_owned(), value)]))],
+                &[],
+            )?;
+        }
+        Ok(directive.id)
+    }
+
+    /// Agent policy for the directive ops (called from
+    /// `authorize_agent_mutation`): propose for the agent's Space root, its
+    /// item or an ancestor of it; record copies of its Space's directives.
+    pub(super) fn authorize_agent_directive(
+        &self,
+        chat_id: &str,
+        space: &str,
+        mutation: &WorkOutlineMutation,
+    ) -> Outcome<()> {
+        match mutation {
+            WorkOutlineMutation::ProposeDirective(p) => {
+                if p.space_id.as_ref().is_some_and(|s| s != space) {
+                    return Err(unauthorized("Agents may only propose directives in their own Space"));
+                }
+                match p.scope.scope {
+                    DirectiveScopeKind::SpaceRoot => Ok(()),
+                    DirectiveScopeKind::WorkItem => {
+                        let target = p.scope.work_item_id.as_deref().unwrap_or_default();
+                        let own = self.chat_assigned_work_item(chat_id, space).ok_or_else(|| {
+                            unauthorized("The agent's Chat is not associated with a work item")
+                        })?;
+                        if self.item_or_ancestor(space, &own, target) {
+                            Ok(())
+                        } else {
+                            Err(unauthorized(
+                                "Agents may only propose directives for their work item, an item above it, or the Space root",
+                            ))
+                        }
+                    }
+                    DirectiveScopeKind::Unknown => Err(invalid("Unknown directive scope")),
+                }
+            }
+            WorkOutlineMutation::RecordDirectiveCopy(p) => match self.live_directive(&p.directive_id) {
+                Ok(directive) if directive.space_id != space => {
+                    Err(unauthorized("Agents may only record copies of their own Space's directives"))
+                }
+                _ => Ok(()),
+            },
+            other => Err(unauthorized(format!(
+                "Agents cannot {} (only the user reviews directives)",
+                other.op_name()
+            ))),
+        }
+    }
+}
+
+fn label_or_id(records: &[DirectiveRecord], id: &str) -> String {
+    records
+        .iter()
+        .find(|r| r.id == id)
+        .map(|r| label_for(r.seq))
+        .unwrap_or_else(|| id.to_owned())
+}
+
+/// Whether a `WorkOutlineMutate` `op` tag names a directive op.
+pub fn is_directive_op(op: &str) -> bool {
+    matches!(
+        op,
+        "proposeDirective"
+            | "reviewDirectives"
+            | "recordDirectiveCopy"
+            | "recordDirectiveSetRevision"
+            | "expireDirective"
+    )
+}
+
+/// Whether a mutation is a directive op.
+pub fn is_directive_mutation(mutation: &WorkOutlineMutation) -> bool {
+    matches!(
+        mutation,
+        WorkOutlineMutation::ProposeDirective(_)
+            | WorkOutlineMutation::ReviewDirectives(_)
+            | WorkOutlineMutation::RecordDirectiveCopy(_)
+            | WorkOutlineMutation::RecordDirectiveSetRevision(_)
+            | WorkOutlineMutation::ExpireDirective(_)
+    )
+}
+
+#[cfg(test)]
+mod tests;

@@ -127,6 +127,36 @@ const EVICT_MIN_IDLE_MS: i64 = 30_000;
 /// the link suspect; attempts retry on this backoff, cut short by the online
 /// bus / system wake.
 const TRANSFER_CHUNK_B64: usize = 60_000;
+/// Pause between attempts to confirm a handed-off chat stopped, doubling up to
+/// the cap (the interrupt itself waits about 5 s for the run to settle).
+const STOP_RETRY_BASE: std::time::Duration = std::time::Duration::from_millis(250);
+const STOP_RETRY_CAP: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Keeps a chat's pending commands from running for the short window between
+/// queueing a hand-off's successor turn and the hand-off's commit; dropping it
+/// releases them. After the commit the registry holds the successor instead.
+pub(crate) struct FirstDispatchHold {
+    host: DocHost,
+    chat: String,
+}
+
+impl Drop for FirstDispatchHold {
+    fn drop(&mut self) {
+        {
+            let mut holds = lock(&self.host.inner.first_dispatch_holds);
+            // One count per guard: a replay's guard releasing early must not
+            // release the first launch's hold.
+            if let Some(count) = holds.get_mut(&self.chat) {
+                *count -= 1;
+                if *count == 0 {
+                    holds.remove(&self.chat);
+                }
+            }
+        }
+        self.host.kick_command_drain(&self.chat);
+    }
+}
+
 const TRANSFER_CHUNK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const TRANSFER_COMMIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 const TRANSFER_BACKOFF_BASE: std::time::Duration = std::time::Duration::from_secs(2);
@@ -324,6 +354,17 @@ struct DocHostInner {
     /// terminalizes the latter as Rejected instead of leaving a forever-
     /// Pending entry no retry could ever reach (2026-08-19 swallowed-send).
     executing: Mutex<HashSet<String>>,
+    /// Chats whose pending commands wait, in memory only: a hand-off's
+    /// successor does not start its first turn until the predecessor's has
+    /// ended. A restart drops it, which is why the commit already protects the
+    /// predecessor.
+    first_dispatch_holds: Mutex<HashMap<String, usize>>,
+    /// Handed-off chats whose stop is being confirmed right now, so one loop
+    /// runs per chat however many callers ask.
+    stopping: Mutex<HashSet<String>>,
+    /// Chats whose hand-off first turn is being re-issued right now (by the
+    /// launch task or by the sweep), so only one of them mints the attempt.
+    first_turn_retries: Mutex<HashSet<String>>,
     /// Peer links (engine assembly, edge runtimes only) — the transport that
     /// pushes queued attachment bytes to a remote host.
     links: OnceLock<Arc<mast_rpc::LinkCache>>,
@@ -389,29 +430,28 @@ fn restore_queued(
         let _ = handle.doc.clear_delivery_claim(&item.id);
     }
     let gated = match error {
-        Some(EngineError::InstructionDelivery(mast_proto::InstructionDeliveryRejection {
-            outcome:
-                mast_proto::InstructionDeliveryOutcome::InstructionContextResetRequired {
-                    harness,
-                    revision_id,
-                    revision_hash,
-                    previous_revision_id,
-                    ..
-                },
-            ..
-        })) => {
-            let gate = QueueDeliveryGate::InstructionContextResetRequired {
-                harness: *harness,
-                revision_id: revision_id.clone(),
-                revision_hash: revision_hash.clone(),
-                previous_revision_id: previous_revision_id.clone(),
-                since_ms: now_ms(),
-            };
-            handle
-                .doc
-                .set_queued_delivery_gate(&item.id, Some(&gate))
-                .unwrap_or(false)
-        }
+        Some(EngineError::InstructionDelivery(rejection)) => match &rejection.outcome {
+            mast_proto::InstructionDeliveryOutcome::InstructionContextResetRequired {
+                harness,
+                revision_id,
+                revision_hash,
+                previous_revision_id,
+                ..
+            } => {
+                let gate = QueueDeliveryGate::InstructionContextResetRequired {
+                    harness: *harness,
+                    revision_id: revision_id.clone(),
+                    revision_hash: revision_hash.clone(),
+                    previous_revision_id: previous_revision_id.clone(),
+                    since_ms: now_ms(),
+                };
+                handle
+                    .doc
+                    .set_queued_delivery_gate(&item.id, Some(&gate))
+                    .unwrap_or(false)
+            }
+            _ => false,
+        },
         _ => false,
     };
     handle.publish_queue();
@@ -963,7 +1003,11 @@ impl ChatDocHandle {
         if self.doc.read_entries()?.iter().any(|entry| entry.id == message_id) {
             return Ok(());
         }
-        self.doc.push_message(&SessionMessageEntry {
+        self.doc.push_message(&self.system_notice_entry(message_id, text, created_at))
+    }
+
+    fn system_notice_entry(&self, message_id: &str, text: &str, created_at: i64) -> SessionMessageEntry {
+        SessionMessageEntry {
             id: message_id.to_owned(),
             role: MessageRole::System,
             parts: vec![MessagePart::Text { id: "t0".into(), text: text.to_owned() }],
@@ -971,7 +1015,14 @@ impl ChatDocHandle {
             device_id: self.device_id.clone(),
             status: Some(MessageStatus::Complete),
             continuation_of: None,
-        })
+        }
+    }
+
+    fn note_quota_hold(&self, attempt_id: &str, reason: &str) {
+        let notice = format!("provider-quota-hold:{attempt_id}");
+        if let Err(error) = self.write_system_notice(&notice, reason, now_ms()) {
+            tracing::warn!(chat = %self.chat_id, %error, "could not record quota hold notice");
+        }
     }
 
     /// Recovery sweep: stamp this device's abandoned `streaming` entries `aborted`, appending
@@ -1071,7 +1122,152 @@ impl ChatDocHandle {
     }
 }
 
+/// Which unreadable queue delivery claims were already warned about, per chat.
+/// Bounded by the live unreadable claims: [`Self::newly_reported`] drops a
+/// chat's entries for claims that are gone, so a settled or removed claim is
+/// forgotten while a claim that is still there is never reported twice.
+#[derive(Default)]
+struct UnreadableClaimReports {
+    by_chat: HashMap<String, HashSet<String>>,
+}
+
+impl UnreadableClaimReports {
+    /// The ids in `current` (this chat's live unreadable claims) not yet
+    /// reported, now marked reported; everything else for the chat is pruned.
+    fn newly_reported(&mut self, chat: &str, current: &[String]) -> Vec<String> {
+        if current.is_empty() {
+            self.by_chat.remove(chat);
+            return Vec::new();
+        }
+        let seen = self.by_chat.entry(chat.to_owned()).or_default();
+        seen.retain(|id| current.contains(id));
+        current.iter().filter(|id| seen.insert((*id).clone())).cloned().collect()
+    }
+
+    #[cfg(test)]
+    fn tracked(&self) -> usize {
+        self.by_chat.values().map(HashSet::len).sum()
+    }
+}
+
+#[cfg(test)]
+mod unreadable_claim_report_tests {
+    use super::UnreadableClaimReports;
+
+    fn ids(list: &[&str]) -> Vec<String> {
+        list.iter().map(|id| id.to_string()).collect()
+    }
+
+    #[test]
+    fn a_live_claim_is_reported_once_however_many_passes_see_it() {
+        let mut reports = UnreadableClaimReports::default();
+        assert_eq!(reports.newly_reported("c", &ids(&["a", "b"])), ids(&["a", "b"]));
+        for _ in 0..5 {
+            assert!(reports.newly_reported("c", &ids(&["a", "b"])).is_empty());
+        }
+        assert_eq!(reports.newly_reported("c", &ids(&["a", "b", "z"])), ids(&["z"]), "a new claim is reported");
+        assert!(reports.newly_reported("c", &ids(&["a", "b", "z"])).is_empty());
+    }
+
+    #[test]
+    fn settled_claims_are_pruned_and_other_chats_are_independent() {
+        let mut reports = UnreadableClaimReports::default();
+        reports.newly_reported("c1", &ids(&["a", "b"]));
+        reports.newly_reported("c2", &ids(&["a"]));
+        assert_eq!(reports.tracked(), 3);
+        // "b" is gone from c1; "a" stays live and is not reported again.
+        assert!(reports.newly_reported("c1", &ids(&["a"])).is_empty());
+        assert_eq!(reports.tracked(), 2);
+        // A chat with no unreadable claims drops out entirely.
+        assert!(reports.newly_reported("c1", &[]).is_empty());
+        assert_eq!(reports.tracked(), 1);
+        // A claim that went away and came back is a new record: reported again.
+        assert_eq!(reports.newly_reported("c1", &ids(&["a"])), ids(&["a"]));
+        // c2 was untouched throughout.
+        assert!(reports.newly_reported("c2", &ids(&["a"])).is_empty());
+    }
+}
+
 impl DocHost {
+    pub(crate) fn quota_store(&self) -> Arc<DocsStore> {
+        self.inner.store.clone()
+    }
+
+    /// A held attempt is only a promise to retry its command or queued message.
+    /// Drop it when that is gone: the command resolved, was cancelled or
+    /// replaced, or the chat was archived or left this host.
+    fn discard_quota_hold(&self, attempt_id: &str) {
+        if let Err(error) = self.inner.store.discard_quota_hold(attempt_id) {
+            tracing::warn!(attempt = %attempt_id, %error, "could not drop a finished quota hold");
+        }
+    }
+
+    /// Record a gated command that is about to be delivered without a quota
+    /// claim (a mid-turn steer, a live input answer). Nothing else marks it, so
+    /// it must be processed before it is sent or a crash would replay it.
+    pub(crate) fn mark_gated_processed(&self, command_id: &str) -> Result<(), EngineError> {
+        self.inner.store.mark_processed(command_id)?;
+        Ok(())
+    }
+
+    /// Drop held attempts that can no longer be retried. Blocking.
+    pub(crate) fn discard_stale_quota_holds(&self) {
+        let Ok(held) = self.inner.store.quota_held_attempts() else {
+            return;
+        };
+        let mut chats: HashMap<String, Vec<String>> = HashMap::new();
+        for (attempt_id, chat_id) in held {
+            chats.entry(chat_id).or_default().push(attempt_id);
+        }
+        for (chat_id, attempts) in chats {
+            let archived = self
+                .workspace()
+                .and_then(|workspace| workspace.chat(&chat_id).ok().flatten())
+                .is_some_and(|chat| chat.archived);
+            if archived || !self.is_host(&chat_id) {
+                if let Err(error) = self.inner.store.discard_quota_holds_for_chat(&chat_id) {
+                    tracing::warn!(chat = %chat_id, %error, "could not drop an archived chat's quota holds");
+                }
+                continue;
+            }
+            let Ok(commands) = self
+                .open(&chat_id)
+                .and_then(|handle| Ok(handle.doc.read_commands()?))
+            else {
+                continue;
+            };
+            for command in commands {
+                if command.status != SessionCommandStatus::Pending && attempts.contains(&command.id)
+                {
+                    self.discard_quota_hold(&command.id);
+                }
+            }
+        }
+    }
+
+    /// The quota service outlives individual RPC surfaces. Keep only a weak
+    /// host reference so a retired engine can drop its graph.
+    pub(crate) fn quota_waker(&self) -> crate::quota_probes::WakeHeld {
+        let host = Arc::downgrade(&self.inner);
+        Arc::new(move |provider| {
+            let Some(inner) = host.upgrade() else { return };
+            let host = Self { inner };
+            host.discard_stale_quota_holds();
+            let Ok(chats) = host.inner.store.quota_held_chats(provider) else { return };
+            for chat_id in chats {
+                let draining = host.clone();
+                host.spawn_worker(async move {
+                    if draining.is_host(&chat_id)
+                        && let Ok(handle) = draining.open(&chat_id)
+                    {
+                        draining.drain_commands(&handle).await;
+                        draining.drain_queue(&handle).await;
+                    }
+                });
+            }
+        })
+    }
+
     pub fn new(store: Arc<DocsStore>, config: DocHostConfig) -> Self {
         Self {
             inner: Arc::new(DocHostInner {
@@ -1098,6 +1294,9 @@ impl DocHost {
                 transfers: watch::channel(Vec::new()).0,
                 connectivity_grace: Mutex::new(DegradeGrace::default()),
                 executing: Mutex::new(HashSet::new()),
+                first_dispatch_holds: Mutex::new(HashMap::new()),
+                stopping: Mutex::new(HashSet::new()),
+                first_turn_retries: Mutex::new(HashSet::new()),
                 links: OnceLock::new(),
                 instruction_registry: Mutex::new(None),
                 revision_wait: Mutex::new(RevisionWait::default()),
@@ -1207,6 +1406,9 @@ impl DocHost {
             while statuses.changed().await.is_ok() {
                 let handles: Vec<_> = lock(&host.inner.handles).values().cloned().collect();
                 for handle in handles {
+                    if host.sessions().is_some_and(|sessions| !sessions.turn_in_flight(&handle.chat_id)) {
+                        host.drain_commands(&handle).await;
+                    }
                     host.drain_queue(&handle).await;
                 }
             }
@@ -3102,7 +3304,10 @@ impl DocHost {
                 if chain.len() == 1 { break; }
                 return Err(EngineError::Other("Manager handoff destination is unavailable; retry".into()));
             };
-            let Some(next) = chat.standing_role_successor.as_deref() else { break; };
+            // A standing role's successor, or the one a terminal hand-off of
+            // any other chat recorded on the chat itself.
+            let marker = chat.standing_role_successor.clone().or_else(|| workspace.superseded_by(current));
+            let Some(next) = marker.as_deref() else { break; };
             if chain.iter().any(|id| id == next) { return Err(EngineError::Other("Manager handoff chain is cyclic".into())); }
             let successor = chats.iter().find(|candidate| candidate.id == next)
                 .ok_or_else(|| EngineError::Other("Manager handoff destination is not ready; retry".into()))?;
@@ -3135,9 +3340,11 @@ impl DocHost {
         let source = handle.chat_id.as_str();
         // Every drain of every chat passes here: one row lookup rules out the
         // chats no role ever left before the chain is read.
-        let superseded = self.workspace()
-            .and_then(|workspace| workspace.chat(source).ok().flatten())
-            .is_some_and(|chat| chat.is_standing_role_predecessor() && chat.standing_role_provisional().is_none());
+        let superseded = self.workspace().is_some_and(|workspace| {
+            workspace.superseded_by(source).is_some()
+                || workspace.chat(source).ok().flatten()
+                    .is_some_and(|chat| chat.is_standing_role_predecessor() && chat.standing_role_provisional().is_none())
+        });
         if !superseded {
             return QueueForward::NotHandedOff;
         }
@@ -3296,6 +3503,266 @@ impl DocHost {
         });
     }
 
+    /// End the running turn of a chat a hand-off ended, move the children left
+    /// under it to the successor, and send what is queued on it there. It is
+    /// the same interrupt a user's Stop uses, so a Stop racing it leaves one
+    /// terminal turn. With no live run it only repeats the other two steps,
+    /// which makes it safe to call again (a replay, a restart sweep).
+    pub(crate) async fn end_handed_off_turn(&self, chat_id: &str) {
+        if !self.is_host(chat_id) {
+            return;
+        }
+        let (Some(sessions), Ok(handle)) = (self.sessions(), self.open(chat_id)) else {
+            return;
+        };
+        if let Err(error) = self.interrupt_and_pause_queue(&sessions, &handle).await {
+            tracing::warn!(chat = %chat_id, %error, "could not end a handed-off chat's turn");
+        }
+        if let Some(workspace) = self.workspace() {
+            workspace.repair_stale_parent_chats();
+        }
+        self.forward_handed_off_queue_soon(chat_id);
+    }
+
+    /// Keep `chat_id`'s pending commands from running until the returned guard
+    /// is dropped, which also runs the chat's drain. Taken for a hand-off's
+    /// successor before its first turn is queued, to cover the window until the
+    /// hand-off commits (the registry holds it from then on).
+    pub(crate) fn hold_first_dispatch(&self, chat_id: &str) -> FirstDispatchHold {
+        *lock(&self.inner.first_dispatch_holds).entry(chat_id.to_owned()).or_insert(0) += 1;
+        FirstDispatchHold { host: self.clone(), chat: chat_id.to_owned() }
+    }
+
+    /// Whether `chat_id`'s turns wait for a hand-off's predecessor to stop: the
+    /// in-memory guard of the window before the commit, or the registry's wait
+    /// after it (which asks for the stop, so every path that ended a chat
+    /// confirms it, and a restart picks it up again).
+    fn first_turn_held(&self, chat_id: &str) -> bool {
+        if lock(&self.inner.first_dispatch_holds).contains_key(chat_id) {
+            return true;
+        }
+        if let Some(from) = self.workspace().and_then(|workspace| workspace.hand_off_awaiting_stop(chat_id)) {
+            self.confirm_handed_off_stopped_soon(&from);
+            return true;
+        }
+        false
+    }
+
+    /// Run `chat_id`'s command drain soon.
+    fn kick_command_drain(&self, chat_id: &str) {
+        let host = self.clone();
+        let chat = chat_id.to_owned();
+        self.spawn_worker(async move {
+            if let Ok(handle) = host.open(&chat) {
+                host.drain_commands(&handle).await;
+            }
+        });
+    }
+
+    /// Whether this device hosts the chat, strictly: its row exists and names
+    /// this device. Only the host can know the chat has stopped, so another
+    /// device, an unknown chat and a row that cannot be read are never asked.
+    fn hosts_handed_off_chat(&self, chat_id: &str) -> bool {
+        self.workspace().is_some_and(|workspace| workspace.hosted_here(chat_id))
+    }
+
+    /// Whether a handed-off chat is gone: its run has settled (the interrupt
+    /// reports only after the harness tore the turn down) and no Mast tool call
+    /// it admitted is still running, since such a call runs in the engine's
+    /// handler apart from the run and can still write.
+    fn handed_off_chat_stopped(&self, chat_id: &str) -> bool {
+        self.sessions().is_some_and(|sessions| {
+            !sessions.turn_in_flight(chat_id) && sessions.agent_tokens().calls_in_flight(chat_id) == 0
+        })
+    }
+
+    /// End a handed-off chat's turn and keep trying, with a growing pause, until
+    /// it is confirmed stopped; then record that durably and let its
+    /// successor's turns run. There is no timeout: refusing new calls does not
+    /// stop a tool call or write already in flight, so the successor waits for
+    /// the stop however long it takes. One loop runs per chat.
+    pub(crate) async fn confirm_handed_off_stopped(&self, chat_id: &str) {
+        // Only the predecessor's host confirms or records its stop: another
+        // device's sweep must not release the successor on a guess.
+        if !self.hosts_handed_off_chat(chat_id) {
+            return;
+        }
+        if !lock(&self.inner.stopping).insert(chat_id.to_owned()) {
+            // Another loop owns the confirmation: return once it is done.
+            while lock(&self.inner.stopping).contains(chat_id) {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            return;
+        }
+        let (mut delay, cap) = if self.test_hook("handoff_short_bound", chat_id) {
+            (std::time::Duration::from_millis(20), std::time::Duration::from_millis(20))
+        } else {
+            (STOP_RETRY_BASE, STOP_RETRY_CAP)
+        };
+        let mut failed = 0u32;
+        loop {
+            // The host can change while this waits (a sync, a host move).
+            if !self.hosts_handed_off_chat(chat_id) {
+                lock(&self.inner.stopping).remove(chat_id);
+                // Test seam: the confirmation left because this device does not host the chat.
+                self.test_hook("handoff_not_host", chat_id);
+                return;
+            }
+            // Test seam: an interrupt that does not take effect.
+            if !self.test_hook("handoff_interrupt_stall", chat_id) {
+                self.end_handed_off_turn(chat_id).await;
+            }
+            if self.handed_off_chat_stopped(chat_id) {
+                let recorded = match self.workspace() {
+                    Some(workspace) => match workspace.mark_hand_off_stopped(chat_id) {
+                        Ok(_) => workspace.persist_registry_now().map_err(|error| {
+                            tracing::warn!(chat = %chat_id, %error, "could not save a handed-off chat's stop");
+                        }).is_ok(),
+                        Err(error) => {
+                            tracing::warn!(chat = %chat_id, %error, "could not record a handed-off chat's stop");
+                            false
+                        }
+                    },
+                    None => false,
+                };
+                if recorded {
+                    break;
+                }
+            }
+            failed += 1;
+            // Not stopping is never silent: the successor's transcript says why it waits.
+            if failed == 5
+                && let Some(successor) = self.workspace().and_then(|workspace| workspace.superseded_by(chat_id))
+                && let Ok(handle) = self.open(&successor)
+            {
+                let id = mast_proto::derive_id(&format!("{chat_id}:{successor}"), "handoff-stop-wait");
+                let text = format!(
+                    "[Mast system message: the previous chat ({chat_id}) was handed off to this one but has not stopped yet, so this chat's first turn is waiting. Mast keeps trying to stop it and starts this chat once it has. To unblock it sooner, stop that chat's agent process (or its running tool), or restart Mast, which ends its turn.]");
+                if let Err(error) = handle.write_system_notice(&id, &text, now_ms()) {
+                    tracing::warn!(chat = %chat_id, %error, "could not tell the successor it is waiting");
+                }
+            }
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(cap);
+        }
+        lock(&self.inner.stopping).remove(chat_id);
+        if let Some(successor) = self.workspace().and_then(|workspace| workspace.superseded_by(chat_id)) {
+            self.kick_command_drain(&successor);
+        }
+    }
+
+    /// After takeover, a successor's first turn whose command was rejected (it
+    /// could not start) is issued again on the successor, a few times with a
+    /// growing pause. Nothing here touches the predecessor, which never runs
+    /// again whatever becomes of the successor's turn.
+    pub(crate) async fn retry_rejected_first_turn(&self, chat_id: &str, message_id: &str) {
+        // One re-issuer per chat: the sweep's re-drive skips it while this runs.
+        if !lock(&self.inner.first_turn_retries).insert(chat_id.to_owned()) {
+            return;
+        }
+        self.retry_rejected_first_turn_inner(chat_id, message_id).await;
+        lock(&self.inner.first_turn_retries).remove(chat_id);
+    }
+
+    async fn retry_rejected_first_turn_inner(&self, chat_id: &str, message_id: &str) {
+        const RETRIES: u64 = 3;
+        for attempt in 1..=RETRIES {
+            let waited = std::time::Instant::now();
+            let rejected = loop {
+                match self.message_command_state(chat_id, message_id) {
+                    Ok((Some(entry), false)) => match entry.status {
+                        SessionCommandStatus::Pending => {
+                            if waited.elapsed() > std::time::Duration::from_secs(60) {
+                                return;
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                        }
+                        SessionCommandStatus::Rejected | SessionCommandStatus::Expired => break true,
+                        _ => break false,
+                    },
+                    _ => break false,
+                }
+            };
+            if !rejected {
+                return;
+            }
+            // Test seam: hold the retry, as a restart before it would.
+            while self.test_hook("retry_first_turn_stall", chat_id) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            if let Err(error) = self.retry_delivery_of(chat_id, Some(message_id)) {
+                tracing::warn!(chat = %chat_id, %error, "could not retry a hand-off successor's first turn");
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(attempt)).await;
+        }
+    }
+
+    /// The same retry, driven from what the session doc says instead of from
+    /// the launch task that a restart would have lost. It covers only the
+    /// hand-off's own first turn, the earliest turn command of the successor:
+    /// when that attempt was rejected or expired, its message never landed and
+    /// no newer attempt exists, it is issued again. Any other dead message of
+    /// the chat is the user's to retry. Skipped while the launch task's retry
+    /// of this chat runs, so the two never both mint an attempt. A message that
+    /// landed is left alone, and the processed ledger keeps one run per
+    /// command, so the first turn runs once however many times this is called.
+    pub(crate) fn redrive_undelivered_first_turn(&self, chat_id: &str) {
+        if !lock(&self.inner.first_turn_retries).insert(chat_id.to_owned()) {
+            return;
+        }
+        self.redrive_undelivered_first_turn_inner(chat_id);
+        lock(&self.inner.first_turn_retries).remove(chat_id);
+    }
+
+    fn redrive_undelivered_first_turn_inner(&self, chat_id: &str) {
+        let Ok(handle) = self.open(chat_id) else { return };
+        let (Ok(commands), Ok(entries)) = (handle.doc.read_commands(), handle.doc.read_entries()) else { return };
+        let turn_message = |command: &SessionCommandEntry| match &command.payload {
+            SessionCommandPayload::Run { message_id, .. }
+            | SessionCommandPayload::RunWithInstructions { message_id, .. } => Some(message_id.clone()),
+            _ => None,
+        };
+        // The first turn is the message of the earliest turn command.
+        let Some(first) = commands.iter().filter(|command| turn_message(command).is_some()).min_by_key(|command| command.issued_at) else {
+            return;
+        };
+        let Some(message) = turn_message(first) else { return };
+        let dead = commands.iter().any(|command| {
+            turn_message(command).as_deref() == Some(message.as_str())
+                && matches!(command.status, SessionCommandStatus::Rejected | SessionCommandStatus::Expired)
+                && command.resolution.as_deref() != Some(Self::UNAUTHORIZED_FIRST_MESSAGE)
+        });
+        // The latest attempt for the message speaks for it: a newer live one is not dead.
+        let live = commands.iter().any(|command| {
+            turn_message(command).as_deref() == Some(message.as_str())
+                && matches!(command.status, SessionCommandStatus::Pending | SessionCommandStatus::Applied)
+        });
+        let landed = entries.iter().any(|entry| entry.id == message);
+        if dead && !live && !landed && let Err(error) = self.retry_delivery_of(chat_id, Some(&message)) {
+            tracing::warn!(chat = %chat_id, %error, "could not re-drive a hand-off successor's first turn");
+        }
+    }
+
+    /// [`Self::confirm_handed_off_stopped`] on its own task.
+    pub(crate) fn confirm_handed_off_stopped_soon(&self, chat_id: &str) {
+        if lock(&self.inner.stopping).contains(chat_id) {
+            return;
+        }
+        let host = self.clone();
+        let chat = chat_id.to_owned();
+        self.spawn_worker(async move { host.confirm_handed_off_stopped(&chat).await });
+    }
+
+    /// [`Self::end_handed_off_turn`] detached from the caller: the hand-off's
+    /// own tool call may belong to the chat being ended, and ending its run
+    /// drops that call, so nothing here may run inside the request.
+    pub(crate) fn end_handed_off_turn_soon(&self, chat_id: &str) {
+        let host = self.clone();
+        let chat = chat_id.to_owned();
+        self.spawn_worker(async move { host.end_handed_off_turn(&chat).await });
+    }
+
     /// Try the forward again after a message could not be moved: one pending
     /// retry per chat, waiting 1s, 2s, 4s and so on up to a minute while it
     /// keeps failing (the row stays queued and visible meanwhile).
@@ -3324,6 +3791,8 @@ impl DocHost {
         const ROUND: std::time::Duration = std::time::Duration::from_secs(15);
         const ROUNDS: usize = 5;
         const RECENT: usize = 3;
+        const MAX_ENDED: usize = 50;
+        const RECENT_SUCCESSORS: usize = 20;
         let host = self.clone();
         self.spawn_worker(async move {
             let mut opened: HashSet<String> = HashSet::new();
@@ -3333,9 +3802,22 @@ impl DocHost {
                 delay = ROUND;
                 // Without sessions an open's drain does nothing yet.
                 let Some(workspace) = host.workspace().filter(|_| host.sessions().is_some()) else { continue };
-                let candidates: Vec<String> = workspace.standing_roles().iter()
+                let mut candidates: Vec<String> = workspace.standing_roles().iter()
                     .flat_map(|role| role.predecessors().iter().rev().take(RECENT).cloned())
                     .collect();
+                // Other chats a terminal hand-off ended (their queues forward).
+                candidates.extend(
+                    workspace.read_chats().unwrap_or_default().into_iter()
+                        .filter(|chat| workspace.superseded_by(&chat.id).is_some())
+                        .map(|chat| chat.id)
+                        .take(MAX_ENDED),
+                );
+                // A run a restart left behind is ended, not resumed, and its
+                // successor stays held until that is recorded: every chat a
+                // hand-off ended whose stop is not recorded yet, however many.
+                for chat in workspace.hand_off_stops_pending() {
+                    host.confirm_handed_off_stopped_soon(&chat);
+                }
                 for chat in candidates {
                     if opened.contains(&chat) || !host.is_host(&chat) {
                         continue;
@@ -3345,6 +3827,15 @@ impl DocHost {
                         host.drain_queue(&handle).await;
                     }
                 }
+                // A successor whose first turn was rejected before a restart is issued
+                // again from the session doc: the launch task that would have is gone.
+                for successor in workspace.recent_terminal_hand_off_successors(RECENT_SUCCESSORS) {
+                    if host.is_host(&successor) {
+                        host.redrive_undelivered_first_turn(&successor);
+                    }
+                }
+                // Test seam: a round of the sweep finished.
+                host.test_hook("handoff_sweep_round", "");
             }
         });
     }
@@ -3744,7 +4235,7 @@ impl DocHost {
                     .unwrap_or_default();
                 let host = devices.iter().find(|d| d.id == host_id);
                 instruction_delivery::remote_host_preflight(host, &host_id, harness)
-                    .map_err(EngineError::InstructionDelivery)
+                    .map_err(|rejection| EngineError::InstructionDelivery(Box::new(rejection)))
             }
             None => {
                 let Some(sessions) = self.sessions() else {
@@ -3755,14 +4246,14 @@ impl DocHost {
                     mast_harness::InstructionSupport::Unsupported {
                         reason,
                         upgrade_hint,
-                    } => Err(EngineError::InstructionDelivery(
+                    } => Err(EngineError::InstructionDelivery(Box::new(
                         instruction_delivery::local_harness_unsupported(
                             &self.inner.config.device_id,
                             harness,
                             &reason,
                             upgrade_hint.as_deref(),
                         ),
-                    )),
+                    ))),
                 }
             }
         }
@@ -3840,7 +4331,8 @@ impl DocHost {
         };
         self.test_hook("before_revive", chat_id);
         match workspace.chat(chat_id) {
-            Ok(Some(chat)) if chat.archived => match workspace.set_chat_archived(chat_id, false) {
+            // A chat a hand-off ended stays archived: its sends go to the successor.
+            Ok(Some(chat)) if chat.archived && workspace.superseded_by(chat_id).is_none() => match workspace.set_chat_archived(chat_id, false) {
                 Ok(_) => true,
                 Err(err) => {
                     tracing::warn!(chat = %chat_id, error = %err, "unarchive on send failed");
@@ -3853,6 +4345,7 @@ impl DocHost {
 
     fn restore_final_archived_worker(&self, chat_id: &str) {
         if let Some(workspace) = self.workspace()
+            && workspace.superseded_by(chat_id).is_none()
             && let Err(error) = workspace.restore_final_archived_chat(chat_id)
         {
             tracing::warn!(%error, chat = %chat_id, "could not restore worker with new work");
@@ -4074,6 +4567,7 @@ impl DocHost {
             handle.publish_queue();
             if text.trim().is_empty() {
                 self.forget_side_absorb_row(chat_id, id);
+                self.discard_quota_hold(id);
             }
         }
         Ok(changed || discarded)
@@ -4141,6 +4635,7 @@ impl DocHost {
             self.persist_recovered_steer_disposition(&handle)?;
         }
         if removed || discarded {
+            self.discard_quota_hold(id);
             handle.publish_queue();
             self.forget_side_absorb_row(chat_id, id);
             if handback {
@@ -4354,6 +4849,7 @@ impl DocHost {
                 handle.publish_queue();
                 if handle.doc.was_discarded_steer(id) {
                     self.forget_side_absorb_row(chat_id, id);
+                    self.discard_quota_hold(id);
                 }
                 drop(drain);
                 self.drain_queue(&handle).await;
@@ -4441,6 +4937,7 @@ impl DocHost {
             handle.publish_queue();
             if discarding {
                 self.forget_side_absorb_row(chat_id, id);
+                self.discard_quota_hold(id);
                 if handback {
                     self.inner.event_turns.finish_removed_handback(&handle, id);
                 }
@@ -4555,9 +5052,14 @@ impl DocHost {
         if handle.doc.is_recovered_steer(id) || handle.doc.was_discarded_steer(id) {
             handle.doc.remove_queued(id)?;
             self.persist_recovered_steer_disposition(handle)?;
+            self.discard_quota_hold(id);
             return Ok(handle.doc.was_discarded_steer(id));
         }
-        Ok(handle.doc.take_queued(id)?.is_some())
+        let taken = handle.doc.take_queued(id)?.is_some();
+        if taken {
+            self.discard_quota_hold(id);
+        }
+        Ok(taken)
     }
 
     fn take_queue_row_for_delivery(
@@ -4796,6 +5298,7 @@ impl DocHost {
         let taken = self.with_queue_row_available(chat_id, id, || Ok(handle.doc.take_queued(id)?))?;
         match taken {
             Some(_) => {
+                self.discard_quota_hold(id);
                 handle.publish_queue();
                 Ok(true)
             }
@@ -4813,6 +5316,7 @@ impl DocHost {
         let handle = self.open(chat_id)?;
         let removed = handle.doc.remove_queued(id)?;
         if removed {
+            self.discard_quota_hold(id);
             handle.publish_queue();
         }
         Ok(removed)
@@ -4840,6 +5344,7 @@ impl DocHost {
         });
         match taken {
             Ok(Some(_)) => {
+                self.discard_quota_hold(&message_id);
                 turns.cancel_pulled_message(&handle, &message_id);
                 handle.publish_queue();
             }
@@ -4900,6 +5405,11 @@ impl DocHost {
             return; // executor not wired yet; the set_sessions kick re-drains
         };
         if !self.is_host(&handle.chat_id) {
+            return;
+        }
+        // A queued row must not start a turn ahead of a hand-off successor's
+        // first one: the rows drain after it, as usual.
+        if self.first_turn_held(&handle.chat_id) {
             return;
         }
         // One drain at a time per chat. Waiters are cheap: whoever takes the
@@ -5033,7 +5543,10 @@ impl DocHost {
                 // queue as before.
                 let gated = restore_queued(handle, 0, &item, pin.as_ref(), confirmed, Some(&err));
                 self.settle_restore(handle, &item.id);
-                if !gated {
+                if let EngineError::QuotaHeld(reason) = &err {
+                    handle.note_quota_hold(&item.id, reason);
+                }
+                if !gated && !matches!(err, EngineError::QuotaHeld(_) | EngineError::ProviderTurnBusy) {
                     handle.queue_paused.store(true, Ordering::Release);
                 }
                 return;
@@ -5096,6 +5609,17 @@ impl DocHost {
     /// to the head of the queue behind a review gate with a visible notice:
     /// whether the agent saw it cannot be known, so the user decides.
     fn recover_interrupted_deliveries(&self, handle: &ChatDocHandle) {
+        // A claim this build cannot read back is reported and left alone: it
+        // may belong to another device or build, and its payload is not logged.
+        // Warned once per process and live claim: the claim stays, so every
+        // drain would otherwise repeat it. The set is pruned to the claims
+        // still present on each pass, so it holds only live records.
+        static REPORTED: OnceLock<Mutex<UnreadableClaimReports>> = OnceLock::new();
+        let unreadable = handle.doc.unreadable_delivery_claim_ids();
+        let fresh = lock(REPORTED.get_or_init(Default::default)).newly_reported(&handle.chat_id, &unreadable);
+        for id in fresh {
+            tracing::warn!(chat = %handle.chat_id, message = %id, "skipping a queue delivery claim that could not be read");
+        }
         let claims = match handle.doc.delivery_claims() {
             Ok(claims) if !claims.is_empty() => claims,
             Ok(_) => return,
@@ -5138,6 +5662,11 @@ impl DocHost {
                 earliest_foreign_expiry = Some(earliest_foreign_expiry.map_or(expiry, |at| at.min(expiry)));
                 continue;
             }
+            if matches!(self.inner.store.quota_attempt_state(id), Ok(Some(mast_sync::QuotaAttemptState::Held))) {
+                restore_queued(handle, 0, &claim.item, claim.pin.as_ref(), claim.reset_confirmed, None);
+                restored = true;
+                continue;
+            }
             let settled = handle.doc.has_queued_id(id)
                 || handle.doc.is_recovered_steer(id)
                 || handle.doc.was_discarded_steer(id)
@@ -5146,25 +5675,23 @@ impl DocHost {
                 handle.doc.clear_delivery_claim(id).map(|_| false)
             } else {
                 let gate = self.steer_recovery_gate(&claim.item, steer_recovery_lease(&new_id()));
-                handle.doc.restore_interrupted_delivery(id, &gate)
+                // One notice per interruption: the same row can be
+                // interrupted again after the user reviews and resends it.
+                // It commits with the restore, so a crash cannot leave a
+                // restored row without it.
+                let notice_id = mast_proto::derive_id(
+                    &format!("{id}:{}", claim.claimed_at_ms),
+                    "interrupted-delivery-recovered",
+                );
+                let notice = handle.system_notice_entry(
+                    &notice_id,
+                    "[Mast system message: A queued message was interrupted while sending. It is back in the queue and needs review before it is sent; the agent may not have received it.]",
+                    now,
+                );
+                handle.doc.restore_interrupted_delivery(id, &gate, &notice)
             };
             match result {
-                Ok(true) => {
-                    // One notice per interruption: the same row can be
-                    // interrupted again after the user reviews and resends it.
-                    let notice_id = mast_proto::derive_id(
-                        &format!("{id}:{}", claim.claimed_at_ms),
-                        "interrupted-delivery-recovered",
-                    );
-                    if let Err(error) = handle.write_system_notice(
-                        &notice_id,
-                        "[Mast system message: A queued message was interrupted while sending. It is back in the queue and needs review before it is sent; the agent may not have received it.]",
-                        now,
-                    ) {
-                        tracing::warn!(chat = %handle.chat_id, message = %id, %error, "writing the interrupted delivery notice failed");
-                    }
-                    restored = true;
-                }
+                Ok(true) => restored = true,
                 Ok(false) => {}
                 Err(error) => {
                     tracing::warn!(chat = %handle.chat_id, message = %id, %error, "recovering an interrupted queue delivery failed");
@@ -5605,12 +6132,19 @@ impl DocHost {
     /// `pending://` refs (idempotent: re-pushing landed bytes re-commits the
     /// same file; the processed ledger keeps execution exactly-once).
     pub fn retry_delivery(&self, chat_id: &str) -> Result<(), EngineError> {
-        let handle = self.open(chat_id)?;
+        self.retry_delivery_of(chat_id, None).map_err(|error| *error)
+    }
+
+    /// [`Self::retry_delivery`], re-issuing only the dead attempt of message
+    /// `only` when it is given: the consent of an explicit user retry covers
+    /// every message of the chat, an engine re-drive covers just its own.
+    pub(crate) fn retry_delivery_of(&self, chat_id: &str, only: Option<&str>) -> Result<(), Box<EngineError>> {
+        let handle = self.open(chat_id).map_err(Box::new)?;
         if let Some(chat2) = lock(&handle.chat2).as_ref() {
             chat2.redial();
         }
         self.nudge_remote_host(chat_id);
-        let commands = handle.doc.read_commands()?;
+        let commands = handle.doc.read_commands().map_err(|error| Box::new(EngineError::from(error)))?;
         let pending: Vec<SessionCommandEntry> = commands
             .iter()
             .filter(|c| {
@@ -5646,7 +6180,7 @@ impl DocHost {
             }) else {
                 continue;
             };
-            if message_landed(mid) {
+            if message_landed(mid) || only.is_some_and(|only| only != mid) {
                 continue;
             }
             // Refused as unauthorized on a provisional Manager chat: final.
@@ -5732,7 +6266,7 @@ impl DocHost {
             };
             tracing::info!(chat = %chat_id, old = %old.id, new = %reissue.id,
                 "retry re-issues a dead send attempt");
-            self.queue_command_reviving(&handle, chat_id, &reissue, true)?;
+            self.queue_command_reviving(&handle, chat_id, &reissue, true).map_err(Box::new)?;
             let transfers = command_transfers(&reissue);
             self.spawn_command_delivery(chat_id, reissue, transfers);
         }
@@ -5793,7 +6327,11 @@ impl DocHost {
             .ok_or_else(|| EngineError::Other("executor unavailable".into()))?;
         let commands = handle.doc.read_commands()?;
         let messages = handle.doc.read_entries().unwrap_or_default();
-        let current_turn_id = messages.last().map(|m| m.id.clone());
+        // A quota hold notice is not a turn: it must not make a held command's
+        // reference look past.
+        let current_turn_id = messages.iter().rev()
+            .find(|message| !message.id.starts_with("provider-quota-hold:"))
+            .map(|message| message.id.clone());
         let turn_is_past = |turn_id: &str| messages.iter().any(|m| m.id == turn_id);
         let is_processed = |id: &str| self.inner.store.is_processed(id).unwrap_or(false);
         let disposition = evaluate_command(
@@ -5814,13 +6352,40 @@ impl DocHost {
         {
             Some(sessions.reserve_dispatch(chat_id).await.ok_or(EngineError::WorkerSwapInProgress)?)
         } else { None };
+        // Provider turns pass the quota gate like the drain's: a hold leaves
+        // the command unprocessed and queued here, so the wake re-drives it.
+        let gated = sessions.has_turn_quota()
+            && disposition == CommandDisposition::Execute
+            && Self::is_quota_gated(&entry.payload);
+        if gated {
+            // This command, or one queued before it, is already held: the
+            // drain owns the queue order and the wake.
+            let held_ahead = commands.iter().any(|queued| {
+                queued.status == SessionCommandStatus::Pending
+                    && !is_processed(&queued.id)
+                    && matches!(
+                        self.inner.store.quota_attempt_state(&queued.id),
+                        Ok(Some(mast_sync::QuotaAttemptState::Held))
+                    )
+            });
+            if held_ahead {
+                self.queue_held_relay(&handle, &entry)?;
+                return Ok("held");
+            }
+        }
         // In-flight claim first (the drain's dead-command sweep must see this
         // id as alive, not crashed, while the execute below runs).
         if !lock(&self.inner.executing).insert(entry.id.clone()) {
             return Ok("duplicate");
         }
-        // Claim BEFORE executing (the drain's own mark-before-execute rule).
-        let marked = self.inner.store.mark_processed(&entry.id);
+        // A drain can finish this id between the evaluation and the claim.
+        if gated && is_processed(&entry.id) {
+            lock(&self.inner.executing).remove(&entry.id);
+            return Ok("duplicate");
+        }
+        // Claim BEFORE executing (the drain's own mark-before-execute rule),
+        // except for gated commands: admission marks them in its own claim.
+        let marked = if gated { Ok(true) } else { self.inner.store.mark_processed(&entry.id) };
         let result = match marked {
             Err(err) => Err(err.into()),
             Ok(false) => Ok("duplicate"),
@@ -5834,12 +6399,65 @@ impl DocHost {
                         self.restore_final_archived_worker(chat_id);
                         work
                     });
-                    self.execute(&sessions, &handle, &entry).await.map(|_| "executed")
+                    let delivery = self.execute(&sessions, &handle, &entry);
+                    if gated {
+                        let outcome = crate::quota_admission::DELIVERY_COMMAND
+                            .scope(entry.id.clone(), delivery)
+                            .await;
+                        self.settle_gated_relay(&handle, &entry, outcome)
+                    } else {
+                        delivery.await.map(|_| "executed")
+                    }
                 }
             },
         };
         lock(&self.inner.executing).remove(&entry.id);
         result
+    }
+
+    /// Keep a held relayed command in this chat's own queue, saved to disk
+    /// before the sender is told, so a restart still has something to wake.
+    fn queue_held_relay(
+        &self,
+        handle: &Arc<ChatDocHandle>,
+        entry: &SessionCommandEntry,
+    ) -> Result<(), EngineError> {
+        let queued = SessionCommandEntry {
+            status: SessionCommandStatus::Pending,
+            resolution: None,
+            ..entry.clone()
+        };
+        // Saved even when the row was already queued: a retry after a failed
+        // save must still make it durable before the sender is told.
+        handle.doc.queue_command(&queued)?;
+        self.persist_open_chat_now(handle)
+    }
+
+    /// The outcome of a relayed command that went through the quota gate.
+    /// Held work stays unprocessed and queued; anything else is processed now.
+    fn settle_gated_relay<T>(
+        &self,
+        handle: &Arc<ChatDocHandle>,
+        entry: &SessionCommandEntry,
+        outcome: Result<T, EngineError>,
+    ) -> Result<&'static str, EngineError> {
+        match outcome {
+            Err(held @ (EngineError::QuotaHeld(_) | EngineError::ProviderTurnBusy)) => {
+                if let EngineError::QuotaHeld(reason) = &held {
+                    handle.note_quota_hold(&entry.id, reason);
+                }
+                self.queue_held_relay(handle, entry)?;
+                Ok("held")
+            }
+            Err(EngineError::QuotaAlreadyClaimed) => {
+                self.inner.store.mark_processed(&entry.id)?;
+                Ok("duplicate")
+            }
+            other => {
+                self.inner.store.mark_processed(&entry.id)?;
+                other.map(|_| "executed")
+            }
+        }
     }
 
     /// One transfer attempt: chunked `UploadChunk` + `UploadCommit` straight
@@ -6162,6 +6780,20 @@ impl DocHost {
                 | SessionCommandPayload::RunWithInstructions { .. }
                 | SessionCommandPayload::Steer { .. }
                 | SessionCommandPayload::RespondInput { .. }
+                | SessionCommandPayload::RetryProviderTurn { .. }
+        )
+    }
+
+    /// Commands that start or feed a provider turn, so pass the quota gate.
+    fn is_quota_gated(payload: &SessionCommandPayload) -> bool {
+        matches!(
+            payload,
+            SessionCommandPayload::Run { .. }
+                | SessionCommandPayload::RunWithInstructions { .. }
+                | SessionCommandPayload::Steer { .. }
+                | SessionCommandPayload::AutoMessage { .. }
+                | SessionCommandPayload::RespondInput { .. }
+                | SessionCommandPayload::RetryProviderTurn { .. }
         )
     }
 
@@ -6206,8 +6838,14 @@ impl DocHost {
         if !self.is_host(&handle.chat_id) {
             return;
         }
+        // A hand-off's successor waits for the predecessor to be confirmed
+        // stopped; releasing the wait runs this drain again.
+        if self.first_turn_held(&handle.chat_id) {
+            return;
+        }
         // Entries this pass decided to leave alone (processed dedupe hits).
         let mut skipped: HashSet<String> = HashSet::new();
+        let mut quota_blocks_delivery = false;
         loop {
             let commands = match handle.doc.read_commands() {
                 Ok(commands) => commands,
@@ -6232,6 +6870,16 @@ impl DocHost {
                     && is_processed(&c.id)
                     && !lock(&self.inner.executing).contains(&c.id)
                 {
+                    // `commands` may predate a racing drain that has since resolved
+                    // this command (it writes the outcome before leaving `executing`),
+                    // so the current row decides; a finished command is never
+                    // overwritten.
+                    let still_pending = handle.doc.read_commands().is_ok_and(|now| {
+                        now.iter().any(|n| n.id == c.id && n.status == SessionCommandStatus::Pending)
+                    });
+                    if !still_pending {
+                        continue;
+                    }
                     tracing::warn!(chat = %handle.chat_id, command = %c.id,
                         "command consumed but never resolved (crash mid-execute?); rejecting");
                     self.resolve_command(
@@ -6288,15 +6936,21 @@ impl DocHost {
                     c.status == SessionCommandStatus::Pending
                         && !skipped.contains(&c.id)
                         && !is_processed(&c.id)
+                        && (!quota_blocks_delivery || matches!(
+                            c.payload,
+                            SessionCommandPayload::Interrupt {} | SessionCommandPayload::RespondLiveInput { .. }
+                        ))
                 })
                 .cloned()
             else {
                 return;
             };
             let messages = handle.doc.read_entries().unwrap_or_default();
-            let current_turn_id = messages.last().map(|m| m.id.clone());
+            let current_turn_id = messages.iter().rev()
+                .find(|message| !message.id.starts_with("provider-quota-hold:"))
+                .map(|message| message.id.clone());
             let turn_is_past = |turn_id: &str| messages.iter().any(|m| m.id == turn_id);
-            let disposition = evaluate_command(
+            let mut disposition = evaluate_command(
                 &entry,
                 &EvaluationContext {
                     is_processed: &is_processed,
@@ -6306,6 +6960,16 @@ impl DocHost {
                     turn_is_past: &turn_is_past,
                 },
             );
+            if disposition == CommandDisposition::Expired && sessions.has_turn_quota() {
+                match self.inner.store.quota_attempt_state(&entry.id) {
+                    Ok(Some(mast_sync::QuotaAttemptState::Held)) => disposition = CommandDisposition::Execute,
+                    Ok(_) => {}
+                    Err(error) => {
+                        tracing::warn!(%error, "could not read quota hold state");
+                        return;
+                    }
+                }
+            }
             // Queued-attachment gate (BEFORE the processed mark — a deferred
             // command must stay eligible): a Run/Steer naming `pending://`
             // refs whose bytes haven't landed on this device yet waits for
@@ -6385,16 +7049,42 @@ impl DocHost {
                 let Some(reservation) = sessions.reserve_dispatch(&handle.chat_id).await else { return; };
                 Some(reservation)
             } else { None };
+            let submitted_through_quota = sessions.has_turn_quota()
+                && disposition == CommandDisposition::Execute
+                && Self::is_quota_gated(&entry.payload);
             // In-flight claim: guards the dead-command sweep (an id in
             // `executing` is alive, not crashed) and serializes racing
             // drains on the same entry.
             if !lock(&self.inner.executing).insert(entry.id.clone()) {
+                if submitted_through_quota {
+                    return;
+                }
                 skipped.insert(entry.id.clone());
                 continue;
             }
+            // A drain that listed this command before another consumed it must
+            // not run it again.
+            if self.inner.store.is_processed(&entry.id).unwrap_or(false) {
+                lock(&self.inner.executing).remove(&entry.id);
+                continue;
+            }
+            // Test seam: reject this command as a start that failed would.
+            if self.test_hook("reject_command", &handle.chat_id) {
+                if let Err(err) = self.inner.store.mark_processed(&entry.id) {
+                    tracing::error!(chat = %handle.chat_id, error = %err,
+                        "processed-ledger write failed; halting drain");
+                    lock(&self.inner.executing).remove(&entry.id);
+                    return;
+                }
+                self.resolve_command(handle, &entry.id, SessionCommandStatus::Rejected, Some("injected rejection"));
+                lock(&self.inner.executing).remove(&entry.id);
+                continue;
+            }
+            // Test seam: a command is about to execute (its turn starts after this).
+            self.test_hook("command_execute", &handle.chat_id);
             // Mark BEFORE executing: a crash mid-execution must never double-run a
             // command whose side effect may already have happened.
-            if let Err(err) = self.inner.store.mark_processed(&entry.id) {
+            if !submitted_through_quota && let Err(err) = self.inner.store.mark_processed(&entry.id) {
                 tracing::error!(chat = %handle.chat_id, error = %err, "processed-ledger write failed; halting drain");
                 lock(&self.inner.executing).remove(&entry.id);
                 return;
@@ -6410,8 +7100,31 @@ impl DocHost {
                     self.resolve_command(handle, &entry.id, SessionCommandStatus::Superseded, None);
                 }
                 CommandDisposition::Execute => {
-                    let (status, resolution) = match self.execute(&sessions, handle, &entry).await {
+                    let delivery = self.execute(&sessions, handle, &entry);
+                    let outcome = if submitted_through_quota {
+                        crate::quota_admission::DELIVERY_COMMAND.scope(entry.id.clone(), delivery).await
+                    } else {
+                        delivery.await
+                    };
+                    if submitted_through_quota && matches!(outcome, Err(EngineError::QuotaHeld(_) | EngineError::ProviderTurnBusy)) {
+                        // The receipt is durable, and the command keeps its id,
+                        // queue position and owner. Only safe controls can pass it.
+                        if let Err(EngineError::QuotaHeld(reason)) = &outcome {
+                            handle.note_quota_hold(&entry.id, reason);
+                        }
+                        lock(&self.inner.executing).remove(&entry.id);
+                        skipped.insert(entry.id);
+                        quota_blocks_delivery = true;
+                        continue;
+                    }
+                    if submitted_through_quota && let Err(err) = self.inner.store.mark_processed(&entry.id) {
+                        tracing::error!(chat = %handle.chat_id, error = %err, "processed-ledger write failed; halting drain");
+                        lock(&self.inner.executing).remove(&entry.id);
+                        return;
+                    }
+                    let (status, resolution) = match outcome {
                         Ok(outcome) => outcome,
+                        Err(EngineError::QuotaAlreadyClaimed) => (SessionCommandStatus::Applied, None),
                         Err(err) => self.reject_command(handle, &entry.id, err),
                     };
                     self.resolve_command(handle, &entry.id, status, resolution.as_deref());
@@ -6429,7 +7142,8 @@ impl DocHost {
         let refs: Vec<String> = match &entry.payload {
             SessionCommandPayload::Run { request, .. }
             | SessionCommandPayload::RunWithInstructions { request, .. }
-            | SessionCommandPayload::AutoMessage { request, .. } => request
+            | SessionCommandPayload::AutoMessage { request, .. }
+            | SessionCommandPayload::RetryProviderTurn { request, .. } => request
                 .attachments
                 .iter()
                 .filter(|p| crate::uploads::is_pending_ref(p))
@@ -6592,7 +7306,7 @@ impl DocHost {
     }
 
     /// Host-only outcome write (ledger rule 2).
-    fn resolve_command(
+    pub(crate) fn resolve_command(
         &self,
         handle: &ChatDocHandle,
         command_id: &str,
@@ -6610,6 +7324,7 @@ impl DocHost {
                 "command outcome write failed"
             );
         }
+        self.discard_quota_hold(command_id);
     }
 
     async fn execute(
@@ -6622,7 +7337,8 @@ impl DocHost {
         let _delivery = if matches!(&entry.payload,
             SessionCommandPayload::Run { .. } | SessionCommandPayload::RunWithInstructions { .. }
             | SessionCommandPayload::Steer { .. } | SessionCommandPayload::AutoMessage { .. }
-            | SessionCommandPayload::RespondInput { .. } | SessionCommandPayload::RespondLiveInput { .. }) {
+            | SessionCommandPayload::RespondInput { .. } | SessionCommandPayload::RespondLiveInput { .. }
+            | SessionCommandPayload::RetryProviderTurn { .. }) {
             Some(handle.delivery_lock.lock().await)
         } else { None };
         if matches!(
@@ -6651,6 +7367,31 @@ impl DocHost {
             } => {
                 self.execute_run(sessions, handle, entry, request.clone(), message_id, None, None)
                     .await
+            }
+            SessionCommandPayload::RetryProviderTurn {
+                request, message_id, error_entry_id, force_fresh,
+            } => {
+                if entry.issued_by != self.inner.config.device_id {
+                    return Ok((SessionCommandStatus::Rejected, Some("The hosting device changed before the retry ran".into())));
+                }
+                let harness = self.harness_for_request(chat_id, request);
+                let mut request = request.clone();
+                self.resolve_request_attachments(&mut request);
+                if let Some(error_entry_id) = error_entry_id {
+                    self.dispatch_retry_with_source_context(
+                        sessions, chat_id, harness, request, message_id.clone(), error_entry_id.clone(),
+                    ).await?;
+                } else {
+                    self.restrict_manager_request(chat_id, &mut request);
+                    if let Some(validated) = self.validate_bound_dispatch(chat_id).await? {
+                        pin_bound_request(chat_id, &validated, &mut request)?;
+                    }
+                    self.stamp_dispatch_source(chat_id, &request).await;
+                    sessions.dispatch_provider_startup_retry(
+                        chat_id, harness, request, message_id.clone(), *force_fresh,
+                    ).await?;
+                }
+                Ok((SessionCommandStatus::Applied, None))
             }
             SessionCommandPayload::RunWithInstructions {
                 request,
@@ -6726,11 +7467,15 @@ impl DocHost {
                         .and_then(|questions| approval_reply_prompt(questions, answers))
                 {
                     self.interrupt_and_pause_queue(sessions, handle).await?;
-                    handle.doc.resolve_input(request_id)?;
-                    return self.deliver_prompt(
+                    let delivered = self.deliver_prompt(
                         sessions, handle, &entry.id, &prompt,
                         Some(format!("{}-reply", entry.id)), entry.issued_at,
-                    ).await;
+                    ).await?;
+                    handle.doc.resolve_input(request_id)?;
+                    return Ok(delivered);
+                }
+                if sessions.has_turn_quota() && sessions.has_pending_input(chat_id, request_id) {
+                    self.mark_gated_processed(&entry.id)?;
                 }
                 if sessions.respond_input(chat_id, request_id, answers.clone())? {
                     return Ok((SessionCommandStatus::Applied, None));
@@ -6792,13 +7537,14 @@ impl DocHost {
                 request.attachments = Vec::new();
                 self.apply_chat_approval(chat_id, &mut request);
                 self.follow_manager_setting(chat_id, &mut request);
+                let harness = self.harness_for_request(chat_id, &request);
+                self.dispatch_with_source_context(
+                    sessions, chat_id, harness, request, Some(format!("{}-reply", entry.id)),
+                ).await?;
                 if let Err(err) = handle.doc.resolve_input(request_id) {
                     tracing::warn!(chat = %chat_id, request = %request_id, error = %err,
                         "orphaned input resolve failed");
                 }
-                let harness = self.harness_for_request(chat_id, &request);
-                self.dispatch_with_source_context(sessions, chat_id, harness, request, None)
-                    .await?;
                 Ok((
                     SessionCommandStatus::Applied,
                     Some("answered as new turn".into()),
@@ -7004,7 +7750,7 @@ impl DocHost {
                 return Ok(self.reject_command(
                     handle,
                     &entry.id,
-                    EngineError::InstructionDelivery(rejection),
+                    EngineError::InstructionDelivery(Box::new(rejection)),
                 ));
             }
             request.instructions = Some(InstructionDelivery {

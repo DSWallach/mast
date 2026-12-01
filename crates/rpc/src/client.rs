@@ -33,6 +33,24 @@ impl Shared {
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<u64, Pending>> {
         self.pending.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    fn fail_pending(&self) {
+        let drained = std::mem::take(&mut *self.lock());
+        for entry in drained.into_values() {
+            match entry {
+                Pending::Call(tx) => {
+                    let _ = tx.send(Err(RpcError::Closed));
+                }
+                Pending::CheckedStream {
+                    ready: Some(ready), ..
+                } => {
+                    let _ = ready.send(Err(RpcError::Closed));
+                }
+                Pending::Stream(_) | Pending::CheckedStream { ready: None, .. } => {}
+            }
+            // Stream item receivers end by sender drop.
+        }
+    }
 }
 
 /// A multiplexing RPC client over any string-frame duplex ([`crate::memory_client`] or
@@ -126,25 +144,7 @@ impl RpcClient {
                     route_frame(&reader_shared, &reader_out, frame).await;
                 }
             }
-            // Connection closed: fail everything still pending.
-            let drained: Vec<Pending> = {
-                let mut pending = reader_shared.lock();
-                pending.drain().map(|(_, p)| p).collect()
-            };
-            for entry in drained {
-                match entry {
-                    Pending::Call(tx) => {
-                        let _ = tx.send(Err(RpcError::Closed));
-                    }
-                    Pending::CheckedStream {
-                        ready: Some(ready), ..
-                    } => {
-                        let _ = ready.send(Err(RpcError::Closed));
-                    }
-                    Pending::Stream(_) | Pending::CheckedStream { ready: None, .. } => {}
-                }
-                // Stream item receivers end by sender drop.
-            }
+            reader_shared.fail_pending();
         });
         Self {
             out,
@@ -152,6 +152,13 @@ impl RpcClient {
             next_id: AtomicU64::new(1),
             reader,
         }
+    }
+
+    /// Complete client-side shutdown after the owner has joined a stopped
+    /// transport. The reader may have been cancelled before seeing EOF.
+    pub fn finish_transport_shutdown(&self) {
+        debug_assert!(self.out.is_closed());
+        self.shared.fail_pending();
     }
 
     /// Unary request.
@@ -360,10 +367,26 @@ pub async fn connect_ws(url: &str) -> Result<RpcClient, RpcError> {
 /// Dial a peer engine's WebSocket listener, presenting `bearer` as the
 /// `Authorization: Bearer` token its handshake checks (`serve_ws_listener_authed`).
 pub async fn connect_ws_bearer(url: &str, bearer: Option<&str>) -> Result<RpcClient, RpcError> {
+    connect_ws_peer(url, bearer, None).await
+}
+
+/// Header a peer-link client uses to say what kind of client it is (`engine-link`
+/// or `mcp`). Self-declared: the listener gives an untagged or `mcp` client the
+/// read allowlist only.
+pub const PEER_CLIENT_HEADER: &str = "X-Mast-Peer-Client";
+
+/// [`connect_ws_bearer`] that also sends the [`PEER_CLIENT_HEADER`] tag.
+pub async fn connect_ws_peer(url: &str, bearer: Option<&str>, client_tag: Option<&str>) -> Result<RpcClient, RpcError> {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     let mut request = url
         .into_client_request()
         .map_err(|e| RpcError::Transport(e.to_string()))?;
+    if let Some(tag) = client_tag {
+        let value = tag
+            .parse()
+            .map_err(|_| RpcError::Transport("peer client tag is not a valid header value".to_string()))?;
+        request.headers_mut().insert(PEER_CLIENT_HEADER, value);
+    }
     if let Some(token) = bearer {
         let value = format!("Bearer {token}")
             .parse()

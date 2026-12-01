@@ -145,6 +145,19 @@ pub mod capabilities {
     /// The host adopts an existing chat into a project's vacant Manager slot
     /// (`AdoptManagerChat`).
     pub const MANAGER_ADOPT_V1: &str = "manager-adopt-v1";
+    /// The host stores and applies per-role model defaults
+    /// (`SetRoleModelDefault`, `roleModelDefaults`, item `modelDefaults`).
+    /// Clients send the mutation only to hosts that advertise it: an older
+    /// host would drop it.
+    pub const ROLE_MODEL_DEFAULTS_V1: &str = "role-model-defaults-v1";
+    /// The host reads and writes the directive ledger (`directives`,
+    /// `directiveCopies`, `directiveSetRevisions`; the directive
+    /// `WorkOutlineMutate` ops and the `*Directive*` RPCs).
+    pub const DIRECTIVE_LEDGER_V1: &str = "directive-ledger-v1";
+    /// A paired-device listener answers `PeerKeyedCall`, `PeerCallOutcome` and
+    /// `PeerCallAck` and serves only reads to a connection that is not the
+    /// engine's own link. Agent writes go only to a peer that advertises it.
+    pub const PEER_KEYED_CALL_V1: &str = "peer-keyed-call-v1";
 
     /// Per-harness token: `work-outline-instruction-envelope-v1/<harness>`,
     /// where `<harness>` is the harness id's wire spelling (`claude-code`,
@@ -197,6 +210,9 @@ pub mod capabilities {
         RESPOND_SCOPED_LIVE_INPUT_V1,
         LEAD_TIER_V1,
         MANAGER_ADOPT_V1,
+        ROLE_MODEL_DEFAULTS_V1,
+        DIRECTIVE_LEDGER_V1,
+        PEER_KEYED_CALL_V1,
     ];
 
     pub fn current() -> Vec<String> {
@@ -341,7 +357,10 @@ mod tests {
                     "message-queue-id-replay-v1",
                     "respond-scoped-live-input-v1",
                     "lead-tier-v1",
-                    "manager-adopt-v1"
+                    "manager-adopt-v1",
+                    "role-model-defaults-v1",
+                    "directive-ledger-v1",
+                    "peer-keyed-call-v1"
                 ],
             })
         );

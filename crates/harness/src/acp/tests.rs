@@ -1324,3 +1324,11 @@ fn prompt_response_explicit_context_occupancy_is_preserved() {
         })
     );
 }
+
+#[test]
+fn initialize_identifies_the_client_as_mast() {
+    let params = initialize_params(HarnessId::Devin);
+    assert_eq!(params["clientInfo"]["name"], "mast");
+    assert_eq!(params["clientInfo"]["title"], "Mast");
+    assert!(!params.to_string().to_lowercase().contains("zeron"), "{params}");
+}

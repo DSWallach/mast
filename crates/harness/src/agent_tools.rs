@@ -2,7 +2,7 @@
 //!
 //! The engine hands a Run an [`AgentToolsInjection`] only for Chats in a
 //! Space whose harness reports [`crate::Harness::supports_agent_tools`]: the
-//! `zeron mcp` stdio server, with the engine-minted per-Run capability token
+//! `mast mcp` stdio server, with the engine-minted per-Run capability token
 //! in its environment. Each adapter adds it through the CLI's own supported
 //! mechanism, alongside (never instead of) the user's MCP configuration:
 //!
@@ -27,9 +27,9 @@ use serde_json::{Value, json};
 /// One MCP stdio server the engine wants a Run to have.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentToolsInjection {
-    /// MCP server name (`zeron`).
+    /// MCP server name (`mast-agent`).
     pub server_name: String,
-    /// Executable to spawn (the running `zeron` binary).
+    /// Executable to spawn (the running `mast` binary).
     pub command: PathBuf,
     /// Arguments (`["mcp"]`).
     pub args: Vec<String>,
@@ -218,7 +218,7 @@ pub fn write_claude_mcp_config(
 pub fn default_dir(model_discovery_cwd: Option<&Path>) -> PathBuf {
     match model_discovery_cwd.and_then(Path::parent) {
         Some(store_root) => store_root.join("agent-tools"),
-        None => std::env::temp_dir().join(format!("zeron-agent-tools-{}", std::process::id())),
+        None => std::env::temp_dir().join(format!("mast-agent-tools-{}", std::process::id())),
     }
 }
 
@@ -229,7 +229,7 @@ mod tests {
     fn injection() -> AgentToolsInjection {
         AgentToolsInjection {
             server_name: "mast-agent".into(),
-            command: PathBuf::from("/opt/zeron/bin/zeron"),
+            command: PathBuf::from("/opt/mast/bin/mast"),
             args: vec!["mcp".into()],
             env: BTreeMap::from([
                 ("MAST_AGENT_TOKEN".into(), "secret-token".into()),
@@ -256,7 +256,7 @@ mod tests {
         let content: Value = serde_json::from_str(&injection().opencode_config_content()).unwrap();
         let entry = &content["mcp"]["mast-agent"];
         assert_eq!(entry["type"], "local");
-        assert_eq!(entry["command"], json!(["/opt/zeron/bin/zeron", "mcp"]));
+        assert_eq!(entry["command"], json!(["/opt/mast/bin/mast", "mcp"]));
         assert_eq!(entry["environment"]["MAST_AGENT_TOKEN"], "secret-token");
         assert_eq!(entry["enabled"], true);
     }
@@ -292,7 +292,7 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(file.path()).unwrap()).unwrap();
         let server = &body["mcpServers"]["mast-agent"];
         assert_eq!(server["type"], "stdio");
-        assert_eq!(server["command"], "/opt/zeron/bin/zeron");
+        assert_eq!(server["command"], "/opt/mast/bin/mast");
         assert_eq!(server["args"], json!(["mcp"]));
         assert_eq!(server["env"]["MAST_AGENT_TOKEN"], "secret-token");
         let path = file.path().to_owned();
@@ -337,7 +337,7 @@ mod tests {
         assert!(
             fallback
                 .to_string_lossy()
-                .ends_with(&format!("zeron-agent-tools-{}", std::process::id()))
+                .ends_with(&format!("mast-agent-tools-{}", std::process::id()))
         );
         let store = Path::new("/profile/store/models");
         assert_eq!(
@@ -351,7 +351,7 @@ mod tests {
         let overrides = injection().codex_config_overrides();
         assert_eq!(
             overrides["mcp_servers.mast-agent.command"],
-            "/opt/zeron/bin/zeron"
+            "/opt/mast/bin/mast"
         );
         assert_eq!(overrides["mcp_servers.mast-agent.args"], json!(["mcp"]));
         assert_eq!(
@@ -374,7 +374,7 @@ mod tests {
     fn acp_mcp_server_uses_stdio_env_name_value_pairs() {
         let server = injection().acp_mcp_server();
         assert_eq!(server["name"], "mast-agent");
-        assert_eq!(server["command"], "/opt/zeron/bin/zeron");
+        assert_eq!(server["command"], "/opt/mast/bin/mast");
         assert_eq!(server["args"], json!(["mcp"]));
         assert_eq!(
             server["env"],

@@ -907,3 +907,55 @@ async fn workers_and_verifiers_keep_the_reach_mcp_resolves_through_internal_call
 
 #[path = "../../../test_support/isolation.rs"]
 mod test_isolation;
+
+/// A Manager can see worker reports that have not reached it yet: get_chat
+/// on itself lists them with the reason and when they go out, and the
+/// worker's report_to_parent says the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn get_chat_shows_held_worker_updates_and_report_says_when_they_go_out() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    let project = root.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let registry = HarnessRegistry::new();
+    registry.register(Arc::new(FakeClaude));
+    let core = EngineCore::assemble(&root.join("data"), Arc::new(registry), HarnessId::ClaudeCode, None).unwrap();
+    let admin = mast_rpc::memory_client(core.rpc_service());
+    admin.call(methods::MUTATE, json!({
+        "op": "createSpace", "spaceId": SPACE, "deviceId": core.device_id, "path": project,
+    })).await.unwrap();
+    admin.call(methods::MUTATE, json!({
+        "op": "createChat", "chatId": PARENT, "spaceId": SPACE, "deviceId": core.device_id,
+        "config": { "harness": "claude-code", "sandbox": "workspace-write" },
+    })).await.unwrap();
+    core.workspace
+        .create_chat_with_parent("held-worker", Some(SPACE), Some(&core.device_id), None, None, Some(PARENT.into()))
+        .unwrap();
+    let mint = |chat| core.sessions.agent_tokens().mint(chat, "test-run", SPACE, &core.device_id);
+    let tools_for = |token: &str| {
+        Tools::new(Arc::new(Mast::with_client(mast_rpc::memory_client(core.rpc_service()), Some(token.to_owned()))))
+    };
+    let manager_lease = mint(PARENT);
+    let manager = tools_for(manager_lease.token());
+    let idle = manager.call("get_chat", json!({ "chat": PARENT })).await.unwrap();
+    assert!(idle.get("heldUpdates").is_none(), "{idle}");
+
+    // The user left text in the Manager's composer.
+    admin.call(methods::NOTE_CHAT_USER_ACTIVITY, json!({ "chatId": PARENT, "draftNonEmpty": true })).await.unwrap();
+    let worker_lease = mint("held-worker");
+    let worker = tools_for(worker_lease.token());
+    let before = chrono::Utc::now().timestamp_millis();
+    let reported = worker.call("report_to_parent", json!({ "text": "STATUS: done" })).await.unwrap();
+    assert_eq!(reported["sent"]["delivery"], "queuedForParent");
+    assert_eq!(reported["sent"]["heldReason"], "draft");
+    let at = reported["sent"]["nextDeliveryAtMs"].as_i64().expect("a held report says when it goes out");
+    assert!(at > before && at <= before + 10 * 60_000 + 5_000, "{at} vs {before}");
+
+    let held = manager.call("get_chat", json!({ "chat": PARENT })).await.unwrap();
+    assert_eq!(held["heldUpdates"]["count"], 1, "{held}");
+    assert_eq!(held["heldUpdates"]["reports"], 1);
+    assert_eq!(held["heldUpdates"]["reason"], "draft");
+    assert!(held["heldUpdates"]["oldestAgeSecs"].as_i64().is_some_and(|age| age < 60));
+    assert_eq!(held["heldUpdates"]["nextDeliveryAtMs"], at);
+    core.shutdown().await;
+}

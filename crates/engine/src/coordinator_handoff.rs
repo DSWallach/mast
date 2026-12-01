@@ -80,6 +80,18 @@ pub(crate) fn judge(usage: Option<ContextUsage>, absolute: u64) -> Verdict {
     Verdict { warn: percentage || over || critical, critical, trigger }
 }
 
+/// Whether the harness compacted a chat after it crossed the status threshold:
+/// `peak` (measured against the chat's limit) reached [`WARN_FRACTION`] and
+/// the current count has since dropped below it. Claude Code compacts below
+/// [`CRITICAL_FRACTION`] of its auto-compact window, so without this a chat
+/// that ignores the status request compacts forever and never hands off.
+pub(crate) fn compacted_past_warn(peak: Option<ContextUsage>, current: Option<u64>) -> bool {
+    let Some(peak) = peak else { return false };
+    let crossed = peak.fraction().is_some_and(|f| f >= WARN_FRACTION);
+    let dropped = ContextUsage { tokens: current, ..peak }.fraction().is_some_and(|f| f < WARN_FRACTION);
+    crossed && dropped
+}
+
 /// The tokens at which a chat is handed off at once whatever it has answered:
 /// 1.2 times the limit, held to 300k unless the limit itself is higher.
 pub(crate) fn ceiling(absolute: u64) -> u64 {
@@ -170,7 +182,7 @@ pub(crate) fn status_nudge_text(baseline_revision: u32) -> String {
         "{} for the Coordinator status]\nThis chat's context is large and Mast will hand it off to a fresh chat at the next quiet point. \
 Publish your Coordinator status now with `artifact_publish`: `role: \"{COORDINATOR_STATUS_ROLE}\"`, `title: \"Coordinator status\"`, the whole document as inline `content` (no `path`), a one-line `note` and an `idempotencyKey` ({basis}). \
 Start with a line `Updated: <current date and time>`, then these level-two sections in order: Goal; Workers and what each is doing; Pending wakes and reports; Decisions; Open questions; Next steps. \
-Write \"None\" under an empty section. The successor starts from this document, not from this chat's transcript. Then stop; do not do other work in this turn.",
+Write \"None\" under an empty section. End every Decisions bullet with \"(user, <date>)\" and delete a bullet the user reversed instead of keeping it or appending a correction. The successor starts from this document, not from this chat's transcript. Then stop; do not do other work in this turn.",
         mast_proto::SYSTEM_MESSAGE_PREFIX,
     )
 }
@@ -185,12 +197,15 @@ pub(crate) fn successor_prompt(
     };
     let mut prompt = match status {
         Some(status) => format!(
-            "Continue as the coordinator of the workers now reporting to you. The previous chat ({source}) was handed off because {basis}. \
-Start from its Coordinator status, not its transcript:\n\n{status}"
+            "{header}\n\nContinue as the coordinator of the workers now reporting to you. The previous chat ({source}) was handed off because {basis}. \
+Start from its Coordinator status, not its transcript:\n\n{status}",
+            header = mast_proto::HANDOFF_HISTORY_HEADER,
         ),
         None => format!(
-            "Continue as the coordinator of the workers now reporting to you. The previous chat ({source}) was handed off because {basis}, \
-and it published no Coordinator status. Read it with read_chat for its conversation and decisions, then pick up where it left off."
+            "{header}\n\nContinue as the coordinator of the workers now reporting to you. The previous chat ({source}) was handed off because {basis}, \
+and it published no Coordinator status. {facts} Use the read_chat tool for that. Then pick up where it left off.",
+            header = mast_proto::HANDOFF_HISTORY_HEADER,
+            facts = mast_proto::HANDOFF_READ_FOR_FACTS,
         ),
     };
     // The exit of a command the predecessor started wakes the successor through
@@ -227,6 +242,22 @@ mod tests {
         assert!(verdict.warn && !verdict.critical);
         assert_eq!(verdict.trigger, Trigger::Percentage);
         assert!(judge(usage(190_000, 200_000), 250_000).critical);
+    }
+
+    #[test]
+    fn a_compaction_after_the_status_threshold_forces_the_hand_off() {
+        // A 250k chat the CLI compacted at 218k, measured at its peak.
+        let peak = Some(ContextUsage { tokens: Some(218_000), window: Some(1_000_000) }.within_limit(Some(250_000)));
+        assert!(judge(peak, 0).warn && !judge(peak, 0).critical, "87% alone only asks for a status");
+        assert!(compacted_past_warn(peak, Some(17_000)));
+        // Still at or above the threshold: no compaction to act on.
+        assert!(!compacted_past_warn(peak, Some(218_000)));
+        assert!(!compacted_past_warn(peak, Some(205_000)), "a dip that stays past 80% is not a compaction");
+        // A compaction that happened below the threshold is not a crossing.
+        let low = Some(ContextUsage { tokens: Some(150_000), window: Some(250_000) });
+        assert!(!compacted_past_warn(low, Some(20_000)));
+        assert!(!compacted_past_warn(None, Some(20_000)));
+        assert!(!compacted_past_warn(peak, None));
     }
 
     #[test]
@@ -275,10 +306,24 @@ mod tests {
     }
 
     #[test]
+    fn the_status_request_dates_decisions_and_deletes_reversals() {
+        let text = status_nudge_text(2);
+        assert!(text.contains("\"(user, <date>)\""));
+        assert!(text.contains("delete a bullet the user reversed"));
+        for section in ["Goal", "Workers and what each is doing", "Decisions", "Next steps"] {
+            assert!(text.contains(section), "{section}");
+        }
+    }
+
+    #[test]
     fn the_successor_is_told_to_start_from_the_status() {
         let text = successor_prompt("chat-a", Some("## Goal\nShip"), Trigger::Absolute, &[]);
         assert!(text.contains("## Goal\nShip") && text.contains("token limit"));
-        assert!(successor_prompt("chat-a", None, Trigger::Percentage, &[]).contains("read_chat"));
+        assert!(text.starts_with(mast_proto::HANDOFF_HISTORY_HEADER));
+        let bare = successor_prompt("chat-a", None, Trigger::Percentage, &[]);
+        assert!(bare.contains("read_chat") && bare.contains(mast_proto::HANDOFF_READ_FOR_FACTS));
+        assert!(bare.starts_with(mast_proto::HANDOFF_HISTORY_HEADER));
+        assert!(!bare.contains("conversation and decisions"));
         let running = [("run-7".to_owned(), std::path::PathBuf::from("/runs/run-7.log"))];
         let listed = successor_prompt("chat-a", None, Trigger::Percentage, &running);
         assert!(listed.contains("run-7") && listed.contains("/runs/run-7.log"));

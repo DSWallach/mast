@@ -272,6 +272,12 @@ pub(crate) struct Normalizer {
     assistant_message_id: String,
     /// Last session id seen (init or result) — used for synthetic Dones.
     pub session_id: Option<String>,
+    /// The limit the run is held to. The CLI reports the model's window
+    /// (1M for a `[1m]` or natively 1M model) even when its compact window
+    /// stops the session far below it; the window Mast records is the lower
+    /// of the two, so meters, hand-offs and the swap governor measure against
+    /// the limit that is really in force.
+    context_limit: Option<u64>,
 }
 
 impl Normalizer {
@@ -286,10 +292,16 @@ impl Normalizer {
             agent_spawn_tools: std::collections::HashSet::new(),
             assistant_message_id: new_message_id(),
             session_id: None,
+            context_limit: None,
         }
     }
 
     pub fn set_resumed(&mut self,resumed:bool){self.usage_tracker.establish_resume_baseline(resumed);}
+
+    /// Hold the reported context window to `limit` (see `context_limit`).
+    pub fn set_context_limit(&mut self, limit: u64) {
+        self.context_limit = Some(limit).filter(|n| *n > 0);
+    }
 
     /// Preserve a buffered assistant error when the process exits without a result.
     pub(crate) fn take_pending_limit_error(&mut self) -> Option<AgentEvent> {
@@ -678,7 +690,11 @@ impl Normalizer {
                 let window = model_usage
                     .and_then(|entry| entry.get("contextWindow"))
                     .and_then(Value::as_u64)
-                    .filter(|n| *n > 0);
+                    .filter(|n| *n > 0)
+                    .map(|reported| match self.context_limit {
+                        Some(limit) => reported.min(limit),
+                        None => reported,
+                    });
                 if let Some(id) = &f.session_id {
                     self.session_id = Some(id.clone());
                 }
@@ -1413,5 +1429,31 @@ mod context_tests {
                 ..
             }
         )));
+    }
+
+    #[test]
+    fn the_reported_window_is_held_to_the_run_limit() {
+        let result = |window: u64| {
+            super::super::wire::parse_frame(&format!(
+                r#"{{"type":"result","subtype":"success","usage":{{"input_tokens":1}},"modelUsage":{{"primary":{{"contextWindow":{window}}}}}}}"#
+            ))
+            .unwrap()
+        };
+        let window_of = |events: Vec<AgentEvent>| {
+            events.into_iter().find_map(|e| match e {
+                AgentEvent::ContextUsage { tokens: None, window } => Some(window),
+                _ => None,
+            })
+        };
+        // A `[1m]` session held to 250K by its compact window reports 1M: the
+        // limit is the window in force.
+        let mut normalizer = Normalizer::new();
+        normalizer.set_context_limit(250_000);
+        assert_eq!(window_of(normalizer.normalize_content(result(1_000_000), false)), Some(Some(250_000)));
+        // A limit never widens a smaller reported window.
+        assert_eq!(window_of(normalizer.normalize_content(result(200_000), false)), Some(Some(200_000)));
+        // Without a limit the reported window stands.
+        let mut plain = Normalizer::new();
+        assert_eq!(window_of(plain.normalize_content(result(1_000_000), false)), Some(Some(1_000_000)));
     }
 }

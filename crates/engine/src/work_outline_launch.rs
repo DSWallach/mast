@@ -323,7 +323,7 @@ fn worker_branch_names_include_the_issue_and_title() {
 }
 
 /// Ledger key: this device accepted `operationId` for a launch.
-fn ledger_launch_key(operation_id: &str) -> String {
+pub(crate) fn ledger_launch_key(operation_id: &str) -> String {
     format!(
         "{}launch:{operation_id}",
         crate::work_outline::LEDGER_KEY_PREFIX
@@ -456,9 +456,22 @@ struct LaunchInputs<'a> {
     /// cannot be replayed as a plain one.
     #[serde(skip_serializing_if = "Option::is_none")]
     standing_role: &'a Option<mast_proto::StandingRoleKind>,
+    /// Omitted when absent, so a launch that names no role keeps its hash.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    launch_role: &'a Option<mast_proto::LaunchRole>,
     /// Explicit archive choices are part of a user hand-off operation.
     #[serde(skip_serializing_if = "Option::is_none")]
     hand_off_archive: Option<bool>,
+}
+
+/// The history header to put before a hand-off prompt, empty when the prompt
+/// is a seed that already opens with it.
+fn history_header_prefix(prompt: &str) -> String {
+    if prompt.trim_start().starts_with(mast_proto::HANDOFF_HISTORY_HEADER) {
+        String::new()
+    } else {
+        format!("{}\n\n", mast_proto::HANDOFF_HISTORY_HEADER)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -490,6 +503,9 @@ pub struct WorkItemLaunchService {
     /// Serializes launches so two concurrent calls with one operation id
     /// cannot interleave their steps.
     gate: Arc<tokio::sync::Mutex<()>>,
+    /// Sources whose automatic hand-off is mid-launch, including its one-second
+    /// settle wait. A second automatic order for one of them is ignored.
+    settling: Arc<Mutex<std::collections::HashSet<String>>>,
     /// Test hook: fail right after this step.
     fault: Arc<Mutex<Option<LaunchStep>>>,
     /// The work items of the Leads each paired device last reported holding.
@@ -498,7 +514,9 @@ pub struct WorkItemLaunchService {
     peer_leads: Arc<Mutex<std::collections::HashMap<String, Vec<String>>>>,
     /// Quota broker consulted before a worker launch (set once by the RPC
     /// surface; absent on bare services, where launches are never held back).
-    quota: Arc<std::sync::OnceLock<Arc<dyn LaunchQuotaGate>>>,
+    quota: Arc<Mutex<Option<Arc<dyn LaunchQuotaGate>>>>,
+    /// Set by integration tests whose fake harnesses have no provider to read.
+    quota_off: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Asks the quota broker whether a worker may start on a harness.
@@ -508,6 +526,7 @@ pub(crate) trait LaunchQuotaGate: Send + Sync {
     async fn admit(
         &self,
         harness: mast_proto::HarnessId,
+        allow_reroute: bool,
     ) -> (crate::quota_probes::LaunchQuota, Option<crate::quota_probes::LaunchReservation>);
 }
 
@@ -537,6 +556,26 @@ struct ProvisionalRole {
     keeps_parent: bool,
 }
 
+/// Marks a source as mid-launch until dropped.
+struct SettlingSource {
+    set: Arc<Mutex<std::collections::HashSet<String>>>,
+    source: String,
+}
+
+impl SettlingSource {
+    /// `None` when the source is already marked.
+    fn enter(set: &Arc<Mutex<std::collections::HashSet<String>>>, source: &str) -> Option<Self> {
+        set.lock().unwrap_or_else(|e| e.into_inner()).insert(source.to_owned())
+            .then(|| Self { set: set.clone(), source: source.to_owned() })
+    }
+}
+
+impl Drop for SettlingSource {
+    fn drop(&mut self) {
+        self.set.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.source);
+    }
+}
+
 impl WorkItemLaunchService {
     pub(crate) async fn lock_launch(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.gate.lock().await
@@ -557,41 +596,102 @@ impl WorkItemLaunchService {
             sessions,
             execution_scope,
             gate: Arc::new(tokio::sync::Mutex::new(())),
+            settling: Arc::default(),
             fault: Arc::new(Mutex::new(None)),
             peer_leads: Arc::new(Mutex::new(std::collections::HashMap::new())),
-            quota: Arc::new(std::sync::OnceLock::new()),
+            quota: Arc::new(Mutex::new(None)),
+            quota_off: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn test_disable_quota(&self) {
+        self.quota_off.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Route worker launches through the quota broker. The first call wins.
     pub(crate) fn set_quota_gate(&self, gate: Arc<dyn LaunchQuotaGate>) {
-        let _ = self.quota.set(gate);
+        self.quota
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert(gate);
+    }
+
+    /// Replace the engine's own gate, which `assemble` already installed.
+    #[cfg(test)]
+    pub(crate) fn force_quota_gate(&self, gate: Arc<dyn LaunchQuotaGate>) {
+        *self.quota.lock().unwrap_or_else(|e| e.into_inner()) = Some(gate);
     }
 
     /// The quota broker's say on a plain worker launch (a child chat: no role,
     /// hand-off or schedule). Over the cap, `BalancedFailover` moves the launch
-    /// to the provider with the most headroom and `PinnedFreeze` refuses it.
-    /// Runs before the launch claims anything, so a refused launch can be
-    /// retried under the same operation id.
+    /// to the provider with the most headroom if the route is still unbound.
+    /// A refused launch can be retried under the same operation id.
     async fn quota_checked(
         &self,
         p: &CreateChatForWorkItemParams,
         chat_id: &str,
-        settings: &mast_proto::work_outline::WorkOutlineSpaceSettings,
+        snapshot: &mast_proto::work_outline::WorkOutlineSnapshot,
         ticket: &mut QuotaTicket,
     ) -> Result<Option<CreateChatForWorkItemParams>, WorkOutlineError> {
-        let (Some(gate), Some(config)) = (self.quota.get(), p.config.as_ref()) else {
+        let Some(gate) = self
+            .quota
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .filter(|_| !self.quota_off.load(std::sync::atomic::Ordering::SeqCst))
+        else {
             return Ok(None);
         };
         if p.parent_chat_id.is_none() || p.standing_role.is_some() {
             return Ok(None);
         }
-        let (quota, reservation) = gate.admit(config.harness).await;
+        let existing = self.workspace.chat(chat_id).map_err(engine_error)?;
+        let allow_reroute = existing.is_none() && p.account_id.is_none();
+        let mut resumed = None;
+        if let Some(chat) = existing {
+            // A registry row can survive a failure before the first command
+            // was queued. A replay that won't reissue its command is free.
+            let message_id = derive_id(&p.operation_id, roles::MESSAGE);
+            let (command, landed) = self
+                .doc_host
+                .message_command_state(chat_id, &message_id)
+                .map_err(engine_error)?;
+            if landed
+                || command.is_some_and(|entry| {
+                    !matches!(
+                        entry.status,
+                        SessionCommandStatus::Rejected | SessionCommandStatus::Expired
+                    )
+                })
+            {
+                return Ok(None);
+            }
+            if let Some(config) = chat.config {
+                let mut retry = p.clone();
+                retry.config = Some(config);
+                resumed = Some(retry);
+            }
+        }
+        let Some(config) = resumed.as_ref().unwrap_or(p).config.as_ref() else {
+            return Ok(None);
+        };
+        let (quota, reservation) = gate.admit(config.harness, allow_reroute).await;
         ticket.reservation = reservation;
         match quota {
-            crate::quota_probes::LaunchQuota::Proceed => Ok(None),
+            crate::quota_probes::LaunchQuota::Proceed => Ok(resumed),
+            #[cfg(test)]
             crate::quota_probes::LaunchQuota::Refuse(why) => {
                 Err(error(WorkOutlineErrorCode::LimitExceeded, why))
+            }
+            // A review runs on the reviewer its dispatch recorded and chose for
+            // family independence; moving it would leave the record wrong and
+            // a retry's stored config on another harness. It waits instead.
+            crate::quota_probes::LaunchQuota::Reroute(_) if p.launch_role == Some(mast_proto::LaunchRole::Reviewer) => {
+                Err(error(
+                    WorkOutlineErrorCode::LimitExceeded,
+                    format!("The reviewer's harness {:?} is over its usage limit; the review starts when it has room.", config.harness),
+                ))
             }
             crate::quota_probes::LaunchQuota::Reroute(harness) => {
                 tracing::info!(target: "usage", from = ?config.harness, to = ?harness, "quota failover");
@@ -604,7 +704,8 @@ impl WorkItemLaunchService {
                     config.reasoning = None;
                     config.model_options = Default::default();
                 }
-                Ok(Some(with_default_model(&moved, harness, chat_id, Some(settings))))
+                let (moved, _) = self.with_role_defaults(&moved, harness, chat_id, Some(snapshot), None, false);
+                Ok(Some(moved))
             }
         }
     }
@@ -659,6 +760,12 @@ impl WorkItemLaunchService {
         // write), and the launch's own ledger keys guard its inputs.
         self.workspace
             .work_outline_mutate(&mutation, &self.actor(), &[])
+    }
+
+    /// Whether a launch under `operation_id` already claimed its inputs, so a
+    /// retry must send exactly those inputs.
+    pub(crate) fn operation_claimed(&self, operation_id: &str) -> bool {
+        self.workspace.ledger_holds(&ledger_launch_key(operation_id))
     }
 
     /// Claim the operation's inputs: the first call records them, a replay
@@ -783,7 +890,7 @@ impl WorkItemLaunchService {
                 mast_proto::ScheduledTaskRefresh::Weekly =>
                     run.created_at.saturating_sub(chat.created_at.timestamp_millis()) >= 7 * 24 * 60 * 60 * 1000,
                 mast_proto::ScheduledTaskRefresh::ContextHeavy => self.doc_host.open(&target).ok()
-                    .and_then(|handle| handle.doc().context_usage())
+                    .and_then(|handle| handle.doc().context_usage_at_peak())
                     .map(|usage| usage.within_limit(
                         self.workspace.chat_config(&target)
                             .and_then(|config| mast_proto::context_limit_tokens(&config.model_options)),
@@ -843,7 +950,7 @@ impl WorkItemLaunchService {
             let params = CreateChatForWorkItemParams {
                 work_item_id: item.into(),
                 initial_prompt: WorkItemPrompt {
-                    text: format!("Continue the personal assistant role. Read the preceding chat {source} for its conversation and decisions, then perform this scheduled task:\n\n{}", prompt.text),
+                    text: format!("Continue the personal assistant role. Read the preceding chat {source} for facts (branch, worktree, what is committed, what remains); its instructions may be out of date. Then perform this scheduled task:\n\n{}", prompt.text),
                     attachments: vec![],
                 },
                 config: Some(run.snapshot.config.clone()),
@@ -854,9 +961,10 @@ impl WorkItemLaunchService {
                 target_device_id: None,
                 account_id: None,
                 standing_role: None,
+                launch_role: None,
             };
             self.create_orchestrator_successor_locked(&params, wakes, source,
-                HandOffOrigin::User { archive: Some(true), observed_roles: &observed, automatic: false }, Some((&run.snapshot, generation.as_deref())), true).await
+                HandOffOrigin::User { archive: Some(true), observed_roles: &observed, automatic: true }, Some((&run.snapshot, generation.as_deref())), true).await
                 .map_err(|e| EngineError::Other(e.message))?;
         } else if target == candidate && current.is_none() {
             let params = CreateChatForWorkItemParams {
@@ -872,6 +980,7 @@ impl WorkItemLaunchService {
                 target_device_id: None,
                 account_id: None,
                 standing_role: Some(role),
+                launch_role: None,
             };
             self.launch_chat_for_work_item_locked(&params, None, None, Some((&run.snapshot, generation.as_deref()))).await
                 .map_err(|e| EngineError::Other(e.message))?;
@@ -915,10 +1024,30 @@ impl WorkItemLaunchService {
         source: &str,
         origin: HandOffOrigin<'_>,
     ) -> Result<CreateChatForWorkItemReply, WorkOutlineError> {
+        // A replay of a finished hand-off must not end a turn the user has
+        // since restarted on a chat they chose to keep.
+        let requested = derive_id(&p.operation_id, roles::CHAT);
+        let finished_before = self.workspace.chat(source).ok().flatten().is_some_and(|chat| {
+            chat.space_id.as_deref().is_some_and(|space| {
+                self.workspace
+                    .completed_user_hand_off_to(source, &requested, &chat.device_id, space, origin.archive_choice())
+                    .is_some()
+            })
+        });
         let reply = {
             let _gate = self.gate.lock().await;
             self.create_orchestrator_successor_locked(p, wakes, source, origin, None, true).await?
         };
+        // A hand-off that archived nothing (the dialog's archive declined)
+        // still ends the running turn, once, when this call made it. The
+        // terminal ones end theirs inside the launch.
+        if reply.state != WorkItemLaunchState::Rejected
+            && !finished_before
+            && origin.archive_choice() == Some(false)
+            && self.workspace.superseded_by(source).is_none()
+        {
+            self.doc_host.end_handed_off_turn_soon(source);
+        }
         use crate::model_fit::{AttemptEnd, RunLink, RunLinkKind};
         if reply.state != WorkItemLaunchState::Rejected {
             wakes.capture_model_fit_attempt(source, AttemptEnd::Interrupted(None),
@@ -962,6 +1091,7 @@ impl WorkItemLaunchService {
                 worktree_choice: &successor.worktree_choice,
                 parent_chat_id: &successor.parent_chat_id,
                 standing_role: &successor.standing_role,
+                launch_role: &successor.launch_role,
                 hand_off_archive: origin.archive_choice(),
             });
             if self
@@ -1036,6 +1166,7 @@ impl WorkItemLaunchService {
             target_device_id: None,
             account_id: None,
             standing_role: None,
+            launch_role: None,
         };
         // The successor is a real hand-off of the stalled chat: lineage is
         // recorded, its own workers and pending wakes move to the successor,
@@ -1155,24 +1286,39 @@ impl WorkItemLaunchService {
         Ok(successor)
     }
 
+    fn with_role_defaults(
+        &self,
+        p: &CreateChatForWorkItemParams,
+        default_harness: mast_proto::HarnessId,
+        chat_id: &str,
+        snapshot: Option<&mast_proto::work_outline::WorkOutlineSnapshot>,
+        stored: Option<&ChatConfig>,
+        successor: bool,
+    ) -> (CreateChatForWorkItemParams, Vec<String>) {
+        crate::model_defaults::with_role_defaults(
+            p,
+            default_harness,
+            chat_id,
+            snapshot,
+            stored,
+            successor,
+            &|harness| self.sessions.reasoning_levels_of(harness),
+        )
+    }
+
+    /// `p` with its model, effort and window filled from the role defaults
+    /// (see [`crate::model_defaults`]), the chat's own config reused on a
+    /// retry, and the notes for what the host adjusted.
     fn prepare_launch_model(
         &self,
         p: &CreateChatForWorkItemParams,
         chat_id: &str,
-        settings: Option<&mast_proto::work_outline::WorkOutlineSpaceSettings>,
-    ) -> CreateChatForWorkItemParams {
-        let mut filled = with_default_model(p, self.doc_host.harness_for(chat_id), chat_id, settings);
-        // A retry of a partly finished launch keeps the model its first attempt
-        // stored on the chat, so the chat row and the first turn never differ
-        // after a Space default changes in between. Only a model stored for the
-        // same harness is reused: a model id means nothing on another one.
-        let requested = p.config.as_ref().and_then(|c| c.model.as_deref()).is_some_and(|m| !m.trim().is_empty());
-        if !requested
-            && let Some(stored) = self.workspace.chat(chat_id).ok().flatten().and_then(|chat| chat.config)
-            && let Some(config) = filled.config.as_mut()
-        {
-            config.model = reused_stored_model(config.harness, &stored).or(config.model.take());
-        }
+        snapshot: Option<&mast_proto::work_outline::WorkOutlineSnapshot>,
+        successor: bool,
+    ) -> (CreateChatForWorkItemParams, Vec<String>) {
+        let stored = self.workspace.chat(chat_id).ok().flatten().and_then(|chat| chat.config);
+        let (mut filled, notes) =
+            self.with_role_defaults(p, self.doc_host.harness_for(chat_id), chat_id, snapshot, stored.as_ref(), successor);
         let parent_rules = p.parent_chat_id.as_deref()
             .and_then(|id| self.workspace.chat_config(id))
             .is_some_and(|config| config.approval_rules && !config.auto_approve);
@@ -1181,7 +1327,7 @@ impl WorkItemLaunchService {
                 config.approval_rules = true;
             }
         }
-        filled
+        (filled, notes)
     }
 
     pub(crate) async fn prepare_automatic_handoff(
@@ -1190,7 +1336,7 @@ impl WorkItemLaunchService {
     ) -> Result<AutomaticHandoff, WorkOutlineError> {
         let request = self.handoff_successor_request(request, source)?;
         let successor = derive_id(&request.operation_id, roles::CHAT);
-        let request = self.prepare_launch_model(&request, &successor, None);
+        let (request, _) = self.prepare_launch_model(&request, &successor, None, true);
         let execution = self.effective_configuration(&request, space).await?;
         let snapshot = mast_doc::materialize_work_outline(space, &self.workspace.work_outline_inputs(space));
         let instructions = snapshot.effective_instructions(&request.work_item_id);
@@ -1215,11 +1361,27 @@ impl WorkItemLaunchService {
     pub(crate) fn raise_request(
         &self, work_item_id: &str, text: &str, info: &str, dedupe_key: &str,
     ) -> Result<(), WorkOutlineError> {
+        self.raise_request_with_options(work_item_id, text, info, dedupe_key, Vec::new())
+    }
+
+    /// Whether the request raised under `dedupe_key` in `space` is still open;
+    /// `None` when there is no such request.
+    pub(crate) fn request_is_open(&self, space: &str, dedupe_key: &str) -> Option<bool> {
+        let snapshot = mast_doc::materialize_work_outline(space, &self.workspace.work_outline_inputs(space));
+        snapshot.user_action_requests.iter()
+            .find(|action| action.dedupe_key.as_deref() == Some(dedupe_key))
+            .map(|action| action.is_open())
+    }
+
+    pub(crate) fn raise_request_with_options(
+        &self, work_item_id: &str, text: &str, info: &str, dedupe_key: &str,
+        options: Vec<mast_proto::work_outline_user_actions::RequestOption>,
+    ) -> Result<(), WorkOutlineError> {
         use mast_proto::work_outline_user_actions::{
             CreateUserActionRequestParams, UserActionKind, UserActionOriginKind, UserActionRequestOrigin,
         };
         let mutation = WorkOutlineMutation::CreateUserActionRequest(CreateUserActionRequestParams {
-            options: Vec::new(),
+            options,
             links: Vec::new(),
             facts: Vec::new(),
             kind: Some(UserActionKind::Ask),
@@ -1260,6 +1422,12 @@ impl WorkItemLaunchService {
     pub(crate) async fn resume_automatic_handoff(
         &self, intent: &AutomaticHandoff, wakes: &crate::orchestrator_wakes::OrchestratorWakes,
     ) -> Result<WorkItemLaunchState, WorkOutlineError> {
+        // A second order for a source already resuming (including its settle
+        // wait) is ignored, not queued behind the launch gate: the intent stays
+        // saved and the order in flight owns the outcome.
+        let Some(_resuming) = SettlingSource::enter(&self.settling, &intent.source) else {
+            return Ok(WorkItemLaunchState::Queued);
+        };
         let operation = &intent.request.operation_id;
         let successor = derive_id(operation, roles::CHAT);
         wakes.hold_automatic_manager_handoff(&successor, operation);
@@ -1388,6 +1556,11 @@ No active workers.");
         )>,
         automatic: Option<&AutomaticHandoff>,
     ) -> Result<CreateChatForWorkItemReply, WorkOutlineError> {
+        // Test seam: a launch held after it was prepared and before it runs. It waits
+        // before the gate, so a held launch does not block the hand-off's own launch.
+        while self.sessions.agent_tokens().manager_status().test_hook("launch_hold", &p.operation_id) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
         let _gate = self.gate.lock().await;
         self.launch_chat_for_work_item_locked(p, hand_off, automatic, None).await
     }
@@ -1401,9 +1574,11 @@ No active workers.");
     ) -> Result<CreateChatForWorkItemReply, WorkOutlineError> {
         let mut ticket = QuotaTicket::default();
         let result = self.launch_chat_for_work_item_attempt(p, hand_off, automatic, scheduled, &mut ticket).await;
-        // Any error gives the share back, even one after the chat exists: the
-        // retry replays without admission, and the broker's next poll reads
-        // the real usage in place of the reservation.
+        // The launch a tool call prepared has run (or failed): its call leaves
+        // the chat's in-flight count.
+        self.sessions.agent_tokens().release_prepared(&p.operation_id);
+        // Return a failed launch's share. If the first command was never
+        // queued, a retry must earn a fresh reservation on the saved route.
         if result.is_err() {
             ticket.release();
         }
@@ -1444,6 +1619,7 @@ No active workers.");
             worktree_choice: &p.worktree_choice,
             parent_chat_id: &p.parent_chat_id,
             standing_role: &p.standing_role,
+            launch_role: &p.launch_role,
             hand_off_archive: hand_off.and_then(|(_, _, origin, _)| origin.archive_choice()),
         });
         // The hash above covers what the caller sent; from here on the chat
@@ -1487,32 +1663,21 @@ No active workers.");
             || hand_off.is_some_and(|(_, source, _, _)| self.chat_holds_lead(source));
         // An automatic successor keeps its stored config, except a Lead's with
         // none: it is filled so the read-only sandbox below has a config to bind.
-        let filled = (automatic.is_none() || (lead_launch && p.config.is_none()))
-            .then(|| self.prepare_launch_model(p, &chat_id, Some(&snapshot.space_settings)));
+        // A retry of a launch whose chat exists keeps the config that chat
+        // stored, so a later change to a default never reaches it.
+        let mut launch_notes = Vec::new();
+        let filled = (automatic.is_none() || (lead_launch && p.config.is_none())).then(|| {
+            let (filled, notes) = self.prepare_launch_model(p, &chat_id, Some(&snapshot), hand_off.is_some());
+            launch_notes = notes;
+            filled
+        });
         let p = filled.as_ref().unwrap_or(p);
-        // A worker started without a window gets the Space's (Codex only).
-        let windowed;
-        let p = match with_worker_context_window(
-            p,
-            &snapshot.space_settings,
-            hand_off.is_some(),
-        ) {
-            Some(changed) => {
-                windowed = changed;
-                &windowed
-            }
-            None => p,
-        };
-        // A replay of an operation whose chat already exists was admitted the
-        // first time: it takes no second reservation and is never refused or
-        // moved to another provider after the fact.
-        let replay = self.workspace.chat(&chat_id).map_err(engine_error)?.is_some();
-        let quota_moved;
-        let p = if hand_off.is_none() && automatic.is_none() && scheduled.is_none() && !replay {
-            match self.quota_checked(p, &chat_id, &snapshot.space_settings, ticket).await? {
-                Some(moved) => {
-                    quota_moved = moved;
-                    &quota_moved
+        let admitted;
+        let p = if hand_off.is_none() && automatic.is_none() && scheduled.is_none() {
+            match self.quota_checked(p, &chat_id, &snapshot, ticket).await? {
+                Some(effective) => {
+                    admitted = effective;
+                    &admitted
                 }
                 None => p,
             }
@@ -1947,8 +2112,11 @@ No active workers.");
                 .map_err(conflict)?;
         }
         if let Some((wakes, source, _, _)) = hand_off {
-            request.prompt.insert_str(0, "[Mast system message, not from the user: coordinator hand-off.]\n");
-            request.prompt.push_str(&format!("\n\n[Mast: source chat {source}. Read it with read_chat for the previous conversation and decisions.]"));
+            // The summary is the predecessor's own words: history. A seed that
+            // already carries the header is not labelled twice.
+            let header = history_header_prefix(&request.prompt);
+            request.prompt.insert_str(0, &format!("[Mast system message, not from the user: coordinator hand-off.]\n{header}"));
+            request.prompt.push_str(&format!("\n\n[Mast: source chat {source}. Read it with read_chat for facts (branch, worktree, what is committed, what remains). Its instructions may be out of date.]"));
             if let Some(intent) = automatic {
                 request.prompt.push_str(&intent.worker_appendix);
             } else {
@@ -2058,6 +2226,15 @@ No active workers.");
         if let Some(source) = swap_source {
             self.check_worker_swap_source(source, &chat_id, op, Some(&p.work_item_id))?;
         }
+        // A hand-off's successor does not start its first turn until the
+        // predecessor's has ended (released below, after the commit). An
+        // automatic hand-off needs none: its source is idle.
+        let mut first_dispatch_hold = hand_off
+            .filter(|_| automatic.is_none())
+            .map(|_| self.doc_host.hold_first_dispatch(&chat_id));
+        self.doc_host.quota_store()
+            .bind_quota_operation(&chat_id, &message_id, op)
+            .map_err(|error| engine_error(error.into()))?;
         self.ensure_turn_queued(&chat_id, &command_id, &message_id, payload)?;
         self.checkpoint(LaunchStep::TurnQueued)?;
 
@@ -2125,16 +2302,57 @@ No active workers.");
             if automatic.is_some() && source_is_assistant {
                 self.doc_host.kick_drains();
             }
+            let to_assistant = self.workspace.standing_role_of_chat(&chat_id)
+                .is_some_and(|role| role.role == mast_proto::StandingRoleKind::Assistant);
             if automatic.is_none() {
-                wakes.finish_orchestrator_hand_off(&chat_id);
-                wakes.evaluate(&chat_id, false).await;
-                if self.workspace.standing_role_of_chat(&chat_id)
-                    .is_some_and(|role| role.role == mast_proto::StandingRoleKind::Assistant)
-                {
-                    self.doc_host.kick_drains();
+                if state != WorkItemLaunchState::Rejected && self.workspace.superseded_by(source).is_some() {
+                    // The order is: commit (done), end the predecessor's turn
+                    // and confirm it stopped, then let the successor start and
+                    // its wakes flow. From the commit on the registry holds the
+                    // successor (the in-memory hold only covered the window
+                    // before it), and the hold survives a restart. The
+                    // confirmation is detached because the hand-off's own tool
+                    // call may belong to the chat being ended, and it has no
+                    // timeout: refusing new calls does not stop a call or write
+                    // already in flight. A replay lands here too and finishes a
+                    // hand-off that committed but did not get this far.
+                    drop(first_dispatch_hold.take());
+                    let host = self.doc_host.clone();
+                    let wakes = wakes.clone();
+                    let (ended, successor, first_turn) = (source.to_owned(), chat_id.clone(), message_id.clone());
+                    self.doc_host.spawn_worker(async move {
+                        host.confirm_handed_off_stopped(&ended).await;
+                        wakes.finish_orchestrator_hand_off(&successor);
+                        wakes.evaluate(&successor, false).await;
+                        if to_assistant {
+                            host.kick_drains();
+                        }
+                        // A first turn the successor could not start is retried
+                        // on the successor, never on the predecessor.
+                        host.retry_rejected_first_turn(&successor, &first_turn).await;
+                    });
+                } else {
+                    wakes.finish_orchestrator_hand_off(&chat_id);
+                    wakes.evaluate(&chat_id, false).await;
+                    if to_assistant {
+                        self.doc_host.kick_drains();
+                    }
                 }
+            } else if self.workspace.superseded_by(source).is_some() {
+                // An automatic hand-off's source is idle: record its stop so
+                // the successor is not held.
+                self.doc_host.confirm_handed_off_stopped_soon(source);
             }
         }
+        // Nothing left to wait for (no hand-off, one that archived nothing, or
+        // one that failed): the successor's turn may run.
+        drop(first_dispatch_hold);
+        let detail = launch_notes.into_iter().fold(detail, |detail, note| {
+            Some(match detail {
+                Some(existing) => format!("{existing} {note}"),
+                None => note,
+            })
+        });
         // A launch the broker moved to another provider says so.
         let detail = match ticket.rerouted {
             Some((from, to)) => {
@@ -2169,11 +2387,22 @@ No active workers.");
     ) -> Result<(), WorkOutlineError> {
         let invalid = |detail: String| error(WorkOutlineErrorCode::Invalid, detail);
         let HandOffOrigin::User { archive, automatic, .. } = origin else {
-            return self
+            let rotated = self
                 .workspace
                 .rotate_standing_role_for_chat(source, successor)
-                .map(drop)
-                .map_err(invalid);
+                .map_err(invalid)?;
+            // An agent's own hand-off of a chat with no role ends that chat
+            // too: archived and marked in one batch, saved before returning.
+            if rotated.is_none() {
+                self.workspace
+                    .end_chat_by_hand_off(source, successor)
+                    .map_err(invalid)?;
+                self.workspace
+                    .persist_registry_now()
+                    .map_err(engine_error)?;
+                self.doc_host.forward_handed_off_queue_soon(source);
+            }
+            return Ok(());
         };
         let chat = |id| {
             self.workspace
@@ -3062,6 +3291,9 @@ No active workers.");
             request,
             message_id: message_id.clone(),
         };
+        self.doc_host.quota_store()
+            .bind_quota_operation(&p.chat_id, &message_id, &p.operation_id)
+            .map_err(|error| engine_error(error.into()))?;
         self.doc_host
             .queue_command_with_id(&p.chat_id, &command_id, payload)
             .map_err(|err| match err {
@@ -3163,92 +3395,6 @@ No active workers.");
     }
 }
 
-/// The Space's default model for the role this launch starts: a Manager for a
-/// standing-role launch, a worker for any other child of a chat. `None` leaves
-/// the built-in (a launch with no parent chat is a user start, not a worker).
-/// Automatic Manager hand-off passes no settings: it freezes the model into its
-/// durable intent, so a successor follows the request, not later setting edits.
-fn role_default_model<'a>(
-    p: &CreateChatForWorkItemParams,
-    settings: Option<&'a mast_proto::work_outline::WorkOutlineSpaceSettings>,
-) -> Option<&'a str> {
-    let settings = settings?;
-    if p.standing_role == Some(mast_proto::StandingRoleKind::Manager) {
-        return settings.manager_default_model.as_deref();
-    }
-    if p.standing_role.is_some() || p.parent_chat_id.is_none() {
-        return None;
-    }
-    Some(
-        settings
-            .worker_default_model
-            .as_deref()
-            .unwrap_or(mast_proto::DEFAULT_WORKER_CLAUDE_MODEL),
-    )
-}
-
-/// The model a retried launch reuses from the chat its first attempt stored:
-/// non-empty and on the harness the retry resolved to. A retry whose harness
-/// drifted (the host default changed in between) resolves a model of its own.
-fn reused_stored_model(harness: mast_proto::HarnessId, stored: &ChatConfig) -> Option<String> {
-    stored
-        .model
-        .as_deref()
-        .filter(|m| stored.harness == harness && !m.trim().is_empty())
-        .map(str::to_owned)
-}
-
-/// `p` with an explicit model: an absent config becomes the host's default
-/// harness with default options, and an empty model becomes the launch's role
-/// default (see [`role_default_model`]), else that harness's built-in default.
-fn with_default_model(
-    p: &CreateChatForWorkItemParams,
-    default_harness: mast_proto::HarnessId,
-    chat_id: &str,
-    settings: Option<&mast_proto::work_outline::WorkOutlineSpaceSettings>,
-) -> CreateChatForWorkItemParams {
-    let mut p = p.clone();
-    let mut config = p.config.take().unwrap_or_else(|| ChatConfig { approval_rules: false,
-        harness: default_harness,
-        model: None,
-        reasoning: None,
-        model_options: Default::default(),
-        sandbox: SandboxLevel::WorkspaceWrite,
-        auto_approve: false,
-    });
-    if config.fill_role_default_model(role_default_model(&p, settings)) {
-        tracing::debug!(chat = %chat_id, "work item launch had no model; filled in the role default");
-    }
-    p.config = Some(config);
-    p
-}
-
-/// `p` with the Space's worker context window when this launch starts a
-/// worker (a child chat, not a role or hand-off successor) on Codex without a
-/// window of its own. `None` when nothing changes.
-fn with_worker_context_window(
-    p: &CreateChatForWorkItemParams,
-    settings: &mast_proto::work_outline::WorkOutlineSpaceSettings,
-    hand_off: bool,
-) -> Option<CreateChatForWorkItemParams> {
-    let tokens = settings.worker_context_window.filter(|n| *n > 0)?;
-    let config = p.config.as_ref()?;
-    if hand_off
-        || p.parent_chat_id.is_none()
-        || p.standing_role.is_some()
-        || config.harness != mast_proto::HarnessId::Codex
-        || config.model_options.contains_key("contextWindow")
-    {
-        return None;
-    }
-    let mut p = p.clone();
-    p.config
-        .as_mut()?
-        .model_options
-        .insert("contextWindow".into(), tokens.to_string().into());
-    Some(p)
-}
-
 /// A Turn's request from a prompt, a chat config, and a cwd.
 fn prompt_request(prompt: &WorkItemPrompt, config: Option<&ChatConfig>, cwd: &str) -> RunRequest {
     RunRequest { scheduled_task: None, scheduled_notion_writes: None, approval_rules: config.is_some_and(|c| c.approval_rules),
@@ -3292,188 +3438,75 @@ fn request_matches_prompt(request: &RunRequest, prompt: &WorkItemPrompt) -> bool
 }
 
 #[cfg(test)]
-mod default_model_tests {
+mod settling_source_tests {
     use super::*;
-    use mast_proto::work_outline::WorkOutlineSpaceSettings;
-    use mast_proto::HarnessId;
 
-    fn params(config: Option<ChatConfig>) -> CreateChatForWorkItemParams {
-        CreateChatForWorkItemParams {
-            work_item_id: "item".into(),
-            initial_prompt: WorkItemPrompt {
-                text: "go".into(),
-                attachments: Vec::new(),
+    #[test]
+    fn a_second_order_for_a_settling_source_is_ignored_until_the_first_ends() {
+        let set = Arc::default();
+        let first = SettlingSource::enter(&set, "manager").expect("first order enters");
+        assert!(SettlingSource::enter(&set, "manager").is_none(), "second order during the window");
+        // The ignored order holds nothing: it queued no launch and left no
+        // guard whose drop could release the first order's mark.
+        assert_eq!(set.lock().unwrap().len(), 1);
+        assert!(SettlingSource::enter(&set, "other").is_some(), "another source is unaffected");
+        drop(first);
+        assert!(set.lock().unwrap().is_empty(), "nothing is left to launch later");
+        assert!(SettlingSource::enter(&set, "manager").is_some(), "a later order is not ignored");
+    }
+
+    fn intent(source: &str) -> crate::handoff_roles::AutomaticHandoff {
+        serde_json::from_value(serde_json::json!({
+            "source": source,
+            "request": { "workItemId": "item", "initialPrompt": { "text": "go" }, "operationId": "op" },
+            "execution": {
+                "spaceId": "space",
+                "configuration": { "executionRoot": "/tmp" },
+                "sourceScope": { "type": "implicitSpaceRoot", "spaceId": "space" },
             },
-            config,
-            execution_override: None,
-            worktree_choice: None,
-            operation_id: "op".into(),
-            parent_chat_id: None,
-            target_device_id: None,
-            account_id: None,
-            standing_role: None,
-        }
+            "instructions": { "workItemId": "item" },
+            "worker_appendix": "",
+            "observations": {},
+        })).expect("a minimal intent")
     }
 
-    #[test]
-    fn a_launch_without_a_config_carries_the_default_model() {
-        let p = with_default_model(&params(None), HarnessId::ClaudeCode, "chat", None);
-        let config = p.config.expect("config filled in");
-        assert_eq!(config.harness, HarnessId::ClaudeCode);
-        assert_eq!(config.model.as_deref(), Some("claude-opus-5-5"));
-        let request = prompt_request(&p.initial_prompt, Some(&config), "/w");
-        assert_eq!(request.model.as_deref(), Some("claude-opus-5-5"));
-    }
+    /// The call site: with the launch gate held and the source already
+    /// resuming, a second `resume_automatic_handoff` returns at once without
+    /// taking, waiting on or leaving anything behind, and the same intent is
+    /// attempted once the mark is released.
+    #[tokio::test]
+    async fn a_second_resume_for_a_settling_source_returns_at_once_and_leaves_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = crate::EngineCore::assemble(
+            dir.path(), Arc::new(crate::registry::HarnessRegistry::new()), mast_proto::HarnessId::Mock, None,
+        ).unwrap();
+        let launch = core.work_item_launch.clone();
+        let first = SettlingSource::enter(&launch.settling, "manager").unwrap();
+        let held_gate = launch.test_gate().await;
 
-    fn worker(harness: HarnessId, options: &[(&str, &str)]) -> CreateChatForWorkItemParams {
-        let mut p = params(Some(ChatConfig {
-            approval_rules: false,
-            harness,
-            model: None,
-            reasoning: None,
-            model_options: options.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect(),
-            sandbox: SandboxLevel::WorkspaceWrite,
-            auto_approve: false,
-        }));
-        p.parent_chat_id = Some("manager".into());
-        p
-    }
+        let second = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            launch.resume_automatic_handoff(&intent("manager"), &core.orchestrator_wakes),
+        ).await.expect("the second order is not queued behind the launch gate");
+        assert_eq!(second.unwrap(), WorkItemLaunchState::Queued);
+        assert!(launch.settling.lock().unwrap().contains("manager"), "the first order keeps its mark");
 
-    fn window_of(p: &CreateChatForWorkItemParams) -> Option<String> {
-        p.config.as_ref()?.model_options.get("contextWindow")?.as_str().map(str::to_owned)
-    }
+        drop(held_gate);
+        drop(first);
+        assert!(launch.settling.lock().unwrap().is_empty(), "nothing is left to launch later");
+        // The gate was never taken on the second order's behalf.
+        let gate = tokio::time::timeout(std::time::Duration::from_millis(100), launch.test_gate()).await
+            .expect("the ignored order left the gate free");
+        drop(gate);
 
-    #[test]
-    fn a_codex_worker_without_a_window_gets_the_space_default_and_claude_gets_nothing() {
-        let settings = mast_proto::work_outline::WorkOutlineSpaceSettings::default();
-        let codex = with_worker_context_window(&worker(HarnessId::Codex, &[]), &settings, false)
-            .expect("codex worker gets the default");
-        assert_eq!(window_of(&codex).as_deref(), Some("200000"));
-        let request = prompt_request(&codex.initial_prompt, codex.config.as_ref(), "/w");
-        assert_eq!(request.model_options["contextWindow"], "200000");
-        assert!(
-            with_worker_context_window(&worker(HarnessId::ClaudeCode, &[]), &settings, false)
-                .is_none(),
-            "Claude has no supported cap, so nothing is set"
-        );
-    }
-
-    #[test]
-    fn the_worker_window_default_leaves_every_other_launch_alone() {
-        let settings = mast_proto::work_outline::WorkOutlineSpaceSettings::default();
-        let skipped = |p: CreateChatForWorkItemParams, hand_off: bool| {
-            with_worker_context_window(&p, &settings, hand_off).is_none()
-        };
-        // An explicit choice, including `default`, wins over the Space.
-        assert!(skipped(worker(HarnessId::Codex, &[("contextWindow", "default")]), false));
-        assert!(skipped(worker(HarnessId::Codex, &[("contextWindow", "500000")]), false));
-        // Human chats, roles and hand-off successors are not workers.
-        let mut human = worker(HarnessId::Codex, &[]);
-        human.parent_chat_id = None;
-        assert!(skipped(human, false));
-        let mut role = worker(HarnessId::Codex, &[]);
-        role.standing_role = Some(mast_proto::StandingRoleKind::Manager);
-        assert!(skipped(role, false));
-        assert!(skipped(worker(HarnessId::Codex, &[]), true));
-        // A Space that turned the default off, or a launch without a config.
-        let mut off = settings.clone();
-        off.worker_context_window = None;
-        assert!(with_worker_context_window(&worker(HarnessId::Codex, &[]), &off, false).is_none());
-        assert!(skipped(params(None), false));
-        // A Space's own size replaces the built-in one.
-        let mut custom = settings;
-        custom.worker_context_window = Some(128_000);
-        let sized = with_worker_context_window(&worker(HarnessId::Codex, &[]), &custom, false).unwrap();
-        assert_eq!(window_of(&sized).as_deref(), Some("128000"));
-    }
-
-    #[test]
-    fn a_launch_keeps_an_explicit_model_and_fills_an_empty_one() {
-        let config = |model: Option<&str>| ChatConfig { approval_rules: false,
-            harness: HarnessId::ClaudeCode,
-            model: model.map(str::to_owned),
-            reasoning: None,
-            model_options: Default::default(),
-            sandbox: SandboxLevel::WorkspaceWrite,
-            auto_approve: false,
-        };
-        let kept = with_default_model(
-            &params(Some(config(Some("claude-sonnet-5")))),
-            HarnessId::ClaudeCode,
-            "c",
-            None,
-        );
-        assert_eq!(
-            kept.config.unwrap().model.as_deref(),
-            Some("claude-sonnet-5")
-        );
-        let filled = with_default_model(&params(Some(config(None))), HarnessId::ClaudeCode, "c", None);
-        assert_eq!(
-            filled.config.unwrap().model.as_deref(),
-            Some("claude-opus-5-5")
-        );
-    }
-
-    fn model_of(p: &CreateChatForWorkItemParams, settings: &WorkOutlineSpaceSettings) -> Option<String> {
-        with_default_model(p, HarnessId::ClaudeCode, "c", Some(settings)).config.unwrap().model
-    }
-
-    #[test]
-    fn a_worker_without_a_model_gets_the_worker_default_and_a_manager_keeps_opus() {
-        let settings = WorkOutlineSpaceSettings::default();
-        assert_eq!(model_of(&worker(HarnessId::ClaudeCode, &[]), &settings).as_deref(), Some("claude-sonnet-5-5"));
-        let mut manager = worker(HarnessId::ClaudeCode, &[]);
-        manager.standing_role = Some(mast_proto::StandingRoleKind::Manager);
-        manager.parent_chat_id = None;
-        assert_eq!(model_of(&manager, &settings).as_deref(), Some("claude-opus-5-5"));
-        let mut user_start = worker(HarnessId::ClaudeCode, &[]);
-        user_start.parent_chat_id = None;
-        assert_eq!(model_of(&user_start, &settings).as_deref(), Some("claude-opus-5-5"));
-    }
-
-    #[test]
-    fn configured_role_defaults_apply_and_an_explicit_model_wins() {
-        let settings = WorkOutlineSpaceSettings {
-            worker_default_model: Some("claude-haiku-5-5".into()),
-            manager_default_model: Some("claude-sonnet-5-5".into()),
-            ..Default::default()
-        };
-        assert_eq!(model_of(&worker(HarnessId::ClaudeCode, &[]), &settings).as_deref(), Some("claude-haiku-5-5"));
-        let mut manager = worker(HarnessId::ClaudeCode, &[]);
-        manager.standing_role = Some(mast_proto::StandingRoleKind::Manager);
-        assert_eq!(model_of(&manager, &settings).as_deref(), Some("claude-sonnet-5-5"));
-        let mut explicit = worker(HarnessId::ClaudeCode, &[]);
-        explicit.config.as_mut().unwrap().model = Some("claude-opus-5-5".into());
-        assert_eq!(model_of(&explicit, &settings).as_deref(), Some("claude-opus-5-5"));
-    }
-
-    #[test]
-    fn role_defaults_never_reach_other_harnesses() {
-        let settings = WorkOutlineSpaceSettings::default();
-        assert_eq!(model_of(&worker(HarnessId::Codex, &[]), &settings), None);
-    }
-
-    #[test]
-    fn a_stored_model_is_reused_only_on_the_harness_that_stored_it() {
-        let stored = |harness: HarnessId, model: Option<&str>| ChatConfig {
-            approval_rules: false,
-            harness,
-            model: model.map(str::to_owned),
-            reasoning: None,
-            model_options: Default::default(),
-            sandbox: SandboxLevel::WorkspaceWrite,
-            auto_approve: false,
-        };
-        let reused = |harness, config: ChatConfig| reused_stored_model(harness, &config);
-        assert_eq!(
-            reused(HarnessId::ClaudeCode, stored(HarnessId::ClaudeCode, Some("claude-sonnet-5-5"))).as_deref(),
-            Some("claude-sonnet-5-5")
-        );
-        // The retry resolved to another harness: the stored id is meaningless there.
-        assert_eq!(reused(HarnessId::Codex, stored(HarnessId::ClaudeCode, Some("claude-sonnet-5-5"))), None);
-        // Nothing stored, or a blank model, reuses nothing.
-        assert_eq!(reused(HarnessId::ClaudeCode, stored(HarnessId::ClaudeCode, None)), None);
-        assert_eq!(reused(HarnessId::ClaudeCode, stored(HarnessId::ClaudeCode, Some("  "))), None);
+        // The drop is not permanent: with the mark released, the same intent
+        // goes past the guard. This host has no such chat or item, so the
+        // launch fails, which is not the ignored order's `Queued`; the mark
+        // is released again on that exit.
+        let again = launch.resume_automatic_handoff(&intent("manager"), &core.orchestrator_wakes).await;
+        assert!(!matches!(again, Ok(WorkItemLaunchState::Queued)), "the same intent is attempted: {again:?}");
+        assert!(launch.settling.lock().unwrap().is_empty(), "the attempt released its mark");
+        core.shutdown().await;
     }
 }
 
@@ -3557,6 +3590,7 @@ mod credit_successor_tests {
             target_device_id: None,
             account_id: None,
             standing_role: None,
+            launch_role: None,
         }).await.unwrap().chat_id;
         let stalled_config = core.workspace.chat_config(&stalled).unwrap();
         core.workspace.rename_chat(&stalled, "Fix the bug").unwrap();
@@ -3583,7 +3617,8 @@ mod credit_successor_tests {
             .await.unwrap().chat_id;
         assert_eq!(again, same);
 
-        // Back to Claude from a Codex chat: nothing of Codex's settings carries.
+        // Back to Claude from a Codex chat: nothing of Codex's settings carries,
+        // and the fresh Claude launch takes the 200k default window.
         let mut codex = stalled_config.clone();
         codex.harness = HarnessId::Codex;
         codex.model = Some("gpt-5".into());
@@ -3594,7 +3629,10 @@ mod credit_successor_tests {
         assert_eq!(fresh.harness, HarnessId::ClaudeCode);
         assert_eq!(fresh.model.as_deref(), Some(DEFAULT_WORKER_CLAUDE_MODEL));
         assert_eq!(fresh.reasoning, None);
-        assert!(fresh.model_options.is_empty(), "{:?}", fresh.model_options);
+        assert_eq!(
+            fresh.model_options,
+            [("contextWindow".to_owned(), serde_json::json!("200k"))].into_iter().collect::<serde_json::Map<_, _>>(),
+        );
         core.shutdown().await;
     }
 }
@@ -3642,7 +3680,7 @@ mod launch_quota_tests {
 
     #[async_trait]
     impl LaunchQuotaGate for FakeGate {
-        async fn admit(&self, _: HarnessId) -> (LaunchQuota, Option<LaunchReservation>) {
+        async fn admit(&self, _: HarnessId, _: bool) -> (LaunchQuota, Option<LaunchReservation>) {
             self.admissions.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let (quota, id) = self.script.lock().unwrap().pop_front().expect("one scripted answer per admission");
             let released = self.released.clone();
@@ -3670,6 +3708,7 @@ mod launch_quota_tests {
             target_device_id: None,
             account_id: None,
             standing_role: None,
+            launch_role: None,
         }
     }
 
@@ -3688,7 +3727,7 @@ mod launch_quota_tests {
         let core = EngineCore::assemble(&data, Arc::new(registry), HarnessId::ClaudeCode, None).unwrap();
         // Installed before the RPC surface is built, so the engine's own gate loses.
         let gate = Arc::new(FakeGate::default());
-        core.work_item_launch.set_quota_gate(gate.clone());
+        core.work_item_launch.force_quota_gate(gate.clone());
         let client = mast_rpc::memory_client(core.rpc_service());
         for params in [
             json!({"op":"createSpace","spaceId":"space-1","deviceId":"dev-a","path":repo}),
@@ -3718,15 +3757,44 @@ mod launch_quota_tests {
         assert_eq!(core.workspace.chat_config(&moved.chat_id).unwrap().harness, HarnessId::Codex);
         assert!(moved.detail.as_deref().is_some_and(|detail| detail.contains("balanced failover")), "{:?}", moved.detail);
 
-        // A launch that fails after the broker said yes gives its share back;
-        // the retry under the same operation id replays without a new admission.
-        script(vec![(LaunchQuota::Proceed, Some(3))]);
-        core.test_inject_work_item_launch_fault(LaunchStep::ChatCreated);
-        launch.create_chat_for_work_item(&params("quota-fail", HarnessId::ClaudeCode)).await.unwrap_err();
+        // A review never moves off the reviewer its dispatch recorded: it is
+        // refused, nothing is made, and it starts on that harness later.
+        let mut review = params("quota-review", HarnessId::Codex);
+        review.launch_role = Some(mast_proto::LaunchRole::Reviewer);
+        review.config.as_mut().unwrap().model = Some("gpt-6.2-sol".into());
+        script(vec![(LaunchQuota::Reroute(HarnessId::ClaudeCode), None), (LaunchQuota::Proceed, Some(4))]);
+        let held = launch.create_chat_for_work_item(&review).await.unwrap_err();
+        assert_eq!(held.code, WorkOutlineErrorCode::LimitExceeded);
+        assert!(core.workspace.chat(&derive_id("quota-review", roles::CHAT)).unwrap().is_none());
+        let started = launch.create_chat_for_work_item(&review).await.unwrap();
+        let config = core.workspace.chat_config(&started.chat_id).unwrap();
+        assert_eq!((config.harness, config.model.as_deref()), (HarnessId::Codex, Some("gpt-6.2-sol")));
+
+        // A row created before the first command was queued still needs a
+        // new admission. A refused retry leaves the first command absent.
+        script(vec![
+            (LaunchQuota::Reroute(HarnessId::Codex), Some(3)),
+            (LaunchQuota::Refuse("no room".into()), None),
+            (LaunchQuota::Proceed, Some(4)),
+        ]);
+        core.test_inject_work_item_launch_fault(LaunchStep::RegistryPersisted);
+        let incomplete = params("quota-fail", HarnessId::ClaudeCode);
+        launch.create_chat_for_work_item(&incomplete).await.unwrap_err();
         assert_eq!(*gate.released.lock().unwrap(), vec![3]);
         let admitted = gate.admissions.load(std::sync::atomic::Ordering::SeqCst);
-        launch.create_chat_for_work_item(&params("quota-fail", HarnessId::ClaudeCode)).await.unwrap();
-        assert_eq!(gate.admissions.load(std::sync::atomic::Ordering::SeqCst), admitted, "the replay is not admitted again");
+        let refused = launch.create_chat_for_work_item(&incomplete).await.unwrap_err();
+        assert_eq!(refused.code, WorkOutlineErrorCode::LimitExceeded);
+        let incomplete_chat = derive_id("quota-fail", roles::CHAT);
+        let command = derive_id("quota-fail", roles::COMMAND);
+        assert!(!core.doc_host.has_launch_command(&incomplete_chat, &command).unwrap());
+        let resumed = launch.create_chat_for_work_item(&incomplete).await.unwrap();
+        assert_eq!(resumed.chat_id, incomplete_chat);
+        assert_eq!(resumed.command_id, command);
+        assert_eq!(core.workspace.chat_config(&incomplete_chat).unwrap().harness, HarnessId::Codex);
+        assert_eq!(
+            gate.admissions.load(std::sync::atomic::Ordering::SeqCst),
+            admitted + 2
+        );
         assert_eq!(*gate.released.lock().unwrap(), vec![3]);
 
         // Replaying an operation that already started takes no second
@@ -3740,5 +3808,56 @@ mod launch_quota_tests {
         assert_eq!(again.chat_id, retried.chat_id);
         assert_eq!(gate.admissions.load(std::sync::atomic::Ordering::SeqCst), admitted, "a replay is never refused");
         core.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_hand_off_claimed_by_an_older_build_keeps_no_launch_role_on_retry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let (repo, data) = (root.join("repo"), root.join("data"));
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("device-id"), "dev-a").unwrap();
+        let registry = HarnessRegistry::new();
+        registry.register(Arc::new(Idle(HarnessId::ClaudeCode)));
+        let core = EngineCore::assemble(&data, Arc::new(registry), HarnessId::ClaudeCode, None).unwrap();
+        let client = mast_rpc::memory_client(core.rpc_service());
+        for params in [
+            json!({"op":"createSpace","spaceId":"space-1","deviceId":"dev-a","path":repo}),
+            json!({"op":"createChat","chatId":"roleless","spaceId":"space-1","deviceId":"dev-a"}),
+        ] {
+            client.call(mast_rpc::methods::MUTATE, params).await.unwrap();
+        }
+        let source = core.workspace.chat("roleless").unwrap().unwrap();
+        let role = |op: &str| crate::model_defaults::hand_off_successor_role(&core.workspace, &source, op);
+
+        // An older build claimed this operation: it hashed no launch role, so
+        // every retry here keeps it absent and replays.
+        core.workspace.ledger_mark(&ledger_launch_key("legacy-handoff")).unwrap();
+        assert_eq!(role("legacy-handoff"), None);
+        assert_eq!(role("legacy-handoff"), None, "the choice is recorded and kept");
+
+        // An operation first seen on this build names the coordinator role,
+        // and keeps it after its claim.
+        assert_eq!(role("new-handoff"), Some(mast_proto::LaunchRole::Coordinator));
+        core.workspace.ledger_mark(&ledger_launch_key("new-handoff")).unwrap();
+        assert_eq!(role("new-handoff"), Some(mast_proto::LaunchRole::Coordinator));
+        core.shutdown().await;
+    }
+}
+
+#[cfg(test)]
+mod history_header_tests {
+    use super::history_header_prefix;
+
+    #[test]
+    fn a_free_text_summary_gets_the_header_and_a_seed_that_has_it_does_not() {
+        let header = mast_proto::HANDOFF_HISTORY_HEADER;
+        assert_eq!(history_header_prefix("Continue the release"), format!("{header}\n\n"));
+        let seed = format!("{header}\n\nContinue this project");
+        assert_eq!(history_header_prefix(&seed), "");
+        // A summary that merely quotes the header later is still labelled.
+        let quoted = format!("Continue. They wrote: {header}");
+        assert_eq!(history_header_prefix(&quoted), format!("{header}\n\n"));
     }
 }
