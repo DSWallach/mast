@@ -4,6 +4,13 @@ use mast_engine::model_fit::{AttemptEnd, ModelFitLedger, RunRecord, RunUsage, re
 
 const ROLES: [&str; 3] = ["worker", "reviewer", "verifier"];
 
+/// Runs are stamped near now, so recency weighting leaves them eligible.
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as i64)
+}
+
 fn run(index: usize, model: &str, role: &str) -> RunRecord {
     RunRecord {
         record_id: mast_proto::derive_id(
@@ -13,8 +20,8 @@ fn run(index: usize, model: &str, role: &str) -> RunRecord {
         work_item_id: format!("item-{index}"),
         chat_id: format!("chat-{index}-{model}-{role}"),
         parent_chat_id: Some("parent-chat-zz9".into()),
-        at_start: 1_000 + index as i64,
-        at_end: 2_000 + index as i64,
+        at_start: now_ms() - 10_000 + index as i64,
+        at_end: now_ms() - 5_000 + index as i64,
         task_class: mast_proto::TaskClass::default(),
         harness: "claudeCode".into(),
         model: Some(model.into()),
