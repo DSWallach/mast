@@ -250,8 +250,8 @@ impl PeerCallCtx {
         }
     }
 
-    /// Run one admitted call. The count guard, and for a write the record, belong
-    /// to a detached task; this returns when the task has the peer's reply, or
+    /// Run one admitted call. For a write the record, which holds the call on the
+    /// chat's count, belongs to a detached task; this returns when the task has the peer's reply, or
     /// has started asking because the reply never came.
     pub(crate) async fn run(&self, guard: InFlightCall, chat: String, args: PeerCallArgs) -> Result<Value, RpcError> {
         let target = self.saved(&args.peer).await?;
@@ -282,9 +282,11 @@ impl PeerCallCtx {
             .await
             .map_err(|e| failed(e.to_string()))?
             .map_err(|e| failed(format!("could not record the call before sending it: {e}")))?;
+        // The record now holds the call on the chat's count, so the guard would count it twice.
+        drop(guard);
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
         let ctx = self.clone();
-        tokio::spawn(async move { ctx.send_and_settle(guard, record, client, target, args, reply_tx).await });
+        tokio::spawn(async move { ctx.send_and_settle(record, client, target, args, reply_tx).await });
         reply_rx.await.unwrap_or_else(|_| Err(failed("the engine stopped before the peer answered; its answer is being asked for")))
     }
 
@@ -324,15 +326,12 @@ impl PeerCallCtx {
     /// The detached task of one recorded write.
     async fn send_and_settle(
         &self,
-        guard: InFlightCall,
         record: CallRecord,
         client: RpcClient,
         target: SavedPeer,
         args: PeerCallArgs,
         reply: tokio::sync::oneshot::Sender<Result<Value, RpcError>>,
     ) {
-        // Held until the peer has answered for the call, however long that takes.
-        let _guard = guard;
         let keyed = serde_json::to_value(wire::PeerKeyedCallParams {
             key: record.key.clone(),
             method: args.method.clone(),

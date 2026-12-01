@@ -590,8 +590,10 @@ where
     }
 }
 
+/// One write only: a prompt or title would add a second write after the first, which a hand-off
+/// in between rightly refuses.
 fn create_on_b(key: &str) -> Value {
-    json!({ "peer": PEER, "project": SPACE_B, "harness": "claude-code", "prompt": "peer work", "title": "peer chat", "idempotencyKey": key })
+    json!({ "peer": PEER, "project": SPACE_B, "harness": "claude-code", "idempotencyKey": key })
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1023,6 +1025,19 @@ async fn restarted(mut fence: Fence, records: Option<Value>) -> Fence {
         )
         .unwrap();
     }
+    // The old engine holds the data folder's lock until it is dropped, so it goes before the new
+    // one is assembled; a throwaway engine on another folder stands in meanwhile.
+    let old = std::mem::replace(
+        &mut fence.a,
+        engine(
+            &root,
+            "a-placeholder",
+            fence.harness,
+            fence.a_prompts.clone(),
+            fence.a_release.clone(),
+        ),
+    );
+    drop(old);
     fence.a = engine(
         &root,
         "a",
@@ -1364,8 +1379,8 @@ async fn a_revoked_pairing_drains_its_running_call_and_then_clears_the_record() 
         .await;
         assert_eq!(
             fence.b_chat_count(),
-            chats_before + 1,
-            "the admitted write drained"
+            chats_before,
+            "the drained write is refused: the revocation took the pairing's reach away"
         );
 
         let (tools, _lease) = fence.tools_for(&successor, "run-new");
@@ -1375,7 +1390,7 @@ async fn a_revoked_pairing_drains_its_running_call_and_then_clears_the_record() 
                 .await
                 .is_err()
         );
-        assert_eq!(fence.b_chat_count(), chats_before + 1);
+        assert_eq!(fence.b_chat_count(), chats_before);
         fence.a_release.notify_waiters();
     })
     .await;
@@ -1569,7 +1584,9 @@ async fn an_old_connection_cannot_write_after_a_revocation_and_running_keys_drai
             ledger.pairing_state(&pairing) == Some(PairingState::Revoked)
         })
         .await;
-        assert_eq!(fence.b_chat_count(), chats_before + 1, "only the admitted key ran");
+        // The revocation took the pairing's reach away, so the drained write is refused on B
+        // rather than landing; its key still ends `applied` (with that refusal as its answer).
+        assert_eq!(fence.b_chat_count(), chats_before, "no effect lands after the revocation");
         assert_eq!(key_state(&fence, &pairing, "running-key"), Some(KeyState::Applied));
     })
     .await;
@@ -1582,7 +1599,7 @@ async fn a_revoked_pairing_is_never_pruned_and_never_admits_a_call_again() {
         let token_hash = fence.registry.list()[0].token_hash.clone();
         let ledger = fence.registry.ledger().unwrap();
         assert!(matches!(
-            ledger.admit(&pairing, &token_hash, false, "k1"),
+            ledger.admit(&pairing, &token_hash, true, "k1"),
             Admit::Run
         ));
         ledger.complete(&pairing, "k1", Ok(json!({})));
@@ -1600,7 +1617,7 @@ async fn a_revoked_pairing_is_never_pruned_and_never_admits_a_call_again() {
             "a revoked pairing is kept past the retention window"
         );
         assert!(matches!(
-            ledger.admit(&pairing, &token_hash, false, "k2"),
+            ledger.admit(&pairing, &token_hash, true, "k2"),
             Admit::Refused(_)
         ));
         assert_eq!(key_state(&fence, &pairing, "k2"), None);
@@ -1615,7 +1632,7 @@ async fn re_pairing_after_a_revocation_creates_a_new_scope_with_fresh_keys() {
         let old_hash = fence.registry.list()[0].token_hash.clone();
         let ledger = fence.registry.ledger().unwrap();
         assert!(matches!(
-            ledger.admit(&old, &old_hash, false, "same-key"),
+            ledger.admit(&old, &old_hash, true, "same-key"),
             Admit::Run
         ));
         ledger.complete(&old, "same-key", Ok(json!({})));

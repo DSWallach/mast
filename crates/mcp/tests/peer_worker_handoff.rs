@@ -266,6 +266,7 @@ impl Rig {
         space_and_chat(&b, SPACE_B, &b_repo, Some("client-work")).await;
 
         let registry = PeerRegistry::open(&root.join("b").join("data")).unwrap();
+        registry.start_ledger().unwrap();
         b.orchestrator_wakes.set_remote_reports(registry.clone());
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
