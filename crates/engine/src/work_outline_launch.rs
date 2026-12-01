@@ -1951,11 +1951,14 @@ No active workers.");
             // predecessor started. Added after the inputs were claimed, like
             // the lines above, so a retry keeps the text first delivered.
             let predecessor_started = self.workspace.chat(source).ok().flatten().map(|chat| chat.created_at.timestamp_millis());
-            // A replay finds the revision the first call recorded and adds
-            // nothing: the successor already has its list, and re-rendering on a
-            // changed ledger would record a generation it never saw and move its
-            // recorded revision off the text it was given.
-            let already_recorded = self.workspace.hand_off_directive_revision(&chat_id).is_some();
+            // A replay after the first turn landed adds nothing: the successor
+            // already has its list, and re-rendering on a changed ledger would
+            // record a generation it never saw and move its recorded revision
+            // off the text it was given. Before the turn lands (a failure
+            // between here and the queue) the retry renders the list again, so
+            // the turn is never sent without it.
+            let already_recorded = self.workspace.hand_off_directive_revision(&chat_id).is_some()
+                && self.doc_host.message_command_state(&chat_id, &message_id).is_ok_and(|(_, landed)| landed);
             if !already_recorded
                 && let Some(directives) = crate::directives::render::handoff_directives(&self.workspace, &space_id, &p.work_item_id, predecessor_started, crate::now_ms())
             {
