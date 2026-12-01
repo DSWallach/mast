@@ -46,7 +46,21 @@ pub fn export_local(
         Err(error) => return Err(error).context("inspect local usage snapshot"),
     }
     match outcomes {
-        Some(outcomes) => snapshot.outcomes = outcomes,
+        Some(mut outcomes) => {
+            // The ledger knows work item ids; the registry knows their task code and branch.
+            let items: BTreeMap<&str, &TaskEvidence> = snapshot
+                .work_items
+                .iter()
+                .map(|item| (item.id.as_str(), &item.evidence))
+                .collect();
+            for outcome in &mut outcomes {
+                if let Some(item) = outcome.item_id.as_deref().and_then(|id| items.get(id)) {
+                    outcome.evidence.w_task = outcome.evidence.w_task.take().or(item.w_task.clone());
+                    outcome.evidence.branch = outcome.evidence.branch.take().or(item.branch.clone());
+                }
+            }
+            snapshot.outcomes = outcomes;
+        }
         None => snapshot.gaps.push(Gap {
             kind: GapKind::OutcomeProjectionUnavailable,
             subject_id: None,
@@ -363,7 +377,7 @@ fn clean_label(value: &mut Option<String>) {
     }
 }
 
-fn safe_id(value: &str) -> bool {
+pub(super) fn safe_id(value: &str) -> bool {
     safe_label(value) && !value.contains('/')
 }
 

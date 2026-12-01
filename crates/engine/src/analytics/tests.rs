@@ -386,3 +386,168 @@ fn projection_redacts_sensitive_text_and_refuses_overwrite() {
         .is_err()
     );
 }
+
+mod ledger_projection {
+    use super::*;
+    use crate::analytics::ledger::project;
+    use crate::merge_queue::terminal::RetryCause;
+    use crate::model_fit::{
+        self, AcceptanceReceipt, LandingReceipt, Metered, ModelStats, RetryEvidence,
+        TerminalMetering,
+    };
+    use serde_json::{Value, json};
+
+    fn run(record: &str, kind: &str, item: &str, cost: Option<u64>) -> Value {
+        json!({
+            "record_id": record, "kind": kind, "work_item_id": item, "build": "0.3.0",
+            "build_revision": "rev1", "launch_role": null, "task_role": "implementer",
+            "estimated_cost_usd_micros": cost,
+        })
+    }
+
+    fn attempt(id: &str, metering: TerminalMetering) -> model_fit::OutcomeProjection {
+        model_fit::OutcomeProjection {
+            attempt_id: id.into(),
+            record_id: None,
+            work_item_id: ITEM.into(),
+            chat_id: CHAT.into(),
+            branch: "work/task".into(),
+            tested_sha: SHA_A.into(),
+            accepted: None,
+            landed_sha: None,
+            terminal_outcome: "gate_failed".into(),
+            attribution: "model".into(),
+            scored_outcome_id: None,
+            harness: None,
+            model: None,
+            effort: None,
+            experiment_pinned: None,
+            build: "0.3.0".into(),
+            build_revision: "rev1".into(),
+            metering,
+        }
+    }
+
+    fn metered() -> TerminalMetering {
+        TerminalMetering {
+            operation_id: Metered::Known("operation".into()),
+            ..Default::default()
+        }
+    }
+
+    fn stats(runs: Vec<Value>, attempts: Vec<model_fit::OutcomeProjection>) -> ModelStats {
+        ModelStats {
+            ledger_available: true,
+            runs,
+            terminal_attempts: attempts,
+            ..Default::default()
+        }
+    }
+
+    fn only(stats: &ModelStats) -> OutcomeProjection {
+        let mut rows = project(stats, "instance");
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        rows.remove(0)
+    }
+
+    #[test]
+    fn cost_is_summed_once_per_record_per_role_and_never_partial() {
+        let rows = project(
+            &stats(
+                vec![
+                    run("a", "task", ITEM, Some(100)),
+                    run("a", "task", ITEM, Some(100)),
+                    run("b", "task", ITEM, Some(50)),
+                    run("r", "review", ITEM, None),
+                    run("c", "task", "other", Some(7)),
+                    run("d", "task", "other", None),
+                ],
+                vec![],
+            ),
+            "instance",
+        );
+        let cost = |item: &str, role| {
+            rows.iter()
+                .find(|r| r.item_id.as_deref() == Some(item) && r.role == Some(role))
+                .unwrap()
+                .cost_usd_micros
+        };
+        assert_eq!(cost(ITEM, TaskRole::Implementer), Some(150));
+        assert_eq!(cost(ITEM, TaskRole::Reviewer), None);
+        assert_eq!(cost("other", TaskRole::Implementer), None);
+        assert!(rows.iter().all(|r| r.source == OutcomeSource::Ledger));
+        // One review run is one round, copied onto every role row of the task.
+        assert!(rows.iter().filter(|r| r.item_id.as_deref() == Some(ITEM)).all(|r| r.review_rounds == Some(1)));
+        assert!(rows.iter().filter(|r| r.item_id.as_deref() == Some("other")).all(|r| r.review_rounds.is_none()));
+    }
+
+    #[test]
+    fn repair_rounds_need_metering_on_every_attempt_to_report_zero() {
+        let retry = |cause| TerminalMetering {
+            retry: Some(RetryEvidence {
+                previous_attempt_id: "first".into(),
+                cause,
+            }),
+            ..metered()
+        };
+        let repairs = |attempts| only(&stats(vec![], attempts)).repair_rounds;
+        assert_eq!(repairs(vec![attempt("a", metered()), attempt("b", TerminalMetering::default())]), None);
+        assert_eq!(repairs(vec![attempt("a", metered()), attempt("b", metered())]), Some(0));
+        assert_eq!(repairs(vec![attempt("a", metered()), attempt("b", retry(RetryCause::GateFailure))]), Some(1));
+        // An infrastructure retry is not a repair round.
+        assert_eq!(repairs(vec![attempt("a", metered()), attempt("b", retry(RetryCause::Infrastructure))]), Some(0));
+    }
+
+    #[test]
+    fn acceptance_and_landing_follow_receipts_and_conflicts_stay_unknown() {
+        let landing = |sha: &str| TerminalMetering {
+            landing_receipt: Some(LandingReceipt {
+                sha: sha.into(),
+                target_ref: "v0.3.0".into(),
+                at_ms: 1,
+            }),
+            acceptance_receipt: Some(AcceptanceReceipt {
+                review_record_id: "review".into(),
+                reviewed_sha: SHA_A.into(),
+                at_ms: 1,
+            }),
+            ..metered()
+        };
+        let landed = only(&stats(vec![], vec![attempt("a", landing(&SHA_A.to_uppercase()))]));
+        assert_eq!((landed.accepted, landed.landed), (Some(true), Some(true)));
+        assert_eq!(landed.evidence.landing_sha.as_deref(), Some(SHA_A));
+        assert_eq!(landed.evidence.branch.as_deref(), Some("work/task"));
+        assert_eq!(landed.review_rounds, Some(1));
+
+        let conflict = only(&stats(vec![], vec![attempt("a", landing(SHA_A)), attempt("b", landing(SHA_B))]));
+        assert_eq!(conflict.landed, Some(true));
+        assert!(conflict.evidence.landing_sha.is_none());
+
+        let rejected = model_fit::OutcomeProjection { accepted: Some(false), ..attempt("a", metered()) };
+        let rejected = only(&stats(vec![], vec![rejected]));
+        assert_eq!((rejected.accepted, rejected.landed), (Some(false), Some(false)));
+
+        let undecided = only(&stats(vec![], vec![attempt("a", metered())]));
+        assert_eq!((undecided.accepted, undecided.landed), (None, None));
+        assert!(undecided.reopens.is_none() && undecided.integrated_green_ms.is_none());
+        assert!(undecided.stronger_model_escalations.is_none() && undecided.quota.is_none());
+    }
+
+    #[test]
+    fn unknown_build_and_untyped_roles_stay_none_and_ids_are_instance_scoped() {
+        let mut row = run("a", "task", ITEM, Some(1));
+        row["build"] = "unknown".into();
+        row["build_revision"] = "unknown".into();
+        row["launch_role"] = "canary-role".into();
+        let data = stats(vec![row], vec![]);
+        let one = only(&data);
+        assert_eq!(one.build, Build::default());
+        // An unparseable launch role falls back to the recorded class role.
+        assert_eq!(one.role, Some(TaskRole::Implementer));
+        assert_eq!(one.observation_id, format!("ledger:instance:{ITEM}:unknown:implementer"));
+        assert_eq!(project(&data, "instance"), project(&data, "instance"));
+        assert_ne!(project(&data, "other")[0].observation_id, one.observation_id);
+        let unsafe_item = stats(vec![run("a", "task", "../escape", Some(1))], vec![]);
+        assert!(project(&unsafe_item, "instance").is_empty());
+    }
+}

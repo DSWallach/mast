@@ -25,12 +25,15 @@ pub(crate) fn run(command: AnalyticsCommand) -> Result<()> {
     let profile_dir = profile_dir.unwrap_or_else(|| data_dir.join("profiles").join("local"));
     let device_id =
         std::fs::read_to_string(data_dir.join("device-id")).context("read Mast device identity")?;
+    let device_id = device_id.trim();
+    // The ledger is read-only and lives beside the other stores of the profile.
+    let outcomes = mast_engine::analytics::ledger::read_ledger(&profile_dir, device_id)
+        .context("read the outcomes ledger")?;
     mast_engine::analytics::export::export_local(
         &output,
-        device_id.trim(),
+        device_id,
         &profile_dir.join("docs.sqlite3"),
         &profile_dir.join("token-usage.sqlite3"),
-        // W5-T11 supplies the read-only projection once its ledger lands.
-        None,
+        outcomes,
     )
 }
