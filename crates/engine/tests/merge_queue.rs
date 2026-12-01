@@ -3242,29 +3242,125 @@ async fn a_published_review_feeds_the_verdict_once() {
     assert!(f.state(&request).verdict.unwrap().approved);
 }
 
-/// The auto-landing code names no push, no remote and no promotion target in
-/// a string literal. Comments and identifiers such as `completion_origin` do
-/// not count: only whole literals are compared.
+/// The string literals and the character before each, with comments, char
+/// literals and a trailing `#[cfg(test)] mod` removed.
+fn string_literals(source: &str) -> Vec<(String, char)> {
+    let code = match source.find("#[cfg(test)]\nmod ") {
+        Some(at) => &source[..at],
+        None => source,
+    };
+    let chars: Vec<char> = code.chars().collect();
+    let (mut out, mut i, mut prev) = (Vec::new(), 0, ' ');
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '/' && chars.get(i + 1) == Some(&'/') {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+        } else if c == '/' && chars.get(i + 1) == Some(&'*') {
+            i += 2;
+            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                i += 1;
+            }
+            i += 2;
+        } else if c == '\'' {
+            let char_literal = chars.get(i + 1) == Some(&'\\') || chars.get(i + 2) == Some(&'\'');
+            i += 1;
+            if char_literal {
+                while i < chars.len() && chars[i] != '\'' {
+                    i += if chars[i] == '\\' { 2 } else { 1 };
+                }
+                i += 1;
+            }
+        } else if c == '"' || (c == 'r' && matches!(chars.get(i + 1), Some('"' | '#')) && !prev.is_alphanumeric()) {
+            let hashes = chars[i + 1..].iter().take_while(|h| **h == '#').count();
+            let raw = c == 'r';
+            i += if raw { hashes + 2 } else { 1 };
+            let mut text = String::new();
+            while i < chars.len() {
+                if !raw && chars[i] == '\\' {
+                    text.push(chars[i + 1]);
+                    i += 2;
+                    continue;
+                }
+                let closes = chars[i] == '"' && chars[i + 1..].iter().take(hashes).filter(|h| **h == '#').count() == hashes;
+                if closes {
+                    break;
+                }
+                text.push(chars[i]);
+                i += 1;
+            }
+            i += 1 + if raw { hashes } else { 0 };
+            out.push((text, prev));
+            prev = '"';
+        } else {
+            if !c.is_whitespace() {
+                prev = c;
+            }
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Nothing in `crates/engine/src/merge_queue/` pushes, fetches, names a remote
+/// or a promotion target, or runs a git subcommand nobody reviewed. It
+/// tokenizes the sources and checks an allowlist, so a new subcommand or ref
+/// literal fails here until a reviewer adds it. Identifiers such as
+/// `completion_origin` and prose such as "original" are not tokens it checks.
 #[test]
-fn auto_landing_source_names_no_remote_operation() {
-    const FORBIDDEN: [&str; 12] = [
-        "push", "send-pack", "remote", "origin", "fetch", "refs/remotes/origin", "v0.3.0",
-        "david-rolling", "refs/heads/v0.3.0", "refs/heads/david-rolling", "pull", "origin/v0.3.0",
+fn merge_queue_sources_use_only_reviewed_git_subcommands_and_refs() {
+    const SUBCOMMANDS: [&str; 12] = [
+        "add", "commit", "config", "diff", "for-each-ref", "log", "merge", "merge-base", "merge-tree",
+        "rev-parse", "update-ref", "worktree",
     ];
-    for (name, source) in [
-        ("autoland.rs", include_str!("../src/merge_queue/autoland.rs")),
-        ("host.rs", include_str!("../src/merge_queue/host.rs")),
-    ] {
-        let code = source.split("#[cfg(test)]").next().unwrap();
-        for line in code.lines().filter(|line| !line.trim_start().starts_with("//")) {
-            let mut rest = line;
-            while let Some(start) = rest.find('"') {
-                let after = &rest[start + 1..];
-                let Some(end) = after.find('"') else { break };
-                let literal = &after[..end];
-                assert!(!FORBIDDEN.contains(&literal), "{name}: forbidden literal {literal:?} in {line:?}");
-                rest = &after[end + 1..];
+    // First elements of arrays that are not git arguments.
+    const NOT_GIT: [&str; 2] = ["claude", "seq"];
+    const REF_PREFIXES: [&str; 5] = [
+        "refs/heads/mast/int/", "refs/mast/merge-queue", "refs/heads/main", "refs/heads/{", "refs/heads",
+    ];
+    const FORBIDDEN_WORDS: [&str; 9] = [
+        "push", "fetch", "pull", "remote", "origin", "send-pack", "ls-remote", "v0.3.0", "david-rolling",
+    ];
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/merge_queue");
+    let mut files = 0;
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_none_or(|e| e != "rs") {
+            continue;
+        }
+        files += 1;
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        for (literal, before) in string_literals(&std::fs::read_to_string(&path).unwrap()) {
+            let word_like = literal.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+                && literal.chars().all(|c| c.is_ascii_lowercase() || c == '-');
+            if before == '[' && word_like {
+                assert!(
+                    SUBCOMMANDS.contains(&literal.as_str()) || NOT_GIT.contains(&literal.as_str()),
+                    "{name}: unreviewed git subcommand {literal:?}"
+                );
+            }
+            if literal.contains(char::is_whitespace) {
+                continue;
+            }
+            if literal.contains("refs/") {
+                assert!(
+                    REF_PREFIXES.iter().any(|prefix| literal.starts_with(prefix)),
+                    "{name}: unreviewed ref {literal:?}"
+                );
+            }
+            for word in literal.split(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '-')) {
+                assert!(!FORBIDDEN_WORDS.contains(&word), "{name}: forbidden {word:?} in {literal:?}");
             }
         }
     }
+    assert!(files >= 8, "the scan must see every merge_queue source, saw {files}");
+}
+
+#[test]
+fn the_source_scan_reads_tokens_not_words() {
+    let found = string_literals("let a = r#\"say \"push\"\"#; // \"origin\"\nlet b = '\"'; let c = [\"push\", \"x\"]; let completion_origin = 1; /* \"fetch\" */\n#[cfg(test)]\nmod tests { const T: &str = \"pull\"; }");
+    let texts: Vec<&str> = found.iter().map(|(t, _)| t.as_str()).collect();
+    assert_eq!(texts, ["say \"push\"", "push", "x"]);
+    assert_eq!(found[1].1, '[');
 }
