@@ -155,7 +155,7 @@ fn open_column(
 fn destination_picker_sets_and_clears_the_setting(cx: &mut gpui::TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (overview, calls, vcx) = pr_overview(cx, dir.path(), sync_snapshot(None), default_reply);
-    open_details(&overview, vcx, "");
+    open_details_expanded(&overview, vcx, "");
     draw(vcx);
     assert!(vcx.debug_bounds("space-pr-sync").is_some());
     assert!(
@@ -198,7 +198,7 @@ fn destination_picker_sets_and_clears_the_setting(cx: &mut gpui::TestAppContext)
 fn approval_suggestion_enables_from_space_settings(cx: &mut gpui::TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (overview, calls, vcx) = pr_overview(cx, dir.path(), sync_snapshot(None), default_reply);
-    open_details(&overview, vcx, "");
+    open_details_expanded(&overview, vcx, "");
     draw(vcx);
     assert!(vcx.debug_bounds("space-approval-rules").is_some());
     let rule = &mast_proto::work_outline::suggested_approval_rules("s1")[0];
@@ -213,7 +213,7 @@ fn approval_suggestion_enables_from_space_settings(cx: &mut gpui::TestAppContext
 fn worker_context_window_control_sends_each_choice(cx: &mut gpui::TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (overview, calls, vcx) = pr_overview(cx, dir.path(), sync_snapshot(None), default_reply);
-    open_details(&overview, vcx, "");
+    open_details_expanded(&overview, vcx, "");
     // The control sits below the other Space settings; make room for it.
     vcx.simulate_resize(gpui::size(gpui::px(1200.0), gpui::px(3000.0)));
     draw(vcx);
@@ -240,7 +240,7 @@ fn worker_context_window_control_sends_each_choice(cx: &mut gpui::TestAppContext
 fn worker_call_nudge_control_sends_each_choice(cx: &mut gpui::TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (overview, calls, vcx) = pr_overview(cx, dir.path(), sync_snapshot(None), default_reply);
-    open_details(&overview, vcx, "");
+    open_details_expanded(&overview, vcx, "");
     vcx.simulate_resize(gpui::size(gpui::px(1200.0), gpui::px(3400.0)));
     draw(vcx);
     assert!(vcx.debug_bounds("worker-call-nudge").is_some());
@@ -305,7 +305,7 @@ fn advertise_role_defaults(overview: &Entity<Overview>, vcx: &mut gpui::VisualTe
 /// Details of `item` (`""` is the Space root) on a window tall enough for the whole page.
 fn open_models(overview: &Entity<Overview>, vcx: &mut gpui::VisualTestContext, item: &str) -> Entity<WorkItemDetails> {
     advertise_role_defaults(overview, vcx);
-    let details = open_details(overview, vcx, item);
+    let details = open_details_expanded(overview, vcx, item);
     vcx.simulate_resize(gpui::size(gpui::px(1200.0), gpui::px(5600.0)));
     draw(vcx);
     details
@@ -569,7 +569,7 @@ fn a_closed_section_does_not_build_its_body(cx: &mut gpui::TestAppContext) {
     let details = open_models(&overview, vcx, "");
     let body = ["models-section", "models-worker-model", "models-note"];
     for selector in body {
-        assert!(has(vcx, selector), "{selector}: the Models section is open by default");
+        assert!(has(vcx, selector), "{selector}: the Models section is open");
     }
     let height = |vcx: &mut gpui::VisualTestContext| {
         f32::from(row_bounds(vcx, "detail-section-models".into()).expect("the section is drawn").size.height)
@@ -690,7 +690,7 @@ fn models_are_read_only_without_the_capability_and_for_archived_items(cx: &mut g
     let dir = tempfile::tempdir().unwrap();
     let (overview, calls, vcx) = pr_overview(cx, dir.path(), sync_snapshot(None), model_list_reply(Ok(claude_catalog())));
     // The Space's device has not advertised the capability.
-    open_details(&overview, vcx, "");
+    open_details_expanded(&overview, vcx, "");
     vcx.simulate_resize(gpui::size(gpui::px(1200.0), gpui::px(5600.0)));
     draw(vcx);
     assert!(has(vcx, "models-worker-model"));
@@ -700,7 +700,7 @@ fn models_are_read_only_without_the_capability_and_for_archived_items(cx: &mut g
 
     advertise_role_defaults(&overview, vcx);
     assert!(!has(vcx, "models-readonly-note"));
-    open_details(&overview, vcx, RETIRED);
+    open_details_expanded(&overview, vcx, RETIRED);
     vcx.simulate_resize(gpui::size(gpui::px(1200.0), gpui::px(5600.0)));
     draw(vcx);
     assert!(has(vcx, "models-readonly-note"), "an archived item is read-only");
@@ -837,7 +837,7 @@ fn prices_chip_is_read_only_off_the_space_root_and_refetch_is_offered_on_it(cx: 
     assert!(has(vcx, "models-prices-chip"), "the chip sits in the section's summary row");
     assert!(has(vcx, "models-refetch-prices"), "the Space root can re-fetch");
     assert!(!has(vcx, "models-prices-open-space"), "the Space root is where prices live");
-    open_details(&overview, vcx, API);
+    open_details_expanded(&overview, vcx, API);
     vcx.simulate_resize(gpui::size(gpui::px(1200.0), gpui::px(5600.0)));
     draw(vcx);
     assert!(has(vcx, "models-prices-chip"));
@@ -853,7 +853,7 @@ fn prices_chip_is_read_only_off_the_space_root_and_refetch_is_offered_on_it(cx: 
 fn approval_rule_editor_saves_the_rule(cx: &mut gpui::TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (overview, calls, vcx) = pr_overview(cx, dir.path(), sync_snapshot(None), default_reply);
-    let details = open_details(&overview, vcx, "");
+    let details = open_details_expanded(&overview, vcx, "");
     let mut rule = mast_proto::work_outline::suggested_approval_rules("s1")[0].clone();
     rule.argv_prefix = vec!["cargo".into(), "test".into()];
     details.update(vcx, |details, cx| details.edit_approval_rule(rule.clone(), cx));
@@ -871,7 +871,7 @@ fn approval_rule_editor_saves_the_rule(cx: &mut gpui::TestAppContext) {
 fn edited_rule_created_by(cx: &mut gpui::TestAppContext, rule: mast_proto::work_outline::ApprovalRule) -> String {
     let dir = tempfile::tempdir().unwrap();
     let (overview, calls, vcx) = pr_overview(cx, dir.path(), sync_snapshot(None), default_reply);
-    let details = open_details(&overview, vcx, "");
+    let details = open_details_expanded(&overview, vcx, "");
     details.update(vcx, |details, cx| {
         details.edit_approval_rule(rule, cx);
         details.save_approval_rule(cx);
@@ -950,7 +950,7 @@ fn a_rule_proposal_on_the_spaces_own_host_is_accepted(cx: &mut gpui::TestAppCont
 fn space_rule_editor_saves_exact_environment_assignments(cx: &mut gpui::TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (overview, calls, vcx) = pr_overview(cx, dir.path(), sync_snapshot(None), default_reply);
-    let details = open_details(&overview, vcx, "");
+    let details = open_details_expanded(&overview, vcx, "");
     let rule = mast_proto::work_outline::suggested_approval_rules("s1")[0].clone();
     details.update(vcx, |details, cx| {
         details.edit_approval_rule(rule, cx);
@@ -974,7 +974,7 @@ fn approval_command_test_uses_engine_matcher(cx: &mut gpui::TestAppContext) {
     let (overview, _, vcx) = pr_overview(cx, dir.path(), snapshot, default_reply);
     let state = overview.read_with(vcx, |o, _| o.state.clone());
     state.update(vcx, |state, _| state.spaces[0].path = dir.path().to_string_lossy().into_owned());
-    let details = open_details(&overview, vcx, "");
+    let details = open_details_expanded(&overview, vcx, "");
     let allowed = details.update(vcx, |details, cx| details.test_approval_command_for_test("ps -ax", cx));
     assert_eq!(allowed.as_deref(), Some("Would allow: Process inspection"));
     let blocked = details.update(vcx, |details, cx| details.test_approval_command_for_test("ps -ax | sh", cx));
@@ -985,7 +985,7 @@ fn approval_command_test_uses_engine_matcher(cx: &mut gpui::TestAppContext) {
 fn approval_command_prefills_disabled_rule(cx: &mut gpui::TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (overview, _, vcx) = pr_overview(cx, dir.path(), sync_snapshot(None), default_reply);
-    let details = open_details(&overview, vcx, "");
+    let details = open_details_expanded(&overview, vcx, "");
     let draft = details.update(vcx, |details, cx| details.prefill_approval_command_for_test("pgrep 'worker process'", cx)).unwrap();
     assert!(!draft.enabled);
     assert_eq!(draft.argv_prefix, ["pgrep", "worker process"]);
@@ -1289,7 +1289,7 @@ fn space_pr_prompt_editor_saves_custom_value(cx: &mut gpui::TestAppContext) {
     let mut snapshot = sync_snapshot(None);
     snapshot.space_settings.pr_review_prompts = Some(mast_proto::PrReviewPrompts::legacy());
     let (overview, calls, vcx) = pr_overview(cx, dir.path(), snapshot, default_reply);
-    let details = open_details(&overview, vcx, "");
+    let details = open_details_expanded(&overview, vcx, "");
     details.update(vcx, |d, cx| {
         d.edit_pr_prompts(cx);
         d.set_pr_review_prompt_for_test("Review {url} carefully", cx);
@@ -1308,7 +1308,7 @@ fn space_pr_prompt_editor_saves_custom_value(cx: &mut gpui::TestAppContext) {
 fn space_review_launch_defaults_save_agent_harness_and_models(cx: &mut gpui::TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (overview, calls, vcx) = pr_overview(cx, dir.path(), sync_snapshot(None), default_reply);
-    let details = open_details(&overview, vcx, "");
+    let details = open_details_expanded(&overview, vcx, "");
 
     let scroll_to_defaults = |vcx: &mut gpui::VisualTestContext| {
         let body = vcx.debug_bounds("space-root-details").expect("Space details body");
@@ -1353,7 +1353,7 @@ fn sync_now_runs_and_reports_the_result(cx: &mut gpui::TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (overview, calls, vcx) =
         pr_overview(cx, dir.path(), sync_snapshot(Some(LAUNCH)), default_reply);
-    open_details(&overview, vcx, "");
+    open_details_expanded(&overview, vcx, "");
     draw(vcx);
     press(vcx, "space-pr-sync-now".into());
     assert_eq!(
@@ -1413,7 +1413,7 @@ fn pr_chips_from_pr_status_and_the_destination_marker(cx: &mut gpui::TestAppCont
         );
     });
     // Details: the Pull request section refreshes on open, and by ↻.
-    open_details(&overview, vcx, API);
+    open_details_expanded(&overview, vcx, API);
     draw(vcx);
     assert!(vcx.debug_bounds("work-item-pr").is_some());
     assert!(vcx.debug_bounds("work-item-pr-chip").is_some());
@@ -1962,7 +1962,7 @@ fn unknown_method_reads_as_not_available(cx: &mut gpui::TestAppContext) {
         );
     });
     assert!(row_bounds(vcx, format!("outline-pr-{}", row_key::item("s1", API))).is_some());
-    open_details(&overview, vcx, "");
+    open_details_expanded(&overview, vcx, "");
     draw(vcx);
     press(vcx, "space-pr-sync-now".into());
     let state = overview.read_with(vcx, |o, _| o.state.clone());
@@ -2061,7 +2061,7 @@ fn a_ticket_item_with_linked_prs_shows_each_and_starts_a_chat(cx: &mut gpui::Tes
         );
     });
 
-    open_details(&overview, vcx, API);
+    open_details_expanded(&overview, vcx, API);
     draw(vcx);
     assert!(vcx.debug_bounds("work-item-pr-chip").is_some());
     assert!(vcx.debug_bounds("work-item-pr-chip-1").is_some());
@@ -2289,7 +2289,7 @@ fn pr_rows_show_icon_slots_instead_of_chip_text(cx: &mut gpui::TestAppContext) {
     assert!(present(vcx, format!("outline-totals-{plain}")));
     assert!(!present(vcx, format!("outline-pr-slots-{plain}")));
     // The details panel keeps the full text chip.
-    open_details(&overview, vcx, API);
+    open_details_expanded(&overview, vcx, API);
     assert!(present(vcx, "work-item-pr-chip".into()));
 }
 

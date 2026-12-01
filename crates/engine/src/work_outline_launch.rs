@@ -3636,6 +3636,24 @@ mod credit_successor_tests {
         fn reasoning_levels(&self) -> &[ReasoningLevel] { &[ReasoningLevel::Medium, ReasoningLevel::High] }
         fn deterministic_turn_end(&self) -> bool { true }
         async fn models(&self) -> Result<Vec<Model>, HarnessError> { Ok(Vec::new()) }
+        /// The role window comes from the catalog, so the built-in worker model offers one.
+        async fn model_catalog(&self, _force: bool) -> Result<mast_harness::ModelCatalog, HarnessError> {
+            let choice = |id: &str| mast_proto::ModelOptionChoice { id: id.into(), label: id.to_uppercase() };
+            let window = mast_proto::ModelOption {
+                id: "contextWindow".into(),
+                label: "Context Window".into(),
+                choices: vec![choice("200k"), choice("1m")],
+                default_choice: "200k".into(),
+            };
+            let model = Model {
+                id: DEFAULT_WORKER_CLAUDE_MODEL.into(),
+                label: "Worker".into(),
+                description: None,
+                reasoning_levels: Vec::new(),
+                options: vec![window],
+            };
+            Ok(mast_harness::ModelCatalog { models: vec![model], source: "live" })
+        }
 
         async fn run(
             &self, _request: RunRequest, _controls: RunControls,

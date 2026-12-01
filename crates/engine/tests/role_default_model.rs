@@ -260,7 +260,7 @@ fn model_value(name: &str) -> Value {
 #[tokio::test]
 async fn a_space_with_nothing_configured_launches_every_role_exactly_as_before() {
     let rig = rig().await;
-    for name in ["w", "r", "human"] {
+    for name in ["w", "r", "w2", "human"] {
         create_item(&rig, name).await;
     }
     let expected = |model: &str, window: Option<&str>| mast_proto::ChatConfig {
@@ -272,10 +272,16 @@ async fn a_space_with_nothing_configured_launches_every_role_exactly_as_before()
         sandbox: SandboxLevel::WorkspaceWrite,
         auto_approve: false,
     };
-    // The one engine default: a Claude role launch starts at 200k, not the
-    // 1M window it would otherwise inherit. A chat the user starts keeps it.
-    assert_eq!(start(&rig, &launch_params("w", "w", Some("manager"), None)).await, expected("claude-sonnet-5-5", Some("200k")));
-    assert_eq!(start(&rig, &reviewer("r", "r", None)).await, expected("claude-sonnet-5-5", Some("200k")));
+    // A role launch takes the 200k default window when the catalog offers it
+    // for the model. The offline Claude catalog does not list the built-in
+    // worker model, so that launch keeps the harness default, and a model it
+    // does list gets the 200k window. A chat the user starts keeps its window.
+    assert_eq!(start(&rig, &launch_params("w", "w", Some("manager"), None)).await, expected("claude-sonnet-5-5", None));
+    assert_eq!(start(&rig, &reviewer("r", "r", None)).await, expected("claude-sonnet-5-5", None));
+    assert_eq!(
+        start(&rig, &launch_params("w2", "w2", Some("manager"), Some("claude-opus-5-5"))).await,
+        expected("claude-opus-5-5", Some("200k"))
+    );
     assert_eq!(start(&rig, &launch_params("human", "human", None, None)).await, expected("claude-opus-5-5", None));
     rig.core.shutdown().await;
 }

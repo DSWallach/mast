@@ -225,6 +225,7 @@ fn harness_of(model: &StandingRoleModel) -> Option<HarnessId> {
 /// (`successor`) keeps its frozen intent: only its empty model is filled. With
 /// no `snapshot` (an automatic hand-off, which froze its model into its
 /// durable intent) no role default applies.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn with_role_defaults(
     p: &CreateChatForWorkItemParams,
     default_harness: HarnessId,
@@ -541,8 +542,9 @@ mod tests {
         );
         let (c, notes) = run(&worker(HarnessId::Codex), Some(settings.clone()));
         assert_eq!(c.reasoning, Some(High));
-        assert_eq!(notes.len(), 1);
-        assert!(notes[0].contains("Ultra") && notes[0].contains("High"), "{notes:?}");
+        let effort: Vec<_> = notes.iter().filter(|n| !n.contains("context window")).collect();
+        assert_eq!(effort.len(), 1, "{notes:?}");
+        assert!(effort[0].contains("Ultra") && effort[0].contains("High"), "{notes:?}");
         let (supported, notes) = run(&worker(HarnessId::ClaudeCode), Some(role_setting(
             LaunchRole::Worker,
             RoleModelSetting { effort: FieldSetting::Value(Medium), ..Default::default() },
@@ -792,7 +794,7 @@ mod tests {
         reviewer.launch_role = Some(LaunchRole::Reviewer);
         let (c, notes) = run(&reviewer, Some(codex_reviewer.clone()));
         assert_eq!((c.harness, c.model.as_deref()), (HarnessId::Codex, Some("gpt-6.2-sol")));
-        assert!(notes.is_empty(), "{notes:?}");
+        assert!(notes.iter().all(|n| n.contains("context window")), "{notes:?}");
 
         // A harness this host lacks leaves the host default, with the note.
         let antigravity = role_setting(

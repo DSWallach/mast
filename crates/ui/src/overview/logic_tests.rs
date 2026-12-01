@@ -3411,6 +3411,27 @@ fn open_details(
     overview.read_with(vcx, |o, _| o.work_item_details.clone().unwrap())
 }
 
+/// Opens the Space-root Instructions section, which starts closed.
+fn open_root_instructions(overview: &Entity<Overview>, vcx: &mut gpui::VisualTestContext) {
+    let details = overview.read_with(vcx, |o, _| o.work_item_details.clone().unwrap());
+    details.update(vcx, |d, cx| d.store_section_choice("instructions", true, cx));
+    vcx.run_until_parked();
+    draw(vcx);
+}
+
+/// Like `open_details`, with every section of the page open, as after Expand all.
+fn open_details_expanded(
+    overview: &Entity<Overview>,
+    vcx: &mut gpui::VisualTestContext,
+    item: &str,
+) -> Entity<WorkItemDetails> {
+    let details = open_details(overview, vcx, item);
+    details.update(vcx, |d, cx| d.set_all_sections_for_test(true, cx));
+    vcx.run_until_parked();
+    draw(vcx);
+    details
+}
+
 fn ops(calls: &OutlineCalls) -> Vec<String> {
     calls
         .lock()
@@ -3579,6 +3600,7 @@ fn editing_and_archiving_inherited_instructions_confirm_drift(cx: &mut gpui::Tes
     });
     vcx.run_until_parked();
     draw(vcx);
+    open_root_instructions(&overview, vcx);
     assert!(vcx.debug_bounds("space-root-details").is_some());
     assert!(vcx.debug_bounds("work-item-instruction-0").is_some());
     let details = overview.read_with(vcx, |o, _| o.work_item_details.clone().unwrap());
@@ -3922,7 +3944,8 @@ fn space_root_entry_opens_space_root_instructions(cx: &mut gpui::TestAppContext)
                 .is_space_root()
         );
     });
-    // Its instruction list is open by default and lists the root entry.
+    // The Instructions section starts closed; opened, it lists the root entry.
+    open_root_instructions(&overview, vcx);
     assert!(vcx.debug_bounds("work-item-instruction-0").is_some());
     assert!(vcx.debug_bounds("work-item-instruction-1").is_none());
 }
@@ -3954,6 +3977,7 @@ fn long_instructions_collapse_and_controls_sit_in_the_header(cx: &mut gpui::Test
     });
     vcx.run_until_parked();
     draw(vcx);
+    open_root_instructions(&overview, vcx);
 
     // Only the long entry gets a toggle.
     assert!(vcx.debug_bounds("work-item-instruction-fold-0").is_some());

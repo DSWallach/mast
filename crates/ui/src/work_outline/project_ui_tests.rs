@@ -9,7 +9,7 @@ fn documentation_inventory_entry_is_available_on_projects(cx: &mut gpui::TestApp
     let mut snapshot = instruction_fixture::snapshot("s1");
     snapshot.items.iter_mut().find(|item| item.id == HOUSEKEEPING).unwrap().is_project = true;
     let (overview, _, vcx) = instruction_overview(cx, dir.path(), snapshot, reply_ok);
-    let _details = open_details(&overview, vcx, HOUSEKEEPING);
+    let _details = open_details_expanded(&overview, vcx, HOUSEKEEPING);
     assert!(vcx.debug_bounds("project-document-inventory").is_some());
 }
 
@@ -26,7 +26,7 @@ fn documentation_inventory_button_reads_then_starts_project_task(cx: &mut gpui::
     let (replies, inbound) = tokio::sync::mpsc::channel::<String>(64);
     let state = overview.update(vcx, |overview, _| overview.state.clone());
     state.update(vcx, |state, _| state.set_test_engine(crate::state::EngineHandle::from_test_client(mast_rpc::RpcClient::new(out, inbound))));
-    let details = open_details(&overview, vcx, HOUSEKEEPING);
+    let details = open_details_expanded(&overview, vcx, HOUSEKEEPING);
     let at = vcx.debug_bounds("project-document-inventory").unwrap().center();
     vcx.simulate_click(at, gpui::Modifiers::default());
     vcx.run_until_parked();
@@ -348,7 +348,7 @@ fn manager_slot_flow_adopts_a_chat_shows_its_settings_and_hands_it_off(cx: &mut 
         Ok(serde_json::json!({}))
     };
     let (overview, calls, vcx) = instruction_overview(cx, dir.path(), snapshot.clone(), reply);
-    let _details = open_details(&overview, vcx, HOUSEKEEPING);
+    let _details = open_details_expanded(&overview, vcx, HOUSEKEEPING);
     // The overview feeds the panel its chats and snapshot on every draw, so the
     // flow changes those, as the app does when a watch frame arrives.
     let set = |vcx: &mut gpui::VisualTestContext, snapshot: &WorkOutlineSnapshot| {

@@ -83,8 +83,11 @@ pub fn detail_section(
 /// runs the same toggle a click does.
 pub struct SectionKeyboard {
     pub focus: gpui::FocusHandle,
-    pub on_key_down: Box<dyn Fn(&gpui::KeyDownEvent, &mut gpui::Window, &mut gpui::App) + 'static>,
+    pub on_key_down: SectionKeyHandler,
 }
+
+/// The handler a section header runs on a key press.
+pub type SectionKeyHandler = Box<dyn Fn(&gpui::KeyDownEvent, &mut gpui::Window, &mut gpui::App) + 'static>;
 
 /// Whether `event` is a plain Enter or Space, the keys that toggle a header.
 pub fn is_toggle_key(event: &gpui::KeyDownEvent) -> bool {

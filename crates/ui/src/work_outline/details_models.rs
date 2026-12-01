@@ -25,7 +25,6 @@ use crate::components::SummaryChip;
 use crate::manager_models::{CatalogState, ManagerModels, harness_label, harness_name, harness_of, selectable_harnesses};
 use crate::pickers::reasoning_label;
 use crate::theme::Theme;
-use crate::work_outline::hints::{HintKey, WithHint};
 
 /// Whether Auto can be chosen. It waits for the router.
 pub(super) const AUTO_SELECTABLE: bool = false;
