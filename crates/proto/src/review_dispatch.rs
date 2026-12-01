@@ -76,7 +76,44 @@ fn clean_list(items: &[String], clean: fn(&str) -> Option<String>) -> Vec<String
     out
 }
 
+/// The file pointers of a completion, kept with its dispatch so a replay of the
+/// same report reads the first report's values.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompletionPointers {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changelog_fragment_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub doc_delta_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifact_refs: Vec<String>,
+}
+
+impl CompletionPointers {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 impl ReportCompletion {
+    pub fn pointers(&self) -> CompletionPointers {
+        CompletionPointers {
+            changelog_fragment_path: self.changelog_fragment_path.clone(),
+            doc_delta_paths: self.doc_delta_paths.clone(),
+            artifact_refs: self.artifact_refs.clone(),
+        }
+    }
+
+    /// This completion with the given pointers in place of its own.
+    pub fn with_pointers(self, pointers: CompletionPointers) -> Self {
+        Self {
+            changelog_fragment_path: pointers.changelog_fragment_path,
+            doc_delta_paths: pointers.doc_delta_paths,
+            artifact_refs: pointers.artifact_refs,
+            ..self
+        }
+    }
+
     /// The commit lowercased and the evidence trimmed and capped, or why the
     /// completion is unusable. Invalid file pointers are dropped one by one and
     /// never make the completion unusable.
@@ -171,6 +208,9 @@ pub struct DispatchRecord {
     /// Reviewer default launched as configured, and on older records.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reviewer: Option<RecordedReviewer>,
+    /// A review: the file pointers of the first report of the commit.
+    #[serde(default, skip_serializing_if = "CompletionPointers::is_empty")]
+    pub pointers: CompletionPointers,
     pub state: DispatchState,
     pub updated_at: i64,
 }
@@ -254,6 +294,15 @@ mod tests {
             "workerChatId":"w","managerChatId":"m","evidence":"e","state":{"state":"claimed"},"updatedAt":1}"#;
         let record: DispatchRecord = serde_json::from_str(old).unwrap();
         assert_eq!((record.queue_key, record.attempt, record.start_path), (None, 0, false));
+        assert!(record.pointers.is_empty());
+        let with = ReportCompletion { tested_sha: "abcdef1".into(), evidence: "e".into(), doc_delta_paths: vec!["docs/a.md".into()], ..Default::default() };
+        let mut kept = record;
+        kept.pointers = with.pointers();
+        let back: DispatchRecord = serde_json::from_str(&serde_json::to_string(&kept).unwrap()).unwrap();
+        assert_eq!(back.pointers.doc_delta_paths, ["docs/a.md"]);
+        // A replay's own pointers give way to the recorded ones.
+        let replay = ReportCompletion { tested_sha: "abcdef1".into(), evidence: "e".into(), doc_delta_paths: vec!["docs/b.md".into()], ..Default::default() };
+        assert_eq!(replay.with_pointers(back.pointers).doc_delta_paths, ["docs/a.md"]);
         let bare = r#"{"kind":"worker","workItemId":"i","operationId":"o","managerChatId":"m",
             "queueKey":"a0","attempt":1,"state":{"state":"claimed"},"updatedAt":1}"#;
         assert!(serde_json::from_str::<DispatchRecord>(bare).is_ok());

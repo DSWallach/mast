@@ -548,9 +548,11 @@ impl ReviewDispatcher {
                         Some(earlier_launch) => (earlier.and_then(|record| record.reviewer.clone()), earlier_launch.config.clone()),
                         None => (reviewer.clone(), reviewer_launch_config.clone()),
                     };
+                    // The pointers, like the evidence, belong to the first report.
+                    let pointers = earlier.map_or_else(|| completion.pointers(), |record| record.pointers.clone());
                     let launch = blocked.is_none().then(|| {
                         let mut launch =
-                            review_launch(&item, &completion, &manager, &operation_id, reviewer_launch_config.clone());
+                            review_launch(&item, &completion.clone().with_pointers(pointers.clone()), &manager, &operation_id, reviewer_launch_config.clone());
                         if self.verdict_tool {
                             launch.initial_prompt.text.push_str(VERDICT_TOOL_HINT);
                         }
@@ -580,6 +582,7 @@ impl ReviewDispatcher {
                         // chose, so the next attempt runs the same reviewer.
                         launch: launch.clone().or_else(|| earlier.and_then(|record| record.launch.clone())),
                         reviewer: reviewer.or_else(|| earlier.and_then(|record| record.reviewer.clone())),
+                        pointers: pointers.clone(),
                         state: match blocked {
                             Some((reason, owner)) => DispatchState::Blocked { reason, owner },
                             None => DispatchState::Claimed,
@@ -669,6 +672,7 @@ impl ReviewDispatcher {
                 evidence: cut(&request.pr_review_evidence, mast_proto::MAX_DISPATCH_EVIDENCE_BYTES).to_owned(),
                 launch: Some(launch.clone()),
                 reviewer: None,
+                pointers: Default::default(),
                 state: DispatchState::Claimed,
                 updated_at: now_ms(),
             };

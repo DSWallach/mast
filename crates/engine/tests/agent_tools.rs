@@ -13497,6 +13497,7 @@ async fn approved_rig(with_queue: bool) -> ApprovedRig {
         start_path: false,
         launch: None,
         reviewer: None,
+        pointers: Default::default(),
         state: mast_proto::DispatchState::Started { chat_id: REVIEWER.into() },
         updated_at: 1,
     });
