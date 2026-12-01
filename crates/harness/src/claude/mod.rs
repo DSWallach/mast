@@ -292,6 +292,9 @@ impl ClaudeHarness {
         crate::compose_child_path(&mut cmd, exe);
         self.apply_home(&mut cmd);
         crate::export_scheduled_task(&mut cmd, crate::ScheduledEnv::of(request));
+        for (name, value) in subagent_limit_env(|name| std::env::var_os(name)) {
+            cmd.env(name, value);
+        }
         cmd.args([
             "--print",
             "--input-format",
@@ -1405,9 +1408,60 @@ fn updated_input_with_answers(
     Value::Object(updated)
 }
 
+/// Subagents a Claude run may hold at once, unless the engine's own
+/// environment sets `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS`.
+pub(crate) const MAX_CONCURRENT_SUBAGENTS: u32 = 2;
+/// Subagents a Claude session may start in total, unless the engine's own
+/// environment sets `CLAUDE_CODE_MAX_SUBAGENTS_PER_SESSION`.
+pub(crate) const MAX_SUBAGENTS_PER_SESSION: u32 = 8;
+
+/// The subagent caps passed to every Claude run. Subagents run on the parent's
+/// model and window and re-read their own context on every call; on Nov 30 2026
+/// they spent 1.10B tokens, 19 times the Nov 25 level, one worker 373M over 15 of
+/// them (plan artifact f83291625e62efb0613c4ca8352ea0c9). A variable already set
+/// in the engine's environment wins, so `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS` /
+/// `CLAUDE_CODE_MAX_SUBAGENTS_PER_SESSION` there override these defaults.
+fn subagent_limit_env(
+    inherited: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Vec<(&'static str, String)> {
+    [
+        ("CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS", MAX_CONCURRENT_SUBAGENTS),
+        ("CLAUDE_CODE_MAX_SUBAGENTS_PER_SESSION", MAX_SUBAGENTS_PER_SESSION),
+    ]
+    .into_iter()
+    .filter(|(name, _)| inherited(name).is_none())
+    .map(|(name, limit)| (name, limit.to_string()))
+    .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_run_caps_subagents_unless_the_engine_environment_does() {
+        let none = |_: &str| None;
+        assert_eq!(
+            subagent_limit_env(none),
+            [
+                ("CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS", "2".to_owned()),
+                ("CLAUDE_CODE_MAX_SUBAGENTS_PER_SESSION", "8".to_owned()),
+            ]
+        );
+        let concurrent_set = |name: &str| {
+            (name == "CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS").then(|| std::ffi::OsString::from("4"))
+        };
+        assert_eq!(
+            subagent_limit_env(concurrent_set),
+            [("CLAUDE_CODE_MAX_SUBAGENTS_PER_SESSION", "8".to_owned())]
+        );
+        let harness = ClaudeHarness::default();
+        let cmd = harness.build_command(&PathBuf::from("/bin/claude"), &plain_request(), vec![]);
+        let names: Vec<_> = cmd.as_std().get_envs().map(|(k, _)| k.to_string_lossy().into_owned()).collect();
+        for (name, _) in subagent_limit_env(|name| std::env::var_os(name)) {
+            assert!(names.iter().any(|n| n == name), "{name} not passed");
+        }
+    }
     use serde_json::json;
 
     #[test]
