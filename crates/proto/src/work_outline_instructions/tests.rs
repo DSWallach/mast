@@ -1508,7 +1508,7 @@ fn the_manager_role_stacks_ahead_of_the_projects_own_instructions() {
 fn the_manager_role_text_names_no_worker_model() {
     let text = &stack_manager_role_entry(Vec::new())[0].text;
     assert!(!text.contains("claude-sonnet-5-5"), "{text}");
-    assert!(text.contains("Mast applies the Space's Worker defaults"), "{text}");
+    assert!(text.contains("Mast applies the Worker defaults"), "{text}");
 }
 
 // ── Manager role in the budget meter ────────────────────────────────────────
