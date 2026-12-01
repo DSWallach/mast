@@ -112,14 +112,13 @@ pub(crate) fn context_window() -> ModelOption {
 }
 
 /// The Claude CLI harness's select: [`context_window`] plus a leading
-/// "Default (set by Claude)" that is also the default choice. Some models get
-/// 1M from the CLI on its own, so before a window is reported and with no pick
-/// stored, "200K" would name a window nothing chose. The harness passes
-/// neither the `[1m]` suffix nor `CLAUDE_CODE_DISABLE_1M_CONTEXT` for it.
+/// "Default (200K)" that is also the default choice. It is the same 200K
+/// session as no stored pick: the harness never leaves the window to the CLI,
+/// which gives some models 1M on its own (see `effective_context_limit`).
 pub(crate) fn cli_context_window() -> ModelOption {
     let mut choices = vec![ModelOptionChoice {
         id: "default".into(),
-        label: "Default (set by Claude)".into(),
+        label: "Default (200K)".into(),
     }];
     // The CLI takes any limit up to the model's long-context window through
     // its compact window, so every size is a real choice on these models.
@@ -452,8 +451,8 @@ mod tests {
         assert!(static_models().iter().any(|m| m.id == id));
     }
 
-    /// An unstored Claude window must not read as 200K: the CLI gives some
-    /// models 1M on its own, so the unchosen state is "Default (set by Claude)".
+    /// The unchosen Claude window is the "default" choice, which the harness
+    /// runs as the 200K session; its label says so.
     #[test]
     fn the_curated_context_window_defaults_to_the_cli_choice() {
         let mut offered = 0;
@@ -465,7 +464,7 @@ mod tests {
             assert_eq!(option.default_choice, "default", "{}", model.id);
             let choices: Vec<_> = option.choices.iter().map(|c| c.id.as_str()).collect();
             assert_eq!(choices, ["default", "250k", "500k", "750k", "1m"], "{}", model.id);
-            assert_eq!(option.choices[0].label, "Default (set by Claude)");
+            assert_eq!(option.choices[0].label, "Default (200K)");
         }
         assert!(offered > 0);
     }
