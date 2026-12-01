@@ -752,7 +752,7 @@ mod tests {
     #[test]
     fn an_antigravity_default_launch_is_held_to_200k_not_the_models_own_1m() {
         let (c, notes) = run(&worker(HarnessId::Antigravity), Some(WorkOutlineSpaceSettings::default()));
-        assert_eq!(c.model_options["contextWindow"], "200k");
+        assert_eq!(c.model_options["contextWindow"], "200000");
         assert!(notes.is_empty());
     }
 
