@@ -726,7 +726,7 @@ impl RegistryDoc {
         [HANDED_OFF_TO, "standingRoleSuccessor"]
             .into_iter()
             .find_map(|key| row.fields.get(key).and_then(Value::as_str))
-            .filter(|successor| !successor.is_empty())
+            .filter(|successor| !successor.is_empty() && !successor.starts_with(mast_proto::STANDING_ROLE_PROVISIONAL_PREFIX))
             .map(str::to_owned)
     }
 

@@ -483,7 +483,7 @@ fn add_peer_property(def: &mut ToolDef) {
     properties.entry("peer").or_insert_with(|| {
         json!({
             "type": "string",
-            "description": "Run this on the paired device with this saved name, through this engine. Writes there are recorded here until the device answers for them, and a chat that was handed off is refused."
+            "description": "Saved name of a paired device to run this on."
         })
     });
 }

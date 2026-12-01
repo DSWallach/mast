@@ -10,6 +10,18 @@
 # group itself. Driven by crates/engine/tests/work_outline_launch.rs; no
 # provider account is involved.
 
+# The harness probes `--help` for the Work Outline instruction flags before it
+# launches with instructions.
+if [ "$1" = "--help" ]; then
+    printf '%s\n' '  --append-system-prompt-file <path>  Append a system prompt from a file' \
+        '  --system-prompt-snapshot <on|off>  Record the system prompt'
+    exit 0
+fi
+if [ "$1" = "--version" ]; then
+    printf '%s\n' '2.1.332 (Claude Code)'
+    exit 0
+fi
+
 read -r first || exit 1
 
 file=$(printf '%s\n' "$first" | sed 's/.*file=\([^ "\\]*\).*/\1/')

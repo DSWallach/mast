@@ -9777,12 +9777,18 @@ async fn the_manager_grant_moves_to_the_successor_and_leaves_the_predecessor() {
     let successor = reply["chatId"].as_str().unwrap().to_owned();
     let (_new_lease, new) = mint_token(&rig, &successor);
 
-    // The predecessor keeps its (still valid) token but not the reach.
-    assert!(auth_origin(&rig, &old).await.get("managerScopeItemId").is_none());
+    // The predecessor keeps its (still valid) token but not the reach: the
+    // hand-off fence refuses it at authentication and on every call.
+    let auth = rig
+        .client
+        .call(mast_proto::agent_tools::AUTHENTICATE_METHOD, json!({ "token": old }))
+        .await
+        .unwrap_err();
+    assert!(format!("{auth:?}").contains("only the successor can act"), "{auth:?}");
     let err = admin(&rig, &old, json!({ "read": true })).await.unwrap_err();
-    assert!(err.contains("does not hold a project manager role"), "{err}");
-    let old_scope = tool(&rig, &old, "chat_project_scope_chats", json!({})).await.unwrap();
-    assert!(ids(&old_scope["managerChatIds"]).is_empty());
+    assert!(err.contains("only the successor can act"), "{err}");
+    let err = tool(&rig, &old, "chat_project_scope_chats", json!({})).await.unwrap_err();
+    assert!(err.contains("only the successor can act"), "{err}");
 
     assert_eq!(auth_origin(&rig, &new).await["managerScopeItemId"], p.project.as_str());
     let new_scope = tool(&rig, &new, "chat_project_scope_chats", json!({})).await.unwrap();
@@ -11460,9 +11466,9 @@ async fn a_hand_off_moves_the_queue_permission_at_once() {
     qset(&rig, &old, &p.ticket, "place", "h-a", json!({})).await.unwrap();
     qset(&rig, &old, &t2, "place", "h-b", json!({})).await.unwrap();
     rig.core.workspace.rotate_standing_role_for_chat(CHAT, HAND_CHAT).unwrap();
-    // The superseded chat loses it on its next call, same token.
+    // The superseded chat loses it on its next call, same token: the hand-off fence refuses it.
     let err = qset(&rig, &old, &t2, "place", "h-c", json!({ "position": "first" })).await.unwrap_err();
-    assert!(err.contains("only the project's Manager"), "{err}");
+    assert!(err.contains("only the successor can act"), "{err}");
     let (_l, new) = mint_token(&rig, HAND_CHAT);
     let read = qset(&rig, &new, &t2, "place", "h-d", json!({ "position": "first" })).await.unwrap();
     assert_eq!(queue_ids(&read), vec![t2.clone(), p.ticket.clone()]);
@@ -11528,7 +11534,7 @@ async fn a_manager_queues_prerequisites_and_a_dependent_waits_with_its_reason() 
     }
     rig.core.workspace.rotate_standing_role_for_chat(CHAT, HAND_CHAT).unwrap();
     let superseded = qset(&rig, &manager, &t2, "prerequisites", "p-i", json!({ "prerequisites": [] })).await.unwrap_err();
-    assert!(superseded.contains("only the project's Manager"), "{superseded}");
+    assert!(superseded.contains("only the successor can act"), "{superseded}");
     // An empty list clears them, and the entry is ready again.
     let (_l, new) = mint_token(&rig, HAND_CHAT);
     let read = qset(&rig, &new, &t2, "prerequisites", "p-j", json!({ "prerequisites": [] })).await.unwrap();

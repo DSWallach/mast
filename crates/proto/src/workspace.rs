@@ -359,7 +359,8 @@ mod tests {
                     "lead-tier-v1",
                     "manager-adopt-v1",
                     "role-model-defaults-v1",
-                    "directive-ledger-v1"
+                    "directive-ledger-v1",
+                    "peer-keyed-call-v1"
                 ],
             })
         );
