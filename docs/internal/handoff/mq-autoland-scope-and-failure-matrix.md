@@ -1,0 +1,91 @@
+MergeQueue auto-landing wiring (item 6ad8c8b1): scope and failure matrix, step 1 (no code yet)
+
+Base: origin/v0.3.0 = 94eb7f74a. Branch work/v030-mq-autoland. Written for independent review (Rev 7 E2 rule).
+Rule, decided by David (RA b4d5874c, proposal item 1c601680 section 5), not re-opened here:
+
+- The queue auto-lands ONLY to local `mast/int/<project>/<lead>` refs, and only after the Manager arms it.
+- Promotion to origin/v0.3.0 and david-rolling stays a manual coordinator fast-forward. No code path may push or land to origin, v0.3.0 or david-rolling.
+
+Note: I could not open the §5 artifact text with my tools. This document is built from the rule as given in the assignment and from the code at the base. The reviewer should compare it with §5 and flag any difference.
+
+## Facts at the base
+
+- `MergeQueue::submit/tick/step/record_verdict/cancel_checked/recover_landed/landed*` exist and are tested (E2, `crates/engine/tests/merge_queue.rs`). Single-flight `tick`, `AlreadyLanded` and mid-landing recovery are implemented in the queue. What is open is the wiring that makes the engine call them.
+- Nothing in production calls `set_completion_hook`, `submit`, `tick` or `record_verdict`; no `LandPlanResolver` is installed (docs/internal/merge-queue.md "Follow-ups").
+- The queue itself never runs `git push`, `fetch` or touches `origin` (rg over `merge_queue/` finds none); it only moves a local ref with `git update-ref <ref> <new> <old>`.
+- `normalize_target_ref` accepts `main` as well as `mast/int/<project>/<lead>`, and `tick` steps EVERY lane in the store. So today the queue guards are wider than the auto-land rule. The auto path needs its own, stricter guard (rows 7 and 9).
+- `completion_hook` runs `land_for_completion` on a blocking task. A bound replay returns the saved request and skips the resolver. `commit_automatic_land` already rechecks local authority, live worker assignment and generation, and the current Manager before an automatic insert.
+
+## Scope (small slices, in order)
+
+1. Arm store: a durable table `autoland_arm` in the queue's SQLite store, keyed by `(project_id, lead)` (the lane), holding the integration ref, the armer (Manager chat id), `armed_at`, and a monotonically increasing `arm_generation`. Arm and disarm change it, and only the project's current Manager may. The arm is checked on every land step, not only at submit.
+2. Land guard `auto_target_allowed(ref, project)`: true only for `refs/heads/mast/int/<project>/<lead>` that is armed. Never `main`, never a `v0.3.0` or `david-rolling` name, never a ref outside `refs/heads/mast/int/`. Used by the resolver, the tick driver and `try_land` for requests flagged `auto`.
+3. Real `LandPlanResolver` (`mast_autoland::Resolver`): maps a `CompletionEvent` to repo (the project's local repository), `base_ref`, `target_ref = refs/heads/mast/int/<project>/<lead>`, build command (checked against the existing approval rules), owner, routing (implementer harness/model/effort/pinned) and reviewer (`select_reviewer` over `signed_in_reviewers`). Returns `Ok(None)` when the lane is not armed.
+4. Install `completion_hook(workspace, queue, resolver)` through `review_dispatch.set_completion_hook` at engine startup, only when an arm store exists. No arm, no plan, no land.
+5. Tick driver: one engine task that calls `MergeQueue::tick` on `watch_landings` wake, on arm, on build completion and on a slow fallback interval. It runs `tick` on a blocking task and restricts stepping to armed lanes (new `tick_lanes(&allowed)` or a filter on `open_lanes`), so an unarmed or explicit-submit lane is never advanced by the driver.
+6. `record_verdict` feed from `review_publish`: a published verdict for a land request's reviewer chat is passed to `record_verdict` with the reviewer provenance; `ReviewerProvenance::effort` from the resolved reviewer role config.
+7. Landed reads: switch `agent_tools/queue_tools.rs` `work_queue_read` and `agent_tools/health.rs` to `work_queue_with_landed` (the UI stays out unless its landed facts exist; separate follow-up).
+8. Docs: update docs/internal/merge-queue.md (remove the "nothing wired" text, document arm, guard, driver) and Worker MCP tool text only if a tool is added, kept inside the 4000-token catalog budget.
+
+Out of scope: any promotion to origin, v0.3.0 or david-rolling (manual coordinator fast-forward); the UI landed-state delivery; unarmed explicit `submit` behaviour (unchanged).
+
+Arming surface (proposal, for the reviewer): one Manager-only agent tool `merge_queue_arm {project, lead, armed}`; a call from any chat that is not the project's current Manager is refused. If §5 names a different surface, use that.
+
+## Failure matrix
+
+Cases: R = replay of the same operation, S = engine restart, X = stale or missing ref, C = competing cancellation or concurrent change. Every outcome below is a test.
+
+### 1. Arm and disarm
+- R: arming an already armed lane with the same ref is a no-op returning the existing arm (same generation). Disarming an unarmed lane is a no-op and not an error. Same idempotency key replays the first result.
+- S: the arm is committed to SQLite before the call returns. After restart the lane is still armed (or still disarmed); the driver reads the store, never memory. A restart mid-call leaves either the old state or the new one, never a half row.
+- X: arm for an unknown project, a lead whose name fails `normalize_target_ref`, or a ref that is not `mast/int/<project>/<lead>`: refused with a typed reason, nothing stored. Arm when the integration branch does not exist yet is allowed (the first land creates it from `baseRef`, as today); arm for a Manager that is stale (not the current Manager, wrong generation) is refused and nothing is stored.
+- C: arm racing disarm: both take the queue change lock; the later one wins and `arm_generation` increases, so a request submitted under the older generation is detected (row 4). Arm by a non-Manager is refused whatever else is happening.
+
+### 2. Resolver: missing project, lead or ref
+- R: resolving the same event twice gives the same plan or the same typed refusal; the resolver has no side effects (the hook replay skips it for a bound operation).
+- S: resolver state is read from the store and the repository each time; nothing cached across a restart.
+- X: unknown project, no lead for the item, lane not armed, repository path missing or unreadable, `baseRef` missing: no request is created, `Ok(None)` for "not armed", `Err(reason)` logged for the others; the hook never panics and never blocks the report. A missing integration ref is NOT an error (created from `baseRef` by the first land); a ref that existed and was deleted fails its pending requests as today. A resolved `target_ref` that fails the guard is `Err`, never a plan.
+- C: lane disarmed between resolve and submit: submit rechecks the arm under the change lock and refuses (row 4). Item archived or worker reassigned meanwhile: `commit_automatic_land` refuses as it does now.
+
+### 3. Hook firing twice
+- R: the second event for the same item and SHA (dispatch operation id) returns the first request id and does not call the resolver again. One request exists. A replay after a terminal failure still returns the original, never a new attempt.
+- S: restart between the first firing and the second: the binding is durable (`for_completion`), so the second still finds the original request. A restart before the first request was saved: the hook is not durable, the next completion report or an explicit submit creates it (same as today; documented, not a new gap).
+- X: the second event names a different SHA for the same item: a new operation id, a new request; if the first is unfinished on the lane it queues behind it, never in parallel.
+- C: two firings concurrent: serialized by the queue change lock and the queue-root lock; exactly one request. Cancellation of the first racing the second: the second returns the cancelled request (original attempt), not a new one.
+
+### 4. Tick racing a disarm
+- R: a tick after disarm that finds the lane unarmed makes no transition; repeating it changes nothing.
+- S: a restart after disarm: the driver starts with the arm store, the lane is not stepped. Requests already queued stay queued, visible, and cancellable; nothing is lost.
+- X: the arm row is missing (deleted, corrupt): treated as unarmed. Fail closed.
+- C: the tick reads the arm under the change lock before every `step` and again before `update-ref`. Disarm commits before the step: no land, request shows "waiting: lane disarmed". Disarm commits after the `update-ref` compare-and-swap: that land completes and is recorded (a land past the ref update is never undone); the disarm only stops later ones. Single-flight tick means a second tick during the race returns at once. Test: hold the tick on a build wait, disarm, release; assert no ref move. Test: disarm after CAS; assert `Landed` and the ref moved once.
+
+### 5. `record_verdict` replay
+- R: the same `review_publish` verdict twice records once (same request, same reviewed SHA, same approved flag); a different verdict after a recorded one for the same request and reviewed SHA is rejected and logged, the first stands.
+- S: verdict saved, engine dies before the request advances: restart applies the persisted verdict once; `try_land` sees the approval and lands; no second verdict row.
+- X: verdict for an unknown request, a SHA that is neither the tested nor the current merge commit, or a request that already landed: refused with a logged reason, no other request is touched. Reviewer chat gone: provenance recorded at verdict time is kept. Effort is `None` when the role config has none, never guessed.
+- C: verdict arriving after cancel: recorded as late, request stays Cancelled. Verdict arriving after disarm: recorded; the request waits, and lands only if the lane is armed again. A rejection racing a land past the CAS leaves the request Landed.
+
+### 6. Land to a ref that moved
+- R: after the retry the request lands once; a repeated tick after the land finds `Landed` and does nothing.
+- S: engine restart after `update-ref` but before the store write: `recover_landed` finds the merge commit in the target and records `Landed`; exactly one merge commit (E2 row, now also exercised through the driver).
+- X: the target tip moved between merge and CAS: `update-ref <ref> <new> <old>` fails, the request returns to `Queued` and is merged again on the new tip (bounded at 5 requeues, then Failed). A moved tip that already contains the tested SHA: Failed/Cancelled "already in the target", no second merge. A ref that was deleted: pending requests fail until restored (existing rule); the auto path never recreates a branch that has existed.
+- C: cancellation racing the land: `cancel_checked` returns `AlreadyLanded` when the merge is already in the target and leaves the ref unchanged; otherwise Cancelled and the ref unchanged. A target checked out in a worktree is not moved (existing safety), the request waits.
+
+### 7. Attempt to target a non-`mast/int` ref (must be refused)
+- R: the same refused attempt returns the same refusal and stores nothing, however often repeated.
+- S: nothing is stored, so a restart changes nothing.
+- X: `main`, `refs/heads/main`, `v0.3.0`, `david-rolling`, `origin/*`, `refs/remotes/*`, `refs/tags/*`, `mast/int/<other-project>/<lead>`, `mast/int/<project>` (no lead), nested leads, names with `..`, a trailing `.lock`, a leading dash: all refused by `auto_target_allowed` (and by `normalize_target_ref` for anything outside main or mast/int). The refusal is enforced three times: at arm, in the resolver, and again in `try_land` for a request flagged `auto`, so a hand-built request cannot bypass it. A source-level test asserts no code under `merge_queue/` or the new autoland module runs `git push`, `git fetch` or names `origin`, `v0.3.0` or `david-rolling`.
+- C: a ref name changed by a concurrent arm cannot widen the target: the ref is stored on the request at submit and compared with the arm's ref at land time; a mismatch is refused.
+- Note: an explicit, un-armed `submit` to `main` remains possible through the existing API (nothing calls it today). The driver and the hook never step it (row 4 filter). Whether to also remove `main` from `normalize_target_ref` is a product question: see Decisions.
+
+### 8. Engine restart while armed
+- R: restarting twice in a row gives the same result: arm intact, no duplicate driver task, no duplicate hook.
+- S: on start the engine opens the store, runs pin-intent recovery (existing), recovers any landing found after a mid-land crash, installs the hook, then starts the driver. Unfinished requests continue from their persisted state. A request that was `Building` with a build job re-adopts the job (existing `adopt_job`).
+- X: the arm store unreadable or schema newer than known: the hook is NOT installed and the driver does not start; one logged error, nothing lands. Fail closed. A Manager that no longer exists after restart: the arm stays (it records who armed), but a Manager change is audited and the new Manager can disarm; landing continues only while armed.
+- C: a tick starting while the restart-time recovery runs: single-flight plus the queue-root lock serialize them; recovery runs first. Disarm during startup: applied before the first tick reads the store.
+
+## Decisions to raise
+
+1. Not David's: arming surface name and shape (`merge_queue_arm` tool). Defaults above unless §5 says otherwise.
+2. For David or the coordinator, if §5 does not already settle it: should `normalize_target_ref` stop accepting `main` for ANY submit (a stricter, wider change), or only for the auto path (as proposed here, so explicit submits keep working)? Proposed: auto path only, no behaviour change for explicit submits.
+3. Not David's: automatic disarm when the integration branch is deleted or its lead leaves; proposed: no automatic disarm, requests fail with a clear reason.
