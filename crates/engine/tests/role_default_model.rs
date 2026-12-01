@@ -64,6 +64,7 @@ async fn rig_with(executable: std::path::PathBuf) -> Rig {
     std::fs::write(data.join("device-id"), DEVICE).unwrap();
     let harnesses = HarnessRegistry::new();
     harnesses.register(Arc::new(mast_harness::ClaudeHarness::new().with_executable(executable)));
+    harnesses.register(Arc::new(mast_harness::mock::MockHarness { script: Vec::new() }));
     let core = EngineCore::assemble(&data, Arc::new(harnesses), HarnessId::ClaudeCode, None).unwrap();
     let client = mast_rpc::memory_client(core.rpc_service());
     client
@@ -479,6 +480,26 @@ async fn a_catalog_that_cannot_be_read_refuses_a_launch_that_needs_its_window() 
         .unwrap_err()
         .to_string();
     assert!(refused.contains("context window cannot be checked"), "{refused}");
+    rig.core.shutdown().await;
+}
+
+/// A harness with no window mechanism never has its catalog read, so an
+/// unreadable Claude catalog neither refuses nor delays its launch.
+#[tokio::test]
+async fn a_launch_on_a_harness_without_a_window_ignores_an_unreadable_catalog() {
+    let rig = rig_with(std::path::PathBuf::from("/nonexistent/claude")).await;
+    create_item(&rig, "w").await;
+    let mut request = launch_params("w", "w", Some("manager"), None);
+    request.config.as_mut().unwrap().harness = HarnessId::Mock;
+    let started = std::time::Instant::now();
+    let reply: CreateChatForWorkItemReply = serde_json::from_value(
+        rig.client.call(methods::CREATE_CHAT_FOR_WORK_ITEM, serde_json::to_value(&request).unwrap()).await.unwrap(),
+    )
+    .unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_secs(10), "the launch did not wait on a catalog");
+    let config = rig.core.workspace.chat(&reply.chat_id).unwrap().unwrap().config.unwrap();
+    assert_eq!(config.harness, HarnessId::Mock);
+    assert!(!config.model_options.contains_key("contextWindow"));
     rig.core.shutdown().await;
 }
 

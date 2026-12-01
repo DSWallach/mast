@@ -1365,9 +1365,10 @@ impl WorkItemLaunchService {
             },
         );
         let asked = asked.into_inner().unwrap_or_else(|e| e.into_inner());
-        // The first pass asks only when a window is wanted, so a catalog that
-        // cannot be read refuses that launch and no other.
-        let catalog = match (asked, self.doc_host.data_dir()) {
+        // The first pass asks only when a window is wanted, and only a harness
+        // that takes a window has its catalog read, so a catalog that cannot be
+        // read refuses a launch that needs it and no other.
+        let catalog = match (asked.filter(|h| crate::model_defaults::takes_a_window(*h)), self.doc_host.data_dir()) {
             (Some(harness), Some(root)) => self.sessions.window_catalog(&root, harness).await,
             (Some(_), None) => Err("the engine has no data directory to read the model catalog from".into()),
             (None, _) => Ok(Vec::new()),

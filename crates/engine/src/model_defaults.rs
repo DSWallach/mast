@@ -2,10 +2,13 @@
 //! the per-role defaults on the item tree and the Space (see
 //! `mast_proto::model_defaults` for the precedence). One function serves every
 //! launch path that has a work-item snapshot; a launch with nothing configured
-//! comes out as it did before role defaults existed. A resolved window applies
-//! on every harness, worked out from the sizes that harness's catalog offers
-//! for the launch's model: an unoffered default is lowered to the nearest
-//! offered size below it with a note, and an explicit window is kept as named.
+//! comes out as it did before role defaults existed. A resolved window is
+//! worked out from the sizes the harness's catalog offers for the launch's
+//! model. A harness whose catalog lists no window option starts without one,
+//! with a note. Where a model does offer windows, a wanted size above the
+//! largest launches at that largest with a note, an exact size is applied, and
+//! any other size is refused so the chat is not created (a default 200K the
+//! model does not offer is the one exception, see `applied_window`).
 //! The built-in default (200K) lives in `mast_proto`, not here.
 
 use mast_proto::work_outline::WorkOutlineSnapshot;
@@ -63,6 +66,12 @@ enum Window {
     /// The model offers windows but not the wanted one: the launch must not
     /// run with another size.
     Unavailable,
+}
+
+/// Whether the harness has a context-window mechanism Mast can apply, which
+/// is what makes an unreadable catalog a reason to refuse a launch.
+pub(crate) fn takes_a_window(harness: HarnessId) -> bool {
+    matches!(harness, HarnessId::ClaudeCode | HarnessId::Codex)
 }
 
 fn applied_window(wanted: u64, offered: &[(u64, String)]) -> Window {
