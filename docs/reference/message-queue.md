@@ -39,6 +39,26 @@ the row. An acknowledged removal cannot subsequently be consumed by this host.
 Shutdown freezes open queues before stopping runs, and handles opened with
 recovered queued work start paused.
 
+## Held notes and folding
+
+A note sent with `holdUntilWork` is a queue row with the `HeldUntilWork` gate and
+the sender's chat id. `drain_queue` never delivers it alone, so it starts no turn
+and wakes no worker, and a turn end leaves it in place. The next delivery that
+starts or steers a turn for the chat (a person's row, an agent note with a sender,
+or a `run` or `steer` command) takes every held row from every sender, plus the
+same sender's ordinary eligible rows, in queue order, and then its own message.
+A row releases only when the document marks it as a person's own message
+(`queueReleases`, written with the row and deleted when it lands or is removed)
+or when it carries an agent sender; wakes, context rows and boot or Resume
+revivals never release. The provider prompt gets a held-since line per row and
+one line before the user's text saying the messages above are held instructions;
+neither is written to the transcript. Each held row is its own transcript entry
+under its row id, written ahead of the message after the provider accepts the
+turn, and a message's own entry keeps its exact text, including when the quota
+gate defers the write to the run task. A failure before the provider accepts puts
+the rows back at the head. The budget is 32 rows and 96,000 bytes, checked at
+send time only. A held row is forwarded to a hand-off successor without waking it.
+
 ## Provider quota holds
 
 A turn that would start a provider request first passes the quota gate on the

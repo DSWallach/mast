@@ -147,8 +147,8 @@ pub(super) fn catalog() -> Vec<ToolDef> {
                 "mode": { "type": "string", "enum": ["auto", "run", "steer", "queue"], "default": "auto" },
                 "wait": { "type": "boolean", "default": false },
                 "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 3600, "default": 600 },
-                "holdUntilWork": { "type": "boolean" },
-                "idempotencyKey": { "type": "string" }
+                "holdUntilWork": { "type": "boolean", "description": "Hold the note until the recipient's next turn; starts none. Needs idempotencyKey." },
+                "idempotencyKey": { "type": "string", "description": "Required with holdUntilWork; reuse on retry." }
             })),
         },
         ToolDef {
@@ -985,7 +985,7 @@ impl ToolCatalogProfile {
                 tool.description = "Start a child in a Space or on a device. With workItemId, supply prompt and omit cwd/branch; set newChat to skip reuse. In an injected chat, reuse idempotency_key on retries. A child defaults to Ask; autoApprove requires the caller to be on Auto. contextWindow accepts a supported token count or string.";
             }
             "send_message" => {
-                tool.description = "Message a chat. Parent messages queue as reports; prefer report_to_parent. steer redirects work; wait collects the reply.";
+                tool.description = "Message a chat. Parent messages queue as reports; prefer report_to_parent. mode: auto, run, queue or steer (redirects work); wait collects the reply. holdUntilWork holds a note for the recipient's next turn.";
             }
             "report_to_parent" => {
                 tool.description = "Report to your parent in at most 5 lines using STATUS / RESULT / NEXT. Reports queue for the parent's next idle turn. completion carries testedSha and evidence and can start review. For finalHandback use assignmentGeneration from work_outline_read_current and reuse a stable idempotencyKey on retry.";

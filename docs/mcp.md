@@ -593,6 +593,23 @@ A `send_message` to a finished scheduled run continues in that run chat; only
 the composer opens a follow-up chat for a reply (see the scheduled tasks guide).
 A per-task default for this is deferred (work item 9f302516).
 
+`send_message` with `holdUntilWork: true` sends a held note: instructions for
+the recipient that must not start a turn. It needs an `idempotencyKey` and a
+caller that Mast started in a chat, and it is refused with `wait`, `mode: "run"`
+or `mode: "steer"` and for a message to your parent. The call returns
+`delivery: "held"`, and no turn starts and no provider quota is requested, even
+when the recipient is idle. The note waits in the recipient's queue until the
+next delivery that starts or steers a turn for it, whether a person's message,
+a queued note from an agent or a `run` or `steer` from any sender. That
+delivery carries every held note, oldest first, ahead of its own message in one
+provider prompt, and each note is its own transcript entry under its own header
+and id. The user's own message is never prefixed or merged. A note kept past a
+turn end, a restart or an instruction revision is still held, and a wake, a
+context row or a revival never releases one. A recipient holds at most 32 held
+notes and 96,000 bytes; a send over that is refused and says to send actionable
+work instead, which delivers every held note first. Retrying with the same
+`idempotencyKey` is safe.
+
 `wait_for_turn` after a send is edge-triggered on the `Session` row captured
 before the send: it returns on a new `last_completed_turn`, an
 `awaitingInput`/`errored` stamp newer than the baseline, or a working→idle

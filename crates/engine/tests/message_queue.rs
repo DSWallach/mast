@@ -39,18 +39,27 @@ struct HeldHarness {
     /// Park the first turn on a question instead of just hanging, so the chat
     /// sits in `AwaitingInput` rather than `Working`.
     asks: bool,
+    /// The Mock id skips the per-turn quota gate; a tracked-or-untracked
+    /// provider id takes the gated delivery path.
+    id: HarnessId,
 }
 
 impl HeldHarness {
     fn new(steering: SteeringMode) -> (Arc<Self>, Arc<Mutex<Vec<String>>>) {
-        Self::build(steering, false)
+        Self::build(steering, false, HarnessId::Mock)
     }
 
     fn asking(steering: SteeringMode) -> (Arc<Self>, Arc<Mutex<Vec<String>>>) {
-        Self::build(steering, true)
+        Self::build(steering, true, HarnessId::Mock)
     }
 
-    fn build(steering: SteeringMode, asks: bool) -> (Arc<Self>, Arc<Mutex<Vec<String>>>) {
+    /// A harness the quota gate does not exempt, so queued rows go through
+    /// the deferred transcript write.
+    fn gated(steering: SteeringMode) -> (Arc<Self>, Arc<Mutex<Vec<String>>>) {
+        Self::build(steering, false, HarnessId::Antigravity)
+    }
+
+    fn build(steering: SteeringMode, asks: bool, id: HarnessId) -> (Arc<Self>, Arc<Mutex<Vec<String>>>) {
         let (finish, _) = tokio::sync::broadcast::channel(16);
         let prompts = Arc::new(Mutex::new(Vec::new()));
         (
@@ -61,6 +70,7 @@ impl HeldHarness {
                 requests: Mutex::new(Vec::new()),
                 prompt_ready: tokio::sync::Notify::new(),
                 asks,
+                id,
             }),
             prompts,
         )
@@ -76,7 +86,7 @@ impl HeldHarness {
 #[async_trait]
 impl Harness for HeldHarness {
     fn id(&self) -> HarnessId {
-        HarnessId::Mock
+        self.id
     }
     fn display_name(&self) -> &str {
         "Held"
@@ -264,8 +274,9 @@ async fn setup_with(
 
 fn assemble_at(path: &std::path::Path, harness: Arc<HeldHarness>) -> EngineCore {
     let registry = HarnessRegistry::new();
+    let id = harness.id();
     registry.register(harness);
-    EngineCore::assemble(path, Arc::new(registry), HarnessId::Mock, None)
+    EngineCore::assemble(path, Arc::new(registry), id, None)
         .expect("engine core assembles")
 }
 
@@ -2385,7 +2396,7 @@ async fn further_held_notes_do_not_flush_earlier_ones() {
 /// text, so each held note appears once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_quota_gated_queued_row_writes_its_own_text_and_each_held_note_once() {
-    let (core, harness, prompts) = setup(SteeringMode::TurnBoundary).await;
+    let (core, harness, prompts) = setup_with(HeldHarness::gated(SteeringMode::TurnBoundary)).await;
     core.test_disable_launch_quota_gate();
     hold(&core, "h1", "held a").await.unwrap();
     hold(&core, "h2", "held b").await.unwrap();
