@@ -608,13 +608,13 @@ async fn engine_check(data_dir: &Path, port: u16) -> Check {
             "engine",
             Status::Warning,
             "not running",
-            Some("Open Mast or start zeron headless when needed"),
+            Some("Open Mast or start mast headless when needed"),
         ),
         (Err(_), _) => Check::new(
             "engine",
             Status::Warning,
             "lock status unavailable",
-            Some("Check permissions on the data directory and run zeron status"),
+            Some("Check permissions on the data directory and run mast status"),
         ),
     }
 }
@@ -1098,5 +1098,19 @@ mod tests {
             Some("install"),
         )]);
         assert_eq!(report.exit_code(), 1);
+    }
+
+    #[tokio::test]
+    async fn engine_hints_name_the_mast_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let check = engine_check(dir.path(), port).await;
+        let fix = check.fix.expect("not-running check carries a hint");
+        assert!(fix.contains("mast headless"), "{fix}");
+        assert!(!fix.to_lowercase().contains("zeron"), "{fix}");
     }
 }

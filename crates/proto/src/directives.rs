@@ -1,0 +1,1133 @@
+//! Directive ledger (instruction supersession, IS-T1): wire types for the
+//! `directives`, `directiveCopies` and `directiveSetRevisions` registry kinds,
+//! their `WorkOutlineMutate` operations, and the pure resolver every reader
+//! shares.
+//!
+//! A directive is one rule, decision or preference the user stated, stored once
+//! with an identity, a source and a status. Rows hold facts only; the status
+//! is derived at read time by [`resolve_directives`] so devices converge
+//! without a background writer:
+//!
+//! - an approval (user only) wins over any rejection, so a concurrent approve
+//!   and reject reads as approved on every device;
+//! - a verified `userMessage` source is in force at once (provisional) and
+//!   reads as confirmed [`limits::AUTO_CONFIRM_MS`] after creation;
+//! - any other unreviewed proposal is never in force and reads as rejected
+//!   (unreviewed) [`limits::UNREVIEWED_EXPIRY_MS`] after creation;
+//! - `supersedes` links of an in-force directive retire their targets, and
+//!   only the source's rejection withdraws them;
+//! - `expiresWhen` (`itemCompleted`, `at`) and an explicit expiry retire the
+//!   directive itself.
+//!
+//! Model and rules: `docs/internal/directives.md`. All enums are lenient.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::work_outline::WorkOutlineActor;
+
+pub mod limits {
+    /// Directive text, in Unicode scalar values.
+    pub const MAX_TEXT_CHARS: usize = 400;
+    /// Topic slug (`cargo.slots`), ASCII.
+    pub const MAX_TOPIC_CHARS: usize = 64;
+    /// Rationale and rejection reason.
+    pub const MAX_REASON_CHARS: usize = 400;
+    /// Stored excerpt of a cited user message.
+    pub const MAX_EXCERPT_CHARS: usize = 200;
+    /// Copy locator (path, artifact id, URL).
+    pub const MAX_LOCATOR_CHARS: usize = 512;
+    /// `supersedes` links per directive.
+    pub const MAX_SUPERSEDES: usize = 16;
+    /// Decisions in one `reviewDirectives` call.
+    pub const MAX_DECISIONS: usize = 64;
+    /// Entries in one set revision (in force plus proposed).
+    pub const MAX_REVISION_ENTRIES: usize = 60;
+    /// A verified user-cited directive confirms itself after 24 hours.
+    pub const AUTO_CONFIRM_MS: i64 = 24 * 60 * 60 * 1000;
+    /// An unreviewed agent proposal reads as rejected after 7 days.
+    pub const UNREVIEWED_EXPIRY_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+}
+
+/// Registry id roles for [`crate::work_outline::derive_id`].
+pub mod roles {
+    pub const DIRECTIVE: &str = "directive";
+    pub const COPY: &str = "directiveCopy";
+    pub const SET_REVISION: &str = "directiveSetRevision";
+}
+
+/// The reason an unreviewed agent proposal reads as rejected.
+pub const UNREVIEWED_REASON: &str = "unreviewed";
+
+/// Lenient: an unknown kind reads as `unknown` (mutators reject it).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DirectiveKind {
+    /// How to work.
+    #[default]
+    Rule,
+    /// What was chosen.
+    Decision,
+    /// Taste or default.
+    Preference,
+    #[doc(hidden)]
+    #[serde(other)]
+    Unknown,
+}
+
+impl DirectiveKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Rule => "rule",
+            Self::Decision => "decision",
+            Self::Preference => "preference",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Lenient: unknown (or missing) reads as `unknown`, which applies nowhere;
+/// mutators reject it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DirectiveScopeKind {
+    SpaceRoot,
+    /// The item and its descendants.
+    WorkItem,
+    #[doc(hidden)]
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+/// Where a directive applies: `{scope: "spaceRoot"}` or
+/// `{scope: "workItem", workItemId}`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectiveScope {
+    #[serde(default)]
+    pub scope: DirectiveScopeKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_item_id: Option<String>,
+}
+
+impl DirectiveScope {
+    pub fn space_root() -> Self {
+        Self { scope: DirectiveScopeKind::SpaceRoot, work_item_id: None }
+    }
+
+    pub fn work_item(id: impl Into<String>) -> Self {
+        Self {
+            scope: DirectiveScopeKind::WorkItem,
+            work_item_id: Some(id.into()),
+        }
+    }
+}
+
+/// Where a directive came from. Only `userMessage` (verified by the engine
+/// against the cited Chat's transcript) may be in force before review; `user`
+/// is written by the user directly and is approved at creation. Lenient:
+/// an unknown source reads as `unknown` and is treated like `agent`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum DirectiveSource {
+    UserMessage {
+        chat_id: String,
+        message_id: String,
+        #[serde(default)]
+        excerpt: String,
+        /// `sha256` (hex) of the message's full text.
+        #[serde(default)]
+        content_hash: String,
+    },
+    Instruction {
+        instruction_id: String,
+    },
+    Agent {
+        #[serde(default)]
+        chat_id: String,
+    },
+    Import {
+        #[serde(default)]
+        locator: String,
+    },
+    User {},
+    #[doc(hidden)]
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+impl DirectiveSource {
+    pub fn is_user_message(&self) -> bool {
+        matches!(self, Self::UserMessage { .. })
+    }
+
+    pub fn kind_str(&self) -> &'static str {
+        match self {
+            Self::UserMessage { .. } => "userMessage",
+            Self::Instruction { .. } => "instruction",
+            Self::Agent { .. } => "agent",
+            Self::Import { .. } => "import",
+            Self::User {} => "user",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// When a directive stops applying on its own. Lenient: an unknown condition
+/// never fires.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum DirectiveExpiry {
+    ItemCompleted { work_item_id: String },
+    At { at: i64 },
+    /// Recorded by the engine when the commit lands (an explicit expiry).
+    CommitLanded { sha: String },
+    #[doc(hidden)]
+    #[serde(other)]
+    Unknown,
+}
+
+/// The derived status. Lenient: unknown reads as `proposed`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "camelCase")]
+pub enum DirectiveStatus {
+    Active,
+    Superseded {
+        #[serde(default)]
+        by: Vec<String>,
+        #[serde(default)]
+        at: i64,
+    },
+    Expired {
+        #[serde(default)]
+        reason: String,
+    },
+    Rejected {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    #[default]
+    #[serde(other)]
+    Proposed,
+}
+
+impl DirectiveStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Superseded { .. } => "superseded",
+            Self::Expired { .. } => "expired",
+            Self::Rejected { .. } => "rejected",
+            Self::Proposed => "proposed",
+        }
+    }
+
+    /// No longer applies and never will again without a new directive.
+    pub fn is_retired(&self) -> bool {
+        matches!(self, Self::Superseded { .. } | Self::Expired { .. })
+    }
+}
+
+/// The user's approval: ONE last-writer-wins registry field. `text` replaces
+/// the proposed wording; `supersedes` replaces the proposed links.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectiveApproval {
+    #[serde(default)]
+    pub by: WorkOutlineActor,
+    #[serde(default)]
+    pub at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersedes: Option<Vec<String>>,
+}
+
+/// A rejection or an explicit expiry: ONE registry field each.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectiveMark {
+    #[serde(default)]
+    pub by: WorkOutlineActor,
+    #[serde(default)]
+    pub at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Lenient: unknown reads as `unknown`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DirectiveCopyKind {
+    Instruction,
+    ClaudeMemory,
+    #[default]
+    Artifact,
+    RepoDoc,
+    ChatPacket,
+    #[doc(hidden)]
+    #[serde(other)]
+    Unknown,
+}
+
+/// A known place the directive's text was copied to (one `directiveCopies`
+/// row; IS-T4 retires them).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectiveCopy {
+    pub id: String,
+    #[serde(default)]
+    pub directive_id: String,
+    #[serde(default)]
+    pub kind: DirectiveCopyKind,
+    #[serde(default)]
+    pub locator: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retired_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_by: Option<WorkOutlineActor>,
+    #[serde(default)]
+    pub recorded_at: i64,
+}
+
+/// The stored facts of one `directives` row, before status resolution.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectiveRecord {
+    pub id: String,
+    #[serde(default)]
+    pub space_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_item_id: Option<String>,
+    /// The `n` of `D-n`, allocated per Space at creation.
+    #[serde(default)]
+    pub seq: u32,
+    #[serde(default)]
+    pub scope: DirectiveScope,
+    #[serde(default)]
+    pub kind: DirectiveKind,
+    #[serde(default)]
+    pub topic: String,
+    /// The proposed text (immutable).
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub source: DirectiveSource,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supersedes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_when: Option<DirectiveExpiry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rationale: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<WorkOutlineActor>,
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<DirectiveApproval>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejection: Option<DirectiveMark>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expiry: Option<DirectiveMark>,
+}
+
+impl DirectiveRecord {
+    /// The links in effect: the approval's when it set them, else the
+    /// proposed ones.
+    pub fn effective_supersedes(&self) -> &[String] {
+        self.approval
+            .as_ref()
+            .and_then(|a| a.supersedes.as_deref())
+            .unwrap_or(&self.supersedes)
+    }
+
+    /// The wording in effect.
+    pub fn effective_text(&self) -> &str {
+        self.approval
+            .as_ref()
+            .and_then(|a| a.text.as_deref())
+            .unwrap_or(&self.text)
+    }
+}
+
+/// One resolved directive.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectiveView {
+    pub id: String,
+    /// `D-n`, or `D-n.<4 hex>` when two peers allocated the same `n`.
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub space_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_item_id: Option<String>,
+    #[serde(default)]
+    pub scope: DirectiveScope,
+    #[serde(default)]
+    pub kind: DirectiveKind,
+    #[serde(default)]
+    pub topic: String,
+    /// The wording in effect (the approved edit, else the proposal).
+    #[serde(default)]
+    pub text: String,
+    /// The proposed wording, when an approval edited it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposed_text: Option<String>,
+    #[serde(default)]
+    pub source: DirectiveSource,
+    #[serde(default)]
+    pub status: DirectiveStatus,
+    /// In force pending the user's confirmation (verified user source only).
+    #[serde(default)]
+    pub provisional: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supersedes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_when: Option<DirectiveExpiry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub copies: Vec<DirectiveCopy>,
+    /// The user's approval, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<DirectiveApproval>,
+    /// Set when a provisional directive confirmed itself after 24 hours.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_confirmed_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejection: Option<DirectiveMark>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rationale: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<WorkOutlineActor>,
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
+impl DirectiveView {
+    pub fn in_force(&self) -> bool {
+        self.status == DirectiveStatus::Active
+    }
+
+    /// The `(state, text hash)` this directive contributes to a set
+    /// revision, or `None` when it is neither in force nor pending.
+    pub fn entry_state(&self) -> Option<DirectiveEntryState> {
+        match self.status {
+            DirectiveStatus::Active if self.provisional => Some(DirectiveEntryState::Provisional),
+            DirectiveStatus::Active => Some(DirectiveEntryState::InForce),
+            DirectiveStatus::Proposed => Some(DirectiveEntryState::Proposed),
+            _ => None,
+        }
+    }
+}
+
+/// `D-n` for a sequence number.
+pub fn label_for(seq: u32) -> String {
+    format!("D-{seq}")
+}
+
+/// `sha256` (hex) of a text.
+pub fn text_hash(text: &str) -> String {
+    format!("{:x}", Sha256::digest(text.as_bytes()))
+}
+
+/// Whether `text` contains `excerpt`, comparing whitespace-collapsed forms.
+pub fn contains_excerpt(text: &str, excerpt: &str) -> bool {
+    let collapse = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let excerpt = collapse(excerpt);
+    !excerpt.is_empty() && collapse(text).contains(&excerpt)
+}
+
+// ── resolution ──────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Base {
+    Approved,
+    Provisional,
+    Proposed,
+    Rejected,
+}
+
+fn base_of(record: &DirectiveRecord, now_ms: i64) -> (Base, Option<i64>) {
+    if record.approval.is_some() {
+        return (Base::Approved, None);
+    }
+    if record.rejection.is_some() {
+        return (Base::Rejected, None);
+    }
+    if record.source.is_user_message() {
+        let due = record.created_at.saturating_add(limits::AUTO_CONFIRM_MS);
+        return if now_ms >= due {
+            (Base::Approved, Some(due))
+        } else {
+            (Base::Provisional, None)
+        };
+    }
+    if now_ms >= record.created_at.saturating_add(limits::UNREVIEWED_EXPIRY_MS) {
+        return (Base::Rejected, None);
+    }
+    (Base::Proposed, None)
+}
+
+/// Whether `from` reaches `to` over `edges` (source → targets).
+fn reaches(edges: &BTreeMap<String, BTreeSet<String>>, from: &str, to: &str) -> bool {
+    let mut stack = vec![from.to_owned()];
+    let mut seen = BTreeSet::new();
+    while let Some(node) = stack.pop() {
+        if node == to {
+            return true;
+        }
+        if !seen.insert(node.clone()) {
+            continue;
+        }
+        if let Some(next) = edges.get(&node) {
+            stack.extend(next.iter().cloned());
+        }
+    }
+    false
+}
+
+/// The first link of `new_links` (source, target) that would close a cycle
+/// in the supersedes graph of `records` (rejected directives' links do not
+/// count), or a self-link.
+pub fn supersedes_cycle(
+    records: &[DirectiveRecord],
+    new_links: &[(String, String)],
+    now_ms: i64,
+) -> Option<(String, String)> {
+    let mut edges: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let replaced: BTreeSet<&str> = new_links.iter().map(|(s, _)| s.as_str()).collect();
+    for record in records {
+        if replaced.contains(record.id.as_str()) || base_of(record, now_ms).0 == Base::Rejected {
+            continue;
+        }
+        for target in record.effective_supersedes() {
+            edges.entry(record.id.clone()).or_default().insert(target.clone());
+        }
+    }
+    for (source, target) in new_links {
+        if source == target || reaches(&edges, target, source) {
+            return Some((source.clone(), target.clone()));
+        }
+        edges.entry(source.clone()).or_default().insert(target.clone());
+    }
+    None
+}
+
+/// Resolve stored records into views (see the module docs). `completed`
+/// holds the ids of completed work items; `copies` are matched by
+/// `directiveId`. Deterministic for the same inputs on every device. Sorted
+/// by `(seq, id)`.
+pub fn resolve_directives(
+    records: &[DirectiveRecord],
+    copies: &[DirectiveCopy],
+    completed: &BTreeSet<String>,
+    now_ms: i64,
+) -> Vec<DirectiveView> {
+    let by_id: BTreeMap<&str, &DirectiveRecord> =
+        records.iter().map(|r| (r.id.as_str(), r)).collect();
+    let bases: BTreeMap<&str, (Base, Option<i64>)> = records
+        .iter()
+        .map(|r| (r.id.as_str(), base_of(r, now_ms)))
+        .collect();
+    // When each in-force source took effect (its links apply from then).
+    let effective_from = |r: &DirectiveRecord| -> i64 {
+        r.approval
+            .as_ref()
+            .map(|a| a.at)
+            .filter(|_| !r.source.is_user_message())
+            .unwrap_or(r.created_at)
+    };
+
+    // Links of in-force sources (approved or provisional, expired or not),
+    // oldest source first; a link that would close a cycle (possible only
+    // after concurrent edits on two peers) is dropped.
+    let mut sources: Vec<&DirectiveRecord> = records
+        .iter()
+        .filter(|r| matches!(bases[r.id.as_str()].0, Base::Approved | Base::Provisional))
+        .collect();
+    sources.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
+    let mut edges: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut superseded_by: BTreeMap<&str, (Vec<String>, i64)> = BTreeMap::new();
+    for source in &sources {
+        let mut targets: Vec<&String> = source.effective_supersedes().iter().collect();
+        targets.sort();
+        targets.dedup();
+        for target in targets {
+            if target == &source.id || !by_id.contains_key(target.as_str()) {
+                continue;
+            }
+            if reaches(&edges, target, &source.id) {
+                continue;
+            }
+            edges.entry(source.id.clone()).or_default().insert(target.clone());
+            let entry = superseded_by
+                .entry(by_id[target.as_str()].id.as_str())
+                .or_insert_with(|| (Vec::new(), i64::MAX));
+            entry.0.push(source.id.clone());
+            entry.1 = entry.1.min(effective_from(source));
+        }
+    }
+
+    // Labels: `D-n`; on a cross-peer collision the earliest-created row keeps
+    // the plain label.
+    let mut by_seq: BTreeMap<(&str, u32), Vec<&DirectiveRecord>> = BTreeMap::new();
+    for record in records {
+        by_seq.entry((record.space_id.as_str(), record.seq)).or_default().push(record);
+    }
+    let mut labels: BTreeMap<&str, String> = BTreeMap::new();
+    for ((_, seq), mut group) in by_seq {
+        group.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
+        for (i, record) in group.iter().enumerate() {
+            let label = if i == 0 {
+                label_for(seq)
+            } else {
+                format!("{}.{}", label_for(seq), &record.id[..record.id.len().min(4)])
+            };
+            labels.insert(record.id.as_str(), label);
+        }
+    }
+
+    let mut views: Vec<DirectiveView> = records
+        .iter()
+        .map(|record| {
+            let (base, auto_confirmed_at) = bases[record.id.as_str()];
+            let expiry_reason = record
+                .expiry
+                .as_ref()
+                .map(|mark| mark.reason.clone().unwrap_or_else(|| "expired".to_owned()))
+                .or_else(|| match &record.expires_when {
+                    Some(DirectiveExpiry::ItemCompleted { work_item_id })
+                        if completed.contains(work_item_id) =>
+                    {
+                        Some(format!("work item {work_item_id} completed"))
+                    }
+                    Some(DirectiveExpiry::At { at }) if now_ms >= *at => {
+                        Some("expiry time reached".to_owned())
+                    }
+                    _ => None,
+                });
+            let status = match base {
+                Base::Rejected => DirectiveStatus::Rejected {
+                    reason: record
+                        .rejection
+                        .as_ref()
+                        .map(|mark| mark.reason.clone())
+                        .unwrap_or_else(|| Some(UNREVIEWED_REASON.to_owned())),
+                },
+                _ if expiry_reason.is_some() && base != Base::Proposed => {
+                    DirectiveStatus::Expired { reason: expiry_reason.clone().unwrap_or_default() }
+                }
+                _ => match superseded_by.get(record.id.as_str()) {
+                    Some((by, at)) => DirectiveStatus::Superseded { by: by.clone(), at: *at },
+                    None if base == Base::Proposed => match &expiry_reason {
+                        Some(reason) => DirectiveStatus::Expired { reason: reason.clone() },
+                        None => DirectiveStatus::Proposed,
+                    },
+                    None => DirectiveStatus::Active,
+                },
+            };
+            let text = record.effective_text().to_owned();
+            let updated_at = [
+                Some(record.created_at),
+                record.approval.as_ref().map(|a| a.at),
+                record.rejection.as_ref().map(|m| m.at),
+                record.expiry.as_ref().map(|m| m.at),
+                auto_confirmed_at,
+            ]
+            .into_iter()
+            .flatten()
+            .max()
+            .unwrap_or_default();
+            let mut own_copies: Vec<DirectiveCopy> = copies
+                .iter()
+                .filter(|copy| copy.directive_id == record.id)
+                .cloned()
+                .collect();
+            own_copies.sort_by(|a, b| (a.recorded_at, &a.id).cmp(&(b.recorded_at, &b.id)));
+            DirectiveView {
+                id: record.id.clone(),
+                label: labels.get(record.id.as_str()).cloned().unwrap_or_default(),
+                space_id: record.space_id.clone(),
+                project_item_id: record.project_item_id.clone(),
+                scope: record.scope.clone(),
+                kind: record.kind,
+                topic: record.topic.clone(),
+                proposed_text: (text != record.text).then(|| record.text.clone()),
+                text,
+                source: record.source.clone(),
+                provisional: base == Base::Provisional && status == DirectiveStatus::Active,
+                status,
+                supersedes: record.effective_supersedes().to_vec(),
+                expires_when: record.expires_when.clone(),
+                copies: own_copies,
+                review: record.approval.clone(),
+                auto_confirmed_at,
+                rejection: record.rejection.clone(),
+                rationale: record.rationale.clone(),
+                created_by: record.created_by.clone(),
+                created_at: record.created_at,
+                updated_at,
+            }
+        })
+        .collect();
+    views.sort_by(|a, b| {
+        let seq = |v: &DirectiveView| by_id.get(v.id.as_str()).map_or(0, |r| r.seq);
+        (seq(a), &a.id).cmp(&(seq(b), &b.id))
+    });
+    views
+}
+
+/// Find a directive by id or label (case-insensitive). A label two peers
+/// both allocated is ambiguous: `Err` lists the matching ids.
+pub fn find_directive<'a>(
+    views: &'a [DirectiveView],
+    reference: &str,
+) -> Result<&'a DirectiveView, Vec<String>> {
+    let reference = reference.trim();
+    if let Some(view) = views.iter().find(|v| v.id == reference) {
+        return Ok(view);
+    }
+    let matches: Vec<&DirectiveView> = views
+        .iter()
+        .filter(|v| v.label.eq_ignore_ascii_case(reference))
+        .collect();
+    match matches.as_slice() {
+        [one] => Ok(one),
+        [] => {
+            // `D-12` also names `D-12.ab12` rows when it is the only one.
+            let prefixed: Vec<&DirectiveView> = views
+                .iter()
+                .filter(|v| {
+                    v.label
+                        .split_once('.')
+                        .is_some_and(|(plain, _)| plain.eq_ignore_ascii_case(reference))
+                })
+                .collect();
+            match prefixed.as_slice() {
+                [one] => Ok(one),
+                many => Err(many.iter().map(|v| v.id.clone()).collect()),
+            }
+        }
+        many => Err(many.iter().map(|v| v.id.clone()).collect()),
+    }
+}
+
+// ── set revisions and diffs ─────────────────────────────────────────────────
+
+/// Lenient: unknown reads as `unknown` (ignored by diffs).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DirectiveEntryState {
+    #[default]
+    InForce,
+    Provisional,
+    Proposed,
+    #[doc(hidden)]
+    #[serde(other)]
+    Unknown,
+}
+
+impl DirectiveEntryState {
+    pub fn in_force(self) -> bool {
+        matches!(self, Self::InForce | Self::Provisional)
+    }
+}
+
+/// One directive in a set revision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectiveRevEntry {
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub text_hash: String,
+    #[serde(default)]
+    pub state: DirectiveEntryState,
+}
+
+/// An immutable snapshot of a project's directive set (one
+/// `directiveSetRevisions` row). Each hand-off generation is tied to one, so
+/// "what changed" is a set difference.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectiveSetRevision {
+    pub id: String,
+    #[serde(default)]
+    pub space_id: String,
+    /// `None` = the Space-level set (Space-root directives only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_item_id: Option<String>,
+    #[serde(default)]
+    pub generation: u32,
+    #[serde(default)]
+    pub entries: Vec<DirectiveRevEntry>,
+    /// `sha256` over the sorted entries ([`set_hash`]).
+    #[serde(default)]
+    pub hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_by: Option<WorkOutlineActor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder_chat_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<WorkOutlineActor>,
+    #[serde(default)]
+    pub created_at: i64,
+}
+
+/// Whether a directive belongs to the set of `project_item_id`: Space-root
+/// directives belong to every set; item directives to their project's.
+pub fn in_project_set(view: &DirectiveView, project_item_id: Option<&str>) -> bool {
+    view.scope.scope == DirectiveScopeKind::SpaceRoot
+        || (project_item_id.is_some() && view.project_item_id.as_deref() == project_item_id)
+}
+
+/// The entries of the current set of `project_item_id`, sorted by id.
+pub fn current_entries(views: &[DirectiveView], project_item_id: Option<&str>) -> Vec<DirectiveRevEntry> {
+    let mut entries: Vec<DirectiveRevEntry> = views
+        .iter()
+        .filter(|v| in_project_set(v, project_item_id))
+        .filter_map(|v| {
+            v.entry_state().map(|state| DirectiveRevEntry {
+                id: v.id.clone(),
+                label: v.label.clone(),
+                text_hash: text_hash(&v.text),
+                state,
+            })
+        })
+        .collect();
+    entries.sort_by(|a, b| a.id.cmp(&b.id));
+    entries
+}
+
+/// `sha256` over `id:textHash:state` lines of the entries sorted by id.
+pub fn set_hash(entries: &[DirectiveRevEntry]) -> String {
+    let mut sorted: Vec<&DirectiveRevEntry> = entries.iter().collect();
+    sorted.sort_by(|a, b| a.id.cmp(&b.id));
+    let body = sorted
+        .iter()
+        .map(|e| {
+            let state = serde_json::to_value(e.state)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_default();
+            format!("{}:{}:{}\n", e.id, e.text_hash, state)
+        })
+        .collect::<String>();
+    text_hash(&body)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DroppedDirective {
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub status: DirectiveStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangedDirective {
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    /// The earlier wording when it is still known (the proposed text).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_text: Option<String>,
+    #[serde(default)]
+    pub new_text: String,
+}
+
+/// What changed between two sets: ids sorted. `added` holds directives that
+/// are newly in force or pending; `dropped` those that left the set.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectiveDiff {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_revision_id: Option<String>,
+    /// `None` = the current set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_revision_id: Option<String>,
+    #[serde(default)]
+    pub carried: Vec<String>,
+    #[serde(default)]
+    pub added: Vec<String>,
+    #[serde(default)]
+    pub dropped: Vec<DroppedDirective>,
+    #[serde(default)]
+    pub changed: Vec<ChangedDirective>,
+}
+
+impl DirectiveDiff {
+    pub fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.dropped.is_empty() && self.changed.is_empty()
+    }
+}
+
+/// Compare `base` (none = empty) with `target` entries, naming directives
+/// from `views`.
+pub fn diff_sets(
+    base: &[DirectiveRevEntry],
+    target: &[DirectiveRevEntry],
+    views: &[DirectiveView],
+) -> DirectiveDiff {
+    let view = |id: &str| views.iter().find(|v| v.id == id);
+    let base_by: BTreeMap<&str, &DirectiveRevEntry> =
+        base.iter().map(|e| (e.id.as_str(), e)).collect();
+    let target_by: BTreeMap<&str, &DirectiveRevEntry> =
+        target.iter().map(|e| (e.id.as_str(), e)).collect();
+    let mut diff = DirectiveDiff::default();
+    for (id, entry) in &target_by {
+        match base_by.get(id) {
+            None => diff.added.push((*id).to_owned()),
+            Some(old) if old.state != entry.state && !(old.state.in_force() && entry.state.in_force()) => {
+                diff.added.push((*id).to_owned())
+            }
+            Some(old) if old.text_hash != entry.text_hash => {
+                let current = view(id);
+                diff.changed.push(ChangedDirective {
+                    id: (*id).to_owned(),
+                    label: entry.label.clone(),
+                    old_text: current
+                        .and_then(|v| v.proposed_text.clone())
+                        .filter(|t| text_hash(t) == old.text_hash),
+                    new_text: current.map(|v| v.text.clone()).unwrap_or_default(),
+                });
+            }
+            Some(_) => diff.carried.push((*id).to_owned()),
+        }
+    }
+    for (id, entry) in &base_by {
+        if !target_by.contains_key(id) {
+            let current = view(id);
+            diff.dropped.push(DroppedDirective {
+                id: (*id).to_owned(),
+                label: entry.label.clone(),
+                text: current.map(|v| v.text.clone()).unwrap_or_default(),
+                status: current.map(|v| v.status.clone()).unwrap_or_default(),
+            });
+        }
+    }
+    diff
+}
+
+// ── mutations (ops of `WorkOutlineMutate`) ─────────────────────────────────
+
+/// `proposeDirective`. Reply: `directiveId` = `derive_id(operationId,
+/// "directive")`. A user actor's directive is approved at creation; an
+/// agent's is in force at once only with a verified `userMessage` source.
+/// `supersedes` names directives of the same Space (ids or labels resolved
+/// by the caller to ids); a cycle is refused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProposeDirectiveParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_id: Option<String>,
+    /// Absent: the Space root. (A stored row with no scope reads as
+    /// `unknown` instead.)
+    #[serde(default = "DirectiveScope::space_root")]
+    pub scope: DirectiveScope,
+    #[serde(default)]
+    pub kind: DirectiveKind,
+    #[serde(default)]
+    pub topic: String,
+    pub text: String,
+    /// Absent: `agent` for an agent actor, `user` for the user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<DirectiveSource>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supersedes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_when: Option<DirectiveExpiry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rationale: Option<String>,
+    pub operation_id: String,
+}
+
+/// Lenient: unknown reads as `unknown` (rejected).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DirectiveDecisionAction {
+    /// Approve a proposal or confirm a provisional directive.
+    Approve,
+    /// Approve with new wording (also edits an active directive).
+    Edit,
+    Reject,
+    /// Retire an active directive (an explicit expiry).
+    Retire,
+    #[doc(hidden)]
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectiveDecision {
+    pub directive_id: String,
+    pub action: DirectiveDecisionAction,
+    /// `edit`: the new wording.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// `approve` / `edit`: replace the supersedes links.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersedes: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Lenient: unknown reads as `unknown` (rejected).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DirectiveAcceptScope {
+    /// Approve every pending directive in the set.
+    All,
+    /// Confirm only provisional (user-cited) ones; agent proposals stay.
+    UserCited,
+    #[doc(hidden)]
+    #[serde(other)]
+    Unknown,
+}
+
+/// `reviewDirectives` (user only). `acceptAll` approves the pending
+/// directives of the Space (or of `projectItemId`'s set) that no decision
+/// names; decisions apply first. One batch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewDirectivesParams {
+    pub space_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_item_id: Option<String>,
+    /// The Required Action this review answers (IS-T3), provenance only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decisions: Vec<DirectiveDecision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accept_all: Option<DirectiveAcceptScope>,
+    pub operation_id: String,
+}
+
+/// `recordDirectiveCopy`. Reply: `directiveCopyId` =
+/// `derive_id(operationId, "directiveCopy")`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordDirectiveCopyParams {
+    pub directive_id: String,
+    pub kind: DirectiveCopyKind,
+    pub locator: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hash: Option<String>,
+    pub operation_id: String,
+}
+
+/// `recordDirectiveSetRevision` (user or system): snapshot the current set
+/// of `projectItemId` as the next generation. Reply:
+/// `directiveSetRevisionId` = `derive_id(operationId,
+/// "directiveSetRevision")`. Every call writes; callers compare
+/// [`DirectiveSetReply::current_hash`] with the latest revision first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordDirectiveSetRevisionParams {
+    pub space_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_item_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder_chat_id: Option<String>,
+    /// Record the user as having approved this set.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub approved: bool,
+    pub operation_id: String,
+}
+
+/// `expireDirective` (user or system, e.g. `commitLanded`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExpireDirectiveParams {
+    pub directive_id: String,
+    pub reason: String,
+    pub operation_id: String,
+}
+
+// ── read RPCs ──────────────────────────────────────────────────────────────
+
+/// `listDirectives`: the Space's directives, optionally those applying to
+/// `workItemId` (Space root plus the item's ancestors and itself).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListDirectivesParams {
+    pub space_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_item_id: Option<String>,
+    /// `active`, `proposed`, `superseded`, `expired`, `rejected`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListDirectivesReply {
+    #[serde(default)]
+    pub directives: Vec<DirectiveView>,
+}
+
+/// `getDirectiveSet`: a stored revision, or (no `revisionId`) the current
+/// set of `projectItemId` with its latest revision.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetDirectiveSetParams {
+    pub space_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_item_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectiveSetReply {
+    /// The requested revision, or the latest one of the project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<DirectiveSetRevision>,
+    /// The current entries (absent when a revision id was requested).
+    #[serde(default)]
+    pub current: Vec<DirectiveRevEntry>,
+    #[serde(default)]
+    pub current_hash: String,
+}
+
+/// `compareDirectiveSets`: `base` (none = the project's latest revision, or
+/// empty when there is none) against `target` (none = the current set).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompareDirectiveSetsParams {
+    pub space_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_item_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_revision_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_revision_id: Option<String>,
+}
+
+#[cfg(test)]
+mod tests;

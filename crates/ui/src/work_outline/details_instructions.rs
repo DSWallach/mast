@@ -655,7 +655,7 @@ impl WorkItemDetails {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let effective = snapshot.effective_instructions(&item.id);
+        let effective = snapshot.budgeted_instructions(&item.id);
         let open = self.effective_open;
         let mut section = crate::components::outline_section("work-item-effective", theme)
             .child(
@@ -706,7 +706,7 @@ impl WorkItemDetails {
                             )
                             .child(
                                 crate::components::outline_effective_source(ix, entry.scope_title.clone(), theme)
-                                    .when(!local, |el| {
+                                    .when(!local && entry.instruction_id != mast_proto::MANAGER_ROLE_INSTRUCTION_ID, |el| {
                                         el.on_click(cx.listener(move |_, _, _, cx| {
                                             cx.emit(DetailsEvent::OpenItem {
                                                 space_id: space_id.clone(),
@@ -994,6 +994,7 @@ impl WorkItemDetails {
         let Some(mut rule) = self.approval_rule_draft.clone() else { return; };
         let original_environment = rule.constraints.as_ref().and_then(|policy| policy.environment.clone());
         rule.label = self.approval_label_input.read(cx).text().trim().to_owned();
+        rule.created_by = edited_rule_provenance(&rule.created_by);
         let Ok(prefix) = shell_words::split(self.approval_prefix_input.read(cx).text()) else {
             self.error = Some("The command prefix has an unclosed quote or escape.".into());
             cx.notify();
@@ -1250,6 +1251,14 @@ mod review_launch_tests {
         };
         assert!(review_launch_summary(&claude).contains("\u{b7} Claude Code \u{b7}"));
     }
+}
+
+/// The provenance an edited rule is saved with. Saving in the editor makes a rule the user's
+/// own, even one an agent proposed: the host checks only rules still marked as an agent's against
+/// its record of the proposal. A built-in rule keeps saying so; editing it does not turn it into
+/// one the user wrote.
+fn edited_rule_provenance(current: &str) -> String {
+    if current == mast_proto::work_outline::BUILT_IN_RULE_PROVENANCE { current.to_owned() } else { "user".to_owned() }
 }
 
 /// Approval-rule settings actions use the shared secondary button.

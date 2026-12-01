@@ -1,0 +1,234 @@
+//! Capture a quota decision at the provider submission boundary. Doc-backed
+//! callers leave held work in the original queue and pass its delivery id
+//! so admission and the existing crash/replay claim are committed together.
+
+use mast_sync::{DocsStore, QuotaAttemptRecord, QuotaAttemptState, QuotaWrite};
+use serde::Serialize;
+
+use crate::EngineError;
+use crate::quota_broker::{
+    AccountAdmission, AdmissionVerdict, ProbeAccount, Provider, QuotaBroker, Source,
+};
+
+tokio::task_local! {
+    /// The delivery command is consumed in the same transaction as a new
+    /// provider attempt. Capture it before spawning the driver's task.
+    pub(crate) static DELIVERY_COMMAND: String;
+}
+
+pub struct SubmissionAttempt<'a> {
+    pub attempt_id: &'a str,
+    pub operation_id: &'a str,
+    pub chat_id: &'a str,
+    pub command_id: Option<&'a str>,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum SubmissionQuota {
+    Proceed { reservation: u64 },
+    Hold(AccountAdmission),
+    AlreadyClaimed,
+}
+
+/// The login a submission runs on and what is known about verifying it.
+pub struct AccountRoute {
+    pub source: Source,
+    pub account: Option<ProbeAccount>,
+    /// Why `account` is `None`, when the caller can say.
+    pub unverified_because: Option<AdmissionVerdict>,
+    /// The login's label for the receipt, never an email or a token.
+    pub login: Option<String>,
+}
+
+impl AccountRoute {
+    pub fn default_login(account: Option<ProbeAccount>) -> Self {
+        Self {
+            source: Source::Default,
+            account,
+            unverified_because: None,
+            login: Some("Default login".into()),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct Receipt<'a> {
+    provider: &'static str,
+    /// `default` or `managed:<id>`; never a pool hash.
+    source: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    login: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recovery: Option<&'static str>,
+    admission: &'a AccountAdmission,
+}
+
+/// Called under the chat's dispatch lock, immediately before a new provider
+/// submit. `route.account` must describe the credentials the harness will use.
+/// An already claimed submit is a replay and does not ask the broker again.
+pub fn claim_submission(
+    broker: &QuotaBroker,
+    store: &DocsStore,
+    attempt: &SubmissionAttempt<'_>,
+    provider: Provider,
+    route: &AccountRoute,
+    estimated_share: f32,
+) -> Result<SubmissionQuota, EngineError> {
+    if store.quota_attempt_state(attempt.attempt_id)? == Some(QuotaAttemptState::Claimed) {
+        return Ok(SubmissionQuota::AlreadyClaimed);
+    }
+    let operation_id = store.quota_operation(attempt.chat_id, attempt.operation_id)?;
+    let checked = broker.dispatch_on_source(
+        provider,
+        &route.source,
+        route.account,
+        route.unverified_because,
+        estimated_share,
+    );
+    let write = || -> Result<QuotaWrite, EngineError> {
+        let receipt = serde_json::to_string(&Receipt {
+            provider: provider.slug(),
+            source: route.source.key(),
+            login: route.login.as_deref(),
+            recovery: checked.verdict.recovery(),
+            admission: &checked,
+        })
+        .map_err(|error| EngineError::Other(format!("quota receipt serialization: {error}")))?;
+        let record = QuotaAttemptRecord {
+            attempt_id: attempt.attempt_id,
+            operation_id: operation_id.as_deref().unwrap_or(attempt.operation_id),
+            chat_id: attempt.chat_id,
+            receipt: &receipt,
+        };
+        if checked.reservation.is_some() {
+            Ok(store.claim_quota_attempt_checked(&record, attempt.command_id)?)
+        } else {
+            Ok(store.save_quota_hold_checked(&record)?)
+        }
+    };
+    let written = write();
+    match (written, checked.reservation) {
+        (Ok(QuotaWrite::Written), Some(reservation)) => {
+            Ok(SubmissionQuota::Proceed { reservation })
+        }
+        (Ok(QuotaWrite::Written), None) => Ok(SubmissionQuota::Hold(checked)),
+        (refused, reservation) => {
+            if let Some(reservation) = reservation {
+                broker.release(reservation);
+            }
+            match refused? {
+                QuotaWrite::Mismatch => Err(EngineError::QuotaMismatch),
+                _ => Ok(SubmissionQuota::AlreadyClaimed),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::quota_broker::{
+        AdmissionVerdict, BrokerConfig, LocalUsageFallback, MockClock, ProbeError, ProbeReading,
+        UsageProbe,
+    };
+
+    struct ControlledProbe(ProbeAccount);
+
+    impl UsageProbe for ControlledProbe {
+        fn probe(&self, _: Provider) -> Result<ProbeReading, ProbeError> {
+            Ok(ProbeReading {
+                windows: vec![mast_proto::ScopedUsageWindow {
+                    used_fraction: 0.82,
+                    ..Default::default()
+                }],
+                credit_budget_fraction: None,
+            })
+        }
+
+        fn probe_bound(
+            &self,
+            provider: Provider,
+        ) -> Result<(ProbeReading, Option<ProbeAccount>), ProbeError> {
+            self.probe(provider).map(|reading| (reading, Some(self.0)))
+        }
+    }
+
+    struct NoEstimate;
+
+    impl LocalUsageFallback for NoEstimate {
+        fn local_fraction(&self, _: Provider) -> Option<f32> {
+            None
+        }
+    }
+
+    #[test]
+    fn submission_replay_is_free_and_a_new_attempt_on_the_same_chat_is_gated() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DocsStore::open(dir.path()).unwrap();
+        let account = ProbeAccount::new([1; 32], [2; 32]);
+        let provider = Provider::ClaudeCode;
+        let broker = QuotaBroker::new(
+            BrokerConfig::default(),
+            Box::new(MockClock::new(chrono::Utc::now())),
+            Box::new(ControlledProbe(account)),
+            Box::new(NoEstimate),
+        )
+        .unwrap();
+        let first = SubmissionAttempt {
+            attempt_id: "first-attempt",
+            operation_id: "operation",
+            chat_id: "same-chat",
+            command_id: Some("command"),
+        };
+        let new_turn = SubmissionAttempt {
+            attempt_id: "new-attempt",
+            operation_id: "new-operation",
+            chat_id: first.chat_id,
+            command_id: Some("new-command"),
+        };
+        let submit = |store: &DocsStore, attempt: &SubmissionAttempt<'_>| {
+            claim_submission(
+                &broker,
+                store,
+                attempt,
+                provider,
+                &AccountRoute::default_login(Some(account)),
+                0.02,
+            )
+            .unwrap()
+        };
+
+        assert!(matches!(
+            submit(&store, &first),
+            SubmissionQuota::Hold(AccountAdmission {
+                verdict: AdmissionVerdict::ReadingMissing,
+                ..
+            })
+        ));
+        assert!(!store.is_processed("command").unwrap());
+        assert_eq!(broker.reservations_issued(), 0);
+
+        broker.set_orchestration_active(true);
+        broker.poll_due();
+        assert!(matches!(
+            submit(&store, &first),
+            SubmissionQuota::Proceed { .. }
+        ));
+        assert!(store.is_processed("command").unwrap());
+        assert_eq!(broker.reservations_issued(), 1);
+        drop(store);
+        let store = DocsStore::open(dir.path()).unwrap();
+
+        assert_eq!(submit(&store, &first), SubmissionQuota::AlreadyClaimed);
+        assert_eq!(broker.reservations_issued(), 1);
+        assert!(matches!(
+            submit(&store, &new_turn),
+            SubmissionQuota::Hold(AccountAdmission {
+                verdict: AdmissionVerdict::Capped,
+                ..
+            })
+        ));
+        assert_eq!(broker.reservations_issued(), 1);
+        assert!(!store.is_processed("new-command").unwrap());
+    }
+}

@@ -18,7 +18,7 @@ fail_turn() { # $1 = request id, $2 = message
 read -r line || exit 1 # initialize
 has "$line" '"method":"initialize"' || exit 1
 has "$line" '"experimentalApi":true' || exit 1
-has "$line" '"name":"zeron-native"' || exit 1
+has "$line" '"name":"mast-native"' || exit 1
 emit "{\"id\":$(rid "$line"),\"result\":{\"userAgent\":\"fake-codex\"}}"
 
 read -r line || exit 1 # initialized notification (no reply)
@@ -126,7 +126,7 @@ case "$turnline" in
 *scenario:agent-tools*)
   # Report whether thread/start carried the Mast MCP server overrides.
   emit "{\"id\":$tid,\"result\":{\"turn\":{\"id\":\"t-1\"}}}"
-  if has "$thread_line" '"mcp_servers.mast-agent.command":"/opt/zeron/bin/zeron"' \
+  if has "$thread_line" '"mcp_servers.mast-agent.command":"/opt/mast/bin/mast"' \
     && has "$thread_line" '"mcp_servers.mast-agent.args":["mcp"]' \
     && has "$thread_line" '"mcp_servers.mast-agent.env":{"MAST_AGENT_TOKEN":"tok-1"}'; then
     emit '{"method":"item/agentMessage/delta","params":{"threadId":"th-1","delta":"tools:yes"}}'

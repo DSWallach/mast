@@ -68,7 +68,7 @@ pub(super) fn catalog() -> Vec<ToolDef> {
         },
         ToolDef {
             name: agent_tool_names::MCP_ONLY[6],
-            description: "One chat's metadata, live status, and any question its agent is currently blocked on. Use its url as [session title](url) in replies to link to the session in Mast.",
+            description: "One chat's metadata, live status, any question blocking its agent, and `heldUpdates` (worker updates not yet delivered). Link it in replies as [session title](url).",
             input_schema: chat_key_schema(json!({})),
         },
         ToolDef {
@@ -80,7 +80,7 @@ pub(super) fn catalog() -> Vec<ToolDef> {
                 "model": {"type":"string", "description":"Successor model id (see list_models for the chosen harness)."},
                 "reasoning": {"type":"string", "description":"Reasoning level supported by the chosen model."},
                 "sourceChat": {"type":"string", "description":"Hand off this chat instead of yourself: a chat you created, or one on an item in your subtree or project, such as a worker stopped at its usage limit. The successor takes that chat's work item, configuration and permissions (never yours), and the stalled chat is archived once the successor starts. Not for Manager or assistant chats."},
-                "contextWindow": {"type":["string","integer"], "description":"Context window for the successor, one of the choices list_models shows for the model (Codex: \"default\" or a token count; Claude: default, 250k, 500k, 750k or 1m). Omit it to keep your own window."},
+                "contextWindow": {"type":["string","integer"], "description":"Context window for the successor, one of the choices list_models shows for the model (Codex: \"default\" or a token count; Claude: default, 200k, 250k, 500k, 750k or 1m). Omit it to keep your own window."},
                 "modelOptions": {"type":"object", "description":"Other model options for the successor, as the hand-off dialog sends them. Explicit picks win over your own options."},
                 "autoApprove": {"type":"boolean"},
                 "idempotencyKey": {"type":"string", "description":"Stable key for this hand-off; reuse on retry."}
@@ -105,7 +105,7 @@ pub(super) fn catalog() -> Vec<ToolDef> {
                     "model": { "type": "string", "description": "Model id from list_models. Omit for Mast's default for the harness (Claude Code: claude-opus-5-5). A worker started for a work item gets the Space's worker default instead (Claude Code: claude-sonnet-5-5 unless the Space chose another)." },
                     "reasoning": { "type": "string", "description": "Reasoning level the model supports (e.g. low, medium, high, max)." },
                     "sandbox": { "type": "string", "enum": ["read-only", "workspace-write", "danger-full-access"], "default": "workspace-write" },
-                    "contextWindow": { "type": ["string", "integer"], "description": "Context window for the child, one of the choices list_models shows for the model (Codex: \"default\" or a token count the model lists, such as 250000; Claude: default, 250k, 500k, 750k or 1m). Omit it and a Codex worker started for a work item gets the Space's worker default (200K); every other chat keeps the model's window. Ignored when an existing chat on the item is reused." },
+                    "contextWindow": { "type": ["string", "integer"], "description": "Context window for the child, one of the choices list_models shows for the model (Codex: \"default\" or a token count the model lists, such as 250000; Claude: default, 200k, 250k, 500k, 750k or 1m). Omit it and a Codex worker started for a work item gets the Space's worker default (200K); a Claude work-item launch without it starts at 200k; every other chat keeps the model's window. Ignored when an existing chat on the item is reused." },
                     "autoApprove": { "type": "boolean", "default": false, "description": "Start the child on Auto (full access, never asks). Allowed only when your own chat is on Auto; otherwise refused." },
                     "title": { "type": "string", "description": "Sidebar title. Otherwise the engine titles it from the first exchange." },
                     "branch": { "type": "string", "description": "Branch label to record on the chat." },
@@ -128,7 +128,7 @@ pub(super) fn catalog() -> Vec<ToolDef> {
         },
         ToolDef {
             name: agent_tool_names::MCP_ONLY[9],
-            description: "Send a message to a chat you created, a non-archived chat on an item in your subtree or project, or your parent. Messages are attributed to your chat, and a chat cannot message itself. A non-child, non-parent target cannot have a wider sandbox or auto-approval when your chat is on Ask. A message to your parent is queued as a worker report (returns delivery `queuedForParent`, and `heldReason` while it waits): it reaches the parent in its next \"Worker updates:\" batch when the parent is idle and the user is not in it, so `mode` and `wait` do not apply; prefer `report_to_parent`. For other reachable chats: mode 'auto' starts a turn when the chat is idle and, when the chat is running, queues the note for the end of its turn (a note never redirects work in progress). Use mode 'steer' only to stop or redirect a running turn; 'queue' always holds for the end of the turn; 'run' starts a turn. With wait=true, 'auto' keeps the composer's delivery (it steers a running turn when the harness supports it), so the reply covers your message. A message to a finished scheduled run continues in that run chat; it never opens a follow-up chat (only the composer does). With wait=true, blocks until the turn finishes (at most 1500 s; then turn.status is \"stillRunning\", call `wait_for_turn`) and returns the assistant's reply, cut to its tail when long (turn.truncated); if you did not wait, collect it later with `wait_for_turn`. The personal assistant chat can message any chat in any Space.",
+            description: "Send a message to a chat you created, a non-archived chat on an item in your subtree or project, or your parent. Messages are attributed to your chat, and a chat cannot message itself. A non-child, non-parent target cannot have a wider sandbox or auto-approval when your chat is on Ask. A message to your parent is queued as a worker report (returns delivery `queuedForParent`, and `heldReason` while it waits): it reaches the parent in its next \"Worker updates:\" batch when the parent is idle and the user is not in it (a user hold lasts at most 10 min), so `mode` and `wait` do not apply; prefer `report_to_parent`. For other reachable chats: mode 'auto' starts a turn when the chat is idle and, when the chat is running, queues the note for the end of its turn (a note never redirects work in progress). Use mode 'steer' only to stop or redirect a running turn; 'queue' always holds for the end of the turn; 'run' starts a turn. With wait=true, 'auto' keeps the composer's delivery (it steers a running turn when the harness supports it), so the reply covers your message. A message to a finished scheduled run continues in that run chat; it never opens a follow-up chat (only the composer does). With wait=true, blocks until the turn finishes (at most 1500 s; then turn.status is \"stillRunning\", call `wait_for_turn`) and returns the assistant's reply, cut to its tail when long (turn.truncated); if you did not wait, collect it later with `wait_for_turn`. The personal assistant chat can message any chat in any Space.",
             input_schema: chat_key_schema(json!({
                 "text": { "type": "string" },
                 "mode": { "type": "string", "enum": ["auto", "run", "steer", "queue"], "default": "auto" },
@@ -138,7 +138,7 @@ pub(super) fn catalog() -> Vec<ToolDef> {
         },
         ToolDef {
             name: agent_tool_names::MCP_ONLY[10],
-            description: "Send your final report (or an important update) to the chat that started you. Suggested format: STATUS: done|progress|blocked|question / RESULT / NEXT, at most 5 lines; do not restate the task. It is queued and reaches the parent in its next \"Worker updates:\" batch once the parent is idle and the user is not typing in it (returns `delivery: queuedForParent`, plus `heldReason` while held). Text over ~4 KB is cut and marked. Errors when you have no parent chat. A worker started by a Manager on another device (a paired peer) gets `delivery: queuedForRemoteParent`: the report waits on this device until that Manager's engine collects it. The parent can turn worker reports off; then you get `parentReportsOff` for ordinary reports. To relinquish your assignment, pass finalHandback with the assignmentGeneration from work_outline_read_current and a stable idempotencyKey. Once the report is saved in the parent transcript, Mast can archive the finished chat. Set keepChat to keep it available. When you finish testing a commit in a project run by a Manager, pass `completion` with the tested commit and your test evidence: Mast then starts one reviewer on that commit and tells the parent which chat it is. Reporting the same commit again never starts a second reviewer.",
+            description: "Send your final report (or an important update) to the chat that started you. Suggested format: STATUS: done|progress|blocked|question / RESULT / NEXT, at most 5 lines; do not restate the task. It is queued and reaches the parent in its next \"Worker updates:\" batch once the parent is idle and the user is not typing in it; the user can delay it by at most 10 min. Returns `delivery: queuedForParent`, plus `heldReason` and `nextDeliveryAtMs` while held. Text over ~4 KB is cut and marked. Errors when you have no parent chat. A worker started by a Manager on another device (a paired peer) gets `delivery: queuedForRemoteParent`: the report waits on this device until that Manager's engine collects it. The parent can turn worker reports off; then you get `parentReportsOff` for ordinary reports. To relinquish your assignment, pass finalHandback with the assignmentGeneration from work_outline_read_current and a stable idempotencyKey. Once the parent has the report, Mast may archive the finished chat; set keepChat to keep it. When you finish testing a commit in a project run by a Manager, pass `completion` with the tested commit and your test evidence: Mast then starts one reviewer on that commit and tells the parent which chat it is. Reporting the same commit again never starts a second reviewer.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -871,6 +871,48 @@ pub(crate) fn peer_catalog() -> Vec<ToolDef> {
     ]
 }
 
+/// The directive ledger tools: role catalogs only, never the Verifier's.
+/// Descriptions stay short; `docs/mcp.md` has the details.
+pub(super) fn directive_catalog() -> Vec<ToolDef> {
+    vec![
+        ToolDef {
+            name: agent_tool_names::DIRECTIVE_PROPOSE,
+            description: "Record a rule, decision or preference the user stated. Cite their message (sourceMessageId); list what it replaces (supersedes).",
+            input_schema: json!({"type":"object","properties":{
+                "text":{"type":"string"},
+                "kind":{"type":"string","enum":["rule","decision","preference"]},
+                "topic":{"type":"string"},
+                "scope":{"type":"string","enum":["project","item","spaceRoot"]},
+                "sourceMessageId":{"type":"string"},
+                "sourceExcerpt":{"type":"string"},
+                "supersedes":{"type":"array","items":{"type":"string"}},
+                "coexists":{"type":"boolean"},
+                "idempotencyKey":{"type":"string"}
+            },"required":["text","idempotencyKey"]}),
+        },
+        ToolDef {
+            name: agent_tool_names::DIRECTIVE_LIST,
+            description: "The directives in force and proposed for your item; status retired or all adds retired ones.",
+            input_schema: json!({"type":"object","properties":{
+                "status":{"type":"string","enum":["current","retired","all"]},
+                "topic":{"type":"string"},
+                "workItemId":{"type":"string"}
+            }}),
+        },
+        ToolDef {
+            name: agent_tool_names::DIRECTIVE_RECORD_COPY,
+            description: "Record where you copied a directive's text so it can be retired later.",
+            input_schema: json!({"type":"object","properties":{
+                "directiveId":{"type":"string"},
+                "kind":{"type":"string","enum":["instruction","claudeMemory","artifact","repoDoc","chatPacket"]},
+                "locator":{"type":"string"},
+                "hash":{"type":"string"},
+                "idempotencyKey":{"type":"string"}
+            },"required":["directiveId","kind","locator","idempotencyKey"]}),
+        },
+    ]
+}
+
 #[derive(Clone, Copy, Default)]
 pub(crate) enum ToolCatalogProfile {
     #[default]
@@ -878,7 +920,7 @@ pub(crate) enum ToolCatalogProfile {
     Compact,
 }
 
-const WORKER_TOOLS: [&str; 25] = mast_proto::context_slice::WORKER_TOOL_NAMES;
+const WORKER_TOOLS: [&str; 26] = mast_proto::context_slice::WORKER_TOOL_NAMES;
 
 pub(crate) fn worker_catalog(role: Option<AgentRoleProfile>) -> bool {
     role == Some(AgentRoleProfile::Worker)

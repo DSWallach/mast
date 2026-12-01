@@ -70,7 +70,26 @@ impl AppState {
     /// Kick off (or retry) the engine bootstrap: probe → connect-or-embed on
     /// tokio, then attach subscriptions. Safe to call again after `Failed`.
     pub fn bootstrap(state: Entity<AppState>, config: EngineBootConfig, cx: &mut App) {
-        let data_dir = config.data_dir.clone();
+        let boot = EngineHandle::bootstrap(config.clone());
+        Self::bootstrap_task(state, config.data_dir, boot, cx);
+    }
+
+    #[cfg(feature = "ui-driver")]
+    pub(crate) fn bootstrap_driver(
+        state: Entity<AppState>,
+        config: EngineBootConfig,
+        cx: &mut App,
+    ) {
+        let boot = EngineHandle::bootstrap_driver(config.clone());
+        Self::bootstrap_task(state, config.data_dir, boot, cx);
+    }
+
+    fn bootstrap_task(
+        state: Entity<AppState>,
+        data_dir: PathBuf,
+        boot: impl std::future::Future<Output = anyhow::Result<EngineHandle>> + Send + 'static,
+        cx: &mut App,
+    ) {
         state.update(cx, |s, cx| {
             s.connection = ConnectionStatus::Connecting;
             s.workspace_scope = None;
@@ -80,7 +99,7 @@ impl AppState {
         });
         #[cfg(feature = "startup-bench")]
         startup_trace("bootstrap_spawn");
-        let boot = Tokio::spawn(cx, EngineHandle::bootstrap(config));
+        let boot = Tokio::spawn(cx, boot);
         cx.spawn(async move |cx| {
             let outcome = match boot.await {
                 Ok(Ok(handle)) => Ok(handle),
@@ -116,6 +135,10 @@ impl AppState {
         self.workspace_scope = Some(engine_info.workspace_scope);
         self.local_device_id = Some(engine_info.device_id.clone());
         self.engine = Some(handle.clone());
+        #[cfg(feature = "ui-driver")]
+        {
+            self.sidebar_preferences_observed = false;
+        }
         self.load_managed_accounts(None, cx);
         let mut watch_tasks = Vec::with_capacity(11);
         if let Some(task) = spawn_deferred_engine_watch(cx, handle.clone()) {
@@ -133,7 +156,16 @@ impl AppState {
                 cx,
                 handle.clone(),
                 methods::WATCH_SIDEBAR_PREFERENCES,
-                AppState::apply_sidebar_preferences,
+                |state, value| {
+                    let changed = state.apply_sidebar_preferences(value);
+                    #[cfg(feature = "ui-driver")]
+                    {
+                        let observed = std::mem::replace(&mut state.sidebar_preferences_observed, true);
+                        changed || !observed
+                    }
+                    #[cfg(not(feature = "ui-driver"))]
+                    changed
+                },
             ),
             spawn_watch(
                 cx,

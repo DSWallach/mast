@@ -1,0 +1,415 @@
+//! `directive_propose` / `directive_list` / `directive_record_copy`: the
+//! directive ledger's agent tools (IS-T1, `docs/internal/directives.md`).
+//!
+//! Agents propose; only the user approves. A proposal citing the user's own
+//! message in the caller's chat (`sourceMessageId`) is verified here against
+//! the transcript: a user-role entry the human typed (not a relay or a Mast
+//! system message) whose text contains the excerpt. Anything else is stored
+//! as the agent's own proposal, never in force until the user approves it,
+//! and the reply says why (`sourceRejected`). A proposal that conflicts with
+//! current directives or instructions is not recorded until the caller names
+//! what it `supersedes` or says it `coexists`.
+
+use std::collections::BTreeSet;
+
+use chrono::Utc;
+use mast_proto::directives::{
+    DirectiveCopyKind, DirectiveExpiry, DirectiveKind, DirectiveScope, DirectiveSource,
+    DirectiveView, ProposeDirectiveParams, RecordDirectiveCopyParams, contains_excerpt,
+    find_directive, limits, roles as directive_roles, text_hash,
+};
+use mast_proto::work_outline::derive_id;
+use mast_proto::WorkOutlineMutation;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use super::{AgentToolError, AgentToolsService, CallContext, non_empty, parse_args};
+use crate::directives::conflicts::{find_conflicts, substantiates};
+use crate::directives::ledger::{applies_to, conflict_candidates, matches_status};
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProposeArgs {
+    text: String,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    topic: Option<String>,
+    /// `project` (default), `item`, or `spaceRoot`.
+    #[serde(default)]
+    scope: Option<String>,
+    #[serde(default)]
+    source_message_id: Option<String>,
+    #[serde(default)]
+    source_excerpt: Option<String>,
+    #[serde(default)]
+    supersedes: Vec<String>,
+    #[serde(default)]
+    coexists: bool,
+    #[serde(default)]
+    expires_when: Option<DirectiveExpiry>,
+    #[serde(default)]
+    rationale: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ListArgs {
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    topic: Option<String>,
+    #[serde(default)]
+    work_item_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RecordCopyArgs {
+    directive_id: String,
+    kind: DirectiveCopyKind,
+    locator: String,
+    #[serde(default)]
+    hash: Option<String>,
+}
+
+/// The first `max` characters of `text` with whitespace collapsed.
+fn excerpt_of(text: &str, max: usize) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(max).collect()
+}
+
+fn resolve_reference<'a>(views: &'a [DirectiveView], reference: &str) -> Result<&'a DirectiveView, AgentToolError> {
+    find_directive(views, reference).map_err(|ids| {
+        if ids.is_empty() {
+            AgentToolError::invalid(format!(
+                "{reference} is not a directive in this Space (directive_list shows ids and labels)"
+            ))
+        } else {
+            AgentToolError::invalid(format!("{reference} is ambiguous; use one of {}", ids.join(", ")))
+        }
+    })
+}
+
+fn labels(views: &[DirectiveView], ids: &[String]) -> Vec<String> {
+    ids.iter()
+        .map(|id| views.iter().find(|v| v.id == *id).map_or_else(|| id.clone(), |v| v.label.clone()))
+        .collect()
+}
+
+/// `Err` when a cited directive would widen what the user said: a Space-root
+/// directive from a chat that has a work item, or one that replaces a rule
+/// whose scope is not at or above its own.
+fn widening(
+    context: &CallContext,
+    views: &[DirectiveView],
+    scope: &DirectiveScope,
+    supersedes: &[String],
+) -> Result<(), String> {
+    let space = &context.grant.space_id;
+    let own_ancestry = match (&scope.scope, &scope.work_item_id) {
+        (mast_proto::directives::DirectiveScopeKind::SpaceRoot, _) => {
+            if context.current_item_id().is_some() {
+                return Err("a Space-root scope widens the cited words beyond this chat's work".into());
+            }
+            None
+        }
+        (_, Some(item)) => Some(context.workspace.item_ancestry(space, item).0),
+        _ => None,
+    };
+    for target in views.iter().filter(|v| supersedes.contains(&v.id)) {
+        let covered = match (&target.scope.scope, &target.scope.work_item_id, &own_ancestry) {
+            (mast_proto::directives::DirectiveScopeKind::SpaceRoot, _, _) => true,
+            (_, Some(item), Some(ancestry)) => ancestry.contains(item),
+            _ => false,
+        };
+        if !covered {
+            return Err(format!("replacing {} would widen it beyond its scope", target.label));
+        }
+    }
+    Ok(())
+}
+
+/// The compact form agents read.
+fn entry(view: &DirectiveView, views: &[DirectiveView]) -> Value {
+    let mut entry = json!({
+        "id": view.id,
+        "label": view.label,
+        "kind": view.kind.as_str(),
+        "text": view.text,
+        "source": view.source.kind_str(),
+    });
+    if !view.topic.is_empty() {
+        entry["topic"] = json!(view.topic);
+    }
+    if view.provisional {
+        entry["provisional"] = json!(true);
+    }
+    if !view.supersedes.is_empty() {
+        entry["supersedes"] = json!(labels(views, &view.supersedes));
+    }
+    match &view.status {
+        mast_proto::directives::DirectiveStatus::Superseded { by, .. } => {
+            entry["supersededBy"] = json!(labels(views, by));
+        }
+        mast_proto::directives::DirectiveStatus::Expired { reason } => {
+            entry["expired"] = json!(reason);
+        }
+        _ => {}
+    }
+    if let Some(expiry) = &view.expires_when {
+        entry["expiresWhen"] = json!(expiry);
+    }
+    entry
+}
+
+impl AgentToolsService {
+    /// Verify that `message_id` is a message the user typed in `caller`'s
+    /// own chat, containing `excerpt` when one is given. `Ok` carries the
+    /// source and the user's words that must state the directive (the quote,
+    /// else the whole message). `Err` says why not.
+    fn verify_cited_message(
+        &self,
+        caller: &str,
+        message_id: &str,
+        excerpt: Option<&str>,
+    ) -> Result<(DirectiveSource, String), String> {
+        let doc_host = self.doc_host.as_ref().ok_or("this device cannot read the chat to verify the message")?;
+        let entries = doc_host
+            .open(caller)
+            .map_err(|e| e.to_string())?
+            .doc()
+            .read_entries()
+            .map_err(|e| e.to_string())?;
+        let entry = entries
+            .iter()
+            .find(|e| e.id == message_id)
+            .ok_or("sourceMessageId is not a message in this chat (read_chat on yourself lists ids)")?;
+        if !matches!(entry.role, mast_doc::MessageRole::User) {
+            return Err("sourceMessageId is not a user message; only a message the user typed counts".into());
+        }
+        let text = entry
+            .parts
+            .iter()
+            .filter_map(|part| match part {
+                mast_doc::MessagePart::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let text = text.trim();
+        if text.is_empty() {
+            return Err("the cited message has no text".into());
+        }
+        if mast_proto::is_relayed_or_system_message(text)
+            || mast_proto::message_source::classify(text).0 != mast_proto::message_source::MessageSource::Human
+        {
+            return Err("the cited message was relayed by an agent or Mast, not typed by the user".into());
+        }
+        let quoted = excerpt.map(str::trim).filter(|e| !e.is_empty());
+        let excerpt = match quoted {
+            Some(quoted) if !contains_excerpt(text, quoted) => {
+                return Err("sourceExcerpt is not in the cited message".into());
+            }
+            Some(quoted) => excerpt_of(quoted, limits::MAX_EXCERPT_CHARS),
+            None => excerpt_of(text, limits::MAX_EXCERPT_CHARS),
+        };
+        let evidence = quoted.unwrap_or(text).to_owned();
+        Ok((
+            DirectiveSource::UserMessage {
+                chat_id: caller.to_owned(),
+                message_id: message_id.to_owned(),
+                excerpt,
+                content_hash: text_hash(text),
+            },
+            evidence,
+        ))
+    }
+
+    pub(super) fn directive_propose(&self, context: &CallContext, arguments: &Value) -> Result<Value, AgentToolError> {
+        let args: ProposeArgs = parse_args(arguments)?;
+        let operation_id = context.operation_id(arguments)?;
+        let space_id = context.grant.space_id.clone();
+        if args.text.trim().is_empty() {
+            return Err(AgentToolError::invalid("text is empty"));
+        }
+        let kind = match args.kind.as_deref().map(str::trim).unwrap_or("rule") {
+            "rule" | "" => DirectiveKind::Rule,
+            "decision" => DirectiveKind::Decision,
+            "preference" => DirectiveKind::Preference,
+            other => {
+                return Err(AgentToolError::invalid(format!(
+                    "kind must be rule, decision or preference, not {other:?}"
+                )));
+            }
+        };
+        let item = context.current_item_id();
+        let scope = match args.scope.as_deref().map(str::trim).unwrap_or("project") {
+            "spaceRoot" => DirectiveScope::space_root(),
+            "item" => DirectiveScope::work_item(item.clone().ok_or_else(|| {
+                AgentToolError::invalid("scope item needs your chat to have a work item")
+            })?),
+            "project" | "" => match &item {
+                Some(item) => {
+                    let (_, project) = context.workspace.item_ancestry(&space_id, item);
+                    DirectiveScope::work_item(project.unwrap_or_else(|| item.clone()))
+                }
+                None => DirectiveScope::space_root(),
+            },
+            other => {
+                return Err(AgentToolError::invalid(format!(
+                    "scope must be project, item or spaceRoot, not {other:?}"
+                )));
+            }
+        };
+        let topic = args.topic.unwrap_or_default().trim().to_lowercase();
+        let views = context.workspace.directive_views(&space_id, Utc::now().timestamp_millis());
+        let mut supersedes: Vec<String> = Vec::new();
+        for reference in &args.supersedes {
+            let id = resolve_reference(&views, reference)?.id.clone();
+            if !supersedes.contains(&id) {
+                supersedes.push(id);
+            }
+        }
+        let (source, source_rejected) = match non_empty(args.source_message_id) {
+            None => (None, None),
+            Some(message_id) => match self.verify_cited_message(
+                &context.grant.chat_id,
+                message_id.trim(),
+                args.source_excerpt.as_deref(),
+            ) {
+                Ok((source, evidence)) => match substantiates(&evidence, &args.text)
+                    .map_err(str::to_owned)
+                    .and_then(|()| widening(context, &views, &scope, &supersedes))
+                {
+                    Ok(()) => (Some(source), None),
+                    Err(reason) => (None, Some(format!("{reason}; the user approves it in the batched review"))),
+                },
+                Err(reason) => (None, Some(reason)),
+            },
+        };
+
+        let id = derive_id(&operation_id, directive_roles::DIRECTIVE);
+        let replay = views.iter().any(|v| v.id == id);
+        let mut exclude: BTreeSet<String> = supersedes.iter().cloned().collect();
+        exclude.insert(id.clone());
+        let instructions = self.work_outline.snapshot(&space_id).instructions;
+        let conflicts = find_conflicts(&args.text, &topic, &conflict_candidates(&views, &instructions, &exclude));
+        if !replay && !conflicts.is_empty() && supersedes.is_empty() && !args.coexists {
+            return Ok(json!({
+                "status": "needsDecision",
+                "conflicts": conflicts,
+                "note": "Nothing was recorded. Call again with supersedes (the ids or labels this replaces) or coexists: true. Ask the user when unsure.",
+            }));
+        }
+
+        let mutation = WorkOutlineMutation::ProposeDirective(Box::new(ProposeDirectiveParams {
+            space_id: Some(space_id.clone()),
+            scope,
+            kind,
+            topic,
+            text: args.text.trim().to_owned(),
+            source,
+            supersedes,
+            expires_when: args.expires_when,
+            rationale: non_empty(args.rationale),
+            operation_id,
+        }));
+        let reply = self.apply(context, &mutation)?;
+        let id = reply
+            .directive_id
+            .ok_or_else(|| AgentToolError::invalid("The directive could not be read back"))?;
+        let views = context.workspace.directive_views(&space_id, Utc::now().timestamp_millis());
+        let view = views
+            .iter()
+            .find(|v| v.id == id)
+            .ok_or_else(|| AgentToolError::invalid("The directive could not be read back"))?;
+        let note = if view.in_force() {
+            "In force now (the user's own words); the user confirms the wording later."
+        } else {
+            "Proposed, NOT in force until the user approves it."
+        };
+        let mut result = json!({
+            "directiveId": id,
+            "label": view.label,
+            "status": view.status.as_str(),
+            "provisional": view.provisional,
+            "supersedes": labels(&views, &view.supersedes),
+            "note": note,
+        });
+        if let Some(reason) = source_rejected {
+            result["sourceRejected"] = json!(reason);
+        }
+        if !conflicts.is_empty() {
+            result["conflicts"] = json!(conflicts);
+        }
+        Ok(result)
+    }
+
+    pub(super) fn directive_list(&self, context: &CallContext, arguments: &Value) -> Result<Value, AgentToolError> {
+        let args: ListArgs = parse_args(arguments)?;
+        let status = args.status.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("current");
+        if !matches!(status, "current" | "retired" | "all") {
+            return Err(AgentToolError::invalid(format!("status must be current, retired or all, not {status:?}")));
+        }
+        let space_id = &context.grant.space_id;
+        let ancestry = match non_empty(args.work_item_id).or_else(|| context.current_item_id()) {
+            Some(item) => {
+                let (ancestry, _) = context.workspace.item_ancestry(space_id, &item);
+                if ancestry.is_empty() {
+                    return Err(AgentToolError::invalid("workItemId is not an item in your Space"));
+                }
+                Some(ancestry)
+            }
+            None => None,
+        };
+        let views = context.workspace.directive_views(space_id, Utc::now().timestamp_millis());
+        let topic = args.topic.map(|t| t.trim().to_lowercase()).filter(|t| !t.is_empty());
+        let relevant: Vec<&DirectiveView> = views
+            .iter()
+            .filter(|v| ancestry.as_deref().is_none_or(|a| applies_to(v, a)))
+            .filter(|v| topic.as_deref().is_none_or(|t| v.topic == t))
+            .collect();
+        let pick = |filter: &dyn Fn(&DirectiveView) -> bool| -> Vec<Value> {
+            relevant.iter().filter(|v| filter(v)).map(|v| entry(v, &views)).collect()
+        };
+        let mut result = json!({
+            "inForce": pick(&|v: &DirectiveView| v.in_force()),
+            "proposedNotInForce": pick(&|v: &DirectiveView| v.status == mast_proto::directives::DirectiveStatus::Proposed),
+        });
+        if status == "current" {
+            result["retiredCount"] = json!(relevant.iter().filter(|v| matches_status(v, Some("retired"))).count());
+        } else {
+            result["retired"] = json!(pick(&|v: &DirectiveView| matches_status(v, Some("retired"))));
+        }
+        if status == "all" {
+            result["rejected"] = json!(pick(&|v: &DirectiveView| matches_status(v, Some("rejected"))));
+        }
+        Ok(result)
+    }
+
+    pub(super) fn directive_record_copy(&self, context: &CallContext, arguments: &Value) -> Result<Value, AgentToolError> {
+        let args: RecordCopyArgs = parse_args(arguments)?;
+        let operation_id = context.operation_id(arguments)?;
+        if args.kind == DirectiveCopyKind::Unknown {
+            return Err(AgentToolError::invalid(
+                "kind must be instruction, claudeMemory, artifact, repoDoc or chatPacket",
+            ));
+        }
+        let views = context.workspace.directive_views(&context.grant.space_id, Utc::now().timestamp_millis());
+        let directive = resolve_reference(&views, &args.directive_id)?;
+        let mutation = WorkOutlineMutation::RecordDirectiveCopy(Box::new(RecordDirectiveCopyParams {
+            directive_id: directive.id.clone(),
+            kind: args.kind,
+            locator: args.locator.trim().to_owned(),
+            device_id: None,
+            hash: non_empty(args.hash),
+            operation_id,
+        }));
+        let reply = self.apply(context, &mutation)?;
+        Ok(json!({
+            "copyId": reply.directive_copy_id,
+            "directiveId": directive.id,
+            "label": directive.label,
+        }))
+    }
+}

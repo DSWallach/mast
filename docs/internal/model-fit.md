@@ -178,6 +178,13 @@ A database written by a newer schema version is refused.
 A chat that fills its context window is swapped for a fresh session before it
 fails. The code is `context_usage::swap`.
 
+The fractions below are of the limit in force, not the model's native window.
+A Claude work-item launch that chooses no `contextWindow` runs at 200K
+(`model_defaults::CLAUDE_DEFAULT_CONTEXT_WINDOW`, 250K before the Nov 29–30
+2026 token spike; see the plan artifact `f83291625e62efb0613c4ca8352ea0c9`). A
+larger window is an explicit choice: `contextWindow` on `create_chat` or
+`hand_off_orchestrator`, or the composer's Context Window picker.
+
 | Tier | Soft wrap | Hard swap |
 | --- | --- | --- |
 | Tier 1 (small) | 0.45 | 0.60 |
@@ -229,3 +236,18 @@ policy has no threshold fields, which need proto, and is not synced between
 devices). The ceiling used for attribution is still the tier's, not a
 per-model override. Follow-up: a test that dropping `EngineCore` frees the
 engine graph.
+
+## Subagents
+
+Every Claude run starts with `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS=2` and
+`CLAUDE_CODE_MAX_SUBAGENTS_PER_SESSION=8` (`harness::claude::subagent_limit_env`).
+A subagent runs on its parent's model and window and re-reads its own context on
+every call, so fan-out multiplies spend: on Nov 30 2026 subagents used 1.10B
+tokens, 19 times the Nov 25 level, one worker 373M across 15 of them (plan
+artifact `f83291625e62efb0613c4ca8352ea0c9`). Set either variable in the
+engine's environment (for example the service unit or the shell that starts
+`mast`) to override it; a value already there is passed through unchanged.
+
+Review prompts Mast writes (PR reviews and review dispatch) also carry
+`pr_review_launch::REVIEW_NO_SUBAGENTS_NOTE`: the reviewer reads the diff itself
+and starts no subagents.

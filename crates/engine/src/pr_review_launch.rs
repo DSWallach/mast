@@ -594,10 +594,19 @@ pub fn review_config(
 /// Findings go to Changes as local suggestions; only the user's Submit posts.
 const AGENT_SUGGESTIONS_NOTE: &str = "Publish your findings as `suggestedComments` in review_publish so they appear in Changes for the user to accept or dismiss, and do not post a review to GitHub yourself.";
 
+/// Added to every review prompt Mast writes (PR reviews and review dispatch).
+/// Subagents inherit the reviewer's model and window and re-read their own
+/// context on every call; reviewer and worker fan-out spent 1.10B tokens on
+/// Nov 30 2026 (plan artifact f83291625e62efb0613c4ca8352ea0c9). The harness
+/// also caps Claude subagents per run; this keeps reviewers at none.
+pub(crate) const REVIEW_NO_SUBAGENTS_NOTE: &str = "Do the review yourself: read the diff and the code it touches directly, and do not start subagents (the Agent or Task tool, Explore agents, or reviewer fan-out).";
+
 pub(crate) const MAST_FLOW_REVIEW_NOTE: &str = "When reviewing the Mast repository, follow the Mast UI flow evidence section in docs/pr-review.md. For interactive UI changes, check the work item's confirmed criterion IDs against passing expects in flow-manifest.json at the gated SHA, and check that the fixtures seed no view state. Report missing or invalid evidence as a Testing finding. Use the merge-base preview comparison for styling-only changes.";
 
-/// `prompt` with [`AGENT_SUGGESTIONS_NOTE`] appended when `config` names an agent.
+/// `prompt` with [`REVIEW_NO_SUBAGENTS_NOTE`], and [`AGENT_SUGGESTIONS_NOTE`]
+/// appended when `config` names an agent.
 fn with_agent_suggestions_note(prompt: String, config: &ChatConfig) -> String {
+    let prompt = format!("{prompt}\n\n{REVIEW_NO_SUBAGENTS_NOTE}");
     match mast_proto::agent_option(&config.model_options) {
         Some("pr-review") => {
             format!("{prompt}\n\n{AGENT_SUGGESTIONS_NOTE}\n\n{MAST_FLOW_REVIEW_NOTE}")
@@ -968,6 +977,10 @@ Work only inside {checkout}: run git and read files there. Never switch branches
             .message_command_state(&chat_id, &message_id)
             .map_err(engine)?;
         if !landed {
+            self.doc_host
+                .quota_store()
+                .bind_quota_operation(&chat_id, &message_id, &p.operation_id)
+                .map_err(|error| engine(error.into()))?;
             self.doc_host
                 .queue_command_with_id(
                     &chat_id,
@@ -1340,6 +1353,10 @@ Work only inside {checkout}: run git and read files there. Never switch branches
             .message_command_state(&chat_id, &message_id)
             .map_err(engine)?;
         if !landed {
+            self.doc_host
+                .quota_store()
+                .bind_quota_operation(&chat_id, &message_id, op)
+                .map_err(|error| engine(error.into()))?;
             self.doc_host
                 .queue_command_with_id(
                     &chat_id,
@@ -1728,7 +1745,7 @@ mod default_model_tests {
         let plain = default_config();
         assert_eq!(
             with_agent_suggestions_note("Review.".into(), &plain),
-            "Review."
+            format!("Review.\n\n{REVIEW_NO_SUBAGENTS_NOTE}")
         );
         let mut agent = plain;
         agent
@@ -1738,6 +1755,7 @@ mod default_model_tests {
         assert!(prompt.starts_with("Review.\n\n"));
         assert!(prompt.contains("suggestedComments"));
         assert!(prompt.contains("do not post a review to GitHub"));
+        assert!(prompt.contains("do not start subagents"));
     }
 
     #[test]

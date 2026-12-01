@@ -356,6 +356,11 @@ Space is known. An explicit merge-gate or named-agent start also checks the
 capability when searching remote hosts by repository. The new fields default
 when absent, so older payloads still parse.
 
+Every review prompt Mast writes, here and in review dispatch, ends with a note
+that the reviewer reads the diff itself and starts no subagents (Agent or Task
+tool, Explore agents, reviewer fan-out); see "Subagents" in
+`docs/internal/model-fit.md` for why and for the harness-wide caps.
+
 ### Idempotency
 
 Chat, message, and command ids derive from `operationId`. The inputs are

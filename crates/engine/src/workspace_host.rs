@@ -232,6 +232,10 @@ struct WorkspaceHostInner {
     /// so `publish_lists` re-reads only the kinds that changed.
     published_generations: Mutex<PublishedGenerations>,
     sidebar_preferences_tx: watch::Sender<SidebarPreferencesState>,
+    #[cfg(feature = "ui-driver-hooks")]
+    writer_cancel: tokio_util::sync::CancellationToken,
+    #[cfg(feature = "ui-driver-hooks")]
+    writer_task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     room: Mutex<Option<Arc<RegistryClient>>>,
     /// Bumped on every registry change (local mutation or applied server
     /// frame) — drives republish + the snapshot debounce in `workspace_task`.
@@ -256,6 +260,8 @@ struct WorkspaceHostInner {
     /// durable snapshot; claimed together with the next snapshot save.
     /// Lock order: `reg` before this.
     pending_ledger_marks: Mutex<Vec<String>>,
+    /// The approval rules `propose_approval_rule` proposed on this device; Accept checks it.
+    approval_proposals: crate::approval_proposals::ProposalLedger,
     /// No registry server will ever ack this replica's writes (no edge is
     /// configured and no test room is attached): the local table is the
     /// whole truth, so local writes settle into it instead of queueing
@@ -503,6 +509,10 @@ impl WorkspaceHost {
                 spaces_tx,
                 published_generations: Mutex::new(PublishedGenerations::default()),
                 sidebar_preferences_tx,
+                #[cfg(feature = "ui-driver-hooks")]
+                writer_cancel: tokio_util::sync::CancellationToken::new(),
+                #[cfg(feature = "ui-driver-hooks")]
+                writer_task: tokio::sync::Mutex::new(None),
                 room: Mutex::new(None),
                 changed_tx,
                 presence_seen: Mutex::new(std::collections::HashMap::new()),
@@ -510,6 +520,7 @@ impl WorkspaceHost {
                 presence_watch: Mutex::new(PresenceWatch::default()),
                 room_joined_at: std::sync::atomic::AtomicI64::new(0),
                 pending_ledger_marks: Mutex::new(Vec::new()),
+                approval_proposals: Default::default(),
                 local_authority: std::sync::atomic::AtomicBool::new(local_authority),
             }),
         };
@@ -522,7 +533,15 @@ impl WorkspaceHost {
         #[cfg(feature = "startup-bench")]
         eprintln!("BENCH phase | registry_save | ms={:.3}", save_started.elapsed().as_secs_f64() * 1000.0);
         host.join_room();
-        tokio::spawn(workspace_task(Arc::downgrade(&host.inner), changed_rx));
+        let weak = Arc::downgrade(&host.inner);
+        #[cfg(feature = "ui-driver-hooks")]
+        {
+            let cancel = host.inner.writer_cancel.clone();
+            let task = tokio::spawn(workspace_task(weak, changed_rx, cancel));
+            *host.inner.writer_task.try_lock().expect("new writer handle") = Some(task);
+        }
+        #[cfg(not(feature = "ui-driver-hooks"))]
+        tokio::spawn(workspace_task(weak, changed_rx, tokio_util::sync::CancellationToken::new()));
         if host.inner.config.edge.is_some() {
             tokio::spawn(relay_probe_task(Arc::downgrade(&host.inner)));
         }
@@ -805,6 +824,14 @@ impl WorkspaceHost {
             .is_some_and(|room| room.stats().connected)
     }
 
+    pub(crate) fn open_approval_proposals(&self, path: std::path::PathBuf) {
+        self.inner.approval_proposals.open(path);
+    }
+
+    pub(crate) fn approval_proposals(&self) -> &crate::approval_proposals::ProposalLedger {
+        &self.inner.approval_proposals
+    }
+
     /// True once this replica has applied a server state this process (WS
     /// hello answer or HTTPS pull) — or when no edge is configured at all
     /// (local-only: the local table IS the whole truth). Destructive repair
@@ -871,6 +898,34 @@ impl WorkspaceHost {
 
     fn read<R>(&self, f: impl FnOnce(&RegistryDoc) -> R) -> R {
         f(&lock(&self.inner.reg))
+    }
+
+    /// A Space's directive ledger resolved at `now_ms`.
+    pub fn directive_views(
+        &self,
+        space_id: &str,
+        now_ms: i64,
+    ) -> Vec<mast_proto::directives::DirectiveView> {
+        self.read(|doc| doc.directive_views(space_id, now_ms))
+    }
+
+    /// A Space's directive set revisions, oldest generation first.
+    pub fn directive_set_revisions(
+        &self,
+        space_id: &str,
+    ) -> Vec<mast_proto::directives::DirectiveSetRevision> {
+        self.read(|doc| doc.directive_set_revisions(space_id))
+    }
+
+    /// `work_item_id` and its effective ancestors, nearest first, and the
+    /// nearest project among them.
+    pub fn item_ancestry(&self, space_id: &str, work_item_id: &str) -> (Vec<String>, Option<String>) {
+        self.read(|doc| {
+            (
+                doc.item_ancestry(space_id, work_item_id),
+                doc.project_of_item(space_id, work_item_id),
+            )
+        })
     }
 
     /// The chat row as currently known (overlay view).
@@ -1789,6 +1844,23 @@ impl WorkspaceHost {
                 }
             }
         }
+        // A user save of a rule still marked agent-made (Accepting a card) needs the host's
+        // record of the proposal, whatever else the save changes. The Settings editor takes a
+        // rule over by saving it as `user`, which is the user's own edit and is not checked.
+        let vouched_rule = match &prepared {
+            mast_proto::WorkOutlineMutation::SetApprovalRule(params)
+                if actor.kind == mast_proto::WorkOutlineActorKind::User && params.rule.created_by.starts_with("agent:") => Some(params.clone()),
+            _ => None,
+        };
+        let mut proposal_host_error = None;
+        if let Some(params) = &vouched_rule {
+            let hosted = self.space(&params.space_id).ok().flatten().map(|space| space.device_id);
+            if hosted.as_deref() != Some(self.inner.config.device_id.as_str()) {
+                let host = hosted.and_then(|id| self.read_devices().ok()?.into_iter().find(|device| device.id == id).map(|device| device.name)).unwrap_or_else(|| "the device that hosts this Space".into());
+                proposal_host_error = Some(mast_proto::WorkOutlineError::new(mast_proto::WorkOutlineErrorCode::Invalid,
+                    format!("Accept this rule on {host}; only the Space's host can check who proposed it")));
+            }
+        }
         self.mutate(|doc| {
             if let mast_proto::WorkOutlineMutation::SetApprovalRule(params) = &mut prepared {
                 if actor.kind == mast_proto::WorkOutlineActorKind::User {
@@ -1809,6 +1881,21 @@ impl WorkspaceHost {
                             Some(sent) if fresh_digest.as_deref() == Some(sent) => {}
                             Some(_) => return Err(not_host_error.clone().unwrap_or_else(invalid)),
                         }
+                    }
+                }
+            }
+            // After the digest checks above, so a wrong digest still reports itself. Saving an
+            // agent-made rule again with only its toggle changed needs no proposal.
+            if let (Some(params), mast_proto::WorkOutlineMutation::SetApprovalRule(saved)) = (&vouched_rule, &prepared) {
+                let snapshot = doc.work_outline_snapshot(&params.space_id, synced);
+                let unchanged = snapshot.space_settings.approval_rules.iter().find(|rule| rule.id == saved.rule.id)
+                    .is_some_and(|existing| crate::approval_proposals::same_material(existing, &saved.rule));
+                if !unchanged {
+                    if let Some(error) = proposal_host_error.clone() { return Err(error); }
+                    let chat = saved.rule.created_by.strip_prefix("agent:").unwrap_or_default();
+                    if !self.inner.approval_proposals.verify(&saved.rule.id, &saved.space_id, chat, &crate::approval_proposals::rule_fingerprint(&saved.rule), now) {
+                        return Err(mast_proto::WorkOutlineError::new(mast_proto::WorkOutlineErrorCode::Invalid,
+                            "This approval card was not made by the proposal tool, or its rule has changed since. Decline it and ask the agent to propose the rule again"));
                     }
                 }
             }
@@ -4043,15 +4130,58 @@ impl WorkspaceHost {
         self.inner.persist_snapshot()
     }
 
-    /// Shutdown: stamp our `lastSeenAt` (the only periodic-ish row write besides
-    /// boot) and flush the snapshot.
+    /// Stop the debounce loop and join any blocking save it dispatched.
+    #[cfg(feature = "ui-driver-hooks")]
+    pub(crate) async fn stop_snapshot_writer(&self) {
+        use std::future::{Future, poll_fn};
+        use std::pin::Pin;
+
+        let mut writer = self.inner.writer_task.lock().await;
+        self.inner.writer_cancel.cancel();
+        if let Some(task) = writer.as_mut() {
+            let mut hooks = crate::driver_hooks::pins_restart_hooks(self.inner.store.root());
+            let result = poll_fn(|cx| {
+                let result = Pin::new(&mut *task).poll(cx);
+                if result.is_pending()
+                    && let Some(hooks) = hooks.take()
+                {
+                    (hooks.writer_waiting)();
+                }
+                result
+            })
+            .await;
+            if let Err(error) = result {
+                tracing::warn!(%error, "registry snapshot task failed");
+            }
+            *writer = None;
+        }
+    }
+
+    #[cfg(feature = "ui-driver-hooks")]
+    pub(crate) async fn driver_hold_sidebar_pin_reply(&self) -> Result<(), String> {
+        if let Some(hooks) = crate::driver_hooks::pins_restart_hooks(self.inner.store.root()) {
+            (hooks.before_reply)().await?;
+        }
+        Ok(())
+    }
+
+    /// Stamp the device's last-seen time and flush on normal quit.
     pub fn shutdown(&self) {
+        self.stamp_device_last_seen();
+        self.inner.save_snapshot();
+    }
+
+    pub(crate) fn stamp_device_last_seen(&self) {
         let now = Utc::now();
         let device_id = self.inner.config.device_id.clone();
         if let Err(err) = self.mutate(|doc| doc.set_device_last_seen(&device_id, now)) {
             tracing::warn!(error = %err, "device lastSeenAt stamp failed");
         }
-        self.inner.save_snapshot();
+    }
+
+    #[cfg(feature = "ui-driver-hooks")]
+    pub(crate) fn persist_driver_snapshot(&self) -> Result<(), EngineError> {
+        self.inner.persist_snapshot()
     }
 }
 
@@ -4733,15 +4863,20 @@ async fn relay_probe_task(weak: Weak<WorkspaceHostInner>) {
 /// server frames) by re-publishing the watch channels and debouncing snapshots,
 /// and refreshes presence every [`PRESENCE_INTERVAL_MS`]. Holds only a weak
 /// handle so a dropped host tears the task down.
-async fn workspace_task(weak: Weak<WorkspaceHostInner>, mut changed_rx: watch::Receiver<u64>) {
+async fn workspace_task(
+    weak: Weak<WorkspaceHostInner>,
+    mut changed_rx: watch::Receiver<u64>,
+    cancel: tokio_util::sync::CancellationToken,
+) {
     let mut presence =
         tokio::time::interval(std::time::Duration::from_millis(PRESENCE_INTERVAL_MS));
     presence.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     presence.tick().await; // consume the immediate first tick
     let mut save_deadline: Option<tokio::time::Instant> = None;
-    loop {
+    while !cancel.is_cancelled() {
         let sleep_until = save_deadline.unwrap_or_else(tokio::time::Instant::now);
         tokio::select! {
+            _ = cancel.cancelled() => break,
             changed = changed_rx.changed() => {
                 if changed.is_err() {
                     break; // host (and its change sender) is gone
@@ -4758,7 +4893,22 @@ async fn workspace_task(weak: Weak<WorkspaceHostInner>, mut changed_rx: watch::R
             _ = tokio::time::sleep_until(sleep_until), if save_deadline.is_some() => {
                 save_deadline = None;
                 let Some(inner) = weak.upgrade() else { break };
-                if let Err(error) = tokio::task::spawn_blocking(move || inner.save_snapshot()).await {
+                if let Err(error) = tokio::task::spawn_blocking(move || {
+                    #[cfg(feature = "ui-driver-hooks")]
+                    let hooks = crate::driver_hooks::pins_restart_hooks(inner.store.root());
+                    #[cfg(feature = "ui-driver-hooks")]
+                    if let Some(hooks) = &hooks {
+                        let pins = lock(&inner.reg).sidebar_preferences()
+                            .map(|prefs| prefs.scheduled_pinned_task_ids)
+                            .unwrap_or_default();
+                        (hooks.before_debounced_save)(&pins);
+                    }
+                    inner.save_snapshot();
+                    #[cfg(feature = "ui-driver-hooks")]
+                    if let Some(hooks) = hooks {
+                        (hooks.after_debounced_save)();
+                    }
+                }).await {
                     tracing::warn!(%error, "registry snapshot worker failed");
                 }
             }
@@ -5548,6 +5698,45 @@ mod tests {
         reopened.inner.publish();
         assert_eq!(reopened.sidebar_preferences_snapshot().revision, 0);
         assert!(!reopened_watch.has_changed().unwrap());
+    }
+
+    /// A pin is a debounced registry write: quitting must flush it, and a host
+    /// reopened on the same stores must see it. The ui-driver's `restart` step
+    /// relies on this (`Session::shutdown_engine`).
+    #[tokio::test]
+    async fn a_scheduled_pin_survives_shutdown_and_reopen() {
+        use super::*;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(DocsStore::open(dir.path()).unwrap());
+        let config = || WorkspaceHostConfig {
+            device_id: "test-device".into(),
+            device_name: "Test device".into(),
+            platform: "linux".into(),
+            org_id: "test-org".into(),
+            user_id: "test-user".into(),
+            edge: None,
+        };
+        let host = WorkspaceHost::open(store.clone(), config()).unwrap();
+        let pin = |task: &str, pinned: bool| mast_proto::SidebarPinChange::Section {
+            change: mast_proto::SidebarSectionChange::PinScheduled {
+                task_id: task.into(),
+                pinned,
+            },
+        };
+        host.change_sidebar_pin(&pin("weekly", true)).unwrap();
+        host.change_sidebar_pin(&pin("daily", true)).unwrap();
+        host.change_sidebar_pin(&pin("daily", false)).unwrap();
+        // Graceful teardown, as the app's quit handler runs it; no explicit
+        // persist, so only the shutdown flush can have written the pins.
+        host.shutdown();
+        drop(host);
+
+        let reopened = WorkspaceHost::open(store, config()).unwrap();
+        assert_eq!(
+            reopened.sidebar_preferences_snapshot().scheduled_pinned_task_ids,
+            ["weekly"]
+        );
     }
 
     #[tokio::test]

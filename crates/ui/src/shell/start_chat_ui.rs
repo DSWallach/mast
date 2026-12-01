@@ -1168,6 +1168,7 @@ impl Shell {
             target_device_id: None,
             account_id,
             standing_role: dialog.standing_role,
+            launch_role: None,
         };
         // Same inputs → same operation id (a retry completes the same start).
         let inputs = serde_json::to_string(&params).unwrap_or_default();

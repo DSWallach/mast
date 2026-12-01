@@ -107,6 +107,7 @@ pub(crate) fn decode_space_settings(row: Option<&RegistryRow>) -> WorkOutlineSpa
             .unwrap_or(mast_proto::work_outline::DEFAULT_COORDINATOR_HANDOFF_TOKENS),
         manager_default_model: decode_model(row, "managerDefaultModel"),
         worker_default_model: decode_model(row, "workerDefaultModel"),
+        role_model_defaults: super::role_model_defaults::decode_role_model_defaults(row),
         linear_enabled: row
             .and_then(|row| row.fields.get("linearEnabled"))
             .and_then(Value::as_bool)
@@ -269,14 +270,23 @@ impl RegistryDoc {
             ));
         }
         let planned = match self.row_state(KIND_WORK_OUTLINE_SPACE_SETTINGS, &p.space_id) {
-            RowState::Live => Planned::update(
-                KIND_WORK_OUTLINE_SPACE_SETTINGS,
-                &p.space_id,
-                BTreeMap::from([
+            RowState::Live => {
+                let mut set = BTreeMap::from([
                     ("workerContextWindow".to_owned(), json!(p.tokens)),
                     ("updatedAt".to_owned(), json!(now_ms)),
-                ]),
-            ),
+                ]);
+                // The legacy field is the Worker window's home, so a window the
+                // new store held for the role is released.
+                let row = self.overlay_row(KIND_WORK_OUTLINE_SPACE_SETTINGS, &p.space_id);
+                if let Some((field, value)) = super::role_model_defaults::reset_cell(
+                    row.as_ref(),
+                    mast_proto::LaunchRole::Worker,
+                    |setting| setting.context_window = mast_proto::FieldSetting::Inherit,
+                ) {
+                    set.insert(field, value);
+                }
+                Planned::update(KIND_WORK_OUTLINE_SPACE_SETTINGS, &p.space_id, set)
+            }
             RowState::Absent => {
                 if p.tokens.is_none() {
                     return Ok(());
@@ -382,51 +392,40 @@ impl RegistryDoc {
         self.commit(vec![planned], &[(super::KIND_SPACES, p.space_id.as_str())])
     }
 
-    /// Absent or empty stores null (the built-in default, so a later change of
-    /// it reaches the Space).
+    /// A legacy `setRoleDefaultModel`, applied as a `setRoleModelDefault` on the
+    /// Space for the same role, so the role's effort and window stay as they
+    /// are. Absent or empty is `inherit`, the built-in default, so a later
+    /// change of it reaches the Space.
     pub fn set_role_default_model(
         &mut self,
         p: &mast_proto::work_outline::SetRoleDefaultModelParams,
         now_ms: i64,
     ) -> Outcome<()> {
         use mast_proto::work_outline::DefaultModelRole;
-        check_operation_id(&p.operation_id)?;
-        self.require_space(&p.space_id)?;
         let model = p.model.as_deref().map(str::trim).filter(|m| !m.is_empty());
-        if model.is_some_and(|m| m.len() > 200 || m.chars().any(char::is_control)) {
-            return Err(invalid("The model id is not valid"));
-        }
-        let field = match p.role {
-            DefaultModelRole::Manager => "managerDefaultModel",
-            DefaultModelRole::Worker => "workerDefaultModel",
+        let setting = match model {
+            Some(model) => mast_proto::FieldSetting::Value(mast_proto::StandingRoleModel {
+                harness: "claude-code".into(),
+                model: Some(model.to_owned()),
+            }),
+            None => mast_proto::FieldSetting::Inherit,
         };
-        let planned = match self.row_state(KIND_WORK_OUTLINE_SPACE_SETTINGS, &p.space_id) {
-            RowState::Live => Planned::update(
-                KIND_WORK_OUTLINE_SPACE_SETTINGS,
-                &p.space_id,
-                BTreeMap::from([
-                    (field.to_owned(), json!(model)),
-                    ("updatedAt".to_owned(), json!(now_ms)),
-                ]),
-            ),
-            RowState::Absent => {
-                if model.is_none() {
-                    return Ok(());
-                }
-                Planned::upsert(
-                    KIND_WORK_OUTLINE_SPACE_SETTINGS,
-                    &p.space_id,
-                    BTreeMap::from([
-                        ("spaceId".to_owned(), json!(p.space_id)),
-                        (field.to_owned(), json!(model)),
-                        ("updatedAt".to_owned(), json!(now_ms)),
-                        ("v".to_owned(), json!(WORK_OUTLINE_ROW_VERSION)),
-                    ]),
-                )
-            }
-            RowState::Tombstoned => return Err(not_found("This Space's settings were deleted")),
-        };
-        self.commit(vec![planned], &[(super::KIND_SPACES, p.space_id.as_str())])
+        self.set_role_model_default(
+            &mast_proto::work_outline::SetRoleModelDefaultParams {
+                space_id: p.space_id.clone(),
+                work_item_id: None,
+                role: match p.role {
+                    DefaultModelRole::Manager => mast_proto::LaunchRole::Manager,
+                    DefaultModelRole::Worker => mast_proto::LaunchRole::Worker,
+                },
+                model: Some(setting),
+                effort: None,
+                context_window: None,
+                dismissed: mast_proto::work_outline::FieldPatch::Unchanged,
+                operation_id: p.operation_id.clone(),
+            },
+            now_ms,
+        )
     }
 
     /// Whether the Space has Linear turned on (its settings row says so).

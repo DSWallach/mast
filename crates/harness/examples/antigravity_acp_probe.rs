@@ -1,6 +1,6 @@
 //! live probe: the installed antigravity acp server's raw model catalog and,
 //! with `--prompt`, the session updates and usage one short turn produces.
-//! run from a directory outside any zeron project so preview discovery never
+//! run from a directory outside any mast project so preview discovery never
 //! probes the server's ports.
 #![allow(clippy::disallowed_methods)] // spawn sites here are tests/build scripts (post-mortem P3)
 use std::process::Stdio;
@@ -84,7 +84,7 @@ async fn main() {
 
     let init = call("initialize", json!({
         "protocolVersion": 1,
-        "clientInfo": { "name": "zeron-probe", "version": "0" },
+        "clientInfo": { "name": "mast-probe", "version": "0" },
         "clientCapabilities": { "fs": { "readTextFile": false, "writeTextFile": false }, "terminal": false },
     }))
     .await;

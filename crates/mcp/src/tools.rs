@@ -48,8 +48,8 @@ use crate::transcript::{RenderOptions, RenderedMessage, cap_messages, render_ent
 
 pub(crate) mod tool_catalog;
 use tool_catalog::{
-    DIFF_TARGET_TOOLS, artifact_catalog, catalog, diff_target_catalog, friction_catalog,
-    peer_catalog, work_outline_catalog,
+    DIFF_TARGET_TOOLS, artifact_catalog, catalog, diff_target_catalog, directive_catalog,
+    friction_catalog, peer_catalog, work_outline_catalog,
 };
 
 /// Default and ceiling for the blocking waits.
@@ -75,7 +75,7 @@ pub struct ToolDef {
 }
 
 pub struct Tools {
-    zeron: Arc<Mast>,
+    mast: Arc<Mast>,
 }
 
 /// The admin-only workflow pack tools; none takes an idempotency key (apply
@@ -95,6 +95,7 @@ fn is_engine_agent_tool(name: &str) -> bool {
         || name == mast_proto::mast_management::TOOL
         || agent_tool_names::WORK_OUTLINE.contains(&name)
         || agent_tool_names::ARTIFACTS.contains(&name)
+        || agent_tool_names::DIRECTIVES.contains(&name)
         || DIFF_TARGET_TOOLS.contains(&name)
         || name == agent_tool_names::REPORT_FRICTION
         || name == agent_tool_names::LIST_FRICTION
@@ -437,6 +438,22 @@ fn summarize_chat(chat: &Chat, spaces: &[Space], sessions: &[Session]) -> Value 
     })
 }
 
+/// `heldUpdates` for a chat summary: `{count, reports, reason, oldestAgeSecs,
+/// nextDeliveryAtMs}`, or `None` when nothing is held.
+fn held_updates_summary(status: &mast_proto::WakeStatus, now_ms: i64) -> Option<Value> {
+    let oldest = status.held.iter().map(|event| event.at_ms).min()?;
+    let reports = status.held.iter()
+        .filter(|event| event.kind == mast_proto::WakeEventKind::WorkerReport)
+        .count();
+    Some(json!({
+        "count": status.held.len(),
+        "reports": reports,
+        "reason": status.hold_reason,
+        "oldestAgeSecs": (now_ms - oldest).max(0) / 1000,
+        "nextDeliveryAtMs": status.next_delivery_at_ms,
+    }))
+}
+
 /// Add `archivable` and `reason` to a chat summary when the engine rated it.
 fn with_archivable(
     mut summary: Value,
@@ -457,26 +474,27 @@ fn last_pending_input(messages: &[RenderedMessage]) -> Option<Value> {
 // ---- dispatch ----------------------------------------------------------------
 
 impl Tools {
-    pub fn new(zeron: Arc<Mast>) -> Self {
-        Self { zeron }
+    pub fn new(mast: Arc<Mast>) -> Self {
+        Self { mast }
     }
 
     pub(crate) async fn catalog_role(&self) -> anyhow::Result<Option<mast_proto::AgentRoleProfile>> {
-        Ok(self.zeron.authenticate().await?.and_then(|origin| origin.catalog_role))
+        Ok(self.mast.authenticate().await?.and_then(|origin| origin.catalog_role))
     }
 
     /// The original tools, plus the Work Outline agent tools when the
     /// engine injected this server with a token.
     pub fn list(&self) -> Vec<ToolDef> {
         let mut defs = catalog();
-        if self.zeron.is_peer() {
+        if self.mast.is_peer() {
             defs.extend(peer_catalog());
         }
-        if self.zeron.has_token() {
+        if self.mast.has_token() {
             defs.extend(work_outline_catalog());
             defs.extend(artifact_catalog());
             defs.extend(diff_target_catalog());
             defs.extend(friction_catalog());
+            defs.extend(directive_catalog());
             let catalog = mast_proto::mast_management::operations();
             let methods: Vec<_> = catalog
                 .as_object()
@@ -526,7 +544,7 @@ impl Tools {
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             let value = self
-                .zeron
+                .mast
                 .agent_tool(name, args)
                 .await
                 .map_err(|e| e.to_string())?;
@@ -558,12 +576,12 @@ impl Tools {
         // `AgentToolCall` authenticates the token itself: one round trip.
         if is_engine_agent_tool(name) {
             return self
-                .zeron
+                .mast
                 .agent_tool(name, args)
                 .await
                 .map_err(|e| e.to_string());
         }
-        let origin = self.zeron.authenticate().await.map_err(|e| e.to_string())?;
+        let origin = self.mast.authenticate().await.map_err(|e| e.to_string())?;
         let origin = origin.as_ref();
         if !tool_catalog::tool_visible(origin.and_then(|origin| origin.catalog_role), name) {
             return Err("tool is not available to this role".into());
@@ -586,13 +604,13 @@ impl Tools {
             "archive_chat" => self.archive_chat(origin, parse(args)?).await,
             // Their errors carry the cause in the chain (a refused bundle, a
             // missing base); show all of it.
-            "peer_push_branch" if self.zeron.is_peer() => {
-                return crate::peer_git::push_branch(&self.zeron, parse(args)?)
+            "peer_push_branch" if self.mast.is_peer() => {
+                return crate::peer_git::push_branch(&self.mast, parse(args)?)
                     .await
                     .map_err(|e| format!("{e:#}"));
             }
-            "peer_fetch_branch" if self.zeron.is_peer() => {
-                return crate::peer_git::fetch_branch(&self.zeron, parse(args)?)
+            "peer_fetch_branch" if self.mast.is_peer() => {
+                return crate::peer_git::fetch_branch(&self.mast, parse(args)?)
                     .await
                     .map_err(|e| format!("{e:#}"));
             }
@@ -605,10 +623,10 @@ impl Tools {
     /// registry, so `parentChatId` is null while its reports still reach that
     /// parent. Say so on the summary instead of leaving it to read as "no parent".
     async fn with_remote_parent(&self, mut summary: Value, chat: &Chat) -> Value {
-        if chat.parent_chat_id.is_some() || self.zeron.is_peer() {
+        if chat.parent_chat_id.is_some() || self.mast.is_peer() {
             return summary;
         }
-        let remote = self.zeron.call(methods::GET_REMOTE_PARENT, json!({ "chatId": chat.id })).await
+        let remote = self.mast.call(methods::GET_REMOTE_PARENT, json!({ "chatId": chat.id })).await
             .ok().and_then(|reply| reply.get("remoteParent").cloned()).filter(|v| !v.is_null());
         if let Some(remote) = remote {
             summary["remoteParent"] = remote;
@@ -620,14 +638,26 @@ impl Tools {
         summary
     }
 
+    /// Worker updates this engine holds for `chat_id` (it is their parent):
+    /// how many, why, and how old, so an orchestrator can see reports that
+    /// have not reached it yet. `None` when nothing is held or on a peer.
+    async fn held_updates(&self, chat_id: &str) -> Option<Value> {
+        if self.mast.is_peer() {
+            return None;
+        }
+        let reply = self.mast.call(methods::GET_WAKE_STATUS, json!({ "chatId": chat_id })).await.ok()?;
+        let status: mast_proto::WakeStatus = serde_json::from_value(reply).ok()?;
+        held_updates_summary(&status, chrono::Utc::now().timestamp_millis())
+    }
+
     async fn whoami(&self, origin: Option<&AgentOrigin>) -> anyhow::Result<Value> {
-        let local_device = self.zeron.local_device_id().await?;
-        let engine = self.zeron.engine_info().await.unwrap_or(Value::Null);
+        let local_device = self.mast.local_device_id().await?;
+        let engine = self.mast.engine_info().await.unwrap_or(Value::Null);
         let chat = match origin {
-            Some(origin) => match self.zeron.resolve_chat(&origin.chat_id).await {
+            Some(origin) => match self.mast.resolve_chat(&origin.chat_id).await {
                 Ok(chat) => {
                     let (spaces, sessions) =
-                        tokio::try_join!(self.zeron.spaces(), self.zeron.sessions())?;
+                        tokio::try_join!(self.mast.spaces(), self.mast.sessions())?;
                     let summary = summarize_chat(&chat, &spaces, &sessions);
                     self.with_remote_parent(summary, &chat).await
                 }
@@ -687,7 +717,7 @@ impl Tools {
 
     async fn list_devices(&self, origin: Option<&AgentOrigin>) -> anyhow::Result<Value> {
         let (mut devices, local) =
-            tokio::try_join!(self.zeron.devices(), self.zeron.local_device_id())?;
+            tokio::try_join!(self.mast.devices(), self.mast.local_device_id())?;
         if let Some(origin) = origin.filter(|o| !o.personal_assistant) {
             devices.retain(|d| d.id == origin.device_id);
         }
@@ -704,7 +734,7 @@ impl Tools {
     }
 
     async fn list_projects(&self, origin: Option<&AgentOrigin>) -> anyhow::Result<Value> {
-        let (mut spaces, devices) = tokio::try_join!(self.zeron.spaces(), self.zeron.devices())?;
+        let (mut spaces, devices) = tokio::try_join!(self.mast.spaces(), self.mast.devices())?;
         if let Some(origin) = origin.filter(|o| !o.personal_assistant) {
             spaces.retain(|s| s.id == origin.space_id);
         }
@@ -722,7 +752,7 @@ impl Tools {
     }
 
     async fn list_harnesses(&self) -> anyhow::Result<Value> {
-        let harnesses = self.zeron.harnesses().await?;
+        let harnesses = self.mast.harnesses().await?;
         Ok(json!({
             "harnesses": harnesses.iter().map(|h| json!({
                 "id": h.id,
@@ -738,7 +768,7 @@ impl Tools {
     async fn list_models(&self, args: ListModelsArgs) -> anyhow::Result<Value> {
         let harness: HarnessId =
             parse_enum("harness", &args.harness).map_err(anyhow::Error::msg)?;
-        let models = self.zeron.models(harness).await?;
+        let models = self.mast.models(harness).await?;
         Ok(json!({
             "harness": harness,
             "models": models.iter().map(|m| json!({
@@ -756,9 +786,9 @@ impl Tools {
         args: ListChatsArgs,
     ) -> anyhow::Result<Value> {
         let (mut chats, spaces, sessions) = tokio::try_join!(
-            self.zeron.chats(),
-            self.zeron.spaces(),
-            self.zeron.sessions()
+            self.mast.chats(),
+            self.mast.spaces(),
+            self.mast.sessions()
         )?;
         if let Some(origin) = origin.filter(|o| !o.personal_assistant) {
             let scope = if args.workers {
@@ -775,11 +805,11 @@ impl Tools {
             }
         }
         if let Some(project) = args.project.as_deref() {
-            let space = self.zeron.resolve_space(project).await?;
+            let space = self.mast.resolve_space(project).await?;
             chats.retain(|c| c.space_id.as_deref() == Some(space.id.as_str()));
         }
         if args.device.is_some() {
-            let device = self.zeron.resolve_device_id(args.device.as_deref()).await?;
+            let device = self.mast.resolve_device_id(args.device.as_deref()).await?;
             chats.retain(|c| c.device_id == device);
         }
         // Predecessors of a standing role stay readable by id (`read_chat`)
@@ -818,18 +848,21 @@ impl Tools {
             .reach_chat(origin, &args.chat, Reach::SelfOrChild)
             .await?;
         let (spaces, sessions, entries) = tokio::try_join!(
-            self.zeron.spaces(),
-            self.zeron.sessions(),
-            self.zeron.transcript(&chat.id)
+            self.mast.spaces(),
+            self.mast.sessions(),
+            self.mast.transcript(&chat.id)
         )?;
         let rendered = render_entries(&entries, RenderOptions::default());
         let info = self.chat_archive_info(origin, &[&chat]).await;
         let mut summary =
             with_archivable(summarize_chat(&chat, &spaces, &sessions), &info, &chat.id);
         summary = self.with_remote_parent(summary, &chat).await;
+        if let Some(held) = self.held_updates(&chat.id).await {
+            summary["heldUpdates"] = held;
+        }
         summary["messageCount"] = json!(rendered.len());
         let transcript_input = last_pending_input(&rendered).unwrap_or(Value::Null);
-        if self.zeron.is_peer() {
+        if self.mast.is_peer() {
             // The transcript can retain a pending chip while the host is already
             // working again. Pairing permits reading it, but the live session is
             // the source of truth for whether this request is still actionable.
@@ -857,11 +890,11 @@ impl Tools {
         harnesses: &[HarnessInfo],
         pins: &ReusePins,
     ) -> anyhow::Result<Option<(Chat, String)>> {
-        let outline = self.zeron.agent_tool(agent_tool_names::READ_SUBTREE,
+        let outline = self.mast.agent_tool(agent_tool_names::READ_SUBTREE,
             json!({"workItemId": item, "maxDepth": 0, "includeCompleted": true, "includeLaunchChatIds": true})).await?;
         let ids: std::collections::HashSet<&str> = outline["launchChatIds"]
             .as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-        let (chats, sessions) = tokio::try_join!(self.zeron.chats(), self.zeron.sessions())?;
+        let (chats, sessions) = tokio::try_join!(self.mast.chats(), self.mast.sessions())?;
         Ok(chats.into_iter()
             .filter(|chat| !chat.archived && chat.id != origin.chat_id && ids.contains(chat.id.as_str()))
             .filter(|chat| pins.admits(chat))
@@ -895,7 +928,7 @@ impl Tools {
     ) -> anyhow::Result<Value> {
         let existing_id = claim["reuseChatId"].as_str().expect("claimed chat id");
         let chat = self.reach_chat(Some(origin), existing_id, Reach::MessageScope).await?;
-        let sessions = self.zeron.sessions().await?;
+        let sessions = self.mast.sessions().await?;
         let (status, _) = status_of(session_for(&sessions, &chat).as_ref());
         let mut result = json!({"chatId": chat.id, "status": status, "workItemId": work_item_id,
             "reusedExisting": true, "replayed": claim["replayed"]});
@@ -930,7 +963,7 @@ impl Tools {
             ),
             None => None,
         };
-        let harnesses = self.zeron.harnesses().await?;
+        let harnesses = self.mast.harnesses().await?;
         let harness = match args.harness.as_deref() {
             Some(raw) => {
                 let id: HarnessId = parse_enum("harness", raw).map_err(anyhow::Error::msg)?;
@@ -948,7 +981,7 @@ impl Tools {
         let catalog = if args.context_window.is_some()
             || args.model.as_deref().is_some_and(|m| !m.trim().is_empty())
         {
-            Some(self.zeron.models(harness).await)
+            Some(self.mast.models(harness).await)
         } else {
             None
         };
@@ -978,7 +1011,7 @@ impl Tools {
         // bounds the child's cwd).
         let caller = match origin {
             Some(origin) => Some(
-                self.zeron
+                self.mast
                     .chats()
                     .await?
                     .into_iter()
@@ -1077,7 +1110,7 @@ impl Tools {
         if let Some(peer) = args.peer.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
             // A Lead on a paired device: this engine (the Manager's) admits it
             // against the whole project, then asks the device to create it.
-            if self.zeron.is_peer() {
+            if self.mast.is_peer() {
                 anyhow::bail!("peer is for a Manager's own server; a paired device cannot start a Lead");
             }
             let (Some(_origin), Some(key)) = (origin, agent_key.as_deref()) else {
@@ -1091,7 +1124,7 @@ impl Tools {
             let space = args.peer_project.as_deref().map(str::trim).filter(|p| !p.is_empty())
                 .ok_or_else(|| anyhow::anyhow!("a Lead on a paired device needs peerProject (its Space id there)"))?;
             let reply = self
-                .zeron
+                .mast
                 .agent_tool(
                     agent_tool_names::LAUNCH_PEER_LEAD,
                     json!({ "idempotencyKey": key, "workItemId": item, "peer": peer, "spaceId": space, "config": config }),
@@ -1107,9 +1140,9 @@ impl Tools {
             // The personal assistant: any Space (on that Space's device), or
             // no Space on any device.
             (Some(origin), Some(project)) if origin.personal_assistant => {
-                let space = self.zeron.resolve_space(project).await?;
+                let space = self.mast.resolve_space(project).await?;
                 if let Some(device) = args.device.as_deref()
-                    && self.zeron.resolve_device_id(Some(device)).await? != space.device_id
+                    && self.mast.resolve_device_id(Some(device)).await? != space.device_id
                 {
                     anyhow::bail!(
                         "that Space is on another device; omit device or name the Space's own"
@@ -1120,12 +1153,12 @@ impl Tools {
             }
             (Some(origin), None) if origin.personal_assistant && args.device.is_some() => (
                 None,
-                self.zeron.resolve_device_id(args.device.as_deref()).await?,
+                self.mast.resolve_device_id(args.device.as_deref()).await?,
             ),
             // Agent mode: the token's Space on the token's device, only.
             (Some(origin), project) => {
                 let space = self
-                    .zeron
+                    .mast
                     .resolve_space(project.unwrap_or(&origin.space_id))
                     .await?;
                 if space.id != origin.space_id {
@@ -1135,7 +1168,7 @@ impl Tools {
                     );
                 }
                 if let Some(device) = args.device.as_deref()
-                    && self.zeron.resolve_device_id(Some(device)).await? != origin.device_id
+                    && self.mast.resolve_device_id(Some(device)).await? != origin.device_id
                 {
                     anyhow::bail!("agents can only create chats on their own device");
                 }
@@ -1145,13 +1178,13 @@ impl Tools {
                 (Some(space), origin.device_id.clone())
             }
             (None, Some(project)) => {
-                let space = self.zeron.resolve_space(project).await?;
+                let space = self.mast.resolve_space(project).await?;
                 let device_id = space.device_id.clone();
                 (Some(space), device_id)
             }
             (None, None) => (
                 None,
-                self.zeron.resolve_device_id(args.device.as_deref()).await?,
+                self.mast.resolve_device_id(args.device.as_deref()).await?,
             ),
         };
         let cwd = args
@@ -1194,7 +1227,7 @@ impl Tools {
             && let Some(prompt) = args.prompt.as_deref().filter(|p| !p.trim().is_empty())
         {
             let current = self
-                .zeron
+                .mast
                 .agent_tool(agent_tool_names::READ_CURRENT, json!({}))
                 .await?;
             if let Some(destination) = current.get("workerDestinationId").and_then(Value::as_str) {
@@ -1209,7 +1242,7 @@ impl Tools {
                     .take(80)
                     .collect();
                 let created = self
-                    .zeron
+                    .mast
                     .agent_tool(
                         agent_tool_names::CREATE_CHILD,
                         json!({
@@ -1255,8 +1288,8 @@ impl Tools {
             // own machine, which this engine cannot look up. The device keeps
             // it as an opaque id and hands the worker's reports back to the
             // caller's engine.
-            Some(key) if self.zeron.is_peer() => Some(key.to_owned()),
-            Some(key) => Some(self.zeron.resolve_chat(key).await?.id),
+            Some(key) if self.mast.is_peer() => Some(key.to_owned()),
+            Some(key) => Some(self.mast.resolve_chat(key).await?.id),
             None => None,
         };
         let parent_chat_id = match (origin, explicit_parent) {
@@ -1323,7 +1356,7 @@ impl Tools {
                 if lead { inputs["standingRole"] = json!("lead"); }
                 let inputs_hash =
                     mast_proto::derive_id(&inputs.to_string(), "mcp-create-chat-inputs");
-                let claim = self.zeron
+                let claim = self.mast
                     .agent_tool(
                         agent_tool_names::CLAIM_CHILD_CHAT,
                         json!({ "idempotencyKey": key, "inputsHash": inputs_hash,
@@ -1338,7 +1371,7 @@ impl Tools {
                 }
                 let chat_id = mast_proto::derive_id(&operation_id, mast_proto::roles::CHAT);
                 let existing = self
-                    .zeron
+                    .mast
                     .chats()
                     .await?
                     .into_iter()
@@ -1372,7 +1405,7 @@ impl Tools {
                     model = None;
                 }
                 let reply = self
-                    .zeron
+                    .mast
                     .agent_tool(
                         agent_tool_names::LAUNCH_CHILD_CHAT,
                         json!({
@@ -1451,7 +1484,7 @@ impl Tools {
                 mutate["cwd"] = json!(cwd);
             }
             // `createChat` is a no-op for an existing row (never a retarget).
-            self.zeron.mutate(mutate).await?;
+            self.mast.mutate(mutate).await?;
         }
         // A replay leaves the title alone (the user may have renamed it).
         if let Some(title) = args
@@ -1460,7 +1493,7 @@ impl Tools {
             .map(str::trim)
             .filter(|t| !t.is_empty() && !replayed)
         {
-            self.zeron
+            self.mast
                 .mutate(json!({ "op": "renameChat", "chatId": chat_id, "title": title }))
                 .await?;
         }
@@ -1533,7 +1566,7 @@ impl Tools {
                 // Run from the child's stored config (only the prompt is ours).
                 Some(key) => {
                     let queued = self
-                        .zeron
+                        .mast
                         .agent_tool(
                             agent_tool_names::QUEUE_CHILD_CHAT_TURN,
                             json!({
@@ -1582,7 +1615,7 @@ impl Tools {
         {
             args.limit = self.fence_worker_read(origin, &chat, args.limit).await?;
         }
-        let entries = self.zeron.transcript(&chat.id).await?;
+        let entries = self.mast.transcript(&chat.id).await?;
         let rendered = render_entries(
             &entries,
             RenderOptions {
@@ -1629,7 +1662,7 @@ impl Tools {
         use mast_proto::context_slice::{ReadChatFacts, classify_chat, worker_read_chat_window};
 
         let caller_parent = self
-            .zeron
+            .mast
             .chats()
             .await?
             .into_iter()
@@ -1670,7 +1703,7 @@ impl Tools {
         }
         let caller = match origin {
             Some(origin) => Some(
-                self.zeron
+                self.mast
                     .chats()
                     .await?
                     .into_iter()
@@ -1725,9 +1758,9 @@ impl Tools {
             return Ok(json!({ "chatId": chat.id, "title": chat.title, "sent": sent }));
         }
         let (spaces, sessions, harnesses) = tokio::try_join!(
-            self.zeron.spaces(),
-            self.zeron.sessions(),
-            self.zeron.harnesses()
+            self.mast.spaces(),
+            self.mast.sessions(),
+            self.mast.harnesses()
         )?;
         let space = chat
             .space_id
@@ -1779,7 +1812,7 @@ impl Tools {
                     "completion cannot be combined with finalHandback: report the tested commit first, then hand back"
                 );
             }
-            let sent = self.zeron.agent_tool(agent_tool_names::FINAL_HANDBACK, json!({
+            let sent = self.mast.agent_tool(agent_tool_names::FINAL_HANDBACK, json!({
                 "expectedGeneration": handback.assignment_generation,
                 "idempotencyKey": handback.idempotency_key,
                 "keepChat": handback.keep_chat,
@@ -1787,7 +1820,7 @@ impl Tools {
             })).await?;
             return Ok(json!({ "parentChatId": sent["parentChatId"], "sent": sent }));
         }
-        let me = self.zeron.resolve_chat(&origin.chat_id).await?;
+        let me = self.mast.resolve_chat(&origin.chat_id).await?;
         // The engine decides: a worker a paired device started has no parent
         // chat here, yet its reports are kept for that device to collect.
         let sent = self.send_report(origin, text, args.completion.as_ref()).await?;
@@ -1803,7 +1836,7 @@ impl Tools {
         text: &str,
         completion: Option<&mast_proto::ReportCompletion>,
     ) -> anyhow::Result<Value> {
-        self.zeron
+        self.mast
             .call(
                 methods::REPORT_TO_PARENT,
                 json!({ "chatId": origin.chat_id, "text": text, "completion": completion }),
@@ -1842,7 +1875,7 @@ impl Tools {
                     )
                 })?;
             return self
-                .zeron
+                .mast
                 .agent_tool(
                     agent_tool_names::CHAT_ARCHIVE,
                     json!({
@@ -1853,7 +1886,7 @@ impl Tools {
                 .await;
         }
         let chat = self.reach_chat(origin, &args.chat, Reach::Child).await?;
-        self.zeron
+        self.mast
             .mutate(json!({ "op": "setChatArchived", "chatId": chat.id, "archived": archived }))
             .await?;
         Ok(json!({ "chatId": chat.id, "title": chat.title, "archived": archived }))
@@ -1866,7 +1899,7 @@ impl Tools {
     ) -> anyhow::Result<Value> {
         let chat = self.reach_chat(origin, &args.chat, Reach::Child).await?;
         let command_id = self
-            .zeron
+            .mast
             .queue_command(&chat.id, &SessionCommandPayload::Interrupt {})
             .await?;
         Ok(json!({ "chatId": chat.id, "commandId": command_id }))
@@ -1878,7 +1911,7 @@ impl Tools {
         args: RespondArgs,
     ) -> anyhow::Result<Value> {
         let chat = self.reach_chat(origin, &args.chat, Reach::Child).await?;
-        let entries = self.zeron.transcript(&chat.id).await?;
+        let entries = self.mast.transcript(&chat.id).await?;
         let rendered = render_entries(&entries, RenderOptions::default());
         let pending = last_pending_input(&rendered)
             .ok_or_else(|| anyhow::anyhow!("chat {} has no pending question", short(&chat.id)))?;
@@ -1918,7 +1951,7 @@ impl Tools {
                 .await?;
         }
         let command_id = self
-            .zeron
+            .mast
             .queue_command(
                 &chat.id,
                 &SessionCommandPayload::RespondInput {
@@ -1958,7 +1991,7 @@ impl Tools {
             return Ok(());
         }
         let caller = self
-            .zeron
+            .mast
             .chats()
             .await?
             .into_iter()
@@ -1994,7 +2027,7 @@ impl Tools {
                 "cannot approve a remote device's command prompt from a Rules-mode chat; answer No or let the user approve it"
             );
         }
-        let spaces = self.zeron.spaces().await?;
+        let spaces = self.mast.spaces().await?;
         let Some(space) = spaces
             .iter()
             .find(|s| s.id == space_id && s.device_id == origin.device_id)
@@ -2004,7 +2037,7 @@ impl Tools {
             );
         };
         let outline_value = self
-            .zeron
+            .mast
             .snapshot(methods::WATCH_WORK_OUTLINE, json!({ "spaceId": space_id }))
             .await
             .map_err(|_| {
@@ -2062,7 +2095,7 @@ impl Tools {
         ids: &[String],
     ) -> Option<std::collections::HashMap<String, Value>> {
         let reply = self
-            .zeron
+            .mast
             .agent_tool(
                 agent_tool_names::CHAT_ARCHIVE_INFO,
                 json!({ "chatIds": ids }),
@@ -2082,7 +2115,7 @@ impl Tools {
         reach: Reach,
     ) -> anyhow::Result<Chat> {
         let Some(origin) = origin else {
-            return self.zeron.resolve_chat(key).await;
+            return self.mast.resolve_chat(key).await;
         };
         let allow_self = !matches!(
             reach,
@@ -2090,7 +2123,7 @@ impl Tools {
         );
         // Admin chats reach their whole Space for everything but interrupt/respond.
         let admin_ok = reach != Reach::Child;
-        let all = self.zeron.chats().await?;
+        let all = self.mast.chats().await?;
         // The personal assistant reaches every chat of every Space (itself
         // only where the reach allows it).
         if origin.personal_assistant {
@@ -2201,7 +2234,7 @@ impl Tools {
     /// The engine's project-scope reply, one call (`chatIds`,
     /// `handoffSourceChatIds`, and `managerChatIds` for a manager token).
     async fn project_scope(&self) -> Option<Value> {
-        self.zeron
+        self.mast
             .agent_tool(agent_tool_names::PROJECT_SCOPE_CHATS, json!({}))
             .await
             .ok()
@@ -2217,7 +2250,7 @@ impl Tools {
         if origin_id == target.id {
             return text.to_owned();
         }
-        let title = match self.zeron.resolve_chat(origin_id).await {
+        let title = match self.mast.resolve_chat(origin_id).await {
             Ok(chat) => chat.title,
             Err(_) => None,
         };
@@ -2298,25 +2331,25 @@ impl Tools {
                     let command = SessionCommandPayload::AutoMessage {
                         request: run_request(chat, space, harness, text), message_id, instructions: None,
                     };
-                    self.zeron.call(methods::QUEUE_COMMAND, json!({"chatId": chat.id, "commandId": command_id, "command": command})).await?;
+                    self.mast.call(methods::QUEUE_COMMAND, json!({"chatId": chat.id, "commandId": command_id, "command": command})).await?;
                     command_id
                 }
                 "run" | "steer" => {
                     let command = if chosen == "run" {
                         SessionCommandPayload::Run { request: run_request(chat, space, harness, text), message_id }
                     } else { SessionCommandPayload::Steer { prompt: text, message_id: Some(message_id) } };
-                    self.zeron.call(methods::QUEUE_COMMAND, json!({"chatId": chat.id, "commandId": command_id, "command": command})).await?;
+                    self.mast.call(methods::QUEUE_COMMAND, json!({"chatId": chat.id, "commandId": command_id, "command": command})).await?;
                     command_id
                 }
                 _ => {
-                    self.zeron.call(methods::QUEUE_MESSAGE, json!({"chatId": chat.id, "messageId": message_id, "text": text, "holdForTurnEnd": true})).await?;
+                    self.mast.call(methods::QUEUE_MESSAGE, json!({"chatId": chat.id, "messageId": message_id, "text": text, "holdForTurnEnd": true})).await?;
                     message_id
                 }
             }
         } else { match chosen {
             "run" => {
                 let request = run_request(chat, space, harness, text);
-                self.zeron
+                self.mast
                     .queue_command(
                         &chat.id,
                         &SessionCommandPayload::Run {
@@ -2327,7 +2360,7 @@ impl Tools {
                     .await?
             }
             "steer" => {
-                self.zeron
+                self.mast
                     .queue_command(
                         &chat.id,
                         &SessionCommandPayload::Steer {
@@ -2337,7 +2370,7 @@ impl Tools {
                     )
                     .await?
             }
-            _ => self.zeron.queue_message(&chat.id, &text).await?,
+            _ => self.mast.queue_message(&chat.id, &text).await?,
         }};
         Ok(json!({
             "delivery": chosen,
@@ -2358,11 +2391,11 @@ impl Tools {
     ) -> anyhow::Result<Value> {
         let started = std::time::Instant::now();
         let (outcome, session) = self
-            .zeron
+            .mast
             .wait_for_turn(chat, baseline, expect_turn, wait_duration(requested_secs))
             .await?;
         let elapsed_secs = started.elapsed().as_secs();
-        let entries = self.zeron.transcript(&chat.id).await.unwrap_or_default();
+        let entries = self.mast.transcript(&chat.id).await.unwrap_or_default();
         let rendered = render_entries(&entries, RenderOptions::default());
         let replies: Vec<&RenderedMessage> = rendered
             .iter()

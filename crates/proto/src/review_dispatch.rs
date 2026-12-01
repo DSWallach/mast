@@ -8,7 +8,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::CreateChatForWorkItemParams;
+use crate::{CreateChatForWorkItemParams, HarnessId};
 
 /// Longest test evidence kept on a record, in bytes.
 pub const MAX_DISPATCH_EVIDENCE_BYTES: usize = 4096;
@@ -104,8 +104,28 @@ pub struct DispatchRecord {
     /// The exact launch a retry replays. Absent while blocked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch: Option<CreateChatForWorkItemParams>,
+    /// A review: the reviewer the dispatch chose and why. Absent when the
+    /// Reviewer default launched as configured, and on older records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer: Option<RecordedReviewer>,
     pub state: DispatchState,
     pub updated_at: i64,
+}
+
+/// The reviewer a dispatch chose for a review.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordedReviewer {
+    pub harness: HarnessId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// The Reviewer default shared the implementer's family and another
+    /// signed-in family replaced it.
+    pub substituted: bool,
+    /// Why the reviewer is not known to be from another family; `None` exactly
+    /// when it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
 }
 
 fn is_zero(n: &u32) -> bool {

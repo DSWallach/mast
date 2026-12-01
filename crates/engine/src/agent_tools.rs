@@ -55,6 +55,7 @@ mod archive;
 mod await_background;
 pub use await_background::{clear_awaiting_background, declare_awaiting_background, is_awaiting_background};
 mod codespace;
+mod directive_tools;
 pub(crate) use codespace::is_codespace_approval_key;
 pub(crate) mod command_run;
 mod external_run_observed;
@@ -725,6 +726,9 @@ struct ProposeInstructionArgs {
     message_id: Option<String>,
     #[serde(default)]
     tool_call_id: Option<String>,
+    /// A pending proposal this one replaces.
+    #[serde(default)]
+    supersedes_proposal_id: Option<String>,
 }
 
 /// Only the prompt and attachments come from the caller; every other Run
@@ -835,8 +839,9 @@ fn effective_rank(level: SandboxLevel, auto_approve: bool) -> u8 {
     }
 }
 
-/// The config of a worker a Manager starts: the project's worker default
-/// fills in what the Manager left unsaid. A caller that named neither harness
+/// The config of a worker a Manager starts: the resolved Worker default
+/// (`worker_default`, see [`mast_proto::resolve`]) fills in what the Manager
+/// left unsaid. A caller that named neither harness
 /// nor model gets the default harness and model; one that named only the
 /// harness gets the default model when it is the default harness. An explicit
 /// model is always kept. With no config at all the worker takes the default
@@ -844,15 +849,12 @@ fn effective_rank(level: SandboxLevel, auto_approve: bool) -> u8 {
 /// inheriting its Auto and Rules modes, so it passes [`check_child_config`].
 fn manager_worker_config(
     caller: Option<&mast_proto::ChatConfig>,
-    role: &mast_proto::StandingRole,
+    worker_default: Option<mast_proto::StandingRoleModel>,
     config: Option<mast_proto::ChatConfig>,
     harness_omitted: bool,
     model_omitted: bool,
 ) -> Option<mast_proto::ChatConfig> {
-    let default = role
-        .worker_model
-        .clone()
-        .unwrap_or_else(mast_proto::default_manager_worker_model);
+    let default = worker_default.unwrap_or_else(mast_proto::default_manager_worker_model);
     let default_harness: Option<mast_proto::HarnessId> =
         serde_json::from_value(Value::String(default.harness.clone())).ok();
     match config {
@@ -1700,6 +1702,9 @@ impl AgentToolsService {
             }
             tools::APPLY_CONTAINER_TEMPLATE => self.apply_container_template(context, arguments),
             tools::PROPOSE_INSTRUCTION => self.propose_instruction(context, arguments),
+            tools::DIRECTIVE_PROPOSE => self.directive_propose(context, arguments),
+            tools::DIRECTIVE_LIST => self.directive_list(context, arguments),
+            tools::DIRECTIVE_RECORD_COPY => self.directive_record_copy(context, arguments),
             tools::PROPOSE_APPROVAL_RULE => self.propose_approval_rule(context, arguments),
             tools::ADMIN => self.admin(context, arguments),
             tools::WORKFLOW_PACK_EXPORT
@@ -3509,7 +3514,9 @@ impl AgentToolsService {
 
     fn propose_approval_rule(&self, context: &CallContext, arguments: &Value) -> Result<Value, AgentToolError> {
         let label = arguments.get("label").and_then(Value::as_str).unwrap_or("").trim();
-        if label.is_empty() || label.chars().count() > 100 || label.chars().any(char::is_control) { return Err(AgentToolError::invalid("label must contain 1 to 100 printable characters")); }
+        if label.is_empty() || label.chars().count() > 100 || label.chars().any(char::is_control) || label.chars().any(crate::approval_commands::is_hidden) {
+            return Err(AgentToolError::invalid("label must contain 1 to 100 printable characters, with no invisible or direction-changing ones"));
+        }
         let prefix = arguments.get("argvPrefix").cloned().unwrap_or_else(|| json!([]));
         let Some(words) = prefix.as_array() else { return Err(AgentToolError::invalid("argvPrefix must be an array of strings")); };
         if words.iter().any(|word| word.as_str().is_none_or(str::is_empty)) { return Err(AgentToolError::invalid("argvPrefix must contain nonempty strings")); }
@@ -3534,18 +3541,21 @@ impl AgentToolsService {
                 return Err(AgentToolError::invalid("A repository executable requires a relative path, checkout scope, and anchored command regex"));
             }
         }
+        // Before the card exists: a card whose proposal cannot be recorded could never be accepted.
+        self.workspace.approval_proposals().ready().map_err(AgentToolError::invalid)?;
         let mut rule = json!({"label": label, "harness": harness, "argvPrefix": prefix, "commandRegex": regex, "cwdScope": cwd});
-        let mut preview = String::new();
+        let mut description = None;
         if let Some(path) = script {
-            let Some(description) = crate::approval_commands::describe_repository_executable(cwd.unwrap_or_default(), path) else {
+            let Some(found) = crate::approval_commands::describe_repository_executable(cwd.unwrap_or_default(), path) else {
                 return Err(AgentToolError::invalid("repositoryExecutable must be an executable file inside cwdScope, at most 1 MiB"));
             };
             rule["repositoryExecutable"] = json!(path);
-            rule["sha256"] = json!(description.sha256);
-            preview = format!("Pinned contents: sha256 {}, {} bytes. Accepting fails if the file changes first. First lines:\n{}\n\n", description.sha256, description.size, description.head);
+            rule["sha256"] = json!(found.sha256);
+            description = Some(found);
         }
         let rationale = arguments.get("rationale").and_then(Value::as_str).unwrap_or("");
-        let detail = format!("Review this proposed rule. Accept rule enables it; agents cannot enable rules.\n\n{}\n\n{preview}{}", serde_json::to_string_pretty(&rule).unwrap_or_default(), rationale);
+        let detail = crate::approval_commands::proposal_detail(&rule, description.as_ref(), rationale, mast_proto::user_action_limits::MAX_REQUEST_INFO_CHARS)
+            .map_err(AgentToolError::invalid)?;
         // The marker is the request's `dedupeKey`, keyed by the proposing chat and the rule's
         // identity (not its digest): the same chat proposing the same rule again after the script
         // changed updates its one open card, and another chat's proposal is its own visible card.
@@ -3563,7 +3573,23 @@ impl AgentToolsService {
         if let Some(key) = arguments.get("idempotencyKey").filter(|key| key.as_str().is_some_and(|key| !key.trim().is_empty())) {
             request["idempotencyKey"] = key.clone();
         }
-        self.raise_user_action_request(context, &request, ReservedCard::RuleProposal)
+        // A call that replays an earlier idempotency key leaves the first card as it was, so it
+        // must not change the record of what that card proposes.
+        let replayed = request.get("idempotencyKey").is_some() && context.operation_id(&request).is_ok_and(|id| self.work_outline.operation_was_applied(&id));
+        let reply = self.raise_user_action_request(context, &request, ReservedCard::RuleProposal)?;
+        // The host's record of what this card proposes: Accept saves a rule only if it matches.
+        if let Some(request_id) = reply.get("userActionRequestId").and_then(Value::as_str).filter(|_| !replayed) {
+            let harness = serde_json::from_value::<mast_proto::work_outline::ApprovalRuleHarness>(json!(harness))
+                .map_err(|_| AgentToolError::invalid("invalid harness"))?;
+            let argv: Vec<String> = words.iter().filter_map(|word| word.as_str().map(str::to_owned)).collect();
+            let executable = script.map(|path| (path, description.as_ref().map(|found| found.sha256.as_str())));
+            let fingerprint = crate::approval_proposals::fingerprint(label, harness, &argv, regex, cwd, executable, &[], false);
+            let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_millis() as i64);
+            self.workspace.approval_proposals().record(
+                &mast_proto::work_outline::derive_id(request_id, "approval-rule"), &context.grant.space_id, &context.grant.chat_id, fingerprint, now_ms,
+            ).map_err(AgentToolError::invalid)?;
+        }
+        Ok(reply)
     }
 
     fn propose_instruction(
@@ -3655,6 +3681,7 @@ impl AgentToolsService {
                 action,
                 instruction_id: instruction_id.clone(),
                 rationale: non_empty(args.rationale),
+                supersedes_proposal_id: non_empty(args.supersedes_proposal_id),
                 operation_id,
             });
         let reply = self.apply(context, &mutation)?;
@@ -4016,9 +4043,16 @@ impl AgentToolsService {
             .standing_role_of_chat(&context.grant.chat_id)
             .filter(|role| role.role == mast_proto::StandingRoleKind::Manager)
         {
-            Some(role) => manager_worker_config(
+            Some(_) => manager_worker_config(
                 caller.config.as_ref(),
-                &role,
+                mast_proto::resolve(
+                    &snapshot,
+                    &args.work_item_id,
+                    mast_proto::LaunchRole::Worker,
+                    &mast_proto::ExplicitChoice::default(),
+                )
+                .model
+                .value,
                 args.config,
                 args.harness_omitted,
                 args.model_omitted,
@@ -4065,6 +4099,7 @@ impl AgentToolsService {
                 target_device_id: None,
                 account_id,
                 standing_role: args.standing_role,
+                launch_role: None,
             },
             continues,
         })
@@ -4105,6 +4140,7 @@ impl AgentToolsService {
                 target_device_id: None,
                 account_id: None,
                 standing_role: Some(mast_proto::StandingRoleKind::Lead),
+                launch_role: None,
             },
             peer,
             space_id: args.space_id.trim().to_owned(),
@@ -4235,6 +4271,7 @@ impl AgentToolsService {
         if source == caller_id && source_row.archived && !source_row.is_standing_role_predecessor() {
             return Err(AgentToolError::invalid("an archived chat cannot hand off orchestration"));
         }
+        let launch_role = crate::model_defaults::hand_off_successor_role(&self.workspace, &source_row, &operation_id);
         let mut config = source_row.config;
         if selection.auto_approve == Some(true) {
             if source == caller_id {
@@ -4265,6 +4302,7 @@ impl AgentToolsService {
                 target_device_id: None,
                 account_id: None,
                 standing_role: None,
+                launch_role,
             },
             delegated: source != caller_id,
             source,
@@ -4705,20 +4743,6 @@ mod tests {
         note_bound_ipc_port(0);
     }
 
-    fn manager_role(worker_model: Option<mast_proto::StandingRoleModel>) -> mast_proto::StandingRole {
-        mast_proto::StandingRole {
-            id: "manager:p".into(),
-            role: mast_proto::StandingRoleKind::Manager,
-            scope_item_id: "p".into(),
-            current_chat_id: Some("m".into()),
-            chain: vec!["m".into()],
-            fallback_chain: Vec::new(),
-            state: mast_proto::StandingRoleState::Idle,
-            worker_model,
-            read_only: None,
-        }
-    }
-
     fn worker_config(model: Option<&str>) -> mast_proto::ChatConfig {
         mast_proto::ChatConfig {
             harness: mast_proto::HarnessId::ClaudeCode,
@@ -4735,7 +4759,7 @@ mod tests {
     fn a_manager_workers_default_to_sonnet_and_stay_within_the_managers_cap() {
         let mut caller = worker_config(Some("claude-opus-5-5"));
         caller.sandbox = SandboxLevel::ReadOnly;
-        let config = manager_worker_config(Some(&caller), &manager_role(None), None, true, true).unwrap();
+        let config = manager_worker_config(Some(&caller), None, None, true, true).unwrap();
         assert_eq!(config.harness, mast_proto::HarnessId::ClaudeCode);
         assert_eq!(config.model.as_deref(), Some("claude-sonnet-5-5"));
         assert!(!config.auto_approve);
@@ -4746,41 +4770,41 @@ mod tests {
     fn a_manager_worker_without_a_config_inherits_the_managers_auto_mode() {
         let mut caller = worker_config(Some("claude-opus-5-5"));
         caller.auto_approve = true;
-        let config = manager_worker_config(Some(&caller), &manager_role(None), None, true, true).unwrap();
+        let config = manager_worker_config(Some(&caller), None, None, true, true).unwrap();
         assert!(config.auto_approve);
         check_child_config(Some(&caller), &config).unwrap();
         caller.auto_approve = false;
-        let config = manager_worker_config(Some(&caller), &manager_role(None), None, true, true).unwrap();
+        let config = manager_worker_config(Some(&caller), None, None, true, true).unwrap();
         assert!(!config.auto_approve);
     }
 
     #[test]
     fn a_manager_workers_take_the_projects_worker_model_but_keep_an_explicit_one() {
-        let role = manager_role(Some(mast_proto::StandingRoleModel {
+        let role = Some(mast_proto::StandingRoleModel {
             harness: "claude-code".into(),
             model: Some("claude-haiku-5-5".into()),
-        }));
-        let filled = manager_worker_config(None, &role, Some(worker_config(None)), false, false).unwrap();
+        });
+        let filled = manager_worker_config(None, role.clone(), Some(worker_config(None)), false, false).unwrap();
         assert_eq!(filled.model.as_deref(), Some("claude-haiku-5-5"));
         let explicit =
-            manager_worker_config(None, &role, Some(worker_config(Some("claude-opus-5-5"))), false, false).unwrap();
+            manager_worker_config(None, role, Some(worker_config(Some("claude-opus-5-5"))), false, false).unwrap();
         assert_eq!(explicit.model.as_deref(), Some("claude-opus-5-5"));
     }
 
     #[test]
     fn a_public_create_chat_that_omits_the_model_gets_the_worker_default_but_an_explicit_one_wins() {
         // The MCP layer fills in the Mast default model whatever the caller said.
-        let role = manager_role(None);
+        let role: Option<mast_proto::StandingRoleModel> = None;
         let filled = worker_config(Some("claude-opus-5-5"));
-        let omitted = manager_worker_config(None, &role, Some(filled.clone()), true, true).unwrap();
+        let omitted = manager_worker_config(None, role.clone(), Some(filled.clone()), true, true).unwrap();
         assert_eq!(omitted.model.as_deref(), Some("claude-sonnet-5-5"));
-        let explicit = manager_worker_config(None, &role, Some(filled.clone()), true, false).unwrap();
+        let explicit = manager_worker_config(None, role.clone(), Some(filled.clone()), true, false).unwrap();
         assert_eq!(explicit.model.as_deref(), Some("claude-opus-5-5"));
         // A named harness other than the default keeps its filled-in model.
         let mut other = filled;
         other.harness = mast_proto::HarnessId::Codex;
         other.model = Some("gpt-codex".into());
-        let kept = manager_worker_config(None, &role, Some(other), false, true).unwrap();
+        let kept = manager_worker_config(None, role, Some(other), false, true).unwrap();
         assert_eq!(kept.harness, mast_proto::HarnessId::Codex);
         assert_eq!(kept.model.as_deref(), Some("gpt-codex"));
     }

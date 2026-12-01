@@ -41,12 +41,12 @@ async fn quota_settings_rpc_defaults_saves_and_rejects_bad_caps() {
     let saved = client
         .call(
             methods::SET_QUOTA_SETTINGS,
-            json!({"policy":"pinnedFreeze","softCap":0.6,"hardCap":0.7,"freezeCap":0.8,"later":true,
+            json!({"policy":"pinnedFreeze","softCap":0.6,"hardCap":0.8,"freezeCap":0.7,"later":true,
                 "targetDeviceId":core.workspace.device_id()}),
         )
         .await
         .unwrap();
-    assert_settings(&saved, "pinnedFreeze", [0.6, 0.7, 0.8]);
+    assert_settings(&saved, "pinnedFreeze", [0.6, 0.8, 0.7]);
 
     for bad in [
         // Out of order, then past 100%.
@@ -67,10 +67,11 @@ async fn quota_settings_rpc_defaults_saves_and_rejects_bad_caps() {
         .call(methods::GET_QUOTA_SETTINGS, json!({}))
         .await
         .unwrap();
-    assert_settings(&kept, "pinnedFreeze", [0.6, 0.7, 0.8]);
+    assert_settings(&kept, "pinnedFreeze", [0.6, 0.8, 0.7]);
 
     // Stored in the profile store, where the next broker owner will load it.
     let loaded = mast_engine::quota_settings::load(profile.store_root());
-    assert_eq!(loaded.hard_cap, 0.7);
+    assert_eq!(loaded.hard_cap, 0.8);
+    assert_eq!(loaded.effective_cap_for("claude-code"), 0.7);
     assert_eq!(loaded.policy, mast_proto::ProviderQuotaPolicy::PinnedFreeze);
 }

@@ -242,7 +242,7 @@ fn template_proposals_propagate_or_add_an_own_instruction() {
             scope: ProposalTargetScope::ChildTemplate, work_item_id: Some(first.clone()),
             container_work_item_id: Some(projects.clone()), ..Default::default()
         }, origin: InstructionProposalOrigin::default(), text: "Review the project".into(),
-        action: ProposalAction::Add, instruction_id: None, rationale: None, operation_id: "proposal-default-rule".into(),
+        action: ProposalAction::Add, instruction_id: None, rationale: None, supersedes_proposal_id: None, operation_id: "proposal-default-rule".into(),
     }), &actor(WorkOutlineActorKind::User), NOW).unwrap().proposal_id.unwrap();
     let root_id = snap(&d).item(&projects).unwrap().container_template.as_ref().unwrap().root.id.clone();
     assert_eq!(d.instruction_proposal(&default_target).unwrap().target.rule_node_id.as_deref(), Some(root_id.as_str()));
@@ -253,7 +253,7 @@ fn template_proposals_propagate_or_add_an_own_instruction() {
     let propose = |d: &mut RegistryDoc, op: &str, action, instruction_id: Option<String>, target, text: &str| {
         d.apply_work_outline_mutation(&WorkOutlineMutation::ProposeWorkItemInstruction(ProposeWorkItemInstructionParams {
             space_id: Some(SPACE.into()), target, origin: InstructionProposalOrigin::default(),
-            text: text.into(), action, instruction_id, rationale: None, operation_id: op.into(),
+            text: text.into(), action, instruction_id, rationale: None, supersedes_proposal_id: None, operation_id: op.into(),
         }), &actor(WorkOutlineActorKind::User), NOW).unwrap().proposal_id.unwrap()
     };
     let approve = |d: &mut RegistryDoc, id: String, op: &str, text: &str, project_only| {
@@ -307,7 +307,7 @@ fn legacy_proposal_cannot_write_a_followed_instruction() {
     for (op, action, text) in [("legacy-edit", ProposalAction::Edit, "Changed"), ("legacy-remove", ProposalAction::Remove, "")] {
         let proposal = d.apply_work_outline_mutation(&WorkOutlineMutation::ProposeWorkItemInstruction(ProposeWorkItemInstructionParams {
             space_id: Some(SPACE.into()), target: InstructionProposalTarget::default(), origin: InstructionProposalOrigin::default(),
-            text: text.into(), action, instruction_id: Some(row.id.clone()), rationale: None, operation_id: op.into(),
+            text: text.into(), action, instruction_id: Some(row.id.clone()), rationale: None, supersedes_proposal_id: None, operation_id: op.into(),
         }), &actor(WorkOutlineActorKind::User), NOW).unwrap().proposal_id.unwrap();
         // Simulate the row shape written before template-aware proposals.
         d.commit(vec![super::super::Planned::update(super::super::user_actions::KIND_WORK_ITEM_INSTRUCTION_PROPOSALS, &proposal,
@@ -380,6 +380,7 @@ fn template_instructions_cannot_be_edited_but_can_be_muted() {
                 action,
                 instruction_id: Some(row.id.clone()),
                 rationale: None,
+                supersedes_proposal_id: None,
                 operation_id: format!("propose-{operation}"),
             }),
             &actor(WorkOutlineActorKind::User),

@@ -607,7 +607,12 @@ fn sidebar_unconfirmed_write_stops_the_queue_without_overwriting_observed_pins(
 fn sidebar_optimistic_writes_preserve_newer_edits_and_watch_state_on_failure(
     cx: &mut gpui::TestAppContext,
 ) {
-    let runtime = tokio::runtime::Runtime::new().unwrap();
+    // Dropping the mock reply sender can wake the pending GPUI task via RPC EOF.
+    // Keep the reader on the test thread, as in the wire-level pin tests.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
     let _guard = runtime.enter();
     let (engine, mut requests, _replies) = pin_test_engine();
     let dir = tempfile::tempdir().unwrap();

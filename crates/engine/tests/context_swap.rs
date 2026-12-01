@@ -130,6 +130,7 @@ async fn rig(policy: bool) -> Rig {
     let registry = HarnessRegistry::new();
     registry.register(Arc::new(Scripted { prompts: prompts.clone(), gate: gate.clone() }));
     let core = EngineCore::assemble(&data, Arc::new(registry), HarnessId::ClaudeCode, None).unwrap();
+    core.test_disable_quota_gate();
     let client = mast_rpc::memory_client(core.rpc_service());
     client
         .call(methods::MUTATE, json!({"op":"createSpace","spaceId":SPACE,"deviceId":DEVICE,"path":repo}))
@@ -185,6 +186,7 @@ async fn worker_as(
         target_device_id: None,
         account_id: None,
         standing_role,
+        launch_role: None,
     };
     let reply: CreateChatForWorkItemReply = serde_json::from_value(
         rig.client.call(methods::CREATE_CHAT_FOR_WORK_ITEM, serde_json::to_value(request).unwrap()).await.unwrap(),
