@@ -442,13 +442,28 @@ async fn a_window_the_model_cannot_take_refuses_the_launch() {
     rig.core.shutdown().await;
 }
 
+fn write_overlay_model(rig: &Rig, id: &str, largest: &str) {
+    let file = rig._tmp.path().join("data").join("models.json");
+    std::fs::write(
+        file,
+        format!(
+            r#"{{"format":"mast.models/v1","harnesses":{{"claude-code":{{"models":[
+            {{"id":"{id}","label":"Overlay","options":[{{"id":"contextWindow","label":"Context Window",
+              "choices":[{{"id":"default","label":"Default (200K)"}},{{"id":"{largest}","label":"{}"}}],"defaultChoice":"default"}}]}}]}}}}}}"#,
+            largest.to_uppercase()
+        ),
+    )
+    .unwrap();
+}
+
 #[tokio::test]
 async fn a_window_above_the_models_largest_launches_at_that_largest() {
     let rig = rig().await;
     create_item(&rig, "w").await;
-    set_default(&rig, "huge", None, "worker", json!({"contextWindow": {"value": 5_000_000}})).await;
-    let config = start(&rig, &launch_params("w", "w", Some("manager"), None)).await;
-    assert_eq!(config.model_options["contextWindow"], "1m");
+    write_overlay_model(&rig, "overlay-small", "272k");
+    set_default(&rig, "huge", None, "worker", json!({"contextWindow": {"value": 500_000}})).await;
+    let config = start(&rig, &launch_params("w", "w", Some("manager"), Some("overlay-small"))).await;
+    assert_eq!(config.model_options["contextWindow"], "272k");
     rig.core.shutdown().await;
 }
 
@@ -473,16 +488,9 @@ async fn a_catalog_that_cannot_be_read_refuses_a_launch_that_needs_its_window() 
 async fn a_window_listed_only_by_the_models_file_is_the_window_a_launch_applies() {
     let rig = rig().await;
     create_item(&rig, "w").await;
-    let file = rig._tmp.path().join("data").join("models.json");
-    std::fs::write(
-        file,
-        r#"{"format":"mast.models/v1","harnesses":{"claude-code":{"models":[
-            {"id":"overlay-wide","label":"Overlay","options":[{"id":"contextWindow","label":"Context Window",
-              "choices":[{"id":"default","label":"Default (200K)"},{"id":"400k","label":"400K"}],"defaultChoice":"default"}]}]}}}"#,
-    )
-    .unwrap();
-    set_default(&rig, "wide", None, "worker", json!({"contextWindow": {"value": 400_000}})).await;
+    write_overlay_model(&rig, "overlay-wide", "272k");
+    set_default(&rig, "wide", None, "worker", json!({"contextWindow": {"value": 272_000}})).await;
     let config = start(&rig, &launch_params("w", "w", Some("manager"), Some("overlay-wide"))).await;
-    assert_eq!(config.model_options["contextWindow"], "400k");
+    assert_eq!(config.model_options["contextWindow"], "272k");
     rig.core.shutdown().await;
 }

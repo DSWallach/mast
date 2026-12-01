@@ -71,6 +71,8 @@ fn applied_window(wanted: u64, offered: &[(u64, String)]) -> Window {
         Window::Applied(choice.clone())
     } else if wanted > *largest {
         Window::Clamped(*largest, largest_choice.clone())
+    } else if wanted == mast_proto::DEFAULT_WORKER_CONTEXT_WINDOW {
+        Window::NotOffered
     } else {
         Window::Unavailable
     }
@@ -715,6 +717,8 @@ mod tests {
         let offered = vec![(200_000, "200k".to_string()), (272_000, "272000".to_string())];
         assert!(matches!(applied_window(500_000, &offered), Window::Clamped(272_000, choice) if choice == "272000"));
         assert!(matches!(applied_window(250_000, &offered), Window::Unavailable));
+        let no_200k = vec![(128_000, "128000".to_string()), (272_000, "272000".to_string())];
+        assert!(matches!(applied_window(200_000, &no_200k), Window::NotOffered), "an unoffered default is a note, not a failure");
     }
 
     #[test]
@@ -806,7 +810,7 @@ mod tests {
         stored.reasoning = Some(High);
         stored.model_options.insert("contextWindow".into(), "128000".into());
         let settings = snapshot(WorkOutlineSpaceSettings {
-            worker_context_window: Some(64_000),
+            worker_context_window: Some(500_000),
             ..role_setting(
                 LaunchRole::Worker,
                 RoleModelSetting { effort: FieldSetting::Value(Low), ..Default::default() },
