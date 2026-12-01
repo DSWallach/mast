@@ -5277,17 +5277,6 @@ async fn add_item_instruction(rig: &Rig, op: &str, text: &str) {
         .unwrap();
 }
 
-async fn set_inherit_parent_instructions(rig: &Rig, op: &str, inherit: bool) {
-    rig.client
-        .call(
-            methods::WORK_OUTLINE_MUTATE,
-            json!({ "op": "updateWorkItem", "workItemId": rig.item,
-                    "changes": { "inheritParentInstructions": inherit }, "operationId": op }),
-        )
-        .await
-        .unwrap();
-}
-
 /// An ordinary chat on the project (it predates Manager role instructions)
 /// that the Manager role then adopts.
 async fn pre_upgrade_manager(rig: &Rig, op: &str) -> String {
@@ -5519,20 +5508,37 @@ async fn existing_manager_failed_upgrade_does_not_send_or_change_selection() {
     let rig = rig_with(InstructionMockHarness::default(), false).await;
     // Adopting an over-budget Manager is refused, so the project text reaches
     // the Manager only after adoption, as it does when it grows on another
-    // device: the Space's rules are held back by the item until it inherits.
-    set_inherit_parent_instructions(&rig, "op-overflow-detach", false).await;
-    for (op, text) in [("op-space-big-1", "a".repeat(6_000)), ("op-space-big-2", "b".repeat(2_950))] {
+    // device: the rules sit on a parent the item is moved under afterwards.
+    rig.client
+        .call(
+            methods::WORK_OUTLINE_MUTATE,
+            json!({ "op": "createWorkItem", "spaceId": SPACE, "title": "Big parent",
+                    "operationId": "op-big-parent" }),
+        )
+        .await
+        .unwrap();
+    let parent = derive_id("op-big-parent", roles::ITEM);
+    for (op, text) in [("op-parent-big-1", "a".repeat(6_000)), ("op-parent-big-2", "b".repeat(2_950))] {
         rig.client
             .call(
                 methods::WORK_OUTLINE_MUTATE,
                 json!({ "op": "createWorkItemInstruction", "spaceId": SPACE,
-                        "scope": { "type": "spaceRoot" }, "text": text, "operationId": op }),
+                        "scope": { "type": "workItem", "workItemId": parent },
+                        "text": text, "operationId": op }),
             )
             .await
             .unwrap();
     }
     let chat = pre_upgrade_manager(&rig, "op-overflow-upgrade").await;
-    set_inherit_parent_instructions(&rig, "op-overflow-attach", true).await;
+    rig.client
+        .call(
+            methods::WORK_OUTLINE_MUTATE,
+            json!({ "op": "moveWorkItem", "workItemId": rig.item,
+                    "destinationParentWorkItemId": parent,
+                    "placement": { "type": "last" }, "operationId": "op-move-under" }),
+        )
+        .await
+        .unwrap();
     let old = rig.core.workspace.selected_instruction_revision(&chat).unwrap();
     let before = commands(&rig, &chat).len();
     let cwd = rig.repo.to_string_lossy().into_owned();
