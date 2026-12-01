@@ -1633,6 +1633,37 @@ mod cost {
         assert_eq!(roles.len(), 2);
     }
 
+    #[tokio::test]
+    async fn analytics_export_succeeds_with_cost_and_role_populated_and_carries_none_of_it() {
+        use crate::analytics::{bundle, export};
+        use mast_doc::registry::{REGISTRY_DOC_ID, RegistryDoc};
+
+        let (root, ledger, store) = priced_ledger().await;
+        let record = RunRecord { launch_role: Some("canary-role".into()), ..sonnet("worker", Some(full_usage())) };
+        assert!(ledger.record_run(&record).unwrap());
+        let version = store.snapshot().unwrap().version().to_owned();
+
+        let docs_path = root.path().join("docs.sqlite3");
+        let docs = rusqlite::Connection::open(&docs_path).unwrap();
+        docs.execute_batch("CREATE TABLE snapshots (doc_id TEXT PRIMARY KEY, bytes BLOB NOT NULL)").unwrap();
+        docs.execute(
+            "INSERT INTO snapshots VALUES(?1,?2)",
+            rusqlite::params![REGISTRY_DOC_ID, RegistryDoc::new("fixture-one").to_bytes().unwrap()],
+        )
+        .unwrap();
+        drop(docs);
+        let dest = root.path().join("bundle");
+        export::export_local(&dest, "fixture-one", &docs_path, &root.path().join("absent.sqlite3"), Some(vec![]))
+            .unwrap();
+        bundle::read(&dest).unwrap();
+        for entry in std::fs::read_dir(&dest).unwrap() {
+            let contents = std::fs::read_to_string(entry.unwrap().path()).unwrap();
+            for secret in ["canary-role", "launch_role", "price_version", "est_cost", version.as_str()] {
+                assert!(!contents.contains(secret), "{secret} leaked into the bundle");
+            }
+        }
+    }
+
     fn request() -> RunRequest {
         RunRequest {
             prompt: "test".into(),
