@@ -57,11 +57,13 @@ const RUNNING_COMMAND_MUTE_CAP_MINUTES: i64 = 60;
 struct LiveEntry {
     chat_id: String,
     started_ms: i64,
+    /// The runs directory it was started in; empty for a test-only entry.
+    dir: PathBuf,
 }
 
 /// Run ids this process started and has not seen finish, with the chat that
 /// started each. Process-wide, because the engine builds more than one
-/// service instance.
+/// service instance; the per-chat cap counts only one runs directory's.
 fn live_runs() -> &'static Mutex<HashMap<String, LiveEntry>> {
     static LIVE: OnceLock<Mutex<HashMap<String, LiveEntry>>> = OnceLock::new();
     LIVE.get_or_init(Default::default)
@@ -73,7 +75,11 @@ struct LiveRun(String);
 
 impl LiveRun {
     fn track(run_id: &str, chat_id: &str, started_ms: i64) -> Self {
-        lock(live_runs()).insert(run_id.to_owned(), LiveEntry { chat_id: chat_id.to_owned(), started_ms });
+        Self::track_in(Path::new(""), run_id, chat_id, started_ms)
+    }
+
+    fn track_in(dir: &Path, run_id: &str, chat_id: &str, started_ms: i64) -> Self {
+        lock(live_runs()).insert(run_id.to_owned(), LiveEntry { chat_id: chat_id.to_owned(), started_ms, dir: dir.to_owned() });
         Self(run_id.to_owned())
     }
 }
@@ -779,7 +785,7 @@ impl AgentToolsService {
             ));
         }
         let (chat_cwd, harness, decider, rule) = self.authorize_command(context, &operation_id, &command, args.cwd.as_deref())?;
-        let running = lock(live_runs()).values().filter(|run| run.chat_id == context.grant.chat_id).count();
+        let running = lock(live_runs()).values().filter(|run| run.chat_id == context.grant.chat_id && run.dir == dir).count();
         if running >= MAX_RUNS_PER_CHAT {
             return Err(AgentToolError::invalid(format!(
                 "this chat already has {running} commands running or finishing (the limit is {MAX_RUNS_PER_CHAT}); wait for one to finish, then start this one again"
@@ -844,7 +850,7 @@ impl AgentToolsService {
             child.process_group(0);
         }
         let mut child = paths.spawn(&mut child, &mut meta)?;
-        let live = LiveRun::track(&run_id, &meta.chat_id, chrono::Utc::now().timestamp_millis());
+        let live = LiveRun::track_in(&dir, &run_id, &meta.chat_id, chrono::Utc::now().timestamp_millis());
         // The wrapper publishes its own pid as its first act, so an engine that
         // dies right after the spawn still leaves it. This write only covers a
         // wrapper that has not got there yet or could not write it, and a
