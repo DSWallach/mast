@@ -5277,6 +5277,18 @@ async fn add_item_instruction(rig: &Rig, op: &str, text: &str) {
         .unwrap();
 }
 
+async fn move_item(rig: &Rig, op: &str, parent: Option<&str>) {
+    rig.client
+        .call(
+            methods::WORK_OUTLINE_MUTATE,
+            json!({ "op": "moveWorkItem", "workItemId": rig.item,
+                    "destinationParentWorkItemId": parent,
+                    "placement": { "type": "last" }, "operationId": op }),
+        )
+        .await
+        .unwrap();
+}
+
 /// An ordinary chat on the project (it predates Manager role instructions)
 /// that the Manager role then adopts.
 async fn pre_upgrade_manager(rig: &Rig, op: &str) -> String {
@@ -5506,8 +5518,42 @@ async fn existing_manager_upgrade_refuses_unsupported_harness_without_mutation()
 #[tokio::test(flavor = "multi_thread")]
 async fn existing_manager_failed_upgrade_does_not_send_or_change_selection() {
     let rig = rig_with(InstructionMockHarness::default(), false).await;
-    overflow_the_manager_envelope(&rig).await;
-    let chat = pre_upgrade_manager(&rig, "op-overflow-upgrade").await;
+    // Adopting an over-budget Manager is refused, so the project text reaches
+    // the Manager only after adoption, as it does when it grows on another
+    // device: the rules sit on a parent the item is moved under afterwards.
+    rig.client
+        .call(
+            methods::WORK_OUTLINE_MUTATE,
+            json!({ "op": "createWorkItem", "spaceId": SPACE, "title": "Big parent",
+                    "operationId": "op-big-parent" }),
+        )
+        .await
+        .unwrap();
+    let parent = derive_id("op-big-parent", roles::ITEM);
+    for (op, text) in [("op-parent-big-1", "a".repeat(6_000)), ("op-parent-big-2", "b".repeat(2_950))] {
+        rig.client
+            .call(
+                methods::WORK_OUTLINE_MUTATE,
+                json!({ "op": "createWorkItemInstruction", "spaceId": SPACE,
+                        "scope": { "type": "workItem", "workItemId": parent },
+                        "text": text, "operationId": op }),
+            )
+            .await
+            .unwrap();
+    }
+    // The chat starts under the parent, so its selected revision holds the
+    // rules; the item steps out while the role is adopted, then back under.
+    move_item(&rig, "op-move-under-1", Some(&parent)).await;
+    mark_project(&rig).await;
+    let launched = launch(&rig, &params(&rig, "op-overflow-upgrade", "start")).await.unwrap();
+    let chat = launched.chat_id;
+    settle(&rig, &chat).await;
+    move_item(&rig, "op-move-out", None).await;
+    rig.core
+        .workspace
+        .adopt_standing_role(mast_proto::StandingRoleKind::Manager, &rig.item, &chat, &[])
+        .unwrap();
+    move_item(&rig, "op-move-under-2", Some(&parent)).await;
     let old = rig.core.workspace.selected_instruction_revision(&chat).unwrap();
     let before = commands(&rig, &chat).len();
     let cwd = rig.repo.to_string_lossy().into_owned();

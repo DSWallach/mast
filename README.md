@@ -170,7 +170,7 @@ A Linux machine can build and test for your main machine: the main machine's eng
 
    This puts the binary in `~/.local/bin/mast`. Run step 5 with that binary, not one under the build disk: the unit runs the executable that installed it, so a copy on the build disk would tie the service to a disk that may not be mounted.
 
-4. **Remove an old `zeron.service`.** Mast never touches it, and `mast daemon install` fails if it still holds the engine port. Skip this step if you never ran Zeron on this machine:
+4. **Remove an old `zeron.service`.** Mast never touches it, and `mast daemon install` fails if it still holds the engine port. Skip this step if you never ran an earlier build on this machine:
 
    ```bash
    systemctl --user disable --now zeron.service

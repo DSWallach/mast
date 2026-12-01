@@ -128,7 +128,9 @@ async fn an_unreachable_peer_tells_the_parent_once_per_outage() {
     assert_eq!(rig.wakes.status(ORCH).held.len(), 1);
     // A real event wakes the parent, and the notice rides along in that one turn.
     rig.worker_errors("w1").await;
-    rig.advance(10 * WAKE_WINDOW_MS);
+    // One window is enough for the real event; more would age the notice past
+    // its 30-minute lifetime.
+    rig.advance(WAKE_WINDOW_MS);
     rig.wakes.evaluate(ORCH, false).await;
     rig.wait_for(|| rig.wake_prompts().iter().any(|p| p.contains("fedora") && p.contains("is down") && p.contains("Title w1")), "the notice riding a real wake").await;
     assert_eq!(rig.wake_prompts().len(), 1, "one turn, not a second one for the notice");
@@ -160,7 +162,9 @@ async fn a_link_down_notice_for_an_active_parent_waits_and_rides_the_next_real_w
     assert_eq!(rig.wakes.status(ORCH).held.len(), 1);
     // The chat's own next real event carries it.
     rig.worker_errors("w2").await;
-    rig.advance(10 * WAKE_WINDOW_MS);
+    // One window is enough for the real event; more would age the notice past
+    // its 30-minute lifetime.
+    rig.advance(WAKE_WINDOW_MS);
     rig.wakes.evaluate(ORCH, false).await;
     rig.wait_for(|| rig.wake_prompts().iter().any(|p| p.contains("is down") && p.contains("Title w2")), "the carried notice").await;
     let _ = rig.finish.send(());

@@ -435,7 +435,10 @@ impl RegistryDoc {
         // no record here at all) is never overwritten with a default or with
         // the value this device read, and `readOnlyOps` is never touched. An
         // empty chain is not written: an absent field already reads as empty.
-        if role == StandingRoleKind::Manager {
+        // A first start's provisional chat already carries the immutable
+        // revision (role included) that the launch checked before writing, so
+        // activating it never re-checks text that grew since.
+        if role == StandingRoleKind::Manager && !activate_provisional {
             self.check_manager_role_budget(scope_item_id, &record, "Adopting this chat as the Manager")?;
         }
         let mut role_set = holder_fields(&record);
