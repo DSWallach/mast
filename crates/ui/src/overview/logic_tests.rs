@@ -2630,6 +2630,15 @@ fn draw(vcx: &mut gpui::VisualTestContext) {
     vcx.update(|window, cx| window.draw(cx).clear());
 }
 
+/// The item page scrolls, and a click below the visible part of its scroll
+/// area hits nothing, so a test that clicks into a lower section needs a
+/// window taller than the whole page.
+fn tall_window(vcx: &mut gpui::VisualTestContext) {
+    let width = vcx.update(|window, _| window.viewport_size().width);
+    vcx.simulate_resize(gpui::size(width, gpui::px(5000.0)));
+    draw(vcx);
+}
+
 #[gpui::test]
 fn outline_mode_survives_a_fresh_overview(cx: &mut gpui::TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
@@ -3374,7 +3383,7 @@ fn instruction_overview<'a>(
         o.set_outline_loads(fixture_loads(Some(snapshot)), cx);
         o.set_mode(OverviewMode::Outline, cx);
     });
-    draw(vcx);
+    tall_window(vcx);
     (overview, calls, vcx)
 }
 
@@ -3390,6 +3399,7 @@ fn open_details(
     vcx: &mut gpui::VisualTestContext,
     item: &str,
 ) -> Entity<WorkItemDetails> {
+    tall_window(vcx);
     overview.update(vcx, |o, cx| {
         o.open_work_item_details("s1".into(), item.into(), cx)
     });
@@ -3422,10 +3432,7 @@ fn instruction_drafts_save_only_on_save_and_ask_before_discarding(cx: &mut gpui:
     // Collapsed until opened.
     assert!(vcx.debug_bounds("work-item-instructions").is_some());
     assert!(vcx.debug_bounds("work-item-instruction-add").is_none());
-    details.update(vcx, |d, cx| {
-        d.instructions_open = true;
-        cx.notify();
-    });
+    details.update(vcx, |d, cx| d.open_instructions(cx));
     draw(vcx);
     assert!(vcx.debug_bounds("work-item-instruction-add").is_some());
 
@@ -3620,10 +3627,7 @@ fn inheritance_toggle_and_association_confirm_only_when_effective_changes(
         reply_ok,
     );
     let details = open_details(&overview, vcx, API_AUTH);
-    details.update(vcx, |d, cx| {
-        d.instructions_open = true;
-        cx.notify();
-    });
+    details.update(vcx, |d, cx| d.open_instructions(cx));
     draw(vcx);
     let toggle = vcx
         .debug_bounds("work-item-inherit-toggle")
@@ -3871,7 +3875,7 @@ fn effective_view_orders_entries_marks_inherited_and_shows_budget(cx: &mut gpui:
     overview.read_with(vcx, |o, cx| {
         let details = o.work_item_details.as_ref().unwrap().read(cx);
         assert_eq!(details.item_id, API);
-        assert!(details.effective_open);
+        assert!(details.section_is_open("effective"));
     });
 }
 
@@ -4139,10 +4143,7 @@ fn execution_section_shows_resolution_reset_and_exceptions(cx: &mut gpui::TestAp
         vcx.debug_bounds("work-item-execution-source").is_none(),
         "collapsed"
     );
-    details.update(vcx, |d, cx| {
-        d.execution_open = true;
-        cx.notify();
-    });
+    details.update(vcx, |d, cx| d.open_execution(cx));
     draw(vcx);
     assert!(vcx.debug_bounds("work-item-execution-source").is_some());
     assert!(vcx.debug_bounds("work-item-execution-repo-0").is_some());
@@ -4154,10 +4155,7 @@ fn execution_section_shows_resolution_reset_and_exceptions(cx: &mut gpui::TestAp
 
     // UI inherits from Launch: no Reset, no exceptions.
     let details = open_details(&overview, vcx, UI);
-    details.update(vcx, |d, cx| {
-        d.execution_open = true;
-        cx.notify();
-    });
+    details.update(vcx, |d, cx| d.open_execution(cx));
     draw(vcx);
     assert!(vcx.debug_bounds("work-item-execution-repo-1").is_some());
     assert!(vcx.debug_bounds("work-item-execution-reset").is_none());
@@ -4390,10 +4388,7 @@ fn execution_validation_shows_remediation_and_distinct_owner_states(cx: &mut gpu
         execution_reply(validate.clone()),
     );
     let details = open_details(&overview, vcx, API);
-    details.update(vcx, |d, cx| {
-        d.execution_open = true;
-        cx.notify();
-    });
+    details.update(vcx, |d, cx| d.open_execution(cx));
     draw(vcx);
     let cases = [
         (
@@ -4600,7 +4595,7 @@ fn start_chat_entry_points_reach_the_shell_and_review_changed_instructions(
             .clone()
             .expect("Effective Instructions opened")
     });
-    assert!(details.read_with(vcx, |d, _| d.effective_open));
+    assert!(details.read_with(vcx, |d, _| d.section_is_open("effective")));
 
     // The details button.
     let button = vcx.debug_bounds("work-item-start-chat").unwrap().center();
@@ -4621,6 +4616,169 @@ mod resizable_panes_tests {
 /// Work Outline modules and shares this module's fixtures.
 mod required_actions_tests {
     include!("../work_outline/required_actions_tests.rs");
+}
+
+/// The sidebar's Needs You row and the chat filters beside it.
+mod sidebar_needs_you_tests {
+    use super::*;
+
+    use crate::work_outline::required_actions::fixture as m4;
+    use crate::work_outline::required_actions::{RequestScope, needs_you_count};
+    use crate::work_outline::required_actions_view::pending_native_inputs;
+
+    fn awaiting_session(chat_id: &str) -> mast_proto::Session {
+        mast_proto::Session {
+            chat_id: chat_id.into(),
+            device_id: "d".into(),
+            status: mast_proto::SessionStatus::AwaitingInput,
+            started_at: None,
+            updated_at: chrono::Utc::now(),
+            last_completed_turn: None,
+            last_turn_tool_failures: None,
+            todo_progress: None,
+            awaiting_input: Some(mast_proto::AwaitingInput {
+                request_id: "native-approval".into(),
+                questions: vec![mast_proto::UserInputQuestion {
+                    id: "question".into(),
+                    header: "Approve command".into(),
+                    question: "Allow this command?".into(),
+                    options: vec!["Yes".into(), "No".into()],
+                    multi_select: false,
+                    allow_custom: false,
+                    approval_scope: Some(mast_proto::ApprovalScope::Visible),
+                    command_approval: None,
+                    permission: None,
+                }],
+            }),
+        }
+    }
+
+    #[gpui::test]
+    fn the_needs_you_row_keeps_the_outline_required_actions_id_and_counts_native_inputs(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut snapshot = m4::snapshot("s1");
+        snapshot
+            .user_action_requests
+            .retain(|request| [m4::R_UI, m4::R_UI_DUP].contains(&request.id.as_str()));
+        snapshot.user_action_requests[0].priority = Some(mast_proto::UserActionPriority::Fyi);
+        snapshot
+            .instruction_proposals
+            .retain(|proposal| proposal.id == m4::P_ROOT);
+        let (overview, _, vcx) = instruction_overview(cx, dir.path(), snapshot, reply_ok);
+        let state = overview.read_with(vcx, |o, _| o.state.clone());
+        state.update(vcx, |state, cx| {
+            state.sessions = vec![awaiting_session(CHAT_UI)];
+            cx.notify();
+        });
+        draw(vcx);
+
+        let (native, open) = overview.read_with(vcx, |o, cx| {
+            let spaces = o.required_action_spaces(cx);
+            let native = pending_native_inputs(
+                o.state.read(cx),
+                &spaces,
+                &o.outline_chats,
+                &RequestScope::Global,
+            );
+            (native.len(), needs_you_count(&spaces, native.len()))
+        });
+        assert_eq!(native, 1);
+        assert_eq!(open, 3);
+
+        let label = super::super::outline_integration::needs_you_row_label(open);
+        assert_eq!(label, "Needs You (3)");
+        assert!(row_bounds(vcx, format!("outline-required-actions-{label}")).is_some());
+        assert!(
+            row_bounds(vcx, "outline-required-actions-Required actions (3)".into()).is_none()
+        );
+        assert_eq!(
+            super::super::outline_integration::needs_you_row_label(0),
+            "Needs You"
+        );
+
+        assert!(overview.read_with(vcx, |o, _| o.required_actions_panel().is_none()));
+        let at = row_bounds(vcx, format!("outline-required-actions-{label}"))
+            .unwrap()
+            .center();
+        vcx.simulate_click(at, gpui::Modifiers::default());
+        vcx.run_until_parked();
+        draw(vcx);
+        assert!(overview.read_with(vcx, |o, _| o.required_actions_panel().is_some()));
+        assert!(vcx.debug_bounds("required-actions-count-3").is_some());
+    }
+
+    #[gpui::test]
+    fn running_and_needs_interaction_filters_still_count_chats(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            gpui_base::init(cx);
+            cx.set_global(Theme::default());
+        });
+        let now = Utc::now();
+        let state = cx.new(|_| AppState::new());
+        state.update(cx, |state, _| {
+            state.chats = vec![
+                row("c-working", "/work/alpha", None).chat,
+                row("c-awaiting", "/work/alpha", None).chat,
+                {
+                    let mut chat = row("c-errored", "/work/alpha", None).chat;
+                    chat.last_message_at = Some(now);
+                    chat
+                },
+                row("c-idle", "/work/alpha", None).chat,
+            ];
+            let session = |chat_id: &str, status| mast_proto::Session {
+                todo_progress: None,
+                chat_id: chat_id.into(),
+                device_id: "d".into(),
+                status,
+                started_at: Some(now),
+                updated_at: now,
+                last_completed_turn: None,
+                awaiting_input: None,
+                last_turn_tool_failures: None,
+            };
+            state.sessions = vec![
+                session("c-working", mast_proto::SessionStatus::Working),
+                session("c-awaiting", mast_proto::SessionStatus::AwaitingInput),
+                session("c-errored", mast_proto::SessionStatus::Errored),
+            ];
+        });
+        let transcript = cx.new(|cx| Transcript::new(state.clone(), cx));
+        let composer = cx.new(|cx| crate::composer::Composer::new(state.clone(), cx));
+        let (overview, vcx) = cx.add_window_view(|_, cx| {
+            let mut overview = Overview::new(
+                state.clone(),
+                gpui::WeakEntity::new_invalid(),
+                transcript,
+                composer,
+                cx,
+            );
+            overview.view_mode = OverviewMode::List;
+            overview
+        });
+        draw(vcx);
+
+        overview.read_with(vcx, |o, _| {
+            assert_eq!(o.needs_interaction_count, 1);
+            assert_eq!(o.stalled_count, 1);
+            assert_eq!(o.list_order.len(), 4);
+        });
+        assert!(
+            row_bounds(vcx, "overview-filter-needs-interaction".into()).is_some()
+        );
+        let pill = vcx
+            .debug_bounds("overview-filter-needs-interaction")
+            .unwrap();
+        vcx.simulate_click(pill.center(), gpui::Modifiers::default());
+        draw(vcx);
+        overview.read_with(vcx, |o, _| {
+            assert_eq!(o.attention_filter, AttentionFilter::NeedsInteraction);
+            assert_eq!(o.list_order.len(), 1);
+            assert_eq!(o.list_order[0].0, "c-awaiting");
+        });
+    }
 }
 
 /// Linear integration (panel, gating, chips, drops); the body lives

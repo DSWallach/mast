@@ -275,7 +275,7 @@ fn model_list_reply(
 ) -> impl Fn(&str, &serde_json::Value) -> Result<serde_json::Value, mast_rpc::RpcError> + Send + Sync + 'static {
     move |method, params| match (method, &list) {
         ("ListModels", Ok(list)) => {
-            assert_eq!(params["harness"], "claude-code", "only Claude Code defaults are chosen here");
+            assert_eq!(params["harness"], "claude-code", "the editor opens on the harness the role resolves to");
             Ok(list.clone())
         }
         ("ListModels", Err(message)) => Err(mast_rpc::RpcError::Failed((*message).into())),
@@ -284,51 +284,95 @@ fn model_list_reply(
 }
 
 fn role_model_calls(calls: &PrCalls) -> Vec<serde_json::Value> {
-    mutations(calls, "setRoleDefaultModel")
+    mutations(calls, "setRoleModelDefault")
+}
+
+/// The Space's device stores per-role model defaults, so the Models editors are enabled.
+fn advertise_role_defaults(overview: &Entity<Overview>, vcx: &mut gpui::VisualTestContext) {
+    let state = overview.read_with(vcx, |o, _| o.state.clone());
+    state.update(vcx, |state, _| {
+        state.devices = vec![
+            serde_json::from_value(serde_json::json!({
+                "id": "d", "name": "Mac", "platform": "macos", "lastSeenAt": null,
+                "capabilities": [mast_proto::capabilities::ROLE_MODEL_DEFAULTS_V1],
+            }))
+            .unwrap(),
+        ];
+    });
+    draw(vcx);
+}
+
+/// Details of `item` (`""` is the Space root) on a window tall enough for the whole page.
+fn open_models(overview: &Entity<Overview>, vcx: &mut gpui::VisualTestContext, item: &str) -> Entity<WorkItemDetails> {
+    advertise_role_defaults(overview, vcx);
+    let details = open_details(overview, vcx, item);
+    vcx.simulate_resize(gpui::size(gpui::px(1200.0), gpui::px(5600.0)));
+    draw(vcx);
+    details
+}
+
+fn has(vcx: &mut gpui::VisualTestContext, selector: &str) -> bool {
+    row_bounds(vcx, selector.to_owned()).is_some()
+}
+
+/// Open the editor of `role` on its Model chip and let the catalog load.
+fn open_role_editor(vcx: &mut gpui::VisualTestContext, role: &str) {
+    press(vcx, format!("models-{role}-model"));
+    vcx.run_until_parked();
+    draw(vcx);
+    assert!(has(vcx, &format!("models-edit-{role}")), "the {role} editor opens");
+}
+
+fn deliver(overview: &Entity<Overview>, vcx: &mut gpui::VisualTestContext, snapshot: &WorkOutlineSnapshot) {
+    overview.update(vcx, |o, cx| o.set_outline_loads(fixture_loads(Some(snapshot.clone())), cx));
+    draw(vcx);
+}
+
+fn haiku_value() -> serde_json::Value {
+    serde_json::json!({"value": {"harness": "claude-code", "model": "claude-haiku-5-5"}})
 }
 
 #[gpui::test]
-fn role_default_model_control_sends_catalog_choices_per_role(cx: &mut gpui::TestAppContext) {
+fn models_table_lists_every_role_and_the_editor_sends_only_the_touched_field(cx: &mut gpui::TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let mut snapshot = sync_snapshot(None);
     snapshot.space_settings.manager_default_model = Some("claude-sonnet-5-5".into());
     let (overview, calls, vcx) = pr_overview(cx, dir.path(), snapshot, model_list_reply(Ok(claude_catalog())));
-    open_details(&overview, vcx, "");
-    vcx.simulate_resize(gpui::size(gpui::px(1200.0), gpui::px(4400.0)));
-    draw(vcx);
-    vcx.run_until_parked();
-    draw(vcx);
-    assert!(vcx.debug_bounds("role-default-models").is_some());
-    assert_eq!(calls_to(&calls, "ListModels").len(), 1, "the catalog loads once per Space");
-    assert!(vcx.debug_bounds("role-model-manager-effective").is_some());
-    // Each built-in is the Default and has no chip of its own.
-    assert!(vcx.debug_bounds("role-model-manager-claude-opus-5-5").is_none());
-    assert!(vcx.debug_bounds("role-model-worker-claude-sonnet-5-5").is_none());
-
-    for (id, role, model) in [
-        ("role-model-worker-claude-haiku-5-5", "worker", Some("claude-haiku-5-5")),
-        ("role-model-manager-default", "manager", None),
-    ] {
-        press(vcx, id.into());
-        let last = role_model_calls(&calls).pop().unwrap_or_else(|| panic!("{id} sends"));
-        assert_eq!(last["spaceId"], "s1", "{id}");
-        assert_eq!(last["role"], role, "{id}");
-        assert_eq!(last["model"].as_str(), model, "{id}");
-        assert!(last["operationId"].as_str().is_some_and(|op| !op.is_empty()), "{id}");
+    open_models(&overview, vcx, "");
+    assert!(has(vcx, "models-section"));
+    for role in ["worker", "reviewer", "verifier", "lead", "manager", "coordinator", "assistant"] {
+        for field in ["model", "effort", "window"] {
+            assert!(has(vcx, &format!("models-{role}-{field}")), "models-{role}-{field}");
+        }
+        assert!(has(vcx, &format!("models-{role}-model-source")), "{role} names where its model comes from");
     }
-    assert_eq!(role_model_calls(&calls).len(), 2);
-    // Choosing what is already stored sends nothing.
-    press(vcx, "role-model-manager-claude-sonnet-5-5".into());
-    press(vcx, "role-model-worker-default".into());
-    assert_eq!(role_model_calls(&calls).len(), 2, "no-op choices are not sent");
-    assert!(vcx.debug_bounds("role-model-error").is_none());
-    assert_eq!(calls_to(&calls, "ListModels").len(), 1, "choosing does not reload the catalog");
+    assert_eq!(calls_to(&calls, "ListModels").len(), 0, "the catalog loads only when an editor opens");
+
+    open_role_editor(vcx, "worker");
+    assert_eq!(calls_to(&calls, "ListModels").len(), 1);
+    // Opening the editor and saving it untouched sends nothing.
+    press(vcx, "models-save".into());
+    assert!(role_model_calls(&calls).is_empty());
+    assert!(!has(vcx, "models-edit-worker"), "Save closes the editor");
+
+    open_role_editor(vcx, "worker");
+    press(vcx, "models-edit-model-claude-haiku-5-5".into());
+    press(vcx, "models-save".into());
+    let sent = role_model_calls(&calls);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0]["spaceId"], "s1");
+    assert_eq!(sent[0]["role"], "worker");
+    assert_eq!(sent[0]["model"], haiku_value());
+    for untouched in ["effort", "contextWindow", "workItemId", "dismissed"] {
+        assert!(sent[0].get(untouched).is_none(), "{untouched} is left to the host: {:?}", sent[0]);
+    }
+    assert!(sent[0]["operationId"].as_str().is_some_and(|op| !op.is_empty()));
+    assert!(!has(vcx, "models-edit-worker"), "a saved editor closes");
+    assert!(!has(vcx, "models-error"));
 }
 
-/// The rows the pickers show: no literal `default` row and no `[1m]` twin of a
-/// listed model, so neither can be saved as a role default.
 #[gpui::test]
-fn role_default_model_offers_the_normalized_catalog(cx: &mut gpui::TestAppContext) {
+fn models_editor_offers_the_normalized_catalog(cx: &mut gpui::TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let raw = serde_json::json!([
         {"id": "default", "label": "Default"},
@@ -337,23 +381,272 @@ fn role_default_model_offers_the_normalized_catalog(cx: &mut gpui::TestAppContex
         {"id": "claude-haiku-5-5[1m]", "label": "Haiku 5.5 (1M context)"},
     ]);
     let (overview, calls, vcx) = pr_overview(cx, dir.path(), sync_snapshot(None), model_list_reply(Ok(raw)));
-    open_details(&overview, vcx, "");
-    vcx.simulate_resize(gpui::size(gpui::px(1200.0), gpui::px(4400.0)));
-    draw(vcx);
-    vcx.run_until_parked();
-    draw(vcx);
-    assert!(vcx.debug_bounds("role-model-worker-claude-haiku-5-5").is_some());
-    assert!(vcx.debug_bounds("role-model-worker-claude-haiku-5-5[1m]").is_none(), "the 1M twin folds into its base");
-    press(vcx, "role-model-manager-claude-haiku-5-5".into());
+    open_models(&overview, vcx, "");
+    open_role_editor(vcx, "worker");
+    assert!(has(vcx, "models-edit-model-claude-haiku-5-5"));
+    assert!(!has(vcx, "models-edit-model-claude-haiku-5-5[1m]"), "the 1M twin folds into its base");
+    assert!(!has(vcx, "models-edit-model-default"), "there is no literal default row");
+    press(vcx, "models-edit-model-claude-haiku-5-5".into());
+    press(vcx, "models-save".into());
     let sent = role_model_calls(&calls);
     assert_eq!(sent.len(), 1);
-    assert_eq!(sent[0]["model"], "claude-haiku-5-5");
+    assert_eq!(sent[0]["model"], haiku_value());
 }
 
-/// A second choice made while the first is still in flight waits for it, so a
-/// retried first save can never land after the second.
 #[gpui::test]
-fn role_default_model_ignores_choices_while_a_save_is_in_flight(cx: &mut gpui::TestAppContext) {
+fn models_editor_closes_on_cancel_escape_and_an_outside_click_without_sending(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (overview, calls, vcx) = pr_overview(cx, dir.path(), sync_snapshot(None), model_list_reply(Ok(claude_catalog())));
+    open_models(&overview, vcx, "");
+
+    open_role_editor(vcx, "worker");
+    press(vcx, "models-edit-model-claude-haiku-5-5".into());
+    press(vcx, "models-cancel".into());
+    assert!(!has(vcx, "models-edit-worker"), "Cancel closes the editor");
+
+    open_role_editor(vcx, "worker");
+    press(vcx, "models-edit-model-claude-haiku-5-5".into());
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    draw(vcx);
+    assert!(!has(vcx, "models-edit-worker"), "Escape closes the editor first");
+    assert!(overview.read_with(vcx, |o, _| o.work_item_details.is_some()), "and does not close the panel");
+
+    open_role_editor(vcx, "worker");
+    press(vcx, "models-edit-model-claude-haiku-5-5".into());
+    press(vcx, "models-note".into());
+    assert!(!has(vcx, "models-edit-worker"), "a click outside closes the editor");
+
+    // Every discard dropped the draft: reopening and saving sends nothing.
+    open_role_editor(vcx, "worker");
+    press(vcx, "models-save".into());
+    assert!(role_model_calls(&calls).is_empty(), "nothing was ever sent");
+}
+
+/// Escape closes an open Models editor before it reaches the details panel's own
+/// chain: an unsaved instruction draft is neither asked about nor closed by that
+/// Escape, only by the next.
+#[gpui::test]
+fn escape_closes_the_models_editor_before_the_details_escape_chain(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (overview, calls, vcx) = pr_overview(cx, dir.path(), sync_snapshot(None), model_list_reply(Ok(claude_catalog())));
+    let details = open_models(&overview, vcx, "");
+    vcx.update(|window, cx| {
+        details.update(cx, |d, cx| {
+            d.begin_instruction_draft(None, window, cx);
+            d.set_instruction_text("Keep the UI accessible.", cx);
+        })
+    });
+    draw(vcx);
+    assert!(details.read_with(vcx, |d, _| d.instruction_draft.is_some()));
+
+    open_role_editor(vcx, "worker");
+    press(vcx, "models-edit-model-claude-haiku-5-5".into());
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    draw(vcx);
+    assert!(!has(vcx, "models-edit-worker"), "the first Escape closes the editor");
+    details.read_with(vcx, |d, _| {
+        assert!(d.instruction_draft.is_some(), "the draft is still open");
+        assert!(d.captured_confirm.is_none(), "and nothing asked about discarding it");
+    });
+    assert!(overview.read_with(vcx, |o, _| o.work_item_details.is_some()), "the panel stays open");
+
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    draw(vcx);
+    details.read_with(vcx, |d, _| {
+        assert!(d.captured_confirm.is_some(), "the next Escape reaches the draft, which asks before discarding");
+    });
+    assert!(role_model_calls(&calls).is_empty(), "nothing was sent");
+}
+
+#[gpui::test]
+fn opening_another_roles_editor_discards_the_first_ones_draft(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (overview, calls, vcx) = pr_overview(cx, dir.path(), sync_snapshot(None), model_list_reply(Ok(claude_catalog())));
+    open_models(&overview, vcx, "");
+    open_role_editor(vcx, "worker");
+    press(vcx, "models-edit-model-claude-haiku-5-5".into());
+    open_role_editor(vcx, "reviewer");
+    assert!(!has(vcx, "models-edit-worker"), "one editor at a time");
+    press(vcx, "models-save".into());
+    assert!(role_model_calls(&calls).is_empty(), "the worker draft is gone and the reviewer's is untouched");
+}
+
+#[gpui::test]
+fn models_editor_reloads_the_catalog_and_retries_after_an_error(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let healthy = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = healthy.clone();
+    let reply = move |method: &str, params: &serde_json::Value| {
+        if method == "ListModels" {
+            return if flag.load(std::sync::atomic::Ordering::SeqCst) {
+                Ok(claude_catalog())
+            } else {
+                Err(mast_rpc::RpcError::Failed("offline".into()))
+            };
+        }
+        default_reply(method, params)
+    };
+    let (overview, calls, vcx) = pr_overview(cx, dir.path(), sync_snapshot(None), reply);
+    open_models(&overview, vcx, "");
+    open_role_editor(vcx, "worker");
+    assert!(has(vcx, "models-catalog-error"), "the failed load is shown");
+    assert!(!has(vcx, "models-edit-model-claude-haiku-5-5"), "no catalog, no model chips");
+    assert!(has(vcx, "models-edit-model-harness-default"), "a harness's own default needs no catalog");
+    assert_eq!(calls_to(&calls, "ListModels").len(), 1, "drawing again does not retry");
+
+    healthy.store(true, std::sync::atomic::Ordering::SeqCst);
+    press(vcx, "models-catalog-retry".into());
+    assert_eq!(calls_to(&calls, "ListModels").len(), 2, "Retry asks the host again");
+    assert!(!has(vcx, "models-catalog-error"));
+    assert!(has(vcx, "models-edit-model-claude-haiku-5-5"));
+    press(vcx, "models-reload".into());
+    assert_eq!(calls_to(&calls, "ListModels").len(), 3, "Reload asks the host again");
+    assert!(has(vcx, "models-edit-model-claude-haiku-5-5"));
+}
+
+#[gpui::test]
+fn a_definitive_host_error_keeps_the_editor_and_a_retry_gets_a_new_operation_id(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let reply = |method: &str, params: &serde_json::Value| {
+        if method == "WorkOutlineMutate" && params["op"] == "setRoleModelDefault" {
+            return Err(mast_rpc::RpcError::Failed("work-outline/notFound: Work item not found".into()));
+        }
+        model_list_reply(Ok(claude_catalog()))(method, params)
+    };
+    let (overview, calls, vcx) = pr_overview(cx, dir.path(), sync_snapshot(None), reply);
+    open_models(&overview, vcx, "");
+    open_role_editor(vcx, "worker");
+    press(vcx, "models-edit-model-claude-haiku-5-5".into());
+    press(vcx, "models-save".into());
+    assert!(has(vcx, "models-error"), "the host's answer is shown as one line under the section");
+    assert!(has(vcx, "models-edit-worker"), "the editor stays open with its draft");
+    press(vcx, "models-save".into());
+    let sent = role_model_calls(&calls);
+    assert_eq!(sent.len(), 2);
+    assert_ne!(sent[0]["operationId"], sent[1]["operationId"], "a definitive error resets the slot");
+    assert_eq!(sent[1]["model"], haiku_value(), "the draft was kept");
+}
+
+#[gpui::test]
+fn a_transport_failure_offers_retry_with_the_same_operation_id(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let down = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let flag = down.clone();
+    let reply = move |method: &str, params: &serde_json::Value| {
+        if method == "WorkOutlineMutate" && params["op"] == "setRoleModelDefault" && flag.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(mast_rpc::RpcError::Transport("down".into()));
+        }
+        model_list_reply(Ok(claude_catalog()))(method, params)
+    };
+    let (overview, calls, vcx) = pr_overview(cx, dir.path(), sync_snapshot(None), reply);
+    open_models(&overview, vcx, "");
+    open_role_editor(vcx, "worker");
+    press(vcx, "models-edit-model-claude-haiku-5-5".into());
+    press(vcx, "models-save".into());
+    let attempts = role_model_calls(&calls);
+    assert_eq!(attempts.len(), crate::work_outline::actions::MAX_ATTEMPTS as usize, "the facade retries with the same params");
+    assert!(attempts.iter().all(|a| a["operationId"] == attempts[0]["operationId"]));
+    assert!(has(vcx, "models-editor-unreachable") && has(vcx, "models-save-retry"));
+    assert!(has(vcx, "models-edit-worker"), "the editor stays open");
+    assert!(!has(vcx, "models-error"), "a transport failure is the editor's retry, not the section's error line");
+
+    down.store(false, std::sync::atomic::Ordering::SeqCst);
+    press(vcx, "models-save-retry".into());
+    let all = role_model_calls(&calls);
+    assert_eq!(all.len(), attempts.len() + 1);
+    assert_eq!(all.last().unwrap()["operationId"], attempts[0]["operationId"], "Retry re-sends the same operation id");
+    assert!(!has(vcx, "models-edit-worker"), "the retry went through");
+}
+
+/// The body of a closed section is not drawn at all, and comes back when it opens.
+#[gpui::test]
+fn a_closed_section_does_not_build_its_body(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (overview, _calls, vcx) = pr_overview(cx, dir.path(), sync_snapshot(None), default_reply);
+    let details = open_models(&overview, vcx, "");
+    let body = ["models-section", "models-worker-model", "models-note"];
+    for selector in body {
+        assert!(has(vcx, selector), "{selector}: the Models section is open by default");
+    }
+    let height = |vcx: &mut gpui::VisualTestContext| {
+        f32::from(row_bounds(vcx, "detail-section-models".into()).expect("the section is drawn").size.height)
+    };
+    let open_height = height(vcx);
+
+    press(vcx, "detail-section-models-toggle".into());
+    assert!(!details.read_with(vcx, |d, _| d.section_is_open("models")));
+    assert!(has(vcx, "detail-section-models-toggle"), "the header stays");
+    for selector in body {
+        assert!(!has(vcx, selector), "{selector}: a closed section builds no body");
+    }
+    assert!(height(vcx) < open_height, "the closed section is only its header");
+
+    press(vcx, "detail-section-models-toggle".into());
+    for selector in body {
+        assert!(has(vcx, selector), "{selector}: opening builds the body again");
+    }
+}
+
+#[gpui::test]
+fn a_fresh_editor_does_not_show_an_earlier_saves_transport_failure(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let reply = |method: &str, params: &serde_json::Value| {
+        if method == "WorkOutlineMutate" && params["op"] == "setRoleModelDefault" {
+            return Err(mast_rpc::RpcError::Transport("down".into()));
+        }
+        model_list_reply(Ok(claude_catalog()))(method, params)
+    };
+    let (overview, _calls, vcx) = pr_overview(cx, dir.path(), sync_snapshot(None), reply);
+    open_models(&overview, vcx, "");
+    open_role_editor(vcx, "worker");
+    press(vcx, "models-edit-model-claude-haiku-5-5".into());
+    press(vcx, "models-save".into());
+    assert!(has(vcx, "models-editor-unreachable") && has(vcx, "models-save-retry"));
+
+    press(vcx, "models-cancel".into());
+    assert!(!has(vcx, "models-edit-worker"));
+    open_role_editor(vcx, "worker");
+    assert!(
+        !has(vcx, "models-editor-unreachable") && !has(vcx, "models-save-retry"),
+        "a new editor, with new inputs, starts without the old failure"
+    );
+}
+
+#[gpui::test]
+fn a_model_with_no_ladder_falls_back_to_the_harness_levels_in_the_editor(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let reply = |method: &str, params: &serde_json::Value| {
+        if method == "ListHarnesses" {
+            return Ok(serde_json::json!([{
+                "id": "claude-code", "name": "Claude Code", "supportsSteering": true,
+                "steeringMode": "step-boundary", "reasoningLevels": ["low", "medium", "high"],
+            }]));
+        }
+        model_list_reply(Ok(claude_catalog()))(method, params)
+    };
+    let (overview, calls, vcx) = pr_overview(cx, dir.path(), sync_snapshot(None), reply);
+    open_models(&overview, vcx, "");
+    open_role_editor(vcx, "worker");
+    // The catalog rows list no ladder, so the harness's own is offered.
+    for level in ["low", "medium", "high"] {
+        assert!(has(vcx, &format!("models-edit-effort-{level}")), "{level} comes from the harness");
+    }
+    assert!(!has(vcx, "models-edit-effort-max"), "a level the harness does not advertise is not offered");
+    assert_eq!(calls_to(&calls, "ListHarnesses").len(), 1, "the harness list loads once, not on every draw");
+    press(vcx, "models-edit-effort-high".into());
+    press(vcx, "models-save".into());
+    let sent = role_model_calls(&calls);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0]["effort"], serde_json::json!({"value": "high"}));
+}
+
+/// A second Save while the first is in flight waits, and closing the editor after a
+/// Save has been sent only hides it.
+#[gpui::test]
+fn a_sent_save_survives_closing_the_editor_and_a_second_save_is_ignored(cx: &mut gpui::TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (overview, calls, vcx) = pr_overview(cx, dir.path(), sync_snapshot(None), model_list_reply(Ok(claude_catalog())));
     let state = overview.read_with(vcx, |o, _| o.state.clone());
@@ -370,80 +663,190 @@ fn role_default_model_ignores_choices_while_a_save_is_in_flight(cx: &mut gpui::T
             executor,
         ));
     });
-    open_details(&overview, vcx, "");
-    vcx.simulate_resize(gpui::size(gpui::px(1200.0), gpui::px(4400.0)));
-    draw(vcx);
-    // Everything the panel asked for on open (the model list among it) is held.
-    assert!(gate.held() > 0, "the model list reply is held");
+    open_models(&overview, vcx, "");
+    open_role_editor(vcx, "worker");
     while gate.release_one() {}
     vcx.run_until_parked();
     draw(vcx);
 
-    press(vcx, "role-model-worker-claude-haiku-5-5".into());
-    assert!(vcx.debug_bounds("role-model-saving").is_some());
-    press(vcx, "role-model-manager-claude-sonnet-5-5".into());
-    assert_eq!(role_model_calls(&calls).len(), 1, "the second choice waits for the first");
-    assert!(gate.held() > 0, "the first save reply is held");
+    press(vcx, "models-edit-model-claude-haiku-5-5".into());
+    press(vcx, "models-save".into());
+    assert_eq!(role_model_calls(&calls).len(), 1);
+    assert!(has(vcx, "models-editor-saving"));
+    press(vcx, "models-save".into());
+    assert_eq!(role_model_calls(&calls).len(), 1, "the second Save waits for the first");
+    press(vcx, "models-cancel".into());
+    assert!(!has(vcx, "models-edit-worker"));
+    assert!(has(vcx, "models-worker-status"), "the row says it is saving");
     while gate.release_one() {}
     vcx.run_until_parked();
     draw(vcx);
-    assert!(vcx.debug_bounds("role-model-saving").is_none());
-    press(vcx, "role-model-manager-claude-sonnet-5-5".into());
-    let sent = role_model_calls(&calls);
-    assert_eq!(sent.len(), 2);
-    assert_eq!(sent[1]["role"], "manager");
+    assert_eq!(role_model_calls(&calls).len(), 1, "nothing else was sent");
+    assert!(!has(vcx, "models-error") && !has(vcx, "models-worker-status"));
 }
 
 #[gpui::test]
-fn role_default_model_refuses_an_id_the_catalog_does_not_list(cx: &mut gpui::TestAppContext) {
+fn models_are_read_only_without_the_capability_and_for_archived_items(cx: &mut gpui::TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (overview, calls, vcx) = pr_overview(cx, dir.path(), sync_snapshot(None), model_list_reply(Ok(claude_catalog())));
-    let details = open_details(&overview, vcx, "");
-    vcx.simulate_resize(gpui::size(gpui::px(1200.0), gpui::px(4400.0)));
+    // The Space's device has not advertised the capability.
+    open_details(&overview, vcx, "");
+    vcx.simulate_resize(gpui::size(gpui::px(1200.0), gpui::px(5600.0)));
     draw(vcx);
-    vcx.run_until_parked();
-    details.update(vcx, |details, cx| {
-        details.save_role_default_model(mast_proto::work_outline::DefaultModelRole::Worker, Some("claude-sonet-5-5".into()), cx)
-    });
-    vcx.run_until_parked();
+    assert!(has(vcx, "models-worker-model"));
+    assert!(has(vcx, "models-readonly-note"));
+    press(vcx, "models-worker-model".into());
+    assert!(!has(vcx, "models-edit-worker"), "the table is read-only");
+
+    advertise_role_defaults(&overview, vcx);
+    assert!(!has(vcx, "models-readonly-note"));
+    open_details(&overview, vcx, RETIRED);
+    vcx.simulate_resize(gpui::size(gpui::px(1200.0), gpui::px(5600.0)));
     draw(vcx);
-    assert!(role_model_calls(&calls).is_empty(), "nothing is sent for an unlisted id");
-    assert!(vcx.debug_bounds("role-model-error").is_some(), "the refusal is shown");
-    // A listed choice clears the message and goes through.
-    press(vcx, "role-model-worker-claude-haiku-5-5".into());
-    assert_eq!(role_model_calls(&calls).len(), 1);
-    assert!(vcx.debug_bounds("role-model-error").is_none());
+    assert!(has(vcx, "models-readonly-note"), "an archived item is read-only");
+    press(vcx, "models-worker-model".into());
+    assert!(!has(vcx, "models-edit-worker"));
+    assert!(role_model_calls(&calls).is_empty());
 }
 
 #[gpui::test]
-fn role_default_model_without_a_catalog_offers_only_the_default_and_the_stored_id(cx: &mut gpui::TestAppContext) {
+fn accept_writes_at_the_viewed_item_and_undo_restores_it_through_a_toast(cx: &mut gpui::TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
-    let mut snapshot = sync_snapshot(None);
-    snapshot.space_settings.worker_default_model = Some("claude-retired-1".into());
-    let (overview, calls, vcx) = pr_overview(cx, dir.path(), snapshot, model_list_reply(Err("offline")));
-    let details = open_details(&overview, vcx, "");
-    vcx.simulate_resize(gpui::size(gpui::px(1200.0), gpui::px(4400.0)));
-    draw(vcx);
-    vcx.run_until_parked();
-    draw(vcx);
-    assert!(vcx.debug_bounds("role-model-catalog-error").is_some());
-    assert!(vcx.debug_bounds("role-model-worker-claude-haiku-5-5").is_none(), "no catalog, no model chips");
-    // The stored id the catalog cannot vouch for stays visible and clearable.
-    assert!(vcx.debug_bounds("role-model-worker-claude-retired-1").is_some());
-    assert!(vcx.debug_bounds("role-model-worker-default").is_some());
-    details.update(vcx, |details, cx| {
-        details.save_role_default_model(mast_proto::work_outline::DefaultModelRole::Manager, Some("claude-sonnet-5-5".into()), cx)
+    let base = sync_snapshot(None);
+    let (overview, calls, vcx) = pr_overview(cx, dir.path(), base.clone(), model_list_reply(Ok(claude_catalog())));
+    let details = open_models(&overview, vcx, API);
+    assert!(!has(vcx, "models-worker-accept"), "the production source has nothing to accept");
+    assert!(has(vcx, "models-worker-suggestion"), "it says it is collecting data");
+    details.update(vcx, |details, _| {
+        details.seed_suggestion_for_test(
+            mast_proto::LaunchRole::Worker,
+            Some(mast_proto::StandingRoleModel { harness: "claude-code".into(), model: Some("claude-haiku-5-5".into()) }),
+            None,
+            None,
+            "fp-1",
+        )
     });
-    vcx.run_until_parked();
-    assert!(role_model_calls(&calls).is_empty(), "an id cannot be checked without the catalog");
-    press(vcx, "role-model-worker-default".into());
-    let cleared = role_model_calls(&calls);
-    assert_eq!(cleared.len(), 1);
-    assert_eq!((cleared[0]["role"].as_str(), cleared[0]["model"].is_null()), (Some("worker"), true));
+    draw(vcx);
+    press(vcx, "models-worker-accept".into());
+    let sent = role_model_calls(&calls);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!((sent[0]["workItemId"].as_str(), sent[0]["role"].as_str()), (Some(API), Some("worker")));
+    assert_eq!(sent[0]["model"], haiku_value());
+    assert!(!has(vcx, "models-undo-toast"), "no Undo before the snapshot shows the value");
+    assert!(has(vcx, "models-worker-status"), "the row reads Saving");
 
-    // Reload asks the host again.
-    press(vcx, "role-model-reload".into());
-    assert_eq!(calls_to(&calls, "ListModels").len(), 2);
+    let mut accepted = base.clone();
+    accepted.items.iter_mut().find(|item| item.id == API).unwrap().model_defaults.set(
+        mast_proto::LaunchRole::Worker,
+        mast_proto::RoleModelSetting {
+            model: mast_proto::FieldSetting::Value(mast_proto::StandingRoleModel {
+                harness: "claude-code".into(),
+                model: Some("claude-haiku-5-5".into()),
+            }),
+            ..Default::default()
+        },
+    );
+    deliver(&overview, vcx, &accepted);
+    assert!(has(vcx, "models-undo-toast") && has(vcx, "models-undo") && has(vcx, "models-undo-close"));
+    assert!(!has(vcx, "models-worker-status"));
+
+    press(vcx, "models-undo".into());
+    let sent = role_model_calls(&calls);
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert_eq!(sent[1]["model"], "inherit", "Undo restores an unset field by clearing it");
+    assert_ne!(sent[0]["operationId"], sent[1]["operationId"]);
+    assert!(!has(vcx, "models-undo-toast"), "the toast goes when Undo is acknowledged");
+}
+
+#[gpui::test]
+fn the_undo_toast_expires_and_a_changed_default_refuses_undo(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let base = sync_snapshot(None);
+    let (overview, calls, vcx) = pr_overview(cx, dir.path(), base.clone(), model_list_reply(Ok(claude_catalog())));
+    let details = open_models(&overview, vcx, API);
+    let haiku = mast_proto::StandingRoleModel { harness: "claude-code".into(), model: Some("claude-haiku-5-5".into()) };
+    details.update(vcx, |details, _| {
+        details.seed_suggestion_for_test(mast_proto::LaunchRole::Worker, Some(haiku.clone()), None, None, "fp-1")
+    });
+    draw(vcx);
+    let with_model = |model: &mast_proto::StandingRoleModel| {
+        let mut snapshot = base.clone();
+        snapshot.items.iter_mut().find(|item| item.id == API).unwrap().model_defaults.set(
+            mast_proto::LaunchRole::Worker,
+            mast_proto::RoleModelSetting { model: mast_proto::FieldSetting::Value(model.clone()), ..Default::default() },
+        );
+        snapshot
+    };
+    press(vcx, "models-worker-accept".into());
+    deliver(&overview, vcx, &with_model(&haiku));
+    assert!(has(vcx, "models-undo-toast"));
+    vcx.executor().advance_clock(std::time::Duration::from_secs(7));
+    vcx.run_until_parked();
+    draw(vcx);
+    assert!(!has(vcx, "models-undo-toast"), "the toast lasts about six seconds");
+
+    // Another accept; this time the default changes elsewhere before Undo.
+    deliver(&overview, vcx, &base);
+    press(vcx, "models-worker-accept".into());
+    deliver(&overview, vcx, &with_model(&haiku));
+    assert!(has(vcx, "models-undo"));
+    let elsewhere = mast_proto::StandingRoleModel { harness: "codex".into(), model: Some("gpt-5".into()) };
+    deliver(&overview, vcx, &with_model(&elsewhere));
+    press(vcx, "models-undo".into());
+    assert_eq!(role_model_calls(&calls).len(), 2, "a refused Undo sends nothing");
+    assert!(has(vcx, "models-undo-toast") && !has(vcx, "models-undo"), "the toast now says the default changed");
+}
+
+#[gpui::test]
+fn dismissing_a_suggestion_writes_its_fingerprint_and_hides_it(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let base = sync_snapshot(None);
+    let (overview, calls, vcx) = pr_overview(cx, dir.path(), base.clone(), model_list_reply(Ok(claude_catalog())));
+    let details = open_models(&overview, vcx, API);
+    details.update(vcx, |details, _| {
+        details.seed_suggestion_for_test(mast_proto::LaunchRole::Worker, None, Some(mast_proto::ReasoningLevel::Low), None, "fp-1")
+    });
+    draw(vcx);
+    assert!(!has(vcx, "models-worker-why-text"));
+    press(vcx, "models-worker-why".into());
+    assert!(has(vcx, "models-worker-why-text"), "Why shows the reason");
+    press(vcx, "models-worker-dismiss".into());
+    let sent = role_model_calls(&calls);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["dismissed"], "fp-1");
+    assert!(sent[0].get("model").is_none() && sent[0].get("effort").is_none());
+    let mut dismissed = base.clone();
+    dismissed.items.iter_mut().find(|item| item.id == API).unwrap().model_defaults.set(
+        mast_proto::LaunchRole::Worker,
+        mast_proto::RoleModelSetting { dismissed: Some("fp-1".into()), ..Default::default() },
+    );
+    deliver(&overview, vcx, &dismissed);
+    assert!(!has(vcx, "models-worker-suggestion"), "a dismissed suggestion stays hidden");
+    details.update(vcx, |details, _| {
+        details.seed_suggestion_for_test(mast_proto::LaunchRole::Worker, None, Some(mast_proto::ReasoningLevel::High), None, "fp-2")
+    });
+    draw(vcx);
+    assert!(has(vcx, "models-worker-suggestion"), "a new fingerprint shows again");
+}
+
+#[gpui::test]
+fn prices_chip_is_read_only_off_the_space_root_and_refetch_is_not_rendered(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (overview, _calls, vcx) = pr_overview(cx, dir.path(), sync_snapshot(None), model_list_reply(Ok(claude_catalog())));
+    open_models(&overview, vcx, "");
+    assert!(has(vcx, "models-prices-chip"), "the chip sits in the section's summary row");
+    assert!(!has(vcx, "models-refetch-prices"), "the button waits for the price RPC");
+    assert!(!has(vcx, "models-prices-open-space"), "the Space root is where prices live");
+    open_details(&overview, vcx, API);
+    vcx.simulate_resize(gpui::size(gpui::px(1200.0), gpui::px(5600.0)));
+    draw(vcx);
+    assert!(has(vcx, "models-prices-chip"));
+    assert!(has(vcx, "models-prices-open-space"), "an item links to the Space root instead");
+    assert!(!has(vcx, "models-refetch-prices"));
+    for role in ["worker", "reviewer", "verifier", "lead", "manager", "coordinator"] {
+        assert!(has(vcx, &format!("models-{role}-model")), "{role}");
+    }
+    assert!(!has(vcx, "models-assistant-model"), "an item has no Assistant row");
 }
 
 #[gpui::test]

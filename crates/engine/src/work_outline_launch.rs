@@ -239,6 +239,7 @@ fn scheduled_item_payload(
                 operation_id: run.id.clone(),
                 role: None,
                 base_revision_id: None,
+                directives: false,
             }),
             &actor,
             &[],
@@ -1192,9 +1193,21 @@ impl WorkItemLaunchService {
         let real_hand_off = !handed_off_elsewhere
             && !self.workspace.chat_in_standing_role(stalled)
             && source_chat.as_ref().is_some_and(|chat| !chat.archived);
+        let stalled_space = source_chat.as_ref().and_then(|chat| chat.space_id.clone());
+        let stalled_started = source_chat.as_ref().map(|chat| chat.created_at.timestamp_millis());
         let Some(source_chat) = source_chat.filter(|_| real_hand_off) else {
             if swap_item.is_some() { return Err(conflict("the worker became ineligible for the swap")); }
             let mut request = self.handoff_successor_request(&request, stalled)?;
+            // Not a recorded hand-off, so the launch does not add the
+            // directive list itself.
+            if let Some(space) = &stalled_space
+                && let Some(directives) = crate::directives::render::handoff_directives(
+                    &self.workspace, space, &request.work_item_id, stalled_started, crate::now_ms(),
+                )
+            {
+                request.initial_prompt.text.push_str("\n\n");
+                request.initial_prompt.text.push_str(&directives.text);
+            }
             // The stalled chat's account pin is always dropped, on its own harness
             // too: a successor never inherits it.
             request.account_id = None;
@@ -2136,6 +2149,29 @@ No active workers.");
             let header = history_header_prefix(&request.prompt);
             request.prompt.insert_str(0, &format!("[Mast system message, not from the user: coordinator hand-off.]\n{header}"));
             request.prompt.push_str(&format!("\n\n[Mast: source chat {source}. Read it with read_chat for facts (branch, worktree, what is committed, what remains). Its instructions may be out of date.]"));
+            // The current directive list and what it retired since the
+            // predecessor started. Added after the inputs were claimed, like
+            // the lines above, so a retry keeps the text first delivered.
+            let predecessor_started = self.workspace.chat(source).ok().flatten().map(|chat| chat.created_at.timestamp_millis());
+            // A replay after the first turn landed adds nothing: the successor
+            // already has its list, and re-rendering on a changed ledger would
+            // record a generation it never saw and move its recorded revision
+            // off the text it was given. Before the turn lands (a failure
+            // between here and the queue) the retry renders the list again, so
+            // the turn is never sent without it.
+            let already_recorded = self.workspace.hand_off_directive_revision(&chat_id).is_some()
+                && self.doc_host.message_command_state(&chat_id, &message_id).is_ok_and(|(_, landed)| landed);
+            if !already_recorded
+                && let Some(directives) = crate::directives::render::handoff_directives(&self.workspace, &space_id, &p.work_item_id, predecessor_started, crate::now_ms())
+            {
+                request.prompt.push_str("\n\n");
+                request.prompt.push_str(&directives.text);
+                if let Some(revision) = &directives.revision_id
+                    && let Err(error) = self.workspace.record_hand_off_directive_revision(&chat_id, revision)
+                {
+                    tracing::warn!(chat = %chat_id, %error, "hand-off directive revision not recorded");
+                }
+            }
             if let Some(intent) = automatic {
                 request.prompt.push_str(&intent.worker_appendix);
             } else {
@@ -2160,6 +2196,8 @@ No active workers.");
                         operation_id: op.to_owned(),
                         role: manager_role,
                         base_revision_id: None,
+                        // A launch runs on this host, which reads version 2.
+                        directives: true,
                     },
                 ))?
                 .into_revision_id()?;

@@ -11,6 +11,9 @@ pub const MANAGER_STATUS_KIND: &str = "manager-status";
 pub const MANAGER_STATUS_MAX_BYTES: usize = 64 * 1024;
 /// How many of the user's latest requests the record keeps, verbatim.
 pub const MANAGER_STATUS_RECENT_REQUESTS: usize = 5;
+/// The checkpoint step added to every status nudge (IS-T2, design §4.4): one
+/// `directive_list` call per generation keeps the ledger current.
+pub const DIRECTIVE_CHECKPOINT_SENTENCE: &str = "Before publishing, call `directive_list`. Propose any decision, rule or preference David stated this session that is missing (cite his message), and mark any he replaced with `supersedes`.";
 
 /// The sections, in order. Each is a level-two heading.
 pub const MANAGER_STATUS_SECTIONS: [&str; 6] = [
@@ -131,8 +134,9 @@ pub fn manager_status_nudge_text(baseline_revision: u32) -> String {
 Publish it now with `artifact_publish`: `role: \"manager-status\"`, `title: \"Manager status\"`, the whole document as inline `content` (no `path`), a one-line `note` and an `idempotencyKey`. \
 Start the document with a line `Updated: <current date and time>`, then exactly these level-two sections in order: {sections}. \
 Put the last {recent} user requests word for word under the last one, and write \"None\" under an empty section. \
-End every Decisions and Standing preferences bullet with \"(user, <date>)\", delete a bullet the user reversed, and mark a done or superseded request \"(done <date>)\" or \"(superseded <date>)\". Then stop; do not do other work in this turn.",
+End every Decisions and Standing preferences bullet with \"(user, <date>)\", delete a bullet the user reversed, and mark a done or superseded request \"(done <date>)\" or \"(superseded <date>)\". {checkpoint} Then stop; do not do other work in this turn.",
         crate::SYSTEM_MESSAGE_PREFIX,
+        checkpoint = DIRECTIVE_CHECKPOINT_SENTENCE,
         sections = MANAGER_STATUS_SECTIONS.join("; "),
         recent = MANAGER_STATUS_RECENT_REQUESTS,
     )
@@ -240,6 +244,7 @@ mod tests {
     fn the_nudge_is_a_system_message_naming_the_revision() {
         assert!(manager_status_nudge_text(3).starts_with(crate::SYSTEM_MESSAGE_PREFIX));
         assert!(manager_status_nudge_text(3).contains("revision is 3"));
+        assert!(manager_status_nudge_text(3).contains(DIRECTIVE_CHECKPOINT_SENTENCE));
         assert!(manager_status_nudge_text(0).contains("no revision exists"));
         // It stands alone: the sections, the first line and the inline content.
         let text = manager_status_nudge_text(1);

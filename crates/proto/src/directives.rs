@@ -41,6 +41,11 @@ pub mod limits {
     pub const MAX_LOCATOR_CHARS: usize = 512;
     /// `supersedes` links per directive.
     pub const MAX_SUPERSEDES: usize = 16;
+    /// Copies of one directive that are retired; later ones read `overCap`.
+    pub const MAX_COPIES_PER_DIRECTIVE: usize = 32;
+    /// An `At` expiry counts for copy retirement only this long after it,
+    /// on the local clock (device clock skew margin).
+    pub const EXPIRY_MARGIN_MS: i64 = 10 * 60 * 1000;
     /// Decisions in one `reviewDirectives` call.
     pub const MAX_DECISIONS: usize = 64;
     /// Entries in one set revision (in force plus proposed).
@@ -60,6 +65,23 @@ pub mod roles {
 
 /// The reason an unreviewed agent proposal reads as rejected.
 pub const UNREVIEWED_REASON: &str = "unreviewed";
+
+/// Dedupe key prefix of a project's directive review card (a Needs You
+/// request): `directives:<projectItemId>`.
+pub const DIRECTIVE_CARD_KEY_PREFIX: &str = "directives:";
+/// Dedupe key prefix of the notice that lists directives that confirmed
+/// themselves: `directive-autoconfirm:<projectItemId>`.
+pub const DIRECTIVE_AUTOCONFIRM_NOTICE_PREFIX: &str = "directive-autoconfirm:";
+/// Dedupe key prefix of the notice that lists proposals that lapsed
+/// unreviewed: `directive-lapsed:<projectItemId>`.
+pub const DIRECTIVE_LAPSED_NOTICE_PREFIX: &str = "directive-lapsed:";
+/// Card fact whose value is the earliest auto-confirm instant, as a decimal
+/// UTC epoch in milliseconds. Viewers format it in their own time zone.
+pub const CARD_FACT_AUTO_CONFIRMS_AT: &str = "Auto-confirms at";
+pub const CARD_FACT_NEW: &str = "New";
+pub const CARD_FACT_DROPPED: &str = "Dropped";
+pub const CARD_FACT_CHANGED: &str = "Changed";
+pub const CARD_FACT_AGENT_PROPOSALS: &str = "Agent proposals";
 
 /// Lenient: an unknown kind reads as `unknown` (mutators reject it).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -274,6 +296,113 @@ pub enum DirectiveCopyKind {
     Unknown,
 }
 
+/// Where a copy stands, as the data the UI renders (IS-T3 draws it).
+/// Lenient: unknown reads as `unknown`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CopyStateKind {
+    /// The directive applies; nothing to retire.
+    #[default]
+    Active,
+    /// The directive is retired and the owning host has not finished.
+    Pending,
+    Retired,
+    Owed,
+    Refused,
+    Missing,
+    Unrelated,
+    ChangedDuringWrite,
+    EditedSinceRetire,
+    OrphanedDevice,
+    Dismissed,
+    UnsupportedKind,
+    OverCap,
+    #[doc(hidden)]
+    #[serde(other)]
+    Unknown,
+}
+
+/// A copy's state with the device that owns it ("pending on <device>").
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CopyState {
+    #[serde(default)]
+    pub kind: CopyStateKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
+}
+
+/// What the owning host did about a copy (IS-T4). Lenient: unknown reads as
+/// `unknown`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RetirementOutcome {
+    /// Every step is done: the copy no longer carries the stale wording.
+    Retired,
+    /// The copy is a document that still holds the stale text; an owed-update
+    /// row asks for the edit.
+    Owed,
+    Refused,
+    Missing,
+    Unrelated,
+    ChangedDuringWrite,
+    EditedSinceRetire,
+    OrphanedDevice,
+    /// The user chose to leave the copy as it is.
+    Dismissed,
+    UnsupportedKind,
+    /// Beyond [`limits::MAX_COPIES_PER_DIRECTIVE`]; left alone.
+    OverCap,
+    #[doc(hidden)]
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+impl RetirementOutcome {
+    /// The outcomes that say a retirement happened (the row's `retiredAt`
+    /// is set for these only when [`Self::Retired`]).
+    pub fn is_done(self) -> bool {
+        matches!(self, Self::Retired | Self::Owed)
+    }
+}
+
+/// State of the replacement a retired copy points at. Lenient. An explicit
+/// retirement reads as `expired`, as it does in the resolver.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TerminalState {
+    InForce,
+    Expired,
+    #[doc(hidden)]
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+/// The ONE last-writer-wins `retirement` value of a copy row, so the outcome
+/// and its time are never torn. `at` is the write time; `op_id` is the
+/// operation that wrote it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CopyRetirement {
+    #[serde(default)]
+    pub at: i64,
+    #[serde(default)]
+    pub by_device_id: String,
+    #[serde(default)]
+    pub outcome: RetirementOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The terminal replacement the retirement names (absent for an expiry).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_state: Option<TerminalState>,
+    #[serde(default)]
+    pub op_id: String,
+}
+
 /// A known place the directive's text was copied to (one `directiveCopies`
 /// row; IS-T4 retires them).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -292,6 +421,13 @@ pub struct DirectiveCopy {
     pub hash: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retired_at: Option<i64>,
+    /// What the owning host did (IS-T4); `retired_at` is set in the same
+    /// write when the outcome is `retired`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retirement: Option<CopyRetirement>,
+    /// Derived at read time ([`copy_state`]); never stored.
+    #[serde(default)]
+    pub state: CopyState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recorded_by: Option<WorkOutlineActor>,
     #[serde(default)]
@@ -428,6 +564,133 @@ impl DirectiveView {
             _ => None,
         }
     }
+}
+
+impl DirectiveView {
+    /// Whether the directive was ever in force, so its copies may be
+    /// retired (IS-T4 D1): an approval is recorded, or the source is a
+    /// verified user message, or it is superseded by an in-force directive
+    /// and was not created by an agent (an imported rule a user-cited
+    /// directive replaces). An agent-only directive never qualifies, however
+    /// the resolver reads it: an unreviewed proposal with an `At` expiry
+    /// reads `expired`, and a superseded agent proposal could be staged by an
+    /// agent that controls both texts.
+    pub fn ever_in_force(&self) -> bool {
+        if self.review.is_some() || self.source.is_user_message() {
+            return true;
+        }
+        matches!(self.status, DirectiveStatus::Superseded { .. })
+            && matches!(
+                self.source,
+                DirectiveSource::Import { .. }
+                    | DirectiveSource::Instruction { .. }
+                    | DirectiveSource::User {}
+            )
+    }
+}
+
+/// The reason the resolver gives when an `At` expiry has passed.
+pub const EXPIRY_TIME_REASON: &str = "expiry time reached";
+
+/// Why a copy of a directive should read as retired, and what it should say.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetireTarget {
+    /// The terminal replacement (the earliest-created one when several
+    /// remain); `None` when the directive expired instead of being replaced.
+    pub terminal_id: Option<String>,
+    pub terminal_state: Option<TerminalState>,
+    /// Labels of every terminal replacement, sorted (for the banner).
+    pub labels: Vec<String>,
+    /// The terminal's wording, or the expiry reason for an expiry.
+    pub text: String,
+}
+
+/// What `view`'s copies should show now, or `None` when they should show
+/// nothing (the directive applies, was never in force, has no usable
+/// replacement, or its `At` expiry is inside the clock-skew margin).
+pub fn retire_target(views: &[DirectiveView], view: &DirectiveView, now_ms: i64) -> Option<RetireTarget> {
+    if !view.status.is_retired() || !view.ever_in_force() {
+        return None;
+    }
+    match &view.status {
+        DirectiveStatus::Expired { reason } => {
+            if reason == EXPIRY_TIME_REASON
+                && let Some(DirectiveExpiry::At { at }) = &view.expires_when
+                && now_ms < at.saturating_add(limits::EXPIRY_MARGIN_MS)
+            {
+                return None;
+            }
+            Some(RetireTarget {
+                terminal_id: None,
+                terminal_state: None,
+                labels: Vec::new(),
+                text: reason.clone(),
+            })
+        }
+        DirectiveStatus::Superseded { by, .. } => {
+            let mut frontier: Vec<&str> = by.iter().map(String::as_str).collect();
+            let mut seen = BTreeSet::new();
+            let mut terminals: Vec<&DirectiveView> = Vec::new();
+            while let Some(id) = frontier.pop() {
+                if !seen.insert(id) {
+                    continue;
+                }
+                let Some(next) = views.iter().find(|v| v.id == id) else { continue };
+                match &next.status {
+                    DirectiveStatus::Superseded { by, .. } => {
+                        frontier.extend(by.iter().map(String::as_str));
+                    }
+                    DirectiveStatus::Active | DirectiveStatus::Expired { .. } => terminals.push(next),
+                    _ => {}
+                }
+            }
+            terminals.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
+            let first = terminals.first()?;
+            let mut labels: Vec<String> = terminals.iter().map(|t| t.label.clone()).collect();
+            labels.sort();
+            labels.dedup();
+            Some(RetireTarget {
+                terminal_id: Some(first.id.clone()),
+                terminal_state: Some(if first.status == DirectiveStatus::Active {
+                    TerminalState::InForce
+                } else {
+                    TerminalState::Expired
+                }),
+                labels,
+                text: first.text.clone(),
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Where `copy` of `view` stands now. `device_id` is the copy's owner.
+pub fn copy_state(views: &[DirectiveView], view: &DirectiveView, copy: &DirectiveCopy, now_ms: i64) -> CopyState {
+    let wants_retired = retire_target(views, view, now_ms).is_some();
+    // A restore leaves a tombstone (outcome `unknown`) that only carries the
+    // operation id; it is not a recorded state.
+    let recorded = copy.retirement.as_ref().filter(|r| r.outcome != RetirementOutcome::Unknown);
+    let kind = match (recorded, wants_retired) {
+        (Some(r), true) => match r.outcome {
+            RetirementOutcome::Retired => CopyStateKind::Retired,
+            RetirementOutcome::Owed => CopyStateKind::Owed,
+            RetirementOutcome::Refused => CopyStateKind::Refused,
+            RetirementOutcome::Missing => CopyStateKind::Missing,
+            RetirementOutcome::Unrelated => CopyStateKind::Unrelated,
+            RetirementOutcome::ChangedDuringWrite => CopyStateKind::ChangedDuringWrite,
+            RetirementOutcome::EditedSinceRetire => CopyStateKind::EditedSinceRetire,
+            RetirementOutcome::OrphanedDevice => CopyStateKind::OrphanedDevice,
+            RetirementOutcome::Dismissed => CopyStateKind::Dismissed,
+            RetirementOutcome::UnsupportedKind => CopyStateKind::UnsupportedKind,
+            RetirementOutcome::OverCap => CopyStateKind::OverCap,
+            RetirementOutcome::Unknown => CopyStateKind::Unknown,
+        },
+        // Restored, or restoring: the directive applies again.
+        (Some(r), false) if r.outcome.is_done() => CopyStateKind::Pending,
+        (_, true) => CopyStateKind::Pending,
+        (_, false) => CopyStateKind::Active,
+    };
+    CopyState { kind, device_id: copy.device_id.clone() }
 }
 
 /// `D-n` for a sequence number.
@@ -612,7 +875,7 @@ pub fn resolve_directives(
                         Some(format!("work item {work_item_id} completed"))
                     }
                     Some(DirectiveExpiry::At { at }) if now_ms >= *at => {
-                        Some("expiry time reached".to_owned())
+                        Some(EXPIRY_TIME_REASON.to_owned())
                     }
                     _ => None,
                 });
@@ -684,6 +947,19 @@ pub fn resolve_directives(
         let seq = |v: &DirectiveView| by_id.get(v.id.as_str()).map_or(0, |r| r.seq);
         (seq(a), &a.id).cmp(&(seq(b), &b.id))
     });
+    // Copy states need every directive's status (a copy follows its
+    // directive's terminal replacement).
+    let snapshot = views.clone();
+    for (view, shown) in views.iter_mut().zip(&snapshot) {
+        let states: Vec<CopyState> = view
+            .copies
+            .iter()
+            .map(|copy| copy_state(&snapshot, shown, copy, now_ms))
+            .collect();
+        for (copy, state) in view.copies.iter_mut().zip(states) {
+            copy.state = state;
+        }
+    }
     views
 }
 
@@ -1038,6 +1314,105 @@ pub struct RecordDirectiveCopyParams {
     pub operation_id: String,
 }
 
+/// `retireDirectiveCopy` (system only, from the engine that owns the copy's
+/// device; IS-T4). State based: the registry re-resolves the directive when it
+/// applies, writes `retirement` and `retiredAt` in one batch, and a call that
+/// changes nothing is a no-op. `clear` (a restore) removes both. The engine
+/// derives `operationId` from the copy, the desired state and the previous
+/// retirement's op id, so a retry replays and a later cycle is a new write.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RetireDirectiveCopyParams {
+    pub copy_id: String,
+    #[serde(default)]
+    pub outcome: RetirementOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_state: Option<TerminalState>,
+    /// The copy is restored: clear `retiredAt` and replace `retirement` with a
+    /// tombstone (outcome `unknown`, this operation's id), which readers treat
+    /// as absent and the engine chains the next operation id from.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clear: bool,
+    pub operation_id: String,
+}
+
+/// `dismissDirectiveCopy` (user only): leave a copy as it is. Writes
+/// `retirement.outcome = dismissed`; never touches a file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DismissDirectiveCopyParams {
+    pub copy_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub operation_id: String,
+}
+
+/// One side of a "which holds?" pair.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConflictSide {
+    /// The directive row, when the side is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directive_id: Option<String>,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub text: String,
+    /// Where the text came from (an import locator or an instruction id).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locator: Option<String>,
+}
+
+/// Two statements that may contradict, computed from the rows at read time
+/// (never stored). IS-T3 draws the "which holds?" choice.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConflictPair {
+    #[serde(default)]
+    pub left: ConflictSide,
+    #[serde(default)]
+    pub right: ConflictSide,
+}
+
+/// `ImportDirectives` (RPC, user triggers; the rows are written by the
+/// system actor, so they land `proposed`). Reads this device's sources.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportDirectivesParams {
+    pub space_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_item_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportDirectivesReply {
+    /// Ids of the rows this call wrote.
+    #[serde(default)]
+    pub created: Vec<String>,
+    /// Sources that were already imported at their current content.
+    #[serde(default)]
+    pub unchanged: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflict_pairs: Vec<ConflictPair>,
+}
+
+/// `DismissOwedUpdate` (RPC, user): drop the owed-update delta a retired
+/// directive left on a document. Acts on the engine that hosts the document.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DismissOwedUpdateParams {
+    pub space_id: String,
+    pub project_item_id: String,
+    pub doc_id: String,
+    /// The delta key (`directive:<directive id>`).
+    pub key: String,
+}
+
 /// `recordDirectiveSetRevision` (user or system): snapshot the current set
 /// of `projectItemId` as the next generation. Reply:
 /// `directiveSetRevisionId` = `derive_id(operationId,
@@ -1088,6 +1463,26 @@ pub struct ListDirectivesParams {
 pub struct ListDirectivesReply {
     #[serde(default)]
     pub directives: Vec<DirectiveView>,
+    /// "Which holds?" pairs among the listed rows and live instructions,
+    /// computed at read time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflict_pairs: Vec<ConflictPair>,
+    /// The latest recorded set revision of the requested project that the
+    /// user approved. Absent when there is none (or on an older host).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_base: Option<ApprovedBase>,
+}
+
+/// The base a project's "what changed" diff is taken against.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovedBase {
+    #[serde(default)]
+    pub revision_id: String,
+    #[serde(default)]
+    pub generation: u32,
+    #[serde(default)]
+    pub approved_at: i64,
 }
 
 /// `getDirectiveSet`: a stored revision, or (no `revisionId`) the current

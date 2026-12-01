@@ -1099,6 +1099,21 @@ impl EngineCore {
             });
         }
         if !soak {
+            // Retires the copies of replaced directives this device owns.
+            directives::retire::spawn(
+                workspace.clone(),
+                sessions.agent_tokens().pending_handoffs.living_docs(),
+                artifacts.clone(),
+                data_dir.to_path_buf(),
+                work_queue_cancel.clone(),
+            );
+        }
+        // The embedded driver runs under soak and needs the card closed by the engine like a live one.
+        if !soak || cfg!(feature = "ui-driver-hooks") {
+            // Raises and closes each project's directive review card and notices.
+            directives::card::spawn(workspace.clone(), work_queue_cancel.clone());
+        }
+        if !soak {
             scheduled_tasks.start();
         }
         {

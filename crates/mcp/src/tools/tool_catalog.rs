@@ -1151,3 +1151,31 @@ fn normalize_schema(schema: &mut Value, trim: bool) {
         }
     }
 }
+
+#[cfg(test)]
+mod retire_surface_tests {
+    use super::*;
+
+    /// IS-T4: dismissing a copy or an owed update, retiring one and importing
+    /// directives are control-RPC actions. Agent tokens reach only the
+    /// agent-tool path, so no tool in any catalog may expose them.
+    #[test]
+    fn catalog_has_no_tool_that_dismisses_retires_or_imports_directives() {
+        let all: Vec<ToolDef> = [
+            catalog(),
+            work_outline_catalog(),
+            artifact_catalog(),
+            diff_target_catalog(),
+            friction_catalog(),
+            peer_catalog(),
+            directive_catalog(),
+        ]
+        .concat();
+        for tool in &all {
+            for denied in ["dismiss_directive", "dismiss_owed", "import_directive", "retire_directive", "retire_copy"] {
+                assert!(!tool.name.contains(denied), "{} exposes copy retirement", tool.name);
+            }
+        }
+        assert!(all.iter().any(|t| t.name.contains("directive_record_copy")), "the test sees the directive tools");
+    }
+}

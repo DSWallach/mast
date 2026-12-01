@@ -190,9 +190,122 @@ impl ComposerDefaults {
     }
 }
 
+/// Which of a prefilled launcher's picks the user changed from what it was
+/// seeded with. A pick that was never seeded counts as changed: the launcher's
+/// value for it is the composer's own unless the user moved it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ChangedPicks {
+    /// The harness or the model.
+    pub agent: bool,
+    pub effort: bool,
+    /// The context window (and the model options kept with it).
+    pub window: bool,
+}
+
+impl ComposerDefaults {
+    /// These defaults with only what the user changed in a launcher taken from
+    /// the launcher's `picks`: a still-seeded field keeps this value, so a
+    /// seeded default never becomes the next chat's sticky pick and a pick the
+    /// composer made meanwhile is not overwritten. `harness` is the harness the
+    /// launcher's chat started on. Starred models and cached labels are the
+    /// user's own edits and are taken whole.
+    pub fn adopting(
+        &self,
+        picks: &ComposerDefaults,
+        harness: Option<HarnessId>,
+        changed: ChangedPicks,
+    ) -> ComposerDefaults {
+        let mut adopted = self.clone();
+        if changed.agent
+            && let Some(harness) = harness.or(picks.harness)
+        {
+            adopted.harness = Some(harness);
+            if let Some(model) = picks.model_for(harness) {
+                adopted.model_by_harness.insert(harness, model.clone());
+            }
+        }
+        if changed.effort {
+            adopted.reasoning = picks.reasoning;
+        }
+        if changed.window || changed.agent {
+            adopted.model_options_by_model = picks.model_options_by_model.clone();
+        }
+        adopted.model_labels.extend(
+            picks
+                .model_labels
+                .iter()
+                .map(|(id, label)| (id.clone(), label.clone())),
+        );
+        adopted.favorites = picks.favorites.clone();
+        adopted
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn composer_and_launcher() -> (ComposerDefaults, ComposerDefaults) {
+        let mut composer = ComposerDefaults {
+            reasoning: Some(ReasoningLevel::Medium),
+            ..Default::default()
+        };
+        composer.remember_model(HarnessId::ClaudeCode, "opus".into(), "Opus".into());
+        let launcher = composer.clone();
+        // The composer moves on while the launcher is open.
+        composer.remember_model(HarnessId::ClaudeCode, "fable".into(), "Fable".into());
+        composer.reasoning = Some(ReasoningLevel::Low);
+        (composer, launcher)
+    }
+
+    #[test]
+    fn adopting_keeps_every_still_seeded_field_the_composers() {
+        let (composer, launcher) = composer_and_launcher();
+        let adopted = composer.adopting(&launcher, Some(HarnessId::ClaudeCode), ChangedPicks::default());
+        assert_eq!(adopted.model_for(HarnessId::ClaudeCode).map(|m| &*m.id), Some("fable"));
+        assert_eq!(adopted.reasoning, Some(ReasoningLevel::Low));
+        assert_eq!(adopted.harness, composer.harness);
+    }
+
+    #[test]
+    fn adopting_takes_only_the_fields_the_user_changed() {
+        let (composer, mut launcher) = composer_and_launcher();
+        launcher.reasoning = Some(ReasoningLevel::High);
+        let adopted = composer.adopting(
+            &launcher,
+            Some(HarnessId::ClaudeCode),
+            ChangedPicks { effort: true, ..Default::default() },
+        );
+        assert_eq!(adopted.reasoning, Some(ReasoningLevel::High), "the changed effort is taken");
+        assert_eq!(
+            adopted.model_for(HarnessId::ClaudeCode).map(|m| &*m.id),
+            Some("fable"),
+            "the model the user left alone keeps the composer's value"
+        );
+
+        launcher.remember_model(HarnessId::Codex, "gpt".into(), "GPT".into());
+        let adopted = composer.adopting(
+            &launcher,
+            Some(HarnessId::Codex),
+            ChangedPicks { agent: true, ..Default::default() },
+        );
+        assert_eq!(adopted.harness, Some(HarnessId::Codex));
+        assert_eq!(adopted.model_for(HarnessId::Codex).map(|m| &*m.id), Some("gpt"));
+        assert_eq!(adopted.model_for(HarnessId::ClaudeCode).map(|m| &*m.id), Some("fable"));
+        assert_eq!(adopted.reasoning, Some(ReasoningLevel::Low), "the effort the user left alone keeps the composer's value");
+    }
+
+    #[test]
+    fn a_changed_window_takes_the_launchers_model_options() {
+        let (composer, mut launcher) = composer_and_launcher();
+        launcher
+            .model_options_mut(HarnessId::Codex, "gpt")
+            .insert("contextWindow".into(), "500000".into());
+        let kept = composer.adopting(&launcher, None, ChangedPicks::default());
+        assert!(kept.model_options_for(HarnessId::Codex, "gpt").is_none());
+        let taken = composer.adopting(&launcher, None, ChangedPicks { window: true, ..Default::default() });
+        assert!(taken.model_options_for(HarnessId::Codex, "gpt").is_some());
+    }
 
     #[test]
     fn round_trip() {

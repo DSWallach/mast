@@ -809,6 +809,7 @@ mod guides_proposals;
 mod pickers;
 mod required_instructions;
 mod rows;
+mod sections;
 mod validation_bindings;
 pub use chips_links::*;
 pub use details::*;
@@ -818,6 +819,7 @@ pub use pickers::*;
 pub(crate) use required_instructions::outline_revision_line;
 pub use required_instructions::*;
 pub use rows::*;
+pub use sections::*;
 pub use validation_bindings::*;
 
 #[cfg(test)]

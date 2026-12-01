@@ -526,6 +526,11 @@ pub struct WorkItemView {
     /// (`workItems.templateNodeId`); `None` = doesn't follow a template.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template_node_id: Option<String>,
+    /// Directives: changes citing the user raise no review card for this
+    /// project (`workItems.directiveAutoAccept`). They stay in force and
+    /// confirm by the clock; no approval is ever written for them.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub directive_auto_accept: bool,
 }
 
 impl WorkItemView {
@@ -2134,6 +2139,11 @@ pub struct CreateInstructionRevisionParams {
     /// selection without adopting unrelated drift. Needs `role`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_revision_id: Option<String>,
+    /// Build an envelope version 2 revision carrying the project's directive
+    /// block when its set has directives (IS-T2). Set only for a host that
+    /// advertises `directive-ledger-v1`; otherwise the revision is version 1.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub directives: bool,
 }
 
 /// `applyInstructionRevision`: select a revision for a Chat (an immutable
@@ -2291,6 +2301,21 @@ pub struct SetRoleModelDefaultParams {
 pub struct SetManagerReadOnlyParams {
     pub work_item_id: String,
     pub read_only: bool,
+    pub operation_id: String,
+}
+
+/// Turn the per-project rule for directives that cite the user on or off
+/// (`workItems.directiveAutoAccept`). While it is on, such directives raise no
+/// review card and no auto-confirm notice for the project; they stay in force
+/// and confirm by the clock, and no approval is ever written for them. Works
+/// for any project, with or without a Manager. Each toggle carries its own
+/// operation id: a retried id applies once, so a delayed retry of an earlier
+/// toggle cannot override a later one. User action only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetDirectiveAutoAcceptParams {
+    pub work_item_id: String,
+    pub enabled: bool,
     pub operation_id: String,
 }
 
@@ -2486,6 +2511,11 @@ pub enum WorkOutlineMutation {
     RecordDirectiveCopy(Box<crate::directives::RecordDirectiveCopyParams>),
     RecordDirectiveSetRevision(Box<crate::directives::RecordDirectiveSetRevisionParams>),
     ExpireDirective(Box<crate::directives::ExpireDirectiveParams>),
+    // Copy retirement (capability `directive-retire-v1`), boxed for the same reason.
+    RetireDirectiveCopy(Box<crate::directives::RetireDirectiveCopyParams>),
+    DismissDirectiveCopy(Box<crate::directives::DismissDirectiveCopyParams>),
+    // Per-project rule for changes citing the user (user only), boxed likewise.
+    SetDirectiveAutoAccept(Box<SetDirectiveAutoAcceptParams>),
 }
 
 impl WorkOutlineMutation {
@@ -2550,6 +2580,9 @@ impl WorkOutlineMutation {
             Self::RecordDirectiveCopy(p) => &p.operation_id,
             Self::RecordDirectiveSetRevision(p) => &p.operation_id,
             Self::ExpireDirective(p) => &p.operation_id,
+            Self::RetireDirectiveCopy(p) => &p.operation_id,
+            Self::DismissDirectiveCopy(p) => &p.operation_id,
+            Self::SetDirectiveAutoAccept(p) => &p.operation_id,
         }
     }
 
@@ -2614,6 +2647,9 @@ impl WorkOutlineMutation {
             Self::RecordDirectiveCopy(_) => "recordDirectiveCopy",
             Self::RecordDirectiveSetRevision(_) => "recordDirectiveSetRevision",
             Self::ExpireDirective(_) => "expireDirective",
+            Self::RetireDirectiveCopy(_) => "retireDirectiveCopy",
+            Self::DismissDirectiveCopy(_) => "dismissDirectiveCopy",
+            Self::SetDirectiveAutoAccept(_) => "setDirectiveAutoAccept",
         }
     }
 
@@ -3281,6 +3317,26 @@ mod tests {
     }
 
     #[test]
+    fn an_old_work_item_row_decodes_with_the_directive_rule_off() {
+        let old: WorkItemView = serde_json::from_value(json!({"id": "w-1", "spaceId": "s"})).unwrap();
+        assert!(!old.directive_auto_accept);
+        assert!(serde_json::to_value(&old).unwrap().get("directiveAutoAccept").is_none());
+        let on: WorkItemView =
+            serde_json::from_value(json!({"id": "w-1", "spaceId": "s", "directiveAutoAccept": true})).unwrap();
+        assert!(on.directive_auto_accept);
+        assert_eq!(serde_json::to_value(&on).unwrap()["directiveAutoAccept"], json!(true));
+    }
+
+    #[test]
+    fn set_directive_auto_accept_wire_shape_is_pinned() {
+        let wire = json!({"op": "setDirectiveAutoAccept", "workItemId": "p-1", "enabled": true, "operationId": "op-1"});
+        let mutation: WorkOutlineMutation = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(mutation.op_name(), "setDirectiveAutoAccept");
+        assert_eq!(mutation.operation_id(), "op-1");
+        assert_eq!(serde_json::to_value(&mutation).unwrap(), wire);
+    }
+
+    #[test]
     fn snapshot_json_field_names_are_pinned() {
         let snapshot = WorkOutlineSnapshot {
             space_id: "space-1".into(),
@@ -3335,6 +3391,7 @@ mod tests {
                 template_revision: None,
                 container_template: None,
                 template_node_id: None,
+                directive_auto_accept: false,
             }],
             assignments: vec![WorkItemChatAssignmentView {
                 chat_id: "chat-1".into(),

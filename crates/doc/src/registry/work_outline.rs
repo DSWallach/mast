@@ -868,6 +868,27 @@ impl RegistryDoc {
                 "Only the user can review directives",
             ));
         }
+        if matches!(mutation, WorkOutlineMutation::DismissDirectiveCopy(_))
+            && actor.kind != WorkOutlineActorKind::User
+        {
+            return Err(WorkOutlineError::unauthorized(
+                "Only the user can dismiss a directive copy",
+            ));
+        }
+        if matches!(mutation, WorkOutlineMutation::SetDirectiveAutoAccept(_))
+            && actor.kind != WorkOutlineActorKind::User
+        {
+            return Err(WorkOutlineError::unauthorized(
+                "Only the user can change a project's directive review rule",
+            ));
+        }
+        if matches!(mutation, WorkOutlineMutation::RetireDirectiveCopy(_))
+            && actor.kind != WorkOutlineActorKind::System
+        {
+            return Err(WorkOutlineError::unauthorized(
+                "Only the engine that owns a copy can retire it",
+            ));
+        }
         if matches!(
             mutation,
             WorkOutlineMutation::RecordDirectiveSetRevision(_) | WorkOutlineMutation::ExpireDirective(_)
@@ -1135,6 +1156,23 @@ impl RegistryDoc {
                     directive_id: Some(id),
                     ..Default::default()
                 })
+            }
+            WorkOutlineMutation::RetireDirectiveCopy(p) => {
+                let id = self.retire_directive_copy(p, actor, now_ms)?;
+                Ok(WorkOutlineMutateReply {
+                    directive_copy_id: Some(id),
+                    ..Default::default()
+                })
+            }
+            WorkOutlineMutation::DismissDirectiveCopy(p) => {
+                let id = self.dismiss_directive_copy(p, actor, now_ms)?;
+                Ok(WorkOutlineMutateReply {
+                    directive_copy_id: Some(id),
+                    ..Default::default()
+                })
+            }
+            WorkOutlineMutation::SetDirectiveAutoAccept(p) => {
+                self.set_directive_auto_accept(p, now_ms).map(|_| empty)
             }
         }
     }

@@ -184,21 +184,17 @@ impl Shell {
     ) -> gpui::Div {
         let observed = self.tracker.observed_runs.as_ref().map(|(_, observed)| observed);
         let now_s = chrono::Utc::now().timestamp();
-        let mut section = div()
-            .flex()
-            .flex_col()
-            .gap(px(Theme::SPACE_XS))
-            .debug_selector(|| "tracker-runs".into())
-            .child(self.tracker_section_heading("runs", "Runs", runs.len(), false, theme, cx));
-        let collapsed = self.tracker_section_collapsed("runs", false);
-        if !collapsed && let Some(header) = capacity_header(observed) {
-            section = section.child(
+        let open = self.tracker_section_open("runs", false);
+        let mut rows: Vec<AnyElement> = Vec::new();
+        if open && let Some(header) = capacity_header(observed) {
+            rows.push(
                 div()
                     .debug_selector(|| "tracker-runs-capacity".into())
-                    .child(crate::components::shell_parts::tracker_metadata(theme, header)),
+                    .child(crate::components::shell_parts::tracker_metadata(theme, header))
+                    .into_any_element(),
             );
         }
-        let shown = if collapsed { &[][..] } else { runs };
+        let shown = if open { runs } else { &[][..] };
         for entry in shown {
             let run = &entry.run;
             let mut detail = vec![run.kind.clone()];
@@ -226,7 +222,7 @@ impl Shell {
                 identity.push(format!("Owner {title}"));
             }
             let identity_detail = identity.join(" · ");
-            section = section.child(
+            rows.push(
                 crate::components::shell_parts::tracker_row(
                     theme,
                     format!("tracker-run-{}", run.id),
@@ -255,10 +251,20 @@ impl Shell {
                         .tooltip(move |_, cx| {
                             cx.new(|_| SurfaceTabTooltip { text: tip.clone() }).into()
                         })
-                }),
+                })
+                .into_any_element(),
             );
         }
-        section
+        div().debug_selector(|| "tracker-runs".into()).child(self.tracker_section(
+            "runs",
+            "Runs",
+            vec![SummaryChip::neutral(runs.len().to_string())],
+            false,
+            Vec::new(),
+            rows,
+            theme,
+            cx,
+        ))
     }
 }
 

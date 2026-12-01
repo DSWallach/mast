@@ -23,8 +23,6 @@ use crate::theme::Theme;
 /// Per-surface Artifacts section state.
 #[derive(Default)]
 pub(crate) struct ArtifactsDetailsState {
-    /// `None` = open (the default).
-    pub(crate) collapsed: bool,
     /// The row whose action menu is open.
     pub(crate) menu: Option<String>,
     /// A status line (promoted path, errors).
@@ -280,14 +278,17 @@ impl WorkItemDetails {
     }
 
     pub(super) fn render_artifacts_section(
-        &self,
+        &mut self,
         item: &WorkItemView,
         snapshot: &WorkOutlineSnapshot,
         theme: &Theme,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> Option<AnyElement> {
         let state = self.state.read(cx);
-        let load = state.artifacts().load(&self.space_id);
+        let unsupported = matches!(
+            state.artifacts().load(&self.space_id),
+            crate::artifacts::ArtifactsLoad::Unsupported
+        );
         let rows: Vec<model::ArtifactRow> = {
             let now = model::now_ms();
             let viewed = crate::settings::current(cx).artifact_last_viewed;
@@ -305,182 +306,174 @@ impl WorkItemDetails {
             .into_iter()
             .map(|artifact| (artifact.id.clone(), artifact.device_id.clone()))
             .collect();
-        let open = !self.artifacts.collapsed;
-        let header = crate::components::outline_section_header(
-            "work-item-artifacts-header",
-            if rows.is_empty() {
-                "Artifacts".to_owned()
-            } else {
-                format!("Artifacts ({})", rows.len())
-            },
-            open,
-            theme,
-        )
-        .debug_selector(|| "work-item-artifacts-header".into())
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.artifacts.collapsed = !this.artifacts.collapsed;
-            cx.notify();
-        }));
-        let mut section = crate::components::outline_section("work-item-artifacts", theme)
-            .child(header);
-        if !open {
-            return section.into_any_element();
-        }
-        if matches!(load, crate::artifacts::ArtifactsLoad::Unsupported) {
-            return section
-                .child(
-                    crate::components::outline_execution_line(crate::artifacts::store::UNSUPPORTED_TEXT.into(), 11.0, theme.text_faint, theme)
-                        .debug_selector(|| "work-item-artifacts-unsupported".into()),
-                )
-                .into_any_element();
-        }
-        let linear = snapshot.linear_project_reference(&item.id).cloned();
-        for row in rows {
-            let id = row.id.clone();
-            let selector = format!("work-item-artifact-{id}");
-            let open_id = id.clone();
-            let menu_id = id.clone();
-            let menu_open = self.artifacts.menu.as_deref() == Some(id.as_str());
-            let detail = [
-                row.role.clone(),
-                Some(row.revision.clone()),
-                Some(row.age.clone()),
-            ]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>()
-            .join(" \u{b7} ");
-            let linear_chip = row
-                .pinned
-                .then_some(linear.as_ref())
+        let summary = if rows.is_empty() {
+            Vec::new()
+        } else {
+            vec![crate::components::SummaryChip::neutral(rows.len().to_string())]
+        };
+        let section = self.section("artifacts", "Artifacts", summary, false, theme, cx, |this, cx| {
+            let mut section = crate::components::outline_detail_section(theme);
+            if unsupported {
+                return section
+                    .child(
+                        crate::components::outline_execution_line(crate::artifacts::store::UNSUPPORTED_TEXT.into(), 11.0, theme.text_faint, theme)
+                            .debug_selector(|| "work-item-artifacts-unsupported".into()),
+                    )
+                    .into_any_element();
+            }
+            let linear = snapshot.linear_project_reference(&item.id).cloned();
+            for row in rows {
+                let id = row.id.clone();
+                let selector = format!("work-item-artifact-{id}");
+                let open_id = id.clone();
+                let menu_id = id.clone();
+                let menu_open = this.artifacts.menu.as_deref() == Some(id.as_str());
+                let detail = [
+                    row.role.clone(),
+                    Some(row.revision.clone()),
+                    Some(row.age.clone()),
+                ]
+                .into_iter()
                 .flatten()
-                .map(|reference| {
-                    crate::work_outline::outline_view::linear_outline::project_chip(
-                        "work-item-artifact-plan-linear".into(),
-                        reference
-                            .cached_title
-                            .clone()
-                            .unwrap_or_else(|| "Linear project".into()),
-                        reference.url.clone(),
-                        Some(self.shell.clone()),
-                        theme,
-                    )
-                });
-            let row_el = crate::components::outline_artifact_row(SharedString::from(selector), menu_open, theme)
-                .child(
-                    crate::icons::icon(row.icon)
-                        .size(px(12.0))
-                        .flex_none()
-                        .text_color(if row.pinned {
-                            theme.accent
-                        } else {
-                            theme.text_muted
-                        }),
-                )
-                .child(
-                    crate::components::outline_artifact_title(row.title.clone(), theme),
-                )
-                .children(row.changed.map(|(from, to)| {
-                    crate::artifacts::questions_ui::changed_dot(
-                        format!("work-item-artifact-changed-{id}"),
-                        from,
-                        to,
-                        theme,
-                    )
-                }))
-                .when(row.pinned, |el| {
-                    el.child(
-                        crate::components::outline_plan_badge(theme),
-                    )
-                })
-                .children(linear_chip)
-                .child(
-                    crate::components::outline_artifact_detail(detail, theme),
-                )
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.open_artifact(open_id.clone(), window, cx)
-                }))
-                .on_mouse_down(
-                    gpui::MouseButton::Right,
-                    cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.artifacts.menu =
-                            if this.artifacts.menu.as_deref() == Some(menu_id.as_str()) {
-                                None
+                .collect::<Vec<_>>()
+                .join(" \u{b7} ");
+                let linear_chip = row
+                    .pinned
+                    .then_some(linear.as_ref())
+                    .flatten()
+                    .map(|reference| {
+                        crate::work_outline::outline_view::linear_outline::project_chip(
+                            "work-item-artifact-plan-linear".into(),
+                            reference
+                                .cached_title
+                                .clone()
+                                .unwrap_or_else(|| "Linear project".into()),
+                            reference.url.clone(),
+                            Some(this.shell.clone()),
+                            theme,
+                        )
+                    });
+                let row_el = crate::components::outline_artifact_row(SharedString::from(selector), menu_open, theme)
+                    .child(
+                        crate::icons::icon(row.icon)
+                            .size(px(12.0))
+                            .flex_none()
+                            .text_color(if row.pinned {
+                                theme.accent
                             } else {
-                                Some(menu_id.clone())
-                            };
-                        cx.notify();
-                    }),
-                );
-            section = section.child(row_el);
-            if row.pinned
-                && let Some(reference) = linear.as_ref()
-                && crate::linear::space_enabled(Some(snapshot))
-            {
-                // The canonical plan's Linear project, read-only.
-                crate::linear::store::request_project_detail(
-                    &self.state,
-                    &self.space_id,
-                    &reference.external_id,
-                    false,
-                    cx,
-                );
-                let entry = self
-                    .state
-                    .read(cx)
-                    .linear
-                    .project_detail(crate::linear::store::account_scope(snapshot), &reference.external_id)
-                    .cloned();
-                section = section.child(crate::artifacts::plan_linear::render(
-                    "work-item-plan-linear",
-                    entry.as_ref(),
-                    (
-                        reference
-                            .cached_title
-                            .as_deref()
-                            .unwrap_or("Linear project"),
-                        &reference.url,
-                    ),
-                    crate::artifacts::model::now_ms(),
-                    Some(self.shell.clone()),
-                    theme,
-                ));
+                                theme.text_muted
+                            }),
+                    )
+                    .child(
+                        crate::components::outline_artifact_title(row.title.clone(), theme),
+                    )
+                    .children(row.changed.map(|(from, to)| {
+                        crate::artifacts::questions_ui::changed_dot(
+                            format!("work-item-artifact-changed-{id}"),
+                            from,
+                            to,
+                            theme,
+                        )
+                    }))
+                    .when(row.pinned, |el| {
+                        el.child(
+                            crate::components::outline_plan_badge(theme),
+                        )
+                    })
+                    .children(linear_chip)
+                    .child(
+                        crate::components::outline_artifact_detail(detail, theme),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_artifact(open_id.clone(), window, cx)
+                    }))
+                    .on_mouse_down(
+                        gpui::MouseButton::Right,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.artifacts.menu =
+                                if this.artifacts.menu.as_deref() == Some(menu_id.as_str()) {
+                                    None
+                                } else {
+                                    Some(menu_id.clone())
+                                };
+                            cx.notify();
+                        }),
+                    );
+                section = section.child(row_el);
+                if row.pinned
+                    && let Some(reference) = linear.as_ref()
+                    && crate::linear::space_enabled(Some(snapshot))
+                {
+                    // The canonical plan's Linear project, read-only.
+                    crate::linear::store::request_project_detail(
+                        &this.state,
+                        &this.space_id,
+                        &reference.external_id,
+                        false,
+                        cx,
+                    );
+                    let entry = this
+                        .state
+                        .read(cx)
+                        .linear
+                        .project_detail(crate::linear::store::account_scope(snapshot), &reference.external_id)
+                        .cloned();
+                    section = section.child(crate::artifacts::plan_linear::render(
+                        "work-item-plan-linear",
+                        entry.as_ref(),
+                        (
+                            reference
+                                .cached_title
+                                .as_deref()
+                                .unwrap_or("Linear project"),
+                            &reference.url,
+                        ),
+                        crate::artifacts::model::now_ms(),
+                        Some(this.shell.clone()),
+                        theme,
+                    ));
+                }
+                if menu_open {
+                    let local = devices
+                        .get(&id)
+                        .is_some_and(|device| local_device.as_deref() == Some(device.as_str()));
+                    section =
+                        section.child(this.render_artifact_menu(&id, row.pinned, local, theme, cx));
+                }
             }
-            if menu_open {
-                let local = devices
-                    .get(&id)
-                    .is_some_and(|device| local_device.as_deref() == Some(device.as_str()));
-                section =
-                    section.child(self.render_artifact_menu(&id, row.pinned, local, theme, cx));
+            let register_input = this.artifacts.register_input.clone();
+            section = section.child(
+                crate::components::outline_detail_row(theme).child(
+                    crate::work_outline::hints::details_button(
+                        "work-item-artifacts-register",
+                        "Register existing file…",
+                        theme,
+                    )
+                    .debug_selector(|| "work-item-artifacts-register".into())
+                    .on_click(cx.listener(|this, _, window, cx| this.begin_register(window, cx))),
+                ),
+            );
+            if let Some(input) = register_input {
+                section = section.child(
+                    div()
+                        .debug_selector(|| "work-item-artifacts-register-input".into())
+                        .child(crate::components::outline_input_frame(&input, theme)),
+                );
             }
-        }
-        let register_input = self.artifacts.register_input.clone();
-        section = section.child(
-            crate::components::outline_detail_row(theme).child(
-                crate::work_outline::hints::details_button(
-                    "work-item-artifacts-register",
-                    "Register existing file…",
-                    theme,
-                )
-                .debug_selector(|| "work-item-artifacts-register".into())
-                .on_click(cx.listener(|this, _, window, cx| this.begin_register(window, cx))),
-            ),
-        );
-        if let Some(input) = register_input {
-            section = section.child(
-                div()
-                    .debug_selector(|| "work-item-artifacts-register-input".into())
-                    .child(crate::components::outline_input_frame(&input, theme)),
-            );
-        }
-        if let Some(status) = self.artifacts.status.clone() {
-            section = section.child(
-                crate::components::outline_execution_line(status, 10.5, theme.text_faint, theme)
-                    .debug_selector(|| "work-item-artifacts-status".into()),
-            );
-        }
-        section.into_any_element()
+            if let Some(status) = this.artifacts.status.clone() {
+                section = section.child(
+                    crate::components::outline_execution_line(status, 10.5, theme.text_faint, theme)
+                        .debug_selector(|| "work-item-artifacts-status".into()),
+                );
+            }
+            section.into_any_element()
+        });
+        Some(
+            crate::components::outline_section("work-item-artifacts", theme)
+                .child(section)
+                .into_any_element(),
+        )
     }
 
     fn render_artifact_menu(
