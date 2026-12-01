@@ -5277,6 +5277,18 @@ async fn add_item_instruction(rig: &Rig, op: &str, text: &str) {
         .unwrap();
 }
 
+async fn move_item(rig: &Rig, op: &str, parent: Option<&str>) {
+    rig.client
+        .call(
+            methods::WORK_OUTLINE_MUTATE,
+            json!({ "op": "moveWorkItem", "workItemId": rig.item,
+                    "destinationParentWorkItemId": parent,
+                    "placement": { "type": "last" }, "operationId": op }),
+        )
+        .await
+        .unwrap();
+}
+
 /// An ordinary chat on the project (it predates Manager role instructions)
 /// that the Manager role then adopts.
 async fn pre_upgrade_manager(rig: &Rig, op: &str) -> String {
@@ -5529,16 +5541,19 @@ async fn existing_manager_failed_upgrade_does_not_send_or_change_selection() {
             .await
             .unwrap();
     }
-    let chat = pre_upgrade_manager(&rig, "op-overflow-upgrade").await;
-    rig.client
-        .call(
-            methods::WORK_OUTLINE_MUTATE,
-            json!({ "op": "moveWorkItem", "workItemId": rig.item,
-                    "destinationParentWorkItemId": parent,
-                    "placement": { "type": "last" }, "operationId": "op-move-under" }),
-        )
-        .await
+    // The chat starts under the parent, so its selected revision holds the
+    // rules; the item steps out while the role is adopted, then back under.
+    move_item(&rig, "op-move-under-1", Some(&parent)).await;
+    mark_project(&rig).await;
+    let launched = launch(&rig, &params(&rig, "op-overflow-upgrade", "start")).await.unwrap();
+    let chat = launched.chat_id;
+    settle(&rig, &chat).await;
+    move_item(&rig, "op-move-out", None).await;
+    rig.core
+        .workspace
+        .adopt_standing_role(mast_proto::StandingRoleKind::Manager, &rig.item, &chat, &[])
         .unwrap();
+    move_item(&rig, "op-move-under-2", Some(&parent)).await;
     let old = rig.core.workspace.selected_instruction_revision(&chat).unwrap();
     let before = commands(&rig, &chat).len();
     let cwd = rig.repo.to_string_lossy().into_owned();
