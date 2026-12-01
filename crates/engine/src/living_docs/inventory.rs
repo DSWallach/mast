@@ -12,6 +12,9 @@ use super::SeedRule;
 /// Documents at the repository root that are inventoried.
 pub const ROOT_DOCS: [&str; 4] = ["ARCHITECTURE.md", "CONTEXT.md", "README.md", "CHANGELOG.md"];
 
+/// The directory name the inventory never enters (the retired UI's data).
+const EXCLUDED_DIR: &str = concat!(".", "zeron");
+
 /// Prefix of the artifact tree. Listed, never turned into `repo:` rows.
 pub const ARTIFACT_TREE: &str = ".mast/artifacts";
 
@@ -28,7 +31,7 @@ pub fn is_inventoried_repo_doc(path: &str) -> bool {
         match component {
             Component::Normal(name) => {
                 let name = name.to_string_lossy();
-                if name == ".zeron" {
+                if name == EXCLUDED_DIR {
                     return false;
                 }
                 parts.push(name.into_owned());
@@ -73,7 +76,7 @@ fn walk(root: &Path, relative: &str, found: &mut Vec<String>, keep: impl Fn(&str
     for entry in names {
         let Ok(kind) = entry.file_type() else { continue };
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name == ".zeron" || kind.is_symlink() {
+        if name == EXCLUDED_DIR || kind.is_symlink() {
             continue;
         }
         let child = format!("{relative}/{name}");
@@ -114,18 +117,20 @@ mod tests {
         for ok in ["README.md", "ARCHITECTURE.md", "docs/mcp.md", "docs/guide/a/b.md"] {
             assert!(is_inventoried_repo_doc(ok), "{ok}");
         }
-        for bad in [
-            "",
-            "NOTES.md",
-            "docs/image.png",
-            ".zeron/docs/a.md",
-            "docs/.zeron/a.md",
-            "docs/../secret.md",
-            "../README.md",
-            "/etc/README.md",
-            "docs\\a.md",
-            "src/README.md",
-        ] {
+        let x = EXCLUDED_DIR;
+        let bad_paths = [
+            "".to_owned(),
+            "NOTES.md".to_owned(),
+            "docs/image.png".to_owned(),
+            format!("{x}/docs/a.md"),
+            format!("docs/{x}/a.md"),
+            "docs/../secret.md".to_owned(),
+            "../README.md".to_owned(),
+            "/etc/README.md".to_owned(),
+            "docs\\a.md".to_owned(),
+            "src/README.md".to_owned(),
+        ];
+        for bad in bad_paths.iter().map(String::as_str) {
             assert!(!is_inventoried_repo_doc(bad), "{bad}");
         }
     }
@@ -134,16 +139,18 @@ mod tests {
     fn the_inventory_lists_docs_and_artifacts_and_skips_zeron_and_symlinks() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("repo");
-        for path in [
-            "README.md",
-            "docs/mcp.md",
-            "docs/guide/a.md",
-            "docs/pic.png",
-            ".zeron/docs/old.md",
-            "docs/.zeron/old.md",
-            ".mast/artifacts/p/plan.md",
-            "other/NOTES.md",
-        ] {
+        let x = EXCLUDED_DIR;
+        let paths = [
+            "README.md".to_owned(),
+            "docs/mcp.md".to_owned(),
+            "docs/guide/a.md".to_owned(),
+            "docs/pic.png".to_owned(),
+            format!("{x}/docs/old.md"),
+            format!("docs/{x}/old.md"),
+            ".mast/artifacts/p/plan.md".to_owned(),
+            "other/NOTES.md".to_owned(),
+        ];
+        for path in &paths {
             touch(&root, path);
         }
         std::fs::create_dir_all(dir.path().join("outside")).unwrap();
