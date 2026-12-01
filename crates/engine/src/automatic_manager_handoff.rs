@@ -690,11 +690,18 @@ pub(crate) fn manager_prompt(
         mast_proto::HANDOFF_HISTORY_HEADER
     );
     if let Some(ledger) = ledger {
-        let rows = ledger.ledger(project).rows;
-        let digest = crate::living_docs::build_doc_ledger_summary(Default::default(), &rows, None);
+        let ledger = ledger.ledger(project);
+        let digest = crate::living_docs::build_doc_ledger_summary(Default::default(), &ledger.rows, None);
         if !digest.summary.pending_rows.is_empty() {
             prompt.push_str("\n\n");
             prompt.push_str(&crate::living_docs::render_handoff_section(&digest.summary));
+        }
+        let pointer = format!(".mast/artifacts/{project}/project-memory.md");
+        if let Some(section) =
+            crate::living_docs::dreaming::render_dream_section(ledger.last_dream.as_ref(), &pointer)
+        {
+            prompt.push_str("\n\n");
+            prompt.push_str(&section);
         }
     }
     prompt
