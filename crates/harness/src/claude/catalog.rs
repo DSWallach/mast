@@ -120,6 +120,12 @@ pub(crate) fn cli_context_window() -> ModelOption {
         id: "default".into(),
         label: "Default (200K)".into(),
     }];
+    // 200K is the work-item launch default (engine `model_defaults`), so it
+    // is listed rather than shown as a legacy pick; it needs no `[1m]` suffix.
+    choices.push(ModelOptionChoice {
+        id: "200k".into(),
+        label: "200K".into(),
+    });
     // The CLI takes any limit up to the model's long-context window through
     // its compact window, so every size is a real choice on these models.
     choices.extend(mast_proto::CONTEXT_WINDOW_CHOICES.map(|n| {
@@ -463,7 +469,7 @@ mod tests {
             offered += 1;
             assert_eq!(option.default_choice, "default", "{}", model.id);
             let choices: Vec<_> = option.choices.iter().map(|c| c.id.as_str()).collect();
-            assert_eq!(choices, ["default", "250k", "500k", "750k", "1m"], "{}", model.id);
+            assert_eq!(choices, ["default", "200k", "250k", "500k", "750k", "1m"], "{}", model.id);
             assert_eq!(option.choices[0].label, "Default (200K)");
         }
         assert!(offered > 0);

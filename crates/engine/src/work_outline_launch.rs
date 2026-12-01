@@ -3391,7 +3391,7 @@ mod credit_successor_tests {
         assert_eq!(again, same);
 
         // Back to Claude from a Codex chat: nothing of Codex's settings carries,
-        // and the fresh Claude launch takes the 250k default window.
+        // and the fresh Claude launch takes the 200k default window.
         let mut codex = stalled_config.clone();
         codex.harness = HarnessId::Codex;
         codex.model = Some("gpt-5".into());
@@ -3404,7 +3404,7 @@ mod credit_successor_tests {
         assert_eq!(fresh.reasoning, None);
         assert_eq!(
             fresh.model_options,
-            [("contextWindow".to_owned(), serde_json::json!("250k"))].into_iter().collect::<serde_json::Map<_, _>>(),
+            [("contextWindow".to_owned(), serde_json::json!("200k"))].into_iter().collect::<serde_json::Map<_, _>>(),
         );
         core.shutdown().await;
     }

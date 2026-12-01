@@ -149,6 +149,13 @@ A database written by a newer schema version is refused.
 A chat that fills its context window is swapped for a fresh session before it
 fails. The code is `context_usage::swap`.
 
+The fractions below are of the limit in force, not the model's native window.
+A Claude work-item launch that chooses no `contextWindow` runs at 200K
+(`model_defaults::CLAUDE_DEFAULT_CONTEXT_WINDOW`, 250K before the Nov 29–30
+2026 token spike; see the plan artifact `f83291625e62efb0613c4ca8352ea0c9`). A
+larger window is an explicit choice: `contextWindow` on `create_chat` or
+`hand_off_orchestrator`, or the composer's Context Window picker.
+
 | Tier | Soft wrap | Hard swap |
 | --- | --- | --- |
 | Tier 1 (small) | 0.45 | 0.60 |
