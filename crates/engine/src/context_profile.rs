@@ -77,6 +77,17 @@ fn slugify(title: &str) -> String {
     slug.trim_end_matches('-').to_owned()
 }
 
+/// An ATX heading's optional closing `#` run counts only after a space, so
+/// "Learning C#" keeps its `#`.
+fn closing_hashes_stripped(title: &str) -> &str {
+    let without = title.trim_end_matches('#');
+    if without.len() < title.len() && (without.is_empty() || without.ends_with([' ', '\t'])) {
+        without.trim_end()
+    } else {
+        title
+    }
+}
+
 fn warn(file: &str, line: usize, message: impl Into<String>) -> ProfileDiagnostic {
     ProfileDiagnostic { severity: DiagnosticSeverity::Warning, file: file.to_owned(), line: line as u32, message: message.into() }
 }
@@ -187,7 +198,7 @@ pub fn parse_agents(text: &str) -> (Vec<AgentSection>, Vec<ProfileDiagnostic>) {
             (Some((c, n)), Some((d, m))) if c == d && m >= n => fence = None,
             (None, None) => {
                 let level = trimmed.chars().take_while(|c| *c == '#').count();
-                let title = trimmed[level..].trim().trim_end_matches('#').trim();
+                let title = closing_hashes_stripped(trimmed[level..].trim());
                 if (1..=2).contains(&level) && line.len() - trimmed.len() < 4 && trimmed[level..].starts_with([' ', '\t']) && !title.is_empty() {
                     raw.push((level, title.to_owned(), index + 1, vec![line]));
                     continue;
@@ -430,16 +441,24 @@ pub fn parse_profiles(text: &str) -> (ProfileSet, Vec<ProfileDiagnostic>) {
 // Loading
 // ---------------------------------------------------------------------------
 
-/// The text of the two files, first found under the ordered roots (the item's
-/// worktree root first, then the Space root).
+/// The text of the two files found under the ordered roots (the item's
+/// worktree root first, then the Space root). `AGENTS.md` layers: every root's
+/// file is kept, Space root first, and [`ProfileFiles::sections`] merges them
+/// so a more specific file replaces a same-titled section. `context.toml` does
+/// not layer: the most specific file is used whole.
 #[derive(Debug, Clone, Default)]
 pub struct ProfileFiles {
-    pub agents: Option<String>,
+    /// Least specific (Space root) first.
+    pub agents: Vec<String>,
     pub profiles: Option<String>,
     pub diagnostics: Vec<ProfileDiagnostic>,
 }
 
 fn read_capped(path: &Path, file: &str, out: &mut Vec<ProfileDiagnostic>) -> Option<String> {
+    // A symlink could point a Space file at anything the engine can read.
+    if !std::fs::symlink_metadata(path).ok()?.is_file() {
+        return None;
+    }
     let bytes = std::fs::read(path).ok()?;
     if bytes.len() > MAX_FILE_BYTES {
         out.push(warn(file, 0, format!("file is {} bytes; only the first {MAX_FILE_BYTES} are read", bytes.len())));
@@ -448,12 +467,29 @@ fn read_capped(path: &Path, file: &str, out: &mut Vec<ProfileDiagnostic>) -> Opt
     Some(String::from_utf8_lossy(bytes).into_owned())
 }
 
+impl ProfileFiles {
+    /// The merged sections of every `AGENTS.md` layer, with parse diagnostics.
+    pub fn sections(&self) -> (Vec<AgentSection>, Vec<ProfileDiagnostic>) {
+        let mut diagnostics = Vec::new();
+        let layers = self
+            .agents
+            .iter()
+            .map(|text| {
+                let (sections, found) = parse_agents(text);
+                diagnostics.extend(found);
+                sections
+            })
+            .collect();
+        (merge_sections(layers), diagnostics)
+    }
+}
+
 pub fn load_files(roots: &[PathBuf]) -> ProfileFiles {
     let mut files = ProfileFiles::default();
     for root in roots {
         let dir = root.join(PROFILE_DIR);
-        if files.agents.is_none() {
-            files.agents = read_capped(&dir.join(AGENTS_FILE), "agents", &mut files.diagnostics);
+        if let Some(text) = read_capped(&dir.join(AGENTS_FILE), "agents", &mut files.diagnostics) {
+            files.agents.insert(0, text);
         }
         if files.profiles.is_none() {
             files.profiles = read_capped(&dir.join(PROFILE_FILE), "context.toml", &mut files.diagnostics);
@@ -477,6 +513,8 @@ pub struct CompileInputs<'a> {
     /// Whether the chat's catalog lists `context_read_slice`. The dropped
     /// index is left out when it does not (and always for `title`).
     pub read_slice_available: bool,
+    /// Tokens the other packet layers leave free; the budget is never above it.
+    pub headroom_tokens: Option<u32>,
 }
 
 /// Why a section is not in the slice.
@@ -534,8 +572,9 @@ fn matches_entry(section: &AgentSection, entry: &str) -> bool {
         let Some((key, value)) = tag.split_once('=') else { return false };
         let (key, value) = (key.trim(), value.trim());
         return match key {
-            "roles" => section.roles.as_ref().is_none_or(|roles| roles.iter().any(|r| r.as_str() == value)),
-            "tiers" => section.tiers.as_ref().is_none_or(|tiers| tiers.iter().any(|t| t.to_string() == value)),
+            // An untagged section has no such tag, so it never matches.
+            "roles" => section.roles.as_ref().is_some_and(|roles| roles.iter().any(|r| r.as_str() == value)),
+            "tiers" => section.tiers.as_ref().is_some_and(|tiers| tiers.iter().any(|t| t.to_string() == value)),
             "priority" => match value {
                 "high" => section.priority == SectionPriority::High,
                 "normal" => section.priority == SectionPriority::Normal,
@@ -570,6 +609,7 @@ fn render(bodies: &[&AgentSection], dropped: &[String], footer: bool) -> String 
 /// `high` sections are never dropped for budget.
 pub fn compile(inputs: &CompileInputs<'_>) -> CompiledSlice {
     let budget = inputs.profile.budget_tokens.unwrap_or_else(|| default_budget_tokens(inputs.tier));
+    let budget = inputs.headroom_tokens.map_or(budget, |room| budget.min(room));
     let empty = |uses: Vec<SectionUse>| CompiledSlice { text: String::new(), tokens: 0, budget_tokens: budget, over_budget: false, uses, dropped: Vec::new() };
     if !inputs.profile.deliver {
         return empty(Vec::new());
@@ -758,18 +798,12 @@ pub fn usage_diagnostics(slice: &CompiledSlice) -> Vec<UsageDiagnostic> {
 // context_read_slice agents:<heading>
 // ---------------------------------------------------------------------------
 
-/// A section read through `context_read_slice`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AgentsRead {
-    pub title: String,
-    pub text: String,
-    pub tokens: u32,
-}
-
 /// The `agents:<heading>` read: any section of the merged file, in or out of
-/// the slice. The full variant is returned when a heading has both. With no
-/// heading, the list of headings.
-pub fn read_agents(sections: &[AgentSection], heading: Option<&str>) -> Result<AgentsRead, String> {
+/// the slice, cut at `max_tokens` like a plan slice. The full variant is
+/// returned when a heading has both. `agents:<heading>#<anchor>` continues at a
+/// sub-heading (a `nextAnchor` of an earlier reply); with no heading, the list
+/// of headings.
+pub fn read_agents(sections: &[AgentSection], heading: Option<&str>, max_tokens: Option<u32>) -> Result<(String, crate::context_slice::Slice), String> {
     let titles = || {
         let mut titles: Vec<&str> = Vec::new();
         for section in sections {
@@ -779,16 +813,55 @@ pub fn read_agents(sections: &[AgentSection], heading: Option<&str>) -> Result<A
         }
         titles
     };
-    let Some(heading) = heading else {
-        let text = titles().join("\n");
-        return Ok(AgentsRead { tokens: estimate_tokens(&text), title: "agents".to_owned(), text });
+    let cut = |title: &str, text: &str, anchor: Option<&str>| {
+        crate::context_slice::read_slice(text, &format!("agents:{}", slugify(title)), anchor, max_tokens)
+            .map(|slice| (title.to_owned(), slice))
+            .map_err(|error| error.to_string())
     };
-    let found: Vec<&AgentSection> = sections.iter().filter(|s| matches_entry(s, heading)).collect();
-    let pick = found.iter().find(|s| s.variant != Some(SectionVariant::Short)).or(found.first());
-    match pick {
-        Some(section) => Ok(AgentsRead { title: section.title.clone(), tokens: estimate_tokens(&section.text), text: section.text.clone() }),
-        None if sections.is_empty() => Err("this Space has no .mast/AGENTS.md".to_owned()),
-        None => Err(format!("no section named {heading:?}; headings: {}", titles().join(", "))),
+    let Some(heading) = heading else {
+        return cut("agents", &titles().join("\n\n"), None);
+    };
+    let find = |name: &str| {
+        let found: Vec<&AgentSection> = sections.iter().filter(|s| matches_entry(s, name)).collect();
+        found.iter().find(|s| s.variant != Some(SectionVariant::Short)).or(found.first()).map(|s| (s.title.clone(), s.text.clone()))
+    };
+    if let Some((title, text)) = find(heading) {
+        return cut(&title, &text, None);
+    }
+    if let Some((name, anchor)) = heading.rsplit_once('#') {
+        if let Some((title, text)) = find(name.trim()) {
+            return cut(&title, &text, Some(anchor));
+        }
+    }
+    if sections.is_empty() {
+        Err("this Space has no .mast/AGENTS.md".to_owned())
+    } else {
+        Err(format!("no section named {heading:?}; headings: {}", titles().join(", ")))
+    }
+}
+
+/// Build a worker packet with the Space profile slice if it fits. The slice is
+/// budgeted against what layers 1, 2 and 4 leave free; if the packet is still
+/// over its cap with the slice, it is built without it. Returns the packet
+/// result and the slice that was actually used.
+pub fn build_packet_with_profile(
+    base: &crate::context_slice::PacketInputs<'_>,
+    compile_with: impl Fn(Option<u32>) -> CompiledSlice,
+) -> (Result<crate::context_slice::WorkerContextPacket, crate::context_slice::PacketError>, Option<CompiledSlice>) {
+    use crate::context_slice::build_packet;
+    let baseline = build_packet(&crate::context_slice::PacketInputs { profile_slice: None, ..base.clone() });
+    let Ok(plain) = &baseline else {
+        return (baseline, None);
+    };
+    // Two tokens for the blank line that joins the slice to the memory rules.
+    let headroom = plain.cap_tokens.saturating_sub(plain.estimated_tokens).saturating_sub(2);
+    let slice = compile_with(Some(headroom));
+    if slice.text.is_empty() {
+        return (baseline, Some(slice));
+    }
+    match build_packet(&crate::context_slice::PacketInputs { profile_slice: Some(&slice.text), ..base.clone() }) {
+        Ok(packet) => (Ok(packet), Some(slice)),
+        Err(_) => (baseline, None),
     }
 }
 
@@ -807,7 +880,7 @@ mod tests {
             profile.budget_tokens = budget;
         }
         let owned: Vec<String> = owned.iter().map(|p| (*p).to_owned()).collect();
-        compile(&CompileInputs { sections: &sections, profile: &profile, role, tier, owned_paths: &owned, read_slice_available: read_slice })
+        compile(&CompileInputs { sections: &sections, profile: &profile, role, tier, owned_paths: &owned, read_slice_available: read_slice, headroom_tokens: None })
     }
 
     fn titles(slice: &CompiledSlice) -> Vec<String> {
@@ -917,7 +990,7 @@ mod tests {
         assert!(default_only.for_role(ProfileRole::Worker).deliver);
         let (sections, _) = parse_agents(AGENTS);
         let profile = none.for_role(ProfileRole::Interactive);
-        let slice = compile(&CompileInputs { sections: &sections, profile: &profile, role: ProfileRole::Interactive, tier: PacketTier::Tier3, owned_paths: &[], read_slice_available: true });
+        let slice = compile(&CompileInputs { sections: &sections, profile: &profile, role: ProfileRole::Interactive, tier: PacketTier::Tier3, owned_paths: &[], read_slice_available: true, headroom_tokens: None });
         assert_eq!(slice.text, "");
         assert_eq!(slice.tokens, 0);
         let opted = parse_profiles(PROFILES).0.for_role(ProfileRole::Interactive);
@@ -982,14 +1055,17 @@ mod tests {
     #[test]
     fn agents_reads_reach_sections_the_slice_left_out() {
         let (sections, _) = parse_agents(AGENTS);
-        let read = read_agents(&sections, Some("storage contracts")).unwrap();
-        assert!(read.text.contains("Stored ids never change shape"));
-        assert_eq!(read_agents(&sections, Some("git-habits")).unwrap().title, "Git Habits");
-        assert!(read_agents(&sections, Some("git habits")).unwrap().text.contains("Rebase"), "the full variant is returned");
-        let error = read_agents(&sections, Some("nope")).unwrap_err();
+        let read = |h: Option<&str>| read_agents(&sections, h, None);
+        let (title, slice) = read(Some("storage contracts")).unwrap();
+        assert_eq!(title, "Storage Contracts");
+        assert!(slice.text.contains("Stored ids never change shape") && !slice.truncated);
+        assert!(slice.replay_id.starts_with("cs_"), "a real replay id");
+        assert_eq!(read(Some("git-habits")).unwrap().0, "Git Habits");
+        assert!(read(Some("git habits")).unwrap().1.text.contains("Rebase"), "the full variant is returned");
+        let error = read(Some("nope")).unwrap_err();
         assert!(error.contains("Crate Map") && error.contains("Review Rules"), "{error}");
-        assert!(read_agents(&sections, None).unwrap().text.starts_with("Space Rules\n"));
-        assert!(read_agents(&[], Some("x")).unwrap_err().contains("no .mast/AGENTS.md"));
+        assert!(read(None).unwrap().1.text.starts_with("Space Rules\n"));
+        assert!(read_agents(&[], Some("x"), None).unwrap_err().contains("no .mast/AGENTS.md"));
         assert_eq!(
             crate::context_slice::SliceTarget::parse("agents:C# rules"),
             Ok(crate::context_slice::SliceTarget::Agents { heading: Some("C# rules".into()) })
@@ -998,20 +1074,104 @@ mod tests {
     }
 
     #[test]
-    fn files_load_from_the_worktree_first_then_the_space_root() {
+    fn agents_reads_honour_max_tokens_and_continue_at_next_anchor() {
+        let long: String = (1..=40).map(|n| format!("Rule number {n} says something fairly long about the build.\n")).collect();
+        let text = format!("## Big\n{}### Part Two\n{long}### Part Three\n{long}", long);
+        let (sections, _) = parse_agents(&text);
+        let (_, first) = read_agents(&sections, Some("big"), Some(100)).unwrap();
+        assert!(first.truncated && first.estimated_tokens <= 100, "{first:?}");
+        let (_, whole) = read_agents(&sections, Some("big"), Some(6000)).unwrap();
+        assert!(!whole.truncated && whole.estimated_tokens > 100);
+        let (_, loose) = read_agents(&sections, Some("big"), Some(100)).unwrap();
+        assert_eq!(first.replay_id, loose.replay_id, "replay ids are stable");
+        assert_ne!(first.replay_id, whole.replay_id);
+        let (_, mid) = read_agents(&sections, Some("big"), Some(700)).unwrap();
+        let next = mid.next_anchor.clone().expect("a later heading is next");
+        let (_, rest) = read_agents(&sections, Some(&format!("big#{next}")), Some(6000)).unwrap();
+        assert!(rest.text.starts_with("###"), "{}", rest.text);
+    }
+
+    #[test]
+    fn a_heading_keeps_its_hash_unless_it_is_a_closing_run() {
+        let (sections, _) = parse_agents("## Learning C#\nx\n## Closed ##\ny\n");
+        assert_eq!(sections[0].title, "Learning C#");
+        assert_eq!(sections[1].title, "Closed");
+    }
+
+    #[test]
+    fn tag_excludes_do_not_match_untagged_sections() {
+        let (sections, _) = parse_agents("## Plain\nuntagged\n## Tagged\n<!-- mast: roles=worker tiers=1 -->\nt\n");
+        for entry in ["tag:roles=worker", "tag:tiers=1"] {
+            assert!(!matches_entry(&sections[0], entry), "{entry}");
+            assert!(matches_entry(&sections[1], entry), "{entry}");
+        }
+        let (profiles, _) = parse_profiles("[profile.worker.sections]\nexclude = [\"tag:roles=worker\"]\n");
+        let profile = profiles.for_role(ProfileRole::Worker);
+        let slice = compile(&CompileInputs { sections: &sections, profile: &profile, role: ProfileRole::Worker, tier: PacketTier::Tier1, owned_paths: &[], read_slice_available: false, headroom_tokens: None });
+        assert!(slice.text.contains("untagged") && !slice.text.contains("\nt"), "{}", slice.text);
+    }
+
+    #[test]
+    fn a_slice_never_pushes_the_packet_over_its_cap() {
+        use crate::context_slice::{PacketInputs, MemoryRule};
+        let (sections, _) = parse_agents(AGENTS);
+        let profile = ContextProfile { deliver: true, budget_tokens: Some(3000), ..Default::default() };
+        let owned: Vec<String> = Vec::new();
+        let rules: [MemoryRule; 0] = [];
+        let compile_with = |headroom| compile(&CompileInputs { sections: &sections, profile: &profile, role: ProfileRole::Worker, tier: PacketTier::Tier1, owned_paths: &owned, read_slice_available: true, headroom_tokens: headroom });
+        let packet = |task: &str| PacketInputs {
+            tier: PacketTier::Tier1, role_prompt: "role", tool_schemas: "", instructions: &[], contracts: "", memory_rules: &rules,
+            owned_paths: &owned, profile_slice: None, task_slice: Box::leak(task.to_owned().into_boxed_str()),
+        };
+        // Room: the slice is delivered.
+        let (built, slice) = build_packet_with_profile(&packet("small"), compile_with);
+        assert!(built.unwrap().layers[2].starts_with("# Space Rules"));
+        assert!(slice.is_some_and(|s| !s.text.is_empty()));
+        // A task that leaves about 60 tokens: the slice shrinks to fit, the packet builds.
+        let plain = crate::context_slice::build_packet(&packet("small")).unwrap();
+        let filler = "x ".repeat((3000 - plain.estimated_tokens as usize - 60) * 2);
+        let (built, slice) = build_packet_with_profile(&packet(&filler), compile_with);
+        let built = built.expect("the packet still builds");
+        assert!(built.estimated_tokens <= 3000);
+        assert!(slice.is_some_and(|s| s.tokens <= 60));
+        // No room at all: built without the slice rather than refused.
+        let filler = "x ".repeat((3000 - plain.estimated_tokens as usize) * 2 - 8);
+        let (built, slice) = build_packet_with_profile(&packet(&filler), compile_with);
+        let built = built.expect("falls back to the plain packet");
+        assert!(built.estimated_tokens <= 3000 && !built.layers[2].contains("Space Rules"));
+        assert!(slice.is_none_or(|s| s.text.is_empty()));
+        // A packet already over its cap is still refused, as before.
+        let filler = "x ".repeat(8000);
+        assert!(build_packet_with_profile(&packet(&filler), compile_with).0.is_err());
+    }
+
+    #[test]
+    fn files_layer_worktree_over_the_space_root_and_refuse_symlinks() {
         let temp = tempfile::tempdir().unwrap();
         let (space, tree) = (temp.path().join("space"), temp.path().join("tree"));
         for root in [&space, &tree] {
             std::fs::create_dir_all(root.join(".mast")).unwrap();
         }
-        std::fs::write(space.join(".mast/AGENTS.md"), "## From Space\nx\n").unwrap();
+        std::fs::write(space.join(".mast/AGENTS.md"), "## Shared\nspace\n## From Space\nx\n").unwrap();
         std::fs::write(space.join(".mast/context.toml"), "[profile.default]\n").unwrap();
-        std::fs::write(tree.join(".mast/AGENTS.md"), "## From Tree\nx\n").unwrap();
+        std::fs::write(tree.join(".mast/AGENTS.md"), "## Shared\ntree\n## From Tree\nx\n").unwrap();
         let files = load_files(&[tree.clone(), space.clone()]);
-        assert!(files.agents.unwrap().contains("From Tree"));
         assert!(files.profiles.is_some(), "context.toml falls back to the Space root");
+        let (sections, _) = files.sections();
+        let names: Vec<&str> = sections.iter().map(|s| s.title.as_str()).collect();
+        assert_eq!(names, ["Shared", "From Space", "From Tree"]);
+        assert!(sections[0].text.contains("tree"), "the worktree section replaces the Space one");
         let none = load_files(&[temp.path().join("missing")]);
-        assert!(none.agents.is_none() && none.profiles.is_none());
+        assert!(none.agents.is_empty() && none.profiles.is_none());
+        #[cfg(unix)]
+        {
+            let outside = temp.path().join("secret.md");
+            std::fs::write(&outside, "## Leak\nx\n").unwrap();
+            let link = temp.path().join("linked");
+            std::fs::create_dir_all(link.join(".mast")).unwrap();
+            std::os::unix::fs::symlink(&outside, link.join(".mast/AGENTS.md")).unwrap();
+            assert!(load_files(&[link]).agents.is_empty());
+        }
     }
 
     #[test]

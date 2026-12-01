@@ -3623,8 +3623,8 @@ impl ArtifactsService {
         } else {
             extract.task_slice.clone()
         };
-        let profile_slice = self.compile_profile_slice(caller, scope);
-        let built = context_slice::build_packet(&PacketInputs {
+        let profile = self.profile_compiler(caller, scope);
+        let (built, profile_slice) = context_profile::build_packet_with_profile(&PacketInputs {
             tier: scope.tier,
             role_prompt: &scope.role_prompt,
             tool_schemas: &scope.tool_schemas,
@@ -3632,9 +3632,10 @@ impl ArtifactsService {
             contracts: &extract.contracts,
             memory_rules: &scope.memory_rules,
             owned_paths: &scope.owned_paths,
-            profile_slice: profile_slice.as_ref().map(|slice| slice.text.as_str()),
+            profile_slice: None,
             task_slice: &task_slice,
-        });
+        }, |headroom| profile(headroom));
+        let profile_slice = profile_slice.filter(|slice| !slice.text.is_empty());
         object.insert("scope".to_owned(), json!("worker-packet"));
         if let Some(slice) = &profile_slice {
             object.insert("profileTokens".to_owned(), json!(slice.tokens));
@@ -3728,21 +3729,26 @@ impl ArtifactsService {
         roots
     }
 
-    /// The Space context profile slice of a worker packet (`None` without an
-    /// `AGENTS.md`, so a Space that has not opted in is unchanged).
-    fn compile_profile_slice(&self, caller: &AgentCaller, scope: &WorkerPlanScope) -> Option<CompiledProfileSlice> {
+    /// The compiler of the Space context profile slice of a worker packet,
+    /// given the headroom the other layers leave. It compiles to an empty slice
+    /// without an `AGENTS.md`, so a Space that has not opted in is unchanged.
+    fn profile_compiler(&self, caller: &AgentCaller, scope: &WorkerPlanScope) -> impl Fn(Option<u32>) -> CompiledProfileSlice {
         let files = context_profile::load_files(&self.profile_roots(caller));
-        let (sections, _) = context_profile::parse_agents(files.agents.as_deref()?);
+        let (sections, _) = files.sections();
         let (profiles, _) = context_profile::parse_profiles(files.profiles.as_deref().unwrap_or(""));
         let profile = profiles.for_role(ProfileRole::Worker);
-        Some(context_profile::compile(&context_profile::CompileInputs {
-            sections: &sections,
-            profile: &profile,
-            role: ProfileRole::Worker,
-            tier: scope.tier,
-            owned_paths: &scope.owned_paths,
-            read_slice_available: true,
-        }))
+        let (tier, owned_paths) = (scope.tier, scope.owned_paths.clone());
+        move |headroom_tokens| {
+            context_profile::compile(&context_profile::CompileInputs {
+                sections: &sections,
+                profile: &profile,
+                role: ProfileRole::Worker,
+                tier,
+                owned_paths: &owned_paths,
+                read_slice_available: true,
+                headroom_tokens,
+            })
+        }
     }
 
     /// `context_read_slice` with `agents` or `agents:<heading>`.
@@ -3754,24 +3760,20 @@ impl ArtifactsService {
         sink: &dyn SlicePullSink,
     ) -> Outcome<Value> {
         let files = context_profile::load_files(&self.profile_roots(caller));
-        let (sections, _) = context_profile::parse_agents(files.agents.as_deref().unwrap_or(""));
-        let read = context_profile::read_agents(&sections, heading).map_err(ArtifactError::not_found)?;
+        let (sections, _) = files.sections();
+        let (title, slice) = context_profile::read_agents(&sections, heading, args.max_tokens).map_err(ArtifactError::not_found)?;
         sink.record(&ContextSlicePull {
             chat_id: caller.chat_id.clone(),
             target: args.target.trim().to_owned(),
             reason: args.reason.trim().to_owned(),
             requested_tokens: args.max_tokens.unwrap_or(context_slice::DEFAULT_SLICE_TOKENS),
-            returned_tokens: read.tokens,
-            truncated: false,
-            replay_id: String::new(),
+            returned_tokens: slice.estimated_tokens,
+            truncated: slice.truncated,
+            replay_id: slice.replay_id.clone(),
         });
-        Ok(json!({
-            "target": args.target.trim(),
-            "title": read.title,
-            "text": read.text,
-            "tokens": read.tokens,
-            "truncated": false,
-        }))
+        let mut reply = context_slice::slice_reply(&slice, args.target.trim());
+        reply["title"] = json!(title);
+        Ok(reply)
     }
 
     /// The verified rules of the caller's project: `project-memory.md` in the
