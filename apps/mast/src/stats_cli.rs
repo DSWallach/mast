@@ -39,3 +39,31 @@ fn print(format: &StatsFormat, value: &impl serde::Serialize) -> anyhow::Result<
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundles_are_compared_offline_before_any_auth_or_profile_is_resolved() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("never-created");
+        let config = EngineConfig {
+            data_dir: data_dir.clone(),
+            edge_url: "http://127.0.0.1:9".into(),
+            edge_token: None,
+            ipc_port: 0,
+            default_harness: mast_engine::HarnessId::Mock,
+            org_id: None,
+            workos_client_id: Some("client".into()),
+        };
+        let missing = tmp.path().join("no-such-bundle");
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let error = runtime.block_on(run(config, StatsFormat::Json, vec![missing])).unwrap_err();
+        // The failure is the bundle read itself, so the bundle branch ran, and the
+        // auth and profile path (which needs the data dir) never did.
+        let io = error.downcast_ref::<std::io::Error>().expect("a bundle read error");
+        assert_eq!(io.kind(), std::io::ErrorKind::NotFound);
+        assert!(!data_dir.exists(), "no auth or profile state is created for a bundle comparison");
+    }
+}

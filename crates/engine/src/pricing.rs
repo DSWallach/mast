@@ -32,8 +32,8 @@ const USER_AGENT: &str = "mast-pricing-sync";
 /// Mast model ids that LiteLLM files under another key.
 const OVERRIDES: &[(&str, &str)] = &[
     ("haiku", "claude-haiku-4-5"),
-    ("sonnet", "claude-sonnet-4-5"),
-    ("opus", "claude-opus-4-5"),
+    ("sonnet", "claude-sonnet-5-5"),
+    ("opus", "claude-opus-5-5"),
 ];
 
 /// Prices in USD per token. A class with no price is `None`.
@@ -546,9 +546,26 @@ pub fn shared(dir: &Path) -> Arc<PriceStore> {
         .clone()
 }
 
+/// Whether this process may fetch prices on its own. A test engine (the isolation
+/// marker every test binary sets) and `MAST_PRICE_SYNC=off|0` never do.
+fn background_sync_allowed(price_sync: Option<&str>, test_home: bool) -> bool {
+    !test_home && !matches!(price_sync, Some("off" | "0"))
+}
+
+/// Start the background sync unless this process must not fetch. Returns whether it started.
+pub fn start_background_sync(store: Arc<PriceStore>) -> bool {
+    let price_sync = std::env::var("MAST_PRICE_SYNC").ok();
+    let test_home = std::env::var_os("MAST_TEST_ORIGINAL_HOME").is_some();
+    if !background_sync_allowed(price_sync.as_deref(), test_home) {
+        return false;
+    }
+    spawn_background_sync(store);
+    true
+}
+
 /// First-use sync, then the weekly schedule. A failed fetch is logged and the
 /// last good cache stays in force.
-pub fn spawn_background_sync(store: Arc<PriceStore>) {
+fn spawn_background_sync(store: Arc<PriceStore>) {
     tokio::spawn(async move {
         let source = HttpPriceSource::default();
         loop {

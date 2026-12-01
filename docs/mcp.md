@@ -510,7 +510,7 @@ name (default: the local engine's device).
 | `list_projects`    | `WatchSpaces` snapshot                                    |
 | `list_harnesses`   | `ListHarnesses`                                           |
 | `list_models`      | `ListModels {harness}`                                    |
-| `model_stats`      | `GetModelStats` (read-only; Manager, Lead, Admin)         |
+| `model_stats`      | `GetModelStats` (read-only; every role but Worker and Verifier) |
 | `refetch_pricing`  | `RefetchPricing` (fetch the price list now)               |
 | `list_chats`       | `WatchChats` + `WatchSessions` snapshots (status merged)  |
 | `get_chat`         | above + `WatchDocMessages` opening frame (pending input)  |

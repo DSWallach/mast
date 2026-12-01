@@ -407,6 +407,20 @@ fn validation_error(errors: &[ExecutionValidationError]) -> WorkOutlineError {
     error(WorkOutlineErrorCode::Invalid, rejection_message(errors))
 }
 
+/// The launch role stored for a new chat. A hand-off successor takes the standing
+/// role its source holds; otherwise the launch parameters name it (a coordinator
+/// for a source with no standing role). A user start names none.
+fn chat_launch_role(
+    workspace: &crate::WorkspaceHost,
+    hand_off_source: Option<&str>,
+    p: &CreateChatForWorkItemParams,
+) -> Option<mast_proto::LaunchRole> {
+    hand_off_source
+        .and_then(|source| workspace.standing_role_of_chat(source))
+        .map(|standing| mast_proto::LaunchRole::of_standing_role(standing.role))
+        .or_else(|| crate::model_defaults::launch_role(p))
+}
+
 /// A plain worker launch (no role, not a hand-off) is the only kind a Lead's
 /// Worker limits apply to.
 fn hand_off_free(p: &CreateChatForWorkItemParams, hand_off: bool) -> bool {
@@ -2101,9 +2115,7 @@ No active workers.");
         // How the chat was launched, kept for the model statistics ledger. The
         // first value wins, so a retry or a later role change keeps it. A user
         // start names no role and records none.
-        let source_role = hand_off.and_then(|(_, source, _, _)| self.workspace.standing_role_of_chat(source))
-            .map(|standing| mast_proto::LaunchRole::of_standing_role(standing.role));
-        if let Some(role) = source_role.or_else(|| crate::model_defaults::launch_role(p)) {
+        if let Some(role) = chat_launch_role(&self.workspace, hand_off.map(|(_, source, _, _)| source), p) {
             self.workspace.set_chat_launch_role_if_absent(&chat_id, role).map_err(engine_error)?;
         }
         self.checkpoint(LaunchStep::ChatCreated)?;
@@ -3841,6 +3853,17 @@ mod launch_quota_tests {
         assert_eq!(core.workspace.chat_launch_role(&started.chat_id).as_deref(), Some("reviewer"));
         assert_eq!(core.workspace.chat_launch_role("no-such-chat"), None, "a chat with no stored role reads as none");
 
+        // The real capture path copies that role into the run record.
+        let fit_root = data.join("capture-ledger");
+        std::fs::create_dir_all(&fit_root).unwrap();
+        let ledger = crate::model_fit::ModelFitLedger::open(&fit_root).unwrap();
+        let end = crate::model_fit::AttemptEnd::Interrupted(None);
+        crate::model_fit::capture_task_run(&ledger, &core.workspace, None, &started.chat_id, 1_000, end, None).unwrap();
+        let runs = crate::model_fit::read_model_stats(&fit_root).unwrap().runs;
+        let captured: Vec<_> = runs.iter().filter(|run| run["chat_id"] == started.chat_id.as_str()).collect();
+        assert_eq!(captured.len(), 1, "{runs:?}");
+        assert_eq!(captured[0]["launch_role"], "reviewer");
+
         // A row created before the first command was queued still needs a
         // new admission. A refused retry leaves the first command absent.
         script(vec![
@@ -3888,6 +3911,55 @@ mod launch_quota_tests {
         assert!(unsupported.message.contains("read-only"), "{unsupported:?}");
         assert_eq!(gate.admissions.load(std::sync::atomic::Ordering::SeqCst), admitted, "no admission for it");
         assert!(core.workspace.chat(&derive_id("quota-read-only", roles::CHAT)).unwrap().is_none());
+        core.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_hand_off_successor_is_stored_with_its_standing_role_or_as_a_coordinator() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let (repo, data) = (root.join("repo"), root.join("data"));
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("device-id"), "dev-a").unwrap();
+        let registry = HarnessRegistry::new();
+        registry.register(Arc::new(Idle(HarnessId::ClaudeCode)));
+        let core = EngineCore::assemble(&data, Arc::new(registry), HarnessId::ClaudeCode, None).unwrap();
+        let client = mast_rpc::memory_client(core.rpc_service());
+        for params in [
+            json!({"op":"createSpace","spaceId":"space-1","deviceId":"dev-a","path":repo}),
+            json!({"op":"createChat","chatId":"manager","spaceId":"space-1","deviceId":"dev-a"}),
+            json!({"op":"createChat","chatId":"plain","spaceId":"space-1","deviceId":"dev-a"}),
+        ] {
+            client.call(mast_rpc::methods::MUTATE, params).await.unwrap();
+        }
+        core.workspace.adopt_standing_role(mast_proto::StandingRoleKind::Manager, "scope-item", "manager", &[]).unwrap();
+        let launch = params("successor", HarnessId::ClaudeCode);
+
+        // The standing-role case: the source holds a role, the hand-off names none for
+        // the successor, and the stored role is the one the source held.
+        let manager = core.workspace.chat("manager").unwrap().unwrap();
+        let named = crate::model_defaults::hand_off_successor_role(&core.workspace, &manager, "op-standing");
+        assert_eq!(named, None);
+        let named_none = CreateChatForWorkItemParams { launch_role: named, ..launch.clone() };
+        assert_eq!(
+            chat_launch_role(&core.workspace, Some("manager"), &named_none),
+            Some(mast_proto::LaunchRole::Manager)
+        );
+
+        // The coordinator case: a source with no standing role names a coordinator.
+        let plain = core.workspace.chat("plain").unwrap().unwrap();
+        let named = crate::model_defaults::hand_off_successor_role(&core.workspace, &plain, "op-coordinator");
+        assert_eq!(named, Some(mast_proto::LaunchRole::Coordinator));
+        let named_coordinator = CreateChatForWorkItemParams { launch_role: named, ..launch.clone() };
+        assert_eq!(
+            chat_launch_role(&core.workspace, Some("plain"), &named_coordinator),
+            Some(mast_proto::LaunchRole::Coordinator)
+        );
+
+        // A user start (no hand-off, no role, no parent) records none.
+        let user_start = CreateChatForWorkItemParams { parent_chat_id: None, ..launch };
+        assert_eq!(chat_launch_role(&core.workspace, None, &user_start), None);
         core.shutdown().await;
     }
 

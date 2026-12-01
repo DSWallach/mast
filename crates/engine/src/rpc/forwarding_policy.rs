@@ -14,7 +14,19 @@ pub(super) fn forward_deadline(method: &str) -> std::time::Duration {
         methods::CREATE_CHAT_FOR_WORK_ITEM => Duration::from_secs(120),
         // `gh pr view`, a fetch, and `gh pr checkout` / `git worktree add`.
         methods::START_PR_REVIEW | methods::START_BRANCH_REVIEW => Duration::from_secs(180),
+        // The price fetch itself may take its full timeout, plus relay overhead.
+        methods::REFETCH_PRICING => crate::pricing::FETCH_TIMEOUT + Duration::from_secs(15),
         _ => Duration::from_secs(30),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_forwarded_price_refetch_outlasts_the_fetch_timeout() {
+        assert!(forward_deadline(methods::REFETCH_PRICING) > crate::pricing::FETCH_TIMEOUT);
     }
 }
 

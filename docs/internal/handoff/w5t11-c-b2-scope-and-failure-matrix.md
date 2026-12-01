@@ -94,7 +94,7 @@ Cost rule. `cost = input × input_price + output × output_price + cache_read ×
 | Stale or missing ref | No cache, no price, a NULL model: cost NULL. A recorded `price_version` the current cache no longer holds stays on the record, old cost neither recomputed nor cleared; its `price_fetched_ms` keeps the rate date available. |
 | Competing writes | A record written while a refresh swaps the cache sees the old or new snapshot as a whole and names the one it used. Two records across a refresh may carry different versions. |
 | Cancellation | A completion cancelled before its transaction commits leaves no cost. Pricing never holds the ledger write transaction while reading the cache. |
-| Projection | The bundle's `cost_usd_micros` is the stored `est_cost_micros`, for a record that is the complete observation, and NULL otherwise. Per-role aggregation reports the `price_versions` seen and doesn't fail on mixed versions. |
+| Projection | The bundle's `cost_usd_micros` is the stored `est_cost_micros`, for a record that is the complete observation, and NULL otherwise. It stays NULL for every run until the producer that writes `est_cost_micros` ships, which is out of scope here. Per-role aggregation reports the `price_versions` seen and doesn't fail on mixed versions. |
 
 ## Test plan the matrix implies
 

@@ -113,6 +113,31 @@ fn lookup_uses_exact_key_override_and_provider_prefix_and_unknown_has_no_price()
 }
 
 #[test]
+fn bare_family_names_price_as_the_current_5x_entries() {
+    let list = br#"{
+        "claude-sonnet-5-5": {"input_cost_per_token": 3e-6, "output_cost_per_token": 1.5e-5},
+        "claude-opus-5-5": {"input_cost_per_token": 5e-6, "output_cost_per_token": 2.5e-5},
+        "claude-sonnet-4-5": {"input_cost_per_token": 9e-6, "output_cost_per_token": 9e-5}
+    }"#;
+    let snapshot = PriceSnapshot { cache: build_cache(parse_litellm(list).unwrap(), T0) };
+    assert_eq!(snapshot.price("sonnet"), snapshot.price("claude-sonnet-5-5"));
+    assert_eq!(snapshot.price("opus"), snapshot.price("claude-opus-5-5"));
+    assert_ne!(snapshot.price("sonnet"), snapshot.price("claude-sonnet-4-5"));
+}
+
+#[test]
+fn a_test_home_or_the_off_switch_never_starts_the_background_sync() {
+    assert!(background_sync_allowed(None, false));
+    assert!(!background_sync_allowed(None, true));
+    assert!(!background_sync_allowed(Some("off"), false));
+    assert!(!background_sync_allowed(Some("0"), false));
+    // Every test binary carries the isolation marker, so no fetch (and no runtime) starts here.
+    assert!(std::env::var_os("MAST_TEST_ORIGINAL_HOME").is_some());
+    let dir = tempfile::tempdir().unwrap();
+    assert!(!start_background_sync(shared(dir.path())));
+}
+
+#[test]
 fn cost_rules() {
     let snapshot = fixture_snapshot();
     let model = Some("claude-sonnet-4-5");
