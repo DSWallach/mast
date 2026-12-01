@@ -2160,9 +2160,12 @@ async fn hand_off_orchestrator_starts_successor_with_workers_and_actions() {
     let retry = tool(&rig, lease.token(), "hand_off_orchestrator", args).await.unwrap();
     assert_eq!(retry["chatId"], successor);
     assert_eq!(report_count(successor), 1);
-    assert!(tool(&rig, lease.token(), "hand_off_orchestrator", json!({
+    let chats = rig.core.workspace.read_chats().unwrap().len();
+    let conflict = tool(&rig, lease.token(), "hand_off_orchestrator", json!({
         "summary":"Changed summary", "idempotencyKey":"handoff-one"
-    })).await.is_err());
+    })).await.unwrap_err();
+    assert!(!conflict.is_empty());
+    assert_eq!(rig.core.workspace.read_chats().unwrap().len(), chats, "a conflicting replay creates no second successor");
     assert_eq!(rig.core.workspace.chat("handoff-worker").unwrap().unwrap().parent_chat_id.as_deref(), Some(successor));
     // The chat that handed itself off is ended: archived and marked, never left as a second owner.
     assert!(rig.core.workspace.chat(CHAT).unwrap().unwrap().archived);
@@ -2314,6 +2317,171 @@ async fn a_coordinator_hands_off_a_stalled_child_through_source_chat() {
     // A retry after the archive returns the same successor.
     let retry = hand_off("stalled-one", "stalled-worker").await.unwrap();
     assert_eq!(retry["chatId"], successor);
+}
+
+fn hand_off_test_config(auto_approve: bool) -> mast_proto::ChatConfig {
+    let mut config: mast_proto::ChatConfig = serde_json::from_value(
+        launch_args("unused", "unused", "workspace-write")["config"].clone(),
+    ).unwrap();
+    config.auto_approve = auto_approve;
+    config
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hand_off_refuses_auto_approve_the_caller_or_the_source_does_not_hold() {
+    let rig = rig().await;
+    let root = create_item(&rig, "auto-root", "Coordinator", None).await;
+    let step = create_item(&rig, "auto-step", "Step", Some(&root)).await;
+    assign_chat(&rig, "auto-root-assignment", CHAT, &root).await;
+    for id in ["auto-worker", "auto-worker-two"] {
+        rig.client.call(methods::MUTATE, json!({"op":"createChat", "chatId":id, "spaceId":SPACE,
+            "deviceId":rig.core.device_id, "parentChatId":CHAT})).await.unwrap();
+        assign_chat(&rig, &format!("{id}-assignment"), id, &step).await;
+    }
+    let workspace = &rig.core.workspace;
+    let lease = rig.core.sessions.agent_tokens().mint(CHAT, "run-auto", SPACE, &rig.core.device_id);
+    let hand_off = |key: &str, source: Option<&str>, auto: bool| {
+        let mut args = json!({ "summary": "Pick the work up", "idempotencyKey": key, "autoApprove": auto });
+        if let Some(source) = source {
+            args["sourceChat"] = json!(source);
+        }
+        tool(&rig, lease.token(), "hand_off_orchestrator", args)
+    };
+    let successor_of = |key: &str| mast_proto::derive_id(&mast_proto::agent_tools::operation_id(CHAT, key), mast_proto::roles::CHAT);
+    // A refusal creates no successor, moves no worker and archives nothing.
+    let assert_untouched = |key: &str, chats: usize| {
+        assert!(workspace.chat(&successor_of(key)).unwrap().is_none());
+        assert_eq!(workspace.read_chats().unwrap().len(), chats);
+        for worker in ["auto-worker", "auto-worker-two"] {
+            let row = workspace.chat(worker).unwrap().unwrap();
+            assert_eq!(row.parent_chat_id.as_deref(), Some(CHAT));
+            assert!(!row.archived);
+        }
+        assert!(!workspace.chat(CHAT).unwrap().unwrap().archived);
+    };
+    let chats = workspace.read_chats().unwrap().len();
+
+    // The caller is not on Auto: neither its own hand-off nor a delegated one may ask for it.
+    workspace.set_chat_config(CHAT, &hand_off_test_config(false)).unwrap();
+    workspace.set_chat_config("auto-worker", &hand_off_test_config(true)).unwrap();
+    workspace.set_chat_config("auto-worker-two", &hand_off_test_config(false)).unwrap();
+    let error = hand_off("auto-own", None, true).await.unwrap_err();
+    assert!(error.contains("autoApprove refused") && error.contains("calling chat is on Auto"), "{error}");
+    assert_untouched("auto-own", chats);
+    // Even a source that is on Auto does not lift the caller's own ceiling.
+    let error = hand_off("auto-caller", Some("auto-worker"), true).await.unwrap_err();
+    assert!(error.contains("autoApprove refused") && error.contains("calling chat is on Auto"), "{error}");
+    assert_untouched("auto-caller", chats);
+
+    // The caller is on Auto but the source is not: a delegated hand-off may not widen it.
+    workspace.set_chat_config(CHAT, &hand_off_test_config(true)).unwrap();
+    let error = hand_off("auto-source", Some("auto-worker-two"), true).await.unwrap_err();
+    assert!(error.contains("autoApprove refused") && error.contains("sourceChat must also be on Auto"), "{error}");
+    assert_untouched("auto-source", chats);
+
+    // A refusal wrote nothing, so the same key succeeds once the posture holds.
+    workspace.set_chat_config("auto-worker-two", &hand_off_test_config(true)).unwrap();
+    let reply = hand_off("auto-source", Some("auto-worker-two"), true).await.unwrap();
+    let successor = reply["chatId"].as_str().unwrap().to_owned();
+    assert_eq!(chats + 1, workspace.read_chats().unwrap().len());
+    assert!(workspace.chat_config(&successor).unwrap().auto_approve);
+    assert!(workspace.chat("auto-worker-two").unwrap().unwrap().archived);
+    // Asking for Ask on an Auto source clears the flag.
+    let reply = hand_off("auto-ask", Some("auto-worker"), false).await.unwrap();
+    assert!(!workspace.chat_config(reply["chatId"].as_str().unwrap()).unwrap().auto_approve);
+    // The caller's own refusal key also replays once the caller holds Auto.
+    let reply = hand_off("auto-own", None, true).await.unwrap();
+    assert!(workspace.chat_config(reply["chatId"].as_str().unwrap()).unwrap().auto_approve);
+}
+
+/// A coordinator with one worker whose report is held for it.
+async fn interrupted_hand_off_rig(prefix: &str) -> (Rig, String) {
+    let rig = rig().await;
+    let item = create_item(&rig, &format!("{prefix}-item"), "Coordinator", None).await;
+    assign_chat(&rig, &format!("{prefix}-assignment"), CHAT, &item).await;
+    let worker = format!("{prefix}-worker");
+    rig.client.call(methods::MUTATE, json!({"op":"createChat", "chatId":worker, "spaceId":SPACE,
+        "deviceId":rig.core.device_id, "parentChatId":CHAT})).await.unwrap();
+    assign_chat(&rig, &format!("{prefix}-worker-assignment"), &worker, &item).await;
+    // A user active in the coordinator holds the worker's report for it.
+    rig.core.orchestrator_wakes.note_user_activity(CHAT, Some(true)).await;
+    rig.client.call(methods::REPORT_TO_PARENT, json!({ "chatId": worker, "text": format!("{prefix} held report") })).await.unwrap();
+    assert_eq!(held_reports(&rig, CHAT, prefix), 1);
+    (rig, worker)
+}
+
+fn held_reports(rig: &Rig, chat: &str, prefix: &str) -> usize {
+    let text = format!("{prefix} held report");
+    rig.core.orchestrator_wakes.status(chat).held.iter().filter(|event| event.summary.contains(&text)).count()
+}
+
+fn turns_with(rig: &Rig, text: &str) -> usize {
+    rig.harness.requests.lock().unwrap().iter().filter(|request| request.prompt.contains(text)).count()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hand_off_interrupted_before_the_workers_move_keeps_the_source_and_replays_to_completion() {
+    use mast_engine::work_outline_launch::LaunchStep;
+    let (rig, worker) = interrupted_hand_off_rig("early").await;
+    let workspace = &rig.core.workspace;
+    let lease = rig.core.sessions.agent_tokens().mint(CHAT, "run-early", SPACE, &rig.core.device_id);
+    let args = json!({"summary":"Continue early", "idempotencyKey":"early-one"});
+    let successor = mast_proto::derive_id(&mast_proto::agent_tools::operation_id(CHAT, "early-one"), mast_proto::roles::CHAT);
+
+    rig.service.inject_launch_fault(Some(LaunchStep::BindingCaptured));
+    assert!(tool(&rig, lease.token(), "hand_off_orchestrator", args.clone()).await.is_err());
+    // The successor chat exists, but nothing moved: the source keeps ownership and its held wake.
+    assert!(workspace.chat(&successor).unwrap().is_some());
+    assert_eq!(workspace.chat(&worker).unwrap().unwrap().parent_chat_id.as_deref(), Some(CHAT));
+    assert_eq!(held_reports(&rig, CHAT, "early"), 1);
+    assert_eq!(held_reports(&rig, &successor, "early"), 0);
+    assert!(!workspace.chat(CHAT).unwrap().unwrap().archived);
+    assert!(workspace.superseded_by(CHAT).is_none());
+    assert!(!rig.core.sessions.has_live_run(&successor));
+    assert_eq!(turns_with(&rig, "Continue early"), 0);
+    let chats = workspace.read_chats().unwrap().len();
+
+    // The same operation finishes the hand-off on the same successor.
+    let reply = tool(&rig, lease.token(), "hand_off_orchestrator", args).await.unwrap();
+    assert_eq!(reply["chatId"], successor.as_str());
+    assert_eq!(workspace.read_chats().unwrap().len(), chats);
+    assert_eq!(workspace.chat(&worker).unwrap().unwrap().parent_chat_id.as_deref(), Some(successor.as_str()));
+    assert_eq!(held_reports(&rig, CHAT, "early"), 0);
+    assert_eq!(held_reports(&rig, &successor, "early"), 1);
+    assert!(workspace.chat(CHAT).unwrap().unwrap().archived);
+    assert_eq!(workspace.superseded_by(CHAT).as_deref(), Some(successor.as_str()));
+    wait_for(|| turns_with(&rig, "Continue early") > 0, "successor turn").await;
+    assert_eq!(turns_with(&rig, "Continue early"), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hand_off_interrupted_after_the_workers_move_replays_to_one_turn_and_an_ended_source() {
+    use mast_engine::work_outline_launch::LaunchStep;
+    let (rig, worker) = interrupted_hand_off_rig("late").await;
+    let workspace = &rig.core.workspace;
+    let lease = rig.core.sessions.agent_tokens().mint(CHAT, "run-late", SPACE, &rig.core.device_id);
+    let args = json!({"summary":"Continue late", "idempotencyKey":"late-one"});
+    let successor = mast_proto::derive_id(&mast_proto::agent_tools::operation_id(CHAT, "late-one"), mast_proto::roles::CHAT);
+
+    rig.service.inject_launch_fault(Some(LaunchStep::TurnQueued));
+    assert!(tool(&rig, lease.token(), "hand_off_orchestrator", args.clone()).await.is_err());
+    // Workers and wakes moved, but the hand-off did not commit: the source is not ended.
+    assert_eq!(workspace.chat(&worker).unwrap().unwrap().parent_chat_id.as_deref(), Some(successor.as_str()));
+    assert_eq!(held_reports(&rig, CHAT, "late"), 0);
+    assert_eq!(held_reports(&rig, &successor, "late"), 1);
+    assert!(!workspace.chat(CHAT).unwrap().unwrap().archived);
+    assert!(workspace.superseded_by(CHAT).is_none());
+    let chats = workspace.read_chats().unwrap().len();
+
+    let reply = tool(&rig, lease.token(), "hand_off_orchestrator", args).await.unwrap();
+    assert_eq!(reply["chatId"], successor.as_str());
+    assert_eq!(workspace.read_chats().unwrap().len(), chats);
+    assert_eq!(held_reports(&rig, &successor, "late"), 1);
+    assert!(workspace.chat(CHAT).unwrap().unwrap().archived);
+    assert_eq!(workspace.superseded_by(CHAT).as_deref(), Some(successor.as_str()));
+    wait_for(|| turns_with(&rig, "Continue late") > 0, "successor turn").await;
+    // The successor's turn ran once, so its first-dispatch hold was released.
+    assert_eq!(turns_with(&rig, "Continue late"), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
