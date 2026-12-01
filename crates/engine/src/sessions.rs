@@ -631,6 +631,29 @@ impl SessionsEngine {
         // The harness scrubs a sandboxed worker's child environment (P12) only
         // on this flag; it cannot see roles itself.
         stamp_worker_flag(&mut injection, self.is_task_worker_chat(&chat, &space_id));
+        if harness.id() == HarnessId::ClaudeCode && chat.parent_chat_id.is_some() {
+            let workspace = self.inner.workspace()?;
+            if let Some(spec) = workspace.chat_task_spec(&chat.id, &space_id)
+                .filter(|spec| spec.required_report && spec.claude_restrict_tools != Some(false))
+            {
+                use mast_proto::{LaunchRole, TaskRole};
+                let role = match workspace.chat_launch_role(&chat.id).as_deref() {
+                    Some("reviewer") => LaunchRole::Reviewer,
+                    Some("verifier") => LaunchRole::Verifier,
+                    Some("lead" | "manager" | "coordinator") => LaunchRole::Coordinator,
+                    _ => match spec.task_class.role {
+                        TaskRole::Reviewer => LaunchRole::Reviewer,
+                        TaskRole::SpecAuditor => LaunchRole::Verifier,
+                        TaskRole::LeadIntegrator | TaskRole::ArchitectPlanner => LaunchRole::Coordinator,
+                        TaskRole::Implementer | TaskRole::TestAuthor | TaskRole::DocWriter => LaunchRole::Worker,
+                    },
+                };
+                injection.claude_tool_set = Some(mast_harness::agent_tools::ClaudeToolSet {
+                    role,
+                    extra_tools: spec.extra_tools,
+                });
+            }
+        }
         Some((lease, injection))
     }
 
@@ -7076,6 +7099,7 @@ mod worker_scrub_tests {
 
     fn injection(preset: Option<&str>) -> AgentToolsInjection {
         AgentToolsInjection {
+            claude_tool_set: None,
             server_name: "mast-agent".into(),
             command: "/bin/true".into(),
             args: Vec::new(),

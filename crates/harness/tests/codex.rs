@@ -1776,6 +1776,7 @@ async fn real_image_generation_smoke() {
 
 fn agent_tools_injection() -> mast_harness::AgentToolsInjection {
     mast_harness::AgentToolsInjection {
+        claude_tool_set: None,
         server_name: "mast-agent".into(),
         command: PathBuf::from("/opt/mast/bin/mast"),
         args: vec!["mcp".into()],

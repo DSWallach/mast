@@ -609,6 +609,7 @@ impl AgentToolsLaunch {
     pub fn injection(&self, token: &str) -> Option<AgentToolsInjection> {
         let ipc_port = self.ipc_port.or_else(bound_ipc_port)?;
         Some(AgentToolsInjection {
+            claude_tool_set: None,
             server_name: agent_tools::SERVER_NAME.into(),
             command: self.command.clone(),
             args: self.args.clone(),

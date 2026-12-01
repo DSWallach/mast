@@ -1041,6 +1041,7 @@ fn antigravity_session_params_include_mcp_servers_and_system_prompt_append() {
         transition: mast_proto::InstructionTransition::Fresh,
     });
     let tools = crate::AgentToolsInjection {
+        claude_tool_set: None,
         server_name: "mast-agent".into(),
         command: PathBuf::from("/usr/local/bin/mast"),
         args: vec!["mcp".into()],

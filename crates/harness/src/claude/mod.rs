@@ -778,6 +778,51 @@ fn check_agent_option(request: &RunRequest) -> Result<(), HarnessError> {
     crate::agent_definition::request_agent(HarnessId::ClaudeCode, request).map(|_| ())
 }
 
+const CORE_TOOLS: &[&str] = &["Bash", "Read", "Edit", "Write", "Grep", "Glob", "ToolSearch"];
+
+fn claude_tool_list(tool_set: &crate::agent_tools::ClaudeToolSet) -> String {
+    use mast_proto::LaunchRole;
+
+    let mut tools = CORE_TOOLS.to_vec();
+    if matches!(tool_set.role, LaunchRole::Reviewer | LaunchRole::Coordinator) {
+        tools.push("Agent");
+    }
+    for tool in &tool_set.extra_tools {
+        // Claude treats separators and the literal "default" specially.
+        if !tool.is_empty()
+            && tool != "default"
+            && tool.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            && !tools.contains(&tool.as_str())
+        {
+            tools.push(tool);
+        }
+    }
+    tools.join(",")
+}
+
+fn apply_tool_mode(
+    cmd: &mut Command,
+    title_only: bool,
+    system_prompt: Option<&str>,
+    agent_tools: Option<&crate::AgentToolsInjection>,
+) {
+    if title_only {
+        cmd.args([
+            "--system-prompt",
+            system_prompt.unwrap_or(crate::TITLE_INSTRUCTIONS),
+            "--tools",
+            "",
+            "--strict-mcp-config",
+            "--mcp-config",
+            "{\"mcpServers\":{}}",
+            "--setting-sources",
+            "",
+        ]);
+    } else if let Some(tool_set) = agent_tools.and_then(|tools| tools.claude_tool_set.as_ref()) {
+        cmd.arg("--tools").arg(claude_tool_list(tool_set));
+    }
+}
+
 impl ClaudeHarness {
     async fn run_with_mode(
         &self,
@@ -793,6 +838,7 @@ impl ClaudeHarness {
         let (tool_args, mcp_config_file) = self.agent_tools_args(agent_tools)?;
         extra_args.extend(tool_args);
         let mut cmd = self.build_command(&exe, &request, extra_args);
+        apply_tool_mode(&mut cmd, title_only, system_prompt, agent_tools);
         crate::account_home::scrub_worker_env(
             &mut cmd,
             HarnessId::ClaudeCode,
@@ -800,19 +846,6 @@ impl ClaudeHarness {
             request.sandbox,
             agent_tools,
         );
-        if title_only {
-            cmd.args([
-                "--system-prompt",
-                system_prompt.unwrap_or(crate::TITLE_INSTRUCTIONS),
-                "--tools",
-                "",
-                "--strict-mcp-config",
-                "--mcp-config",
-                "{\"mcpServers\":{}}",
-                "--setting-sources",
-                "",
-            ]);
-        }
         let mut child = crate::process::spawn(&mut cmd).map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 HarnessError::NotInstalled(crate::executable::binary_hint(&exe))
@@ -1770,6 +1803,44 @@ mod tests {
     }
 
     #[test]
+    fn autonomous_tool_mode_only_adds_the_selected_builtin_tools() {
+        use mast_proto::LaunchRole;
+
+        let harness = ClaudeHarness::new();
+        let request = plain_request();
+        let args_for = |title_only, tools: Option<&crate::AgentToolsInjection>| {
+            let mut cmd = harness.build_command(&PathBuf::from("/bin/claude"), &request, vec![]);
+            apply_tool_mode(&mut cmd, title_only, None, tools);
+            cmd.as_std().get_args().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>()
+        };
+
+        let mut tools = tools_injection();
+        let baseline = args_for(false, None);
+        assert_eq!(args_for(false, Some(&tools)), baseline);
+        for (role, role_tools) in [
+            (LaunchRole::Worker, ""),
+            (LaunchRole::Verifier, ""),
+            (LaunchRole::Reviewer, ",Agent"),
+            (LaunchRole::Coordinator, ",Agent"),
+        ] {
+            tools.claude_tool_set = Some(crate::agent_tools::ClaudeToolSet {
+                role,
+                extra_tools: vec!["Skill".into(), "ToolSearch".into()],
+            });
+            let args = args_for(false, Some(&tools));
+            assert_eq!(args[..baseline.len()], baseline);
+            assert_eq!(args[baseline.len()], "--tools");
+            assert_eq!(args[baseline.len() + 1], format!("{}{role_tools},Skill", CORE_TOOLS.join(",")));
+            assert_eq!(args.len(), baseline.len() + 2);
+        }
+
+        let title_baseline = args_for(true, None);
+        assert_eq!(args_for(true, Some(&tools)), title_baseline);
+        assert_eq!(title_baseline[baseline.len() + 2], "--tools");
+        assert_eq!(title_baseline[baseline.len() + 3], "");
+    }
+
+    #[test]
     fn read_only_denies_mutating_tools_and_never_bypasses_permissions() {
         let harness = ClaudeHarness::new();
         for auto_approve in [false, true] {
@@ -1908,6 +1979,7 @@ mod tests {
 
     fn tools_injection() -> crate::AgentToolsInjection {
         crate::AgentToolsInjection {
+            claude_tool_set: None,
             server_name: "mast-agent".into(),
             command: PathBuf::from("/opt/mast/bin/mast"),
             args: vec!["mcp".into()],

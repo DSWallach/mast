@@ -394,6 +394,12 @@ pub struct WorkItemTaskSpec {
     pub doc_requirements: DocRequirementSpec,
     pub acceptance_commands: Vec<String>,
     pub required_report: bool,
+    /// Set to false to keep Claude's default built-in tools on this item's autonomous runs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claude_restrict_tools: Option<bool>,
+    /// Additional Claude built-ins for this item's autonomous runs.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub extra_tools: Vec<String>,
     /// When unspecified, the engine applies the autonomous-worker policy.
     pub approval_timeout_secs: Option<u64>,
     pub context_budget: ContextBudget,
