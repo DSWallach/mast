@@ -4792,15 +4792,19 @@ async fn answering_refuses_a_released_held_note_but_accepts_the_users_own_messag
     tokio::time::sleep(Duration::from_millis(5)).await;
     a.rig.core.doc_host.queue_message(CHAT, "make linear tickets", Vec::new()).unwrap();
     let entries_of = || a.rig.core.doc_host.open(CHAT).unwrap().doc().read_entries().unwrap();
+    // The released note lands after the provider accepts the delivery, a
+    // moment after the user's own message, so wait for both.
     wait_for(
         || {
-            entries_of().iter().any(|e| {
-                e.parts.iter().any(|p| {
-                    matches!(p, mast_doc::MessagePart::Text { text, .. } if text == "make linear tickets")
+            let entries = entries_of();
+            entries.iter().any(|e| e.id == "held-1")
+                && entries.iter().any(|e| {
+                    e.parts.iter().any(|p| {
+                        matches!(p, mast_doc::MessagePart::Text { text, .. } if text == "make linear tickets")
+                    })
                 })
-            })
         },
-        "the user's message to reach the transcript",
+        "the user's message and the released note to reach the transcript",
     )
     .await;
     let entries = entries_of();

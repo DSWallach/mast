@@ -5685,6 +5685,12 @@ impl DocHost {
             };
             handle.publish_queue();
             if self.simulated_crash_after_take(&handle.chat_id) {
+                // The process dies after the take and the fold claim, so the
+                // released rows carry claims too.
+                let revision = pin.as_ref().map(|pin| pin.revision_id.clone());
+                self.claim_release_rows(
+                    handle, item.source_chat_id.as_deref(), revision.as_deref(), Some(&item.id), Some(&item.text), true,
+                );
                 return;
             }
             if let Err(err) = self
