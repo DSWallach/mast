@@ -6857,6 +6857,16 @@ impl DocHost {
                     && is_processed(&c.id)
                     && !lock(&self.inner.executing).contains(&c.id)
                 {
+                    // `commands` may predate a racing drain that has since resolved
+                    // this command (it writes the outcome before leaving `executing`),
+                    // so the current row decides; a finished command is never
+                    // overwritten.
+                    let still_pending = handle.doc.read_commands().is_ok_and(|now| {
+                        now.iter().any(|n| n.id == c.id && n.status == SessionCommandStatus::Pending)
+                    });
+                    if !still_pending {
+                        continue;
+                    }
                     tracing::warn!(chat = %handle.chat_id, command = %c.id,
                         "command consumed but never resolved (crash mid-execute?); rejecting");
                     self.resolve_command(
