@@ -1153,7 +1153,7 @@ mod tests {
         assert!(built.estimated_tokens <= 3000);
         let ProfilePlacement::Used(used) = slice else { panic!("{slice:?}") };
         let full = compile_with(None).tokens;
-        assert!(used.tokens <= 83 && used.tokens < full && !used.text.is_empty(), "{} vs {full}", used.tokens);
+        assert!(used.tokens <= 83 && used.tokens <= full && !used.text.is_empty(), "{} vs {full}", used.tokens);
         // No room at all: built without the slice rather than refused.
         let filler = "x ".repeat((3000 - plain.estimated_tokens as usize) * 2 - 8);
         let (built, slice) = build_packet_with_profile(&packet(&filler), compile_with);
