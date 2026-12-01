@@ -556,7 +556,7 @@ mod tests {
         #[serde(rename_all = "camelCase")]
         Run {
             #[allow(dead_code)]
-            request: RunRequest,
+            request: Box<RunRequest>,
             message_id: String,
         },
         #[allow(dead_code)]

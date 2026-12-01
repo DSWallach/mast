@@ -196,7 +196,7 @@ pub enum EngineError {
     /// typed outcome; command resolutions use `message` and store the
     /// outcome on the command row.
     #[error(transparent)]
-    InstructionDelivery(mast_proto::InstructionDeliveryRejection),
+    InstructionDelivery(Box<mast_proto::InstructionDeliveryRejection>),
 }
 
 /// Epoch millis now — the doc/journal timestamp base.

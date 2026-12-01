@@ -389,29 +389,28 @@ fn restore_queued(
         let _ = handle.doc.clear_delivery_claim(&item.id);
     }
     let gated = match error {
-        Some(EngineError::InstructionDelivery(mast_proto::InstructionDeliveryRejection {
-            outcome:
-                mast_proto::InstructionDeliveryOutcome::InstructionContextResetRequired {
-                    harness,
-                    revision_id,
-                    revision_hash,
-                    previous_revision_id,
-                    ..
-                },
-            ..
-        })) => {
-            let gate = QueueDeliveryGate::InstructionContextResetRequired {
-                harness: *harness,
-                revision_id: revision_id.clone(),
-                revision_hash: revision_hash.clone(),
-                previous_revision_id: previous_revision_id.clone(),
-                since_ms: now_ms(),
-            };
-            handle
-                .doc
-                .set_queued_delivery_gate(&item.id, Some(&gate))
-                .unwrap_or(false)
-        }
+        Some(EngineError::InstructionDelivery(rejection)) => match &rejection.outcome {
+            mast_proto::InstructionDeliveryOutcome::InstructionContextResetRequired {
+                harness,
+                revision_id,
+                revision_hash,
+                previous_revision_id,
+                ..
+            } => {
+                let gate = QueueDeliveryGate::InstructionContextResetRequired {
+                    harness: *harness,
+                    revision_id: revision_id.clone(),
+                    revision_hash: revision_hash.clone(),
+                    previous_revision_id: previous_revision_id.clone(),
+                    since_ms: now_ms(),
+                };
+                handle
+                    .doc
+                    .set_queued_delivery_gate(&item.id, Some(&gate))
+                    .unwrap_or(false)
+            }
+            _ => false,
+        },
         _ => false,
     };
     handle.publish_queue();
@@ -3903,7 +3902,7 @@ impl DocHost {
                     .unwrap_or_default();
                 let host = devices.iter().find(|d| d.id == host_id);
                 instruction_delivery::remote_host_preflight(host, &host_id, harness)
-                    .map_err(EngineError::InstructionDelivery)
+                    .map_err(|rejection| EngineError::InstructionDelivery(Box::new(rejection)))
             }
             None => {
                 let Some(sessions) = self.sessions() else {
@@ -3914,14 +3913,14 @@ impl DocHost {
                     mast_harness::InstructionSupport::Unsupported {
                         reason,
                         upgrade_hint,
-                    } => Err(EngineError::InstructionDelivery(
+                    } => Err(EngineError::InstructionDelivery(Box::new(
                         instruction_delivery::local_harness_unsupported(
                             &self.inner.config.device_id,
                             harness,
                             &reason,
                             upgrade_hint.as_deref(),
                         ),
-                    )),
+                    ))),
                 }
             }
         }
@@ -7350,7 +7349,7 @@ impl DocHost {
                 return Ok(self.reject_command(
                     handle,
                     &entry.id,
-                    EngineError::InstructionDelivery(rejection),
+                    EngineError::InstructionDelivery(Box::new(rejection)),
                 ));
             }
             request.instructions = Some(InstructionDelivery {

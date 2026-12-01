@@ -1224,7 +1224,7 @@ impl SessionsEngine {
             && strategy == InstructionReplaceStrategy::FreshSession
         {
             if !context_reset_confirmed {
-                return Err(EngineError::InstructionDelivery(
+                return Err(EngineError::InstructionDelivery(Box::new(
                     mast_proto::InstructionDeliveryRejection {
                         outcome:
                             mast_proto::InstructionDeliveryOutcome::InstructionContextResetRequired {
@@ -1237,7 +1237,7 @@ impl SessionsEngine {
                             },
                         message: crate::instruction_delivery::context_reset_message(harness_id),
                     },
-                ));
+                )));
             }
             return Ok(Some(InstructionPlan {
                 resume: None,
