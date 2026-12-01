@@ -6,7 +6,7 @@ Rule, decided by David (RA b4d5874c, proposal item 1c601680 section 5), not re-o
 - The queue auto-lands ONLY to local `mast/int/<project>/<lead>` refs, and only after the Manager arms it.
 - Promotion to origin/v0.3.0 and david-rolling stays a manual coordinator fast-forward. No code path may push or land to origin, v0.3.0 or david-rolling.
 
-Note: I could not open the §5 artifact text with my tools. This document is built from the rule as given in the assignment and from the code at the base. The reviewer should compare it with §5 and flag any difference.
+§5 of the proposal (mast-artifact:21d18c4b34893954473bc15d35ee1174) was read and this document follows it, including its eligibility list (1.1-1.7), the three-strikes disarm, and the Manager hand-off rule. `main` is excluded from auto-landing entirely.
 
 ## Facts at the base
 
@@ -18,14 +18,17 @@ Note: I could not open the §5 artifact text with my tools. This document is bui
 
 ## Scope (small slices, in order)
 
-1. Arm store: a durable table `autoland_arm` in the queue's SQLite store, keyed by `(project_id, lead)` (the lane), holding the integration ref, the armer (Manager chat id), `armed_at`, and a monotonically increasing `arm_generation`. Arm and disarm change it, and only the project's current Manager may. The arm is checked on every land step, not only at submit.
+1. Arm store: a durable table `autoland_arm` in the queue's SQLite store, keyed by `(project_id, lead)` (the lane), holding the integration ref, the armer (Manager chat id) and `armed_at`, a monotonically increasing `arm_generation`, the Manager generation it was armed under, and a `strikes` counter (consecutive Failed/Rejected lands on the lane; three disarm it, a Landed resets it). Arm and disarm change it, and only the project's current Manager may. The arm is checked on every land step, not only at submit.
 2. Land guard `auto_target_allowed(ref, project)`: true only for `refs/heads/mast/int/<project>/<lead>` that is armed. Never `main`, never a `v0.3.0` or `david-rolling` name, never a ref outside `refs/heads/mast/int/`. Used by the resolver, the tick driver and `try_land` for requests flagged `auto`.
+2b. Land guards at `try_land` for `auto` requests (§5 eligibility): recorded build counts with selected > 0 (no zero-selection run); reviewer other than the implementer, cross-family or a same-family fallback with `fallbackReason` recorded AND Manager-accepted for that request; merge commit has 0 AI trailers (refused if any); tested SHA still the worker branch tip at submit; no open Required Action on the item; target not checked out, requeues < 5. The pre-land SHA is recorded on the request for manual rollback.
 3. Real `LandPlanResolver` (`mast_autoland::Resolver`): maps a `CompletionEvent` to repo (the project's local repository), `base_ref`, `target_ref = refs/heads/mast/int/<project>/<lead>`, build command (checked against the existing approval rules), owner, routing (implementer harness/model/effort/pinned) and reviewer (`select_reviewer` over `signed_in_reviewers`). Returns `Ok(None)` when the lane is not armed.
 4. Install `completion_hook(workspace, queue, resolver)` through `review_dispatch.set_completion_hook` at engine startup, only when an arm store exists. No arm, no plan, no land.
-5. Tick driver: one engine task that calls `MergeQueue::tick` on `watch_landings` wake, on arm, on build completion and on a slow fallback interval. It runs `tick` on a blocking task and restricts stepping to armed lanes (new `tick_lanes(&allowed)` or a filter on `open_lanes`), so an unarmed or explicit-submit lane is never advanced by the driver.
+5. Tick driver: one engine task, single-flight, that stops when no lane is armed and restarts on arm; that calls `MergeQueue::tick` on `watch_landings` wake, on arm, on build completion and on a slow fallback interval. It runs `tick` on a blocking task and restricts stepping to armed lanes (new `tick_lanes(&allowed)` or a filter on `open_lanes`), so an unarmed or explicit-submit lane is never advanced by the driver.
 6. `record_verdict` feed from `review_publish`: a published verdict for a land request's reviewer chat is passed to `record_verdict` with the reviewer provenance; `ReviewerProvenance::effort` from the resolved reviewer role config.
 7. Landed reads: switch `agent_tools/queue_tools.rs` `work_queue_read` and `agent_tools/health.rs` to `work_queue_with_landed` (the UI stays out unless its landed facts exist; separate follow-up).
 8. Docs: update docs/internal/merge-queue.md (remove the "nothing wired" text, document arm, guard, driver) and Worker MCP tool text only if a tool is added, kept inside the 4000-token catalog budget.
+
+On a land, the Manager is notified (report to the Manager chat) so promotion can start. `force_cancel` of an auto request disarms its lane.
 
 Out of scope: any promotion to origin, v0.3.0 or david-rolling (manual coordinator fast-forward); the UI landed-state delivery; unarmed explicit `submit` behaviour (unchanged).
 
@@ -39,6 +42,7 @@ Cases: R = replay of the same operation, S = engine restart, X = stale or missin
 - R: arming an already armed lane with the same ref is a no-op returning the existing arm (same generation). Disarming an unarmed lane is a no-op and not an error. Same idempotency key replays the first result.
 - S: the arm is committed to SQLite before the call returns. After restart the lane is still armed (or still disarmed); the driver reads the store, never memory. A restart mid-call leaves either the old state or the new one, never a half row.
 - X: arm for an unknown project, a lead whose name fails `normalize_target_ref`, or a ref that is not `mast/int/<project>/<lead>`: refused with a typed reason, nothing stored. Arm when the integration branch does not exist yet is allowed (the first land creates it from `baseRef`, as today); arm for a Manager that is stale (not the current Manager, wrong generation) is refused and nothing is stored.
+- Three strikes: the third consecutive Failed/ReviewRejected land on a lane disarms it in the same transaction as the terminal write; replaying that terminal event does not count twice (keyed by attempt id); a restart keeps the counter; a Landed in between resets it. Re-arm by the Manager clears it.
 - C: arm racing disarm: both take the queue change lock; the later one wins and `arm_generation` increases, so a request submitted under the older generation is detected (row 4). Arm by a non-Manager is refused whatever else is happening.
 
 ### 2. Resolver: missing project, lead or ref
@@ -78,14 +82,21 @@ Cases: R = replay of the same operation, S = engine restart, X = stale or missin
 - C: a ref name changed by a concurrent arm cannot widen the target: the ref is stored on the request at submit and compared with the arm's ref at land time; a mismatch is refused.
 - Note: an explicit, un-armed `submit` to `main` remains possible through the existing API (nothing calls it today). The driver and the hook never step it (row 4 filter). Whether to also remove `main` from `normalize_target_ref` is a product question: see Decisions.
 
+### 7b. Land guards (§5 eligibility) and rollback record
+- R: re-evaluating the guards on a replayed tick gives the same refusal; the pre-land SHA is written once with the request and never overwritten.
+- S: the pre-land SHA is saved with the request BEFORE `update-ref`, so a crash after the CAS still has it for rollback; recovery marks Landed from the target tip.
+- X: zero selected tests, missing counts, same-family reviewer without a recorded and Manager-accepted fallback, any AI trailer in the merge commit, tested SHA no longer the worker branch tip, an open Required Action on the item: each refuses the land with a named reason; the request waits or fails per the existing state rules, never lands.
+- C: a Required Action opened or a fallback acceptance withdrawn between verdict and CAS is checked again immediately before `update-ref`; the later fact wins. A Manager notification that fails does not undo the land.
+
 ### 8. Engine restart while armed
 - R: restarting twice in a row gives the same result: arm intact, no duplicate driver task, no duplicate hook.
 - S: on start the engine opens the store, runs pin-intent recovery (existing), recovers any landing found after a mid-land crash, installs the hook, then starts the driver. Unfinished requests continue from their persisted state. A request that was `Building` with a build job re-adopts the job (existing `adopt_job`).
-- X: the arm store unreadable or schema newer than known: the hook is NOT installed and the driver does not start; one logged error, nothing lands. Fail closed. A Manager that no longer exists after restart: the arm stays (it records who armed), but a Manager change is audited and the new Manager can disarm; landing continues only while armed.
+- `force_cancel` of an auto request (lane unverifiable) disarms the lane in the same change; replay is a no-op.
+- X: the arm store unreadable or schema newer than known: the hook is NOT installed and the driver does not start; one logged error, nothing lands. Fail closed. Manager hand-off (§5): an arm recorded under an older Manager generation is NOT honoured until the successor confirms it; until then the lane reads unarmed and queued requests wait, visibly. After a restart the same check runs, so a hand-off that happened while the engine was down is still caught.
 - C: a tick starting while the restart-time recovery runs: single-flight plus the queue-root lock serialize them; recovery runs first. Disarm during startup: applied before the first tick reads the store.
 
 ## Decisions to raise
 
 1. Not David's: arming surface name and shape (`merge_queue_arm` tool). Defaults above unless §5 says otherwise.
-2. For David or the coordinator, if §5 does not already settle it: should `normalize_target_ref` stop accepting `main` for ANY submit (a stricter, wider change), or only for the auto path (as proposed here, so explicit submits keep working)? Proposed: auto path only, no behaviour change for explicit submits.
+2. §5 excludes `main` from auto-landing, so that part is settled. Remaining, for the coordinator: should `normalize_target_ref` stop accepting `main` for ANY submit (a stricter, wider change), or only for the auto path (as proposed here, so explicit submits keep working)? Proposed: auto path only, no behaviour change for explicit submits.
 3. Not David's: automatic disarm when the integration branch is deleted or its lead leaves; proposed: no automatic disarm, requests fail with a clear reason.
