@@ -689,23 +689,29 @@ pub fn compile(inputs: &CompileInputs<'_>) -> CompiledSlice {
     }
     chosen.sort_unstable();
 
-    let dropped_titles = |chosen: &[usize]| -> Vec<String> {
+    // The index lists what was left out for tier, paths or budget. A section
+    // for another role, or one the profile excludes, is not an omission.
+    let dropped_titles = |chosen: &[usize], reasons: &[Option<DropReason>]| -> Vec<String> {
         let kept: Vec<String> = chosen.iter().map(|i| sections[*i].key()).collect();
         let mut titles: Vec<String> = Vec::new();
-        for section in sections {
-            if !kept.contains(&section.key()) && !titles.iter().any(|t: &String| t.to_lowercase() == section.key()) {
+        for (index, section) in sections.iter().enumerate() {
+            let omitted = matches!(
+                reasons[index],
+                Some(DropReason::Tier | DropReason::Paths | DropReason::LowPriority | DropReason::NormalPriority)
+            );
+            if omitted && !kept.contains(&section.key()) && !titles.iter().any(|t: &String| t.to_lowercase() == section.key()) {
                 titles.push(section.title.clone());
             }
         }
         titles
     };
-    let text_of = |chosen: &[usize]| {
+    let text_of = |chosen: &[usize], reasons: &[Option<DropReason>]| {
         let bodies: Vec<&AgentSection> = chosen.iter().map(|i| &sections[*i]).collect();
-        render(&bodies, &dropped_titles(chosen), footer)
+        render(&bodies, &dropped_titles(chosen, reasons), footer)
     };
 
     let mut over_budget = false;
-    while estimate_tokens(&text_of(&chosen)) > budget {
+    while estimate_tokens(&text_of(&chosen, &reasons)) > budget {
         let last_with = |priority: SectionPriority| chosen.iter().rposition(|i| sections[*i].priority == priority);
         if let Some(position) = last_with(SectionPriority::Low) {
             reasons[chosen[position]] = Some(DropReason::LowPriority);
@@ -741,7 +747,7 @@ pub fn compile(inputs: &CompileInputs<'_>) -> CompiledSlice {
         break;
     }
 
-    let text = text_of(&chosen);
+    let text = text_of(&chosen, &reasons);
     let uses = sections
         .iter()
         .enumerate()
@@ -756,7 +762,7 @@ pub fn compile(inputs: &CompileInputs<'_>) -> CompiledSlice {
             }
         })
         .collect();
-    CompiledSlice { tokens: estimate_tokens(&text), text, budget_tokens: budget, over_budget, uses, dropped: dropped_titles(&chosen) }
+    CompiledSlice { tokens: estimate_tokens(&text), text, budget_tokens: budget, over_budget, uses, dropped: dropped_titles(&chosen, &reasons) }
 }
 
 /// The `diagnostics` rows of one compile: one per section plus a total, all
@@ -840,28 +846,40 @@ pub fn read_agents(sections: &[AgentSection], heading: Option<&str>, max_tokens:
     }
 }
 
+/// What became of the Space profile slice in a packet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProfilePlacement {
+    /// No profile slice applies (no `AGENTS.md`, nothing selected, or the
+    /// packet is over its cap without it).
+    None,
+    Used(CompiledSlice),
+    /// The slice did not fit under the packet cap and was left out; its
+    /// sections stay readable with `context_read_slice agents:<heading>`.
+    Discarded { slice: CompiledSlice, headroom_tokens: u32 },
+}
+
 /// Build a worker packet with the Space profile slice if it fits. The slice is
 /// budgeted against what layers 1, 2 and 4 leave free; if the packet is still
-/// over its cap with the slice, it is built without it. Returns the packet
-/// result and the slice that was actually used.
+/// over its cap with the slice, it is built without it and the placement says
+/// so.
 pub fn build_packet_with_profile(
     base: &crate::context_slice::PacketInputs<'_>,
     compile_with: impl Fn(Option<u32>) -> CompiledSlice,
-) -> (Result<crate::context_slice::WorkerContextPacket, crate::context_slice::PacketError>, Option<CompiledSlice>) {
+) -> (Result<crate::context_slice::WorkerContextPacket, crate::context_slice::PacketError>, ProfilePlacement) {
     use crate::context_slice::build_packet;
     let baseline = build_packet(&crate::context_slice::PacketInputs { profile_slice: None, ..base.clone() });
     let Ok(plain) = &baseline else {
-        return (baseline, None);
+        return (baseline, ProfilePlacement::None);
     };
     // Two tokens for the blank line that joins the slice to the memory rules.
     let headroom = plain.cap_tokens.saturating_sub(plain.estimated_tokens).saturating_sub(2);
     let slice = compile_with(Some(headroom));
     if slice.text.is_empty() {
-        return (baseline, Some(slice));
+        return (baseline, ProfilePlacement::None);
     }
     match build_packet(&crate::context_slice::PacketInputs { profile_slice: Some(&slice.text), ..base.clone() }) {
-        Ok(packet) => (Ok(packet), Some(slice)),
-        Err(_) => (baseline, None),
+        Ok(packet) => (Ok(packet), ProfilePlacement::Used(slice)),
+        Err(_) => (baseline, ProfilePlacement::Discarded { slice, headroom_tokens: headroom }),
     }
 }
 
@@ -972,7 +990,7 @@ mod tests {
             "# Space Rules\nRead the plan before editing. Keep commits small.\n\
              ## Git Habits\nOne branch per task; no force pushes.\n\
              ## Build Slots\nRun builds on the shared builder, one job per slot.\n\
-             \n[Dropped sections available via context_read_slice agents:<heading>: Crate Map, Storage Contracts, Review Rules, Code Fence Example]\n"
+             \n[Dropped sections available via context_read_slice agents:<heading>: Crate Map, Storage Contracts]\n"
         );
         let silent = compiled(ProfileRole::Worker, PacketTier::Tier1, &[], None, false);
         assert!(!silent.text.contains("Dropped sections"));
@@ -1126,21 +1144,22 @@ mod tests {
         // Room: the slice is delivered.
         let (built, slice) = build_packet_with_profile(&packet("small"), compile_with);
         assert!(built.unwrap().layers[2].starts_with("# Space Rules"));
-        assert!(slice.is_some_and(|s| !s.text.is_empty()));
+        assert!(matches!(slice, ProfilePlacement::Used(_)));
         // A task that leaves about 85 tokens: the slice shrinks to fit, the packet builds.
         let plain = crate::context_slice::build_packet(&packet("small")).unwrap();
         let filler = "x ".repeat((3000 - plain.estimated_tokens as usize - 85) * 2);
         let (built, slice) = build_packet_with_profile(&packet(&filler), compile_with);
         let built = built.expect("the packet still builds");
         assert!(built.estimated_tokens <= 3000);
-        let (full, used) = (compile_with(None).tokens, slice.unwrap());
+        let ProfilePlacement::Used(used) = slice else { panic!("{slice:?}") };
+        let full = compile_with(None).tokens;
         assert!(used.tokens <= 83 && used.tokens < full && !used.text.is_empty(), "{} vs {full}", used.tokens);
         // No room at all: built without the slice rather than refused.
         let filler = "x ".repeat((3000 - plain.estimated_tokens as usize) * 2 - 8);
         let (built, slice) = build_packet_with_profile(&packet(&filler), compile_with);
         let built = built.expect("falls back to the plain packet");
         assert!(built.estimated_tokens <= 3000 && !built.layers[2].contains("Space Rules"));
-        assert!(slice.is_none_or(|s| s.text.is_empty()));
+        assert!(matches!(slice, ProfilePlacement::Discarded { .. }), "the omission is reported: {slice:?}");
         // A packet already over its cap is still refused, as before.
         let filler = "x ".repeat(8000);
         assert!(build_packet_with_profile(&packet(&filler), compile_with).0.is_err());

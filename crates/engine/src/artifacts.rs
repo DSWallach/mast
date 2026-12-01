@@ -3623,7 +3623,7 @@ impl ArtifactsService {
         } else {
             extract.task_slice.clone()
         };
-        let profile = self.profile_compiler(caller, scope);
+        let (profile, profile_problems) = self.profile_compiler(caller, scope);
         let (built, profile_slice) = context_profile::build_packet_with_profile(&PacketInputs {
             tier: scope.tier,
             role_prompt: &scope.role_prompt,
@@ -3635,11 +3635,39 @@ impl ArtifactsService {
             profile_slice: None,
             task_slice: &task_slice,
         }, |headroom| profile(headroom));
-        let profile_slice = profile_slice.filter(|slice| !slice.text.is_empty());
         object.insert("scope".to_owned(), json!("worker-packet"));
-        if let Some(slice) = &profile_slice {
-            object.insert("profileTokens".to_owned(), json!(slice.tokens));
+        // Parse problems are reported even when no slice results, so a bad
+        // tag or bad TOML is not silent.
+        if !profile_problems.is_empty() {
+            object.insert("profileDiagnostics".to_owned(), json!(profile_problems));
+        }
+        let (kept, discarded) = match &profile_slice {
+            context_profile::ProfilePlacement::Used(slice) => (Some(slice), None),
+            context_profile::ProfilePlacement::Discarded { slice, headroom_tokens } => (None, Some((slice, *headroom_tokens))),
+            context_profile::ProfilePlacement::None => (None, None),
+        };
+        if let Some(slice) = kept.or(discarded.map(|(slice, _)| slice)) {
+            object.insert("profileTokens".to_owned(), json!(if kept.is_some() { slice.tokens } else { 0 }));
             object.insert("profileDropped".to_owned(), json!(slice.dropped));
+            // Per-section bytes of the `context_profile` diagnostics category;
+            // the launch records the same rows in the `diagnostics` table.
+            let rows: Vec<Value> = context_profile::usage_diagnostics(slice)
+                .iter()
+                .map(|row| json!({"id": row.id, "bytes": row.bytes, "stage": row.stage}))
+                .collect();
+            object.insert("profileSections".to_owned(), json!(rows));
+        }
+        if let Some((slice, headroom)) = discarded {
+            let names: Vec<&str> = slice.uses.iter().filter(|u| u.kept).map(|u| u.title.as_str()).collect();
+            object.insert("profileOverCap".to_owned(), json!(true));
+            object.insert(
+                "profileNote".to_owned(),
+                json!(format!(
+                    "The Space context profile slice ({} tokens, over the {headroom} the packet has left) was left out. Read it with context_read_slice agents:<heading>: {}",
+                    slice.tokens,
+                    names.join(", ")
+                )),
+            );
         }
         object.insert("taskAnchor".to_owned(), json!(extract.task_anchor));
         match built {
@@ -3732,13 +3760,15 @@ impl ArtifactsService {
     /// The compiler of the Space context profile slice of a worker packet,
     /// given the headroom the other layers leave. It compiles to an empty slice
     /// without an `AGENTS.md`, so a Space that has not opted in is unchanged.
-    fn profile_compiler(&self, caller: &AgentCaller, scope: &WorkerPlanScope) -> impl Fn(Option<u32>) -> CompiledProfileSlice {
+    fn profile_compiler(&self, caller: &AgentCaller, scope: &WorkerPlanScope) -> (impl Fn(Option<u32>) -> CompiledProfileSlice, Vec<mast_proto::context_profile::ProfileDiagnostic>) {
         let files = context_profile::load_files(&self.profile_roots(caller));
-        let (sections, _) = files.sections();
-        let (profiles, _) = context_profile::parse_profiles(files.profiles.as_deref().unwrap_or(""));
+        let (sections, mut problems) = files.sections();
+        let (profiles, profile_problems) = context_profile::parse_profiles(files.profiles.as_deref().unwrap_or(""));
+        problems.extend(profile_problems);
+        problems.extend(files.diagnostics.iter().cloned());
         let profile = profiles.for_role(ProfileRole::Worker);
         let (tier, owned_paths) = (scope.tier, scope.owned_paths.clone());
-        move |headroom_tokens| {
+        let compile = move |headroom_tokens| {
             context_profile::compile(&context_profile::CompileInputs {
                 sections: &sections,
                 profile: &profile,
@@ -3748,7 +3778,8 @@ impl ArtifactsService {
                 read_slice_available: true,
                 headroom_tokens,
             })
-        }
+        };
+        (compile, problems)
     }
 
     /// `context_read_slice` with `agents` or `agents:<heading>`.

@@ -26,6 +26,7 @@ license = "MIT"
 publish = false
 
 [workspace.dependencies]
+toml = "0.8"
 mast-proto = { path = "crates/proto" }
 mast-preview = { path = "crates/preview" }
 mast-doc = { path = "crates/doc" }
