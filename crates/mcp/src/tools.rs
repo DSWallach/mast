@@ -228,6 +228,9 @@ struct CreateChatArgs {
     /// `"lead"`: start the child as a Lead of `workItemId` (Manager only).
     #[serde(default, alias = "standingRole")]
     standing_role: Option<String>,
+    /// `"verifier"` or `"reviewer"`: the child reads the Verifier catalog. Narrowing only.
+    #[serde(default)]
+    role: Option<String>,
     /// With `standingRole: "lead"`: run the Lead on this paired device (its
     /// saved name). Your own engine admits it against the whole project.
     peer: Option<String>,
@@ -1455,7 +1458,14 @@ impl Tools {
             Some("lead") => anyhow::bail!("standingRole lead needs a workItemId"),
             Some(other) => anyhow::bail!("standingRole must be \"lead\", not {other:?}"),
         };
-        let candidate = if !args.new_chat && !lead && let (Some(origin), Some(item)) = (origin, work_item_id.as_deref()) {
+        let review = match args.role.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
+            None => false,
+            Some("verifier" | "reviewer") if lead => anyhow::bail!("role cannot be combined with standingRole"),
+            Some("verifier" | "reviewer") if work_item_id.is_some() => true,
+            Some("verifier" | "reviewer") => anyhow::bail!("role needs a workItemId"),
+            Some(other) => anyhow::bail!("role must be \"verifier\" or \"reviewer\", not {other:?}"),
+        };
+        let candidate = if !args.new_chat && !lead && !review && let (Some(origin), Some(item)) = (origin, work_item_id.as_deref()) {
             Box::pin(self.reusable_chat(origin, item, &harnesses, &pins)).await?
         } else { None };
 
@@ -1503,6 +1513,7 @@ impl Tools {
                 }
                 if args.new_chat { inputs["newChat"] = json!(true); }
                 if lead { inputs["standingRole"] = json!("lead"); }
+                if review { inputs["role"] = json!("verifier"); }
                 let mut legacy_inputs_hash = None;
                 if work_item_id.is_some() && !args.new_chat && !lead {
                     // Old reuse hashes conflated omitted and explicit false, so
@@ -1590,8 +1601,9 @@ impl Tools {
                             // A new chat the caller forced is a separate (reviewer or
                             // parallel) assignment; otherwise the engine continues the
                             // item's existing worker as a hand-off.
-                            "separate": args.new_chat || lead,
+                            "separate": args.new_chat || lead || review,
                             "standingRole": lead.then_some("lead"),
+                            "launchRole": review.then_some("verifier"),
                             "sandboxRequested": requested_sandbox.is_some(),
                             "autoApproveRequested": args.auto_approve.is_some(),
                             // The engine authorizes it against this chat's own pin.

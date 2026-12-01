@@ -408,7 +408,7 @@ fn validation_error(errors: &[ExecutionValidationError]) -> WorkOutlineError {
 }
 
 /// The launch role stored for a new chat. A hand-off successor takes the standing
-/// role its source holds; otherwise the launch parameters name it (a coordinator
+/// role its source holds, or the review role its source was stamped with; otherwise the launch parameters name it (a coordinator
 /// for a source with no standing role). A user start names none.
 fn chat_launch_role(
     workspace: &crate::WorkspaceHost,
@@ -418,6 +418,14 @@ fn chat_launch_role(
     hand_off_source
         .and_then(|source| workspace.standing_role_of_chat(source))
         .map(|standing| mast_proto::LaunchRole::of_standing_role(standing.role))
+        .or_else(|| {
+            let stored = hand_off_source.and_then(|source| workspace.chat_launch_role(source))?;
+            match stored.as_str() {
+                "verifier" => Some(mast_proto::LaunchRole::Verifier),
+                "reviewer" => Some(mast_proto::LaunchRole::Reviewer),
+                _ => None,
+            }
+        })
         .or_else(|| crate::model_defaults::launch_role(p))
 }
 
@@ -3971,6 +3979,50 @@ mod launch_quota_tests {
         // A user start (no hand-off, no role, no parent) records none.
         let user_start = CreateChatForWorkItemParams { parent_chat_id: None, ..launch };
         assert_eq!(chat_launch_role(&core.workspace, None, &user_start), None);
+        core.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_successor_of_a_reviewer_inherits_the_review_role_and_one_of_a_worker_does_not() {
+        use mast_proto::LaunchRole;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let (repo, data) = (root.join("repo"), root.join("data"));
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("device-id"), "dev-a").unwrap();
+        let registry = HarnessRegistry::new();
+        registry.register(Arc::new(Idle(HarnessId::ClaudeCode)));
+        let core = EngineCore::assemble(&data, Arc::new(registry), HarnessId::ClaudeCode, None).unwrap();
+        let client = mast_rpc::memory_client(core.rpc_service());
+        let mut chats = vec![json!({"op":"createSpace","spaceId":"space-1","deviceId":"dev-a","path":repo})];
+        for id in ["reviewer", "verifier", "worker", "unstamped", "odd"] {
+            chats.push(json!({"op":"createChat","chatId":id,"spaceId":"space-1","deviceId":"dev-a"}));
+        }
+        for params in chats {
+            client.call(mast_rpc::methods::MUTATE, params).await.unwrap();
+        }
+        for (chat, role) in [("reviewer", LaunchRole::Reviewer), ("verifier", LaunchRole::Verifier), ("worker", LaunchRole::Worker)] {
+            core.workspace.set_chat_launch_role_if_absent(chat, role).unwrap();
+        }
+        let successor = params("successor", HarnessId::ClaudeCode);
+        let inherited = |source: &str, named: Option<LaunchRole>| {
+            let launch = CreateChatForWorkItemParams { launch_role: named, ..successor.clone() };
+            chat_launch_role(&core.workspace, Some(source), &launch)
+        };
+        assert_eq!(inherited("reviewer", None), Some(LaunchRole::Reviewer));
+        assert_eq!(inherited("verifier", None), Some(LaunchRole::Verifier));
+        // An orchestrator hand-off names a coordinator for a source with no standing role.
+        assert_eq!(inherited("reviewer", Some(LaunchRole::Coordinator)), Some(LaunchRole::Reviewer));
+        // A worker source, an unstamped one and an unreadable stored value fall back to the
+        // launch's own choice, so a successor never gains a review role it was not given.
+        assert_eq!(inherited("worker", None), Some(LaunchRole::Worker));
+        assert_eq!(inherited("unstamped", None), Some(LaunchRole::Worker));
+        assert_eq!(inherited("worker", Some(LaunchRole::Coordinator)), Some(LaunchRole::Coordinator));
+        // Chained: the first successor, once stamped, passes the role on again.
+        core.workspace.set_chat_launch_role_if_absent("odd", LaunchRole::Reviewer).unwrap();
+        assert_eq!(inherited("odd", None), Some(LaunchRole::Reviewer));
         core.shutdown().await;
     }
 

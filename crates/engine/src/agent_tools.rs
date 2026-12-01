@@ -647,6 +647,20 @@ pub(crate) fn assigned_catalog_role(spec: Option<&mast_proto::WorkItemTaskSpec>)
     }
 }
 
+/// Whether a stored launch role is a review: such a chat reads the Verifier catalog.
+pub(crate) fn is_review_launch_role(stored: Option<&str>) -> bool {
+    matches!(stored, Some("reviewer" | "verifier"))
+}
+
+/// The narrower of a chat's stored launch role and its item's spec: a review stamp or a
+/// Reviewer spec gives Verifier, and no stamp ever widens a Reviewer-spec chat.
+pub(crate) fn narrowed_catalog_role(
+    stored: Option<&str>,
+    assigned: Option<mast_proto::AgentRoleProfile>,
+) -> Option<mast_proto::AgentRoleProfile> {
+    if is_review_launch_role(stored) { Some(mast_proto::AgentRoleProfile::Verifier) } else { assigned }
+}
+
 /// Arguments every mutating tool shares.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -912,6 +926,9 @@ struct LaunchChildArgs {
     /// Only `lead` is accepted: a Manager starts a Lead of the item.
     #[serde(default)]
     standing_role: Option<mast_proto::StandingRoleKind>,
+    /// Only `reviewer` or `verifier` is accepted: a review that reads the Verifier catalog.
+    #[serde(default)]
+    launch_role: Option<mast_proto::LaunchRole>,
 }
 
 /// The engine-internal `chat_launch_peer_lead` arguments.
@@ -1628,7 +1645,8 @@ impl AgentToolsService {
             _ if self.workspace.peer_lead_item(&context.grant.chat_id).is_some() => Some(AgentRoleProfile::Lead),
             _ if context.chat_has_parent => {
                 let spec = self.workspace.chat_task_spec(&context.grant.chat_id, &context.grant.space_id);
-                assigned_catalog_role(spec.as_ref())
+                let stored = self.workspace.chat_launch_role(&context.grant.chat_id);
+                narrowed_catalog_role(stored.as_deref(), assigned_catalog_role(spec.as_ref()))
             }
             _ => None,
         }
@@ -4467,6 +4485,12 @@ impl AgentToolsService {
         if args.standing_role.is_some_and(|role| role != mast_proto::StandingRoleKind::Lead) {
             return Err(AgentToolError::invalid("a child can only be started as a lead"));
         }
+        // A caller can only narrow a child to a review; any other role is refused.
+        if args.launch_role.is_some_and(|role| !matches!(role, mast_proto::LaunchRole::Reviewer | mast_proto::LaunchRole::Verifier))
+            || (args.launch_role.is_some() && args.standing_role.is_some())
+        {
+            return Err(AgentToolError::invalid("a child's launch role can only be reviewer or verifier"));
+        }
         let requested_sandbox = config.as_ref().filter(|_| args.sandbox_requested).map(|c| c.sandbox);
         let requested_auto = config.as_ref().filter(|_| args.auto_approve_requested).map(|c| c.auto_approve);
         if args.standing_role == Some(mast_proto::StandingRoleKind::Lead)
@@ -4476,7 +4500,7 @@ impl AgentToolsService {
                 "sandbox refused: a Lead always runs read-only; request read-only or omit sandbox",
             ));
         }
-        let continues = if args.separate || args.standing_role.is_some() || !(args.harness_omitted && args.model_omitted) {
+        let continues = if args.separate || args.standing_role.is_some() || args.launch_role.is_some() || !(args.harness_omitted && args.model_omitted) {
             None
         } else {
             self.continuation_source(&context, &snapshot, &args.work_item_id, &operation_id)?
@@ -4496,7 +4520,7 @@ impl AgentToolsService {
                 target_device_id: None,
                 account_id,
                 standing_role: args.standing_role,
-                launch_role: None,
+                launch_role: args.launch_role,
             },
             continues,
             requested_sandbox,
@@ -5124,6 +5148,33 @@ mod tests {
         ] {
             spec.task_class = TaskClass { role, ..Default::default() };
             assert_eq!(assigned_catalog_role(Some(&spec)), expected);
+        }
+    }
+
+    #[test]
+    fn a_stored_review_role_or_a_reviewer_spec_gives_the_verifier_catalog_and_nothing_widens_it() {
+        use mast_proto::AgentRoleProfile::{Verifier, Worker};
+
+        // (stored launchRole, role the item spec gives) -> catalog
+        for (stored, spec, expected) in [
+            (Some("reviewer"), None, Some(Verifier)),
+            (Some("verifier"), None, Some(Verifier)),
+            (Some("reviewer"), Some(Worker), Some(Verifier)),
+            (Some("verifier"), Some(Verifier), Some(Verifier)),
+            // A stale or wrong `worker` stamp never widens a Reviewer-spec chat.
+            (Some("worker"), Some(Verifier), Some(Verifier)),
+            (None, Some(Verifier), Some(Verifier)),
+            // Older chats, unknown values and non-review roles read the spec alone.
+            (None, Some(Worker), Some(Worker)),
+            (None, None, None),
+            (Some("worker"), Some(Worker), Some(Worker)),
+            (Some("worker"), None, None),
+            (Some("build_runner"), Some(Worker), Some(Worker)),
+            (Some("unknown"), None, None),
+            (Some("coordinator"), Some(Worker), Some(Worker)),
+            (Some(""), None, None),
+        ] {
+            assert_eq!(narrowed_catalog_role(stored, spec), expected, "stored {stored:?}, spec {spec:?}");
         }
     }
 

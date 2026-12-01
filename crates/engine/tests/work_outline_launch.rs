@@ -6344,6 +6344,28 @@ async fn a_review_whose_launch_failed_resumes_as_the_same_chat() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_review_launch_interrupted_after_the_stamp_still_holds_its_role_once_replayed() {
+    let rig = rig().await;
+    let launcher = service(&rig);
+    let mut p = params(&rig, "role-replay", "review it");
+    p.launch_role = Some(mast_proto::LaunchRole::Verifier);
+    let chat = derive_id(&p.operation_id, roles::CHAT);
+    for step in [LaunchStep::ChatCreated, LaunchStep::Assigned] {
+        launcher.inject_fault(Some(step));
+        assert!(launch(&rig, &p).await.is_err(), "{step:?}");
+        assert_eq!(rig.core.workspace.chat_launch_role(&chat).as_deref(), Some("verifier"), "{step:?}");
+    }
+    launcher.inject_fault(None);
+    let reply = launch(&rig, &p).await.unwrap();
+    assert_eq!(reply.chat_id, chat);
+    assert_eq!(rig.core.workspace.chat_launch_role(&chat).as_deref(), Some("verifier"));
+    // The stamp is first-write-wins: a later, wider claim on the same chat changes nothing.
+    assert!(!rig.core.workspace.set_chat_launch_role_if_absent(&chat, mast_proto::LaunchRole::Worker).unwrap());
+    assert_eq!(rig.core.workspace.chat_launch_role(&chat).as_deref(), Some("verifier"));
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn dispatch_is_blocked_on_a_synced_workspace() {
     use mast_engine::review_dispatch::ReviewDispatcher;
     use mast_proto::DispatchState;

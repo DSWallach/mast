@@ -40,8 +40,10 @@ Resolution order inside `catalog_role` (steps 1 and 2 unchanged):
 | Stored `launchRole` | Result |
 |---|---|
 | `reviewer`, `verifier` | `Verifier` |
-| `worker` | `Worker` if the item spec role gives Worker or Verifier, else what the spec gives today (a stored `worker` never widens a chat to Worker when the spec gave none) |
+| `worker` | the spec-derived result, unchanged: a stored `worker` never narrows or widens anything, so a Reviewer-spec item still gives `Verifier` |
 | absent, `unknown`, `coordinator`, anything unparsed | today's spec-derived result, unchanged |
+
+The result is the narrower of the stored role and the item spec (coordinator decision): `Verifier` if the stored role is reviewer or verifier OR the spec says Reviewer. `is_task_worker_chat` in `sessions.rs` is not changed.
 
 Launch-time stamping so the stored value is complete for new chats:
 
@@ -61,7 +63,7 @@ No new wire fields. `launchRole` already rides the chat row and the launch param
 | L2 | `dispatch_spec_audit` / `spec_audit_launch` (`launch_role: None` today) | `verifier` (new, set explicitly) | Verifier |
 | L3 | Coordinator `create_chat` on an item with a Reviewer/SpecAuditor spec | `verifier` by launch-time stamping | Verifier, as today |
 | L4 | Coordinator `create_chat` on any other item, no role named | `worker` (unchanged) | spec-derived (unchanged) |
-| L5 | Coordinator `create_chat` that names a reviewer role (optional new `role` arg, narrowing only: `reviewer` or `verifier`) | as named | Verifier. Adds a field to the Manager catalog, so it needs the coordinator's go and a budget check. If refused, L3 is the only coordinator route. |
+| L5 | Coordinator `create_chat` that names a reviewer role (optional new `role` arg, narrowing only: `reviewer` or `verifier`) | as named | Verifier. Approved, narrowing only. `create_chat` takes `role` = `verifier` or `reviewer` (needs `workItemId`, never with `standingRole`), reaches the engine as `launchRole`, and always starts a separate chat. Budget test: `the_create_chat_role_argument_is_one_short_line_and_the_verifier_cannot_create_chats`. Engine refusal of any wider role: `a_coordinator_can_only_narrow_a_child_to_a_review_and_a_replay_keeps_it`. |
 | L6 | Worker launched by the work queue or `create_chat` with a worker spec | `worker` | Worker, as today |
 | L7 | Hand-off or swap successor of a reviewer or verifier (credit swap, context swap, orchestrator hand-off) | inherited | Verifier |
 | L8 | Hand-off successor of a worker | inherited `worker` | Worker, as today |
@@ -73,7 +75,7 @@ No new wire fields. `launchRole` already rides the chat row and the launch param
 | Case | Behaviour | Test |
 |---|---|---|
 | Older stored chat, no `launchRole` | spec-derived result, identical to today | `catalog_role_without_stored_role_matches_spec` |
-| Older stored chat with `worker`, item spec Reviewer | stays `Verifier` today. With this change it becomes `Worker`, and only if it was stamped `worker` at launch. Chats launched before this change on a Reviewer item are the exposed case. | `stored_worker_on_reviewer_spec_item_is_worker` (documents it) |
+| Older stored chat with `worker`, item spec Reviewer | stays `Verifier`: the narrower of the two wins, so a stale or wrong `worker` stamp never widens a Reviewer-spec chat | `a_stored_review_role_or_a_reviewer_spec_gives_the_verifier_catalog_and_nothing_widens_it` and the engine test `a_worker_and_its_reviewer_on_one_item_get_different_catalogs_by_the_chats_own_role` (stale-worker after the spec becomes Reviewer) |
 | Unknown string in `launchRole` (newer peer, `build_runner`) | treated as absent, spec fallback, no error | `unknown_stored_role_falls_back_to_spec` |
 | Non-string or null `launchRole` | treated as absent | `non_string_stored_role_is_absent` |
 | Newer peer sends `launchRole: "verifier"` to this build | `LaunchRole::Verifier` parses, stored, catalog Verifier | `verifier_launch_role_round_trips_and_selects_catalog` |
@@ -87,7 +89,7 @@ No new wire fields. `launchRole` already rides the chat row and the launch param
 | Replay of the same `review_launch` operation | same operation id, same chat id, first-wins write: role unchanged, no second chat | `review_replay_keeps_one_chat_and_its_verifier_role` |
 | Replay with a different role named (a retry whose params differ) | first stamp wins; the catalog follows the stored value | `second_launch_role_never_rewrites_the_first` |
 | Engine restart | role is read from the persisted chat row on every authenticate and call. No cache, nothing to rebuild. | `verifier_role_survives_workspace_reopen` |
-| Crash between chat creation and the role stamp | the launch replay path re-runs the stamp (absent, so it writes). Until then the chat gets the spec-derived role: fail to today's behaviour, not to nothing. To confirm in code before implementing. | `replayed_launch_stamps_a_role_a_crash_skipped` |
+| Crash between chat creation and the role stamp | confirmed in code: `set_chat_launch_role_if_absent` runs on every launch pass after `ensure_chat`, so a replay writes it when absent. Until then the chat gets the spec-derived role: fail to today's behaviour, not to nothing. | `a_review_launch_interrupted_after_the_stamp_still_holds_its_role_once_replayed` |
 | Stale chat reference (chat deleted or archived) | `set_chat_launch_role_if_absent` returns `false` for a missing row; `chat_launch_role` returns `None`; unauthenticated calls stay refused as today | `stale_chat_gets_no_role_and_no_panic` |
 | Work item archived or reassigned after launch | the stored role stays on the chat. The spec fallback still returns `None` once the item is archived, as today. A stored `verifier` does not depend on the item. | `archived_item_keeps_a_stored_verifier_role` |
 | Cancellation before the chat row exists | nothing stored, nothing to clean up. A cancel after creation leaves the role on the row, harmless. | `cancelled_dispatch_leaves_no_orphan_role` |
@@ -129,5 +131,4 @@ Not touched: `model_defaults.rs` role windows (W5-T12d) and the recommendations 
 
 ## Questions for the coordinator
 
-1. Is L5 (a `role` argument on `create_chat`) in scope, or is L3 stamping enough? Default: leave L5 out.
-2. The pre-change `worker` on a Reviewer-spec item case flips Verifier to Worker. Acceptable (no old builds), or should a stored `worker` never beat a Reviewer spec? Default: stored role wins, as stated above.
+Both answered by the coordinator: L5 is in, narrowing only; the catalog takes the narrower of the stored role and the item spec.
