@@ -38,6 +38,8 @@ within the pairing's remote scope, and no write tools. Writes to a paired device
 go through the regular injected `mast-agent` server with a `peer` argument:
 `peer_push_branch` and `create_chat` (with `peer: "NAME"`), `send_message` and
 the other write tools. A chat that has been handed off is refused these calls.
+A Verifier cannot use the `peer` argument: it is dropped from its catalog and
+`call_normalized` refuses it.
 When launching a runner, set `parent` to your local chat ID so reports and later
 results can reach you. The same `mast-agent` server reads an owned runner's
 engine-command result by run key with `peer_command_status`. See [Peer link](internal/peer-link.md).
