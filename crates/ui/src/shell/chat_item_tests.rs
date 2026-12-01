@@ -4149,7 +4149,6 @@ fn archive_requests(sent: &mut Sent) -> Vec<serde_json::Value> {
 
 fn click_selector(vcx: &mut VisualTestContext, selector: &'static str) {
     let at = vcx.debug_bounds(selector).unwrap().center();
-    eprintln!("MEASURE click {selector} at {at:?} viewport={:?}", vcx.update(|w, _| w.viewport_size()));
     vcx.simulate_click(at, gpui::Modifiers::default());
     draw(vcx);
 }

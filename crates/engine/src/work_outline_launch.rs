@@ -1951,7 +1951,14 @@ No active workers.");
             // predecessor started. Added after the inputs were claimed, like
             // the lines above, so a retry keeps the text first delivered.
             let predecessor_started = self.workspace.chat(source).ok().flatten().map(|chat| chat.created_at.timestamp_millis());
-            if let Some(directives) = crate::directives::render::handoff_directives(&self.workspace, &space_id, &p.work_item_id, predecessor_started, crate::now_ms()) {
+            // A replay finds the revision the first call recorded and adds
+            // nothing: the successor already has its list, and re-rendering on a
+            // changed ledger would record a generation it never saw and move its
+            // recorded revision off the text it was given.
+            let already_recorded = self.workspace.hand_off_directive_revision(&chat_id).is_some();
+            if !already_recorded
+                && let Some(directives) = crate::directives::render::handoff_directives(&self.workspace, &space_id, &p.work_item_id, predecessor_started, crate::now_ms())
+            {
                 request.prompt.push_str("\n\n");
                 request.prompt.push_str(&directives.text);
                 if let Some(revision) = &directives.revision_id

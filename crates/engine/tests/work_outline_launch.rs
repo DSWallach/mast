@@ -8638,9 +8638,8 @@ async fn a_hand_off_orchestrator_successor_gets_the_directive_list_once_across_a
     let block = &prompt[prompt.find("<mast_directives").expect("a block")..];
     assert_successor_sees_the_supersession(block, &old, &new);
 
-    // The predecessor's start and this hand-off each recorded a generation.
-    let generations_after_first = rig.core.workspace.directive_set_revisions(SPACE).len();
-    eprintln!("MEASURE generations after first call: {:?}", rig.core.workspace.directive_set_revisions(SPACE).iter().map(|r| r.generation).collect::<Vec<_>>());
+    let revision_given = rig.core.workspace.hand_off_directive_revision(&successor);
+    assert!(revision_given.is_some(), "the hand-off recorded its revision on the successor");
     // Replay with the same operation id and, later, a changed ledger: the same
     // successor, no second turn, no second generation, the first text kept.
     rig.client.call(
@@ -8652,7 +8651,8 @@ async fn a_hand_off_orchestrator_successor_gets_the_directive_list_once_across_a
     assert_eq!(again["chatId"].as_str(), Some(successor.as_str()));
     settle(&rig, &successor).await;
     assert_eq!(rig.mock.turns().iter().filter(|turn| turn.prompt.contains("Continue the release")).count(), 1);
-    assert_eq!(rig.core.workspace.directive_set_revisions(SPACE).len(), generations_after_first, "the replay records no new generation");
+    assert_eq!(rig.core.workspace.directive_set_revisions(SPACE).len(), 1, "the replay records no new generation");
+    assert_eq!(rig.core.workspace.hand_off_directive_revision(&successor), revision_given, "the successor keeps the revision it was given");
     let reread = rig.mock.turns().iter().find(|turn| turn.prompt.contains("Continue the release")).unwrap().prompt.clone();
     assert_eq!(reread, prompt, "the seed stays as first delivered");
     assert!(!reread.contains("Item page uses option A."));

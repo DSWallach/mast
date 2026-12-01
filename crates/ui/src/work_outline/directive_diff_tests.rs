@@ -104,7 +104,6 @@ fn click_below_the_fold(vcx: &mut VisualTestContext, selector: &str) {
     vcx.run_until_parked();
     draw(vcx);
     let target = vcx.debug_bounds(Box::leak(selector.to_owned().into_boxed_str())).expect("the control is drawn").center();
-    eprintln!("MEASURE area={area:?} target={target:?}");
     assert!(area.contains(&target), "{selector} is inside the scroll area after the wheel");
     click(vcx, selector);
 }
