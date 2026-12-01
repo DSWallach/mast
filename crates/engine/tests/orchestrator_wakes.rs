@@ -521,6 +521,47 @@ async fn hand_off_reparents_workers_and_moves_held_reports() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_hand_off_reparents_an_idle_and_a_running_worker_with_their_settings_and_held_reports() {
+    let rig = Rig::new().await;
+    rig.core.workspace.create_space("mixed-space", &rig.core.device_id, "/tmp", None, false).unwrap();
+    for (id, parent) in [("mixed-source", None), ("mixed-successor", None), ("mixed-idle", Some("mixed-source")), ("mixed-running", Some("mixed-source"))] {
+        rig.core.workspace.create_chat_with_parent(id, Some("mixed-space"), Some(&rig.core.device_id), None, None, parent.map(str::to_owned)).unwrap();
+    }
+    let config = |model: &str, auto_approve: bool| -> mast_proto::ChatConfig {
+        serde_json::from_value(serde_json::json!({
+            "harness": "mock", "model": model, "reasoning": null, "sandbox": "workspace-write", "autoApprove": auto_approve
+        })).unwrap()
+    };
+    let (idle_config, running_config) = (config("idle-model", false), config("running-model", true));
+    rig.core.workspace.set_chat_config("mixed-idle", &idle_config).unwrap();
+    rig.core.workspace.set_chat_config("mixed-running", &running_config).unwrap();
+    rig.wakes.ingest_sessions(&[session("mixed-idle", SessionStatus::Idle), session("mixed-running", SessionStatus::Working)]).await;
+    let settings = WakeSettings { auto_continue: true, ..WakeSettings::default() };
+    rig.wakes.set_settings("mixed-source", settings).await;
+    rig.wakes.report_to_parent("mixed-idle", "idle before hand-off").await.unwrap();
+    rig.wakes.report_to_parent("mixed-running", "running before hand-off").await.unwrap();
+    let mut moved = rig.wakes.hand_off_orchestrator("mixed-source", "mixed-successor", "mixed-source").await.unwrap();
+    moved.sort();
+    assert_eq!(moved, vec!["mixed-idle", "mixed-running"]);
+    for worker in ["mixed-idle", "mixed-running"] {
+        assert_eq!(rig.core.workspace.chat(worker).unwrap().unwrap().parent_chat_id.as_deref(), Some("mixed-successor"), "{worker}");
+    }
+    assert_eq!(rig.core.workspace.chat_config("mixed-idle"), Some(idle_config));
+    assert_eq!(rig.core.workspace.chat_config("mixed-running"), Some(running_config));
+    assert_eq!(rig.wakes.settings("mixed-successor"), settings);
+    assert!(rig.wakes.status("mixed-source").held.is_empty());
+    assert_eq!(rig.wakes.status("mixed-successor").held.len(), 2);
+    for worker in ["mixed-idle", "mixed-running"] {
+        let result = rig.wakes.report_to_parent(worker, "after hand-off").await.unwrap();
+        assert_eq!(result.parent_chat_id, "mixed-successor", "{worker}");
+    }
+    assert_eq!(rig.wakes.status("mixed-successor").held.len(), 4);
+    assert!(rig.wakes.status("mixed-source").held.is_empty());
+    let _ = rig.finish.send(());
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hand_off_reclaims_a_queued_worker_report() {
     let rig = Rig::new().await;
     rig.core.orchestrator_wakes.shutdown();

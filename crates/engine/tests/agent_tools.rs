@@ -11482,8 +11482,12 @@ fn dead_engine_pid() -> u32 {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_chat_may_have_only_a_few_commands_running_but_can_still_attach_to_them() {
     let rig = rig().await;
-    configure_command_chat(&rig, CHAT, command_config(true, false, SandboxLevel::WorkspaceWrite));
-    let lease = rig.core.sessions.agent_tokens().mint(CHAT, "run-limit", SPACE, &rig.core.device_id);
+    // The live-run count is process-wide and tests run in parallel, so filling
+    // the shared CHAT would refuse every other test's command on it.
+    let limit_chat = "chat-run-limit";
+    rig.core.workspace.create_chat(limit_chat, Some(SPACE), Some(&rig.core.device_id), None, None).unwrap();
+    configure_command_chat(&rig, limit_chat, command_config(true, false, SandboxLevel::WorkspaceWrite));
+    let lease = rig.core.sessions.agent_tokens().mint(limit_chat, "run-limit", SPACE, &rig.core.device_id);
     let keys: Vec<String> = (0..4).map(|i| unique_key(&format!("limit-{i}"))).collect();
     for key in &keys {
         tool(&rig, lease.token(), "run_command", json!({ "idempotencyKey": key, "command": "sleep 2" })).await.unwrap();
@@ -11502,8 +11506,8 @@ async fn a_chat_may_have_only_a_few_commands_running_but_can_still_attach_to_the
     let other = rig.core.sessions.agent_tokens().mint(OTHER_CHAT, "run-limit-other", SPACE, &rig.core.device_id);
     tool(&rig, other.token(), "run_command", json!({ "idempotencyKey": unique_key("limit-other"), "command": "true" })).await.unwrap();
     // Once one finishes there is room again.
-    let first = wake_message_id(CHAT, &keys[0]);
-    wait_for(|| wake_count(&rig, CHAT, &first) == 1, "a command to finish").await;
+    let first = wake_message_id(limit_chat, &keys[0]);
+    wait_for(|| wake_count(&rig, limit_chat, &first) == 1, "a command to finish").await;
     tool(&rig, lease.token(), "run_command", json!({ "idempotencyKey": extra, "command": "true" })).await.unwrap();
 }
 
