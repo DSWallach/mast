@@ -147,8 +147,8 @@ pub(super) fn catalog() -> Vec<ToolDef> {
                 "mode": { "type": "string", "enum": ["auto", "run", "steer", "queue"], "default": "auto" },
                 "wait": { "type": "boolean", "default": false },
                 "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 3600, "default": 600 },
-                "holdUntilWork": { "type": "boolean", "description": "Hold the note until the recipient's next turn; starts none. Needs idempotencyKey." },
-                "idempotencyKey": { "type": "string", "description": "Required with holdUntilWork; reuse on retry." }
+                "holdUntilWork": { "type": "boolean", "description": "Hold the note for the recipient's next turn. Needs idempotencyKey." },
+                "idempotencyKey": { "type": "string", "description": "Required with holdUntilWork." }
             })),
         },
         ToolDef {
@@ -982,13 +982,13 @@ impl ToolCatalogProfile {
         }
         match tool.name {
             "create_chat" => {
-                tool.description = "Start a child in a Space or on a device. With workItemId, supply prompt and omit cwd/branch; set newChat to skip reuse. In an injected chat, reuse idempotency_key on retries. A child defaults to Ask; autoApprove requires the caller to be on Auto. contextWindow accepts a supported token count or string.";
+                tool.description = "Start a child in a Space or on a device. With workItemId, supply prompt and omit cwd/branch; set newChat to skip reuse. A child defaults to Ask; autoApprove requires the caller to be on Auto.";
             }
             "send_message" => {
-                tool.description = "Message a chat. Parent messages queue as reports; prefer report_to_parent. mode: auto, run, queue or steer (redirects work); wait collects the reply. holdUntilWork holds a note for the recipient's next turn.";
+                tool.description = "Message a chat. Parent messages queue as reports; prefer report_to_parent. mode: auto, run, queue or steer (redirects work); wait collects the reply. holdUntilWork holds a note.";
             }
             "report_to_parent" => {
-                tool.description = "Report to your parent in at most 5 lines using STATUS / RESULT / NEXT. Reports queue for the parent's next idle turn. completion carries testedSha and evidence and can start review. For finalHandback use assignmentGeneration from work_outline_read_current and reuse a stable idempotencyKey on retry.";
+                tool.description = "Report to your parent in at most 5 lines using STATUS / RESULT / NEXT. completion carries testedSha and evidence and can start review. For finalHandback use assignmentGeneration from work_outline_read_current and reuse a stable idempotencyKey on retry.";
             }
             agent_tool_names::READ_CURRENT => {
                 tool.description = "Read your work item, status, effective instructions and open user action requests. Returns null if unassigned.";
@@ -1010,7 +1010,7 @@ impl ToolCatalogProfile {
                 tool.input_schema["properties"]["links"]["items"]["properties"]["target"] = json!({"type": "object"});
             }
             agent_tool_names::ARTIFACT_RENDER_CHECK => {
-                tool.description = "Check a visual artifact by artifactId or path after edits. Inspect warnings and screenshots (set screenshots=true). Default: narrow and wide in the current theme; at most four images. Report renderUnavailable.";
+                tool.description = "Check a visual artifact by artifactId or path after edits. Inspect warnings and screenshots (set screenshots=true). Report renderUnavailable.";
             }
             agent_tool_names::RUN_COMMAND => {
                 tool.description = "Start an allowed long command or attach using its idempotencyKey. Returns the log path; end the turn and Mast wakes you on exit. Use command_status to check state. Read-only chats cannot start commands.";
