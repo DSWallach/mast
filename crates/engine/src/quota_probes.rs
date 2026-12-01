@@ -955,11 +955,13 @@ impl crate::work_outline_launch::LaunchQuotaGate for LaunchGate {
         &self,
         harness: HarnessId,
         allow_reroute: bool,
+        read_only: bool,
     ) -> (LaunchQuota, Option<LaunchReservation>) {
         let eligible: Vec<_> = self
             .sessions
             .enabled_harnesses()
             .into_iter()
+            .filter(|id| !read_only || mast_harness::capabilities(*id).read_only)
             .filter_map(provider_of)
             .collect();
         self.service
@@ -1541,6 +1543,24 @@ mod tests {
             ),
             LaunchQuota::Refuse(_)
         ));
+    }
+
+    #[test]
+    fn read_only_quota_failover_skips_unsupported_harnesses() {
+        let broker = polled([Some(0.1), Some(0.9), Some(0.5)]);
+        let policy = ProviderQuotaPolicy::BalancedFailover;
+        assert_eq!(
+            launch_decision(&broker, policy, Provider::ClaudeCode),
+            LaunchQuota::Reroute(HarnessId::Antigravity),
+        );
+        let read_only: Vec<_> = Provider::ALL
+            .into_iter()
+            .filter(|p| mast_harness::capabilities(harness(*p)).read_only)
+            .collect();
+        assert_eq!(
+            launch_decision_reserved(&broker, Provider::ClaudeCode, true, &read_only).0,
+            LaunchQuota::Reroute(HarnessId::Codex),
+        );
     }
 
     #[test]

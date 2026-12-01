@@ -389,6 +389,13 @@ fn conflict(message: impl Into<String>) -> WorkOutlineError {
     error(WorkOutlineErrorCode::OperationConflict, message)
 }
 
+fn read_only_unsupported(harness: mast_proto::HarnessId) -> WorkOutlineError {
+    error(
+        WorkOutlineErrorCode::Capability,
+        format!("{harness:?} cannot enforce the read-only sandbox; use Claude Code or Codex"),
+    )
+}
+
 fn engine_error(err: EngineError) -> WorkOutlineError {
     error(WorkOutlineErrorCode::Invalid, err.to_string())
 }
@@ -527,6 +534,7 @@ pub(crate) trait LaunchQuotaGate: Send + Sync {
         &self,
         harness: mast_proto::HarnessId,
         allow_reroute: bool,
+        read_only: bool,
     ) -> (crate::quota_probes::LaunchQuota, Option<crate::quota_probes::LaunchReservation>);
 }
 
@@ -676,7 +684,13 @@ impl WorkItemLaunchService {
         let Some(config) = resumed.as_ref().unwrap_or(p).config.as_ref() else {
             return Ok(None);
         };
-        let (quota, reservation) = gate.admit(config.harness, allow_reroute).await;
+        // An unsupported read-only request is a capability error, not a quota
+        // one: refuse it before the broker is asked or a reservation is taken.
+        let read_only = config.sandbox == SandboxLevel::ReadOnly;
+        if read_only && !mast_harness::capabilities(config.harness).read_only {
+            return Err(read_only_unsupported(config.harness));
+        }
+        let (quota, reservation) = gate.admit(config.harness, allow_reroute, read_only).await;
         ticket.reservation = reservation;
         match quota {
             crate::quota_probes::LaunchQuota::Proceed => Ok(resumed),
@@ -1836,11 +1850,16 @@ No active workers.");
                         .standing_role(mast_proto::StandingRoleKind::Manager, &p.work_item_id)
                         .as_ref(),
                 ));
-        if manager_read_only && !mast_harness::capabilities(harness).read_only {
-            return Err(error(
-                WorkOutlineErrorCode::Invalid,
-                format!("{harness:?} has no read-only mode, which a Manager or Lead needs; use Claude Code or Codex"),
-            ));
+        if !mast_harness::capabilities(harness).read_only {
+            if manager_read_only {
+                return Err(error(
+                    WorkOutlineErrorCode::Invalid,
+                    format!("{harness:?} has no read-only mode, which a Manager or Lead needs; use Claude Code or Codex"),
+                ));
+            }
+            if p.config.as_ref().is_some_and(|config| config.sandbox == SandboxLevel::ReadOnly) {
+                return Err(read_only_unsupported(harness));
+            }
         }
         // A Manager's stacked envelope (role plus the project's instructions)
         // must fit the revision budget and the harness before anything is
@@ -3681,7 +3700,7 @@ mod launch_quota_tests {
 
     #[async_trait]
     impl LaunchQuotaGate for FakeGate {
-        async fn admit(&self, _: HarnessId, _: bool) -> (LaunchQuota, Option<LaunchReservation>) {
+        async fn admit(&self, _: HarnessId, _: bool, _: bool) -> (LaunchQuota, Option<LaunchReservation>) {
             self.admissions.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let (quota, id) = self.script.lock().unwrap().pop_front().expect("one scripted answer per admission");
             let released = self.released.clone();
@@ -3722,7 +3741,7 @@ mod launch_quota_tests {
         std::fs::create_dir_all(&data).unwrap();
         std::fs::write(data.join("device-id"), "dev-a").unwrap();
         let registry = HarnessRegistry::new();
-        for id in [HarnessId::ClaudeCode, HarnessId::Codex] {
+        for id in [HarnessId::ClaudeCode, HarnessId::Codex, HarnessId::Antigravity] {
             registry.register(Arc::new(Idle(id)));
         }
         let core = EngineCore::assemble(&data, Arc::new(registry), HarnessId::ClaudeCode, None).unwrap();
@@ -3808,6 +3827,16 @@ mod launch_quota_tests {
         let again = launch.create_chat_for_work_item(&params("quota-refuse", HarnessId::ClaudeCode)).await.unwrap();
         assert_eq!(again.chat_id, retried.chat_id);
         assert_eq!(gate.admissions.load(std::sync::atomic::Ordering::SeqCst), admitted, "a replay is never refused");
+
+        // A read-only sandbox the harness cannot enforce is a capability
+        // error, whatever the quota reads: the broker is never asked.
+        let mut read_only = params("quota-read-only", HarnessId::Antigravity);
+        read_only.config.as_mut().unwrap().sandbox = SandboxLevel::ReadOnly;
+        let unsupported = launch.create_chat_for_work_item(&read_only).await.unwrap_err();
+        assert_eq!(unsupported.code, WorkOutlineErrorCode::Capability);
+        assert!(unsupported.message.contains("read-only"), "{unsupported:?}");
+        assert_eq!(gate.admissions.load(std::sync::atomic::Ordering::SeqCst), admitted, "no admission for it");
+        assert!(core.workspace.chat(&derive_id("quota-read-only", roles::CHAT)).unwrap().is_none());
         core.shutdown().await;
     }
 

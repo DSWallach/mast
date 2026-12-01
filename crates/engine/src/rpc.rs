@@ -203,16 +203,39 @@ impl EngineRpc {
     async fn launch_child(
         &self, child: crate::agent_tools::ChildLaunch,
     ) -> Result<mast_proto::CreateChatForWorkItemReply, mast_proto::work_outline::WorkOutlineError> {
-        let crate::agent_tools::ChildLaunch { mut launch, continues } = child;
+        let crate::agent_tools::ChildLaunch { mut launch, continues, requested_sandbox, requested_auto } = child;
         if launch.standing_role == Some(mast_proto::StandingRoleKind::Lead) {
             self.refresh_peer_leads_for_local().await;
         }
-        let Some(source) = continues else {
+        let source = continues.and_then(|id| {
+            self.workspace.chat(&id).ok().flatten().map(|chat| (id, chat))
+        });
+        let Some((source, source_chat)) = source else {
+            if launch.standing_role.is_none()
+                && requested_auto == Some(true)
+                && requested_sandbox.is_none()
+                && launch.config.as_ref().is_some_and(|config| config.sandbox == mast_proto::SandboxLevel::ReadOnly)
+            {
+                return Err(mast_proto::work_outline::WorkOutlineError::new(
+                    mast_proto::work_outline::WorkOutlineErrorCode::Invalid,
+                    "autoApprove refused: the child would inherit this chat's read-only sandbox. \
+                     Request sandbox read-only explicitly for a read-only child, or omit autoApprove to reuse or continue the item's existing worker",
+                ));
+            }
             return self.launch.create_chat_for_work_item(&launch).await;
         };
-        let Some(source_chat) = self.workspace.chat(&source).ok().flatten() else {
-            return self.launch.create_chat_for_work_item(&launch).await;
-        };
+        let source_config = source_chat.config.as_ref();
+        let source_sandbox = source_config.map_or(mast_proto::SandboxLevel::WorkspaceWrite, |c| c.sandbox);
+        let source_auto = source_config.is_some_and(|c| c.auto_approve);
+        if requested_sandbox.is_some_and(|level| level != source_sandbox)
+            || requested_auto.is_some_and(|auto| auto != source_auto)
+        {
+            return Err(mast_proto::work_outline::WorkOutlineError::new(
+                mast_proto::work_outline::WorkOutlineErrorCode::Invalid,
+                "The existing worker's sandbox or Auto mode differs from the request. \
+                 Pass newChat to start a separate chat, or omit the settings to continue the worker.",
+            ));
+        }
         // The continuation runs on the worker's effective configuration:
         // its model, context window and Auto choice, never a wider one.
         launch.config = source_chat.config.clone();
@@ -847,6 +870,7 @@ impl EngineRpc {
     }
 
     pub(crate) fn with_review_dispatch(mut self, dispatch: crate::review_dispatch::ReviewDispatcher) -> Self {
+        self.agent_tools.set_review_dispatch(dispatch.clone());
         self.review_dispatch = Some(dispatch);
         self
     }

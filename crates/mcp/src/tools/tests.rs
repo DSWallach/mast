@@ -23,6 +23,9 @@ struct World {
     claims: Mutex<std::collections::HashMap<String, String>>,
     /// When set, chat-beta-2 (the agent) runs with this sandbox.
     beta_sandbox: Option<&'static str>,
+    beta_auto_approve: bool,
+    alpha_sandbox: Option<&'static str>,
+    alpha_parent: Option<&'static str>,
     /// When set, the agent's project has this worker destination.
     destination: Option<&'static str>,
     /// When set, chat-beta-2 (the agent) was started by this chat.
@@ -40,6 +43,7 @@ struct World {
     running_now: bool,
     /// Chats the engine says sit inside the agent's project scope.
     project_chats: Vec<&'static str>,
+    same_project_chats: Vec<&'static str>,
     handoff_sources: Vec<&'static str>,
     /// Chats the engine says a manager token's project holds.
     manager_chats: Vec<&'static str>,
@@ -53,6 +57,7 @@ struct World {
     /// When set, the work item's launch chats include alpha, so a
     /// `create_chat` may reuse it (alpha is working; see `working`).
     reuse_candidates: bool,
+    honor_reuse_claim: bool,
 }
 
 fn stream(item: Value) -> RpcReply {
@@ -123,13 +128,20 @@ impl RpcService for World {
                 ];
                 chats[0]["archived"] = json!(self.alpha_archived);
                 chats[0]["config"]["autoApprove"] = json!(self.alpha_auto_approve);
+                if let Some(sandbox) = self.alpha_sandbox {
+                    chats[0]["config"]["sandbox"] = json!(sandbox);
+                }
+                if let Some(parent) = self.alpha_parent {
+                    chats[0]["parentChatId"] = json!(parent);
+                }
                 if let Some(parent) = self.beta_parent {
                     chats[1]["parentChatId"] = json!(parent);
                 }
-                if let Some(sandbox) = self.beta_sandbox {
+                if self.beta_sandbox.is_some() || self.beta_auto_approve {
                     chats[1]["config"] = json!({
                         "harness": "claude-code", "model": "opus", "reasoning": null,
-                        "sandbox": sandbox
+                        "sandbox": self.beta_sandbox.unwrap_or("workspace-write"),
+                        "autoApprove": self.beta_auto_approve
                     });
                 }
                 chats.extend(self.created.lock().unwrap().iter().cloned());
@@ -246,6 +258,11 @@ impl RpcService for World {
                     }));
                 }
                 if params["tool"] == agent_tool_names::PROJECT_SCOPE_CHATS {
+                    if let Some(chat) = params["arguments"]["sameProjectAsChatId"].as_str() {
+                        return Ok(RpcReply::Value(json!({
+                            "sameProject": self.same_project_chats.contains(&chat),
+                        })));
+                    }
                     return Ok(RpcReply::Value(json!({
                         "chatIds": self.project_chats, "handoffSourceChatIds": self.handoff_sources,
                         "managerChatIds": if params["token"] == MANAGER_TOKEN { json!(self.manager_chats) } else { json!([]) },
@@ -291,7 +308,9 @@ impl RpcService for World {
                         Some(_) => Ok(RpcReply::Value(json!({ "replayed": true }))),
                         None => {
                             claims.insert(key.to_owned(), hash.to_owned());
-                            Ok(RpcReply::Value(json!({ "replayed": false })))
+                            let reuse_id = self.honor_reuse_claim
+                                .then(|| &params["arguments"]["reuseChatId"]);
+                            Ok(RpcReply::Value(json!({ "replayed": false, "reuseChatId": reuse_id })))
                         }
                     };
                 }
@@ -1391,7 +1410,9 @@ async fn an_admin_chat_reaches_every_chat_of_its_space_and_no_other_space() {
 #[tokio::test]
 async fn sibling_approval_cannot_be_answered() {
     let world = Arc::new(World {
+        alpha_auto_approve: true,
         project_chats: vec!["chat-alpha-1"],
+        same_project_chats: vec!["chat-alpha-1"],
         pending_questions: Some(
             json!([{ "id": "q", "header": "Approve command", "question": "Continue?", "options": ["Yes", "No"], "multiSelect": false }]),
         ),
@@ -1734,6 +1755,124 @@ async fn agent_create_chat_stays_in_its_space_device_folder_and_sandbox() {
 }
 
 #[tokio::test]
+async fn create_chat_refuses_unavailable_posture_before_claiming_or_launching() {
+    let world = Arc::new(World {
+        beta_sandbox: Some("read-only"),
+        beta_auto_approve: true,
+        installed_codex: true,
+        destination: Some("item-destination"),
+        ..World::default()
+    });
+    let tools = tools(world.clone(), Some(BETA_TOKEN));
+    let refused = [
+        (json!({ "autoApprove": true }), "would inherit"),
+        (json!({ "sandbox": "workspace-write" }), "more permissive"),
+        (json!({ "sandbox": "read-only", "harness": "antigravity" }), "cannot enforce read-only"),
+    ];
+    for (i, (mut args, reason)) in refused.into_iter().enumerate() {
+        args["idempotencyKey"] = json!(format!("posture-{i}"));
+        args["prompt"] = json!("Implement the task");
+        let error = tools.call("create_chat", args).await.unwrap_err();
+        assert!(error.contains(reason), "{error}");
+    }
+    assert!(world.agent_calls(agent_tool_names::CLAIM_CHILD_CHAT).is_empty());
+    assert!(world.agent_calls(agent_tool_names::CREATE_CHILD).is_empty());
+    assert!(world.agent_calls(agent_tool_names::LAUNCH_CHILD_CHAT).is_empty());
+    assert!(world.created.lock().unwrap().is_empty());
+    assert!(world.writes_of(methods::MUTATE).is_empty());
+    assert!(world.writes_of(methods::QUEUE_COMMAND).is_empty());
+
+    tools.call("create_chat", json!({ "idempotencyKey": "read-only-ask" })).await.unwrap();
+    tools.call("create_chat", json!({
+        "idempotencyKey": "explicit-read-only-auto", "sandbox": "read-only",
+        "autoApprove": true, "harness": "codex",
+    })).await.unwrap();
+    let created = world.writes_of(methods::MUTATE);
+    assert_eq!(created.len(), 2);
+    assert_eq!(created[0]["config"]["sandbox"], "read-only");
+    assert_eq!(created[0]["config"]["autoApprove"], false);
+    assert_eq!(created[1]["config"]["sandbox"], "read-only");
+    assert_eq!(created[1]["config"]["autoApprove"], true);
+}
+
+#[tokio::test]
+async fn create_chat_reuses_a_writable_auto_worker_from_a_read_only_auto_caller() {
+    let world = Arc::new(World {
+        beta_sandbox: Some("read-only"),
+        beta_auto_approve: true,
+        alpha_auto_approve: true,
+        alpha_sandbox: Some("workspace-write"),
+        alpha_parent: Some("chat-beta-2"),
+        running_now: true,
+        reuse_candidates: true,
+        honor_reuse_claim: true,
+        project_chats: vec!["chat-alpha-1"],
+        ..World::default()
+    });
+    let reply = tools(world.clone(), Some(BETA_TOKEN)).call("create_chat", json!({
+        "idempotencyKey": "reprompt-auto-worker", "workItemId": "item-leaf",
+        "prompt": "Resume the work", "autoApprove": true,
+    })).await.unwrap();
+    assert_eq!(reply["chatId"], "chat-alpha-1");
+    assert_eq!(reply["reusedExisting"], true);
+    assert!(world.agent_calls(agent_tool_names::LAUNCH_CHILD_CHAT).is_empty());
+    assert!(world.created.lock().unwrap().is_empty());
+    let writes = world.writes_of(methods::QUEUE_COMMAND);
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0]["command"]["request"]["sandbox"], "workspace-write");
+    assert_eq!(writes[0]["command"]["request"]["autoApprove"], true);
+}
+
+#[tokio::test]
+async fn create_chat_refuses_reuse_when_the_existing_posture_differs() {
+    let world = Arc::new(World {
+        beta_auto_approve: true,
+        working: true,
+        reuse_candidates: true,
+        honor_reuse_claim: true,
+        project_chats: vec!["chat-alpha-1"],
+        ..World::default()
+    });
+    let tools = tools(world.clone(), Some(BETA_TOKEN));
+    for (field, value, reason) in [
+        ("sandbox", json!("read-only"), "sandbox refused"),
+        ("autoApprove", json!(true), "autoApprove refused"),
+    ] {
+        let mut args = json!({
+            "idempotencyKey": field, "workItemId": "item-leaf", "prompt": "Continue the task",
+        });
+        args[field] = value;
+        let error = tools.call("create_chat", args).await.unwrap_err();
+        assert!(error.contains(reason) && error.contains("newChat"), "{error}");
+    }
+    assert!(world.agent_calls(agent_tool_names::LAUNCH_CHILD_CHAT).is_empty());
+    assert!(world.writes_of(methods::MUTATE).is_empty());
+    assert!(world.writes_of(methods::QUEUE_COMMAND).is_empty());
+    assert!(world.writes_of(methods::QUEUE_MESSAGE).is_empty());
+}
+
+#[tokio::test]
+async fn create_chat_claim_distinguishes_omitted_and_explicit_posture() {
+    let world = Arc::new(World {
+        working: true,
+        reuse_candidates: true,
+        honor_reuse_claim: true,
+        project_chats: vec!["chat-alpha-1"],
+        ..World::default()
+    });
+    let tools = tools(world.clone(), Some(BETA_TOKEN));
+    for (field, value) in [("autoApprove", json!(false)), ("sandbox", json!("workspace-write"))] {
+        let omitted = json!({ "idempotencyKey": field, "workItemId": "item-leaf", "prompt": "Continue" });
+        let mut explicit = omitted.clone();
+        explicit[field] = value;
+        tools.call("create_chat", explicit).await.unwrap();
+        let error = tools.call("create_chat", omitted).await.unwrap_err();
+        assert!(error.contains("different inputs"), "{error}");
+    }
+    assert_eq!(world.writes_of(methods::QUEUE_COMMAND).len(), 2);
+}
+
+#[tokio::test]
 async fn read_only_worker_can_message_wider_parent() {
     let world = Arc::new(World {
         beta_sandbox: Some("read-only"),
@@ -1752,7 +1891,53 @@ async fn read_only_worker_can_message_wider_parent() {
 }
 
 #[tokio::test]
-async fn worker_cannot_message_auto_approving_sibling() {
+async fn same_project_plain_notes_cross_the_auto_boundary() {
+    for (caller_auto, target_auto, target_sandbox) in [
+        (false, true, "read-only"),
+        (true, false, "workspace-write"),
+    ] {
+        let world = Arc::new(World {
+            beta_auto_approve: caller_auto,
+            alpha_auto_approve: target_auto,
+            alpha_sandbox: Some(target_sandbox),
+            project_chats: vec!["chat-alpha-1"],
+            same_project_chats: vec!["chat-alpha-1"],
+            ..World::default()
+        });
+        let reply = tools(world.clone(), Some(BETA_TOKEN)).call(
+            "send_message", json!({ "chat": "chat-alpha-1", "text": "Test results are ready" }),
+        ).await.unwrap();
+        assert_eq!(reply["sent"]["delivery"], "run");
+        let writes = world.writes_of(methods::QUEUE_COMMAND);
+        assert_eq!(writes.len(), 1);
+        let request = &writes[0]["command"]["request"];
+        assert_eq!(request["autoApprove"], target_auto);
+        assert_eq!(request["sandbox"], target_sandbox);
+        assert!(request["prompt"].as_str().unwrap().starts_with(mast_proto::RELAYED_MESSAGE_PREFIX));
+        assert!(world.writes_of(methods::MUTATE).is_empty());
+    }
+
+    let world = Arc::new(World {
+        running_now: true,
+        alpha_auto_approve: true,
+        project_chats: vec!["chat-alpha-1"],
+        same_project_chats: vec!["chat-alpha-1"],
+        ..World::default()
+    });
+    for mode in [None, Some("queue")] {
+        let mut args = json!({ "chat": "chat-alpha-1", "text": "Test results are ready" });
+        if let Some(mode) = mode {
+            args["mode"] = json!(mode);
+        }
+        let reply = tools(world.clone(), Some(BETA_TOKEN)).call("send_message", args).await.unwrap();
+        assert_eq!(reply["sent"]["delivery"], "queue");
+    }
+    assert_eq!(world.writes_of(methods::QUEUE_MESSAGE).len(), 2);
+    assert!(world.writes_of(methods::QUEUE_COMMAND).is_empty());
+}
+
+#[tokio::test]
+async fn auto_boundary_still_refuses_cross_project_notes_and_non_note_sends() {
     let world = Arc::new(World {
         alpha_auto_approve: true,
         project_chats: vec!["chat-alpha-1"],
@@ -1761,12 +1946,33 @@ async fn worker_cannot_message_auto_approving_sibling() {
     let error = tools(world.clone(), Some(BETA_TOKEN))
         .call(
             "send_message",
-            json!({"chat":"chat-alpha-1", "text":"Run a command"}),
+            json!({"chat":"chat-alpha-1", "text":"Test results are ready"}),
         )
         .await
         .unwrap_err();
     assert!(error.contains("auto-approval"), "{error}");
     assert!(world.writes_of(methods::QUEUE_COMMAND).is_empty());
+
+    let world = Arc::new(World {
+        alpha_auto_approve: true,
+        project_chats: vec!["chat-alpha-1"],
+        same_project_chats: vec!["chat-alpha-1"],
+        ..World::default()
+    });
+    for extra in [json!({ "mode": "steer" }), json!({ "mode": "run" }), json!({ "wait": true })] {
+        let mut args = json!({ "chat": "chat-alpha-1", "text": "Message" });
+        args.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let error = tools(world.clone(), Some(BETA_TOKEN)).call("send_message", args).await.unwrap_err();
+        assert!(error.contains("auto-approval"), "{error}");
+    }
+    for field in ["answers", "sandbox", "autoApprove", "standingRole"] {
+        let mut args = json!({ "chat": "chat-alpha-1", "text": "Message" });
+        args[field] = json!("unsupported");
+        let error = tools(world.clone(), Some(BETA_TOKEN)).call("send_message", args).await.unwrap_err();
+        assert!(error.contains("unknown field"), "{error}");
+    }
+    assert!(world.writes_of(methods::QUEUE_COMMAND).is_empty());
+    assert!(world.writes_of(methods::QUEUE_MESSAGE).is_empty());
 }
 
 #[tokio::test]
@@ -2147,9 +2353,36 @@ async fn agent_create_chat_in_a_project_starts_the_worker_under_its_destination(
 }
 
 #[tokio::test]
+async fn create_chat_passes_read_only_preflight_to_worker_destination() {
+    let world = Arc::new(World {
+        beta_sandbox: Some("read-only"),
+        destination: Some("item-tickets"),
+        ..World::default()
+    });
+    tools(world.clone(), Some(BETA_TOKEN))
+        .call("create_chat", json!({ "idempotencyKey": "read-only-worker", "prompt": "go" }))
+        .await
+        .unwrap();
+    let creates = world.agent_calls(agent_tool_names::CREATE_CHILD);
+    assert_eq!(creates.len(), 1);
+    let launch = world.agent_calls(agent_tool_names::LAUNCH_CHILD_CHAT);
+    assert_eq!(creates[0]["arguments"]["readOnlyWorker"], json!({
+        "harness": launch[0]["arguments"]["config"]["harness"],
+        "useManagerDefault": true,
+    }));
+    assert_eq!(launch[0]["arguments"]["config"]["sandbox"], "read-only");
+}
+
+#[tokio::test]
 async fn create_chat_standing_role_lead_reaches_the_launch_and_needs_an_item() {
     let world = Arc::new(World::default());
     let tools = tools(world.clone(), Some(BETA_TOKEN));
+    let error = tools.call("create_chat", json!({
+        "idempotencyKey": "lead-with-write", "workItemId": "item-slice", "prompt": "lead it",
+        "standingRole": "lead", "sandbox": "workspace-write",
+    })).await.unwrap_err();
+    assert!(error.contains("a Lead always runs read-only"), "{error}");
+    assert!(world.agent_calls(agent_tool_names::CLAIM_CHILD_CHAT).is_empty());
     tools
         .call(
             "create_chat",

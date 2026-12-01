@@ -2210,6 +2210,75 @@ async fn hand_off_orchestrator_tool_reads_an_integer_window_and_refuses_a_bad_on
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn reuse_posture_mismatch_leaves_the_child_claim_unwritten() {
+    let rig = rig().await;
+    let mut config: mast_proto::ChatConfig = serde_json::from_value(
+        launch_args("unused", "unused", "workspace-write")["config"].clone(),
+    ).unwrap();
+    config.auto_approve = true;
+    rig.core.workspace.set_chat_config(OTHER_CHAT, &config).unwrap();
+    let (_lease, token) = mint_token(&rig, CHAT);
+
+    let claim = json!({
+        "idempotencyKey": "posture-claim", "inputsHash": "abcd",
+        "reuseChatId": OTHER_CHAT, "deliveryMode": "queue", "requestedAutoApprove": false,
+    });
+    let error = tool(&rig, &token, "chat_claim_child", claim.clone()).await.unwrap_err();
+    assert!(error.contains("Auto mode differs"), "{error}");
+
+    // A different fingerprint can still claim this key because refusal made no writes.
+    let mut matching = claim;
+    matching["inputsHash"] = json!("1234");
+    matching["requestedAutoApprove"] = json!(true);
+    let reply = tool(&rig, &token, "chat_claim_child", matching.clone()).await.unwrap();
+    assert_eq!(reply["reuseChatId"], OTHER_CHAT);
+    assert_eq!(reply["replayed"], false);
+    let replay = tool(&rig, &token, "chat_claim_child", matching).await.unwrap();
+    assert_eq!(replay["replayed"], true);
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_child_claim_made_before_posture_fingerprints_replays_under_its_old_hash() {
+    let rig = rig().await;
+    let (_lease, token) = mint_token(&rig, CHAT);
+
+    // Claimed by the previous release: no posture in the request or the hash.
+    let old = json!({
+        "idempotencyKey": "legacy-claim", "inputsHash": "abcd",
+        "reuseChatId": OTHER_CHAT, "deliveryMode": "queue",
+    });
+    let first = tool(&rig, &token, "chat_claim_child", old).await.unwrap();
+    assert_eq!(first["replayed"], false);
+
+    // The same request after the upgrade carries a new hash and the old one.
+    let upgraded = json!({
+        "idempotencyKey": "legacy-claim", "inputsHash": "1234", "legacyInputsHash": "abcd",
+        "requestedAutoApprove": false,
+    });
+    let replay = tool(&rig, &token, "chat_claim_child", upgraded.clone()).await.unwrap();
+    assert_eq!(replay["replayed"], true);
+    assert_eq!(replay["reuseChatId"], OTHER_CHAT);
+    assert_eq!(replay["deliveryMode"], "queue");
+
+    // A different request under the same key is still a conflict.
+    let mut changed = upgraded.clone();
+    changed["legacyInputsHash"] = json!("beef");
+    let error = tool(&rig, &token, "chat_claim_child", changed).await.unwrap_err();
+    assert!(error.contains("different inputs"), "{error}");
+
+    // The replay still refuses a worker whose posture differs from the request.
+    let mut config: mast_proto::ChatConfig = serde_json::from_value(
+        launch_args("unused", "unused", "workspace-write")["config"].clone(),
+    ).unwrap();
+    config.auto_approve = true;
+    rig.core.workspace.set_chat_config(OTHER_CHAT, &config).unwrap();
+    let error = tool(&rig, &token, "chat_claim_child", upgraded).await.unwrap_err();
+    assert!(error.contains("Auto mode differs"), "{error}");
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_coordinator_hands_off_a_stalled_child_through_source_chat() {
     let rig = rig().await;
     let root = create_item(&rig, "stalled-root", "Coordinator", None).await;
@@ -2248,6 +2317,32 @@ async fn a_coordinator_hands_off_a_stalled_child_through_source_chat() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_auto_note_targets_the_same_nearest_project() {
+    let rig = rig().await;
+    let project = create_item(&rig, "note-project", "Project", None).await;
+    let sibling = create_item(&rig, "note-sibling", "Sibling", Some(&project)).await;
+    let mark_project = |item: &str, key: &str| {
+        rig.client.call(methods::WORK_OUTLINE_MUTATE, json!({
+            "op": "updateWorkItem", "workItemId": item, "changes": { "isProject": true },
+            "operationId": key,
+        }))
+    };
+    mark_project(&project, "note-mark-project").await.unwrap();
+    assign_chat(&rig, "note-caller-assignment", CHAT, &project).await;
+    assign_chat(&rig, "note-target-assignment", OTHER_CHAT, &sibling).await;
+
+    let lease = rig.core.sessions.agent_tokens().mint(CHAT, "note-scope", SPACE, &rig.core.device_id);
+    let check = || tool(
+        &rig, lease.token(), mast_proto::agent_tools::tools::PROJECT_SCOPE_CHATS,
+        json!({ "sameProjectAsChatId": OTHER_CHAT }),
+    );
+    assert_eq!(check().await.unwrap()["sameProject"], true);
+    mark_project(&sibling, "note-mark-nested-project").await.unwrap();
+    assert_eq!(check().await.unwrap()["sameProject"], false);
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn launching_for_an_item_with_a_stopped_worker_continues_it_as_a_hand_off() {
     let rig = rig().await;
     let root = create_item(&rig, "cont-root", "Coordinator", None).await;
@@ -2274,9 +2369,50 @@ async fn launching_for_an_item_with_a_stopped_worker_continues_it_as_a_hand_off(
         args["modelOmitted"] = json!(true);
         args
     };
-    let reply = tool(&rig, &token, "chat_launch_child_for_item", unqualified(key)).await.unwrap();
+    let mut mismatched = unqualified("cont-mismatch");
+    mismatched["config"]["sandbox"] = json!("read-only");
+    mismatched["sandboxRequested"] = json!(true);
+    let error = tool(&rig, &token, "chat_launch_child_for_item", mismatched).await.unwrap_err();
+    assert!(error.contains("sandbox or Auto mode differs"), "{error}");
+    assert!(!rig.core.workspace.chat("cont-old").unwrap().unwrap().archived);
+    assert!(rig.core.workspace.handed_off_to("cont-old").is_none());
+
     let workspace = &rig.core.workspace;
+    let original_parent_config = workspace.chat_config(CHAT).unwrap_or_else(|| {
+        serde_json::from_value(launch_args(key, &task, "workspace-write")["config"].clone()).unwrap()
+    });
+    let parent_config = mast_proto::ChatConfig {
+        sandbox: mast_proto::SandboxLevel::ReadOnly,
+        auto_approve: true,
+        ..original_parent_config.clone()
+    };
+    let worker_config = mast_proto::ChatConfig {
+        harness: mast_proto::HarnessId::Mock,
+        sandbox: mast_proto::SandboxLevel::WorkspaceWrite,
+        auto_approve: true,
+        ..original_parent_config.clone()
+    };
+    workspace.set_chat_config(CHAT, &parent_config).unwrap();
+    workspace.set_chat_config("cont-old", &worker_config).unwrap();
+    let inherited_auto = |key: &str| {
+        let mut args = unqualified(key);
+        args["config"]["sandbox"] = json!("read-only");
+        args["config"]["autoApprove"] = json!(true);
+        args["autoApproveRequested"] = json!(true);
+        args
+    };
+    let mut fresh = inherited_auto("cont-fresh");
+    fresh["separate"] = json!(true);
+    let error = tool(&rig, &token, "chat_launch_child_for_item", fresh).await.unwrap_err();
+    assert!(error.contains("omit autoApprove to reuse or continue"), "{error}");
+    let fresh_id = mast_proto::derive_id(&mast_proto::agent_tools::operation_id(CHAT, "cont-fresh"), mast_proto::roles::CHAT);
+    assert!(workspace.chat(&fresh_id).unwrap().is_none());
+
+    let reply = tool(&rig, &token, "chat_launch_child_for_item", inherited_auto(key)).await.unwrap();
     let successor = reply["chatId"].as_str().unwrap().to_owned();
+    let config = workspace.chat_config(&successor).unwrap();
+    assert_eq!(config.sandbox, mast_proto::SandboxLevel::WorkspaceWrite);
+    assert!(config.auto_approve);
     // Same assignment, same coordinator, predecessor archived once the successor started.
     assert_eq!(workspace.chat_assigned_work_item(&successor, SPACE).as_deref(), Some(task.as_str()));
     assert_eq!(workspace.chat(&successor).unwrap().unwrap().parent_chat_id.as_deref(), Some(CHAT));
@@ -2284,8 +2420,9 @@ async fn launching_for_an_item_with_a_stopped_worker_continues_it_as_a_hand_off(
     assert_eq!(workspace.handed_off_to("cont-old").as_deref(), Some(successor.as_str()));
     assert_eq!(workspace.chat(&successor).unwrap().unwrap().title.as_deref(), Some("Old worker (continued)"));
     // A retry with the same key returns the same successor, not a third chat.
-    let retry = tool(&rig, &token, "chat_launch_child_for_item", unqualified(key)).await.unwrap();
+    let retry = tool(&rig, &token, "chat_launch_child_for_item", inherited_auto(key)).await.unwrap();
     assert_eq!(retry["chatId"], successor);
+    workspace.set_chat_config(CHAT, &original_parent_config).unwrap();
     // A caller that names a model chose a new worker: nothing is continued.
     let named = tool(&rig, &token, "chat_launch_child_for_item", launch_args("cont-named", &task, "workspace-write")).await.unwrap();
     assert_ne!(named["chatId"], json!(successor));
@@ -9612,6 +9749,34 @@ async fn a_manager_that_is_also_the_personal_assistant_cannot_turn_off_its_own_r
     manage_as(&rig, &helper, &p.project, true, "helper-on").await.unwrap();
     manage_as(&rig, &helper, &p.project, false, "helper-off").await.expect("an assistant that is not this Manager");
     assert_eq!(stored(), Some(false));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn read_only_worker_destination_checks_manager_default_before_creating_item() {
+    let (rig, p) = manager_rig().await;
+    let (_lease, token) = mint_token(&rig, CHAT);
+    let set = |harness: &str, op: &str| rig.client.call(methods::WORK_OUTLINE_MUTATE, json!({
+        "op": "setManagerWorkerModel", "workItemId": p.project,
+        "workerModel": { "harness": harness, "model": "model-a" }, "operationId": op,
+    }));
+    let create = json!({
+        "idempotencyKey": "read-only-worker", "title": "Read-only worker",
+        "parentWorkItemId": p.tickets,
+        "readOnlyWorker": { "harness": "mock", "useManagerDefault": true },
+    });
+    set("antigravity", "wm-unsupported").await.unwrap();
+    let before = snapshot(&rig).items.len();
+    let refused = tool(&rig, &token, "work_outline_create_child", create.clone())
+        .await.unwrap_err();
+    assert!(refused.contains("Antigravity cannot enforce the read-only sandbox"), "{refused}");
+    assert_eq!(snapshot(&rig).items.len(), before);
+
+    set("mock", "wm-supported").await.unwrap();
+    let created = tool(&rig, &token, "work_outline_create_child", create)
+        .await.unwrap();
+    let after = snapshot(&rig);
+    assert!(after.item(created["workItemId"].as_str().unwrap()).is_some());
+    assert_eq!(after.items.len(), before + 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
