@@ -2241,6 +2241,40 @@ fn tracker_shows_the_queue_and_a_merged_pr_leaves_up_next_for_done(cx: &mut Test
     });
     draw(vcx);
     assert!(has(vcx, "tracker-queue-pause-note"));
+
+    // "Paused by you" has no reason and cannot wrap: its height is one line.
+    shell.update(vcx, |shell, cx| {
+        shell.state.update(cx, |state, _| {
+            let mut snapshot = (**state.work_outline("s1").snapshot().unwrap()).clone();
+            let item = snapshot.items.iter_mut().find(|item| item.id == API).unwrap();
+            item.queue_pause = Some(mast_proto::QueuePauseNote { by: mast_proto::QueuePausedBy::User, reason: None, chat_id: None });
+            snapshot.revision += 1;
+            state.set_work_outline_for_test(snapshot);
+        });
+        cx.notify();
+    });
+    draw(vcx);
+    let one_line = vcx.debug_bounds("tracker-queue-pause-note").unwrap().size.height;
+
+    // A 500-character reason with no break points stays within two lines.
+    shell.update(vcx, |shell, cx| {
+        shell.state.update(cx, |state, _| {
+            let mut snapshot = (**state.work_outline("s1").snapshot().unwrap()).clone();
+            let item = snapshot.items.iter_mut().find(|item| item.id == API).unwrap();
+            item.queue_pause = Some(mast_proto::QueuePauseNote {
+                by: mast_proto::QueuePausedBy::Manager,
+                reason: Some("x".repeat(500)),
+                chat_id: None,
+            });
+            snapshot.revision += 1;
+            state.set_work_outline_for_test(snapshot);
+        });
+        cx.notify();
+    });
+    draw(vcx);
+    let clamped = vcx.debug_bounds("tracker-queue-pause-note").unwrap().size.height;
+    assert!(clamped <= one_line * 2.0 + gpui::px(1.0), "{clamped:?} vs one line {one_line:?}");
+
     shell.update(vcx, |shell, cx| {
         shell.state.update(cx, |state, _| {
             let mut snapshot = (**state.work_outline("s1").snapshot().unwrap()).clone();
