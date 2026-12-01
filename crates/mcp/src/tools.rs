@@ -678,6 +678,8 @@ impl Tools {
             "list_projects" => self.list_projects(origin).await,
             "list_harnesses" => self.list_harnesses().await,
             "list_models" => self.list_models(parse(args)?).await,
+            "model_stats" => self.mast.call(methods::GET_MODEL_STATS, json!({})).await,
+            "refetch_pricing" => self.mast.call(methods::REFETCH_PRICING, json!({})).await,
             "list_chats" => self.list_chats(origin, parse(args)?).await,
             "get_chat" => self.get_chat(origin, parse(args)?).await,
             "create_chat" => Box::pin(self.create_chat(origin, parse(args)?)).await,

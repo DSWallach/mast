@@ -217,6 +217,16 @@ pub(super) fn catalog() -> Vec<ToolDef> {
                 "reason": { "type": "string", "description": "Short reason for the action log; required when forcing a non-archivable non-child project worker without admin access." }
             })),
         },
+        ToolDef {
+            name: agent_tool_names::MCP_ONLY[15],
+            description: "Read-only. Model-fit statistics from this profile's ledger: {runs, outcomes, terminal_attempts, roles}. `roles` groups task runs by launch_role (null when the chat had none) with run counts, summed input/output tokens (`*_known_runs` says how many runs each sum covers), estimated_cost_usd_micros (null when no run was priced), priced_runs, unpriced_runs and the price_versions involved. Cost is tokens times the cached price at record time; an unpriced model leaves it empty, never zero.",
+            input_schema: json!({ "type": "object", "properties": {} }),
+        },
+        ToolDef {
+            name: agent_tool_names::MCP_ONLY[16],
+            description: "Fetch the model price list now (LiteLLM, anonymous) and return the outcome with the cached price version, fetch time and last error. A failed fetch keeps the last good prices. Past runs keep the prices they were recorded with.",
+            input_schema: json!({ "type": "object", "properties": {} }),
+        },
     ]
 }
 

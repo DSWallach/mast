@@ -869,6 +869,8 @@ mod tests {
                 | "wire::PEER_GIT_PUT" | "wire::PEER_GIT_APPLY" => continue,
                 // Local-engine only: `with_remote_parent` skips it on a peer connection.
                 "methods::GET_REMOTE_PARENT" => continue,
+                // This profile's own ledger and price cache; not served to peers.
+                "methods::GET_MODEL_STATS" | "methods::REFETCH_PRICING" => continue,
                 other => panic!("{other} is sent by the MCP server but is neither a listed write nor a known peer read; add it to PEER_READ_ALLOWLIST or the write lists"),
             };
             assert!(

@@ -560,6 +560,12 @@ impl EngineCore {
             .ok();
         if let Some(ledger) = &model_fit {
             orchestrator_wakes.set_model_fit(ledger.clone());
+            let prices = pricing::shared(&data_dir.join("pricing"));
+            ledger.set_price_store(prices.clone());
+            let sync_off = std::env::var("MAST_PRICE_SYNC").is_ok_and(|v| v == "off" || v == "0");
+            if !sync_off && !mast_harness::soak::enabled() {
+                pricing::spawn_background_sync(prices);
+            }
         }
         // Load device-local grants before wiring sessions: wiring starts queue
         // drains, and a recovered Assistant turn must see its designation.

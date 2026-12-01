@@ -530,3 +530,60 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     }
     result
 }
+
+/// How often the background task re-checks the schedule. The weekly rule itself
+/// lives in [`PriceStore::due`], so this only bounds how late a sync can start.
+const SYNC_POLL: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// The one store per cache directory in this process, so the ledger, the RPC
+/// handlers and the background sync all see the same snapshot and single-flight.
+pub fn shared(dir: &Path) -> Arc<PriceStore> {
+    static STORES: Mutex<BTreeMap<PathBuf, Arc<PriceStore>>> = Mutex::new(BTreeMap::new());
+    let mut stores = STORES.lock().unwrap_or_else(|e| e.into_inner());
+    stores
+        .entry(dir.to_path_buf())
+        .or_insert_with(|| Arc::new(PriceStore::open(dir.to_path_buf())))
+        .clone()
+}
+
+/// First-use sync, then the weekly schedule. A failed fetch is logged and the
+/// last good cache stays in force.
+pub fn spawn_background_sync(store: Arc<PriceStore>) {
+    tokio::spawn(async move {
+        let source = HttpPriceSource::default();
+        loop {
+            if let SyncOutcome::Failed(error) = store.sync_if_due(&source).await {
+                tracing::warn!(%error, "price sync failed; keeping the last good prices");
+            }
+            tokio::time::sleep(SYNC_POLL).await;
+        }
+    });
+}
+
+/// The cache state as the RPC and MCP surfaces report it.
+pub fn status_json(store: &PriceStore) -> serde_json::Value {
+    let status = store.status();
+    let snapshot = store.snapshot();
+    serde_json::json!({
+        "price_version": snapshot.as_ref().map(|s| s.version().to_owned()),
+        "fetched_at_ms": snapshot.as_ref().map(|s| s.fetched_at_ms()),
+        "source_url": snapshot.as_ref().map(|s| s.source_url().to_owned()),
+        "model_count": snapshot.as_ref().map(|s| s.model_count()),
+        "last_attempt_ms": status.last_attempt_ms,
+        "last_success_ms": status.last_success_ms,
+        "last_error": status.last_error,
+    })
+}
+
+/// Fetch now and report the outcome next to the resulting status.
+pub async fn refetch_json(store: &PriceStore) -> serde_json::Value {
+    let outcome = match store.refresh(&HttpPriceSource::default()).await {
+        SyncOutcome::Updated { price_version, models } => {
+            serde_json::json!({"result": "updated", "price_version": price_version, "models": models})
+        }
+        SyncOutcome::Failed(error) => serde_json::json!({"result": "failed", "error": error}),
+        SyncOutcome::AlreadyFetching => serde_json::json!({"result": "already_fetching"}),
+        SyncOutcome::NotDue => serde_json::json!({"result": "not_due"}),
+    };
+    serde_json::json!({"outcome": outcome, "status": status_json(store)})
+}

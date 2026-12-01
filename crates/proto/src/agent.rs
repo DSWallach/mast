@@ -1303,7 +1303,7 @@ pub mod agent_tools {
             "whoami", "list_devices", "list_projects", "list_harnesses", "list_models",
             "list_chats", "get_chat", "create_chat", "read_chat", "send_message",
             "report_to_parent", "wait_for_turn", "interrupt_chat", "respond_to_input",
-            "archive_chat",
+            "archive_chat", "model_stats", "refetch_pricing",
         ];
         /// The Chat's work item, its effective instructions, and the Space.
         pub const READ_CURRENT: &str = "work_outline_read_current";

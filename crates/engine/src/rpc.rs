@@ -2736,6 +2736,20 @@ impl RpcService for EngineRpc {
                 RpcReply::value(&headroom)
             }
             methods::GET_LIVING_DOCS => self.get_living_docs(&params),
+            methods::GET_MODEL_STATS => {
+                let stats = crate::model_fit::read_model_stats(&self.workspace.store_root())
+                    .map_err(|e| RpcError::Failed(e.to_string()))?;
+                RpcReply::value(&stats)
+            }
+            methods::GET_PRICING_STATUS => RpcReply::value(&crate::pricing::status_json(
+                &crate::pricing::shared(&self.repos.data_dir().join("pricing")),
+            )),
+            methods::REFETCH_PRICING => RpcReply::value(
+                &crate::pricing::refetch_json(&crate::pricing::shared(
+                    &self.repos.data_dir().join("pricing"),
+                ))
+                .await,
+            ),
             methods::GET_TITLE_SETTINGS => RpcReply::value(&self.registry.title_settings()),
             methods::SET_TITLE_SETTINGS => {
                 let p: crate::registry::TitleSettings = parse_params(params)?;
