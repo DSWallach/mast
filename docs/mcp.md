@@ -33,11 +33,14 @@ variables are ignored). It is launched with:
 To dispatch workers to a saved paired device, explicitly register a separate
 stdio server in Claude Code or Codex. In both, set the command to your
 installed Mast executable and the arguments to `["mcp", "--peer", "NAME"]`.
-The paired server offers `peer_push_branch`, `create_chat` and `peer_fetch_branch`
-within the pairing's remote scope. When launching a runner, set `parent` to
-your local chat ID so reports and later results can reach you. The regular
-injected `mast-agent` server can then read an owned runner's engine-command
-result by run key with `peer_command_status`. See [Peer link](internal/peer-link.md).
+The paired server is read-only: it offers the read tools and `peer_fetch_branch`
+within the pairing's remote scope, and no write tools. Writes to a paired device
+go through the regular injected `mast-agent` server with a `peer` argument:
+`peer_push_branch` and `create_chat` (with `peer: "NAME"`), `send_message` and
+the other write tools. A chat that has been handed off is refused these calls.
+When launching a runner, set `parent` to your local chat ID so reports and later
+results can reach you. The same `mast-agent` server reads an owned runner's
+engine-command result by run key with `peer_command_status`. See [Peer link](internal/peer-link.md).
 
 Every tool call re-authenticates the token (`AgentAuthenticate`); the engine
 answers with the Chat the token was minted for. `MAST_CHAT_ID` is no longer
