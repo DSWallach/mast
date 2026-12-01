@@ -31,7 +31,9 @@ fn effective(snapshot: &WorkOutlineSnapshot, item_id: &str, role: LaunchRole) ->
             .and_then(|model| Some(ModelKey::new(model.harness, model.model?))),
         effort: resolved.effort.value,
         window: resolved.context_window.value,
-        dismissed: layers.iter().find_map(|layer| layer.setting.dismissed.clone()),
+        dismissed: layers
+            .iter()
+            .find_map(|layer| layer.setting.dismissed.clone()),
     }
 }
 
@@ -54,6 +56,7 @@ pub(super) fn compute(
     let project = project_of(snapshot, item_id);
     let inputs = Inputs {
         now_ms,
+        space_id: Some(params.space_id.as_str()),
         project_id: project.as_deref(),
         project_of: &|work_item| project_of(snapshot, work_item),
         effective: &|role| effective(snapshot, item_id, role),

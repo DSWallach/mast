@@ -2422,7 +2422,14 @@ async fn non_owner_forwards_recommendations_to_the_owner() {
         .call(methods::GET_MODEL_RECOMMENDATIONS, serde_json::json!({"spaceId": "rec-space"}))
         .await
         .unwrap_err();
-    assert!(local.to_string().contains("Space not found"), "{local}");
+    assert!(local.to_string().contains("bad params: Space not found"), "an unknown Space is a bad parameter: {local}");
+
+    // A method the owner does not know comes back as `unknown method`, never as an empty reply.
+    let unknown = client
+        .call("GetModelRecommendationsFromTheFuture", params.clone())
+        .await
+        .unwrap_err();
+    assert!(unknown.to_string().contains("unknown method"), "{unknown}");
 
     core_a.shutdown().await;
     core_b.shutdown().await;

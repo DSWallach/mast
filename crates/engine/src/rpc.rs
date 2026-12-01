@@ -357,7 +357,7 @@ impl EngineRpc {
             self.workspace
                 .space(&p.space_id)
                 .map_err(|err| RpcError::Failed(err.to_string()))?
-                .ok_or_else(|| RpcError::Failed("Space not found".into()))?;
+                .ok_or_else(|| RpcError::BadParams("Space not found".into()))?;
             let snapshot = self.work_outline.snapshot(&p.space_id);
             let prices_synced_at = crate::pricing::shared(&self.repos.data_dir().join("pricing"))
                 .snapshot()

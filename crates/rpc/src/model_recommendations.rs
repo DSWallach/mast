@@ -62,9 +62,16 @@ pub enum RecommendationState {
     Unknown,
 }
 
+fn unknown_role() -> LaunchRole {
+    LaunchRole::Unknown
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RoleRecommendation {
+    /// A missing or unrecognised role reads as `Unknown`, so a newer peer's
+    /// reply never fails to decode.
+    #[serde(default = "unknown_role")]
     pub role: LaunchRole,
     /// The project had too little data, so the Space-wide runs were used.
     #[serde(default)]
@@ -100,15 +107,28 @@ mod tests {
             roles: Some(vec![LaunchRole::Reviewer]),
         };
         let wire = serde_json::to_value(&params).unwrap();
-        assert_eq!(wire, json!({"spaceId": "s", "itemId": "i", "roles": ["reviewer"]}));
-        assert_eq!(serde_json::from_value::<ModelRecommendationsParams>(wire).unwrap(), params);
+        assert_eq!(
+            wire,
+            json!({"spaceId": "s", "itemId": "i", "roles": ["reviewer"]})
+        );
+        assert_eq!(
+            serde_json::from_value::<ModelRecommendationsParams>(wire).unwrap(),
+            params
+        );
     }
 
     #[test]
     fn get_model_recommendations_missing_optionals_round_trip() {
-        let params: ModelRecommendationsParams = serde_json::from_value(json!({"spaceId": "s"})).unwrap();
-        assert_eq!((params.item_id.as_ref(), params.roles.as_ref()), (None, None));
-        assert_eq!(serde_json::to_value(&params).unwrap(), json!({"spaceId": "s"}));
+        let params: ModelRecommendationsParams =
+            serde_json::from_value(json!({"spaceId": "s"})).unwrap();
+        assert_eq!(
+            (params.item_id.as_ref(), params.roles.as_ref()),
+            (None, None)
+        );
+        assert_eq!(
+            serde_json::to_value(&params).unwrap(),
+            json!({"spaceId": "s"})
+        );
     }
 
     #[test]
@@ -126,7 +146,10 @@ mod tests {
         assert_eq!(reply.recommendations.len(), 2);
         assert_eq!(reply.recommendations[1].role, LaunchRole::Unknown);
         assert_eq!(reply.recommendations[1].state, RecommendationState::Unknown);
-        let RecommendationState::Suggested { window, confidence, .. } = &reply.recommendations[0].state else {
+        let RecommendationState::Suggested {
+            window, confidence, ..
+        } = &reply.recommendations[0].state
+        else {
             panic!("worker suggestion lost");
         };
         assert_eq!((*window, *confidence), (Some(200_000), Confidence::High));

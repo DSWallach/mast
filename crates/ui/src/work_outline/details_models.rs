@@ -1398,6 +1398,11 @@ impl WorkItemDetails {
         if let Some(op) = self.models.ops.get_mut(&(self.item_id.clone(), role)) {
             op.finish(kind, outcome);
         }
+        // A setting changed, so what the engine suggests against it may have too;
+        // the next render asks again.
+        if result.is_ok() {
+            self.models.recommendations.requested_for = None;
+        }
         match (result, kind) {
             (Ok(()), OpKind::Save) => {
                 if self.models.editor.as_ref().is_some_and(|editor| editor.role == role) {

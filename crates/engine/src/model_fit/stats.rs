@@ -179,6 +179,14 @@ pub fn read_model_stats(root: &Path) -> Result<ModelStats, EngineError> {
         let model_version = scored("NULLIF(o.version,'')");
         let scored_result = scored("o.result");
         let scored_attribution = scored("o.attribution");
+        // Production fills the tier on the scored outcome, not on the run record.
+        let tier = format!("COALESCE({}, r.tier)", scored("o.tier"));
+        let space_id = if version >= 3 {
+            "(SELECT a.space_id FROM run_terminal_attempts a
+              WHERE a.record_id=r.record_id ORDER BY a.at DESC,a.attempt_id DESC LIMIT 1)"
+        } else {
+            "NULL"
+        };
         let terminal_outcome = if version >= 3 {
             "(SELECT a.terminal_outcome FROM run_terminal_attempts a
               WHERE a.record_id=r.record_id ORDER BY a.at DESC,a.attempt_id DESC LIMIT 1)"
@@ -187,7 +195,8 @@ pub fn read_model_stats(root: &Path) -> Result<ModelStats, EngineError> {
         };
         json_rows(&tx, &format!(
             "SELECT json_object(
-                'peak_context_tokens',{peak},'model_version',{model_version},'tier',r.tier,
+                'peak_context_tokens',{peak},'model_version',{model_version},'tier',{tier},
+                'space_id',{space_id},
                 'scored_result',{scored_result},'scored_attribution',{scored_attribution},
                 'terminal_outcome',{terminal_outcome},
                 'experiment_pinned',json(CASE r.experiment_pinned WHEN 0 THEN 'false' ELSE 'true' END),
@@ -264,6 +273,7 @@ fn space_recommendations(stats: &ModelStats) -> StatsRecommendations {
         .map_or(0, |elapsed| elapsed.as_millis() as i64);
     let inputs = super::recommend_role::Inputs {
         now_ms,
+        space_id: None,
         project_id: None,
         project_of: &|_| None,
         effective: &|_| super::recommend_role::Effective::default(),
