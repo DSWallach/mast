@@ -3203,6 +3203,45 @@ fn has_isolated_approval_home(assignments: &[String]) -> bool {
 mod tests;
 
 #[cfg(test)]
+mod model_stats_tool_tests {
+    use super::*;
+    use async_trait::async_trait;
+    use mast_rpc::{RpcError, RpcReply, RpcService, memory_client};
+
+    struct StatsWorld(Value);
+
+    #[async_trait]
+    impl RpcService for StatsWorld {
+        async fn handle(&self, method: &str, _params: Value) -> Result<RpcReply, RpcError> {
+            match method {
+                methods::GET_MODEL_STATS => Ok(RpcReply::Value(self.0.clone())),
+                other => Err(RpcError::Failed(format!("unexpected method {other}"))),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn model_stats_tool_returns_recommendations_additively() {
+        let reply = json!({
+            "ledgerAvailable": true,
+            "models": [{"model": "m", "runs": 3}],
+            "recommendations": {
+                "ledgerAvailable": true,
+                "dataAsOf": 1,
+                "recommendations": [{"role": "worker", "model": "m"}]
+            }
+        });
+        let tools = Tools::new(Arc::new(Mast::with_client(
+            memory_client(Arc::new(StatsWorld(reply.clone()))),
+            None,
+        )));
+        let got = tools.call("model_stats", json!({})).await.unwrap();
+        assert_eq!(got["models"], reply["models"], "existing fields are untouched");
+        assert_eq!(got["recommendations"], reply["recommendations"]);
+    }
+}
+
+#[cfg(test)]
 mod respond_to_input_posture_tests {
     use super::*;
     use async_trait::async_trait;
