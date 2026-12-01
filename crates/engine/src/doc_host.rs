@@ -394,11 +394,6 @@ const FOREIGN_DELIVERY_CLAIM_GRACE_MS: i64 = 10 * 60 * 1000;
 // values, and each client-supplied lease must match the row's stored ID.
 const STEER_RECOVERY_LEASE_PREFIX: &str = "mast-steer-recovery:";
 
-tokio::task_local! {
-    /// A queued row's message id and its own text. The provider prompt carries the folded held
-    /// notes too, and only this text belongs in the transcript entry the dispatch writes.
-    static NOTE_TEXT: (String, String);
-}
 
 /// Prompt-only line between held notes and a person's own message. Never
 /// written to the transcript.
@@ -1033,13 +1028,12 @@ impl ChatDocHandle {
         if self.doc.read_entries()?.iter().any(|e| e.id == message_id) {
             return Ok(());
         }
-        let note = NOTE_TEXT.try_with(|(id, note)| (id == message_id).then(|| note.clone())).ok().flatten();
         self.doc.push_message(&SessionMessageEntry {
             id: message_id.to_string(),
             role: MessageRole::User,
             parts: vec![MessagePart::Text {
                 id: "t0".into(),
-                text: note.unwrap_or_else(|| text.to_string()),
+                text: text.to_string(),
             }],
             created_at,
             device_id: self.device_id.clone(),
@@ -5952,10 +5946,11 @@ impl DocHost {
             self.yield_event_turn_to_user(chat_id).await;
         }
         self.require_no_queue_recovery(chat_id)?;
-        let queued = crate::sessions::QueuedSteer {
+        let mut queued = crate::sessions::QueuedSteer {
             item: item.clone(),
             pin: pin.clone(),
             reset_confirmed,
+            note: None,
         };
         // Keep the queue row's identity when it becomes a real user message.
         // The submitting viewport learns this id from QueueMessage and can
@@ -5966,19 +5961,13 @@ impl DocHost {
         // The provider gets one prompt with the released rows ahead of this
         // row's text. They reach the transcript only once the caller sees the
         // delivery accepted.
-        let note_text = (message_id.clone(), prompt.clone());
+        // The note keeps the row's own text on every write path, including the
+        // one a quota gate defers to a later task.
+        queued.note = Some(prompt.clone());
         let prompt = self.fold_prompt(fold, &prompt);
         if send == QueueSend::Steer {
-            match NOTE_TEXT
-                .scope(
-                    note_text.clone(),
-                    sessions.steer_with_queue(
-                        chat_id,
-                        &prompt,
-                        Some(message_id.clone()),
-                        Some(queued.clone()),
-                    ),
-                )
+            match sessions
+                .steer_with_queue(chat_id, &prompt, Some(message_id.clone()), Some(queued.clone()))
                 .await?
             {
                 SteerOutcome::Accepted => {
@@ -6053,9 +6042,7 @@ impl DocHost {
         // Validated above; skip the chokepoint's second validation. A warm
         // NextTurn uses the same mailbox as an explicit queued steer.
         self.stamp_dispatch_source(chat_id, &request).await;
-        NOTE_TEXT
-            .scope(note_text, sessions.dispatch_with_queue(chat_id, harness, request, queued, dispatch_guard))
-            .await?;
+        sessions.dispatch_with_queue(chat_id, harness, request, queued, dispatch_guard).await?;
         let turns = self.inner.event_turns.clone();
         let handle = handle.clone();
         let _ = tokio::task::spawn_blocking(move || turns.mark_delivered(&handle, &message_id)).await;

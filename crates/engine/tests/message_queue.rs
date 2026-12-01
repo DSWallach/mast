@@ -2380,6 +2380,27 @@ async fn further_held_notes_do_not_flush_earlier_ones() {
     core.shutdown().await;
 }
 
+/// With the per-turn quota gate on, the transcript note is written after the
+/// gate admits the turn, in the run's own task. It still carries the row's own
+/// text, so each held note appears once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_quota_gated_queued_row_writes_its_own_text_and_each_held_note_once() {
+    let (core, harness, prompts) = setup(SteeringMode::TurnBoundary).await;
+    core.test_disable_launch_quota_gate();
+    hold(&core, "h1", "held a").await.unwrap();
+    hold(&core, "h2", "held b").await.unwrap();
+    core.doc_host.queue_message(CHAT, "go", Vec::new()).unwrap();
+    wait_for(|| prompts.lock().unwrap().len() == 1, "the gated run").await;
+    let prompt = prompts.lock().unwrap()[0].clone();
+    assert_in_order(&prompt, &["held a", "held b", "go"]);
+    expect_user_messages(&core, ["held a", "held b", "go"]).await;
+    assert_eq!(user_message_id(&core, "held a").as_deref(), Some("h1"));
+    assert_eq!(user_message_id(&core, "held b").as_deref(), Some("h2"));
+    assert!(held_ids(&core).is_empty());
+    let _ = harness.finish.send(());
+    core.shutdown().await;
+}
+
 /// H4
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn held_instructions_ride_the_next_actionable_delivery_in_order() {
