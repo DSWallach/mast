@@ -476,6 +476,7 @@ pub struct AccountAdmission {
     pub cap: f32,
     pub reservation: Option<u64>,
     /// For `ReadingIncomplete`: the plan and the windows that did arrive.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub reading_detail: Option<String>,
 }
 
@@ -3856,6 +3857,13 @@ mod tests {
             );
             assert_eq!(receipt.verdict, expected, "used={used}");
             assert_eq!(receipt.reading_detail, None);
+            // A receipt without a detail gains no null key.
+            assert!(
+                serde_json::to_value(&receipt)
+                    .unwrap()
+                    .get("reading_detail")
+                    .is_none()
+            );
         }
     }
 

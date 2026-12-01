@@ -2310,7 +2310,7 @@ impl AgentAccounts {
             let Some(used) = w
                 .get("used_percent")
                 .and_then(|v| v.as_f64())
-                .filter(|used| used.is_finite())
+                .filter(|used| used.is_finite() && *used >= 0.0)
             else {
                 broken.push(key);
                 continue;
@@ -2519,8 +2519,10 @@ fn quota_windows_complete(harness: HarnessId, usage: &UsageSnapshot) -> bool {
     };
     match harness {
         // Which windows exist depends on the plan (Free has only a Month,
-        // some business plans only a Week), so any finite account-wide set
-        // is complete. The broker's cap applies to whatever arrives.
+        // some business plans only a Week), so an unknown plan is complete
+        // with any finite account-wide set. The plans known to carry a
+        // 5-hour limit must still deliver their Session window, or the cap
+        // would ignore that limit. The broker's cap applies to what arrives.
         HarnessId::Codex => {
             !usage.windows.is_empty()
                 && usage.windows.iter().all(|window| {
@@ -2528,6 +2530,7 @@ fn quota_windows_complete(harness: HarnessId, usage: &UsageSnapshot) -> bool {
                         && window.used_fraction.is_finite()
                         && window.used_fraction >= 0.0
                 })
+                && (!codex_plan_has_session(usage.plan_label.as_deref()) || has("Session"))
         }
         HarnessId::ClaudeCode => has("Session") && has("Week"),
         HarnessId::Antigravity => {
@@ -2811,6 +2814,12 @@ fn codex_plan(plan: Option<&str>) -> Option<String> {
         first.to_uppercase(),
         chars.as_str()
     ))
+}
+
+/// Plans known to report a 5-hour Session window beside the Week. Matched on
+/// the whole label, so `ChatGPT Self_serve_business_prolite` is not Pro.
+fn codex_plan_has_session(plan_label: Option<&str>) -> bool {
+    matches!(plan_label, Some("ChatGPT Plus" | "ChatGPT Pro"))
 }
 
 /// A parsed Codex usage payload. `broken` names the window objects that
@@ -4022,6 +4031,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_plus_payload_without_its_session_window_is_incomplete() {
+        let body = r#"{"plan_type":"plus","rate_limit":{"primary_window":null,"secondary_window":{"used_percent":0,"limit_window_seconds":604800}}}"#;
+        let error = codex_quota_probe(body).await.unwrap_err();
+        let ProbeError::Incomplete(Some(detail)) = error else {
+            panic!("expected an incomplete reading, got {error:?}");
+        };
+        assert!(detail.contains("plan ChatGPT Plus; windows received: Week"), "{detail}");
+    }
+
+    #[tokio::test]
+    async fn a_codex_window_with_a_negative_string_or_null_figure_is_incomplete() {
+        for body in [
+            r#"{"plan_type":"free","rate_limit":{"primary_window":{"used_percent":-5.0,"limit_window_seconds":2592000}}}"#,
+            r#"{"plan_type":"free","rate_limit":{"primary_window":{"used_percent":"25","limit_window_seconds":2592000}}}"#,
+            r#"{"plan_type":"free","rate_limit":{"primary_window":{"used_percent":null,"limit_window_seconds":2592000}}}"#,
+        ] {
+            let error = codex_quota_probe(body).await.unwrap_err();
+            let ProbeError::Incomplete(Some(detail)) = error else {
+                panic!("expected an incomplete reading for {body}, got {error:?}");
+            };
+            assert!(detail.contains("windows received: none"), "{detail}");
+            assert!(detail.contains("primary_window"), "{detail}");
+        }
+    }
+
+    #[tokio::test]
     async fn a_codex_payload_with_no_windows_at_all_is_no_data_not_incomplete() {
         let error = codex_quota_probe(CODEX_NO_WINDOWS).await.unwrap_err();
         assert!(matches!(error, ProbeError::Unavailable(_)), "{error:?}");
@@ -4029,7 +4064,7 @@ mod tests {
 
     #[test]
     fn codex_completeness_needs_only_finite_account_wide_windows() {
-        let snapshot = |windows: Vec<(&str, f32)>| {
+        let snapshot = |plan: &str, windows: Vec<(&str, f32)>| {
             UsageSnapshot::account_wide(
                 windows
                     .into_iter()
@@ -4039,20 +4074,29 @@ mod tests {
                         resets_at: None,
                     })
                     .collect(),
-                Some("ChatGPT Plus".into()),
+                Some(plan.into()),
             )
         };
+        let unknown = "ChatGPT Self_serve_business_prolite";
         for windows in [vec![("Week", 0.0)], vec![("Month", 0.3)], vec![("Session", 0.2), ("Week", 0.1)]] {
-            assert!(quota_windows_complete(HarnessId::Codex, &snapshot(windows)));
+            assert!(quota_windows_complete(HarnessId::Codex, &snapshot(unknown, windows)));
         }
         for windows in [vec![], vec![("Week", f32::NAN)], vec![("Week", -0.1)], vec![("Session", 0.1), ("Week", f32::INFINITY)]] {
-            assert!(!quota_windows_complete(HarnessId::Codex, &snapshot(windows)));
+            assert!(!quota_windows_complete(HarnessId::Codex, &snapshot(unknown, windows)));
+        }
+        // Plans with a 5-hour limit must deliver their Session window.
+        for plan in ["ChatGPT Plus", "ChatGPT Pro"] {
+            assert!(!quota_windows_complete(HarnessId::Codex, &snapshot(plan, vec![("Week", 0.0)])));
+            assert!(quota_windows_complete(
+                HarnessId::Codex,
+                &snapshot(plan, vec![("Session", 0.1), ("Week", 0.0)])
+            ));
         }
         // Claude still needs both of its windows.
-        assert!(!quota_windows_complete(HarnessId::ClaudeCode, &snapshot(vec![("Week", 0.1)])));
+        assert!(!quota_windows_complete(HarnessId::ClaudeCode, &snapshot("", vec![("Week", 0.1)])));
         assert!(quota_windows_complete(
             HarnessId::ClaudeCode,
-            &snapshot(vec![("Session", 0.1), ("Week", 0.1)])
+            &snapshot("", vec![("Session", 0.1), ("Week", 0.1)])
         ));
     }
 
