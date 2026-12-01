@@ -120,6 +120,9 @@ async fn boot(root: &std::path::Path, gated: bool, first_boot: bool) -> Rig {
         std::fs::write(data.join("device-id"), DEVICE).unwrap();
     }
     let core = EngineCore::assemble(&data, Arc::new(registry), HarnessId::ClaudeCode, None).unwrap();
+    // The scripted harnesses have no provider to read, so the launch gate would
+    // hold every successor turn; admission has its own tests.
+    core.test_disable_quota_gate();
     let quota = core.offline_quota_fixture();
     let client = mast_rpc::memory_client(core.rpc_service());
     let item = derive_id(MANAGED_ITEM_OP, roles::ITEM);
