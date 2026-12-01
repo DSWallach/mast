@@ -10,6 +10,9 @@ Usage:
   scripts/remote-cargo.sh start [--device-serial <serial> | --admit | --quiet-window] [--owner <name>]
                                 [--checkout <repo> <sha> <target dir> <0|1>]
                                 <host> <remote worktree> <slot> <name> -- cargo <args...>
+  scripts/remote-cargo.sh select <host> <remote worktree> <slot> <expected|-> -- cargo <list command...>
+  scripts/remote-cargo.sh receipt <host> <name>
+  scripts/remote-cargo.sh consume <host> <name> <who>
   scripts/remote-cargo.sh wait <host> <name> <minutes|Ns>
   scripts/remote-cargo.sh status <host> <name>
   scripts/remote-cargo.sh stop <host> <name>
@@ -21,6 +24,12 @@ and the job. It writes ~/Work/mast-slot-<slot>.env (CARGO_TARGET_DIR ~/<target d
 fence: settle a start whose answer was lost. Prints "fenced" when the job has not started and now never
 will, "started" when its runner claimed it, "exit <code>" for a process result, or "infrastructure <reason>"
 for a wrapper failure or ambiguous shell exit. The name stays used either way.
+select: runs the listing command in the slot checkout and counts its non-blank stdout lines; refuses a
+failing command, zero tests, or a count other than <expected>. start --selected <n> records that count.
+Receipts: /tmp/<name>.receipt (start: slot, target, SHA, pid, command, selected) and /tmp/<name>.done
+(exit, passed, failed, skipped; exit=lost when the job died unseen), both written by temp file and rename
+and the completion receipt before the exit marker. consume prints the completion receipt once and marks
+/tmp/<name>.consumed; later calls exit 3, so a hand-off successor handles each completion exactly once.
 --owner <name> (default macbook): who the job is for, recorded in /tmp/<name>.owner. The MacBook manages every
 desktop slot (a-f), so only --owner macbook is accepted; any other owner, including the retired laptop, is
 refused. At most three heavy jobs across a-d and one across e+f at once, with load under 24, 6 GiB
@@ -79,6 +88,13 @@ job_result() {
         printf 'exit %s\n' "$marker"
     fi
 }
+lost_receipt() {
+    lf=/tmp/$1
+    [ ! -e "$lf.done" ] || return 0
+    { echo "name=$1"; echo "exit=lost"; echo "finished_epoch=$(date +%s)"; } > "$lf.done.lost.$$" &&
+        { ln "$lf.done.lost.$$" "$lf.done" 2>/dev/null || true; }
+    rm -f "$lf.done.lost.$$"
+}
 alive() {
     [ -n "$1" ] || return 1
     p=$(cat "/tmp/$1.pid" 2>/dev/null) || return 1
@@ -99,8 +115,8 @@ run_remote() {
 
 START=$(cat <<'EOF'
 dir=$1 slot=$2 name=$3 device=$4 mode=$5 repo=$6 sha=$7 target=$8 incr=$9
-owner=${10}
-shift 10
+owner=${10} selected=${11}
+shift 11
 f=/tmp/$name
 pfx=${REMOTE_CARGO_SLOT_PREFIX:-/tmp/remote-cargo-slot-}
 slotf=$pfx$slot.job
@@ -269,7 +285,20 @@ trap : TERM
 echo $$ > "$f.pid.tmp" && mv "$f.pid.tmp" "$f.pid"
 wrapper_path=$PATH
 PATH=$HOME/.cargo/bin:$PATH
+tally() {
+    t=0
+    for n in $(grep -aE "test result|Summary" "$f.log" 2>/dev/null | grep -aoE "[0-9]+ ($1)([;,. ]|\$)" | cut -d" " -f1); do t=$((t + n)); done
+    echo $t
+}
+# The completion receipt lands before the exit marker, so a finished job always has one.
+write_done() {
+    {
+        echo "name=$name"; echo "slot=$slot"; echo "finished_epoch=$(date +%s)"; echo "exit=$1"
+        echo "passed=$(tally passed)"; echo "failed=$(tally failed)"; echo "skipped=$(tally "ignored|skipped")"
+    } > "$f.done.tmp" && PATH=$wrapper_path mv "$f.done.tmp" "$f.done"
+}
 save_result() {
+    write_done "$1"
     printf "%s\n" "$1" > "$f.exit.tmp" &&
         PATH=$wrapper_path mv "$f.exit.tmp" "$f.exit"
 }
@@ -331,6 +360,11 @@ if [ "$(cat "$f.pid")" = "$$" ]; then
     fi
 fi
 starttime "$(cat "$f.pid")" > "$f.start.tmp" && mv "$f.start.tmp" "$f.start"
+{
+    echo "name=$name"; echo "slot=$slot"; echo "target=${tgt:-${CARGO_TARGET_DIR:-unset}}"
+    echo "sha=$(git -C "$dir" rev-parse HEAD 2>/dev/null || echo unknown)"
+    echo "pid=$(cat "$f.pid")"; echo "started_epoch=$(date +%s)"; echo "selected=$selected"; echo "command=$*"
+} > "$f.receipt.tmp" && mv "$f.receipt.tmp" "$f.receipt"
 echo "started $name pid $(cat "$f.pid") slot $slot log $f.log"
 EOF
 )
@@ -351,7 +385,7 @@ i=0
 while [ ! -e "$f.exit" ]; do
     if ! alive "$name"; then
         [ -e "$f.exit" ] && break
-        echo "died without exit marker"; report; exit 125
+        lost_receipt "$name"; echo "died without exit marker"; report; exit 125
     fi
     if [ "$i" -ge "$secs" ]; then echo "timeout after ${secs}s, still running"; report; exit 124; fi
     sleep 1
@@ -364,6 +398,55 @@ report
 EOF
 )
 
+# select <dir> <slot> <expected|-> cargo ...: run a test-listing command in the slot checkout and
+# count its non-blank stdout lines. Refuses a failing command, zero tests, or a count that differs
+# from <expected>. Prints "selected <n>" on success.
+SELECT=$(cat <<'EOF'
+dir=$1 slot=$2 expected=$3
+shift 3
+case $dir in (/*) ;; (*) dir=$HOME/$dir ;; esac
+[ -d "$dir" ] || { echo "refused: no such directory on host: $dir"; exit 1; }
+out=$(mktemp "${TMPDIR:-/tmp}/rc-select.XXXXXX") || { echo "infrastructure select"; exit 1; }
+PATH=$HOME/.cargo/bin:$PATH
+if ! ( cd "$dir" || exit 1
+       envf=$HOME/Work/mast-slot-$slot.env
+       if [ -f "$envf" ]; then . "$envf" || exit 1; fi
+       "$@" > "$out" 2>/dev/null ); then
+    rm -f "$out"; echo "refused: the selection command failed"; exit 1
+fi
+n=$(grep -c . "$out" || true)
+rm -f "$out"
+if [ "$n" -eq 0 ]; then echo "refused: the selection lists zero tests"; exit 1; fi
+if [ "$expected" != - ] && [ "$n" != "$expected" ]; then echo "refused: selection lists $n tests, expected $expected"; exit 1; fi
+echo "selected $n"
+EOF
+)
+
+# receipt <name>: print the start and completion receipts. consume <name> <who>: print the completion
+# receipt once and durably mark it consumed (create-once via ln, so a replay or a second wake sees
+# "already consumed" with exit 3 and nothing is delivered twice).
+RECEIPT=$(cat <<'EOF'
+f=/tmp/$1
+[ -e "$f.receipt" ] || [ -e "$f.done" ] || { echo "unknown job: $1"; exit 2; }
+if [ -e "$f.receipt" ]; then sed "s/^/start./" "$f.receipt"; fi
+if [ -e "$f.done" ]; then sed "s/^/done./" "$f.done"; else echo "done: pending"; fi
+if [ -e "$f.consumed" ]; then echo "consumed: $(cat "$f.consumed")"; fi
+EOF
+)
+CONSUME=$(cat <<'EOF'
+f=/tmp/$1 who=$2
+[ -e "$f.done" ] || { echo "no completion receipt for $1"; exit 2; }
+echo "$who $(date +%s)" > "$f.consumed.tmp.$$" || exit 1
+if ln "$f.consumed.tmp.$$" "$f.consumed" 2>/dev/null; then
+    rm -f "$f.consumed.tmp.$$"
+    sed "s/^/done./" "$f.done"
+else
+    rm -f "$f.consumed.tmp.$$"
+    echo "already consumed: $(cat "$f.consumed")"; exit 3
+fi
+EOF
+)
+
 STATUS=$(cat <<'EOF'
 f=/tmp/$1
 if [ -e "$f.exit" ]; then job_result "$f"; exit 0; fi
@@ -371,7 +454,7 @@ if [ ! -e "$f.pid" ]; then echo unknown; exit 1; fi
 if alive "$1"; then echo running; exit 0; fi
 # The runner writes the marker before it exits: a job that finished since the check above has one now.
 if [ -e "$f.exit" ]; then job_result "$f"; exit 0; fi
-echo died; exit 1
+lost_receipt "$1"; echo died; exit 1
 EOF
 )
 
@@ -438,6 +521,7 @@ shift
 device=-
 mode=-
 owner=macbook
+selected=-
 repo=- sha=- target=- incr=-
 while [ "$cmd" = start ]; do
     case ${1-} in
@@ -452,6 +536,11 @@ while [ "$cmd" = start ]; do
         [ "$#" -ge 2 ] || usage
         owner=$2
         valid "$owner" . && [ "$owner" != - ] || usage
+        shift 2 ;;
+    --selected)
+        [ "$#" -ge 2 ] || usage
+        case $2 in '' | *[!0-9]* | 0) usage ;; esac
+        selected=$2
         shift 2 ;;
     --checkout)
         [ "$#" -ge 5 ] && [ "$sha" = - ] || usage
@@ -484,7 +573,7 @@ start)
     # The host runs what follows `--`, and an approval rule can only match the text of this call,
     # so the script itself keeps that to cargo.
     [ "$1" = cargo ] || { echo "only a cargo command runs on the build host" >&2; exit 2; }
-    run_remote "$host" "$START" "$dir" "$slot" "$name" "$device" "$mode" "$repo" "$sha" "$target" "$incr" "$owner" "$@"
+    run_remote "$host" "$START" "$dir" "$slot" "$name" "$device" "$mode" "$repo" "$sha" "$target" "$incr" "$owner" "$selected" "$@"
     ;;
 wait)
     [ "$#" -eq 2 ] || usage
@@ -503,6 +592,27 @@ fence)
     [ "$#" -eq 1 ] || usage
     valid "$1" . || usage
     run_remote "$host" "$FENCE" "$1"
+    ;;
+select)
+    [ "$#" -ge 5 ] || usage
+    dir=$1 slot=$2 expected=$3
+    valid "$slot" '' || usage
+    case $expected in -) ;; '' | *[!0-9]* | 0) usage ;; esac
+    shift 3
+    [ "$1" = -- ] && [ "$#" -ge 2 ] || usage
+    shift
+    [ "$1" = cargo ] || { echo "only a cargo command runs on the build host" >&2; exit 2; }
+    run_remote "$host" "$SELECT" "$dir" "$slot" "$expected" "$@"
+    ;;
+receipt)
+    [ "$#" -eq 1 ] || usage
+    valid "$1" . || usage
+    run_remote "$host" "$RECEIPT" "$1"
+    ;;
+consume)
+    [ "$#" -eq 2 ] || usage
+    valid "$1" . && valid "$2" . || usage
+    run_remote "$host" "$CONSUME" "$1" "$2"
     ;;
 stop)
     [ "$#" -eq 1 ] || usage
