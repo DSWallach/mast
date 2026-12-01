@@ -1362,7 +1362,7 @@ impl Shell {
                 cx,
             ),
             WorkOutlineModal::HandOff(dialog) => {
-                super::hand_off_ui::hand_off_card(dialog, &theme, cx)
+                super::hand_off_ui::hand_off_card(dialog, f32::from(viewport.height), &theme, cx)
             }
             WorkOutlineModal::DirectiveDiff(view) => view.clone().into_any_element(),
             WorkOutlineModal::Shortcuts => shortcuts_card(&theme, viewport, cx),

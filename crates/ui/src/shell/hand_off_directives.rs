@@ -124,6 +124,10 @@ pub(super) fn block_state(directives: &DialogDirectives, cx: &App) -> BlockState
     }
 }
 
+/// The most the change rows take before they scroll, so the summary field stays near the top of
+/// the dialog body however long the diff is.
+pub(super) const ROWS_MAX_HEIGHT: f32 = 200.0;
+
 /// The block inserted above the summary field, or `None` when the dialog has
 /// no directive state or nothing to show.
 pub(super) fn block(
@@ -151,11 +155,12 @@ pub(super) fn block(
                 let row_base = format!("hand-off-directive-row-{}", row.label);
                 let body = match meta {
                     Some(meta) => rows::row_body(row, meta, &row_base, theme),
-                    None => div().flex_1().child(rows::text(row.text.clone(), 12.0, theme.text)),
+                    None => div().flex_1().min_w_0().child(rows::text(row.text.clone(), 12.0, theme.text)),
                 };
                 listed = listed.child(
                     div()
                         .debug_selector(move || row_base)
+                        .min_w_0()
                         .flex()
                         .items_start()
                         .gap(px(6.0))
@@ -183,7 +188,15 @@ pub(super) fn block(
                     .gap(px(6.0))
                     .child(rows::text("Directive changes", 11.0, theme.text_muted).font_weight(gpui::FontWeight::SEMIBOLD))
                     .child(rows::chips_row(&block.chips, "", theme))
-                    .child(listed)
+                    .child(
+                        div()
+                            .id("hand-off-directive-rows")
+                            .debug_selector(|| "hand-off-directive-rows".into())
+                            .min_w_0()
+                            .max_h(px(ROWS_MAX_HEIGHT))
+                            .overflow_y_scroll()
+                            .child(listed.debug_selector(|| "hand-off-directive-rows-content".into())),
+                    )
                     .when(block.more > 0, |el| {
                         el.child(rows::text(format!("and {} more", block.more), 10.5, theme.text_faint))
                     })

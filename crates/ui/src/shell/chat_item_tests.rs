@@ -32,6 +32,8 @@ impl Render for Host {
         let theme = Theme::default();
         let tab = self.tab;
         let body_width = self.body_width;
+        let window_size = window.viewport_size();
+        let viewport = gpui::size(px(900.0).min(window_size.width), px(600.0).min(window_size.height));
         let (header, body, admin_dialog, hand_off_dialog) = self.shell.update(cx, |shell, cx| {
             let header = shell.render_chat_header_metadata(&theme, cx);
             let body = tab.then(|| match shell.resolved_right_active(cx) {
@@ -39,7 +41,6 @@ impl Render for Host {
                 RightSurface::Settings => shell.render_settings_tab(cx),
                 _ => shell.render_item_tab(cx),
             });
-            let viewport = gpui::size(px(900.0), px(600.0));
             let admin = shell.render_admin_dialog(viewport, cx);
             let hand_off = if matches!(shell.work_outline_modal, Some(WorkOutlineModal::HandOff(_))) {
                 shell.render_work_outline_modal(viewport, window, cx)
@@ -50,8 +51,8 @@ impl Render for Host {
         });
         div()
             .relative()
-            .w(px(900.0))
-            .h(px(600.0))
+            .w(viewport.width)
+            .h(viewport.height)
             .children(header)
             .children(admin_dialog)
             .children(body.map(|body| div().w(px(body_width)).h(px(TAB_HEIGHT)).child(body)))

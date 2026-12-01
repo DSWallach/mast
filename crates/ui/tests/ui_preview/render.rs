@@ -180,7 +180,7 @@ pub fn render(
         name,
         // The narrow Tracker narrows the window: the docked pane is its settings width, capped by what
         // the sidebar and the chat column leave.
-        size(px(if screen == "tracker-docked-narrow" { 1040. } else { super::preview_width() as f32 }), px(if screen == "space-settings" { 2400. } else if screen == "settings-accounts" { 1250. } else { 900. })),
+        size(px(if screen == "tracker-docked-narrow" { 1040. } else if screen == "hand-off-directives-small" { 800. } else { super::preview_width() as f32 }), px(if screen == "space-settings" { 2400. } else if screen == "settings-accounts" { 1250. } else if screen == "hand-off-directives-small" { 400. } else { 900. })),
         style,
         layout,
         appearance,
@@ -258,6 +258,7 @@ pub fn render(
                 "directive-diff" => mast_ui::snapshot::directive_diff_fixture(cx).into(),
                 "details-directives" => mast_ui::snapshot::directives_details_fixture(data_dir, cx).into(),
                 "hand-off-directives" => mast_ui::snapshot::hand_off_directives_fixture(data_dir, cx).into(),
+                "hand-off-directives-small" => mast_ui::snapshot::hand_off_directives_long_fixture(data_dir, cx).into(),
                 "artifact" => mast_ui::snapshot::artifact_fixture(window, cx).into(),
                 "walkthrough" => mast_ui::snapshot::walkthrough_fixture(cx).into(),
                 "appearance" => cx

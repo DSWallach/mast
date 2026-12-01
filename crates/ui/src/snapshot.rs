@@ -1643,6 +1643,11 @@ fn directives_state(snapshot: mast_proto::WorkOutlineSnapshot, data_dir: Option<
 /// on the clock, D-22 is an agent proposal, D-7 is replaced by D-3, D-12 expired and D-5 changed,
 /// with fourteen rows carried since generation 7.
 fn seed_directives_store(state: &Entity<crate::state::AppState>, space: &str, project: &str, cx: &mut App) {
+    seed_directives_store_with(state, space, project, false, cx);
+}
+
+/// [`seed_directives_store`], with `long_text` giving the active rows D-21 and D-5 paragraph-long text.
+fn seed_directives_store_with(state: &Entity<crate::state::AppState>, space: &str, project: &str, long_text: bool, cx: &mut App) {
     use mast_proto::directives::{ApprovedBase, ConflictPair, DirectiveDiff, DirectiveSetReply, DirectiveView};
     use serde_json::json;
     let (min, hour) = (60_000_i64, 3_600_000_i64);
@@ -1660,6 +1665,7 @@ fn seed_directives_store(state: &Entity<crate::state::AppState>, space: &str, pr
         }
         serde_json::from_value(value).expect("directive fixture")
     };
+    let long = "Never ship a change to the approved directive set without recording who asked for it and why. ".repeat(4);
     let active = json!({"state": "active"});
     let approved = json!({"review": {"at": 1}, "source": {"kind": "user"}});
     let message = |id: &str, excerpt: &str| json!({"source": {"kind": "userMessage", "chatId": "chat-1", "messageId": id, "excerpt": excerpt}});
@@ -1684,9 +1690,9 @@ fn seed_directives_store(state: &Entity<crate::state::AppState>, space: &str, pr
         ("d18", "D-18", "preference", "chat.titles", "Chat titles stay short."),
     ];
     let mut views: Vec<DirectiveView> = vec![
-        row("d21", "D-21", "preference", "handoff.addenda", "New MacBook instructions go in addendum files in ~/Work/stash, never as edits to MACBOOK-TAKEOVER.md.", active.clone(), 40 * min,
+        row("d21", "D-21", "preference", "handoff.addenda", if long_text { &long } else { "New MacBook instructions go in addendum files in ~/Work/stash, never as edits to MACBOOK-TAKEOVER.md." }, active.clone(), 40 * min,
             json!({"provisional": true, "source": {"kind": "userMessage", "chatId": "chat-1", "messageId": "m-21", "excerpt": "addenda go in stash"}})),
-        row("d5", "D-5", "rule", "commits.attribution", "Commits carry no agent attribution. Naming providers as features is fine.", active.clone(), 95 * min,
+        row("d5", "D-5", "rule", "commits.attribution", if long_text { &long } else { "Commits carry no agent attribution. Naming providers as features is fine." }, active.clone(), 95 * min,
             {
                 let mut extra = message("m-5", "no attribution");
                 extra["provisional"] = json!(true);
@@ -1804,6 +1810,15 @@ pub fn directives_details_fixture(data_dir: PathBuf, cx: &mut App) -> Entity<imp
 /// The hand-off dialog over a project with directive changes since its last approved hand-off: the
 /// block with its chips, rows and the "Accept all" checkbox checked.
 pub fn hand_off_directives_fixture(data_dir: PathBuf, cx: &mut App) -> Entity<crate::shell::Shell> {
+    hand_off_directives_fixture_with(data_dir, false, cx)
+}
+
+/// [`hand_off_directives_fixture`] with long directive text, for a small window.
+pub fn hand_off_directives_long_fixture(data_dir: PathBuf, cx: &mut App) -> Entity<crate::shell::Shell> {
+    hand_off_directives_fixture_with(data_dir, true, cx)
+}
+
+fn hand_off_directives_fixture_with(data_dir: PathBuf, long_text: bool, cx: &mut App) -> Entity<crate::shell::Shell> {
     use crate::work_outline::store::fixture_ids::API;
     let shell = chat_fixture_with(
         data_dir,
@@ -1817,7 +1832,7 @@ pub fn hand_off_directives_fixture(data_dir: PathBuf, cx: &mut App) -> Entity<cr
         cx,
     );
     let (state, _) = shell.read(cx).fixture_boot_params();
-    seed_directives_store(&state, "fixture-space", API, cx);
+    seed_directives_store_with(&state, "fixture-space", API, long_text, cx);
     shell.update(cx, |shell, cx| shell.fixture_snapshot_hand_off(cx));
     shell
 }

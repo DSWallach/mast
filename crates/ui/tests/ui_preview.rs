@@ -157,6 +157,7 @@ fn render_preview(request: Option<&serde_json::Value>) -> anyhow::Result<std::pa
         "directive-diff",
         "details-directives",
         "hand-off-directives",
+        "hand-off-directives-small",
         "artifact",
         "walkthrough",
         "handoff",
