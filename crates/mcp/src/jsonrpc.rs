@@ -435,9 +435,9 @@ mod catalog_tests {
     async fn role_catalogs_fit_their_token_budgets() {
         let engine = Arc::new(CatalogEngine::default());
         let tools = agent_tools(engine.clone());
-        // The Worker budget grew from 4_000 with the approved-build verdict tool, which a reviewer
-        // on a Worker's item needs (it measured 4_049 with it).
-        for (role, budget) in [(AgentRoleProfile::Worker, 4_100), (AgentRoleProfile::Verifier, 2_500)] {
+        // The budgets grew from 4_000 and 2_500 with the approved-build verdict tool, which a
+        // reviewer needs (Worker measured 4_049 and Verifier 2_565 with it).
+        for (role, budget) in [(AgentRoleProfile::Worker, 4_100), (AgentRoleProfile::Verifier, 2_600)] {
             *engine.role.lock().unwrap() = Some(role);
             for profile in [ToolCatalogProfile::Full, ToolCatalogProfile::Compact] {
                 let reply = handle_request_with_catalog(&tools, profile, json!(1), "tools/list", json!({})).await;
