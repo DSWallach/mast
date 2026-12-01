@@ -819,6 +819,25 @@ impl DocsStore {
         })
     }
 
+    /// The `(provider, source, model)` of every held attempt, so fresh headroom
+    /// wakes only when at least one held model/group on that source now fits.
+    pub fn quota_held_targets(&self) -> Result<Vec<(String, String, Option<String>)>, StoreError> {
+        store_blocking(|| {
+            let conn = self.conn();
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT provider, source, model FROM (
+                     SELECT CASE WHEN json_valid(receipt) THEN json_extract(receipt, '$.provider') END AS provider,
+                            CASE WHEN json_valid(receipt) THEN json_extract(receipt, '$.source') END AS source,
+                            CASE WHEN json_valid(receipt) THEN json_extract(receipt, '$.model') END AS model
+                     FROM quota_attempts WHERE claimed=0)
+                 WHERE provider IS NOT NULL AND source IS NOT NULL",
+            )?;
+            Ok(stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                .collect::<Result<_, _>>()?)
+        })
+    }
+
     pub fn quota_receipt(&self, attempt_id: &str) -> Result<Option<String>, StoreError> {
         store_blocking(|| {
             self.conn()

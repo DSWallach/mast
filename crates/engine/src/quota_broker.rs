@@ -20,7 +20,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use mast_proto::{ProviderQuotaPolicy, ScopedUsageWindow};
+use mast_proto::{ProviderQuotaPolicy, ScopedUsageWindow, UsageWindowScope};
 use serde_json::{Value, json};
 
 use crate::quota_probes::{ProviderHeadroom, QuotaHeadroom};
@@ -495,12 +495,207 @@ struct ProviderState {
 /// dropped. The startup drain re-claims held work, which registers it again.
 pub(crate) const IDLE_SOURCE_INTERVALS: i32 = 20;
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ReservationScope {
+    /// Conservative fallback (unmapped or unspecified model): counts against
+    /// every window and every model group on the pool.
+    All,
+    /// Applies only to `AccountWide` windows (e.g. a model with no dedicated
+    /// `ModelFamily` window on a provider that has `AccountWide` windows).
+    AccountOnly,
+    /// Applies to `AccountWide` windows plus the canonicalized `ModelFamily`
+    /// names in this set.
+    Families(BTreeSet<String>),
+}
+
+#[derive(Clone)]
 struct Reservation {
     provider: Provider,
     pool: Option<[u8; 32]>,
+    scope: ReservationScope,
     fraction: f32,
     taken_at: DateTime<Utc>,
+}
+
+impl Reservation {
+    fn applies_to_window(&self, window_scope: &UsageWindowScope) -> bool {
+        match window_scope {
+            UsageWindowScope::AccountWide => true,
+            UsageWindowScope::ModelFamily(family) => match &self.scope {
+                ReservationScope::All => true,
+                ReservationScope::AccountOnly => false,
+                ReservationScope::Families(families) => families.contains(&canonical_family(family)),
+            },
+        }
+    }
+}
+
+fn canonical_family(name: &str) -> String {
+    name.trim().to_ascii_lowercase()
+}
+
+/// Split a model ID, display name, or group label into lowercase alphanumeric
+/// tokens so comparisons never suffer from raw substring collisions (e.g.
+/// `gpt-4` vs `gpt-4o`, `pro` vs `prompt`).
+fn model_tokens(s: &str) -> Vec<String> {
+    s.split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|tok| !tok.is_empty())
+        .map(|tok| tok.to_ascii_lowercase())
+        .collect()
+}
+
+/// Trailing tokens on a model ID that represent a dated snapshot, revision, or
+/// reasoning effort rather than a distinct model tier (like `mini` or `flash`).
+fn is_version_or_effort_suffix(tok: &str) -> bool {
+    if tok.chars().all(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    if let Some(rest) = tok.strip_prefix('v')
+        && !rest.is_empty()
+        && rest.chars().all(|c| c.is_ascii_digit())
+    {
+        return true;
+    }
+    matches!(
+        tok,
+        "latest" | "default" | "preview" | "minimal" | "low" | "medium" | "high" | "xhigh"
+    )
+}
+
+/// Whether a member model label from a group's `models` list matches the
+/// requested model tokens. Exact token equality matches; a longer requested ID
+/// matches only when every trailing token is a version/date/effort suffix.
+fn member_matches_model(member: &str, req_tokens: &[String]) -> bool {
+    let mem_tokens = model_tokens(member);
+    if mem_tokens.is_empty() || req_tokens.len() < mem_tokens.len() {
+        return false;
+    }
+    if req_tokens[..mem_tokens.len()] != mem_tokens[..] {
+        return false;
+    }
+    req_tokens[mem_tokens.len()..]
+        .iter()
+        .all(|tok| is_version_or_effort_suffix(tok))
+}
+
+/// Whether a `UsageWindowScope::ModelFamily(family)` name matches `req_tokens`
+/// when explicit member matching did not narrow the group.
+fn family_matches_model(family: &str, req_tokens: &[String]) -> bool {
+    const GENERIC: &[&str] = &[
+        "model", "models", "group", "family", "tier", "limit", "weekly", "week", "5h", "daily",
+    ];
+    const SEPARATORS: &[&str] = &["and", "or"];
+    const TIER_QUALIFIERS: &[&str] = &["mini", "flash", "lite", "nano", "turbo", "pro", "ultra"];
+
+    let mut clauses: Vec<Vec<String>> = Vec::new();
+    let mut current: Vec<String> = Vec::new();
+    for part in family.split([',', '/', '&', '+']) {
+        for tok in model_tokens(part) {
+            if SEPARATORS.contains(&tok.as_str()) {
+                if !current.is_empty() {
+                    clauses.push(std::mem::take(&mut current));
+                }
+            } else if !GENERIC.contains(&tok.as_str()) {
+                current.push(tok);
+            }
+        }
+        if !current.is_empty() {
+            clauses.push(std::mem::take(&mut current));
+        }
+    }
+
+    clauses.into_iter().any(|clause| {
+        if clause.is_empty() || req_tokens.len() < clause.len() {
+            return false;
+        }
+        if clause.len() == 1 {
+            // Single-word family (e.g. "Gemini", "Claude", "GPT", "Opus", "Sonnet").
+            return req_tokens.iter().any(|tok| tok == &clause[0]);
+        }
+        // Multi-token specific model group (e.g. "Gemini 4 Carbon", "Gemini 4 Pro"):
+        // require contiguous token match and do not match a distinct tier suffix
+        // (so "Gemini 4 Pro" does not match "gemini-4-pro-mini").
+        req_tokens.windows(clause.len()).enumerate().any(|(start, slice)| {
+            if slice != clause.as_slice() {
+                return false;
+            }
+            let trailing = &req_tokens[start + clause.len()..];
+            !trailing
+                .iter()
+                .any(|tok| TIER_QUALIFIERS.contains(&tok.as_str()))
+        })
+    })
+}
+
+/// Resolve which windows in `reading` apply to `model` and what reservation
+/// scope should be taken.
+///
+/// - When `model` is `None`/empty, falls back conservatively to all windows and
+///   `ReservationScope::All`.
+/// - Explicit member lists (`window.models`) take precedence when any window
+///   lists a matching member, preserving multi-group union if a model appears
+///   in multiple groups.
+/// - Otherwise falls back to matching `UsageWindowScope::ModelFamily` names.
+/// - Always includes all `AccountWide` windows.
+/// - If `model` matches no `ModelFamily` window AND the reading has no
+///   `AccountWide` windows (e.g. an unmapped model on Antigravity), falls back
+///   conservatively to all windows and `ReservationScope::All`.
+fn resolve_model_scope(reading: &ProbeReading, model: Option<&str>) -> (ReservationScope, Vec<usize>) {
+    let all_indices = || (0..reading.windows.len()).collect::<Vec<_>>();
+    let Some(model) = model.map(str::trim).filter(|m| !m.is_empty()) else {
+        return (ReservationScope::All, all_indices());
+    };
+    let req_tokens = model_tokens(model);
+    if req_tokens.is_empty() {
+        return (ReservationScope::All, all_indices());
+    }
+
+    let mut account_wide = Vec::new();
+    let mut family_windows = Vec::new();
+    for (idx, w) in reading.windows.iter().enumerate() {
+        match &w.scope {
+            UsageWindowScope::AccountWide => account_wide.push(idx),
+            UsageWindowScope::ModelFamily(fam) => family_windows.push((idx, fam.as_str(), &w.models)),
+        }
+    }
+
+    let explicit_matches: Vec<(usize, &str)> = family_windows
+        .iter()
+        .filter(|(_, _, models)| models.iter().any(|m| member_matches_model(m, &req_tokens)))
+        .map(|(idx, fam, _)| (*idx, *fam))
+        .collect();
+
+    let matched_families: Vec<(usize, &str)> = if !explicit_matches.is_empty() {
+        let mut combined = explicit_matches;
+        for &(idx, fam, models) in &family_windows {
+            if models.is_empty() && family_matches_model(fam, &req_tokens) {
+                combined.push((idx, fam));
+            }
+        }
+        combined
+    } else {
+        family_windows
+            .iter()
+            .filter(|(_, fam, _)| family_matches_model(fam, &req_tokens))
+            .map(|(idx, fam, _)| (*idx, *fam))
+            .collect()
+    };
+
+    if !matched_families.is_empty() {
+        let mut families = BTreeSet::new();
+        let mut indices = account_wide;
+        for (idx, fam) in matched_families {
+            families.insert(canonical_family(fam));
+            indices.push(idx);
+        }
+        indices.sort_unstable();
+        indices.dedup();
+        (ReservationScope::Families(families), indices)
+    } else if !account_wide.is_empty() {
+        (ReservationScope::AccountOnly, account_wide)
+    } else {
+        (ReservationScope::All, all_indices())
+    }
 }
 
 #[derive(Default)]
@@ -562,19 +757,44 @@ impl State {
             .sum()
     }
 
+    /// Reserved share applicable to one window scope on `(provider, source)`.
+    fn inflight_for_window(
+        &self,
+        provider: Provider,
+        source: &Source,
+        window_scope: &UsageWindowScope,
+    ) -> f32 {
+        self.reservations_in(provider, source)
+            .filter(|r| r.applies_to_window(window_scope))
+            .map(|r| r.fraction)
+            .sum()
+    }
+
     fn inflight(&self, provider: Provider) -> f32 {
         self.inflight_in(provider, &Source::Default)
     }
 
     /// Used fraction including reservations; `None` when unknown.
     fn effective(&self, provider: Provider) -> Option<f32> {
-        let used = self.providers.get(&provider).and_then(used_fraction)?;
-        Some(used + self.inflight(provider))
+        self.effective_in_for_model(provider, &Source::Default, None)
     }
 
-    fn effective_in(&self, provider: Provider, source: &Source) -> Option<f32> {
-        let used = self.entry(provider, source).and_then(used_fraction)?;
-        Some(used + self.inflight_in(provider, source))
+    fn effective_in_for_model(
+        &self,
+        provider: Provider,
+        source: &Source,
+        model: Option<&str>,
+    ) -> Option<f32> {
+        let entry = self.entry(provider, source)?;
+        if let Some(reading) = entry.reading.as_ref() {
+            let (_, limiting) = evaluate_reading_for_model(self, provider, source, reading, model)?;
+            return Some(limiting.used + limiting.pending);
+        }
+        let fallback = entry.fallback_fraction?;
+        if !fallback.is_finite() || fallback < 0.0 {
+            return None;
+        }
+        Some(fallback + self.inflight_in(provider, source))
     }
 }
 
@@ -658,6 +878,85 @@ fn authoritative_fraction(reading: &ProbeReading) -> Option<f32> {
         return None;
     }
     highest_fraction(reading_sources(reading))
+}
+
+#[derive(Debug, Clone, Copy)]
+struct EvaluatedSource {
+    ordinal: usize,
+    used: f32,
+    pending: f32,
+    resets_at: Option<DateTime<Utc>>,
+}
+
+/// Evaluate all sources in `reading` that apply to `model`, returning the
+/// reservation scope to take and the limiting source (highest `used + pending`).
+/// Missing, non-finite, or negative figures fail closed (`None`).
+fn evaluate_reading_for_model(
+    state: &State,
+    provider: Provider,
+    source: &Source,
+    reading: &ProbeReading,
+    model: Option<&str>,
+) -> Option<(ReservationScope, EvaluatedSource)> {
+    let (res_scope, window_indices) = resolve_model_scope(reading, model);
+    if window_indices.is_empty() && reading.credit_budget_fraction.is_none() {
+        return None;
+    }
+    let all_inflight = state.inflight_in(provider, source);
+    let conservative = res_scope == ReservationScope::All;
+
+    let mut ordinal = 0usize;
+    let mut limiting: Option<EvaluatedSource> = None;
+
+    let mut consider = |ord: usize, used: f32, pending: f32, resets_at: Option<DateTime<Utc>>| -> bool {
+        if !used.is_finite() || used < 0.0 {
+            return false;
+        }
+        let candidate = EvaluatedSource {
+            ordinal: ord,
+            used,
+            pending,
+            resets_at,
+        };
+        let replace = match limiting {
+            None => true,
+            Some(prev) => {
+                let cand_eff = candidate.used + candidate.pending;
+                let prev_eff = prev.used + prev.pending;
+                cand_eff > prev_eff || (cand_eff == prev_eff && candidate.used > prev.used)
+            }
+        };
+        if replace {
+            limiting = Some(candidate);
+        }
+        true
+    };
+
+    for (idx, w) in reading.windows.iter().enumerate() {
+        let applicable = window_indices.binary_search(&idx).is_ok();
+        let pending = if conservative {
+            all_inflight
+        } else {
+            state.inflight_for_window(provider, source, &w.scope)
+        };
+        if applicable && !consider(ordinal, w.used_fraction, pending, w.resets_at) {
+            return None;
+        }
+        ordinal += 1;
+        if let Some(credit) = w.credit_budget_fraction {
+            if applicable && !consider(ordinal, credit, pending, w.resets_at) {
+                return None;
+            }
+            ordinal += 1;
+        }
+    }
+    if let Some(credit) = reading.credit_budget_fraction
+        && !consider(ordinal, credit, all_inflight, None)
+    {
+        return None;
+    }
+
+    limiting.map(|lim| (res_scope, lim))
 }
 
 fn reset_passed(reading: &ProbeReading, now: DateTime<Utc>) -> bool {
@@ -822,23 +1121,24 @@ impl QuotaBroker {
 
     /// The usage new work is judged on. Fallback estimates remain visible in
     /// status, but only a fresh provider reading can authorize spend.
-    fn dispatchable(&self, state: &State, provider: Provider, now: DateTime<Utc>) -> Option<f32> {
-        self.dispatchable_in(state, provider, &Source::Default, now)
-    }
-
-    fn dispatchable_in(
+    fn dispatchable_in_for_model(
         &self,
         state: &State,
         provider: Provider,
         source: &Source,
+        model: Option<&str>,
         now: DateTime<Utc>,
     ) -> Option<f32> {
         let entry = state.entry(provider, source)?;
         if entry.needs_sign_in || self.is_stale_in(state, provider, source, now) {
             return None;
         }
-        let used = authoritative_fraction(entry.reading.as_ref()?)?;
-        Some(used + state.inflight_in(provider, source))
+        let reading = entry.reading.as_ref()?;
+        if reading.windows.is_empty() {
+            return None;
+        }
+        let (_, limiting) = evaluate_reading_for_model(state, provider, source, reading, model)?;
+        Some(limiting.used + limiting.pending)
     }
 
     /// Start tracking a managed source so polling reads it. Claims call this;
@@ -1019,13 +1319,21 @@ impl QuotaBroker {
     pub fn reserve(&self, provider: Provider, fraction: f32) -> u64 {
         let now = self.clock.now();
         let mut state = self.lock_state();
-        Self::reserve_locked(&mut state, provider, &Source::Default, fraction, now)
+        Self::reserve_locked(
+            &mut state,
+            provider,
+            &Source::Default,
+            ReservationScope::All,
+            fraction,
+            now,
+        )
     }
 
     fn reserve_locked(
         state: &mut State,
         provider: Provider,
         source: &Source,
+        scope: ReservationScope,
         fraction: f32,
         now: DateTime<Utc>,
     ) -> u64 {
@@ -1037,6 +1345,7 @@ impl QuotaBroker {
             Reservation {
                 provider,
                 pool,
+                scope,
                 fraction,
                 taken_at: now,
             },
@@ -1056,7 +1365,17 @@ impl QuotaBroker {
 
     /// Used fraction including in-flight reservations; `None` when unknown.
     pub fn effective_fraction(&self, provider: Provider) -> Option<f32> {
-        self.lock_state().effective(provider)
+        self.effective_fraction_for_model(provider, None)
+    }
+
+    /// Used fraction including in-flight reservations for `model`; `None` when unknown.
+    pub fn effective_fraction_for_model(
+        &self,
+        provider: Provider,
+        model: Option<&str>,
+    ) -> Option<f32> {
+        self.lock_state()
+            .effective_in_for_model(provider, &Source::Default, model)
     }
 
     /// An automatic transfer waits when all blocking windows reset within
@@ -1067,6 +1386,16 @@ impl QuotaBroker {
         provider: Provider,
         short_wait: chrono::TimeDelta,
     ) -> AutomaticTransferQuota {
+        self.automatic_transfer_quota_for_model(provider, None, short_wait)
+    }
+
+    /// [`Self::automatic_transfer_quota`] scoped to `model`'s applicable windows.
+    pub fn automatic_transfer_quota_for_model(
+        &self,
+        provider: Provider,
+        model: Option<&str>,
+        short_wait: chrono::TimeDelta,
+    ) -> AutomaticTransferQuota {
         let state = self.lock_state();
         let now = self.clock.now();
         let config = self.config();
@@ -1074,13 +1403,23 @@ impl QuotaBroker {
             return AutomaticTransferQuota::KeepOwner;
         }
         let Some(reading) = state.providers.get(&provider).and_then(|entry| {
-            self.dispatchable(&state, provider, now)?;
+            self.dispatchable_in_for_model(&state, provider, &Source::Default, model, now)?;
             entry.reading.as_ref()
         }) else {
             return AutomaticTransferQuota::WaitForReading;
         };
         let cap = config.cap_for(config.policy, provider);
-        let mut blocking_resets = reading_sources(reading)
+        let (_, window_indices) = resolve_model_scope(reading, model);
+        let applicable = window_indices
+            .into_iter()
+            .flat_map(|idx| {
+                let w = &reading.windows[idx];
+                std::iter::once(w.used_fraction)
+                    .chain(w.credit_budget_fraction)
+                    .map(move |f| (f, w.resets_at))
+            })
+            .chain(reading.credit_budget_fraction.map(|f| (f, None)));
+        let mut blocking_resets = applicable
             .filter_map(|(used, reset)| (used >= cap).then_some(reset))
             .peekable();
         if blocking_resets.peek().is_none() {
@@ -1101,7 +1440,7 @@ impl QuotaBroker {
     pub fn decide(&self, policy: ProviderQuotaPolicy, pinned: Provider) -> Decision {
         let now = self.clock.now();
         let mut state = self.lock_state();
-        self.decide_locked(&mut state, policy, pinned, 0.0, now, &Provider::ALL)
+        self.decide_locked(&mut state, policy, pinned, None, 0.0, now, &Provider::ALL)
     }
 
     /// Decide and, on dispatch, reserve `cost` under one lock, so a burst of
@@ -1114,7 +1453,7 @@ impl QuotaBroker {
         cost: f32,
     ) -> (Decision, Option<u64>) {
         let (decision, reservation, _) =
-            self.dispatch_with_policy(Some(policy), pinned, cost, &Provider::ALL);
+            self.dispatch_with_policy(Some(policy), pinned, None, cost, &Provider::ALL);
         (decision, reservation)
     }
 
@@ -1126,7 +1465,7 @@ impl QuotaBroker {
         cost: f32,
         eligible: &[Provider],
     ) -> (Decision, Option<u64>, BrokerConfig) {
-        self.dispatch_with_policy(None, pinned, cost, eligible)
+        self.dispatch_with_policy(None, pinned, None, cost, eligible)
     }
 
     /// Admit a submission on its resolved route. A persisted chat already
@@ -1140,9 +1479,17 @@ impl QuotaBroker {
         let mut state = self.lock_state();
         let now = self.clock.now();
         let config = self.config();
-        let decision = self.decide_exact(&state, config, provider, cost, now);
-        let reservation = matches!(decision, Decision::Dispatch(_))
-            .then(|| Self::reserve_locked(&mut state, provider, &Source::Default, cost, now));
+        let decision = self.decide_exact(&state, config, provider, None, cost, now);
+        let reservation = matches!(decision, Decision::Dispatch(_)).then(|| {
+            Self::reserve_locked(
+                &mut state,
+                provider,
+                &Source::Default,
+                ReservationScope::All,
+                cost,
+                now,
+            )
+        });
         (decision, reservation, config)
     }
 
@@ -1155,7 +1502,7 @@ impl QuotaBroker {
         account: Option<ProbeAccount>,
         cost: f32,
     ) -> AccountAdmission {
-        self.dispatch_on_source(provider, &Source::Default, account, None, cost)
+        self.dispatch_on_source_for_model(provider, &Source::Default, account, None, None, cost)
     }
 
     /// [`Self::dispatch_on_account`] against one source's own reading.
@@ -1168,6 +1515,28 @@ impl QuotaBroker {
         source: &Source,
         account: Option<ProbeAccount>,
         unverified_because: Option<AdmissionVerdict>,
+        cost: f32,
+    ) -> AccountAdmission {
+        self.dispatch_on_source_for_model(
+            provider,
+            source,
+            account,
+            unverified_because,
+            None,
+            cost,
+        )
+    }
+
+    /// [`Self::dispatch_on_source`] scoped to `model`'s applicable windows and
+    /// reservations. When `model` is `None` or cannot be mapped to a group,
+    /// falls back conservatively in both directions.
+    pub fn dispatch_on_source_for_model(
+        &self,
+        provider: Provider,
+        source: &Source,
+        account: Option<ProbeAccount>,
+        unverified_because: Option<AdmissionVerdict>,
+        model: Option<&str>,
         cost: f32,
     ) -> AccountAdmission {
         let mut state = self.lock_state();
@@ -1219,34 +1588,32 @@ impl QuotaBroker {
             receipt.verdict = AdmissionVerdict::ReadingIncomplete;
             return receipt;
         }
-        let pending = state.inflight_in(provider, source);
-        receipt.pending_fraction = Some(pending);
-        let Some(reading) = entry.reading.as_ref() else {
+        let Some(reading) = entry.reading.as_ref().filter(|r| !r.windows.is_empty()) else {
+            receipt.pending_fraction = Some(state.inflight_in(provider, source));
             receipt.verdict = AdmissionVerdict::ReadingMissing;
             return receipt;
         };
-        let Some(used) = authoritative_fraction(reading) else {
+        let Some((res_scope, limiting)) =
+            evaluate_reading_for_model(&state, provider, source, reading, model)
+        else {
+            receipt.pending_fraction = Some(state.inflight_in(provider, source));
             receipt.verdict = AdmissionVerdict::ReadingMissing;
             return receipt;
         };
+        receipt.pending_fraction = Some(limiting.pending);
         if !receipt.account_matched {
             receipt.verdict = AdmissionVerdict::AccountMismatch;
             return receipt;
         }
-        receipt.usage_fraction = Some(used);
-        if let Some((ordinal, (_, reset_at))) = reading_sources(reading)
-            .enumerate()
-            .find(|(_, (fraction, _))| *fraction == used)
-        {
-            receipt.limiting_source = Some(ordinal);
-            receipt.limiting_reset_at = reset_at;
-        }
+        receipt.usage_fraction = Some(limiting.used);
+        receipt.limiting_source = Some(limiting.ordinal);
+        receipt.limiting_reset_at = limiting.resets_at;
         if self.is_stale_in(&state, provider, source, now) {
             receipt.verdict = AdmissionVerdict::ReadingStale;
-        } else if fits(used + pending, cost, receipt.cap) {
+        } else if fits(limiting.used + limiting.pending, cost, receipt.cap) {
             receipt.verdict = AdmissionVerdict::Reserved;
             receipt.reservation = Some(Self::reserve_locked(
-                &mut state, provider, source, cost, now,
+                &mut state, provider, source, res_scope, cost, now,
             ));
         } else {
             receipt.verdict = AdmissionVerdict::Capped;
@@ -1265,6 +1632,7 @@ impl QuotaBroker {
     pub(crate) fn preview_launch(
         &self,
         pinned: Provider,
+        model: Option<&str>,
         cost: f32,
         eligible: &[Provider],
     ) -> Decision {
@@ -1273,6 +1641,7 @@ impl QuotaBroker {
             &mut state,
             self.config().policy,
             pinned,
+            model,
             cost,
             self.clock.now(),
             eligible,
@@ -1281,20 +1650,34 @@ impl QuotaBroker {
 
     /// Whether a source holds a fresh, account-bound reading with room for
     /// `cost`: the signal that held work on its provider may try again.
+    #[cfg(test)]
     pub(crate) fn has_bound_headroom(
         &self,
         provider: Provider,
         source: &Source,
         cost: f32,
     ) -> bool {
+        self.has_bound_headroom_for_model(provider, source, None, cost)
+    }
+
+    /// [`Self::has_bound_headroom`] scoped to `model` so a sibling-capped model
+    /// group does not starve wakes for a group that now has room.
+    pub(crate) fn has_bound_headroom_for_model(
+        &self,
+        provider: Provider,
+        source: &Source,
+        model: Option<&str>,
+        cost: f32,
+    ) -> bool {
         let state = self.lock_state();
         state.pool_of(provider, source).is_some()
             && matches!(
-                self.decide_exact_in(
+                self.decide_exact_in_for_model(
                     &state,
                     self.config(),
                     provider,
                     source,
+                    model,
                     cost,
                     self.clock.now()
                 ),
@@ -1306,6 +1689,7 @@ impl QuotaBroker {
         &self,
         policy: Option<ProviderQuotaPolicy>,
         pinned: Provider,
+        model: Option<&str>,
         cost: f32,
         eligible: &[Provider],
     ) -> (Decision, Option<u64>, BrokerConfig) {
@@ -1316,28 +1700,41 @@ impl QuotaBroker {
             &mut state,
             policy.unwrap_or(config.policy),
             pinned,
+            model,
             cost,
             now,
             eligible,
         );
         let id = match decision {
-            Decision::Dispatch(provider) => Some(Self::reserve_locked(
-                &mut state,
-                provider,
-                &Source::Default,
-                cost,
-                now,
-            )),
+            Decision::Dispatch(provider) => {
+                let target_model = (provider == pinned).then_some(model).flatten();
+                let scope = state
+                    .providers
+                    .get(&provider)
+                    .and_then(|entry| entry.reading.as_ref())
+                    .map(|reading| resolve_model_scope(reading, target_model).0)
+                    .unwrap_or(ReservationScope::All);
+                Some(Self::reserve_locked(
+                    &mut state,
+                    provider,
+                    &Source::Default,
+                    scope,
+                    cost,
+                    now,
+                ))
+            }
             _ => None,
         };
         (decision, id, config)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn decide_locked(
         &self,
         state: &mut State,
         policy: ProviderQuotaPolicy,
         pinned: Provider,
+        model: Option<&str>,
         cost: f32,
         now: DateTime<Utc>,
         eligible: &[Provider],
@@ -1350,11 +1747,12 @@ impl QuotaBroker {
                     ..self.config()
                 },
                 pinned,
+                model,
                 cost,
                 now,
             ),
             ProviderQuotaPolicy::BalancedFailover => {
-                self.decide_balanced(state, cost, now, eligible)
+                self.decide_balanced(state, pinned, model, cost, now, eligible)
             }
         }
     }
@@ -1364,27 +1762,30 @@ impl QuotaBroker {
         state: &State,
         config: BrokerConfig,
         provider: Provider,
+        model: Option<&str>,
         cost: f32,
         now: DateTime<Utc>,
     ) -> Decision {
-        self.decide_exact_in(state, config, provider, &Source::Default, cost, now)
+        self.decide_exact_in_for_model(state, config, provider, &Source::Default, model, cost, now)
     }
 
-    fn decide_exact_in(
+    #[allow(clippy::too_many_arguments)]
+    fn decide_exact_in_for_model(
         &self,
         state: &State,
         config: BrokerConfig,
         provider: Provider,
         source: &Source,
+        model: Option<&str>,
         cost: f32,
         now: DateTime<Utc>,
     ) -> Decision {
         let cap = config.cap_for(config.policy, provider);
-        match self.dispatchable_in(state, provider, source, now) {
+        match self.dispatchable_in_for_model(state, provider, source, model, now) {
             Some(fraction) if fits(fraction, cost, cap) => Decision::Dispatch(provider),
             _ => Decision::Freeze {
                 provider,
-                fraction: state.effective_in(provider, source),
+                fraction: state.effective_in_for_model(provider, source, model),
             },
         }
     }
@@ -1392,15 +1793,21 @@ impl QuotaBroker {
     fn decide_balanced(
         &self,
         state: &mut State,
+        pinned: Provider,
+        model: Option<&str>,
         cost: f32,
         now: DateTime<Utc>,
         eligible: &[Provider],
     ) -> Decision {
         let cfg = self.config();
+        let model_for = |p: Provider| (p == pinned).then_some(model).flatten();
         let mut headroom: Vec<(Provider, f32)> = eligible
             .iter()
             .copied()
-            .filter_map(|p| self.dispatchable(state, p, now).map(|f| (p, f)))
+            .filter_map(|p| {
+                self.dispatchable_in_for_model(state, p, &Source::Default, model_for(p), now)
+                    .map(|f| (p, f))
+            })
             .filter(|(p, f)| fits(*f, cost, cfg.hard_cap_for(*p)))
             .map(|(p, f)| (p, cfg.hard_cap_for(p) - f))
             .collect();
@@ -1408,7 +1815,7 @@ impl QuotaBroker {
             let resume_at = eligible
                 .iter()
                 .copied()
-                .filter_map(|p| self.room_again_at(state, p, cost, now))
+                .filter_map(|p| self.room_again_at(state, p, model_for(p), cost, now))
                 .min();
             return Decision::PauseAll { resume_at };
         }
@@ -1420,7 +1827,11 @@ impl QuotaBroker {
             .current
             .filter(|c| headroom.iter().any(|(p, _)| p == c));
         if let Some(current) = current {
-            let below_soft = |p: Provider| state.effective(p).is_some_and(|f| f < cfg.soft_cap);
+            let below_soft = |p: Provider| {
+                state
+                    .effective_in_for_model(p, &Source::Default, model_for(p))
+                    .is_some_and(|f| f < cfg.soft_cap)
+            };
             if below_soft(current) || !headroom.iter().any(|(p, _)| below_soft(*p)) {
                 return Decision::Dispatch(current);
             }
@@ -1455,6 +1866,7 @@ impl QuotaBroker {
         &self,
         state: &State,
         provider: Provider,
+        model: Option<&str>,
         cost: f32,
         now: DateTime<Utc>,
     ) -> Option<DateTime<Utc>> {
@@ -1468,37 +1880,70 @@ impl QuotaBroker {
         };
         let interval = self.interval(provider);
         let next_poll = self.next_poll_at(entry, provider, now).max(now);
-        if self.dispatchable(state, provider, now).is_none() {
+        if self
+            .dispatchable_in_for_model(state, provider, &Source::Default, model, now)
+            .is_none()
+        {
             return Some(next_poll);
         }
-        let usage: Vec<(f32, DateTime<Utc>)> = usage_sources(entry)
-            .map(|(f, reset)| (f, reset.filter(|at| *at > now).unwrap_or(next_poll)))
-            .collect();
-        let reserved: Vec<(f32, DateTime<Utc>)> = state
+        let Some(reading) = entry.reading.as_ref() else {
+            return Some(next_poll);
+        };
+        let (res_scope, window_indices) = resolve_model_scope(reading, model);
+        let conservative = res_scope == ReservationScope::All;
+
+        // Each applicable source carries its window scope so we only count
+        // reservations that apply to that window.
+        let mut usage: Vec<(UsageWindowScope, f32, DateTime<Utc>)> = Vec::new();
+        for idx in window_indices {
+            let w = &reading.windows[idx];
+            let at = w.resets_at.filter(|at| *at > now).unwrap_or(next_poll);
+            usage.push((w.scope.clone(), w.used_fraction, at));
+            if let Some(credit) = w.credit_budget_fraction {
+                usage.push((w.scope.clone(), credit, at));
+            }
+        }
+        if let Some(credit) = reading.credit_budget_fraction {
+            usage.push((UsageWindowScope::AccountWide, credit, next_poll));
+        }
+        let reserved: Vec<(&Reservation, DateTime<Utc>)> = state
             .reservations_for(provider)
             .map(|r| {
                 // The first successful poll at that age, or the TTL if sooner.
                 let aged_out = (r.taken_at + interval).max(next_poll);
-                (
-                    r.fraction,
-                    aged_out.min(r.taken_at + self.reservation_ttl()),
-                )
+                (r, aged_out.min(r.taken_at + self.reservation_ttl()))
             })
             .collect();
-        let mut times: Vec<DateTime<Utc>> =
-            usage.iter().chain(&reserved).map(|(_, at)| *at).collect();
+        let mut times: Vec<DateTime<Utc>> = usage
+            .iter()
+            .map(|(_, _, at)| *at)
+            .chain(reserved.iter().map(|(_, at)| *at))
+            .collect();
         times.sort();
+        times.dedup();
         times.into_iter().find(|t| {
-            let used = usage
+            let all_inflight: f32 = reserved
                 .iter()
                 .filter(|(_, at)| at > t)
-                .fold(0.0, |max, (f, _)| f32::max(max, *f));
-            let inflight: f32 = reserved
-                .iter()
-                .filter(|(_, at)| at > t)
-                .map(|(f, _)| f)
+                .map(|(r, _)| r.fraction)
                 .sum();
-            fits(used + inflight, cost, cap)
+            let worst = usage
+                .iter()
+                .map(|(scope, f, at)| {
+                    let used = if at > t { *f } else { 0.0 };
+                    let inflight = if conservative {
+                        all_inflight
+                    } else {
+                        reserved
+                            .iter()
+                            .filter(|(r, r_at)| r_at > t && r.applies_to_window(scope))
+                            .map(|(r, _)| r.fraction)
+                            .sum()
+                    };
+                    used + inflight
+                })
+                .fold(0.0_f32, f32::max);
+            fits(worst, cost, cap)
         })
     }
 
@@ -3128,5 +3573,421 @@ mod tests {
             b.probe_outcome(Provider::Codex).unwrap().0,
             ProbeOutcome::Ok
         );
+    }
+
+    type SharedReading = Arc<Mutex<Result<ProbeReading, ProbeError>>>;
+
+    fn bound_broker(
+        config: BrokerConfig,
+        reading: ProbeReading,
+        account: ProbeAccount,
+    ) -> (QuotaBroker, Arc<MockClock>, SharedReading) {
+        struct SingleProbe {
+            reading: Arc<Mutex<Result<ProbeReading, ProbeError>>>,
+            account: ProbeAccount,
+        }
+        impl UsageProbe for SingleProbe {
+            fn probe(&self, _: Provider) -> Result<ProbeReading, ProbeError> {
+                self.reading.lock().unwrap().clone()
+            }
+            fn probe_bound(
+                &self,
+                provider: Provider,
+            ) -> Result<(ProbeReading, Option<ProbeAccount>), ProbeError> {
+                self.probe(provider).map(|r| (r, Some(self.account)))
+            }
+        }
+        let clock = Arc::new(MockClock::new(
+            DateTime::parse_from_rfc3339("2026-12-01T12:00:00Z")
+                .unwrap()
+                .with_timezone(&Utc),
+        ));
+        let shared = Arc::new(Mutex::new(Ok(reading)));
+        let b = QuotaBroker::new(
+            config,
+            Box::new(SharedClock(clock.clone())),
+            Box::new(SingleProbe {
+                reading: shared.clone(),
+                account,
+            }),
+            Box::new(FakeFallback(None)),
+        )
+        .unwrap();
+        b.set_orchestration_active(true);
+        b.poll_due();
+        (b, clock, shared)
+    }
+
+    fn agy_window(
+        label: &str,
+        family: &str,
+        used: f32,
+        resets_at: Option<DateTime<Utc>>,
+        models: &[&str],
+    ) -> ScopedUsageWindow {
+        ScopedUsageWindow {
+            label: label.into(),
+            used_fraction: used,
+            resets_at,
+            scope: UsageWindowScope::ModelFamily(family.into()),
+            credit_budget_fraction: None,
+            models: models.iter().map(|s| (*s).into()).collect(),
+        }
+    }
+
+    #[test]
+    fn model_group_matching_handles_normalization_collisions_splits_and_union() {
+        let reading = ProbeReading {
+            windows: vec![
+                agy_window(
+                    "Gemini Models · 5h",
+                    "Gemini Models",
+                    0.95,
+                    None,
+                    &["Gemini 4 Neon", "Gemini 4 Pro"],
+                ),
+                agy_window(
+                    "Gemini 4 Pro Mini · 5h",
+                    "Gemini 4 Pro Mini",
+                    0.10,
+                    None,
+                    &["Gemini 4 Pro Mini"],
+                ),
+                agy_window(
+                    "Claude and GPT models · 5h",
+                    "Claude and GPT models",
+                    0.20,
+                    None,
+                    &["Claude Opus 5.5", "Claude Sonnet 5.5", "GPT 4o"],
+                ),
+                agy_window("GPT 4 · 5h", "GPT 4", 0.90, None, &["GPT 4"]),
+            ],
+            credit_budget_fraction: None,
+        };
+        // Model ID <-> display-name normalization
+        let (scope, idx) = resolve_model_scope(&reading, Some("gemini-4-neon"));
+        assert_eq!(idx, vec![0]);
+        assert!(matches!(scope, ReservationScope::Families(_)));
+        // Dated suffix matches member
+        let (_, idx) = resolve_model_scope(&reading, Some("claude-sonnet-5-5-20260514"));
+        assert_eq!(idx, vec![2]);
+        // Substring collisions: gpt-4 vs gpt-4o, gemini-4-pro vs gemini-4-pro-mini
+        assert_eq!(resolve_model_scope(&reading, Some("gpt-4")).1, vec![3]);
+        assert_eq!(resolve_model_scope(&reading, Some("gpt-4o")).1, vec![2]);
+        assert_eq!(resolve_model_scope(&reading, Some("gemini-4-pro")).1, vec![0]);
+        assert_eq!(resolve_model_scope(&reading, Some("gemini-4-pro-mini")).1, vec![1]);
+        // Multi-group match union: a model listed in two groups evaluates BOTH
+        let union_reading = ProbeReading {
+            windows: vec![
+                agy_window("G1", "Group One", 0.10, None, &["Gemini 4 Carbon"]),
+                agy_window("G2", "Group Two", 0.92, None, &["Gemini 4 Carbon"]),
+            ],
+            credit_budget_fraction: None,
+        };
+        let (scope, idx) = resolve_model_scope(&union_reading, Some("gemini-4-carbon"));
+        assert_eq!(idx, vec![0, 1]);
+        assert!(matches!(scope, ReservationScope::Families(ref f) if f.len() == 2));
+        // Unmapped model falls back conservatively to all windows
+        let (scope, idx) = resolve_model_scope(&reading, Some("totally-unknown-model"));
+        assert_eq!(scope, ReservationScope::All);
+        assert_eq!(idx, vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn model_scoped_reservations_isolate_groups_count_against_account_wide_and_fallback_conservatively() {
+        let acct = ProbeAccount::new([4; 32], [5; 32]);
+        let reading = ProbeReading {
+            windows: vec![
+                ScopedUsageWindow {
+                    label: "Session".into(),
+                    used_fraction: 0.80,
+                    resets_at: None,
+                    scope: UsageWindowScope::AccountWide,
+                    credit_budget_fraction: None,
+                    models: Vec::new(),
+                },
+                agy_window("Opus Week", "Opus", 0.81, None, &[]),
+                agy_window("Sonnet Week", "Sonnet", 0.81, None, &[]),
+            ],
+            credit_budget_fraction: None,
+        };
+        let (b, _, _) = bound_broker(BrokerConfig::default(), reading, acct);
+
+        // Opus takes 0.02 -> Opus=0.83, AccountWide=0.82.
+        let r1 = b.dispatch_on_source_for_model(
+            Provider::ClaudeCode,
+            &Source::Default,
+            Some(acct),
+            None,
+            Some("claude-opus-5-5"),
+            0.02,
+        );
+        assert_eq!(r1.verdict, AdmissionVerdict::Reserved);
+        let r1_id = r1.reservation.unwrap();
+
+        // Second Opus takes 0.02 -> Opus=0.85 (fits at 0.83+0.02<=0.85), AccountWide=0.84.
+        let r2 = b.dispatch_on_source_for_model(
+            Provider::ClaudeCode,
+            &Source::Default,
+            Some(acct),
+            None,
+            Some("claude-opus-5-5"),
+            0.02,
+        );
+        assert_eq!(r2.verdict, AdmissionVerdict::Reserved);
+
+        // Sonnet is NOT blocked by Opus's family bucket (Sonnet=0.81), BUT IS blocked
+        // by AccountWide (0.80 + 0.04 = 0.84, +0.02 = 0.86 > 0.85)!
+        let sonnet_blocked = b.dispatch_on_source_for_model(
+            Provider::ClaudeCode,
+            &Source::Default,
+            Some(acct),
+            None,
+            Some("claude-sonnet-5-5"),
+            0.02,
+        );
+        assert_eq!(sonnet_blocked.verdict, AdmissionVerdict::Capped);
+
+        // Releasing r1 (pre-submit cancel) frees 0.02 from Opus and AccountWide (double release is no-op).
+        b.release(r1_id);
+        b.release(r1_id);
+        let sonnet_ok = b.dispatch_on_source_for_model(
+            Provider::ClaudeCode,
+            &Source::Default,
+            Some(acct),
+            None,
+            Some("claude-sonnet-5-5"),
+            0.02,
+        );
+        assert_eq!(sonnet_ok.verdict, AdmissionVerdict::Reserved);
+
+        // Conservative fallback in BOTH directions for unmapped / None model:
+        let agy_reading = ProbeReading {
+            windows: vec![
+                agy_window("Gemini · 5h", "Gemini Models", 0.81, None, &["Gemini 4 Neon"]),
+                agy_window("Claude · 5h", "Claude and GPT models", 0.81, None, &["Claude Sonnet 5.5"]),
+            ],
+            credit_budget_fraction: None,
+        };
+        let (b2, _, _) = bound_broker(BrokerConfig::default(), agy_reading, acct);
+        // Reserve 0.02 on Gemini and 0.02 on Claude (each at 0.83, both fit independently).
+        assert_eq!(
+            b2.dispatch_on_source_for_model(
+                Provider::Antigravity, &Source::Default, Some(acct), None, Some("gemini-4-neon"), 0.02
+            ).verdict,
+            AdmissionVerdict::Reserved
+        );
+        assert_eq!(
+            b2.dispatch_on_source_for_model(
+                Provider::Antigravity, &Source::Default, Some(acct), None, Some("claude-sonnet-5-5"), 0.02
+            ).verdict,
+            AdmissionVerdict::Reserved
+        );
+        // Unmapped / None model sums ALL group reservations (0.04): 0.81 + 0.04 = 0.85 -> CAPPED!
+        assert_eq!(
+            b2.dispatch_on_source_for_model(
+                Provider::Antigravity, &Source::Default, Some(acct), None, None, 0.02
+            ).verdict,
+            AdmissionVerdict::Capped
+        );
+
+        // Reverse direction: an unscoped reservation blocks subsequent group claims.
+        let agy_reading2 = ProbeReading {
+            windows: vec![
+                agy_window("Gemini · 5h", "Gemini Models", 0.82, None, &["Gemini 4 Neon"]),
+                agy_window("Claude · 5h", "Claude and GPT models", 0.82, None, &["Claude Sonnet 5.5"]),
+            ],
+            credit_budget_fraction: None,
+        };
+        let (b3, _, _) = bound_broker(BrokerConfig::default(), agy_reading2, acct);
+        assert_eq!(
+            b3.dispatch_on_source_for_model(
+                Provider::Antigravity, &Source::Default, Some(acct), None, None, 0.02
+            ).verdict,
+            AdmissionVerdict::Reserved
+        );
+        // Both groups now see 0.82 + 0.02 = 0.84 -> +0.02 = 0.86 > 0.85 -> CAPPED!
+        assert_eq!(
+            b3.dispatch_on_source_for_model(
+                Provider::Antigravity, &Source::Default, Some(acct), None, Some("gemini-4-neon"), 0.02
+            ).verdict,
+            AdmissionVerdict::Capped
+        );
+        assert_eq!(
+            b3.dispatch_on_source_for_model(
+                Provider::Antigravity, &Source::Default, Some(acct), None, Some("claude-sonnet-5-5"), 0.02
+            ).verdict,
+            AdmissionVerdict::Capped
+        );
+    }
+
+    #[test]
+    fn exact_cap_boundaries_provider_override_pinned_freeze_and_stale_resets() {
+        let acct = ProbeAccount::new([9; 32], [8; 32]);
+        // Exact cap boundaries at default 0.85 cap: 0.83+0.02 fits, 0.84+0.02 capped, 0.85+0.0 capped.
+        for (used, cost, expected) in [
+            (0.83, 0.02, AdmissionVerdict::Reserved),
+            (0.84, 0.02, AdmissionVerdict::Capped),
+            (0.85, 0.0, AdmissionVerdict::Capped),
+        ] {
+            let reading = ProbeReading {
+                windows: vec![agy_window("Gemini · 5h", "Gemini Models", used, None, &["Gemini 4 Neon"])],
+                credit_budget_fraction: None,
+            };
+            let (b, _, _) = bound_broker(BrokerConfig::default(), reading, acct);
+            let res = b.dispatch_on_source_for_model(
+                Provider::Antigravity,
+                &Source::Default,
+                Some(acct),
+                None,
+                Some("gemini-4-neon"),
+                cost,
+            );
+            assert_eq!(res.verdict, expected, "used={used} cost={cost}");
+        }
+
+        // Per-provider hard_cap override (0.90) + PinnedFreeze (freeze_cap=0.80 -> effective cap 0.80).
+        let mut cfg = BrokerConfig {
+            policy: ProviderQuotaPolicy::PinnedFreeze,
+            freeze_cap: 0.80,
+            ..BrokerConfig::default()
+        };
+        cfg.provider_hard_caps[Provider::Antigravity as usize] = Some(0.90);
+        let reading = ProbeReading {
+            windows: vec![agy_window("Gemini · 5h", "Gemini Models", 0.79, None, &["Gemini 4 Neon"])],
+            credit_budget_fraction: None,
+        };
+        let (b, _, _) = bound_broker(cfg, reading, acct);
+        let res = b.dispatch_on_source_for_model(
+            Provider::Antigravity,
+            &Source::Default,
+            Some(acct),
+            None,
+            Some("gemini-4-neon"),
+            0.02,
+        );
+        assert_eq!(res.verdict, AdmissionVerdict::Capped);
+        assert!((res.cap - 0.80).abs() < 1e-6);
+
+        // Real non-zero past reset_time marks ReadingStale; normalized None does not.
+        let past = DateTime::parse_from_rfc3339("2026-12-01T11:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let stale_reading = ProbeReading {
+            windows: vec![agy_window("Gemini · 5h", "Gemini Models", 0.10, Some(past), &["Gemini 4 Neon"])],
+            credit_budget_fraction: None,
+        };
+        let (b_stale, _, _) = bound_broker(BrokerConfig::default(), stale_reading, acct);
+        assert_eq!(
+            b_stale.dispatch_on_source_for_model(
+                Provider::Antigravity,
+                &Source::Default,
+                Some(acct),
+                None,
+                Some("gemini-4-neon"),
+                0.02,
+            ).verdict,
+            AdmissionVerdict::ReadingStale
+        );
+
+        // status_payload stays under 550 bytes even with multi-group Antigravity readings.
+        let payload = serde_json::to_string(&b.status_payload()).unwrap();
+        assert!(payload.len() < 550, "status_payload too large: {} bytes", payload.len());
+    }
+
+    #[test]
+    fn poll_age_out_vs_ttl_expiry_and_claude_model_family_regression() {
+        let acct = ProbeAccount::new([11; 32], [12; 32]);
+        let reading = ProbeReading {
+            windows: vec![
+                ScopedUsageWindow {
+                    label: "Session".into(),
+                    used_fraction: 0.20,
+                    resets_at: None,
+                    scope: UsageWindowScope::AccountWide,
+                    credit_budget_fraction: None,
+                    models: Vec::new(),
+                },
+                agy_window("Opus Week", "Opus", 0.90, None, &[]),
+                agy_window("Sonnet Week", "Sonnet", 0.83, None, &[]),
+            ],
+            credit_budget_fraction: None,
+        };
+        let (b, clock, shared) = bound_broker(BrokerConfig::default(), reading, acct);
+
+        // Claude ModelFamily regression: Opus is capped, Sonnet fits at 0.83+0.02, Haiku fits via AccountWide.
+        assert_eq!(
+            b.dispatch_on_source_for_model(
+                Provider::ClaudeCode, &Source::Default, Some(acct), None, Some("claude-opus-5-5"), 0.02
+            ).verdict,
+            AdmissionVerdict::Capped
+        );
+        assert_eq!(
+            b.dispatch_on_source_for_model(
+                Provider::ClaudeCode, &Source::Default, Some(acct), None, Some("claude-sonnet-5-5"), 0.02
+            ).verdict,
+            AdmissionVerdict::Reserved
+        );
+        assert_eq!(
+            b.dispatch_on_source_for_model(
+                Provider::ClaudeCode, &Source::Default, Some(acct), None, Some("claude-haiku-5-5"), 0.02
+            ).verdict,
+            AdmissionVerdict::Reserved
+        );
+        // Second Sonnet is capped by the in-flight Sonnet reservation (0.83 + 0.02 + 0.02 > 0.85).
+        assert_eq!(
+            b.dispatch_on_source_for_model(
+                Provider::ClaudeCode, &Source::Default, Some(acct), None, Some("claude-sonnet-5-5"), 0.02
+            ).verdict,
+            AdmissionVerdict::Capped
+        );
+
+        // Poll age-out: after one poll interval (90s) + usable probe, reservation ages out.
+        clock.advance(Duration::from_secs(90));
+        b.poll_due();
+        assert_eq!(
+            b.dispatch_on_source_for_model(
+                Provider::ClaudeCode, &Source::Default, Some(acct), None, Some("claude-sonnet-5-5"), 0.02
+            ).verdict,
+            AdmissionVerdict::Reserved
+        );
+
+        // Failed probe keeps reservation until TTL (600s) expires.
+        *shared.lock().unwrap() = Err(ProbeError::Unavailable("outage".into()));
+        clock.advance(Duration::from_secs(90));
+        b.poll_due();
+        assert!(b.status_payload()["providers"]["claude"]["inflight"].as_f64().unwrap() > 0.0);
+        clock.advance(Duration::from_secs(600));
+        assert_eq!(b.status_payload()["providers"]["claude"]["inflight"].as_f64(), Some(0.0));
+    }
+
+    #[test]
+    fn automatic_transfer_quota_and_room_again_at_are_model_scoped() {
+        let acct = ProbeAccount::new([13; 32], [14; 32]);
+        let soon = DateTime::parse_from_rfc3339("2026-12-01T12:10:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let far = DateTime::parse_from_rfc3339("2026-12-05T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let reading = ProbeReading {
+            windows: vec![
+                agy_window("Gemini · 5h", "Gemini Models", 0.95, Some(far), &["Gemini 4 Neon"]),
+                agy_window("Claude · 5h", "Claude and GPT models", 0.10, Some(soon), &["Claude Sonnet 5.5"]),
+            ],
+            credit_budget_fraction: None,
+        };
+        let (b, _, _) = bound_broker(BrokerConfig::default(), reading, acct);
+        let short_wait = chrono::TimeDelta::minutes(15);
+        assert_eq!(
+            b.automatic_transfer_quota_for_model(Provider::Antigravity, Some("claude-sonnet-5-5"), short_wait),
+            AutomaticTransferQuota::KeepOwner
+        );
+        assert_eq!(
+            b.automatic_transfer_quota_for_model(Provider::Antigravity, Some("gemini-4-neon"), short_wait),
+            AutomaticTransferQuota::ConsiderDestination
+        );
+        assert!(b.has_bound_headroom_for_model(Provider::Antigravity, &Source::Default, Some("claude-sonnet-5-5"), 0.02));
+        assert!(!b.has_bound_headroom_for_model(Provider::Antigravity, &Source::Default, Some("gemini-4-neon"), 0.02));
     }
 }

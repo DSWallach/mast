@@ -295,6 +295,8 @@ pub(crate) type Activity = Arc<dyn Fn() -> bool + Send + Sync>;
 pub(crate) type WakeHeld = Arc<dyn Fn(Option<&str>) + Send + Sync>;
 /// The `(provider slug, source key)` of every held attempt. Blocking.
 pub(crate) type HeldSources = Arc<dyn Fn() -> Vec<(String, String)> + Send + Sync>;
+/// The `(provider slug, source key, model)` of every held attempt. Blocking.
+pub(crate) type HeldTargets = Arc<dyn Fn() -> Vec<(String, String, Option<String>)> + Send + Sync>;
 
 /// How often the background loop decides whether to poll.
 const ACTIVITY_CHECK: Duration = Duration::from_secs(15);
@@ -315,6 +317,7 @@ struct Inner {
     activity: OnceLock<Activity>,
     wake_held: OnceLock<WakeHeld>,
     held_sources: OnceLock<HeldSources>,
+    held_targets: OnceLock<HeldTargets>,
     last_dispatch: Mutex<Option<Instant>>,
     offline: Arc<OnceLock<OfflineReadings>>,
     /// Per-project accounts, shared with the probe.
@@ -462,17 +465,45 @@ impl QuotaService {
     }
 
     /// Wake held work on a provider once any of its sources has a fresh,
-    /// account-bound reading with room. Wakes are provider-scoped; the woken
-    /// claim decides again against its own source.
+    /// account-bound reading with room for at least one held model/group on
+    /// that source. Checking held targets prevents both sibling-capped wake
+    /// starvation (group A capped while group B resets) and wake spin (waking
+    /// a capped group because an unrelated group has room).
     fn notify_fresh_headroom(&self, broker: &QuotaBroker, polled: Vec<(Provider, Source)>) {
-        if let Some(wake) = self.0.wake_held.get() {
-            let mut woken = BTreeSet::new();
-            for (provider, source) in polled {
-                if broker.has_bound_headroom(provider, &source, LAUNCH_COST)
-                    && woken.insert(provider)
-                {
-                    wake(Some(provider.slug()));
-                }
+        let Some(wake) = self.0.wake_held.get() else {
+            return;
+        };
+        let held_targets: Option<Vec<(Provider, Source, Option<String>)>> =
+            self.0.held_targets.get().map(|held| {
+                held()
+                    .into_iter()
+                    .filter_map(|(provider, source, model)| {
+                        Some((
+                            Provider::from_slug(&provider)?,
+                            Source::from_key(&source)?,
+                            model,
+                        ))
+                    })
+                    .collect()
+            });
+        let mut woken = BTreeSet::new();
+        for (provider, source) in polled {
+            let has_room = match &held_targets {
+                Some(targets) => targets
+                    .iter()
+                    .filter(|(p, s, _)| *p == provider && *s == source)
+                    .any(|(_, _, model)| {
+                        broker.has_bound_headroom_for_model(
+                            provider,
+                            &source,
+                            model.as_deref(),
+                            LAUNCH_COST,
+                        )
+                    }),
+                None => broker.has_bound_headroom_for_model(provider, &source, None, LAUNCH_COST),
+            };
+            if has_room && woken.insert(provider) {
+                wake(Some(provider.slug()));
             }
         }
     }
@@ -557,12 +588,14 @@ impl QuotaService {
 
     /// Select a launch route before creating its chat. The send-time gate
     /// makes the reservation when the command actually reaches the harness.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn admit_launch(
         &self,
         accounts: &AgentAccounts,
         usage: Option<TokenUsage>,
         store_root: PathBuf,
         pinned: HarnessId,
+        model: Option<&str>,
         allow_reroute: bool,
         eligible: &[Provider],
     ) -> (LaunchQuota, Option<LaunchReservation>) {
@@ -586,7 +619,7 @@ impl QuotaService {
                 matched.push(provider);
             }
         }
-        match broker.preview_launch(pinned, LAUNCH_COST, &matched) {
+        match broker.preview_launch(pinned, model, LAUNCH_COST, &matched) {
             Decision::Dispatch(provider) if provider != pinned => {
                 (LaunchQuota::Reroute(harness(provider)), None)
             }
@@ -727,6 +760,7 @@ impl TurnGate {
         &self,
         attempt: SubmissionAttempt<'_>,
         harness_id: HarnessId,
+        model: Option<&str>,
         account_id: Option<&str>,
         warm_account: Option<ProbeAccount>,
         usage: Option<TokenUsage>,
@@ -777,6 +811,7 @@ impl TurnGate {
             &attempt,
             provider,
             &route,
+            model,
             LAUNCH_COST,
         )? {
             SubmissionQuota::Proceed { reservation } => {
@@ -831,6 +866,7 @@ impl TurnGate {
     pub(crate) async fn admit_optional(
         &self,
         harness_id: HarnessId,
+        model: Option<&str>,
         account_id: Option<&str>,
         usage: Option<TokenUsage>,
     ) -> Result<Option<TurnPermit>, String> {
@@ -856,11 +892,12 @@ impl TurnGate {
         }
         let route = self.route(provider, None, account_id, None).await;
         self.repoll_if_changed(&broker, provider, &route).await;
-        let checked = broker.dispatch_on_source(
+        let checked = broker.dispatch_on_source_for_model(
             provider,
             &route.source,
             route.account,
             route.unverified_because,
+            model,
             LAUNCH_COST,
         );
         match (checked.reservation, route.account) {
@@ -954,6 +991,7 @@ impl crate::work_outline_launch::LaunchQuotaGate for LaunchGate {
     async fn admit(
         &self,
         harness: HarnessId,
+        model: Option<&str>,
         allow_reroute: bool,
         read_only: bool,
     ) -> (LaunchQuota, Option<LaunchReservation>) {
@@ -970,6 +1008,7 @@ impl crate::work_outline_launch::LaunchQuotaGate for LaunchGate {
                 self.sessions.token_usage(),
                 self.store_root.clone(),
                 harness,
+                model,
                 allow_reroute,
                 &eligible,
             )
@@ -999,6 +1038,13 @@ pub(crate) fn wire_launch_quota(
         held_store
             .upgrade()
             .and_then(|store| store.quota_held_sources().ok())
+            .unwrap_or_default()
+    }));
+    let held_targets_store = Arc::downgrade(&store);
+    let _ = service.0.held_targets.set(Arc::new(move || {
+        held_targets_store
+            .upgrade()
+            .and_then(|store| store.quota_held_targets().ok())
             .unwrap_or_default()
     }));
     sessions.set_turn_quota(TurnGate {
@@ -1049,32 +1095,42 @@ impl QuotaView {
 
     /// The provider `harness` runs on, its used share (reservations included)
     /// and its hard cap, as fractions of the account's quota.
-    fn reading(&self, harness: HarnessId) -> Option<(Option<f64>, f64)> {
+    fn reading(&self, harness: HarnessId, model: Option<&str>) -> Option<(Option<f64>, f64)> {
         if let Some(readings) = self.0.0.offline.get() {
             return lock(readings).get(&harness).map(|&(used, cap)| (Some(used), cap));
         }
         let provider = provider_of(harness)?;
         let broker = lock(&self.0.0.broker).as_ref().map(|(_, broker)| broker.clone())?;
         let cap = f64::from(broker.config().hard_cap_for(provider));
-        Some((broker.effective_fraction(provider).map(f64::from), cap))
+        Some((
+            broker
+                .effective_fraction_for_model(provider, model)
+                .map(f64::from),
+            cap,
+        ))
     }
 }
 
 impl crate::credit_fallback::Headroom for QuotaView {
     /// The share left under the hard cap on a harness's Default login. The
     /// broker reads one account per provider, so a managed account is unknown.
-    fn headroom(&self, account: crate::credit_fallback::AccountRef<'_>, _model: Option<&str>) -> Option<f64> {
+    fn headroom(
+        &self,
+        account: crate::credit_fallback::AccountRef<'_>,
+        model: Option<&str>,
+    ) -> Option<f64> {
         if account.account_id.is_some() {
             return None;
         }
-        let (used, cap) = self.reading(account.harness)?;
+        let (used, cap) = self.reading(account.harness, model)?;
         Some(cap - used?)
     }
 }
 
 impl crate::worker_swap::DrainQuota for QuotaView {
     fn used_and_cap(&self, harness: HarnessId) -> Option<(Option<f64>, Option<f64>)> {
-        self.reading(harness).map(|(used, cap)| (used, Some(cap)))
+        self.reading(harness, None)
+            .map(|(used, cap)| (used, Some(cap)))
     }
 }
 
@@ -1116,16 +1172,14 @@ fn provider_of(id: HarnessId) -> Option<Provider> {
 }
 
 /// A harness whose turns start without a quota check: one with no quota
-/// provider in the static mapping, plus Antigravity, which stays untracked
-/// until it has a verified login identity. Decided from the harness alone,
-/// never from a read: a Claude or Codex route that cannot be mapped or read
-/// still holds.
+/// provider in the static mapping. Decided from the harness alone, never from
+/// a read: a Claude Code, Codex, or Antigravity route that cannot be mapped or
+/// read still holds.
 pub(crate) fn provider_untracked(harness_id: HarnessId) -> bool {
-    harness_id == HarnessId::Antigravity
-        || (!matches!(
-            harness_id,
-            HarnessId::Mock | HarnessId::ClaudeCode | HarnessId::Codex
-        ) && provider_of(harness_id).is_none())
+    !matches!(
+        harness_id,
+        HarnessId::Mock | HarnessId::ClaudeCode | HarnessId::Codex | HarnessId::Antigravity
+    ) && provider_of(harness_id).is_none()
 }
 
 #[cfg(test)]
