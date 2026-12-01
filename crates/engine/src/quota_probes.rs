@@ -15,16 +15,17 @@
 //! broker.
 
 use std::collections::{BTreeSet, HashMap};
-use std::time::{Duration, Instant};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use mast_proto::{HarnessId, ScopedUsageWindow};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::agent_accounts::{lock, AgentAccounts};
+use crate::EngineError;
+use crate::agent_accounts::{AgentAccounts, lock};
 use crate::quota_admission::{AccountRoute, SubmissionAttempt, SubmissionQuota, claim_submission};
 use crate::quota_broker::{
     AdmissionVerdict, BrokerConfig, Clock, Decision, LocalUsageFallback, ProbeAccount, ProbeError,
@@ -32,7 +33,6 @@ use crate::quota_broker::{
 };
 use crate::quota_settings::{self, QuotaSettings};
 use crate::token_usage::TokenUsage;
-use crate::EngineError;
 
 /// How far back the token total behind an estimate reaches, and how long a
 /// good probe can anchor one. Matches the shortest plan window (5 hours).
@@ -136,11 +136,12 @@ impl Estimator {
         let tokens = self
             .totals()
             .and_then(|t| t.total_since(provider, at - Self::window()));
-        lock(&self.anchors)[provider as usize] = fraction.zip(tokens).map(|(fraction, tokens)| Anchor {
-            fraction,
-            at,
-            tokens,
-        });
+        lock(&self.anchors)[provider as usize] =
+            fraction.zip(tokens).map(|(fraction, tokens)| Anchor {
+                fraction,
+                at,
+                tokens,
+            });
         self.save();
     }
 
@@ -199,7 +200,9 @@ impl UsageProbe for LiveProbe {
         &self,
         provider: Provider,
     ) -> Result<(ProbeReading, Option<ProbeAccount>), ProbeError> {
-        let runtime = lock(&self.runtime).clone().ok_or_else(|| ProbeError::Unavailable("no runtime".into()))?;
+        let runtime = lock(&self.runtime)
+            .clone()
+            .ok_or_else(|| ProbeError::Unavailable("no runtime".into()))?;
         let (windows, account) = runtime.block_on(self.accounts.quota_probe(harness(provider)))?;
         let reading = ProbeReading {
             windows,
@@ -575,7 +578,9 @@ impl QuotaService {
             }
         }
         match broker.preview_launch(pinned, LAUNCH_COST, &matched) {
-            Decision::Dispatch(provider) if provider != pinned => (LaunchQuota::Reroute(harness(provider)), None),
+            Decision::Dispatch(provider) if provider != pinned => {
+                (LaunchQuota::Reroute(harness(provider)), None)
+            }
             _ => (LaunchQuota::Proceed, None),
         }
     }
@@ -621,9 +626,11 @@ impl TurnGate {
         let source = account_id.map_or(Source::Default, |id| Source::Managed(id.to_owned()));
         let login = match (account_id, &self.managed) {
             (None, _) => Some("Default login".to_owned()),
-            (Some(id), Some(managed)) => {
-                Some(managed.label_of(id).unwrap_or_else(|| "a removed login".into()))
-            }
+            (Some(id), Some(managed)) => Some(
+                managed
+                    .label_of(id)
+                    .unwrap_or_else(|| "a removed login".into()),
+            ),
             (Some(_), None) => None,
         };
         let held = |because: AdmissionVerdict| AccountRoute {
@@ -718,7 +725,9 @@ impl TurnGate {
         if harness_id == HarnessId::Mock {
             return Ok(None);
         }
-        if self.store.quota_attempt_state(attempt.attempt_id)? == Some(mast_sync::QuotaAttemptState::Claimed) {
+        if self.store.quota_attempt_state(attempt.attempt_id)?
+            == Some(mast_sync::QuotaAttemptState::Claimed)
+        {
             return Err(EngineError::QuotaAlreadyClaimed);
         }
         if provider_untracked(harness_id) {
@@ -743,12 +752,23 @@ impl TurnGate {
             .route(provider, Some(attempt.chat_id), account_id, warm_account)
             .await;
         self.repoll_if_changed(&broker, provider, &route).await;
-        match claim_submission(&broker, &self.store, &attempt, provider, &route, LAUNCH_COST)? {
+        match claim_submission(
+            &broker,
+            &self.store,
+            &attempt,
+            provider,
+            &route,
+            LAUNCH_COST,
+        )? {
             SubmissionQuota::Proceed { reservation } => {
                 let account = route
                     .account
                     .expect("broker reserves only for a verified account");
-                Ok(Some(TurnPermit { broker, reservation, account }))
+                Ok(Some(TurnPermit {
+                    broker,
+                    reservation,
+                    account,
+                }))
             }
             SubmissionQuota::Hold(admission) => {
                 let reason = match admission.verdict {
@@ -756,12 +776,16 @@ impl TurnGate {
                     AdmissionVerdict::AccountMismatch => "the reading belongs to a different login",
                     AdmissionVerdict::NeedsSignIn => "sign-in is required",
                     AdmissionVerdict::ReadingMissing => "no quota reading is available",
-                    AdmissionVerdict::ReadingIncomplete => "the quota reading lacks a required window",
+                    AdmissionVerdict::ReadingIncomplete => {
+                        "the quota reading lacks a required window"
+                    }
                     AdmissionVerdict::ReadingStale => "the quota reading is stale",
                     AdmissionVerdict::Capped => "the next request would exceed the effective cap",
                     AdmissionVerdict::Reserved => "the submission could not be reserved",
                     AdmissionVerdict::TokenExpired => "the login's access token expired",
-                    AdmissionVerdict::KeychainUnreadable => "the login's Keychain item could not be read",
+                    AdmissionVerdict::KeychainUnreadable => {
+                        "the login's Keychain item could not be read"
+                    }
                     AdmissionVerdict::AccountRemoved => "the chat's login was removed",
                     AdmissionVerdict::PinCleared => "the chat's login changed",
                 };
@@ -799,7 +823,9 @@ impl TurnGate {
         }
         let provider = provider_of(harness_id)
             .ok_or_else(|| format!("the route {harness_id:?} has no verified quota authority"))?;
-        let broker = self.service.broker(&self.accounts, usage, &self.store_root)?;
+        let broker = self
+            .service
+            .broker(&self.accounts, usage, &self.store_root)?;
         let source = account_id.map_or(Source::Default, |id| Source::Managed(id.to_owned()));
         if self
             .service
@@ -819,7 +845,11 @@ impl TurnGate {
             LAUNCH_COST,
         );
         match (checked.reservation, route.account) {
-            (Some(reservation), Some(account)) => Ok(Some(TurnPermit { broker, reservation, account })),
+            (Some(reservation), Some(account)) => Ok(Some(TurnPermit {
+                broker,
+                reservation,
+                account,
+            })),
             (Some(reservation), None) => {
                 broker.release(reservation);
                 Err("the account could not be verified".into())
@@ -861,20 +891,27 @@ impl TurnGate {
     }
 
     fn hold_unavailable(
-        &self, attempt: &SubmissionAttempt<'_>, harness: HarnessId, provider: Option<Provider>,
+        &self,
+        attempt: &SubmissionAttempt<'_>,
+        harness: HarnessId,
+        provider: Option<Provider>,
     ) -> Result<Option<TurnPermit>, EngineError> {
         let receipt = serde_json::json!({
             "provider": provider.map(Provider::slug),
             "harness": harness,
             "verdict": "authority_unavailable",
         });
-        let operation = self.store.quota_operation(attempt.chat_id, attempt.operation_id)?;
-        let held = self.store.save_quota_hold_checked(&mast_sync::QuotaAttemptRecord {
-            attempt_id: attempt.attempt_id,
-            operation_id: operation.as_deref().unwrap_or(attempt.operation_id),
-            chat_id: attempt.chat_id,
-            receipt: &receipt.to_string(),
-        })?;
+        let operation = self
+            .store
+            .quota_operation(attempt.chat_id, attempt.operation_id)?;
+        let held = self
+            .store
+            .save_quota_hold_checked(&mast_sync::QuotaAttemptRecord {
+                attempt_id: attempt.attempt_id,
+                operation_id: operation.as_deref().unwrap_or(attempt.operation_id),
+                chat_id: attempt.chat_id,
+                receipt: &receipt.to_string(),
+            })?;
         Err(match held {
             mast_sync::QuotaWrite::Written => EngineError::QuotaHeld(format!(
                 "Provider request held. The route {harness:?} has no verified quota authority.",
@@ -995,14 +1032,17 @@ fn provider_of(id: HarnessId) -> Option<Provider> {
     Provider::ALL.into_iter().find(|p| harness(*p) == id)
 }
 
-/// A harness with no quota provider in the static mapping, so there is no
-/// cap to enforce. Decided from the mapping alone, never from a read: a
-/// Claude or Codex route that cannot be mapped or read still holds.
+/// A harness whose turns start without a quota check: one with no quota
+/// provider in the static mapping, plus Antigravity, which stays untracked
+/// until it has a verified login identity. Decided from the harness alone,
+/// never from a read: a Claude or Codex route that cannot be mapped or read
+/// still holds.
 pub(crate) fn provider_untracked(harness_id: HarnessId) -> bool {
-    !matches!(
-        harness_id,
-        HarnessId::Mock | HarnessId::ClaudeCode | HarnessId::Codex
-    ) && provider_of(harness_id).is_none()
+    harness_id == HarnessId::Antigravity
+        || (!matches!(
+            harness_id,
+            HarnessId::Mock | HarnessId::ClaudeCode | HarnessId::Codex
+        ) && provider_of(harness_id).is_none())
 }
 
 #[cfg(test)]
@@ -1250,7 +1290,11 @@ mod tests {
         // Without a refresh token a rejected token really needs a sign-in.
         let root = tempfile::tempdir().unwrap();
         let (accounts, files) = signed_in(root.path());
-        std::fs::write(&files[0], r#"{"claudeAiOauth":{"accessToken":"a","expiresAt":0}}"#).unwrap();
+        std::fs::write(
+            &files[0],
+            r#"{"claudeAiOauth":{"accessToken":"a","expiresAt":0}}"#,
+        )
+        .unwrap();
         std::fs::write(&files[1], r#"{"tokens":{"access_token":"b"}}"#).unwrap();
         let before = files.clone().map(|f| std::fs::read(f).unwrap());
         let (url, requests) = fake_usage(Arc::new(Mutex::new((401, "{}")))).await;
@@ -1298,7 +1342,10 @@ mod tests {
     fn the_estimate_anchor_survives_a_restart() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join(ESTIMATE_FILE);
-        let (tokens, clock) = (Arc::new(AtomicU64::new(1_000)), Arc::new(MockClock::new(Utc::now())));
+        let (tokens, clock) = (
+            Arc::new(AtomicU64::new(1_000)),
+            Arc::new(MockClock::new(Utc::now())),
+        );
         let first = Estimator::new(Box::new(Shared(clock.clone())), Some(path.clone()));
         *lock(&first.totals) = Some(Arc::new(Totals(tokens.clone())));
         first.record(Provider::Codex, &reading(0.25));
@@ -1379,7 +1426,11 @@ mod tests {
     #[test]
     fn pinned_freeze_refuses_a_launch_past_the_cap_and_names_why() {
         let broker = polled([None, Some(0.95), Some(0.1)]);
-        let verdict = launch_decision(&broker, ProviderQuotaPolicy::PinnedFreeze, Provider::ClaudeCode);
+        let verdict = launch_decision(
+            &broker,
+            ProviderQuotaPolicy::PinnedFreeze,
+            Provider::ClaudeCode,
+        );
         let LaunchQuota::Refuse(why) = verdict else {
             panic!("{verdict:?}")
         };
@@ -1394,11 +1445,19 @@ mod tests {
     #[test]
     fn balanced_failover_moves_a_launch_to_the_most_headroom() {
         let broker = polled([Some(0.5), Some(0.9), Some(0.1)]);
-        let verdict = launch_decision(&broker, ProviderQuotaPolicy::BalancedFailover, Provider::ClaudeCode);
+        let verdict = launch_decision(
+            &broker,
+            ProviderQuotaPolicy::BalancedFailover,
+            Provider::ClaudeCode,
+        );
         assert_eq!(verdict, LaunchQuota::Reroute(HarnessId::Codex));
         let none = polled([Some(0.9), Some(0.9), Some(0.9)]);
         assert!(matches!(
-            launch_decision(&none, ProviderQuotaPolicy::BalancedFailover, Provider::Codex),
+            launch_decision(
+                &none,
+                ProviderQuotaPolicy::BalancedFailover,
+                Provider::Codex
+            ),
             LaunchQuota::Refuse(_)
         ));
     }

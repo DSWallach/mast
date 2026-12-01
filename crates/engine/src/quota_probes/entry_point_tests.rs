@@ -1613,6 +1613,7 @@ async fn a_harness_with_no_quota_provider_starts_once_with_an_untracked_receipt(
         HarnessId::Opencode,
         HarnessId::Devin,
         HarnessId::Hermes,
+        HarnessId::Antigravity,
     ]
     .into_iter()
     .enumerate()
@@ -1642,13 +1643,8 @@ async fn a_harness_with_no_quota_provider_starts_once_with_an_untracked_receipt(
 
 #[tokio::test]
 async fn only_a_static_lack_of_a_provider_is_exempt() {
-    // Antigravity has a quota provider, and Claude and Codex always do.
-    for harness_id in [
-        HarnessId::Antigravity,
-        HarnessId::ClaudeCode,
-        HarnessId::Codex,
-        HarnessId::Mock,
-    ] {
+    // Claude and Codex always have a provider, and a read never exempts them.
+    for harness_id in [HarnessId::ClaudeCode, HarnessId::Codex, HarnessId::Mock] {
         assert!(!provider_untracked(harness_id), "{harness_id:?}");
     }
 }
