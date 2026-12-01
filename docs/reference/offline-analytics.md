@@ -4,12 +4,12 @@ The CLI exports a snapshot of one instance with
 `mast analytics export --output <dir>`.
 Use `--profile-dir <dir>` to select an existing local profile snapshot. Mast
 takes the installation identity from the configured data directory and
-requires the snapshot to belong to the same installation. W5-T11 will
-supply ledger outcomes to the export and connect
-`mast stats --bundle <dir> [--bundle <dir> ...]` to the comparison report.
-Today the CLI leaves outcomes empty and records
-`outcome_projection_unavailable`. A missing billing database records
-`missing_usage`.
+requires the snapshot to belong to the same installation. The export reads the
+persisted outcomes ledger (`model-fit.sqlite3` in the profile directory) without
+writing to it and includes one outcome per work item, build version and role.
+`mast stats --bundle <dir> [--bundle <dir> ...]` compares bundles. A profile
+with no ledger file records `outcome_projection_unavailable`. A missing billing
+database records `missing_usage`.
 A comparison describes observed work. The controlled v0.3.0 release benchmark has
 its own inputs and results.
 
@@ -75,6 +75,31 @@ the metric distribution and do not change the cohort's completed-task count.
 The exporter takes an optional list of typed outcome observations. An absent
 projection records a bundle-level gap. An empty projection records that the
 ledger was readable and had no observations.
+
+The ledger projection writes one observation per work item, build version and
+role, with `source` set to ledger. Values the ledger cannot support stay
+absent and are never guessed.
+
+- `observation_id` is `ledger:<instance id>:<item id>:<version>:<role>`. The
+  instance prefix keeps two hosts with the same local item ID apart. A version
+  or role that needed characters replaced carries a short hash of the original
+  text, so two different versions never share an ID.
+- Role is the launch role, else the task class role. Review runs are the
+  reviewer role. An unknown role stays absent.
+- `accepted` is true on an accepted attempt or acceptance receipt, and false
+  only when every attempt was rejected. `landed` is true on any landing
+  commit and false only when every attempt was rejected.
+- `evidence.landing_sha` and `evidence.branch` hold the single distinct value.
+  Two different values leave the field absent and record a
+  `conflicting_outcome` gap for the work item. The registry branch does not
+  refill a conflicted branch.
+- `review_rounds` counts distinct review records. `repair_rounds` counts gate
+  failure retries, reports zero only when every attempt has metering, and is
+  absent otherwise.
+- `cost_usd_micros` sums each run once per role and is absent when any run in
+  the group has no price.
+- `reopens`, `integrated_green_ms`, `stronger_model_escalations` and `quota`
+  have no ledger source and stay absent.
 
 | Field | Meaning and unit |
 | --- | --- |
