@@ -2997,6 +2997,7 @@ fn arm_request(f: &Fixture) -> ArmRequest {
         build: BuildSpec { argv: vec!["true".into()], timeout_secs: None, awaiting_approval: false },
         armer_chat_id: "manager".into(),
         accept_same_family_reviewer: false,
+        expected_generation: 0,
     }
 }
 

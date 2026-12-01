@@ -50,17 +50,26 @@ impl AutolandPolicy for HostPolicy {
         else {
             return;
         };
-        let text = format!(
-            "Auto-landed {} ({}) on {} at {}. Promotion to origin/v0.3.0 stays a manual fast-forward.",
-            request.branch,
-            landing.tested_sha.get(..9).unwrap_or(&landing.tested_sha),
-            landing.target_ref,
-            landing.landed_sha.get(..9).unwrap_or(&landing.landed_sha),
-        );
+        let text = landed_notice(request, landing);
         if let Err(error) = self.launch.notify_chat(&manager, &format!("autoland-landed-{}", request.id), &text) {
             tracing::warn!(request = %request.id, %error, "merge queue: could not tell the Manager about an auto-landing");
         }
     }
+}
+
+/// What the Manager is told of an auto landing: the item, the ref, the commit
+/// the ref held before and the one it holds now.
+pub fn landed_notice(request: &LandRequest, landing: &LandedRecord) -> String {
+    let short = |sha: &str| sha.get(..9).unwrap_or(sha).to_owned();
+    format!(
+        "Auto-landed {} (work item {}, tested {}) on {}: {} to {}. Promotion to origin/v0.3.0 stays a manual fast-forward.",
+        request.branch,
+        request.work_item_id,
+        short(&landing.tested_sha),
+        landing.target_ref,
+        request.expected_target.as_deref().map_or_else(|| "an unknown commit".to_owned(), short),
+        short(&landing.landed_sha),
+    )
 }
 
 pub struct HostResolver {

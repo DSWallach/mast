@@ -74,6 +74,10 @@ pub struct ArmRequest {
     pub build: BuildSpec,
     pub armer_chat_id: String,
     pub accept_same_family_reviewer: bool,
+    /// The generation the caller last saw: 0 for a lane never armed. Arming
+    /// succeeds only from that generation; the replay of an arm that already
+    /// took is a no-op, and a replay after a later disarm is refused.
+    pub expected_generation: u64,
 }
 
 /// The integration branch of `(project, lead)` if `target_ref` is exactly one,
@@ -177,7 +181,7 @@ impl MergeQueue {
         self.inner.store.arms().is_ok()
     }
 
-    /// Arm (or re-arm) a lane. The integration ref must already exist: arming
+    /// Arm (or re-arm) a lane from the generation the caller saw. The integration ref must already exist: arming
     /// never creates it, and never accepts `main`.
     pub fn arm(&self, request: ArmRequest) -> Result<ArmRecord, MergeQueueError> {
         let integration_ref =
@@ -194,6 +198,22 @@ impl MergeQueue {
         }
         let _changes = self.changes();
         let current = self.inner.store.arm(&request.project_id, &request.lead)?;
+        let seen = current.as_ref().map_or(0, |arm| arm.arm_generation);
+        if seen != request.expected_generation {
+            if let Some(arm) = &current
+                && arm.armed
+                && arm.arm_generation == request.expected_generation + 1
+                && arm.armer_chat_id == request.armer_chat_id
+                && arm.build == request.build
+                && arm.accept_same_family_reviewer == request.accept_same_family_reviewer
+            {
+                return Ok(arm.clone());
+            }
+            return Err(invalid(format!(
+                "the lane is at generation {seen}, not {}; read it and arm again",
+                request.expected_generation
+            )));
+        }
         let now = now_ms();
         let record = ArmRecord {
             project_id: request.project_id,
@@ -204,7 +224,7 @@ impl MergeQueue {
             armed: true,
             armer_chat_id: request.armer_chat_id,
             accept_same_family_reviewer: request.accept_same_family_reviewer,
-            arm_generation: current.as_ref().map_or(1, |arm| arm.arm_generation + 1),
+            arm_generation: seen + 1,
             strikes: 0,
             armed_at: now,
             disarm_reason: None,

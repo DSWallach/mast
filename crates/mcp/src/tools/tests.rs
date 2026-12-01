@@ -433,6 +433,7 @@ async fn catalog_is_well_formed() {
             && def.name != agent_tool_names::WORK_QUEUE_READ
             && def.name != agent_tool_names::EXTERNAL_RUN_LIST
             && def.name != agent_tool_names::QUOTA_STATUS
+            // Arming is made idempotent by `expectedGeneration`, not a key.
             && def.name != agent_tool_names::MERGE_QUEUE_ARM
             && !WORKFLOW_PACK_TOOLS.contains(&def.name)
         {

@@ -49,6 +49,8 @@ struct PauseArgs {
     paused: bool,
     #[serde(default)]
     reason: Option<String>,
+    #[serde(default)]
+    expected_generation: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -383,6 +385,9 @@ impl AgentToolsService {
                 },
                 armer_chat_id: chat_id,
                 accept_same_family_reviewer: args.accept_same_family_reviewer,
+                expected_generation: args.expected_generation.ok_or_else(|| {
+                    invalid("expectedGeneration is required to arm: 0 for a lane never armed, else the lane's armGeneration")
+                })?,
             })
             .map_err(|e| invalid(e.to_string()))?;
         Ok(json!({ "armed": true, "lane": arm }))

@@ -251,8 +251,15 @@ fast-forward. `main` is never auto-landed.
 - **Verdicts.** `review_publish` calls `MergeQueue::feed_review`, which records
   the verdict on the auto request awaiting review at the named tested commit,
   once. A moved commit, a replay and a cancelled request are ignored.
-- **Notice.** An auto landing tells the Manager once per request id; startup
-  replays any notice a crash lost.
+- **Notice.** An auto landing tells the Manager once per request id, naming the
+  item, the ref, the commit the ref held before (the pre-land SHA), the tested
+  commit and the landed commit; startup replays any notice a crash lost, and
+  the notice key makes a repeat a no-op.
+- **Arming is idempotent.** `merge_queue_arm` takes `expectedGeneration` (0 for
+  a lane never armed, else the lane's `armGeneration`). Arming succeeds only
+  from that generation. A replay of an arm that took, by the same Manager with
+  the same build, returns the lane unchanged; a replay after a later disarm or
+  re-arm is refused, so it cannot re-arm a lane the Manager has since disarmed.
 - **Driver.** `spawn_driver` sleeps while nothing is armed and otherwise wakes
   on an arm, a landing or a 15 second period.
 

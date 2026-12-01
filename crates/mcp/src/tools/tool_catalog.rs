@@ -305,7 +305,7 @@ pub(super) fn work_outline_catalog() -> Vec<ToolDef> {
         },
         ToolDef {
             name: agent_tool_names::MERGE_QUEUE_ARM,
-            description: "Arm or disarm auto-landing for one lead's integration branch. Armed, the merge queue lands reviewed, tested completions only onto the local mast/int/<project>/<lead> ref; it never touches origin, main, v0.3.0 or david-rolling, which stay a manual fast-forward. Arming needs buildArgv. Only the project's Manager can call it.",
+            description: "Arm or disarm auto-landing for one lead's integration branch. Armed, the merge queue lands reviewed, tested completions only onto the local mast/int/<project>/<lead> ref; it never touches origin, main, v0.3.0 or david-rolling, which stay a manual fast-forward. Arming needs buildArgv and expectedGeneration. Only the project's Manager can call it.",
             input_schema: json!({ "type": "object", "properties": {
                 "lead": { "type": "string" },
                 "armed": { "type": "boolean" },
@@ -313,6 +313,7 @@ pub(super) fn work_outline_catalog() -> Vec<ToolDef> {
                 "buildTimeoutSecs": { "type": "integer" },
                 "acceptSameFamilyReviewer": { "type": "boolean" },
                 "reason": { "type": "string", "description": "Why, when disarming." },
+                "expectedGeneration": { "type": "integer", "minimum": 0, "description": "Required to arm: 0 for a lane never armed, else the armGeneration you last read. A replay of an arm that took is a no-op; a stale one is refused." },
                 "projectId": { "type": "string", "description": "Defaults to the project you manage." }
             }, "required": ["lead", "armed"] }),
         },
