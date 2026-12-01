@@ -180,8 +180,9 @@ fn rows(stats: &ModelStats, inputs: &Inputs<'_>) -> Vec<Row> {
         if role == LaunchRole::Reviewer && run["kind"] != "review" {
             continue;
         }
-        if let (Some(wanted), Some(recorded)) = (inputs.space_id, run["space_id"].as_str())
-            && wanted != recorded
+        // A run whose Space cannot be found, even through its task's attempt, is not this Space's.
+        if let Some(wanted) = inputs.space_id
+            && run["space_id"].as_str() != Some(wanted)
         {
             continue;
         }
@@ -333,9 +334,11 @@ fn scores(role: LaunchRole, tallies: &BTreeMap<ModelKey, Tally>) -> Vec<Scored> 
                 return None;
             }
             let n_eff = t.weight.floor();
-            let (lower, upper) = if n_eff < 1.0 {
-                (0.0, 0.0)
-            } else if role == LaunchRole::Reviewer {
+            // A lone, mostly decayed candidate has no evidence to rank by.
+            if n_eff < 1.0 {
+                return None;
+            }
+            let (lower, upper) = if role == LaunchRole::Reviewer {
                 let mean = t.findings / t.weight;
                 let variance = (t.findings_squared / t.weight - mean * mean).max(0.0);
                 let half = 1.96 * (variance / n_eff).sqrt();
@@ -505,7 +508,8 @@ fn evaluate(role: LaunchRole, rows: &[&Row], effective: &Effective) -> Evaluatio
 
 /// The smallest offered window whose hard-swap ceiling holds the p90 peak, or,
 /// when 10% or more of the runs overloaded, the smallest larger one. `None`
-/// when too few peaks are known, nothing fits, or it equals the current window.
+/// when too few peaks are known or nothing fits. It may equal the current window;
+/// `suggest` drops a field equal to the setting.
 fn window_rule(
     rows: &[&Row],
     key: &ModelKey,
@@ -539,7 +543,6 @@ fn window_rule(
         .into_iter()
         .filter(|&window| !overloaded || current.is_none_or(|current| window > current))
         .find(|&window| fits(window))
-        .filter(|&window| Some(window) != current)
 }
 
 // --- advice -------------------------------------------------------------
@@ -1295,24 +1298,114 @@ mod tests {
 
     #[test]
     fn four_peaks_are_too_few_for_a_window() {
-        let set = Effective {
-            window: Some(200_000),
-            ..Effective::default()
+        // Six runs, but only four carry a peak.
+        let mut all = peaking(4, 20_000, 200_000, 2);
+        all.extend(runs("a", 2, 50));
+        assert_eq!(window_of(all, Some(200_000), vec![100_000, 200_000]), None);
+    }
+
+    #[test]
+    fn escalation_at_twenty_percent_wins_but_at_thirty_percent_yields() {
+        let build = |escalated: usize| -> Vec<Value> {
+            let mut all = Vec::new();
+            // Both models fail the same share of runs, so only the guard separates them.
+            for (model, cost) in [("cheap", 1_000_000), ("dear", 10_000_000)] {
+                for i in 0..10 {
+                    let failed = i < escalated;
+                    let mut r = run(
+                        i + if model == "cheap" { 0 } else { 100 },
+                        model,
+                        if failed && model == "dear" {
+                            "reasoning_inadequacy"
+                        } else {
+                            "success"
+                        },
+                    );
+                    if failed && model == "cheap" {
+                        r["scored_result"] = json!("parent_quality_escalation");
+                    }
+                    r["estimated_cost_usd_micros"] = json!(cost);
+                    all.push(r);
+                }
+            }
+            all
         };
-        let found = advise_in(
+        assert_eq!(model_of(&worker(build(2))).as_deref(), Some("cheap"));
+        assert_eq!(model_of(&worker(build(3))).as_deref(), Some("dear"));
+    }
+
+    #[test]
+    fn a_review_run_counts_only_for_the_space_its_task_landed_in() {
+        let tagged = |space: Option<&str>| {
+            (0..6)
+                .map(|i| {
+                    let mut r = review(i, "rev", 2, true);
+                    if let Some(space) = space {
+                        r["space_id"] = json!(space);
+                    }
+                    r
+                })
+                .collect::<Vec<_>>()
+        };
+        let ask = |runs: Vec<Value>, space: &str| {
+            advise_in(
+                ModelStats {
+                    runs,
+                    ..ModelStats::default()
+                },
+                Effective::default(),
+                Some(space),
+                Vec::new(),
+                LaunchRole::Reviewer,
+            )
+            .state
+        };
+        assert!(matches!(
+            ask(tagged(Some("mine")), "mine"),
+            RecommendationState::Suggested { .. }
+        ));
+        let collecting = RecommendationState::Collecting {
+            have: 0,
+            need: MIN_N,
+        };
+        assert_eq!(ask(tagged(Some("mine")), "theirs"), collecting);
+        assert_eq!(ask(tagged(None), "mine"), collecting);
+    }
+
+    #[test]
+    fn a_window_equal_to_the_setting_stays_none_after_a_dismissal() {
+        let runs = peaking(6, 20_000, 200_000, 2);
+        let fresh = advise_in(
             ModelStats {
-                runs: peaking(4, 20_000, 200_000, 2),
+                runs: runs.clone(),
                 ..ModelStats::default()
             },
-            set,
+            Effective {
+                window: Some(200_000),
+                ..Effective::default()
+            },
             None,
             vec![100_000, 200_000],
             LaunchRole::Worker,
         );
-        assert!(matches!(
-            found.state,
-            RecommendationState::Collecting { have: 4, need: 5 }
-        ));
+        let RecommendationState::Suggested { fingerprint, .. } = fresh.state else {
+            panic!("{:?}", fresh.state)
+        };
+        let set_by_hand = advise_in(
+            ModelStats {
+                runs,
+                ..ModelStats::default()
+            },
+            Effective {
+                window: Some(100_000),
+                dismissed: Some(fingerprint),
+                ..Effective::default()
+            },
+            None,
+            vec![100_000, 200_000],
+            LaunchRole::Worker,
+        );
+        assert_eq!(set_by_hand.state, RecommendationState::None);
     }
 
     #[test]

@@ -322,8 +322,19 @@ a peer like `model_stats`. A suggestion equal to the current setting is
 absent, and a dismissed one stays hidden until its fingerprint changes.
 
 The UI keeps its current suggestion source when the fetch fails, including
-`unknown method` from an older peer, and asks again only when the scope or
-target device changes. The UI test filter is `models_section`.
+`unknown method` from an older peer, and asks again when the scope or target
+device changes and after any successful settings write (Accept, Dismiss or a
+chip edit). The UI test filter is `models_section`.
+
+A run's Space is read from its own terminal attempt, or, for a review run
+(which has none), from the newest attempt of the task it reviewed; a run whose
+Space cannot be found is not counted for any Space.
+
+Known gap: window advice for Lead, Manager and Coordinator needs a peak context
+and a scored attribution, and both exist only on a scored outcome, which is
+written only for a landing terminal attempt of a task (`capture.rs`, `kind='task'`).
+Roles that never land stay `Collecting` with no runs. A follow-up should record
+the peak for those roles directly.
 
 ## Subagents
 

@@ -743,19 +743,6 @@ fn unknown_method_from_peer_leaves_collecting() {
     assert_eq!(unknown.suggestion(&scope, LaunchRole::Worker), SuggestionState::None);
 }
 
-#[test]
-fn accept_after_setting_changed_does_not_write_a_stale_patch() {
-    let scope = SuggestionScope { space_id: SPACE.into(), item_id: None };
-    let before = EngineSuggestions { scope: scope.clone(), reply: engine_reply(LaunchRole::Worker, false, suggested("x")) };
-    assert!(matches!(before.suggestion(&scope, LaunchRole::Worker), SuggestionState::Suggested(_)));
-    // The engine recomputes against the new setting and now has nothing to change.
-    let after = EngineSuggestions { scope: scope.clone(), reply: engine_reply(LaunchRole::Worker, false, RecommendationState::None) };
-    let SuggestionState::Suggested(_) = after.suggestion(&scope, LaunchRole::Worker) else {
-        return;
-    };
-    panic!("accept would write a patch the setting no longer needs");
-}
-
 // ---- prices ----
 
 #[test]

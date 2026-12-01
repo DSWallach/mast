@@ -182,8 +182,14 @@ pub fn read_model_stats(root: &Path) -> Result<ModelStats, EngineError> {
         // Production fills the tier on the scored outcome, not on the run record.
         let tier = format!("COALESCE({}, r.tier)", scored("o.tier"));
         let space_id = if version >= 3 {
-            "(SELECT a.space_id FROM run_terminal_attempts a
-              WHERE a.record_id=r.record_id ORDER BY a.at DESC,a.attempt_id DESC LIMIT 1)"
+            // Only task runs have a terminal attempt of their own, so a review run takes the Space
+            // of the attempt that landed the task it reviewed.
+            "COALESCE(
+              (SELECT a.space_id FROM run_terminal_attempts a
+               WHERE a.record_id=r.record_id ORDER BY a.at DESC,a.attempt_id DESC LIMIT 1),
+              (SELECT a.space_id FROM run_terminal_attempts a
+               WHERE a.work_item_id=r.work_item_id AND a.space_id IS NOT NULL
+               ORDER BY a.at DESC,a.attempt_id DESC LIMIT 1))"
         } else {
             "NULL"
         };

@@ -2395,10 +2395,14 @@ async fn non_owner_forwards_recommendations_to_the_owner() {
     let cwd = dirs.path().join("space-cwd");
     std::fs::create_dir_all(&cwd).unwrap();
     let core_b = assemble(&dirs.path().join("b"), "device-b");
-    core_b.workspace.create_space("rec-space", "device-b", cwd.to_str().unwrap(), None, false).unwrap();
+    core_b
+        .workspace
+        .create_space("rec-space", "device-b", cwd.to_str().unwrap(), None, false)
+        .unwrap();
     let _host = core_b.start_host_relay(&relay_url);
     let core_a = assemble(&dirs.path().join("a"), "device-a");
-    let mut link_config = LinkCacheConfig::new(relay_url.clone(), Arc::new(StaticToken("test-user".into())));
+    let mut link_config =
+        LinkCacheConfig::new(relay_url.clone(), Arc::new(StaticToken("test-user".into())));
     link_config.probe_timeout = Duration::from_secs(5);
     core_a.set_links(LinkCache::new(link_config));
     let client = mast_rpc::memory_client(core_a.rpc_service());
@@ -2406,25 +2410,41 @@ async fn non_owner_forwards_recommendations_to_the_owner() {
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     let reply = loop {
-        match client.call(methods::GET_MODEL_RECOMMENDATIONS, params.clone()).await {
+        match client
+            .call(methods::GET_MODEL_RECOMMENDATIONS, params.clone())
+            .await
+        {
             Ok(value) => break value,
             Err(err) => {
-                assert!(tokio::time::Instant::now() < deadline, "relay never came up: {err}");
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "relay never came up: {err}"
+                );
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
         }
     };
-    assert_eq!(reply["ledgerAvailable"], true, "the owner's ledger answered: {reply}");
+    assert_eq!(
+        reply["ledgerAvailable"], true,
+        "the owner's ledger answered: {reply}"
+    );
     assert!(reply["recommendations"].is_array());
 
     // The same call without a target reads the caller's own store, which has no such Space.
     let local = client
-        .call(methods::GET_MODEL_RECOMMENDATIONS, serde_json::json!({"spaceId": "rec-space"}))
+        .call(
+            methods::GET_MODEL_RECOMMENDATIONS,
+            serde_json::json!({"spaceId": "rec-space"}),
+        )
         .await
         .unwrap_err();
-    assert!(local.to_string().contains("bad params: Space not found"), "an unknown Space is a bad parameter: {local}");
+    assert!(
+        local.to_string().contains("bad params: Space not found"),
+        "an unknown Space is a bad parameter: {local}"
+    );
 
-    // A method the owner does not know comes back as `unknown method`, never as an empty reply.
+    // A made-up method is rejected locally as `unknown method` and never reaches the owner, so this
+    // does not cover an older owner that lacks the method. No old builds run, so that case is waived.
     let unknown = client
         .call("GetModelRecommendationsFromTheFuture", params.clone())
         .await

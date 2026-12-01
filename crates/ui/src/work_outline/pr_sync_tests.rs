@@ -816,6 +816,25 @@ fn engine_suggestions_are_fetched_accepted_and_asked_for_again_after_the_write(c
 }
 
 #[gpui::test]
+fn accept_on_a_suggestion_equal_to_the_setting_writes_nothing(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut base = sync_snapshot(None);
+    let haiku = mast_proto::StandingRoleModel { harness: "claude-code".into(), model: Some("claude-haiku-5-5".into()) };
+    base.items.iter_mut().find(|item| item.id == API).unwrap().model_defaults.set(
+        mast_proto::LaunchRole::Worker,
+        mast_proto::RoleModelSetting { model: mast_proto::FieldSetting::Value(haiku.clone()), ..Default::default() },
+    );
+    let (overview, calls, vcx) = pr_overview(cx, dir.path(), base, model_list_reply(Ok(claude_catalog())));
+    let details = open_models(&overview, vcx, API);
+    details.update(vcx, |details, _| {
+        details.seed_suggestion_for_test(mast_proto::LaunchRole::Worker, Some(haiku.clone()), None, None, "fp-1")
+    });
+    draw(vcx);
+    press(vcx, "models-worker-accept".into());
+    assert!(role_model_calls(&calls).is_empty(), "the setting already holds the suggestion");
+}
+
+#[gpui::test]
 fn a_failed_recommendations_fetch_keeps_the_collecting_state_and_is_not_retried(cx: &mut gpui::TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     // `default_reply` answers `unknown method`, as an older host does.
