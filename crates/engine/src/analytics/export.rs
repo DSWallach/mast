@@ -12,7 +12,8 @@ use std::{
 };
 
 /// Export from a local registry and token database. The caller reads ledger
-/// outcomes through W5-T11's read-only projection, before invoking the exporter.
+/// outcomes with `ledger::read_ledger` before invoking the exporter; `None`
+/// records that the ledger was unavailable.
 /// For a frozen cutoff across stores, pass databases from the same quiesced capture.
 pub fn export_local(
     destination: &Path,
@@ -65,10 +66,19 @@ pub fn export_local_with_gaps(
                 .iter()
                 .map(|item| (item.id.as_str(), &item.evidence))
                 .collect();
+            // A conflict leaves the branch unknown on purpose, so the registry must not refill it.
+            let conflicted: BTreeSet<&str> = outcome_gaps
+                .iter()
+                .filter(|gap| gap.kind == GapKind::ConflictingOutcome)
+                .filter_map(|gap| gap.subject_id.as_deref())
+                .collect();
             for outcome in &mut outcomes {
                 if let Some(item) = outcome.item_id.as_deref().and_then(|id| items.get(id)) {
                     outcome.evidence.w_task = outcome.evidence.w_task.take().or(item.w_task.clone());
-                    outcome.evidence.branch = outcome.evidence.branch.take().or(item.branch.clone());
+                    if !outcome.item_id.as_deref().is_some_and(|id| conflicted.contains(id)) {
+                        outcome.evidence.branch =
+                            outcome.evidence.branch.take().or(item.branch.clone());
+                    }
                 }
             }
             snapshot.outcomes = outcomes;

@@ -570,4 +570,60 @@ mod ledger_projection {
         let unsafe_item = stats(vec![run("a", "task", "../escape", Some(1))], vec![]);
         assert!(project(&unsafe_item, "instance").outcomes.is_empty());
     }
+
+    #[test]
+    fn two_branches_for_one_task_leave_the_branch_unknown_with_a_gap() {
+        let other = model_fit::OutcomeProjection { branch: "work/other".into(), ..attempt("b", metered()) };
+        let split = stats(vec![], vec![attempt("a", metered()), other]);
+        assert!(only(&split).evidence.branch.is_none());
+        assert_eq!(
+            project(&split, "instance").gaps,
+            vec![Gap { kind: GapKind::ConflictingOutcome, subject_id: Some(ITEM.into()) }]
+        );
+        let same = stats(vec![], vec![attempt("a", metered()), attempt("b", metered())]);
+        assert_eq!(only(&same).evidence.branch.as_deref(), Some("work/task"));
+        assert!(project(&same, "instance").gaps.is_empty());
+    }
+
+    #[test]
+    fn a_missing_role_is_none_and_the_launch_role_beats_the_class_role() {
+        let mut untyped = run("a", "task", ITEM, Some(1));
+        untyped["task_role"] = Value::Null;
+        let missing = only(&stats(vec![untyped], vec![]));
+        assert_eq!(missing.role, None);
+        assert!(missing.observation_id.ends_with(":unknown"), "{}", missing.observation_id);
+
+        let mut launched = run("a", "task", ITEM, Some(1));
+        launched["launch_role"] = "reviewer".into();
+        let rows = project(&stats(vec![launched], vec![]), "instance").outcomes;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].role, Some(TaskRole::Reviewer));
+    }
+
+    #[test]
+    fn a_ledger_without_build_columns_gives_unknown_builds() {
+        let mut old = run("a", "task", ITEM, Some(1));
+        let fields = old.as_object_mut().unwrap();
+        fields.remove("build");
+        fields.remove("build_revision");
+        let row = only(&stats(vec![old], vec![]));
+        assert_eq!(row.build, Build::default());
+        assert!(row.observation_id.contains(":unknown:"), "{}", row.observation_id);
+    }
+
+    #[test]
+    fn versions_that_sanitize_alike_keep_distinct_ids() {
+        let versioned = |record: &str, version: &str| {
+            let mut row = run(record, "task", ITEM, Some(1));
+            row["build"] = version.into();
+            row
+        };
+        let both = stats(vec![versioned("a", "x+a"), versioned("b", "x_a")], vec![]);
+        let rows = project(&both, "instance").outcomes;
+        let ids: std::collections::BTreeSet<_> = rows.iter().map(|r| r.observation_id.as_str()).collect();
+        assert_eq!((rows.len(), ids.len()), (2, 2), "{ids:?}");
+        // A clean version is used as is.
+        let clean = only(&stats(vec![versioned("a", "0.3.0")], vec![]));
+        assert_eq!(clean.observation_id, format!("ledger:instance:{ITEM}:0.3.0:implementer"));
+    }
 }

@@ -4,6 +4,7 @@ use crate::merge_queue::terminal::RetryCause;
 use crate::model_fit::{self, Metered, ModelStats, TerminalMetering};
 use anyhow::{Result, anyhow};
 use mast_proto::TaskRole;
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
@@ -243,10 +244,17 @@ fn role_text(role: TaskRole) -> String {
         .unwrap_or_else(|| "unknown".into())
 }
 
-/// A version or role as one id component.
+/// A version or role as one id component. Text that needed characters replaced
+/// carries a short hash of the original, so "x+a" and "x_a" stay distinct.
 fn part(value: &str) -> String {
-    value
+    let clean: String = value
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '.' { c } else { '_' })
-        .collect()
+        .collect();
+    if clean == value {
+        return clean;
+    }
+    let digest = Sha256::digest(value.as_bytes());
+    let hash: String = digest.iter().take(4).map(|byte| format!("{byte:02x}")).collect();
+    format!("{clean}.h{hash}")
 }

@@ -7,8 +7,9 @@ use mast_engine::{
     EngineCore, EngineProfile, HarnessRegistry,
     analytics::{
         bundle,
+        export::export_local_with_gaps,
         report::compare_bundles,
-        schema::{ClassSource, GapKind},
+        schema::{Build, ClassSource, Gap, GapKind, OutcomeProjection, OutcomeSource, TaskEvidence},
     },
     model_fit::{AttemptEnd, ModelFitLedger, RunRecord, RunUsage},
 };
@@ -243,10 +244,84 @@ async fn analytics_export_projects_the_ledger_and_repeats_exactly_from_one_snaps
     // No price store, so cost is unknown rather than zero.
     assert_eq!(outcome.cost_usd_micros, None);
     assert_eq!(first.snapshot.outcomes, second.snapshot.outcomes);
+    assert_eq!(first.snapshot.gaps, second.snapshot.gaps);
     assert_eq!(first.manifest.counts, second.manifest.counts);
 
     // Reading the second export alongside the first changes nothing.
     let alone = compare_bundles(&[root.path().join("first")]).unwrap();
     let both = compare_bundles(&[root.path().join("first"), root.path().join("second")]).unwrap();
     assert_eq!(serde_json::to_vec(&alone.cohorts).unwrap(), serde_json::to_vec(&both.cohorts).unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn export_fills_task_evidence_from_the_registry_but_never_refills_a_conflict() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    let core = EngineCore::assemble_with_profile(
+        EngineProfile::local(&data).unwrap(),
+        Arc::new(HarnessRegistry::new()),
+        mast_proto::HarnessId::Mock,
+        None,
+    )
+    .unwrap();
+    core.workspace
+        .create_space("fixture-space", &core.device_id, root.path().to_str().unwrap(), None, false)
+        .unwrap();
+    let mut items = Vec::new();
+    for (chat, title, branch) in [
+        ("steady-chat", "W5-T13 steady", "work/registry-steady"),
+        ("split-chat", "W5-T14 split", "work/registry-split"),
+    ] {
+        core.workspace
+            .create_chat(chat, Some("fixture-space"), None, None, None)
+            .unwrap();
+        core.workspace.rename_chat(chat, title).unwrap();
+        core.workspace.set_chat_branch(chat, branch).unwrap();
+        items.push(core.workspace.ensure_chat_work_item(chat).unwrap());
+    }
+    core.workspace.persist_registry_now().unwrap();
+    drop(core);
+    let profile = data.join("profiles").join("local");
+    let row = |id: &str, item: &str| OutcomeProjection {
+        observation_id: id.into(),
+        item_id: Some(item.into()),
+        evidence: TaskEvidence::default(),
+        class: None,
+        role: Some(TaskRole::Implementer),
+        build: Build::default(),
+        source: OutcomeSource::Ledger,
+        accepted: None,
+        landed: None,
+        review_rounds: None,
+        reopens: None,
+        repair_rounds: None,
+        integrated_green_ms: None,
+        stronger_model_escalations: None,
+        quota: None,
+        cost_usd_micros: None,
+    };
+    let conflict = Gap {
+        kind: GapKind::ConflictingOutcome,
+        subject_id: Some(items[1].to_string()),
+    };
+    let output = root.path().join("bundle");
+    export_local_with_gaps(
+        &output,
+        "fixture-instance",
+        &profile.join("docs.sqlite3"),
+        &profile.join("token-usage.sqlite3"),
+        Some(vec![row("o-steady", items[0].as_str()), row("o-split", items[1].as_str())]),
+        vec![conflict.clone()],
+    )
+    .unwrap();
+    let read = bundle::read(&output).unwrap();
+    let outcome = |id: &str| read.snapshot.outcomes.iter().find(|o| o.observation_id == id).unwrap();
+    // The registry supplies the task code and branch the ledger left empty.
+    assert_eq!(outcome("o-steady").evidence.w_task.as_deref(), Some("W5-T13"));
+    assert_eq!(outcome("o-steady").evidence.branch.as_deref(), Some("work/registry-steady"));
+    // A conflicted branch stays unknown; only the task code is filled.
+    assert_eq!(outcome("o-split").evidence.w_task.as_deref(), Some("W5-T14"));
+    assert_eq!(outcome("o-split").evidence.branch, None);
+    // Gaps from the projection reach the bundle.
+    assert!(read.snapshot.gaps.contains(&conflict));
 }
