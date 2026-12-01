@@ -1601,6 +1601,38 @@ mod cost {
         assert!(stats.runs[0]["price_version"].is_string());
     }
 
+    #[tokio::test]
+    async fn roles_split_runs_count_unpriced_apart_and_list_mixed_price_versions() {
+        let (root, ledger, store) = priced_ledger().await;
+        let tagged = |chat: &str, role: Option<&str>| RunRecord {
+            launch_role: role.map(Into::into),
+            ..sonnet(chat, Some(full_usage()))
+        };
+        assert!(ledger.record_run(&tagged("r1", Some("reviewer"))).unwrap());
+        store.refresh(&list("9e-6")).await;
+        assert!(ledger.record_run(&tagged("r2", Some("reviewer"))).unwrap());
+        let unpriced = RunRecord { model: Some("mystery".into()), ..tagged("r3", Some("reviewer")) };
+        assert!(ledger.record_run(&unpriced).unwrap());
+        assert!(ledger.record_run(&tagged("n1", None)).unwrap());
+
+        let roles = read_model_stats(root.path()).unwrap().roles;
+        let by = |role: Option<&str>| {
+            roles.iter().find(|r| r["launch_role"].as_str() == role).unwrap().clone()
+        };
+        let reviewer = by(Some("reviewer"));
+        assert_eq!(reviewer["runs"], 3);
+        assert_eq!(reviewer["priced_runs"], 2);
+        assert_eq!(reviewer["unpriced_runs"], 1);
+        assert_eq!(reviewer["input"], 3000);
+        assert_eq!(reviewer["input_known_runs"], 3);
+        assert_eq!(reviewer["price_versions"].as_array().unwrap().len(), 2);
+        assert_eq!(reviewer["estimated_cost_usd_micros"], 9_075 + 15_075);
+        let none = by(None);
+        assert_eq!(none["runs"], 1);
+        assert_eq!(none["unpriced_runs"], 0);
+        assert_eq!(roles.len(), 2);
+    }
+
     fn request() -> RunRequest {
         RunRequest {
             prompt: "test".into(),
