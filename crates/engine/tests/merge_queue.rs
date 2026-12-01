@@ -2401,7 +2401,7 @@ async fn model_fit_recovers_landed_review_pins_and_infrastructure_from_the_queue
         version: None,
         effort: None,
         tier: None,
-        context_window_tokens: None,
+        context_window_tokens: Some(200_000),
         peak_context_tokens: None,
         usage: None,
         end: AttemptEnd::Reported(sha.clone()),
@@ -2433,12 +2433,60 @@ async fn model_fit_recovers_landed_review_pins_and_infrastructure_from_the_queue
     *f.builder.start_error.lock().unwrap() = Some("host refused to start".into());
     f.drive();
     assert_eq!(f.state(&infra).state, LandState::Failed);
+    let infra_retry = f
+        .queue
+        .submit(f.request("infra-item", &infra_sha, None))
+        .unwrap();
+    f.queue.cancel(&infra_retry.id, "withdrawn").unwrap();
 
-    // Simulate stopping after queue commits with no ledger receiver. Reopen
-    // twice to exercise both crash recovery and duplicate observation replay.
-    assert!(read_model_stats(&f.root).unwrap().terminal_attempts.is_empty());
+    // Give the queued receipts a historical revision so recovery must use
+    // the saved marker even when the process running the replay has changed.
+    let queue_db = rusqlite::Connection::open(f.root.join("queue/merge-queue.sqlite3")).unwrap();
+    assert_eq!(
+        queue_db
+            .execute(
+                "UPDATE requests SET data=json_set(data,
+                '$.terminal.build.build_revision','saved-terminal-revision',
+                '$.savedVerdicts[0].build.build_revision','saved-review-revision')
+             WHERE id=?1",
+                [&request.id],
+            )
+            .unwrap(),
+        1,
+    );
+    drop(queue_db);
+
+    assert!(
+        read_model_stats(&f.root)
+            .unwrap()
+            .terminal_attempts
+            .is_empty()
+    );
     drop(ledger);
-    for _ in 0..2 {
+    let ledger_db = rusqlite::Connection::open(f.root.join("model-fit.sqlite3")).unwrap();
+    let mut first_snapshot = None;
+    for missing in [None, Some("review"), Some("terminal"), None] {
+        match missing {
+            Some("review") => assert_eq!(
+                ledger_db
+                    .execute(
+                        "DELETE FROM run_records WHERE kind='review' AND work_item_id=?1",
+                        [&event.work_item_id],
+                    )
+                    .unwrap(),
+                1
+            ),
+            Some("terminal") => assert_eq!(
+                ledger_db
+                    .execute(
+                        "DELETE FROM run_terminal_attempts WHERE attempt_id=?1",
+                        [&request.id],
+                    )
+                    .unwrap(),
+                1
+            ),
+            _ => {}
+        }
         let queue = MergeQueue::open(&f.root.join("queue"), f.builds.clone()).unwrap();
         let ledger = ModelFitLedger::open(&f.root).unwrap();
         let recorder = ledger.observe_merge_queue(
@@ -2447,21 +2495,92 @@ async fn model_fit_recovers_landed_review_pins_and_infrastructure_from_the_queue
         assert_eq!(land_for_completion(&workspace, &queue, &resolver, &event).unwrap().unwrap().id, request.id);
         drop(queue);
         recorder.await.unwrap();
+
+        let snapshot = serde_json::to_vec(&read_model_stats(&f.root).unwrap()).unwrap();
+        match &first_snapshot {
+            Some(first) => assert_eq!(&snapshot, first, "replay with missing {missing:?}"),
+            None => first_snapshot = Some(snapshot),
+        }
     }
     let stats = read_model_stats(&f.root).unwrap();
     assert_eq!(stats.outcomes.len(), 1);
     assert_eq!(stats.outcomes[0]["attribution"], "success");
-    assert_eq!(stats.terminal_attempts.len(), 3);
-    let terminal = |id: &str| stats.terminal_attempts.iter().find(|row| row.attempt_id == id).unwrap();
-    assert_eq!(terminal(&request.id).landed_sha.as_deref(), Some(f.queue.landed(&event.work_item_id).unwrap().unwrap().landed_sha.as_str()));
+    assert_eq!(stats.terminal_attempts.len(), 4);
+    let first_export = serde_json::to_vec(&stats).unwrap();
+    let second_export = serde_json::to_vec(&read_model_stats(&f.root).unwrap()).unwrap();
+    assert_eq!(first_export, second_export);
+    let terminal = |id: &str| {
+        stats
+            .terminal_attempts
+            .iter()
+            .find(|row| row.attempt_id == id)
+            .unwrap()
+    };
+    assert_eq!(
+        terminal(&request.id).landed_sha.as_deref(),
+        Some(
+            f.queue
+                .landed(&event.work_item_id)
+                .unwrap()
+                .unwrap()
+                .landed_sha
+                .as_str()
+        )
+    );
     assert_eq!(terminal(&request.id).accepted, Some(true));
+    assert_eq!(
+        terminal(&request.id).build_revision,
+        "saved-terminal-revision"
+    );
+    let metering = &terminal(&request.id).metering;
+    use mast_engine::model_fit::Metered;
+    assert_eq!(
+        metering.operation_id,
+        Metered::Known(mast_proto::dispatch_operation_id(
+            mast_proto::DispatchKind::Review,
+            &event.work_item_id,
+            &sha,
+        )),
+    );
+    assert_eq!(metering.device_id, Metered::Known("device".into()));
+    assert_eq!(metering.package_id, Metered::default());
+    assert_eq!(
+        metering.task_role,
+        Metered::Known(mast_proto::TaskRole::Implementer)
+    );
+    assert_eq!(metering.context_window_tokens, Some(200_000));
+    let acceptance = metering.acceptance_receipt.as_ref().unwrap();
+    let landing = metering.landing_receipt.as_ref().unwrap();
+    assert_eq!(acceptance.reviewed_sha, sha);
+    assert_eq!(landing.target_ref, LEAD_REF);
+    assert_eq!(
+        Some(landing.sha.as_str()),
+        terminal(&request.id).landed_sha.as_deref()
+    );
+    assert!(landing.at_ms >= acceptance.at_ms);
     assert_eq!(terminal(&pinned.id).experiment_pinned, Some(true));
     assert_eq!(terminal(&pinned.id).attribution, "excluded");
     assert_eq!(terminal(&infra.id).terminal_outcome, "infra");
     assert_eq!(terminal(&infra.id).attribution, "excluded");
-    let reviews: Vec<_> = stats.runs.iter().filter(|row| row["kind"] == "review" && row["work_item_id"] == event.work_item_id).collect();
+    assert_eq!(
+        terminal(&infra.id).metering.infrastructure_failure,
+        Some(InfraKind::BuildHost)
+    );
+    let retry = terminal(&infra_retry.id).metering.retry.as_ref().unwrap();
+    assert_eq!(retry.previous_attempt_id, infra.id);
+    assert_eq!(
+        retry.cause,
+        mast_engine::merge_queue::terminal::RetryCause::Infrastructure
+    );
+    let reviews: Vec<_> = stats
+        .runs
+        .iter()
+        .filter(|row| row["kind"] == "review" && row["work_item_id"] == event.work_item_id)
+        .collect();
     assert_eq!(reviews.len(), 1);
+    assert_eq!(reviews[0]["record_id"], acceptance.review_record_id);
     assert_eq!(reviews[0]["approved"], true);
+    assert_eq!(reviews[0]["build_revision"], "saved-review-revision");
     assert_eq!(reviews[0]["cross_family"], true);
     assert!(reviews[0]["findings_high"].is_null());
 }
@@ -2549,6 +2668,20 @@ async fn model_fit_shares_gate_scores_and_scores_a_second_request_from_the_same_
             .count(),
         1
     );
+    let retry_evidence = stats
+        .terminal_attempts
+        .iter()
+        .find(|row| row.attempt_id == retry.id)
+        .unwrap()
+        .metering
+        .retry
+        .as_ref()
+        .unwrap();
+    assert_eq!(retry_evidence.previous_attempt_id, failed.id);
+    assert_eq!(
+        retry_evidence.cause,
+        mast_engine::merge_queue::terminal::RetryCause::GateFailure
+    );
     for (id, status) in [(failed.id, "gate_failed"), (retry.id, "landed")] {
         let attempt = stats
             .terminal_attempts
@@ -2565,5 +2698,145 @@ async fn model_fit_shares_gate_scores_and_scores_a_second_request_from_the_same_
                 .count(),
             1
         );
+    }
+}
+
+#[tokio::test]
+async fn model_fit_distinguishes_stale_refs_withdrawal_and_recovered_landing() {
+    use mast_engine::artifacts::ArtifactsService;
+    use mast_engine::model_fit::{ModelFitLedger, read_model_stats};
+
+    for case in [
+        "stale",
+        "missing_ref",
+        "old_candidate",
+        "cancelled",
+        "unverifiable",
+        "recovered",
+    ] {
+        let f = Fixture::new(&[]);
+        let request = if case == "old_candidate" {
+            git(&f.repo, &["update-ref", LEAD_REF, &f.base]);
+            let sha = f.branch("worker", &[("worker.txt", "1\n")]);
+            let request = f.queue.submit(f.request("item-1", &sha, None)).unwrap();
+            *f.builder.exit.lock().unwrap() = Some(0);
+            f.drive();
+            let ready = f.state(&request);
+            f.queue
+                .record_verdict(&ready.id, approve(ready.candidate_sha.as_ref().unwrap()))
+                .unwrap();
+            f.state(&ready)
+        } else {
+            ready_to_land(&f)
+        };
+        let reviewed_sha = &request.verdict.as_ref().unwrap().reviewed_sha;
+        let (workspace, _) = completion_event(&f, "worker", &request.tested_sha);
+        let candidate = request.candidate_sha.as_ref().unwrap();
+        match case {
+            "stale" => {
+                // Another path already integrated the tested commit.
+                git(&f.repo, &["update-ref", LEAD_REF, &request.tested_sha]);
+                f.drive();
+            }
+            "missing_ref" => {
+                git(&f.repo, &["update-ref", "-d", LEAD_REF]);
+                f.drive();
+            }
+            "old_candidate" => {
+                let other = f.branch("other", &[("other.txt", "2\n")]);
+                git(&f.repo, &["update-ref", LEAD_REF, &other]);
+                f.drive();
+                let replacement = f.state(&request);
+                assert_eq!(replacement.state, LandState::AwaitingReview);
+                assert_ne!(replacement.candidate_sha, request.candidate_sha);
+                assert!(replacement.verdict.is_none());
+                f.queue.cancel(&request.id, "withdrawn").unwrap();
+            }
+            "cancelled" => {
+                f.queue.cancel(&request.id, "withdrawn").unwrap();
+            }
+            "unverifiable" => {
+                let moved = f.root.join("moved-repo");
+                // The candidate may have landed, but the queue cannot read the ref.
+                git(&f.repo, &["update-ref", LEAD_REF, candidate]);
+                std::fs::rename(&f.repo, &moved).unwrap();
+                let cancelled = f.queue.force_cancel(&request.id, "unreadable").unwrap();
+                assert!(
+                    cancelled
+                        .reason
+                        .unwrap()
+                        .contains("landing status unverifiable")
+                );
+                std::fs::rename(&moved, &f.repo).unwrap();
+            }
+            "recovered" => {
+                git(&f.repo, &["update-ref", LEAD_REF, candidate]);
+                f.queue.cancel(&request.id, "too late").unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let queue = MergeQueue::open(&f.root.join("queue"), f.builds.clone()).unwrap();
+        let ledger = ModelFitLedger::open(&f.root).unwrap();
+        let recorder = ledger
+            .observe_merge_queue(
+                &queue,
+                workspace.clone(),
+                ArtifactsService::new(workspace),
+                None,
+            )
+            .unwrap();
+        queue.tick();
+        drop(queue);
+        recorder.await.unwrap();
+
+        let stats = read_model_stats(&f.root).unwrap();
+        let [terminal] = stats.terminal_attempts.as_slice() else {
+            panic!("expected one terminal observation for {case}");
+        };
+        let [review] = stats.runs.as_slice() else {
+            panic!("expected one review observation for {case}");
+        };
+        assert_eq!(review["reviewed_sha"], reviewed_sha.as_str());
+        assert_eq!(review["approved"], true);
+        if case == "recovered" {
+            assert_eq!(terminal.terminal_outcome, "landed");
+            assert_eq!(
+                terminal.metering.landing_receipt.as_ref().unwrap().sha,
+                *candidate
+            );
+        } else {
+            let expected = if case == "missing_ref" {
+                "infra"
+            } else {
+                "cancelled"
+            };
+            assert_eq!(terminal.terminal_outcome, expected, "{case}");
+            assert!(terminal.metering.landing_receipt.is_none(), "{case}");
+            assert!(terminal.scored_outcome_id.is_none(), "{case}");
+        }
+        if case == "missing_ref" {
+            assert_eq!(
+                terminal.metering.infrastructure_failure,
+                Some(InfraKind::Git)
+            );
+        }
+        if case == "stale" {
+            assert!(
+                terminal
+                    .metering
+                    .target_requeues
+                    .is_some_and(|count| count > 0)
+            );
+            assert_eq!(terminal.accepted, Some(true));
+        }
+        if case == "old_candidate" {
+            assert!(terminal.metering.acceptance_receipt.is_none());
+        } else {
+            let receipt = terminal.metering.acceptance_receipt.as_ref().unwrap();
+            assert_eq!(
+                receipt.review_record_id,
+                review["record_id"].as_str().unwrap()
+            );
+        }
     }
 }

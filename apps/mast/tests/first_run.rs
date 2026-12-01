@@ -210,7 +210,9 @@ async fn agent_tool_uses_mcp_dispatch_and_engine_idempotency() {
 
 #[test]
 fn stats_json_reads_local_ledger_and_leaves_a_fresh_home_untouched() {
-    use mast_engine::model_fit::{AttemptEnd, ModelFitLedger, RunRecord};
+    use mast_engine::model_fit::{
+        AttemptEnd, ModelFitLedger, ModelTier, RunRecord, RunUsage, TaskResult,
+    };
     let home = tempfile::tempdir().unwrap();
     let root = home.path();
     let data = root.join("mast");
@@ -222,15 +224,21 @@ fn stats_json_reads_local_ledger_and_leaves_a_fresh_home_untouched() {
             .env_clear()
             .env("HOME", root)
             .env("MAST_DATA_DIR", &data)
-            .output().unwrap();
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
     };
-    assert_eq!(stats()["ledger_available"], false);
+    let empty: serde_json::Value = serde_json::from_slice(&stats()).unwrap();
+    assert_eq!(empty["ledger_available"], false);
     assert!(!data.exists());
     std::fs::create_dir_all(&store).unwrap();
     let ledger = ModelFitLedger::open(&store).unwrap();
-    ledger.record_run(&RunRecord {
+    let mut run = RunRecord {
         record_id: "run".into(),
         work_item_id: "item".into(),
         chat_id: "chat".into(),
@@ -242,20 +250,47 @@ fn stats_json_reads_local_ledger_and_leaves_a_fresh_home_untouched() {
         model: Some("claude-sonnet-5-5".into()),
         version: None,
         effort: None,
-        tier: None,
+        tier: Some(ModelTier::Medium),
         context_window_tokens: None,
         peak_context_tokens: None,
-        usage: None,
+        usage: Some(RunUsage {
+            input: Some(300),
+            output: Some(100),
+            ..RunUsage::default()
+        }),
         end: AttemptEnd::Reported("abcdef0".into()),
         canary: false,
         experiment_pinned: false,
         link: None,
-    }).unwrap();
-    let report = stats();
+    };
+    ledger.record_run(&run).unwrap();
+    run.end = AttemptEnd::VerifiedGate {
+        attempt_id: "attempt".into(),
+        result: TaskResult::CleanPass,
+    };
+    ledger.record_run(&run).unwrap();
+    let first_export = stats();
+    let second_export = stats();
+    assert_eq!(first_export, second_export);
+    let report: serde_json::Value = serde_json::from_slice(&first_export).unwrap();
     assert_eq!(report["ledger_available"], true);
     assert_eq!(report["runs"][0]["tested_sha"], "abcdef0");
-    assert!(report["runs"][0]["build"].as_str().is_some_and(|b| !b.is_empty()));
-    assert!(report["runs"][0]["build_revision"].as_str().is_some_and(|b| !b.is_empty()));
+    assert!(
+        report["runs"][0]["build"]
+            .as_str()
+            .is_some_and(|b| !b.is_empty())
+    );
+    assert!(
+        report["runs"][0]["build_revision"]
+            .as_str()
+            .is_some_and(|b| !b.is_empty())
+    );
+    assert_eq!(report["runs"][0]["task_role"], "implementer");
+    assert_eq!(report["runs"][0]["input"], 300);
+    assert_eq!(report["runs"][0]["output"], 100);
+    assert_eq!(report["outcomes"].as_array().unwrap().len(), 1);
+    assert!(report["outcomes"][0]["outcome_id"].as_str().is_some());
     assert!(report["runs"][0]["estimated_cost_usd_micros"].is_null());
+    assert_eq!(report["runs"][0]["price_rate_date"], "unknown");
     assert!(!data.join("local-profile.json").exists());
 }
