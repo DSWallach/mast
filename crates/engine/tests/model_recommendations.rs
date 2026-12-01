@@ -9,7 +9,7 @@ fn run(index: usize, model: &str, role: &str) -> RunRecord {
         record_id: mast_proto::derive_id(&format!("run-{index}-{model}-{role}"), "model-fit-attempt"),
         work_item_id: format!("item-{index}"),
         chat_id: format!("chat-{index}-{model}-{role}"),
-        parent_chat_id: Some("manager".into()),
+        parent_chat_id: Some("parent-chat-zz9".into()),
         at_start: 1_000 + index as i64,
         at_end: 2_000 + index as i64,
         task_class: mast_proto::TaskClass::default(),
@@ -119,7 +119,7 @@ fn recommendations_section_leaks_nothing() {
     let dir = fixture(3, 6);
     let stats = read_model_stats(dir.path()).unwrap();
     let text = serde_json::to_string(&stats.recommendations).unwrap();
-    for forbidden in ["chat-", "item-", "manager", "record_id", dir.path().to_str().unwrap()] {
+    for forbidden in ["chat-", "item-", "parent-chat-zz9", "record_id", dir.path().to_str().unwrap()] {
         assert!(!text.contains(forbidden), "section leaks {forbidden}: {text}");
     }
 }
