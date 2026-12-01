@@ -68,6 +68,7 @@ pub mod merge_queue;
 pub mod manager_controls;
 pub mod manager_status;
 pub mod model_fit;
+pub mod pricing;
 pub(crate) mod model_defaults;
 mod model_catalogs;
 pub mod orchestrator_wakes;
