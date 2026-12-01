@@ -51,7 +51,6 @@ impl CardState {
         self.store.clone()
     }
 
-    #[cfg(test)]
     pub(super) fn collapse(&mut self) {
         self.collapsed = true;
     }
