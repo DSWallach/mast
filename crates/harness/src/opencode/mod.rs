@@ -200,6 +200,23 @@ fn variant_to_level(id: &str) -> Option<ReasoningLevel> {
 }
 
 /// A kernel-assigned free localhost port, released for the child to claim.
+/// Value of `OPENCODE_CLIENT` for the servers Mast spawns.
+const OPENCODE_CLIENT_ID: &str = "mast";
+
+/// The `opencode serve` invocation: loopback port, per-run password and the
+/// Mast client identity.
+fn serve_command(exe: &std::path::Path, port: u16, password: &str) -> Command {
+    let mut cmd = Command::new(exe);
+    cmd.arg("serve")
+        .arg("--port")
+        .arg(port.to_string())
+        .arg("--hostname")
+        .arg("127.0.0.1")
+        .env("OPENCODE_SERVER_PASSWORD", password)
+        .env("OPENCODE_CLIENT", OPENCODE_CLIENT_ID);
+    cmd
+}
+
 fn free_localhost_port() -> Option<u16> {
     std::net::TcpListener::bind(("127.0.0.1", 0))
         .and_then(|l| l.local_addr())
@@ -641,15 +658,8 @@ impl Server {
             HarnessError::Protocol("no free localhost port for opencode serve".into())
         })?;
         let password = uuid::Uuid::new_v4().to_string();
-        let mut cmd = Command::new(exe);
+        let mut cmd = serve_command(exe, port, &password);
         crate::export_scheduled_task(&mut cmd, scheduled);
-        cmd.arg("serve")
-            .arg("--port")
-            .arg(port.to_string())
-            .arg("--hostname")
-            .arg("127.0.0.1")
-            .env("OPENCODE_SERVER_PASSWORD", &password)
-            .env("OPENCODE_CLIENT", "zeron");
         if let Some(tools) = tools {
             cmd.env("OPENCODE_CONFIG_CONTENT", tools.opencode_config_content());
         }

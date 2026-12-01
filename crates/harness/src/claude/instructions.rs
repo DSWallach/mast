@@ -78,7 +78,7 @@ fn help_text(exe: &Path) -> std::io::Result<String> {
 pub(super) fn default_dir(model_discovery_cwd: Option<&Path>) -> PathBuf {
     match model_discovery_cwd.and_then(Path::parent) {
         Some(store_root) => store_root.join("instructions"),
-        None => std::env::temp_dir().join(format!("zeron-instructions-{}", std::process::id())),
+        None => std::env::temp_dir().join(format!("mast-instructions-{}", std::process::id())),
     }
 }
 

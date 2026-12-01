@@ -735,7 +735,7 @@ impl AcpSessionState {
         self.prompt_seq += 1;
         self.current_prompt_id = self
             .prompt_complete_extension
-            .then(|| format!("zeron-p{}", self.prompt_seq));
+            .then(|| format!("mast-p{}", self.prompt_seq));
         self.prompt_stall_deadline = self.prompt_stall.map(|d| tokio::time::Instant::now() + d);
         self.turn = Some(prompt_turn(
             self.client.clone(),
@@ -1227,7 +1227,7 @@ pub(super) async fn run_session(session: Session) {
     // settled ids are remembered so a STALE `prompt_complete` (a late replay
     // of an already-settled prompt) can never settle a newer turn.
     let prompt_seq: u64 = 1;
-    let current_prompt_id = prompt_complete_extension.then(|| format!("zeron-p{prompt_seq}"));
+    let current_prompt_id = prompt_complete_extension.then(|| format!("mast-p{prompt_seq}"));
     let completed_prompts: VecDeque<String> = VecDeque::new();
     // `MAST_ACP_PROMPT_STALL_MS` overrides the spec's bound; 0 disables.
     let prompt_stall: Option<Duration> = match mast_proto::env::var("MAST_ACP_PROMPT_STALL_MS")

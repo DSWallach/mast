@@ -507,7 +507,7 @@ impl ClaudeHarness {
             shutdown_child(&mut child, self.kill_grace).await;
             return Err(HarnessError::Protocol("claude child has no stdio".into()));
         };
-        const PROBE_ID: &str = "zeron-command-probe";
+        const PROBE_ID: &str = "mast-command-probe";
         let discovery = async {
             let request = serde_json::json!({
                 "type": "control_request",
@@ -1796,7 +1796,7 @@ mod tests {
     fn tools_injection() -> crate::AgentToolsInjection {
         crate::AgentToolsInjection {
             server_name: "mast-agent".into(),
-            command: PathBuf::from("/opt/zeron/bin/zeron"),
+            command: PathBuf::from("/opt/mast/bin/mast"),
             args: vec!["mcp".into()],
             env: std::collections::BTreeMap::from([(
                 "MAST_AGENT_TOKEN".into(),
