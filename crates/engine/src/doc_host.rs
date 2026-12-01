@@ -7020,16 +7020,6 @@ impl DocHost {
                 continue;
             }
             lock(&self.inner.revision_wait_started).remove(&entry.id);
-            // Test seam: reject this command as a start that failed would.
-            if self.test_hook("reject_command", &handle.chat_id) {
-                if let Err(err) = self.inner.store.mark_processed(&entry.id) {
-                    tracing::error!(chat = %handle.chat_id, error = %err,
-                        "processed-ledger write failed; halting drain");
-                    return;
-                }
-                self.resolve_command(handle, &entry.id, SessionCommandStatus::Rejected, Some("injected rejection"));
-                continue;
-            }
             let submitted_through_quota = sessions.has_turn_quota()
                 && disposition == CommandDisposition::Execute
                 && Self::is_quota_gated(&entry.payload);
@@ -7041,6 +7031,24 @@ impl DocHost {
                     return;
                 }
                 skipped.insert(entry.id.clone());
+                continue;
+            }
+            // A quota-submitted command is marked only after it runs, so a drain
+            // that listed it before another finished it must look again.
+            if submitted_through_quota && self.inner.store.is_processed(&entry.id).unwrap_or(false) {
+                lock(&self.inner.executing).remove(&entry.id);
+                continue;
+            }
+            // Test seam: reject this command as a start that failed would.
+            if self.test_hook("reject_command", &handle.chat_id) {
+                if let Err(err) = self.inner.store.mark_processed(&entry.id) {
+                    tracing::error!(chat = %handle.chat_id, error = %err,
+                        "processed-ledger write failed; halting drain");
+                    lock(&self.inner.executing).remove(&entry.id);
+                    return;
+                }
+                self.resolve_command(handle, &entry.id, SessionCommandStatus::Rejected, Some("injected rejection"));
+                lock(&self.inner.executing).remove(&entry.id);
                 continue;
             }
             // Test seam: a command is about to execute (its turn starts after this).
