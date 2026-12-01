@@ -1127,13 +1127,14 @@ mod tests {
         let (built, slice) = build_packet_with_profile(&packet("small"), compile_with);
         assert!(built.unwrap().layers[2].starts_with("# Space Rules"));
         assert!(slice.is_some_and(|s| !s.text.is_empty()));
-        // A task that leaves about 60 tokens: the slice shrinks to fit, the packet builds.
+        // A task that leaves about 85 tokens: the slice shrinks to fit, the packet builds.
         let plain = crate::context_slice::build_packet(&packet("small")).unwrap();
-        let filler = "x ".repeat((3000 - plain.estimated_tokens as usize - 60) * 2);
+        let filler = "x ".repeat((3000 - plain.estimated_tokens as usize - 85) * 2);
         let (built, slice) = build_packet_with_profile(&packet(&filler), compile_with);
         let built = built.expect("the packet still builds");
         assert!(built.estimated_tokens <= 3000);
-        assert!(slice.is_some_and(|s| s.tokens <= 60));
+        let (full, used) = (compile_with(None).tokens, slice.unwrap());
+        assert!(used.tokens <= 83 && used.tokens < full && !used.text.is_empty(), "{} vs {full}", used.tokens);
         // No room at all: built without the slice rather than refused.
         let filler = "x ".repeat((3000 - plain.estimated_tokens as usize) * 2 - 8);
         let (built, slice) = build_packet_with_profile(&packet(&filler), compile_with);
