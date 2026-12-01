@@ -429,7 +429,7 @@ pub(super) fn hand_off_card(dialog: &HandOffDialog, viewport_height: f32, theme:
         })
         .when_some(dialog.error.clone(), |card, error| card.child(div().mt(px(8.0)).text_color(theme.warning).child(SharedString::from(error))))
         .child(div().mt(px(16.0)).flex().justify_end().gap(px(8.0))
-            .child(popover::btn_ghost(theme, "Cancel", "hand-off-cancel").id("hand-off-cancel").on_click(cx.listener(|this, _, window, cx| { this.cancel_work_outline_modal(window, cx); })))
+            .child(popover::btn_ghost(theme, "Cancel", "hand-off-cancel").id("hand-off-cancel").debug_selector(|| "hand-off-cancel".into()).on_click(cx.listener(|this, _, window, cx| { this.cancel_work_outline_modal(window, cx); })))
             .child(popover::btn_primary(theme, if dialog.submitting { "Handing off…" } else { "Hand off" }).id("hand-off-submit").debug_selector(|| "hand-off-submit".into()).on_click(cx.listener(|this, _, _, cx| this.submit_hand_off(cx)))))
         .into_any_element()
 }
