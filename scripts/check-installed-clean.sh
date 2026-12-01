@@ -31,7 +31,10 @@ if ! diff -u scripts/installed-dependency-tree.txt "$tree_file"; then
   exit 1
 fi
 
-# Fail closed if the host refuses to lower the build priority.
+# Stamp the installed binary with this checkout, then fail closed if the host
+# refuses to lower the build priority.
+MAST_USAGE_BUILD_REVISION="$(sh scripts/build-revision.sh)"
+export MAST_USAGE_BUILD_REVISION
 python3 -c 'import os; os.nice(10); os.execvp("cargo", ["cargo", "build", "--profile", "installed", "-p", "mast", "--bin", "mast", "--locked"])'
 binary="${CARGO_TARGET_DIR:-target}/installed/mast"
 nm "$binary" > "$symbol_file"

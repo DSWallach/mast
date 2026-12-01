@@ -298,6 +298,10 @@ run_logged() {
         fi
         setup=cwd
         cd "$dir" || exit 1
+        if [ -z "${MAST_USAGE_BUILD_REVISION:-}" ] && [ -f scripts/build-revision.sh ]; then
+            MAST_USAGE_BUILD_REVISION=$(sh scripts/build-revision.sh) || MAST_USAGE_BUILD_REVISION=
+            [ -n "$MAST_USAGE_BUILD_REVISION" ] && export MAST_USAGE_BUILD_REVISION
+        fi
         setup=cargo-unavailable
         command -v "$1" >/dev/null 2>&1 || exit 1
         trap - 0
