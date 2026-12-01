@@ -471,8 +471,8 @@ check "select checks out the commit before counting" 0 "selected 3" -- sel "$one
 check "start a job on the slot" 0 "started" -- co "$three" $tag-sel1 sleep
 check "select refuses to move a busy slot" 1 "slot a busy" -- sel "$one"
 [ "$(head_of)" = "$three" ] && pass "a refused select left the busy tree alone" || fail "select moved a busy slot"
-check "select refuses a commit the host lacks" 1 "is not on this host" -- sel 0123456789012345678901234567890123456789
 check "stop the busy job" 0 "stopped" -- rc stop h $tag-sel1
+check "select refuses a commit the host lacks" 1 "is not on this host" -- sel 0123456789012345678901234567890123456789
 
 check "--checkout refuses a path outside HOME" 2 "Usage" -- rc start --checkout ../repo "$one" t 0 h wt a $tag-co6 -- cargo ok
 check "--checkout refuses an option-like commit" 2 "Usage" -- rc start --checkout Work/repo --force t 0 h wt a $tag-co7 -- cargo ok
