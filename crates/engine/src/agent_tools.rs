@@ -369,6 +369,11 @@ impl AgentTokens {
         lock(&self.in_flight).get(chat).copied().unwrap_or(0) + recorded
     }
 
+    #[doc(hidden)]
+    pub fn peer_call_store_for_test(&self) -> Option<Arc<crate::peer_call::PeerCallStore>> {
+        self.peer_calls.get().cloned()
+    }
+
     /// The record of unresolved peer writes, opened from `data_dir` the first time.
     pub(crate) fn peer_call_store(&self, data_dir: &std::path::Path) -> std::io::Result<Arc<crate::peer_call::PeerCallStore>> {
         if let Some(store) = self.peer_calls.get() {
