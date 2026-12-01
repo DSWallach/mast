@@ -360,6 +360,7 @@ impl UsageSnapshot {
                     resets_at: w.resets_at,
                     scope: UsageWindowScope::AccountWide,
                     credit_budget_fraction: None,
+                    models: Vec::new(),
                 })
                 .collect(),
             plan_label,
@@ -1884,7 +1885,10 @@ impl AgentAccounts {
                 if std::env::var_os("MAST_TEST_ANTIGRAVITY_USAGE_JSON").is_none() {
                     return Err(unavailable());
                 }
-                (self.antigravity_usage().await.ok_or_else(unavailable)?, None)
+                let usage = self.antigravity_usage().await.ok_or_else(unavailable)?;
+                let account =
+                    (!antigravity_env_overridden()).then(antigravity_default_probe_account);
+                (usage, account)
             }
             _ => return Err(unavailable()),
         };
@@ -2046,6 +2050,9 @@ impl AgentAccounts {
                     return Err(unverified());
                 }
                 codex_probe_account(&auth).ok_or_else(unverified)
+            }
+            HarnessId::Antigravity if !antigravity_env_overridden() => {
+                Ok(antigravity_default_probe_account())
             }
             _ => Err(unverified()),
         }
@@ -2477,8 +2484,38 @@ fn quota_windows_complete(harness: HarnessId, usage: &UsageSnapshot) -> bool {
     match harness {
         HarnessId::Codex if usage.plan_label.as_deref() == Some("ChatGPT Free") => has("Month"),
         HarnessId::ClaudeCode | HarnessId::Codex => has("Session") && has("Week"),
+        HarnessId::Antigravity => {
+            !usage.windows.is_empty()
+                && usage.windows.iter().all(|window| {
+                    window.used_fraction.is_finite()
+                        && (0.0..=1.0).contains(&window.used_fraction)
+                        && !window.label.trim().is_empty()
+                })
+        }
         _ => !usage.windows.is_empty(),
     }
+}
+
+/// Deterministic single-default account for local `agy` billing (`~/.gemini`).
+pub(crate) fn antigravity_default_probe_account() -> ProbeAccount {
+    let pool: [u8; 32] = Sha256::digest(b"antigravity-local-default-account").into();
+    let generation: [u8; 32] = Sha256::digest(b"antigravity-local-default-generation").into();
+    ProbeAccount::new(pool, generation)
+}
+
+/// Whether a single `(key, value)` environment entry overrides Antigravity's
+/// default local account.
+fn is_antigravity_override_var(key: &std::ffi::OsStr, value: &std::ffi::OsStr) -> bool {
+    !value.is_empty()
+        && key
+            .to_str()
+            .is_some_and(|name| name.starts_with("GEMINI_") || name.starts_with("GOOGLE_"))
+}
+
+/// Any non-empty `GEMINI_*` or `GOOGLE_*` environment override prevents binding
+/// to the single local default Antigravity account so quota fails closed.
+fn antigravity_env_overridden() -> bool {
+    std::env::vars_os().any(|(key, value)| is_antigravity_override_var(&key, &value))
 }
 
 fn quota_login_generation(access_token: &str) -> [u8; 32] {
@@ -2938,6 +2975,7 @@ fn claude_usage_windows(body: &serde_json::Value) -> Option<UsageSnapshot> {
             resets_at: parse_when(w.get("resets_at")),
             scope,
             credit_budget_fraction: None,
+            models: Vec::new(),
         })
     };
     let mut windows = Vec::new();
@@ -3002,6 +3040,7 @@ fn claude_usage_windows(body: &serde_json::Value) -> Option<UsageSnapshot> {
                 resets_at: parse_when(extra.get("resets_at")),
                 scope: UsageWindowScope::AccountWide,
                 credit_budget_fraction: Some(spent as f32),
+                models: Vec::new(),
             });
         }
     }
@@ -3036,10 +3075,38 @@ fn cursor_usage_window(body: &serde_json::Value) -> Option<AgentUsageWindow> {
     })
 }
 
-/// Windows from `agy /usage`. `Gemini Models` carries the account's `Session`
-/// (5h) and `Week` windows; every other bucket in every model group (Carbon,
-/// Neon, Hydrogen, Argon, Flash, and any group added later) is kept as its own
-/// window scoped to that group, so none is dropped.
+/// Extract member model names from an Antigravity group's `description`, e.g.
+/// `"Models within this group: Gemini 4 Neon, Gemini 4 Carbon"`.
+fn parse_antigravity_group_models(description: Option<&str>) -> Vec<String> {
+    let Some(desc) = description else {
+        return Vec::new();
+    };
+    let Some((_, list)) = desc.split_once(':') else {
+        return Vec::new();
+    };
+    list.split(',')
+        .map(|entry| entry.trim().trim_end_matches('.').trim())
+        .filter(|entry| !entry.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+/// Normalize Antigravity's sentinel epoch-zero timestamp (`1970-01-01T00:00:00Z`)
+/// on untouched buckets to `None`, while preserving real non-zero past reset
+/// timestamps so stale-window checks still fire.
+fn parse_antigravity_reset(value: Option<&serde_json::Value>) -> Option<DateTime<Utc>> {
+    let dt = parse_when(value)?;
+    if dt == DateTime::<Utc>::UNIX_EPOCH {
+        None
+    } else {
+        Some(dt)
+    }
+}
+
+/// Windows from `agy /usage`. Every Antigravity group (e.g. `Gemini Models`,
+/// `Claude and GPT models`, or per-model groups if split further) is scoped to
+/// its own `UsageWindowScope::ModelFamily` with its member models preserved so
+/// an exhausted group does not block models in another group.
 fn parse_antigravity_usage(body: &serde_json::Value) -> Option<UsageSnapshot> {
     let groups = body
         .get("command")
@@ -3047,81 +3114,91 @@ fn parse_antigravity_usage(body: &serde_json::Value) -> Option<UsageSnapshot> {
         .and_then(|d| d.get("groups"))
         .and_then(|g| g.as_array())?;
 
-    let window = |label: String, used_fraction: f32, resets_at, scope| ScopedUsageWindow {
-        label,
-        used_fraction,
-        resets_at,
-        scope,
-        credit_budget_fraction: None,
-    };
-    let mut session_window = None;
-    let mut week_window = None;
-    let mut other_windows = Vec::new();
+    let mut windows = Vec::new();
 
     for group in groups {
-        let group_name = group.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        let group_name = group
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
         let Some(buckets) = group.get("buckets").and_then(|v| v.as_array()) else {
             continue;
         };
-        for bucket in buckets {
-            let window_str = bucket.get("window").and_then(|v| v.as_str()).unwrap_or("");
-            let remaining = bucket
-                .get("remaining_fraction")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(1.0);
-            let used_fraction = (1.0 - remaining).clamp(0.0, 1.0) as f32;
-            let resets_at = parse_when(bucket.get("reset_time"));
-            let account_wide = UsageWindowScope::AccountWide;
-
-            if group_name == "Gemini Models" {
-                if window_str == "5h" {
-                    session_window =
-                        Some(window("Session".into(), used_fraction, resets_at, account_wide));
-                    continue;
-                }
-                if window_str == "weekly" {
-                    week_window =
-                        Some(window("Week".into(), used_fraction, resets_at, account_wide));
-                    continue;
-                }
-            }
-            if window_str == "5h" && session_window.is_none() {
-                session_window =
-                    Some(window("Session".into(), used_fraction, resets_at, account_wide));
-                continue;
-            }
-            if window_str == "weekly" && week_window.is_none() {
-                week_window = Some(window("Week".into(), used_fraction, resets_at, account_wide));
-                continue;
-            }
-
-            // A per-group bucket. Several groups share bucket names ("Five Hour
-            // Limit Remaining"), so the group leads the label unless the
-            // bucket's own name already names it.
-            let bucket_name = bucket.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let label = if bucket_name.is_empty() {
-                group_name.to_string()
-            } else if group_name.is_empty()
-                || bucket_name.to_ascii_lowercase().contains(&group_name.to_ascii_lowercase())
-            {
-                bucket_name.to_string()
-            } else {
-                format!("{group_name} · {bucket_name}")
-            };
-            let scope = if group_name.is_empty() || group_name == "Gemini Models" {
-                UsageWindowScope::AccountWide
-            } else {
-                UsageWindowScope::ModelFamily(group_name.to_string())
-            };
-            other_windows.push(window(label, used_fraction, resets_at, scope));
+        if buckets.is_empty() {
+            continue;
         }
+        let models = parse_antigravity_group_models(
+            group.get("description").and_then(|v| v.as_str()),
+        );
+        let scope = if group_name.is_empty() {
+            // An unnamed group cannot be scoped to a model family; fail closed.
+            UsageWindowScope::AccountWide
+        } else {
+            UsageWindowScope::ModelFamily(group_name.to_string())
+        };
+
+        let mut five_hour = Vec::new();
+        let mut weekly = Vec::new();
+        let mut other = Vec::new();
+
+        for bucket in buckets {
+            // Fail closed on missing, non-numeric, non-finite, or out-of-range
+            // remaining_fraction rather than silently defaulting to 1.0 (0% used).
+            let remaining = bucket.get("remaining_fraction").and_then(|v| v.as_f64())?;
+            if !remaining.is_finite() || !(0.0..=1.0).contains(&remaining) {
+                return None;
+            }
+            let used_fraction = (1.0 - remaining).clamp(0.0, 1.0) as f32;
+            let resets_at = parse_antigravity_reset(bucket.get("reset_time"));
+            let window_str = bucket.get("window").and_then(|v| v.as_str()).unwrap_or("");
+            let bucket_name = bucket
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            let contains_group = !group_name.is_empty()
+                && bucket_name
+                    .to_ascii_lowercase()
+                    .contains(&group_name.to_ascii_lowercase());
+
+            let label = match window_str {
+                "5h" if !group_name.is_empty() && !contains_group => {
+                    format!("{group_name} · 5h")
+                }
+                "5h" if group_name.is_empty() => "5h".to_string(),
+                "weekly" if !group_name.is_empty() && !contains_group => {
+                    format!("{group_name} · Week")
+                }
+                "weekly" if group_name.is_empty() => "Week".to_string(),
+                _ if bucket_name.is_empty() => group_name.to_string(),
+                _ if group_name.is_empty() || contains_group => bucket_name.to_string(),
+                _ => format!("{group_name} · {bucket_name}"),
+            };
+            if label.trim().is_empty() {
+                return None;
+            }
+
+            let entry = ScopedUsageWindow {
+                label,
+                used_fraction,
+                resets_at,
+                scope: scope.clone(),
+                credit_budget_fraction: None,
+                models: models.clone(),
+            };
+            match window_str {
+                "5h" => five_hour.push(entry),
+                "weekly" => weekly.push(entry),
+                _ => other.push(entry),
+            }
+        }
+
+        windows.extend(five_hour);
+        windows.extend(weekly);
+        windows.extend(other);
     }
 
-    let windows: Vec<ScopedUsageWindow> = session_window
-        .into_iter()
-        .chain(week_window)
-        .chain(other_windows)
-        .collect();
     (!windows.is_empty()).then_some(UsageSnapshot {
         windows,
         plan_label: None,
@@ -3985,11 +4062,23 @@ mod tests {
 
         let snapshot = parse_antigravity_usage(&body).expect("snapshot");
         assert_eq!(snapshot.windows.len(), 3);
-        assert_eq!(snapshot.windows[0].label, "Session");
+        assert_eq!(snapshot.windows[0].label, "Gemini Models · 5h");
+        assert_eq!(
+            snapshot.windows[0].scope,
+            UsageWindowScope::ModelFamily("Gemini Models".into())
+        );
         assert!((snapshot.windows[0].used_fraction - (1.0 - 0.42276158928871155) as f32).abs() < 1e-5);
-        assert_eq!(snapshot.windows[1].label, "Week");
+        assert_eq!(snapshot.windows[1].label, "Gemini Models · Week");
+        assert_eq!(
+            snapshot.windows[1].scope,
+            UsageWindowScope::ModelFamily("Gemini Models".into())
+        );
         assert!((snapshot.windows[1].used_fraction - (1.0 - 0.8147699236869812) as f32).abs() < 1e-5);
         assert_eq!(snapshot.windows[2].label, "Gemini 4 Argon Weekly Limit");
+        assert_eq!(
+            snapshot.windows[2].scope,
+            UsageWindowScope::ModelFamily("Gemini 4 Argon".into())
+        );
     }
 
     #[test]
@@ -4001,10 +4090,22 @@ mod tests {
             })
         };
         let body = serde_json::json!({ "command": { "data": { "groups": [
-            { "name": "Gemini Models", "buckets": [
-                bucket("Five Hour Limit Remaining", "5h", 0.5),
-                bucket("Weekly Limit Remaining", "weekly", 0.75),
-            ]},
+            {
+                "name": "Gemini Models",
+                "description": "Models within this group: Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Hydrogen",
+                "buckets": [
+                    bucket("Weekly Limit Remaining", "weekly", 0.75),
+                    bucket("Five Hour Limit Remaining", "5h", 0.5),
+                ]
+            },
+            {
+                "name": "Claude and GPT models",
+                "description": "Models within this group: Claude Opus 5.5, Claude Sonnet 5.5",
+                "buckets": [
+                    bucket("Weekly Limit Remaining", "weekly", 0.9),
+                    bucket("Five Hour Limit Remaining", "5h", 0.8),
+                ]
+            },
             { "name": "Gemini 4 Carbon", "buckets": [
                 bucket("Five Hour Limit Remaining", "5h", 0.9),
                 bucket("Gemini 4 Carbon Weekly Limit", "weekly", 0.2),
@@ -4026,15 +4127,25 @@ mod tests {
         assert_eq!(
             rows,
             [
-                ("Session", 0.5, UsageWindowScope::AccountWide),
-                ("Week", 0.25, UsageWindowScope::AccountWide),
-                ("Gemini 4 Carbon · Five Hour Limit Remaining", 0.1, family("Gemini 4 Carbon")),
+                ("Gemini Models · 5h", 0.5, family("Gemini Models")),
+                ("Gemini Models · Week", 0.25, family("Gemini Models")),
+                ("Claude and GPT models · 5h", 0.2, family("Claude and GPT models")),
+                ("Claude and GPT models · Week", 0.1, family("Claude and GPT models")),
+                ("Gemini 4 Carbon · 5h", 0.1, family("Gemini 4 Carbon")),
                 ("Gemini 4 Carbon Weekly Limit", 0.8, family("Gemini 4 Carbon")),
-                ("Gemini 4 Neon · Weekly Limit Remaining", 0.6, family("Gemini 4 Neon")),
-                ("Gemini 4 Hydrogen · Weekly Limit Remaining", 0.4, family("Gemini 4 Hydrogen")),
+                ("Gemini 4 Neon · Week", 0.6, family("Gemini 4 Neon")),
+                ("Gemini 4 Hydrogen · Week", 0.4, family("Gemini 4 Hydrogen")),
                 ("Gemini 4 Argon Weekly Limit", 0.9, family("Gemini 4 Argon")),
                 ("Gemini 3.8 Flash · Daily Limit Remaining", 0.7, family("Gemini 3.8 Flash")),
             ]
+        );
+        assert_eq!(
+            snapshot.windows[0].models,
+            vec!["Gemini 4 Neon", "Gemini 4 Carbon", "Gemini 4 Hydrogen"]
+        );
+        assert_eq!(
+            snapshot.windows[2].models,
+            vec!["Claude Opus 5.5", "Claude Sonnet 5.5"]
         );
         assert!(snapshot.windows.iter().all(|w| w.resets_at.is_some()));
         // A payload with no buckets at all is still not a snapshot.
@@ -4042,6 +4153,112 @@ mod tests {
             "command": { "data": { "groups": [{ "name": "Gemini Models", "buckets": [] }] } }
         }))
         .is_none());
+    }
+
+    #[test]
+    fn antigravity_parser_normalizes_epoch_zero_and_fails_closed_on_malformed_buckets() {
+        let body = serde_json::json!({ "command": { "data": { "groups": [
+            {
+                "name": "Claude and GPT models",
+                "description": "Models within this group: Claude Opus 5.5, Claude Sonnet 5.5",
+                "buckets": [
+                    { "id": "3p-5h", "name": "Five Hour Limit Remaining", "window": "5h", "remaining_fraction": 1.0, "reset_time": "1970-01-01T00:00:00Z" },
+                    { "id": "3p-weekly", "name": "Weekly Limit Remaining", "window": "weekly", "remaining_fraction": 0.5, "reset_time": "2020-01-01T00:00:00Z" }
+                ]
+            }
+        ]}}});
+        let snapshot = parse_antigravity_usage(&body).expect("snapshot");
+        // Non-Gemini group is NOT promoted to AccountWide even when Gemini Models is absent.
+        assert_eq!(
+            snapshot.windows[0].scope,
+            UsageWindowScope::ModelFamily("Claude and GPT models".into())
+        );
+        // Epoch zero on untouched bucket is normalized to None.
+        assert!(snapshot.windows[0].resets_at.is_none());
+        // Non-zero past timestamp is preserved so stale checks still fire.
+        assert!(snapshot.windows[1].resets_at.is_some());
+        assert!(quota_windows_complete(HarnessId::Antigravity, &snapshot));
+
+        // Missing remaining_fraction fails closed (never defaults to 1.0 / 0% used).
+        assert!(parse_antigravity_usage(&serde_json::json!({ "command": { "data": { "groups": [
+            { "name": "Gemini Models", "buckets": [
+                { "id": "gemini-5h", "window": "5h", "reset_time": "2026-12-01T19:00:00Z" }
+            ]}
+        ]}}})).is_none());
+        // Non-numeric remaining_fraction fails closed.
+        assert!(parse_antigravity_usage(&serde_json::json!({ "command": { "data": { "groups": [
+            { "name": "Gemini Models", "buckets": [
+                { "id": "gemini-5h", "window": "5h", "remaining_fraction": "0.5" }
+            ]}
+        ]}}})).is_none());
+        // Out-of-range remaining_fraction fails closed.
+        assert!(parse_antigravity_usage(&serde_json::json!({ "command": { "data": { "groups": [
+            { "name": "Gemini Models", "buckets": [
+                { "id": "gemini-5h", "window": "5h", "remaining_fraction": -0.1 }
+            ]}
+        ]}}})).is_none());
+        assert!(parse_antigravity_usage(&serde_json::json!({ "command": { "data": { "groups": [
+            { "name": "Gemini Models", "buckets": [
+                { "id": "gemini-5h", "window": "5h", "remaining_fraction": 1.5 }
+            ]}
+        ]}}})).is_none());
+
+        // quota_windows_complete rejects NaN, negative, >1.0, and empty windows.
+        let mut bad = snapshot.clone();
+        bad.windows[0].used_fraction = f32::NAN;
+        assert!(!quota_windows_complete(HarnessId::Antigravity, &bad));
+        bad.windows[0].used_fraction = -0.01;
+        assert!(!quota_windows_complete(HarnessId::Antigravity, &bad));
+        bad.windows[0].used_fraction = 1.01;
+        assert!(!quota_windows_complete(HarnessId::Antigravity, &bad));
+        bad.windows.clear();
+        assert!(!quota_windows_complete(HarnessId::Antigravity, &bad));
+    }
+
+    #[test]
+    fn antigravity_default_account_is_deterministic_and_env_overrides_fail_closed() {
+        let a = antigravity_default_probe_account();
+        let b = antigravity_default_probe_account();
+        assert!(a == b);
+        assert!(a.same_pool(&b));
+
+        use std::ffi::OsStr;
+        assert!(is_antigravity_override_var(OsStr::new("GEMINI_API_KEY"), OsStr::new("k")));
+        assert!(is_antigravity_override_var(OsStr::new("GEMINI_HOME"), OsStr::new("/tmp/g")));
+        assert!(is_antigravity_override_var(OsStr::new("GOOGLE_API_KEY"), OsStr::new("k")));
+        assert!(!is_antigravity_override_var(OsStr::new("GEMINI_API_KEY"), OsStr::new("")));
+        assert!(!is_antigravity_override_var(OsStr::new("MAST_TEST_ANTIGRAVITY_USAGE_JSON"), OsStr::new("{}")));
+    }
+
+    #[tokio::test]
+    async fn antigravity_managed_pin_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let accounts = AgentAccounts::new(AgentAccountsConfig {
+            data_dir: dir.path().join("data"),
+            claude_config_dir: dir.path().join("claude"),
+            claude_config_file: dir.path().join("claude-config.json"),
+            codex_home: dir.path().join("codex"),
+            cursor_sdk_auth_file: dir.path().join("cursor.json"),
+        });
+        let managed = ManagedAccounts::new(crate::managed_accounts::ManagedAccountsConfig::new(
+            &dir.path().join("managed"),
+            dir.path().join("default-claude"),
+            dir.path().join("default-codex"),
+        ));
+        assert!(managed.create(HarnessId::Antigravity, "Work").is_err());
+        let claude_id = managed.create(HarnessId::ClaudeCode, "Work").unwrap().id;
+        assert!(
+            accounts
+                .quota_managed_account(&managed, HarnessId::Antigravity, &claude_id)
+                .await
+                .is_err()
+        );
+        assert!(
+            accounts
+                .quota_probe_managed(&managed, HarnessId::Antigravity, &claude_id)
+                .await
+                .is_err()
+        );
     }
 
     #[test]

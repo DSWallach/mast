@@ -534,6 +534,7 @@ pub(crate) trait LaunchQuotaGate: Send + Sync {
     async fn admit(
         &self,
         harness: mast_proto::HarnessId,
+        model: Option<&str>,
         allow_reroute: bool,
         read_only: bool,
     ) -> (crate::quota_probes::LaunchQuota, Option<crate::quota_probes::LaunchReservation>);
@@ -691,7 +692,14 @@ impl WorkItemLaunchService {
         if read_only && !mast_harness::capabilities(config.harness).read_only {
             return Err(read_only_unsupported(config.harness));
         }
-        let (quota, reservation) = gate.admit(config.harness, allow_reroute, read_only).await;
+        let (quota, reservation) = gate
+            .admit(
+                config.harness,
+                config.model.as_deref(),
+                allow_reroute,
+                read_only,
+            )
+            .await;
         ticket.reservation = reservation;
         match quota {
             crate::quota_probes::LaunchQuota::Proceed => Ok(resumed),
@@ -3738,7 +3746,7 @@ mod launch_quota_tests {
 
     #[async_trait]
     impl LaunchQuotaGate for FakeGate {
-        async fn admit(&self, _: HarnessId, _: bool, _: bool) -> (LaunchQuota, Option<LaunchReservation>) {
+        async fn admit(&self, _: HarnessId, _: Option<&str>, _: bool, _: bool) -> (LaunchQuota, Option<LaunchReservation>) {
             self.admissions.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let (quota, id) = self.script.lock().unwrap().pop_front().expect("one scripted answer per admission");
             let released = self.released.clone();

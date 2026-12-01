@@ -53,10 +53,11 @@ impl HeldHarness {
         Self::build(steering, true, HarnessId::Mock)
     }
 
-    /// A harness the quota gate does not exempt, so queued rows go through
-    /// the deferred transcript write.
+    /// A harness the quota gate does not exempt as Mock, so queued rows go
+    /// through the deferred transcript write (using an untracked harness so no
+    /// live quota probe is needed).
     fn gated(steering: SteeringMode) -> (Arc<Self>, Arc<Mutex<Vec<String>>>) {
-        Self::build(steering, false, HarnessId::Antigravity)
+        Self::build(steering, false, HarnessId::Pi)
     }
 
     fn build(steering: SteeringMode, asks: bool, id: HarnessId) -> (Arc<Self>, Arc<Mutex<Vec<String>>>) {

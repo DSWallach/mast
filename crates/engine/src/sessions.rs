@@ -726,19 +726,29 @@ impl SessionsEngine {
     /// completed exchange the run task fires it for still-untitled chats.
     pub fn set_titles(&self, titles: crate::titles::TitleGenerator) {
         let sessions = Arc::downgrade(&self.inner);
-        titles.set_quota(Arc::new(move |harness: HarnessId, account_id: Option<String>| {
-            let sessions = sessions.clone();
-            futures::FutureExt::boxed(async move {
-                let Some(inner) = sessions.upgrade() else {
-                    return Err("the engine stopped".into());
-                };
-                let usage = inner.token_usage.get().cloned();
-                match inner.turn_gate() {
-                    Some(gate) => gate.admit_optional(harness, account_id.as_deref(), usage).await,
-                    None => Ok(None),
-                }
-            })
-        }));
+        titles.set_quota(Arc::new(
+            move |harness: HarnessId, account_id: Option<String>, model: Option<String>| {
+                let sessions = sessions.clone();
+                futures::FutureExt::boxed(async move {
+                    let Some(inner) = sessions.upgrade() else {
+                        return Err("the engine stopped".into());
+                    };
+                    let usage = inner.token_usage.get().cloned();
+                    match inner.turn_gate() {
+                        Some(gate) => {
+                            gate.admit_optional(
+                                harness,
+                                model.as_deref(),
+                                account_id.as_deref(),
+                                usage,
+                            )
+                            .await
+                        }
+                        None => Ok(None),
+                    }
+                })
+            },
+        ));
         let _ = self.inner.titles.set(titles);
     }
 
@@ -1693,6 +1703,7 @@ impl SessionsEngine {
                             command_id: command_id.as_deref(),
                         },
                         harness_id,
+                        request.model.as_deref(),
                         self.chat_account_pin(chat_id, harness_id)
                             .filter(|pin| !pin.is_empty())
                             .as_deref(),
@@ -4813,6 +4824,7 @@ async fn drive_run(
                     command_id,
                 },
                 harness_id,
+                request.model.as_deref(),
                 start.account_id.as_deref(),
                 None,
                 inner.token_usage.get().cloned(),
