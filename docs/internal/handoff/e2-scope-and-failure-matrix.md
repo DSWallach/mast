@@ -50,7 +50,7 @@ Cases: R = replay of the same operation id/event; S = engine restart mid-operati
 - R: archiving an already-archived chat cancels nothing further and does not error.
 - S: restart after archive but before cancel completes: recovery or startup sweep cancels any Queued/AwaitingApproval job whose owner is archived; Running jobs reach `cancelled` through the existing stop path (stop_reason "cancel", reaper retry).
 - X: job id already finished or missing: skip with no error. Owner chat missing: treat as archived.
-- C: archive vs a user/waiter cancel on the same job: `cancel_from` already re-reads, so the job ends Cancelled once. Archive vs job start: a job that started meanwhile is stopped, not left running. Hand-off: the successor chat takes over as owner before the old chat is archived, so its jobs survive. Jobs shared with another waiting chat only detach the archived chat. A merge-queue build job is cancelled with the queue request failing as Cancelled (the question of who owns queue build jobs is open, see decision below).
+- C: archive vs a user/waiter cancel on the same job: `cancel_from` already re-reads, so the job ends Cancelled once. Archive vs job start: a job that started meanwhile is stopped, not left running. Hand-off: the successor chat takes over as owner before the old chat is archived, so its jobs survive. Jobs shared with another waiting chat only detach the archived chat. A merge-queue build job is cancelled with the queue request failing as Cancelled (Decision 2 adopted the owner-chat ownership rule).
 
 ### E. quota replay (item 5, f15d6571)
 - R: same operation id after a successful enqueue: no extra reservation, no second enqueue, no provider start; returns the first outcome.
