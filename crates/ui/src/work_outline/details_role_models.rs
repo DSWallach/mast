@@ -324,6 +324,7 @@ impl WorkItemDetails {
                     .debug_selector(|| "role-model-error".into()),
             );
         }
+        section = section.child(self.render_price_controls(theme, cx));
         section
             .child(crate::components::outline_execution_line(
                 "Used by new Claude Code chats started without a model: Managers and workers. Running chats keep their model.".into(),

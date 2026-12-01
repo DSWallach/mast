@@ -387,6 +387,16 @@ impl WorkOutlineActions {
         self.call(methods::LIST_MODELS, params, decode_json::<Vec<mast_proto::Model>>)
     }
 
+    /// The cached model price status on `target_device` (this device when `None`).
+    pub(crate) fn pricing_status(&self, target_device: Option<String>) -> Task<Result<serde_json::Value, WorkOutlineError>> {
+        self.call(methods::GET_PRICING_STATUS, targeted(target_device), decode_json::<serde_json::Value>)
+    }
+
+    /// Fetch the model price list now on `target_device`.
+    pub(crate) fn refetch_pricing(&self, target_device: Option<String>) -> Task<Result<serde_json::Value, WorkOutlineError>> {
+        self.call(methods::REFETCH_PRICING, targeted(target_device), decode_json::<serde_json::Value>)
+    }
+
     pub(crate) fn get_friction_settings(&self) -> Task<Result<mast_proto::FrictionSettings, WorkOutlineError>> {
         self.call(methods::GET_FRICTION_SETTINGS, serde_json::json!({}), decode_json::<mast_proto::FrictionSettings>)
     }
@@ -1154,4 +1164,12 @@ mod tests {
         assert_eq!(seen[2].1["op"], "configureExecution");
         assert!(seen[2].1["configuration"].is_null());
     }
+}
+
+fn targeted(target_device: Option<String>) -> serde_json::Value {
+    let mut params = serde_json::json!({});
+    if let Some(target) = target_device {
+        params["targetDeviceId"] = serde_json::json!(target);
+    }
+    params
 }

@@ -66,6 +66,8 @@ mod swarm_section;
 #[cfg(feature = "snapshot")]
 pub(crate) use swarm_section::preview_snapshot as swarm_preview_snapshot;
 
+#[path = "details_pricing.rs"]
+mod pricing_section;
 #[path = "details_role_models.rs"]
 mod role_models_section;
 
@@ -469,6 +471,8 @@ pub(crate) struct WorkItemDetails {
     pub(crate) swarm: swarm_section::SwarmState,
     /// Space default models for the Manager and worker roles (`details_role_models.rs`).
     role_models: role_models_section::RoleModelsState,
+    /// Cached model price status and the re-fetch control (`details_pricing.rs`).
+    pricing: pricing_section::PricingState,
     /// Container templates: the rules editor (`details_container_template.rs`).
     pub(crate) container_template: container_template_section::ContainerTemplateState,
     template_name_input: Entity<ComposerInput>,
@@ -743,6 +747,7 @@ impl WorkItemDetails {
             manager: Default::default(),
             swarm: Default::default(),
             role_models: Default::default(),
+            pricing: Default::default(),
             container_template: Default::default(),
             template_name_input,
             _subscriptions: subscriptions,
@@ -2048,6 +2053,7 @@ impl Render for WorkItemDetails {
                 Some((chat_id.clone(), exists))
             })
         });
+        let price_chip = self.render_price_chip(&theme, cx);
         let status_row = div()
             .flex()
             .items_center()
@@ -2075,6 +2081,7 @@ impl Render for WorkItemDetails {
                     .on_click(cx.listener(|this, _, _, cx| this.start_resync(cx)))
             ))
             .child(div().flex_1())
+            .child(price_chip)
             .when_some(branch_review, |el, (chat_id, exists)| {
                 el.child(crate::work_outline::hints::details_button("work-item-review-work", if exists { "Open review" } else { "Review this work" }, &theme)
                     .debug_selector(|| "work-item-review-work".into())
