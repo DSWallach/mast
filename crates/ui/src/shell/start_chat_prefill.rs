@@ -250,7 +250,7 @@ mod tests {
             ..Default::default()
         });
         let prefill = plan(&space_window, LAUNCH, None).expect("seeded");
-        assert_eq!(prefill.label, "from Space default", "the engine drops a Space window silently");
+        assert_eq!(prefill.label, "model from Space default", "the engine drops a Space window silently");
 
         let codex = snapshot_with(RoleModelSetting {
             model: codex_model("gpt-5.4"),

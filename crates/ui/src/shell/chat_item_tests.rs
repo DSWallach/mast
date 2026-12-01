@@ -17,7 +17,7 @@ use crate::work_outline::store::{fixture_ids::*, fixture_snapshot};
 /// pointer cannot reach a control scrolled out of view, so it must hold the
 /// whole Tracker: with the group labels and section headers a clicked control
 /// can sit well below 500px.
-const TAB_HEIGHT: f32 = 1000.0;
+const TAB_HEIGHT: f32 = 2400.0;
 
 struct Host {
     shell: Entity<Shell>,
@@ -187,6 +187,10 @@ pub(super) fn mount_sized<'a>(
         }
     });
     let shell = host.read_with(vcx, |host, _| host.shell.clone());
+    // The window must be as tall as the box, or a control inside the box but
+    // below the window's edge is out of the pointer's reach.
+    let width = vcx.update(|window, _| window.viewport_size().width);
+    vcx.simulate_resize(gpui::size(width, px(TAB_HEIGHT + 200.0)));
     draw(vcx);
     (shell, vcx)
 }
@@ -4145,6 +4149,7 @@ fn archive_requests(sent: &mut Sent) -> Vec<serde_json::Value> {
 
 fn click_selector(vcx: &mut VisualTestContext, selector: &'static str) {
     let at = vcx.debug_bounds(selector).unwrap().center();
+    eprintln!("MEASURE click {selector} at {at:?} viewport={:?}", vcx.update(|w, _| w.viewport_size()));
     vcx.simulate_click(at, gpui::Modifiers::default());
     draw(vcx);
 }

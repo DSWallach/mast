@@ -90,17 +90,22 @@ fn click(vcx: &mut VisualTestContext, selector: &str) {
     draw(vcx);
 }
 
-/// The table scrolls inside the dialog; the pairs and the scan button sit
-/// below its fold, where a click would land on clipped content.
+/// The table scrolls inside a 520px area at the top of the dialog; the pairs
+/// and the scan button sit below its fold, where a click lands on clipped
+/// content. Wheel inside the scroll area (not the dialog's centre, which is
+/// past it), then click.
 fn click_below_the_fold(vcx: &mut VisualTestContext, selector: &str) {
-    let dialog = vcx.debug_bounds("directive-diff-dialog").expect("the dialog is drawn").center();
+    let area = vcx.debug_bounds("directive-diff-scroll-area").expect("the scroll area is drawn");
     vcx.simulate_event(gpui::ScrollWheelEvent {
-        position: dialog,
+        position: area.center(),
         delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(-10_000.0))),
         ..Default::default()
     });
     vcx.run_until_parked();
     draw(vcx);
+    let target = vcx.debug_bounds(Box::leak(selector.to_owned().into_boxed_str())).expect("the control is drawn").center();
+    eprintln!("MEASURE area={area:?} target={target:?}");
+    assert!(area.contains(&target), "{selector} is inside the scroll area after the wheel");
     click(vcx, selector);
 }
 

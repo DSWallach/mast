@@ -554,6 +554,7 @@ impl Render for DirectiveDiffView {
                     .id("directive-diff-scroll")
                     .max_h(px(520.0))
                     .overflow_y_scroll()
+                    .debug_selector(|| "directive-diff-scroll-area".into())
                     .child(body),
             )
             .child(
