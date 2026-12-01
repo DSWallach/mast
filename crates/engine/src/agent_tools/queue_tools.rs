@@ -49,8 +49,6 @@ struct PauseArgs {
     paused: bool,
     #[serde(default)]
     reason: Option<String>,
-    #[serde(default)]
-    expected_generation: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -68,6 +66,8 @@ struct ArmArgs {
     accept_same_family_reviewer: bool,
     #[serde(default)]
     reason: Option<String>,
+    #[serde(default)]
+    expected_generation: Option<u64>,
 }
 
 fn invalid(message: impl Into<String>) -> AgentToolError {
