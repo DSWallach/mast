@@ -77,7 +77,7 @@ Cases: R = replay of the same operation id/event; S = engine restart mid-operati
 ## Additions after coordinator answers
 
 - Items 7a32ee83 / 3957f429: `git log --grep W5-T1` and the d6d05dcc3 body hold no deferral notes. Unresolvable from the MacBook, carried as a follow-up, not blocking.
-- Item 9, owner labels: on this base remote-cargo.sh accepts only `--owner macbook` (line 138) and refuses `laptop`. Change: role names `release` (a-d) and `aux` (e/f); `macbook` and `laptop` stay accepted as aliases (`macbook`->`aux`... mapping fixed in the implementation note), the recorded `.owner` value is the role name, and existing `/tmp/<name>.owner` and slot files holding old labels still read correctly. Docs and tests updated.
+- Item 9, owner labels: on this base remote-cargo.sh accepts only `--owner macbook` (line 138) and refuses `laptop`. Change: role names `release` (a-d) and `aux` (e/f); `macbook` and `laptop` stay accepted as aliases (`laptop` reads as `release`, the old a-d label; `macbook` reads as `aux`, the old e/f label, per MACBOOK-TAKEOVER §2.5), the recorded `.owner` value is the role name, and existing `/tmp/<name>.owner` and slot files holding old labels still read correctly. Docs and tests updated.
 
 ### H. owner labels (item 9)
 - R: same start with an old label or its alias records the same role; a repeated start is still refused as "name in use".
