@@ -325,6 +325,18 @@ fn window_cell_has_no_codex_only_tag() {
     }
 }
 
+#[test]
+fn a_harness_whose_model_lists_no_window_reads_not_set_on_that_harness() {
+    let mut catalogs = ManagerModels::default();
+    loaded(&mut catalogs, HarnessId::ClaudeCode, vec![catalog_model("wide", &[], &["200k", "1m"]), catalog_model("bare", &[], &[])]);
+    let model = |name: &str| StandingRoleModel { harness: "claude-code".into(), model: Some(name.into()) };
+    assert_eq!(window_unavailable(&catalogs, &None, Some(&model("bare"))), Some(HarnessId::ClaudeCode));
+    assert_eq!(window_unavailable(&catalogs, &None, Some(&model("wide"))), None, "a listed window is editable");
+    assert_eq!(window_unavailable(&catalogs, &None, Some(&model("missing"))), None, "an unlisted model says nothing");
+    assert_eq!(window_unavailable(&ManagerModels::default(), &None, Some(&model("bare"))), None, "an unloaded catalog says nothing");
+    assert_eq!(window_unavailable(&catalogs, &None, None), None);
+}
+
 #[cfg(feature = "snapshot")]
 #[test]
 fn the_preview_catalog_offers_only_the_current_claude_models() {

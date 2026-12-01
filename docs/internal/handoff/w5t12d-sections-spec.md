@@ -199,12 +199,6 @@ Change:
    drops what the model cannot run. Only a resolved role default is lowered, to the nearest offered size
    at or below it with a note, and a default below every offered size starts at 200K with a note. The
    launch never fails on a window.
-
-   **As implemented (deviation, flagged to the coordinator).** The engine has no synchronous per-harness
-   window catalog, so the offered sizes are not read from a `choices_of` closure. `model_defaults.rs`
-   applies the resolved window on every harness as its token count, and lowers only for Claude Code,
-   against the two sizes it offers (`CLAUDE_WINDOWS`: 200k, 1m). Codex keeps its own `within_model_limit`
-   guard. Antigravity and Cursor take the value as given. A catalog-driven `choices_of` is a follow-up.
 2. UI. Remove `CODEX_ONLY` and its tooltip, and the suffix at :220. A window cell is the value plus the
    source badge. For a role whose resolved harness lists no window option, show "Not set on <harness>"
    for that harness only. `window_choices` already narrows to the model's listed sizes.

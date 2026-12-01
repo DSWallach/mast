@@ -204,6 +204,9 @@ struct RoleRow {
     model: Cell,
     effort: Cell,
     window: Cell,
+    /// The model the role resolves to (its built-in when nothing is set), for
+    /// reading the window choices its catalog lists.
+    resolved_model: Option<StandingRoleModel>,
 }
 
 /// A role's three chips at `item_id` (`""` for the Space root), from the
@@ -218,7 +221,16 @@ fn role_row(snapshot: &WorkOutlineSnapshot, item_id: &str, role: LaunchRole) -> 
             text: window_value_text(&resolved.context_window),
             badge: badge(&resolved.context_window.source),
         },
+        resolved_model: resolved.model.value.clone().or_else(|| built_in_model(role)),
     }
+}
+
+/// The harness whose resolved model is in a loaded catalog and lists no
+/// `contextWindow` option, so a window default cannot be set on it.
+fn window_unavailable(catalogs: &ManagerModels, target: &Option<String>, model: Option<&StandingRoleModel>) -> Option<HarnessId> {
+    let entry = catalog_entry(catalogs, target, model)?;
+    let lists_window = entry.options.iter().any(|option| option.id == "contextWindow");
+    (!lists_window).then(|| model.and_then(|m| harness_of(&m.harness))).flatten()
 }
 
 /// The Worker model chip the project's Manager section shows: the same
@@ -1467,7 +1479,12 @@ impl WorkItemDetails {
                     .text_color(theme.text)
                     .child(role_title(role)),
             );
-        for (field, cell) in [(Field::Model, &row.model), (Field::Effort, &row.effort), (Field::Window, &row.window)] {
+        let target = self.models_target(cx);
+        let mut window = row.window.clone();
+        if let Some(harness) = window_unavailable(&self.models.catalogs, &target, row.resolved_model.as_ref()) {
+            window.text = format!("Not set on {}", harness_label(harness));
+        }
+        for (field, cell) in [(Field::Model, &row.model), (Field::Effort, &row.effort), (Field::Window, &window)] {
             line = line.child(self.render_field_chip(role, field, cell, editable, focus == Some(field), theme, cx));
         }
         let note = if self.models_busy(role) { Some(SAVING) } else { self.models.flows.note(role) };

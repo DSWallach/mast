@@ -9,7 +9,7 @@ use crate::theme::Theme;
 use crate::work_outline::section_state::DetailKind;
 
 /// A group label and its sections, or nothing when the group has none.
-pub(super) fn section_group(
+pub(in crate::work_outline) fn section_group(
     selector: &'static str,
     label: &'static str,
     sections: Vec<Option<AnyElement>>,
@@ -24,7 +24,7 @@ pub(super) fn section_group(
 
 /// The first element of a section renderer's result, whether it returns one
 /// element or an optional one, for building a [`section_group`].
-pub(super) fn one<T: IntoElement>(rendered: impl IntoIterator<Item = T>) -> Option<AnyElement> {
+pub(in crate::work_outline) fn one<T: IntoElement>(rendered: impl IntoIterator<Item = T>) -> Option<AnyElement> {
     rendered.into_iter().next().map(IntoElement::into_any_element)
 }
 
@@ -71,7 +71,7 @@ impl WorkItemDetails {
         let was_open: Vec<&'static str> = if open {
             Vec::new()
         } else {
-            super::section_state::registry(kind)
+            crate::work_outline::section_state::registry(kind)
                 .iter()
                 .map(|spec| spec.id)
                 .filter(|id| self.sections.is_open(kind, id, false))

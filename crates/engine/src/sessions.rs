@@ -1111,6 +1111,20 @@ impl SessionsEngine {
             .map(|d| d.reasoning_levels)
     }
 
+    /// The models a harness lists, for reading the context windows it offers.
+    /// The harness's own catalog (its in-memory cache once warm), bounded so a
+    /// slow discovery cannot hold a launch; its static list stands in when the
+    /// catalog is unavailable, and an unregistered harness lists nothing.
+    pub(crate) async fn window_catalog(&self, harness: HarnessId) -> Vec<mast_proto::Model> {
+        let Ok(resolved) = self.inner.registry.resolve(harness) else {
+            return Vec::new();
+        };
+        match tokio::time::timeout(std::time::Duration::from_secs(5), resolved.model_catalog(false)).await {
+            Ok(Ok(catalog)) => catalog.models,
+            _ => resolved.fallback_models(),
+        }
+    }
+
     /// Whether this harness takes a prompt *during* a turn, rather than only at
     /// the boundary between turns. The queue drain's central question: a
     /// mid-turn agent gets the message now, everything else holds it until the
