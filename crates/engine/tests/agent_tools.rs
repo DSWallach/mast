@@ -12611,25 +12611,122 @@ async fn an_unmatched_build_waits_for_approval_then_queues_and_is_scoped_to_its_
 async fn a_build_matching_a_space_rule_queues_at_once_and_counts_one_hit() {
     use mast_proto::work_outline::{ApprovalRule, ApprovalRuleHarness, SetApprovalRuleParams, WorkOutlineMutation};
     let rig = rig().await;
-    build_queue(&rig);
+    let jobs = build_queue(&rig);
     configure_command_chat(&rig, CHAT, command_config(false, false, SandboxLevel::WorkspaceWrite));
-    let rule = ApprovalRule {
-        id: "rule-build".into(), label: "Checks".into(), created_by: "user".into(),
-        harness: ApprovalRuleHarness::Any, enabled: true, argv_prefix: vec!["cargo".into(), "check".into()],
-        command_regex: None, cwd_scope: None, require_isolated_home: false, constraints: None, hit_count: 0, last_used_at: None,
-    };
-    rig.core.workspace.work_outline_mutate(&WorkOutlineMutation::SetApprovalRule(SetApprovalRuleParams {
-        space_id: SPACE.into(), rule, operation_id: "build-rule".into(), edit_environment: false,
-    }), &user_actor(&rig), &[]).unwrap();
+    set_build_rule(&rig, "rule-build", "build-rule", true);
     let owner = rig.core.sessions.agent_tokens().mint(CHAT, "run-build", SPACE, &rig.core.device_id);
     let args = json!({ "idempotencyKey": "r1", "argv": ["cargo", "check", "--locked"] });
     let first = tool(&rig, owner.token(), "build_enqueue", args.clone()).await.unwrap();
     assert_eq!((first["job"]["state"].as_str(), first["matchedRule"].as_str()), (Some("queued"), Some("rule-build")));
     assert!(first["approvalRequestId"].is_null());
-    tool(&rig, owner.token(), "build_enqueue", args).await.unwrap();
+    let after_first = rule_use(&rig);
+    assert_eq!(after_first.0, 1);
+    let used_at = after_first.1.expect("the hit is stamped");
+    let again = tool(&rig, owner.token(), "build_enqueue", args).await.unwrap();
+    assert_eq!(again["job"]["jobId"], first["job"]["jobId"]);
+    // The replay is not a second use, and there is still one queued job.
+    assert_eq!(rule_use(&rig), (1, Some(used_at)));
+    assert_eq!(jobs.list(&mast_engine::build_jobs::ListFilter { chat_id: Some(CHAT.into()), space_id: Some(SPACE.into()), active_only: false, limit: None }).unwrap().len(), 1);
+}
+
+fn set_build_rule(rig: &Rig, id: &str, operation_id: &str, enabled: bool) {
+    use mast_proto::work_outline::{ApprovalRule, ApprovalRuleHarness, SetApprovalRuleParams, WorkOutlineMutation};
+    let rule = ApprovalRule {
+        id: id.into(), label: "Checks".into(), created_by: "user".into(),
+        harness: ApprovalRuleHarness::Any, enabled, argv_prefix: vec!["cargo".into(), "check".into()],
+        command_regex: None, cwd_scope: None, require_isolated_home: false, constraints: None, hit_count: 0, last_used_at: None,
+    };
+    rig.core.workspace.work_outline_mutate(&WorkOutlineMutation::SetApprovalRule(SetApprovalRuleParams {
+        space_id: SPACE.into(), rule, operation_id: operation_id.into(), edit_environment: false,
+    }), &user_actor(rig), &[]).unwrap();
+}
+
+/// `(hit_count, last_used_at)` of the Space's first approval rule.
+fn rule_use(rig: &Rig) -> (u64, Option<i64>) {
     let snapshot = mast_doc::materialize_work_outline(SPACE, &rig.core.workspace.work_outline_inputs(SPACE));
-    assert_eq!(snapshot.space_settings.approval_rules[0].hit_count, 1);
-    assert!(snapshot.space_settings.approval_rules[0].last_used_at.is_some());
+    let rule = &snapshot.space_settings.approval_rules[0];
+    (rule.hit_count as u64, rule.last_used_at)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_build_refuses_unknown_jobs_and_reads_past_the_end_of_a_log_as_empty() {
+    let (rig, _jobs, _) = build_rig().await;
+    let owner = build_token(&rig, CHAT);
+    for name in ["build_status", "build_log", "build_cancel", "build_wait"] {
+        let error = tool(&rig, owner.token(), name, json!({ "jobId": "no-such-job" })).await.unwrap_err();
+        assert!(!error.is_empty(), "{name}");
+        let missing = tool(&rig, owner.token(), name, json!({})).await.unwrap_err();
+        assert!(missing.contains("jobId is required"), "{name}: {missing}");
+    }
+    let queued = tool(&rig, owner.token(), "build_enqueue", json!({ "idempotencyKey": "log", "argv": ["cargo", "check"] })).await.unwrap();
+    let job = queued["job"]["jobId"].as_str().unwrap();
+    for offset in [0u64, 1, 1_000_000] {
+        let slice = tool(&rig, owner.token(), "build_log", json!({ "jobId": job, "offset": offset, "maxBytes": 64 })).await.unwrap();
+        assert_eq!(slice["text"], "", "offset {offset}");
+        assert_eq!(slice["nextOffset"], offset, "an empty slice does not move the offset back");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn approving_a_cancelled_build_queues_nothing() {
+    use mast_engine::build_jobs::JobState;
+    let (rig, jobs, _) = build_rig().await;
+    let owner = build_token(&rig, CHAT);
+    let queued = tool(&rig, owner.token(), "build_enqueue", json!({ "idempotencyKey": "c", "argv": ["cargo", "test", "c"] })).await.unwrap();
+    let job = queued["job"]["jobId"].as_str().unwrap().to_owned();
+    let request = queued["approvalRequestId"].as_str().unwrap().to_owned();
+    tool(&rig, owner.token(), "build_cancel", json!({ "jobId": job })).await.unwrap();
+    // The card is already closed; approving it is refused or a no-op, and the job never runs.
+    let _ = resolve_card(&rig, &request, &user_actor(&rig));
+    tool(&rig, owner.token(), "build_list", json!({})).await.unwrap();
+    assert_eq!(jobs.get(&job).unwrap().state, JobState::Cancelled);
+    assert_eq!(tool(&rig, owner.token(), "build_status", json!({ "jobId": job })).await.unwrap()["job"]["state"], "cancelled");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approval_waits_through_a_restart_and_queues_once_without_a_rule_hit() {
+    use mast_engine::build_jobs::JobState;
+    let (rig, _jobs, _) = build_rig().await;
+    let owner = build_token(&rig, CHAT);
+    let queued = tool(&rig, owner.token(), "build_enqueue", json!({ "idempotencyKey": "restart", "argv": ["cargo", "test", "r"] })).await.unwrap();
+    let job = queued["job"]["jobId"].as_str().unwrap().to_owned();
+    let request = queued["approvalRequestId"].as_str().unwrap().to_owned();
+    drop(owner);
+    let rig = restarted(rig, || {}).await;
+    let jobs = build_queue(&rig);
+    let owner = build_token(&rig, CHAT);
+    assert!(card(&rig, &request).is_open(), "the approval survives the restart");
+    assert_eq!(jobs.get(&job).unwrap().state, JobState::AwaitingApproval);
+    resolve_card(&rig, &request, &user_actor(&rig)).unwrap();
+    let status = tool(&rig, owner.token(), "build_status", json!({ "jobId": job })).await.unwrap();
+    assert_eq!(status["job"]["state"], "queued");
+    // Approving again, or replaying the enqueue, adds no second job and no rule use.
+    let _ = resolve_card(&rig, &request, &user_actor(&rig));
+    let again = tool(&rig, owner.token(), "build_enqueue", json!({ "idempotencyKey": "restart", "argv": ["cargo", "test", "r"] })).await.unwrap();
+    assert_eq!(again["job"]["jobId"], job);
+    let all = jobs.list(&mast_engine::build_jobs::ListFilter { chat_id: Some(CHAT.into()), space_id: Some(SPACE.into()), active_only: false, limit: None }).unwrap();
+    assert_eq!(all.len(), 1);
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rule_added_or_removed_after_enqueue_does_not_count_a_use_for_a_job_it_did_not_match() {
+    let (rig, jobs, _) = build_rig().await;
+    let owner = build_token(&rig, CHAT);
+    let queued = tool(&rig, owner.token(), "build_enqueue", json!({ "idempotencyKey": "late", "argv": ["cargo", "check", "late"] })).await.unwrap();
+    assert_eq!(queued["job"]["state"], "awaiting_approval");
+    let job = queued["job"]["jobId"].as_str().unwrap().to_owned();
+    let request = queued["approvalRequestId"].as_str().unwrap().to_owned();
+    // A rule that would match now was not what queued this job: the user's approval did.
+    set_build_rule(&rig, "rule-late", "late-rule", true);
+    resolve_card(&rig, &request, &user_actor(&rig)).unwrap();
+    tool(&rig, owner.token(), "build_list", json!({})).await.unwrap();
+    assert_eq!(jobs.get(&job).unwrap().state, mast_engine::build_jobs::JobState::Queued);
+    assert_eq!(rule_use(&rig).0, 0);
+    // Disabling the rule leaves the queued job and the retry replays it without a use.
+    set_build_rule(&rig, "rule-late", "late-off", false);
+    let again = tool(&rig, owner.token(), "build_enqueue", json!({ "idempotencyKey": "late", "argv": ["cargo", "check", "late"] })).await.unwrap();
+    assert_eq!(again["job"]["jobId"], job);
 }
 
 // Build queue startup: what engine assembly does with `<data dir>/build-queue.json`.
