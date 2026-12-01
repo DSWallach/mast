@@ -3042,6 +3042,12 @@ fn a_twin_that_already_succeeded_is_adopted_and_its_new_waiter_is_woken() {
     assert_eq!(row_of(&fx, &intake).job_id.as_deref(), Some(twin.id.as_str()));
     fx.jobs.tick();
     assert!(
+        fx.wake.sent.lock().unwrap().is_empty(),
+        "the wake waits out the batch window like any other"
+    );
+    fx.advance(10_000);
+    fx.jobs.tick();
+    assert!(
         fx.wake.sent.lock().unwrap().iter().any(|(chat, _, _)| chat == "manager"),
         "the owner hears of a job that will not finish again"
     );

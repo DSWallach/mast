@@ -336,22 +336,21 @@ regardless.
 - Q1 is decided (reviewer 3ef313e1): the coordinator tool and `frozen_suites`.
 - Q2 is accepted: the verdict tool is visible to every Worker; the engine
   binding refuses non-reviewers (V5).
-- Q3 is a required test: redelivery of a wake with the same id is dropped,
-  including a repeat after a hand-off (R6). It must be written before R6 is
-  claimed.
+- Q3 is written: redelivery of a wake with the same id is dropped
+  (`a_build_wake_redelivered_with_its_stable_id_is_queued_once` in
+  `doc_host.rs`), and a hand-off keeps a sent wake sent and a pending wake
+  pending (`a_hand_off_keeps_a_sent_wake_sent_and_a_pending_wake_pending` in
+  `build_jobs/tests.rs`) (R6).
 - Q4. Does a Lead of the item count as its coordinator for `approved_build_control`?
   This matrix says no: Manager only, as the reviewer asked. A change needs a
   reason.
 
 ## Merge of origin/v0.3.0
 
-`origin/v0.3.0` is 06ca62ae4. At 3ad50218c this branch is an ancestor of it: the
-merge base is 3ad50218c itself, and the release tip is 32 commits ahead. With
-the matrix commits on top, the merge is a real merge, not a fast-forward, but
-the file is new and no release change touches it, so it cannot conflict.
-
-A merge is needed before any code edit, not before this document. The release
-tip rewrites parts of what this design builds on:
+This merge is done: `origin/v0.3.0` was merged into the branch (0480c7a4b), and
+the code was written on top of it. What follows is the record of why the merge
+came first. At the time `origin/v0.3.0` was 06ca62ae4, 32 commits ahead of the
+branch's base 3ad50218c, and its tip rewrote parts of what this design builds on:
 
 - `review_dispatch.rs` (+317 lines): a `launching` set that makes an
   overlapping report write nothing, replay of a claimed launch,
@@ -366,9 +365,9 @@ tip rewrites parts of what this design builds on:
 
 `DispatchRecord` is no longer changed by this design, so the release's new
 `reviewer` field no longer sits beside an addition of ours. `build_jobs/` is not
-touched by the release diff, so R1 to R4 and R12 hold at either commit. This
-document is not yet checked against the review dispatch code at 06ca62ae4 line
-by line; that is the first task after the merge.
+touched by the release diff, so R1 to R4 and R12 hold at either commit. The
+tool tests in `crates/engine/tests/agent_tools.rs` run both tools through the
+engine's dispatch on the merged code.
 
 ## v2 to v3 row map
 
