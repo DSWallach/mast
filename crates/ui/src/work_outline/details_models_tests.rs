@@ -88,7 +88,7 @@ fn source_badges_name_item_project_space_auto_and_built_in() {
     let reviewer = role_row(&snapshot, fixture_ids::API_AUTH, LaunchRole::Reviewer);
     assert_eq!((reviewer.model.text.as_str(), reviewer.model.badge.as_str()), ("Auto (router picks)", "Auto"));
     let verifier = role_row(&snapshot, fixture_ids::API_AUTH, LaunchRole::Verifier);
-    assert_eq!((verifier.model.text.as_str(), verifier.model.badge.as_str()), ("claude-code, claude-sonnet-5-5", "Built-in"));
+    assert_eq!((verifier.model.text.as_str(), verifier.model.badge.as_str()), ("Default", "Built-in"));
     assert_eq!((verifier.effort.text.as_str(), verifier.effort.badge.as_str()), ("Default", "Built-in"));
     let manager = role_row(&snapshot, fixture_ids::API_AUTH, LaunchRole::Manager);
     assert_eq!(manager.model.text, "claude-code, claude-opus-5-5");
