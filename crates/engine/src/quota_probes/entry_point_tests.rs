@@ -1218,6 +1218,60 @@ async fn a_quota_held_fold_restores_the_sender_rows_and_refolds_once() {
     quota_held_fold(false).await;
 }
 
+/// A queued message held at the cap stays in the queue while ordinary drain triggers come and
+/// go (they used to take it out and put it back, flashing the queue), and the quota waker still
+/// delivers it once when headroom returns.
+#[tokio::test]
+async fn a_quota_held_queue_head_is_left_alone_until_headroom_returns() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    fixture.reading(Provider::ClaudeCode, 0.30);
+    let chat = fixture
+        .create(&Fixture::args("held-queue-chat", "quota fixture queue first"))
+        .await
+        .unwrap()
+        .chat_id;
+    fixture.wait_for_first_completion(&chat).await;
+    fixture.reading(Provider::ClaudeCode, 0.85);
+    fixture.clock.advance(Duration::from_secs(90));
+    fixture.poll();
+    let host = &fixture.core.doc_host;
+    let text = "quota fixture held queue row";
+    host.queue_user_message(&chat, Some("q1"), text, Vec::new(), true, None)
+        .await
+        .unwrap();
+    let handle = host.open(&chat).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while handle
+            .doc()
+            .read_entries()
+            .unwrap()
+            .iter()
+            .all(|entry| entry.id != "provider-quota-hold:q1")
+        {
+            host.drain_queue(&handle).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the capped queue head records a hold notice");
+    let revision = || handle.doc().read_queue().unwrap();
+    assert_eq!(revision().len(), 1);
+    // Plain drains leave the held head alone: no take, so no new attempt or notice.
+    let before = fixture.broker.reservations_issued();
+    for _ in 0..3 {
+        host.drain_queue(&handle).await;
+    }
+    assert_eq!(revision().len(), 1);
+    assert_eq!(fixture.broker.reservations_issued(), before);
+    assert!(fixture.starts(text).is_empty());
+
+    fixture.reading(Provider::ClaudeCode, 0.30);
+    fixture.clock.advance(Duration::from_secs(90));
+    fixture.poll();
+    fixture.wait_for_start(text).await;
+    fixture.core.shutdown().await;
+}
+
 #[tokio::test]
 async fn direct_branch_review_uses_the_same_quota_hold_and_resumes_once() {
     let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
