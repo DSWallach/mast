@@ -309,9 +309,7 @@ struct Fence {
     a_data: PathBuf,
     registry: Arc<PeerRegistry>,
     a_prompts: Arc<Mutex<Vec<String>>>,
-    b_prompts: Arc<Mutex<Vec<String>>>,
     a_release: Arc<Notify>,
-    listener: Option<tokio::task::JoinHandle<()>>,
     url: String,
     /// What A's saved link dials: a loopback relay in front of B that a test can cut.
     proxy: Proxy,
@@ -366,10 +364,10 @@ impl Fence {
         let b_port = listener.local_addr().unwrap().port();
         let url = format!("ws://127.0.0.1:{b_port}");
         let proxy = Proxy::start(b_port).await;
-        let listener = Some(tokio::spawn(mast_rpc::serve_ws_listener_authed(
+        let _serving = tokio::spawn(mast_rpc::serve_ws_listener_authed(
             listener,
             registry.authenticator(b.rpc_service()),
-        )));
+        ));
         let code = registry.open_pairing().unwrap();
         let pairing = mast_rpc::connect_ws_bearer(&url, Some(&format!("{PAIRING_PREFIX}{code}")))
             .await
@@ -391,9 +389,7 @@ impl Fence {
             a_data,
             registry,
             a_prompts,
-            b_prompts,
             a_release,
-            listener,
             url,
             proxy,
             token,
@@ -501,19 +497,6 @@ impl Fence {
         )))
     }
 
-    /// A chat that already lives on B, with its own first turn done.
-    async fn b_chat(&self, id: &str) {
-        let admin = mast_rpc::memory_client(self.b.rpc_service());
-        admin
-            .call(
-                methods::MUTATE,
-                json!({ "op": "createChat", "chatId": id, "spaceId": SPACE_B, "deviceId": self.b.device_id,
-                        "config": { "harness": harness_name(self.harness), "model": null, "reasoning": null, "sandbox": "workspace-write" } }),
-            )
-            .await
-            .unwrap();
-    }
-
     /// Hold every keyed call at B after it was admitted, until the gate opens.
     fn hold_b(&self, gate: &Gate) {
         let (open, entered) = (gate.open.clone(), gate.entered.clone());
@@ -528,22 +511,6 @@ impl Fence {
                         tokio::time::sleep(Duration::from_millis(10)).await;
                     }
                 })
-            })));
-    }
-
-    /// Hold the first `peer_call` of `chat` on A after it was admitted and counted, until the gate opens.
-    fn hold_a(&self, chat: &str, gate: &Gate) {
-        let (open, entered, chat) = (gate.open.clone(), gate.entered.clone(), chat.to_owned());
-        self.a
-            .sessions
-            .agent_tokens()
-            .manager_status()
-            .set_test_hook(Some(Arc::new(move |event, who| {
-                if event == "peer_call_admitted" && who == chat {
-                    entered.fetch_add(1, SeqCst);
-                    return !open.load(SeqCst);
-                }
-                false
             })));
     }
 

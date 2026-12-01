@@ -9403,7 +9403,7 @@ async fn a_mutation_paused_after_admission_holds_the_successor_until_it_complete
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lease_admitted_before_the_commit_holds_the_successor_until_it_is_released() {
-    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    use std::sync::atomic::AtomicBool;
     let rig = rig().await;
     let source = chat_mid_turn(&rig, "lease").await;
     let lease = rig.core.sessions.agent_tokens().mint(&source, "lease-key", SPACE, &rig.core.device_id);

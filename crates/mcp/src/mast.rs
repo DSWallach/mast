@@ -393,7 +393,7 @@ impl Mast {
         params: Value,
     ) -> anyhow::Result<mpsc::Receiver<Value>> {
         if let Some(via) = &self.via {
-            return Ok(Self::poll_via(via, method, params).await?);
+            return Self::poll_via(via, method, params).await;
         }
         let client = self.client().await?;
         match client.subscribe(method, params.clone()).await {

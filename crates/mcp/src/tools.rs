@@ -492,7 +492,7 @@ fn with_peer_route_note(name: &'static str, description: &'static str) -> &'stat
     static NOTED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<&'static str, &'static str>>> =
         std::sync::OnceLock::new();
     let mut noted = NOTED.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
-    *noted.entry(name).or_insert_with(|| {
+    noted.entry(name).or_insert_with(|| {
         let text = format!("{description} Peer writes go through the `peer` argument of the `mast-agent` server; this registration only reads.");
         Box::leak(text.into_boxed_str())
     })

@@ -6020,19 +6020,19 @@ impl DocHost {
     /// `pending://` refs (idempotent: re-pushing landed bytes re-commits the
     /// same file; the processed ledger keeps execution exactly-once).
     pub fn retry_delivery(&self, chat_id: &str) -> Result<(), EngineError> {
-        self.retry_delivery_of(chat_id, None)
+        self.retry_delivery_of(chat_id, None).map_err(|error| *error)
     }
 
     /// [`Self::retry_delivery`], re-issuing only the dead attempt of message
     /// `only` when it is given: the consent of an explicit user retry covers
     /// every message of the chat, an engine re-drive covers just its own.
-    pub(crate) fn retry_delivery_of(&self, chat_id: &str, only: Option<&str>) -> Result<(), EngineError> {
-        let handle = self.open(chat_id)?;
+    pub(crate) fn retry_delivery_of(&self, chat_id: &str, only: Option<&str>) -> Result<(), Box<EngineError>> {
+        let handle = self.open(chat_id).map_err(Box::new)?;
         if let Some(chat2) = lock(&handle.chat2).as_ref() {
             chat2.redial();
         }
         self.nudge_remote_host(chat_id);
-        let commands = handle.doc.read_commands()?;
+        let commands = handle.doc.read_commands().map_err(|error| Box::new(EngineError::from(error)))?;
         let pending: Vec<SessionCommandEntry> = commands
             .iter()
             .filter(|c| {
@@ -6154,7 +6154,7 @@ impl DocHost {
             };
             tracing::info!(chat = %chat_id, old = %old.id, new = %reissue.id,
                 "retry re-issues a dead send attempt");
-            self.queue_command_reviving(&handle, chat_id, &reissue, true)?;
+            self.queue_command_reviving(&handle, chat_id, &reissue, true).map_err(Box::new)?;
             let transfers = command_transfers(&reissue);
             self.spawn_command_delivery(chat_id, reissue, transfers);
         }
