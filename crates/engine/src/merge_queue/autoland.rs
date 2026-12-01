@@ -94,6 +94,9 @@ pub trait AutolandPolicy: Send + Sync {
     fn manager_current(&self, arm: &ArmRecord) -> bool;
     /// A Required Action is open on the item.
     fn action_open(&self, request: &LandRequest) -> bool;
+    /// `chat` is a reviewer dispatched for the request's item. A verdict from
+    /// any other chat is not accepted.
+    fn is_reviewer(&self, request: &LandRequest, chat: &str) -> bool;
     /// An auto request landed. Called after the change lock is released, at
     /// least once per landing; it must be idempotent per `request.id`.
     fn landed(&self, request: &LandRequest, landing: &LandedRecord);
@@ -498,7 +501,8 @@ impl MergeQueue {
 
     /// Feed a published review into the auto request it is for. Only an auto
     /// request still awaiting review whose tested commit the review names
-    /// takes it, and only the first verdict counts, so a replayed publish, a
+    /// takes it, and only the first verdict counts, and only a chat dispatched as the item's
+    /// reviewer is heard, so a replayed publish, a
     /// review of a moved commit and a cancelled request are all ignored. A
     /// hint that is neither an approval nor a rejection records nothing.
     pub fn feed_review(&self, reviewer_chat_id: &str, review: &mast_proto::ReviewSidecar) {
@@ -515,12 +519,14 @@ impl MergeQueue {
         if reviewed.len() < 7 {
             return;
         }
+        let Some(policy) = self.policy() else { return };
         let Ok(all) = self.list() else { return };
         for request in all {
             if !request.auto
                 || request.state != LandState::AwaitingReview
                 || request.verdict.is_some()
                 || !request.tested_sha.starts_with(&reviewed)
+                || !policy.is_reviewer(&request, reviewer_chat_id)
             {
                 continue;
             }

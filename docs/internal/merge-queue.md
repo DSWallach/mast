@@ -250,7 +250,9 @@ fast-forward. `main` is never auto-landed.
   Force-cancelling an auto request disarms the lane.
 - **Verdicts.** `review_publish` calls `MergeQueue::feed_review`, which records
   the verdict on the auto request awaiting review at the named tested commit,
-  once. A moved commit, a replay and a cancelled request are ignored.
+  once, and only when the publishing chat is a reviewer dispatched for the
+  item. A moved commit, a replay, a cancelled request and a verdict from any
+  other chat are ignored.
 - **Notice.** An auto landing tells the Manager once per request id, naming the
   item, the ref, the commit the ref held before (the pre-land SHA), the tested
   commit and the landed commit; startup replays any notice a crash lost, and

@@ -1743,13 +1743,14 @@ pub mod agent_tools {
             tool: tools::MERGE_QUEUE_ARM,
             required: &[p("lead", "the lead whose integration branch this is"), p("armed", "true to arm, false to disarm")],
             optional: &[
+                p("expectedGeneration", "required to arm: 0 for a lane never armed, else the lane's armGeneration"),
                 p("buildArgv", "required to arm: the build argv the queue runs on every candidate, as a string array"),
                 p("buildTimeoutSecs", "build timeout in seconds"),
                 p("acceptSameFamilyReviewer", "accept a reviewer of the implementer's own model family"),
                 p("reason", "why, when disarming"),
                 p("projectId", "defaults to your managed project"),
             ],
-            example: r#"{"lead": "alice", "armed": true, "buildArgv": ["cargo", "test", "--workspace"]}"#,
+            example: r#"{"lead": "alice", "armed": true, "expectedGeneration": 0, "buildArgv": ["cargo", "test", "--workspace"]}"#,
         },
         ToolUsage {
             tool: tools::CREATE_CHILD,

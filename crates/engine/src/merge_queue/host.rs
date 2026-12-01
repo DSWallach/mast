@@ -19,14 +19,18 @@ use std::{path::PathBuf, sync::Arc};
 /// Writes one system notice into a chat; a repeat of its key is a no-op.
 pub type NoticeSink = Arc<dyn Fn(&str, &str, &str) -> Result<(), String> + Send + Sync>;
 
+/// Whether a chat is a dispatched reviewer of a work item: `(item, chat)`.
+pub type ReviewerCheck = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
+
 pub struct HostPolicy {
     workspace: WorkspaceHost,
     notice: NoticeSink,
+    reviewer: ReviewerCheck,
 }
 
 impl HostPolicy {
-    pub fn new(workspace: WorkspaceHost, notice: NoticeSink) -> Self {
-        Self { workspace, notice }
+    pub fn new(workspace: WorkspaceHost, notice: NoticeSink, reviewer: ReviewerCheck) -> Self {
+        Self { workspace, notice, reviewer }
     }
 }
 
@@ -35,6 +39,10 @@ impl AutolandPolicy for HostPolicy {
         self.workspace.chat_is_manager(&arm.armer_chat_id)
             && self.workspace.manager_scope_item_of_chat(&arm.armer_chat_id).as_deref()
                 == Some(arm.project_id.as_str())
+    }
+
+    fn is_reviewer(&self, request: &LandRequest, chat: &str) -> bool {
+        (self.reviewer)(&request.work_item_id, chat)
     }
 
     fn action_open(&self, request: &LandRequest) -> bool {
@@ -187,7 +195,9 @@ pub fn install(
     let notice: NoticeSink = Arc::new(move |chat, key, text| {
         notifier.notify_chat(chat, key, text).map_err(|error| error.to_string())
     });
-    queue.set_autoland_policy(Arc::new(HostPolicy::new(workspace.clone(), notice)));
+    let reviewers = dispatch.clone();
+    let reviewer: ReviewerCheck = Arc::new(move |item, chat| reviewers.is_reviewer_for(item, chat));
+    queue.set_autoland_policy(Arc::new(HostPolicy::new(workspace.clone(), notice, reviewer)));
     let resolver = Arc::new(HostResolver::new(workspace.clone(), queue.clone(), dispatch.clone()));
     dispatch.set_completion_hook(completion_hook(workspace.clone(), queue.clone(), resolver));
     let feed = queue.clone();

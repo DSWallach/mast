@@ -2911,6 +2911,7 @@ struct TestPolicy {
     manager: AtomicBool,
     action_open: AtomicBool,
     landed: Mutex<Vec<String>>,
+    reviewer: Mutex<Option<String>>,
 }
 
 impl TestPolicy {
@@ -2919,6 +2920,7 @@ impl TestPolicy {
             manager: AtomicBool::new(true),
             action_open: AtomicBool::new(false),
             landed: Mutex::new(Vec::new()),
+            reviewer: Mutex::new(None),
         })
     }
 }
@@ -2929,6 +2931,9 @@ impl AutolandPolicy for TestPolicy {
     }
     fn action_open(&self, _: &LandRequest) -> bool {
         self.action_open.load(Ordering::SeqCst)
+    }
+    fn is_reviewer(&self, _: &LandRequest, chat: &str) -> bool {
+        self.reviewer.lock().unwrap().as_deref().is_none_or(|only| only == chat)
     }
     fn landed(&self, request: &LandRequest, _: &LandedRecord) {
         self.landed.lock().unwrap().push(request.id.clone());
@@ -3245,6 +3250,35 @@ async fn a_published_review_feeds_the_verdict_once() {
     assert!(f.state(&request).verdict.unwrap().approved);
 }
 
+#[tokio::test]
+async fn a_verdict_from_a_chat_that_is_not_the_dispatched_reviewer_is_ignored_and_does_not_land() {
+    let (f, policy, resolver) = auto_fixture();
+    *policy.reviewer.lock().unwrap() = Some("reviewer-chat".into());
+    f.queue.arm(arm_request(&f)).unwrap();
+    let sha = f.branch("one", &[("one.txt", "1\n")]);
+    let (workspace, event) = completion_event(&f, "worker", &sha);
+    let request = auto_request(&f, &resolver, &workspace, &event);
+    auto_drive(&f);
+    assert_eq!(f.state(&request).state, LandState::AwaitingReview);
+    let review: mast_proto::ReviewSidecar = serde_json::from_value(json!({
+        "schema": "mast.review.v1",
+        "pr": {"repo": "o/r", "number": 1, "headSha": sha, "baseSha": f.base},
+        "summary": "fine",
+        "verdictHint": "approve",
+        "steps": [], "highlights": [], "questions": [], "suggestedComments": []
+    }))
+    .unwrap();
+    f.queue.feed_review("some-other-chat", &review);
+    f.queue.feed_review("worker", &review);
+    assert!(f.state(&request).verdict.is_none(), "only the dispatched reviewer is heard");
+    auto_drive(&f);
+    assert_eq!(f.state(&request).state, LandState::AwaitingReview);
+    assert_eq!(f.target().as_deref(), Some(f.base.as_str()), "nothing landed");
+    f.queue.feed_review("reviewer-chat", &review);
+    assert!(f.state(&request).verdict.unwrap().approved);
+    land_all(&f, &[(&request, &sha)]);
+}
+
 fn reopen(f: &mut Fixture, policy: &Arc<TestPolicy>) {
     let (builds, queue) = open(&f.root, &f.builder);
     f.builds = builds;
@@ -3493,7 +3527,7 @@ async fn a_manager_hand_off_holds_the_land_until_the_successor_arms_and_the_noti
             Ok(())
         })
     };
-    f.queue.set_autoland_policy(Arc::new(HostPolicy::new(workspace.clone(), sink)));
+    f.queue.set_autoland_policy(Arc::new(HostPolicy::new(workspace.clone(), sink, Arc::new(|_, chat| chat == "reviewer-chat"))));
     *f.builder.exit.lock().unwrap() = Some(0);
     *f.builder.summary.lock().unwrap() = Some(PASSING.into());
     let resolver = AutoResolver { repo: f.repo.clone(), base: f.base.clone(), project: project.clone() };
