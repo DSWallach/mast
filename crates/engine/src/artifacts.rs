@@ -3888,7 +3888,13 @@ impl ArtifactsService {
                 Ok(render_check_reply(false, screenshots, warnings))
             }
             Err(error) if error.code == ArtifactErrorCode::RenderUnavailable => {
-                Ok(render_check_reply(true, Vec::new(), [error.message]))
+                let message = error
+                    .message
+                    .strip_prefix("artifact/renderUnavailable:")
+                    .unwrap_or(&error.message)
+                    .trim()
+                    .to_owned();
+                Ok(render_check_reply(true, Vec::new(), [message]))
             }
             Err(error) => Err(error),
         }
@@ -4004,6 +4010,8 @@ impl ArtifactsService {
 }
 
 const RENDER_CHECK_REPLY_MAX_BYTES: usize = 4 * 1024;
+const RENDER_CHECK_OMITTED_RESERVE_BYTES: usize = 24;
+const RENDER_DIR_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 const RENDER_CHECK_MAX_WARNINGS: usize = 20;
 const RENDER_CHECK_WARNING_MAX_CHARS: usize = 200;
 
@@ -4017,13 +4025,16 @@ fn render_check_reply(
         "screenshots": [],
         "warnings": [],
     });
-    let mut bytes = reply.to_string().len();
+    // Leave room for the `warningsOmitted` count added below.
+    let mut bytes = reply.to_string().len() + RENDER_CHECK_OMITTED_RESERVE_BYTES;
+    let mut warning_total = 0usize;
     for (field, entries) in [
         ("screenshots", screenshots),
         (
             "warnings",
             warnings
                 .into_iter()
+                .inspect(|_| warning_total += 1)
                 .take(RENDER_CHECK_MAX_WARNINGS)
                 .map(|warning| json!(clip_chars(&warning, RENDER_CHECK_WARNING_MAX_CHARS)))
                 .collect(),
@@ -4041,7 +4052,31 @@ fn render_check_reply(
             bytes += entry_bytes;
         }
     }
+    let kept = reply["warnings"].as_array().map_or(0, Vec::len);
+    if warning_total > kept {
+        reply["warningsOmitted"] = json!(warning_total - kept);
+    }
     reply
+}
+
+/// Delete `mast-render-*` directories under `parent` older than `max_age`. Best effort: screenshots must outlive the call that made
+/// them, so they are pruned on a later call instead.
+fn prune_render_dirs(parent: &Path, max_age: std::time::Duration) {
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let is_render_dir = entry.file_name().to_string_lossy().starts_with("mast-render-");
+        let old = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age > max_age);
+        if is_render_dir && old && entry.path().is_dir() {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
 }
 
 fn save_render_screenshots(
@@ -4062,6 +4097,7 @@ fn save_render_screenshots(
     let Some(first) = first else {
         return Ok(Vec::new());
     };
+    prune_render_dirs(&std::env::temp_dir(), RENDER_DIR_MAX_AGE);
     let dir = tempfile::Builder::new()
         .prefix("mast-render-")
         .tempdir()
@@ -4160,7 +4196,34 @@ mod tests {
 
         let reply = render_check_reply(true, Vec::new(), std::iter::repeat_n("short".into(), 30));
         assert_eq!(reply["warnings"].as_array().unwrap().len(), 20);
+        assert_eq!(reply["warningsOmitted"], 10);
         assert_eq!(reply["renderUnavailable"], true);
+
+        let reply = render_check_reply(false, Vec::new(), ["one".to_owned()]);
+        assert!(reply.get("warningsOmitted").is_none());
+    }
+
+    #[test]
+    fn render_check_reply_reports_warnings_dropped_for_size_within_budget() {
+        let reply = render_check_reply(false, Vec::new(), std::iter::repeat_n("x".repeat(200), 20));
+        let kept = reply["warnings"].as_array().unwrap().len();
+        assert!(kept < 20);
+        assert_eq!(reply["warningsOmitted"], 20 - kept);
+        assert!(reply.to_string().len() <= 4 * 1024);
+    }
+
+    #[test]
+    fn prune_render_dirs_removes_only_old_render_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        for name in ["mast-render-a", "other-dir"] {
+            std::fs::create_dir(tmp.path().join(name)).unwrap();
+        }
+        prune_render_dirs(tmp.path(), std::time::Duration::from_secs(3600));
+        assert!(tmp.path().join("mast-render-a").exists());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        prune_render_dirs(tmp.path(), std::time::Duration::ZERO);
+        assert!(!tmp.path().join("mast-render-a").exists());
+        assert!(tmp.path().join("other-dir").exists());
     }
 
     fn git_init(dir: &Path) {
