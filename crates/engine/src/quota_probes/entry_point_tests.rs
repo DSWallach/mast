@@ -504,6 +504,7 @@ impl Fixture {
             expires_at: None,
             status: SessionCommandStatus::Pending,
             resolution: None,
+            source_chat_id: None,
         }
     }
 
