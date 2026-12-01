@@ -26,9 +26,10 @@ struct Cost {
 
 #[derive(Default)]
 struct Task<'a> {
-    roles: BTreeSet<Option<TaskRole>>,
+    // Keyed by the role's snake_case name, because `TaskRole` has no ordering.
+    roles: BTreeSet<Option<String>>,
     revisions: BTreeSet<&'a str>,
-    costs: BTreeMap<Option<TaskRole>, Cost>,
+    costs: BTreeMap<Option<String>, Cost>,
     review_ids: BTreeSet<&'a str>,
     attempts: Vec<&'a model_fit::OutcomeProjection>,
 }
@@ -55,7 +56,8 @@ pub fn project(stats: &ModelStats, instance_id: &str) -> Vec<OutcomeProjection> 
         } else {
             role_of(run["launch_role"].as_str()).or_else(|| role_of(run["task_role"].as_str()))
         };
-        task.roles.insert(role);
+        let role = role.map(role_text);
+        task.roles.insert(role.clone());
         task.revisions
             .extend(known(run["build_revision"].as_str()));
         if review {
@@ -78,7 +80,7 @@ pub fn project(stats: &ModelStats, instance_id: &str) -> Vec<OutcomeProjection> 
             .entry((&attempt.work_item_id, known(Some(&attempt.build))))
             .or_default();
         if let Metered::Known(role) = &attempt.metering.task_role {
-            task.roles.insert(Some(*role));
+            task.roles.insert(Some(role_text(*role)));
         }
         task.revisions.extend(known(Some(&attempt.build_revision)));
         if let Some(receipt) = &attempt.metering.acceptance_receipt {
@@ -99,7 +101,7 @@ pub fn project(stats: &ModelStats, instance_id: &str) -> Vec<OutcomeProjection> 
             let id = format!(
                 "ledger:{instance_id}:{item}:{}:{}",
                 part(version.unwrap_or("unknown")),
-                part(&role.map_or("unknown".into(), role_text)),
+                part(role.as_deref().unwrap_or("unknown")),
             );
             if !safe_id(item) || !safe_id(&id) {
                 continue;
@@ -114,7 +116,7 @@ pub fn project(stats: &ModelStats, instance_id: &str) -> Vec<OutcomeProjection> 
                     landing_sha: facts.landing_sha.clone(),
                 },
                 class: None,
-                role: *role,
+                role: role_of(role.as_deref()),
                 build: Build {
                     version: version.map(str::to_owned),
                     revision: revision.clone(),
