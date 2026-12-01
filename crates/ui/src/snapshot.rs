@@ -1389,6 +1389,10 @@ fn outline_fixture_with(data_dir: PathBuf, preview: DetailsPreview, cx: &mut App
         if preview == DetailsPreview::ModelsEditor {
             details.set_preview_models_editor(cx);
         }
+        if preview == DetailsPreview::ModelsSpace {
+            // 2026-11-30 12:00 UTC.
+            details.set_preview_prices_synced(1_796_040_000_000, cx);
+        }
         // `MAST_PREVIEW_RESYNC=1` shows a project with a re-sync awaiting review;
         // `MAST_PREVIEW_RESYNC=questions` one that needs the user's decision.
         if std::env::var("MAST_PREVIEW_RESYNC").as_deref() == Ok("questions") {

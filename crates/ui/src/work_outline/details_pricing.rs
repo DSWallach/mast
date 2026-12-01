@@ -118,6 +118,15 @@ impl WorkItemDetails {
     }
 }
 
+#[cfg(feature = "snapshot")]
+impl WorkItemDetails {
+    /// Show a price list synced at `fetched_at_ms`, so the preview needs no engine.
+    pub(crate) fn set_preview_prices_synced(&mut self, fetched_at_ms: i64, cx: &mut Context<Self>) {
+        self.pricing.requested_for = Some((self.space_id.clone(), self.pricing_target(cx)));
+        self.pricing.status = Some(serde_json::json!({ "fetched_at_ms": fetched_at_ms }));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
