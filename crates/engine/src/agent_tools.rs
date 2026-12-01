@@ -1330,8 +1330,6 @@ pub struct AgentToolsService {
     command_runs: command_run::CommandRuns,
     /// The engine's build queue, or why there is none.
     build_jobs: Mutex<Result<crate::build_jobs::BuildJobs, String>>,
-    /// The reviews Mast started, for the approved-build verdict tool's dispatch binding.
-    review_dispatch: Mutex<Option<crate::review_dispatch::ReviewDispatcher>>,
     peer_data_dir: Option<std::path::PathBuf>,
 }
 
@@ -1363,7 +1361,6 @@ impl AgentToolsService {
             diff_sync: Mutex::new(None),
             command_runs: command_run::CommandRuns::default(),
             build_jobs: Mutex::new(Err("no build queue is attached to this engine".into())),
-            review_dispatch: Mutex::new(None),
             peer_data_dir: None,
         }
     }
@@ -1374,10 +1371,6 @@ impl AgentToolsService {
 
     pub fn set_build_jobs(&self, jobs: crate::build_jobs::BuildJobs) {
         *lock(&self.build_jobs) = Ok(jobs);
-    }
-
-    pub(crate) fn set_review_dispatch(&self, dispatch: crate::review_dispatch::ReviewDispatcher) {
-        *lock(&self.review_dispatch) = Some(dispatch);
     }
 
     pub(crate) fn set_build_queue_unavailable(&self, reason: String) {

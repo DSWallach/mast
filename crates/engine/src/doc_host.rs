@@ -4622,7 +4622,7 @@ impl DocHost {
         message_id: Option<&str>,
         source_chat_id: Option<String>,
     ) -> Result<String, EngineError> {
-        self.queue_message_core(chat_id, text, attachments, hold_for_turn_end, from_user, message_id, true)
+        self.queue_message_core(chat_id, text, attachments, hold_for_turn_end, from_user, message_id, source_chat_id, true)
     }
 
     /// [`Self::queue_message_inner`]. `refresh_directives` brings the chat's
@@ -4640,6 +4640,7 @@ impl DocHost {
         hold_for_turn_end: bool,
         from_user: bool,
         message_id: Option<&str>,
+        source_chat_id: Option<String>,
         refresh_directives: bool,
     ) -> Result<String, EngineError> {
         self.preflight_manager_host(chat_id)?;
@@ -7982,7 +7983,7 @@ impl DocHost {
             }
             None => crate::directives::render::directive_cleared_message(),
         };
-        self.queue_message_core(chat_id, &text, Vec::new(), true, false, Some(id.as_str()), false)?;
+        self.queue_message_core(chat_id, &text, Vec::new(), true, false, Some(id.as_str()), None, false)?;
         lock(queued).insert(id);
         Ok(())
     }

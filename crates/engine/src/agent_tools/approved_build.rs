@@ -458,6 +458,7 @@ impl ApprovedBuildHost for ApprovedHost<'_> {
             chat_has_parent: chat.parent_chat_id.is_some(),
             publish_receipt: std::cell::Cell::new(None),
             admin_committed: std::cell::Cell::new(false),
+            in_flight: None,
         };
         self.service.raise_build_approval(&context, job).map(|_| ()).map_err(|error| format!("{error:?}"))
     }
