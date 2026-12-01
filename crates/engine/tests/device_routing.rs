@@ -2396,8 +2396,6 @@ async fn non_owner_forwards_recommendations_to_the_owner() {
     std::fs::create_dir_all(&cwd).unwrap();
     let core_b = assemble(&dirs.path().join("b"), "device-b");
     core_b.workspace.create_space("rec-space", "device-b", cwd.to_str().unwrap(), None, false).unwrap();
-    // Only the owner has a ledger; the caller's store stays empty.
-    mast_engine::model_fit::ModelFitLedger::open(core_b.workspace.store_root()).unwrap();
     let _host = core_b.start_host_relay(&relay_url);
     let core_a = assemble(&dirs.path().join("a"), "device-a");
     let mut link_config = LinkCacheConfig::new(relay_url.clone(), Arc::new(StaticToken("test-user".into())));
