@@ -2081,7 +2081,6 @@ impl Render for WorkItemDetails {
                     .on_click(cx.listener(|this, _, _, cx| this.start_resync(cx)))
             ))
             .child(div().flex_1())
-            .child(price_chip)
             .when_some(branch_review, |el, (chat_id, exists)| {
                 el.child(crate::work_outline::hints::details_button("work-item-review-work", if exists { "Open review" } else { "Review this work" }, &theme)
                     .debug_selector(|| "work-item-review-work".into())
@@ -2426,6 +2425,7 @@ impl Render for WorkItemDetails {
                 .children(title_synced)
                 .when_some(created_by, |el, line| el.child(line))
                 .child(status_row)
+                .child(div().flex().child(price_chip))
                 .when_some(self.documentation_inventory.as_ref(), |el, inventory| {
                     let artifacts = inventory.get("artifacts").and_then(|v| v.as_array()).cloned().unwrap_or_default();
                     let pending = inventory.get("pending").and_then(|v| v.as_array()).cloned().unwrap_or_default();
