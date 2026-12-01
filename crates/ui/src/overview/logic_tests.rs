@@ -3374,6 +3374,9 @@ fn instruction_overview<'a>(
                     if method == mast_rpc::methods::GET_PRICING_STATUS {
                         return Ok(serde_json::json!({ "fetched_at_ms": null }));
                     }
+                    if method == mast_rpc::methods::GET_MODEL_RECOMMENDATIONS {
+                        return Ok(serde_json::json!({ "recommendations": [], "ledgerAvailable": false }));
+                    }
                     if method == mast_rpc::methods::LINEAR_LIST_ACCOUNTS {
                         return Ok(serde_json::json!([{ "id": "default", "label": "Default", "keySet": false }]));
                     }
