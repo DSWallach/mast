@@ -84,11 +84,11 @@ fn label_of(resolved: &ResolvedModelSetting, window_seeded: bool) -> String {
             .collect::<Vec<_>>()
             .join(" · "),
     };
-    // The Space layer always carries a worker window (200K by default) that the
-    // engine drops silently off Codex, so only an item or project window notes it.
+    // The built-in 200K window is dropped silently off Codex, so only a window
+    // somebody configured notes it.
     if !window_seeded
         && resolved.context_window.value.is_some()
-        && resolved.context_window.source != FieldSource::Space
+        && source_phrase(&resolved.context_window.source).is_some()
     {
         label.push_str(" · context window not prefilled (Codex only)");
     }

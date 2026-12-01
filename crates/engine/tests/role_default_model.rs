@@ -421,7 +421,9 @@ async fn a_lost_reply_retried_under_a_new_operation_id_leaves_one_default_and_on
         .workspace
         .work_outline_inputs(SPACE);
     let snapshot = mast_doc::materialize_work_outline(SPACE, &snapshot);
-    assert_eq!(snapshot.space_settings.worker_default_model.as_deref(), Some("claude-haiku-5-5"));
+    let item = snapshot.items.first().map(|item| item.id.clone()).expect("the item");
+    let resolved = mast_proto::resolve(&snapshot, &item, mast_proto::LaunchRole::Worker, &mast_proto::ExplicitChoice::default());
+    assert_eq!(resolved.model.value.and_then(|m| m.model).as_deref(), Some("claude-haiku-5-5"));
     rig.core.shutdown().await;
 }
 
@@ -447,6 +449,22 @@ async fn a_window_above_the_models_largest_launches_at_that_largest() {
     set_default(&rig, "huge", None, "worker", json!({"contextWindow": {"value": 500_000}})).await;
     let config = start(&rig, &launch_params("w", "w", Some("manager"), Some("overlay-small"))).await;
     assert_eq!(config.model_options["contextWindow"], "272k");
+    rig.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_clamped_window_is_noted_in_the_launch_reply_the_ui_shows_on_the_new_chat() {
+    let rig = rig().await;
+    create_item(&rig, "w").await;
+    write_overlay_model(&rig, "overlay-small", "272k");
+    set_default(&rig, "huge-note", None, "worker", json!({"contextWindow": {"value": 500_000}})).await;
+    let request = launch_params("w", "w", Some("manager"), Some("overlay-small"));
+    let reply: CreateChatForWorkItemReply = serde_json::from_value(
+        rig.client.call(methods::CREATE_CHAT_FOR_WORK_ITEM, serde_json::to_value(&request).unwrap()).await.unwrap(),
+    )
+    .unwrap();
+    let detail = reply.detail.expect("a launch note");
+    assert!(detail.contains("context window 500000") && detail.contains("272"), "{detail}");
     rig.core.shutdown().await;
 }
 

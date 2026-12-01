@@ -1260,6 +1260,11 @@ impl Shell {
                         this.work_outline_modal_focus_pending = false;
                         this.work_outline_prior_focus = None;
                         this.open_chat(reply.chat_id, cx);
+                        // What the host adjusted (a clamped or rounded context
+                        // window, a lowered effort) shows on the opened chat.
+                        if let Some(note) = reply.detail.filter(|note| !note.trim().is_empty()) {
+                            this.show_notice(note, None, cx);
+                        }
                     }
                     Err(error) => {
                         dialog.failure = Some(launch::launch_failure(&error));

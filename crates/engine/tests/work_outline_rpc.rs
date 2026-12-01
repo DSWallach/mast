@@ -659,12 +659,7 @@ async fn a_manager_setting_alone_reaches_the_watch_and_survives_a_restart() {
     let frame = frame_until(&mut stream, |s| role_of(s).is_some_and(|role| role.read_only == Some(false))).await;
     assert_eq!(role_of(&frame).unwrap().read_only, Some(false));
 
-    // So are the worker model and the fallback chain.
-    mutate(&client, json!({ "op": "setManagerWorkerModel", "workItemId": project,
-        "workerModel": { "harness": "cursor", "model": "claude-sonnet-5-5" }, "operationId": "mgr-model" }))
-        .await
-        .unwrap();
-    frame_until(&mut stream, |s| role_of(s).is_some_and(|role| role.worker_model.is_some())).await;
+    // So is the fallback chain.
     mutate(&client, json!({ "op": "setManagerFallbackChain", "workItemId": project,
         "fallbackChain": [{ "harness": "claude-code", "model": "claude-opus-5-5" }], "operationId": "mgr-chain" }))
         .await
@@ -675,8 +670,7 @@ async fn a_manager_setting_alone_reaches_the_watch_and_survives_a_restart() {
         "fallbackChain": [], "operationId": "mgr-chain-off" }))
         .await
         .unwrap();
-    let off = frame_until(&mut stream, |s| role_of(s).is_some_and(|role| role.fallback_chain.is_empty())).await;
-    assert_eq!(role_of(&off).unwrap().worker_model.as_ref().map(|m| m.harness.as_str()), Some("cursor"));
+    frame_until(&mut stream, |s| role_of(s).is_some_and(|role| role.fallback_chain.is_empty())).await;
 
     core.workspace.flush();
     core.shutdown().await;
@@ -684,7 +678,7 @@ async fn a_manager_setting_alone_reaches_the_watch_and_survives_a_restart() {
     drop(client);
     drop(core);
 
-    // Restart with a fresh client: the first frame already carries all three.
+    // Restart with a fresh client: the first frame already carries both.
     let restarted = assemble(&data);
     let fresh = mast_rpc::memory_client(restarted.rpc_service());
     let mut stream = fresh
@@ -694,7 +688,6 @@ async fn a_manager_setting_alone_reaches_the_watch_and_survives_a_restart() {
     let first = frame_until(&mut stream, |s| s.available).await;
     let role = role_of(&first).expect("the role record is durable");
     assert_eq!(role.read_only, Some(false));
-    assert_eq!(role.worker_model.as_ref().and_then(|m| m.model.as_deref()), Some("claude-sonnet-5-5"));
     assert!(role.fallback_chain.is_empty());
     restarted.shutdown().await;
 }

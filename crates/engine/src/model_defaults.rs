@@ -16,7 +16,7 @@
 use mast_proto::work_outline::WorkOutlineSnapshot;
 use mast_proto::{
     ChatConfig, CreateChatForWorkItemParams, ExplicitChoice, FieldSource, HarnessId, LaunchRole, Model, ReasoningLevel,
-    SandboxLevel, StandingRoleModel, resolve, resolve_layers,
+    SandboxLevel, StandingRoleModel, resolve,
 };
 
 const CONTEXT_WINDOW_OPTION: &str = "contextWindow";
