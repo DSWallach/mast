@@ -12609,7 +12609,6 @@ async fn an_unmatched_build_waits_for_approval_then_queues_and_is_scoped_to_its_
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_build_matching_a_space_rule_queues_at_once_and_counts_one_hit() {
-    use mast_proto::work_outline::{ApprovalRule, ApprovalRuleHarness, SetApprovalRuleParams, WorkOutlineMutation};
     let rig = rig().await;
     let jobs = build_queue(&rig);
     configure_command_chat(&rig, CHAT, command_config(false, false, SandboxLevel::WorkspaceWrite));

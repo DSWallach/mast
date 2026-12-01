@@ -1098,7 +1098,6 @@ fn review_launch(
     let text = format!(
         "Review commit {sha} of work item {item}. A worker tested it and reported this evidence:\n\n\
          {evidence}\n\n{pointers}\
-
          Use {sha} as the review head. Find the intended integration base from the work item or PR, \
          confirm it with the Manager if unclear, and inspect the full diff with `git diff <base>...{sha}`. \
          A tip-only diff misses earlier commits in the range. Report findings with report_to_parent, ending \

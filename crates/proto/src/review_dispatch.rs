@@ -62,10 +62,10 @@ fn clean_artifact_ref(reference: &str) -> Option<String> {
 fn clean_list(items: &[String], clean: fn(&str) -> Option<String>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for item in items {
-        if let Some(item) = clean(item) {
-            if !out.contains(&item) {
-                out.push(item);
-            }
+        if let Some(item) = clean(item)
+            && !out.contains(&item)
+        {
+            out.push(item);
         }
         if out.len() == MAX_COMPLETION_POINTERS {
             break;
