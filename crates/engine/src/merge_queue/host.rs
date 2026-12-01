@@ -16,14 +16,17 @@ use crate::workspace_host::WorkspaceHost;
 use mast_proto::DispatchKind;
 use std::{path::PathBuf, sync::Arc};
 
+/// Writes one system notice into a chat; a repeat of its key is a no-op.
+pub type NoticeSink = Arc<dyn Fn(&str, &str, &str) -> Result<(), String> + Send + Sync>;
+
 pub struct HostPolicy {
     workspace: WorkspaceHost,
-    launch: WorkItemLaunchService,
+    notice: NoticeSink,
 }
 
 impl HostPolicy {
-    pub fn new(workspace: WorkspaceHost, launch: WorkItemLaunchService) -> Self {
-        Self { workspace, launch }
+    pub fn new(workspace: WorkspaceHost, notice: NoticeSink) -> Self {
+        Self { workspace, notice }
     }
 }
 
@@ -51,7 +54,7 @@ impl AutolandPolicy for HostPolicy {
             return;
         };
         let text = landed_notice(request, landing);
-        if let Err(error) = self.launch.notify_chat(&manager, &format!("autoland-landed-{}", request.id), &text) {
+        if let Err(error) = (self.notice)(&manager, &format!("autoland-landed-{}", request.id), &text) {
             tracing::warn!(request = %request.id, %error, "merge queue: could not tell the Manager about an auto-landing");
         }
     }
@@ -180,7 +183,11 @@ pub fn install(
         tracing::warn!("merge queue: the auto-land arm store is unreadable; auto-landing is off");
         return;
     }
-    queue.set_autoland_policy(Arc::new(HostPolicy::new(workspace.clone(), launch.clone())));
+    let notifier = launch.clone();
+    let notice: NoticeSink = Arc::new(move |chat, key, text| {
+        notifier.notify_chat(chat, key, text).map_err(|error| error.to_string())
+    });
+    queue.set_autoland_policy(Arc::new(HostPolicy::new(workspace.clone(), notice)));
     queue.replay_auto_notices();
     let resolver = Arc::new(HostResolver::new(workspace.clone(), queue.clone(), dispatch.clone()));
     dispatch.set_completion_hook(completion_hook(workspace.clone(), queue.clone(), resolver));

@@ -2940,6 +2940,7 @@ impl AutolandPolicy for TestPolicy {
 struct AutoResolver {
     repo: PathBuf,
     base: String,
+    project: String,
 }
 
 impl LandPlanResolver for AutoResolver {
@@ -2952,6 +2953,8 @@ impl LandPlanResolver for AutoResolver {
             .resolve(event)?
             .unwrap();
         plan.branch = branch.lines().next().unwrap_or_default().to_owned();
+        plan.target_ref = format!("mast/int/{}/lead", self.project);
+        plan.project_id = self.project.clone();
         plan.auto = true;
         Ok(Some(plan))
     }
@@ -3014,7 +3017,7 @@ fn auto_fixture() -> (Fixture, Arc<TestPolicy>, AutoResolver) {
     git(&f.repo, &["update-ref", LEAD_REF, &f.base]);
     let policy = TestPolicy::new();
     f.queue.set_autoland_policy(policy.clone());
-    let resolver = AutoResolver { repo: f.repo.clone(), base: f.base.clone() };
+    let resolver = AutoResolver { repo: f.repo.clone(), base: f.base.clone(), project: "proj".into() };
     *f.builder.exit.lock().unwrap() = Some(0);
     *f.builder.summary.lock().unwrap() = Some(PASSING.into());
     (f, policy, resolver)
@@ -3240,6 +3243,311 @@ async fn a_published_review_feeds_the_verdict_once() {
     // A replay, even a contrary one, changes nothing.
     f.queue.feed_review("reviewer-chat", &review("reject", &sha));
     assert!(f.state(&request).verdict.unwrap().approved);
+}
+
+fn reopen(f: &mut Fixture, policy: &Arc<TestPolicy>) {
+    let (builds, queue) = open(&f.root, &f.builder);
+    f.builds = builds;
+    f.queue = queue;
+    f.queue.set_autoland_policy(policy.clone());
+}
+
+fn strikes(f: &Fixture) -> u32 {
+    f.queue.arm_record("proj", "lead").unwrap().unwrap().strikes
+}
+
+fn armed(f: &Fixture) -> bool {
+    f.queue.arm_record("proj", "lead").unwrap().unwrap().armed
+}
+
+/// Drive until `done`, recording the reviewer's approval on every auto
+/// request that is waiting for one.
+fn land_all(f: &Fixture, requests: &[(&LandRequest, &str)]) {
+    for _ in 0..12 {
+        auto_drive(f);
+        for (request, sha) in requests {
+            let current = f.state(request);
+            if current.state == LandState::AwaitingReview && current.verdict.is_none() {
+                f.queue.record_verdict(&request.id, by_reviewer(sha, "reviewer-chat")).unwrap();
+            }
+        }
+        if requests.iter().all(|(request, _)| f.state(request).state == LandState::Landed) {
+            return;
+        }
+    }
+    panic!("not every request landed: {:?}", requests.iter().map(|(r, _)| f.state(r).state).collect::<Vec<_>>());
+}
+
+#[tokio::test]
+async fn a_forced_cancel_of_an_auto_request_disarms_the_lane_but_a_plain_cancel_does_not() {
+    let (f, _policy, resolver) = auto_fixture();
+    f.queue.arm(arm_request(&f)).unwrap();
+    let one = f.branch("one", &[("one.txt", "1\n")]);
+    let (workspace, event) = completion_event(&f, "worker", &one);
+    let request = auto_request(&f, &resolver, &workspace, &event);
+    f.queue.cancel(&request.id, "not needed").unwrap();
+    assert!(armed(&f), "an ordinary cancel leaves the lane armed");
+    assert_eq!(strikes(&f), 0, "a cancel is no strike");
+
+    let two = f.branch("two", &[("two.txt", "2\n")]);
+    let explicit = f.queue.submit(f.request("explicit", &two, None)).unwrap();
+    f.queue.force_cancel(&explicit.id, "stuck").unwrap();
+    assert!(armed(&f), "forcing out an explicit request does not disarm");
+
+    let three = f.branch("three", &[("three.txt", "3\n")]);
+    let (workspace, event) = completion_event(&f, "worker-3", &three);
+    let request = auto_request(&f, &resolver, &workspace, &event);
+    let forced = f.queue.force_cancel(&request.id, "stuck").unwrap();
+    assert_eq!(forced.state, LandState::Cancelled);
+    let arm = f.queue.arm_record("proj", "lead").unwrap().unwrap();
+    assert!(!arm.armed);
+    assert!(arm.disarm_reason.unwrap().contains("force-cancelled"));
+    auto_drive(&f);
+    assert_eq!(f.target().as_deref(), Some(f.base.as_str()));
+}
+
+#[tokio::test]
+async fn a_moved_target_requeues_an_auto_request_without_a_strike_and_it_lands_on_the_new_tip() {
+    let (f, _policy, resolver) = auto_fixture();
+    f.queue.arm(arm_request(&f)).unwrap();
+    let sha = f.branch("one", &[("one.txt", "1\n")]);
+    let other = f.branch("other", &[("other.txt", "2\n")]);
+    let (workspace, event) = completion_event(&f, "worker", &sha);
+    let request = auto_request(&f, &resolver, &workspace, &event);
+    auto_drive(&f);
+    f.queue.record_verdict(&request.id, by_reviewer(&sha, "reviewer-chat")).unwrap();
+    git(&f.repo, &["update-ref", LEAD_REF, &other]);
+    f.queue.tick_auto();
+    assert_eq!(f.target().as_deref(), Some(other.as_str()), "the ref is not clobbered");
+    assert_eq!(f.state(&request).state, LandState::Queued);
+    assert_eq!(strikes(&f), 0, "a lost compare-and-swap is not a strike");
+    land_all(&f, &[(&request, &sha)]);
+    let head = f.target().unwrap();
+    assert_eq!(f.show(&format!("{head}:one.txt")), "1");
+    assert_eq!(f.show(&format!("{head}:other.txt")), "2");
+}
+
+#[tokio::test]
+async fn a_restart_between_the_ref_move_and_the_store_write_still_lands_once_and_tells_the_manager() {
+    let (mut f, policy, resolver) = auto_fixture();
+    f.queue.arm(arm_request(&f)).unwrap();
+    let sha = f.branch("one", &[("one.txt", "1\n")]);
+    let (workspace, event) = completion_event(&f, "worker", &sha);
+    let request = auto_request(&f, &resolver, &workspace, &event);
+    auto_drive(&f);
+    f.queue.record_verdict(&request.id, by_reviewer(&sha, "reviewer-chat")).unwrap();
+    let candidate = f.state(&request).candidate_sha.unwrap();
+    // The crash: the ref moved, the row still says AwaitingReview.
+    git(&f.repo, &["update-ref", LEAD_REF, &candidate, &f.base]);
+    drop(policy);
+    let fresh = TestPolicy::new();
+    reopen(&mut f, &fresh);
+    assert!(armed(&f), "the arm survives the restart");
+    auto_drive(&f);
+    let landed = f.state(&request);
+    assert_eq!(landed.state, LandState::Landed, "{:?}", landed.reason);
+    assert_eq!(landed.candidate_sha.as_deref(), Some(candidate.as_str()));
+    assert_eq!(f.target().as_deref(), Some(candidate.as_str()));
+    assert_eq!(strikes(&f), 0);
+    f.queue.replay_auto_notices();
+    let told = fresh.landed.lock().unwrap().clone();
+    assert!(!told.is_empty() && told.iter().all(|id| *id == request.id), "{told:?}");
+    assert_eq!(f.queue.landings(&event.work_item_id).unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_restart_before_the_land_resumes_and_lands_once() {
+    let (mut f, _policy, resolver) = auto_fixture();
+    f.queue.arm(arm_request(&f)).unwrap();
+    let sha = f.branch("one", &[("one.txt", "1\n")]);
+    let (workspace, event) = completion_event(&f, "worker", &sha);
+    let request = auto_request(&f, &resolver, &workspace, &event);
+    auto_drive(&f);
+    f.queue.record_verdict(&request.id, by_reviewer(&sha, "reviewer-chat")).unwrap();
+    let fresh = TestPolicy::new();
+    reopen(&mut f, &fresh);
+    assert_eq!(f.state(&request).state, LandState::AwaitingReview);
+    auto_drive(&f);
+    auto_drive(&f);
+    assert_eq!(f.state(&request).state, LandState::Landed);
+    assert_eq!(f.queue.landings(&event.work_item_id).unwrap().len(), 1);
+    assert_eq!(*fresh.landed.lock().unwrap(), vec![request.id.clone()]);
+}
+
+#[tokio::test]
+async fn two_auto_requests_on_one_ref_land_one_at_a_time_even_under_concurrent_ticks() {
+    let (f, _policy, resolver) = auto_fixture();
+    f.queue.arm(arm_request(&f)).unwrap();
+    let one = f.branch("one", &[("one.txt", "1\n")]);
+    let two = f.branch("two", &[("two.txt", "2\n")]);
+    let (workspace, first) = completion_event(&f, "worker", &one);
+    let second = extra_event(&workspace, 1, &two);
+    let a = auto_request(&f, &resolver, &workspace, &first);
+    let b = auto_request(&f, &resolver, &workspace, &second);
+    assert_ne!(a.id, b.id);
+    f.queue.tick_auto();
+    assert_ne!(f.state(&a).state, LandState::Queued, "the oldest request goes first");
+    assert_eq!(f.state(&b).state, LandState::Queued, "the lane runs one request at a time");
+
+    f.queue.record_verdict(&a.id, by_reviewer(&one, "reviewer-chat")).ok();
+    std::thread::scope(|scope| {
+        for _ in 0..6 {
+            scope.spawn(|| {
+                for _ in 0..3 {
+                    f.queue.tick_auto();
+                    f.builds.tick();
+                }
+            });
+        }
+    });
+    land_all(&f, &[(&a, &one), (&b, &two)]);
+    let head = f.target().unwrap();
+    assert_eq!(f.show(&format!("{head}:one.txt")), "1");
+    assert_eq!(f.show(&format!("{head}:two.txt")), "2");
+    assert_eq!(f.queue.landings(&first.work_item_id).unwrap().len(), 1);
+    assert_eq!(f.queue.landings(&second.work_item_id).unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn strikes_survive_a_restart_and_a_replayed_attempt_counts_once() {
+    let (mut f, policy, resolver) = auto_fixture();
+    f.queue.arm(arm_request(&f)).unwrap();
+    let target = f.branch("target", &[("a.txt", "target\n")]);
+    git(&f.repo, &["update-ref", LEAD_REF, &target]);
+    let conflicting = f.branch("conflicting", &[("a.txt", "worker\n")]);
+    let (workspace, event) = completion_event(&f, "worker", &conflicting);
+    let request = auto_request(&f, &resolver, &workspace, &event);
+    assert_eq!(f.state(&request).state, LandState::Conflicted);
+    assert_eq!(strikes(&f), 1);
+    // The same completion reported again is the same attempt.
+    let again = land_for_completion(&workspace, &f.queue, &resolver, &event).unwrap().unwrap();
+    assert_eq!(again.id, request.id);
+    assert_eq!(strikes(&f), 1, "a replayed attempt is one strike");
+    reopen(&mut f, &policy);
+    assert_eq!(strikes(&f), 1, "the strike is durable");
+    land_for_completion(&workspace, &f.queue, &resolver, &event).unwrap();
+    assert_eq!(strikes(&f), 1);
+
+    for n in 1..3 {
+        let sha = f.branch(&format!("c{n}"), &[("a.txt", &format!("worker {n}\n"))]);
+        let event = extra_event(&workspace, n, &sha);
+        auto_request(&f, &resolver, &workspace, &event);
+        assert_eq!(strikes(&f), 1 + n as u32);
+        if n == 1 {
+            reopen(&mut f, &policy);
+        }
+    }
+    assert!(!armed(&f), "the third strike disarms, across the restart");
+}
+
+#[test]
+fn an_unreadable_arm_store_fails_closed() {
+    let (f, _policy, _resolver) = auto_fixture();
+    f.queue.arm(arm_request(&f)).unwrap();
+    assert!(f.queue.arm_store_readable());
+    let sqlite = rusqlite::Connection::open(f.root.join("queue/merge-queue.sqlite3")).unwrap();
+    sqlite.execute_batch("ALTER TABLE autoland_arm RENAME TO autoland_arm_gone").unwrap();
+    assert!(!f.queue.arm_store_readable(), "the install gate sees it");
+    assert!(f.queue.arm_records().is_err());
+    assert!(f.queue.tick_auto().is_empty());
+    assert!(!f.queue.any_armed(), "an unreadable store arms nothing");
+    assert!(f.queue.arm(arm_request(&f)).is_err());
+}
+
+#[tokio::test]
+async fn a_replayed_arm_is_a_no_op_and_cannot_rearm_a_disarmed_lane() {
+    let (f, _policy, _resolver) = auto_fixture();
+    let first = f.queue.arm(arm_request(&f)).unwrap();
+    assert_eq!(first.arm_generation, 1);
+    let replay = f.queue.arm(arm_request(&f)).unwrap();
+    assert_eq!(replay, first, "the replay changes nothing");
+    let mut other = arm_request(&f);
+    other.accept_same_family_reviewer = true;
+    assert!(f.queue.arm(other).is_err(), "a different request from a stale generation is refused");
+
+    let disarmed = f.queue.disarm("proj", "lead", "stop").unwrap().unwrap();
+    assert!(!disarmed.armed);
+    assert!(f.queue.arm(arm_request(&f)).is_err(), "a late replay cannot re-arm the lane");
+    assert!(!armed(&f));
+    let mut fresh = arm_request(&f);
+    fresh.expected_generation = disarmed.arm_generation;
+    let rearmed = f.queue.arm(fresh).unwrap();
+    assert!(rearmed.armed && rearmed.strikes == 0);
+    assert_eq!(rearmed.arm_generation, disarmed.arm_generation + 1);
+}
+
+#[tokio::test]
+async fn a_manager_hand_off_holds_the_land_until_the_successor_arms_and_the_notice_goes_to_them_once() {
+    use mast_engine::merge_queue::host::{HostPolicy, NoticeSink};
+    let f = Fixture::new(&[]);
+    let sha = f.branch("one", &[("one.txt", "1\n")]);
+    let (workspace, event) = completion_event(&f, "worker", &sha);
+    let project = event.work_item_id.clone();
+    let lane = format!("refs/heads/mast/int/{project}/lead");
+    git(&f.repo, &["update-ref", &lane, &f.base]);
+    let notices: Arc<Mutex<Vec<(String, String, String)>>> = Arc::default();
+    let sink: NoticeSink = {
+        let notices = notices.clone();
+        Arc::new(move |chat, key, text| {
+            notices.lock().unwrap().push((chat.into(), key.into(), text.into()));
+            Ok(())
+        })
+    };
+    f.queue.set_autoland_policy(Arc::new(HostPolicy::new(workspace.clone(), sink)));
+    *f.builder.exit.lock().unwrap() = Some(0);
+    *f.builder.summary.lock().unwrap() = Some(PASSING.into());
+    let resolver = AutoResolver { repo: f.repo.clone(), base: f.base.clone(), project: project.clone() };
+    let arm = |armer: &str, generation: u64| ArmRequest {
+        project_id: project.clone(),
+        lead: "lead".into(),
+        repo: f.repo.clone(),
+        build: BuildSpec { argv: vec!["true".into()], timeout_secs: None, awaiting_approval: false },
+        armer_chat_id: armer.into(),
+        accept_same_family_reviewer: false,
+        expected_generation: generation,
+    };
+    let armed = f.queue.arm(arm("manager", 0)).unwrap();
+    let request = auto_request(&f, &resolver, &workspace, &event);
+    auto_drive(&f);
+    f.queue.record_verdict(&request.id, by_reviewer(&sha, "reviewer-chat")).unwrap();
+
+    workspace.adopt_standing_role(StandingRoleKind::Manager, &project, "next-manager", &[]).unwrap();
+    assert!(!workspace.chat_is_manager("manager"), "the old Manager no longer holds the role");
+    auto_drive(&f);
+    let held = f.state(&request);
+    assert_eq!(held.state, LandState::AwaitingReview);
+    assert!(held.reason.unwrap().contains("arm the lane again"));
+    assert_eq!(f.target().as_deref(), Some(f.base.as_str()));
+    assert!(f.queue.arm(arm("next-manager", 0)).is_err(), "the successor must arm from the current generation");
+
+    f.queue.arm(arm("next-manager", armed.arm_generation)).unwrap();
+    auto_drive(&f);
+    let landed = f.state(&request);
+    assert_eq!(landed.state, LandState::Landed, "{:?}", landed.reason);
+    f.queue.replay_auto_notices();
+    f.queue.replay_auto_notices();
+    let sent = notices.lock().unwrap().clone();
+    assert!(!sent.is_empty());
+    let key = format!("autoland-landed-{}", request.id);
+    assert!(sent.iter().all(|(chat, k, _)| chat == "next-manager" && *k == key), "{sent:?}");
+    let text = &sent[0].2;
+    assert!(text.contains(&f.base[..9]) && text.contains(&landed.candidate_sha.unwrap()[..9]), "{text}");
+    assert!(text.contains(&project));
+}
+
+#[tokio::test]
+async fn a_replayed_landing_notice_reaches_the_policy_for_the_same_request_only() {
+    let (f, policy, resolver) = auto_fixture();
+    f.queue.arm(arm_request(&f)).unwrap();
+    let sha = f.branch("one", &[("one.txt", "1\n")]);
+    let (workspace, event) = completion_event(&f, "worker", &sha);
+    let request = auto_request(&f, &resolver, &workspace, &event);
+    land_all(&f, &[(&request, &sha)]);
+    assert_eq!(*policy.landed.lock().unwrap(), vec![request.id.clone()]);
+    f.queue.replay_auto_notices();
+    let told = policy.landed.lock().unwrap().clone();
+    assert_eq!(told.len(), 2, "the replay re-offers the landing; the notice key makes it a no-op");
+    assert!(told.iter().all(|id| *id == request.id));
 }
 
 /// The string literals and the character before each, with comments, char
