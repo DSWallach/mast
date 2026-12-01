@@ -2042,3 +2042,60 @@ async fn retiring_a_held_queue_row_drops_its_hold() {
     assert!(!holds(&store), "the retired row left its hold behind");
     fixture.core.shutdown().await;
 }
+
+#[tokio::test]
+async fn emptying_a_held_queued_message_drops_its_hold_and_stops_polling() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    fixture.reading(Provider::ClaudeCode, 0.30);
+    let prompt = "quota fixture empty base";
+    let chat = fixture
+        .create(&Fixture::args("empty-base", prompt))
+        .await
+        .unwrap()
+        .chat_id;
+    fixture.wait_for_start(prompt).await;
+    fixture.wait_for_first_completion(&chat).await;
+    fixture.reading(Provider::ClaudeCode, 0.96);
+    fixture.clock.advance(Duration::from_secs(90));
+    fixture.poll();
+
+    let row = fixture
+        .core
+        .doc_host
+        .queue_message(&chat, "quota fixture emptied row", Vec::new())
+        .unwrap();
+    let held = fixture
+        .gate()
+        .claim(
+            SubmissionAttempt {
+                attempt_id: &row,
+                operation_id: &row,
+                chat_id: &chat,
+                command_id: None,
+            },
+            HarnessId::ClaudeCode,
+            None,
+            None,
+            None,
+        )
+        .await;
+    assert!(matches!(held, Err(EngineError::QuotaHeld(_))));
+    let store = fixture.core.doc_host.quota_store();
+    assert!(store.has_held_quota_attempts().unwrap());
+
+    let handle = fixture.core.doc_host.open(&chat).unwrap();
+    let _drain = handle.drain_lock.lock().await;
+    assert!(
+        fixture
+            .core
+            .doc_host
+            .update_queued_message_locked(&handle, &row, "  ")
+            .unwrap()
+    );
+    assert!(
+        !store.has_held_quota_attempts().unwrap(),
+        "the emptied message left its hold behind"
+    );
+    drop(_drain);
+    fixture.core.shutdown().await;
+}

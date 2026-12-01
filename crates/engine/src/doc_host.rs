@@ -4233,6 +4233,7 @@ impl DocHost {
             handle.publish_queue();
             if text.trim().is_empty() {
                 self.forget_side_absorb_row(chat_id, id);
+                self.discard_quota_hold(id);
             }
         }
         Ok(changed || discarded)
