@@ -54,11 +54,12 @@ pub const MAX_REASON_CHARS: usize = 200;
 /// Longest `target` accepted, in characters.
 pub const MAX_TARGET_CHARS: usize = 200;
 
-/// The four lines every Tier-1 packet carries: read first, parallel tool
-/// calls, an interleaved hypothesis test, and a non-derivable checkpoint.
-pub const TIER1_SCAFFOLD: [&str; 4] = [
+/// The operating protocol carried in every Tier-1 worker packet.
+pub const TIER1_SCAFFOLD: [&str; 6] = [
     "Read the contracts and verified project-memory rules below BEFORE your first tool call.",
-    "Issue independent read and search tool calls in parallel (3 or more calls per turn).",
+    "Issue independent read and search tool calls in parallel (3 or more calls per turn). If a subagent tool is available, use an Explore subagent on Haiku for grep-heavy searches and bring back the conclusion.",
+    "Read pinned plans by heading with context_read_slice and read only the relevant sections of state docs. For files over 300 lines, read by symbol or offset/limit.",
+    "Run git diff --stat before git diff. Work only this item in this fresh chat; if unrelated work or a different item comes up, report it to your parent instead of continuing here.",
     "After each tool output, say whether your hypothesis held before you edit code.",
     "Checkpoint only what the repo cannot show: a rule or decision, the command that verifies it, a blocker. Never copy git status or raw logs.",
 ];
@@ -1131,12 +1132,20 @@ mod tests {
     }
 
     #[test]
-    fn tier1_carries_the_four_line_scaffold_and_tier3_does_not() {
+    fn tier1_carries_the_six_line_scaffold_and_tier3_does_not() {
         let tier1 = build_packet(&inputs(PacketTier::Tier1, "t", &[], &[])).unwrap();
         for line in TIER1_SCAFFOLD {
             assert!(tier1.layers[0].contains(line), "{line}");
         }
-        assert_eq!(TIER1_SCAFFOLD.len(), 4);
+        assert_eq!(TIER1_SCAFFOLD.len(), 6);
+        // Git diff ordering, delegated exploration and fresh-chat guidance.
+        let text = &tier1.layers[0];
+        let stat = text.find("git diff --stat before git diff").unwrap();
+        assert!(stat > text.find("context_read_slice").unwrap());
+        assert!(text.find("fresh chat").unwrap() > stat);
+        // C1 workers have no Agent tool, so the subagent advice must be conditional.
+        assert!(text.contains("If a subagent tool is available, use an Explore subagent on Haiku"));
+        assert!(!text.contains("one worker chat per item"));
         // The scaffold sits in layer 1, so it is part of the cached prefix.
         assert!(!tier1.layers[3].contains("hypothesis"));
         let tier3 = build_packet(&inputs(PacketTier::Tier3, "t", &[], &[])).unwrap();
