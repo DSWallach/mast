@@ -54,6 +54,7 @@ impl AgentToolsService {
         // reads behind chat activity would take again. Read them first; a chat
         // assigned after this read counts as working, which keeps its item live.
         let pr_cache = lock(&self.pr_ticket_cache).clone();
+        let landings = self.landing_refs(snapshot);
         let unread = mast_proto::ChatActivity { working: true, ..Default::default() };
         let activity: HashMap<&str, mast_proto::ChatActivity> = snapshot.items.iter().flat_map(|item| item.chat_ids.iter())
             .map(|id| (id.as_str(), crate::work_queue::registry_chat_activity(&self.workspace, id))).collect();
@@ -88,7 +89,7 @@ impl AgentToolsService {
             let archived = self.workspace.archive_chat_if(chat_id, &snapshot.space_id, |chat, current| {
                 // An archived chat is already done, whatever its item became since.
                 if chat.archived { return false; }
-                if Self::on_live_queued_item(current, &chat.id, &mut HashMap::new(), &pr_cache, &|id| activity.get(id).copied().unwrap_or(unread)) {
+                if Self::on_live_queued_item(current, &chat.id, &mut HashMap::new(), &pr_cache, &|id| activity.get(id).copied().unwrap_or(unread), &landings) {
                     on_queue.set(true);
                     return false;
                 }
@@ -118,11 +119,12 @@ impl AgentToolsService {
         queues: &mut HashMap<String, HashSet<String>>,
         cache: &Option<crate::pr_ticket_cache::PrTicketCache>,
         activity: &dyn Fn(&str) -> mast_proto::ChatActivity,
+        landings: &HashMap<String, Vec<String>>,
     ) -> bool {
         for item in snapshot.items.iter().filter(|item| item.chat_ids.iter().any(|id| id == chat_id)) {
             let Some(project) = snapshot.project_root(&item.id) else { continue };
             let live = queues.entry(project.id.clone()).or_insert_with(|| {
-                snapshot.work_queue(
+                snapshot.work_queue_with_landed(
                     &project.id,
                     Utc::now().timestamp_millis(),
                     &|url| match cache {
@@ -130,6 +132,7 @@ impl AgentToolsService {
                         None => mast_proto::work_status::PullRequestFacts::default(),
                     },
                     activity,
+                    &|item| super::archive::landed_in(landings, item, &project.id),
                 ).into_iter().filter(|entry| entry.state != mast_proto::QueueEntryState::Done).map(|entry| entry.work_item_id).collect()
             });
             let mut cursor = Some(item);
@@ -217,6 +220,7 @@ impl AgentToolsService {
             }
         }
         let cache = lock(&self.pr_ticket_cache).clone();
+        let landings = self.landing_refs(snapshot);
         let sessions = lock(&self.sessions).clone();
         let target_views = lock(&self.diff_sync).as_ref().map(|sync| {
             let receiver = sync.watch_chat_diff_targets();
@@ -362,7 +366,7 @@ impl AgentToolsService {
                 _ if waiting => Some(HealthBlock::OpenRequest),
                 _ if queued => Some(HealthBlock::Queued),
                 _ if self.workspace.standing_role_of_chat(&chat.id).is_some() => Some(HealthBlock::StandingRole),
-                _ if Self::on_live_queued_item(snapshot, &chat.id, &mut live_queues, &cache, &|id| crate::work_queue::registry_chat_activity(&self.workspace, id)) => Some(HealthBlock::QueuedItem),
+                _ if Self::on_live_queued_item(snapshot, &chat.id, &mut live_queues, &cache, &|id| crate::work_queue::registry_chat_activity(&self.workspace, id), &landings) => Some(HealthBlock::QueuedItem),
                 _ if live_children > 0 => Some(HealthBlock::Coordinating),
                 _ => None,
             };

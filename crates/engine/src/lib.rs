@@ -1005,6 +1005,17 @@ impl EngineCore {
             let workspace = workspace.clone();
             jobs.serve(move |jobs| agent_tools::apply_build_approvals(jobs, &workspace))
         });
+        if let (Ok(jobs), false) = (&build_queue, soak) {
+            // An archive that happened while the engine was down, or before its cancel ran.
+            // Stopping a running job reaches the build host, so it runs on its own thread.
+            let (jobs, workspace) = (jobs.clone(), workspace.clone());
+            std::thread::spawn(move || {
+                let cancelled = jobs.cancel_for_archived_owners(&|chat| workspace.archived_without_successor(chat));
+                if cancelled > 0 {
+                    tracing::info!(cancelled, "cancelled build jobs owned by archived chats");
+                }
+            });
+        }
         let merge_queue = match (&build_queue, sessions.agent_tokens().pending_handoffs.living_docs()) {
             (Ok(jobs), Some(ledger)) => spec_orchestrator::open_merge_queue(data_dir, jobs.clone(), ledger)
                 .inspect_err(|error| tracing::warn!(%error, "merge queue is unavailable"))
@@ -1309,6 +1320,9 @@ impl EngineCore {
         .with_review_dispatch(self.review_dispatch.clone())
         .with_orchestrator_wakes(self.orchestrator_wakes.clone());
         rpc = rpc.with_scheduled_tasks(self.scheduled_tasks.clone());
+        if let Some(queue) = &self.merge_queue {
+            rpc = rpc.with_merge_queue(queue.clone());
+        }
         rpc = match &self.build_queue {
             Ok(jobs) => rpc.with_build_jobs(jobs.clone()),
             Err(reason) => rpc.without_build_jobs(reason),

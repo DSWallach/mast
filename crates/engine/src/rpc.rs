@@ -1214,6 +1214,22 @@ impl EngineRpc {
         self
     }
 
+    /// Cancel an archived chat's queued builds, unless a hand-off successor took its work.
+    fn cancel_archived_builds(&self, chat_id: &str) {
+        if !self.workspace.archived_without_successor(chat_id) {
+            return;
+        }
+        if let Some(jobs) = &self.build_jobs {
+            jobs.cancel_for_archived_chat(chat_id);
+        }
+    }
+
+    /// Let the agent work-queue tools and the health probe see merge-queue landings.
+    pub fn with_merge_queue(self, queue: crate::merge_queue::MergeQueue) -> Self {
+        self.agent_tools.set_merge_queue(queue);
+        self
+    }
+
     /// Attach the PR/ticket linkage cache (ticket 002 phase 2). Every
     /// runtime has one (unconditional, like `external_import`) —
     /// `EngineCore::rpc_service` always calls this.
@@ -2344,6 +2360,7 @@ impl EngineRpc {
                 .map(|_| {
                     if archived {
                         self.sessions.stop_archived_chat(&chat_id);
+                        self.cancel_archived_builds(&chat_id);
                     }
                 }),
             MutateParams::ChangeSidebarPin { change } => {
@@ -4903,6 +4920,7 @@ impl RpcService for EngineRpc {
                             outcome.archived = archived;
                             if archived {
                                 self.sessions.stop_archived_chat(chat_id);
+                                self.cancel_archived_builds(chat_id);
                             }
                         }
                         Err(err) => tracing::warn!(

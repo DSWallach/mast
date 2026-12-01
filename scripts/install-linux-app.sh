@@ -14,7 +14,7 @@ BIN_DIR="$HOME/.local/bin"
 
 if [[ ! -x "$BIN" ]]; then
   echo "Binary not found or not executable: $BIN" >&2
-  echo "Build it first with: cargo build --profile installed -p mast" >&2
+  echo "Build it first with: MAST_USAGE_BUILD_REVISION=\$(sh scripts/build-revision.sh) cargo build --profile installed -p mast" >&2
   exit 1
 fi
 

@@ -17,7 +17,7 @@ DELAY=""
 [[ "${1:-}" == "--slow" ]] && DELAY=350
 
 echo "▸ building (first run takes a few minutes)…"
-cargo build -p mast -q
+MAST_USAGE_BUILD_REVISION="$(sh scripts/build-revision.sh)" cargo build -p mast -q
 
 echo "▸ starting engine daemon on :$IPC"
 env MAST_DATA_DIR="$DAEMON_DIR" MAST_IPC_PORT=$IPC MAST_HARNESS=mock \

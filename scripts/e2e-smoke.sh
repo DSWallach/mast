@@ -91,7 +91,7 @@ echo "build: zeron + e2e_driver"
 # Two invocations: a single one with `--example` builds ONLY the example
 # (the target filter applies across every -p), silently skipping the zeron
 # bin — the smoke then dies on "No such file or directory".
-(cd "$ROOT" && cargo build -q -p mast)
+(cd "$ROOT" && MAST_USAGE_BUILD_REVISION="$(sh scripts/build-revision.sh)" cargo build -q -p mast)
 (cd "$ROOT" && cargo build -q -p mast-rpc --example e2e_driver)
 TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
 ZERON="$TARGET_DIR/debug/zeron"

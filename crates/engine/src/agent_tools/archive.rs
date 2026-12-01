@@ -42,6 +42,42 @@ impl AgentToolsService {
         *lock(&self.pr_ticket_cache) = Some(cache);
     }
 
+    /// Cancel an archived chat's queued builds, unless a hand-off successor took its work.
+    pub(super) fn cancel_archived_builds(&self, chat_id: &str) {
+        if !self.workspace.archived_without_successor(chat_id) {
+            return;
+        }
+        if let Ok(jobs) = lock(&self.build_jobs).clone() {
+            jobs.cancel_for_archived_chat(chat_id);
+        }
+    }
+
+    pub fn set_merge_queue(&self, queue: crate::merge_queue::MergeQueue) {
+        *lock(&self.merge_queue) = Some(queue);
+    }
+
+    /// The refs the merge queue landed each `landed`-completion item on, for the work queue's
+    /// landed rule. Read before any registry lock is held. A store error reads as not landed
+    /// for this pass, as in the dispatcher.
+    pub(super) fn landing_refs(&self, snapshot: &mast_proto::WorkOutlineSnapshot) -> HashMap<String, Vec<String>> {
+        let Some(queue) = lock(&self.merge_queue).clone() else { return HashMap::new() };
+        let mut refs = HashMap::new();
+        for item in snapshot
+            .items
+            .iter()
+            .filter(|item| item.queue_completion == mast_proto::QueueCompletion::Landed && item.archived_at.is_none())
+        {
+            match queue.landings(&item.id) {
+                Ok(landings) if !landings.is_empty() => {
+                    refs.insert(item.id.clone(), landings.into_iter().map(|landing| landing.target_ref).collect());
+                }
+                Ok(_) => {}
+                Err(error) => tracing::warn!(%error, item = %item.id, "work queue: could not read the merge queue's landings"),
+            }
+        }
+        refs
+    }
+
     /// The finished rule for one chat, from live engine state.
     pub(super) fn archivable_verdict(
         &self,
@@ -187,6 +223,9 @@ impl AgentToolsService {
                         }).archivable
                 }).map_err(|e| e.to_string())?;
                 archived += usize::from(changed);
+                if changed {
+                    self.cancel_archived_builds(&chat.id);
+                }
             }
         }
         Ok(archived)
@@ -359,6 +398,9 @@ impl AgentToolsService {
             sessions.stop_archived_chat(&chat.id);
         }
         if args.archived {
+            self.cancel_archived_builds(&chat.id);
+        }
+        if args.archived {
             let orchestrator_title = chats
                 .iter()
                 .find(|c| c.id == *caller)
@@ -399,8 +441,27 @@ fn owned_pr_states(links: &[ChatPrLink], state: impl Fn(&str) -> Option<String>)
         .collect()
 }
 
+/// Whether `refs` (from `landing_refs`) holds a landing that counts for `project`.
+pub(super) fn landed_in(refs: &HashMap<String, Vec<String>>, item: &str, project: &str) -> bool {
+    refs.get(item).is_some_and(|refs| refs.iter().any(|target| crate::merge_queue::lands_for_project(target, project)))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn landed_in_counts_main_and_the_projects_own_integration_branch_only() {
+        let refs = HashMap::from([
+            ("a".to_owned(), vec!["refs/heads/main".to_owned()]),
+            ("b".to_owned(), vec!["refs/heads/mast/int/other/lead".to_owned()]),
+            ("c".to_owned(), vec!["refs/heads/mast/int/p/lead".to_owned()]),
+        ]);
+        assert!(super::landed_in(&refs, "a", "p"));
+        assert!(!super::landed_in(&refs, "b", "p"));
+        assert!(super::landed_in(&refs, "c", "p"));
+        assert!(!super::landed_in(&refs, "missing", "p"));
+        assert!(!super::landed_in(&HashMap::new(), "a", "p"));
+    }
+
     use super::*;
     use mast_proto::ChatLinkSource;
 
@@ -461,11 +522,27 @@ mod tests {
         sessions.set_test_status_time("awaiting", now - chrono::Duration::days(4));
         sessions.set_test_status("recently-idle", mast_proto::SessionStatus::Idle);
         service.set_sessions(sessions.clone());
+        let jobs = crate::build_jobs::BuildJobs::builder(crate::build_jobs::BuildJobsConfig::new(
+            directory.path().join("builds"),
+            vec![crate::build_jobs::HostProfile::desktop("fakehost")],
+        ))
+        .open()
+        .unwrap();
+        service.set_build_jobs(jobs.clone());
+        let queued = |chat: &str| jobs.enqueue(crate::build_jobs::NewJob {
+            op_id: format!("{chat}-job"), chat_id: chat.into(), space_id: "space".into(), device_id: "device".into(),
+            worktree_key: format!("/wt/{chat}"), cwd: format!("/wt/{chat}"), head_sha: Some("abc123".into()),
+            argv: ["cargo", "check"].map(String::from).to_vec(), ..Default::default()
+        }).unwrap().job;
+        let (eligible_job, recent_job) = (queued("eligible"), queued("recent"));
         let dispatch = sessions.lock_dispatch("eligible").await;
         assert_eq!(service.auto_archive_workers(now).unwrap(), 0);
         drop(dispatch);
+        assert_eq!(jobs.get(&eligible_job.id).unwrap().state, crate::build_jobs::JobState::Queued);
         assert_eq!(service.auto_archive_workers(now).unwrap(), 1);
         assert!(workspace.chat("eligible").unwrap().unwrap().archived);
+        assert_eq!(jobs.get(&eligible_job.id).unwrap().state, crate::build_jobs::JobState::Cancelled);
+        assert_eq!(jobs.get(&recent_job.id).unwrap().state, crate::build_jobs::JobState::Queued);
         assert!(!workspace.chat("recent").unwrap().unwrap().archived);
         assert!(!workspace.chat("request").unwrap().unwrap().archived);
         assert!(!workspace.chat("system-request").unwrap().unwrap().archived);

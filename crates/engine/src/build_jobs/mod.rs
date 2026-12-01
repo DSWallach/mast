@@ -720,8 +720,8 @@ impl BuildJobs {
     /// Cancel a job. A queued job is cancelled at once; a running job gets SIGTERM to its own
     /// process group (SIGKILL after 10 s) and ends `cancelled`. `requester` restricts the call to
     /// a waiting chat (`None` is the user acting from the UI). A chat that only shares another
-    /// chat's job is detached from it and the job carries on: the owner, or the last chat still
-    /// waiting, cancels it.
+    /// chat's job, and the owner while others still wait, is detached from it and the job
+    /// carries on: only the last chat still waiting cancels it.
     pub fn cancel(&self, job_id: &str, requester: Option<&str>) -> Result<Job, BuildJobError> {
         let job = self.get(job_id)?;
         if let Some(chat) = requester
@@ -737,6 +737,41 @@ impl BuildJobs {
             return self.get(job_id);
         }
         self.cancel_from(job)
+    }
+
+    /// Cancel what an archived chat still waits on: its queued and awaiting-approval jobs end
+    /// `cancelled`, a running job is stopped, and a job another chat also waits on only loses
+    /// this waiter. Replay-safe: a second call finds nothing active. A hand-off successor
+    /// takes over before the old chat is archived, so the caller skips superseded chats.
+    pub fn cancel_for_archived_chat(&self, chat_id: &str) -> usize {
+        let filter = ListFilter { chat_id: Some(chat_id.to_owned()), active_only: true, ..Default::default() };
+        let jobs = match self.inner.store.list(&filter) {
+            Ok(jobs) => jobs,
+            Err(error) => {
+                tracing::warn!(chat = %chat_id, %error, "could not list build jobs of an archived chat");
+                return 0;
+            }
+        };
+        let mut cancelled = 0;
+        for job in jobs {
+            match self.cancel(&job.id, Some(chat_id)) {
+                Ok(_) => cancelled += 1,
+                // Already ended, or this chat stopped waiting between the read and the cancel.
+                Err(BuildJobError::Invalid(_)) => {}
+                Err(error) => tracing::warn!(chat = %chat_id, job = %job.id, %error, "could not cancel a build job of an archived chat"),
+            }
+        }
+        cancelled
+    }
+
+    /// [`Self::cancel_for_archived_chat`] for every owner of an active job that `archived`
+    /// reports archived (a missing chat reads as archived). The startup sweep for an archive
+    /// that happened while the engine was down or before the cancel ran.
+    pub fn cancel_for_archived_owners(&self, archived: &dyn Fn(&str) -> bool) -> usize {
+        let filter = ListFilter { active_only: true, ..Default::default() };
+        let Ok(jobs) = self.inner.store.list(&filter) else { return 0 };
+        let owners: std::collections::BTreeSet<String> = jobs.into_iter().map(|job| job.chat_id).collect();
+        owners.iter().filter(|chat| archived(chat)).map(|chat| self.cancel_for_archived_chat(chat)).sum()
     }
 
     /// The job `op_id` (an idempotency key) was first used for, if any.

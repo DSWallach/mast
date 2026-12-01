@@ -428,14 +428,14 @@ impl Store {
         })
     }
 
-    /// Remove `chat_id` from an unfinished job that is not its own and that another chat still
-    /// waits on. `false` when this chat's cancel has to cancel the job instead. One statement, so
-    /// two waiters leaving at once cannot both detach and orphan the job.
+    /// Remove `chat_id` (the owner included) from an unfinished job that another chat still
+    /// waits on. `false` when this chat is the last waiter, so its cancel has to cancel the job
+    /// instead. One statement, so two waiters leaving at once cannot both detach and orphan the job.
     pub fn detach_waiter(&self, job_id: &str, chat_id: &str) -> Result<bool, BuildJobError> {
         self.with(|c| {
             c.execute(
                 "DELETE FROM waiters WHERE job_id=?1 AND chat_id=?2 \
-                   AND EXISTS (SELECT 1 FROM jobs WHERE id=?1 AND chat_id!=?2 AND state IN ('awaiting_approval','queued','running')) \
+                   AND EXISTS (SELECT 1 FROM jobs WHERE id=?1 AND state IN ('awaiting_approval','queued','running')) \
                    AND (SELECT COUNT(*) FROM waiters WHERE job_id=?1)>1",
                 [job_id, chat_id],
             )

@@ -214,6 +214,11 @@ different lane.
 
 ## Follow-ups
 
+Status: deferred, nothing is wired to land. No production code calls `submit`,
+`tick` or `set_completion_hook`; the items below need product policy first
+(where each project lands, the build-command approval rule, whether automatic
+landing is on).
+
 - A real `LandPlanResolver`: where a project lands (repository, `main` or the
   Lead's integration branch), the build command checked against the approval
   rules, the implementer's resolved model and effort and whether it is
@@ -222,14 +227,17 @@ different lane.
   `review_dispatch.set_completion_hook(completion_hook(workspace, queue, resolver))`
   and drive `MergeQueue::tick` from an engine task.
 - Feed the reviewer's verdict (from `review_publish`) to `record_verdict`.
-- Make the UI, `work_queue_read` and the health probe use
-  `work_queue_with_landed`.
+- Make the UI use `work_queue_with_landed`. `work_queue_read` and the health
+  probe already do. The UI needs the landed refs delivered to it first.
 - `ReviewerProvenance::effort` stays `None` until `ReviewerChoice` carries one.
 
 - Apply `ReviewerChoice::config` in `ReviewDispatcher::dispatch`, and record the
   reviewer's verdict with `record_verdict`.
-- Decide who owns queue build jobs before wiring `submit`: a job belongs to the
-  request's owner chat, and archiving that chat cancels its queued and
-  awaiting-approval jobs, which fails the land.
+- Queue build jobs belong to the request's owner chat. Archiving that chat
+  already cancels its queued and awaiting-approval jobs (the owner's other
+  waiters only detach), so wiring `submit` must fail the land as Cancelled when
+  the job is cancelled this way.
+- Overlapping `tick` calls are single-flight, and `MergeQueue::cancel_checked`
+  reports `AlreadyLanded` for a request whose merge already happened.
 - A remote build host needs the merge commit pushed to it before its slot can
   check it out; the queue builds on a host that sees the local repository.
