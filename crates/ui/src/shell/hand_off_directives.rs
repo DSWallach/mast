@@ -124,11 +124,18 @@ pub(super) fn block_state(directives: &DialogDirectives, cx: &App) -> BlockState
     }
 }
 
+/// The height the change rows may take in a `viewport_height` window, leaving
+/// room for the rest of the dialog and its buttons.
+pub(super) fn rows_max_height(viewport_height: f32) -> f32 {
+    (viewport_height - 420.0).clamp(72.0, 240.0)
+}
+
 /// The block inserted above the summary field, or `None` when the dialog has
 /// no directive state or nothing to show.
 pub(super) fn block(
     directives: Option<&DialogDirectives>,
     submitting: bool,
+    viewport_height: f32,
     theme: &Theme,
     cx: &mut Context<Shell>,
 ) -> Option<AnyElement> {
@@ -151,11 +158,12 @@ pub(super) fn block(
                 let row_base = format!("hand-off-directive-row-{}", row.label);
                 let body = match meta {
                     Some(meta) => rows::row_body(row, meta, &row_base, theme),
-                    None => div().flex_1().child(rows::text(row.text.clone(), 12.0, theme.text)),
+                    None => div().flex_1().min_w_0().child(rows::text(row.text.clone(), 12.0, theme.text)),
                 };
                 listed = listed.child(
                     div()
                         .debug_selector(move || row_base)
+                        .min_w_0()
                         .flex()
                         .items_start()
                         .gap(px(6.0))
@@ -183,7 +191,15 @@ pub(super) fn block(
                     .gap(px(6.0))
                     .child(rows::text("Directive changes", 11.0, theme.text_muted).font_weight(gpui::FontWeight::SEMIBOLD))
                     .child(rows::chips_row(&block.chips, "", theme))
-                    .child(listed)
+                    .child(
+                        div()
+                            .id("hand-off-directive-rows")
+                            .debug_selector(|| "hand-off-directive-rows".into())
+                            .min_w_0()
+                            .max_h(px(rows_max_height(viewport_height)))
+                            .overflow_y_scroll()
+                            .child(listed),
+                    )
                     .when(block.more > 0, |el| {
                         el.child(rows::text(format!("and {} more", block.more), 10.5, theme.text_faint))
                     })

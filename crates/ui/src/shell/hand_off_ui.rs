@@ -400,11 +400,14 @@ fn hand_off_summary(title: Option<&str>) -> String {
     format!("Continue {}. Read the source chat and work item for context, instructions, and any active workers.", title.unwrap_or("this work"))
 }
 
-pub(super) fn hand_off_card(dialog: &HandOffDialog, theme: &Theme, cx: &mut Context<Shell>) -> AnyElement {
-    let directive_block = super::hand_off_directives::block(dialog.directives.as_ref(), dialog.submitting, theme, cx);
+pub(super) fn hand_off_card(dialog: &HandOffDialog, viewport_height: f32, theme: &Theme, cx: &mut Context<Shell>) -> AnyElement {
+    let directive_block =
+        super::hand_off_directives::block(dialog.directives.as_ref(), dialog.submitting, viewport_height, theme, cx);
     let mut workers = div().flex().flex_col().gap(px(4.0));
     for worker in &dialog.workers { workers = workers.child(div().child(SharedString::from(worker.clone()))); }
     popover::dialog_card(theme)
+        .max_h(px((viewport_height - 32.0).max(240.0)))
+        .overflow_hidden()
         .debug_selector(|| "hand-off-dialog".into())
         .child(popover::dialog_title(theme, "Hand off to new chat"))
         .children(directive_block)

@@ -196,6 +196,38 @@ fn block_shown_only_when_diff_nonempty(cx: &mut gpui::TestAppContext) {
 }
 
 #[gpui::test]
+fn long_directive_text_stays_bounded_in_a_small_window(cx: &mut gpui::TestAppContext) {
+    let long = "never ship a change to the approved directive set without recording who asked for it and why ".repeat(6);
+    let ids: Vec<String> = (0..8).map(|n| format!("r{n}")).collect();
+    let ledger: Vec<Value> = ids
+        .iter()
+        .enumerate()
+        .map(|(n, id)| {
+            let mut row = row_json(id, &format!("D-{}", 30 + n), "proposed", 1_000);
+            row["text"] = json!(long);
+            row
+        })
+        .collect();
+    let diff = json!({"baseRevisionId": "r7", "added": ids, "carried": ["k"]});
+    let (_shell, vcx, _calls) = open_dialog(cx, Setup::new(ledger, diff));
+    vcx.simulate_resize(gpui::size(gpui::px(800.0), gpui::px(520.0)));
+    draw(vcx);
+    let window = vcx.update(|window, _| window.viewport_size());
+    let bounds = |vcx: &mut VisualTestContext, selector: &'static str| vcx.debug_bounds(selector).expect(selector);
+    let rows = bounds(vcx, "hand-off-directive-rows");
+    let max = gpui::px(rows_max_height(f32::from(window.height)));
+    assert!(rows.size.height <= max, "rows are {:?} high, over their {max:?} budget", rows.size.height);
+    let dialog = bounds(vcx, "hand-off-dialog");
+    assert!(dialog.size.height <= window.height, "the dialog is {:?} high in a {:?} window", dialog.size.height, window.height);
+    for selector in ["hand-off-cancel", "hand-off-submit"] {
+        let button = bounds(vcx, selector);
+        assert!(button.bottom() <= window.height && button.right() <= window.width, "{selector} is outside the window");
+        assert!(button.bottom() <= dialog.bottom() && button.top() >= dialog.top(), "{selector} is outside the dialog");
+    }
+    assert!(rows.right() <= dialog.right(), "long lines wrap inside the dialog");
+}
+
+#[gpui::test]
 fn the_block_is_absent_when_nothing_changed_or_there_is_no_project(cx: &mut gpui::TestAppContext) {
     let (_shell, vcx, _calls) = open_dialog(cx, Setup::new(pending_ledger(), empty_diff()));
     assert!(!has(vcx, "hand-off-directive-diff"), "an empty diff has no block");
