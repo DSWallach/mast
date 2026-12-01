@@ -445,7 +445,7 @@ mod ledger_projection {
     }
 
     fn only(stats: &ModelStats) -> OutcomeProjection {
-        let mut rows = project(stats, "instance");
+        let mut rows = project(stats, "instance").outcomes;
         assert_eq!(rows.len(), 1, "{rows:?}");
         rows.remove(0)
     }
@@ -465,7 +465,8 @@ mod ledger_projection {
                 vec![],
             ),
             "instance",
-        );
+        )
+        .outcomes;
         let cost = |item: &str, role| {
             rows.iter()
                 .find(|r| r.item_id.as_deref() == Some(item) && r.role == Some(role))
@@ -519,9 +520,15 @@ mod ledger_projection {
         assert_eq!(landed.evidence.branch.as_deref(), Some("work/task"));
         assert_eq!(landed.review_rounds, Some(1));
 
-        let conflict = only(&stats(vec![], vec![attempt("a", landing(SHA_A)), attempt("b", landing(SHA_B))]));
+        let split = stats(vec![], vec![attempt("a", landing(SHA_A)), attempt("b", landing(SHA_B))]);
+        let conflict = only(&split);
         assert_eq!(conflict.landed, Some(true));
         assert!(conflict.evidence.landing_sha.is_none());
+        assert_eq!(
+            project(&split, "instance").gaps,
+            vec![Gap { kind: GapKind::ConflictingOutcome, subject_id: Some(ITEM.into()) }]
+        );
+        assert!(project(&stats(vec![], vec![attempt("a", landing(SHA_A))]), "instance").gaps.is_empty());
 
         let rejected = model_fit::OutcomeProjection { accepted: Some(false), ..attempt("a", metered()) };
         let rejected = only(&stats(vec![], vec![rejected]));
@@ -542,7 +549,7 @@ mod ledger_projection {
         drop(ledger);
         assert_eq!(
             crate::analytics::ledger::read_ledger(root.path(), "instance").unwrap(),
-            Some(vec![])
+            Some(crate::analytics::ledger::Ledger::default())
         );
     }
 
@@ -559,8 +566,8 @@ mod ledger_projection {
         assert_eq!(one.role, Some(TaskRole::Implementer));
         assert_eq!(one.observation_id, format!("ledger:instance:{ITEM}:unknown:implementer"));
         assert_eq!(project(&data, "instance"), project(&data, "instance"));
-        assert_ne!(project(&data, "other")[0].observation_id, one.observation_id);
+        assert_ne!(project(&data, "other").outcomes[0].observation_id, one.observation_id);
         let unsafe_item = stats(vec![run("a", "task", "../escape", Some(1))], vec![]);
-        assert!(project(&unsafe_item, "instance").is_empty());
+        assert!(project(&unsafe_item, "instance").outcomes.is_empty());
     }
 }

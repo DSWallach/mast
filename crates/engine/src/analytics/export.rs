@@ -21,6 +21,18 @@ pub fn export_local(
     usage_db: &Path,
     outcomes: Option<Vec<OutcomeProjection>>,
 ) -> Result<()> {
+    export_local_with_gaps(destination, instance_id, docs_db, usage_db, outcomes, Vec::new())
+}
+
+/// `export_local` plus the gaps the ledger projection found, such as conflicting evidence.
+pub fn export_local_with_gaps(
+    destination: &Path,
+    instance_id: &str,
+    docs_db: &Path,
+    usage_db: &Path,
+    outcomes: Option<Vec<OutcomeProjection>>,
+    outcome_gaps: Vec<Gap>,
+) -> Result<()> {
     let registry = open_snapshot(docs_db).context("open local registry snapshot")?;
     let (registry_bytes, registry_device): (Vec<u8>, String) = registry.query_row(
         "SELECT bytes,json_extract(CAST(bytes AS TEXT),'$.deviceId') FROM snapshots WHERE doc_id=?1",
@@ -60,6 +72,7 @@ pub fn export_local(
                 }
             }
             snapshot.outcomes = outcomes;
+            snapshot.gaps.extend(outcome_gaps);
         }
         None => snapshot.gaps.push(Gap {
             kind: GapKind::OutcomeProjectionUnavailable,

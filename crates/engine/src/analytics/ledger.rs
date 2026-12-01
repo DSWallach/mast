@@ -9,9 +9,16 @@ use std::{
     path::Path,
 };
 
+/// Outcome rows plus the gaps the projection itself can see.
+#[derive(Debug, Default, PartialEq)]
+pub struct Ledger {
+    pub outcomes: Vec<OutcomeProjection>,
+    pub gaps: Vec<Gap>,
+}
+
 /// Read the ledger under `root` without writing and project it. `None` means
 /// the profile has no ledger, which the exporter records as a gap.
-pub fn read_ledger(root: &Path, instance_id: &str) -> Result<Option<Vec<OutcomeProjection>>> {
+pub fn read_ledger(root: &Path, instance_id: &str) -> Result<Option<Ledger>> {
     let stats = model_fit::read_model_stats(root).map_err(|error| anyhow!("{error}"))?;
     Ok(stats
         .ledger_available
@@ -36,7 +43,7 @@ struct Task<'a> {
 
 /// One observation per (work item, build version, role), with task-level facts
 /// copied onto each role row. A value the ledger cannot support stays `None`.
-pub fn project(stats: &ModelStats, instance_id: &str) -> Vec<OutcomeProjection> {
+pub fn project(stats: &ModelStats, instance_id: &str) -> Ledger {
     let mut tasks: BTreeMap<(&str, Option<&str>), Task<'_>> = BTreeMap::new();
     let mut seen = BTreeSet::new();
     for run in &stats.runs {
@@ -89,6 +96,7 @@ pub fn project(stats: &ModelStats, instance_id: &str) -> Vec<OutcomeProjection> 
         task.attempts.push(attempt);
     }
     let mut outcomes = Vec::new();
+    let mut gaps = Vec::new();
     for ((item, version), mut task) in tasks {
         if task.roles.is_empty() {
             task.roles.insert(None);
@@ -105,6 +113,13 @@ pub fn project(stats: &ModelStats, instance_id: &str) -> Vec<OutcomeProjection> 
             );
             if !safe_id(item) || !safe_id(&id) {
                 continue;
+            }
+            if facts.conflict {
+                // Two landing shas or branches for one task: the key stays unknown, visibly.
+                gaps.push(Gap {
+                    kind: GapKind::ConflictingOutcome,
+                    subject_id: Some(item.into()),
+                });
             }
             let cost = task.costs.get(role);
             outcomes.push(OutcomeProjection {
@@ -134,7 +149,9 @@ pub fn project(stats: &ModelStats, instance_id: &str) -> Vec<OutcomeProjection> 
             });
         }
     }
-    outcomes
+    gaps.sort();
+    gaps.dedup();
+    Ledger { outcomes, gaps }
 }
 
 struct TaskFacts {
@@ -144,6 +161,7 @@ struct TaskFacts {
     branch: Option<String>,
     review_rounds: Option<u64>,
     repair_rounds: Option<u64>,
+    conflict: bool,
 }
 
 impl TaskFacts {
@@ -193,6 +211,7 @@ impl TaskFacts {
             .iter()
             .all(|a| a.metering != TerminalMetering::default());
         Self {
+            conflict: shas.len() > 1 || branches.len() > 1,
             accepted,
             landed,
             landing_sha: (shas.len() == 1).then(|| shas.first().cloned()).flatten(),

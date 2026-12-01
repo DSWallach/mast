@@ -27,13 +27,18 @@ pub(crate) fn run(command: AnalyticsCommand) -> Result<()> {
         std::fs::read_to_string(data_dir.join("device-id")).context("read Mast device identity")?;
     let device_id = device_id.trim();
     // The ledger is read-only and lives beside the other stores of the profile.
-    let outcomes = mast_engine::analytics::ledger::read_ledger(&profile_dir, device_id)
+    let ledger = mast_engine::analytics::ledger::read_ledger(&profile_dir, device_id)
         .context("read the outcomes ledger")?;
-    mast_engine::analytics::export::export_local(
+    let (outcomes, gaps) = match ledger {
+        Some(ledger) => (Some(ledger.outcomes), ledger.gaps),
+        None => (None, Vec::new()),
+    };
+    mast_engine::analytics::export::export_local_with_gaps(
         &output,
         device_id,
         &profile_dir.join("docs.sqlite3"),
         &profile_dir.join("token-usage.sqlite3"),
         outcomes,
+        gaps,
     )
 }
