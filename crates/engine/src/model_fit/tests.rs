@@ -1647,6 +1647,15 @@ mod cost {
                 },
             },
         );
+        usage.observe(
+            "late",
+            &AgentEvent::Done {
+                status: mast_proto::DoneStatus::Completed,
+                result: None,
+                error: None,
+                session_id: None,
+            },
+        );
         settle_task_usage(&ledger, &usage, "late").unwrap();
         let version = store.snapshot().unwrap().version().to_owned();
         let after = read_model_stats(root.path()).unwrap().runs[0].clone();
