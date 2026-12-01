@@ -81,6 +81,13 @@ impl World {
 #[async_trait]
 impl RpcService for World {
     async fn handle(&self, method: &str, params: Value) -> Result<RpcReply, RpcError> {
+        // A tokened write goes through the engine's `agent_rpc`: this world runs the call it names.
+        if method == agent_tools::TOOL_CALL_METHOD && params["tool"] == agent_tools::tools::AGENT_RPC {
+            let inner = params["arguments"]["method"].as_str().unwrap_or_default().to_owned();
+            // Kept apart from the plain writes, so a test can tell a wrapped write from a bare one.
+            self.writes.lock().unwrap().push((format!("agent_rpc/{inner}"), params["arguments"]["params"].clone()));
+            return self.handle(&inner, params["arguments"]["params"].clone()).await;
+        }
         Ok(match method {
             methods::LOCAL_DEVICE => RpcReply::Value(json!({ "deviceId": "dev-local" })),
             methods::ENGINE_INFO => RpcReply::Value(json!({
@@ -948,6 +955,24 @@ async fn send_attributes_and_refuses_self() {
     assert_eq!(params["command"]["request"]["cwd"], "/repo/comet");
     assert_eq!(params["command"]["request"]["harness"], "claude-code");
     assert_eq!(params["command"]["request"]["model"], "opus");
+}
+
+#[tokio::test]
+async fn every_write_a_tokened_server_makes_goes_out_as_agent_rpc() {
+    let world = Arc::new(World::default());
+    let tools = tools(world.clone(), Some(BETA_TOKEN));
+    let child = tools
+        .call("create_chat", json!({ "project": "comet", "model": "opus", "idempotency_key": "wrapped" }))
+        .await
+        .unwrap();
+    let child = child["chatId"].as_str().unwrap().to_owned();
+    tools.call("send_message", json!({ "chat": child, "text": "wrapped send" })).await.unwrap();
+    // Each write the engine saw was sent inside `agent_rpc`, none as a bare call.
+    for method in [methods::MUTATE, methods::QUEUE_COMMAND] {
+        let wrapped = world.writes_of(&format!("agent_rpc/{method}")).len();
+        assert!(wrapped >= 1, "{method} was never sent through agent_rpc");
+        assert_eq!(world.writes_of(method).len(), wrapped, "{method} had a write that was not wrapped");
+    }
 }
 
 #[tokio::test]

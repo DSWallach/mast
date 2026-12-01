@@ -22,7 +22,7 @@ mod client;
 pub mod device_room;
 mod server;
 
-pub use client::{RpcClient, RpcSubscription, connect_ws, connect_ws_bearer};
+pub use client::{PEER_CLIENT_HEADER, RpcClient, RpcSubscription, connect_ws, connect_ws_bearer, connect_ws_peer};
 pub use device_room::{
     DeviceFrameHeader, DeviceLink, HostRelay, HostRelayConfig, LinkCache, LinkCacheConfig,
     NudgeHandler, PeerLiveness, PeerLivenessProbe, StaticToken, TokenError, TokenSource,

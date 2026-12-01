@@ -154,6 +154,10 @@ pub mod capabilities {
     /// `directiveCopies`, `directiveSetRevisions`; the directive
     /// `WorkOutlineMutate` ops and the `*Directive*` RPCs).
     pub const DIRECTIVE_LEDGER_V1: &str = "directive-ledger-v1";
+    /// A paired-device listener answers `PeerKeyedCall`, `PeerCallOutcome` and
+    /// `PeerCallAck` and serves only reads to a connection that is not the
+    /// engine's own link. Agent writes go only to a peer that advertises it.
+    pub const PEER_KEYED_CALL_V1: &str = "peer-keyed-call-v1";
 
     /// Per-harness token: `work-outline-instruction-envelope-v1/<harness>`,
     /// where `<harness>` is the harness id's wire spelling (`claude-code`,
@@ -208,6 +212,7 @@ pub mod capabilities {
         MANAGER_ADOPT_V1,
         ROLE_MODEL_DEFAULTS_V1,
         DIRECTIVE_LEDGER_V1,
+        PEER_KEYED_CALL_V1,
     ];
 
     pub fn current() -> Vec<String> {
@@ -354,7 +359,8 @@ mod tests {
                     "lead-tier-v1",
                     "manager-adopt-v1",
                     "role-model-defaults-v1",
-                    "directive-ledger-v1"
+                    "directive-ledger-v1",
+                    "peer-keyed-call-v1"
                 ],
             })
         );

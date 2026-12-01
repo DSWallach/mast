@@ -367,10 +367,26 @@ pub async fn connect_ws(url: &str) -> Result<RpcClient, RpcError> {
 /// Dial a peer engine's WebSocket listener, presenting `bearer` as the
 /// `Authorization: Bearer` token its handshake checks (`serve_ws_listener_authed`).
 pub async fn connect_ws_bearer(url: &str, bearer: Option<&str>) -> Result<RpcClient, RpcError> {
+    connect_ws_peer(url, bearer, None).await
+}
+
+/// Header a peer-link client uses to say what kind of client it is (`engine-link`
+/// or `mcp`). Self-declared: the listener gives an untagged or `mcp` client the
+/// read allowlist only.
+pub const PEER_CLIENT_HEADER: &str = "X-Mast-Peer-Client";
+
+/// [`connect_ws_bearer`] that also sends the [`PEER_CLIENT_HEADER`] tag.
+pub async fn connect_ws_peer(url: &str, bearer: Option<&str>, client_tag: Option<&str>) -> Result<RpcClient, RpcError> {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     let mut request = url
         .into_client_request()
         .map_err(|e| RpcError::Transport(e.to_string()))?;
+    if let Some(tag) = client_tag {
+        let value = tag
+            .parse()
+            .map_err(|_| RpcError::Transport("peer client tag is not a valid header value".to_string()))?;
+        request.headers_mut().insert(PEER_CLIENT_HEADER, value);
+    }
     if let Some(token) = bearer {
         let value = format!("Bearer {token}")
             .parse()

@@ -957,6 +957,49 @@ impl WorkspaceHost {
         self.read(|doc| doc.hand_off_successor(chat_id))
     }
 
+    /// The chat a terminal hand-off made out of `chat_id`: set only when the
+    /// hand-off ended the chat (archived it or rotated its role), read from the
+    /// chat's own marker. Unlike [`Self::handed_off_to`] it never matches a
+    /// hand-off that archived nothing, and it does not need the successor's row.
+    pub fn superseded_by(&self, chat_id: &str) -> Option<String> {
+        self.read(|doc| doc.superseded_by(chat_id))
+    }
+
+    /// Whether this device is the chat's host: its row exists and names this
+    /// device. Unlike [`Self::is_host`], an unknown chat or an unreadable row is
+    /// not ours, so nothing is confirmed on a guess.
+    pub fn hosted_here(&self, chat_id: &str) -> bool {
+        matches!(self.read(|doc| doc.chat(chat_id)), Ok(Some(chat)) if chat.device_id == self.inner.config.device_id)
+    }
+
+    /// The predecessor `chat_id` waits on, when it is the successor of a
+    /// hand-off whose predecessor is not yet confirmed stopped (its turns wait;
+    /// durable across restarts).
+    pub fn hand_off_awaiting_stop(&self, chat_id: &str) -> Option<String> {
+        self.read(|doc| doc.hand_off_awaiting_stop(chat_id))
+    }
+
+    /// The newest successors of terminal hand-offs whose predecessor is
+    /// confirmed stopped, newest first.
+    pub fn recent_terminal_hand_off_successors(&self, limit: usize) -> Vec<String> {
+        self.read(|doc| doc.recent_terminal_hand_off_successors(limit))
+    }
+
+    /// Chats a terminal hand-off ended whose stop is not confirmed yet.
+    pub fn hand_off_stops_pending(&self) -> Vec<String> {
+        self.read(|doc| doc.hand_off_stops_pending())
+    }
+
+    /// Record, durably, that a handed-off chat is confirmed stopped.
+    pub fn mark_hand_off_stopped(&self, chat_id: &str) -> Result<bool, String> {
+        self.mutate(|doc| doc.mark_hand_off_stopped(chat_id))
+    }
+
+    /// Archive a chat with no standing role and mark it handed off to `to`.
+    pub(crate) fn end_chat_by_hand_off(&self, from: &str, to: &str) -> Result<(), String> {
+        self.mutate(|doc| doc.end_chat_by_hand_off(from, to))
+    }
+
     /// Point chats left under an archived hand-off predecessor at its live
     /// successor. Idempotent. Returns the chats moved.
     pub fn repair_stale_parent_chats(&self) -> Vec<String> {

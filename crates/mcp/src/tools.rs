@@ -438,6 +438,66 @@ fn summarize_chat(chat: &Chat, spaces: &[Space], sessions: &[Session]) -> Value 
     })
 }
 
+/// The tools that take a `peer` argument: with it they run against that paired
+/// device, through this server's own engine.
+const PEER_ROUTED_TOOLS: [&str; 16] = [
+    "list_devices", "list_projects", "list_harnesses", "list_models", "list_chats", "get_chat", "create_chat",
+    "read_chat", "send_message", "report_to_parent", "wait_for_turn", "interrupt_chat", "respond_to_input",
+    "archive_chat", "peer_push_branch", "peer_fetch_branch",
+];
+
+/// The routed tools that write on the paired device. A direct registration of the
+/// device does not offer them.
+const PEER_WRITE_TOOLS: [&str; 7] = [
+    "create_chat", "send_message", "report_to_parent", "interrupt_chat", "respond_to_input", "archive_chat",
+    "peer_push_branch",
+];
+
+/// The `peer` argument of a routed tool, removed from `args`. A Lead's `create_chat`
+/// keeps its own `peer`: it names where the Lead runs, and the engine launches it.
+fn take_peer_argument(name: &str, args: &mut Value) -> Result<Option<String>, String> {
+    if !PEER_ROUTED_TOOLS.contains(&name) {
+        return Ok(None);
+    }
+    let Some(object) = args.as_object_mut() else {
+        return Ok(None);
+    };
+    if name == "create_chat" && object.get("standingRole").and_then(Value::as_str) == Some("lead") {
+        return Ok(None);
+    }
+    match object.get("peer") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(peer)) if !peer.trim().is_empty() => {
+            let peer = peer.trim().to_owned();
+            object.remove("peer");
+            Ok(Some(peer))
+        }
+        Some(_) => Err("peer must be the saved name of a paired device".into()),
+    }
+}
+
+fn add_peer_property(def: &mut ToolDef) {
+    let Some(properties) = def.input_schema.get_mut("properties").and_then(Value::as_object_mut) else {
+        return;
+    };
+    properties.entry("peer").or_insert_with(|| {
+        json!({
+            "type": "string"
+        })
+    });
+}
+
+/// A direct registration's tool text, with where its writes went.
+fn with_peer_route_note(name: &'static str, description: &'static str) -> &'static str {
+    static NOTED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<&'static str, &'static str>>> =
+        std::sync::OnceLock::new();
+    let mut noted = NOTED.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    noted.entry(name).or_insert_with(|| {
+        let text = format!("{description} Peer writes go through the `peer` argument of the `mast-agent` server; this registration only reads.");
+        Box::leak(text.into_boxed_str())
+    })
+}
+
 /// `heldUpdates` for a chat summary: `{count, reports, reason, oldestAgeSecs,
 /// nextDeliveryAtMs}`, or `None` when nothing is held.
 fn held_updates_summary(status: &mast_proto::WakeStatus, now_ms: i64) -> Option<Value> {
@@ -486,8 +546,19 @@ impl Tools {
     /// engine injected this server with a token.
     pub fn list(&self) -> Vec<ToolDef> {
         let mut defs = catalog();
-        if self.mast.is_peer() {
+        if self.mast.is_direct_peer() {
+            // A direct registration of a paired device reads there and writes nothing:
+            // the peer refuses its writes, so they are not offered.
+            defs.retain(|def| !PEER_WRITE_TOOLS.contains(&def.name));
+            defs.extend(peer_catalog().into_iter().filter(|def| def.name == "peer_fetch_branch"));
+            for def in &mut defs {
+                def.description = with_peer_route_note(def.name, def.description);
+            }
+        } else if self.mast.has_token() {
             defs.extend(peer_catalog());
+            for def in defs.iter_mut().filter(|def| PEER_ROUTED_TOOLS.contains(&def.name)) {
+                add_peer_property(def);
+            }
         }
         if self.mast.has_token() {
             defs.extend(work_outline_catalog());
@@ -572,7 +643,20 @@ impl Tools {
         })
     }
 
-    async fn call_normalized(&self, name: &str, args: Value) -> Result<Value, String> {
+    async fn call_normalized(&self, name: &str, mut args: Value) -> Result<Value, String> {
+        // `peer` runs the tool against a paired device through this server's own
+        // engine: the Run token is checked there, and a write is recorded there.
+        let names_peer = PEER_ROUTED_TOOLS.contains(&name) && args.get("peer").is_some_and(|peer| !peer.is_null());
+        if names_peer && self.catalog_role().await.map_err(|e| e.to_string())? == Some(mast_proto::AgentRoleProfile::Verifier) {
+            return Err("a Verifier reads on this device only: it cannot use the `peer` argument".into());
+        }
+        if let Some(peer) = take_peer_argument(name, &mut args)? {
+            let view = Mast::peer_view(self.mast.clone(), &peer).map_err(|e| e.to_string())?;
+            return Box::pin(Tools::new(Arc::new(view)).call_normalized(name, args)).await;
+        }
+        if matches!(name, "peer_push_branch" | "peer_fetch_branch") && self.mast.has_token() && !self.mast.is_peer() {
+            return Err(format!("{name} needs `peer`: the saved name of the paired device"));
+        }
         // `AgentToolCall` authenticates the token itself: one round trip.
         if is_engine_agent_tool(name) {
             return self
@@ -2980,6 +3064,11 @@ mod respond_to_input_posture_tests {
     #[async_trait]
     impl RpcService for PostureWorld {
         async fn handle(&self, method: &str, params: Value) -> Result<RpcReply, RpcError> {
+            // A tokened write goes through the engine's `agent_rpc`: this world runs the call it names.
+            if method == agent_tools::TOOL_CALL_METHOD && params["tool"] == agent_tools::tools::AGENT_RPC {
+                let inner = params["arguments"]["method"].as_str().unwrap_or_default().to_owned();
+                return self.handle(&inner, params["arguments"]["params"].clone()).await;
+            }
             let stream = |v: Value| RpcReply::Stream(futures::stream::iter(vec![v]).boxed());
             Ok(match method {
                 agent_tools::AUTHENTICATE_METHOD => RpcReply::Value(json!({

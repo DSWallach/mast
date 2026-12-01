@@ -127,6 +127,36 @@ const EVICT_MIN_IDLE_MS: i64 = 30_000;
 /// the link suspect; attempts retry on this backoff, cut short by the online
 /// bus / system wake.
 const TRANSFER_CHUNK_B64: usize = 60_000;
+/// Pause between attempts to confirm a handed-off chat stopped, doubling up to
+/// the cap (the interrupt itself waits about 5 s for the run to settle).
+const STOP_RETRY_BASE: std::time::Duration = std::time::Duration::from_millis(250);
+const STOP_RETRY_CAP: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Keeps a chat's pending commands from running for the short window between
+/// queueing a hand-off's successor turn and the hand-off's commit; dropping it
+/// releases them. After the commit the registry holds the successor instead.
+pub(crate) struct FirstDispatchHold {
+    host: DocHost,
+    chat: String,
+}
+
+impl Drop for FirstDispatchHold {
+    fn drop(&mut self) {
+        {
+            let mut holds = lock(&self.host.inner.first_dispatch_holds);
+            // One count per guard: a replay's guard releasing early must not
+            // release the first launch's hold.
+            if let Some(count) = holds.get_mut(&self.chat) {
+                *count -= 1;
+                if *count == 0 {
+                    holds.remove(&self.chat);
+                }
+            }
+        }
+        self.host.kick_command_drain(&self.chat);
+    }
+}
+
 const TRANSFER_CHUNK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const TRANSFER_COMMIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 const TRANSFER_BACKOFF_BASE: std::time::Duration = std::time::Duration::from_secs(2);
@@ -324,6 +354,17 @@ struct DocHostInner {
     /// terminalizes the latter as Rejected instead of leaving a forever-
     /// Pending entry no retry could ever reach (2026-08-19 swallowed-send).
     executing: Mutex<HashSet<String>>,
+    /// Chats whose pending commands wait, in memory only: a hand-off's
+    /// successor does not start its first turn until the predecessor's has
+    /// ended. A restart drops it, which is why the commit already protects the
+    /// predecessor.
+    first_dispatch_holds: Mutex<HashMap<String, usize>>,
+    /// Handed-off chats whose stop is being confirmed right now, so one loop
+    /// runs per chat however many callers ask.
+    stopping: Mutex<HashSet<String>>,
+    /// Chats whose hand-off first turn is being re-issued right now (by the
+    /// launch task or by the sweep), so only one of them mints the attempt.
+    first_turn_retries: Mutex<HashSet<String>>,
     /// Peer links (engine assembly, edge runtimes only) — the transport that
     /// pushes queued attachment bytes to a remote host.
     links: OnceLock<Arc<mast_rpc::LinkCache>>,
@@ -1253,6 +1294,9 @@ impl DocHost {
                 transfers: watch::channel(Vec::new()).0,
                 connectivity_grace: Mutex::new(DegradeGrace::default()),
                 executing: Mutex::new(HashSet::new()),
+                first_dispatch_holds: Mutex::new(HashMap::new()),
+                stopping: Mutex::new(HashSet::new()),
+                first_turn_retries: Mutex::new(HashSet::new()),
                 links: OnceLock::new(),
                 instruction_registry: Mutex::new(None),
                 revision_wait: Mutex::new(RevisionWait::default()),
@@ -3260,7 +3304,10 @@ impl DocHost {
                 if chain.len() == 1 { break; }
                 return Err(EngineError::Other("Manager handoff destination is unavailable; retry".into()));
             };
-            let Some(next) = chat.standing_role_successor.as_deref() else { break; };
+            // A standing role's successor, or the one a terminal hand-off of
+            // any other chat recorded on the chat itself.
+            let marker = chat.standing_role_successor.clone().or_else(|| workspace.superseded_by(current));
+            let Some(next) = marker.as_deref() else { break; };
             if chain.iter().any(|id| id == next) { return Err(EngineError::Other("Manager handoff chain is cyclic".into())); }
             let successor = chats.iter().find(|candidate| candidate.id == next)
                 .ok_or_else(|| EngineError::Other("Manager handoff destination is not ready; retry".into()))?;
@@ -3293,9 +3340,11 @@ impl DocHost {
         let source = handle.chat_id.as_str();
         // Every drain of every chat passes here: one row lookup rules out the
         // chats no role ever left before the chain is read.
-        let superseded = self.workspace()
-            .and_then(|workspace| workspace.chat(source).ok().flatten())
-            .is_some_and(|chat| chat.is_standing_role_predecessor() && chat.standing_role_provisional().is_none());
+        let superseded = self.workspace().is_some_and(|workspace| {
+            workspace.superseded_by(source).is_some()
+                || workspace.chat(source).ok().flatten()
+                    .is_some_and(|chat| chat.is_standing_role_predecessor() && chat.standing_role_provisional().is_none())
+        });
         if !superseded {
             return QueueForward::NotHandedOff;
         }
@@ -3454,6 +3503,266 @@ impl DocHost {
         });
     }
 
+    /// End the running turn of a chat a hand-off ended, move the children left
+    /// under it to the successor, and send what is queued on it there. It is
+    /// the same interrupt a user's Stop uses, so a Stop racing it leaves one
+    /// terminal turn. With no live run it only repeats the other two steps,
+    /// which makes it safe to call again (a replay, a restart sweep).
+    pub(crate) async fn end_handed_off_turn(&self, chat_id: &str) {
+        if !self.is_host(chat_id) {
+            return;
+        }
+        let (Some(sessions), Ok(handle)) = (self.sessions(), self.open(chat_id)) else {
+            return;
+        };
+        if let Err(error) = self.interrupt_and_pause_queue(&sessions, &handle).await {
+            tracing::warn!(chat = %chat_id, %error, "could not end a handed-off chat's turn");
+        }
+        if let Some(workspace) = self.workspace() {
+            workspace.repair_stale_parent_chats();
+        }
+        self.forward_handed_off_queue_soon(chat_id);
+    }
+
+    /// Keep `chat_id`'s pending commands from running until the returned guard
+    /// is dropped, which also runs the chat's drain. Taken for a hand-off's
+    /// successor before its first turn is queued, to cover the window until the
+    /// hand-off commits (the registry holds it from then on).
+    pub(crate) fn hold_first_dispatch(&self, chat_id: &str) -> FirstDispatchHold {
+        *lock(&self.inner.first_dispatch_holds).entry(chat_id.to_owned()).or_insert(0) += 1;
+        FirstDispatchHold { host: self.clone(), chat: chat_id.to_owned() }
+    }
+
+    /// Whether `chat_id`'s turns wait for a hand-off's predecessor to stop: the
+    /// in-memory guard of the window before the commit, or the registry's wait
+    /// after it (which asks for the stop, so every path that ended a chat
+    /// confirms it, and a restart picks it up again).
+    fn first_turn_held(&self, chat_id: &str) -> bool {
+        if lock(&self.inner.first_dispatch_holds).contains_key(chat_id) {
+            return true;
+        }
+        if let Some(from) = self.workspace().and_then(|workspace| workspace.hand_off_awaiting_stop(chat_id)) {
+            self.confirm_handed_off_stopped_soon(&from);
+            return true;
+        }
+        false
+    }
+
+    /// Run `chat_id`'s command drain soon.
+    fn kick_command_drain(&self, chat_id: &str) {
+        let host = self.clone();
+        let chat = chat_id.to_owned();
+        self.spawn_worker(async move {
+            if let Ok(handle) = host.open(&chat) {
+                host.drain_commands(&handle).await;
+            }
+        });
+    }
+
+    /// Whether this device hosts the chat, strictly: its row exists and names
+    /// this device. Only the host can know the chat has stopped, so another
+    /// device, an unknown chat and a row that cannot be read are never asked.
+    fn hosts_handed_off_chat(&self, chat_id: &str) -> bool {
+        self.workspace().is_some_and(|workspace| workspace.hosted_here(chat_id))
+    }
+
+    /// Whether a handed-off chat is gone: its run has settled (the interrupt
+    /// reports only after the harness tore the turn down) and no Mast tool call
+    /// it admitted is still running, since such a call runs in the engine's
+    /// handler apart from the run and can still write.
+    fn handed_off_chat_stopped(&self, chat_id: &str) -> bool {
+        self.sessions().is_some_and(|sessions| {
+            !sessions.turn_in_flight(chat_id) && sessions.agent_tokens().calls_in_flight(chat_id) == 0
+        })
+    }
+
+    /// End a handed-off chat's turn and keep trying, with a growing pause, until
+    /// it is confirmed stopped; then record that durably and let its
+    /// successor's turns run. There is no timeout: refusing new calls does not
+    /// stop a tool call or write already in flight, so the successor waits for
+    /// the stop however long it takes. One loop runs per chat.
+    pub(crate) async fn confirm_handed_off_stopped(&self, chat_id: &str) {
+        // Only the predecessor's host confirms or records its stop: another
+        // device's sweep must not release the successor on a guess.
+        if !self.hosts_handed_off_chat(chat_id) {
+            return;
+        }
+        if !lock(&self.inner.stopping).insert(chat_id.to_owned()) {
+            // Another loop owns the confirmation: return once it is done.
+            while lock(&self.inner.stopping).contains(chat_id) {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            return;
+        }
+        let (mut delay, cap) = if self.test_hook("handoff_short_bound", chat_id) {
+            (std::time::Duration::from_millis(20), std::time::Duration::from_millis(20))
+        } else {
+            (STOP_RETRY_BASE, STOP_RETRY_CAP)
+        };
+        let mut failed = 0u32;
+        loop {
+            // The host can change while this waits (a sync, a host move).
+            if !self.hosts_handed_off_chat(chat_id) {
+                lock(&self.inner.stopping).remove(chat_id);
+                // Test seam: the confirmation left because this device does not host the chat.
+                self.test_hook("handoff_not_host", chat_id);
+                return;
+            }
+            // Test seam: an interrupt that does not take effect.
+            if !self.test_hook("handoff_interrupt_stall", chat_id) {
+                self.end_handed_off_turn(chat_id).await;
+            }
+            if self.handed_off_chat_stopped(chat_id) {
+                let recorded = match self.workspace() {
+                    Some(workspace) => match workspace.mark_hand_off_stopped(chat_id) {
+                        Ok(_) => workspace.persist_registry_now().map_err(|error| {
+                            tracing::warn!(chat = %chat_id, %error, "could not save a handed-off chat's stop");
+                        }).is_ok(),
+                        Err(error) => {
+                            tracing::warn!(chat = %chat_id, %error, "could not record a handed-off chat's stop");
+                            false
+                        }
+                    },
+                    None => false,
+                };
+                if recorded {
+                    break;
+                }
+            }
+            failed += 1;
+            // Not stopping is never silent: the successor's transcript says why it waits.
+            if failed == 5
+                && let Some(successor) = self.workspace().and_then(|workspace| workspace.superseded_by(chat_id))
+                && let Ok(handle) = self.open(&successor)
+            {
+                let id = mast_proto::derive_id(&format!("{chat_id}:{successor}"), "handoff-stop-wait");
+                let text = format!(
+                    "[Mast system message: the previous chat ({chat_id}) was handed off to this one but has not stopped yet, so this chat's first turn is waiting. Mast keeps trying to stop it and starts this chat once it has. To unblock it sooner, stop that chat's agent process (or its running tool), or restart Mast, which ends its turn.]");
+                if let Err(error) = handle.write_system_notice(&id, &text, now_ms()) {
+                    tracing::warn!(chat = %chat_id, %error, "could not tell the successor it is waiting");
+                }
+            }
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(cap);
+        }
+        lock(&self.inner.stopping).remove(chat_id);
+        if let Some(successor) = self.workspace().and_then(|workspace| workspace.superseded_by(chat_id)) {
+            self.kick_command_drain(&successor);
+        }
+    }
+
+    /// After takeover, a successor's first turn whose command was rejected (it
+    /// could not start) is issued again on the successor, a few times with a
+    /// growing pause. Nothing here touches the predecessor, which never runs
+    /// again whatever becomes of the successor's turn.
+    pub(crate) async fn retry_rejected_first_turn(&self, chat_id: &str, message_id: &str) {
+        // One re-issuer per chat: the sweep's re-drive skips it while this runs.
+        if !lock(&self.inner.first_turn_retries).insert(chat_id.to_owned()) {
+            return;
+        }
+        self.retry_rejected_first_turn_inner(chat_id, message_id).await;
+        lock(&self.inner.first_turn_retries).remove(chat_id);
+    }
+
+    async fn retry_rejected_first_turn_inner(&self, chat_id: &str, message_id: &str) {
+        const RETRIES: u64 = 3;
+        for attempt in 1..=RETRIES {
+            let waited = std::time::Instant::now();
+            let rejected = loop {
+                match self.message_command_state(chat_id, message_id) {
+                    Ok((Some(entry), false)) => match entry.status {
+                        SessionCommandStatus::Pending => {
+                            if waited.elapsed() > std::time::Duration::from_secs(60) {
+                                return;
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                        }
+                        SessionCommandStatus::Rejected | SessionCommandStatus::Expired => break true,
+                        _ => break false,
+                    },
+                    _ => break false,
+                }
+            };
+            if !rejected {
+                return;
+            }
+            // Test seam: hold the retry, as a restart before it would.
+            while self.test_hook("retry_first_turn_stall", chat_id) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            if let Err(error) = self.retry_delivery_of(chat_id, Some(message_id)) {
+                tracing::warn!(chat = %chat_id, %error, "could not retry a hand-off successor's first turn");
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(attempt)).await;
+        }
+    }
+
+    /// The same retry, driven from what the session doc says instead of from
+    /// the launch task that a restart would have lost. It covers only the
+    /// hand-off's own first turn, the earliest turn command of the successor:
+    /// when that attempt was rejected or expired, its message never landed and
+    /// no newer attempt exists, it is issued again. Any other dead message of
+    /// the chat is the user's to retry. Skipped while the launch task's retry
+    /// of this chat runs, so the two never both mint an attempt. A message that
+    /// landed is left alone, and the processed ledger keeps one run per
+    /// command, so the first turn runs once however many times this is called.
+    pub(crate) fn redrive_undelivered_first_turn(&self, chat_id: &str) {
+        if !lock(&self.inner.first_turn_retries).insert(chat_id.to_owned()) {
+            return;
+        }
+        self.redrive_undelivered_first_turn_inner(chat_id);
+        lock(&self.inner.first_turn_retries).remove(chat_id);
+    }
+
+    fn redrive_undelivered_first_turn_inner(&self, chat_id: &str) {
+        let Ok(handle) = self.open(chat_id) else { return };
+        let (Ok(commands), Ok(entries)) = (handle.doc.read_commands(), handle.doc.read_entries()) else { return };
+        let turn_message = |command: &SessionCommandEntry| match &command.payload {
+            SessionCommandPayload::Run { message_id, .. }
+            | SessionCommandPayload::RunWithInstructions { message_id, .. } => Some(message_id.clone()),
+            _ => None,
+        };
+        // The first turn is the message of the earliest turn command.
+        let Some(first) = commands.iter().filter(|command| turn_message(command).is_some()).min_by_key(|command| command.issued_at) else {
+            return;
+        };
+        let Some(message) = turn_message(first) else { return };
+        let dead = commands.iter().any(|command| {
+            turn_message(command).as_deref() == Some(message.as_str())
+                && matches!(command.status, SessionCommandStatus::Rejected | SessionCommandStatus::Expired)
+                && command.resolution.as_deref() != Some(Self::UNAUTHORIZED_FIRST_MESSAGE)
+        });
+        // The latest attempt for the message speaks for it: a newer live one is not dead.
+        let live = commands.iter().any(|command| {
+            turn_message(command).as_deref() == Some(message.as_str())
+                && matches!(command.status, SessionCommandStatus::Pending | SessionCommandStatus::Applied)
+        });
+        let landed = entries.iter().any(|entry| entry.id == message);
+        if dead && !live && !landed && let Err(error) = self.retry_delivery_of(chat_id, Some(&message)) {
+            tracing::warn!(chat = %chat_id, %error, "could not re-drive a hand-off successor's first turn");
+        }
+    }
+
+    /// [`Self::confirm_handed_off_stopped`] on its own task.
+    pub(crate) fn confirm_handed_off_stopped_soon(&self, chat_id: &str) {
+        if lock(&self.inner.stopping).contains(chat_id) {
+            return;
+        }
+        let host = self.clone();
+        let chat = chat_id.to_owned();
+        self.spawn_worker(async move { host.confirm_handed_off_stopped(&chat).await });
+    }
+
+    /// [`Self::end_handed_off_turn`] detached from the caller: the hand-off's
+    /// own tool call may belong to the chat being ended, and ending its run
+    /// drops that call, so nothing here may run inside the request.
+    pub(crate) fn end_handed_off_turn_soon(&self, chat_id: &str) {
+        let host = self.clone();
+        let chat = chat_id.to_owned();
+        self.spawn_worker(async move { host.end_handed_off_turn(&chat).await });
+    }
+
     /// Try the forward again after a message could not be moved: one pending
     /// retry per chat, waiting 1s, 2s, 4s and so on up to a minute while it
     /// keeps failing (the row stays queued and visible meanwhile).
@@ -3482,6 +3791,8 @@ impl DocHost {
         const ROUND: std::time::Duration = std::time::Duration::from_secs(15);
         const ROUNDS: usize = 5;
         const RECENT: usize = 3;
+        const MAX_ENDED: usize = 50;
+        const RECENT_SUCCESSORS: usize = 20;
         let host = self.clone();
         self.spawn_worker(async move {
             let mut opened: HashSet<String> = HashSet::new();
@@ -3491,9 +3802,22 @@ impl DocHost {
                 delay = ROUND;
                 // Without sessions an open's drain does nothing yet.
                 let Some(workspace) = host.workspace().filter(|_| host.sessions().is_some()) else { continue };
-                let candidates: Vec<String> = workspace.standing_roles().iter()
+                let mut candidates: Vec<String> = workspace.standing_roles().iter()
                     .flat_map(|role| role.predecessors().iter().rev().take(RECENT).cloned())
                     .collect();
+                // Other chats a terminal hand-off ended (their queues forward).
+                candidates.extend(
+                    workspace.read_chats().unwrap_or_default().into_iter()
+                        .filter(|chat| workspace.superseded_by(&chat.id).is_some())
+                        .map(|chat| chat.id)
+                        .take(MAX_ENDED),
+                );
+                // A run a restart left behind is ended, not resumed, and its
+                // successor stays held until that is recorded: every chat a
+                // hand-off ended whose stop is not recorded yet, however many.
+                for chat in workspace.hand_off_stops_pending() {
+                    host.confirm_handed_off_stopped_soon(&chat);
+                }
                 for chat in candidates {
                     if opened.contains(&chat) || !host.is_host(&chat) {
                         continue;
@@ -3503,6 +3827,15 @@ impl DocHost {
                         host.drain_queue(&handle).await;
                     }
                 }
+                // A successor whose first turn was rejected before a restart is issued
+                // again from the session doc: the launch task that would have is gone.
+                for successor in workspace.recent_terminal_hand_off_successors(RECENT_SUCCESSORS) {
+                    if host.is_host(&successor) {
+                        host.redrive_undelivered_first_turn(&successor);
+                    }
+                }
+                // Test seam: a round of the sweep finished.
+                host.test_hook("handoff_sweep_round", "");
             }
         });
     }
@@ -3998,7 +4331,8 @@ impl DocHost {
         };
         self.test_hook("before_revive", chat_id);
         match workspace.chat(chat_id) {
-            Ok(Some(chat)) if chat.archived => match workspace.set_chat_archived(chat_id, false) {
+            // A chat a hand-off ended stays archived: its sends go to the successor.
+            Ok(Some(chat)) if chat.archived && workspace.superseded_by(chat_id).is_none() => match workspace.set_chat_archived(chat_id, false) {
                 Ok(_) => true,
                 Err(err) => {
                     tracing::warn!(chat = %chat_id, error = %err, "unarchive on send failed");
@@ -4011,6 +4345,7 @@ impl DocHost {
 
     fn restore_final_archived_worker(&self, chat_id: &str) {
         if let Some(workspace) = self.workspace()
+            && workspace.superseded_by(chat_id).is_none()
             && let Err(error) = workspace.restore_final_archived_chat(chat_id)
         {
             tracing::warn!(%error, chat = %chat_id, "could not restore worker with new work");
@@ -5069,6 +5404,11 @@ impl DocHost {
         if !self.is_host(&handle.chat_id) {
             return;
         }
+        // A queued row must not start a turn ahead of a hand-off successor's
+        // first one: the rows drain after it, as usual.
+        if self.first_turn_held(&handle.chat_id) {
+            return;
+        }
         // One drain at a time per chat. Waiters are cheap: whoever takes the
         // lock next re-reads the queue and the status, so a drain that became
         // unnecessary while it waited simply finds nothing to do.
@@ -5788,12 +6128,19 @@ impl DocHost {
     /// `pending://` refs (idempotent: re-pushing landed bytes re-commits the
     /// same file; the processed ledger keeps execution exactly-once).
     pub fn retry_delivery(&self, chat_id: &str) -> Result<(), EngineError> {
-        let handle = self.open(chat_id)?;
+        self.retry_delivery_of(chat_id, None).map_err(|error| *error)
+    }
+
+    /// [`Self::retry_delivery`], re-issuing only the dead attempt of message
+    /// `only` when it is given: the consent of an explicit user retry covers
+    /// every message of the chat, an engine re-drive covers just its own.
+    pub(crate) fn retry_delivery_of(&self, chat_id: &str, only: Option<&str>) -> Result<(), Box<EngineError>> {
+        let handle = self.open(chat_id).map_err(Box::new)?;
         if let Some(chat2) = lock(&handle.chat2).as_ref() {
             chat2.redial();
         }
         self.nudge_remote_host(chat_id);
-        let commands = handle.doc.read_commands()?;
+        let commands = handle.doc.read_commands().map_err(|error| Box::new(EngineError::from(error)))?;
         let pending: Vec<SessionCommandEntry> = commands
             .iter()
             .filter(|c| {
@@ -5829,7 +6176,7 @@ impl DocHost {
             }) else {
                 continue;
             };
-            if message_landed(mid) {
+            if message_landed(mid) || only.is_some_and(|only| only != mid) {
                 continue;
             }
             // Refused as unauthorized on a provisional Manager chat: final.
@@ -5915,7 +6262,7 @@ impl DocHost {
             };
             tracing::info!(chat = %chat_id, old = %old.id, new = %reissue.id,
                 "retry re-issues a dead send attempt");
-            self.queue_command_reviving(&handle, chat_id, &reissue, true)?;
+            self.queue_command_reviving(&handle, chat_id, &reissue, true).map_err(Box::new)?;
             let transfers = command_transfers(&reissue);
             self.spawn_command_delivery(chat_id, reissue, transfers);
         }
@@ -6478,6 +6825,11 @@ impl DocHost {
         if !self.is_host(&handle.chat_id) {
             return;
         }
+        // A hand-off's successor waits for the predecessor to be confirmed
+        // stopped; releasing the wait runs this drain again.
+        if self.first_turn_held(&handle.chat_id) {
+            return;
+        }
         // Entries this pass decided to leave alone (processed dedupe hits).
         let mut skipped: HashSet<String> = HashSet::new();
         let mut quota_blocks_delivery = false;
@@ -6505,6 +6857,16 @@ impl DocHost {
                     && is_processed(&c.id)
                     && !lock(&self.inner.executing).contains(&c.id)
                 {
+                    // `commands` may predate a racing drain that has since resolved
+                    // this command (it writes the outcome before leaving `executing`),
+                    // so the current row decides; a finished command is never
+                    // overwritten.
+                    let still_pending = handle.doc.read_commands().is_ok_and(|now| {
+                        now.iter().any(|n| n.id == c.id && n.status == SessionCommandStatus::Pending)
+                    });
+                    if !still_pending {
+                        continue;
+                    }
                     tracing::warn!(chat = %handle.chat_id, command = %c.id,
                         "command consumed but never resolved (crash mid-execute?); rejecting");
                     self.resolve_command(
@@ -6681,6 +7043,26 @@ impl DocHost {
                 skipped.insert(entry.id.clone());
                 continue;
             }
+            // A drain that listed this command before another consumed it must
+            // not run it again.
+            if self.inner.store.is_processed(&entry.id).unwrap_or(false) {
+                lock(&self.inner.executing).remove(&entry.id);
+                continue;
+            }
+            // Test seam: reject this command as a start that failed would.
+            if self.test_hook("reject_command", &handle.chat_id) {
+                if let Err(err) = self.inner.store.mark_processed(&entry.id) {
+                    tracing::error!(chat = %handle.chat_id, error = %err,
+                        "processed-ledger write failed; halting drain");
+                    lock(&self.inner.executing).remove(&entry.id);
+                    return;
+                }
+                self.resolve_command(handle, &entry.id, SessionCommandStatus::Rejected, Some("injected rejection"));
+                lock(&self.inner.executing).remove(&entry.id);
+                continue;
+            }
+            // Test seam: a command is about to execute (its turn starts after this).
+            self.test_hook("command_execute", &handle.chat_id);
             // Mark BEFORE executing: a crash mid-execution must never double-run a
             // command whose side effect may already have happened.
             if !submitted_through_quota && let Err(err) = self.inner.store.mark_processed(&entry.id) {

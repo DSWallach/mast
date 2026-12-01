@@ -1024,10 +1024,30 @@ impl WorkItemLaunchService {
         source: &str,
         origin: HandOffOrigin<'_>,
     ) -> Result<CreateChatForWorkItemReply, WorkOutlineError> {
+        // A replay of a finished hand-off must not end a turn the user has
+        // since restarted on a chat they chose to keep.
+        let requested = derive_id(&p.operation_id, roles::CHAT);
+        let finished_before = self.workspace.chat(source).ok().flatten().is_some_and(|chat| {
+            chat.space_id.as_deref().is_some_and(|space| {
+                self.workspace
+                    .completed_user_hand_off_to(source, &requested, &chat.device_id, space, origin.archive_choice())
+                    .is_some()
+            })
+        });
         let reply = {
             let _gate = self.gate.lock().await;
             self.create_orchestrator_successor_locked(p, wakes, source, origin, None, true).await?
         };
+        // A hand-off that archived nothing (the dialog's archive declined)
+        // still ends the running turn, once, when this call made it. The
+        // terminal ones end theirs inside the launch.
+        if reply.state != WorkItemLaunchState::Rejected
+            && !finished_before
+            && origin.archive_choice() == Some(false)
+            && self.workspace.superseded_by(source).is_none()
+        {
+            self.doc_host.end_handed_off_turn_soon(source);
+        }
         use crate::model_fit::{AttemptEnd, RunLink, RunLinkKind};
         if reply.state != WorkItemLaunchState::Rejected {
             wakes.capture_model_fit_attempt(source, AttemptEnd::Interrupted(None),
@@ -1290,11 +1310,27 @@ impl WorkItemLaunchService {
     pub(crate) fn raise_request(
         &self, work_item_id: &str, text: &str, info: &str, dedupe_key: &str,
     ) -> Result<(), WorkOutlineError> {
+        self.raise_request_with_options(work_item_id, text, info, dedupe_key, Vec::new())
+    }
+
+    /// Whether the request raised under `dedupe_key` in `space` is still open;
+    /// `None` when there is no such request.
+    pub(crate) fn request_is_open(&self, space: &str, dedupe_key: &str) -> Option<bool> {
+        let snapshot = mast_doc::materialize_work_outline(space, &self.workspace.work_outline_inputs(space));
+        snapshot.user_action_requests.iter()
+            .find(|action| action.dedupe_key.as_deref() == Some(dedupe_key))
+            .map(|action| action.is_open())
+    }
+
+    pub(crate) fn raise_request_with_options(
+        &self, work_item_id: &str, text: &str, info: &str, dedupe_key: &str,
+        options: Vec<mast_proto::work_outline_user_actions::RequestOption>,
+    ) -> Result<(), WorkOutlineError> {
         use mast_proto::work_outline_user_actions::{
             CreateUserActionRequestParams, UserActionKind, UserActionOriginKind, UserActionRequestOrigin,
         };
         let mutation = WorkOutlineMutation::CreateUserActionRequest(CreateUserActionRequestParams {
-            options: Vec::new(),
+            options,
             links: Vec::new(),
             facts: Vec::new(),
             kind: Some(UserActionKind::Ask),
@@ -1469,6 +1505,11 @@ No active workers.");
         )>,
         automatic: Option<&AutomaticHandoff>,
     ) -> Result<CreateChatForWorkItemReply, WorkOutlineError> {
+        // Test seam: a launch held after it was prepared and before it runs. It waits
+        // before the gate, so a held launch does not block the hand-off's own launch.
+        while self.sessions.agent_tokens().manager_status().test_hook("launch_hold", &p.operation_id) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
         let _gate = self.gate.lock().await;
         self.launch_chat_for_work_item_locked(p, hand_off, automatic, None).await
     }
@@ -1482,6 +1523,9 @@ No active workers.");
     ) -> Result<CreateChatForWorkItemReply, WorkOutlineError> {
         let mut ticket = QuotaTicket::default();
         let result = self.launch_chat_for_work_item_attempt(p, hand_off, automatic, scheduled, &mut ticket).await;
+        // The launch a tool call prepared has run (or failed): its call leaves
+        // the chat's in-flight count.
+        self.sessions.agent_tokens().release_prepared(&p.operation_id);
         // Return a failed launch's share. If the first command was never
         // queued, a retry must earn a fresh reservation on the saved route.
         if result.is_err() {
@@ -2113,6 +2157,12 @@ No active workers.");
         if let Some(intent) = automatic {
             self.check_automatic_handoff(intent, &chat_id)?;
         }
+        // A hand-off's successor does not start its first turn until the
+        // predecessor's has ended (released below, after the commit). An
+        // automatic hand-off needs none: its source is idle.
+        let mut first_dispatch_hold = hand_off
+            .filter(|_| automatic.is_none())
+            .map(|_| self.doc_host.hold_first_dispatch(&chat_id));
         self.doc_host.quota_store()
             .bind_quota_operation(&chat_id, &message_id, op)
             .map_err(|error| engine_error(error.into()))?;
@@ -2176,16 +2226,51 @@ No active workers.");
             if automatic.is_some() && source_is_assistant {
                 self.doc_host.kick_drains();
             }
+            let to_assistant = self.workspace.standing_role_of_chat(&chat_id)
+                .is_some_and(|role| role.role == mast_proto::StandingRoleKind::Assistant);
             if automatic.is_none() {
-                wakes.finish_orchestrator_hand_off(&chat_id);
-                wakes.evaluate(&chat_id, false).await;
-                if self.workspace.standing_role_of_chat(&chat_id)
-                    .is_some_and(|role| role.role == mast_proto::StandingRoleKind::Assistant)
-                {
-                    self.doc_host.kick_drains();
+                if state != WorkItemLaunchState::Rejected && self.workspace.superseded_by(source).is_some() {
+                    // The order is: commit (done), end the predecessor's turn
+                    // and confirm it stopped, then let the successor start and
+                    // its wakes flow. From the commit on the registry holds the
+                    // successor (the in-memory hold only covered the window
+                    // before it), and the hold survives a restart. The
+                    // confirmation is detached because the hand-off's own tool
+                    // call may belong to the chat being ended, and it has no
+                    // timeout: refusing new calls does not stop a call or write
+                    // already in flight. A replay lands here too and finishes a
+                    // hand-off that committed but did not get this far.
+                    drop(first_dispatch_hold.take());
+                    let host = self.doc_host.clone();
+                    let wakes = wakes.clone();
+                    let (ended, successor, first_turn) = (source.to_owned(), chat_id.clone(), message_id.clone());
+                    self.doc_host.spawn_worker(async move {
+                        host.confirm_handed_off_stopped(&ended).await;
+                        wakes.finish_orchestrator_hand_off(&successor);
+                        wakes.evaluate(&successor, false).await;
+                        if to_assistant {
+                            host.kick_drains();
+                        }
+                        // A first turn the successor could not start is retried
+                        // on the successor, never on the predecessor.
+                        host.retry_rejected_first_turn(&successor, &first_turn).await;
+                    });
+                } else {
+                    wakes.finish_orchestrator_hand_off(&chat_id);
+                    wakes.evaluate(&chat_id, false).await;
+                    if to_assistant {
+                        self.doc_host.kick_drains();
+                    }
                 }
+            } else if self.workspace.superseded_by(source).is_some() {
+                // An automatic hand-off's source is idle: record its stop so
+                // the successor is not held.
+                self.doc_host.confirm_handed_off_stopped_soon(source);
             }
         }
+        // Nothing left to wait for (no hand-off, one that archived nothing, or
+        // one that failed): the successor's turn may run.
+        drop(first_dispatch_hold);
         let detail = launch_notes.into_iter().fold(detail, |detail, note| {
             Some(match detail {
                 Some(existing) => format!("{existing} {note}"),
@@ -2226,11 +2311,22 @@ No active workers.");
     ) -> Result<(), WorkOutlineError> {
         let invalid = |detail: String| error(WorkOutlineErrorCode::Invalid, detail);
         let HandOffOrigin::User { archive, automatic, .. } = origin else {
-            return self
+            let rotated = self
                 .workspace
                 .rotate_standing_role_for_chat(source, successor)
-                .map(drop)
-                .map_err(invalid);
+                .map_err(invalid)?;
+            // An agent's own hand-off of a chat with no role ends that chat
+            // too: archived and marked in one batch, saved before returning.
+            if rotated.is_none() {
+                self.workspace
+                    .end_chat_by_hand_off(source, successor)
+                    .map_err(invalid)?;
+                self.workspace
+                    .persist_registry_now()
+                    .map_err(engine_error)?;
+                self.doc_host.forward_handed_off_queue_soon(source);
+            }
+            return Ok(());
         };
         let chat = |id| {
             self.workspace

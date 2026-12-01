@@ -226,6 +226,12 @@ async fn handle_request_with_catalog(
             };
             for tool in &mut definitions {
                 profile.shape(tool);
+                // A Verifier reads on this device only: `call_normalized` refuses its `peer`.
+                if role == Some(mast_proto::AgentRoleProfile::Verifier)
+                    && let Some(properties) = tool.input_schema.get_mut("properties").and_then(Value::as_object_mut)
+                {
+                    properties.remove("peer");
+                }
             }
             ok_response(id, json!({ "tools": definitions }))
         }
@@ -444,6 +450,36 @@ mod catalog_tests {
                 assert!(estimate <= budget, "{role:?}: estimated {estimate} tokens, budget {budget}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn only_a_verifier_loses_the_peer_argument() {
+        let engine = Arc::new(CatalogEngine::default());
+        let tools = agent_tools(engine.clone());
+        let has_peer = |catalog: &Value, tool: &str| {
+            let found = catalog.as_array().unwrap().iter().find(|t| t["name"] == tool);
+            found.is_some_and(|t| t["inputSchema"]["properties"].get("peer").is_some())
+        };
+        *engine.role.lock().unwrap() = Some(AgentRoleProfile::Verifier);
+        let reply = handle_request_with_catalog(&tools, ToolCatalogProfile::Full, json!(1), "tools/list", json!({})).await;
+        let verifier = &reply["result"]["tools"];
+        assert!(!verifier.as_array().unwrap().is_empty());
+        assert!(verifier.as_array().unwrap().iter().all(|tool| tool["inputSchema"]["properties"].get("peer").is_none()));
+        *engine.role.lock().unwrap() = Some(AgentRoleProfile::Worker);
+        let reply = handle_request_with_catalog(&tools, ToolCatalogProfile::Full, json!(1), "tools/list", json!({})).await;
+        assert!(has_peer(&reply["result"]["tools"], "get_chat"));
+    }
+
+    #[tokio::test]
+    async fn a_verifier_cannot_route_a_call_to_a_peer() {
+        let engine = Arc::new(CatalogEngine::default());
+        let tools = agent_tools(engine.clone());
+        *engine.role.lock().unwrap() = Some(AgentRoleProfile::Verifier);
+        let params = json!({"name": "get_chat", "arguments": {"chatId": "child", "peer": "fedora"}});
+        let reply = handle_request_with_catalog(&tools, ToolCatalogProfile::Full, json!(1), "tools/call", params).await;
+        assert_eq!(reply["result"]["isError"], true);
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("Verifier") && text.contains("`peer`"), "{text}");
     }
 
     #[tokio::test]

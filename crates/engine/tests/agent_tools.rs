@@ -62,6 +62,8 @@ struct GatedHarness {
     warm: Option<Arc<Warm>>,
     /// The run whose prompt matches waits on this gate instead of `release`.
     run_gate: Arc<Mutex<Option<RunGate>>>,
+    /// A cancelled run ends its stream with an interrupted turn, as a real harness does.
+    honor_interrupt: bool,
 }
 
 /// One run's own gate: it waits for `arm` before it waits for `release`, and
@@ -270,7 +272,29 @@ impl Harness for GatedHarness {
             tools,
         });
         self.requests.lock().unwrap().push(request.clone());
-        Ok(self.stream(&request))
+        if !self.honor_interrupt {
+            return Ok(self.stream(&request));
+        }
+        let interrupt = controls.interrupt.clone();
+        Ok(futures::stream::unfold(Some(self.stream(&request)), move |inner| {
+            let interrupt = interrupt.clone();
+            async move {
+                let mut inner = inner?;
+                tokio::select! {
+                    event = inner.next() => event.map(|event| (event, Some(inner))),
+                    () = interrupt.cancelled() => Some((
+                        Ok(AgentEvent::Done {
+                            status: DoneStatus::Interrupted,
+                            result: None,
+                            error: None,
+                            session_id: None,
+                        }),
+                        None,
+                    )),
+                }
+            }
+        })
+        .boxed())
     }
 }
 
@@ -1699,8 +1723,13 @@ async fn user_hand_off_moves_pin_and_roles_with_either_archive_choice() {
                     mast_proto::agent_tools::AUTHENTICATE_METHOD,
                     json!({"token": lease.token()}),
                 )
-                .await
-                .unwrap();
+                .await;
+            if !is_successor {
+                // A chat the hand-off ended no longer authenticates.
+                assert!(origin.unwrap_err().to_string().contains("handed off"));
+                continue;
+            }
+            let origin = origin.unwrap();
             assert_eq!(
                 origin["personalAssistant"].as_bool().unwrap_or(false),
                 is_successor
@@ -1916,7 +1945,8 @@ async fn role_hand_off_rotates_the_role_replays_and_refuses_a_second_successor()
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hand_off_replays_after_its_successor_handed_off_again() {
     use mast_proto::StandingRoleKind;
-    let (rig, item) = role_rig("role-chain").await;
+    let (rig, item) =
+        role_rig_in(rig_with_harness(GatedHarness { honor_interrupt: true, ..Default::default() }).await, "role-chain").await;
     let first = json!({"chatId": CHAT, "summary":"Chain step one", "operationId":"chain-a-to-b"});
     let b = rig.client.call(methods::HAND_OFF_ORCHESTRATOR, first.clone()).await.unwrap()["chatId"].as_str().unwrap().to_owned();
     let second = json!({"chatId": b, "summary":"Chain step two", "operationId":"chain-b-to-c"});
@@ -2134,7 +2164,9 @@ async fn hand_off_orchestrator_starts_successor_with_workers_and_actions() {
         "summary":"Changed summary", "idempotencyKey":"handoff-one"
     })).await.is_err());
     assert_eq!(rig.core.workspace.chat("handoff-worker").unwrap().unwrap().parent_chat_id.as_deref(), Some(successor));
-    assert!(!rig.core.workspace.chat(CHAT).unwrap().unwrap().archived);
+    // The chat that handed itself off is ended: archived and marked, never left as a second owner.
+    assert!(rig.core.workspace.chat(CHAT).unwrap().unwrap().archived);
+    assert_eq!(rig.core.workspace.superseded_by(CHAT).as_deref(), Some(successor));
     wait_for(|| rig.harness.requests.lock().unwrap().iter().any(|r| r.prompt.contains("Continue the release")), "successor turn").await;
     let requests = rig.harness.requests.lock().unwrap();
     let prompt = &requests.iter().find(|r| r.prompt.contains("Continue the release")).unwrap().prompt;
@@ -9770,12 +9802,18 @@ async fn the_manager_grant_moves_to_the_successor_and_leaves_the_predecessor() {
     let successor = reply["chatId"].as_str().unwrap().to_owned();
     let (_new_lease, new) = mint_token(&rig, &successor);
 
-    // The predecessor keeps its (still valid) token but not the reach.
-    assert!(auth_origin(&rig, &old).await.get("managerScopeItemId").is_none());
+    // The predecessor keeps its (still valid) token but not the reach: the
+    // hand-off fence refuses it at authentication and on every call.
+    let auth = rig
+        .client
+        .call(mast_proto::agent_tools::AUTHENTICATE_METHOD, json!({ "token": old }))
+        .await
+        .unwrap_err();
+    assert!(format!("{auth:?}").contains("only the successor can act"), "{auth:?}");
     let err = admin(&rig, &old, json!({ "read": true })).await.unwrap_err();
-    assert!(err.contains("does not hold a project manager role"), "{err}");
-    let old_scope = tool(&rig, &old, "chat_project_scope_chats", json!({})).await.unwrap();
-    assert!(ids(&old_scope["managerChatIds"]).is_empty());
+    assert!(err.contains("only the successor can act"), "{err}");
+    let err = tool(&rig, &old, "chat_project_scope_chats", json!({})).await.unwrap_err();
+    assert!(err.contains("only the successor can act"), "{err}");
 
     assert_eq!(auth_origin(&rig, &new).await["managerScopeItemId"], p.project.as_str());
     let new_scope = tool(&rig, &new, "chat_project_scope_chats", json!({})).await.unwrap();
@@ -11453,9 +11491,9 @@ async fn a_hand_off_moves_the_queue_permission_at_once() {
     qset(&rig, &old, &p.ticket, "place", "h-a", json!({})).await.unwrap();
     qset(&rig, &old, &t2, "place", "h-b", json!({})).await.unwrap();
     rig.core.workspace.rotate_standing_role_for_chat(CHAT, HAND_CHAT).unwrap();
-    // The superseded chat loses it on its next call, same token.
+    // The superseded chat loses it on its next call, same token: the hand-off fence refuses it.
     let err = qset(&rig, &old, &t2, "place", "h-c", json!({ "position": "first" })).await.unwrap_err();
-    assert!(err.contains("only the project's Manager"), "{err}");
+    assert!(err.contains("only the successor can act"), "{err}");
     let (_l, new) = mint_token(&rig, HAND_CHAT);
     let read = qset(&rig, &new, &t2, "place", "h-d", json!({ "position": "first" })).await.unwrap();
     assert_eq!(queue_ids(&read), vec![t2.clone(), p.ticket.clone()]);
@@ -11521,7 +11559,7 @@ async fn a_manager_queues_prerequisites_and_a_dependent_waits_with_its_reason() 
     }
     rig.core.workspace.rotate_standing_role_for_chat(CHAT, HAND_CHAT).unwrap();
     let superseded = qset(&rig, &manager, &t2, "prerequisites", "p-i", json!({ "prerequisites": [] })).await.unwrap_err();
-    assert!(superseded.contains("only the project's Manager"), "{superseded}");
+    assert!(superseded.contains("only the successor can act"), "{superseded}");
     // An empty list clears them, and the entry is ready again.
     let (_l, new) = mint_token(&rig, HAND_CHAT);
     let read = qset(&rig, &new, &t2, "prerequisites", "p-j", json!({ "prerequisites": [] })).await.unwrap();

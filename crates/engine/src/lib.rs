@@ -25,6 +25,8 @@ pub mod human_only;
 pub mod lead_role;
 pub mod path_leases;
 pub mod peer_git;
+pub mod peer_call;
+pub mod peer_ledger;
 pub mod peer_link;
 pub mod peer_outbound;
 pub mod artifact_questions;
@@ -998,6 +1000,13 @@ impl EngineCore {
         if !soak {
             // Worker reports queued for chats here by devices this one paired with.
             peer_outbound::spawn(data_dir.to_path_buf(), orchestrator_wakes.clone(), peer_outbound_cancel.clone());
+        }
+        // Writes a previous run sent to a paired device and never saw answered stay on
+        // their chat's count; asking what became of them resumes here, and never resends.
+        match peer_call::PeerCallCtx::new(data_dir, workspace.clone(), work_item_launch.clone(), &sessions.agent_tokens()) {
+            Ok(ctx) if !soak => ctx.resume(),
+            Ok(_) => {}
+            Err(error) => tracing::warn!(%error, "peer-calls.json is unavailable; unresolved peer writes are not counted"),
         }
         if !soak {
         let mut work_queue_dispatcher = work_queue::WorkQueueDispatcher::new(

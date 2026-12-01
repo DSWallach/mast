@@ -3565,6 +3565,11 @@ fn mock_turns_with(mock: &InstructionMockHarness, text: &str) -> usize {
     mock.turns().iter().filter(|turn| turn.prompt.contains(text)).count()
 }
 
+/// Runs the mock was asked to start, including ones that failed before their turn began.
+fn mock_runs_with(mock: &InstructionMockHarness, text: &str) -> usize {
+    mock.runs().iter().filter(|run| run.prompt.contains(text)).count()
+}
+
 /// A Manager, settled and holding the role, handed off by hand to a settled successor.
 async fn handed_off_manager(rig: &Rig, name: &str) -> (String, String) {
     mark_project(rig).await;
@@ -7926,7 +7931,7 @@ async fn a_peer_lead_is_admitted_by_the_managers_engine_and_a_bare_create_chat_c
 
     // The peer honours a Lead only on the engine's path: the token a paired
     // MCP server holds cannot start one with a plain createChat.
-    let bare = mast_rpc::connect_ws_bearer(&b.url, Some(&b.token)).await.unwrap();
+    let bare = mast_rpc::connect_ws_peer(&b.url, Some(&b.token), Some(mast_engine::peer_link::CLIENT_ENGINE_LINK)).await.unwrap();
     for lead in [json!({ "leadItemId": "sneaky-item" }), json!({ "leadOwnedPaths": ["crates/**"] })] {
         let mut create = json!({ "op": "createChat", "chatId": "sneaky", "spaceId": PEER_SPACE, "deviceId": b.core.device_id,
                                  "parentChatId": manager, "config": PEER_CONFIG() });
@@ -8053,7 +8058,7 @@ async fn a_device_without_lead_tier_v1_is_refused_at_create() {
         listener,
         Arc::new({
             let service: Arc<dyn mast_rpc::RpcService> = Arc::new(OldPeer { calls: calls.clone() });
-            move |_token: Option<&str>| Some(mast_rpc::PeerSession { service: service.clone(), revoked: Arc::new(tokio::sync::Notify::new()) })
+            move |_token: Option<&str>, _tag: Option<&str>| Some(mast_rpc::PeerSession { service: service.clone(), revoked: Arc::new(tokio::sync::Notify::new()) })
         }),
     ));
     mast_engine::peer_outbound::save_links(
@@ -8512,4 +8517,1107 @@ async fn only_the_manager_of_an_enclosing_project_may_adopt_for_a_descendant() {
     assert_eq!(reply.role.current_chat_id.as_deref(), Some(target.as_str()));
     assert!(ask(Actor::User, &child, &target).unwrap().replayed);
     rig.core.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Hand-off termination: after takeover only the successor can act
+// (docs/internal/handoff/handoff-termination-expected-outcomes.md)
+// ---------------------------------------------------------------------------
+
+async fn call_tool(rig: &Rig, token: &str, name: &str, arguments: Value) -> Result<Value, String> {
+    rig.client
+        .call(
+            mast_proto::agent_tools::TOOL_CALL_METHOD,
+            json!({ "token": token, "tool": name, "arguments": arguments }),
+        )
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// A chat with no role, past its first turn and in the middle of a second one
+/// the mock holds until the chat is interrupted.
+async fn chat_mid_turn(rig: &Rig, name: &str) -> String {
+    let chat = launch(rig, &params(rig, name, "Start")).await.unwrap().chat_id;
+    settle(rig, &chat).await;
+    let busy = format!("{name}-busy");
+    rig.mock.hold_matching(Some(&busy));
+    continue_chat(rig, &chat, &busy, &busy).await.unwrap();
+    wait_for(|| rig.core.sessions.turn_in_flight(&chat), "the turn to start").await;
+    chat
+}
+
+/// The chat hands itself off with the tool and returns the successor.
+async fn hand_off_by_tool(rig: &Rig, token: &str, summary: &str, key: &str) -> String {
+    let reply = call_tool(rig, token, "hand_off_orchestrator", json!({ "summary": summary, "idempotencyKey": key }))
+        .await
+        .unwrap();
+    reply["chatId"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn explicit_hand_off_ends_the_predecessors_running_turn() {
+    let rig = rig().await;
+    let source = chat_mid_turn(&rig, "ends").await;
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "ends-key", SPACE, &rig.core.device_id);
+    let successor = hand_off_by_tool(&rig, lease.token(), "Continue ends", "ends-key").await;
+    wait_for(|| !rig.core.sessions.turn_in_flight(&source), "the predecessor's turn to end").await;
+    assert!(rig.core.workspace.chat(&source).unwrap().unwrap().archived);
+    assert_eq!(rig.core.workspace.superseded_by(&source).as_deref(), Some(successor.as_str()));
+    assert!(rig.core.sessions.interrupted_runs().iter().all(|run| run.chat_id != source), "nothing left to resume it");
+    wait_for(|| rig.mock.turns().iter().any(|turn| turn.prompt.contains("Continue ends")), "the successor's first turn").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!rig.core.sessions.turn_in_flight(&source), "nothing revived the predecessor");
+    assert_eq!(mock_turns_with(&rig.mock, "ends-busy"), 1);
+    rig.mock.release();
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_admitted_before_the_commit_finishes_and_one_after_is_refused() {
+    let rig = rig().await;
+    let source = chat_mid_turn(&rig, "admit").await;
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "admit-key", SPACE, &rig.core.device_id);
+    call_tool(&rig, lease.token(), "work_outline_read_current", json!({})).await.unwrap();
+    let successor = hand_off_by_tool(&rig, lease.token(), "Continue admit", "admit-key").await;
+    wait_for(|| !rig.core.sessions.turn_in_flight(&source), "the predecessor's turn to end").await;
+    for (tool, arguments) in [
+        ("work_outline_read_current", json!({})),
+        ("work_outline_create_child", json!({ "title": "Late child item", "idempotencyKey": "late-child" })),
+        ("send_message", json!({ "chat": successor, "text": "Late word", "mode": "queue" })),
+    ] {
+        let refused = call_tool(&rig, lease.token(), tool, arguments).await.unwrap_err();
+        assert!(refused.contains("handed off"), "{tool}: {refused}");
+    }
+    // A child a call admitted before the commit made under the predecessor is
+    // moved to the successor when the hand-off's termination runs again.
+    rig.client.call(methods::MUTATE, json!({ "op": "createChat", "chatId": "late-child-chat", "spaceId": SPACE,
+        "deviceId": rig.core.device_id, "parentChatId": source })).await.unwrap();
+    hand_off_by_tool(&rig, lease.token(), "Continue admit", "admit-key").await;
+    wait_for(
+        || rig.core.workspace.chat("late-child-chat").unwrap().unwrap().parent_chat_id.as_deref() == Some(successor.as_str()),
+        "the late child under the successor",
+    ).await;
+    rig.mock.release();
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn queued_and_late_messages_for_a_superseded_chat_go_to_the_successor() {
+    let rig = rig().await;
+    let source = launch(&rig, &params(&rig, "queued", "Start")).await.unwrap().chat_id;
+    settle(&rig, &source).await;
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "queued-key", SPACE, &rig.core.device_id);
+    let successor = hand_off_by_tool(&rig, lease.token(), "Continue queued", "queued-key").await;
+    // A row another device wrote while offline merges in after the hand-off.
+    rig.core.doc_host.open(&source).unwrap().doc()
+        .push_queued(&left_behind("late-row", "Late synced question")).unwrap();
+    wait_for(|| entries_with(&rig.core, &successor, "late-row") == 1, "the late row at the successor").await;
+    assert_eq!(entries_with(&rig.core, &source, "late-row"), 0);
+    assert!(queue_ids(&rig.core, &source).is_empty());
+    // A send addressed to the predecessor is delivered to the successor and
+    // neither un-archives nor runs the predecessor.
+    rig.client.call(methods::QUEUE_MESSAGE, json!({
+        "chatId": source, "messageId": "send-after", "text": "Sent after the hand-off",
+        "attachments": [], "holdForTurnEnd": true,
+    })).await.unwrap();
+    wait_for(|| entries_with(&rig.core, &successor, "send-after") == 1, "the send at the successor").await;
+    assert_eq!(entries_with(&rig.core, &source, "send-after"), 0);
+    assert!(rig.core.workspace.chat(&source).unwrap().unwrap().archived);
+    assert!(!rig.core.sessions.turn_in_flight(&source));
+    assert_eq!(mock_turns_with(&rig.mock, "Late synced question"), 1);
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn replaying_a_hand_off_returns_the_same_successor_and_still_ends_the_predecessor() {
+    let rig = rig().await;
+    let source = chat_mid_turn(&rig, "replay").await;
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "replay-key", SPACE, &rig.core.device_id);
+    let successor = hand_off_by_tool(&rig, lease.token(), "Continue replay", "replay-key").await;
+    wait_for(|| !rig.core.sessions.turn_in_flight(&source), "the predecessor's turn to end").await;
+    let chats = rig.core.workspace.read_chats().unwrap().len();
+    let again = hand_off_by_tool(&rig, lease.token(), "Continue replay", "replay-key").await;
+    assert_eq!(again, successor);
+    assert_eq!(rig.core.workspace.read_chats().unwrap().len(), chats, "no second successor");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(mock_turns_with(&rig.mock, "Continue replay"), 1, "no second first turn");
+    assert!(!rig.core.sessions.turn_in_flight(&source));
+    // A different operation from a superseded chat is refused.
+    let refused = call_tool(&rig, lease.token(), "hand_off_orchestrator",
+        json!({ "summary": "Another", "idempotencyKey": "other-key" })).await.unwrap_err();
+    assert!(refused.contains("handed off"), "{refused}");
+    rig.mock.release();
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn restart_around_the_commit_point_never_resumes_the_predecessor() {
+    let rig = rig().await;
+    let handed = chat_mid_turn(&rig, "restart-a").await;
+    // Never handed off: a restart leaves it unmarked and able to run.
+    let kept = chat_mid_turn(&rig, "restart-b").await;
+    let lease = rig.core.sessions.agent_tokens().mint(&handed, "restart-key", SPACE, &rig.core.device_id);
+    hand_off_by_tool(&rig, lease.token(), "Continue restart", "restart-key").await;
+    wait_for(|| !rig.core.sessions.turn_in_flight(&handed), "the predecessor's turn to end").await;
+    drop(lease);
+    let Rig { _tmp, core, mock, client, root, .. } = rig;
+    drop(client);
+    core.shutdown().await;
+    drop(core);
+    let registry = HarnessRegistry::new();
+    registry.register(Arc::new(mock.clone()));
+    let restarted = EngineCore::assemble(&root.join("data"), Arc::new(registry), HarnessId::Mock, None).unwrap();
+    // The startup sweep runs after a couple of seconds.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert!(restarted.workspace.superseded_by(&handed).is_some());
+    assert!(!restarted.sessions.turn_in_flight(&handed), "the predecessor was not resumed");
+    assert_eq!(mock_turns_with(&mock, "restart-a-busy"), 1);
+    assert!(restarted.workspace.superseded_by(&kept).is_none());
+    assert!(!restarted.workspace.chat(&kept).unwrap().unwrap().archived);
+    mock.release();
+    restarted.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_missing_successor_keeps_the_predecessor_terminated_and_its_queue_intact() {
+    let rig = rig().await;
+    let source = launch(&rig, &params(&rig, "stale", "Start")).await.unwrap().chat_id;
+    settle(&rig, &source).await;
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "stale-key", SPACE, &rig.core.device_id);
+    let successor = hand_off_by_tool(&rig, lease.token(), "Continue stale", "stale-key").await;
+    rig.client.call(methods::MUTATE, json!({ "op": "deleteChat", "chatId": successor })).await.unwrap();
+    let refused = call_tool(&rig, lease.token(), "work_outline_read_current", json!({})).await.unwrap_err();
+    assert!(refused.contains("unavailable"), "{refused}");
+    rig.core.doc_host.open(&source).unwrap().doc()
+        .push_queued(&left_behind("stale-row", "Stale question")).unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(queue_ids(&rig.core, &source), vec!["stale-row".to_string()], "kept, visible and queued");
+    assert_eq!(entries_with(&rig.core, &source, "stale-row"), 0);
+    assert_eq!(mock_turns_with(&rig.mock, "Stale question"), 0);
+    assert!(rig.core.workspace.superseded_by(&source).is_some());
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_user_stop_racing_the_hand_off_leaves_one_terminal_turn_and_a_committed_hand_off() {
+    let rig = rig().await;
+    let source = chat_mid_turn(&rig, "race").await;
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "race-key", SPACE, &rig.core.device_id);
+    let (handed, stopped) = tokio::join!(
+        call_tool(&rig, lease.token(), "hand_off_orchestrator",
+            json!({ "summary": "Continue race", "idempotencyKey": "race-key" })),
+        rig.core.sessions.interrupt(&source),
+    );
+    let successor = handed.unwrap()["chatId"].as_str().unwrap().to_owned();
+    stopped.unwrap();
+    wait_for(|| !rig.core.sessions.turn_in_flight(&source), "the turn to end").await;
+    assert_eq!(rig.core.workspace.superseded_by(&source).as_deref(), Some(successor.as_str()));
+    // The queue is not left paused with a row stuck on the predecessor.
+    rig.core.doc_host.open(&source).unwrap().doc()
+        .push_queued(&left_behind("race-row", "Race question")).unwrap();
+    wait_for(|| entries_with(&rig.core, &successor, "race-row") == 1, "the row at the successor").await;
+    assert!(!rig.core.sessions.turn_in_flight(&source));
+    assert_eq!(mock_turns_with(&rig.mock, "race-busy"), 1, "the stop did not resume it");
+    rig.mock.release();
+    rig.core.shutdown().await;
+    // Exactly one terminal `Done { interrupted }` for the stopped turn, however the two stops raced.
+    let journal = mast_engine::RunJournal::open(rig.root.join("data/orgs/dev-org/dev-user/journals")).unwrap();
+    let interrupted = journal.replay(&source, 0).unwrap().into_iter()
+        .filter(|(_, event)| matches!(event, mast_proto::AgentEvent::Done { status: mast_proto::DoneStatus::Interrupted, .. }))
+        .count();
+    assert_eq!(interrupted, 1, "one terminal Done for the stopped turn");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hand_off_that_archives_nothing_never_refuses_or_blocks_its_source() {
+    let rig = rig().await;
+    let source = chat_mid_turn(&rig, "declined").await;
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "declined-key", SPACE, &rig.core.device_id);
+    rig.client.call(methods::HAND_OFF_ORCHESTRATOR, json!({
+        "chatId": source, "summary": "Continue declined", "archive": false, "operationId": "declined-handoff",
+    })).await.unwrap();
+    wait_for(|| !rig.core.sessions.turn_in_flight(&source), "the turn to end once").await;
+    assert!(rig.core.workspace.superseded_by(&source).is_none());
+    assert!(!rig.core.workspace.chat(&source).unwrap().unwrap().archived);
+    call_tool(&rig, lease.token(), "work_outline_read_current", json!({})).await.unwrap();
+    continue_chat(&rig, &source, "declined-again", "declined-again").await.unwrap();
+    wait_for(|| mock_turns_with(&rig.mock, "declined-again") == 1, "a new run on the kept chat").await;
+    rig.mock.release();
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_role_holder_handed_off_without_archiving_is_still_superseded() {
+    let rig = rig().await;
+    mark_project(&rig).await;
+    let source = chat_mid_turn(&rig, "role-declined").await;
+    rig.core.workspace
+        .adopt_standing_role(mast_proto::StandingRoleKind::Manager, &rig.item, &source, &[])
+        .unwrap();
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "role-declined-key", SPACE, &rig.core.device_id);
+    rig.client.call(methods::HAND_OFF_ORCHESTRATOR, json!({
+        "chatId": source, "summary": "Continue role-declined", "archive": false, "operationId": "role-declined-handoff",
+    })).await.unwrap();
+    wait_for(|| !rig.core.sessions.turn_in_flight(&source), "the turn to end once").await;
+    let successor = rig.core.workspace
+        .standing_role_chat(mast_proto::StandingRoleKind::Manager, &rig.item)
+        .unwrap();
+    assert_ne!(successor, source);
+    assert_eq!(rig.core.workspace.superseded_by(&source).as_deref(), Some(successor.as_str()));
+    assert!(!rig.core.workspace.chat(&source).unwrap().unwrap().archived, "declined archive still holds");
+    let refused = call_tool(&rig, lease.token(), "work_outline_read_current", json!({})).await.unwrap_err();
+    assert!(refused.contains("handed off"), "{refused}");
+    rig.mock.release();
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn after_takeover_only_the_successor_can_act() {
+    let rig = rig().await;
+    let source = chat_mid_turn(&rig, "e2e").await;
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "e2e-key", SPACE, &rig.core.device_id);
+    let successor = hand_off_by_tool(&rig, lease.token(), "Continue e2e", "e2e-key").await;
+    wait_for(|| !rig.core.sessions.turn_in_flight(&source), "the predecessor's turn to end").await;
+    let successor_lease = rig.core.sessions.agent_tokens().mint(&successor, "e2e-successor", SPACE, &rig.core.device_id);
+    for (tool, arguments) in [
+        ("work_outline_read_current", json!({})),
+        ("work_outline_create_child", json!({ "title": "Predecessor child", "idempotencyKey": "pred-child" })),
+        ("artifact_publish", json!({ "title": "Predecessor note", "content": "late", "note": "late", "idempotencyKey": "pred-note" })),
+        ("send_message", json!({ "chat": successor, "text": "From the predecessor", "mode": "queue" })),
+    ] {
+        let refused = call_tool(&rig, lease.token(), tool, arguments).await.unwrap_err();
+        assert!(refused.contains("handed off"), "{tool}: {refused}");
+    }
+    call_tool(&rig, successor_lease.token(), "work_outline_read_current", json!({})).await.unwrap();
+    call_tool(&rig, successor_lease.token(), "work_outline_create_child",
+        json!({ "title": "Successor child", "idempotencyKey": "succ-child" })).await.unwrap();
+    let outline = call_tool(&rig, successor_lease.token(), "work_outline_read_subtree", json!({})).await.unwrap().to_string();
+    assert!(outline.contains("Successor child"), "{outline}");
+    assert!(!outline.contains("Predecessor child"), "{outline}");
+    assert_eq!(mock_turns_with(&rig.mock, "From the predecessor"), 0);
+    // A message sent to the predecessor lands on the successor, and nothing runs on the predecessor.
+    rig.client.call(methods::QUEUE_MESSAGE, json!({
+        "chatId": source, "messageId": "e2e-late", "text": "Late user message",
+        "attachments": [], "holdForTurnEnd": true,
+    })).await.unwrap();
+    wait_for(|| entries_with(&rig.core, &successor, "e2e-late") == 1, "the message at the successor").await;
+    assert_eq!(entries_with(&rig.core, &source, "e2e-late"), 0);
+    assert!(!rig.core.sessions.turn_in_flight(&source));
+    rig.mock.release();
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn after_takeover_only_the_successor_can_act_for_a_delegated_hand_off() {
+    let rig = rig().await;
+    let (coordinator, worker) = coordinator_with_worker(&rig, "deleg").await;
+    rig.mock.hold_matching(Some("deleg-busy"));
+    continue_chat(&rig, &worker, "deleg-busy-worker", "deleg-busy-worker").await.unwrap();
+    continue_chat(&rig, &coordinator, "deleg-busy-coordinator", "deleg-busy-coordinator").await.unwrap();
+    wait_for(|| rig.core.sessions.turn_in_flight(&worker) && rig.core.sessions.turn_in_flight(&coordinator), "both turns to start").await;
+    let worker_lease = rig.core.sessions.agent_tokens().mint(&worker, "deleg-worker", SPACE, &rig.core.device_id);
+    let lease = rig.core.sessions.agent_tokens().mint(&coordinator, "deleg-key", SPACE, &rig.core.device_id);
+    let reply = call_tool(&rig, lease.token(), "hand_off_orchestrator", json!({
+        "summary": "Continue deleg", "idempotencyKey": "deleg-key", "sourceChat": worker,
+    })).await.unwrap();
+    let successor = reply["chatId"].as_str().unwrap().to_owned();
+    wait_for(|| !rig.core.sessions.turn_in_flight(&worker), "the stalled worker's turn to end").await;
+    assert_eq!(rig.core.workspace.superseded_by(&worker).as_deref(), Some(successor.as_str()));
+    // Only the source stops: the coordinator that asked keeps its turn and its tools.
+    assert!(rig.core.sessions.turn_in_flight(&coordinator));
+    assert!(rig.core.workspace.superseded_by(&coordinator).is_none());
+    call_tool(&rig, lease.token(), "work_outline_read_current", json!({})).await.unwrap();
+    let refused = call_tool(&rig, worker_lease.token(), "work_outline_read_current", json!({})).await.unwrap_err();
+    assert!(refused.contains("handed off"), "{refused}");
+    rig.mock.release();
+    rig.core.shutdown().await;
+}
+
+/// Make the interrupt that ends `source` after its hand-off not take effect. The
+/// returned counter is how many times the shutdown has been attempted; `stall`
+/// keeps it failing, and `release_after` lets attempts after that many succeed.
+/// Retries pause 20 ms instead of seconds.
+fn stall_the_interrupt(
+    rig: &Rig,
+    source: &str,
+    release_after: Option<usize>,
+) -> (Arc<std::sync::atomic::AtomicBool>, Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+    let stall = Arc::new(AtomicBool::new(true));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let (hook_stall, hook_attempts, ended) = (stall.clone(), attempts.clone(), source.to_owned());
+    rig.core.sessions.agent_tokens().manager_status().set_test_hook(Some(Arc::new(move |event, chat| {
+        if chat != ended {
+            return false;
+        }
+        match event {
+            "handoff_interrupt_stall" => {
+                let attempt = hook_attempts.fetch_add(1, SeqCst) + 1;
+                hook_stall.load(SeqCst) && release_after.is_none_or(|released| attempt <= released)
+            }
+            "handoff_short_bound" => true,
+            _ => false,
+        }
+    })));
+    (stall, attempts)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_predecessors_turn_has_ended_before_the_successors_first_turn_starts() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let rig = rig().await;
+    let source = chat_mid_turn(&rig, "gate").await;
+    let (stall, attempts) = stall_the_interrupt(&rig, &source, None);
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "gate-key", SPACE, &rig.core.device_id);
+    let successor = hand_off_by_tool(&rig, lease.token(), "Continue gate", "gate-key").await;
+    wait_for(|| attempts.load(SeqCst) > 0, "the hand-off to reach the interrupt of the predecessor").await;
+    // Committed, but the predecessor still runs and the successor has not started: its
+    // first turn is queued and waits, whatever else happens.
+    assert_eq!(rig.core.workspace.superseded_by(&source).as_deref(), Some(successor.as_str()));
+    assert_eq!(rig.core.workspace.hand_off_awaiting_stop(&successor).as_deref(), Some(source.as_str()));
+    assert!(rig.core.sessions.turn_in_flight(&source));
+    let waiting = commands(&rig, &successor);
+    assert!(waiting.iter().any(|c| c.status == SessionCommandStatus::Pending), "{waiting:?}");
+    assert_eq!(mock_turns_with(&rig.mock, "Continue gate"), 0);
+    // A message queued for the successor meanwhile cannot start a turn ahead of its first one.
+    rig.client.call(methods::QUEUE_MESSAGE, json!({
+        "chatId": successor, "messageId": "held-row", "text": "Row for the held successor",
+        "attachments": [], "holdForTurnEnd": false,
+    })).await.unwrap();
+    assert_eq!(mock_turns_with(&rig.mock, "Row for the held successor"), 0);
+    assert_eq!(entries_with(&rig.core, &successor, "held-row"), 0);
+    // The interrupt goes through: the predecessor ends, and only then does the successor run.
+    stall.store(false, SeqCst);
+    wait_for(|| mock_turns_with(&rig.mock, "Continue gate") == 1, "the successor's first turn").await;
+    assert!(!rig.core.sessions.turn_in_flight(&source), "the predecessor ended before the successor started");
+    assert!(rig.core.workspace.hand_off_awaiting_stop(&successor).is_none(), "the stop is recorded");
+    wait_for(|| entries_with(&rig.core, &successor, "held-row") == 1, "the held row after the first turn").await;
+    assert_eq!(mock_turns_with(&rig.mock, "gate-busy"), 1);
+    rig.mock.release();
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hand_off_whose_predecessor_cannot_be_stopped_keeps_the_successor_held_past_any_timeout() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let rig = rig().await;
+    let source = chat_mid_turn(&rig, "inflight").await;
+    // An effect already in flight that the shutdown cannot stop: every attempt fails.
+    let (stall, attempts) = stall_the_interrupt(&rig, &source, None);
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "inflight-key", SPACE, &rig.core.device_id);
+    let successor = hand_off_by_tool(&rig, lease.token(), "Continue inflight", "inflight-key").await;
+    // Several attempts pass (the old design released the successor after one bound).
+    wait_for(|| attempts.load(SeqCst) >= 5, "the shutdown to be attempted again and again").await;
+    assert!(rig.core.sessions.turn_in_flight(&source), "the predecessor is still running");
+    assert_eq!(mock_turns_with(&rig.mock, "Continue inflight"), 0, "the successor is still held");
+    assert_eq!(rig.core.workspace.hand_off_awaiting_stop(&successor).as_deref(), Some(source.as_str()));
+    // Refusing new calls is separate from stopping the one in flight.
+    let refused = call_tool(&rig, lease.token(), "work_outline_read_current", json!({})).await.unwrap_err();
+    assert!(refused.contains("handed off"), "{refused}");
+    // The effect stops (or is fenced): only then does the successor start.
+    stall.store(false, SeqCst);
+    wait_for(|| mock_turns_with(&rig.mock, "Continue inflight") == 1, "the successor to start once the predecessor stopped").await;
+    assert!(!rig.core.sessions.turn_in_flight(&source));
+    rig.mock.release();
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_shutdown_of_the_predecessor_is_retried_until_it_takes_effect() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let rig = rig().await;
+    let source = chat_mid_turn(&rig, "retry").await;
+    // The first three attempts do nothing; the fourth goes through.
+    let (_stall, attempts) = stall_the_interrupt(&rig, &source, Some(3));
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "retry-key", SPACE, &rig.core.device_id);
+    hand_off_by_tool(&rig, lease.token(), "Continue retry", "retry-key").await;
+    wait_for(|| mock_turns_with(&rig.mock, "Continue retry") == 1, "the successor after the retries").await;
+    assert!(attempts.load(SeqCst) >= 4, "attempts: {}", attempts.load(SeqCst));
+    assert!(!rig.core.sessions.turn_in_flight(&source));
+    assert_eq!(mock_turns_with(&rig.mock, "retry-busy"), 1);
+    rig.mock.release();
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_during_the_hold_re_checks_the_predecessor_and_starts_the_successor_once() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let rig = rig().await;
+    let source = chat_mid_turn(&rig, "gaterestart").await;
+    let (_stall, attempts) = stall_the_interrupt(&rig, &source, None);
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "gaterestart-key", SPACE, &rig.core.device_id);
+    let successor = hand_off_by_tool(&rig, lease.token(), "Continue gaterestart", "gaterestart-key").await;
+    wait_for(|| attempts.load(SeqCst) > 0, "the hand-off to reach the interrupt of the predecessor").await;
+    assert_eq!(mock_turns_with(&rig.mock, "Continue gaterestart"), 0, "the successor is waiting");
+    drop(lease);
+    let Rig { _tmp, core, mock, client, root, .. } = rig;
+    drop(client);
+    core.shutdown().await;
+    drop(core);
+    let registry = HarnessRegistry::new();
+    registry.register(Arc::new(mock.clone()));
+    let restarted = EngineCore::assemble(&root.join("data"), Arc::new(registry), HarnessId::Mock, None).unwrap();
+    // The hold is in the registry, so it is still there after the restart; the engine confirms
+    // the predecessor stopped (nothing runs it any more), records that, and only then dispatches.
+    wait_for(|| mock_turns_with(&mock, "Continue gaterestart") == 1, "the successor's first turn after the restart").await;
+    assert!(restarted.workspace.hand_off_awaiting_stop(&successor).is_none());
+    // A round of the startup sweep finishes: by then nothing was resumed or dispatched twice.
+    let rounds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = rounds.clone();
+    restarted.sessions.agent_tokens().manager_status().set_test_hook(Some(Arc::new(move |event, _| {
+        if event == "handoff_sweep_round" {
+            counted.fetch_add(1, SeqCst);
+        }
+        false
+    })));
+    wait_for(|| rounds.load(SeqCst) >= 1, "a round of the startup sweep to finish").await;
+    assert_eq!(mock_turns_with(&mock, "Continue gaterestart"), 1, "dispatched exactly once");
+    assert_eq!(restarted.workspace.superseded_by(&source).as_deref(), Some(successor.as_str()));
+    assert!(!restarted.sessions.turn_in_flight(&source), "the predecessor stayed ended");
+    assert_eq!(mock_turns_with(&mock, "gaterestart-busy"), 1);
+    mock.release();
+    restarted.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_successor_failure_before_takeover_leaves_the_original_usable() {
+    let rig = rig().await;
+    let source = chat_mid_turn(&rig, "early").await;
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "early-key", SPACE, &rig.core.device_id);
+    // A second service whose launch fails right before the successor's first turn is queued.
+    let service = rig.core.rpc_service();
+    service.inject_launch_fault(Some(LaunchStep::RegistryPersisted));
+    let failing = mast_rpc::memory_client(service);
+    let failed = failing
+        .call(
+            mast_proto::agent_tools::TOOL_CALL_METHOD,
+            json!({ "token": lease.token(), "tool": "hand_off_orchestrator",
+                    "arguments": { "summary": "Continue early", "idempotencyKey": "early-key" } }),
+        )
+        .await;
+    assert!(failed.is_err());
+    // Nothing is marked or ended: the original keeps its turn and its tools.
+    assert!(rig.core.workspace.superseded_by(&source).is_none());
+    assert!(!rig.core.workspace.chat(&source).unwrap().unwrap().archived);
+    assert!(rig.core.sessions.turn_in_flight(&source), "its turn was not ended");
+    call_tool(&rig, lease.token(), "work_outline_read_current", json!({})).await.unwrap();
+    assert_eq!(mock_turns_with(&rig.mock, "Continue early"), 0, "no successor turn ran");
+    rig.mock.release();
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_successor_first_turn_failure_after_takeover_stays_on_the_successor_and_the_predecessor_stays_ended() {
+    let rig = rig().await;
+    let source = chat_mid_turn(&rig, "late").await;
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "late-key", SPACE, &rig.core.device_id);
+    let args = json!({ "summary": "Continue late [fail-before-start]", "idempotencyKey": "late-key" });
+    let reply = call_tool(&rig, lease.token(), "hand_off_orchestrator", args.clone()).await.unwrap();
+    let successor = reply["chatId"].as_str().unwrap().to_owned();
+    wait_for(|| mock_runs_with(&rig.mock, "Continue late") >= 1, "the successor's first turn to be attempted").await;
+    wait_for(|| !rig.core.sessions.turn_in_flight(&source), "the predecessor's turn to end").await;
+    let chats = rig.core.workspace.read_chats().unwrap().len();
+    // Asking again goes to the same successor; the predecessor is neither revived nor handed off again.
+    let again = call_tool(&rig, lease.token(), "hand_off_orchestrator", args).await.unwrap();
+    assert_eq!(again["chatId"], successor.as_str());
+    assert_eq!(rig.core.workspace.read_chats().unwrap().len(), chats, "no second successor");
+    assert!(!rig.core.sessions.turn_in_flight(&source));
+    assert_eq!(rig.core.workspace.superseded_by(&source).as_deref(), Some(successor.as_str()));
+    assert_eq!(mock_turns_with(&rig.mock, "late-busy"), 1, "nothing ran on the predecessor again");
+    let refused = call_tool(&rig, lease.token(), "work_outline_read_current", json!({})).await.unwrap_err();
+    assert!(refused.contains("handed off"), "{refused}");
+    rig.mock.release();
+    rig.core.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// A predecessor that is a real child process which ignores INT and TERM
+// ---------------------------------------------------------------------------
+
+/// Run the named test of this file again in a child process whose profile (HOME, the Claude
+/// and Codex homes, the data dir) is a throwaway, so no real account or Keychain is touched.
+/// `true` means the child ran it and the caller is done.
+fn run_isolated(test: &str, flag: &str) -> bool {
+    if std::env::var_os(flag).is_some() {
+        return false;
+    }
+    let profile = tempfile::Builder::new().prefix("mast-handoff-").tempdir().unwrap();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &format!("work_outline_launch::{test}")])
+        .env(flag, "1")
+        .env("HOME", profile.path())
+        .env("MAST_DATA_DIR", profile.path().join("data"))
+        .env("CLAUDE_CONFIG_DIR", profile.path().join("claude"))
+        .env("CODEX_HOME", profile.path().join("codex"))
+        .env("TMPDIR", std::env::temp_dir())
+        .env("MAST_NO_LOGIN_SHELL", "1")
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&output.stdout).contains("test result: ok. 1 passed;"),
+        "child did not run exactly one test: {}", String::from_utf8_lossy(&output.stdout));
+    assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    true
+}
+
+/// A rig whose Claude harness runs `fake-claude-stubborn.sh`, with the given escalation graces
+/// (protocol interrupt, then SIGTERM to the group, then SIGKILL to the group).
+async fn stubborn_rig(interrupt_grace: Duration, kill_grace: Duration) -> (Rig, tempfile::TempDir) {
+    let account = tempfile::tempdir().unwrap();
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../harness/tests/fixtures/fake-claude-stubborn.sh");
+    let claude = mast_harness::ClaudeHarness::new()
+        .with_executable(fixture)
+        .with_account_home(account.path().join("claude"))
+        .with_graces(interrupt_grace, kill_grace);
+    (rig_with_extra(InstructionMockHarness::default(), true, Some(Arc::new(claude))).await, account)
+}
+
+fn log_len(log: &Path) -> u64 {
+    std::fs::metadata(log).map(|meta| meta.len()).unwrap_or(0)
+}
+
+/// The pid of the stubborn fixture, which leads its own process group.
+fn stubborn_pgid(log: &Path) -> i32 {
+    std::fs::read_to_string(format!("{}.pid", log.display())).unwrap().trim().parse::<i32>().unwrap()
+}
+
+/// Processes of group `pgid` that still exist and are not zombies. A zombie has exited and only
+/// waits to be reaped, so it cannot write; anything else listed is running.
+fn live_group_members(pgid: i32) -> Vec<String> {
+    let listing = Command::new("ps").args(["-A", "-o", "pid=,pgid=,stat="]).output().unwrap();
+    String::from_utf8_lossy(&listing.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let (pid, group, stat) = (fields.next()?, fields.next()?, fields.next()?);
+            (group.parse::<i32>().ok()? == pgid && !stat.starts_with('Z')).then(|| format!("{pid} ({stat})"))
+        })
+        .collect()
+}
+
+/// The world at the moment the first command of any chat other than `source` began to execute
+/// (the successor's first turn starts right after it).
+struct FirstAction {
+    live_members: Vec<String>,
+    log_len: u64,
+}
+
+fn watch_first_action(rig: &Rig, source: &str, log: &Path) -> Arc<std::sync::Mutex<Option<FirstAction>>> {
+    let seen = Arc::new(std::sync::Mutex::new(None));
+    let (record, ended, log) = (seen.clone(), source.to_owned(), log.to_path_buf());
+    rig.core.sessions.agent_tokens().manager_status().set_test_hook(Some(Arc::new(move |event, chat| {
+        if event == "command_execute" && chat != ended {
+            let mut slot = record.lock().unwrap();
+            if slot.is_none() {
+                *slot = Some(FirstAction { live_members: live_group_members(stubborn_pgid(&log)), log_len: log_len(&log) });
+            }
+        }
+        false
+    })));
+    seen
+}
+
+/// The stubborn predecessor: a Claude chat whose process is writing to `log`.
+async fn stubborn_predecessor(rig: &Rig, log: &Path) -> String {
+    let mut request = params(rig, "stubborn", &format!("scenario:stubborn file={}", log.display()));
+    request.config.as_mut().unwrap().harness = HarnessId::ClaudeCode;
+    let source = launch(rig, &request).await.unwrap().chat_id;
+    wait_for(|| log_len(log) > 0, "the stubborn process to start writing").await;
+    assert!(rig.core.sessions.turn_in_flight(&source));
+    source
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_process_that_ignores_the_interrupt_is_killed_with_its_group_before_the_successor_starts() {
+    if run_isolated("a_process_that_ignores_the_interrupt_is_killed_with_its_group_before_the_successor_starts", "MAST_TEST_HANDOFF_STUBBORN_ESCALATION") {
+        return;
+    }
+    // The escalation is the harness's own: protocol interrupt, SIGTERM to the group, SIGKILL to the group.
+    let (rig, _account) = stubborn_rig(Duration::from_millis(200), Duration::from_millis(300)).await;
+    let log = rig.root.join("stubborn.log");
+    let source = stubborn_predecessor(&rig, &log).await;
+    let pgid = stubborn_pgid(&log);
+    assert!(!live_group_members(pgid).is_empty(), "the writer is running before the hand-off");
+    let first_action = watch_first_action(&rig, &source, &log);
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "stubborn-key", SPACE, &rig.core.device_id);
+    let reply = call_tool(&rig, lease.token(), "hand_off_orchestrator",
+        json!({ "summary": "Continue stubborn", "idempotencyKey": "stubborn-key", "harness": "mock" })).await.unwrap();
+    let successor = reply["chatId"].as_str().unwrap().to_owned();
+    wait_for(|| mock_turns_with(&rig.mock, "Continue stubborn") == 1, "the successor to start once the process group was killed").await;
+    assert!(!rig.core.sessions.turn_in_flight(&source));
+    assert!(rig.core.workspace.hand_off_awaiting_stop(&successor).is_none());
+    // The successor's first action came after the writer was gone: at that moment no process of
+    // its group was running (a zombie only waits to be reaped), and the file stopped growing there.
+    let action = first_action.lock().unwrap().take().expect("the successor's first command was observed");
+    assert!(action.live_members.is_empty(), "the writer's group was still running when the successor acted: {:?}", action.live_members);
+    assert!(live_group_members(pgid).is_empty(), "the group is gone: {:?}", live_group_members(pgid));
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(log_len(&log), action.log_len, "the file kept growing after the successor acted");
+    assert_eq!(mock_turns_with(&rig.mock, "Continue stubborn"), 1);
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_live_process_that_ignores_the_interrupt_keeps_the_successor_held_until_it_is_fenced() {
+    if run_isolated("a_live_process_that_ignores_the_interrupt_keeps_the_successor_held_until_it_is_fenced", "MAST_TEST_HANDOFF_STUBBORN_HOLD") {
+        return;
+    }
+    // Long graces: the harness's own escalation does not fire during the test, so the process
+    // lives until the test fences its group itself.
+    let (rig, _account) = stubborn_rig(Duration::from_secs(60), Duration::from_secs(60)).await;
+    let log = rig.root.join("stubborn.log");
+    let source = stubborn_predecessor(&rig, &log).await;
+    let pgid = stubborn_pgid(&log);
+    let first_action = watch_first_action(&rig, &source, &log);
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "stubborn-key", SPACE, &rig.core.device_id);
+    let reply = call_tool(&rig, lease.token(), "hand_off_orchestrator",
+        json!({ "summary": "Continue stubborn", "idempotencyKey": "stubborn-key", "harness": "mock" })).await.unwrap();
+    let successor = reply["chatId"].as_str().unwrap().to_owned();
+    wait_for(|| rig.core.workspace.superseded_by(&source).is_some(), "the hand-off to commit").await;
+    // Committed, and the process is still writing: the successor is held, the predecessor refused.
+    let committed_at = log_len(&log);
+    wait_for(|| log_len(&log) > committed_at + 12, "the process to keep writing after the commit").await;
+    // Held for longer than any timeout an earlier design had (8 s): at every look the writer is
+    // running and still writing, no command of the successor has executed, and the predecessor is refused.
+    let committed = std::time::Instant::now();
+    let mut last_len = log_len(&log);
+    while committed.elapsed() < Duration::from_secs(9) {
+        assert!(rig.core.sessions.turn_in_flight(&source));
+        assert!(!live_group_members(pgid).is_empty(), "the writer is still running");
+        assert!(first_action.lock().unwrap().is_none(), "no command of the successor has executed");
+        assert_eq!(mock_turns_with(&rig.mock, "Continue stubborn"), 0, "the successor is held while the process lives");
+        assert_eq!(rig.core.workspace.hand_off_awaiting_stop(&successor).as_deref(), Some(source.as_str()));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let len = log_len(&log);
+        assert!(len > last_len, "the writer stopped writing before it was fenced");
+        last_len = len;
+    }
+    let refused = call_tool(&rig, lease.token(), "work_outline_read_current", json!({})).await.unwrap_err();
+    assert!(refused.contains("handed off"), "{refused}");
+    // Fence it: SIGKILL to the group the fixture leads. Sending the signal proves nothing by
+    // itself; what is checked below is that the group is gone and the file stopped growing.
+    let killed = Command::new("kill").args(["-KILL", "--", &format!("-{pgid}")]).status().unwrap();
+    assert!(killed.success());
+    wait_for(|| mock_turns_with(&rig.mock, "Continue stubborn") == 1, "the successor to start once the group was fenced").await;
+    assert!(!rig.core.sessions.turn_in_flight(&source));
+    let action = first_action.lock().unwrap().take().expect("the successor's first command was observed");
+    assert!(action.live_members.is_empty(), "the writer's group was still running when the successor acted: {:?}", action.live_members);
+    assert!(live_group_members(pgid).is_empty(), "the group is gone: {:?}", live_group_members(pgid));
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(log_len(&log), action.log_len, "the file kept growing after the successor acted");
+    assert_eq!(mock_turns_with(&rig.mock, "Continue stubborn"), 1, "exactly once");
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_predecessors_host_may_confirm_the_stop_so_another_device_never_releases_the_successor() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let rig = rig().await;
+    let source = chat_mid_turn(&rig, "elsewhere").await;
+    // The shutdown is stalled (so the stop cannot be recorded before the host moves); the
+    // hook also reports when the confirmation leaves because this device does not host the chat.
+    let stall = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let left = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (hook_stall, hook_attempts, hook_left, ended) = (stall.clone(), attempts.clone(), left.clone(), source.clone());
+    rig.core.sessions.agent_tokens().manager_status().set_test_hook(Some(Arc::new(move |event, chat| {
+        if chat != ended {
+            return false;
+        }
+        match event {
+            "handoff_interrupt_stall" => {
+                hook_attempts.fetch_add(1, SeqCst);
+                hook_stall.load(SeqCst)
+            }
+            "handoff_short_bound" => true,
+            "handoff_not_host" => {
+                hook_left.store(true, SeqCst);
+                false
+            }
+            _ => false,
+        }
+    })));
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "elsewhere-key", SPACE, &rig.core.device_id);
+    let successor = hand_off_by_tool(&rig, lease.token(), "Continue elsewhere", "elsewhere-key").await;
+    wait_for(|| attempts.load(SeqCst) > 0, "the hand-off to reach the interrupt of the predecessor").await;
+    // The chat's host is another device now (a sync, a host move): this device must not confirm.
+    rig.client.call(methods::MUTATE, json!({ "op": "setChatHost", "chatId": source, "deviceId": "dev-elsewhere" })).await.unwrap();
+    stall.store(false, SeqCst);
+    // The confirmation notices it no longer hosts the chat and leaves without recording a stop.
+    wait_for(|| left.load(SeqCst), "the confirmation to leave because this device is not the host").await;
+    assert!(rig.core.sessions.turn_in_flight(&source), "this device did not end a chat it does not host");
+    assert_eq!(mock_turns_with(&rig.mock, "Continue elsewhere"), 0, "the successor stays held");
+    assert_eq!(rig.core.workspace.hand_off_awaiting_stop(&successor).as_deref(), Some(source.as_str()), "no stop was recorded");
+    rig.mock.release();
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mast_write_admitted_before_the_commit_is_settled_before_the_stop_is_recorded_and_the_successor_starts() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let rig = rig().await;
+    let source = chat_mid_turn(&rig, "writer").await;
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "writer-key", SPACE, &rig.core.device_id);
+    let hold = Arc::new(AtomicBool::new(true));
+    let entered = Arc::new(AtomicBool::new(false));
+    let first = Arc::new(AtomicBool::new(true));
+    let sampled = Arc::new(std::sync::Mutex::new(None::<usize>));
+    let tokens = rig.core.sessions.agent_tokens();
+    let (held, seen_entered, is_first, sample, counted, ended) =
+        (hold.clone(), entered.clone(), first.clone(), sampled.clone(), tokens.clone(), source.clone());
+    tokens.manager_status().set_test_hook(Some(Arc::new(move |event, chat| {
+        match event {
+            // The first call of the predecessor is held after it was admitted.
+            "agent_call_admitted" if chat == ended && is_first.swap(false, SeqCst) => {
+                seen_entered.store(true, SeqCst);
+                while held.load(SeqCst) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            // How many of the predecessor's calls still ran when the successor's first command executed.
+            "command_execute" if chat != ended => {
+                sample.lock().unwrap().get_or_insert(counted.calls_in_flight(&ended));
+            }
+            _ => {}
+        }
+        false
+    })));
+    let held_write = call_tool(&rig, lease.token(), "work_outline_create_child",
+        json!({ "title": "Held write", "idempotencyKey": "held-write" }));
+    let orchestrate = async {
+        wait_for(|| entered.load(SeqCst), "the write to be admitted").await;
+        let successor = hand_off_by_tool(&rig, lease.token(), "Continue writer", "writer-key").await;
+        wait_for(|| !rig.core.sessions.turn_in_flight(&source), "the predecessor's turn to end").await;
+        // The run is over but the admitted write has not finished: the stop is not recorded and
+        // the successor is held.
+        assert_eq!(rig.core.sessions.agent_tokens().calls_in_flight(&source), 1);
+        assert_eq!(rig.core.workspace.hand_off_awaiting_stop(&successor).as_deref(), Some(source.as_str()));
+        assert_eq!(mock_turns_with(&rig.mock, "Continue writer"), 0);
+        hold.store(false, SeqCst);
+        wait_for(|| mock_turns_with(&rig.mock, "Continue writer") == 1, "the successor once the write settled").await;
+        successor
+    };
+    let (write, _successor) = tokio::join!(held_write, orchestrate);
+    // The write either landed or was refused by its own checks; it had ended before the successor acted.
+    let _ = write;
+    assert_eq!(*sampled.lock().unwrap(), Some(0), "an admitted call was still running when the successor acted");
+    rig.mock.release();
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_launch_admitted_before_the_commit_holds_the_stop_and_the_successor_until_it_settles() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let rig = rig().await;
+    let source = chat_mid_turn(&rig, "launcher").await;
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "launcher-key", SPACE, &rig.core.device_id);
+    let hold = Arc::new(AtomicBool::new(true));
+    let entered = Arc::new(AtomicBool::new(false));
+    let held_launch = Arc::new(std::sync::Mutex::new(None::<String>));
+    let successor_slot = Arc::new(std::sync::Mutex::new(None::<String>));
+    let sampled = Arc::new(std::sync::Mutex::new(None::<usize>));
+    let tokens = rig.core.sessions.agent_tokens();
+    let (held, seen_entered, first_launch, successor_of, sample, counted, ended) = (
+        hold.clone(), entered.clone(), held_launch.clone(), successor_slot.clone(), sampled.clone(), tokens.clone(), source.clone());
+    tokens.manager_status().set_test_hook(Some(Arc::new(move |event, key| match event {
+        // The first launch (the child's) is held after its call was prepared and before it runs.
+        "launch_hold" => {
+            let mut slot = first_launch.lock().unwrap();
+            match slot.as_deref() {
+                None => {
+                    *slot = Some(key.to_owned());
+                    seen_entered.store(true, SeqCst);
+                    held.load(SeqCst)
+                }
+                Some(first) if first == key => held.load(SeqCst),
+                Some(_) => false,
+            }
+        }
+        // How many of the predecessor's calls still counted when the successor's first command executed.
+        "command_execute" if successor_of.lock().unwrap().as_deref() == Some(key) => {
+            sample.lock().unwrap().get_or_insert(counted.calls_in_flight(&ended));
+            false
+        }
+        _ => false,
+    })));
+    let child_launch = call_tool(&rig, lease.token(), "chat_launch_child_for_item", json!({
+        "idempotencyKey": "child-key", "workItemId": rig.item, "prompt": "child go",
+        "config": { "harness": "mock", "model": null, "reasoning": null,
+                    "modelOptions": {}, "sandbox": "workspace-write", "autoApprove": false },
+    }));
+    let orchestrate = async {
+        wait_for(|| entered.load(SeqCst), "the child launch to be prepared and held").await;
+        // The call has returned from preparing, yet it still counts: its launch has not run.
+        assert_eq!(rig.core.sessions.agent_tokens().calls_in_flight(&source), 1);
+        let successor = hand_off_by_tool(&rig, lease.token(), "Continue launcher", "launcher-key").await;
+        *successor_slot.lock().unwrap() = Some(successor.clone());
+        wait_for(|| !rig.core.sessions.turn_in_flight(&source), "the predecessor's turn to end").await;
+        // The run is over but a launch it admitted has not run: no stop is recorded, the successor waits.
+        assert_eq!(rig.core.workspace.hand_off_awaiting_stop(&successor).as_deref(), Some(source.as_str()));
+        assert_eq!(mock_turns_with(&rig.mock, "Continue launcher"), 0);
+        hold.store(false, SeqCst);
+        wait_for(|| mock_turns_with(&rig.mock, "Continue launcher") == 1, "the successor once the launch settled").await;
+        successor
+    };
+    let (child, _successor) = tokio::join!(child_launch, orchestrate);
+    // The launch ran (or failed) before the successor acted.
+    let _ = child;
+    assert_eq!(*sampled.lock().unwrap(), Some(0), "an admitted launch was still pending when the successor acted");
+    rig.mock.release();
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rejected_first_turn_is_issued_again_on_the_successor_and_runs_once() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let rig = rig().await;
+    let source = launch(&rig, &params(&rig, "reject", "Start")).await.unwrap().chat_id;
+    settle(&rig, &source).await;
+    // The first command of any chat but the predecessor is rejected, once.
+    let reject_once = Arc::new(AtomicBool::new(true));
+    let ended = source.clone();
+    rig.core.sessions.agent_tokens().manager_status().set_test_hook(Some(Arc::new(move |event, chat| {
+        event == "reject_command" && chat != ended && reject_once.swap(false, SeqCst)
+    })));
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "reject-key", SPACE, &rig.core.device_id);
+    let successor = hand_off_by_tool(&rig, lease.token(), "Continue reject", "reject-key").await;
+    wait_for(|| mock_turns_with(&rig.mock, "Continue reject") == 1, "the successor's turn after the retry").await;
+    let attempts = commands(&rig, &successor);
+    assert!(attempts.iter().any(|c| c.status == SessionCommandStatus::Rejected), "the first attempt was rejected: {attempts:?}");
+    assert!(attempts.iter().any(|c| c.status == SessionCommandStatus::Applied), "a fresh attempt ran: {attempts:?}");
+    assert_eq!(mock_turns_with(&rig.mock, "Continue reject"), 1, "it ran once");
+    assert!(!rig.core.sessions.turn_in_flight(&source));
+    assert_eq!(mock_turns_with(&rig.mock, "reject-busy"), 0);
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_during_the_retry_of_a_rejected_first_turn_still_runs_it_once() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let rig = rig().await;
+    let source = launch(&rig, &params(&rig, "redrive", "Start")).await.unwrap().chat_id;
+    settle(&rig, &source).await;
+    // The first command of any chat but the predecessor is rejected, and the launch task's
+    // retry never goes through (as if the engine stopped right after the rejection).
+    let reject_once = Arc::new(AtomicBool::new(true));
+    let ended = source.clone();
+    rig.core.sessions.agent_tokens().manager_status().set_test_hook(Some(Arc::new(move |event, chat| match event {
+        "reject_command" => chat != ended && reject_once.swap(false, SeqCst),
+        "retry_first_turn_stall" => chat != ended,
+        _ => false,
+    })));
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "redrive-key", SPACE, &rig.core.device_id);
+    let successor = hand_off_by_tool(&rig, lease.token(), "Continue redrive", "redrive-key").await;
+    wait_for(|| commands(&rig, &successor).iter().any(|c| c.status == SessionCommandStatus::Rejected), "the first attempt to be rejected").await;
+    assert_eq!(mock_turns_with(&rig.mock, "Continue redrive"), 0, "nothing ran before the restart");
+    drop(lease);
+    let Rig { _tmp, core, mock, client, root, .. } = rig;
+    drop(client);
+    core.shutdown().await;
+    drop(core);
+    let registry = HarnessRegistry::new();
+    registry.register(Arc::new(mock.clone()));
+    let restarted = EngineCore::assemble(&root.join("data"), Arc::new(registry), HarnessId::Mock, None).unwrap();
+    let rounds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = rounds.clone();
+    restarted.sessions.agent_tokens().manager_status().set_test_hook(Some(Arc::new(move |event, _| {
+        if event == "handoff_sweep_round" {
+            counted.fetch_add(1, SeqCst);
+        }
+        false
+    })));
+    // The startup sweep issues the rejected first turn again, from the session doc.
+    wait_for(|| mock_turns_with(&mock, "Continue redrive") == 1, "the successor's first turn after the restart").await;
+    wait_for(|| rounds.load(SeqCst) >= 1, "a round of the startup sweep to finish").await;
+    assert_eq!(mock_turns_with(&mock, "Continue redrive"), 1, "it ran exactly once");
+    let attempts = restarted.doc_host.open(&successor).unwrap().doc().read_commands().unwrap();
+    assert!(attempts.iter().any(|c| c.status == SessionCommandStatus::Applied), "{attempts:?}");
+    assert!(!restarted.sessions.turn_in_flight(&source));
+    restarted.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// MCP-native mutations: refused for a handed-off chat, counted until they end
+// ---------------------------------------------------------------------------
+
+/// What the MCP server sends for a send_message: the engine call, wrapped for `agent_rpc`.
+fn agent_send(target: &str, message: &str, text: &str) -> Value {
+    json!({ "method": methods::QUEUE_MESSAGE, "params": {
+        "chatId": target, "messageId": message, "text": text, "attachments": [], "holdForTurnEnd": false } })
+}
+
+/// An idle chat the predecessor's mutations are aimed at.
+async fn send_target(rig: &Rig, name: &str) -> String {
+    let target = launch(rig, &params(rig, name, "Start")).await.unwrap().chat_id;
+    settle(rig, &target).await;
+    target
+}
+
+/// Samples, at the successor's first command, how many of `source`'s calls still counted.
+fn sample_calls_at_first_command(
+    rig: &Rig,
+    source: &str,
+    successor: &Arc<std::sync::Mutex<Option<String>>>,
+    hold_event: &'static str,
+    hold: &Arc<std::sync::atomic::AtomicBool>,
+    entered: &Arc<std::sync::atomic::AtomicBool>,
+) -> Arc<std::sync::Mutex<Option<usize>>> {
+    use std::sync::atomic::Ordering::SeqCst;
+    let sampled = Arc::new(std::sync::Mutex::new(None::<usize>));
+    let tokens = rig.core.sessions.agent_tokens();
+    let (record, counted, ended, successor_of, held, seen) =
+        (sampled.clone(), tokens.clone(), source.to_owned(), successor.clone(), hold.clone(), entered.clone());
+    tokens.manager_status().set_test_hook(Some(Arc::new(move |event, chat| {
+        if event == hold_event && chat == ended {
+            // A request held after it was admitted, for as long as the test says.
+            seen.store(true, SeqCst);
+            return held.load(SeqCst);
+        }
+        if event == "command_execute" && successor_of.lock().unwrap().as_deref() == Some(chat) {
+            record.lock().unwrap().get_or_insert(counted.calls_in_flight(&ended));
+        }
+        false
+    })));
+    sampled
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mutation_sent_after_the_commit_is_refused_for_the_predecessor_and_works_for_the_successor_and_users() {
+    let rig = rig().await;
+    let source = chat_mid_turn(&rig, "stale").await;
+    let target = send_target(&rig, "stale-target").await;
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "stale-key", SPACE, &rig.core.device_id);
+    let successor = hand_off_by_tool(&rig, lease.token(), "Continue stale", "stale-key").await;
+    wait_for(|| !rig.core.sessions.turn_in_flight(&source), "the predecessor's turn to end").await;
+    // Sent before the commit, arriving after it: refused, and nothing was delivered.
+    let refused = call_tool(&rig, lease.token(), "agent_rpc", agent_send(&target, "late-1", "late word")).await.unwrap_err();
+    assert!(refused.contains("handed off"), "{refused}");
+    // The paired-device path asks to be admitted first: refused the same way.
+    let refused = call_tool(&rig, lease.token(), "call_admit", json!({ "tool": "send_message" })).await.unwrap_err();
+    assert!(refused.contains("handed off"), "{refused}");
+    assert_eq!(mock_turns_with(&rig.mock, "late word"), 0);
+    // The successor's own calls work, and so does a user's plain call.
+    let successor_lease = rig.core.sessions.agent_tokens().mint(&successor, "stale-successor", SPACE, &rig.core.device_id);
+    call_tool(&rig, successor_lease.token(), "agent_rpc", agent_send(&target, "succ-1", "from the successor")).await.unwrap();
+    wait_for(|| mock_turns_with(&rig.mock, "from the successor") == 1, "the successor's send to land").await;
+    rig.client.call(methods::QUEUE_MESSAGE, json!({ "chatId": target, "messageId": "user-1", "text": "from the user",
+        "attachments": [], "holdForTurnEnd": false })).await.unwrap();
+    wait_for(|| mock_turns_with(&rig.mock, "from the user") == 1, "the user's send to land").await;
+    rig.mock.release();
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mutation_paused_after_admission_holds_the_successor_until_it_completes() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let rig = rig().await;
+    let source = chat_mid_turn(&rig, "paused").await;
+    let target = send_target(&rig, "paused-target").await;
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "paused-key", SPACE, &rig.core.device_id);
+    let hold = Arc::new(AtomicBool::new(true));
+    let entered = Arc::new(AtomicBool::new(false));
+    let successor_slot = Arc::new(std::sync::Mutex::new(None::<String>));
+    let sampled = sample_calls_at_first_command(&rig, &source, &successor_slot, "agent_rpc_admitted", &hold, &entered);
+    let held_send = call_tool(&rig, lease.token(), "agent_rpc", agent_send(&target, "held-1", "held word"));
+    let orchestrate = async {
+        wait_for(|| entered.load(SeqCst), "the request to be admitted and held").await;
+        let successor = hand_off_by_tool(&rig, lease.token(), "Continue paused", "paused-key").await;
+        *successor_slot.lock().unwrap() = Some(successor.clone());
+        wait_for(|| !rig.core.sessions.turn_in_flight(&source), "the predecessor's turn to end").await;
+        // The run is over but an admitted request has not finished: no stop is recorded, the successor waits.
+        assert_eq!(rig.core.sessions.agent_tokens().calls_in_flight(&source), 1);
+        assert_eq!(rig.core.workspace.hand_off_awaiting_stop(&successor).as_deref(), Some(source.as_str()));
+        assert_eq!(mock_turns_with(&rig.mock, "Continue paused"), 0);
+        assert_eq!(mock_turns_with(&rig.mock, "held word"), 0);
+        hold.store(false, SeqCst);
+        wait_for(|| mock_turns_with(&rig.mock, "Continue paused") == 1, "the successor once the request completed").await;
+    };
+    let (sent, ()) = tokio::join!(held_send, orchestrate);
+    sent.unwrap();
+    assert_eq!(*sampled.lock().unwrap(), Some(0), "the admitted request was still running when the successor acted");
+    wait_for(|| mock_turns_with(&rig.mock, "held word") == 1, "the held request's effect").await;
+    rig.mock.release();
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lease_admitted_before_the_commit_holds_the_successor_until_it_is_released() {
+    use std::sync::atomic::AtomicBool;
+    let rig = rig().await;
+    let source = chat_mid_turn(&rig, "lease").await;
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "lease-key", SPACE, &rig.core.device_id);
+    let admitted = call_tool(&rig, lease.token(), "call_admit", json!({ "tool": "peer_push_branch" })).await.unwrap();
+    let id = admitted["lease"].as_str().unwrap().to_owned();
+    assert_eq!(rig.core.sessions.agent_tokens().calls_in_flight(&source), 1);
+    let successor_slot = Arc::new(std::sync::Mutex::new(None::<String>));
+    let sampled = sample_calls_at_first_command(&rig, &source, &successor_slot, "no_such_hold", &Arc::new(AtomicBool::new(false)), &Arc::new(AtomicBool::new(false)));
+    let successor = hand_off_by_tool(&rig, lease.token(), "Continue lease", "lease-key").await;
+    *successor_slot.lock().unwrap() = Some(successor.clone());
+    wait_for(|| !rig.core.sessions.turn_in_flight(&source), "the predecessor's turn to end").await;
+    // The run is gone but the admitted mutation has not been released: the successor waits.
+    assert_eq!(rig.core.workspace.hand_off_awaiting_stop(&successor).as_deref(), Some(source.as_str()));
+    assert_eq!(mock_turns_with(&rig.mock, "Continue lease"), 0);
+    // A new admission is refused, but the admitted call may finish and release.
+    let refused = call_tool(&rig, lease.token(), "call_admit", json!({ "tool": "send_message" })).await.unwrap_err();
+    assert!(refused.contains("handed off"), "{refused}");
+    call_tool(&rig, lease.token(), "call_release", json!({ "lease": id })).await.unwrap();
+    wait_for(|| mock_turns_with(&rig.mock, "Continue lease") == 1, "the successor once the lease was released").await;
+    assert_eq!(*sampled.lock().unwrap(), Some(0), "the lease still counted when the successor acted");
+    rig.mock.release();
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replay_and_a_restart_with_an_admitted_mutation_pending_start_the_successor_once() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let rig = rig().await;
+    let source = chat_mid_turn(&rig, "pending").await;
+    let target = send_target(&rig, "pending-target").await;
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "pending-key", SPACE, &rig.core.device_id);
+    let hold = Arc::new(AtomicBool::new(true));
+    let entered = Arc::new(AtomicBool::new(false));
+    let successor_slot = Arc::new(std::sync::Mutex::new(None::<String>));
+    let _sampled = sample_calls_at_first_command(&rig, &source, &successor_slot, "agent_rpc_admitted", &hold, &entered);
+    // One admitted request (held), and one lease for a paired-device mutation, both pending.
+    let service = rig.core.rpc_service();
+    let held_client = mast_rpc::memory_client(service);
+    let token = lease.token().to_owned();
+    let request = json!({ "token": token, "tool": "agent_rpc", "arguments": agent_send(&target, "pending-1", "restart word") });
+    let held = tokio::spawn(async move { held_client.call(mast_proto::agent_tools::TOOL_CALL_METHOD, request).await });
+    wait_for(|| entered.load(SeqCst), "the request to be admitted and held").await;
+    call_tool(&rig, lease.token(), "call_admit", json!({ "tool": "peer_push_branch" })).await.unwrap();
+    let successor = hand_off_by_tool(&rig, lease.token(), "Continue pending", "pending-key").await;
+    *successor_slot.lock().unwrap() = Some(successor.clone());
+    // A replay of the hand-off changes nothing: the same successor, still held, no second turn.
+    let chats = rig.core.workspace.read_chats().unwrap().len();
+    assert_eq!(hand_off_by_tool(&rig, lease.token(), "Continue pending", "pending-key").await, successor);
+    assert_eq!(rig.core.workspace.read_chats().unwrap().len(), chats);
+    wait_for(|| !rig.core.sessions.turn_in_flight(&source), "the predecessor's turn to end").await;
+    assert_eq!(rig.core.workspace.hand_off_awaiting_stop(&successor).as_deref(), Some(source.as_str()));
+    assert_eq!(mock_turns_with(&rig.mock, "Continue pending"), 0);
+    // The engine restarts with both pending: they died with it, the registry still holds the successor.
+    drop(lease);
+    let Rig { _tmp, core, mock, client, root, .. } = rig;
+    drop(client);
+    core.shutdown().await;
+    drop(core);
+    held.abort();
+    let registry = HarnessRegistry::new();
+    registry.register(Arc::new(mock.clone()));
+    let restarted = EngineCore::assemble(&root.join("data"), Arc::new(registry), HarnessId::Mock, None).unwrap();
+    let rounds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = rounds.clone();
+    restarted.sessions.agent_tokens().manager_status().set_test_hook(Some(Arc::new(move |event, _| {
+        if event == "handoff_sweep_round" {
+            counted.fetch_add(1, SeqCst);
+        }
+        false
+    })));
+    wait_for(|| mock_turns_with(&mock, "Continue pending") == 1, "the successor's first turn after the restart").await;
+    wait_for(|| rounds.load(SeqCst) >= 1, "a round of the startup sweep to finish").await;
+    assert_eq!(mock_turns_with(&mock, "Continue pending"), 1, "dispatched exactly once");
+    assert_eq!(mock_turns_with(&mock, "restart word"), 0, "the request that died with the engine was not run");
+    assert!(restarted.workspace.hand_off_awaiting_stop(&successor).is_none());
+    assert!(!restarted.sessions.turn_in_flight(&source), "the predecessor stayed ended");
+    mock.release();
+    restarted.shutdown().await;
 }

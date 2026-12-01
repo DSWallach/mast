@@ -272,6 +272,16 @@ impl AgentGrant {
 
 type TokenKey = [u8; 32];
 
+/// The engine calls an MCP server may run for an agent through `agent_rpc`:
+/// the writes of its native tools (`create_chat`, `send_message`,
+/// `report_to_parent`, `interrupt_chat`, `respond_to_input`, `archive_chat`).
+const AGENT_RPC_METHODS: [&str; 4] = [
+    mast_rpc::methods::MUTATE,
+    mast_rpc::methods::QUEUE_COMMAND,
+    mast_rpc::methods::QUEUE_MESSAGE,
+    mast_rpc::methods::REPORT_TO_PARENT,
+];
+
 fn token_key(token: &str) -> TokenKey {
     Sha256::digest(token.as_bytes()).into()
 }
@@ -294,11 +304,110 @@ pub struct AgentTokens {
     /// Per manager chat: whether the turn in flight owes a status revision.
     manager_status: crate::manager_status::StatusTracker,
     pub(crate) pending_handoffs: crate::handoff_roles::PendingHandoffs,
+    /// Agent tool calls admitted and not yet finished, per calling chat. A
+    /// handed-off chat counts as stopped only when this is zero, since such a
+    /// call runs in the engine's handler, apart from the chat's run.
+    in_flight: Mutex<HashMap<String, usize>>,
+    /// Launches a call prepared that the RPC layer has yet to execute, by
+    /// operation id: each keeps its call on the count above until the launch
+    /// ends, or until [`PREPARED_LAUNCH_TTL`] passes (abandoned).
+    prepared: Mutex<HashMap<String, (std::time::Instant, InFlightCall)>>,
+    /// Calls a paired device's MCP server runs itself, admitted here and held
+    /// on the count until it releases them: lease id to (taken at, chat, call).
+    leases: Mutex<HashMap<String, (std::time::Instant, String, InFlightCall)>>,
+    /// Writes sent to a paired device whose answer is not in yet. Each is on its
+    /// chat's count until the peer answers for it, across restarts.
+    peer_calls: std::sync::OnceLock<Arc<crate::peer_call::PeerCallStore>>,
+}
+
+/// How long an admitted lease holds its chat's count if its MCP server never
+/// releases it (the server died with its run). A mutation that outlives this is
+/// no longer fenced; a dead server delays the successor by at most this long.
+const LEASE_TTL: Duration = Duration::from_secs(2 * 60);
+
+/// How long a prepared launch holds its calling chat's count when it is never
+/// executed. The RPC layer executes it right after preparing it.
+const PREPARED_LAUNCH_TTL: Duration = Duration::from_secs(30);
+
+/// One admitted agent tool call; dropping it (the call ended, or was refused)
+/// takes it off the count.
+pub(crate) struct InFlightCall {
+    tokens: Arc<AgentTokens>,
+    chat: String,
+}
+
+impl Drop for InFlightCall {
+    fn drop(&mut self) {
+        let mut calls = lock(&self.tokens.in_flight);
+        if let Some(count) = calls.get_mut(&self.chat) {
+            *count -= 1;
+            if *count == 0 {
+                calls.remove(&self.chat);
+            }
+        }
+    }
 }
 
 impl AgentTokens {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    /// Count one tool call of `chat` until the returned guard drops.
+    pub(crate) fn begin_call(self: &Arc<Self>, chat: &str) -> InFlightCall {
+        *lock(&self.in_flight).entry(chat.to_owned()).or_insert(0) += 1;
+        InFlightCall { tokens: self.clone(), chat: chat.to_owned() }
+    }
+
+    /// How many tool calls of `chat` are running right now, counting launches
+    /// a call prepared and nobody has executed or abandoned yet.
+    pub fn calls_in_flight(&self, chat: &str) -> usize {
+        // Abandoned launches drop off the count here (their guards release it).
+        lock(&self.prepared).retain(|_, (prepared_at, _)| prepared_at.elapsed() < PREPARED_LAUNCH_TTL);
+        lock(&self.leases).retain(|_, (taken_at, _, _)| taken_at.elapsed() < LEASE_TTL);
+        let recorded = self.peer_calls.get().map_or(0, |store| store.count(chat));
+        lock(&self.in_flight).get(chat).copied().unwrap_or(0) + recorded
+    }
+
+    #[doc(hidden)]
+    pub fn peer_call_store_for_test(&self) -> Option<Arc<crate::peer_call::PeerCallStore>> {
+        self.peer_calls.get().cloned()
+    }
+
+    /// The record of unresolved peer writes, opened from `data_dir` the first time.
+    pub(crate) fn peer_call_store(&self, data_dir: &std::path::Path) -> std::io::Result<Arc<crate::peer_call::PeerCallStore>> {
+        if let Some(store) = self.peer_calls.get() {
+            return Ok(store.clone());
+        }
+        let opened = crate::peer_call::PeerCallStore::open(data_dir)?;
+        Ok(self.peer_calls.get_or_init(|| opened).clone())
+    }
+
+    /// Admit one call that runs outside the engine and hold it on `chat`'s
+    /// count; the returned id releases it.
+    pub(crate) fn begin_lease(self: &Arc<Self>, chat: &str, call: InFlightCall) -> String {
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        lock(&self.leases).insert(id.clone(), (std::time::Instant::now(), chat.to_owned(), call));
+        id
+    }
+
+    /// Release a lease of `chat`; a lease of another chat is left alone.
+    pub(crate) fn end_lease(&self, chat: &str, id: &str) {
+        let mut leases = lock(&self.leases);
+        if leases.get(id).is_some_and(|(_, owner, _)| owner == chat) {
+            leases.remove(id);
+        }
+    }
+
+    /// Keep `chat`'s call on the count for the launch `key` (its operation id)
+    /// that the RPC layer is about to execute.
+    pub(crate) fn hold_prepared(&self, key: &str, call: InFlightCall) {
+        lock(&self.prepared).insert(key.to_owned(), (std::time::Instant::now(), call));
+    }
+
+    /// The launch `key` was executed (or failed): its call leaves the count.
+    pub(crate) fn release_prepared(&self, key: &str) {
+        lock(&self.prepared).remove(key);
     }
 
     /// The admin grant store (shared by every RPC surface of this engine).
@@ -1002,6 +1111,8 @@ struct CallContext<'a> {
     /// The Manager status revision the call being run inserted, if it did.
     publish_receipt: std::cell::Cell<Option<u32>>,
     admin_committed: std::cell::Cell<bool>,
+    /// Keeps the call on the chat's in-flight count while it runs.
+    in_flight: Option<InFlightCall>,
 }
 
 impl CallContext<'_> {
@@ -1451,12 +1562,12 @@ impl AgentToolsService {
     /// `AgentAuthenticate`: who the token speaks for (token lookup and the
     /// Chat row only; no outline is materialized).
     pub fn authenticate(&self, token: &str) -> Result<AgentOrigin, AgentToolError> {
-        let context = self.context(token)?;
+        let context = self.context(token, None)?;
         Ok(self.origin_for(&context))
     }
 
     pub(crate) fn authenticate_tool(&self, params: &AgentToolCallParams) -> Result<AgentOrigin, AgentToolError> {
-        let context = self.context(&params.token)?;
+        let context = self.context(&params.token, Some(params))?;
         let origin = self.origin_for(&context);
         Self::require_listed_tool(origin.catalog_role, &params.tool)?;
         Ok(origin)
@@ -1526,7 +1637,7 @@ impl AgentToolsService {
         scope
     }
 
-    fn context(&self, token: &str) -> Result<CallContext<'_>, AgentToolError> {
+    fn context(&self, token: &str, call: Option<&AgentToolCallParams>) -> Result<CallContext<'_>, AgentToolError> {
         let grant = self.tokens.authenticate(token)?;
         // The Chat must still exist in the Space the token was minted for
         // (Space is write-once; a deleted Chat ends the grant's use).
@@ -1539,6 +1650,18 @@ impl AgentToolsService {
         if chat.space_id.as_deref() != Some(grant.space_id.as_str()) {
             return Err(AgentToolError::unauthenticated());
         }
+        // Counted before the check: a call that passes it before a hand-off
+        // commits is on the count from then until it ends, so the stop of the
+        // handed-off chat waits for it. A call that blocks for a long time
+        // without writing is not counted, or it would hold the successor.
+        let in_flight = call
+            .filter(|call| !Self::waits_without_writing(call))
+            .map(|_| self.tokens.begin_call(&grant.chat_id));
+        // Every call, read or write, passes here: a chat a hand-off ended is
+        // refused, whatever it was granted before the hand-off.
+        self.refuse_superseded(&grant.chat_id, call)?;
+        // Test seam: an admitted call that can be held while a hand-off commits.
+        self.tokens.manager_status().test_hook("agent_call_admitted", &grant.chat_id);
         let admin_space = self
             .tokens
             .admin()
@@ -1568,7 +1691,50 @@ impl AgentToolsService {
             chat_has_parent: chat.parent_chat_id.is_some(),
             publish_receipt: std::cell::Cell::new(None),
             admin_committed: std::cell::Cell::new(false),
+            in_flight,
         })
+    }
+
+    /// Tools that block for the length of someone else's turn or a timer and
+    /// write nothing themselves (a `send_message` with `wait` has already
+    /// written when it starts waiting).
+    fn waits_without_writing(call: &AgentToolCallParams) -> bool {
+        let tool: &str = &call.tool;
+        matches!(tool, "wait_for_turn" | "await_background" | "build_wait")
+            || (tool == "send_message" && call.arguments.get("wait").and_then(Value::as_bool) == Some(true))
+    }
+
+    /// Refuse a chat that a terminal hand-off ended. The only call let through
+    /// is a replay of the `hand_off_orchestrator` operation that made its
+    /// recorded successor, which returns the recorded result.
+    fn refuse_superseded(&self, chat_id: &str, call: Option<&AgentToolCallParams>) -> Result<(), AgentToolError> {
+        let Some(successor) = self.workspace.superseded_by(chat_id) else {
+            return Ok(());
+        };
+        if call.is_some_and(|call| Self::replays_hand_off(chat_id, &successor, call)) {
+            return Ok(());
+        }
+        let message = match self.workspace.chat(&successor) {
+            Ok(Some(_)) => format!("this chat was handed off to chat {successor}; only the successor can act"),
+            _ => "this chat was handed off and its successor is unavailable; it cannot act".to_owned(),
+        };
+        Err(AgentToolError::refused(AgentToolErrorCode::Forbidden, message))
+    }
+
+    /// Whether `call` repeats the caller's own hand-off whose successor is
+    /// `recorded` (the same idempotency key, no `sourceChat`).
+    fn replays_hand_off(chat_id: &str, recorded: &str, call: &AgentToolCallParams) -> bool {
+        if call.tool != mast_proto::agent_tools::tools::HAND_OFF_ORCHESTRATOR {
+            return false;
+        }
+        let delegated = call.arguments.get("sourceChat").and_then(Value::as_str).is_some_and(|source| !source.trim().is_empty());
+        let key = call.arguments.get("idempotencyKey").and_then(Value::as_str);
+        let Ok(key) = agent_tools::validate_idempotency_key(key) else {
+            return false;
+        };
+        let operation = agent_tools::operation_id(chat_id, key);
+        !delegated
+            && mast_proto::work_outline::derive_id(&operation, mast_proto::work_outline::roles::CHAT) == recorded
     }
 
     /// The project a manager chat manages right now: its role's scope item,
@@ -1601,6 +1767,11 @@ impl AgentToolsService {
     /// `request` map to the real parameter), and an argument error carries
     /// the tool's expected parameters and an example call.
     pub fn call(&self, params: &AgentToolCallParams) -> Result<Value, AgentToolError> {
+        match params.tool.as_str() {
+            agent_tools::tools::CALL_ADMIT => return self.admit_lease(params),
+            agent_tools::tools::CALL_RELEASE => return self.release_lease(params),
+            _ => {}
+        }
         let context = self.call_context(params)?;
         let arguments = agent_tools::normalize_arguments(&params.tool, &params.arguments);
         // Reminder tracking is disabled along with the watcher. In particular,
@@ -1616,9 +1787,70 @@ impl AgentToolsService {
             })
     }
 
+    /// Admit a mutation the MCP server runs for an agent through the engine
+    /// (`agent_rpc`): a handed-off chat is refused here, and the returned guard
+    /// keeps the call on the chat's count until the caller drops it, after the
+    /// engine call it names has run. Returns the guard, the chat, the method and
+    /// its params.
+    pub(crate) fn admit_rpc(
+        &self,
+        params: &AgentToolCallParams,
+    ) -> Result<(InFlightCall, String, String, Value), AgentToolError> {
+        let mut context = self.call_context(params)?;
+        let method = params.arguments.get("method").and_then(Value::as_str)
+            .filter(|method| AGENT_RPC_METHODS.contains(method))
+            .ok_or_else(|| AgentToolError::invalid("this call cannot be run for an agent"))?
+            .to_owned();
+        let inner = params.arguments.get("params").cloned().unwrap_or(Value::Null);
+        let guard = context.in_flight.take()
+            .ok_or_else(|| AgentToolError::invalid("this call cannot be counted"))?;
+        Ok((guard, context.grant.chat_id.clone(), method, inner))
+    }
+
+    /// Admit a `peer_call`: a handed-off chat is refused here, before anything
+    /// is sent, and the returned guard keeps the call on the chat's count. The
+    /// detached task that runs the call owns the guard from then on.
+    pub(crate) fn admit_peer_call(
+        &self,
+        params: &AgentToolCallParams,
+    ) -> Result<(InFlightCall, String, crate::peer_call::PeerCallArgs), AgentToolError> {
+        let mut context = self.call_context(params)?;
+        let text = |name: &str| {
+            params.arguments.get(name).and_then(Value::as_str).filter(|v| !v.trim().is_empty()).map(str::to_owned)
+        };
+        let peer = text("peer").ok_or_else(|| AgentToolError::invalid("peer is required"))?;
+        let method = text("method").ok_or_else(|| AgentToolError::invalid("method is required"))?;
+        let snapshot = params.arguments.get("snapshot").and_then(Value::as_bool).unwrap_or(false);
+        let inner = params.arguments.get("params").cloned().unwrap_or(Value::Null);
+        let guard = context.in_flight.take()
+            .ok_or_else(|| AgentToolError::invalid("this call cannot be counted"))?;
+        Ok((guard, context.grant.chat_id.clone(), crate::peer_call::PeerCallArgs { peer, method, params: inner, snapshot }))
+    }
+
+    /// Admit a call that runs outside the engine and hold it on the chat's
+    /// count until `call_release`: the paired-device MCP server asks before it
+    /// starts a mutation, so a handed-off chat is refused.
+    fn admit_lease(&self, params: &AgentToolCallParams) -> Result<Value, AgentToolError> {
+        let mut context = self.call_context(params)?;
+        let call = context.in_flight.take()
+            .ok_or_else(|| AgentToolError::invalid("this call cannot be counted"))?;
+        let lease = self.tokens.begin_lease(&context.grant.chat_id, call);
+        Ok(json!({ "lease": lease }))
+    }
+
+    /// End a lease. Deliberately not refused for a handed-off chat: the call it
+    /// guards was admitted before the hand-off and must be able to finish.
+    fn release_lease(&self, params: &AgentToolCallParams) -> Result<Value, AgentToolError> {
+        let grant = self.tokens.authenticate(&params.token)?;
+        if let Some(lease) = params.arguments.get("lease").and_then(Value::as_str) {
+            self.tokens.end_lease(&grant.chat_id, lease);
+        }
+        Ok(json!({}))
+    }
+
     /// Build and authorize one call context before entering a tool's own checks.
     fn call_context(&self, params: &AgentToolCallParams) -> Result<CallContext<'_>, AgentToolError> {
-        let context = self.context(&params.token)?;
+        let context = self.context(&params.token, Some(params))?;
         Self::require_listed_tool(self.catalog_role(&context), &params.tool)?;
         Ok(context)
     }
@@ -3993,8 +4225,20 @@ impl AgentToolsService {
         ).map_err(AgentToolError::invalid)
     }
 
+    /// Authorize and shape an engine-internal child launch, and keep the call on its chat's in-flight count until it is executed.
+    pub fn prepare_child_launch(&self, params: &AgentToolCallParams) -> Result<ChildLaunch, AgentToolError> {
+        // Counted from before the call is prepared until its launch ends, with
+        // no gap in between: the launch runs in the RPC layer after this returns.
+        let call = self.tokens.authenticate(&params.token).ok().map(|grant| self.tokens.begin_call(&grant.chat_id));
+        let prepared = self.prepare_child_launch_inner(params)?;
+        if let Some(call) = call {
+            self.tokens.hold_prepared(&prepared.launch.operation_id, call);
+        }
+        Ok(prepared)
+    }
+
     /// Authorize and shape an engine-internal child launch.
-    pub fn prepare_child_launch(
+    fn prepare_child_launch_inner(
         &self,
         params: &AgentToolCallParams,
     ) -> Result<ChildLaunch, AgentToolError> {
@@ -4105,10 +4349,22 @@ impl AgentToolsService {
         })
     }
 
+    /// Authorize a Manager's Lead launch on a paired device, counted like a child launch.
+    pub fn prepare_peer_lead(&self, params: &AgentToolCallParams) -> Result<PeerLeadLaunch, AgentToolError> {
+        // Counted from before the call is prepared until its launch ends, with
+        // no gap in between: the launch runs in the RPC layer after this returns.
+        let call = self.tokens.authenticate(&params.token).ok().map(|grant| self.tokens.begin_call(&grant.chat_id));
+        let prepared = self.prepare_peer_lead_inner(params)?;
+        if let Some(call) = call {
+            self.tokens.hold_prepared(&prepared.launch.operation_id, call);
+        }
+        Ok(prepared)
+    }
+
     /// Authorize a Manager's request to start a Lead on a paired device. The
     /// launch is for the caller's own item or a descendant, parented to the
     /// caller; the engine then admits it (see `RpcService::launch_peer_lead`).
-    pub fn prepare_peer_lead(&self, params: &AgentToolCallParams) -> Result<PeerLeadLaunch, AgentToolError> {
+    fn prepare_peer_lead_inner(&self, params: &AgentToolCallParams) -> Result<PeerLeadLaunch, AgentToolError> {
         let context = self.call_context(params)?;
         let operation_id = context.operation_id(&params.arguments)?;
         let args: LaunchPeerLeadArgs = parse_args(&params.arguments)?;
@@ -4204,13 +4460,25 @@ impl AgentToolsService {
         Ok(Some(source.id))
     }
 
+    /// Authorize a successor launch, counted like a child launch.
+    pub fn prepare_orchestrator_successor(&self, params: &AgentToolCallParams) -> Result<OrchestratorSuccessor, AgentToolError> {
+        // Counted from before the call is prepared until its launch ends, with
+        // no gap in between: the launch runs in the RPC layer after this returns.
+        let call = self.tokens.authenticate(&params.token).ok().map(|grant| self.tokens.begin_call(&grant.chat_id));
+        let prepared = self.prepare_orchestrator_successor_inner(params)?;
+        if let Some(call) = call {
+            self.tokens.hold_prepared(&prepared.launch.operation_id, call);
+        }
+        Ok(prepared)
+    }
+
     /// Authorize a successor launch. By default the caller hands itself off,
     /// with its own item and configuration. With `sourceChat` a coordinator or
     /// Manager hands off one of its own children, or a chat on an item in its
     /// subtree or project, that cannot run a turn (a worker at its usage
     /// limit): the successor takes the source's item, configuration and
     /// permission ceiling, never the caller's.
-    pub fn prepare_orchestrator_successor(
+    fn prepare_orchestrator_successor_inner(
         &self,
         params: &AgentToolCallParams,
     ) -> Result<OrchestratorSuccessor, AgentToolError> {
@@ -4268,7 +4536,13 @@ impl AgentToolsService {
             .ok_or_else(AgentToolError::unauthenticated)?;
         // A standing role archives its chat when it rotates; a retry of that
         // hand-off must reach the launch, which replays or refuses it.
-        if source == caller_id && source_row.archived && !source_row.is_standing_role_predecessor() {
+        // A chat a hand-off archived may repeat that hand-off's own operation.
+        let replay = mast_proto::work_outline::derive_id(&operation_id, mast_proto::work_outline::roles::CHAT);
+        if source == caller_id
+            && source_row.archived
+            && !source_row.is_standing_role_predecessor()
+            && !self.workspace.hand_off_recorded(&source, &replay)
+        {
             return Err(AgentToolError::invalid("an archived chat cannot hand off orchestration"));
         }
         let launch_role = crate::model_defaults::hand_off_successor_role(&self.workspace, &source_row, &operation_id);

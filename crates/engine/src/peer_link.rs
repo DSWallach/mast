@@ -83,12 +83,72 @@ pub const PEER_METHODS: &[&str] = &[
     wire::PEER_COMMAND_STATUS,
 ];
 
+/// Handshake tag of the engine's own peer links (`peer_call`, Lead launch,
+/// report collection, command status, polling): allowed every method in
+/// [`PEER_METHODS`].
+pub const CLIENT_ENGINE_LINK: &str = "engine-link";
+/// Handshake tag of `mast mcp --peer`: the read allowlist only.
+pub const CLIENT_MCP: &str = "mcp";
+/// The engine's outcome asks: like [`CLIENT_ENGINE_LINK`], and also admitted when
+/// the pairing is revoking or revoked, so the caller can read the terminal
+/// answer instead of a bare 401. Such a session answers asks and acks only.
+pub const CLIENT_ENGINE_ASK: &str = "engine-link-ask";
+
+/// What a connection that is not a known writer may call: the reads `mast mcp
+/// --peer` makes. Everything else is refused by default, so a mutating peer
+/// method added later is closed until it is allowed to a known writer.
+pub const PEER_READ_ALLOWLIST: &[&str] = &[
+    methods::LOCAL_DEVICE,
+    methods::ENGINE_INFO,
+    methods::WATCH_DEVICES,
+    methods::WATCH_SPACES,
+    methods::WATCH_CHATS,
+    methods::WATCH_SESSIONS,
+    methods::WATCH_DOC_MESSAGES,
+    methods::WATCH_WORK_OUTLINE,
+    methods::LIST_HARNESSES,
+    methods::LIST_MODELS,
+    wire::PEER_GIT_BUNDLE,
+    wire::PEER_GIT_READ,
+    wire::PEER_COMMAND_STATUS,
+];
+
+/// The route message a read-only connection gets for a method it may not call.
+fn route_message(method: &str) -> String {
+    format!(
+        "{method} is not available on this connection: a direct peer registration is read-only. \
+         Run peer writes through the `peer` argument of the `mast-agent` server."
+    )
+}
+
+/// What a connection declared about itself at the handshake.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PeerClient {
+    /// The engine's own link (and an in-process gate): every peer method.
+    EngineLink,
+    /// `mast mcp --peer`, or a client that sent no tag: the read allowlist.
+    ReadOnly,
+}
+
+impl PeerClient {
+    fn from_tag(tag: Option<&str>) -> Self {
+        match tag {
+            Some(CLIENT_ENGINE_LINK | CLIENT_ENGINE_ASK) => Self::EngineLink,
+            _ => Self::ReadOnly,
+        }
+    }
+
+    fn may_call(self, method: &str) -> bool {
+        self == Self::EngineLink || PEER_READ_ALLOWLIST.contains(&method)
+    }
+}
+
 /// `Mutate` operations the MCP server sends (create, rename and archive a chat).
 const PEER_MUTATE_OPS: &[&str] = &["createChat", "renameChat", "setChatArchived"];
 /// `QueueCommand` kinds the MCP server sends (send, steer, interrupt, answer).
 const PEER_COMMAND_KINDS: &[&str] = &["run", "steer", "autoMessage", "interrupt", "respondInput", "respondLiveInput"];
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
@@ -404,6 +464,9 @@ pub struct PeerRegistry {
     /// One entry per open peer socket: the peer id and the signal that closes it.
     live: Mutex<Vec<(String, Arc<Notify>)>>,
     access: Mutex<HashMap<String, (Instant, PeerAccess)>>,
+    /// The keyed-call ledger. Only the engine that serves the listener starts
+    /// it (`mast peer ...` never does), so the CLI does not take its lock.
+    ledger: Mutex<Option<Arc<crate::peer_ledger::PeerLedger>>>,
 }
 
 impl PeerRegistry {
@@ -414,10 +477,42 @@ impl PeerRegistry {
             lock_path: data_dir.join(LOCK_FILE),
             live: Mutex::new(Vec::new()),
             access: Mutex::new(HashMap::new()),
+            ledger: Mutex::new(None),
         });
         // A corrupt file is a startup error, not a silent empty list.
         registry.read_state()?;
         Ok(registry)
+    }
+
+    /// Open the keyed-call ledger: take its exclusive lock, settle the keys a
+    /// previous run left `running`, and reconcile its pairings with this
+    /// registry. A listener binds only after this has returned.
+    pub fn start_ledger(&self) -> std::io::Result<Arc<crate::peer_ledger::PeerLedger>> {
+        let mut slot = self.ledger.lock().unwrap();
+        if let Some(ledger) = slot.as_ref() {
+            return Ok(ledger.clone());
+        }
+        let ledger = crate::peer_ledger::PeerLedger::open(&self.data_dir)?;
+        ledger.reconcile(&self.paired_hashes());
+        *slot = Some(ledger.clone());
+        Ok(ledger)
+    }
+
+    pub fn ledger(&self) -> Option<Arc<crate::peer_ledger::PeerLedger>> {
+        self.ledger.lock().unwrap().clone()
+    }
+
+    fn paired_hashes(&self) -> Vec<(String, String)> {
+        let now = now_ms();
+        self.state_or_deny_all().peers.iter().filter(|p| !p.expired(now)).map(|p| (p.id.clone(), p.token_hash.clone())).collect()
+    }
+
+    /// Let the ledger see who is still paired: a pairing that is gone starts
+    /// to revoke, and one with nothing running becomes revoked.
+    fn reconcile_ledger(&self) {
+        if let Some(ledger) = self.ledger() {
+            ledger.reconcile(&self.paired_hashes());
+        }
     }
 
     fn read_state(&self) -> std::io::Result<PeerState> {
@@ -482,6 +577,11 @@ impl PeerRegistry {
             // A socket that already ended holds the only other reference.
             keep && Arc::strong_count(notify) > 1
         });
+        drop(live);
+        self.reconcile_ledger();
+        if let Some(ledger) = self.ledger() {
+            ledger.prune(now);
+        }
     }
 
     /// Open a one-time pairing window and return the code to type on the peer.
@@ -535,6 +635,9 @@ impl PeerRegistry {
                 Ok(())
             })
             .map_err(|e| format!("could not save the pairing: {e}"))?;
+        // The ledger learns the pairing now, so a revocation before its first call still ends it
+        // there and its asks get a terminal answer instead of a bare 401.
+        self.reconcile_ledger();
         outcome.map(|()| token)
     }
 
@@ -553,6 +656,7 @@ impl PeerRegistry {
                 Ok::<_, String>(matches)
             })
             .map_err(|e| format!("could not save: {e}"))??;
+        self.reconcile_ledger();
         self.close_sockets(|id| removed.iter().any(|r| r == id));
         self.forget_peers(&removed);
         Ok(removed.len())
@@ -604,6 +708,7 @@ impl PeerRegistry {
             state.forget_orphans();
             (ids.len(), ids)
         })?;
+        self.reconcile_ledger();
         self.close_sockets(|_| true);
         self.forget_peers(&ids);
         Ok(count)
@@ -893,7 +998,7 @@ impl PeerRegistry {
     /// full service; paired peers only ever see it through [`PeerGate`].
     pub fn authenticator(self: &Arc<Self>, service: Arc<dyn RpcService>) -> PeerAuthenticator {
         let registry = self.clone();
-        Arc::new(move |bearer: Option<&str>| {
+        Arc::new(move |bearer: Option<&str>, tag: Option<&str>| {
             let bearer = bearer?;
             if let Some(code) = bearer.strip_prefix(PAIRING_PREFIX) {
                 // Only while a window is open, and then for one thing: redeeming this code.
@@ -907,12 +1012,23 @@ impl PeerRegistry {
                 let pairing = Arc::new(PairService { registry: registry.clone(), code: code.to_string(), close: close.clone() });
                 return Some(PeerSession { service: pairing, revoked: close });
             }
-            let (id, revoked) = registry.identify(bearer)?;
+            let Some((id, revoked)) = registry.identify(bearer) else {
+                // A revoked pairing may still read what became of its calls, but only
+                // through the engine's ask tag: any other dial is a plain 401.
+                if tag != Some(CLIENT_ENGINE_ASK) {
+                    return None;
+                }
+                let ledger = registry.ledger()?;
+                let (id, _) = ledger.find_ended(&hash(bearer))?;
+                let service = Arc::new(EndedPairing { ledger, peer_id: id, token_hash: hash(bearer) });
+                return Some(PeerSession { service, revoked: Arc::new(Notify::new()) });
+            };
             let gate = PeerGate {
                 inner: service.clone(),
                 local_device: OnceCell::new(),
                 peer: Some((registry.clone(), id)),
                 last_touch: Mutex::new(now_ms()),
+                client: PeerClient::from_tag(tag),
             };
             Some(PeerSession { service: Arc::new(gate), revoked })
         })
@@ -969,7 +1085,7 @@ impl RemoteReportSink for PeerRegistry {
 static GIT_JOBS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
 /// Create `path` readable by its owner only, from the first byte.
-fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -995,6 +1111,46 @@ fn close_after(notify: Arc<Notify>, delay: std::time::Duration) {
         tokio::time::sleep(delay).await;
         notify.notify_one();
     });
+}
+
+/// What a revoking or revoked pairing's token may still do: ask what became of
+/// its calls and forget answered ones. It reaches nothing else.
+struct EndedPairing {
+    ledger: Arc<crate::peer_ledger::PeerLedger>,
+    peer_id: String,
+    token_hash: String,
+}
+
+#[async_trait]
+impl RpcService for EndedPairing {
+    async fn handle(&self, method: &str, params: serde_json::Value) -> Result<RpcReply, RpcError> {
+        let key = |params: serde_json::Value| {
+            serde_json::from_value::<wire::PeerCallKeyParams>(params).map(|p| p.key).map_err(|e| RpcError::Failed(format!("bad {method} params: {e}")))
+        };
+        match method {
+            wire::PEER_CALL_OUTCOME => {
+                let reply = self.ledger.outcome(&self.peer_id, &self.token_hash, false, &key(params)?).map_err(RpcError::Failed)?;
+                Ok(RpcReply::Value(serde_json::to_value(reply).map_err(|e| RpcError::Failed(e.to_string()))?))
+            }
+            wire::PEER_CALL_ACK => {
+                let removed = self.ledger.ack(&self.peer_id, &key(params)?);
+                Ok(RpcReply::Value(serde_json::json!({ "removed": removed })))
+            }
+            other => Err(RpcError::Failed(match self.ledger.pairing_state(&self.peer_id) {
+                Some(crate::peer_ledger::PairingState::Revoking) => format!("pairing-revoking: {other} is refused; this pairing is being revoked"),
+                _ => format!("pairing-revoked: {other} is refused; this pairing is revoked"),
+            })),
+        }
+    }
+}
+
+/// Whether any object in `value` has a `targetDeviceId` field.
+fn names_a_target_device(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Object(map) => map.contains_key("targetDeviceId") || map.values().any(names_a_target_device),
+        serde_json::Value::Array(items) => items.iter().any(names_a_target_device),
+        _ => false,
+    }
 }
 
 /// Serves only [`PEER_PAIR_METHOD`], for a caller that presented a pairing code.
@@ -1030,6 +1186,8 @@ pub struct PeerGate {
     local_device: OnceCell<String>,
     peer: Option<(Arc<PeerRegistry>, String)>,
     last_touch: Mutex<i64>,
+    /// What this connection declared at the handshake.
+    client: PeerClient,
 }
 
 /// What the gate knows about the caller's reach for one call.
@@ -1077,7 +1235,86 @@ const NOT_YOURS: &str = "that chat was not created by this paired peer";
 
 impl PeerGate {
     pub fn new(inner: Arc<dyn RpcService>) -> Arc<dyn RpcService> {
-        Arc::new(Self { inner, local_device: OnceCell::new(), peer: None, last_touch: Mutex::new(0) })
+        Arc::new(Self { inner, local_device: OnceCell::new(), peer: None, last_touch: Mutex::new(0), client: PeerClient::EngineLink })
+    }
+
+    /// A gate for the same caller that a detached keyed call runs its write through.
+    fn fork(&self) -> PeerGate {
+        PeerGate {
+            inner: self.inner.clone(),
+            local_device: OnceCell::new(),
+            peer: self.peer.clone(),
+            last_touch: Mutex::new(now_ms()),
+            client: self.client,
+        }
+    }
+
+    /// `PeerKeyedCall`, `PeerCallOutcome` and `PeerCallAck`: the ledger decides,
+    /// then a keyed write runs on a task of its own, so closing this connection
+    /// (a revocation, a dropped link) never leaves its key `running` while the
+    /// write is still executing.
+    async fn keyed(&self, method: &str, params: serde_json::Value) -> Result<RpcReply, RpcError> {
+        let failed = |message: String| RpcError::Failed(message);
+        let Some((registry, peer_id)) = self.peer.as_ref() else {
+            return Err(failed(format!("{method} needs a paired peer")));
+        };
+        let Some(ledger) = registry.ledger() else {
+            return Err(failed(format!("{method} is not available: this engine keeps no peer ledger")));
+        };
+        let now = now_ms();
+        let paired = registry.list().into_iter().find(|p| &p.id == peer_id && !p.expired(now));
+        let paired_now = paired.is_some();
+        let token_hash = paired.map(|p| p.token_hash).unwrap_or_default();
+        let value = |value: serde_json::Value| -> Result<RpcReply, RpcError> { Ok(RpcReply::Value(value)) };
+        match method {
+            wire::PEER_CALL_OUTCOME => {
+                let key: wire::PeerCallKeyParams = serde_json::from_value(params).map_err(|e| failed(format!("bad {method} params: {e}")))?;
+                let reply = ledger.outcome(peer_id, &token_hash, paired_now, &key.key).map_err(failed)?;
+                value(serde_json::to_value(reply).map_err(|e| failed(e.to_string()))?)
+            }
+            wire::PEER_CALL_ACK => {
+                let key: wire::PeerCallKeyParams = serde_json::from_value(params).map_err(|e| failed(format!("bad {method} params: {e}")))?;
+                value(serde_json::json!({ "removed": ledger.ack(peer_id, &key.key) }))
+            }
+            _ => {
+                let call: wire::PeerKeyedCallParams = serde_json::from_value(params).map_err(|e| failed(format!("bad {method} params: {e}")))?;
+                if call.key.is_empty() || call.key.len() > 128 {
+                    return Err(failed("a keyed call needs a key of 1 to 128 characters".into()));
+                }
+                if !wire::PEER_KEYED_METHODS.contains(&call.method.as_str()) {
+                    return Err(failed(format!("{} cannot be sent as a keyed call", call.method)));
+                }
+                if names_a_target_device(&call.params) {
+                    return Err(failed("a keyed call acts on this device only: it may not carry targetDeviceId".into()));
+                }
+                match ledger.admit(peer_id, &token_hash, paired_now, &call.key) {
+                    crate::peer_ledger::Admit::Refused(message) => Err(failed(message)),
+                    crate::peer_ledger::Admit::Replay(Ok(reply)) => value(reply),
+                    crate::peer_ledger::Admit::Replay(Err(message)) => Err(failed(message)),
+                    crate::peer_ledger::Admit::Run => {
+                        let gate = self.fork();
+                        let (peer_id, key) = (peer_id.clone(), call.key.clone());
+                        let task = tokio::spawn(async move {
+                            if let Some(hook) = ledger.hook() {
+                                hook(key.clone(), call.method.clone()).await;
+                            }
+                            let result = match gate.handle(&call.method, call.params).await {
+                                Ok(RpcReply::Value(reply)) => Ok(reply),
+                                Ok(RpcReply::Stream(_)) => Err(format!("{} answered a stream", call.method)),
+                                Err(err) => Err(err.to_string()),
+                            };
+                            ledger.complete(&peer_id, &key, result.clone());
+                            result
+                        });
+                        match task.await {
+                            Ok(Ok(reply)) => value(reply),
+                            Ok(Err(message)) => Err(failed(message)),
+                            Err(err) => Err(failed(format!("the keyed call's task failed: {err}"))),
+                        }
+                    }
+                }
+            }
+        }
     }
 
     async fn local_device_id(&self) -> Option<&str> {
@@ -1608,6 +1845,13 @@ impl PeerGate {
 #[async_trait]
 impl RpcService for PeerGate {
     async fn handle(&self, method: &str, params: serde_json::Value) -> Result<RpcReply, RpcError> {
+        if !self.client.may_call(method) {
+            tracing::warn!(method, "refused a read-only peer connection's call");
+            return Err(RpcError::Failed(route_message(method)));
+        }
+        if matches!(method, wire::PEER_KEYED_CALL | wire::PEER_CALL_OUTCOME | wire::PEER_CALL_ACK) {
+            return self.keyed(method, params).await;
+        }
         let params = match self.vet(method, params).await {
             Ok(params) => params,
             Err(reason) => {
@@ -1654,6 +1898,8 @@ pub async fn serve_peer_link(
             format!("{addr} is not loopback or a tailnet address; the peer link is not encrypted by Mast"),
         ));
     }
+    // Settle what a previous run left `running` before any connection is accepted.
+    registry.start_ledger()?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(%addr, "peer link listening");
     let authenticate = registry.authenticator(service);
@@ -1826,11 +2072,11 @@ mod tests {
     async fn an_unpaired_caller_gets_no_service_and_pairing_needs_an_open_window() {
         let (_dir, registry) = registry();
         let authenticate = registry.authenticator(Arc::new(Echo));
-        assert!(authenticate(None).is_none());
-        assert!(authenticate(Some("not-a-token")).is_none());
-        assert!(authenticate(Some(&format!("{PAIRING_PREFIX}whatever"))).is_none(), "no open window, no socket");
+        assert!(authenticate(None, None).is_none());
+        assert!(authenticate(Some("not-a-token"), None).is_none());
+        assert!(authenticate(Some(&format!("{PAIRING_PREFIX}whatever")), None).is_none(), "no open window, no socket");
         let code = registry.open_pairing().unwrap();
-        let session = authenticate(Some(&format!("{PAIRING_PREFIX}{code}"))).unwrap();
+        let session = authenticate(Some(&format!("{PAIRING_PREFIX}{code}")), None).unwrap();
         assert!(session.service.handle(methods::MUTATE, serde_json::json!({})).await.is_err());
         assert!(session.service.handle(PEER_PAIR_METHOD, serde_json::json!({"label": "mac"})).await.is_ok());
         assert_eq!(registry.list().len(), 1);
@@ -1859,7 +2105,7 @@ mod tests {
         .expect("a pairing socket closes after one redeem attempt");
         assert_eq!(registry.list().len(), 1);
 
-        let client = mast_rpc::connect_ws_bearer(&url, Some(&token)).await.unwrap();
+        let client = mast_rpc::connect_ws_peer(&url, Some(&token), Some(CLIENT_ENGINE_LINK)).await.unwrap();
         assert!(client.call(methods::LIST_HARNESSES, serde_json::json!({})).await.is_ok());
         assert!(client.call(methods::READ_WORKSPACE_FILE, serde_json::json!({})).await.is_err());
 
@@ -1935,6 +2181,35 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_keyed_write_runs_once_is_answered_from_the_ledger_and_never_targets_another_device() {
+        let (_dir, registry) = registry();
+        registry.start_ledger().unwrap();
+        let fake = Fake::new(&[]);
+        let gate = paired_gate(&registry, &fake, "mac");
+        let create = |key: &str, extra: serde_json::Value| {
+            let mut params = create("keyed-chat", extra);
+            params["op"] = "createChat".into();
+            serde_json::json!({ "key": key, "method": methods::MUTATE, "params": params })
+        };
+        let first = gate.handle(wire::PEER_KEYED_CALL, create("k1", serde_json::json!({}))).await;
+        assert!(first.is_ok(), "{:?}", first.err().map(|e| e.to_string()));
+        assert!(gate.handle(wire::PEER_KEYED_CALL, create("k1", serde_json::json!({}))).await.is_ok(), "a retry is answered from the ledger");
+        assert_eq!(fake.forwarded(methods::MUTATE).len(), 1, "the write ran once");
+
+        let ask = |key: &str| serde_json::json!({ "key": key });
+        let RpcReply::Value(applied) = gate.handle(wire::PEER_CALL_OUTCOME, ask("k1")).await.unwrap() else { panic!("a value") };
+        assert_eq!(applied["state"], "applied");
+        let RpcReply::Value(unseen) = gate.handle(wire::PEER_CALL_OUTCOME, ask("never-sent")).await.unwrap() else { panic!("a value") };
+        assert_eq!(unseen["state"], "refused");
+        assert!(refused(gate.handle(wire::PEER_KEYED_CALL, create("never-sent", serde_json::json!({}))).await).contains("fenced"));
+        assert!(refused(gate.handle(wire::PEER_KEYED_CALL, create("k2", serde_json::json!({ "targetDeviceId": "device-c" }))).await).contains("targetDeviceId"));
+        let other = serde_json::json!({ "key": "k3", "method": "WatchChats", "params": {} });
+        assert!(refused(gate.handle(wire::PEER_KEYED_CALL, other).await).contains("cannot be sent as a keyed call"));
+        let RpcReply::Value(ack) = gate.handle(wire::PEER_CALL_ACK, ask("k1")).await.unwrap() else { panic!("a value") };
+        assert_eq!(ack["removed"], true);
+    }
+
     async fn seen(gate: &Arc<dyn RpcService>, method: &str, key: &str) -> Vec<String> {
         let RpcReply::Stream(mut stream) = gate.handle(method, serde_json::json!({})).await.unwrap() else { panic!("a stream") };
         let rows = stream.next().await.unwrap();
@@ -1944,7 +2219,7 @@ mod tests {
     fn paired_gate(registry: &Arc<PeerRegistry>, fake: &Arc<Fake>, label: &str) -> Arc<dyn RpcService> {
         let token = pair(registry, label);
         let authenticate = registry.authenticator(fake.clone());
-        authenticate(Some(&token)).unwrap().service
+        authenticate(Some(&token), Some(CLIENT_ENGINE_LINK)).unwrap().service
     }
 
     fn create(chat: &str, extra: serde_json::Value) -> serde_json::Value {
@@ -2306,7 +2581,7 @@ mod tests {
         assert_eq!(registry.list()[0].max_posture, PeerPostureCeiling::Ask);
         assert_eq!(registry.list()[0].scope, PeerScope::All);
         let fake = Fake::new(&["client-work"]);
-        let gate = registry.authenticator(fake.clone())(Some(token)).unwrap().service;
+        let gate = registry.authenticator(fake.clone())(Some(token), Some(CLIENT_ENGINE_LINK)).unwrap().service;
         assert_eq!(seen(&gate, methods::WATCH_CHATS, "id").await, ["client-work"], "an upgrade breaks nothing");
         assert!(gate.handle(methods::QUEUE_MESSAGE, serde_json::json!({"chatId": "client-work", "text": "x"})).await.is_ok());
         // Chats it creates are still recorded, so narrowing later keeps them.

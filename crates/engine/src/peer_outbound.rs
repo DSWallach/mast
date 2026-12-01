@@ -283,7 +283,7 @@ async fn client_for(link: &mut Link) -> Result<Arc<RpcClient>, PollError> {
     if let Some(client) = &link.client {
         return Ok(client.clone());
     }
-    match mast_rpc::connect_ws_bearer(&link.saved.url, Some(&link.saved.token)).await {
+    match mast_rpc::connect_ws_peer(&link.saved.url, Some(&link.saved.token), Some(crate::peer_link::CLIENT_ENGINE_LINK)).await {
         Ok(client) => {
             let client = Arc::new(client);
             link.client = Some(client.clone());
@@ -415,7 +415,7 @@ mod tests {
         let code = registry.open_pairing().unwrap();
         let pairing = mast_rpc::connect_ws_bearer(&url, Some(&format!("{PAIRING_PREFIX}{code}"))).await.unwrap();
         let token = pairing.call(PEER_PAIR_METHOD, serde_json::json!({"label": "fedora"})).await.unwrap()["token"].as_str().unwrap().to_string();
-        let client = mast_rpc::connect_ws_bearer(&url, Some(&token)).await.unwrap();
+        let client = mast_rpc::connect_ws_peer(&url, Some(&token), Some(crate::peer_link::CLIENT_ENGINE_LINK)).await.unwrap();
         let peer_id = registry.list()[0].id.clone();
         (dir, registry, client, peer_id)
     }
