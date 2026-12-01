@@ -18,6 +18,8 @@ pub const DEDUPE_TTL_MS: i64 = 10 * 60_000;
 /// A lone stopped auto-continue is delivered once it is this old, so a worker
 /// that gave up is never silent. Finished turns never wake on their own.
 pub const ROUTINE_STOP_MAX_HOLD_MS: i64 = 30 * 60_000;
+/// An advisory notice nobody was woken for is dropped after this long.
+pub const ADVISORY_TTL_MS: i64 = 30 * 60_000;
 /// Recent events remembered per orchestrator for the "unseen" marks.
 const LOG_CAP: usize = 50;
 const DELIVERED_ID_CAP: usize = 500;
@@ -49,6 +51,12 @@ pub struct WakeEvent {
     /// workers' approvals and stopped auto-continues.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub urgent: bool,
+    /// Context only (a paired device's link is down): never the reason for a
+    /// turn. It is held until a real event wakes the orchestrator and rides in
+    /// that batch, is replaced by a newer notice from the same source, and
+    /// expires after `ADVISORY_TTL_MS`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub advisory: bool,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -182,6 +190,10 @@ struct Orch {
 #[derive(Debug, Default)]
 pub struct WakeCore {
     orchs: HashMap<String, Orch>,
+    /// Advisory sources whose condition ended, with when: a notice from that
+    /// source made at or before this time is withdrawn for good, so a
+    /// cancelled delivery (or a restart) cannot put it back.
+    withdrawn: HashMap<String, i64>,
 }
 
 impl WakeCore {
@@ -238,6 +250,53 @@ impl WakeCore {
             state.held.clear();
             state.window_start_ms = None;
         }
+    }
+
+    /// Withdraw held advisory notices from `source` (its condition ended) and
+    /// remember it, so a notice already out in a cancelled delivery is not
+    /// restored later. Returns whether any orchestrator held one.
+    pub fn drop_advisory(&mut self, source: &str, now: i64) -> bool {
+        let at = self.withdrawn.entry(source.to_owned()).or_insert(now);
+        *at = (*at).max(now);
+        let mut dropped = false;
+        for o in self.orchs.values_mut() {
+            let before = o.held.len();
+            o.held.retain(|e| !(e.advisory && e.worker_chat_id == source));
+            if o.held.len() != before {
+                dropped = true;
+                if o.held.is_empty() {
+                    o.window_start_ms = None;
+                }
+            }
+        }
+        dropped
+    }
+
+    /// When `source`'s advisories were last withdrawn.
+    pub fn withdrawn_at(&self, source: &str) -> Option<i64> {
+        self.withdrawn.get(source).copied()
+    }
+
+    /// Reload withdrawals remembered across a restart.
+    pub fn seed_withdrawn(&mut self, withdrawn: HashMap<String, i64>) {
+        for (source, at) in withdrawn {
+            let slot = self.withdrawn.entry(source).or_insert(at);
+            *slot = (*slot).max(at);
+        }
+    }
+
+    /// Drop advisory notices past their lifetime; returns whether any went.
+    pub fn expire_advisories(&mut self, orch: &str, now: i64) -> bool {
+        let Some(o) = self.orchs.get_mut(orch) else { return false };
+        let before = o.held.len();
+        o.held.retain(|e| !e.advisory || now - e.at_ms < ADVISORY_TTL_MS);
+        if o.held.len() == before {
+            return false;
+        }
+        if o.held.is_empty() {
+            o.window_start_ms = None;
+        }
+        true
     }
 
     pub fn discard_cancelled_handbacks(
@@ -370,7 +429,12 @@ impl WakeCore {
         }
         // The batch window opens with the first event that can wake; routine
         // events held before it must not shorten the coalescing wait.
-        if o.held.iter().all(|e| is_routine(e.kind)) && !is_routine(event.kind) {
+        if event.advisory {
+            // A newer notice from the same source supersedes the older one.
+            let source = event.worker_chat_id.clone();
+            o.held.retain(|e| !(e.advisory && e.worker_chat_id == source));
+        }
+        if o.held.iter().all(is_quiet) && !is_quiet(&event) {
             o.window_start_ms = Some(now);
         } else if o.held.is_empty() {
             o.window_start_ms = Some(now);
@@ -409,6 +473,13 @@ impl WakeCore {
     fn restore_events(&mut self, orch: &str, events: Vec<WakeEvent>, now: i64, preserve: bool) {
         let o = self.orchs.entry(orch.to_owned()).or_default();
         for event in events {
+            // A notice withdrawn or expired while it was out is not put back.
+            if event.advisory
+                && (self.withdrawn.get(&event.worker_chat_id).is_some_and(|at| event.at_ms <= *at)
+                    || now - event.at_ms >= ADVISORY_TTL_MS)
+            {
+                continue;
+            }
             o.delivered_keys.remove(&event.key);
             o.delivered_ids.remove(&event.id);
             if let Some(entry) = o.log.iter_mut().find(|l| l.event.id == event.id) {
@@ -434,8 +505,20 @@ impl WakeCore {
         if o.held.is_empty() {
             return Decision::Nothing;
         }
+        // Expiry is applied (and persisted) by the caller via `expire_advisories`;
+        // repeat it so a direct caller never sees an expired notice.
+        o.held.retain(|e| !e.advisory || now - e.at_ms < ADVISORY_TTL_MS);
+        if o.held.is_empty() {
+            o.window_start_ms = None;
+            return Decision::Nothing;
+        }
         if ctx.busy {
             return Decision::Hold(WakeHoldReason::Busy);
+        }
+        // Advisory notices alone never start a turn, whatever the chat's state
+        // or `force`: they wait for a real event to carry them.
+        if o.held.iter().all(|e| e.advisory) {
+            return Decision::Hold(WakeHoldReason::Routine);
         }
         if ctx.queue_nonempty {
             return Decision::Hold(WakeHoldReason::Queued);
@@ -447,7 +530,7 @@ impl WakeCore {
             return Decision::Hold(WakeHoldReason::Draft);
         }
         let force = force || urgent;
-        if !force && o.held.iter().all(|e| is_routine(e.kind)) {
+        if !force && o.held.iter().all(is_quiet) {
             let stop_due = o.held.iter()
                 .filter(|e| e.kind == WakeEventKind::AutoContinueStopped)
                 .map(|e| e.at_ms + ROUTINE_STOP_MAX_HOLD_MS)
@@ -563,6 +646,11 @@ fn wakes(settings: &WakeSettings, event: &WakeEvent) -> bool {
 }
 
 /// Events that need no action by themselves and fold into the next batch.
+/// Routine or advisory: never the reason a wake goes out.
+fn is_quiet(event: &WakeEvent) -> bool {
+    is_routine(event.kind) || event.advisory
+}
+
 fn is_routine(kind: WakeEventKind) -> bool {
     matches!(kind, WakeEventKind::TurnFinished | WakeEventKind::AutoContinueStopped)
 }
@@ -652,6 +740,7 @@ mod tests {
             at_ms: at,
             repeats: 0,
             urgent: false,
+            advisory: false,
         }
     }
 
@@ -1128,5 +1217,157 @@ mod tests {
         core.restore(ORCH, batch.events, WAKE_WINDOW_MS + 10);
         assert!(core.has_held(ORCH));
         assert!(!core.status(ORCH, WAKE_WINDOW_MS + 10, IDLE).recent[0].delivered);
+    }
+
+    fn advisory(core: &mut WakeCore, source: &str, key: &str, at: i64) -> WakeEvent {
+        let mut e = event(core, source, WakeEventKind::WorkerReport, key, at);
+        e.advisory = true;
+        e
+    }
+
+    fn quiet_deliver(core: &mut WakeCore, now: i64) -> Option<Batch> {
+        match core.decide(ORCH, now, IDLE, true) {
+            Decision::Deliver(b) => Some(b),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn advisories_alone_never_wake_even_forced() {
+        let mut core = WakeCore::new();
+        let a = advisory(&mut core, "peer:fedora", "down:1", 0);
+        assert!(core.record(ORCH, a, 0));
+        assert!(matches!(core.decide(ORCH, 10 * WAKE_WINDOW_MS, IDLE, true), Decision::Hold(_)));
+        assert!(core.has_held(ORCH));
+    }
+
+    #[test]
+    fn an_advisory_rides_the_next_real_event() {
+        let mut core = WakeCore::new();
+        let a = advisory(&mut core, "peer:fedora", "down:1", 0);
+        core.record(ORCH, a, 0);
+        let r = raised(&mut core, "w1", "a", 100);
+        core.record(ORCH, r, 100);
+        let batch = quiet_deliver(&mut core, 100 + WAKE_WINDOW_MS).unwrap();
+        assert_eq!(batch.events.len(), 2);
+    }
+
+    #[test]
+    fn a_newer_advisory_from_the_same_source_replaces_the_older_one() {
+        let mut core = WakeCore::new();
+        let a = advisory(&mut core, "peer:fedora", "down:1", 0);
+        let b = advisory(&mut core, "peer:fedora", "down:2", 5);
+        let c = advisory(&mut core, "peer:other", "down:1", 6);
+        core.record(ORCH, a, 0);
+        core.record(ORCH, b, 5);
+        core.record(ORCH, c, 6);
+        let held = core.held_events().remove(ORCH).unwrap();
+        assert_eq!(held.len(), 2);
+        assert!(held.iter().any(|e| e.key == "down:2"));
+        assert!(!held.iter().any(|e| e.key == "down:1" && e.worker_chat_id == "peer:fedora"));
+    }
+
+    #[test]
+    fn a_replayed_advisory_is_a_duplicate() {
+        let mut core = WakeCore::new();
+        let a = advisory(&mut core, "peer:fedora", "down:1", 0);
+        let mut replay = a.clone();
+        replay.id = core.next_event_id();
+        assert!(core.record(ORCH, a, 0));
+        assert!(!core.record(ORCH, replay, 1));
+        assert_eq!(core.held_events()[ORCH].len(), 1);
+    }
+
+    #[test]
+    fn advisories_expire_and_the_window_resets() {
+        let mut core = WakeCore::new();
+        let a = advisory(&mut core, "peer:fedora", "down:1", 0);
+        core.record(ORCH, a, 0);
+        assert!(!core.expire_advisories(ORCH, ADVISORY_TTL_MS - 1));
+        assert!(core.expire_advisories(ORCH, ADVISORY_TTL_MS));
+        assert!(!core.has_held(ORCH));
+        // A real event afterwards opens a fresh window.
+        let r = raised(&mut core, "w1", "a", ADVISORY_TTL_MS + 10);
+        core.record(ORCH, r, ADVISORY_TTL_MS + 10);
+        assert!(matches!(core.decide(ORCH, ADVISORY_TTL_MS + 10, IDLE, false), Decision::WaitUntil { .. }));
+    }
+
+    #[test]
+    fn an_expired_advisory_does_not_ride_a_later_wake() {
+        let mut core = WakeCore::new();
+        let a = advisory(&mut core, "peer:fedora", "down:1", 0);
+        core.record(ORCH, a, 0);
+        let r = raised(&mut core, "w1", "a", ADVISORY_TTL_MS + 5);
+        core.record(ORCH, r, ADVISORY_TTL_MS + 5);
+        let batch = quiet_deliver(&mut core, ADVISORY_TTL_MS + 10).unwrap();
+        assert_eq!(batch.events.len(), 1);
+        assert!(!batch.events[0].advisory);
+    }
+
+    #[test]
+    fn withdrawing_drops_held_advisories_only_from_that_source() {
+        let mut core = WakeCore::new();
+        let a = advisory(&mut core, "peer:fedora", "down:1", 0);
+        let b = advisory(&mut core, "peer:other", "down:9", 1);
+        let r = raised(&mut core, "w1", "real", 2);
+        core.record(ORCH, a, 0);
+        core.record(ORCH, b, 1);
+        core.record(ORCH, r, 2);
+        assert!(core.drop_advisory("peer:fedora", 10));
+        let held = core.held_events().remove(ORCH).unwrap();
+        assert_eq!(held.len(), 2, "the other source's notice and the real event stay");
+        assert!(!core.drop_advisory("peer:nothing", 11));
+    }
+
+    #[test]
+    fn a_cancelled_delivery_does_not_resurrect_a_withdrawn_advisory() {
+        let mut core = WakeCore::new();
+        let a = advisory(&mut core, "peer:fedora", "down:1", 0);
+        let r = raised(&mut core, "w1", "a", 1);
+        core.record(ORCH, a, 0);
+        core.record(ORCH, r, 1);
+        let batch = quiet_deliver(&mut core, WAKE_WINDOW_MS).unwrap();
+        assert_eq!(batch.events.len(), 2);
+        core.delivered(ORCH, &batch, WAKE_WINDOW_MS);
+        // The link recovers while the batch is out, then the delivery is cancelled.
+        assert!(!core.drop_advisory("peer:fedora", WAKE_WINDOW_MS + 1), "nothing held to drop");
+        core.restore(ORCH, batch.events.clone(), WAKE_WINDOW_MS + 2);
+        let held = core.held_events().remove(ORCH).unwrap();
+        assert_eq!(held.len(), 1);
+        assert!(!held[0].advisory);
+        // The hand-off restore path obeys the same rule.
+        let mut other = WakeCore::new();
+        other.seed_withdrawn(HashMap::from([("peer:fedora".to_string(), WAKE_WINDOW_MS + 1)]));
+        other.restore_for_hand_off(ORCH, batch.events, WAKE_WINDOW_MS + 3);
+        assert_eq!(other.held_events().remove(ORCH).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_cancelled_delivery_restores_a_notice_made_after_the_withdrawal() {
+        let mut core = WakeCore::new();
+        core.drop_advisory("peer:fedora", 10);
+        let a = advisory(&mut core, "peer:fedora", "down:2", 500);
+        let r = raised(&mut core, "w1", "a", 501);
+        core.record(ORCH, a, 500);
+        core.record(ORCH, r, 501);
+        let batch = quiet_deliver(&mut core, 501 + WAKE_WINDOW_MS).unwrap();
+        core.delivered(ORCH, &batch, 501 + WAKE_WINDOW_MS);
+        core.restore(ORCH, batch.events, 502 + WAKE_WINDOW_MS);
+        assert_eq!(core.held_events()[ORCH].len(), 2);
+    }
+
+    #[test]
+    fn a_cancelled_delivery_does_not_restore_an_expired_advisory() {
+        let mut core = WakeCore::new();
+        let a = advisory(&mut core, "peer:fedora", "down:1", 0);
+        core.record(ORCH, a.clone(), 0);
+        let r = raised(&mut core, "w1", "a", ADVISORY_TTL_MS - 1);
+        core.record(ORCH, r, ADVISORY_TTL_MS - 1);
+        let batch = quiet_deliver(&mut core, ADVISORY_TTL_MS - 1).unwrap();
+        core.delivered(ORCH, &batch, ADVISORY_TTL_MS - 1);
+        core.restore(ORCH, batch.events, ADVISORY_TTL_MS + 100);
+        let held = core.held_events().remove(ORCH).unwrap();
+        assert_eq!(held.len(), 1);
+        assert!(!held[0].advisory);
     }
 }

@@ -251,6 +251,18 @@ impl EventTurns {
             }
         }
     }
+    fn record_withdrawn(&self, source: &str, at_ms: i64) -> Result<(), String> {
+        if let Some(persistence) = lock(&self.persistence).as_mut() {
+            let before = persistence.clone();
+            let slot = persistence.store.withdrawn_advisories.entry(source.to_owned()).or_insert(at_ms);
+            *slot = (*slot).max(at_ms);
+            if let Err(error) = persistence.write() {
+                *persistence = before;
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
     fn synchronize_held(&self, held: &HashMap<String, Vec<WakeEvent>>) -> Result<(), String> {
         if let Some(persistence) = lock(&self.persistence).as_mut() {
             let before = persistence.clone();
@@ -736,6 +748,7 @@ impl OrchestratorWakes {
             let path = settings_path.with_file_name("orchestrator-wake-events.json");
             let mut saved = store::WakeStore::read(&path);
             saved.establish_final_handback_history(workspace.has_locally_authenticated_final_handbacks());
+            state.core.seed_withdrawn(saved.withdrawn_advisories.clone());
             let mut retired_generations = HashMap::new();
             let mut generations = HashMap::new();
             let mut legacy_retired = HashMap::new();
@@ -2738,6 +2751,10 @@ impl OrchestratorWakes {
             let line = format!("{} — worker reports from {peer} are not arriving: the link to it is down", label(&state, &worker));
             let mut event = make_event(&mut state, &worker, WakeEventKind::WorkerReport, format!("peerdown:{peer}:{outage}"), &line, now);
             event.id = mast_proto::derive_id(&format!("{peer}:{outage}:{parent}"), "peer-unreachable-wake");
+            // Context, never a reason for a turn: an idle, finished or
+            // archived-soon parent must not be woken (and spend tokens) over a
+            // link that is down. It rides in the next real wake.
+            event.advisory = true;
             event.report = Some(format!(
                 "[The link to paired device {peer} is down: {detail}. Reports from your workers on it stay queued there and arrive once the link is back. Check the saved URL in `mast peer list`, or read a worker's chat through that peer's Mast MCP server.]"
             ));
@@ -2755,6 +2772,29 @@ impl OrchestratorWakes {
             }
         }
         told.len()
+    }
+
+    /// The link to `peer` is back: withdraw its link-down notices that no wake
+    /// has carried yet, so a recovered link is never reported as down later.
+    pub async fn note_peer_reachable(&self, peer: &str) -> bool {
+        let source = format!("peer:{peer}");
+        let now = self.now();
+        let dropped = lock(&self.inner.state).core.drop_advisory(&source, now);
+        // Remember it durably even when nothing was held: a notice may be out in
+        // a delivery that is cancelled (or survive a restart) and come back.
+        let this = self.clone();
+        match tokio::task::spawn_blocking(move || this.inner.event_turns.record_withdrawn(&source, now)).await {
+            Ok(Err(error)) => tracing::warn!(%error, "could not persist the withdrawn peer-unreachable marker"),
+            Err(error) => tracing::warn!(%error, "wake persistence worker failed"),
+            Ok(Ok(())) => {}
+        }
+        if dropped {
+            let this = self.clone();
+            if let Ok(Err(error)) = tokio::task::spawn_blocking(move || this.persist_held()).await {
+                tracing::warn!(%error, "could not persist the withdrawn peer-unreachable notice");
+            }
+        }
+        dropped
     }
 
     /// Whether `chat` is, or ever was, a Lead (its role row's chain, or a
@@ -3333,6 +3373,13 @@ impl OrchestratorWakes {
         if let Some(persistence) = lock(&self.inner.event_turns.persistence).as_ref() {
             state.core.discard_cancelled_handbacks(orch, &persistence.store.cancelled_handbacks);
         }
+        // Expiry is durable: an expired notice leaves the stored record too, so
+        // a restart does not reload it.
+        if state.core.expire_advisories(orch, now)
+            && let Err(error) = self.inner.event_turns.synchronize_held(&state.core.held_events())
+        {
+            tracing::warn!(%error, "could not save expired advisory removal");
+        }
         match state.core.decide(orch, now, ctx, force) {
             Decision::Nothing | Decision::Hold(_) => {}
             Decision::WaitUntil { at_ms, .. } => {
@@ -3542,6 +3589,7 @@ fn make_event(
         at_ms: now,
         repeats: 0,
         urgent: false,
+        advisory: false,
     }
 }
 
