@@ -215,6 +215,44 @@ Change:
 
 Not in scope: changing the offered size list (`WORKER_CONTEXT_WINDOW_SIZES`), or adding a harness.
 
+## 6c. Haiku 4.5 is out of date in the preview and in pricing (David, 2026-12-01)
+
+David's feedback on the W5-T11 dropdown preview: it shows Haiku 4.5. Cause traced at `821e5992a`
+(these files exist only in the W5-T11 tree, so the work starts after the cherry-pick of 8a0c29660 and
+821e5992a). Findings:
+
+1. **Preview fixture.** `preview_catalog()` in `crates/ui/src/work_outline/details_models.rs`
+   (:1852-1880 at 821e5992a) hard-codes `row("claude-haiku-4-5", "Haiku 4.5", ...)` at :1874. The
+   `details-models-space-editor` scene renders from it. Fix: the fixture lists the current models,
+   Haiku 5.5 (`claude-haiku-5-5`), Sonnet 5.5 and Opus 5.5, and no 4.x Haiku. It rides in W5-T12d's
+   preview commits, so the single light re-render shows the corrected dropdown.
+2. **Real app, catalog.** `static_models()` in `crates/harness/src/claude/catalog.rs` (:381-447) lists
+   both Haiku 4.5 (:433) and `HAIKU_5_5` (:440). 4.5 stays as an older, still-pickable model. No
+   change. Confirm step, done at this spec's base (`work/v030-w5t12d`): no user-facing default
+   resolves to 4.5.
+   - `CHEAPEST_CLAUDE_MODEL` (`proto/src/agent.rs:52`) is `claude-haiku-5-5`, and
+     `cheaper_claude_model` returns it for Sonnet. `DEFAULT_WORKER_CLAUDE_MODEL` is
+     `claude-sonnet-5-5`.
+   - Role and Space defaults carry no Haiku of their own: they hold whatever the user saved
+     (`model_defaults.rs` tests use `claude-haiku-5-5`).
+   - The Claude catalog's `ANTHROPIC_DEFAULT_HAIKU_MODEL: "haiku"` (`catalog.rs:225`, :259) passes the
+     bare alias to the Claude CLI, which resolves it. Not a Mast default; the pricing alias below is
+     the Mast-side half of the same thing.
+   - Remaining 4.5 text is test or story data: `ui/src/pickers.rs:6600` (a catalog fixture),
+     `ui/src/snapshot.rs:1695/1708` (a directive row's wording, "still Haiku 4.5") and
+     `engine/src/directives/memory/tests.rs:4`. No change, but the guard test below covers code paths.
+   - To re-check at implementation time: grep the final tree for `claude-haiku-4-5` outside tests and
+     the static catalog row. Any hit that is a default gets fixed in W5-T12d.
+3. **Real app, pricing.** `crates/engine/src/pricing.rs:34` maps `("haiku", "claude-haiku-4-5")` in
+   `OVERRIDES`, so a chat launched with model `haiku` is priced as 4.5. Fix: map it to
+   `claude-haiku-5-5`. Update `engine/src/pricing/tests.rs`: its LiteLLM fixture (:14) gains a
+   `claude-haiku-5-5` key with its own prices, and the alias assertion (:108) becomes
+   `price("haiku") == price("claude-haiku-5-5")`. Keep a test that `claude-haiku-4-5` still prices as
+   itself (:158, :161), since 4.5 remains selectable.
+
+Files: `ui/src/work_outline/details_models.rs` (fixture), `engine/src/pricing.rs` (alias),
+`engine/src/pricing/tests.rs`. Docs: none beyond the changelog fragment (one line).
+
 ## 7. Failure matrix
 
 Tests are unit (U) in `section_state.rs` / `details_sections_tests.rs`, or ui-flow (F) in
@@ -244,6 +282,9 @@ worker later.
 | Answer/Reply stay visible on a collapsed card | With the detail hidden, a request with options still draws its choice buttons, a reply-capable request its inline reply, and an open request its action row (:2112, :1912, :1748 build them from `open`, not `info_open`, and :2236 gates only the detail text). Resolve form (`resolving`) and request/artifact links also still draw. No `required-actions-info-<id>` selector exists. | F: `a_collapsed_request_card_keeps_answer_and_reply_controls` (asserts selectors for choices, reply and actions present, info selector absent) |
 | Reveal never opens a child | `reveal_section("directives")`, `("proposals")`, `("instructions")` and `sections.reveal(Project, "swarm")` open the section only: no `required-actions-info-*`, no expanded directive card, no instruction fold. A selected request revealed this way stays collapsed (N3). | F: `a_reveal_opens_the_section_but_no_child` over those ids |
 | Collapse all clears reveals | Reveal a section, run Collapse all: the section is closed, the id left `revealed`, the file holds an explicit closed entry, nested state is cleared. A later reveal opens it again. | U: `collapse_all_clears_revealed_ids` in `section_state.rs`; F: `collapse_all_closes_a_revealed_section` |
+| Preview fixture has no 4.x Haiku | `preview_catalog()` lists Haiku 5.5, Sonnet 5.5 and Opus 5.5 only. The `details-models-space-editor` dropdown draws those three and no "Haiku 4.5" or `claude-haiku-4-` row. | U (ui): `preview_catalog_has_no_4x_haiku`, plus F: `models_dropdown_preview_lists_current_models`. Target: `cargo test -p mast-ui details_models` |
+| The `haiku` alias prices as 5.5 | `price("haiku")` equals `price("claude-haiku-5-5")` and differs from 4.5's price in the fixture; a launch with model `haiku` is costed from the 5.5 row. `claude-haiku-4-5` still prices as itself. | U (engine): `the_haiku_alias_prices_as_haiku_5_5`, `haiku_4_5_still_prices_as_itself` in `pricing/tests.rs`. Target: `cargo test -p mast-engine pricing` |
+| No default model resolves to 4.5 | With nothing configured, the worker default, `CHEAPEST_CLAUDE_MODEL`, `cheaper_claude_model(sonnet)`, the Claude catalog default and the picker default (`default_model(ClaudeCode)` with no config file) are none of them `claude-haiku-4-5`. Plus whatever the grep in 6c finds. | U (proto/engine/harness): `no_default_model_is_haiku_4_5`, asserting each constant and function above, and the static catalog's default flag. Target: `cargo test -p mast-proto agent`, `-p mast-harness claude::catalog` |
 | Directive card state resets on collapse | Expand the directive card by click, collapse `directives`, reopen: the card is collapsed again. Starts collapsed on first draw (N2). | F: `reopening_directives_resets_the_card` |
 | Window: unset gives 200k on every harness | A Worker launch with no window set at any level starts at 200k on Claude, Codex, Antigravity and Cursor (the proto default, `proto/work_outline.rs:918`). Where a harness does not list 200k, it takes the nearest offered size at or below it and notes that. | U (engine, `model_defaults.rs`): `an_unset_window_is_200k_on_every_harness`, table-driven over `HarnessId` variants. Target: `cargo test -p mast-engine model_defaults` |
 | Window: a role value applies on every harness | A Worker default of 128k (and a reviewer default via the worker fallback) lands in `model_options.contextWindow` on each harness, with no "Codex only" note. An explicit launch window still wins. | U (engine): `a_role_window_is_applied_on_every_harness`, replacing `a_context_window_reaches_codex_only`. Target: `cargo test -p mast-engine model_defaults` |
