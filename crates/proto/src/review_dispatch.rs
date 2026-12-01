@@ -55,7 +55,9 @@ fn clean_artifact_ref(reference: &str) -> Option<String> {
     let id = reference.strip_prefix("mast-artifact:")?;
     let ok = !id.is_empty()
         && reference.len() <= MAX_COMPLETION_POINTER_BYTES
-        && id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
     ok.then(|| reference.to_owned())
 }
 
@@ -94,7 +96,10 @@ impl ReportCompletion {
         Ok(Self {
             tested_sha: sha,
             evidence: evidence[..end].to_owned(),
-            changelog_fragment_path: self.changelog_fragment_path.as_deref().and_then(clean_path_pointer),
+            changelog_fragment_path: self
+                .changelog_fragment_path
+                .as_deref()
+                .and_then(clean_path_pointer),
             doc_delta_paths: clean_list(&self.doc_delta_paths, clean_path_pointer),
             artifact_refs: clean_list(&self.artifact_refs, clean_artifact_ref),
         })
