@@ -103,8 +103,12 @@ impl WorkItemDetails {
     }
 
     /// The read-only chip on project and item pages.
-    pub(super) fn render_price_chip(&mut self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_price_chip(&mut self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         self.ensure_pricing_status(cx);
+        let synced = self.pricing.status.as_ref().is_some_and(|status| status["fetched_at_ms"].as_i64().is_some());
+        if !synced {
+            return None;
+        }
         div()
             .id("price-synced-chip")
             .debug_selector(|| "price-synced-chip".into())
@@ -116,6 +120,7 @@ impl WorkItemDetails {
             .text_color(theme.text_faint)
             .child(synced_label(self.pricing.status.as_ref()))
             .into_any_element()
+            .into()
     }
 
     /// The button, last-sync line and outcome in the Space root's models section.

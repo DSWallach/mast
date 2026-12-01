@@ -2425,7 +2425,7 @@ impl Render for WorkItemDetails {
                 .children(title_synced)
                 .when_some(created_by, |el, line| el.child(line))
                 .child(status_row)
-                .child(div().flex().child(price_chip))
+                .children(price_chip.map(|chip| div().flex().child(chip)))
                 .when_some(self.documentation_inventory.as_ref(), |el, inventory| {
                     let artifacts = inventory.get("artifacts").and_then(|v| v.as_array()).cloned().unwrap_or_default();
                     let pending = inventory.get("pending").and_then(|v| v.as_array()).cloned().unwrap_or_default();
