@@ -59,6 +59,7 @@ pub fn apply_land(
         exempt_receipts,
         findings,
         landed_commits,
+        ..
     } = &mut next;
     for row in rows.iter_mut() {
         // Already settled by this commit; a replay must not owe it again.

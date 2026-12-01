@@ -12,7 +12,10 @@
 //!
 //! See `docs/internal/living-docs.md`.
 
+pub mod doc_gate;
+pub mod dreaming;
 pub mod drift;
+pub mod inventory;
 pub mod land;
 pub mod read;
 pub mod rules;
@@ -25,6 +28,9 @@ pub use mast_proto::project_document_inventory::{
 };
 
 pub use drift::{DriftFinding, DriftKind, FsRepoTree, KnownSymbols, RepoTree, check_markdown};
+pub use inventory::{
+    ARTIFACT_TREE, ROOT_DOCS, is_inventoried_repo_doc, repo_doc_inventory, seeded_rules,
+};
 pub use rules::{SeedRule, default_seed_rules, merge_blast_radius, seed_rows, watch_matches};
 pub use staleness::DocStatusChange;
 pub use store::{ExemptReceipt, LivingDocStore, ProjectLedger};

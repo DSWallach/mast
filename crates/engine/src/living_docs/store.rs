@@ -38,6 +38,10 @@ pub struct ProjectLedger {
     pub findings: BTreeMap<String, Vec<DriftFinding>>,
     /// Recently applied lands, oldest first.
     pub landed_commits: Vec<String>,
+    /// `rule_id`s the dreaming pass already proposed, so none is proposed twice.
+    pub proposed_rules: Vec<String>,
+    /// What the last dreaming pass did, for the hand-off.
+    pub last_dream: Option<super::dreaming::DreamRecord>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
