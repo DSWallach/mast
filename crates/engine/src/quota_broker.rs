@@ -950,10 +950,10 @@ fn evaluate_reading_for_model(
             ordinal += 1;
         }
     }
-    if let Some(credit) = reading.credit_budget_fraction {
-        if !consider(ordinal, credit, all_inflight, None) {
-            return None;
-        }
+    if let Some(credit) = reading.credit_budget_fraction
+        && !consider(ordinal, credit, all_inflight, None)
+    {
+        return None;
     }
 
     limiting.map(|lim| (res_scope, lim))
@@ -1728,6 +1728,7 @@ impl QuotaBroker {
         (decision, id, config)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn decide_locked(
         &self,
         state: &mut State,
@@ -3846,9 +3847,11 @@ mod tests {
         }
 
         // Per-provider hard_cap override (0.90) + PinnedFreeze (freeze_cap=0.80 -> effective cap 0.80).
-        let mut cfg = BrokerConfig::default();
-        cfg.policy = ProviderQuotaPolicy::PinnedFreeze;
-        cfg.freeze_cap = 0.80;
+        let mut cfg = BrokerConfig {
+            policy: ProviderQuotaPolicy::PinnedFreeze,
+            freeze_cap: 0.80,
+            ..BrokerConfig::default()
+        };
         cfg.provider_hard_caps[Provider::Antigravity as usize] = Some(0.90);
         let reading = ProbeReading {
             windows: vec![agy_window("Gemini · 5h", "Gemini Models", 0.79, None, &["Gemini 4 Neon"])],
