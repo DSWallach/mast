@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 
 mod client;
 pub mod device_room;
+pub mod model_recommendations;
 mod server;
 
 pub use client::{PEER_CLIENT_HEADER, RpcClient, RpcSubscription, connect_ws, connect_ws_bearer, connect_ws_peer};
@@ -58,6 +59,8 @@ pub mod methods {
     pub const GET_LIVING_DOCS: &str = "GetLivingDocs";
     /// Read-only: the model-fit ledger aggregated by launch role, plus the raw runs.
     pub const GET_MODEL_STATS: &str = "GetModelStats";
+    /// Read-only: the model, effort and window the ledger suggests per launch role.
+    pub const GET_MODEL_RECOMMENDATIONS: &str = "GetModelRecommendations";
     /// Read-only: the cached price list's version, fetch time and last sync outcome.
     pub const GET_PRICING_STATUS: &str = "GetPricingStatus";
     /// Fetch the price list now (the Space root's "Re-fetch pricing" button).

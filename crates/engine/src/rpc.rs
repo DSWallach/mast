@@ -85,6 +85,7 @@ use crate::workspace_host::WorkspaceHost;
 mod build_watch;
 mod directives;
 mod forwarding_policy;
+mod model_recommendations;
 mod quota_settings;
 mod transcript_streams;
 mod wire_parameters;
@@ -2743,6 +2744,24 @@ impl RpcService for EngineRpc {
                 let stats = crate::model_fit::read_model_stats(&self.workspace.store_root())
                     .map_err(|e| RpcError::Failed(e.to_string()))?;
                 RpcReply::value(&stats)
+            }
+            methods::GET_MODEL_RECOMMENDATIONS => {
+                let p: mast_rpc::model_recommendations::ModelRecommendationsParams = parse_params(params)?;
+                self.workspace
+                    .space(&p.space_id)
+                    .map_err(|err| RpcError::Failed(err.to_string()))?
+                    .ok_or_else(|| RpcError::Failed("Space not found".into()))?;
+                let snapshot = self.work_outline.snapshot(&p.space_id);
+                let prices_synced_at = crate::pricing::shared(&self.repos.data_dir().join("pricing"))
+                    .snapshot()
+                    .map(|prices| prices.fetched_at_ms());
+                let store_root = self.workspace.store_root().to_path_buf();
+                let reply = tokio::task::spawn_blocking(move || {
+                    model_recommendations::compute(&store_root, &snapshot, &p, prices_synced_at)
+                })
+                .await
+                .map_err(|e| RpcError::Failed(e.to_string()))??;
+                RpcReply::value(&reply)
             }
             methods::GET_PRICING_STATUS => RpcReply::value(&crate::pricing::status_json(
                 &crate::pricing::shared(&self.repos.data_dir().join("pricing")),

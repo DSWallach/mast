@@ -198,7 +198,7 @@ required minimum is.
 - Budget: the section holds at most **one `Recommendation` per role** (top-N with N = 1 per role, at most 6 roles), and
   each carries at most **3 runner-up candidates** with only `(model, n, lower_bound, upper_bound)`. `why` is capped at
   **240 characters** (truncated at a character boundary with a trailing `…`). The section is computed from the rows
-  already loaded, never by a second scan, so a ledger of any size adds at most about 6 KB to `model_stats`. The RPC uses
+  already loaded, never by a second scan, so a ledger of any size adds at most 8 KB to `model_stats` (the row 63 assert). The RPC uses
   the same caps.
 - Schema: the ledger `SCHEMA_VERSION` is **not bumped**. No new table or column is written. Everything is a read-time
   projection, and the new JSON keys are additive.
@@ -260,7 +260,7 @@ modelled on `quota_settings.rs` and `token_usage_rpc.rs`; ledger-level and dispa
 | 31 | Reviewer: only same-family candidates have n ≥ 5 | Same-family candidate suggested, `why` says no cross-family data | unit, ENG-LIB: `reviewer_falls_back_to_same_family` |
 | 32 | Reviewer yield counts high+medium, ignores low/other | Matches hand-computed yield | unit, ENG-LIB: `reviewer_yield_ignores_low_findings` |
 | 33 | Context overload at 9% | Window rule keeps the current window | unit, ENG-LIB: `overload_below_ten_percent_keeps_window` |
-| 34 | Context overload at exactly 10% and above | Smallest larger offered window that satisfies the p90 rule; if none, no window suggestion | unit, ENG-LIB: `overload_at_or_above_ten_percent_raises_window` |
+| 34 | Context overload at 10% or more (`overload_at_or_above_ten_percent_raises_window`) | Smallest larger offered window that satisfies the p90 rule; if none, no window suggestion | unit, ENG-LIB: `overload_at_or_above_ten_percent_raises_window` |
 | 35 | Fewer than 5 known peaks | No window suggestion; unknown peaks never count as overloads | unit, ENG-LIB: `unknown_peaks_give_no_window_suggestion` |
 | 36 | Lead, Manager, Coordinator with strong model stats | Window-only suggestion, never a model or effort | unit, ENG-LIB: `standing_roles_get_window_only` |
 | 37 | Forwarding to a peer without the RPC | Peer answers `unknown method`; UI keeps the last value or "Collecting data", no retry storm, no error toast | unit, UI-LIB: `unknown_method_from_peer_leaves_collecting` (fake RPC; the engine side is row 62) |

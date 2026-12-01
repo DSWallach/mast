@@ -28,6 +28,12 @@ mod tests {
     fn a_forwarded_price_refetch_outlasts_the_fetch_timeout() {
         assert!(forward_deadline(methods::REFETCH_PRICING) > crate::pricing::FETCH_TIMEOUT);
     }
+
+    #[test]
+    fn model_recommendations_is_forwardable_like_model_stats() {
+        assert!(forwardable(methods::GET_MODEL_RECOMMENDATIONS));
+        assert!(forwardable(methods::GET_MODEL_STATS));
+    }
 }
 
 /// ControlRpc methods that honor `targetDeviceId` (feature-inventory §2.1). Extend this
@@ -53,6 +59,7 @@ pub(super) fn forwardable(method: &str) -> bool {
             | methods::GET_QUOTA_HEADROOM
             | methods::GET_LIVING_DOCS
             | methods::GET_MODEL_STATS
+            | methods::GET_MODEL_RECOMMENDATIONS
             | methods::GET_PRICING_STATUS
             | methods::REFETCH_PRICING
             // The ledger is replicated; forwarding only picks the answering device.

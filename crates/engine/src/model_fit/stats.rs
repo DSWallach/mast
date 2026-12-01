@@ -18,6 +18,17 @@ pub struct ModelStats {
     pub roles: Vec<Value>,
     pub terminal_attempts: Vec<OutcomeProjection>,
     pub outcomes: Vec<Value>,
+    /// Added after the fields above; a reader of the older shape ignores it.
+    pub recommendations: StatsRecommendations,
+}
+
+/// At most one entry per role, each with at most three runner-ups and a `why`
+/// of at most 240 characters.
+#[derive(Debug, Default, Serialize)]
+pub struct StatsRecommendations {
+    pub ledger_available: bool,
+    pub data_as_of: Option<i64>,
+    pub recommendations: Vec<mast_rpc::model_recommendations::RoleRecommendation>,
 }
 
 /// Allowlisted terminal observations. A missing optional field is a gap in
@@ -149,8 +160,38 @@ pub fn read_model_stats(root: &Path) -> Result<ModelStats, EngineError> {
         } else {
             ("r.est_cost_micros", "NULL", "'unknown'", "NULL")
         };
+        // The scored outcome of a run's newest terminal attempt carries the canary
+        // flag, the peak context and the model version. Runs with no such link
+        // predate those fields: their values are null and `canary_unknown` is set.
+        let scored = |column: &str| {
+            if version >= 3 {
+                format!(
+                    "(SELECT {column} FROM run_terminal_attempts a
+                      JOIN model_outcomes o ON o.outcome_id=a.scored_outcome_id
+                      WHERE a.record_id=r.record_id ORDER BY a.at DESC,a.attempt_id DESC LIMIT 1)"
+                )
+            } else {
+                "NULL".to_owned()
+            }
+        };
+        let canary = scored("CASE o.canary WHEN 1 THEN 'true' WHEN 0 THEN 'false' END");
+        let peak = scored("o.peak_context_tokens");
+        let model_version = scored("NULLIF(o.version,'')");
+        let scored_result = scored("o.result");
+        let scored_attribution = scored("o.attribution");
+        let terminal_outcome = if version >= 3 {
+            "(SELECT a.terminal_outcome FROM run_terminal_attempts a
+              WHERE a.record_id=r.record_id ORDER BY a.at DESC,a.attempt_id DESC LIMIT 1)"
+        } else {
+            "NULL"
+        };
         json_rows(&tx, &format!(
             "SELECT json_object(
+                'peak_context_tokens',{peak},'model_version',{model_version},'tier',r.tier,
+                'scored_result',{scored_result},'scored_attribution',{scored_attribution},
+                'terminal_outcome',{terminal_outcome},
+                'experiment_pinned',json(CASE r.experiment_pinned WHEN 0 THEN 'false' ELSE 'true' END),
+                'canary',json({canary}),'canary_unknown',json(CASE WHEN {canary} IS NULL THEN 'true' ELSE 'false' END),
                 'record_id',r.record_id,'kind',r.kind,'work_item_id',r.work_item_id,'chat_id',r.chat_id,
                 'task_class',json(r.task_class),'harness',r.harness,'model',r.model,'effort',r.effort,
                 'input',v.input,'output',v.output,'cache_read',v.cache_read,'cache_write',v.cache_write,
@@ -203,13 +244,37 @@ pub fn read_model_stats(root: &Path) -> Result<ModelStats, EngineError> {
     } else {
         Vec::new()
     };
-    Ok(ModelStats {
+    let mut stats = ModelStats {
         ledger_available: true,
         roles: aggregate_roles(&runs),
         runs,
         terminal_attempts,
         outcomes,
-    })
+        recommendations: StatsRecommendations::default(),
+    };
+    stats.recommendations = space_recommendations(&stats);
+    Ok(stats)
+}
+
+/// The Space-wide recommendations against the Space defaults, from the rows
+/// already loaded.
+fn space_recommendations(stats: &ModelStats) -> StatsRecommendations {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as i64);
+    let inputs = super::recommend_role::Inputs {
+        now_ms,
+        project_id: None,
+        project_of: &|_| None,
+        effective: &|_| super::recommend_role::Effective::default(),
+        offered_windows: &|_| Vec::new(),
+    };
+    let found = super::recommend_role::recommend(stats, &inputs, None);
+    StatsRecommendations {
+        ledger_available: true,
+        data_as_of: found.data_as_of,
+        recommendations: found.items,
+    }
 }
 
 /// Group task runs by launch role. Known token counts are summed and an unmeasured
