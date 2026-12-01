@@ -2111,7 +2111,7 @@ pub mod agent_tools {
                 p("model", "target model id; omit to keep the worker's"),
                 p("accountId", "managed account of the target harness"),
                 p("when", "after_turn (default) or now, which interrupts the running turn"),
-                p("reason", "short note for the successor, at most 200 characters"),
+                p("reason", "short reason recorded with the request, at most 200 characters"),
             ],
             example: r#"{"chat": "<worker chat id>", "harness": "codex", "idempotencyKey": "swap-worker-1"}"#,
         },

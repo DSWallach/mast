@@ -5,6 +5,7 @@
 #![allow(clippy::disallowed_methods)] // spawn sites here are tests
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -106,7 +107,22 @@ async fn host(gated: bool) -> (Rig, tempfile::TempDir) {
     (rig, tmp)
 }
 
+/// A host whose successor turns pass the per-turn provider admission, which
+/// reads the offline quota fixture.
+async fn host_with_turn_gate() -> (Rig, tempfile::TempDir) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    let rig = boot_with(&root, false, true, true).await;
+    (rig, tmp)
+}
+
 async fn boot(root: &std::path::Path, gated: bool, first_boot: bool) -> Rig {
+    boot_with(root, gated, first_boot, false).await
+}
+
+/// `turn_gate` keeps the per-turn provider admission, which reads the offline
+/// quota fixture; the launch-time check stays off either way.
+async fn boot_with(root: &std::path::Path, gated: bool, first_boot: bool, turn_gate: bool) -> Rig {
     let (repo, data) = (root.join("repo"), root.join("data"));
     let runs: Runs = Arc::default();
     let gate = Arc::new(Notify::new());
@@ -122,7 +138,7 @@ async fn boot(root: &std::path::Path, gated: bool, first_boot: bool) -> Rig {
     let core = EngineCore::assemble(&data, Arc::new(registry), HarnessId::ClaudeCode, None).unwrap();
     // The scripted harnesses have no provider to read, so the launch gate would
     // hold every successor turn; admission has its own tests.
-    core.test_disable_quota_gate();
+    if turn_gate { core.test_disable_launch_quota_gate(); } else { core.test_disable_quota_gate(); }
     let quota = core.offline_quota_fixture();
     let client = mast_rpc::memory_client(core.rpc_service());
     let item = derive_id(MANAGED_ITEM_OP, roles::ITEM);
@@ -523,4 +539,138 @@ async fn a_cancelled_drain_stays_cancelled_on_a_fresh_host_and_allows_an_explici
     let reply = swap(&second, args).await.unwrap();
     assert_eq!(reply["status"], "swapped");
     assert_eq!(swapped_runs(&second).len(), 1);
+}
+
+fn run_position(rig: &Rig, needle: &str) -> Option<usize> {
+    rig.runs.lock().unwrap().iter().position(|(_, _, prompt)| prompt.contains(needle))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dispatch_reservation_holds_the_swap_start_until_its_turn_has_run() {
+    let (rig, _tmp) = host(false).await;
+    let chat = worker(&rig, MANAGED_ITEM_OP, "launch-reserved", Some("manager"), HarnessId::ClaudeCode).await;
+    until("the source turn", || rig.runs.lock().unwrap().len() == 1).await;
+    settle().await;
+    // The queue drain takes its row under a dispatch reservation. The hook
+    // keeps it there, after the take and before the send.
+    let source = chat.clone();
+    let (reached, release) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    let (seen, open) = (reached.clone(), release.clone());
+    rig.core.sessions.agent_tokens().manager_status().set_test_hook(Some(Arc::new(move |event, chat| {
+        if event != "queued_delivery_crash_after_take" || chat != source.as_str() { return false; }
+        seen.store(true, Relaxed);
+        while !open.load(Relaxed) { std::thread::sleep(Duration::from_millis(10)); }
+        false
+    })));
+    rig.core.doc_host.queue_message(&chat, "queued during the race", Vec::new()).unwrap();
+    let (host, doc) = (rig.core.doc_host.clone(), rig.core.doc_host.open(&chat).unwrap());
+    tokio::spawn(async move { host.drain_queue(&doc).await });
+    until("the reserved dispatch", || reached.load(Relaxed)).await;
+
+    let args = json!({"chat": chat, "harness": "codex", "idempotencyKey": "reserved"});
+    assert_eq!(swap(&rig, args.clone()).await.unwrap()["status"], "scheduled");
+    settle().await;
+    assert!(swapped_runs(&rig).is_empty(), "the swap did not start under a reserved dispatch");
+    assert_eq!(children_of_manager(&rig), vec![chat.clone()]);
+    assert!(mast_engine::task_checkpoint::list(&rig.root.join("repo")).unwrap().is_empty());
+    assert!(run_position(&rig, "queued during the race").is_none());
+
+    // The queued turn runs on the source first; only then does the swap start.
+    release.store(true, Relaxed);
+    until("the swap after the queued turn", || !swapped_runs(&rig).is_empty()).await;
+    settle().await;
+    let (queued, swapped) = (run_position(&rig, "queued during the race"), run_position(&rig, "was swapped to this chat"));
+    assert!(queued.is_some_and(|queued| queued < swapped.unwrap()), "{queued:?} {swapped:?}");
+    assert_eq!(swapped_runs(&rig).len(), 1);
+    assert_eq!(replayed_swap(&rig, args).await["successorChatId"], rig.core.workspace.handed_off_to(&chat).unwrap().as_str());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_queued_message_and_a_swap_racing_for_the_turn_boundary_never_both_start() {
+    let (rig, _tmp) = host(true).await;
+    let chat = worker(&rig, MANAGED_ITEM_OP, "launch-boundary", Some("manager"), HarnessId::ClaudeCode).await;
+    until("the running turn", || rig.core.sessions.turn_in_flight(&chat)).await;
+    rig.core.doc_host.queue_message(&chat, "queued at the boundary", Vec::new()).unwrap();
+    let args = json!({"chat": chat, "harness": "codex", "idempotencyKey": "boundary"});
+    assert_eq!(swap(&rig, args.clone()).await.unwrap()["status"], "scheduled");
+
+    // The first turn ends: the queue drain and the swap both wake at the
+    // boundary. If the queued turn wins, it is gated and holds the swap back
+    // until it is released too.
+    for _ in 0..300 {
+        rig.gate.notify_one();
+        if !swapped_runs(&rig).is_empty() { break; }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    settle().await;
+    assert_eq!(swapped_runs(&rig).len(), 1);
+    let (queued, swapped) = (run_position(&rig, "queued at the boundary"), run_position(&rig, "was swapped to this chat").unwrap());
+    assert!(queued.is_none_or(|queued| queued < swapped), "the source never starts a turn after the swap started: {queued:?} {swapped}");
+    assert_eq!(replayed_swap(&rig, args).await["successorChatId"], rig.core.workspace.handed_off_to(&chat).unwrap().as_str());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_started_swap_to_a_harness_that_went_over_cap_holds_its_successor_until_the_reading_drops() {
+    let (rig, _tmp) = host_with_turn_gate().await;
+    rig.quota.set_reading(HarnessId::ClaudeCode, 0.1, 0.7);
+    rig.quota.set_reading(HarnessId::Codex, 0.1, 0.7);
+    let chat = worker(&rig, MANAGED_ITEM_OP, "launch-over-cap", Some("manager"), HarnessId::ClaudeCode).await;
+    until("the source turn", || rig.runs.lock().unwrap().len() == 1).await;
+    settle().await;
+    let source = chat.clone();
+    let (started, park) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(true)));
+    let (seen, parked) = (started.clone(), park.clone());
+    rig.core.sessions.agent_tokens().manager_status().set_test_hook(Some(Arc::new(move |event, chat| {
+        if event != "worker_swap_started" || chat != source.as_str() { return false; }
+        seen.store(true, Relaxed);
+        parked.load(Relaxed)
+    })));
+    let args = json!({"chat": chat, "harness": "codex", "idempotencyKey": "over-cap"});
+    assert_eq!(swap(&rig, args.clone()).await.unwrap()["status"], "scheduled");
+    until("the durable start", || started.load(Relaxed)).await;
+
+    // The target went over its cap after the start, which cannot be undone.
+    rig.quota.set_reading(HarnessId::Codex, 0.9, 0.7);
+    park.store(false, Relaxed);
+    settle().await;
+    settle().await;
+    assert!(swapped_runs(&rig).is_empty(), "the successor's turn is held while the target is over its cap");
+    assert_eq!(rig.runs.lock().unwrap().len(), 1);
+    assert_eq!(children_of_manager(&rig).len(), 2, "one successor, queued once however often the swap retries");
+    // The source stays blocked: a message queued on it is not run.
+    rig.core.doc_host.queue_message(&chat, "queued while held", Vec::new()).unwrap();
+    let source_doc = rig.core.doc_host.open(&chat).unwrap();
+    rig.core.doc_host.drain_queue(&source_doc).await;
+    assert!(run_position(&rig, "queued while held").is_none());
+    assert_eq!(swap(&rig, args.clone()).await.unwrap()["status"], "scheduled");
+
+    rig.quota.set_reading(HarnessId::Codex, 0.1, 0.7);
+    until("the successor's turn once the reading drops", || !swapped_runs(&rig).is_empty()).await;
+    until("the finished hand-off", || rig.core.workspace.handed_off_to(&chat).is_some()).await;
+    settle().await;
+    assert_eq!(swapped_runs(&rig).len(), 1, "the successor's turn started once");
+    assert_eq!(children_of_manager(&rig).len(), 2);
+    assert_eq!(replayed_swap(&rig, args).await["replayed"], true);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_swap_to_a_harness_already_over_its_cap_is_refused_before_it_claims_the_slot() {
+    let (rig, _tmp) = host(false).await;
+    let chat = worker(&rig, MANAGED_ITEM_OP, "launch-refused", Some("manager"), HarnessId::ClaudeCode).await;
+    until("the source turn", || rig.runs.lock().unwrap().len() == 1).await;
+    settle().await;
+    rig.quota.set_reading(HarnessId::Codex, 0.9, 0.7);
+    let args = json!({"chat": chat, "harness": "codex", "idempotencyKey": "refused"});
+    let refused = swap(&rig, args.clone()).await.unwrap_err();
+    assert!(refused.contains("usage cap"), "{refused}");
+    settle().await;
+    assert_eq!(children_of_manager(&rig), vec![chat.clone()]);
+    assert!(swapped_runs(&rig).is_empty());
+    assert!(mast_engine::task_checkpoint::list(&rig.root.join("repo")).unwrap().is_empty());
+
+    // Nothing was recorded, so the slot is still free once the target has room.
+    rig.quota.set_reading(HarnessId::Codex, 0.1, 0.7);
+    let reply = swap(&rig, json!({"chat": chat, "harness": "codex", "idempotencyKey": "after-refusal"})).await.unwrap();
+    assert_eq!(reply["status"], "swapped");
+    assert_eq!(swapped_runs(&rig).len(), 1);
 }

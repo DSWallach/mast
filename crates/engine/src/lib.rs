@@ -349,6 +349,12 @@ impl EngineCore {
         self.sessions.test_disable_quota();
         self.work_item_launch.test_disable_quota();
     }
+    /// Skip only the launch-time quota check, so the per-turn gate still reads the offline fixture.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn test_disable_launch_quota_gate(&self) {
+        self.work_item_launch.test_disable_quota();
+    }
     #[cfg(debug_assertions)]
     #[doc(hidden)]
     pub fn test_inject_work_item_launch_fault(&self, step: work_outline_launch::LaunchStep) {

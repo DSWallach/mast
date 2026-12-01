@@ -745,6 +745,16 @@ impl TurnGate {
         let Some(provider) = provider_of(harness_id) else {
             return self.hold_unavailable(&attempt, harness_id, None);
         };
+        if let Some(readings) = self.service.0.offline.get() {
+            // The offline fixture stands in for the broker: a turn is admitted
+            // while its harness reads under the cap, and held otherwise.
+            let room = lock(readings).get(&harness_id).is_some_and(|&(used, cap)| used < cap);
+            return if room {
+                self.record_untracked(&attempt, harness_id)
+            } else {
+                self.hold_unavailable(&attempt, harness_id, Some(provider))
+            };
+        }
         let Ok(broker) = self.service.broker(&self.accounts, usage, &self.store_root) else {
             return self.hold_unavailable(&attempt, harness_id, Some(provider));
         };

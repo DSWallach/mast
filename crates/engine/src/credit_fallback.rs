@@ -1279,6 +1279,12 @@ impl CreditFallback {
                 request.harness = Some(harness);
                 let replacement = recorded_swap(&self.workspace, chat, false).map_err(|error| error.to_string())?.is_some();
                 if replacement && request.drain { return Ok(SwapOutcome::Scheduled); }
+                // A started swap cannot be cancelled, so a target already over its cap would
+                // hold the source until the provider recovers: refuse before the slot is claimed.
+                let account = request.account.as_deref().unwrap_or("");
+                if known(self.headroom.as_ref(), harness, account, request.model.as_deref()).is_some_and(|share| share <= 0.0) {
+                    return Err(format!("{} is at its usage cap; swap again once it has room", harness_name(harness)));
+                }
                 self.workspace.ledger_claim(&swap_request_prefix(chat, replacement), &request.encode())
                     .map_err(|error| error.to_string())?;
             }
