@@ -23,6 +23,9 @@ fn default_reply(
     method: &str,
     params: &serde_json::Value,
 ) -> Result<serde_json::Value, mast_rpc::RpcError> {
+    if method == mast_rpc::methods::GET_MODEL_RECOMMENDATIONS {
+        return Err(mast_rpc::RpcError::Failed("unknown method".into()));
+    }
     Ok(match method {
         "PrStatus" => {
             let repo = params["repo"].as_str().unwrap_or("launch");
