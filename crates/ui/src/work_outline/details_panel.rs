@@ -322,6 +322,11 @@ pub(crate) struct WorkItemDetails {
     editing_title: bool,
     /// Which sections are open, per item kind (`section_state`).
     sections: super::section_state::SectionStore,
+    /// One focus handle per section header, so Tab reaches it and Enter or
+    /// Space toggles it.
+    section_focus: std::collections::HashMap<&'static str, FocusHandle>,
+    /// Sections that were forced open on the last render.
+    forced_sections: HashSet<&'static str>,
     description_input: Entity<ComposerInput>,
     waiting_input: Entity<ComposerInput>,
     editing_description: bool,
@@ -619,6 +624,8 @@ impl WorkItemDetails {
             title_input,
             editing_title: false,
             sections: super::section_state::SectionStore::default(),
+            section_focus: std::collections::HashMap::new(),
+            forced_sections: HashSet::new(),
             description_input,
             waiting_input,
             editing_description: false,
@@ -1139,19 +1146,7 @@ impl WorkItemDetails {
     }
 }
 
-/// A group label and its sections, or nothing when the group has none.
-fn section_group(
-    selector: &'static str,
-    label: &'static str,
-    sections: Vec<Option<AnyElement>>,
-    theme: &Theme,
-) -> Vec<AnyElement> {
-    let mut group: Vec<AnyElement> = sections.into_iter().flatten().collect();
-    if !group.is_empty() {
-        group.insert(0, crate::components::detail_group_label(selector, label, theme).into_any_element());
-    }
-    group
-}
+pub(super) use sections_support::{one, section_group};
 
 impl WorkItemDetails {
     /// Breadcrumbs (the Space root, then each ancestor as a link), the panel

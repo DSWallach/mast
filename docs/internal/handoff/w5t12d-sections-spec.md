@@ -112,7 +112,7 @@ Where children auto-expand today, found by reading the code:
 | N1 | `required_actions_view.rs:1534-1538` | `detail_default` is true when the request has options, when `single_open`, or when it is the `selected_request`. `info_open` is also always true for a rule proposal. So opening Required actions expands its cards. | `detail_default` becomes `false`. Rule proposals stop forcing `info_open` and read `info_visibility` like any card. An explicit click still sets `info_visibility`. A request that needs an answer keeps its Answer/Reply controls visible on the collapsed card, only the optional detail text is hidden. |
 | N2 | `directive_card.rs:425` | `CardState { collapsed: false }`: the directive review card starts expanded. | `collapsed: true`. `set_card_collapsed` is unchanged. |
 | N3 | `required_actions_view.rs:2587` | `selected_request` only moves the row to the top (and under a "Selected" heading in the global list). It opens the card through `detail_default` (N1). | Keep the reordering, drop the open with N1. Selecting (for example from a deep link) must not expand. |
-| N4 | In-memory sets `templates.expanded`, `friction.expanded`, `instructions_expanded`, `models.why_open`, plus two more that the first draft missed: the directive card's per-project `CardState.collapsed` (`directive_card.rs:43`, set by `set_card_collapsed` at :580) and `RequiredActionsView.info_visibility` (`required_actions_view.rs:438`) | Default closed (after N1/N2), but they survive a parent collapse and reopen, so a reopened section can show a child open that the user opened a long time ago. `info_visibility` is a separate gpui entity (`WorkItemDetails.required_actions`), and today it is cleared only for resolved rows (:2584), never on a section collapse. The directive `collapsed` flag is never reset except by its own buttons. | Session-only. Collapsing a section (click, Collapse all) clears the nested state that belongs to it: for `directives`, set every `CardState.collapsed` back to `true`; for `required-actions`, clear `info_visibility` (cross-entity, see §6). Reopening always shows every child collapsed. Deterministic, easy to test. A section kept open by `forced_open` is not collapsing, so its nested state is left as the user has it. |
+| N4 | In-memory sets `templates.expanded`, `friction.expanded`, `instructions_expanded`, `models.why_open`, plus two more that the first draft missed: the directive card's per-project `CardState.collapsed` (`directive_card.rs:43`, set by `set_card_collapsed` at :580) and `RequiredActionsView.info_visibility` (`required_actions_view.rs:438`) | Default closed (after N1/N2), but they survive a parent collapse and reopen, so a reopened section can show a child open that the user opened a long time ago. `info_visibility` is a separate gpui entity (`WorkItemDetails.required_actions`), and today it is cleared only for resolved rows (:2584), never on a section collapse. The directive `collapsed` flag is never reset except by its own buttons. | Session-only. Collapsing a section (click, Collapse all) clears the nested state that belongs to it: for `directives`, set every `CardState.collapsed` back to `true`; for `required-actions`, clear `info_visibility` (cross-entity, see §6). Reopening always shows every child collapsed. Deterministic, easy to test. A section kept open by `forced_open` is not collapsing, so its nested state is left as the user has it. When the forcing rule ends and the section then draws closed without a toggle, the same clear runs once (`note_forced_open` in `details_sections.rs`), so reopening still shows children collapsed. |
 
 Reveal (`reveal_section`, `SectionStore::reveal`, `section_state.rs:263`) is the selection- and
 draft-driven open path. Callers: `details_directives.rs:454`, `details_user_actions.rs:72`, `:117`,
@@ -194,6 +194,17 @@ Change:
      proto. Update the module doc.
    - A new `levels_of`-style closure `choices_of(HarnessId, Option<&str>) -> Option<Vec<u64>>` is passed
      in beside `HarnessLevels`, so tests can fake any harness and the engine names none.
+   **Decision (reviewer note a, 2026-12-01).** An explicit window the harness does not offer is kept as
+   named, not lowered: the user chose it, and the harness's own last guard (Codex `within_model_limit`)
+   drops what the model cannot run. Only a resolved role default is lowered, to the nearest offered size
+   at or below it with a note, and a default below every offered size starts at 200K with a note. The
+   launch never fails on a window.
+
+   **As implemented (deviation, flagged to the coordinator).** The engine has no synchronous per-harness
+   window catalog, so the offered sizes are not read from a `choices_of` closure. `model_defaults.rs`
+   applies the resolved window on every harness as its token count, and lowers only for Claude Code,
+   against the two sizes it offers (`CLAUDE_WINDOWS`: 200k, 1m). Codex keeps its own `within_model_limit`
+   guard. Antigravity and Cursor take the value as given. A catalog-driven `choices_of` is a follow-up.
 2. UI. Remove `CODEX_ONLY` and its tooltip, and the suffix at :220. A window cell is the value plus the
    source badge. For a role whose resolved harness lists no window option, show "Not set on <harness>"
    for that harness only. `window_choices` already narrows to the model's listed sizes.

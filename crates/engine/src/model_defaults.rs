@@ -3,11 +3,13 @@
 //! `mast_proto::model_defaults` for the precedence). One function serves every
 //! launch path that has a work-item snapshot; a launch with nothing configured
 //! comes out as it did before role defaults existed, except that a Claude
-//! launch is capped at [`CLAUDE_DEFAULT_CONTEXT_WINDOW`].
+//! launch starts at [`CLAUDE_DEFAULT_CONTEXT_WINDOW`]. A configured window
+//! applies on every harness: Claude lowers an unoffered default to the nearest
+//! offered one below it, and an explicit window is kept as named.
 
 use mast_proto::work_outline::WorkOutlineSnapshot;
 use mast_proto::{
-    ChatConfig, CreateChatForWorkItemParams, ExplicitChoice, FieldSource, HarnessId, LaunchRole, ReasoningLevel, SandboxLevel,
+    ChatConfig, CreateChatForWorkItemParams, ExplicitChoice, HarnessId, LaunchRole, ReasoningLevel, SandboxLevel,
     StandingRoleModel, resolve_layers,
 };
 
@@ -19,6 +21,21 @@ const CONTEXT_WINDOW_OPTION: &str = "contextWindow";
 /// after the Nov 29–30 2026 token spike (plan artifact
 /// f83291625e62efb0613c4ca8352ea0c9). Override per launch with `contextWindow`.
 const CLAUDE_DEFAULT_CONTEXT_WINDOW: &str = "200k";
+
+/// The windows Claude Code offers, as (tokens, option text).
+const CLAUDE_WINDOWS: [(u64, &str); 2] = [(200_000, "200k"), (1_000_000, "1m")];
+
+/// The Claude window for a resolved default of `tokens`: the largest offered
+/// one at or below it, or the default 200K when it is smaller than all of
+/// them. The flag says it was lowered. An explicit window a launch names is
+/// never passed through here.
+fn claude_window(tokens: u64) -> (&'static str, bool) {
+    let offered = CLAUDE_WINDOWS.iter().rev().find(|(size, _)| *size <= tokens);
+    match offered {
+        Some((size, text)) => (text, *size != tokens),
+        None => (CLAUDE_DEFAULT_CONTEXT_WINDOW, true),
+    }
+}
 
 /// The role a launch plays: a standing role's own, a role the caller named, or
 /// a worker for any other child of a chat. A launch with no parent chat and no
@@ -270,22 +287,24 @@ pub(crate) fn with_role_defaults(
                 }
             }
             if !config.model_options.contains_key(CONTEXT_WINDOW_OPTION) {
-                if let Some(tokens) = resolved.context_window.value {
-                    if config.harness == HarnessId::Codex {
-                        config.model_options.insert(CONTEXT_WINDOW_OPTION.into(), tokens.to_string().into());
-                    } else if resolved.context_window.source != FieldSource::Space {
-                        notes.push(format!(
-                            "The {} default context window applies to Codex only; ignored on {}.",
-                            role.as_str(),
-                            harness_name(config.harness)
-                        ));
+                match (resolved.context_window.value, config.harness) {
+                    (Some(tokens), HarnessId::ClaudeCode) => {
+                        let (window, lowered) = claude_window(tokens);
+                        if lowered {
+                            notes.push(format!(
+                                "The {} default context window {tokens} is not offered on Claude Code; started at {window}.",
+                                role.as_str()
+                            ));
+                        }
+                        config.model_options.insert(CONTEXT_WINDOW_OPTION.into(), window.into());
                     }
-                }
-                if config.harness == HarnessId::ClaudeCode {
-                    config.model_options.insert(
-                        CONTEXT_WINDOW_OPTION.into(),
-                        CLAUDE_DEFAULT_CONTEXT_WINDOW.into(),
-                    );
+                    (Some(tokens), _) => {
+                        config.model_options.insert(CONTEXT_WINDOW_OPTION.into(), tokens.to_string().into());
+                    }
+                    (None, HarnessId::ClaudeCode) => {
+                        config.model_options.insert(CONTEXT_WINDOW_OPTION.into(), CLAUDE_DEFAULT_CONTEXT_WINDOW.into());
+                    }
+                    (None, _) => {}
                 }
             }
         }
@@ -497,13 +516,22 @@ mod tests {
     }
 
     #[test]
-    fn a_context_window_reaches_codex_only() {
+    fn a_role_window_is_applied_on_every_harness() {
         let settings = WorkOutlineSpaceSettings { worker_context_window: Some(128_000), ..Default::default() };
-        let (codex, _) = run(&worker(HarnessId::Codex), Some(settings.clone()));
+        let (codex, notes) = run(&worker(HarnessId::Codex), Some(settings.clone()));
         assert_eq!(codex.model_options["contextWindow"], "128000");
-        let (claude, notes) = run(&worker(HarnessId::ClaudeCode), Some(settings));
-        assert_eq!(claude.model_options["contextWindow"], "200k", "the Space window is a Codex setting");
         assert!(notes.is_empty());
+        let (claude, notes) = run(&worker(HarnessId::ClaudeCode), Some(settings));
+        assert_eq!(claude.model_options["contextWindow"], "200k", "below the smallest offered window it starts at 200k");
+        assert_eq!(notes.len(), 1, "a lowered window is noted");
+        let wide = WorkOutlineSpaceSettings { worker_context_window: Some(1_000_000), ..Default::default() };
+        let (claude, notes) = run(&worker(HarnessId::ClaudeCode), Some(wide));
+        assert_eq!(claude.model_options["contextWindow"], "1m", "an offered window is applied as set");
+        assert!(notes.is_empty());
+        let between = WorkOutlineSpaceSettings { worker_context_window: Some(500_000), ..Default::default() };
+        let (claude, notes) = run(&worker(HarnessId::ClaudeCode), Some(between));
+        assert_eq!(claude.model_options["contextWindow"], "200k", "an unoffered window is lowered to the one below");
+        assert_eq!(notes.len(), 1);
         let item_level = role_setting(
             LaunchRole::Worker,
             RoleModelSetting { context_window: FieldSetting::Value(64_000), ..Default::default() },

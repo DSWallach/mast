@@ -78,6 +78,21 @@ pub fn detail_section(
     detail_section_with_header(id, None, title, summary, open, on_toggle, body, theme)
 }
 
+/// What makes a section header reachable from the keyboard: the focus handle
+/// the caller owns (this component holds no state) and the key handler that
+/// runs the same toggle a click does.
+pub struct SectionKeyboard {
+    pub focus: gpui::FocusHandle,
+    pub on_key_down: Box<dyn Fn(&gpui::KeyDownEvent, &mut gpui::Window, &mut gpui::App) + 'static>,
+}
+
+/// Whether `event` is a plain Enter or Space, the keys that toggle a header.
+pub fn is_toggle_key(event: &gpui::KeyDownEvent) -> bool {
+    let modifiers = event.keystroke.modifiers;
+    matches!(event.keystroke.key.as_str(), "enter" | "space")
+        && !(modifiers.platform || modifiers.control || modifiers.alt || modifiers.shift)
+}
+
 /// [`detail_section`] with the header selector overridden. The Tracker uses it
 /// to keep its existing `tracker-section-{key}` selectors.
 #[allow(clippy::too_many_arguments)]
@@ -88,6 +103,23 @@ pub fn detail_section_with_header(
     summary: Vec<SummaryChip>,
     open: bool,
     on_toggle: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+    body: impl FnOnce() -> gpui::AnyElement,
+    theme: &Theme,
+) -> Stateful<Div> {
+    detail_section_keyed(id, header_selector, title, summary, open, on_toggle, None, body, theme)
+}
+
+/// [`detail_section_with_header`] whose header can also take focus and toggle
+/// from Enter or Space when the caller supplies a [`SectionKeyboard`].
+#[allow(clippy::too_many_arguments)]
+pub fn detail_section_keyed(
+    id: &'static str,
+    header_selector: Option<SharedString>,
+    title: impl Into<SharedString>,
+    summary: Vec<SummaryChip>,
+    open: bool,
+    on_toggle: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+    keyboard: Option<SectionKeyboard>,
     body: impl FnOnce() -> gpui::AnyElement,
     theme: &Theme,
 ) -> Stateful<Div> {
@@ -127,6 +159,17 @@ pub fn detail_section_with_header(
         .child(div().min_w(px(0.0)).child(title))
         .child(div().flex_1())
         .children(summary.iter().map(|chip| summary_chip(chip, theme)))
+        .when_some(keyboard, |el, keyboard| {
+            let SectionKeyboard { focus, on_key_down } = keyboard;
+            el.track_focus(&focus).focus_visible(|style| style.border_1().border_color(theme.accent)).on_key_down(
+                move |event, window, cx| {
+                    if is_toggle_key(event) {
+                        cx.stop_propagation();
+                        on_key_down(event, window, cx);
+                    }
+                },
+            )
+        })
         .on_click(on_toggle);
     let mut frame = div()
         .id(section_selector.clone())

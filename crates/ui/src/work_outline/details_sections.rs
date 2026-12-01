@@ -8,6 +8,26 @@ use crate::components::SummaryChip;
 use crate::theme::Theme;
 use crate::work_outline::section_state::DetailKind;
 
+/// A group label and its sections, or nothing when the group has none.
+pub(super) fn section_group(
+    selector: &'static str,
+    label: &'static str,
+    sections: Vec<Option<AnyElement>>,
+    theme: &Theme,
+) -> Vec<AnyElement> {
+    let mut group: Vec<AnyElement> = sections.into_iter().flatten().collect();
+    if !group.is_empty() {
+        group.insert(0, crate::components::detail_group_label(selector, label, theme).into_any_element());
+    }
+    group
+}
+
+/// The first element of a section renderer's result, whether it returns one
+/// element or an optional one, for building a [`section_group`].
+pub(super) fn one<T: IntoElement>(rendered: impl IntoIterator<Item = T>) -> Option<AnyElement> {
+    rendered.into_iter().next().map(IntoElement::into_any_element)
+}
+
 impl WorkItemDetails {
     /// The kind of page this panel shows, which keys the stored open state.
     pub(super) fn detail_kind(&self) -> DetailKind {
@@ -37,6 +57,9 @@ impl WorkItemDetails {
         let dir = self.state.read(cx).data_dir.clone();
         let kind = self.detail_kind();
         self.sections.set(kind, id, !open, dir.as_deref());
+        if open {
+            self.collapse_nested(id, cx);
+        }
         cx.notify();
     }
 
@@ -45,8 +68,45 @@ impl WorkItemDetails {
         let dir = self.state.read(cx).data_dir.clone();
         self.sections.ensure_loaded(dir.as_deref());
         let kind = self.detail_kind();
+        let was_open: Vec<&'static str> = if open {
+            Vec::new()
+        } else {
+            super::section_state::registry(kind)
+                .iter()
+                .map(|spec| spec.id)
+                .filter(|id| self.sections.is_open(kind, id, false))
+                .collect()
+        };
         self.sections.set_all(kind, open, dir.as_deref());
+        for id in was_open {
+            self.collapse_nested(id, cx);
+        }
         cx.notify();
+    }
+
+    /// Fold the expanders inside a section back to collapsed once the section
+    /// closes, so reopening it shows its children collapsed.
+    pub(super) fn collapse_nested(&mut self, id: &str, cx: &mut Context<Self>) {
+        match id {
+            "required-actions" | "directives" => {
+                self.required_actions.update(cx, |list, cx| list.collapse_nested(cx));
+            }
+            "templates" => self.templates.expanded.clear(),
+            "friction" => self.friction.collapse(),
+            "instructions" => self.instructions_expanded.clear(),
+            "models" => self.models.collapse(),
+            _ => {}
+        }
+    }
+
+    /// Track a section's forcing rule across renders: when it ends and the
+    /// section closes without a toggle, its children fold too.
+    fn note_forced_open(&mut self, id: &'static str, forced_open: bool, open: bool, cx: &mut Context<Self>) {
+        if forced_open {
+            self.forced_sections.insert(id);
+        } else if self.forced_sections.remove(id) && !open {
+            self.collapse_nested(id, cx);
+        }
     }
 
     /// One section: header with `summary` chips, and the body built only while
@@ -63,9 +123,17 @@ impl WorkItemDetails {
         body: impl FnOnce(&mut Self, &mut Context<Self>) -> AnyElement,
     ) -> AnyElement {
         let open = self.section_open(id, forced_open, cx);
+        self.note_forced_open(id, forced_open, open, cx);
         let built = open.then(|| body(self, cx));
-        crate::components::detail_section(
+        let focus = self.section_focus.entry(id).or_insert_with(|| cx.focus_handle()).clone();
+        let on_key_down = cx.listener(move |this, _: &gpui::KeyDownEvent, _, cx| {
+            if !forced_open {
+                this.toggle_section(id, cx);
+            }
+        });
+        crate::components::detail_section_keyed(
             id,
+            None,
             title,
             summary,
             open,
@@ -73,6 +141,10 @@ impl WorkItemDetails {
                 if !forced_open {
                     this.toggle_section(id, cx);
                 }
+            }),
+            Some(crate::components::SectionKeyboard {
+                focus,
+                on_key_down: Box::new(move |event, window, cx| on_key_down(event, window, cx)),
             }),
             move || built.unwrap_or_else(|| gpui::div().into_any_element()),
             theme,

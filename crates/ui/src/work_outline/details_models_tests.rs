@@ -82,7 +82,7 @@ fn source_badges_name_item_project_space_auto_and_built_in() {
     let worker = role_row(&snapshot, fixture_ids::API_AUTH, LaunchRole::Worker);
     assert_eq!(worker.model, Cell { text: "codex, gpt-5".into(), badge: "From API".into() });
     assert_eq!(worker.effort, Cell { text: "Low".into(), badge: "From project".into() });
-    assert_eq!(worker.window, Cell { text: "200K \u{b7} Codex only".into(), badge: "Space".into() });
+    assert_eq!(worker.window, Cell { text: "200K".into(), badge: "Space".into() });
     let lead = role_row(&snapshot, fixture_ids::API_AUTH, LaunchRole::Lead);
     assert_eq!((lead.model.text.as_str(), lead.model.badge.as_str()), ("claude-code, claude-opus-5-5", "This item"));
     let reviewer = role_row(&snapshot, fixture_ids::API_AUTH, LaunchRole::Reviewer);
@@ -301,7 +301,7 @@ fn a_second_save_accept_dismiss_or_undo_on_the_same_role_is_ignored_while_one_is
 // ---- choices ----
 
 #[test]
-fn window_choices_are_accepted_sizes_narrowed_to_the_models_listed_choices_and_say_codex_only() {
+fn window_choices_are_accepted_sizes_narrowed_to_the_models_listed_choices() {
     assert_eq!(window_choices(None), WORKER_CONTEXT_WINDOW_SIZES.to_vec());
     let bare = catalog_model("m", &[], &[]);
     assert_eq!(window_choices(Some(&bare)), WORKER_CONTEXT_WINDOW_SIZES.to_vec(), "a model that lists none offers every accepted size");
@@ -313,8 +313,23 @@ fn window_choices_are_accepted_sizes_narrowed_to_the_models_listed_choices_and_s
     assert_eq!(window_label(1_000_000), "1M");
 
     let snapshot = fixture_snapshot(SPACE);
-    assert!(role_row(&snapshot, SPACE_ROOT_ITEM_ID, LaunchRole::Worker).window.text.ends_with("Codex only"));
-    assert!(CODEX_ONLY_TOOLTIP.contains("Codex"));
+    assert!(!role_row(&snapshot, SPACE_ROOT_ITEM_ID, LaunchRole::Worker).window.text.contains("Codex only"));
+}
+
+#[test]
+fn window_cell_has_no_codex_only_tag() {
+    let snapshot = fixture_snapshot(SPACE);
+    for role in [LaunchRole::Worker, LaunchRole::Reviewer, LaunchRole::Manager] {
+        let window = role_row(&snapshot, SPACE_ROOT_ITEM_ID, role).window;
+        assert!(!window.text.contains("Codex"), "{role:?} window reads {:?}", window.text);
+    }
+}
+
+#[cfg(feature = "snapshot")]
+#[test]
+fn the_preview_catalog_offers_only_the_current_claude_models() {
+    let ids: Vec<String> = preview_catalog().into_iter().map(|model| model.id).collect();
+    assert_eq!(ids, ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"]);
 }
 
 #[test]

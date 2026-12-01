@@ -11,7 +11,7 @@ const FIXTURE: &str = r#"{
         "cache_read_input_token_cost": 3e-7, "cache_creation_input_token_cost": 3.75e-6,
         "output_cost_per_reasoning_token": 1.0
     },
-    "claude-haiku-4-5": {"input_cost_per_token": 1e-6, "output_cost_per_token": 5e-6},
+    "claude-haiku-5-5": {"input_cost_per_token": 1e-6, "output_cost_per_token": 5e-6},
     "anthropic/claude-opus-4-5": {"input_cost_per_token": 5e-6, "output_cost_per_token": 2.5e-5},
     "image-only": {"output_cost_per_image": 0.04},
     "no-output": {"input_cost_per_token": 1e-6}
@@ -89,9 +89,9 @@ fn fixture_snapshot() -> PriceSnapshot {
 fn fixture_parse_keeps_only_models_with_input_and_output_prices() {
     let models = parse_litellm(FIXTURE.as_bytes()).unwrap();
     let keys: Vec<_> = models.keys().map(String::as_str).collect();
-    assert_eq!(keys, ["anthropic/claude-opus-4-5", "claude-haiku-4-5", "claude-sonnet-4-5"]);
+    assert_eq!(keys, ["anthropic/claude-opus-4-5", "claude-haiku-5-5", "claude-sonnet-4-5"]);
     assert_eq!(models["claude-sonnet-4-5"].cache_write, Some(3.75e-6));
-    assert_eq!(models["claude-haiku-4-5"].cache_read, None);
+    assert_eq!(models["claude-haiku-5-5"].cache_read, None);
 }
 
 #[test]
@@ -105,7 +105,8 @@ fn unparseable_or_empty_lists_are_errors() {
 fn lookup_uses_exact_key_override_and_provider_prefix_and_unknown_has_no_price() {
     let snapshot = fixture_snapshot();
     assert!(snapshot.price("claude-sonnet-4-5").is_some());
-    assert_eq!(snapshot.price("haiku"), snapshot.price("claude-haiku-4-5"));
+    assert_eq!(snapshot.price("haiku"), snapshot.price("claude-haiku-5-5"));
+    assert!(snapshot.price("haiku").is_some(), "the haiku alias resolves to a priced 5.5 entry");
     assert!(snapshot.price("claude-opus-4-5").is_some());
     assert!(snapshot.price("some-unknown-model").is_none());
     assert!(snapshot.cost(Some("some-unknown-model"), &counts(1, 1, 1, 1)).is_none());
@@ -155,10 +156,10 @@ fn cost_rules() {
     assert!(snapshot.cost(model, &partial).is_none());
     // A zero count of a class the price lacks is fine; a used one is not.
     assert_eq!(
-        snapshot.cost(Some("claude-haiku-4-5"), &counts(1000, 1000, 0, 0)).unwrap().micros,
+        snapshot.cost(Some("claude-haiku-5-5"), &counts(1000, 1000, 0, 0)).unwrap().micros,
         6_000
     );
-    assert!(snapshot.cost(Some("claude-haiku-4-5"), &counts(1000, 1000, 1, 0)).is_none());
+    assert!(snapshot.cost(Some("claude-haiku-5-5"), &counts(1000, 1000, 1, 0)).is_none());
 }
 
 #[test]

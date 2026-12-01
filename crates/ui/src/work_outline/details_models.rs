@@ -40,8 +40,6 @@ const TOAST_LIFETIME: Duration = Duration::from_secs(6);
 
 const AUTO_TEXT: &str = "Auto (router picks)";
 const AUTO_UNAVAILABLE: &str = "Available when the router is wired (W4-T5c)";
-const CODEX_ONLY: &str = "Codex only";
-const CODEX_ONLY_TOOLTIP: &str = "The context window applies on Codex launches only";
 const UNDO_REFUSED: &str = "Can't undo: this default changed since. The current setting was kept.";
 const SAVING: &str = "Saving\u{2026}";
 const SAVED: &str = "Saved";
@@ -217,7 +215,7 @@ fn role_row(snapshot: &WorkOutlineSnapshot, item_id: &str, role: LaunchRole) -> 
         model: Cell { text: model_value_text(role, &resolved.model), badge: badge(&resolved.model.source) },
         effort: Cell { text: effort_value_text(&resolved.effort), badge: badge(&resolved.effort.source) },
         window: Cell {
-            text: format!("{} \u{b7} {CODEX_ONLY}", window_value_text(&resolved.context_window)),
+            text: window_value_text(&resolved.context_window),
             badge: badge(&resolved.context_window.source),
         },
     }
@@ -963,6 +961,10 @@ impl Default for ModelsState {
 }
 
 impl ModelsState {
+    pub(super) fn collapse(&mut self) {
+        self.why_open.clear();
+    }
+
     /// Another item closes the editor, drops its draft and the toast.
     fn sync_scope(&mut self, item_id: &str) {
         if self.scope.as_deref() == Some(item_id) {
@@ -1495,9 +1497,6 @@ impl WorkItemDetails {
         if editable {
             chip = chip.on_click(cx.listener(move |this, _, window, cx| this.open_models_editor(role, field, window, cx)));
         }
-        if field == Field::Window {
-            chip = chip.hint(CODEX_ONLY_TOOLTIP, HintKey::None);
-        }
         div()
             .flex()
             .items_center()
@@ -1754,12 +1753,11 @@ impl WorkItemDetails {
             sizes = sizes.child(
                 chip_button(
                     format!("models-edit-window-{size}"),
-                    format!("{} \u{b7} {CODEX_ONLY}", window_label(size)),
+                    window_label(size),
                     editor.draft.window == FieldSetting::Value(size),
                     true,
                     theme,
                 )
-                .hint(CODEX_ONLY_TOOLTIP, HintKey::None)
                 .on_click(cx.listener(move |this, _, _, cx| this.edit_models_draft(cx, move |draft| draft.window = FieldSetting::Value(size)))),
             );
         }
@@ -1868,10 +1866,9 @@ fn preview_catalog() -> Vec<Model> {
         options,
     };
     vec![
-        row("claude-fable-5-1", "Fable 5.1", &ladder, vec![window()]),
         row("claude-opus-5-5", "Opus 5.5", &ladder, vec![window()]),
-        row("claude-sonnet-5", "Sonnet 5", &ladder[..4], vec![window()]),
-        row("claude-haiku-4-5", "Haiku 4.5", &[], Vec::new()),
+        row("claude-sonnet-5-5", "Sonnet 5.5", &ladder[..4], vec![window()]),
+        row("claude-haiku-5-5", "Haiku 5.5", &ladder[..3], vec![window()]),
     ]
 }
 

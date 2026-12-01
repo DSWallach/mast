@@ -31,7 +31,7 @@ const USER_AGENT: &str = "mast-pricing-sync";
 
 /// Mast model ids that LiteLLM files under another key.
 const OVERRIDES: &[(&str, &str)] = &[
-    ("haiku", "claude-haiku-4-5"),
+    ("haiku", "claude-haiku-5-5"),
     ("sonnet", "claude-sonnet-5-5"),
     ("opus", "claude-opus-5-5"),
 ];

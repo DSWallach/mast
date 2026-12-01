@@ -1190,26 +1190,50 @@ impl WorkItemDetails {
         let templates = self.render_templates_section(&snapshot, theme, cx);
         let friction = self.render_friction_section(theme, cx);
         let approval_rules = self.render_approval_rules(&snapshot, theme, cx);
+        let attention = section_group(
+            "details-group-attention",
+            "Attention",
+            vec![one(required_actions), one(Some(friction)), one(proposals)],
+            theme,
+        );
+        let instruction_group = section_group(
+            "details-group-instructions",
+            "Instructions",
+            vec![one(instructions), one(directives), one(execution), one(Some(templates))],
+            theme,
+        );
+        let automation = section_group(
+            "details-group-automation",
+            "Automation",
+            vec![
+                one(Some(worker_automation)),
+                one(Some(worker_context_window)),
+                one(Some(worker_call_nudge)),
+                one(Some(approval_rules)),
+            ],
+            theme,
+        );
+        let models_review = section_group(
+            "details-group-models-review",
+            "Models and review",
+            vec![one(models), one(Some(review_launch)), one(Some(pr_prompts))],
+            theme,
+        );
+        let integrations = section_group(
+            "details-group-integrations",
+            "Integrations",
+            vec![one(Some(linear)), one(Some(pr_sync))],
+            theme,
+        );
         frame.child(header).child(
             crate::components::outline_details_body(theme)
                 .debug_selector(|| "space-root-details".into())
                 .child(crate::components::outline_space_title(theme))
-                .child(approval_rules)
-                .children(required_actions)
-                .child(friction)
-                .children(instructions)
-                .children(directives)
-                .children(proposals)
-                .children(execution)
-                .child(templates)
-                .child(linear)
-                .child(pr_sync)
-                .child(pr_prompts)
-                .child(worker_automation)
-                .child(worker_context_window)
-                .child(worker_call_nudge)
-                .children(models)
-                .child(review_launch),
+                .children(attention)
+                .children(instruction_group)
+                .children(automation)
+                .children(models_review)
+                .children(integrations),
         )
     }
 }

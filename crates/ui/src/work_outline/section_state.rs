@@ -51,7 +51,11 @@ pub(crate) enum SectionGroup {
     Models,
     Context,
     Project,
-    SpaceRoot,
+    SpaceAttention,
+    SpaceInstructions,
+    SpaceAutomation,
+    SpaceModels,
+    SpaceIntegrations,
 }
 
 /// One section of a kind's page: its stable id, its group and its default.
@@ -66,7 +70,9 @@ const fn spec(id: &'static str, group: SectionGroup, default_open: bool) -> Sect
     SectionSpec { id, group, default_open }
 }
 
-use SectionGroup::{Context, Models, Project, SpaceRoot, Work};
+use SectionGroup::{
+    Context, Models, Project, SpaceAttention, SpaceAutomation, SpaceInstructions, SpaceIntegrations, SpaceModels, Work,
+};
 
 /// Sections of a plain item.
 const ITEM_SECTIONS: &[SectionSpec] = &[
@@ -93,45 +99,46 @@ const ITEM_SECTIONS: &[SectionSpec] = &[
 const PROJECT_SECTIONS: &[SectionSpec] = &[
     spec("required-actions", Work, false),
     spec("chats", Work, true),
-    spec("items", Work, true),
+    spec("items", Work, false),
     spec("queue", Work, true),
     spec("swarm", Work, false),
-    spec("waiting", Work, true),
-    spec("models", Models, true),
+    spec("waiting", Work, false),
+    spec("models", Models, false),
     spec("description", Context, false),
     spec("instructions", Context, false),
     spec("directives", Context, false),
     spec("proposals", Context, false),
     spec("effective", Context, false),
-    spec("artifacts", Context, true),
-    spec("documentation", Context, true),
+    spec("artifacts", Context, false),
+    spec("documentation", Context, false),
     spec("references", Context, false),
-    spec("integrations", Context, true),
-    spec("project", Project, true),
-    spec("manager", Project, true),
+    spec("integrations", Context, false),
+    spec("project", Project, false),
+    spec("manager", Project, false),
     spec("execution", Project, false),
-    spec("container-template", Project, true),
-    spec("resync", Project, true),
+    spec("container-template", Project, false),
+    spec("resync", Project, false),
 ];
 
-/// Sections of the Space root.
+/// Sections of the Space root, in render order. All start closed: a section
+/// that needs the user is held open by `forced_open`, not by its default.
 const SPACE_ROOT_SECTIONS: &[SectionSpec] = &[
-    spec("approval-rules", SpaceRoot, true),
-    spec("required-actions", SpaceRoot, false),
-    spec("friction", SpaceRoot, true),
-    spec("instructions", SpaceRoot, true),
-    spec("directives", SpaceRoot, false),
-    spec("proposals", SpaceRoot, false),
-    spec("execution", SpaceRoot, false),
-    spec("templates", SpaceRoot, true),
-    spec("linear", SpaceRoot, true),
-    spec("pr-sync", SpaceRoot, true),
-    spec("pr-prompts", SpaceRoot, true),
-    spec("worker-automation", SpaceRoot, true),
-    spec("worker-context-window", SpaceRoot, true),
-    spec("worker-call-nudge", SpaceRoot, true),
-    spec("models", SpaceRoot, true),
-    spec("review-launch", SpaceRoot, true),
+    spec("required-actions", SpaceAttention, false),
+    spec("friction", SpaceAttention, false),
+    spec("proposals", SpaceAttention, false),
+    spec("instructions", SpaceInstructions, false),
+    spec("directives", SpaceInstructions, false),
+    spec("execution", SpaceInstructions, false),
+    spec("templates", SpaceInstructions, false),
+    spec("worker-automation", SpaceAutomation, false),
+    spec("worker-context-window", SpaceAutomation, false),
+    spec("worker-call-nudge", SpaceAutomation, false),
+    spec("approval-rules", SpaceAutomation, false),
+    spec("models", SpaceModels, false),
+    spec("review-launch", SpaceModels, false),
+    spec("pr-prompts", SpaceModels, false),
+    spec("linear", SpaceIntegrations, false),
+    spec("pr-sync", SpaceIntegrations, false),
 ];
 
 /// Every section a kind shows.
@@ -326,24 +333,91 @@ mod tests {
         let at = project.iter().position(|id| *id == "instructions").unwrap();
         assert_eq!(project[at + 1], "directives", "directly after instructions");
         let root = registry(DetailKind::SpaceRoot).iter().find(|s| s.id == "directives").unwrap();
-        assert_eq!(root.group, SectionGroup::SpaceRoot);
+        assert_eq!(root.group, SectionGroup::SpaceInstructions);
         let context = registry(DetailKind::Project).iter().find(|s| s.id == "directives").unwrap();
         assert_eq!(context.group, SectionGroup::Context);
     }
 
     #[test]
-    fn section_defaults_match_pre_change_visibility() {
-        for closed in ["description", "references", "execution", "effective", "proposals", "swarm", "directives"] {
-            assert!(!default_open(DetailKind::Project, closed), "{closed} was collapsed");
-        }
-        assert!(!default_open(DetailKind::SpaceRoot, "directives"));
+    fn section_defaults_match_first_visit_rules() {
+        let open: Vec<&str> = registry(DetailKind::Project).iter().filter(|s| s.default_open).map(|s| s.id).collect();
+        assert_eq!(open, ["chats", "queue"], "a project opens only chats and queue");
+        assert!(registry(DetailKind::SpaceRoot).iter().all(|s| !s.default_open), "the Space root starts closed");
         assert!(!default_open(DetailKind::Item, "directives"), "a plain item has no such section");
-        for open in ["chats", "items", "queue", "waiting", "project", "manager", "container-template", "models"] {
-            assert!(default_open(DetailKind::Project, open), "{open} was visible");
-        }
         assert!(!default_open(DetailKind::Item, "instructions"));
-        assert!(default_open(DetailKind::SpaceRoot, "instructions"));
+        assert!(default_open(DetailKind::Item, "chats"), "a plain item keeps its defaults");
         assert!(!default_open(DetailKind::Item, "no-such-section"));
+    }
+
+    #[test]
+    fn the_space_root_registry_is_in_group_order() {
+        use SectionGroup::{SpaceAttention, SpaceAutomation, SpaceInstructions, SpaceIntegrations, SpaceModels};
+        let order: Vec<SectionGroup> = registry(DetailKind::SpaceRoot).iter().map(|s| s.group).collect();
+        let mut seen: Vec<SectionGroup> = Vec::new();
+        for group in &order {
+            if seen.last() != Some(group) {
+                assert!(!seen.contains(group), "{group:?} is split in two");
+                seen.push(*group);
+            }
+        }
+        assert_eq!(seen, [SpaceAttention, SpaceInstructions, SpaceAutomation, SpaceModels, SpaceIntegrations]);
+    }
+
+    #[test]
+    fn a_stored_choice_beats_the_new_default() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(DETAILS_SECTIONS_FILE), r#"["open:space-root:instructions","closed:project:chats"]"#).unwrap();
+        let store = loaded(dir.path());
+        assert!(store.is_open(DetailKind::SpaceRoot, "instructions", false));
+        assert!(!store.is_open(DetailKind::Project, "chats", false));
+        assert!(!store.is_open(DetailKind::SpaceRoot, "models", false), "no entry takes the new default");
+    }
+
+    #[test]
+    fn space_root_and_project_choices_are_independent() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = loaded(dir.path());
+        store.set(DetailKind::SpaceRoot, "instructions", true, Some(dir.path()));
+        assert!(store.is_open(DetailKind::SpaceRoot, "instructions", false));
+        assert!(!store.is_open(DetailKind::Project, "instructions", false));
+        let on_disk = overview_positions::load_string_set(dir.path(), DETAILS_SECTIONS_FILE);
+        assert_eq!(read_choice(&on_disk, DetailKind::Project, "instructions"), None);
+    }
+
+    #[test]
+    fn a_new_registry_id_takes_its_default_and_unknown_ids_are_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(DETAILS_SECTIONS_FILE), r#"["open:project:future-section"]"#).unwrap();
+        let mut store = loaded(dir.path());
+        assert!(!default_open(DetailKind::Project, "future-section"));
+        assert!(store.is_open(DetailKind::Project, "chats", false), "an id with no entry takes default_open");
+        store.set(DetailKind::Project, "queue", false, Some(dir.path()));
+        let kept = overview_positions::load_string_set(dir.path(), DETAILS_SECTIONS_FILE);
+        assert!(kept.contains("open:project:future-section"));
+    }
+
+    #[test]
+    fn collapse_all_clears_revealed_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = loaded(dir.path());
+        store.reveal(DetailKind::SpaceRoot, "proposals");
+        assert!(store.is_open(DetailKind::SpaceRoot, "proposals", false));
+        store.set_all(DetailKind::SpaceRoot, false, Some(dir.path()));
+        assert!(!store.is_open(DetailKind::SpaceRoot, "proposals", false));
+        let on_disk = overview_positions::load_string_set(dir.path(), DETAILS_SECTIONS_FILE);
+        assert_eq!(read_choice(&on_disk, DetailKind::SpaceRoot, "proposals"), Some(false), "an explicit closed entry");
+        store.reveal(DetailKind::SpaceRoot, "proposals");
+        assert!(store.is_open(DetailKind::SpaceRoot, "proposals", false), "a later reveal opens it again");
+    }
+
+    #[test]
+    fn a_forced_open_for_a_request_never_writes_the_preference() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = loaded(dir.path());
+        assert!(store.is_open(DetailKind::Project, "required-actions", true));
+        assert_eq!(store.choice(DetailKind::Project, "required-actions"), None);
+        assert!(!store.is_open(DetailKind::Project, "required-actions", false), "back to closed when unforced");
+        assert!(overview_positions::load_string_set(dir.path(), DETAILS_SECTIONS_FILE).is_empty());
     }
 
     #[test]
