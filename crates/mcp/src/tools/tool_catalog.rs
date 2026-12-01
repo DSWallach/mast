@@ -164,9 +164,9 @@ pub(super) fn catalog() -> Vec<ToolDef> {
                         "properties": {
                             "testedSha": { "type": "string", "description": "The tested commit, 7 to 64 hex digits." },
                             "evidence": { "type": "string", "description": "What was run and the result." },
-                            "changelogFragmentPath": { "type": "string", "description": "Repo-relative changelog fragment." },
-                            "docDeltaPaths": { "type": "array", "items": { "type": "string" }, "description": "Repo-relative docs you changed." },
-                            "artifactRefs": { "type": "array", "items": { "type": "string" }, "description": "mast-artifact: refs." }
+                            "changelogFragmentPath": { "type": "string" },
+                            "docDeltaPaths": { "type": "array", "items": { "type": "string" } },
+                            "artifactRefs": { "type": "array", "items": { "type": "string" } }
                         },
                         "required": ["testedSha", "evidence"]
                     },
