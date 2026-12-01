@@ -10036,22 +10036,50 @@ async fn a_later_approval_reaches_the_live_successor_as_a_new_revision_without_a
     rig.core.shutdown().await;
 }
 
+async fn wait_for_first_role_turn(rig: &Rig, chat: &str) {
+    wait_for(
+        || {
+            rig.core.sessions.session_status(chat).is_some_and(|session| {
+                session.status == mast_proto::SessionStatus::Idle
+                    && session.last_completed_turn.is_some()
+            })
+        },
+        "the first role turn to complete",
+    )
+    .await;
+}
+
+async fn continue_role_at_context(rig: &Rig, chat: &str, op: &str, prompt: &str, tokens: u64) {
+    let (_, mut events) = rig.core.sessions.subscribe(chat, 0).unwrap();
+    continue_chat(rig, chat, op, &format!("{prompt} [hold]")).await.unwrap();
+    // A working status can precede the harness starting and clearing context.
+    // The held mock turn's first text arrives after that initialization.
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let event = events.recv().await.expect("the role's event stream");
+            if matches!(event.event, mast_proto::AgentEvent::TextDelta { .. }) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the held threshold turn to reply");
+    rig.core.doc_host.open(chat).unwrap().doc()
+        .update_context_usage(Some(tokens), Some(100)).unwrap();
+    rig.mock.release();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_assistant_successor_with_no_status_gets_the_directive_list_once() {
     let rig = rig().await;
     mark_project(&rig).await;
     let source = launch(&rig, &assistant_params(&rig, "directive-assistant", "Start assisting")).await.unwrap().chat_id;
     wait_for(|| assistant_chat(&rig).as_deref() == Some(source.as_str()), "Assistant role").await;
-    settle(&rig, &source).await;
+    wait_for_first_role_turn(&rig, &source).await;
     let (old, new) = seed_slot_supersession(&rig).await;
     let source_chat = rig.core.workspace.chat(&source).unwrap().unwrap();
     rig.core.sessions.agent_tokens().personal_assistant().set(&source_chat);
-    rig.mock.hold_matching(Some("At threshold"));
-    continue_chat(&rig, &source, "directive-assistant-at", "At threshold").await.unwrap();
-    wait_for(|| rig.core.sessions.turn_in_flight(&source), "threshold turn").await;
-    rig.core.doc_host.open(&source).unwrap().doc().update_context_usage(Some(80), Some(100)).unwrap();
-    rig.mock.hold_matching(None);
-    rig.mock.release();
+    continue_role_at_context(&rig, &source, "directive-assistant-at", "At threshold", 80).await;
     wait_for(|| assistant_chat(&rig).is_some_and(|chat| chat != source), "assistant successor").await;
     wait_for(|| rig.mock.turns().iter().any(|turn| turn.prompt.contains("personal assistant role") && turn.prompt.contains(&source)), "successor first turn").await;
     let prompt = rig.mock.turns().iter().find(|turn| turn.prompt.contains("personal assistant role")).unwrap().prompt.clone();
@@ -10113,12 +10141,9 @@ async fn a_manager_successor_with_no_status_still_gets_the_directive_list() {
     mark_project(&rig).await;
     let source = launch(&rig, &manager_params(&rig, "directive-nostatus", "Start managing")).await.unwrap().chat_id;
     wait_for(|| manager_chat(&rig).as_deref() == Some(source.as_str()), "Manager role").await;
-    settle(&rig, &source).await;
+    wait_for_first_role_turn(&rig, &source).await;
     let (old, new) = seed_slot_supersession(&rig).await;
-    rig.client.call(methods::CONTINUE_CHAT_FOR_WORK_ITEM, json!({ "chatId": source, "prompt": { "text": "Trigger the handoff [hold]" }, "operationId": "directive-nostatus-turn" })).await.unwrap();
-    wait_for(|| rig.core.sessions.turn_in_flight(&source), "threshold turn start").await;
-    rig.core.doc_host.open(&source).unwrap().doc().update_context_usage(Some(92), Some(100)).unwrap();
-    rig.mock.release();
+    continue_role_at_context(&rig, &source, "directive-nostatus-turn", "Trigger the handoff", 92).await;
     wait_for(|| manager_chat(&rig).is_some_and(|chat| chat != source), "automatic successor").await;
     wait_for(|| rig.mock.turns().iter().any(|turn| turn.prompt.contains("No readable Manager status is available")), "successor first turn").await;
     let prompt = rig.mock.turns().iter().find(|turn| turn.prompt.contains("No readable Manager status is available")).unwrap().prompt.clone();
