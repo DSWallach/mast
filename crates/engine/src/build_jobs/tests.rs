@@ -566,6 +566,48 @@ fn cancel_queued_and_running_and_chat_ownership() {
     assert_eq!(fx.jobs.active_job_count("owner"), 0);
 }
 
+// Archive ---------------------------------------------------------------------------------------
+
+#[test]
+fn archiving_the_owner_cancels_its_queued_job_once_and_replay_changes_nothing() {
+    let fx = Fixture::new(desktop(1));
+    fx.jobs.enqueue(job("busy", "other", "x")).unwrap();
+    fx.jobs.tick();
+    let queued = fx.jobs.enqueue(job("owner", "B", "2")).unwrap().job;
+    assert_eq!(fx.jobs.cancel_for_archived_chat("owner"), 1);
+    assert_eq!(fx.jobs.get(&queued.id).unwrap().state, JobState::Cancelled);
+    assert_eq!(fx.jobs.cancel_for_archived_chat("owner"), 0);
+    assert_eq!(fx.jobs.get(&queued.id).unwrap().state, JobState::Cancelled);
+    assert_eq!(fx.jobs.cancel_for_archived_chat("never-seen"), 0);
+}
+
+#[test]
+fn archiving_one_waiter_of_a_shared_job_only_detaches_it() {
+    let fx = Fixture::new(desktop(1));
+    fx.jobs.enqueue(job("busy", "other", "x")).unwrap();
+    fx.jobs.tick();
+    let first = fx.jobs.enqueue(job("chat-1", "tree", "t")).unwrap();
+    let second = fx.jobs.enqueue(job("chat-2", "tree", "t")).unwrap();
+    assert_eq!(first.job.id, second.job.id);
+    fx.jobs.cancel_for_archived_chat("chat-2");
+    assert_eq!(fx.jobs.get(&first.job.id).unwrap().state, JobState::Queued);
+    assert_eq!(fx.jobs.active_job_count("chat-2"), 0);
+    assert_eq!(fx.jobs.active_job_count("chat-1"), 1);
+}
+
+#[test]
+fn archiving_the_owner_stops_a_running_job_and_the_sweep_finds_archived_owners() {
+    let fx = Fixture::new(desktop(2));
+    let running = fx.jobs.enqueue(job("owner", "A", "1")).unwrap().job;
+    fx.jobs.tick();
+    let kept = fx.jobs.enqueue(job("live", "B", "2")).unwrap().job;
+    assert_eq!(fx.jobs.cancel_for_archived_owners(&|chat| chat == "owner"), 1);
+    assert_eq!(*fx.exec.stopped.lock().unwrap(), [running.id.clone()]);
+    fx.jobs.tick();
+    assert_eq!(fx.jobs.get(&running.id).unwrap().state, JobState::Cancelled);
+    assert_ne!(fx.jobs.get(&kept.id).unwrap().state, JobState::Cancelled);
+}
+
 // Wakes -----------------------------------------------------------------------------------------
 
 #[test]

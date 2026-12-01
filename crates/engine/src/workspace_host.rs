@@ -961,6 +961,16 @@ impl WorkspaceHost {
     /// hand-off ended the chat (archived it or rotated its role), read from the
     /// chat's own marker. Unlike [`Self::handed_off_to`] it never matches a
     /// hand-off that archived nothing, and it does not need the successor's row.
+    /// Whether a chat's own build jobs should be cancelled: it is archived (or gone) and no
+    /// hand-off successor took over its work.
+    pub fn archived_without_successor(&self, chat_id: &str) -> bool {
+        match self.chat(chat_id) {
+            Ok(Some(chat)) => chat.archived && self.superseded_by(chat_id).is_none(),
+            Ok(None) => true,
+            Err(_) => false,
+        }
+    }
+
     pub fn superseded_by(&self, chat_id: &str) -> Option<String> {
         self.read(|doc| doc.superseded_by(chat_id))
     }

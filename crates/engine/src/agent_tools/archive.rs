@@ -42,6 +42,16 @@ impl AgentToolsService {
         *lock(&self.pr_ticket_cache) = Some(cache);
     }
 
+    /// Cancel an archived chat's queued builds, unless a hand-off successor took its work.
+    pub(super) fn cancel_archived_builds(&self, chat_id: &str) {
+        if !self.workspace.archived_without_successor(chat_id) {
+            return;
+        }
+        if let Ok(jobs) = lock(&self.build_jobs).clone() {
+            jobs.cancel_for_archived_chat(chat_id);
+        }
+    }
+
     pub fn set_merge_queue(&self, queue: crate::merge_queue::MergeQueue) {
         *lock(&self.merge_queue) = Some(queue);
     }
@@ -383,6 +393,9 @@ impl AgentToolsService {
             && let Some(sessions) = lock(&self.sessions).clone()
         {
             sessions.stop_archived_chat(&chat.id);
+        }
+        if args.archived {
+            self.cancel_archived_builds(&chat.id);
         }
         if args.archived {
             let orchestrator_title = chats
