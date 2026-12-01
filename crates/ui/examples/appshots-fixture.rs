@@ -144,6 +144,7 @@ fn main() -> anyhow::Result<()> {
             issued_at: 1788900000000,
             edited_at: None,
             delivery_gate: None,
+            source_chat_id: None,
         },
         mast_doc::QueuedMessage {
             id: "queued-text".into(),
@@ -154,6 +155,7 @@ fn main() -> anyhow::Result<()> {
             issued_at: 1788900000001,
             edited_at: None,
             delivery_gate: None,
+            source_chat_id: None,
         },
     ];
     let failure = Arc::new(std::sync::Mutex::new(None));

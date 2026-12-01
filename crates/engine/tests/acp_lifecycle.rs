@@ -45,6 +45,7 @@ async fn quiet_acp_prompt_stays_working_until_response() {
             expires_at: None,
             status: SessionCommandStatus::Pending,
             resolution: None,
+            source_chat_id: None,
         })
         .unwrap();
     };

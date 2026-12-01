@@ -171,6 +171,11 @@ pub struct SessionCommandEntry {
     pub status: SessionCommandStatus,
     #[serde(default)]
     pub resolution: Option<String>,
+    /// The agent chat that sent this message, when it came from `send_message`.
+    /// Absent on user commands and on entries written by older peers, which
+    /// never fold queued notes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_chat_id: Option<String>,
 }
 
 impl SessionCommandEntry {
@@ -342,6 +347,7 @@ mod tests {
             expires_at: None,
             status: SessionCommandStatus::Pending,
             resolution: None,
+            source_chat_id: None,
         }
     }
 
@@ -582,6 +588,7 @@ mod tests {
             expires_at: None,
             status: SessionCommandStatus::Pending,
             resolution: None,
+            source_chat_id: None,
         };
         let run = |id: &str| {
             entry(

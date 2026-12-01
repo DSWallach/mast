@@ -42,6 +42,11 @@ use mast_proto::{
 use crate::agent_tools::{AgentTokenLease, AgentTokens, AgentToolsLaunch};
 use crate::doc_host::{ChatDocHandle, DocHost};
 use crate::quota_admission::{DELIVERY_COMMAND, SubmissionAttempt};
+
+/// Id prefix of the Run command that replays a chat's last user prompt after a
+/// restart or a Resume. A revival is never new work from its sender, so it must
+/// not release or fold held notes.
+pub(crate) const REVIVAL_COMMAND_PREFIX: &str = "revival-";
 use crate::quota_probes::{Activity, TurnGate};
 use crate::registry::{HarnessDescriptor, HarnessRegistry};
 use crate::run_journal::RunJournal;
@@ -203,6 +208,18 @@ pub(crate) struct QueuedSteer {
     pub item: mast_doc::QueuedMessage,
     pub pin: Option<InstructionRevisionPin>,
     pub reset_confirmed: bool,
+    /// The row's own text, when the provider prompt folds other rows ahead of
+    /// it. The transcript note carries this, never the folded prompt, whether
+    /// it is written inline or after a quota gate admits the turn.
+    pub note: Option<String>,
+}
+
+impl QueuedSteer {
+    /// The text the transcript note shows for a delivery whose provider
+    /// prompt is `prompt`.
+    fn note_text<'a>(queued: Option<&'a Self>, prompt: &'a str) -> &'a str {
+        queued.and_then(|queued| queued.note.as_deref()).unwrap_or(prompt)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1734,7 +1751,7 @@ impl SessionsEngine {
             return Err(EngineError::Other("Send this message from the queue".into()));
         }
         if queued.is_none() || quota.is_none() {
-            handle.write_user_message(&user_id, &request.prompt, now_ms())?;
+            handle.write_user_message(&user_id, QueuedSteer::note_text(queued.as_ref(), &request.prompt), now_ms())?;
         }
         // The briefing index goes with a main chat's first turn only, never
         // ahead of a leading slash command. With the setting off nothing more
@@ -1815,7 +1832,8 @@ impl SessionsEngine {
             let (tx, rx) = oneshot::channel();
             (Some(PendingTurnAdmission {
                 gate: quota.clone(), command_id, account_id: quota_account, queued: queued.is_some(),
-                queued_prompt: queued.as_ref().map(|_| shown_prompt.clone()), result: tx,
+                queued_prompt: queued.as_ref().map(|_| QueuedSteer::note_text(queued.as_ref(), &shown_prompt).to_owned()),
+                result: tx,
             }), Some(rx))
         } else {
             (None, None)
@@ -2146,7 +2164,7 @@ impl SessionsEngine {
         }
         self.inner.fail_if_injected(chat_id)?;
         let issued_at = now_ms();
-        handle.write_user_message(user_id, prompt, issued_at)?;
+        handle.write_user_message(user_id, QueuedSteer::note_text(queued.as_ref(), prompt), issued_at)?;
         if let Some((pin, reset_confirmed)) = &warm_instruction
             && let Err(err) = self.inner.journal.note_instruction_turn(chat_id, user_id, pin, *reset_confirmed)
         {
@@ -2163,7 +2181,7 @@ impl SessionsEngine {
                 Some((pin, confirmed)) => (Some(pin), confirmed),
                 None => (live_pin, false),
             };
-            QueuedSteer { item, pin, reset_confirmed }
+            QueuedSteer { item, pin, reset_confirmed, note: None }
         });
         if from_queue {
             self.inner.admit_recovered_steer(chat_id, handle.doc(), user_id)?;
@@ -2772,7 +2790,10 @@ impl SessionsEngine {
             };
             let harness_id = host.harness_for_request(&chat_id, &request);
             if sessions.has_turn_quota() && harness_id != HarnessId::Mock {
-                let command_id = mast_proto::derive_id(&format!("{chat_id}:{user_id}:{attempt}"), "provider-revival");
+                let command_id = format!(
+                    "{REVIVAL_COMMAND_PREFIX}{}",
+                    mast_proto::derive_id(&format!("{chat_id}:{user_id}:{attempt}"), "provider-revival"),
+                );
                 let payload = mast_doc::SessionCommandPayload::Run { request, message_id: user_id };
                 if let Err(error) = host.queue_command_with_id(&chat_id, &command_id, payload)
                     .and_then(|_| host.persist_chat_now(&chat_id))

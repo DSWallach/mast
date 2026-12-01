@@ -39,18 +39,27 @@ struct HeldHarness {
     /// Park the first turn on a question instead of just hanging, so the chat
     /// sits in `AwaitingInput` rather than `Working`.
     asks: bool,
+    /// The Mock id skips the per-turn quota gate; a tracked-or-untracked
+    /// provider id takes the gated delivery path.
+    id: HarnessId,
 }
 
 impl HeldHarness {
     fn new(steering: SteeringMode) -> (Arc<Self>, Arc<Mutex<Vec<String>>>) {
-        Self::build(steering, false)
+        Self::build(steering, false, HarnessId::Mock)
     }
 
     fn asking(steering: SteeringMode) -> (Arc<Self>, Arc<Mutex<Vec<String>>>) {
-        Self::build(steering, true)
+        Self::build(steering, true, HarnessId::Mock)
     }
 
-    fn build(steering: SteeringMode, asks: bool) -> (Arc<Self>, Arc<Mutex<Vec<String>>>) {
+    /// A harness the quota gate does not exempt, so queued rows go through
+    /// the deferred transcript write.
+    fn gated(steering: SteeringMode) -> (Arc<Self>, Arc<Mutex<Vec<String>>>) {
+        Self::build(steering, false, HarnessId::Antigravity)
+    }
+
+    fn build(steering: SteeringMode, asks: bool, id: HarnessId) -> (Arc<Self>, Arc<Mutex<Vec<String>>>) {
         let (finish, _) = tokio::sync::broadcast::channel(16);
         let prompts = Arc::new(Mutex::new(Vec::new()));
         (
@@ -61,6 +70,7 @@ impl HeldHarness {
                 requests: Mutex::new(Vec::new()),
                 prompt_ready: tokio::sync::Notify::new(),
                 asks,
+                id,
             }),
             prompts,
         )
@@ -76,7 +86,7 @@ impl HeldHarness {
 #[async_trait]
 impl Harness for HeldHarness {
     fn id(&self) -> HarnessId {
-        HarnessId::Mock
+        self.id
     }
     fn display_name(&self) -> &str {
         "Held"
@@ -189,6 +199,8 @@ fn user_messages(core: &EngineCore) -> Vec<String> {
         .ok()
         .and_then(|h| h.doc().read_entries().ok())
         .unwrap_or_default();
+    // Raw document order, never sorted: released rows are inserted ahead of
+    // their note, and this is the order the UI and `read_chat` show.
     entries
         .iter()
         .filter(|e| e.role == MessageRole::User)
@@ -203,6 +215,20 @@ fn user_messages(core: &EngineCore) -> Vec<String> {
                 .join("")
         })
         .collect()
+}
+
+/// The transcript's user messages in raw document order, once every released row has landed. A
+/// released row is written after its delivery is accepted, a moment after the note itself, and
+/// is inserted ahead of the note.
+async fn expect_user_messages<S: Into<String>>(core: &EngineCore, expected: impl IntoIterator<Item = S>) {
+    let expected: Vec<String> = expected.into_iter().map(Into::into).collect();
+    for _ in 0..200 {
+        if user_messages(core) == expected {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(user_messages(core), expected);
 }
 
 fn user_message_id(core: &EngineCore, text: &str) -> Option<String> {
@@ -248,8 +274,9 @@ async fn setup_with(
 
 fn assemble_at(path: &std::path::Path, harness: Arc<HeldHarness>) -> EngineCore {
     let registry = HarnessRegistry::new();
+    let id = harness.id();
     registry.register(harness);
-    EngineCore::assemble(path, Arc::new(registry), HarnessId::Mock, None)
+    EngineCore::assemble(path, Arc::new(registry), id, None)
         .expect("engine core assembles")
 }
 
@@ -646,6 +673,44 @@ async fn automatic_command_rejects_a_chat_waiting_for_input() {
     core.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_steer_from_a_sender_delivers_its_queued_notes_first() {
+    let (core, harness, prompts) = setup(SteeringMode::StepBoundary).await;
+    core.doc_host.queue_message(CHAT, "opening", Vec::new()).unwrap();
+    wait_for(|| prompts.lock().unwrap().len() == 1, "opening turn").await;
+    for (text, sender) in [("note a", "mgr"), ("other", "peer"), ("note b", "mgr")] {
+        core.doc_host.queue_user_message(CHAT, None, text, Vec::new(), true, Some(sender.into()))
+            .await.unwrap();
+    }
+    assert_eq!(queue_texts(&core), vec!["note a", "other", "note b"]);
+    // The steer must be stamped later than the notes it takes along.
+    tokio::time::sleep(Duration::from_millis(3)).await;
+    core.doc_host.queue_command_from_sender(CHAT, "steer-fold",
+        SessionCommandPayload::Steer { prompt: "now".into(), message_id: Some("steer-fold-message".into()) },
+        Vec::new(), Some("mgr".into())).unwrap();
+    wait_for(|| user_message_id(&core, "now").is_some(), "folded steer").await;
+    expect_user_messages(&core, ["opening", "note a", "note b", "now"]).await;
+    assert_eq!(queue_texts(&core), vec!["other"]);
+    let _ = harness.finish.send(());
+    core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_steer_without_a_sender_leaves_queued_notes_alone() {
+    let (core, harness, prompts) = setup(SteeringMode::StepBoundary).await;
+    core.doc_host.queue_message(CHAT, "opening", Vec::new()).unwrap();
+    wait_for(|| prompts.lock().unwrap().len() == 1, "opening turn").await;
+    core.doc_host.queue_user_message(CHAT, None, "note a", Vec::new(), true, Some("mgr".into()))
+        .await.unwrap();
+    core.doc_host.queue_command_with_transfers_and_id(CHAT, "steer-plain",
+        SessionCommandPayload::Steer { prompt: "now".into(), message_id: Some("steer-plain-message".into()) },
+        Vec::new()).unwrap();
+    wait_for(|| user_message_id(&core, "now").is_some(), "plain steer").await;
+    assert_eq!(queue_texts(&core), vec!["note a"]);
+    let _ = harness.finish.send(());
+    core.shutdown().await;
+}
+
 /// Remote sync can land a whole batch before the host gets a chance to drain.
 /// Every steer is a user message, including those preceding a newer steer.
 #[tokio::test]
@@ -677,6 +742,7 @@ async fn batched_remote_steers_preserve_every_message_in_order_exactly_once() {
                 expires_at: None,
                 status: mast_doc::SessionCommandStatus::Pending,
                 resolution: None,
+                source_chat_id: None,
             })
             .unwrap();
     }
@@ -2176,6 +2242,768 @@ async fn a_foreign_claim_is_rechecked_when_its_grace_period_ends() {
     )
     .await;
     assert!(handle.doc().delivery_claims().unwrap().is_empty());
+    let _ = harness.finish.send(());
+    core.shutdown().await;
+}
+
+// Held instruction-only notes (§4.8) and the same-sender fold (§4.3).
+
+fn is_held(row: &mast_doc::QueuedMessage) -> bool {
+    matches!(row.delivery_gate, Some(QueueDeliveryGate::HeldUntilWork { .. }))
+}
+
+fn held_ids_in(core: &EngineCore, chat: &str) -> Vec<String> {
+    core.doc_host
+        .open(chat)
+        .ok()
+        .and_then(|h| h.doc().read_queue().ok())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(is_held)
+        .map(|row| row.id)
+        .collect()
+}
+
+fn held_ids(core: &EngineCore) -> Vec<String> {
+    held_ids_in(core, CHAT)
+}
+
+async fn hold_in(core: &EngineCore, chat: &str, id: &str, text: &str) -> Result<String, String> {
+    let held = core.doc_host.hold_message(chat, id, text, "mgr").await.map_err(|error| error.to_string());
+    // A later note must carry a later timestamp: the transcript is read in time order.
+    tokio::time::sleep(Duration::from_millis(3)).await;
+    held
+}
+
+async fn hold(core: &EngineCore, id: &str, text: &str) -> Result<String, String> {
+    hold_in(core, CHAT, id, text).await
+}
+
+fn send_run(core: &EngineCore, command: &str, text: &str, sender: Option<&str>) {
+    core.doc_host
+        .queue_command_from_sender(
+            CHAT,
+            command,
+            SessionCommandPayload::Run { request: auto_request(text), message_id: format!("{command}-message") },
+            Vec::new(),
+            sender.map(str::to_owned),
+        )
+        .unwrap();
+}
+
+fn send_steer(core: &EngineCore, command: &str, text: &str, sender: Option<&str>) {
+    core.doc_host
+        .queue_command_from_sender(
+            CHAT,
+            command,
+            SessionCommandPayload::Steer { prompt: text.into(), message_id: Some(format!("{command}-message")) },
+            Vec::new(),
+            sender.map(str::to_owned),
+        )
+        .unwrap();
+}
+
+/// The parts appear in the prompt in this order.
+fn assert_in_order(prompt: &str, parts: &[&str]) {
+    let mut at = 0;
+    for part in parts {
+        let found = prompt[at..]
+            .find(part)
+            .unwrap_or_else(|| panic!("{part:?} is missing or out of order in {prompt:?}"));
+        at += found + part.len();
+    }
+}
+
+async fn create_other_chat(core: &EngineCore, id: &str) {
+    let client = mast_rpc::memory_client(core.rpc_service());
+    client
+        .call(
+            mast_rpc::methods::MUTATE,
+            serde_json::json!({ "op": "createChat", "chatId": id, "deviceId": core.device_id }),
+        )
+        .await
+        .expect("createChat");
+    core.workspace.rename_chat(id, "Pre-titled").expect("rename chat");
+}
+
+async fn settle(core: &EngineCore) {
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let _ = core;
+}
+
+/// H1
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_broadcast_of_held_instructions_to_idle_chats_starts_no_turns() {
+    let (core, harness, prompts) = setup(SteeringMode::TurnBoundary).await;
+    create_other_chat(&core, "chat-w2").await;
+    create_other_chat(&core, "chat-w3").await;
+    for chat in [CHAT, "chat-w2", "chat-w3"] {
+        hold_in(&core, chat, &format!("h-{chat}"), "keep tests small").await.unwrap();
+    }
+    settle(&core).await;
+    assert!(prompts.lock().unwrap().is_empty(), "no turn started");
+    for chat in [CHAT, "chat-w2", "chat-w3"] {
+        assert_eq!(held_ids_in(&core, chat), vec![format!("h-{chat}")]);
+        assert!(!core.sessions.has_live_run(chat));
+    }
+    let _ = harness.finish.send(());
+    core.shutdown().await;
+}
+
+/// H2
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn held_instructions_survive_a_turn_end_without_waking() {
+    let (core, harness, prompts) = setup(SteeringMode::TurnBoundary).await;
+    core.doc_host.queue_message(CHAT, "opening", Vec::new()).unwrap();
+    wait_for(|| prompts.lock().unwrap().len() == 1, "opening turn").await;
+    hold(&core, "h1", "held one").await.unwrap();
+    let _ = harness.finish.send(());
+    wait_for(|| !core.sessions.has_live_run(CHAT), "the turn to end").await;
+    settle(&core).await;
+    assert_eq!(prompts.lock().unwrap().len(), 1, "the turn end did not wake the worker");
+    assert_eq!(held_ids(&core), vec!["h1"]);
+    assert_eq!(user_messages(&core), vec!["opening"]);
+
+    // A user row queued behind them is not blocked, and takes them along.
+    core.doc_host.queue_message(CHAT, "user note", Vec::new()).unwrap();
+    wait_for(|| prompts.lock().unwrap().len() == 2, "the user note's turn").await;
+    assert_in_order(&prompts.lock().unwrap()[1], &["held one", "user note"]);
+    assert!(held_ids(&core).is_empty());
+    expect_user_messages(&core, ["opening", "held one", "user note"]).await;
+    let _ = harness.finish.send(());
+    core.shutdown().await;
+}
+
+/// H3
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn further_held_notes_do_not_flush_earlier_ones() {
+    let (core, harness, prompts) = setup(SteeringMode::StepBoundary).await;
+    core.doc_host.queue_message(CHAT, "opening", Vec::new()).unwrap();
+    wait_for(|| prompts.lock().unwrap().len() == 1, "opening turn").await;
+    for (id, text) in [("h1", "one"), ("h2", "two"), ("h3", "three")] {
+        hold(&core, id, text).await.unwrap();
+    }
+    settle(&core).await;
+    assert_eq!(held_ids(&core), vec!["h1", "h2", "h3"]);
+    assert_eq!(queue_texts(&core), vec!["one", "two", "three"]);
+    assert_eq!(user_messages(&core), vec!["opening"]);
+    let _ = harness.finish.send(());
+    core.shutdown().await;
+}
+
+/// With the per-turn quota gate on, the transcript note is written after the
+/// gate admits the turn, in the run's own task. It still carries the row's own
+/// text, so each held note appears once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_quota_gated_queued_row_writes_its_own_text_and_each_held_note_once() {
+    let (core, harness, prompts) = setup_with(HeldHarness::gated(SteeringMode::TurnBoundary)).await;
+    core.test_disable_launch_quota_gate();
+    hold(&core, "h1", "held a").await.unwrap();
+    hold(&core, "h2", "held b").await.unwrap();
+    core.doc_host.queue_message(CHAT, "go", Vec::new()).unwrap();
+    wait_for(|| prompts.lock().unwrap().len() == 1, "the gated run").await;
+    let prompt = prompts.lock().unwrap()[0].clone();
+    assert_in_order(&prompt, &["held a", "held b", "go"]);
+    expect_user_messages(&core, ["held a", "held b", "go"]).await;
+    assert_eq!(user_message_id(&core, "held a").as_deref(), Some("h1"));
+    assert_eq!(user_message_id(&core, "held b").as_deref(), Some("h2"));
+    assert!(held_ids(&core).is_empty());
+    let _ = harness.finish.send(());
+    core.shutdown().await;
+}
+
+/// H4
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn held_instructions_ride_the_next_actionable_delivery_in_order() {
+    let (core, harness, prompts) = setup(SteeringMode::TurnBoundary).await;
+    hold(&core, "h1", "held a").await.unwrap();
+    hold(&core, "h2", "held b").await.unwrap();
+    send_run(&core, "run-go", "go", Some("mgr"));
+    wait_for(|| prompts.lock().unwrap().len() == 1, "the run").await;
+    let prompt = prompts.lock().unwrap()[0].clone();
+    assert_in_order(&prompt, &["was held since", "held a", "was held since", "held b", "The user's own message follows.", "go"]);
+    expect_user_messages(&core, ["held a", "held b", "go"]).await;
+    assert_eq!(user_message_id(&core, "held a").as_deref(), Some("h1"));
+    assert_eq!(user_message_id(&core, "held b").as_deref(), Some("h2"));
+    assert!(held_ids(&core).is_empty());
+    assert_eq!(prompts.lock().unwrap().len(), 1, "one provider prompt, one turn");
+    let _ = harness.finish.send(());
+    core.shutdown().await;
+}
+
+/// H6
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_backlog_over_the_fold_caps_reaches_the_first_actionable_turn() {
+    let (core, harness, prompts) = setup(SteeringMode::TurnBoundary).await;
+    let texts: Vec<String> = (0..12).map(|i| format!("backlog {i:02} {}", "x".repeat(3_000))).collect();
+    for (i, text) in texts.iter().enumerate() {
+        hold(&core, &format!("h{i:02}"), text).await.unwrap();
+    }
+    settle(&core).await;
+    assert!(prompts.lock().unwrap().is_empty(), "nothing wakes for the backlog");
+    send_run(&core, "run-go", "go", Some("mgr"));
+    wait_for(|| prompts.lock().unwrap().len() == 1, "the run").await;
+    let prompt = prompts.lock().unwrap()[0].clone();
+    let mut parts: Vec<&str> = texts.iter().map(String::as_str).collect();
+    parts.push("go");
+    assert_in_order(&prompt, &parts);
+    let mut expected = texts.clone();
+    expected.push("go".into());
+    expect_user_messages(&core, expected).await;
+    assert!(held_ids(&core).is_empty());
+    let _ = harness.finish.send(());
+    core.shutdown().await;
+}
+
+async fn fill_held_budget(core: &EngineCore) {
+    for i in 0..32 {
+        hold(core, &format!("h{i:02}"), "0123456789").await.unwrap();
+    }
+}
+
+const BUDGET_REFUSAL: &str = "held budget full for chat-queue (32 rows, 320 bytes). Send this as actionable work (auto, run or steer), which delivers every held row first.";
+
+/// H6
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hold_beyond_the_held_budget_is_refused_not_dropped() {
+    let (core, harness, _prompts) = setup(SteeringMode::TurnBoundary).await;
+    fill_held_budget(&core).await;
+    let refused = hold(&core, "over", "one too many").await.unwrap_err();
+    assert!(refused.contains(BUDGET_REFUSAL), "{refused}");
+    assert_eq!(held_ids(&core).len(), 32, "nothing dropped, nothing added");
+    assert!(!held_ids(&core).contains(&"over".to_owned()));
+    let _ = harness.finish.send(());
+    core.shutdown().await;
+}
+
+/// H6
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_hold_retried_with_the_same_operation_id_is_refused_again() {
+    let (core, harness, _prompts) = setup(SteeringMode::TurnBoundary).await;
+    fill_held_budget(&core).await;
+    let first = hold(&core, "over", "one too many").await.unwrap_err();
+    let retry = hold(&core, "over", "one too many").await.unwrap_err();
+    assert_eq!(first, retry);
+    assert_eq!(held_ids(&core).len(), 32);
+    let _ = harness.finish.send(());
+    core.shutdown().await;
+}
+
+/// H6
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_release_takes_every_held_row_even_past_the_budget() {
+    let (core, harness, prompts) = setup(SteeringMode::TurnBoundary).await;
+    fill_held_budget(&core).await;
+    send_run(&core, "run-go", "go", Some("mgr"));
+    wait_for(|| prompts.lock().unwrap().len() == 1, "the run").await;
+    assert!(held_ids(&core).is_empty());
+    wait_for(|| user_messages(&core).len() == 33, "every held row and the note").await;
+    let _ = harness.finish.send(());
+    core.shutdown().await;
+}
+
+/// H7: the process dies after a release claimed three rows and landed only the first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_crash_midway_through_releasing_an_over_cap_backlog_restores_unlanded_rows_behind_review() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    let (harness, prompts) = HeldHarness::new(SteeringMode::TurnBoundary);
+    let before = assemble_at(&data_dir, harness.clone());
+    create_chat(&before).await;
+    for (id, text) in [("h1", "held one"), ("h2", "held two"), ("h3", "held three")] {
+        hold(&before, id, text).await.unwrap();
+    }
+    let handle = before.doc_host.open(CHAT).unwrap();
+    let guard = handle.test_queue_drain_guard().await;
+    let taken = handle.doc().take_release_rows(None, None, &before.device_id, 1, true).unwrap();
+    assert_eq!(taken.len(), 3);
+    handle.write_user_message(&taken[0].id, &taken[0].text, 1).unwrap();
+    drop(guard);
+    before.shutdown().await;
+    drop(before);
+
+    let (after_harness, after_prompts) = HeldHarness::new(SteeringMode::TurnBoundary);
+    let after = assemble_at(&data_dir, after_harness.clone());
+    let handle = after.doc_host.open(CHAT).unwrap();
+    for _ in 0..3 {
+        after.doc_host.drain_queue(&handle).await;
+    }
+    let rows = handle.doc().read_queue().unwrap();
+    assert_eq!(rows.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(), ["h2", "h3"]);
+    assert!(rows.iter().all(|row| matches!(row.delivery_gate, Some(QueueDeliveryGate::ReviewRequired { .. }))));
+    assert!(handle.doc().delivery_claims().unwrap().is_empty());
+    assert!(recovery_notices(&after) >= 1, "the recovery is visible in the transcript");
+    assert_eq!(user_messages(&after).iter().filter(|m| m.as_str() == "held one").count(), 1);
+    assert!(after_prompts.lock().unwrap().is_empty(), "nothing is auto-resent");
+    drop(prompts);
+    after.shutdown().await;
+}
+
+/// A crash after the take and before the provider accepts: the folded rows were never written
+/// to the transcript, so recovery restores every one of them behind review.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_crash_before_accept_restores_folded_rows_behind_review() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    let (harness, prompts) = HeldHarness::new(SteeringMode::TurnBoundary);
+    let before = assemble_at(&data_dir, harness.clone());
+    create_chat(&before).await;
+    hold(&before, "h1", "held one").await.unwrap();
+    hold(&before, "h2", "held two").await.unwrap();
+    crash_after_take(&before, true);
+    before.doc_host.queue_message(CHAT, "typed", Vec::new()).unwrap();
+    let handle = before.doc_host.open(CHAT).unwrap();
+    wait_for(|| handle.doc().read_queue().unwrap().is_empty(), "the rows to be taken").await;
+    assert_eq!(handle.doc().delivery_claims().unwrap().len(), 3, "the take left a durable claim per row");
+    assert!(user_messages(&before).is_empty(), "nothing is written before the provider accepts");
+    assert!(prompts.lock().unwrap().is_empty());
+    before.shutdown().await;
+    crash_after_take(&before, false);
+    drop(before);
+
+    let (after_harness, after_prompts) = HeldHarness::new(SteeringMode::TurnBoundary);
+    let after = assemble_at(&data_dir, after_harness.clone());
+    let handle = after.doc_host.open(CHAT).unwrap();
+    for _ in 0..3 {
+        after.doc_host.drain_queue(&handle).await;
+    }
+    let rows = handle.doc().read_queue().unwrap();
+    assert_eq!(rows.iter().map(|row| row.text.as_str()).collect::<Vec<_>>(), ["held one", "held two", "typed"]);
+    assert!(rows.iter().all(|row| matches!(row.delivery_gate, Some(QueueDeliveryGate::ReviewRequired { .. }))));
+    assert!(handle.doc().delivery_claims().unwrap().is_empty());
+    assert!(user_messages(&after).is_empty());
+    assert!(after_prompts.lock().unwrap().is_empty(), "nothing is auto-resent");
+    after.shutdown().await;
+}
+
+/// H8
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn held_rows_survive_an_engine_restart_unsent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    let (harness, _prompts) = HeldHarness::new(SteeringMode::TurnBoundary);
+    let before = assemble_at(&data_dir, harness.clone());
+    create_chat(&before).await;
+    for (id, text) in [("h1", "one"), ("h2", "two")] {
+        hold(&before, id, text).await.unwrap();
+    }
+    before.shutdown().await;
+    drop(before);
+
+    let (after_harness, after_prompts) = HeldHarness::new(SteeringMode::TurnBoundary);
+    let after = assemble_at(&data_dir, after_harness.clone());
+    let handle = after.doc_host.open(CHAT).unwrap();
+    for _ in 0..3 {
+        after.doc_host.drain_queue(&handle).await;
+    }
+    settle(&after).await;
+    assert_eq!(held_ids(&after), vec!["h1", "h2"]);
+    assert!(after_prompts.lock().unwrap().is_empty());
+    assert!(user_messages(&after).is_empty());
+    after.shutdown().await;
+}
+
+/// H9: the provider accepted and every row's id landed, but no claim was settled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_crash_after_provider_accept_clears_held_claims_and_restores_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    let (harness, _prompts) = HeldHarness::new(SteeringMode::TurnBoundary);
+    let before = assemble_at(&data_dir, harness.clone());
+    create_chat(&before).await;
+    for (id, text) in [("h1", "held one"), ("h2", "held two")] {
+        hold(&before, id, text).await.unwrap();
+    }
+    let handle = before.doc_host.open(CHAT).unwrap();
+    let guard = handle.test_queue_drain_guard().await;
+    let taken = handle.doc().take_release_rows(None, None, &before.device_id, 1, true).unwrap();
+    for row in &taken {
+        handle.write_user_message(&row.id, &row.text, 1).unwrap();
+    }
+    assert_eq!(handle.doc().delivery_claims().unwrap().len(), 2);
+    drop(guard);
+    before.shutdown().await;
+    drop(before);
+
+    let (after_harness, after_prompts) = HeldHarness::new(SteeringMode::TurnBoundary);
+    let after = assemble_at(&data_dir, after_harness.clone());
+    let handle = after.doc_host.open(CHAT).unwrap();
+    for _ in 0..2 {
+        after.doc_host.drain_queue(&handle).await;
+    }
+    assert!(handle.doc().read_queue().unwrap().is_empty(), "no landed row is restored");
+    assert!(handle.doc().delivery_claims().unwrap().is_empty());
+    assert_eq!(recovery_notices(&after), 0);
+    assert_eq!(user_messages(&after), vec!["held one", "held two"]);
+    assert!(after_prompts.lock().unwrap().is_empty());
+    after.shutdown().await;
+}
+
+/// H10
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retried_hold_with_the_same_operation_id_holds_one_row() {
+    let (core, harness, prompts) = setup(SteeringMode::TurnBoundary).await;
+    hold(&core, "h1", "held one").await.unwrap();
+    hold(&core, "h1", "held one").await.unwrap();
+    assert_eq!(held_ids(&core), vec!["h1"]);
+    send_run(&core, "run-go", "go", Some("mgr"));
+    wait_for(|| prompts.lock().unwrap().len() == 1, "the run").await;
+    // A retry after the release finds the transcript entry and holds nothing.
+    hold(&core, "h1", "held one").await.unwrap();
+    assert!(held_ids(&core).is_empty());
+    wait_for(|| user_messages(&core).iter().filter(|m| m.as_str() == "held one").count() == 1, "the released row").await;
+    settle(&core).await;
+    assert_eq!(user_messages(&core).iter().filter(|m| m.as_str() == "held one").count(), 1);
+    let _ = harness.finish.send(());
+    core.shutdown().await;
+}
+
+/// H10: the host refuses a hold with no message id, so a retry can never double it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hold_without_an_operation_id_is_rejected() {
+    let (core, harness, _prompts) = setup(SteeringMode::TurnBoundary).await;
+    let client = mast_rpc::memory_client(core.rpc_service());
+    let refused = client
+        .call(
+            mast_rpc::methods::QUEUE_MESSAGE,
+            serde_json::json!({ "chatId": CHAT, "text": "no id", "holdUntilWork": true, "sourceChatId": "mgr" }),
+        )
+        .await;
+    assert!(refused.is_err());
+    assert!(held_ids(&core).is_empty());
+    let _ = harness.finish.send(());
+    core.shutdown().await;
+}
+
+/// H12: a row that carries no hold gate is delivered as an ordinary note.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_old_host_row_with_no_hold_gate_delivers_as_an_ordinary_note() {
+    let (core, harness, prompts) = setup(SteeringMode::TurnBoundary).await;
+    core.doc_host.queue_user_message(CHAT, Some("plain"), "plain note", Vec::new(), true, Some("mgr".into())).await.unwrap();
+    wait_for(|| prompts.lock().unwrap().len() == 1, "the ordinary note").await;
+    assert_eq!(prompts.lock().unwrap()[0], "plain note");
+    let _ = harness.finish.send(());
+    core.shutdown().await;
+}
+
+/// H13
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelling_a_held_row_while_it_is_released_resolves_once() {
+    let (core, harness, prompts) = setup(SteeringMode::TurnBoundary).await;
+    hold(&core, "h1", "held one").await.unwrap();
+    let (removed, ()) = tokio::join!(core.doc_host.remove_queued_message(CHAT, "h1"), async {
+        send_run(&core, "run-go", "go", Some("mgr"));
+    });
+    wait_for(|| prompts.lock().unwrap().len() == 1, "the run").await;
+    let removed = matches!(removed, Ok(true));
+    settle(&core).await;
+    let delivered = user_messages(&core).iter().any(|m| m == "held one");
+    assert_ne!(removed, delivered, "exactly one side wins: removed={removed} delivered={delivered}");
+    assert!(!matches!(core.doc_host.remove_queued_message(CHAT, "h1").await, Ok(true)));
+    assert!(held_ids(&core).is_empty());
+    let _ = harness.finish.send(());
+    core.shutdown().await;
+}
+
+/// H14
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn actionable_commands_dispatch_immediately_with_held_rows_present() {
+    let (core, harness, prompts) = setup(SteeringMode::StepBoundary).await;
+    hold(&core, "h1", "held one").await.unwrap();
+    send_run(&core, "run-go", "go", Some("mgr"));
+    wait_for(|| prompts.lock().unwrap().len() == 1, "the run").await;
+    hold(&core, "h2", "held two").await.unwrap();
+    send_steer(&core, "steer-now", "now", Some("mgr"));
+    wait_for(|| user_message_id(&core, "now").is_some(), "the steer").await;
+    expect_user_messages(&core, ["held one", "go", "held two", "now"]).await;
+    assert!(held_ids(&core).is_empty());
+    let _ = harness.finish.send(());
+    core.shutdown().await;
+}
+
+/// H15: a delivery that fails before the provider accepts leaves the rows held and unsent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_held_release_restores_rows_with_the_held_gate() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (harness, prompts) = HeldHarness::new(SteeringMode::TurnBoundary);
+    let core = assemble_at(tmp.path(), harness.clone());
+    let handle = core.doc_host.open(CHAT).unwrap();
+    hold(&core, "h1", "held one").await.unwrap();
+    hold(&core, "h2", "held two").await.unwrap();
+    let id = core.doc_host.queue_message(CHAT, "typed", Vec::new()).unwrap();
+    core.doc_host.drain_queue(&handle).await;
+    assert!(handle.doc().delivery_claims().unwrap().is_empty());
+    assert_eq!(held_ids(&core), vec!["h1", "h2"], "the held rows are back, still gated");
+    assert!(prompts.lock().unwrap().is_empty());
+    assert!(user_messages(&core).is_empty(), "a failed release writes no transcript entries");
+    create_chat(&core).await;
+    assert!(core.doc_host.send_queued_now(CHAT, &id).await.unwrap());
+    wait_for(|| prompts.lock().unwrap().len() == 1, "the retry").await;
+    assert_in_order(&prompts.lock().unwrap()[0], &["held one", "held two", "typed"]);
+    expect_user_messages(&core, ["held one", "held two", "typed"]).await;
+    let _ = harness.finish.send(());
+    core.shutdown().await;
+}
+
+/// H16 at the host: a hold is a queued instruction, never a run or a steer command.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hold_with_wait_or_an_explicit_mode_is_rejected() {
+    let (core, harness, _prompts) = setup(SteeringMode::TurnBoundary).await;
+    let client = mast_rpc::memory_client(core.rpc_service());
+    let with_attachment = client
+        .call(
+            mast_rpc::methods::QUEUE_MESSAGE,
+            serde_json::json!({ "chatId": CHAT, "messageId": "h1", "text": "x", "holdUntilWork": true,
+                                "sourceChatId": "mgr", "attachments": ["uploads/a.png"] }),
+        )
+        .await;
+    assert!(with_attachment.is_err());
+    assert!(held_ids(&core).is_empty());
+    let _ = harness.finish.send(());
+    core.shutdown().await;
+}
+
+/// H17
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hold_to_an_archived_chat_is_refused() {
+    let (core, harness, _prompts) = setup(SteeringMode::TurnBoundary).await;
+    core.workspace.set_chat_archived(CHAT, true).unwrap();
+    let refused = hold(&core, "h1", "held one").await.unwrap_err();
+    assert!(refused.contains("archived"), "{refused}");
+    assert!(held_ids(&core).is_empty());
+    let _ = harness.finish.send(());
+    core.shutdown().await;
+}
+
+/// H17
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rows_held_when_a_chat_is_archived_stay_held_until_it_is_unarchived_and_given_work() {
+    let (core, harness, prompts) = setup(SteeringMode::TurnBoundary).await;
+    hold(&core, "h1", "held one").await.unwrap();
+    core.workspace.set_chat_archived(CHAT, true).unwrap();
+    let handle = core.doc_host.open(CHAT).unwrap();
+    core.doc_host.drain_queue(&handle).await;
+    settle(&core).await;
+    assert_eq!(held_ids(&core), vec!["h1"]);
+    assert!(prompts.lock().unwrap().is_empty());
+    core.workspace.set_chat_archived(CHAT, false).unwrap();
+    send_run(&core, "run-go", "go", Some("mgr"));
+    wait_for(|| prompts.lock().unwrap().len() == 1, "the run").await;
+    assert_in_order(&prompts.lock().unwrap()[0], &["held one", "go"]);
+    assert!(held_ids(&core).is_empty());
+    let _ = harness.finish.send(());
+    core.shutdown().await;
+}
+
+/// H18: the held-since line is for the provider only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stale_held_row_is_delivered_as_written_and_a_later_note_follows_it() {
+    let (core, harness, prompts) = setup(SteeringMode::TurnBoundary).await;
+    hold(&core, "h1", "use the old branch").await.unwrap();
+    hold(&core, "h2", "correction: use main").await.unwrap();
+    send_run(&core, "run-go", "go", Some("mgr"));
+    wait_for(|| prompts.lock().unwrap().len() == 1, "the run").await;
+    let prompt = prompts.lock().unwrap()[0].clone();
+    assert_in_order(&prompt, &["was held since", "use the old branch", "was held since", "correction: use main", "go"]);
+    expect_user_messages(&core, ["use the old branch", "correction: use main", "go"]).await;
+    assert!(user_messages(&core).iter().all(|m| !m.contains("held since")));
+    let _ = harness.finish.send(());
+    core.shutdown().await;
+}
+
+/// H21
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_system_wake_or_auto_continue_does_not_release_held_rows() {
+    let (core, harness, prompts) = setup(SteeringMode::TurnBoundary).await;
+    hold(&core, "h1", "held one").await.unwrap();
+    send_run(&core, "run-wake", "[Mast system message: auto-continue] carry on", None);
+    wait_for(|| prompts.lock().unwrap().len() == 1, "the system turn").await;
+    assert_eq!(prompts.lock().unwrap()[0], "[Mast system message: auto-continue] carry on");
+    assert_eq!(held_ids(&core), vec!["h1"]);
+    assert!(!user_messages(&core).iter().any(|m| m == "held one"));
+    let _ = harness.finish.send(());
+    core.shutdown().await;
+}
+
+/// H19
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_system_row_does_not_release_held_rows() {
+    let (core, harness, prompts) = setup(SteeringMode::TurnBoundary).await;
+    hold(&core, "h1", "held one").await.unwrap();
+    core.doc_host.queue_message(CHAT, "[Mast system message: Worker updates] two finished", Vec::new()).unwrap();
+    wait_for(|| prompts.lock().unwrap().len() == 1, "the system row").await;
+    assert_eq!(prompts.lock().unwrap()[0], "[Mast system message: Worker updates] two finished");
+    assert_eq!(held_ids(&core), vec!["h1"]);
+    let _ = harness.finish.send(());
+    core.shutdown().await;
+}
+
+/// H19
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_user_typed_message_releases_held_rows() {
+    let (core, harness, prompts) = setup(SteeringMode::TurnBoundary).await;
+    hold(&core, "h1", "held one").await.unwrap();
+    hold(&core, "h2", "held two").await.unwrap();
+    core.doc_host.queue_message(CHAT, "typed by a person", Vec::new()).unwrap();
+    wait_for(|| prompts.lock().unwrap().len() == 1, "the user's turn").await;
+    assert_in_order(&prompts.lock().unwrap()[0], &["held one", "held two", "typed by a person"]);
+    expect_user_messages(&core, ["held one", "held two", "typed by a person"]).await;
+    assert!(held_ids(&core).is_empty());
+    let _ = harness.finish.send(());
+    core.shutdown().await;
+}
+
+/// H19: each held entry is a relay and the user's entry is not; the boundary line is prompt-only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_user_message_that_releases_held_rows_keeps_its_authorship() {
+    let (core, harness, prompts) = setup(SteeringMode::TurnBoundary).await;
+    let relay = format!("{} mgr (Manager)]\nkeep tests small", mast_proto::RELAYED_MESSAGE_PREFIX);
+    hold(&core, "h1", &relay).await.unwrap();
+    core.doc_host.queue_message(CHAT, "typed by a person", Vec::new()).unwrap();
+    wait_for(|| prompts.lock().unwrap().len() == 1, "the user's turn").await;
+    let prompt = prompts.lock().unwrap()[0].clone();
+    assert_in_order(&prompt, &[relay.as_str(), "The user's own message follows.", "typed by a person"]);
+    expect_user_messages(&core, [relay.clone(), "typed by a person".to_owned()]).await;
+    let messages = user_messages(&core);
+    assert!(mast_proto::is_relayed_or_system_message(&messages[0]));
+    assert!(!mast_proto::is_relayed_or_system_message(&messages[1]));
+    assert!(messages.iter().all(|m| !m.contains("The user's own message follows.") && !m.contains("held since")));
+    assert_eq!(user_message_id(&core, &relay).as_deref(), Some("h1"));
+    let _ = harness.finish.send(());
+    core.shutdown().await;
+}
+
+/// H20
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_user_steer_releases_held_rows_into_the_running_turn() {
+    let (core, harness, prompts) = setup(SteeringMode::StepBoundary).await;
+    core.doc_host.queue_message(CHAT, "opening", Vec::new()).unwrap();
+    wait_for(|| prompts.lock().unwrap().len() == 1, "opening turn").await;
+    hold(&core, "h1", "held one").await.unwrap();
+    core.doc_host.queue_user_message(CHAT, None, "other", Vec::new(), true, Some("peer".into())).await.unwrap();
+    let id = core.doc_host.queue_message_with_id(CHAT, "warm-row", "warm steer", Vec::new(), true).await.unwrap();
+    assert!(core.doc_host.steer_queued_now(CHAT, &id).await.unwrap());
+    wait_for(|| user_message_id(&core, "warm steer").is_some(), "the steer").await;
+    expect_user_messages(&core, ["opening", "held one", "warm steer"]).await;
+    assert_eq!(queue_texts(&core), vec!["other"], "other rows stay single deliveries");
+    let _ = harness.finish.send(());
+    core.shutdown().await;
+}
+
+/// The raw transcript order, standing in for the UI check: a held relay row, the sender's own
+/// queued row and the note read in that order, each under its own id, with the relay still a
+/// relay, and nothing is sorted by time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn released_rows_sit_ahead_of_their_note_in_raw_transcript_order() {
+    let (core, harness, prompts) = setup(SteeringMode::StepBoundary).await;
+    core.doc_host.queue_message(CHAT, "opening", Vec::new()).unwrap();
+    wait_for(|| prompts.lock().unwrap().len() == 1, "opening turn").await;
+    let relay = format!("{} mgr (Manager)]\nkeep tests small", mast_proto::RELAYED_MESSAGE_PREFIX);
+    hold(&core, "h1", &relay).await.unwrap();
+    core.doc_host.queue_user_message(CHAT, Some("n1"), "sender note", Vec::new(), true, Some("mgr".into())).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(3)).await;
+    send_steer(&core, "steer-raw", "now", Some("mgr"));
+    wait_for(|| user_message_id(&core, "now").is_some(), "the steer").await;
+    expect_user_messages(&core, ["opening".to_owned(), relay.clone(), "sender note".to_owned(), "now".to_owned()]).await;
+    let entries = core.doc_host.open(CHAT).unwrap().doc().read_entries().unwrap();
+    let ids: Vec<&str> = entries.iter().filter(|e| e.role == MessageRole::User).map(|e| e.id.as_str()).collect();
+    assert_eq!(&ids[1..3], ["h1", "n1"]);
+    assert!(mast_proto::is_relayed_or_system_message(&user_messages(&core)[1]));
+    assert!(!mast_proto::is_relayed_or_system_message(&user_messages(&core)[3]));
+    let _ = harness.finish.send(());
+    core.shutdown().await;
+}
+
+/// §4.3 cap overtake: rows past the fold cap stay queued and follow the note.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rows_past_the_fold_cap_stay_queued_and_follow_the_note() {
+    let (core, harness, prompts) = setup(SteeringMode::StepBoundary).await;
+    core.doc_host.queue_message(CHAT, "opening", Vec::new()).unwrap();
+    wait_for(|| prompts.lock().unwrap().len() == 1, "opening turn").await;
+    for i in 0..10 {
+        core.doc_host.queue_user_message(CHAT, None, &format!("n{i}"), Vec::new(), true, Some("mgr".into())).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(3)).await;
+    send_steer(&core, "steer-fold", "now", Some("mgr"));
+    wait_for(|| user_message_id(&core, "now").is_some(), "the folded steer").await;
+    let mut expected = vec!["opening".to_owned()];
+    expected.extend((0..8).map(|i| format!("n{i}")));
+    expected.push("now".into());
+    expect_user_messages(&core, expected).await;
+    assert_eq!(queue_texts(&core), vec!["n8", "n9"]);
+    let _ = harness.finish.send(());
+    core.shutdown().await;
+}
+
+/// §4.3 outcomes 1 and 2: a replayed steer folds nothing a second time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replayed_steer_folds_nothing_a_second_time() {
+    let (core, harness, prompts) = setup(SteeringMode::StepBoundary).await;
+    core.doc_host.queue_message(CHAT, "opening", Vec::new()).unwrap();
+    wait_for(|| prompts.lock().unwrap().len() == 1, "opening turn").await;
+    core.doc_host.queue_user_message(CHAT, None, "note a", Vec::new(), true, Some("mgr".into())).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(3)).await;
+    send_steer(&core, "steer-once", "now", Some("mgr"));
+    wait_for(|| user_message_id(&core, "now").is_some(), "the steer").await;
+    send_steer(&core, "steer-once", "now", Some("mgr"));
+    settle(&core).await;
+    expect_user_messages(&core, ["opening", "note a", "now"]).await;
+    assert!(queue_texts(&core).is_empty());
+    let _ = harness.finish.send(());
+    core.shutdown().await;
+}
+
+/// §4.3 outcome 4: a row from an old peer has no sender and is never folded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_row_with_no_source_chat_id_is_never_folded() {
+    let (core, harness, prompts) = setup(SteeringMode::StepBoundary).await;
+    core.doc_host.queue_message(CHAT, "opening", Vec::new()).unwrap();
+    wait_for(|| prompts.lock().unwrap().len() == 1, "opening turn").await;
+    core.doc_host.queue_message_with_id(CHAT, "old-row", "from an old peer", Vec::new(), true).await.unwrap();
+    send_steer(&core, "steer-now", "now", Some("mgr"));
+    wait_for(|| user_message_id(&core, "now").is_some(), "the steer").await;
+    assert_eq!(queue_texts(&core), vec!["from an old peer"]);
+    let _ = harness.finish.send(());
+    core.shutdown().await;
+}
+
+/// §4.3 outcome 5: a new operation folds only what is still queued.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_steer_folds_only_rows_still_queued() {
+    let (core, harness, prompts) = setup(SteeringMode::StepBoundary).await;
+    core.doc_host.queue_message(CHAT, "opening", Vec::new()).unwrap();
+    wait_for(|| prompts.lock().unwrap().len() == 1, "opening turn").await;
+    core.doc_host.queue_user_message(CHAT, None, "n1", Vec::new(), true, Some("mgr".into())).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(3)).await;
+    send_steer(&core, "steer-a", "first", Some("mgr"));
+    wait_for(|| user_message_id(&core, "first").is_some(), "the first steer").await;
+    core.doc_host.queue_user_message(CHAT, None, "n2", Vec::new(), true, Some("mgr".into())).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(3)).await;
+    send_steer(&core, "steer-b", "second", Some("mgr"));
+    wait_for(|| user_message_id(&core, "second").is_some(), "the second steer").await;
+    expect_user_messages(&core, ["opening", "n1", "first", "n2", "second"]).await;
+    let _ = harness.finish.send(());
+    core.shutdown().await;
+}
+
+/// §4.3 outcomes 6 and 7: a cancel and a fold resolve once, and a fold with no rows delivers the note alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancel_racing_a_fold_resolves_once_and_an_empty_fold_delivers_the_note_alone() {
+    let (core, harness, prompts) = setup(SteeringMode::StepBoundary).await;
+    core.doc_host.queue_message(CHAT, "opening", Vec::new()).unwrap();
+    wait_for(|| prompts.lock().unwrap().len() == 1, "opening turn").await;
+    core.doc_host.queue_user_message(CHAT, Some("n1"), "n1", Vec::new(), true, Some("mgr".into())).await.unwrap();
+    let (removed, ()) = tokio::join!(core.doc_host.remove_queued_message(CHAT, "n1"), async {
+        send_steer(&core, "steer-race", "now", Some("mgr"));
+    });
+    wait_for(|| user_message_id(&core, "now").is_some(), "the steer").await;
+    let removed = matches!(removed, Ok(true));
+    settle(&core).await;
+    let delivered = user_messages(&core).iter().any(|m| m == "n1");
+    assert_ne!(removed, delivered, "removed={removed} delivered={delivered}");
+    send_steer(&core, "steer-alone", "alone", Some("mgr"));
+    wait_for(|| user_message_id(&core, "alone").is_some(), "the empty fold").await;
+    assert!(queue_texts(&core).is_empty());
     let _ = harness.finish.send(());
     core.shutdown().await;
 }

@@ -278,6 +278,7 @@ async fn a_failed_insert_beside_queued_work_keeps_the_chat_revived() {
             expires_at: Some(now + 3_600_000),
             status: mast_doc::SessionCommandStatus::Pending,
             resolution: None,
+            source_chat_id: None,
         })
         .unwrap();
     assert!(core.doc_host.queue_command(CHAT, run_payload("msg-failed")).is_err());

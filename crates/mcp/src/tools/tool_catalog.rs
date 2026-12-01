@@ -141,12 +141,14 @@ pub(super) fn catalog() -> Vec<ToolDef> {
         },
         ToolDef {
             name: agent_tool_names::MCP_ONLY[9],
-            description: "Send a message to a chat you created, a non-archived chat on an item in your subtree or project, or your parent. Messages are attributed to your chat, and a chat cannot message itself. Sandbox limits apply. Same-project notes can cross Ask and Auto. A message to your parent is queued as a worker report (returns delivery `queuedForParent`, and `heldReason` while it waits): it reaches the parent in its next \"Worker updates:\" batch when the parent is idle and the user is not in it (a user hold lasts at most 10 min), so `mode` and `wait` do not apply; prefer `report_to_parent`. For other reachable chats: mode 'auto' starts a turn when the chat is idle and, when the chat is running, queues the note for the end of its turn (a note never redirects work in progress). Use mode 'steer' only to stop or redirect a running turn; 'queue' always holds for the end of the turn; 'run' starts a turn. With wait=true, 'auto' keeps the composer's delivery (it steers a running turn when the harness supports it), so the reply covers your message. A message to a finished scheduled run continues in that run chat; it never opens a follow-up chat (only the composer does). With wait=true, blocks until the turn finishes (at most 1500 s; then turn.status is \"stillRunning\", call `wait_for_turn`) and returns the assistant's reply, cut to its tail when long (turn.truncated); if you did not wait, collect it later with `wait_for_turn`. The personal assistant chat can message any chat in any Space.",
+            description: "Send a message to a chat you created, a non-archived chat on an item in your subtree or project, or your parent. Messages are attributed to your chat; a chat cannot message itself. Same-project notes can cross Ask and Auto. A message to your parent is queued as a worker report (returns delivery `queuedForParent`, and `heldReason` while it waits): it reaches the parent in its next \"Worker updates:\" batch when the parent is idle and the user is not in it (a user hold lasts at most 10 min), so `mode` and `wait` do not apply; prefer `report_to_parent`. For other reachable chats: mode 'auto' starts a turn when the chat is idle and, when the chat is running, queues the note for the end of its turn. Use mode 'steer' only to stop or redirect a running turn; 'queue' always holds for the end of the turn; 'run' starts a turn. With wait=true, 'auto' keeps the composer's delivery (it steers a running turn when the harness supports it), so the reply covers your message. A message to a finished scheduled run continues in that run chat; it never opens a follow-up chat (only the composer does). With wait=true, blocks until the turn finishes (at most 1500 s; then turn.status is \"stillRunning\", call `wait_for_turn`) and returns the assistant's reply, cut to its tail when long (turn.truncated); otherwise collect it with `wait_for_turn`. The personal assistant chat can message any chat in any Space.",
             input_schema: chat_key_schema(json!({
                 "text": { "type": "string" },
                 "mode": { "type": "string", "enum": ["auto", "run", "steer", "queue"], "default": "auto" },
                 "wait": { "type": "boolean", "default": false },
-                "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 3600, "default": 600 }
+                "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 3600, "default": 600 },
+                "holdUntilWork": { "type": "boolean", "description": "Hold the note for the recipient's next turn. Needs idempotencyKey." },
+                "idempotencyKey": { "type": "string", "description": "Required with holdUntilWork." }
             })),
         },
         ToolDef {
@@ -990,13 +992,13 @@ impl ToolCatalogProfile {
         }
         match tool.name {
             "create_chat" => {
-                tool.description = "Start a child in a Space or on a device. With workItemId, supply prompt and omit cwd/branch; set newChat to skip reuse. In an injected chat, reuse idempotency_key on retries. A child defaults to Ask; autoApprove requires the caller to be on Auto. contextWindow accepts a supported token count or string.";
+                tool.description = "Start a child in a Space or on a device. With workItemId, supply prompt and omit cwd/branch; set newChat to skip reuse. A child defaults to Ask; autoApprove requires the caller to be on Auto.";
             }
             "send_message" => {
-                tool.description = "Message a reachable chat. Parent messages queue as worker reports; prefer report_to_parent. Use steer to redirect active work and wait to collect the reply.";
+                tool.description = "Message a chat. Parent messages queue as reports; prefer report_to_parent. mode: auto, run, queue or steer (redirects work); wait collects the reply. holdUntilWork holds a note.";
             }
             "report_to_parent" => {
-                tool.description = "Report to your parent in at most 5 lines using STATUS / RESULT / NEXT. Reports queue for the parent's next idle turn. completion carries testedSha and evidence and can start review. For finalHandback use assignmentGeneration from work_outline_read_current and reuse a stable idempotencyKey on retry.";
+                tool.description = "Report to your parent in at most 5 lines using STATUS / RESULT / NEXT. completion carries testedSha and evidence and can start review. For finalHandback use assignmentGeneration from work_outline_read_current and reuse a stable idempotencyKey on retry.";
             }
             agent_tool_names::READ_CURRENT => {
                 tool.description = "Read your work item, status, effective instructions and open user action requests. Returns null if unassigned.";
@@ -1014,17 +1016,17 @@ impl ToolCatalogProfile {
                 tool.description = "Read your work item's pinned plan, answers, open comments and picked options. Call at chat start and build on the pinned revision when present.";
             }
             agent_tool_names::CREATE_USER_ACTION_REQUEST => {
-                tool.description = "Ask the user in chat and in Required Actions when this item is blocked. Use a one-line request, detail for context and dedupeKey per topic (updates an open request; replaces idempotencyKey). Resolve after the user answers. Options use id and label. Link targets use type and id (artifact/chat), path and optional line (file), optional branch (diff), or url (pr/url).";
+                tool.description = "Ask the user in chat and in Required Actions when this item is blocked. Use a one-line request, detail for context and dedupeKey per topic (updates an open request; replaces idempotencyKey). Options use id and label. Link targets use type and id (artifact/chat), path and optional line (file), optional branch (diff), or url (pr/url).";
                 tool.input_schema["properties"]["links"]["items"]["properties"]["target"] = json!({"type": "object"});
             }
             agent_tool_names::ARTIFACT_RENDER_CHECK => {
-                tool.description = "Check a visual artifact by artifactId or path after edits. Inspect warnings and screenshots (set screenshots=true). Default: narrow and wide in the current theme; at most four images. Report renderUnavailable.";
+                tool.description = "Check a visual artifact by artifactId or path after edits. Inspect warnings and screenshots (set screenshots=true). Report renderUnavailable.";
             }
             agent_tool_names::RUN_COMMAND => {
-                tool.description = "Start an allowed long command or attach using its idempotencyKey. Returns the log path; end the turn and Mast wakes you on exit. Use command_status to check state. Read-only chats cannot start commands.";
+                tool.description = "Start an allowed long command or attach using its idempotencyKey. Returns the log path; end the turn and Mast wakes you on exit. Use command_status to check state.";
             }
             agent_tool_names::BIND_CHAT_WORKTREE => {
-                tool.description = "Call immediately after git worktree add and on resume. Pass the absolute git rev-parse --show-toplevel path once per repository or submodule worktree. Rebinding the same path is idempotent.";
+                tool.description = "Call immediately after git worktree add and on resume. Pass the absolute git rev-parse --show-toplevel path once per repository or submodule worktree.";
             }
             agent_tool_names::REVIEW_GET => {
                 tool.description = "Read this chat's published review, or null. Select with prUrl or target (kind pr or branch, headSha, repo, base fields); omit both for the latest.";

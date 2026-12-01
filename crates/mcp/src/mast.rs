@@ -553,13 +553,23 @@ impl Mast {
         chat_id: &str,
         payload: &SessionCommandPayload,
     ) -> anyhow::Result<String> {
+        self.queue_command_from(chat_id, payload, None).await
+    }
+
+    /// [`Self::queue_command`] for a message an agent chat sent: `source` is
+    /// that chat, so the host can deliver its earlier queued notes first.
+    pub async fn queue_command_from(
+        &self,
+        chat_id: &str,
+        payload: &SessionCommandPayload,
+        source: Option<&str>,
+    ) -> anyhow::Result<String> {
         let command = serde_json::to_value(payload).context("serialize command")?;
-        let reply = self
-            .call(
-                methods::QUEUE_COMMAND,
-                json!({ "chatId": chat_id, "command": command }),
-            )
-            .await?;
+        let mut params = json!({ "chatId": chat_id, "command": command });
+        if let Some(source) = source {
+            params["sourceChatId"] = json!(source);
+        }
+        let reply = self.call(methods::QUEUE_COMMAND, params).await?;
         Ok(reply
             .get("commandId")
             .and_then(Value::as_str)
@@ -570,12 +580,22 @@ impl Mast {
     /// Queue-row send for a busy chat whose harness cannot steer mid-turn:
     /// the host promotes it when the live turn ends.
     pub async fn queue_message(&self, chat_id: &str, text: &str) -> anyhow::Result<String> {
-        let reply = self
-            .call(
-                methods::QUEUE_MESSAGE,
-                json!({ "chatId": chat_id, "text": text, "holdForTurnEnd": true }),
-            )
-            .await?;
+        self.queue_message_from(chat_id, text, None).await
+    }
+
+    /// [`Self::queue_message`] for a note an agent chat sent: `source` is
+    /// stamped on the queued row.
+    pub async fn queue_message_from(
+        &self,
+        chat_id: &str,
+        text: &str,
+        source: Option<&str>,
+    ) -> anyhow::Result<String> {
+        let mut params = json!({ "chatId": chat_id, "text": text, "holdForTurnEnd": true });
+        if let Some(source) = source {
+            params["sourceChatId"] = json!(source);
+        }
+        let reply = self.call(methods::QUEUE_MESSAGE, params).await?;
         Ok(reply
             .get("id")
             .and_then(Value::as_str)

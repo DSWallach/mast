@@ -206,6 +206,7 @@ mod tests {
             expires_at: None,
             status,
             resolution: None,
+            source_chat_id: None,
         }
     }
 

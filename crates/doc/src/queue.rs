@@ -49,7 +49,22 @@ pub struct QueuedMessage {
     /// `ReviewRequired`; they never silently become sendable again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery_gate: Option<QueueDeliveryGate>,
+    /// The agent chat whose `send_message` queued this row. Absent on rows a
+    /// person typed and on rows written before the field existed; such rows
+    /// are never folded into a later note.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_chat_id: Option<String>,
 }
+
+/// Most queued rows one delivery may fold in ahead of a new note from the
+/// same sender, not counting the note.
+pub const FOLD_MAX_ROWS: usize = 8;
+/// Most bytes of folded row text one delivery may carry, not counting the
+/// note. Rows past either cap stay queued and are delivered after the note.
+pub const FOLD_MAX_BYTES: usize = 24_000;
+/// Budget for rows held until work arrives, checked at send time only.
+pub const HELD_MAX_ROWS: usize = 32;
+pub const HELD_MAX_BYTES: usize = 96_000;
 
 /// Why a queued row is not currently eligible for automatic or explicit
 /// delivery. Kept on the row so moves preserve it and deleting the row cannot
@@ -91,6 +106,11 @@ pub enum QueueDeliveryGate {
         previous_revision_id: Option<String>,
         since_ms: i64,
     },
+    /// An instruction-only note from another chat. It sends nothing and wakes
+    /// nobody; the next delivery that starts or steers a turn for this chat
+    /// takes it along (`take_release_rows`). Older hosts read the unknown
+    /// kind as `ReviewRequired` (fail closed).
+    HeldUntilWork { since_ms: i64 },
 }
 
 /// Root map of rows taken for delivery whose dispatch is not yet settled,
@@ -116,6 +136,7 @@ const QUEUED_INSTRUCTIONS_KEY: &str = "instructions";
 /// Row-map key: the user confirmed a context reset for this row's revision
 /// (kept on the row so the confirmation survives the Turn boundary).
 const QUEUED_CONTEXT_RESET_CONFIRMED_KEY: &str = "contextResetConfirmed";
+const QUEUE_RELEASES_KEY: &str = "queueReleases";
 
 fn is_false(value: &bool) -> bool {
     !*value
@@ -136,6 +157,7 @@ impl QueuedMessage {
             issued_at: 0,
             edited_at: None,
             delivery_gate: None,
+            source_chat_id: None,
         }
     }
 }
@@ -523,6 +545,7 @@ impl SessionDoc {
             self.record_recovered_steer_edit(id, receipt)?;
         }
         queue.delete(index, 1)?;
+        self.doc().get_map(QUEUE_RELEASES_KEY).delete(id)?;
         self.doc().commit();
         Ok(true)
     }
@@ -538,13 +561,13 @@ impl SessionDoc {
     /// `None` when it is already gone, which is the race we want: two devices
     /// popping the same row means exactly one of them gets it.
     pub fn take_queued(&self, id: &str) -> Result<Option<QueuedMessage>, DocError> {
-        self.take_queued_inner(id, false, None)
+        self.take_queued_inner(id, false, None, false)
     }
 
     /// Only the delivery host may take a reviewed recovered row, after a
     /// checked flush while holding its drain lock.
     pub fn take_queued_for_delivery(&self, id: &str) -> Result<Option<QueuedMessage>, DocError> {
-        self.take_queued_inner(id, true, None)
+        self.take_queued_inner(id, true, None, false)
     }
 
     /// [`Self::take_queued_for_delivery`] that also leaves a durable
@@ -558,14 +581,17 @@ impl SessionDoc {
         claimed_by: &str,
         now_ms: i64,
     ) -> Result<Option<QueuedMessage>, DocError> {
-        self.take_queued_inner(id, true, Some((claimed_by, now_ms)))
+        self.take_queued_inner(id, true, Some((claimed_by, now_ms)), false)
     }
 
+    /// `allow_held` lets a release take a `HeldUntilWork` row; every other
+    /// gate still refuses the take.
     fn take_queued_inner(
         &self,
         id: &str,
         delivering: bool,
         claim: Option<(&str, i64)>,
+        allow_held: bool,
     ) -> Result<Option<QueuedMessage>, DocError> {
         let _queue = self
             .queue_mutation
@@ -582,10 +608,11 @@ impl SessionDoc {
         // Delivery gates are a model invariant, not merely a UI/engine
         // convention. This keeps future take call sites from accidentally
         // sending a row that is being edited or awaiting review.
-        if item
-            .as_ref()
-            .is_some_and(|item| item.delivery_gate.is_some())
-        {
+        if item.as_ref().is_some_and(|item| match &item.delivery_gate {
+            Some(QueueDeliveryGate::HeldUntilWork { .. }) => !allow_held,
+            Some(_) => true,
+            None => false,
+        }) {
             return Ok(None);
         }
         // A claiming take leaves a durable claim in the same commit as the
@@ -607,6 +634,12 @@ impl SessionDoc {
                 .insert(id, crate::schema::loro_value_from_json(&raw))?;
         }
         queue.delete(index, 1)?;
+        // A take that is not a delivery (a withdrawal, a discard) ends the row
+        // for good, so its release mark goes with it. A delivering take keeps
+        // the mark until the message lands.
+        if !delivering {
+            self.doc().get_map(QUEUE_RELEASES_KEY).delete(id)?;
+        }
         self.doc().commit();
         Ok(item)
     }
@@ -667,8 +700,20 @@ impl SessionDoc {
     /// `false` when there was none.
     pub fn clear_delivery_claim(&self, id: &str) -> Result<bool, DocError> {
         let _queue = self.queue_mutation.lock().unwrap_or_else(|e| e.into_inner());
+        // The delivery has landed: the row's release mark has done its job, and
+        // a row taken without a claim has none to clear. A claim also settles
+        // when the row goes back in the queue, and then the mark must stay.
+        let releases = self.doc().get_map(QUEUE_RELEASES_KEY);
+        let queued = index_of(&self.doc().get_movable_list("queue"), id).is_some();
+        let marked = !queued && releases.get(id).is_some();
+        if marked {
+            releases.delete(id)?;
+        }
         let claims = self.doc().get_map(DELIVERY_CLAIMS_KEY);
         if claims.get(id).is_none() {
+            if marked {
+                self.doc().commit();
+            }
             return Ok(false);
         }
         claims.delete(id)?;
@@ -763,6 +808,120 @@ impl SessionDoc {
         Ok(false)
     }
 
+    /// Claim the queued rows a note from agent chat `sender` carries with it,
+    /// oldest first. Rows from other senders and rows a person typed stay put.
+    /// The walk stops at the first same-sender row that is not eligible (a
+    /// gate, a recovery mark, an attachment, a differing instruction pin or a
+    /// confirmed context reset) so a later row never overtakes it, and at
+    /// [`FOLD_MAX_ROWS`] or [`FOLD_MAX_BYTES`]; rows past a cap stay queued.
+    /// A row another writer removed since the listing is skipped.
+    /// `revision_id` is the delivery's instruction revision, `None` for a
+    /// delivery that carries none: only an unpinned row, or one pinned to
+    /// that same revision, may fold.
+    pub fn take_foldable_for_delivery(
+        &self,
+        sender: &str,
+        revision_id: Option<&str>,
+        claimed_by: &str,
+        now_ms: i64,
+    ) -> Result<Vec<QueuedMessage>, DocError> {
+        self.take_release_rows(Some(sender), revision_id, claimed_by, now_ms, false)
+    }
+
+    /// [`Self::take_foldable_for_delivery`] for a delivery that starts or
+    /// steers a turn. With `release_held` it also claims every
+    /// `HeldUntilWork` row from every sender, in queue order among the
+    /// sender's own rows. Held rows ignore pins, attachments and both caps,
+    /// and a held row never stops the walk. `sender` is `None` for a user
+    /// row or a delivery with no sending chat, which takes held rows only.
+    pub fn take_release_rows(
+        &self,
+        sender: Option<&str>,
+        revision_id: Option<&str>,
+        claimed_by: &str,
+        now_ms: i64,
+        release_held: bool,
+    ) -> Result<Vec<QueuedMessage>, DocError> {
+        let mut taken: Vec<QueuedMessage> = Vec::new();
+        let (mut ordinary, mut bytes, mut stopped) = (0usize, 0usize, false);
+        for row in self.read_queue()? {
+            if release_held && matches!(row.delivery_gate, Some(QueueDeliveryGate::HeldUntilWork { .. })) {
+                if let Some(item) = self.take_queued_inner(&row.id, true, Some((claimed_by, now_ms)), true)? {
+                    taken.push(item);
+                }
+                continue;
+            }
+            if stopped || sender.is_none() || row.source_chat_id.as_deref() != sender {
+                continue;
+            }
+            let pin_differs = self
+                .queued_instructions(&row.id)
+                .is_some_and(|pin| Some(pin.revision_id.as_str()) != revision_id);
+            if row.delivery_gate.is_some()
+                || !row.attachments.is_empty()
+                || self.is_recovered_steer(&row.id)
+                || pin_differs
+                || self.queued_context_reset_confirmed(&row.id)
+                || ordinary >= FOLD_MAX_ROWS
+                || bytes + row.text.len() > FOLD_MAX_BYTES
+            {
+                stopped = true;
+                continue;
+            }
+            match self.take_queued_for_delivery_claimed(&row.id, claimed_by, now_ms)? {
+                Some(item) => {
+                    ordinary += 1;
+                    bytes += item.text.len();
+                    taken.push(item);
+                }
+                None if self.has_queued_id(&row.id) => stopped = true,
+                None => {}
+            }
+        }
+        Ok(taken)
+    }
+
+    /// Held rows already waiting, as (rows, bytes), for the send-time budget.
+    pub fn held_totals(&self) -> Result<(usize, usize), DocError> {
+        Ok(self
+            .read_queue()?
+            .iter()
+            .filter(|row| matches!(row.delivery_gate, Some(QueueDeliveryGate::HeldUntilWork { .. })))
+            .fold((0, 0), |(rows, bytes), row| (rows + 1, bytes + row.text.len())))
+    }
+
+    /// Put rows claimed by [`Self::take_foldable_for_delivery`] back at the
+    /// head of the queue in their original order and settle their claims, in
+    /// one commit. For a delivery that failed before the provider accepted
+    /// it, so no transcript entry exists. Idempotent per row.
+    pub fn restore_folded_rows(&self, rows: &[QueuedMessage]) -> Result<(), DocError> {
+        let _queue = self.queue_mutation.lock().unwrap_or_else(|e| e.into_inner());
+        let queue = self.doc().get_movable_list("queue");
+        let claims = self.delivery_claims()?;
+        let mut position = 0;
+        for row in rows {
+            let claim = claims.iter().find(|claim| claim.item.id == row.id);
+            if index_of(&queue, &row.id).is_none()
+                && let Some(claim) = claim
+            {
+                let map = queue.insert_container(position.min(queue.len()), loro::LoroMap::new())?;
+                write_queued_map(&map, &claim.item)?;
+                if let Some(pin) = &claim.pin {
+                    map.insert(QUEUED_INSTRUCTIONS_KEY, crate::schema::loro_value_from_json(&serde_json::to_value(pin)?))?;
+                }
+                if claim.reset_confirmed {
+                    map.insert(QUEUED_CONTEXT_RESET_CONFIRMED_KEY, true)?;
+                }
+                position += 1;
+            }
+            if claim.is_some() {
+                self.doc().get_map(DELIVERY_CLAIMS_KEY).delete(&row.id)?;
+            }
+        }
+        self.doc().commit();
+        Ok(())
+    }
+
     /// Append a row that captured a Work Outline instruction revision at
     /// queue time (`m0-contract.md` 5.3, acceptance 10). The pin is a key on
     /// the row map — not a `QueuedMessage` field — so it moves with the row,
@@ -773,6 +932,23 @@ impl SessionDoc {
         instructions: Option<&mast_proto::InstructionRevisionPin>,
     ) -> Result<(), DocError> {
         self.push_queued_with_instructions_using(item, instructions, || Ok(()))
+    }
+
+    /// [`Self::push_queued_with_instructions`] that, when `releases_held` is
+    /// set, records the row's release mark in the same commit as the row, so a
+    /// crash or a racing drain can never see a person's row unmarked.
+    pub fn push_queued_marked(
+        &self,
+        item: &QueuedMessage,
+        instructions: Option<&mast_proto::InstructionRevisionPin>,
+        releases_held: bool,
+    ) -> Result<(), DocError> {
+        self.push_queued_with_instructions_using(item, instructions, || {
+            if releases_held {
+                self.doc().get_map(QUEUE_RELEASES_KEY).insert(&item.id, true)?;
+            }
+            Ok(())
+        })
     }
 
     fn push_queued_with_instructions_using(
@@ -936,6 +1112,23 @@ impl SessionDoc {
         Ok(true)
     }
 
+    /// Record that a person's own message may release held rows when it is
+    /// delivered. Kept beside the queue, keyed by row id, so it survives a
+    /// take, a restore, a move and a restart. A row with no record (a wake, a
+    /// context row, or any row written before this existed) never releases.
+    pub fn mark_queue_row_releases_held(&self, id: &str) -> Result<(), DocError> {
+        self.doc().get_map(QUEUE_RELEASES_KEY).insert(id, true)?;
+        self.doc().commit();
+        Ok(())
+    }
+
+    pub fn queue_row_releases_held(&self, id: &str) -> bool {
+        matches!(
+            self.doc().get_map(QUEUE_RELEASES_KEY).get(id),
+            Some(loro::ValueOrContainer::Value(loro::LoroValue::Bool(true)))
+        )
+    }
+
     /// Remove and return the head — the host's turn-end flush.
     pub fn take_queue_head(&self) -> Result<Option<QueuedMessage>, DocError> {
         let Some(head) = self.read_queue()?.into_iter().next() else {
@@ -990,6 +1183,9 @@ fn write_queued_map(map: &loro::LoroMap, item: &QueuedMessage) -> Result<(), Doc
             crate::schema::loro_value_from_json(&serde_json::to_value(gate)?),
         )?;
     }
+    if let Some(source) = &item.source_chat_id {
+        map.insert("sourceChatId", source.as_str())?;
+    }
     Ok(())
 }
 
@@ -1033,6 +1229,11 @@ fn queued_from_json(v: serde_json::Value) -> Option<QueuedMessage> {
                 })
             }),
         },
+        source_chat_id: v
+            .get("sourceChatId")
+            .and_then(|value| value.as_str())
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned),
     })
 }
 
@@ -1182,6 +1383,102 @@ mod tests {
         SessionDoc::init("chat-1").unwrap()
     }
 
+    fn message(id: &str, role: crate::schema::MessageRole) -> crate::schema::SessionMessageEntry {
+        crate::schema::SessionMessageEntry {
+            id: id.into(),
+            role,
+            parts: vec![crate::parts::MessagePart::Text { id: "t0".into(), text: id.into() }],
+            created_at: 1,
+            device_id: "device-a".into(),
+            status: Some(crate::parts::MessageStatus::Complete),
+            continuation_of: None,
+        }
+    }
+
+    #[test]
+    fn messages_insert_before_the_anchor_in_order_skip_duplicates_and_append_without_one() {
+        use crate::schema::MessageRole::{Assistant, User};
+        let doc = doc();
+        for entry in [message("note", User), message("streamed", Assistant)] {
+            doc.push_message(&entry).unwrap();
+        }
+        let ids = |doc: &SessionDoc| doc.read_entries().unwrap().into_iter().map(|e| e.id).collect::<Vec<_>>();
+        doc.insert_messages_before("note", &[message("held", User), message("typed", User), message("note", User)])
+            .unwrap();
+        assert_eq!(ids(&doc), ["held", "typed", "note", "streamed"]);
+        doc.insert_messages_before("missing", &[message("late", User)]).unwrap();
+        assert_eq!(ids(&doc), ["held", "typed", "note", "streamed", "late"]);
+    }
+
+    #[test]
+    fn a_release_mark_survives_a_take_a_restore_and_a_reload_and_a_row_without_one_has_none() {
+        let doc = doc();
+        doc.push_queued(&item("user-row", "typed")).unwrap();
+        doc.push_queued(&item("wake-row", "2 build jobs finished")).unwrap();
+        doc.mark_queue_row_releases_held("user-row").unwrap();
+        assert!(doc.queue_row_releases_held("user-row"));
+        assert!(!doc.queue_row_releases_held("wake-row"));
+        let taken = doc.take_queued_for_delivery_claimed("user-row", "device-a", 2_000).unwrap().unwrap();
+        assert!(doc.queue_row_releases_held("user-row"), "a claimed row keeps its mark");
+        doc.push_queued(&taken).unwrap();
+        let loaded = loro::LoroDoc::new();
+        loaded.import(&doc.export_snapshot().unwrap()).unwrap();
+        let reloaded = SessionDoc::from_doc(loaded);
+        assert!(reloaded.queue_row_releases_held("user-row"));
+        assert!(!reloaded.queue_row_releases_held("wake-row"));
+    }
+
+    #[test]
+    fn a_marked_push_writes_the_mark_with_the_row_and_landing_deletes_it() {
+        let doc = doc();
+        doc.push_queued_marked(&item("user-row", "typed"), None, true).unwrap();
+        doc.push_queued_marked(&item("wake-row", "2 build jobs finished"), None, false).unwrap();
+        assert!(doc.queue_row_releases_held("user-row"));
+        assert!(!doc.queue_row_releases_held("wake-row"));
+
+        let taken = doc.take_queued_for_delivery_claimed("user-row", "device-a", 2_000).unwrap();
+        assert!(taken.is_some());
+        assert!(doc.queue_row_releases_held("user-row"), "a claimed row keeps its mark until it lands");
+        assert!(doc.clear_delivery_claim("user-row").unwrap());
+        assert!(!doc.queue_row_releases_held("user-row"), "landing settles the claim and the mark");
+    }
+
+    #[test]
+    fn removing_a_row_deletes_its_mark() {
+        let doc = doc();
+        doc.push_queued_marked(&item("user-row", "typed"), None, true).unwrap();
+        assert!(doc.remove_queued("user-row").unwrap());
+        assert!(!doc.queue_row_releases_held("user-row"));
+        assert!(ids(&doc).is_empty());
+    }
+
+    #[test]
+    fn withdrawing_a_row_deletes_its_mark() {
+        let doc = doc();
+        doc.push_queued_marked(&item("user-row", "typed"), None, true).unwrap();
+        assert!(doc.take_queued("user-row").unwrap().is_some());
+        assert!(!doc.queue_row_releases_held("user-row"));
+        assert!(ids(&doc).is_empty());
+    }
+
+    #[test]
+    fn a_restored_row_keeps_its_mark_until_it_finally_lands() {
+        let doc = doc();
+        doc.push_queued_marked(&item("user-row", "typed"), None, true).unwrap();
+        let taken = doc.take_queued_for_delivery_claimed("user-row", "device-a", 2_000).unwrap().unwrap();
+        doc.restore_folded_rows(&[taken]).unwrap();
+        assert_eq!(ids(&doc), ["user-row"]);
+        assert!(doc.queue_row_releases_held("user-row"), "a restore keeps the mark");
+
+        assert!(!doc.clear_delivery_claim("user-row").unwrap(), "settling a requeued row keeps its mark");
+        assert!(doc.queue_row_releases_held("user-row"));
+
+        let again = doc.take_queued_for_delivery_claimed("user-row", "device-a", 3_000).unwrap();
+        assert!(again.is_some());
+        assert!(doc.clear_delivery_claim("user-row").unwrap());
+        assert!(!doc.queue_row_releases_held("user-row"));
+    }
+
     fn item(id: &str, text: &str) -> QueuedMessage {
         QueuedMessage {
             id: id.into(),
@@ -1192,7 +1489,231 @@ mod tests {
             issued_at: 1_000,
             edited_at: None,
             delivery_gate: None,
+            source_chat_id: None,
         }
+    }
+
+    fn from_sender(id: &str, text: &str, sender: &str) -> QueuedMessage {
+        QueuedMessage {
+            source_chat_id: Some(sender.into()),
+            ..item(id, text)
+        }
+    }
+
+    fn ids(doc: &SessionDoc) -> Vec<String> {
+        doc.read_queue().unwrap().into_iter().map(|i| i.id).collect()
+    }
+
+    #[test]
+    fn fold_takes_only_the_same_senders_rows() {
+        let doc = doc();
+        doc.push_queued(&from_sender("a1", "one", "chat-a")).unwrap();
+        doc.push_queued(&item("typed", "typed by a person")).unwrap();
+        doc.push_queued(&from_sender("b1", "other sender", "chat-b")).unwrap();
+        doc.push_queued(&from_sender("a2", "two", "chat-a")).unwrap();
+        let taken = doc.take_foldable_for_delivery("chat-a", None, "dev", 5).unwrap();
+        assert_eq!(taken.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["a1", "a2"]);
+        assert_eq!(ids(&doc), ["typed", "b1"]);
+        let claims = doc.delivery_claims().unwrap();
+        assert_eq!(claims.len(), 2);
+    }
+
+    #[test]
+    fn fold_stops_at_the_first_ineligible_same_sender_row() {
+        let doc = doc();
+        doc.push_queued(&from_sender("a1", "one", "chat-a")).unwrap();
+        let mut gated = from_sender("a2", "gated", "chat-a");
+        gated.delivery_gate = Some(QueueDeliveryGate::ReviewRequired {
+            previous_lease_id: "l".into(),
+            owner_device_id: "d".into(),
+            since_ms: 1,
+            base_text_hash: "h".into(),
+        });
+        doc.push_queued(&gated).unwrap();
+        doc.push_queued(&from_sender("a3", "three", "chat-a")).unwrap();
+        let taken = doc.take_foldable_for_delivery("chat-a", None, "dev", 5).unwrap();
+        assert_eq!(taken.len(), 1);
+        assert_eq!(ids(&doc), ["a2", "a3"], "a3 never overtakes the gated row");
+    }
+
+    #[test]
+    fn fold_skips_rows_pinned_to_another_revision_and_confirmed_resets() {
+        let pin = mast_proto::InstructionRevisionPin {
+            revision_id: "rev-a".into(),
+            revision_hash: "ha".into(),
+        };
+        let doc = doc();
+        doc.push_queued_with_instructions(&from_sender("p1", "pinned", "chat-a"), Some(&pin)).unwrap();
+        assert!(doc.take_foldable_for_delivery("chat-a", None, "dev", 5).unwrap().is_empty());
+        assert!(doc.take_foldable_for_delivery("chat-a", Some("rev-b"), "dev", 5).unwrap().is_empty());
+        doc.set_queued_context_reset_confirmed("p1", true).unwrap();
+        assert!(doc.take_foldable_for_delivery("chat-a", Some("rev-a"), "dev", 5).unwrap().is_empty());
+        doc.set_queued_context_reset_confirmed("p1", false).unwrap();
+        let taken = doc.take_foldable_for_delivery("chat-a", Some("rev-a"), "dev", 5).unwrap();
+        assert_eq!(taken.len(), 1);
+    }
+
+    fn held(id: &str, text: &str, sender: &str) -> QueuedMessage {
+        QueuedMessage {
+            delivery_gate: Some(QueueDeliveryGate::HeldUntilWork { since_ms: 7 }),
+            ..from_sender(id, text, sender)
+        }
+    }
+
+    #[test]
+    fn the_held_gate_round_trips_and_an_unknown_gate_is_never_delivered() {
+        let doc = doc();
+        doc.push_queued(&held("h1", "keep", "chat-a")).unwrap();
+        assert_eq!(
+            doc.read_queue().unwrap()[0].delivery_gate,
+            Some(QueueDeliveryGate::HeldUntilWork { since_ms: 7 })
+        );
+        let unknown = serde_json::json!({"id": "u", "text": "x", "deliveryGate": {"kind": "somethingNew"}});
+        let row = queued_from_json(unknown).unwrap();
+        assert!(matches!(row.delivery_gate, Some(QueueDeliveryGate::ReviewRequired { .. })));
+    }
+
+    #[test]
+    fn a_held_row_is_untakeable_except_by_a_release() {
+        let doc = doc();
+        doc.push_queued(&held("h1", "keep", "chat-a")).unwrap();
+        assert!(doc.take_queued_for_delivery_claimed("h1", "dev", 1).unwrap().is_none());
+        assert!(doc.take_foldable_for_delivery("chat-a", None, "dev", 1).unwrap().is_empty());
+        assert_eq!(ids(&doc), ["h1"]);
+        assert_eq!(doc.held_totals().unwrap(), (1, 4));
+    }
+
+    #[test]
+    fn held_release_orders_rows_from_several_senders_by_queue_position() {
+        let doc = doc();
+        doc.push_queued(&held("hA", "a held", "chat-a")).unwrap();
+        doc.push_queued(&from_sender("b1", "b ordinary", "chat-b")).unwrap();
+        doc.push_queued(&held("hB", "b held", "chat-b")).unwrap();
+        doc.push_queued(&from_sender("a1", "a ordinary", "chat-a")).unwrap();
+        doc.push_queued(&item("typed", "typed")).unwrap();
+        let taken = doc.take_release_rows(Some("chat-a"), None, "dev", 5, true).unwrap();
+        assert_eq!(taken.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["hA", "hB", "a1"]);
+        assert_eq!(ids(&doc), ["b1", "typed"]);
+        assert_eq!(doc.delivery_claims().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn a_release_takes_every_held_row_even_past_the_caps() {
+        let doc = doc();
+        let big = "z".repeat(FOLD_MAX_BYTES);
+        for i in 0..(FOLD_MAX_ROWS + 3) {
+            doc.push_queued(&held(&format!("h{i}"), &big, "chat-a")).unwrap();
+        }
+        let taken = doc.take_release_rows(None, None, "dev", 5, true).unwrap();
+        assert_eq!(taken.len(), FOLD_MAX_ROWS + 3);
+        assert!(ids(&doc).is_empty());
+    }
+
+    #[test]
+    fn a_failed_release_restores_held_rows_with_the_held_gate() {
+        let doc = doc();
+        doc.push_queued(&held("h1", "one", "chat-a")).unwrap();
+        doc.push_queued(&held("h2", "two", "chat-b")).unwrap();
+        let taken = doc.take_release_rows(None, None, "dev", 5, true).unwrap();
+        doc.restore_folded_rows(&taken).unwrap();
+        let rows = doc.read_queue().unwrap();
+        assert_eq!(rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["h1", "h2"]);
+        assert!(rows.iter().all(|r| matches!(r.delivery_gate, Some(QueueDeliveryGate::HeldUntilWork { .. }))));
+        assert!(doc.delivery_claims().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_held_row_survives_an_instruction_revision_change() {
+        let pin = mast_proto::InstructionRevisionPin {
+            revision_id: "rev-a".into(),
+            revision_hash: "ha".into(),
+        };
+        let doc = doc();
+        doc.push_queued(&held("h1", "keep", "chat-a")).unwrap();
+        doc.push_queued_with_instructions(&from_sender("p1", "pinned", "chat-a"), Some(&pin)).unwrap();
+        let taken = doc.take_release_rows(Some("chat-a"), Some("rev-b"), "dev", 5, true).unwrap();
+        assert_eq!(taken.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["h1"]);
+        assert_eq!(ids(&doc), ["p1"], "the pinned ordinary row still waits for its own revision");
+    }
+
+    #[test]
+    fn a_release_takes_every_held_row_even_past_the_budget() {
+        let doc = doc();
+        let total = HELD_MAX_ROWS + 4;
+        for i in 0..total {
+            doc.push_queued(&held(&format!("h{i}"), "x", "chat-a")).unwrap();
+        }
+        assert_eq!(doc.held_totals().unwrap().0, total);
+        let taken = doc.take_release_rows(None, None, "dev", 5, true).unwrap();
+        assert_eq!(taken.len(), total);
+        assert_eq!(taken[0].id, "h0");
+        assert!(ids(&doc).is_empty());
+    }
+
+    #[test]
+    fn a_row_without_the_hold_gate_is_an_ordinary_note() {
+        let old = serde_json::json!({
+            "id": "q1", "text": "from an old host", "issuedBy": "dev", "issuedAt": 7,
+            "sourceChatId": "chat-a"
+        });
+        let row: QueuedMessage = serde_json::from_value(old).unwrap();
+        assert_eq!(row.delivery_gate, None);
+        let doc = doc();
+        doc.push_queued(&row).unwrap();
+        assert_eq!(doc.held_totals().unwrap(), (0, 0));
+        let taken = doc.take_queued_for_delivery_claimed("q1", "dev", 1).unwrap();
+        assert_eq!(taken.map(|r| r.id), Some("q1".to_owned()));
+    }
+
+    #[test]
+    fn fold_caps_leave_the_rest_queued_in_order() {
+        let doc = doc();
+        for i in 0..(FOLD_MAX_ROWS + 2) {
+            doc.push_queued(&from_sender(&format!("r{i}"), "x", "chat-a")).unwrap();
+        }
+        let taken = doc.take_foldable_for_delivery("chat-a", None, "dev", 5).unwrap();
+        assert_eq!(taken.len(), FOLD_MAX_ROWS);
+        assert_eq!(ids(&doc), [format!("r{FOLD_MAX_ROWS}"), format!("r{}", FOLD_MAX_ROWS + 1)]);
+
+        let doc = self::doc();
+        let big = "y".repeat(FOLD_MAX_BYTES / 2 + 1);
+        doc.push_queued(&from_sender("big1", &big, "chat-a")).unwrap();
+        doc.push_queued(&from_sender("big2", &big, "chat-a")).unwrap();
+        let taken = doc.take_foldable_for_delivery("chat-a", None, "dev", 5).unwrap();
+        assert_eq!(taken.len(), 1, "the second row would pass the byte cap");
+        assert_eq!(ids(&doc), ["big2"]);
+    }
+
+    #[test]
+    fn restore_folded_rows_returns_them_to_the_head_in_order() {
+        let doc = doc();
+        doc.push_queued(&item("typed", "typed")).unwrap();
+        doc.push_queued(&from_sender("a1", "one", "chat-a")).unwrap();
+        doc.push_queued(&from_sender("a2", "two", "chat-a")).unwrap();
+        let taken = doc.take_foldable_for_delivery("chat-a", None, "dev", 5).unwrap();
+        assert_eq!(ids(&doc), ["typed"]);
+        doc.restore_folded_rows(&taken).unwrap();
+        assert_eq!(ids(&doc), ["a1", "a2", "typed"]);
+        assert!(doc.delivery_claims().unwrap().is_empty());
+        assert_eq!(doc.read_queue().unwrap()[0].source_chat_id.as_deref(), Some("chat-a"));
+        doc.restore_folded_rows(&taken).unwrap();
+        assert_eq!(ids(&doc), ["a1", "a2", "typed"], "a repeat adds nothing");
+    }
+
+    #[test]
+    fn a_row_without_source_chat_id_round_trips_unchanged() {
+        let old = serde_json::json!({
+            "id": "q1", "text": "old row", "issuedBy": "dev", "issuedAt": 7
+        });
+        let row: QueuedMessage = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(row.source_chat_id, None);
+        assert_eq!(serde_json::to_value(&row).unwrap(), old);
+        let stamped = from_sender("q2", "new", "chat-a");
+        let json = serde_json::to_value(&stamped).unwrap();
+        assert_eq!(json["sourceChatId"], "chat-a");
+        let doc = doc();
+        doc.push_queued(&stamped).unwrap();
+        assert_eq!(doc.read_queue().unwrap(), vec![stamped]);
     }
 
     fn texts(doc: &SessionDoc) -> Vec<String> {

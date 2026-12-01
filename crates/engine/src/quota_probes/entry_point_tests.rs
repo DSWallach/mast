@@ -504,6 +504,7 @@ impl Fixture {
             expires_at: None,
             status: SessionCommandStatus::Pending,
             resolution: None,
+            source_chat_id: None,
         }
     }
 
@@ -1125,6 +1126,96 @@ async fn manual_retry_is_held_once_and_resumes_with_the_original_user_message() 
         1
     );
     fixture.core.shutdown().await;
+}
+
+/// Run a sender's Run command at the quota cap with one row waiting, then lift the cap. The row
+/// is folded into the command, so the hold must give it back untouched and unwritten, and the
+/// resumed command must deliver it exactly once.
+async fn quota_held_fold(held: bool) {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    fixture.reading(Provider::ClaudeCode, 0.30);
+    let first = if held { "quota fixture first turn" } else { "quota fixture hold first" };
+    let chat = fixture.create(&Fixture::args("fold-chat", first)).await.unwrap().chat_id;
+    if held {
+        fixture.wait_for_first_completion(&chat).await;
+    } else {
+        fixture.wait_for_start(first).await;
+    }
+    let row = if held { "h1" } else { "n1" };
+    let host = &fixture.core.doc_host;
+    if held {
+        host.hold_message(&chat, row, "held one", "mgr").await.unwrap();
+    } else {
+        host.queue_user_message(&chat, Some(row), "note one", Vec::new(), true, Some("mgr".into()))
+            .await
+            .unwrap();
+    }
+    let handle = host.open(&chat).unwrap();
+    let in_transcript = || handle.doc().read_entries().unwrap().iter().filter(|entry| entry.id == row).count();
+    let queued = || handle.doc().read_queue().unwrap();
+
+    fixture.reading(Provider::ClaudeCode, 0.85);
+    fixture.clock.advance(Duration::from_secs(90));
+    fixture.poll();
+    let prompt = "quota fixture folded run";
+    let request: RunRequest = serde_json::from_value(json!({
+        "prompt": prompt, "model": null, "reasoning": null, "cwd": "/tmp",
+        "sandbox": "workspace-write", "resume": null
+    }))
+    .unwrap();
+    host.queue_command_from_sender(
+        &chat,
+        "fold-run",
+        mast_doc::SessionCommandPayload::Run { request, message_id: "fold-run-message".into() },
+        Vec::new(),
+        Some("mgr".into()),
+    )
+    .unwrap();
+    let commands = fixture.drain(&chat).await;
+    let command = commands.iter().find(|command| command.id == "fold-run").unwrap();
+    assert_eq!(command.status, SessionCommandStatus::Pending);
+    fixture.wait_for_verdict("fold-run", "capped").await;
+    assert!(fixture.starts(prompt).is_empty());
+    assert_eq!(in_transcript(), 0, "a held delivery writes no transcript entry for its folded row");
+    assert!(handle.doc().delivery_claims().unwrap().is_empty());
+    let rows = queued();
+    assert_eq!(rows.iter().filter(|queued| queued.id == row).count(), 1, "the row is back in the queue once");
+    if held {
+        assert!(matches!(
+            rows.iter().find(|queued| queued.id == row).unwrap().delivery_gate,
+            Some(mast_doc::QueueDeliveryGate::HeldUntilWork { .. })
+        ));
+    }
+
+    fixture.reading(Provider::ClaudeCode, 0.30);
+    fixture.clock.advance(Duration::from_secs(90));
+    fixture.poll();
+    fixture.submissions.release_first.notify_one();
+    fixture.wait_for_starts(prompt, 1).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while in_transcript() != 1 || !queued().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the resumed delivery writes the folded row once and empties the queue");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(in_transcript(), 1, "the row is delivered exactly once");
+    fixture.core.shutdown().await;
+}
+
+/// H15, quota variant: a held row folded into a command that quota holds goes back gated and
+/// unwritten, and the resumed command delivers it once.
+#[tokio::test]
+async fn held_release_under_a_quota_hold_restores_and_refolds_once() {
+    quota_held_fold(true).await;
+}
+
+/// §4.3 outcome 8: a sender's ordinary queued note folded into a command that quota holds goes
+/// back at the head with no transcript entry, and the resumed command delivers it once.
+#[tokio::test]
+async fn a_quota_held_fold_restores_the_sender_rows_and_refolds_once() {
+    quota_held_fold(false).await;
 }
 
 #[tokio::test]

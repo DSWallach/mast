@@ -921,6 +921,38 @@ async fn a_message_queued_after_the_intent_was_saved_reaches_the_successor_once(
     assert_eq!(carried, 1, "carried once");
 }
 
+/// H11, intent-carried path: a note held for the stalled Manager is not text the user typed, so
+/// the intent never carries it into the successor's prompt. The hand-off forwards the row still
+/// held, and it starts no turn on the successor.
+#[tokio::test]
+async fn a_held_note_for_the_stalled_manager_is_forwarded_held_not_carried_into_the_prompt() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    let all = [HarnessId::ClaudeCode, HarnessId::Codex];
+    let rig = host(&root, &all, limits(|harness, _| (harness == HarnessId::ClaudeCode).then_some("usage_weekly")), true).await;
+    set_chain(&rig, json!([{ "harness": "codex" }]), "chain-1").await;
+    hold(&rig, "automatic_handoff_attempt");
+    let manager = manager_on(&rig, HarnessId::ClaudeCode, OPUS).await;
+    until("the intent to be saved", || record_base(&rig, &manager)
+        .is_some_and(|base| rig.core.workspace.ledger_holds(&format!("{base}:created")))).await;
+    rig.core.doc_host.hold_message(&manager, "held-for-manager", "Held instruction from a peer", "peer-chat").await.unwrap();
+    release(&rig);
+
+    until("the role to move", || role_chat(&rig).is_some_and(|chat| chat != manager)).await;
+    let successor = role_chat(&rig).unwrap();
+    settle().await;
+    let queue = rig.core.doc_host.open(&successor).unwrap().doc().read_queue().unwrap();
+    let forwarded = queue.iter().find(|row| row.id == "held-for-manager").expect("the held row reached the successor");
+    assert!(matches!(forwarded.delivery_gate, Some(mast_doc::QueueDeliveryGate::HeldUntilWork { .. })));
+    assert_eq!(forwarded.source_chat_id.as_deref(), Some("peer-chat"));
+    let ran = rig.runs.lock().unwrap().iter()
+        .filter(|(_, _, prompt)| prompt.contains("Held instruction from a peer"))
+        .count();
+    assert_eq!(ran, 0, "a held note starts no turn and is not carried into the prompt");
+    let left = rig.core.doc_host.open(&manager).unwrap().doc().read_queue().unwrap();
+    assert!(left.iter().all(|row| row.id != "held-for-manager"), "the predecessor keeps no copy");
+}
+
 // ---------------------------------------------------------------------------
 // The stalled chat stops counting as needing the user once its successor runs.
 // ---------------------------------------------------------------------------
