@@ -1258,6 +1258,8 @@ fn outline_fixture_with(data_dir: PathBuf, preview: DetailsPreview, cx: &mut App
         outline_view::{OutlineInputs, OutlineView},
         store::{WorkOutlineLoad, fixture_ids},
     };
+    // The shell below would otherwise start the host's tray, which blocks on D-Bus.
+    crate::status_light::NATIVE_CHROME_SUPPRESSED.store(true, std::sync::atomic::Ordering::Relaxed);
     let swarm = preview == DetailsPreview::Swarm;
     let tracker = preview == DetailsPreview::Tracker;
     // The Models previews carry their own snapshot (defaults at the Space and the project) in the
