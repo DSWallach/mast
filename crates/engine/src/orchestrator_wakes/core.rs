@@ -8,8 +8,13 @@ use mast_proto::{WakeEventKind, WakeEventView, WakeHoldReason, WakeSettings, Wak
 use serde::{Deserialize, Serialize};
 
 /// How long events are collected before they go out as one message. At most
-/// one wake is delivered per window.
-pub const WAKE_WINDOW_MS: i64 = 45_000;
+/// one wake is delivered per window. Every wake re-sends the orchestrator's
+/// whole context, so this was raised from 45 s to 120 s after the Nov 29–30
+/// 2026 token spike, where 165 of one coordinator's 477 prompts were worker
+/// updates (plan artifact f83291625e62efb0613c4ca8352ea0c9). Urgent events
+/// (approvals from autonomous workers) do not wait for it. A compile-time
+/// constant: change it here to tune.
+pub const WAKE_WINDOW_MS: i64 = 120_000;
 /// Events are held while the user interacted with the chat this recently
 /// (focused, typed, sent).
 pub const USER_QUIET_MS: i64 = 120_000;
@@ -802,7 +807,7 @@ mod tests {
         core.transfer_held("source", "destination");
         assert!(!core.has_held("source"));
         assert_eq!(
-            core.decide("destination", 50_000, IDLE, false),
+            core.decide("destination", 1_000 + WAKE_WINDOW_MS, IDLE, false),
             Decision::Deliver(Batch { events: vec![report] })
         );
     }
@@ -857,7 +862,7 @@ mod tests {
             }
         );
         assert_eq!(
-            core.decide("destination", 50_000, IDLE, false),
+            core.decide("destination", 1_000 + WAKE_WINDOW_MS, IDLE, false),
             Decision::Deliver(Batch { events: vec![destination, source] })
         );
     }
@@ -1058,7 +1063,7 @@ mod tests {
         report.summary = "GPT-6 (chat worker) — worker report: finished".into();
         report.report = Some("finished".into());
         assert!(core.record(ORCH, report, 1_000));
-        let Decision::Deliver(batch) = core.decide(ORCH, 50_000, IDLE, false) else {
+        let Decision::Deliver(batch) = core.decide(ORCH, 1_000 + WAKE_WINDOW_MS, IDLE, false) else {
             panic!("expected a delivery");
         };
         let text = batch.render(|_| "Current title (chat worker)".into());
@@ -1127,7 +1132,7 @@ mod tests {
         let mut core = WakeCore::new();
         let a = raised(&mut core, "w1", "a", 0);
         core.record(ORCH, a, 0);
-        let t = 5 * WAKE_WINDOW_MS;
+        let t = 2 * WAKE_WINDOW_MS; // well inside USER_HOLD_MAX_MS of the window opening at 0
         core.note_user_activity(ORCH, t, Some(true));
         // A live draft holds, on a timer that ends when it goes stale.
         assert_eq!(
@@ -1176,7 +1181,8 @@ mod tests {
         let mut core = WakeCore::new();
         let typed = 1_000_000;
         core.note_user_activity(ORCH, typed, Some(true));
-        let first = typed + 4 * 60_000;
+        // A minute before the draft goes stale, the batch window has closed.
+        let first = typed + DRAFT_STALE_MS - WAKE_WINDOW_MS - 60_000;
         let e = report(&mut core, "w1", "rep:w1", first);
         assert!(core.record(ORCH, e, first));
         let decision = core.decide(ORCH, first + WAKE_WINDOW_MS, IDLE, false);

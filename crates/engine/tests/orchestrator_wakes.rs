@@ -1757,8 +1757,12 @@ async fn a_tool_call_open_too_long_in_a_working_worker_is_told_to_the_manager_on
         assert!(!text.lines().any(|line| line.contains(quiet) && line.contains("no result for")), "{quiet} was flagged: {text}");
     }
 
-    // Told once: later ticks add nothing, even much later.
+    // Told once: later ticks add nothing, even much later. A held event is
+    // delivered during these ticks once the batch window ends, so wait for that
+    // delivery to land before counting.
     run_ticks(&rig, LONG_TOOL_CALL_MS).await;
+    rig.wait_for(|| rig.wake_prompts().join("\n").contains("no result for 20 min"), "the held event delivered").await;
+    rig.settle().await;
     assert_eq!(told(&rig).matches("no result for 20 min").count(), 1, "{}", told(&rig));
     assert!(rig.wakes.status(ORCH).settings.wakes_for(WakeEventKind::LongToolCall));
     rig.core.shutdown().await;
@@ -2377,7 +2381,10 @@ async fn a_report_pulled_back_by_a_user_send_goes_out_after_that_turn() {
     // applies, so the user's turn outlasts that window here.
     rig.advance(WAKE_WINDOW_MS);
     let _ = rig.finish.send(());
-    rig.wait_for(|| !rig.core.sessions.turn_in_flight(ORCH), "the user's turn to end").await;
+    // With the window and the user's quiet period both over, the report may
+    // start its own turn as soon as the user's ends.
+    let reported = |rig: &Rig| rig.wake_prompts().iter().any(|p| p.contains("pulled back report"));
+    rig.wait_for(|| !rig.core.sessions.turn_in_flight(ORCH) || reported(&rig), "the user's turn to end").await;
     rig.wakes.ingest_sessions(&[session(ORCH, SessionStatus::Idle)]).await;
     rig.wait_for(|| rig.wake_prompts().iter().any(|p| p.contains("pulled back report")), "the pulled-back report").await;
     rig.settle().await;
