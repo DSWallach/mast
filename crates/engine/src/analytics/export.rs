@@ -12,7 +12,8 @@ use std::{
 };
 
 /// Export from a local registry and token database. The caller reads ledger
-/// outcomes through W5-T11's read-only projection, before invoking the exporter.
+/// outcomes with `ledger::read_ledger` before invoking the exporter; `None`
+/// records that the ledger was unavailable.
 /// For a frozen cutoff across stores, pass databases from the same quiesced capture.
 pub fn export_local(
     destination: &Path,
@@ -20,6 +21,18 @@ pub fn export_local(
     docs_db: &Path,
     usage_db: &Path,
     outcomes: Option<Vec<OutcomeProjection>>,
+) -> Result<()> {
+    export_local_with_gaps(destination, instance_id, docs_db, usage_db, outcomes, Vec::new())
+}
+
+/// `export_local` plus the gaps the ledger projection found, such as conflicting evidence.
+pub fn export_local_with_gaps(
+    destination: &Path,
+    instance_id: &str,
+    docs_db: &Path,
+    usage_db: &Path,
+    outcomes: Option<Vec<OutcomeProjection>>,
+    outcome_gaps: Vec<Gap>,
 ) -> Result<()> {
     let registry = open_snapshot(docs_db).context("open local registry snapshot")?;
     let (registry_bytes, registry_device): (Vec<u8>, String) = registry.query_row(
@@ -46,7 +59,31 @@ pub fn export_local(
         Err(error) => return Err(error).context("inspect local usage snapshot"),
     }
     match outcomes {
-        Some(outcomes) => snapshot.outcomes = outcomes,
+        Some(mut outcomes) => {
+            // The ledger knows work item ids; the registry knows their task code and branch.
+            let items: BTreeMap<&str, &TaskEvidence> = snapshot
+                .work_items
+                .iter()
+                .map(|item| (item.id.as_str(), &item.evidence))
+                .collect();
+            // A conflict leaves the branch unknown on purpose, so the registry must not refill it.
+            let conflicted: BTreeSet<&str> = outcome_gaps
+                .iter()
+                .filter(|gap| gap.kind == GapKind::ConflictingOutcome)
+                .filter_map(|gap| gap.subject_id.as_deref())
+                .collect();
+            for outcome in &mut outcomes {
+                if let Some(item) = outcome.item_id.as_deref().and_then(|id| items.get(id)) {
+                    outcome.evidence.w_task = outcome.evidence.w_task.take().or(item.w_task.clone());
+                    if !outcome.item_id.as_deref().is_some_and(|id| conflicted.contains(id)) {
+                        outcome.evidence.branch =
+                            outcome.evidence.branch.take().or(item.branch.clone());
+                    }
+                }
+            }
+            snapshot.outcomes = outcomes;
+            snapshot.gaps.extend(outcome_gaps);
+        }
         None => snapshot.gaps.push(Gap {
             kind: GapKind::OutcomeProjectionUnavailable,
             subject_id: None,
@@ -363,7 +400,7 @@ fn clean_label(value: &mut Option<String>) {
     }
 }
 
-fn safe_id(value: &str) -> bool {
+pub(super) fn safe_id(value: &str) -> bool {
     safe_label(value) && !value.contains('/')
 }
 
