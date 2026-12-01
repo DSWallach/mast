@@ -1028,3 +1028,35 @@ fn a_managed_row_key_changes_with_the_signed_in_identity() {
     assert_ne!(key("a@x.com"), key("b@x.com"));
     assert!(!key("a@x.com").contains("a@x.com"), "the identity is hashed");
 }
+
+#[test]
+fn antigravity_menu_bar_windows_show_all_groups_with_distinct_labels_and_clean_resets() {
+    let agy_windows = vec![
+        mast_proto::AgentUsageWindow {
+            label: "Gemini Models · 5h".into(),
+            used_fraction: 0.36,
+            resets_at: Some(now() + chrono::Duration::hours(3)),
+        },
+        mast_proto::AgentUsageWindow {
+            label: "Gemini Models · Week".into(),
+            used_fraction: 0.10,
+            resets_at: Some(now() + chrono::Duration::days(6)),
+        },
+        mast_proto::AgentUsageWindow {
+            label: "Claude and GPT models · 5h".into(),
+            used_fraction: 0.0,
+            resets_at: None,
+        },
+        mast_proto::AgentUsageWindow {
+            label: "Claude and GPT models · Week".into(),
+            used_fraction: 0.0,
+            resets_at: None,
+        },
+    ];
+    let rendered = windows_of(&agy_windows);
+    let labels: Vec<&str> = rendered.iter().map(|w| w.label.as_str()).collect();
+    assert_eq!(labels, ["gem 5h", "gem wk", "cla 5h", "cla wk"]);
+    // Absent reset (normalized from epoch-zero) never renders "resetting" or "1970".
+    let reset_text = format_reset(rendered[2].resets_at, now(), &Utc);
+    assert!(reset_text.is_empty(), "expected empty reset, got {reset_text:?}");
+}

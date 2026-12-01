@@ -133,6 +133,9 @@ impl HeadroomSource for AccountWindows<'_> {
 /// "Weekly") rather than a model. Account windows carry no scope yet, so a
 /// label that is not a time window is taken to be a model bucket.
 pub fn is_time_label(label: &str) -> bool {
+    if label.contains('·') {
+        return false;
+    }
     let lower = label.trim().to_ascii_lowercase();
     lower.starts_with(|c: char| c.is_ascii_digit())
         || [
@@ -310,5 +313,65 @@ mod tests {
         assert_eq!(source.windows(HarnessId::Codex).len(), 1);
         assert!(source.windows(HarnessId::Antigravity).is_empty());
         assert!(AccountWindows(None).windows(HarnessId::Codex).is_empty());
+    }
+
+    #[test]
+    fn antigravity_model_group_windows_are_classified_per_model_with_clean_resets() {
+        assert!(!is_time_label("Gemini Models · 5h"));
+        assert!(!is_time_label("Claude and GPT models · Week"));
+        assert!(is_time_label("Session"));
+        assert!(is_time_label("Week"));
+
+        let snapshot = AgentAccountsSnapshot {
+            accounts: vec![account(
+                HarnessId::Antigravity,
+                true,
+                &[
+                    ("Gemini Models · 5h", 0.36),
+                    ("Gemini Models · Week", 0.10),
+                    ("Claude and GPT models · 5h", 0.0),
+                    ("Claude and GPT models · Week", 0.0),
+                ],
+            )],
+            warnings: vec![],
+        };
+        let from_accounts = AccountWindows(Some(&snapshot)).windows(HarnessId::Antigravity);
+        assert_eq!(from_accounts.len(), 4);
+        assert!(from_accounts.iter().all(|w| w.model.is_some()));
+        assert!(from_accounts.iter().all(|w| w.resets_at.is_none()));
+
+        let live = QuotaHeadroom {
+            providers: vec![ProviderHeadroom {
+                harness: "antigravity".into(),
+                windows: vec![
+                    ScopedUsageWindow {
+                        label: "Gemini Models · 5h".into(),
+                        used_fraction: 0.90,
+                        resets_at: None,
+                        scope: UsageWindowScope::ModelFamily("Gemini Models".into()),
+                        credit_budget_fraction: None,
+                        models: vec!["Gemini 4 Neon".into()],
+                    },
+                    ScopedUsageWindow {
+                        label: "Claude and GPT models · 5h".into(),
+                        used_fraction: 0.0,
+                        resets_at: None,
+                        scope: UsageWindowScope::ModelFamily("Claude and GPT models".into()),
+                        credit_budget_fraction: None,
+                        models: vec!["Claude Sonnet 5.5".into()],
+                    },
+                ],
+                ..Default::default()
+            }],
+        };
+        let from_broker = BrokerWindows {
+            live: Some(&live),
+            accounts: AccountWindows(Some(&snapshot)),
+        }
+        .windows(HarnessId::Antigravity);
+        assert_eq!(from_broker.len(), 2);
+        assert_eq!(from_broker[0].model.as_deref(), Some("Gemini Models"));
+        assert_eq!(from_broker[1].model.as_deref(), Some("Claude and GPT models"));
+        assert!(from_broker.iter().all(|w| w.resets_at.is_none()));
     }
 }

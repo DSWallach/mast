@@ -29,4 +29,9 @@ pub struct ScopedUsageWindow {
     pub scope: UsageWindowScope,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub credit_budget_fraction: Option<f32>,
+    /// Member model names reported by the provider for this group (e.g. from
+    /// Antigravity's `agy /usage` group description). Used for model-scoped
+    /// quota matching without hardcoding model lists.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<String>,
 }

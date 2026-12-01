@@ -57,6 +57,8 @@ struct Receipt<'a> {
     /// `default` or `managed:<id>`; never a pool hash.
     source: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     login: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     recovery: Option<&'static str>,
@@ -72,23 +74,26 @@ pub fn claim_submission(
     attempt: &SubmissionAttempt<'_>,
     provider: Provider,
     route: &AccountRoute,
+    model: Option<&str>,
     estimated_share: f32,
 ) -> Result<SubmissionQuota, EngineError> {
     if store.quota_attempt_state(attempt.attempt_id)? == Some(QuotaAttemptState::Claimed) {
         return Ok(SubmissionQuota::AlreadyClaimed);
     }
     let operation_id = store.quota_operation(attempt.chat_id, attempt.operation_id)?;
-    let checked = broker.dispatch_on_source(
+    let checked = broker.dispatch_on_source_for_model(
         provider,
         &route.source,
         route.account,
         route.unverified_because,
+        model,
         estimated_share,
     );
     let write = || -> Result<QuotaWrite, EngineError> {
         let receipt = serde_json::to_string(&Receipt {
             provider: provider.slug(),
             source: route.source.key(),
+            model: model.map(str::trim).filter(|m| !m.is_empty()),
             login: route.login.as_deref(),
             recovery: checked.verdict.recovery(),
             admission: &checked,
@@ -193,6 +198,7 @@ mod tests {
                 attempt,
                 provider,
                 &AccountRoute::default_login(Some(account)),
+                None,
                 0.02,
             )
             .unwrap()

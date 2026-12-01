@@ -2002,6 +2002,7 @@ fn broker_provider(
                     .map(mast_proto::UsageWindowScope::ModelFamily)
                     .unwrap_or_default(),
                 credit_budget_fraction: None,
+                models: Vec::new(),
             })
             .collect(),
         estimated,

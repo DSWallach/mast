@@ -1576,7 +1576,7 @@ async fn a_warm_steer_after_a_mid_run_token_refresh_admits_on_the_same_pool_only
         }
     }
     let started = gate
-        .claim(attempt("warm-1"), HarnessId::ClaudeCode, None, None, None)
+        .claim(attempt("warm-1"), HarnessId::ClaudeCode, None, None, None, None)
         .await
         .unwrap()
         .expect("the first turn is admitted");
@@ -1591,6 +1591,7 @@ async fn a_warm_steer_after_a_mid_run_token_refresh_admits_on_the_same_pool_only
         .claim(
             attempt("warm-2"),
             HarnessId::ClaudeCode,
+            None,
             None,
             Some(before),
             None,
@@ -1607,6 +1608,7 @@ async fn a_warm_steer_after_a_mid_run_token_refresh_admits_on_the_same_pool_only
         .claim(
             attempt("warm-3"),
             HarnessId::ClaudeCode,
+            None,
             None,
             Some(before),
             None,
@@ -1683,6 +1685,7 @@ async fn a_changed_pin_holds_and_names_the_login() {
                 command_id: None,
             },
             HarnessId::ClaudeCode,
+            None,
             Some(&id),
             None,
             None,
@@ -1721,7 +1724,6 @@ async fn a_harness_with_no_quota_provider_starts_once_with_an_untracked_receipt(
         HarnessId::Opencode,
         HarnessId::Devin,
         HarnessId::Hermes,
-        HarnessId::Antigravity,
     ]
     .into_iter()
     .enumerate()
@@ -1729,7 +1731,7 @@ async fn a_harness_with_no_quota_provider_starts_once_with_an_untracked_receipt(
         assert!(provider_untracked(harness_id));
         let attempt = format!("untracked-{index}");
         let permit = gate
-            .claim(plain_attempt(&attempt), harness_id, None, None, None)
+            .claim(plain_attempt(&attempt), harness_id, None, None, None, None)
             .await
             .expect("a harness with no quota provider is not held");
         assert!(permit.is_none());
@@ -1739,7 +1741,7 @@ async fn a_harness_with_no_quota_provider_starts_once_with_an_untracked_receipt(
         assert!(receipt.get("source").is_none() && receipt.get("login").is_none());
         // The claim is durable: a replay is not a second start.
         let replay = gate
-            .claim(plain_attempt(&attempt), harness_id, None, None, None)
+            .claim(plain_attempt(&attempt), harness_id, None, None, None, None)
             .await;
         assert!(matches!(replay, Err(EngineError::QuotaAlreadyClaimed)));
     }
@@ -1751,8 +1753,13 @@ async fn a_harness_with_no_quota_provider_starts_once_with_an_untracked_receipt(
 
 #[tokio::test]
 async fn only_a_static_lack_of_a_provider_is_exempt() {
-    // Claude and Codex always have a provider, and a read never exempts them.
-    for harness_id in [HarnessId::ClaudeCode, HarnessId::Codex, HarnessId::Mock] {
+    // Claude, Codex, and Antigravity always have a provider, and a read never exempts them.
+    for harness_id in [
+        HarnessId::ClaudeCode,
+        HarnessId::Codex,
+        HarnessId::Antigravity,
+        HarnessId::Mock,
+    ] {
         assert!(!provider_untracked(harness_id), "{harness_id:?}");
     }
 }
@@ -1764,6 +1771,7 @@ async fn a_claude_or_codex_probe_error_still_holds_and_a_title_is_deferred() {
     for (index, (harness_id, provider)) in [
         (HarnessId::ClaudeCode, Provider::ClaudeCode),
         (HarnessId::Codex, Provider::Codex),
+        (HarnessId::Antigravity, Provider::Antigravity),
     ]
     .into_iter()
     .enumerate()
@@ -1772,7 +1780,7 @@ async fn a_claude_or_codex_probe_error_still_holds_and_a_title_is_deferred() {
             Err(ProbeError::Unavailable("fixture: probe failed".into()));
         let attempt = format!("probe-error-{index}");
         let held = gate
-            .claim(plain_attempt(&attempt), harness_id, None, None, None)
+            .claim(plain_attempt(&attempt), harness_id, None, None, None, None)
             .await;
         assert!(
             matches!(held, Err(EngineError::QuotaHeld(_))),
@@ -1781,7 +1789,11 @@ async fn a_claude_or_codex_probe_error_still_holds_and_a_title_is_deferred() {
         let receipt = fixture.receipt(&attempt);
         assert_ne!(receipt["admission"]["verdict"], "provider_untracked");
         assert_ne!(receipt["verdict"], "provider_untracked");
-        assert!(gate.admit_optional(harness_id, None, None).await.is_err());
+        assert!(
+            gate.admit_optional(harness_id, None, None, None)
+                .await
+                .is_err()
+        );
     }
     assert_eq!(fixture.broker.reservations_issued(), 0);
     fixture.core.shutdown().await;
@@ -1887,11 +1899,11 @@ async fn an_attempt_id_reused_for_another_chat_is_a_mismatch_not_a_replay() {
     };
     // No reading yet: the first claim holds, and the hold belongs to chat one.
     let first = gate
-        .claim(attempt("chat-one"), HarnessId::ClaudeCode, None, None, None)
+        .claim(attempt("chat-one"), HarnessId::ClaudeCode, None, None, None, None)
         .await;
     assert!(matches!(first, Err(EngineError::QuotaHeld(_))));
     let held = gate
-        .claim(attempt("chat-two"), HarnessId::ClaudeCode, None, None, None)
+        .claim(attempt("chat-two"), HarnessId::ClaudeCode, None, None, None, None)
         .await;
     assert!(matches!(held, Err(EngineError::QuotaMismatch)));
 
@@ -1899,7 +1911,7 @@ async fn an_attempt_id_reused_for_another_chat_is_a_mismatch_not_a_replay() {
     fixture.reading(Provider::ClaudeCode, 0.10);
     fixture.poll();
     let claimed = gate
-        .claim(attempt("chat-two"), HarnessId::ClaudeCode, None, None, None)
+        .claim(attempt("chat-two"), HarnessId::ClaudeCode, None, None, None, None)
         .await;
     assert!(matches!(claimed, Err(EngineError::QuotaMismatch)));
     assert_eq!(fixture.reservation_fraction(), 0.0);
@@ -1912,7 +1924,9 @@ async fn a_held_optional_admission_leaves_no_hold_no_reservation_and_no_wake() {
     let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
     fixture.reading(Provider::ClaudeCode, 0.96);
     let gate = fixture.gate();
-    let refused = gate.admit_optional(HarnessId::ClaudeCode, None, None).await;
+    let refused = gate
+        .admit_optional(HarnessId::ClaudeCode, None, None, None)
+        .await;
     assert!(refused.is_err(), "a title over the cap is deferred");
     assert!(
         !held_attempts(&fixture),
@@ -2007,6 +2021,7 @@ async fn an_unverifiable_claude_or_codex_login_holds_and_is_never_untracked() {
     for (index, (harness_id, provider)) in [
         (HarnessId::ClaudeCode, Provider::ClaudeCode),
         (HarnessId::Codex, Provider::Codex),
+        (HarnessId::Antigravity, Provider::Antigravity),
     ]
     .into_iter()
     .enumerate()
@@ -2014,7 +2029,7 @@ async fn an_unverifiable_claude_or_codex_login_holds_and_is_never_untracked() {
         fixture.reading(provider, 0.10);
         let attempt = format!("unverifiable-{index}");
         let held = gate
-            .claim(plain_attempt(&attempt), harness_id, None, None, None)
+            .claim(plain_attempt(&attempt), harness_id, None, None, None, None)
             .await;
         assert!(
             matches!(held, Err(EngineError::QuotaHeld(_))),
@@ -2103,6 +2118,7 @@ async fn retiring_a_held_queue_row_drops_its_hold() {
             None,
             None,
             None,
+            None,
         )
         .await;
     assert!(matches!(held, Err(EngineError::QuotaHeld(_))));
@@ -2168,6 +2184,7 @@ async fn emptying_a_held_queued_message_drops_its_hold() {
             None,
             None,
             None,
+            None,
         )
         .await;
     assert!(matches!(held, Err(EngineError::QuotaHeld(_))));
@@ -2227,6 +2244,7 @@ async fn finishing_a_queue_edit_with_blank_text_or_discard_drops_the_hold() {
                 None,
                 None,
                 None,
+                None,
             )
             .await;
         assert!(matches!(held, Err(EngineError::QuotaHeld(_))));
@@ -2260,4 +2278,112 @@ async fn finishing_a_queue_edit_with_blank_text_or_discard_drops_the_hold() {
         );
         fixture.core.shutdown().await;
     }
+}
+
+fn agy_group_reading(gemini_used: f32, claude_gpt_used: f32) -> ProbeReading {
+    use mast_proto::UsageWindowScope;
+    ProbeReading {
+        windows: vec![
+            ScopedUsageWindow {
+                label: "Gemini Models · 5h".into(),
+                used_fraction: gemini_used,
+                resets_at: None,
+                scope: UsageWindowScope::ModelFamily("Gemini Models".into()),
+                credit_budget_fraction: None,
+                models: vec![
+                    "Gemini 4 Neon".into(),
+                    "Gemini 4 Carbon".into(),
+                    "Gemini 4 Hydrogen".into(),
+                ],
+            },
+            ScopedUsageWindow {
+                label: "Claude and GPT models · 5h".into(),
+                used_fraction: claude_gpt_used,
+                resets_at: None,
+                scope: UsageWindowScope::ModelFamily("Claude and GPT models".into()),
+                credit_budget_fraction: None,
+                models: vec!["Claude Opus 5.5".into(), "Claude Sonnet 5.5".into()],
+            },
+        ],
+        credit_budget_fraction: None,
+    }
+}
+
+#[tokio::test]
+async fn antigravity_model_group_gating_wakes_reset_group_without_starvation_or_spin() {
+    use crate::credit_fallback::{AccountRef, Headroom as _};
+
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    fixture.core.registry.register(Arc::new(RecordingHarness {
+        id: HarnessId::Antigravity,
+        submissions: fixture.submissions.clone(),
+    }));
+
+    // Both groups start capped (>= 85%).
+    lock(&fixture.readings)[Provider::Antigravity as usize] = Ok(agy_group_reading(0.95, 0.95));
+    fixture.poll();
+
+    let gemini_prompt = "agy gemini held turn";
+    let mut gemini_args = Fixture::args("agy-gemini-held", gemini_prompt);
+    gemini_args["config"]["harness"] = json!("antigravity");
+    gemini_args["config"]["model"] = json!("gemini-4-neon");
+    let gemini_reply = fixture.create(&gemini_args).await.unwrap();
+    fixture.drain(&gemini_reply.chat_id).await;
+    fixture
+        .wait_for_verdict(&gemini_reply.command_id, "capped")
+        .await;
+
+    let claude_prompt = "agy claude held turn";
+    let mut claude_args = Fixture::args("agy-claude-held", claude_prompt);
+    claude_args["config"]["harness"] = json!("antigravity");
+    claude_args["config"]["model"] = json!("claude-sonnet-5-5");
+    let claude_reply = fixture.create(&claude_args).await.unwrap();
+    fixture.drain(&claude_reply.chat_id).await;
+    fixture
+        .wait_for_verdict(&claude_reply.command_id, "capped")
+        .await;
+
+    // Both receipts persist $.provider, $.source, and $.model in DocsStore.
+    let store = fixture.core.doc_host.quota_store();
+    let targets = store.quota_held_targets().unwrap();
+    assert!(targets.contains(&("agy".into(), "default".into(), Some("gemini-4-neon".into()))));
+    assert!(targets.contains(&("agy".into(), "default".into(), Some("claude-sonnet-5-5".into()))));
+    assert_eq!(fixture.broker.reservations_issued(), 0);
+
+    // Group B (Claude and GPT models) resets to 10%, while Group A (Gemini Models) stays capped at 95%.
+    lock(&fixture.readings)[Provider::Antigravity as usize] = Ok(agy_group_reading(0.95, 0.10));
+    fixture.clock.advance(Duration::from_secs(180));
+    fixture.poll();
+
+    // Group B wakes and starts despite sibling Group A being capped!
+    fixture.wait_for_start(claude_prompt).await;
+    assert_eq!(fixture.starts(claude_prompt), [HarnessId::Antigravity]);
+    // Group A stays held and does NOT start or leak a reservation.
+    assert!(fixture.starts(gemini_prompt).is_empty());
+    assert_eq!(fixture.broker.reservations_issued(), 1);
+
+    // QuotaView::headroom is model-scoped: Group B has room (~0.73), Group A is over cap (-0.10).
+    let view = QuotaView::new(fixture._quota.clone());
+    let agy_default = AccountRef {
+        harness: HarnessId::Antigravity,
+        account_id: None,
+    };
+    let claude_headroom = view.headroom(agy_default, Some("claude-sonnet-5-5")).unwrap();
+    let gemini_headroom = view.headroom(agy_default, Some("gemini-4-neon")).unwrap();
+    assert!(claude_headroom > 0.70, "expected claude group headroom, got {claude_headroom}");
+    assert!(gemini_headroom < 0.0, "expected gemini group over cap, got {gemini_headroom}");
+
+    // Another poll with only Group A still held and capped must NOT spin or issue new reservations.
+    fixture.clock.advance(Duration::from_secs(180));
+    fixture.poll();
+    assert!(fixture.starts(gemini_prompt).is_empty());
+    assert_eq!(fixture.broker.reservations_issued(), 1);
+
+    // Cold restart simulation: fresh broker with no reading yet holds until a fresh probe arrives.
+    let targets_after = store.quota_held_targets().unwrap();
+    assert_eq!(
+        targets_after,
+        vec![("agy".into(), "default".into(), Some("gemini-4-neon".into()))]
+    );
+    fixture.core.shutdown().await;
 }
