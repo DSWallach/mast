@@ -7043,9 +7043,9 @@ impl DocHost {
                 skipped.insert(entry.id.clone());
                 continue;
             }
-            // A quota-submitted command is marked only after it runs, so a drain
-            // that listed it before another finished it must look again.
-            if submitted_through_quota && self.inner.store.is_processed(&entry.id).unwrap_or(false) {
+            // A drain that listed this command before another consumed it must
+            // not run it again.
+            if self.inner.store.is_processed(&entry.id).unwrap_or(false) {
                 lock(&self.inner.executing).remove(&entry.id);
                 continue;
             }
