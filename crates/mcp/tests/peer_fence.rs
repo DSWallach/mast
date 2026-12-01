@@ -480,7 +480,7 @@ impl Fence {
     }
 
     /// The MCP server a run of `chat` on A gets: A's own engine, the run's token.
-    fn tools_for(&self, chat: &str, run: &str) -> (Tools, impl Sized) {
+    fn tools_for(&self, chat: &str, run: &str) -> (Tools, impl Sized + use<>) {
         let lease = self
             .a
             .sessions
