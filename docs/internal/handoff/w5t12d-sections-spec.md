@@ -141,7 +141,58 @@ copy them.
 | `work_outline/details_templates.rs`, `details_friction.rs`, `details_instructions.rs`, `details_models.rs` (W5-T11) | Expose the nested-set clear used by N4. |
 | `crates/ui/src/snapshot.rs` `preseed_detail_sections` (:1200) | Reuse for the preview (section 9). |
 
-No engine, wire or RPC change. No new persisted file.
+No wire or RPC change for the sections. No new persisted file. The context-window slice (section 6b)
+does change the engine.
+
+## 6b. Role context window on every harness (David, 2026-12-01, RA 3594121d)
+
+David's decision: the role window applies to all providers (Claude, Codex, Antigravity, Cursor) and
+to future ones. 200k is the default for every harness, not only Claude.
+
+Today (`crates/engine/src/model_defaults.rs`):
+
+- :272-290 applies a resolved window only when `config.harness == HarnessId::Codex`, pushes "applies to
+  Codex only; ignored on <harness>" otherwise, then forces `CLAUDE_DEFAULT_CONTEXT_WINDOW` on Claude
+  even when a role set another value.
+- :14-21 holds `CLAUDE_DEFAULT_CONTEXT_WINDOW = "200k"`. Module doc :4-6 says Claude launches are capped.
+- :230-234 copies a stored window onto a successor. That stays.
+- Test `a_context_window_reaches_codex_only` (~:500) encodes the old rule.
+- UI: `details_models.rs:43-44` (`CODEX_ONLY`, tooltip) and :220 (the badge text on every window cell).
+
+Change:
+
+1. Engine. Replace the block with one generic path, no provider list:
+   - wanted = explicit launch window, else the resolved role window (its built-in is the proto 200k).
+   - offered = the `contextWindow` choices of the launch's model from that harness's catalog (the same
+     source `window_choices` uses in the UI; Claude's catalog, Antigravity's `antigravity_context`,
+     Codex's metadata cache, anything a future harness lists).
+   - If offered is empty: set nothing and push one note naming the harness. Never fail the launch.
+   - Else if wanted is offered: set it. Else lower to the nearest offered size at or below it and note
+     it, as the effort path does (`lowered`). Below every offered size: set nothing, note it.
+   - Delete the Codex branch, the forced Claude line and the Claude constant. The default lives only in
+     proto. Update the module doc.
+   - A new `levels_of`-style closure `choices_of(HarnessId, Option<&str>) -> Option<Vec<u64>>` is passed
+     in beside `HarnessLevels`, so tests can fake any harness and the engine names none.
+2. UI. Remove `CODEX_ONLY` and its tooltip, and the suffix at :220. A window cell is the value plus the
+   source badge. For a role whose resolved harness lists no window option, show "Not set on <harness>"
+   for that harness only. `window_choices` already narrows to the model's listed sizes.
+3. Docs that must change (same commit as the code):
+   - `docs/work-outline.md`: the per-role defaults row (~:519, "a window is applied to Codex only"), the
+     Worker context window row (~:520, "new Codex worker chat") and the paragraph at ~:576-583
+     ("applies to new Codex worker chats only", "Claude workers ... are not affected").
+   - `docs/guide/work-outline.md` :58 ("The context window applies to Codex launches only"), the Models
+     section text.
+   - `docs/guide/orchestrating.md`: the model-defaults passage. The brief named `orchestrating.md`; it
+     lives under `docs/guide/`, not `docs/`.
+   - The model-defaults section is the per-role defaults row in `docs/work-outline.md` plus the
+     `model_defaults.rs` module doc.
+   - `docs/changelog.d/`: one new fragment.
+4. Compatibility. Claude launches that set no window still get 200k, so the default does not move. A
+   Claude Worker with a Space default of 272k now gets 272k where it was forced to 200k, which is the
+   point. Antigravity and Cursor with nothing set now start at 200k (or the nearest offered size below
+   it) where they started at their own default. Say this in the changelog fragment.
+
+Not in scope: changing the offered size list (`WORKER_CONTEXT_WINDOW_SIZES`), or adding a harness.
 
 ## 7. Failure matrix
 
@@ -167,6 +218,12 @@ worker later.
 | Registry and render agree | Every registry id of every kind draws a header and toggle, and sits under its declared group label. | F: extend `every_rendered_section_of_a_project_a_plain_item_and_the_space_root_...` to assert the group label precedes the section |
 | Line budget | `details_panel.rs` stays under 1700 lines after moving `section_group`. | U: `render_stays_under_the_line_budget` (exists) |
 | Missing data dir | Toggle before `data_dir` exists is flushed on load, as today. Unchanged. | U: existing tests |
+| Window: unset gives 200k on every harness | A Worker launch with no window set at any level starts at 200k on Claude, Codex, Antigravity and Cursor (the proto default, `proto/work_outline.rs:918`). Where a harness does not list 200k, it takes the nearest offered size at or below it and notes that. | U (engine, `model_defaults.rs`): `an_unset_window_is_200k_on_every_harness`, table-driven over `HarnessId` variants. Target: `cargo test -p mast-engine model_defaults` |
+| Window: a role value applies on every harness | A Worker default of 128k (and a reviewer default via the worker fallback) lands in `model_options.contextWindow` on each harness, with no "Codex only" note. An explicit launch window still wins. | U (engine): `a_role_window_is_applied_on_every_harness`, replacing `a_context_window_reaches_codex_only`. Target: `cargo test -p mast-engine model_defaults` |
+| Window: harness rejects or does not offer the value | The value is lowered to the nearest offered size at or below it and the launch reply notes it. A value below every offered size, or a harness whose model lists no `contextWindow` option, starts with none set and a note naming that harness. The launch never fails on it. Codex's `within_model_limit` drop stays as the last guard. | U (engine): `an_unoffered_window_is_lowered_with_a_note`, `a_harness_with_no_window_option_starts_without_one`. Target: same |
+| Window: hand-off successor inherits | A successor keeps its source's stored window on every harness (the existing copy at `model_defaults.rs:230`), re-resolves nothing, and its retry hashes the same. A Claude successor no longer gets a forced 200k that differs from its source. | U (engine): `a_successor_inherits_the_stored_window_on_every_harness`. Target: same, plus the hand-off launch tests in `work_outline_launch` |
+| Window: future or unknown harness | A `HarnessId` with no entry anywhere gets the same generic path: the offered choices come from its model catalog, nothing names a provider, and an unknown harness with no catalog option starts without a window plus the same note. A new `HarnessId` variant needs no edit in `model_defaults.rs` or `details_models.rs`. | U (engine): `an_unlisted_harness_uses_the_generic_window_path`, with a fake harness levels/choices closure. Guard: a grep test that fails if `model_defaults.rs` matches `HarnessId::(Codex\|ClaudeCode\|Cursor\|Antigravity)` in the window block. Target: same |
+| Window UI: no "Codex only" tag | The Worker, Reviewer and every other role row shows its window with the source badge and no "Codex only". A harness that can't set a window shows "Not set on <harness>" for that harness only. | U (ui, `details_models.rs`): `window_cell_has_no_codex_only_tag`, `a_harness_without_a_window_option_says_so`. F: scene in section 9 |
 
 ## 8. Keyboard detail
 
@@ -193,7 +250,11 @@ The single image shows, top to bottom:
    Worker role editor (preview helper `preview_catalog` / `open_models_editor` from W5-T11), with the
    Re-fetch pricing button and price chip visible.
 
-If one frame cannot hold all three, tall viewport (`simulate_resize` as in the tests), not two images.
+4. The Worker row in the same Models section, showing its context window (for example
+   "200K · Built-in") with no "Codex only" tag, on a Claude Worker. This is the one added element for
+   the window slice.
+
+If one frame cannot hold all four, tall viewport (`simulate_resize` as in the tests), not two images.
 Needs W5-T11 merged first. Until it lands the preview waits, the code does not.
 
 ## 10. Needs David
