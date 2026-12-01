@@ -293,7 +293,7 @@ mod tests {
         let old = r#"{"kind":"review","workItemId":"i","commitSha":"abcdef1","operationId":"o",
             "workerChatId":"w","managerChatId":"m","evidence":"e","state":{"state":"claimed"},"updatedAt":1}"#;
         let record: DispatchRecord = serde_json::from_str(old).unwrap();
-        assert_eq!((record.queue_key, record.attempt, record.start_path), (None, 0, false));
+        assert_eq!((record.queue_key.clone(), record.attempt, record.start_path), (None, 0, false));
         assert!(record.pointers.is_empty());
         let with = ReportCompletion { tested_sha: "abcdef1".into(), evidence: "e".into(), doc_delta_paths: vec!["docs/a.md".into()], ..Default::default() };
         let mut kept = record;
