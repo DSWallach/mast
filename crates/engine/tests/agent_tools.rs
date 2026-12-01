@@ -11101,16 +11101,20 @@ fn wake_text_of(rig: &Rig, chat: &str, id: &str) -> Option<String> {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_running_command_marks_the_chat_waiting_until_its_exit_wake_is_delivered() {
     let rig = rig().await;
-    configure_command_chat(&rig, CHAT, command_config(true, false, SandboxLevel::WorkspaceWrite));
-    let lease = rig.core.sessions.agent_tokens().mint(CHAT, "run-wait", SPACE, &rig.core.device_id);
+    // The waiting signal is process-wide and parallel tests run commands on
+    // the shared CHAT, so this one asserts on a chat of its own.
+    let chat = "chat-waiting";
+    rig.core.workspace.create_chat(chat, Some(SPACE), Some(&rig.core.device_id), None, None).unwrap();
+    configure_command_chat(&rig, chat, command_config(true, false, SandboxLevel::WorkspaceWrite));
+    let lease = rig.core.sessions.agent_tokens().mint(chat, "run-wait", SPACE, &rig.core.device_id);
     let key = unique_key("waiting");
-    assert!(!mast_engine::agent_tools::chat_has_running_command(CHAT));
+    assert!(!mast_engine::agent_tools::chat_has_running_command(chat));
     tool(&rig, lease.token(), "run_command", json!({ "idempotencyKey": key, "command": "sleep 1" })).await.unwrap();
-    assert!(mast_engine::agent_tools::chat_has_running_command(CHAT));
-    let id = wake_message_id(CHAT, &key);
-    wait_for(|| wake_count(&rig, CHAT, &id) == 1, "the exit wake").await;
+    assert!(mast_engine::agent_tools::chat_has_running_command(chat));
+    let id = wake_message_id(chat, &key);
+    wait_for(|| wake_count(&rig, chat, &id) == 1, "the exit wake").await;
     // The chat counts as waiting until the wake is delivered, then stops.
-    wait_for(|| !mast_engine::agent_tools::chat_has_running_command(CHAT), "the mute to end after the wake").await;
+    wait_for(|| !mast_engine::agent_tools::chat_has_running_command(chat), "the mute to end after the wake").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
