@@ -857,6 +857,14 @@ fn mismatched_query() -> WorkOutlineError {
     )
 }
 
+fn targeted(target_device: Option<String>) -> serde_json::Value {
+    let mut params = serde_json::json!({});
+    if let Some(target) = target_device {
+        params["targetDeviceId"] = serde_json::json!(target);
+    }
+    params
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1164,12 +1172,4 @@ mod tests {
         assert_eq!(seen[2].1["op"], "configureExecution");
         assert!(seen[2].1["configuration"].is_null());
     }
-}
-
-fn targeted(target_device: Option<String>) -> serde_json::Value {
-    let mut params = serde_json::json!({});
-    if let Some(target) = target_device {
-        params["targetDeviceId"] = serde_json::json!(target);
-    }
-    params
 }
