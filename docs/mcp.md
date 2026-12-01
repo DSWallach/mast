@@ -206,12 +206,17 @@ its verdict too). Deliberately, it cannot start commands (`run_command`) or buil
 start or message chats, publish artifacts, raise user action requests or change
 the Work Outline.
 
-Current limit: a chat's role comes from the single `taskSpec` of the work item it
-is assigned to, and a Verifier reads builds only for chats on that same item. A
-reviewer that review dispatch starts on a Worker's item therefore has the Worker
-role (and sees only its own builds), while a Verifier on a separate reviewer item
-sees none of the Worker item's builds. Reading a Worker's builds from a
-dispatched review needs per-chat roles, which do not exist yet.
+A child chat's role is the narrower of the `launchRole` stored on the chat and
+the `taskSpec` of the work item it is assigned to. Reviewers, spec audits and
+their hand-off successors are Verifiers, so a reviewer that review dispatch
+starts on a Worker's item gets the Verifier list. A stored `worker` never widens
+a Reviewer item's role, and the first stored value wins. A Verifier reads builds
+only for chats on the same item.
+
+`create_chat` takes an optional `role` of `verifier` or `reviewer`. It narrows the
+child to the Verifier list, needs a `workItemId`, never goes with `standingRole`,
+and always creates a separate chat. A `reviewer` child also takes the Reviewer
+model defaults and quota reroute.
 
 The engine applies both lists to every `AgentToolCall`, including the tools its
 RPC surface dispatches itself; only the calls `mast-mcp` makes on its own while

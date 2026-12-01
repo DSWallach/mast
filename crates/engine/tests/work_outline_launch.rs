@@ -6289,6 +6289,43 @@ async fn dispatched_reviewer_cannot_complete_or_reopen_the_reviewed_item() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_unstamped_reviewer_on_a_worker_item_is_still_stopped_by_the_reviewer_guard() {
+    use mast_proto::agent_tools::{TOOL_CALL_METHOD, tools::SET_STATUS};
+    use mast_proto::work_outline::WorkItemStatus;
+
+    let rig = rig().await;
+    let (owner, item, worker) = manager_with_worker(&rig, "review-guard").await;
+    // A chat that already holds a worker stamp when the review launch adopts it
+    // keeps the Worker catalog, so set_status is listed and only the older
+    // reviewer guard stands between it and the item.
+    let operation = mast_proto::dispatch_operation_id(mast_proto::DispatchKind::Review, &item, "abcdef3");
+    let reviewer = derive_id(&operation, roles::CHAT);
+    rig.core.workspace
+        .create_chat_with_parent(&reviewer, Some(SPACE), None, None, None, Some(owner.clone()))
+        .unwrap();
+    assert!(rig.core.workspace.set_chat_launch_role_if_absent(&reviewer, mast_proto::LaunchRole::Worker).unwrap());
+    let reply = report_completion(&rig, &worker, "abcdef3").await;
+    assert!(reply["reviewDispatch"].as_str().unwrap().contains("Review dispatched"));
+    assert_eq!(rig.core.workspace.chat_launch_role(&reviewer).as_deref(), Some("worker"));
+
+    let tokens = rig.core.sessions.agent_tokens();
+    let reviewer_token = tokens.mint(&reviewer, "review-guard", SPACE, &rig.core.device_id);
+    let error = rig
+        .client
+        .call(TOOL_CALL_METHOD, json!({
+            "token": reviewer_token.token(), "tool": SET_STATUS, "arguments": { "status": "completed" },
+        }))
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("A dispatched reviewer cannot change the status of the item it reviews"),
+        "{error}"
+    );
+    assert_ne!(outline(&rig).item(&item).unwrap().status, WorkItemStatus::Completed);
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn dispatched_reviewer_cannot_hand_back_the_reviewed_item() {
     use mast_proto::agent_tools::{TOOL_CALL_METHOD, operation_id, tools};
 

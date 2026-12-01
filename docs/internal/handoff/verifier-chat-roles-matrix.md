@@ -1,7 +1,7 @@
 # Per-chat role assignment: scope and failure matrix
 
 Item 1f406552 (under W3-T5), branch `work/v030-verifier-chat-roles`, base 3fb295691.
-Status: matrix only. No code until the coordinator says go.
+Status: implemented. In the Test columns, "not tested" marks a row that is true by construction but has no test of its own.
 
 ## How the role is chosen today
 
@@ -74,11 +74,11 @@ No new wire fields. `launchRole` already rides the chat row and the launch param
 
 | Case | Behaviour | Test |
 |---|---|---|
-| Older stored chat, no `launchRole` | spec-derived result, identical to today | `catalog_role_without_stored_role_matches_spec` |
+| Older stored chat, no `launchRole` | spec-derived result, identical to today | `a_stored_review_role_or_a_reviewer_spec_gives_the_verifier_catalog_and_nothing_widens_it` (the no-stored-role case) |
 | Older stored chat with `worker`, item spec Reviewer | stays `Verifier`: the narrower of the two wins, so a stale or wrong `worker` stamp never widens a Reviewer-spec chat | `a_stored_review_role_or_a_reviewer_spec_gives_the_verifier_catalog_and_nothing_widens_it` and the engine test `a_worker_and_its_reviewer_on_one_item_get_different_catalogs_by_the_chats_own_role` (stale-worker after the spec becomes Reviewer) |
-| Unknown string in `launchRole` (newer peer, `build_runner`) | treated as absent, spec fallback, no error | `unknown_stored_role_falls_back_to_spec` |
-| Non-string or null `launchRole` | treated as absent | `non_string_stored_role_is_absent` |
-| Newer peer sends `launchRole: "verifier"` to this build | `LaunchRole::Verifier` parses, stored, catalog Verifier | `verifier_launch_role_round_trips_and_selects_catalog` |
+| Unknown string in `launchRole` (newer peer, `build_runner`) | treated as absent, spec fallback, no error | `a_stored_review_role_or_a_reviewer_spec_gives_the_verifier_catalog_and_nothing_widens_it` (an unrecognised string) |
+| Non-string or null `launchRole` | treated as absent | not tested |
+| Newer peer sends `launchRole: "verifier"` to this build | `LaunchRole::Verifier` parses, stored, catalog Verifier | `a_launch_role_is_snake_case_lenient_and_absent_stays_absent` (parsing) and `a_stored_review_role_or_a_reviewer_spec_gives_the_verifier_catalog_and_nothing_widens_it` (catalog) |
 | This build sends `launchRole` to an older peer | older peer ignores it and gives the Worker/spec catalog. This is the existing degrade, and it is wider than Verifier. Accepted: no old builds run (memory). Noted, not fixed. | doc note only |
 | Wire shape | unchanged: snake_case string on the chat row, `launchRole` camelCase key on params | existing `a_launch_role_is_snake_case_lenient_and_absent_stays_absent` stays green |
 
@@ -86,17 +86,18 @@ No new wire fields. `launchRole` already rides the chat row and the launch param
 
 | Case | Behaviour | Test |
 |---|---|---|
-| Replay of the same `review_launch` operation | same operation id, same chat id, first-wins write: role unchanged, no second chat | `review_replay_keeps_one_chat_and_its_verifier_role` |
-| Replay with a different role named (a retry whose params differ) | first stamp wins; the catalog follows the stored value | `second_launch_role_never_rewrites_the_first` |
-| Engine restart | role is read from the persisted chat row on every authenticate and call. No cache, nothing to rebuild. | `verifier_role_survives_workspace_reopen` |
+| Replay of the same `review_launch` operation | same operation id, same chat id, first-wins write: role unchanged, no second chat | `a_review_launch_interrupted_after_the_stamp_still_holds_its_role_once_replayed` (one chat id across replays) |
+| Replay with a different role named (a retry whose params differ) | first stamp wins; the catalog follows the stored value | `a_review_launch_interrupted_after_the_stamp_still_holds_its_role_once_replayed` (a later `worker` claim returns false and changes nothing) |
+| Engine restart | role is read from the persisted chat row on every authenticate and call. No cache, nothing to rebuild. | not tested (no workspace-reopen test) |
 | Crash between chat creation and the role stamp | confirmed in code: `set_chat_launch_role_if_absent` runs on every launch pass after `ensure_chat`, so a replay writes it when absent. Until then the chat gets the spec-derived role: fail to today's behaviour, not to nothing. | `a_review_launch_interrupted_after_the_stamp_still_holds_its_role_once_replayed` |
-| Stale chat reference (chat deleted or archived) | `set_chat_launch_role_if_absent` returns `false` for a missing row; `chat_launch_role` returns `None`; unauthenticated calls stay refused as today | `stale_chat_gets_no_role_and_no_panic` |
-| Work item archived or reassigned after launch | the stored role stays on the chat. The spec fallback still returns `None` once the item is archived, as today. A stored `verifier` does not depend on the item. | `archived_item_keeps_a_stored_verifier_role` |
-| Cancellation before the chat row exists | nothing stored, nothing to clean up. A cancel after creation leaves the role on the row, harmless. | `cancelled_dispatch_leaves_no_orphan_role` |
-| Reviewer hand-off or swap: successor | inherits `reviewer`/`verifier` from the source chat (L7) | `swap_successor_of_a_reviewer_is_a_verifier` |
-| Chain of two hand-offs | still inherited, since each successor carries its source's stored value | `second_hand_off_still_a_verifier` |
-| Source has no stored role (older chat) | successor gets today's default, then the spec fallback. A pre-change reviewer therefore degrades to today's behaviour. | `successor_of_unstamped_source_falls_back` |
-| Worker and reviewer on the same item | worker reads `worker`, reviewer reads `reviewer`: different catalogs | `worker_and_reviewer_on_one_item_get_different_catalogs` |
+| Stale chat reference (chat deleted or archived) | `set_chat_launch_role_if_absent` returns `false` for a missing row; `chat_launch_role` returns `None`; unauthenticated calls stay refused as today | not tested |
+| Work item archived or reassigned after launch | the stored role stays on the chat. The spec fallback still returns `None` once the item is archived, as today. A stored `verifier` does not depend on the item. | not tested |
+| Cancellation before the chat row exists | nothing stored, nothing to clean up. A cancel after creation leaves the role on the row, harmless. | not tested |
+| Reviewer hand-off or swap: successor | inherits `reviewer`/`verifier` from the source chat (L7) | `a_successor_of_a_reviewer_inherits_the_review_role_and_one_of_a_worker_does_not` |
+| Chain of two hand-offs | still inherited, since each successor carries its source's stored value | not tested (only one hop) |
+| Source has no stored role (older chat) | successor gets today's default, then the spec fallback. A pre-change reviewer therefore degrades to today's behaviour. | not tested |
+| Worker and reviewer on the same item | worker reads `worker`, reviewer reads `reviewer`: different catalogs | `a_worker_and_its_reviewer_on_one_item_get_different_catalogs_by_the_chats_own_role` |
+| Unstamped (or stale `worker`) reviewer on a Worker item | keeps the Worker catalog, so the older `is_reviewer_for` guard still refuses its `set_status` | `an_unstamped_reviewer_on_a_worker_item_is_still_stopped_by_the_reviewer_guard` |
 
 ## Unknown or missing role
 
@@ -115,7 +116,7 @@ No new wire fields. `launchRole` already rides the chat row and the launch param
 |---|---|
 | Verifier catalog stays inside the 2_600 budget | existing jsonrpc budget test |
 | `peer` argument hidden and refused for Verifier | existing `only_a_verifier_loses_the_peer_argument`, `a_verifier_cannot_route_a_call_to_a_peer` |
-| A Verifier launched through L1 sees exactly `VERIFIER_TOOL_NAMES` and is refused Worker-only tools such as `swap_worker`/`directive_*` | `review_launch_chat_lists_the_verifier_catalog` (engine test through `authenticate_tool`) |
+| A Verifier launched through L1 sees exactly `VERIFIER_TOOL_NAMES` and is refused Worker-only tools such as `swap_worker`/`directive_*` | `a_worker_and_its_reviewer_on_one_item_get_different_catalogs_by_the_chats_own_role` (engine test through the tool-call path) |
 | A Verifier starts no builds (agent_tools.rs reviewed-item branch) | existing coverage, re-run |
 
 ## Files expected to change

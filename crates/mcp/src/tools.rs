@@ -1458,13 +1458,15 @@ impl Tools {
             Some("lead") => anyhow::bail!("standingRole lead needs a workItemId"),
             Some(other) => anyhow::bail!("standingRole must be \"lead\", not {other:?}"),
         };
-        let review = match args.role.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
-            None => false,
+        let review_role: Option<&'static str> = match args.role.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
+            None => None,
             Some("verifier" | "reviewer") if lead => anyhow::bail!("role cannot be combined with standingRole"),
-            Some("verifier" | "reviewer") if work_item_id.is_some() => true,
+            Some("verifier") if work_item_id.is_some() => Some("verifier"),
+            Some("reviewer") if work_item_id.is_some() => Some("reviewer"),
             Some("verifier" | "reviewer") => anyhow::bail!("role needs a workItemId"),
             Some(other) => anyhow::bail!("role must be \"verifier\" or \"reviewer\", not {other:?}"),
         };
+        let review = review_role.is_some();
         let candidate = if !args.new_chat && !lead && !review && let (Some(origin), Some(item)) = (origin, work_item_id.as_deref()) {
             Box::pin(self.reusable_chat(origin, item, &harnesses, &pins)).await?
         } else { None };
@@ -1513,7 +1515,7 @@ impl Tools {
                 }
                 if args.new_chat { inputs["newChat"] = json!(true); }
                 if lead { inputs["standingRole"] = json!("lead"); }
-                if review { inputs["role"] = json!("verifier"); }
+                if let Some(role) = review_role { inputs["role"] = json!(role); }
                 let mut legacy_inputs_hash = None;
                 if work_item_id.is_some() && !args.new_chat && !lead {
                     // Old reuse hashes conflated omitted and explicit false, so
@@ -1603,7 +1605,7 @@ impl Tools {
                             // item's existing worker as a hand-off.
                             "separate": args.new_chat || lead || review,
                             "standingRole": lead.then_some("lead"),
-                            "launchRole": review.then_some("verifier"),
+                            "launchRole": review_role,
                             "sandboxRequested": requested_sandbox.is_some(),
                             "autoApproveRequested": args.auto_approve.is_some(),
                             // The engine authorizes it against this chat's own pin.
