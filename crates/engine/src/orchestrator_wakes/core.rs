@@ -13,6 +13,16 @@ pub const WAKE_WINDOW_MS: i64 = 45_000;
 /// Events are held while the user interacted with the chat this recently
 /// (focused, typed, sent).
 pub const USER_QUIET_MS: i64 = 120_000;
+/// A non-empty draft holds events only while the user acted in the chat this
+/// recently. Typing pings at least every 10 s, so an active typist keeps the
+/// hold; a draft left behind (the user moved on or walked away) stops
+/// holding. Without this a forgotten draft held reports for hours.
+pub const DRAFT_STALE_MS: i64 = 5 * 60_000;
+/// The longest the user's presence (a draft or recent activity) can hold a
+/// batch, counted from when its window opened. After this the batch goes
+/// out at the next idle moment as a visible "Worker updates" turn; a running
+/// turn or a queued user message still go first.
+pub const USER_HOLD_MAX_MS: i64 = 10 * 60_000;
 /// A delivered event key suppresses an identical event for this long.
 pub const DEDUPE_TTL_MS: i64 = 10 * 60_000;
 /// A lone stopped auto-continue is delivered once it is this old, so a worker
@@ -472,6 +482,14 @@ impl WakeCore {
 
     fn restore_events(&mut self, orch: &str, events: Vec<WakeEvent>, now: i64, preserve: bool) {
         let o = self.orchs.entry(orch.to_owned()).or_default();
+        // A delivery the user's message pulled back keeps its age: the cap on
+        // user holds counts from when its window first opened, so repeated
+        // sends cannot keep a report waiting forever.
+        let oldest = if preserve {
+            None
+        } else {
+            events.iter().filter(|e| !is_routine(e.kind)).map(|e| e.at_ms).min()
+        };
         for event in events {
             // A notice withdrawn or expired while it was out is not put back.
             if event.advisory
@@ -493,11 +511,16 @@ impl WakeCore {
         if !o.held.is_empty() && o.window_start_ms.is_none() {
             o.window_start_ms = Some(now);
         }
+        if let (Some(oldest), Some(start)) = (oldest, o.window_start_ms) {
+            o.window_start_ms = Some(start.min(oldest));
+        }
     }
 
     /// The hold rules. `force` is "Deliver now": it skips the window, the
     /// draft and the recent-activity hold, but never a running turn or a
-    /// queued user message.
+    /// queued user message. Only Busy, Queued and Routine return `Hold`; they
+    /// end on their own (turn end, queue drain, a non-routine event). Every
+    /// hold on the user's presence is a bounded `WaitUntil`.
     pub fn decide(&mut self, orch: &str, now: i64, ctx: Ctx, force: bool) -> Decision {
         let Some(o) = self.orchs.get_mut(orch) else {
             return Decision::Nothing;
@@ -523,11 +546,21 @@ impl WakeCore {
         if ctx.queue_nonempty {
             return Decision::Hold(WakeHoldReason::Queued);
         }
+        // How long the user's presence may still hold this batch: a live
+        // draft (touched within DRAFT_STALE_MS) or recent activity, never
+        // past USER_HOLD_MAX_MS after the window opened. Both end on a
+        // timer, so a held batch is always re-evaluated.
+        let user_cap = o.window_start_ms.unwrap_or(now).saturating_add(USER_HOLD_MAX_MS);
+        let draft_until = if o.draft_non_empty {
+            o.last_user_ms.map(|t| t.saturating_add(DRAFT_STALE_MS).min(user_cap)).filter(|at| *at > now)
+        } else {
+            None
+        };
         // An urgent event goes out now, with everything held beside it. The
-        // user still goes first: a draft keeps it held.
+        // user still goes first: a live draft keeps it held (bounded).
         let urgent = o.held.iter().any(|e| e.urgent);
-        if urgent && !force && o.draft_non_empty {
-            return Decision::Hold(WakeHoldReason::Draft);
+        if urgent && !force && let Some(at_ms) = draft_until {
+            return Decision::WaitUntil { at_ms, reason: WakeHoldReason::Draft };
         }
         let force = force || urgent;
         if !force && o.held.iter().all(is_quiet) {
@@ -544,10 +577,10 @@ impl WakeCore {
             }
         }
         if !force {
-            if o.draft_non_empty {
-                return Decision::Hold(WakeHoldReason::Draft);
+            if let Some(at_ms) = draft_until {
+                return Decision::WaitUntil { at_ms, reason: WakeHoldReason::Draft };
             }
-            if let Some(at) = o.last_user_ms.map(|t| t + USER_QUIET_MS)
+            if let Some(at) = o.last_user_ms.map(|t| t.saturating_add(USER_QUIET_MS).min(user_cap))
                 && at > now
             {
                 return Decision::WaitUntil {
@@ -954,7 +987,8 @@ mod tests {
         let queued = Ctx { busy: false, queue_nonempty: true };
         assert_eq!(core.decide(ORCH, now, queued, false), Decision::Hold(WakeHoldReason::Queued));
         core.note_user_activity(ORCH, now, Some(true));
-        assert_eq!(core.decide(ORCH, now, IDLE, false), Decision::Hold(WakeHoldReason::Draft));
+        assert_eq!(core.decide(ORCH, now, IDLE, false),
+            Decision::WaitUntil { at_ms: now + DRAFT_STALE_MS, reason: WakeHoldReason::Draft });
         core.note_user_activity(ORCH, now, Some(false));
         core.delivered(ORCH, &batch, now);
         // Delivered once: the same request is never told again.
@@ -1095,10 +1129,10 @@ mod tests {
         core.record(ORCH, a, 0);
         let t = 5 * WAKE_WINDOW_MS;
         core.note_user_activity(ORCH, t, Some(true));
-        // A draft holds indefinitely, however old the activity.
+        // A live draft holds, on a timer that ends when it goes stale.
         assert_eq!(
-            core.decide(ORCH, t + 10 * USER_QUIET_MS, IDLE, false),
-            Decision::Hold(WakeHoldReason::Draft)
+            core.decide(ORCH, t + USER_QUIET_MS, IDLE, false),
+            Decision::WaitUntil { at_ms: t + DRAFT_STALE_MS, reason: WakeHoldReason::Draft }
         );
         core.note_user_activity(ORCH, t + 1_000, Some(false));
         // Draft cleared, but the user was just here.
@@ -1119,6 +1153,165 @@ mod tests {
             core.decide(ORCH, t + 200_001, IDLE, true),
             Decision::Deliver(_)
         ));
+    }
+
+    fn report(core: &mut WakeCore, worker: &str, key: &str, at: i64) -> WakeEvent {
+        let mut e = event(core, worker, WakeEventKind::WorkerReport, key, at);
+        e.report = Some(format!("STATUS: done {key}"));
+        e
+    }
+
+    /// Every decision for a held batch on an idle chat is either a delivery
+    /// or a timer: nothing on the user's presence waits for a signal that
+    /// may never come.
+    fn assert_timed(decision: &Decision) {
+        assert!(matches!(decision, Decision::Deliver(_) | Decision::WaitUntil { .. }), "{decision:?}");
+    }
+
+    /// The 2026-11-30 incident: a draft left in the Manager's composer held
+    /// three finished workers' reports for two hours. A draft the user is not
+    /// touching stops holding once it is stale.
+    #[test]
+    fn a_forgotten_draft_stops_holding_reports() {
+        let mut core = WakeCore::new();
+        let typed = 1_000_000;
+        core.note_user_activity(ORCH, typed, Some(true));
+        let first = typed + 4 * 60_000;
+        let e = report(&mut core, "w1", "rep:w1", first);
+        assert!(core.record(ORCH, e, first));
+        let decision = core.decide(ORCH, first + WAKE_WINDOW_MS, IDLE, false);
+        assert_eq!(decision, Decision::WaitUntil { at_ms: typed + DRAFT_STALE_MS, reason: WakeHoldReason::Draft });
+        let status = core.status(ORCH, first + WAKE_WINDOW_MS, IDLE);
+        assert_eq!((status.hold_reason, status.next_delivery_at_ms),
+            (Some(WakeHoldReason::Draft), Some(typed + DRAFT_STALE_MS)));
+        let second = typed + DRAFT_STALE_MS - 1;
+        let e = report(&mut core, "w2", "rep:w2", second);
+        assert!(core.record(ORCH, e, second));
+        let Decision::Deliver(batch) = core.decide(ORCH, typed + DRAFT_STALE_MS, IDLE, false) else {
+            panic!("a stale draft must not hold");
+        };
+        assert_eq!(batch.events.len(), 2, "one batch with both reports");
+        core.delivered(ORCH, &batch, typed + DRAFT_STALE_MS);
+        // Hours later, nothing is left and nothing is told twice.
+        assert_eq!(core.decide(ORCH, typed + 3 * 3_600_000, IDLE, false), Decision::Nothing);
+    }
+
+    /// A user who keeps typing (or keeps returning) holds a batch at most
+    /// USER_HOLD_MAX_MS from when its window opened.
+    #[test]
+    fn the_users_presence_holds_a_batch_at_most_the_cap() {
+        for draft in [true, false] {
+            let mut core = WakeCore::new();
+            let start = 1_000_000;
+            let e = report(&mut core, "w1", "rep", start);
+            assert!(core.record(ORCH, e, start));
+            let mut now = start;
+            while now < start + USER_HOLD_MAX_MS {
+                core.note_user_activity(ORCH, now, draft.then_some(true));
+                let decision = core.decide(ORCH, now, IDLE, false);
+                assert!(!matches!(decision, Decision::Deliver(_)), "held while present at {now}");
+                if let Decision::WaitUntil { at_ms, .. } = decision {
+                    assert!(at_ms <= start + USER_HOLD_MAX_MS, "never past the cap");
+                }
+                assert_timed(&decision);
+                now += 10_000;
+            }
+            core.note_user_activity(ORCH, now, draft.then_some(true));
+            assert!(matches!(core.decide(ORCH, now, IDLE, false), Decision::Deliver(b) if b.events.len() == 1),
+                "draft={draft}: delivered at the cap");
+        }
+    }
+
+    /// The user is present, then leaves: delivered once, after the quiet time.
+    #[test]
+    fn user_present_then_leaving_delivers_once() {
+        let mut core = WakeCore::new();
+        let t = 1_000_000;
+        let e = report(&mut core, "w1", "rep", t);
+        assert!(core.record(ORCH, e, t));
+        core.note_user_activity(ORCH, t + 1_000, Some(true));
+        assert_timed(&core.decide(ORCH, t + 2_000, IDLE, false));
+        core.note_user_activity(ORCH, t + 3_000, Some(false));
+        assert_eq!(core.decide(ORCH, t + 4_000, IDLE, false),
+            Decision::WaitUntil { at_ms: t + 3_000 + USER_QUIET_MS, reason: WakeHoldReason::RecentActivity });
+        let at = t + 3_000 + USER_QUIET_MS;
+        let Decision::Deliver(batch) = core.decide(ORCH, at, IDLE, false) else { panic!("user left") };
+        core.delivered(ORCH, &batch, at);
+        assert_eq!(core.decide(ORCH, at + 1, IDLE, false), Decision::Nothing);
+        assert!(!core.record(ORCH, batch.events[0].clone(), at + 2), "never held again");
+    }
+
+    /// An urgent event (an approval) waits on a live draft, but not forever.
+    #[test]
+    fn an_urgent_event_waits_on_a_live_draft_only_until_it_is_stale() {
+        let mut core = WakeCore::new();
+        let t = 1_000_000;
+        core.note_user_activity(ORCH, t, Some(true));
+        let mut approval = event(&mut core, "w", WakeEventKind::WorkerAwaitingApproval, "input:w:1", t);
+        approval.urgent = true;
+        assert!(core.record(ORCH, approval, t));
+        assert_eq!(core.decide(ORCH, t + 1, IDLE, false),
+            Decision::WaitUntil { at_ms: t + DRAFT_STALE_MS, reason: WakeHoldReason::Draft });
+        assert!(matches!(core.decide(ORCH, t + DRAFT_STALE_MS, IDLE, false), Decision::Deliver(_)));
+    }
+
+    /// A turn longer than the cap: one batch with everything once idle, even
+    /// if the user is typing again at that moment.
+    #[test]
+    fn busy_past_the_cap_then_idle_delivers_one_batch() {
+        let mut core = WakeCore::new();
+        let t = 1_000_000;
+        let busy = Ctx { busy: true, queue_nonempty: false };
+        let e = report(&mut core, "w1", "a", t);
+        assert!(core.record(ORCH, e, t));
+        let e = report(&mut core, "w2", "b", t + 60_000);
+        assert!(core.record(ORCH, e, t + 60_000));
+        assert_eq!(core.decide(ORCH, t + 2 * USER_HOLD_MAX_MS, busy, false), Decision::Hold(WakeHoldReason::Busy));
+        let idle_at = t + 2 * USER_HOLD_MAX_MS;
+        core.note_user_activity(ORCH, idle_at, Some(true));
+        let Decision::Deliver(batch) = core.decide(ORCH, idle_at, IDLE, false) else { panic!("cap passed") };
+        assert_eq!(batch.events.len(), 2);
+    }
+
+    /// The user's send pulled a queued delivery back: the events return once,
+    /// keep their age (the cap does not restart), and go out once.
+    #[test]
+    fn a_pulled_back_delivery_keeps_its_age_and_is_not_duplicated() {
+        let mut core = WakeCore::new();
+        let t = 1_000_000;
+        let rep = report(&mut core, "w1", "rep", t);
+        assert!(core.record(ORCH, rep.clone(), t));
+        let at = t + USER_HOLD_MAX_MS;
+        let Decision::Deliver(batch) = core.decide(ORCH, at, IDLE, false) else { panic!() };
+        core.delivered(ORCH, &batch, at);
+        // The user's message went first; the same events come back (twice,
+        // as a retry would) and a replay of the report is refused.
+        core.restore(ORCH, batch.events.clone(), at + 10);
+        core.restore(ORCH, batch.events.clone(), at + 10);
+        assert!(!core.record(ORCH, rep, at + 11));
+        assert_eq!(core.held_events()[ORCH].len(), 1);
+        // The user is typing again: the cap already passed, so only the
+        // one-wake-per-window rule waits.
+        core.note_user_activity(ORCH, at + 20, Some(true));
+        assert_eq!(core.decide(ORCH, at + 30, IDLE, false),
+            Decision::WaitUntil { at_ms: at + WAKE_WINDOW_MS, reason: WakeHoldReason::Window });
+        let Decision::Deliver(again) = core.decide(ORCH, at + WAKE_WINDOW_MS, IDLE, false) else { panic!() };
+        assert_eq!(again.events.len(), 1);
+        core.delivered(ORCH, &again, at + WAKE_WINDOW_MS);
+        assert_eq!(core.decide(ORCH, at + 10 * WAKE_WINDOW_MS, IDLE, false), Decision::Nothing);
+    }
+
+    /// Control: with nobody in the chat a report goes out right after the
+    /// batch window.
+    #[test]
+    fn control_an_unattended_idle_parent_gets_reports_after_the_window() {
+        let mut core = WakeCore::new();
+        let t = 1_000_000;
+        let e = report(&mut core, "w1", "rep", t);
+        assert!(core.record(ORCH, e, t));
+        assert_eq!(core.decide(ORCH, t + 1, IDLE, false),
+            Decision::WaitUntil { at_ms: t + WAKE_WINDOW_MS, reason: WakeHoldReason::Window });
+        assert!(matches!(core.decide(ORCH, t + WAKE_WINDOW_MS, IDLE, false), Decision::Deliver(_)));
     }
 
     #[test]

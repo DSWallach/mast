@@ -33,7 +33,8 @@ use mast_proto::{
 };
 
 pub use self::core::{
-    Batch, Ctx, DEDUPE_TTL_MS, Decision, USER_QUIET_MS, WAKE_WINDOW_MS, WakeCore, WakeEvent,
+    Batch, Ctx, DEDUPE_TTL_MS, DRAFT_STALE_MS, Decision, USER_HOLD_MAX_MS, USER_QUIET_MS,
+    WAKE_WINDOW_MS, WakeCore, WakeEvent,
     resolved_key,
 };
 use crate::doc_host::{ChatDocHandle, DocHost, queue_text_hash};
@@ -562,6 +563,11 @@ impl EventTurns {
 
     pub fn take_cancelled(&self, chat_id: &str) -> Vec<WakeEvent> {
         lock(&self.cancelled).remove(chat_id).unwrap_or_default()
+    }
+
+    /// Chats with pulled-back events waiting for `evaluate` to restore them.
+    pub fn cancelled_chats(&self) -> Vec<String> {
+        lock(&self.cancelled).keys().cloned().collect()
     }
 
     pub fn mark_dispatched(&self, chat_id: &str) {
@@ -3018,6 +3024,7 @@ impl OrchestratorWakes {
                         parent_chat_id: intent.parent_chat_id.clone(),
                         delivery: "delivered".into(),
                         held_reason: None,
+                        next_delivery_at_ms: None,
                         truncated: false,
                     });
                 }
@@ -3090,6 +3097,7 @@ impl OrchestratorWakes {
                     parent_chat_id: parent_id,
                     delivery: "parentReportsOff".into(),
                     held_reason: None,
+                    next_delivery_at_ms: None,
                     truncated,
                 });
             }
@@ -3145,6 +3153,7 @@ impl OrchestratorWakes {
                 parent_chat_id: parent_id,
                 delivery: "parentReportsOff".into(),
                 held_reason: None,
+                next_delivery_at_ms: None,
                 truncated,
             });
         }
@@ -3152,6 +3161,7 @@ impl OrchestratorWakes {
             parent_chat_id: parent_id,
             delivery: "queuedForParent".into(),
             held_reason: status.hold_reason,
+            next_delivery_at_ms: status.next_delivery_at_ms,
             truncated,
         })
     }
@@ -3246,9 +3256,12 @@ impl OrchestratorWakes {
             }
         }
         // Orchestrators that recorded something, plus any holding events
-        // whose blocker (a running turn) may just have ended.
+        // whose blocker (a running turn) may just have ended, plus any whose
+        // queued wake a user send pulled back: those events sit outside the
+        // core until `evaluate` restores them.
         let mut targets: HashSet<String> = recorded;
         targets.extend(lock(&self.inner.state).core.orchestrators_with_held());
+        targets.extend(self.inner.event_turns.cancelled_chats());
         for orch in targets {
             self.evaluate(&orch, false).await;
         }

@@ -123,7 +123,7 @@ A worker whose single tool call stays open (a hung wait loop, an ssh that never 
 
 **Autonomous workers.** A worker is autonomous when it is a child chat (it has a `parentChatId`) and its work item's task spec sets `requiredReport: true`. Only autonomous workers get the rails below. A chat without a parent, including an interactive chat whose item has a task spec, and a child whose task does not require a report keep the behavior described above: no approval deadline, the usual wake holds, and auto-continue only when the Manager turns it on.
 
-- **Approvals wake the Manager at once.** An approval prompt from an autonomous worker becomes a `workerAwaitingApproval` event: "<worker> — is waiting for approval: <command> — auto-declined in 10 min unless answered (respond_to_input, or Needs You)". It skips the batch window and the recent-activity hold. It still waits while the Manager is mid-turn (it goes out as soon as that turn ends), while a user message is queued, or while the user has a draft. It follows the `awaitingInput` setting. When the worker runs in Ask mode, including a worker launched without `autoApprove`, the line adds "The worker runs in Ask mode: if this work is authorized, retry or relaunch it with autoApprove: true".
+- **Approvals wake the Manager at once.** An approval prompt from an autonomous worker becomes a `workerAwaitingApproval` event: "<worker> — is waiting for approval: <command> — auto-declined in 10 min unless answered (respond_to_input, or Needs You)". It skips the batch window and the recent-activity hold. It still waits while the Manager is mid-turn (it goes out as soon as that turn ends), while a user message is queued, or while the user has a draft they touched in the last 5 minutes (at most 10 minutes). It follows the `awaitingInput` setting. When the worker runs in Ask mode, including a worker launched without `autoApprove`, the line adds "The worker runs in Ask mode: if this work is authorized, retry or relaunch it with autoApprove: true".
 - **Approval deadline.** An unanswered approval is declined after the task spec's `approvalTimeoutSecs` (default 600; `0` turns the deadline off). The prompt is answered No, the approvals history records it as denied by `auto`, and the Manager gets "approval auto-declined: nobody answered it before its deadline". A request that was answered meanwhile, or whose run has ended, is left alone. A repeated signal for the same request keeps its first deadline. Host-administration prompts (`sudo`, `doas`, `pkexec`, `su`, `run0`, system package managers such as `dnf`, `rpm-ostree` and `apt`, user and group tools, and `systemctl` changes other than `--user`) are never declined. Their line says "host-admin prompt: only the user can answer it, so it is never auto-declined".
 - **Stall wakes** (`workerStalled`, notify-only, master wake switch only). A worker that shows as working but has streamed nothing for 5 minutes gets one event per quiet stretch: "<worker> — shows as working but has streamed nothing for 5 min with no tool call, command or child chat running; it may be wedged". This needs no tool call open (including calls that block by design), no `run_command` or `await_background` wait, and no child chat in flight. Three identical consecutive errors from the same tool call raise one `workerStalled` event: "hit the same tool error 3 times in a row (<error>); it may be looping".
 - **Per-kind long-call limits.** The `longToolCall` limit for an autonomous worker is 60 minutes for a build command (`cargo`, `remote-cargo.sh`, `make`, `ninja`, …), 20 minutes for other shell commands and ACP tools, and 4 minutes for an MCP, file, search or web tool. Other workers keep 20 minutes for every call.
@@ -560,9 +560,16 @@ A message to the parent chat (and `report_to_parent`) is not a direct send: the
 engine queues a "worker report" wake event (text capped at 4 KB, cut text marked)
 and delivers it in the parent's next "Worker updates:" batch, only while the
 parent is idle and the user is not drafting or recently active there (a user
-send interrupts a wake turn). Replies `{delivery: "queuedForParent",
-heldReason?}`, or `parentReportsOff` when the parent switched worker reports off
-in its Tracker tab (on by default). Only the device that hosts the parent delivers,
+send interrupts a wake turn). Holds on the user are bounded: a draft holds only
+while the user acted in the chat within the last 5 minutes, and a draft or
+recent activity holds a batch at most 10 minutes from when its window opened.
+After that the batch goes out at the parent's next idle moment, even while the
+user is typing. A running turn or a queued user message still go first. Replies
+`{delivery: "queuedForParent", heldReason?, nextDeliveryAtMs?}`
+(`nextDeliveryAtMs` is when a timed hold ends), or `parentReportsOff` when the
+parent switched worker reports off in its Tracker tab (on by default).
+`get_chat` on the parent shows what is still held as `heldUpdates: {count,
+reports, reason, oldestAgeSecs, nextDeliveryAtMs}`. Only the device that hosts the parent delivers,
 so a worker on another device than its parent gets an error and should rely on
 `read_chat` / Required Actions.
 
