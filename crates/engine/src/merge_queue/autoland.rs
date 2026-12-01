@@ -476,6 +476,44 @@ impl MergeQueue {
         })
     }
 
+    /// Feed a published review into the auto request it is for. Only an auto
+    /// request still awaiting review whose tested commit the review names
+    /// takes it, and only the first verdict counts, so a replayed publish, a
+    /// review of a moved commit and a cancelled request are all ignored. A
+    /// hint that is neither an approval nor a rejection records nothing.
+    pub fn feed_review(&self, reviewer_chat_id: &str, review: &mast_proto::ReviewSidecar) {
+        let approved = match review.verdict_hint.as_deref().map(|h| h.trim().to_ascii_lowercase()) {
+            Some(h) if matches!(h.as_str(), "approve" | "approved") => true,
+            Some(h) if matches!(h.as_str(), "reject" | "rejected" | "request_changes" | "changes_requested") => false,
+            _ => return,
+        };
+        let reviewed = match &review.target {
+            Some(mast_proto::ReviewTarget::Branch { head_sha, .. } | mast_proto::ReviewTarget::PullRequest { head_sha, .. }) => head_sha.clone(),
+            None => review.pr.head_sha.clone(),
+        };
+        let reviewed = reviewed.trim().to_ascii_lowercase();
+        if reviewed.len() < 7 {
+            return;
+        }
+        let Ok(all) = self.list() else { return };
+        for request in all {
+            if !request.auto
+                || request.state != LandState::AwaitingReview
+                || request.verdict.is_some()
+                || !request.tested_sha.starts_with(&reviewed)
+            {
+                continue;
+            }
+            let verdict = super::ReviewVerdict {
+                approved,
+                reviewed_sha: request.tested_sha.clone(),
+                reviewer_chat_id: reviewer_chat_id.to_owned(),
+                summary: super::cut(&review.summary, 2000),
+            };
+            let _ = self.record_verdict(&request.id, verdict);
+        }
+    }
+
     /// Whether any lane is armed.
     pub fn any_armed(&self) -> bool {
         self.inner.store.arms().is_ok_and(|arms| arms.iter().any(|arm| arm.armed))

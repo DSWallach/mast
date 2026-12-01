@@ -37,6 +37,7 @@
 //! whose verdict to record.
 
 pub mod autoland;
+pub mod host;
 pub mod changelog;
 pub mod completion;
 mod git;
