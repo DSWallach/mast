@@ -2209,16 +2209,16 @@ mod tests {
                         .map(|index| flatten(theme.terminal.ansi[index], theme.bg));
                     let first_clear = candidates.iter().copied().find(|candidate| {
                         candidate.s >= 0.15 && protected.iter().all(|&(other, gap)| {
-                            other.s < 0.15 || hue_distance(*candidate, other) > gap
+                            other.s < 0.15 || hue_distance(candidate.h, other.h) > gap
                         })
                     });
                     let fill = theme.role_fill(Coordinator);
                     if let Some(expected) = first_clear {
                         assert_eq!(fill, expected.opacity(alpha), "{} {selection:?}", variant.id);
                     } else {
-                        let score = |candidate| protected.iter()
+                        let score = |candidate: Hsla| protected.iter()
                             .filter(|(other, _)| other.s >= 0.15)
-                            .map(|(other, _)| hue_distance(candidate, *other))
+                            .map(|(other, _)| hue_distance(candidate.h, other.h))
                             .fold(1.0_f32, f32::min);
                         let expected = candidates.into_iter().rev()
                             .filter(|candidate| candidate.s >= 0.15)
