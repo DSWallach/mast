@@ -452,7 +452,7 @@ returns the job already running. While a job is awaiting review the button reads
   references or sources Mast could not read is never reported as an all-clear; the panel
   then says some sources were not inspected.
 - **Ready for review.** Otherwise a read-only, tool-less model run (on the Space's
-  worker default model) reads the plan and the project's other documents and may
+  Worker default model) reads the plan and the project's other documents and may
   propose a revised plan with its evidence. The panel shows a summary, the evidence
   and a diff of the plan. The proposal is held on the owner device; nothing is
   written yet. A change too long to show in full cannot be applied from the panel.
@@ -514,10 +514,7 @@ instructions. It also holds the Space settings below.
 
 | Setting | Choices | Effect |
 | --- | --- | --- |
-| Worker default model | **Default (Sonnet 5.5)** or any Claude Code model the device lists | The Claude Code model a worker chat starts on when its launch names none. An explicit model wins. Chosen in the **Models** section (the Worker row of the Space root), whose editor offers only models `list_models` reports for the harness shown; once the list has loaded, a stored model it no longer has stays visible, flagged, until replaced. |
-| Manager default model | **Default (Opus 5.5)** or any Claude Code model the device lists | The same for a Manager launch (including queue auto-start). Both are also set with the user-only `setRoleDefaultModel` mutation. |
-| Per-role model defaults | Inherit, Auto (read-only for now) or a value, per field | A model, reasoning effort and context window for each launch role (`worker`, `reviewer`, `verifier`, `lead`, `manager`, `coordinator`, and `assistant` on the Space root only), set on the Space, on a project, or on any item, where it also applies to the item's descendants. Each field resolves on its own, in this order: experiment pin, the launch's own choice, the nearest item override, the project default, the Space default, Auto, then the built-in. Set with the user-only `setRoleModelDefault` mutation (hosts that advertise `role-model-defaults-v1`; agents, the assistant and the system are refused, and a retried operation id applies once). The Worker and Manager models above, the Worker window below and a project Manager's worker model are the same cells: setting one through either mutation changes the other. A reviewer with no default of its own takes the Worker's Space default. At launch an effort the harness lacks is lowered to the nearest one it offers, a window is applied from the sizes the launch model's catalog lists (on a model that lists window sizes, such as Claude Code, Codex and Antigravity: a window above the model's largest launches at that largest with a note, an exact size is applied, and any other size the model does not offer is rounded up to the next size it does offer, with a note, so 200K on a model offering 128K, 272K and 500K starts at 272K; a model that lists no window option starts without one; and when a harness's catalog cannot be read, Claude Code, Codex, Antigravity and any harness whose saved catalog listed a window refuse the launch, while every other harness starts without a window), and either change is noted in the launch reply. When the Reviewer default shares the implementer's model family and another family is signed in, review dispatch swaps it and records the swap and any fallback reason on the dispatch. A retried launch keeps the config its first attempt stored, and a hand-off successor keeps its own config. A launch that names no config runs on the harness of its resolved model default when the device offers that harness, and a review always launches on the reviewer it records. A context window must be one of the offered sizes at every level, and the assistant's default can be set on the Space root only. Each role's setting at one level is one last-writer-wins value, so two devices editing different fields of the same role at the same time keep only one of the edits. Setting the Space Worker window to Inherit writes null, which reads back as the 200K default. With nothing set, every launch is as before. The **Models** section of the Space root, a project and an item shows one row per role with each field's value and where it comes from; its editor sends only the fields that were changed, and is read-only for an archived item or a host without the capability. |
-| Worker context window | **Default (200K)**, 64K, 128K, 272K, 500K, **No cap** | The context window a new worker chat starts with when its launch names none, on any harness. |
+| Per-role model defaults | Inherit, Auto (read-only for now) or a value, per field | A model, reasoning effort and context window for each launch role (`worker`, `reviewer`, `verifier`, `lead`, `manager`, `coordinator`, and `assistant` on the Space root only), set on the Space, on a project, or on any item, where it also applies to the item's descendants. Each field resolves on its own, in this order: experiment pin, the launch's own choice, the nearest item override, the project default, the Space default, Auto, then the built-in. Set with the user-only `setRoleModelDefault` mutation (hosts that advertise `role-model-defaults-v1`; agents, the assistant and the system are refused, and a retried operation id applies once). These cells are the only source of a launch's model, effort and window, and the harness comes from the model. The removed Space worker and Manager default model, Worker context window and a project Manager's `workerModel` were folded into the matching cells once on read, and a `setRoleModelDefault` write clears the old copy. A reviewer or coordinator with no default of its own takes the built-ins and never the Worker's; the built-in window is 200K for Worker, Reviewer and Coordinator only. At launch an effort the harness lacks is lowered to the nearest one it offers, a window is applied from the sizes the launch model's catalog lists (on a model that lists window sizes, such as Claude Code, Codex and Antigravity: a window above the model's largest launches at that largest with a note, an exact size is applied, and any other size the model does not offer is rounded up to the next size it does offer, with a note, so 200K on a model offering 128K, 272K and 500K starts at 272K; a model that lists no window option starts without one; and when a harness's catalog cannot be read, Claude Code, Codex, Antigravity and any harness whose saved catalog listed a window refuse the launch, while every other harness starts without a window), and either change is noted in the launch reply. When the Reviewer default shares the implementer's model family and another family is signed in, review dispatch swaps it and records the swap and any fallback reason on the dispatch. A retried launch keeps the config its first attempt stored, and a hand-off successor keeps its own config. A launch that names no config runs on the harness of its resolved model default when the device offers that harness, and a review always launches on the reviewer it records. A context window must be one of the offered sizes at every level, and the assistant's default can be set on the Space root only. Each role's setting at one level is one last-writer-wins value, so two devices editing different fields of the same role at the same time keep only one of the edits. Setting a window to Inherit writes null, which reads back as the built-in. A window clamp or round-up is shown as a short notice after the chat opens; the built-in 200K on a model with no window option starts without a window and without a note. The **Models** section of the Space root, a project and an item shows one row per role with each field's value and where it comes from; its editor sends only the fields that were changed, and is read-only for an archived item or a host without the capability. |
 | Worker tool-call checkpoint | **Default (150)**, 100, 250, 400, **Off** | How many tool calls one worker turn makes between checkpoint nudges. |
 
 **Credit fallback.** A worker chat (a chat with a parent) that ends a turn
@@ -529,7 +526,7 @@ the whole account (`usage_5h`, `usage_weekly`, a Codex out-of-credits error or
 a Cursor `usage_limit`), or a per-model limit at the bottom of the ladder,
 starts a successor worker on the same work item, in the same worktree, on the
 first other enabled harness that the chat's fallback chain has not used
-(Claude Code on the Space's worker default model first). The successor's first
+(Claude Code on the Worker default model first). The successor's first
 prompt names the stalled chat, which is kept. With no harness left, Mast only
 reports. Cursor's `rate_limit` is transient and is left alone. Each switch
 sends the parent one line. A chat that was already errored before this
@@ -573,15 +570,14 @@ count restarts each turn, and a change applies from the next turn. Each nudge
 is recorded as a `callNudge` usage diagnostic. Only you can change it; agents
 cannot. **Off** sends none.
 
-**Worker context window** keeps long worker chats from resending hundreds of
-thousands of tokens on every call. The control shows the effective value, for
-example "Effective: 200K tokens". It applies to new Codex worker chats only:
-chats that are already running keep the window they started with, Claude
-workers and chats you start yourself are not affected, and a window passed to
-`create_chat` wins over the setting. **No cap** leaves the model's own window.
-A Space that never changed it uses Default. Only you can change it; agents
-cannot. A size larger than the chosen model's own limit is dropped at launch,
-so the model's limit applies.
+The **context window** keeps long worker chats from resending hundreds of
+thousands of tokens on every call. It is set per role in the **Models**
+section (the Window field of the Worker row), and with nothing set Worker,
+Reviewer and Coordinator launches start at 200K. Chats that are already
+running keep the window they started with, and a window passed to
+`create_chat` wins over the setting. Only you can change it; agents cannot. A
+size larger than the chosen model's own limit launches at the model's largest
+size with a note.
 
 ## Instructions, revisions, and drift
 

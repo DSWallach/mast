@@ -30,10 +30,6 @@ pub(crate) enum CatalogState {
 /// a harness signed in or updated since is picked up without an app restart.
 pub(crate) const REFRESH_AFTER: Duration = Duration::from_secs(5 * 60);
 
-/// A selected model at or beyond this row moves up next to Default (about one
-/// screenful of chips in the scrolling list).
-const SELECTED_PINNED_FROM: usize = 12;
-
 /// A catalog's key: the device that lists it (`None` for this device) and the
 /// harness.
 type CatalogKey = (Option<String>, HarnessId);
@@ -259,15 +255,6 @@ mod tests {
         StandingRoleModel {
             harness: harness.into(),
             model: model.map(str::to_owned),
-        }
-    }
-
-    fn catalogs(harness: HarnessId) -> Option<&'static [Model]> {
-        // Leaked once per test: a tiny fixture keeps the closure `'static`.
-        match harness {
-            HarnessId::ClaudeCode => Some(&*Box::leak(claude().into_boxed_slice())),
-            HarnessId::Codex => Some(&*Box::leak(codex().into_boxed_slice())),
-            _ => None,
         }
     }
 

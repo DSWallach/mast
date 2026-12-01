@@ -1,6 +1,5 @@
 use super::*;
 use crate::work_outline::store::{fixture_ids, fixture_snapshot};
-use mast_proto::{StandingRole, StandingRoleKind, StandingRoleState};
 use mast_rpc::model_recommendations::{Confidence, RoleRecommendation};
 use serde_json::json;
 

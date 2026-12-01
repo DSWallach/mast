@@ -76,32 +76,25 @@ Account-wide methods (`Status`, `SetApiKey`, `ClearApiKey`, `Issue`, `MyIssues`,
   issue to an existing item that already has a description marks `description` (the user's text
   wins); its title follows Linear. `WorkItemView::follows_external_sync(field)`.
 - Agents cannot perform any of the Linear ops (agent policy refuses them).
-- `workOutlineSpaceSettings.workerContextWindow` (LWW, tokens): absent or null = Default
-  (`DEFAULT_WORKER_CONTEXT_WINDOW`, 200000), `0` = no cap, otherwise a hand-edited row may hold
-  any count. Snapshot: `spaceSettings.workerContextWindow` is the effective value (`null` =
-  no cap; the field is omitted from the wire while it equals the default).
-  - `setWorkerContextWindow {spaceId, tokens?, operationId}` → `{}`. `tokens` absent = Default
-    (stored as null), `0` = no cap, otherwise one of `WORKER_CONTEXT_WINDOW_SIZES` (64000,
-    128000, 200000, 272000, 500000); anything else is `invalid`. User only: any other actor is
-    `unauthorized`, and admin chats are not granted it. Default on a Space without a row writes
-    nothing.
-  - Read at launch through the per-role resolver (`model_defaults::with_role_defaults`) as the
-    Worker role's Space window: Codex launches only, never hand-off successors, never over an
-    explicit `contextWindow`. Chats already started keep their window.
+- The Worker context window is no longer a setting of its own: `setWorkerContextWindow` and the
+  Space `workerContextWindow` snapshot field are removed. A stored `workerContextWindow` is read
+  once as the Worker window cell when that cell is Inherit; the built-in is 200000 (Worker,
+  Reviewer and Coordinator only).
 - `workOutlineSpaceSettings.modelDefault:<role>` and `workItems.modelDefault:<role>` (LWW per
   role, JSON `RoleModelSetting`; absent field = inherit) plus `modelDefaultOps` (the last 16
   applied operation ids). Written by `setRoleModelDefault {spaceId, workItemId?, role, model?,
   effort?, contextWindow?, dismissed?, operationId}` (user only, capability
-  `role-model-defaults-v1`). A value a legacy field can hold is stored there instead: Space
-  Manager/Worker Claude Code models in `managerDefaultModel` / `workerDefaultModel`, a listed
-  Worker window in `workerContextWindow`, a project's Worker model in its Manager's
-  `workerModel`. `setRoleDefaultModel` writes the same cells.
+  `role-model-defaults-v1`). This is the only source for a launch's model, effort and window.
+  The legacy fields (`managerDefaultModel`, `workerDefaultModel`, `workerContextWindow`, a
+  project Manager's `workerModel`) are read once into the matching cell while it is Inherit,
+  and a `setRoleModelDefault` write nulls them. `setRoleDefaultModel` and
+  `setManagerWorkerModel` are removed.
 - `workOutlineSpaceSettings.workerCallNudge` (LWW, tool calls per turn): absent or null = Default
   (`DEFAULT_WORKER_CALL_NUDGE`, 150), `0` = off. Snapshot: `spaceSettings.workerCallNudge` is the
   effective value (omitted from the wire while it equals the default).
   - `setWorkerCallNudge {spaceId, calls?, operationId}` → `{}`. `calls` absent = Default (stored
     as null), `0` = off, otherwise one of `WORKER_CALL_NUDGE_CHOICES` (100, 250, 400); anything
-    else is `invalid`. User only, like `setWorkerContextWindow`.
+    else is `invalid`. User only.
 
 ## Engine behavior
 
