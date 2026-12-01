@@ -1305,7 +1305,7 @@ impl DocHost {
                         && let Ok(handle) = draining.open(&chat_id)
                     {
                         draining.drain_commands(&handle).await;
-                        draining.drain_queue(&handle).await;
+                        draining.drain_queue_with(&handle, true).await;
                     }
                 });
             }
@@ -5594,6 +5594,14 @@ impl DocHost {
     ///
     /// One at a time by design: each send changes the status this reads.
     pub async fn drain_queue(&self, handle: &Arc<ChatDocHandle>) {
+        self.drain_queue_with(handle, false).await;
+    }
+
+    /// `retry_held` is set only by the quota waker: a head row with an open
+    /// quota hold stays queued, untouched, until the provider reports
+    /// headroom. Any other drain trigger that took it would flash it out of
+    /// the queue and back, over and over, while the cap holds.
+    async fn drain_queue_with(&self, handle: &Arc<ChatDocHandle>, retry_held: bool) {
         let Some(sessions) = self.sessions() else {
             return; // executor not wired yet; the set_sessions kick re-drains
         };
@@ -5705,6 +5713,14 @@ impl DocHost {
             // Ownership can change while this drain waits for a turn. Do not
             // take a row after this device has ceased to be its host.
             if !self.is_host(&handle.chat_id) {
+                return;
+            }
+            if !retry_held
+                && matches!(
+                    self.inner.store.quota_attempt_state(&head.id),
+                    Ok(Some(mast_sync::QuotaAttemptState::Held))
+                )
+            {
                 return;
             }
             let Some(_dispatch) = sessions.reserve_dispatch(&handle.chat_id).await else { return; };
