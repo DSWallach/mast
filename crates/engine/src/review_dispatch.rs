@@ -1409,7 +1409,9 @@ mod tests {
         let (filled, _) = crate::model_defaults::with_role_defaults(
             &launch, HarnessId::ClaudeCode, "reviewer", Some(&snapshot), None, false,
             &|harness| matches!(harness, HarnessId::ClaudeCode | HarnessId::Codex).then(Vec::new),
-        );
+            &|_, _| Vec::new(),
+        )
+        .unwrap();
         assert_eq!(filled.config.unwrap().harness, HarnessId::Codex);
         let unchosen = review_launch("item", &completion, "manager", "op", None);
         assert!(unchosen.config.is_none(), "no reviewer config, no change to the launch");

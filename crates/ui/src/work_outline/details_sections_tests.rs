@@ -42,3 +42,31 @@ fn a_closed_section_never_calls_its_body_and_an_open_one_does_once(cx: &mut gpui
         assert_eq!(built.get(), 2, "a section closed by default does not call its body");
     });
 }
+
+#[gpui::test]
+fn collapse_all_keeps_the_children_of_a_section_that_is_forced_open(cx: &mut gpui::TestAppContext) {
+    let state = cx.new(|_| crate::state::AppState::new());
+    let details = cx.new(|cx| {
+        let mut details = WorkItemDetails::new(state, gpui::WeakEntity::new_invalid(), "space-1".into(), LAUNCH.into(), cx);
+        details.set_data(Some(Arc::new(fixture_snapshot("space-1"))), Arc::default());
+        details
+    });
+    let theme = Theme::default();
+    details.update(cx, |details, cx| {
+        let draw = |details: &mut WorkItemDetails, forced_open: bool, cx: &mut gpui::Context<WorkItemDetails>| {
+            details.section("instructions", "Instructions", Vec::new(), forced_open, &theme, cx, |_, _| gpui::div().into_any_element());
+        };
+        let kind = details.detail_kind();
+        details.sections.set(kind, "instructions", true, None);
+
+        details.instructions_expanded.insert("one".into());
+        draw(details, true, cx);
+        details.set_all_sections(false, cx);
+        assert!(!details.instructions_expanded.is_empty(), "a forced-open section keeps its expanded children");
+
+        draw(details, false, cx);
+        details.sections.set(kind, "instructions", true, None);
+        details.set_all_sections(false, cx);
+        assert!(details.instructions_expanded.is_empty(), "a section that closes folds its children");
+    });
+}

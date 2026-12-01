@@ -482,6 +482,16 @@ fn proposal_source(source: impl std::fmt::Display, unverified_proposal: bool, ho
 }
 
 impl RequiredActionsList {
+    /// Fold every request's detail and every directive card back to collapsed,
+    /// for when the section that holds them closes without a toggle.
+    pub(super) fn collapse_nested(&mut self, cx: &mut Context<Self>) {
+        self.info_visibility.clear();
+        for card in self.directive_cards.values_mut() {
+            card.collapse();
+        }
+        cx.notify();
+    }
+
     fn accept_approval_proposal(&mut self, row: RequiredActionRow, rule: mast_proto::work_outline::ApprovalRule, cx: &mut Context<Self>) {
         let request_id = row.request_id.clone();
         if !self.in_flight.insert(request_id.clone()) { return; }
@@ -1531,11 +1541,7 @@ impl RequiredActionsList {
             None
         };
         let approval_rule = proposed_approval_rule(&row).filter(|_| host_notice.is_none());
-        let detail_default = !row.options.is_empty()
-            || self.single_open
-            || self.selected_request.as_deref() == Some(id.as_str());
-        let info_open = is_rule_proposal
-            || (open && self.info_visibility.get(&id).copied().unwrap_or(detail_default));
+        let info_open = open && self.info_visibility.get(&id).copied().unwrap_or(false);
         let resolving = open && self.resolving.as_deref() == Some(id.as_str());
         let busy = self.in_flight.contains(&id);
         let attention = crate::components::outline_request_attention(theme, chips::attention_color(theme));
@@ -1753,7 +1759,7 @@ impl RequiredActionsList {
                 .items_center()
                 .gap(px(4.0))
                 .child(div().flex_1())
-                .when(row.info.is_some() && !is_rule_proposal, |el| {
+                .when(row.info.is_some(), |el| {
                     let toggle = id.clone();
                     el.child(
                         Self::button(

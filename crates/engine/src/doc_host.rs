@@ -1522,6 +1522,11 @@ impl DocHost {
         let _ = self.inner.execution_scope.set(scope);
     }
 
+    /// The engine's data directory, once the repos engine is wired.
+    pub(crate) fn data_dir(&self) -> Option<std::path::PathBuf> {
+        self.inner.repos.get().map(|repos| repos.data_dir().to_owned())
+    }
+
     /// The execution-scope gate, once the workspace host and repos exist.
     pub(crate) fn execution_scope(&self) -> Option<&crate::execution_scope::ExecutionScopeService> {
         if let Some(scope) = self.inner.execution_scope.get() {

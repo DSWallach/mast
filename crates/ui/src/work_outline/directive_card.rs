@@ -51,7 +51,10 @@ impl CardState {
         self.store.clone()
     }
 
-    #[cfg(test)]
+    pub(super) fn collapse(&mut self) {
+        self.collapsed = true;
+    }
+
     pub(super) fn collapsed(&self) -> bool {
         self.collapsed
     }
@@ -422,7 +425,7 @@ fn ensure(list: &mut RequiredActionsList, row: &RequiredActionRow, cx: &mut Cont
         CardState {
             store,
             lease,
-            collapsed: false,
+            collapsed: true,
             edit: None,
             _subscriptions: vec![observation, finished],
         },

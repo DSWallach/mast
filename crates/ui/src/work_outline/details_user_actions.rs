@@ -112,6 +112,40 @@ impl WorkItemDetails {
         self.set_all_sections(open, cx);
     }
 
+    /// Whether a section is forced open by its page state right now (tests).
+    #[cfg(test)]
+    pub(crate) fn forced_sections_for_test(&self) -> &std::collections::HashSet<&'static str> {
+        &self.forced_sections
+    }
+
+    /// Whether any expander inside a section is open (tests).
+    #[cfg(test)]
+    pub(crate) fn any_nested_expanded_for_test(&self) -> bool {
+        !self.instructions_expanded.is_empty() || !self.templates.expanded.is_empty()
+    }
+
+    /// Open a nested expander of the instructions and templates sections
+    /// without a click, as a user would (tests).
+    #[cfg(test)]
+    pub(crate) fn expand_nested_for_test(&mut self, cx: &mut Context<Self>) {
+        self.instructions_expanded.insert("fixture-instruction".into());
+        self.templates.expanded.insert("fixture-template".into());
+        cx.notify();
+    }
+
+    /// Open a section for this session only, as an indicator or a result does (tests).
+    #[cfg(test)]
+    pub(crate) fn reveal_section_for_test(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.reveal_section(id, cx);
+        cx.notify();
+    }
+
+    /// A section header's focus handle (tests); it must have been drawn.
+    #[cfg(test)]
+    pub(crate) fn section_focus_for_test(&self, id: &'static str) -> gpui::FocusHandle {
+        self.section_focus.get(id).expect("the section header has been drawn").clone()
+    }
+
     /// Expand Proposed instructions (the Outline / chat-header indicators).
     pub(crate) fn open_proposals(&mut self, cx: &mut Context<Self>) {
         self.reveal_section("proposals", cx);

@@ -1956,3 +1956,131 @@ fn required_actions_is_forced_open_while_requests_exist_even_if_stored_closed(cx
     assert!(row_bounds(vcx, "detail-section-required-actions-toggle".into()).is_some());
     assert!(!details.read_with(vcx, |d, _| d.section_is_open("required-actions")));
 }
+
+/// Two open requests on the UI item, each with a detail note.
+fn two_requests_with_detail() -> WorkOutlineSnapshot {
+    let mut snapshot = m4::snapshot("s1");
+    snapshot.user_action_requests.retain(|request| request.id == m4::R_UI);
+    let mut second = m4::request("req-second", "s1", UI, CHAT_UI, "Answer the second question");
+    second.info = Some("More **context** for the second".into());
+    snapshot.user_action_requests.push(second);
+    snapshot
+}
+
+fn info_drawn(vcx: &mut gpui::VisualTestContext, id: &str) -> bool {
+    row_bounds(vcx, format!("required-actions-info-{id}")).is_some()
+}
+
+#[gpui::test]
+fn opening_required_actions_keeps_every_card_collapsed(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (overview, _calls, vcx) = m4_overview(cx, dir.path(), two_requests_with_detail(), reply_ok);
+    open_details(&overview, vcx, UI);
+    for id in [m4::R_UI, "req-second"] {
+        assert!(row_bounds(vcx, format!("required-actions-row-{id}")).is_some(), "{id} is listed");
+        assert!(row_bounds(vcx, format!("required-actions-info-toggle-{id}")).is_some(), "{id} offers Details");
+        assert!(!info_drawn(vcx, id), "{id} starts with its detail hidden");
+    }
+}
+
+#[gpui::test]
+fn clicking_a_card_opens_only_that_card(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (overview, _calls, vcx) = m4_overview(cx, dir.path(), two_requests_with_detail(), reply_ok);
+    open_details(&overview, vcx, UI);
+    click(vcx, format!("required-actions-info-toggle-{}", m4::R_UI));
+    assert!(info_drawn(vcx, m4::R_UI));
+    assert!(!info_drawn(vcx, "req-second"), "the other card stays collapsed");
+    click(vcx, format!("required-actions-info-toggle-{}", m4::R_UI));
+    assert!(!info_drawn(vcx, m4::R_UI), "a second click hides it again");
+}
+
+#[gpui::test]
+fn required_actions_forced_open_ignores_a_stored_collapse_and_keeps_cards_collapsed(
+    cx: &mut gpui::TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let (overview, _calls, vcx) = m4_overview(cx, dir.path(), two_requests_with_detail(), reply_ok);
+    let details = open_details(&overview, vcx, UI);
+    details.update(vcx, |d, cx| d.store_section_choice("required-actions", false, cx));
+    draw(vcx);
+    assert!(!details.read_with(vcx, |d, _| d.section_is_open("required-actions")));
+    assert!(row_bounds(vcx, "required-actions-list".into()).is_some(), "open requests force the body open");
+    for id in [m4::R_UI, "req-second"] {
+        assert!(!info_drawn(vcx, id), "{id} is collapsed inside the forced-open section");
+    }
+}
+
+#[gpui::test]
+fn a_rule_proposal_starts_with_its_detail_hidden(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut snapshot = m4::snapshot("s1");
+    snapshot.user_action_requests.retain(|request| request.id == m4::R_UI);
+    let request = &mut snapshot.user_action_requests[0];
+    request.kind = Some(mast_proto::work_outline_user_actions::UserActionKind::Approve);
+    request.text = "Review proposed approval rule: Rust tests".into();
+    request.dedupe_key = Some(format!("{}{}", mast_proto::APPROVAL_RULE_PROPOSAL_DEDUPE_PREFIX, "0f".repeat(16)));
+    request.info = Some("Review this proposed rule. Accept rule enables it.".into());
+    let (overview, _calls, vcx) = m4_overview(cx, dir.path(), snapshot, reply_ok);
+    open_details(&overview, vcx, UI);
+    assert!(!info_drawn(vcx, m4::R_UI), "the proposal's detail starts hidden");
+    click(vcx, format!("required-actions-info-toggle-{}", m4::R_UI));
+    assert!(info_drawn(vcx, m4::R_UI), "Details shows it");
+}
+
+#[gpui::test]
+fn collapsing_required_actions_clears_info_visibility(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let open = two_requests_with_detail();
+    let (overview, _calls, vcx) = m4_overview(cx, dir.path(), open.clone(), reply_ok);
+    let details = open_details(&overview, vcx, UI);
+    details.update(vcx, |d, cx| d.store_section_choice("required-actions", false, cx));
+    draw(vcx);
+    click(vcx, format!("required-actions-info-toggle-{}", m4::R_UI));
+    assert!(info_drawn(vcx, m4::R_UI));
+
+    let mut resolved = open.clone();
+    for request in &mut resolved.user_action_requests {
+        m4::resolve(request, m4::NOW + 1, None);
+    }
+    overview.update(vcx, |o, cx| o.set_outline_loads(fixture_loads(Some(resolved)), cx));
+    draw(vcx);
+    assert!(row_bounds(vcx, "required-actions-list".into()).is_none(), "the stored closed choice applies again");
+
+    overview.update(vcx, |o, cx| o.set_outline_loads(fixture_loads(Some(open)), cx));
+    draw(vcx);
+    assert!(row_bounds(vcx, "required-actions-row-req-ui".into()).is_some());
+    assert!(!info_drawn(vcx, m4::R_UI), "closing the section folded the detail");
+}
+
+#[gpui::test]
+fn a_collapsed_request_card_keeps_answer_and_reply_controls(cx: &mut gpui::TestAppContext) {
+    use mast_proto::work_outline_user_actions::{RequestOption, UserActionKind};
+    let dir = tempfile::tempdir().unwrap();
+    let mut snapshot = m4::snapshot("s1");
+    snapshot.user_action_requests.retain(|request| request.id == m4::R_UI);
+    let choose = &mut snapshot.user_action_requests[0];
+    choose.kind = Some(UserActionKind::Choose);
+    choose.options = vec![
+        RequestOption { id: "a".into(), label: "A".into(), detail: None, recommended: false },
+        RequestOption { id: "b".into(), label: "B".into(), detail: None, recommended: true },
+    ];
+    let mut ask = m4::request("req-ask", "s1", UI, CHAT_UI, "Which name?");
+    ask.kind = Some(UserActionKind::Ask);
+    ask.info = Some("Some context".into());
+    snapshot.user_action_requests.push(ask);
+    let (overview, _calls, vcx) = m4_overview(cx, dir.path(), snapshot, reply_ok);
+    open_details(&overview, vcx, UI);
+    assert!(!info_drawn(vcx, m4::R_UI) && !info_drawn(vcx, "req-ask"), "both cards are collapsed");
+    for selector in [
+        format!("required-actions-option-{}-0", m4::R_UI),
+        format!("required-actions-option-{}-1", m4::R_UI),
+        format!("required-actions-reply-{}", m4::R_UI),
+        format!("required-actions-resolve-{}", m4::R_UI),
+        "required-actions-inline-submit-req-ask".to_owned(),
+        "required-actions-reply-req-ask".to_owned(),
+        "required-actions-resolve-req-ask".to_owned(),
+    ] {
+        assert!(row_bounds(vcx, selector.clone()).is_some(), "{selector} stays on a collapsed card");
+    }
+}

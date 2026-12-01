@@ -241,7 +241,7 @@ fn save_as_template_sends_the_mutation_and_is_not_undoable(cx: &mut gpui::TestAp
     let dir = tempfile::tempdir().unwrap();
     let (overview, outline, calls, vcx) =
         template_overview(cx, dir.path(), template_fixture(), template_reply);
-    open_details(&overview, vcx, HOUSEKEEPING);
+    open_details_expanded(&overview, vcx, HOUSEKEEPING);
     click(vcx, "work-item-save-template");
     assert!(row_bounds(vcx, "work-item-template-save".into()).is_some());
     assert!(
@@ -291,7 +291,7 @@ fn a_project_linked_to_a_template_offers_update_or_save_as_new(cx: &mut gpui::Te
     }
     let (overview, outline, calls, vcx) =
         template_overview(cx, dir.path(), snapshot, template_reply);
-    open_details(&overview, vcx, HOUSEKEEPING);
+    open_details_expanded(&overview, vcx, HOUSEKEEPING);
     click(vcx, "work-item-save-template");
     assert!(row_bounds(vcx, "work-item-template-update".into()).is_some());
     assert!(row_bounds(vcx, "work-item-template-new-copy".into()).is_some());
@@ -319,7 +319,7 @@ fn a_failing_save_shows_an_error_and_keeps_the_prompt(cx: &mut gpui::TestAppCont
             }
             template_reply(method, params)
         });
-    open_details(&overview, vcx, HOUSEKEEPING);
+    open_details_expanded(&overview, vcx, HOUSEKEEPING);
     click(vcx, "work-item-save-template");
     click(vcx, "work-item-template-save");
     let error = outline.read_with(vcx, |o, _| {
@@ -365,7 +365,7 @@ fn the_space_root_lists_templates_and_deletes_after_confirming(cx: &mut gpui::Te
     let dir = tempfile::tempdir().unwrap();
     let (overview, _outline, calls, vcx) =
         template_overview(cx, dir.path(), template_fixture(), template_reply);
-    let details = open_details(&overview, vcx, "");
+    let details = open_details_expanded(&overview, vcx, "");
     assert!(row_bounds(vcx, "space-templates".into()).is_some());
     assert!(row_bounds(vcx, "space-template-t-1".into()).is_some());
     assert!(row_bounds(vcx, "space-template-new-t-1".into()).is_some());
@@ -392,7 +392,7 @@ fn the_empty_templates_list_explains_how_to_make_one(cx: &mut gpui::TestAppConte
     snapshot.templates.clear();
     let (overview, outline, calls, vcx) =
         template_overview(cx, dir.path(), snapshot, template_reply);
-    open_details(&overview, vcx, "");
+    open_details_expanded(&overview, vcx, "");
     assert!(row_bounds(vcx, "space-templates".into()).is_some());
     assert!(row_bounds(vcx, "space-template-new-t-1".into()).is_none());
     // New from template… with none says so and sends nothing.
@@ -700,7 +700,7 @@ fn friction_revoked_grant_returns_to_space_scope(cx: &mut gpui::TestAppContext) 
             _ => template_reply(method, params),
         }
     });
-    open_details(&overview, vcx, "");
+    open_details_expanded(&overview, vcx, "");
     vcx.run_until_parked(); draw(vcx);
     click(vcx, "friction-scope-All Spaces");
     vcx.run_until_parked(); draw(vcx);
@@ -724,7 +724,7 @@ fn friction_all_spaces_scope_obeys_grant(cx: &mut gpui::TestAppContext) {
             _ => template_reply(method, params),
         }
     });
-    open_details(&overview, vcx, "");
+    open_details_expanded(&overview, vcx, "");
     vcx.run_until_parked();
     draw(vcx);
     assert!(row_bounds(vcx, "friction-scope-All Spaces".into()).is_some());
@@ -766,7 +766,7 @@ fn friction_reports_expand_and_filter_to_empty(cx: &mut gpui::TestAppContext) {
             template_reply(method, params)
         },
     );
-    open_details(&overview, vcx, "");
+    open_details_expanded(&overview, vcx, "");
     vcx.run_until_parked();
     draw(vcx);
     assert!(row_bounds(vcx, "friction-count-one-3".into()).is_some());
@@ -808,7 +808,7 @@ fn friction_actions_call_engine(cx: &mut gpui::TestAppContext) {
             _ => template_reply(method, params),
         },
     );
-    open_details(&overview, vcx, "");
+    open_details_expanded(&overview, vcx, "");
     vcx.run_until_parked();
     draw(vcx);
     click(vcx, "friction-row-one");

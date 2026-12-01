@@ -84,6 +84,10 @@ fn context_option(info: &Value) -> Option<ModelOption> {
         .filter(|n| *n < max)
         .collect();
     sizes.extend([default, max]);
+    // 200K is the launch default for every role, so a model that can hold it lists it.
+    if mast_proto::DEFAULT_WORKER_CONTEXT_WINDOW < max {
+        sizes.push(mast_proto::DEFAULT_WORKER_CONTEXT_WINDOW);
+    }
     sizes.sort_unstable();
     sizes.dedup();
     let mut choices = vec![ModelOptionChoice {
@@ -156,7 +160,7 @@ mod tests {
         assert_eq!(wide.choices[0].label, "Model default (500K)");
         assert_eq!(wide.choices.last().unwrap().id, "872000");
         let ids: Vec<_> = wide.choices.iter().map(|c| c.id.as_str()).collect();
-        assert_eq!(ids, ["default", "250000", "500000", "750000", "872000"]);
+        assert_eq!(ids, ["default", "200000", "250000", "500000", "750000", "872000"]);
         assert!(!wide.choices.iter().any(|c| c.id == "1000000"));
         assert!(
             models[1].options[0]

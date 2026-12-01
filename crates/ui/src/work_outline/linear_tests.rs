@@ -193,7 +193,7 @@ fn linear_off_shows_no_linear_ui(cx: &mut gpui::TestAppContext) {
 fn paste_with_linear_off_is_a_plain_link_with_a_one_time_hint(cx: &mut gpui::TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (overview, calls, vcx) = linear_overview(cx, dir.path(), linear_snapshot(false), default_reply);
-    let details = open_details(&overview, vcx, UI);
+    let details = open_details_expanded(&overview, vcx, UI);
     details.update(vcx, |d, cx| {
         d.paste_reference_for_test("https://linear.app/acme/issue/eng-9/x", cx)
     });
@@ -213,7 +213,7 @@ fn paste_with_linear_off_is_a_plain_link_with_a_one_time_hint(cx: &mut gpui::Tes
     assert_eq!(toggles[0]["spaceId"], "s1");
     assert_eq!(toggles[0]["enabled"], true);
     // One time: a later paste in a fresh surface shows no hint.
-    let details = open_details(&overview, vcx, API);
+    let details = open_details_expanded(&overview, vcx, API);
     details.update(vcx, |d, cx| {
         d.paste_reference_for_test("https://linear.app/acme/issue/eng-10/y", cx)
     });
@@ -228,7 +228,7 @@ fn paste_with_linear_off_is_a_plain_link_with_a_one_time_hint(cx: &mut gpui::Tes
 fn paste_with_linear_on_creates_issue_and_project_references(cx: &mut gpui::TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (overview, calls, vcx) = linear_overview(cx, dir.path(), linear_snapshot(true), default_reply);
-    let details = open_details(&overview, vcx, UI);
+    let details = open_details_expanded(&overview, vcx, UI);
     details.update(vcx, |d, cx| {
         d.paste_reference_for_test("https://linear.app/acme/issue/eng-9/x", cx)
     });
@@ -259,7 +259,7 @@ fn space_root_toggle_and_connect_prompt(cx: &mut gpui::TestAppContext) {
         }
         default_reply(method, params)
     });
-    open_details(&overview, vcx, "");
+    open_details_expanded(&overview, vcx, "");
     draw(vcx);
     assert!(vcx.debug_bounds("space-linear").is_some());
     assert_eq!(called(&calls, "LinearStatus"), 0, "Linear off: no calls");
@@ -280,7 +280,7 @@ fn space_account_choices_are_hidden_for_one_account(cx: &mut gpui::TestAppContex
         }
         default_reply(method, params)
     });
-    open_details(&overview, vcx, "");
+    open_details_expanded(&overview, vcx, "");
     vcx.run_until_parked();
     draw(vcx);
     assert!(vcx.debug_bounds("space-linear-account-default").is_none());
@@ -298,7 +298,7 @@ fn space_account_choices_appear_for_multiple_accounts(cx: &mut gpui::TestAppCont
         }
         default_reply(method, params)
     });
-    open_details(&overview, vcx, "");
+    open_details_expanded(&overview, vcx, "");
     vcx.run_until_parked();
     draw(vcx);
     assert!(vcx.debug_bounds("space-linear-account-personal").is_some());
@@ -517,7 +517,7 @@ fn chips_details_sync_markers_and_menu(cx: &mut gpui::TestAppContext) {
     draw(vcx);
     assert_eq!(called(&calls, "LinearIssue"), 1);
     // Details.
-    open_details(&overview, vcx, API);
+    open_details_expanded(&overview, vcx, API);
     assert!(vcx.debug_bounds("work-item-linear-chip").is_some());
     assert!(vcx.debug_bounds("work-item-title-synced").is_some());
     press(vcx, "work-item-linear-refresh".into());
@@ -601,7 +601,7 @@ fn linear_rows_show_a_compact_icon_cluster(cx: &mut gpui::TestAppContext) {
     let plain = row_key::item("s1", LAUNCH);
     assert!(row_bounds(vcx, format!("outline-totals-{plain}")).is_some());
     assert!(row_bounds(vcx, format!("outline-linear-slots-{plain}")).is_none());
-    open_details(&overview, vcx, API);
+    open_details_expanded(&overview, vcx, API);
     assert!(vcx.debug_bounds("work-item-linear-chip").is_some());
 }
 
@@ -1210,7 +1210,7 @@ fn slug_project_link_matches_and_fix_link_repairs_it(cx: &mut gpui::TestAppConte
         .collect();
     assert_eq!(order, ["linkLinearProject", "removeWorkItemExternalReference"]);
     // Details shows it too.
-    open_details(&overview, vcx, UI);
+    open_details_expanded(&overview, vcx, UI);
     assert!(vcx.debug_bounds("work-item-linear-fix-link").is_some());
 }
 
@@ -1258,7 +1258,7 @@ fn add_issues_from_project_lists_marks_added_and_creates_under_the_item(
         let entry = menu.entries.iter().find(|e| e.id == "linear-add-issues").expect("menu entry");
         assert_eq!(entry.label, "Add Issues from Launch\u{2026}");
     });
-    open_details(&overview, vcx, UI);
+    open_details_expanded(&overview, vcx, UI);
     press(vcx, "work-item-linear-add-issues".into());
     let picker = overview.read_with(vcx, |o, _| {
         assert!(o.linear_panel().is_none(), "the Linear panel stays closed");
@@ -1371,7 +1371,7 @@ fn add_issues_is_gated_on_linear(cx: &mut gpui::TestAppContext) {
         let menu = o.outline.read(cx).context_menu(&row_key::item("s1", UI), cx).unwrap();
         assert!(menu.entries.iter().all(|e| e.id != "linear-add-issues"));
     });
-    open_details(&overview, vcx, UI);
+    open_details_expanded(&overview, vcx, UI);
     assert!(vcx.debug_bounds("work-item-linear-add-issues").is_none());
     let result = overview.update(vcx, |o, cx| o.open_project_issue_picker("s1".into(), UI.into(), cx));
     assert!(result.is_err());

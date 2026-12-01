@@ -115,6 +115,12 @@ mod tests {
     }
 }
 
+impl FrictionDetailsState {
+    pub(super) fn collapse(&mut self) {
+        self.expanded.clear();
+    }
+}
+
 #[derive(Default)]
 pub(super) struct FrictionDetailsState {
     status: Option<FrictionStatus>,

@@ -1121,6 +1121,24 @@ impl SessionsEngine {
             .map(|d| d.reasoning_levels)
     }
 
+    /// The models a harness lists, for reading the context windows it offers:
+    /// the catalog the model editor and picker show (cache, live discovery and
+    /// the `models.json` overlay), so a launch applies the window the editor
+    /// named. It waits for discovery, bounded, and fails rather than guess; an
+    /// unregistered harness lists nothing.
+    pub(crate) async fn window_catalog(&self, root: &std::path::Path, harness: HarnessId) -> Result<Vec<mast_proto::Model>, String> {
+        let Ok(resolved) = self.inner.registry.resolve(harness) else {
+            return Ok(Vec::new());
+        };
+        crate::model_catalogs::window_models(
+            root,
+            resolved,
+            std::time::Duration::from_secs(60),
+            std::time::Duration::from_secs(2),
+        )
+        .await
+    }
+
     /// Whether this harness takes a prompt *during* a turn, rather than only at
     /// the boundary between turns. The queue drain's central question: a
     /// mid-turn agent gets the message now, everything else holds it until the

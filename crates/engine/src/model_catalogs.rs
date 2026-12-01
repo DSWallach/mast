@@ -73,6 +73,34 @@ fn unchanged(harness: &dyn Harness, context: &ModelContext) -> bool {
         .is_some_and(|now| now.hash == context.hash)
 }
 
+/// The catalog last saved to disk for this harness, without discovery.
+pub(crate) fn cached(root: &Path, harness: &dyn Harness) -> Option<Vec<Model>> {
+    let context = harness.model_context().ok().flatten()?;
+    read(&location(root, harness, &context), &context)
+}
+
+/// The catalog a launch checks its context window against. A harness known to
+/// take a window, or whose saved catalog listed one, is waited for up to
+/// `strict_wait` and refuses the launch when its catalog can't be read. Any
+/// other harness waits at most `lenient_wait` and, failing that, lists nothing
+/// so the launch goes ahead without a window.
+pub(crate) async fn window_models(
+    root: &Path,
+    harness: Arc<dyn Harness>,
+    strict_wait: Duration,
+    lenient_wait: Duration,
+) -> Result<Vec<Model>, String> {
+    let strict = crate::model_defaults::always_takes_a_window(harness.id())
+        || cached(root, harness.as_ref()).is_some_and(|models| crate::model_defaults::lists_a_window(&models));
+    let wait = if strict { strict_wait } else { lenient_wait };
+    let read = match tokio::time::timeout(wait, list(root, harness, false)).await {
+        Ok(Ok(models)) => return Ok(models),
+        Ok(Err(error)) => error.to_string(),
+        Err(_) => "the model catalog did not answer in time".into(),
+    };
+    if strict { Err(read) } else { Ok(Vec::new()) }
+}
+
 /// The catalog every consumer sees (picker, Manager worker settings, scheduled
 /// tasks, `list_models`, launch validation): built-ins and live discovery with
 /// the runtime config file layered on top.
@@ -313,6 +341,64 @@ mod tests {
             unreachable!()
         }
     }
+    fn windowed() -> Vec<Model> {
+        let mut rows = models();
+        rows[0].options = vec![mast_proto::ModelOption {
+            id: "contextWindow".into(),
+            label: "Context Window".into(),
+            choices: vec![mast_proto::ModelOptionChoice { id: "200k".into(), label: "200K".into() }],
+            default_choice: "200k".into(),
+        }];
+        rows
+    }
+
+    /// A harness outside the always-window set (Cursor), probed with `failure`.
+    fn cursor_probe(failure: &str) -> Arc<Probe> {
+        let mut probe = Probe::new();
+        Arc::get_mut(&mut probe).unwrap().harness = mast_proto::HarnessId::Cursor;
+        probe.fail.store(true, SeqCst);
+        *probe.failure.lock().unwrap() = failure.into();
+        probe
+    }
+
+    #[tokio::test]
+    async fn a_harness_with_a_saved_window_catalog_refuses_when_its_probe_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let probe = cursor_probe("not logged in");
+        let context = probe.model_context().unwrap().unwrap();
+        save(&location(dir.path(), probe.as_ref(), &context), &context, &windowed()).unwrap();
+        let wait = Duration::from_secs(60);
+        assert!(window_models(dir.path(), probe.clone(), wait, wait).await.is_err());
+        // A stale-tolerant failure serves the saved catalog instead.
+        let dir = tempfile::tempdir().unwrap();
+        let offline = cursor_probe("offline");
+        save(&location(dir.path(), offline.as_ref(), &context), &context, &windowed()).unwrap();
+        let served = window_models(dir.path(), offline, wait, wait).await.unwrap();
+        assert!(crate::model_defaults::lists_a_window(&served));
+    }
+
+    #[tokio::test]
+    async fn a_harness_with_no_saved_window_catalog_launches_without_one_when_its_probe_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let started = std::time::Instant::now();
+        let listed = window_models(dir.path(), cursor_probe("not logged in"), Duration::from_secs(60), Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert!(listed.is_empty());
+        assert!(started.elapsed() < Duration::from_secs(3));
+        // A slow probe is cut off at the lenient wait for this harness, and at
+        // the strict wait for one known to take a window.
+        let slow = Probe::new();
+        slow.delay.store(true, SeqCst);
+        let lenient = Duration::from_millis(20);
+        let mut cursor = Probe::new();
+        Arc::get_mut(&mut cursor).unwrap().harness = mast_proto::HarnessId::Cursor;
+        cursor.delay.store(true, SeqCst);
+        assert!(window_models(dir.path(), cursor, Duration::from_secs(60), lenient).await.unwrap().is_empty());
+        let error = window_models(dir.path(), slow, lenient, Duration::from_secs(60)).await.unwrap_err();
+        assert!(error.contains("did not answer in time"), "{error}");
+    }
+
     #[tokio::test]
     async fn auth_and_missing_binary_failures_retire_disk_instead_of_serving_it() {
         for message in ["not logged in", "spawn ENOENT"] {

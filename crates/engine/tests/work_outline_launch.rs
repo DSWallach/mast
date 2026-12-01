@@ -6039,6 +6039,29 @@ impl mast_harness::Harness for IdFixture {
     async fn models(&self) -> Result<Vec<mast_proto::agent::Model>, mast_harness::HarnessError> {
         Ok(Vec::new())
     }
+    /// The role window comes from the catalog, so these models offer one.
+    async fn model_catalog(&self, _force: bool) -> Result<mast_harness::ModelCatalog, mast_harness::HarnessError> {
+        let option = mast_proto::ModelOption {
+            id: "contextWindow".into(),
+            label: "Context Window".into(),
+            choices: [128_000_u64, 272_000, 500_000]
+                .into_iter()
+                .map(|n| mast_proto::ModelOptionChoice { id: n.to_string(), label: n.to_string() })
+                .collect(),
+            default_choice: "128000".into(),
+        };
+        let models = ["gpt-6.2-sol", "gpt-6-luna", "gpt-6-terra"]
+            .into_iter()
+            .map(|id| mast_proto::agent::Model {
+                id: id.into(),
+                label: id.into(),
+                description: None,
+                reasoning_levels: Vec::new(),
+                options: vec![option.clone()],
+            })
+            .collect();
+        Ok(mast_harness::ModelCatalog { models, source: "live" })
+    }
     async fn run(
         &self,
         request: mast_proto::RunRequest,

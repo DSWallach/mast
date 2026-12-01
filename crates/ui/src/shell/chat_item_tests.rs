@@ -4460,9 +4460,9 @@ fn required_action_detail_renders_markdown_and_preserves_manual_visibility(cx: &
         action.info = Some("**Details** https://github.com/acme/repo/pull/2".into());
         snapshot.user_action_requests.push(action);
     });
-    assert!(has(vcx, "required-actions-info-markdown-detail"), "a lone open row shows the detail");
+    assert!(!has(vcx, "required-actions-info-markdown-detail"), "the detail starts hidden");
     click_selector(vcx, "required-actions-info-toggle-markdown-detail");
-    assert!(!has(vcx, "required-actions-info-markdown-detail"));
+    assert!(has(vcx, "required-actions-info-markdown-detail"));
     shell.update(vcx, |shell, cx| {
         shell.state.update(cx, |state, _| {
             let mut snapshot = (**state.work_outline("s1").snapshot().unwrap()).clone();
@@ -4476,7 +4476,7 @@ fn required_action_detail_renders_markdown_and_preserves_manual_visibility(cx: &
     });
     draw(vcx);
     assert!(has(vcx, "required-actions-row-second-request"));
-    assert!(!has(vcx, "required-actions-info-markdown-detail"));
+    assert!(has(vcx, "required-actions-info-markdown-detail"), "a shown detail stays shown");
 }
 
 #[gpui::test]
@@ -4492,7 +4492,9 @@ fn required_action_options_render_as_cards_with_one_recommended(cx: &mut TestApp
         ];
         snapshot.user_action_requests.push(action);
     });
-    assert!(has(vcx, "required-actions-info-cards"), "a decision shows its note");
+    assert!(!has(vcx, "required-actions-info-cards"), "a decision's note starts hidden");
+    click_selector(vcx, "required-actions-info-toggle-cards");
+    assert!(has(vcx, "required-actions-info-cards"), "Details shows its note");
     assert!(has(vcx, "required-actions-option-cards-0"));
     assert!(has(vcx, "required-actions-option-cards-1"));
     assert!(has(vcx, "required-actions-option-cards-1-choose"));

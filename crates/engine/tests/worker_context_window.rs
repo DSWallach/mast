@@ -57,9 +57,18 @@ async fn rig() -> Rig {
     std::fs::create_dir_all(&data).unwrap();
     std::fs::write(data.join("device-id"), DEVICE).unwrap();
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../harness/tests/fixtures/fake-codex.sh");
+    // The model catalog lists a window only for a model the account's metadata
+    // knows; sizes offered are 200K (the model's own), 250K and 272K (its max).
+    let account = root.join("codex");
+    std::fs::create_dir_all(&account).unwrap();
+    let models: Vec<Value> = ["gpt-6-astra", "gpt-5.6-terra", "gpt-5.6-sol"]
+        .into_iter()
+        .map(|slug| json!({"slug": slug, "context_window": 200_000, "max_context_window": 272_000}))
+        .collect();
+    std::fs::write(account.join("models_cache.json"), json!({"models": models}).to_string()).unwrap();
     let harness = mast_harness::CodexHarness::new()
         .with_executable(fixture)
-        .with_account_home(root.join("codex"));
+        .with_account_home(account);
     let harnesses = HarnessRegistry::new();
     harnesses.register(Arc::new(harness));
     let core = EngineCore::assemble(&data, Arc::new(harnesses), HarnessId::Codex, None).unwrap();
@@ -184,11 +193,11 @@ async fn the_space_setting_changes_the_window_of_the_next_worker_only() {
     assert_eq!(stored, json!({}));
 
     // A size.
-    set_window(&rig, "window-128k", Some(128_000)).await.unwrap();
+    set_window(&rig, "window-272k", Some(272_000)).await.unwrap();
     let (reported, stored) = launch(&rig, "sized", Some("manager"), json!({})).await;
     // The fixture only names 200K; any other window reports as "other".
     assert_eq!(reported, "window:other");
-    assert_eq!(stored, json!({"contextWindow": "128000"}));
+    assert_eq!(stored, json!({"contextWindow": "272000"}));
 
     // Back to Default.
     set_window(&rig, "window-default", None).await.unwrap();

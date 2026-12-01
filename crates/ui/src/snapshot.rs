@@ -1062,6 +1062,8 @@ enum DetailsPreview {
     ModelsSpace,
     /// A project with only Models open and the Worker editor open.
     ModelsEditor,
+    /// The Space root with only Models open and the Worker editor open.
+    ModelsSpaceEditor,
     /// A project with every section closed, so only the summary chips show.
     Collapsed,
     /// A project with the Directives section open.
@@ -1076,7 +1078,7 @@ impl DetailsPreview {
 
     /// The previews of the Models section, whose host must accept model defaults.
     fn models(self) -> bool {
-        matches!(self, Self::Project | Self::ModelsSpace | Self::ModelsEditor | Self::Collapsed)
+        matches!(self, Self::Project | Self::ModelsSpace | Self::ModelsEditor | Self::ModelsSpaceEditor | Self::Collapsed)
     }
 
     /// Which sections open: the page kind and the section ids, every other one closed.
@@ -1084,12 +1086,12 @@ impl DetailsPreview {
         use crate::work_outline::section_state::DetailKind::{Project, SpaceRoot};
         let open: &'static [&'static str] = match self {
             Self::Project => &["queue", "manager", "models"],
-            Self::ModelsSpace | Self::ModelsEditor => &["models"],
+            Self::ModelsSpace | Self::ModelsEditor | Self::ModelsSpaceEditor => &["models"],
             Self::Collapsed => &[],
             Self::Directives => &["directives"],
             Self::Plain | Self::Swarm | Self::Tracker => return None,
         };
-        Some((if self == Self::ModelsSpace { SpaceRoot } else { Project }, open))
+        Some((if matches!(self, Self::ModelsSpace | Self::ModelsSpaceEditor) { SpaceRoot } else { Project }, open))
     }
 
     fn scene(self) -> &'static str {
@@ -1100,6 +1102,7 @@ impl DetailsPreview {
             Self::Project => "project",
             Self::ModelsSpace => "models-space",
             Self::ModelsEditor => "models-editor",
+            Self::ModelsSpaceEditor => "models-space-editor",
             Self::Collapsed => "collapsed",
             Self::Directives => "directives",
         }
@@ -1120,6 +1123,11 @@ pub fn models_space_fixture(data_dir: PathBuf, cx: &mut App) -> Entity<impl Rend
 /// A project's Models section with the Worker model editor open on a loaded Claude Code catalog.
 pub fn models_editor_fixture(data_dir: PathBuf, cx: &mut App) -> Entity<impl Render + use<>> {
     outline_fixture_with(data_dir, DetailsPreview::ModelsEditor, cx)
+}
+
+/// The Space root's Models section with the Worker model editor open.
+pub fn models_space_editor_fixture(data_dir: PathBuf, cx: &mut App) -> Entity<impl Render + use<>> {
+    outline_fixture_with(data_dir, DetailsPreview::ModelsSpaceEditor, cx)
 }
 
 /// A project with every section closed.
@@ -1268,6 +1276,12 @@ fn outline_fixture_with(data_dir: PathBuf, preview: DetailsPreview, cx: &mut App
         DetailsPreview::Project | DetailsPreview::ModelsEditor | DetailsPreview::Collapsed => Some(project_details_snapshot("s1")),
         DetailsPreview::Directives => Some(directives_details_snapshot("s1")),
         DetailsPreview::ModelsSpace => Some(model_defaults_snapshot(outline_with_requests("s1"), None)),
+        DetailsPreview::ModelsSpaceEditor => {
+            // No required actions, so the open editor sits inside the window.
+            let mut snapshot = model_defaults_snapshot(outline_with_requests("s1"), None);
+            snapshot.user_action_requests.clear();
+            Some(snapshot)
+        }
         DetailsPreview::Plain | DetailsPreview::Swarm | DetailsPreview::Tracker => None,
     };
     let sections_dir = preview.open_sections().map(|(kind, open)| {
@@ -1353,7 +1367,7 @@ fn outline_fixture_with(data_dir: PathBuf, preview: DetailsPreview, cx: &mut App
             // `MAST_PREVIEW_QUEUE=project` shows the project's own queue.
             if std::env::var_os("MAST_PREVIEW_APPROVAL_RULE").is_some()
                 || std::env::var_os("MAST_PREVIEW_APPROVAL_LEDGER").is_some()
-                || preview == DetailsPreview::ModelsSpace
+                || matches!(preview, DetailsPreview::ModelsSpace | DetailsPreview::ModelsSpaceEditor)
             {
                 ""
             } else if swarm
@@ -1388,7 +1402,7 @@ fn outline_fixture_with(data_dir: PathBuf, preview: DetailsPreview, cx: &mut App
             })),
             Arc::new(chats),
         );
-        if preview == DetailsPreview::ModelsEditor {
+        if matches!(preview, DetailsPreview::ModelsEditor | DetailsPreview::ModelsSpaceEditor) {
             details.set_preview_models_editor(cx);
         }
         if preview == DetailsPreview::ModelsSpace {

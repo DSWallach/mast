@@ -50,6 +50,11 @@ struct Rig {
 }
 
 async fn rig() -> Rig {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../harness/tests/fixtures/fake-claude.sh");
+    rig_with(fixture).await
+}
+
+async fn rig_with(executable: std::path::PathBuf) -> Rig {
     let tmp = tempfile::Builder::new().prefix("mast-role-model-").tempdir().unwrap();
     let root = std::fs::canonicalize(tmp.path()).unwrap();
     let repo = root.join("repo");
@@ -57,9 +62,9 @@ async fn rig() -> Rig {
     let data = root.join("data");
     std::fs::create_dir_all(&data).unwrap();
     std::fs::write(data.join("device-id"), DEVICE).unwrap();
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../harness/tests/fixtures/fake-claude.sh");
     let harnesses = HarnessRegistry::new();
-    harnesses.register(Arc::new(mast_harness::ClaudeHarness::new().with_executable(fixture)));
+    harnesses.register(Arc::new(mast_harness::ClaudeHarness::new().with_executable(executable)));
+    harnesses.register(Arc::new(mast_harness::mock::MockHarness { script: Vec::new() }));
     let core = EngineCore::assemble(&data, Arc::new(harnesses), HarnessId::ClaudeCode, None).unwrap();
     let client = mast_rpc::memory_client(core.rpc_service());
     client
@@ -260,7 +265,7 @@ fn model_value(name: &str) -> Value {
 #[tokio::test]
 async fn a_space_with_nothing_configured_launches_every_role_exactly_as_before() {
     let rig = rig().await;
-    for name in ["w", "r", "human"] {
+    for name in ["w", "r", "w2", "human"] {
         create_item(&rig, name).await;
     }
     let expected = |model: &str, window: Option<&str>| mast_proto::ChatConfig {
@@ -272,10 +277,18 @@ async fn a_space_with_nothing_configured_launches_every_role_exactly_as_before()
         sandbox: SandboxLevel::WorkspaceWrite,
         auto_approve: false,
     };
-    // The one engine default: a Claude role launch starts at 200k, not the
-    // 1M window it would otherwise inherit. A chat the user starts keeps it.
-    assert_eq!(start(&rig, &launch_params("w", "w", Some("manager"), None)).await, expected("claude-sonnet-5-5", Some("200k")));
+    // A role launch takes the 200k default window the model's catalog lists,
+    // and the offline Claude catalog lists it for the built-in worker model
+    // too. A chat the user starts keeps its window.
+    assert_eq!(
+        start(&rig, &launch_params("w", "w", Some("manager"), None)).await,
+        expected("claude-sonnet-5-5", Some("200k"))
+    );
     assert_eq!(start(&rig, &reviewer("r", "r", None)).await, expected("claude-sonnet-5-5", Some("200k")));
+    assert_eq!(
+        start(&rig, &launch_params("w2", "w2", Some("manager"), Some("claude-opus-5-5"))).await,
+        expected("claude-opus-5-5", Some("200k"))
+    );
     assert_eq!(start(&rig, &launch_params("human", "human", None, None)).await, expected("claude-opus-5-5", None));
     rig.core.shutdown().await;
 }
@@ -409,5 +422,89 @@ async fn a_lost_reply_retried_under_a_new_operation_id_leaves_one_default_and_on
         .work_outline_inputs(SPACE);
     let snapshot = mast_doc::materialize_work_outline(SPACE, &snapshot);
     assert_eq!(snapshot.space_settings.worker_default_model.as_deref(), Some("claude-haiku-5-5"));
+    rig.core.shutdown().await;
+}
+
+fn write_overlay_model(rig: &Rig, id: &str, largest: &str) {
+    let file = rig._tmp.path().join("data").join("models.json");
+    std::fs::write(
+        file,
+        format!(
+            r#"{{"format":"mast.models/v1","harnesses":{{"claude-code":{{"models":[
+            {{"id":"{id}","label":"Overlay","options":[{{"id":"contextWindow","label":"Context Window",
+              "choices":[{{"id":"default","label":"Default (200K)"}},{{"id":"{largest}","label":"{}"}}],"defaultChoice":"default"}}]}}]}}}}}}"#,
+            largest.to_uppercase()
+        ),
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_window_above_the_models_largest_launches_at_that_largest() {
+    let rig = rig().await;
+    create_item(&rig, "w").await;
+    write_overlay_model(&rig, "overlay-small", "272k");
+    set_default(&rig, "huge", None, "worker", json!({"contextWindow": {"value": 500_000}})).await;
+    let config = start(&rig, &launch_params("w", "w", Some("manager"), Some("overlay-small"))).await;
+    assert_eq!(config.model_options["contextWindow"], "272k");
+    rig.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_window_the_model_does_not_offer_rounds_up_to_the_next_offered_size() {
+    let rig = rig().await;
+    create_item(&rig, "w").await;
+    write_overlay_model(&rig, "overlay-small", "272k");
+    set_default(&rig, "narrow", None, "worker", json!({"contextWindow": {"value": 128_000}})).await;
+    let config = start(&rig, &launch_params("w", "w", Some("manager"), Some("overlay-small"))).await;
+    assert_eq!(config.model_options["contextWindow"], "272k");
+    rig.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_catalog_that_cannot_be_read_refuses_a_launch_that_needs_its_window() {
+    let rig = rig_with(std::path::PathBuf::from("/nonexistent/claude")).await;
+    create_item(&rig, "w").await;
+    let request = launch_params("w", "w", Some("manager"), None);
+    let refused = rig
+        .client
+        .call(methods::CREATE_CHAT_FOR_WORK_ITEM, serde_json::to_value(&request).unwrap())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("context window cannot be checked"), "{refused}");
+    rig.core.shutdown().await;
+}
+
+/// A harness with no window mechanism never has its catalog read, so an
+/// unreadable Claude catalog neither refuses nor delays its launch.
+#[tokio::test]
+async fn a_launch_on_a_harness_without_a_window_ignores_an_unreadable_catalog() {
+    let rig = rig_with(std::path::PathBuf::from("/nonexistent/claude")).await;
+    create_item(&rig, "w").await;
+    let mut request = launch_params("w", "w", Some("manager"), None);
+    request.config.as_mut().unwrap().harness = HarnessId::Mock;
+    let started = std::time::Instant::now();
+    let reply: CreateChatForWorkItemReply = serde_json::from_value(
+        rig.client.call(methods::CREATE_CHAT_FOR_WORK_ITEM, serde_json::to_value(&request).unwrap()).await.unwrap(),
+    )
+    .unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_secs(10), "the launch did not wait on a catalog");
+    let config = rig.core.workspace.chat(&reply.chat_id).unwrap().unwrap().config.unwrap();
+    assert_eq!(config.harness, HarnessId::Mock);
+    assert!(!config.model_options.contains_key("contextWindow"));
+    rig.core.shutdown().await;
+}
+
+/// The model editor and the launch read one catalog: a window only the
+/// `models.json` overlay lists is the window a launch applies.
+#[tokio::test]
+async fn a_window_listed_only_by_the_models_file_is_the_window_a_launch_applies() {
+    let rig = rig().await;
+    create_item(&rig, "w").await;
+    write_overlay_model(&rig, "overlay-wide", "272k");
+    set_default(&rig, "wide", None, "worker", json!({"contextWindow": {"value": 272_000}})).await;
+    let config = start(&rig, &launch_params("w", "w", Some("manager"), Some("overlay-wide"))).await;
+    assert_eq!(config.model_options["contextWindow"], "272k");
     rig.core.shutdown().await;
 }

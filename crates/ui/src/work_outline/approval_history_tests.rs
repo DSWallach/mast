@@ -117,7 +117,7 @@ fn open_history(
     overview: &Entity<Overview>,
     vcx: &mut gpui::VisualTestContext,
 ) -> Entity<WorkItemDetails> {
-    let details = open_details(overview, vcx, "");
+    let details = open_details_expanded(overview, vcx, "");
     vcx.run_until_parked();
     draw(vcx);
     details
