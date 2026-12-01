@@ -1027,6 +1027,30 @@ impl WorkspaceHost {
         self.read(|doc| doc.manager_role_upgrade(chat_id))
     }
 
+    /// Whether `chat_id`'s selected instruction revision is behind the
+    /// directive ledger as of `now_ms`.
+    pub fn directive_refresh(
+        &self,
+        chat_id: &str,
+        now_ms: i64,
+    ) -> mast_doc::work_outline::instructions::DirectiveRefresh {
+        self.read(|doc| doc.directive_refresh(chat_id, now_ms))
+    }
+
+    /// Record the directive set revision a hand-off gave its successor.
+    pub fn record_hand_off_directive_revision(
+        &self,
+        chat_id: &str,
+        revision_id: &str,
+    ) -> Result<bool, mast_doc::DocError> {
+        self.mutate(|doc| doc.record_hand_off_directive_revision(chat_id, revision_id))
+    }
+
+    /// The directive set revision recorded for `chat_id`'s hand-off, if any.
+    pub fn hand_off_directive_revision(&self, chat_id: &str) -> Option<String> {
+        self.read(|doc| doc.hand_off_directive_revision(chat_id))
+    }
+
     pub fn chat_is_manager(&self, chat_id: &str) -> bool {
         self.read(|doc| doc.chat_is_manager(chat_id))
     }
@@ -2006,6 +2030,12 @@ impl WorkspaceHost {
     /// the agent policy uses; one row read, no materialization).
     pub fn chat_assigned_work_item(&self, chat_id: &str, space_id: &str) -> Option<String> {
         self.read(|doc| doc.chat_assigned_work_item(chat_id, space_id))
+    }
+
+    /// Every live edit or remove proposal naming `instruction_id`, oldest
+    /// first (the instruction-copy reconcile reads these).
+    pub fn instruction_proposals_of(&self, instruction_id: &str) -> Vec<mast_proto::WorkItemInstructionProposalView> {
+        self.read(|doc| doc.instruction_proposals_of(instruction_id))
     }
 
     pub(crate) fn chat_task_spec(&self, chat_id: &str, space_id: &str) -> Option<mast_proto::WorkItemTaskSpec> {

@@ -37,8 +37,10 @@ use mast_proto::work_outline_instructions::{
     EffectiveInstructions, ExecutionSessionReport, InstructionApplicationReason,
     InstructionRevisionIntegrity, InstructionRevisionPin, InstructionRevisionView,
     InstructionScope, InstructionSource, InstructionTurnBoundary, SPACE_ROOT_SCOPE_TITLE,
-    WorkItemInstructionView, build_revision_body, resolve_effective_instructions,
+    WorkItemInstructionView, build_revision_body_with, resolve_effective_instructions,
 };
+use mast_proto::work_outline_instructions::DirectivesSection;
+use mast_proto::directives_render::{BlockOptions, render_directive_block};
 use mast_proto::work_outline_order::valid_order_key;
 
 use super::materialize::{
@@ -300,6 +302,58 @@ impl RegistryDoc {
             revision_id: application.view.revision_id.clone(),
             revision_hash: hash,
         })
+    }
+
+    /// Whether a chat's selected revision is out of date with the directive
+    /// ledger (IS-T2): its directive delivery key differs from the current
+    /// one. The new revision is built from the selected one, so instruction
+    /// edits made since stay unapplied drift, like a Manager role upgrade.
+    /// A chat with no selected revision needs nothing.
+    pub fn directive_refresh(&self, chat_id: &str, now_ms: i64) -> DirectiveRefresh {
+        let Some(pin) = self.selected_instruction_revision(chat_id) else {
+            return DirectiveRefresh::NotNeeded;
+        };
+        let Some(space_id) = self
+            .chat(chat_id)
+            .ok()
+            .flatten()
+            .and_then(|chat| chat.space_id)
+            .filter(|s| !s.is_empty())
+        else {
+            return DirectiveRefresh::NotNeeded;
+        };
+        let Some(revision) = self.instruction_revision(&pin.revision_id).filter(|view| {
+            view.space_id == space_id && view.integrity == InstructionRevisionIntegrity::Ok
+        }) else {
+            return DirectiveRefresh::NotNeeded;
+        };
+        // The common case, a Space with no directives and a chat that never
+        // had any: answered without resolving the ledger or the outline.
+        if revision.body.directives.is_none() && self.directive_records(&space_id).is_empty() {
+            return DirectiveRefresh::NotNeeded;
+        }
+        let Some(work_item_id) = self
+            .overlay_row(KIND_WORK_ITEM_CHAT_ASSIGNMENTS, chat_id)
+            .and_then(|row| row.fields.get("workItemId").and_then(Value::as_str).map(str::to_owned))
+            .filter(|id| !id.is_empty())
+        else {
+            return DirectiveRefresh::NotNeeded;
+        };
+        let current = self.directives_section(&space_id, &work_item_id, now_ms).map(|s| s.delivery_key);
+        let selected = revision.body.directives.as_ref().map(|s| s.delivery_key.clone());
+        if current == selected {
+            return DirectiveRefresh::NotNeeded;
+        }
+        DirectiveRefresh::Needed {
+            work_item_id,
+            base_revision_id: pin.revision_id,
+            role: self
+                .standing_role_of_chat(chat_id)
+                .map(|role| role.role)
+                .filter(|role| *role == mast_proto::StandingRoleKind::Manager),
+            from_delivery_key: selected,
+            to_delivery_key: current,
+        }
     }
 
     /// What a Manager chat's next new send must add to its instructions. Only
@@ -896,6 +950,35 @@ impl RegistryDoc {
         }
     }
 
+    /// The directive section of an envelope version 2 revision for the
+    /// project at or above `work_item_id`, or `None` when its set has nothing
+    /// to show (the revision then stays version 1).
+    fn directives_section(
+        &self,
+        space_id: &str,
+        work_item_id: &str,
+        now_ms: i64,
+    ) -> Option<DirectivesSection> {
+        let project = self.project_of_item(space_id, work_item_id);
+        let title = project
+            .as_deref()
+            .and_then(|id| self.live_item(id).ok())
+            .and_then(|item| item.title)
+            .unwrap_or_default();
+        let views = self.directive_views(space_id, now_ms);
+        let block = render_directive_block(
+            &views,
+            project.as_deref(),
+            &BlockOptions { project_title: &title, ..BlockOptions::default() },
+        )?;
+        Some(DirectivesSection {
+            block: block.text,
+            delivery_key: block.keys.delivery_key,
+            retired_set_hash: block.keys.retired_set_hash,
+            retired_count: block.keys.retired_count,
+        })
+    }
+
     /// `createInstructionRevision`: snapshot the item's current effective
     /// instructions into an immutable revision (one upsert of the whole
     /// `body`). Over budget fails before any write. A new operation id over
@@ -920,7 +1003,7 @@ impl RegistryDoc {
         let effective = self.effective_instructions_of(&p.work_item_id)?;
         let mut entries = effective.revision_entries();
         if let Some(base_id) = &p.base_revision_id {
-            if p.role != Some(mast_proto::StandingRoleKind::Manager) {
+            if p.role != Some(mast_proto::StandingRoleKind::Manager) && !p.directives {
                 return Err(invalid("A base revision needs a role"));
             }
             entries = if base_id.is_empty() {
@@ -944,7 +1027,11 @@ impl RegistryDoc {
             let role = self.standing_role(mast_proto::StandingRoleKind::Manager, &p.work_item_id);
             entries = mast_proto::stack_manager_role_entry(entries, role.as_ref());
         }
-        let body = build_revision_body(entries)?;
+        let directives = p
+            .directives
+            .then(|| self.directives_section(&item.space_id, &p.work_item_id, now_ms))
+            .flatten();
+        let body = build_revision_body_with(entries, directives)?;
         let set = BTreeMap::from([
             ("spaceId".to_owned(), json!(item.space_id)),
             ("workItemId".to_owned(), json!(p.work_item_id)),
@@ -1298,6 +1385,24 @@ impl RegistryDoc {
 
 #[cfg(test)]
 mod tests;
+
+/// See [`RegistryDoc::directive_refresh`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DirectiveRefresh {
+    NotNeeded,
+    Needed {
+        work_item_id: String,
+        /// The chat's selected revision, the base of the new one.
+        base_revision_id: String,
+        /// `Some(Manager)` when the new revision restacks the Manager role.
+        role: Option<mast_proto::StandingRoleKind>,
+        /// Delivery key of the selected revision (`None`: it had no
+        /// directive section) and of the current ledger (`None`: nothing to
+        /// show now).
+        from_delivery_key: Option<String>,
+        to_delivery_key: Option<String>,
+    },
+}
 
 /// See [`RegistryDoc::manager_role_upgrade`].
 #[derive(Debug, Clone, PartialEq, Eq)]

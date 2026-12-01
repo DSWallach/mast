@@ -949,6 +949,31 @@ impl SessionsEngine {
         self.inner.match_space_rule_for_command(chat_id, &serde_json::Value::String(shell_words::join(argv)), cwd, true)
     }
 
+    /// Space `ApprovalRule` ids (comma-joined) that allow this command in `space_id`, matched with
+    /// no chat: the approved-build sweep has none it can rely on. Only a command run under the
+    /// Space's own folder matches, for any harness; anything else matches nothing, which sends the
+    /// build to an approval card.
+    pub(crate) fn match_build_rule_in_space(&self, space_id: &str, argv: &[String], cwd: &str) -> Option<String> {
+        use mast_proto::work_outline::ApprovalRuleHarness;
+        let ws = self.inner.workspace()?;
+        let space = ws.space(space_id).ok()??;
+        if space.device_id != self.inner.device_id { return None; }
+        let snapshot = mast_doc::materialize_work_outline(space_id, &ws.work_outline_inputs(space_id));
+        let space_root = std::path::Path::new(&space.path);
+        if !std::path::Path::new(cwd).canonicalize().ok()?.starts_with(space_root.canonicalize().ok()?) {
+            return None;
+        }
+        let command = serde_json::Value::String(shell_words::join(argv));
+        let rules = crate::approval_commands::matching_rules(
+            &command, ApprovalRuleHarness::Any, std::path::Path::new(cwd), &[space_root], &snapshot.space_settings.approval_rules,
+        )?;
+        let mut ids = rules.iter().map(|rule| rule.id.as_str()).collect::<Vec<_>>();
+        ids.sort_unstable();
+        ids.dedup();
+        let labels = ids.join(", ");
+        (labels.chars().count() <= 118).then_some(labels)
+    }
+
     pub(crate) fn record_build_rule_use(&self, chat_id: &str, rule_ids: &str, command: &str) {
         self.inner.record_build_rule_use(chat_id, rule_ids, command);
     }

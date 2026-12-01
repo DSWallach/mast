@@ -74,6 +74,9 @@ fn presentation_literals_and_branches_do_not_increase() {
         &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
         &mut counts,
     );
+    // Exact counts, one per line: text size, radius, style, layout. The item
+    // page redesign added 4 text sizes and 3 radii that no token covers, and
+    // the directive screens use tokens, so they add none.
     let baseline: Vec<usize> = include_str!("component_lint_baseline.txt")
         .lines()
         .map(|line| line.parse().expect("numeric baseline"))

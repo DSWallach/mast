@@ -258,6 +258,7 @@ fn apply_create(
         template_revision: None,
         container_template: None,
         template_node_id: None,
+        directive_auto_accept: false,
         external_sync_modified_fields: Vec::new(),
     });
     Some(out)

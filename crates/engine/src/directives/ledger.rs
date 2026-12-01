@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 
 use mast_proto::directives::{
-    DirectiveScopeKind, DirectiveSetReply, DirectiveStatus, DirectiveView, GetDirectiveSetParams,
+    ApprovedBase, CopyStateKind, DirectiveScopeKind, DirectiveSetReply, DirectiveStatus, DirectiveView, GetDirectiveSetParams,
     ListDirectivesParams, ListDirectivesReply, current_entries, set_hash,
 };
 use mast_proto::work_outline::{WorkOutlineError, WorkOutlineErrorCode};
@@ -44,7 +44,23 @@ pub fn matches_status(view: &DirectiveView, status: Option<&str>) -> bool {
     }
 }
 
-/// `listDirectives`.
+/// A copy whose owning device is not in this registry reads `orphanedDevice`:
+/// nothing can retire it, so the user may dismiss it.
+pub fn mark_orphaned_copies(workspace: &WorkspaceHost, views: &mut [DirectiveView]) {
+    let Ok(devices) = workspace.read_devices() else { return };
+    let known: BTreeSet<&str> = devices.iter().map(|d| d.id.as_str()).collect();
+    for view in views {
+        for copy in &mut view.copies {
+            let unknown = copy.device_id.as_deref().is_some_and(|id| !known.contains(id));
+            if unknown && copy.state.kind == CopyStateKind::Pending {
+                copy.state.kind = CopyStateKind::OrphanedDevice;
+            }
+        }
+    }
+}
+
+/// `listDirectives`. `approvedBase` is the latest approved set revision of the
+/// requested project (the item itself, `None` for the Space level).
 pub fn list(
     workspace: &WorkspaceHost,
     params: &ListDirectivesParams,
@@ -68,7 +84,24 @@ pub fn list(
         .filter(|v| matches_status(v, status))
         .filter(|v| params.topic.as_deref().is_none_or(|t| v.topic == t))
         .collect();
-    Ok(ListDirectivesReply { directives })
+    let approved_base = approved_base(workspace, &params.space_id, params.work_item_id.as_deref());
+    Ok(ListDirectivesReply { directives, approved_base, ..Default::default() })
+}
+
+/// The latest recorded revision (by generation) of `project`'s set that the
+/// user approved. `project` is `None` for the Space-level set.
+pub fn approved_base(workspace: &WorkspaceHost, space_id: &str, project: Option<&str>) -> Option<ApprovedBase> {
+    workspace
+        .directive_set_revisions(space_id)
+        .into_iter()
+        .filter(|revision| revision.project_item_id.as_deref() == project)
+        .filter(|revision| revision.approved_at.is_some())
+        .max_by_key(|revision| revision.generation)
+        .map(|revision| ApprovedBase {
+            revision_id: revision.id,
+            generation: revision.generation,
+            approved_at: revision.approved_at.unwrap_or_default(),
+        })
 }
 
 /// `getDirectiveSet`: a stored revision by id, or the current entries of
@@ -130,4 +163,152 @@ pub fn conflict_candidates(
             topic: None,
         });
     directives.chain(instructions).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use mast_proto::directives::{
+        DirectiveKind, DirectiveScope, ProposeDirectiveParams, RecordDirectiveSetRevisionParams, roles,
+    };
+    use mast_proto::{
+        CreateWorkItemParams, UpdateWorkItemParams, WorkItemChanges, WorkOutlineActor, WorkOutlineActorKind,
+        WorkOutlineMutation, WorkOutlinePlacement,
+    };
+
+    use super::*;
+
+    const SPACE: &str = "sp-1";
+
+    fn user() -> WorkOutlineActor {
+        WorkOutlineActor {
+            kind: WorkOutlineActorKind::User,
+            device_id: "dev-a".into(),
+            chat_id: None,
+            message_id: None,
+        }
+    }
+
+    struct Rig {
+        _dir: tempfile::TempDir,
+        host: WorkspaceHost,
+        project: String,
+    }
+
+    impl Rig {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let host = WorkspaceHost::open(
+                Arc::new(mast_sync::DocsStore::open(dir.path().join("store")).unwrap()),
+                crate::workspace_host::WorkspaceHostConfig {
+                    device_id: "dev-a".into(),
+                    device_name: "Desktop".into(),
+                    platform: "linux".into(),
+                    org_id: "org".into(),
+                    user_id: "user".into(),
+                    edge: None,
+                },
+            )
+            .unwrap();
+            let path = dir.path().join("proj");
+            std::fs::create_dir_all(&path).unwrap();
+            host.create_space(SPACE, "dev-a", &path.to_string_lossy(), None, false).unwrap();
+            let created = host
+                .work_outline_mutate(
+                    &WorkOutlineMutation::CreateWorkItem(CreateWorkItemParams {
+                        space_id: SPACE.into(),
+                        parent_work_item_id: None,
+                        placement: WorkOutlinePlacement::Last,
+                        title: "Alpha".into(),
+                        description: None,
+                        status: None,
+                        operation_id: "op-project".into(),
+                    }),
+                    &user(),
+                    &[],
+                )
+                .unwrap();
+            let project = created.work_item_id.unwrap();
+            host.work_outline_mutate(
+                &WorkOutlineMutation::UpdateWorkItem(UpdateWorkItemParams {
+                    work_item_id: project.clone(),
+                    changes: WorkItemChanges { is_project: Some(true), ..Default::default() },
+                    operation_id: "op-mark".into(),
+                }),
+                &user(),
+                &[],
+            )
+            .unwrap();
+            host.work_outline_mutate(
+                &WorkOutlineMutation::ProposeDirective(Box::new(ProposeDirectiveParams {
+                    space_id: Some(SPACE.into()),
+                    scope: DirectiveScope::space_root(),
+                    kind: DirectiveKind::Rule,
+                    topic: String::new(),
+                    text: "Desktop slots a to f".into(),
+                    source: None,
+                    supersedes: Vec::new(),
+                    expires_when: None,
+                    rationale: None,
+                    operation_id: "op-rule".into(),
+                })),
+                &user(),
+                &[],
+            )
+            .unwrap();
+            Rig { _dir: dir, host, project }
+        }
+
+        /// Record the project's set; returns the new revision's id.
+        fn record(&self, op: &str, approved: bool) -> String {
+            self.host
+                .work_outline_mutate(
+                    &WorkOutlineMutation::RecordDirectiveSetRevision(Box::new(RecordDirectiveSetRevisionParams {
+                        space_id: SPACE.into(),
+                        project_item_id: Some(self.project.clone()),
+                        holder_chat_id: None,
+                        approved,
+                        operation_id: op.into(),
+                    })),
+                    &user(),
+                    &[],
+                )
+                .unwrap()
+                .directive_set_revision_id
+                .unwrap()
+        }
+
+        fn listed(&self, work_item: Option<&str>) -> ListDirectivesReply {
+            let params = ListDirectivesParams {
+                space_id: SPACE.into(),
+                work_item_id: work_item.map(str::to_owned),
+                ..Default::default()
+            };
+            list(&self.host, &params, chrono::Utc::now().timestamp_millis()).unwrap()
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn list_returns_approved_base() {
+        let rig = Rig::new();
+        // A hand-off records an unapproved revision: there is no base yet.
+        rig.record("rev-1", false);
+        assert_eq!(rig.listed(Some(&rig.project)).approved_base, None);
+        // The user approves the set: that revision is the base.
+        let approved = rig.record("rev-2", true);
+        let base = rig.listed(Some(&rig.project)).approved_base.expect("an approved base");
+        assert_eq!(base.revision_id, approved);
+        assert_eq!(base.revision_id, mast_proto::derive_id("rev-2", roles::SET_REVISION));
+        assert_eq!(base.generation, 2);
+        assert!(base.approved_at > 0);
+        // A later unapproved revision does not move it.
+        rig.record("rev-3", false);
+        assert_eq!(rig.listed(Some(&rig.project)).approved_base, Some(base.clone()));
+        // The Space-level set has its own revisions and none is approved.
+        assert_eq!(rig.listed(None).approved_base, None);
+        // The reply carries it on the wire only when set.
+        let wire = serde_json::to_value(rig.listed(Some(&rig.project))).unwrap();
+        assert_eq!(wire["approvedBase"]["generation"], 2);
+    }
 }

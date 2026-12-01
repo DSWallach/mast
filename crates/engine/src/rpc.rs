@@ -2686,6 +2686,9 @@ impl RpcService for EngineRpc {
                     return Err(RpcError::Failed("Update Mast on the selected device to view the requested token-usage breakdown.".into()));
                 }
             }
+            if let Some(message) = self.retire_capability_gap(method, target) {
+                return Err(RpcError::Failed(message));
+            }
             let target = target.to_string();
             return self.forward(&target, method, params).await;
         }
@@ -4056,7 +4059,7 @@ impl RpcService for EngineRpc {
                 let p: mast_proto::PrReviewRequestedParams = parse_params(params)?;
                 Self::github_reply(self.pr_review_sync.review_requested(&p.space_id).await)
             }
-            methods::PROPOSE_DIRECTIVE | methods::REVIEW_DIRECTIVES | methods::LIST_DIRECTIVES | methods::GET_DIRECTIVE_SET | methods::COMPARE_DIRECTIVE_SETS | methods::RECORD_DIRECTIVE_COPY => {
+            methods::PROPOSE_DIRECTIVE | methods::REVIEW_DIRECTIVES | methods::LIST_DIRECTIVES | methods::GET_DIRECTIVE_SET | methods::COMPARE_DIRECTIVE_SETS | methods::RECORD_DIRECTIVE_COPY | methods::DISMISS_DIRECTIVE_COPY | methods::DISMISS_OWED_UPDATE | methods::IMPORT_DIRECTIVES => {
                 self.directive_rpc(method, params).await
             }
             methods::WORK_OUTLINE_QUERY => {

@@ -547,3 +547,154 @@ fn template_clones_and_reset_restores_it() {
     assert!(!repo.join("again.txt").exists());
     finish(scratch);
 }
+
+#[test]
+fn handoff_directives_seed_reads_provisional_proposed_and_active_and_raises_the_cards() {
+    if run_isolated(
+        "handoff_directives_seed_reads_provisional_proposed_and_active_and_raises_the_cards",
+        false,
+    ) {
+        return;
+    }
+    use mast_proto::directives::{
+        CompareDirectiveSetsParams, DIRECTIVE_CARD_KEY_PREFIX, DirectiveSource, DirectiveStatus,
+    };
+    use mast_proto::work_outline_user_actions::UserActionPriority;
+
+    let rt = rt();
+    let scratch = ScratchDirectories::create(&account()).unwrap();
+    let world = SmallWorld::from_preset(SmallWorld::HANDOFF_DIRECTIVES, 1).unwrap();
+    rt.block_on(async {
+        materialize::materialize(&scratch, &world).await.unwrap();
+        let core = materialize::open_core(scratch.data()).unwrap();
+        let space = world.spaces[0].id.as_str();
+        let (project_a, project_b) = (
+            SmallWorld::HANDOFF_DIRECTIVES_PROJECT_A_ID,
+            SmallWorld::HANDOFF_DIRECTIVES_PROJECT_B_ID,
+        );
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let views = core.workspace.directive_views(space, now);
+        assert_eq!(views.len(), 16);
+        let view = |label: &str| {
+            views
+                .iter()
+                .find(|view| view.label == label)
+                .unwrap_or_else(|| panic!("no directive {label}"))
+        };
+        let label_of = |id: &str| view_label(&views, id);
+
+        // Agent rows that cite a user message in their own chat are in force and provisional.
+        for (label, chat) in [
+            ("D-10", SmallWorld::HANDOFF_DIRECTIVES_CHAT_A),
+            ("D-11", SmallWorld::HANDOFF_DIRECTIVES_CHAT_A),
+            ("D-14", SmallWorld::HANDOFF_DIRECTIVES_CHAT_B),
+        ] {
+            let row = view(label);
+            assert_eq!(row.status, DirectiveStatus::Active, "{label}");
+            assert!(row.provisional && row.review.is_none(), "{label}");
+            let DirectiveSource::UserMessage { chat_id, message_id, content_hash, .. } = &row.source
+            else {
+                panic!("{label} does not cite a user message");
+            };
+            assert_eq!(chat_id, &world.chats[chat].id, "{label}");
+            assert!(!message_id.is_empty() && content_hash.len() == 64, "{label}");
+        }
+        // Agent proposals and the system's import row are not in force.
+        for label in ["D-12", "D-13", "D-15", "D-16"] {
+            assert_eq!(view(label).status, DirectiveStatus::Proposed, "{label}");
+            assert!(!view(label).provisional, "{label}");
+        }
+        assert!(matches!(view("D-12").source, DirectiveSource::Agent { .. }));
+        assert!(matches!(view("D-16").source, DirectiveSource::Import { .. }));
+        // The user's rows are approved and in force.
+        for label in ["D-1", "D-2", "D-3", "D-4", "D-7", "D-8", "D-9"] {
+            assert_eq!(view(label).status, DirectiveStatus::Active, "{label}");
+            assert!(!view(label).provisional && view(label).review.is_some(), "{label}");
+        }
+        // D-11 replaces D-5, which has copies; D-6 expired; D-3 was edited.
+        let replaced = view("D-5");
+        assert!(matches!(&replaced.status, DirectiveStatus::Superseded { by, .. } if by == &[view("D-11").id.clone()]));
+        assert_eq!(replaced.copies.len(), 2);
+        assert!(matches!(view("D-6").status, DirectiveStatus::Expired { .. }));
+        assert_eq!(
+            view("D-3").text,
+            "Use the desktop slots a to f for builds, and slots g and h as overflow."
+        );
+        assert!(view("D-3").proposed_text.is_some());
+
+        // The project's diff against its approved base: what a card and the hand-off dialog show.
+        let revisions = core.workspace.directive_set_revisions(space);
+        assert_eq!(revisions.len(), 2);
+        assert!(revisions.iter().all(|revision| revision.approved_at.is_some()));
+        let base = revisions
+            .iter()
+            .find(|revision| revision.project_item_id.as_deref() == Some(project_a))
+            .unwrap();
+        let diff = mast_engine::directives::diff::compare(
+            &core.workspace,
+            &CompareDirectiveSetsParams {
+                space_id: space.to_owned(),
+                project_item_id: Some(project_a.to_owned()),
+                base_revision_id: Some(base.id.clone()),
+                target_revision_id: None,
+            },
+            now,
+        )
+        .unwrap();
+        let sorted = |mut labels: Vec<String>| {
+            labels.sort();
+            labels
+        };
+        assert_eq!(
+            sorted(diff.added.iter().map(|id| label_of(id)).collect()),
+            ["D-10", "D-11", "D-12", "D-13"]
+        );
+        assert_eq!(
+            sorted(diff.dropped.iter().map(|dropped| dropped.label.clone()).collect()),
+            ["D-5", "D-6"]
+        );
+        assert_eq!(
+            diff.changed.iter().map(|changed| changed.label.as_str()).collect::<Vec<_>>(),
+            ["D-3"]
+        );
+        assert_eq!(
+            sorted(diff.carried.iter().map(|id| label_of(id)).collect()),
+            ["D-1", "D-2", "D-4", "D-7"]
+        );
+
+        // One open card per project, A's older than B's so it sorts first in Needs You.
+        let inputs = core.workspace.work_outline_inputs(space);
+        let snapshot = mast_doc::materialize_work_outline(space, &inputs);
+        let cards = |project: &str| {
+            let key = format!("{DIRECTIVE_CARD_KEY_PREFIX}{project}");
+            snapshot
+                .user_action_requests
+                .iter()
+                .filter(|request| request.is_open() && request.dedupe_key.as_deref() == Some(key.as_str()))
+                .collect::<Vec<_>>()
+        };
+        let (card_a, card_b) = (cards(project_a), cards(project_b));
+        assert_eq!((card_a.len(), card_b.len()), (1, 1));
+        assert!(card_a[0].created_at < card_b[0].created_at);
+        assert_eq!(card_a[0].text, "Hand-off contents: Add search to the sidebar");
+        assert_eq!(card_b[0].text, "Hand-off contents: Crash when a worktree is deleted");
+        assert_eq!(card_a[0].priority, Some(UserActionPriority::Fyi));
+        // A second pass finds the cards as they should be and writes nothing.
+        let report =
+            mast_engine::directives::card::reconcile_card_space(&core.workspace, space, now);
+        assert_eq!(report.writes(), 0, "{report:?}");
+        core.shutdown().await;
+    });
+    finish(scratch);
+}
+
+fn view_label(views: &[mast_proto::directives::DirectiveView], id: &str) -> String {
+    views
+        .iter()
+        .find(|view| view.id == id)
+        .map(|view| view.label.clone())
+        .unwrap_or_else(|| panic!("no directive {id}"))
+}

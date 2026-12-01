@@ -1,0 +1,167 @@
+# The directive review flow, on the embedded engine: the Needs You card of each project, the diff view,
+# accepting rows, the item page's Directives section and its skip-review rule, the hand-off dialog's
+# inline diff, and what Needs You shows once the cards are closed. The world seeds engine data only; every step below is a UI action.
+# The preset makes "Add search to the sidebar" project A and "Crash when a worktree is deleted" project B
+# (their ids do not depend on the seed: SmallWorld::HANDOFF_DIRECTIVES_PROJECT_A_ID and _B_ID). Each project
+# has directives the user approved, then changes awaiting review, written by an agent, a user-cited agent and
+# the system (crates/ui-driver/src/materialize.rs `seed_directives`). Rows are named by their label:
+#   project A: D-10 (provisional, cites David), D-11 (provisional, replaces D-5), D-12 and D-13 (agent proposals)
+#   project B: D-14 (provisional), D-15 (agent proposal), D-16 (import)
+# The seed raises both cards itself, A's first, so project A's card is the first in Needs You.
+# Needs You opens from the Space root's menu (UNVERIFIED: needs a run on Fedora: assumes the outline's Space
+# root entry is on screen from every page this flow visits, and that the menu row is #outline-menu-required-actions).
+# An ambiguous locator is an error, so every selector is unique per surface and per card: the card's buttons
+# and rows carry the project id (#directive-card-accept-all-<project>, #directive-card-row-<project>-<label>...),
+# the diff view's rows are #directive-diff-row-<label>... and the item page's are #directives-row-<label>...
+name: handoff-directives
+world: { preset: handoff-directives, seed: 1 }
+screenshot: every-step
+steps:
+  - settle
+  # 1: both projects have a card.
+  - right_click: "#outline-space-root-entry"
+    caption: Open the Space root's menu.
+  - click: "#outline-menu-required-actions"
+    caption: Open Needs You.
+  - expect:
+      visible: "#directive-card-cb110fa21791f9627f49ae2ac2f60190"
+      timeout_ms: 10000
+    caption: Project A, Add search to the sidebar, has a directive review card.
+  - expect:
+      visible: "#directive-card-18e028c64e0d1712f617b405fde1acea"
+    criterion: handoff-directives.1
+    caption: Project B, Crash when a worktree is deleted, has one too.
+  # 2: the diff view opens on project A's card.
+  - click: "#directive-card-open-diff-cb110fa21791f9627f49ae2ac2f60190"
+    caption: Open the diff of project A's card.
+  - expect:
+      visible: "#directive-diff-dialog"
+      timeout_ms: 10000
+    caption: The diff view opens.
+  - expect:
+      visible: "#directive-diff-row-D-10"
+    criterion: handoff-directives.2
+    caption: It lists D-10, the row that cites David and is already in force.
+  # 3: reject an agent proposal from the diff.
+  - click: "#directive-diff-row-D-12-reject"
+    caption: Reject D-12, an agent proposal.
+  # A rejected row is neither added nor dropped against the approved base, so the diff stops listing it.
+  - expect:
+      not_visible: "#directive-diff-row-D-12"
+      visible: "#directive-diff-row-D-13"
+      timeout_ms: 10000
+    criterion: handoff-directives.3
+    caption: D-12 leaves the diff once rejected; D-13, the other agent proposal, stays.
+  # 4: accept what cites David; the agent proposal stays.
+  - click: "#directive-diff-close"
+    caption: Close the diff view.
+  - click: "#directive-card-accept-user-cb110fa21791f9627f49ae2ac2f60190"
+    caption: Accept David's changes only.
+  - expect:
+      visible: "#directive-card-row-cb110fa21791f9627f49ae2ac2f60190-D-13-state-proposed"
+      not_visible: "#directive-card-row-cb110fa21791f9627f49ae2ac2f60190-D-10-state-provisional"
+      timeout_ms: 10000
+    criterion: handoff-directives.4
+    caption: D-13, an agent proposal, is still proposed; D-10 is no longer provisional.
+  - expect:
+      not_visible: "#directive-card-row-cb110fa21791f9627f49ae2ac2f60190-D-11-state-provisional"
+    caption: D-11, the other row that cites David, is no longer provisional either.
+  # 5: accept all closes project A's card and leaves project B's.
+  - click: "#directive-card-accept-all-cb110fa21791f9627f49ae2ac2f60190"
+    caption: Accept all of project A's changes.
+  - expect:
+      not_visible: "#directive-card-cb110fa21791f9627f49ae2ac2f60190"
+      timeout_ms: 15000
+    caption: The engine closes project A's card once nothing is left to review.
+  - expect:
+      visible: "#directive-card-18e028c64e0d1712f617b405fde1acea"
+    criterion: handoff-directives.5
+    caption: Project B's card is still there; its rows were not touched.
+  # 6: project A's item page lists the accepted row.
+  - click: "button[name='Review the workspace']"
+    caption: Open the Review the workspace chat, which belongs to project A.
+  # UNVERIFIED: needs a run on Fedora: the same route item-model-defaults.yaml takes to the project's details.
+  - click: "#chat-header-crumb-1"
+    caption: Click the project in the chat's breadcrumb, which selects it in the Overview's outline.
+  - key: "mod-i"
+    caption: Open the project's details.
+  - expect:
+      visible: "#work-item-start-chat"
+      timeout_ms: 10000
+    caption: The project's details are open.
+  - click: "#detail-section-directives-toggle"
+    caption: Open the Directives section.
+  - expect:
+      visible: "#directives-chips"
+    caption: The section's summary chips are shown.
+  # The section draws only its first rows until expanded, and D-10 is not among them.
+  - click: "#directives-show-all"
+    caption: Show every row of the section.
+  - expect:
+      visible: "#directives-row-D-10"
+    criterion: handoff-directives.6
+    caption: D-10, accepted a moment ago, is listed.
+  # 7: the project's skip-review rule.
+  - click: "#directives-skip-review"
+    caption: Turn on Skip review for changes citing David.
+  - expect:
+      visible: "#directives-skip-review-on"
+      timeout_ms: 10000
+    criterion: handoff-directives.7
+    caption: The rule reads on.
+  # 8: the hand-off dialog of project B's chat shows the diff.
+  - click: "button[name='Verify the changes']"
+    caption: Open the Verify the changes chat, which belongs to project B.
+  - right_click: "button[name='Verify the changes']"
+    caption: Open the chat's row menu.
+  - click: "#outline-menu-hand-off-chat"
+    caption: Choose Hand off to new chat.
+  - expect:
+      visible: "#hand-off-directive-diff"
+      timeout_ms: 10000
+    caption: The dialog shows what changed in project B's directives.
+  - expect:
+      visible: "#hand-off-directive-accept"
+    criterion: handoff-directives.8
+    caption: The Accept all box is there; project B still has rows to review.
+  # 9: handing off reviews them first, so project B's card closes too.
+  - click: "#hand-off-submit"
+    caption: Hand off with the defaults and the changes accepted.
+  - expect:
+      not_visible: "#hand-off-dialog"
+      timeout_ms: 15000
+    caption: The dialog closes.
+  # UNVERIFIED: needs a run on Fedora: the hand-off opens the successor chat, so this assumes the outline's
+  # Space root entry is still on screen from there. Step 10 relies on the same.
+  - right_click: "#outline-space-root-entry"
+    caption: Open the Space root's menu.
+  - click: "#outline-menu-required-actions"
+    caption: Open Needs You.
+  - expect:
+      visible: "#required-actions-panel"
+    caption: Needs You is open.
+  - expect:
+      not_visible: "#directive-card-18e028c64e0d1712f617b405fde1acea"
+      timeout_ms: 15000
+    criterion: handoff-directives.9
+    caption: Project B's card is gone.
+  # 10: nothing comes back once Needs You is reopened in the same run. This flow does not restart the app and
+  # covers neither persistence nor a re-raise across a restart: `restart` works only for the scheduled-pins
+  # fixture, whose engine admits a fixed list of RPCs (isolated_driver.rs `fixture_method`) and not the
+  # directive ones.
+  - click: "#required-actions-close"
+    caption: Close Needs You.
+  - right_click: "#outline-space-root-entry"
+    caption: Open the Space root's menu again.
+  - click: "#outline-menu-required-actions"
+    caption: Open Needs You.
+  - expect:
+      visible: "#required-actions-panel"
+    caption: Needs You is open.
+  - expect:
+      not_visible: "#directive-card-cb110fa21791f9627f49ae2ac2f60190"
+    caption: Project A has no card.
+  - expect:
+      not_visible: "#directive-card-18e028c64e0d1712f617b405fde1acea"
+    criterion: handoff-directives.10
+    caption: Project B has no card either; nothing was raised again in this run.

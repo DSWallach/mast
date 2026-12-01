@@ -195,6 +195,14 @@ mod tests {
     }
 
     #[test]
+    fn assistant_cannot_set_the_directive_review_rule() {
+        let params = serde_json::json!({
+            "op": "setDirectiveAutoAccept", "workItemId": "project", "enabled": true, "operationId": "op",
+        });
+        assert!(refuse_assistant_directive_write(methods::WORK_OUTLINE_MUTATE, &params).is_err(), "{params}");
+    }
+
+    #[test]
     fn catalog_task_spec_cannot_be_set_or_cleared_through_assistant_management() {
         for spec in [serde_json::json!({"requiredReport": true}), serde_json::Value::Null] {
             let params = serde_json::json!({

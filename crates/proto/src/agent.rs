@@ -1356,6 +1356,10 @@ pub mod agent_tools {
         pub const DIRECTIVE_PROPOSE: &str = "directive_propose";
         pub const DIRECTIVE_LIST: &str = "directive_list";
         pub const DIRECTIVE_RECORD_COPY: &str = "directive_record_copy";
+        /// Approved-build recovery: the reviewer records its verdict against its own dispatch,
+        /// and the item's Manager freezes the suite or retries a build.
+        pub const APPROVED_BUILD_VERDICT: &str = "approved_build_verdict";
+        pub const APPROVED_BUILD_CONTROL: &str = "approved_build_control";
         /// Make an item (or every direct child of a container) follow its
         /// container template: adopts existing items by title, creates the rest.
         pub const APPLY_CONTAINER_TEMPLATE: &str = "work_outline_apply_container_template";
@@ -1476,6 +1480,11 @@ pub mod agent_tools {
         /// The directive ledger tools, in catalog order. Not in the
         /// Verifier catalog.
         pub const DIRECTIVES: [&str; 3] = [DIRECTIVE_PROPOSE, DIRECTIVE_LIST, DIRECTIVE_RECORD_COPY];
+
+        /// The approved-build tools. The verdict tool is in the Worker and Verifier catalogs (a
+        /// reviewer has either profile) and the engine's dispatch binding refuses any other
+        /// caller; the control tool is for Managers and is in no Worker or Verifier list.
+        pub const APPROVED_BUILDS: [&str; 2] = [APPROVED_BUILD_VERDICT, APPROVED_BUILD_CONTROL];
 
         /// The Work Outline tools, in catalog order.
         pub const WORK_OUTLINE: [&str; 27] = [
@@ -1985,6 +1994,24 @@ pub mod agent_tools {
             example: r#"{"directiveId": "D-3", "kind": "claudeMemory", "locator": "memory/desktop-build-capacity.md", "idempotencyKey": "copy-d3"}"#,
         },
         ToolUsage {
+            tool: tools::APPROVED_BUILD_VERDICT,
+            required: &[p("sha", "the full 40-hex commit you reviewed"), p("approved", "true to approve, false to reject")],
+            optional: &[],
+            example: r#"{"sha": "0123456789abcdef0123456789abcdef01234567", "approved": true}"#,
+        },
+        ToolUsage {
+            tool: tools::APPROVED_BUILD_CONTROL,
+            required: &[p("action", "freeze, retry or withdraw"), p("item", "the work item"), KEY_CREATE],
+            optional: &[
+                p("suiteId", "freeze and retry: your name for the suite"),
+                p("argv", "freeze: the command, as an array"),
+                p("host", "freeze: build host id"),
+                p("timeoutSecs", "freeze: job timeout"),
+                p("sha", "retry and withdraw: the full 40-hex commit"),
+            ],
+            example: r#"{"action": "freeze", "item": "<item id>", "suiteId": "full", "argv": ["cargo", "test", "--workspace"], "idempotencyKey": "freeze-full"}"#,
+        },
+        ToolUsage {
             tool: tools::PROPOSE_APPROVAL_RULE,
             required: &[p("label", "rule label"), KEY_CREATE],
             optional: &[p("argvPrefix", "command argument prefix"), p("commandRegex", "command regex"), p("cwdScope", "absolute working directory scope"), p("repositoryExecutable", "repository-relative executable, with anchored regex and checkout scope"), p("harness", "codex, claude-code, or any"), p("rationale", "reason for the proposal")],
@@ -2462,6 +2489,7 @@ pub mod agent_tools {
             let mut names: Vec<&str> = tools::WORK_OUTLINE.to_vec();
             names.extend(tools::ARTIFACTS);
             names.extend(tools::DIRECTIVES);
+            names.extend(tools::APPROVED_BUILDS);
             names.extend([tools::BIND_CHAT_WORKTREE, tools::REPORT_FRICTION, tools::LIST_FRICTION, tools::DISMISS_FRICTION, tools::RUN_COMMAND, tools::COMMAND_STATUS, tools::PEER_COMMAND_STATUS, tools::AWAIT_BACKGROUND, tools::HAND_OFF_ORCHESTRATOR, tools::SWAP_WORKER, "create_chat", "respond_to_input"]);
             for name in names {
                 let usage = usage_text(name).unwrap_or_else(|| panic!("no usage for {name}"));

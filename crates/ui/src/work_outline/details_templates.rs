@@ -301,6 +301,18 @@ impl WorkItemDetails {
 
     /// The Space-root "Blueprints" section.
     pub(super) fn render_templates_section(
+        &mut self,
+        snapshot: &WorkOutlineSnapshot,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let summary = vec![crate::components::SummaryChip::neutral(snapshot.templates.len().to_string())];
+        self.section("templates", "Blueprints", summary, false, theme, cx, |this, cx| {
+            this.templates_body(snapshot, theme, cx).into_any_element()
+        })
+    }
+
+    fn templates_body(
         &self,
         snapshot: &WorkOutlineSnapshot,
         theme: &Theme,

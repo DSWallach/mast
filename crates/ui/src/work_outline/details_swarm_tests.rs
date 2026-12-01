@@ -154,7 +154,11 @@ fn opening_details_swarm_requests_living_docs_from_the_owner_device(
 
         cx.run_until_parked();
         assert!(living_docs_requests().is_empty(), "closed Swarm must do no reads");
-        details.update(cx, |details, cx| details.toggle_swarm(cx));
+        details.update(cx, |details, cx| {
+            details.reveal_section("swarm", cx);
+            let open = details.section_open("swarm", false, cx);
+            details.sync_swarm_reads(open, cx);
+        });
         cx.run_until_parked();
         assert_eq!(
             living_docs_requests(),
@@ -195,9 +199,9 @@ fn matrix_states_never_flash_a_wrong_answer() {
 
 #[test]
 fn a_section_nobody_opened_has_asked_for_nothing() {
-    // Reads start only in `toggle_swarm`; until then every read is idle.
+    // Reads start only in `sync_swarm_reads`; until then every read is idle.
     let state = SwarmState::default();
-    assert!(!state.open);
+    assert!(!state.started);
     assert_eq!(state.docs, Load::Idle);
     assert_eq!(state.headroom, Load::Idle);
     assert_eq!(state.matrix, MatrixState::Idle);

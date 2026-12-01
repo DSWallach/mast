@@ -170,94 +170,105 @@ impl WorkItemDetails {
 
     pub(super) fn render_worker_call_nudge(&mut self, snapshot: &WorkOutlineSnapshot, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let effective = snapshot.space_settings.worker_call_nudge;
-        let mut chips = crate::components::outline_detail_row(theme).flex_wrap().gap(px(6.0));
-        for choice in worker_call_nudge_choices(effective) {
-            let calls = choice.calls;
-            let selector = choice.id.clone();
-            chips = chips.child(div().id(SharedString::from(choice.id))
-                .debug_selector(move || selector.clone())
-                .cursor_pointer().px(px(8.0)).py(px(4.0)).border_1().border_color(theme.border)
-                .text_color(theme.text).child(if choice.selected { format!("✓ {}", choice.label) } else { choice.label })
-                .on_click(cx.listener(move |this, _, _, cx| this.save_worker_call_nudge(calls, cx))));
-        }
-        let current = match effective {
-            0 => "Effective: off".to_owned(),
-            n => format!("Effective: a checkpoint nudge every {n} tool calls in one turn"),
-        };
-        crate::components::outline_section("worker-call-nudge", theme)
-            .child(crate::components::outline_detail_heading("Worker tool-call checkpoint", theme))
-            .child(chips)
-            .child(crate::components::outline_execution_line(current, 11.0, theme.text, theme).debug_selector(|| "worker-nudge-effective".into()))
-            .child(crate::components::outline_execution_line("Asks a worker to summarize and continue or hand back. Worker chats on Claude Code and Codex only; never stops a turn.".into(), 11.0, theme.text_faint, theme))
-            .into_any_element()
+        let summary = vec![crate::components::SummaryChip::neutral(match effective {
+            0 => "off".to_owned(),
+            n => format!("every {n} calls"),
+        })];
+        self.section("worker-call-nudge", "Worker call nudge", summary, false, theme, cx, |_, cx| {
+            let mut chips = crate::components::outline_detail_row(theme).flex_wrap().gap(px(6.0));
+            for choice in worker_call_nudge_choices(effective) {
+                let calls = choice.calls;
+                let selector = choice.id.clone();
+                chips = chips.child(div().id(SharedString::from(choice.id))
+                    .debug_selector(move || selector.clone())
+                    .cursor_pointer().px(px(8.0)).py(px(4.0)).border_1().border_color(theme.border)
+                    .text_color(theme.text).child(if choice.selected { format!("✓ {}", choice.label) } else { choice.label })
+                    .on_click(cx.listener(move |this, _, _, cx| this.save_worker_call_nudge(calls, cx))));
+            }
+            let current = match effective {
+                0 => "Effective: off".to_owned(),
+                n => format!("Effective: a checkpoint nudge every {n} tool calls in one turn"),
+            };
+            crate::components::outline_section("worker-call-nudge", theme)
+                .child(chips)
+                .child(crate::components::outline_execution_line(current, 11.0, theme.text, theme).debug_selector(|| "worker-nudge-effective".into()))
+                .child(crate::components::outline_execution_line("Asks a worker to summarize and continue or hand back. Worker chats on Claude Code and Codex only; never stops a turn.".into(), 11.0, theme.text_faint, theme))
+                .into_any_element()
+        })
     }
 
     pub(super) fn render_worker_context_window(&mut self, snapshot: &WorkOutlineSnapshot, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let effective = snapshot.space_settings.worker_context_window;
-        let mut chips = crate::components::outline_detail_row(theme).flex_wrap().gap(px(6.0));
-        for choice in worker_context_window_choices(effective) {
-            let tokens = choice.tokens;
-            let selector = choice.id.clone();
-            chips = chips.child(div().id(SharedString::from(choice.id))
-                .debug_selector(move || selector.clone())
-                .cursor_pointer().px(px(8.0)).py(px(4.0)).border_1().border_color(theme.border)
-                .text_color(theme.text).child(if choice.selected { format!("✓ {}", choice.label) } else { choice.label })
-                .on_click(cx.listener(move |this, _, _, cx| this.save_worker_context_window(tokens, cx))));
-        }
-        let current = match effective {
-            Some(tokens) => format!("Effective: {} tokens", window_label(tokens)),
-            None => "Effective: no cap (the model's own window)".to_owned(),
-        };
-        crate::components::outline_section("worker-context-window", theme)
-            .child(crate::components::outline_detail_heading("Worker context window", theme))
-            .child(chips)
-            .child(crate::components::outline_execution_line(current, 11.0, theme.text, theme).debug_selector(|| "worker-window-effective".into()))
-            .child(crate::components::outline_execution_line("Applies to new Codex worker chats only. Running chats keep the window they started with.".into(), 11.0, theme.text_faint, theme))
-            .into_any_element()
+        let summary = vec![crate::components::SummaryChip::neutral(match effective {
+            Some(tokens) => window_label(tokens),
+            None => "no cap".to_owned(),
+        })];
+        self.section("worker-context-window", "Worker context window", summary, false, theme, cx, |_, cx| {
+            let mut chips = crate::components::outline_detail_row(theme).flex_wrap().gap(px(6.0));
+            for choice in worker_context_window_choices(effective) {
+                let tokens = choice.tokens;
+                let selector = choice.id.clone();
+                chips = chips.child(div().id(SharedString::from(choice.id))
+                    .debug_selector(move || selector.clone())
+                    .cursor_pointer().px(px(8.0)).py(px(4.0)).border_1().border_color(theme.border)
+                    .text_color(theme.text).child(if choice.selected { format!("✓ {}", choice.label) } else { choice.label })
+                    .on_click(cx.listener(move |this, _, _, cx| this.save_worker_context_window(tokens, cx))));
+            }
+            let current = match effective {
+                Some(tokens) => format!("Effective: {} tokens", window_label(tokens)),
+                None => "Effective: no cap (the model's own window)".to_owned(),
+            };
+            crate::components::outline_section("worker-context-window", theme)
+                .child(chips)
+                .child(crate::components::outline_execution_line(current, 11.0, theme.text, theme).debug_selector(|| "worker-window-effective".into()))
+                .child(crate::components::outline_execution_line("Applies to new Codex worker chats only. Running chats keep the window they started with.".into(), 11.0, theme.text_faint, theme))
+                .into_any_element()
+        })
     }
 
     pub(super) fn render_worker_automation(&mut self, snapshot: &WorkOutlineSnapshot, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         use mast_proto::work_outline::{MergedPrCompletion, WorkerAutomationField};
         let settings = snapshot.space_settings.clone();
         let enabled = settings.worker_worktrees;
-        let mut section = crate::components::outline_section("worker-automation", theme)
-            .child(crate::components::outline_detail_heading("Worker automations", theme))
-            .child(crate::components::outline_detail_row(theme)
-                .child(crate::components::outline_execution_line("Start workers in their own worktree".into(), 11.0, theme.text, theme))
-                .child(crate::components::toggle_switch(theme, enabled).id("worker-worktrees-toggle")
+        self.section("worker-automation", "Worker automation", Vec::new(), false, theme, cx, |_, cx| {
+            let mut section = crate::components::outline_section("worker-automation", theme)
+                .child(crate::components::outline_detail_row(theme)
+                    .child(crate::components::outline_execution_line("Start workers in their own worktree".into(), 11.0, theme.text, theme))
+                    .child(crate::components::toggle_switch(theme, enabled).id("worker-worktrees-toggle")
+                        .on_click(cx.listener({ let settings = settings.clone(); move |this, _, _, cx| {
+                            let mut settings = settings.clone(); settings.worker_worktrees = !enabled; this.save_worker_automation(settings, WorkerAutomationField::Worktrees, cx);
+                        }}))))
+                .child(crate::components::outline_execution_line("Create a branch and worktree for a worker when its item has no execution setup.".into(), 11.0, theme.text_faint, theme))
+                .child(crate::components::outline_execution_line("When a linked PR merges".into(), 11.0, theme.text, theme));
+            let mut modes = crate::components::outline_detail_row(theme).flex_wrap().gap(px(6.0));
+            for (label, mode) in [("Off", None), ("Ask", Some(MergedPrCompletion::Ask)), ("Automatic", Some(MergedPrCompletion::Automatic))] {
+                let selected = settings.merged_pr_completion == mode;
+                modes = modes.child(div().id(SharedString::from(format!("worker-merge-{label}")))
+                    .cursor_pointer().px(px(8.0)).py(px(4.0)).border_1().border_color(theme.border)
+                    .text_color(theme.text).child(if selected { format!("✓ {label}") } else { label.to_owned() })
                     .on_click(cx.listener({ let settings = settings.clone(); move |this, _, _, cx| {
-                        let mut settings = settings.clone(); settings.worker_worktrees = !enabled; this.save_worker_automation(settings, WorkerAutomationField::Worktrees, cx);
-                    }}))))
-            .child(crate::components::outline_execution_line("Create a branch and worktree for a worker when its item has no execution setup.".into(), 11.0, theme.text_faint, theme))
-            .child(crate::components::outline_execution_line("When a linked PR merges".into(), 11.0, theme.text, theme));
-        let mut modes = crate::components::outline_detail_row(theme).flex_wrap().gap(px(6.0));
-        for (label, mode) in [("Off", None), ("Ask", Some(MergedPrCompletion::Ask)), ("Automatic", Some(MergedPrCompletion::Automatic))] {
-            let selected = settings.merged_pr_completion == mode;
-            modes = modes.child(div().id(SharedString::from(format!("worker-merge-{label}")))
-                .cursor_pointer().px(px(8.0)).py(px(4.0)).border_1().border_color(theme.border)
-                .text_color(theme.text).child(if selected { format!("✓ {label}") } else { label.to_owned() })
-                .on_click(cx.listener({ let settings = settings.clone(); move |this, _, _, cx| {
-                    let mut settings = settings.clone(); settings.merged_pr_completion = mode; this.save_worker_automation(settings, WorkerAutomationField::MergedPrCompletion, cx);
-                }})));
-        }
-        section = section.child(modes).child(crate::components::outline_execution_line("Ask to mark the item done, or complete it automatically.".into(), 11.0, theme.text_faint, theme));
-        let archive_days = settings.archive_workers_after_days;
-        let mut archive = crate::components::outline_detail_row(theme)
-            .child(crate::components::outline_execution_line("Archive finished workers".into(), 11.0, theme.text, theme))
-            .child(crate::components::toggle_switch(theme, archive_days.is_some()).id("worker-archive-toggle")
-                .on_click(cx.listener({ let settings = settings.clone(); move |this, _, _, cx| {
-                    let mut settings = settings.clone(); settings.archive_workers_after_days = if archive_days.is_some() { None } else { Some(3) }; this.save_worker_automation(settings, WorkerAutomationField::ArchiveWorkers, cx);
-                }})));
-        if let Some(days) = archive_days {
-            for (label, value) in [("−", days.saturating_sub(1).max(1)), ("+", days.saturating_add(1))] {
-                archive = archive.child(div().id(SharedString::from(format!("worker-archive-{label}"))).cursor_pointer()
-                    .px(px(8.0)).child(label).on_click(cx.listener({ let settings = settings.clone(); move |this, _, _, cx| {
-                        let mut settings = settings.clone(); settings.archive_workers_after_days = Some(value); this.save_worker_automation(settings, WorkerAutomationField::ArchiveWorkers, cx);
+                        let mut settings = settings.clone(); settings.merged_pr_completion = mode; this.save_worker_automation(settings, WorkerAutomationField::MergedPrCompletion, cx);
                     }})));
             }
-            archive = archive.child(crate::components::outline_execution_line(format!("After {days} days"), 11.0, theme.text, theme));
-        }
-        section.child(archive).child(crate::components::outline_execution_line("Archive idle worker chats with a completed work item after the selected delay.".into(), 11.0, theme.text_faint, theme)).into_any_element()
+            section = section.child(modes).child(crate::components::outline_execution_line("Ask to mark the item done, or complete it automatically.".into(), 11.0, theme.text_faint, theme));
+            let archive_days = settings.archive_workers_after_days;
+            let mut archive = crate::components::outline_detail_row(theme)
+                .child(crate::components::outline_execution_line("Archive finished workers".into(), 11.0, theme.text, theme))
+                .child(crate::components::toggle_switch(theme, archive_days.is_some()).id("worker-archive-toggle")
+                    .on_click(cx.listener({ let settings = settings.clone(); move |this, _, _, cx| {
+                        let mut settings = settings.clone(); settings.archive_workers_after_days = if archive_days.is_some() { None } else { Some(3) }; this.save_worker_automation(settings, WorkerAutomationField::ArchiveWorkers, cx);
+                    }})));
+            if let Some(days) = archive_days {
+                for (label, value) in [("−", days.saturating_sub(1).max(1)), ("+", days.saturating_add(1))] {
+                    archive = archive.child(div().id(SharedString::from(format!("worker-archive-{label}"))).cursor_pointer()
+                        .px(px(8.0)).child(label).on_click(cx.listener({ let settings = settings.clone(); move |this, _, _, cx| {
+                            let mut settings = settings.clone(); settings.archive_workers_after_days = Some(value); this.save_worker_automation(settings, WorkerAutomationField::ArchiveWorkers, cx);
+                        }})));
+                }
+                archive = archive.child(crate::components::outline_execution_line(format!("After {days} days"), 11.0, theme.text, theme));
+            }
+            section.child(archive).child(crate::components::outline_execution_line("Archive idle worker chats with a completed work item after the selected delay.".into(), 11.0, theme.text_faint, theme)).into_any_element()
+        })
     }
 
     fn linear_enabled(&self) -> bool {
@@ -752,6 +763,49 @@ impl WorkItemDetails {
         )
     }
 
+    /// The Integrations section: the Linear block, the pull request block and
+    /// the Linear paste hint, in that order. `None` when all three are empty.
+    pub(super) fn render_integrations_section(
+        &mut self,
+        item: &WorkItemView,
+        snapshot: &WorkOutlineSnapshot,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let linear_on = crate::linear::space_enabled(Some(snapshot));
+        let ticket = linear_on
+            .then(|| snapshot.linear_issue_reference(&item.id).map(|reference| reference.external_id.clone()))
+            .flatten();
+        let has_linear = linear_on && (ticket.is_some() || snapshot.linear_project_reference(&item.id).is_some());
+        let pull_request = crate::github::space_available(self.state.read(cx), &self.space_id, snapshot)
+            .then(|| crate::github::item_pull_request(snapshot, &item.id))
+            .flatten();
+        let has_hint = self.linear.paste_hint && !self.linear_enabled();
+        if !has_linear && pull_request.is_none() && !has_hint {
+            return None;
+        }
+        let mut summary = Vec::new();
+        if let Some(ticket) = ticket {
+            summary.push(crate::components::SummaryChip::neutral(ticket));
+        }
+        if let Some(pr) = &pull_request {
+            summary.push(crate::components::SummaryChip::neutral(format!("#{}", pr.number)));
+        }
+        Some(self.section("integrations", "Integrations", summary, false, theme, cx, |this, cx| {
+            let mut section = crate::components::outline_detail_section(theme);
+            if let Some(linear) = this.render_linear_section(item, snapshot, theme, cx) {
+                section = section.child(linear);
+            }
+            if let Some(pull_request) = this.render_pr_section(item, snapshot, theme, cx) {
+                section = section.child(pull_request);
+            }
+            if let Some(hint) = this.render_linear_paste_hint(theme, cx) {
+                section = section.child(hint);
+            }
+            section.into_any_element()
+        }))
+    }
+
     /// The Space-root Linear toggle.
     pub(super) fn render_space_linear(
         &mut self,
@@ -773,60 +827,60 @@ impl WorkItemDetails {
         let configured = accounts.iter().find(|account| account.id == selected).map(|account| account.key_set)
             .or_else(|| if selected == "default" { store.configured() } else if store.accounts.is_some() { Some(false) } else { None });
         let not_available = matches!(&store.status, Some(Err(error)) if error.not_available());
-        let toggle = crate::components::toggle_switch(theme, enabled)
-            .id("space-linear-toggle")
-            .debug_selector(|| "space-linear-toggle".into())
-            .cursor_pointer()
-            .when(self.linear.toggling, |el| el.opacity(0.5))
-            .on_click(cx.listener(move |this, _, _, cx| this.set_linear_enabled(!enabled, cx)));
-        let mut section = crate::components::outline_section("space-linear", theme)
-            .child(crate::components::outline_detail_row(theme)
-                    .child(crate::components::outline_detail_heading("Linear", theme))
-                    .child(toggle),
-            )
-            .child(
-                crate::components::outline_execution_line(if enabled { "On: the Linear panel, chips and links work in this Space. Nothing is created or written automatically." } else { "Off: no Linear calls or UI in this Space; Linear URLs stay plain links." }.into(), 11.0, theme.text_faint, theme),
-            );
-        if accounts.len() > 1 {
-            let mut choices = crate::components::outline_detail_row(theme).flex_wrap().gap(px(6.0))
-                .child(crate::components::outline_execution_line("Account".into(), 11.0, theme.text_muted, theme));
-            for account in accounts {
-                let is_selected = account.id == selected;
-                let id = account.id.clone();
-                let choice = if id == "default" { None } else { Some(id.clone()) };
-                let label = if is_selected { format!("✓ {}", account.label) } else { account.label };
-                choices = choices.child(
-                    div().id(SharedString::from(format!("space-linear-account-{id}")))
-                        .debug_selector({ let id = id.clone(); move || format!("space-linear-account-{id}") })
-                        .cursor_pointer().px(px(8.0)).py(px(4.0))
-                        .border_1().border_color(theme.border).text_color(theme.text).child(label)
-                        .on_click(cx.listener(move |this, _, _, cx| this.select_linear_account(choice.clone(), cx)))
+        let summary = vec![crate::components::SummaryChip::neutral(if enabled { "on" } else { "off" })];
+        self.section("linear", "Linear", summary, false, theme, cx, |this, cx| {
+            let toggle = crate::components::toggle_switch(theme, enabled)
+                .id("space-linear-toggle")
+                .debug_selector(|| "space-linear-toggle".into())
+                .cursor_pointer()
+                .when(this.linear.toggling, |el| el.opacity(0.5))
+                .on_click(cx.listener(move |this, _, _, cx| this.set_linear_enabled(!enabled, cx)));
+            let mut section = crate::components::outline_section("space-linear", theme)
+                .child(crate::components::outline_detail_row(theme).child(toggle))
+                .child(
+                    crate::components::outline_execution_line(if enabled { "On: the Linear panel, chips and links work in this Space. Nothing is created or written automatically." } else { "Off: no Linear calls or UI in this Space; Linear URLs stay plain links." }.into(), 11.0, theme.text_faint, theme),
+                );
+            if accounts.len() > 1 {
+                let mut choices = crate::components::outline_detail_row(theme).flex_wrap().gap(px(6.0))
+                    .child(crate::components::outline_execution_line("Account".into(), 11.0, theme.text_muted, theme));
+                for account in accounts {
+                    let is_selected = account.id == selected;
+                    let id = account.id.clone();
+                    let choice = if id == "default" { None } else { Some(id.clone()) };
+                    let label = if is_selected { format!("✓ {}", account.label) } else { account.label };
+                    choices = choices.child(
+                        div().id(SharedString::from(format!("space-linear-account-{id}")))
+                            .debug_selector({ let id = id.clone(); move || format!("space-linear-account-{id}") })
+                            .cursor_pointer().px(px(8.0)).py(px(4.0))
+                            .border_1().border_color(theme.border).text_color(theme.text).child(label)
+                            .on_click(cx.listener(move |this, _, _, cx| this.select_linear_account(choice.clone(), cx)))
+                    );
+                }
+                section = section.child(choices);
+            }
+            if not_available {
+                section = section.child(
+                    crate::components::outline_execution_line("Linear isn’t available on this host yet".into(), 11.0, theme.text_muted, theme),
+                );
+            } else if configured == Some(false) {
+                section = section.child(
+                    crate::components::outline_detail_row(theme)
+                        .child(crate::components::outline_execution_line("No Linear API key on this device.".into(), 11.0, theme.text_muted, theme))
+                        .child(
+                            crate::work_outline::hints::details_button("space-linear-connect", "Connect Linear\u{2026}", theme)
+                                .debug_selector(|| "space-linear-connect".into())
+                                .on_click(cx.listener(|this, _, _, cx| this.open_linear_settings(cx))),
+                        ),
                 );
             }
-            section = section.child(choices);
-        }
-        if not_available {
-            section = section.child(
-                crate::components::outline_execution_line("Linear isn’t available on this host yet".into(), 11.0, theme.text_muted, theme),
-            );
-        } else if configured == Some(false) {
-            section = section.child(
-                crate::components::outline_detail_row(theme)
-                    .child(crate::components::outline_execution_line("No Linear API key on this device.".into(), 11.0, theme.text_muted, theme))
-                    .child(
-                        crate::work_outline::hints::details_button("space-linear-connect", "Connect Linear\u{2026}", theme)
-                            .debug_selector(|| "space-linear-connect".into())
-                            .on_click(cx.listener(|this, _, _, cx| this.open_linear_settings(cx))),
-                    ),
-            );
-        }
-        if let Some(error) = self.linear.error.clone() {
-            section = section.child(
-                crate::components::outline_execution_line(error, 11.0, theme.warning, theme)
-                    .debug_selector(|| "space-linear-error".into()),
-            );
-        }
-        section.into_any_element()
+            if let Some(error) = this.linear.error.clone() {
+                section = section.child(
+                    crate::components::outline_execution_line(error, 11.0, theme.warning, theme)
+                        .debug_selector(|| "space-linear-error".into()),
+                );
+            }
+            section.into_any_element()
+        })
     }
 }
 

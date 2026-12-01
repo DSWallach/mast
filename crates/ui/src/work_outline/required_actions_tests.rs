@@ -420,7 +420,7 @@ fn needs_you_shows_pending_instruction_proposals_and_opens_review(cx: &mut gpui:
 
     let space_label =
         overview.read_with(vcx, |o, cx| o.required_action_spaces(cx)[0].label.clone());
-    click(vcx, "outline-required-actions-Required actions (2)".into());
+    click(vcx, "outline-required-actions-Needs You (2)".into());
     for proposal_id in [m4::P_ROOT, m4::P_UI] {
         assert!(row_bounds(vcx, format!("required-actions-proposal-{proposal_id}")).is_some());
     }
@@ -448,7 +448,7 @@ fn needs_you_shows_pending_instruction_proposals_and_opens_review(cx: &mut gpui:
             d.item_id,
             crate::work_outline::details_panel::SPACE_ROOT_ITEM_ID
         );
-        assert!(d.proposals_open);
+        assert!(d.section_is_open("proposals"));
     });
     assert!(row_bounds(vcx, format!("work-item-proposal-{}", m4::P_ROOT)).is_some());
 
@@ -460,7 +460,7 @@ fn needs_you_shows_pending_instruction_proposals_and_opens_review(cx: &mut gpui:
     let details = overview.read_with(vcx, |o, _| o.work_item_details.clone().unwrap());
     details.read_with(vcx, |d, _| {
         assert_eq!(d.item_id, UI);
-        assert!(d.proposals_open);
+        assert!(d.section_is_open("proposals"));
     });
     assert!(row_bounds(vcx, format!("work-item-proposal-{}", m4::P_UI)).is_some());
 
@@ -482,11 +482,11 @@ fn needs_you_shows_pending_instruction_proposals_and_opens_review(cx: &mut gpui:
     assert!(vcx.debug_bounds("required-actions-empty").is_some());
     assert!(vcx.debug_bounds("required-actions-count-2").is_none());
     assert!(
-        vcx.debug_bounds("outline-required-actions-Required actions")
+        vcx.debug_bounds("outline-required-actions-Needs You")
             .is_some()
     );
     assert!(
-        vcx.debug_bounds("outline-required-actions-Required actions (2)")
+        vcx.debug_bounds("outline-required-actions-Needs You (2)")
             .is_none()
     );
 }
@@ -533,7 +533,7 @@ fn needs_you_pill_and_header_count_the_same_visible_actions(cx: &mut gpui::TestA
     });
     draw(vcx);
 
-    click(vcx, "outline-required-actions-Required actions (3)".into());
+    click(vcx, "outline-required-actions-Needs You (3)".into());
     assert!(vcx.debug_bounds("required-actions-count-3").is_some());
     for heading in ["Awaiting input", "FYI", "Proposed instructions"] {
         assert!(
@@ -595,7 +595,7 @@ fn needs_you_routes_template_and_missing_instruction_proposals(cx: &mut gpui::Te
         let details = overview.read_with(vcx, |o, _| o.work_item_details.clone().unwrap());
         details.read_with(vcx, |d, _| {
             assert_eq!(d.item_id, expected_item);
-            assert!(d.proposals_open);
+            assert!(d.section_is_open("proposals"));
         });
     }
 }
@@ -644,7 +644,7 @@ fn proposals_approve_with_edits_and_drift_confirmation(cx: &mut gpui::TestAppCon
     let details = overview.read_with(vcx, |o, _| o.work_item_details.clone().unwrap());
     details.read_with(vcx, |d, _| {
         assert_eq!(d.item_id, UI);
-        assert!(d.proposals_open);
+        assert!(d.section_is_open("proposals"));
     });
     assert!(row_bounds(vcx, format!("work-item-proposal-{}", m4::P_UI)).is_some());
 
@@ -1218,13 +1218,13 @@ fn space_proposal_chip_opens_container_proposals(cx: &mut gpui::TestAppContext) 
     let (overview, _, vcx) = m4_overview(cx, dir.path(), snapshot, proposal_reply);
     click(vcx, format!("outline-proposals-{}", row_key::space("s1")));
     let details = overview.read_with(vcx, |o, _| o.work_item_details.clone().unwrap());
-    details.read_with(vcx, |d, _| assert!(d.proposals_open));
+    details.read_with(vcx, |d, _| assert!(d.section_is_open("proposals")));
     assert!(row_bounds(vcx, "work-item-proposal-space-template".into()).is_some());
     click(vcx, "template-proposal-container-space-template".into());
     let details = overview.read_with(vcx, |o, _| o.work_item_details.clone().unwrap());
     details.read_with(vcx, |d, _| {
         assert_eq!(d.item_id, LAUNCH);
-        assert!(d.proposals_open);
+        assert!(d.section_is_open("proposals"));
     });
     assert!(row_bounds(vcx, "work-item-proposal-space-template".into()).is_some());
 }
@@ -1917,4 +1917,42 @@ fn drained_reply_is_not_confirmed_through_a_host_without_id_replay(cx: &mut gpui
     assert!(resolves(&calls).is_empty());
     let error = list.read_with(vcx, |list, _| list.error.clone()).unwrap();
     assert!(error.contains("Can\u{2019}t confirm"), "{error}");
+}
+
+/// The section opens by itself while a request is open, whatever the user stored;
+/// once none is, the stored closed choice applies again. The body is the list.
+#[gpui::test]
+fn required_actions_is_forced_open_while_requests_exist_even_if_stored_closed(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut snapshot = m4::snapshot("s1");
+    snapshot.user_action_requests.retain(|request| request.id == m4::R_UI);
+    let (overview, _calls, vcx) = m4_overview(cx, dir.path(), snapshot.clone(), reply_ok);
+    let details = open_details(&overview, vcx, UI);
+    details.update(vcx, |d, cx| d.store_section_choice("required-actions", false, cx));
+    draw(vcx);
+    let stored = crate::overview_positions::load_string_set(dir.path(), crate::overview_positions::DETAILS_SECTIONS_FILE);
+    assert!(stored.contains("closed:item:required-actions"), "the closed choice is stored: {stored:?}");
+    assert!(
+        !details.read_with(vcx, |d, _| d.section_is_open("required-actions")),
+        "the stored choice reads closed"
+    );
+
+    assert!(row_bounds(vcx, "work-item-required-actions".into()).is_some());
+    assert!(row_bounds(vcx, "required-actions-list".into()).is_some(), "an open request forces the body open");
+    assert!(row_bounds(vcx, format!("required-actions-row-{}", m4::R_UI)).is_some());
+    assert!(
+        row_bounds(vcx, "detail-section-required-actions-toggle".into()).is_some(),
+        "and the header still shows"
+    );
+
+    let mut resolved = snapshot;
+    m4::resolve(&mut resolved.user_action_requests[0], m4::NOW + 1, None);
+    overview.update(vcx, |o, cx| o.set_outline_loads(fixture_loads(Some(resolved)), cx));
+    draw(vcx);
+    assert!(
+        row_bounds(vcx, "required-actions-list".into()).is_none(),
+        "with nothing open the stored closed choice applies"
+    );
+    assert!(row_bounds(vcx, "detail-section-required-actions-toggle".into()).is_some());
+    assert!(!details.read_with(vcx, |d, _| d.section_is_open("required-actions")));
 }

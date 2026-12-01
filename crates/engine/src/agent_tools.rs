@@ -55,6 +55,7 @@ mod archive;
 mod await_background;
 pub use await_background::{clear_awaiting_background, declare_awaiting_background, is_awaiting_background};
 mod codespace;
+mod approved_build;
 mod directive_tools;
 pub(crate) use codespace::is_codespace_approval_key;
 pub(crate) mod command_run;
@@ -1280,7 +1281,9 @@ pub(crate) fn apply_build_approvals(jobs: &crate::build_jobs::BuildJobs, workspa
             mast_doc::materialize_work_outline(&job.space_id, &workspace.work_outline_inputs(&job.space_id))
         });
         let key = format!("build:{}", job.id);
-        let Some(request) = snapshot.user_action_requests.iter().find(|r| r.dedupe_key.as_deref() == Some(key.as_str()) && r.chat_id == job.chat_id && !r.is_open()) else { continue };
+        // The key names the job, so the card is found by it alone: an approved build's card
+        // follows its owner to a successor while `job.chat_id` stays the first owner.
+        let Some(request) = snapshot.user_action_requests.iter().find(|r| r.dedupe_key.as_deref() == Some(key.as_str()) && !r.is_open()) else { continue };
         let Some(resolution) = &request.resolution else { continue };
         let by_user = resolution.by.kind == mast_proto::WorkOutlineActorKind::User;
         // Only the user approves, and only a card that still shows exactly this job's command.
@@ -1362,12 +1365,12 @@ impl AgentToolsService {
         }
     }
 
-    pub fn set_build_jobs(&self, jobs: crate::build_jobs::BuildJobs) {
-        *lock(&self.build_jobs) = Ok(jobs);
+    pub fn set_review_dispatch(&self, dispatch: crate::review_dispatch::ReviewDispatcher) {
+        *lock(&self.review_dispatch) = Some(dispatch);
     }
 
-    pub(crate) fn set_review_dispatch(&self, dispatch: crate::review_dispatch::ReviewDispatcher) {
-        *lock(&self.review_dispatch) = Some(dispatch);
+    pub fn set_build_jobs(&self, jobs: crate::build_jobs::BuildJobs) {
+        *lock(&self.build_jobs) = Ok(jobs);
     }
 
     pub(crate) fn set_build_queue_unavailable(&self, reason: String) {
@@ -1968,6 +1971,8 @@ impl AgentToolsService {
             tools::DIRECTIVE_PROPOSE => self.directive_propose(context, arguments),
             tools::DIRECTIVE_LIST => self.directive_list(context, arguments),
             tools::DIRECTIVE_RECORD_COPY => self.directive_record_copy(context, arguments),
+            tools::APPROVED_BUILD_VERDICT => self.approved_build_verdict(context, arguments),
+            tools::APPROVED_BUILD_CONTROL => self.approved_build_control(context, arguments),
             tools::PROPOSE_APPROVAL_RULE => self.propose_approval_rule(context, arguments),
             tools::ADMIN => self.admin(context, arguments),
             tools::WORKFLOW_PACK_EXPORT
@@ -2224,7 +2229,6 @@ impl AgentToolsService {
         let snapshot = self.work_outline.snapshot(&job.space_id);
         if let Some(request) = snapshot.user_action_requests.iter().find(|request| {
             request.is_open()
-                && request.chat_id == job.chat_id
                 && request.dedupe_key.as_deref() == Some(key.as_str())
         }) {
             self.work_outline.mutate_as(

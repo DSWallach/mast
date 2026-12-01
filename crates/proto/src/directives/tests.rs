@@ -339,3 +339,193 @@ fn excerpts_match_across_whitespace_but_not_when_absent() {
     assert!(!contains_excerpt("Instead of a/b/c", "a–f"));
     assert!(!contains_excerpt("anything", "   "));
 }
+
+// ── copy retirement (IS-T4) ─────────────────────────────────────────────
+
+fn superseding(id: &str, seq: u32, created_at: i64, targets: &[&str]) -> DirectiveRecord {
+    let mut r = record(id, seq, created_at, cited());
+    r.supersedes = targets.iter().map(|t| (*t).to_owned()).collect();
+    r
+}
+
+fn target_of(views: &[DirectiveView], id: &str, now: i64) -> Option<RetireTarget> {
+    let view = views.iter().find(|v| v.id == id).unwrap();
+    retire_target(views, view, now)
+}
+
+#[test]
+fn an_approved_directive_replaced_by_a_user_cited_one_retires_its_copies_to_the_replacement() {
+    let mut old = record("old", 1, 0, agent_source());
+    old.approval = Some(approval(1));
+    let new = superseding("new", 2, 10, &["old"]);
+    let views = resolve(&[old, new], 20);
+    let target = target_of(&views, "old", 20).expect("retired");
+    assert_eq!(target.terminal_id.as_deref(), Some("new"));
+    assert_eq!(target.terminal_state, Some(TerminalState::InForce));
+    assert_eq!(target.labels, vec!["D-2".to_owned()]);
+    assert_eq!(target.text, "text of new");
+    assert!(target_of(&views, "new", 20).is_none(), "the replacement applies");
+}
+
+#[test]
+fn an_agent_only_directive_that_expires_never_retires_a_copy() {
+    // A7: `expiresWhen: At{at: 1}` on an unreviewed agent proposal resolves expired.
+    let mut agent = record("a", 1, 0, agent_source());
+    agent.expires_when = Some(DirectiveExpiry::At { at: 1 });
+    let views = resolve(&[agent], 10 * HOUR);
+    assert!(matches!(status_of(&views, "a"), DirectiveStatus::Expired { .. }));
+    assert!(!views[0].ever_in_force());
+    assert!(target_of(&views, "a", 10 * HOUR).is_none());
+}
+
+#[test]
+fn an_agent_created_directive_a_user_message_supersedes_is_not_ever_in_force() {
+    // A8: an agent controls D-a's text and a real user message cites D-b over it.
+    let agent_text = record("a", 1, 0, agent_source());
+    let replacement = superseding("b", 2, 10, &["a"]);
+    let views = resolve(&[agent_text, replacement], 20);
+    assert!(matches!(status_of(&views, "a"), DirectiveStatus::Superseded { .. }));
+    assert!(target_of(&views, "a", 20).is_none());
+
+    // The same chain with the target imported retires normally.
+    let imported = record("i", 1, 0, DirectiveSource::Import { locator: "projectMemory:PM-007".into() });
+    let replacement = superseding("b", 2, 10, &["i"]);
+    let views = resolve(&[imported, replacement], 20);
+    assert!(target_of(&views, "i", 20).is_some());
+}
+
+#[test]
+fn an_at_expiry_counts_only_after_the_clock_skew_margin() {
+    let mut cited_rule = record("a", 1, 0, cited());
+    cited_rule.expires_when = Some(DirectiveExpiry::At { at: HOUR });
+    let at = |now| target_of(&resolve(std::slice::from_ref(&cited_rule), now), "a", now);
+    assert!(at(HOUR + 1).is_none(), "expired, but inside the margin");
+    assert!(at(HOUR + limits::EXPIRY_MARGIN_MS - 1).is_none());
+    let target = at(HOUR + limits::EXPIRY_MARGIN_MS).expect("past the margin");
+    assert_eq!(target.terminal_id, None);
+    assert_eq!(target.text, EXPIRY_TIME_REASON);
+}
+
+#[test]
+fn chains_and_diamonds_end_at_the_earliest_created_terminal() {
+    let mut d7 = record("d7", 7, 0, agent_source());
+    d7.approval = Some(approval(1));
+    let d9 = superseding("d9", 9, 10, &["d7"]);
+    let d12 = superseding("d12", 12, 20, &["d9"]);
+    let views = resolve(&[d7.clone(), d9.clone(), d12], 30);
+    let target = target_of(&views, "d7", 30).unwrap();
+    assert_eq!(target.terminal_id.as_deref(), Some("d12"), "through D-9 to D-12");
+
+    // A diamond: two directives replace D-7 and both stay in force.
+    let d10 = superseding("d10", 10, 15, &["d7"]);
+    let views = resolve(&[d7, d9, d10], 30);
+    let target = target_of(&views, "d7", 30).unwrap();
+    assert_eq!(target.terminal_id.as_deref(), Some("d9"), "the earliest created");
+    assert_eq!(target.labels, vec!["D-10".to_owned(), "D-9".to_owned()]);
+}
+
+#[test]
+fn an_expired_replacement_does_not_restore_the_old_rule() {
+    let mut old = record("old", 1, 0, agent_source());
+    old.approval = Some(approval(1));
+    let mut new = superseding("new", 2, 10, &["old"]);
+    new.expires_when = Some(DirectiveExpiry::At { at: 100 });
+    let views = resolve(&[old, new], 1000);
+    assert!(matches!(status_of(&views, "new"), DirectiveStatus::Expired { .. }));
+    let target = target_of(&views, "old", 1000).unwrap();
+    assert_eq!(target.terminal_state, Some(TerminalState::Expired));
+}
+
+#[test]
+fn a_rejected_provisional_replacement_puts_the_old_rule_back() {
+    let mut old = record("old", 1, 0, agent_source());
+    old.approval = Some(approval(1));
+    let mut new = superseding("new", 2, 10, &["old"]);
+    assert!(target_of(&resolve(&[old.clone(), new.clone()], 20), "old", 20).is_some());
+    new.rejection = Some(mark(30, "wrong"));
+    assert!(target_of(&resolve(&[old, new], 40), "old", 40).is_none());
+}
+
+#[test]
+fn copies_read_their_state_from_the_directive_and_the_retirement() {
+    let mut old = record("old", 1, 0, agent_source());
+    old.approval = Some(approval(1));
+    let new = superseding("new", 2, 10, &["old"]);
+    let copy = |retirement: Option<CopyRetirement>| DirectiveCopy {
+        id: "c1".into(),
+        directive_id: "old".into(),
+        kind: DirectiveCopyKind::ClaudeMemory,
+        locator: "/m.md".into(),
+        device_id: Some("dev-a".into()),
+        hash: None,
+        retired_at: None,
+        retirement,
+        state: CopyState::default(),
+        recorded_by: None,
+        recorded_at: 1,
+    };
+    let retired = CopyRetirement {
+        at: 25,
+        by_device_id: "dev-a".into(),
+        outcome: RetirementOutcome::Retired,
+        reason: None,
+        terminal_id: Some("new".into()),
+        terminal_state: Some(TerminalState::InForce),
+        op_id: "op".into(),
+    };
+    let state = |copies: Vec<DirectiveCopy>, records: &[DirectiveRecord]| {
+        let views = resolve_directives(records, &copies, &BTreeSet::new(), 30);
+        views.into_iter().find(|v| v.id == "old").unwrap().copies[0].state.clone()
+    };
+    let both = [old.clone(), new];
+    assert_eq!(state(vec![copy(None)], &both).kind, CopyStateKind::Pending);
+    assert_eq!(state(vec![copy(None)], &both).device_id.as_deref(), Some("dev-a"));
+    assert_eq!(state(vec![copy(Some(retired.clone()))], &both).kind, CopyStateKind::Retired);
+    let owed = CopyRetirement { outcome: RetirementOutcome::Owed, ..retired.clone() };
+    assert_eq!(state(vec![copy(Some(owed))], &both).kind, CopyStateKind::Owed);
+    let refused = CopyRetirement { outcome: RetirementOutcome::Refused, ..retired.clone() };
+    assert_eq!(state(vec![copy(Some(refused))], &both).kind, CopyStateKind::Refused);
+    // The directive applies again: a retired copy is waiting to be restored.
+    assert_eq!(state(vec![copy(Some(retired))], &[old]).kind, CopyStateKind::Pending);
+    assert_eq!(state(vec![copy(None)], &[record("old", 1, 0, agent_source())]).kind, CopyStateKind::Active);
+}
+
+#[test]
+fn unknown_retirement_values_read_leniently() {
+    let r: CopyRetirement = serde_json::from_value(serde_json::json!({
+        "outcome": "somethingNew", "terminalState": "elsewhere", "at": 1
+    }))
+    .unwrap();
+    assert_eq!(r.outcome, RetirementOutcome::Unknown);
+    assert_eq!(r.terminal_state, Some(TerminalState::Unknown));
+    let state: CopyState = serde_json::from_value(serde_json::json!({"kind": "later"})).unwrap();
+    assert_eq!(state.kind, CopyStateKind::Unknown);
+}
+
+#[test]
+fn an_old_list_reply_decodes_without_an_approved_base() {
+    let old: ListDirectivesReply = serde_json::from_value(serde_json::json!({"directives": []})).unwrap();
+    assert_eq!(old.approved_base, None);
+    assert!(serde_json::to_value(&old).unwrap().get("approvedBase").is_none());
+    let reply: ListDirectivesReply = serde_json::from_value(serde_json::json!({
+        "directives": [],
+        "approvedBase": {"revisionId": "r-7", "generation": 7, "approvedAt": 1_700_000_000_000_i64}
+    }))
+    .unwrap();
+    assert_eq!(
+        reply.approved_base,
+        Some(ApprovedBase { revision_id: "r-7".into(), generation: 7, approved_at: 1_700_000_000_000 })
+    );
+    assert_eq!(serde_json::to_value(&reply).unwrap()["approvedBase"]["generation"], 7);
+}
+
+#[test]
+fn the_card_keys_and_fact_labels_are_pinned() {
+    assert_eq!(DIRECTIVE_CARD_KEY_PREFIX, "directives:");
+    assert_eq!(DIRECTIVE_AUTOCONFIRM_NOTICE_PREFIX, "directive-autoconfirm:");
+    assert_eq!(DIRECTIVE_LAPSED_NOTICE_PREFIX, "directive-lapsed:");
+    assert_eq!(
+        [CARD_FACT_NEW, CARD_FACT_DROPPED, CARD_FACT_CHANGED, CARD_FACT_AGENT_PROPOSALS, CARD_FACT_AUTO_CONFIRMS_AT],
+        ["New", "Dropped", "Changed", "Agent proposals", "Auto-confirms at"]
+    );
+}

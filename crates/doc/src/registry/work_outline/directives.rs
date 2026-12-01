@@ -24,14 +24,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use mast_proto::directives::{
-    DirectiveAcceptScope, DirectiveCopy, DirectiveCopyKind, DirectiveDecisionAction,
-    DirectiveExpiry, DirectiveKind, DirectiveRecord, DirectiveScopeKind,
-    DirectiveSetRevision, DirectiveSource, DirectiveStatus, DirectiveView, ExpireDirectiveParams,
-    ProposeDirectiveParams, RecordDirectiveCopyParams, RecordDirectiveSetRevisionParams,
-    ReviewDirectivesParams, current_entries, in_project_set, label_for, limits as dlimits,
-    resolve_directives, roles as droles, set_hash, supersedes_cycle,
+    CopyRetirement, DirectiveAcceptScope, DirectiveCopy, DirectiveCopyKind,
+    DirectiveDecisionAction, DirectiveExpiry, DirectiveKind, DirectiveRecord, DirectiveScopeKind,
+    DirectiveSetRevision, DirectiveSource, DirectiveStatus, DirectiveView,
+    DismissDirectiveCopyParams, ExpireDirectiveParams, ProposeDirectiveParams,
+    RecordDirectiveCopyParams, RecordDirectiveSetRevisionParams, RetireDirectiveCopyParams,
+    RetirementOutcome, ReviewDirectivesParams, current_entries, in_project_set, label_for,
+    limits as dlimits, resolve_directives, retire_target, roles as droles, set_hash,
+    supersedes_cycle,
 };
-use mast_proto::work_outline::{WorkItemStatus, WorkOutlineActorKind};
+use mast_proto::work_outline::{SetDirectiveAutoAcceptParams, WorkItemStatus, WorkOutlineActorKind};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
@@ -41,6 +43,10 @@ use super::*;
 pub const KIND_DIRECTIVES: &str = "directives";
 pub const KIND_DIRECTIVE_COPIES: &str = "directiveCopies";
 pub const KIND_DIRECTIVE_SET_REVISIONS: &str = "directiveSetRevisions";
+
+/// Work-items row field holding the recent `setDirectiveAutoAccept` operation ids.
+const AUTO_ACCEPT_OPS_FIELD: &str = "directiveAutoAcceptOps";
+const KEEP_AUTO_ACCEPT_OPS: usize = 16;
 
 fn unauthorized(message: impl Into<String>) -> WorkOutlineError {
     WorkOutlineError::unauthorized(message)
@@ -86,6 +92,8 @@ fn decode_copy(row: &RegistryRow) -> Option<DirectiveCopy> {
         device_id: str_field(row, "deviceId"),
         hash: str_field(row, "hash"),
         retired_at: i64_field(row, "retiredAt"),
+        retirement: field(row, "retirement"),
+        state: Default::default(),
         recorded_by: actor_field(row, "recordedBy"),
         recorded_at: i64_field(row, "recordedAt").unwrap_or(0),
     })
@@ -791,6 +799,191 @@ impl RegistryDoc {
         Ok(directive.id)
     }
 
+    fn live_copy(&self, id: &str) -> Outcome<DirectiveCopy> {
+        check_id("directive copy", id)?;
+        let row = self
+            .overlay_row(KIND_DIRECTIVE_COPIES, id)
+            .ok_or_else(|| not_found("Directive copy not found"))?;
+        decode_copy(&row).ok_or_else(|| invalid("Directive copy row is malformed"))
+    }
+
+    /// Write a copy's `retirement` value, and `retiredAt` with it (set for
+    /// `retired`, cleared otherwise). A write that changes no field of the
+    /// value is skipped.
+    fn write_copy_retirement(
+        &mut self,
+        copy: &DirectiveCopy,
+        retirement: Option<CopyRetirement>,
+    ) -> Outcome<()> {
+        let (value, retired_at) = match &retirement {
+            Some(r) => (
+                serde_json::to_value(r).unwrap_or(Value::Null),
+                (r.outcome == RetirementOutcome::Retired).then_some(r.at),
+            ),
+            None => (Value::Null, None),
+        };
+        let fields = BTreeMap::from([
+            ("retirement".to_owned(), value),
+            ("retiredAt".to_owned(), retired_at.map_or(Value::Null, |at| json!(at))),
+        ]);
+        self.commit(vec![Planned::update(KIND_DIRECTIVE_COPIES, &copy.id, fields)], &[])
+    }
+
+    /// `retireDirectiveCopy`: system only, from the device that owns the
+    /// copy (checked here and by the dispatcher). State based: the
+    /// directive is re-resolved now, so a replay after a reversal, or one
+    /// naming a replaced terminal, is refused instead of re-retiring.
+    pub fn retire_directive_copy(
+        &mut self,
+        p: &RetireDirectiveCopyParams,
+        actor: &WorkOutlineActor,
+        now_ms: i64,
+    ) -> Outcome<String> {
+        check_operation_id(&p.operation_id)?;
+        if actor.kind != WorkOutlineActorKind::System {
+            return Err(unauthorized("Only the engine retires directive copies"));
+        }
+        let copy = self.live_copy(&p.copy_id)?;
+        if copy.device_id.as_deref() != Some(actor.device_id.as_str()) {
+            return Err(unauthorized("Only the device that owns a copy retires it"));
+        }
+        if let Some(reason) = &p.reason {
+            check_text("The retirement reason", reason, dlimits::MAX_REASON_CHARS, true)?;
+        }
+        let directive = self.live_directive(&copy.directive_id)?;
+        let views = self.directive_views(&directive.space_id, now_ms);
+        let view = views
+            .iter()
+            .find(|v| v.id == directive.id)
+            .ok_or_else(|| invalid("Directive not found"))?;
+        let target = retire_target(&views, view, now_ms);
+        if p.clear {
+            if target.is_some() {
+                return Err(invalid("The directive is still retired; there is nothing to restore"));
+            }
+            // A restore keeps a tombstone (outcome `unknown`, this operation's
+            // id) instead of removing the value. The engine chains each write's
+            // operation id from the previous value's, and its replay ledger is
+            // permanent: with the value gone, retire, restore, retire again
+            // would reuse the first retire's id and replay as a no-op.
+            let tombstoned = copy.retired_at.is_none()
+                && copy.retirement.as_ref().is_some_and(|r| r.outcome == RetirementOutcome::Unknown);
+            if (copy.retirement.is_some() || copy.retired_at.is_some()) && !tombstoned {
+                let tombstone = CopyRetirement {
+                    at: now_ms,
+                    by_device_id: actor.device_id.clone(),
+                    outcome: RetirementOutcome::Unknown,
+                    reason: None,
+                    terminal_id: None,
+                    terminal_state: None,
+                    op_id: p.operation_id.clone(),
+                };
+                self.write_copy_retirement(&copy, Some(tombstone))?;
+            }
+            return Ok(copy.id);
+        }
+        if p.outcome == RetirementOutcome::Unknown {
+            return Err(invalid("Unknown retirement outcome"));
+        }
+        if p.outcome.is_done() {
+            let Some(target) = target else {
+                return Err(invalid("The directive is not retired, or was never in force"));
+            };
+            if target.terminal_id != p.terminal_id || target.terminal_state != p.terminal_state {
+                return Err(invalid("The replacement changed; retire the copy again"));
+            }
+        }
+        let next = CopyRetirement {
+            at: now_ms,
+            by_device_id: actor.device_id.clone(),
+            outcome: p.outcome,
+            reason: p.reason.as_ref().map(|r| r.trim().to_owned()),
+            terminal_id: p.terminal_id.clone(),
+            terminal_state: p.terminal_state,
+            op_id: p.operation_id.clone(),
+        };
+        let unchanged = copy.retirement.as_ref().is_some_and(|cur| {
+            (cur.outcome, &cur.reason, &cur.terminal_id, cur.terminal_state)
+                == (next.outcome, &next.reason, &next.terminal_id, next.terminal_state)
+        });
+        if !unchanged {
+            self.write_copy_retirement(&copy, Some(next))?;
+        }
+        Ok(copy.id)
+    }
+
+    /// `dismissDirectiveCopy`: the user leaves a copy as it is. Never
+    /// touches a file; the owning host keeps the outcome until the
+    /// directive stops being retired.
+    pub fn dismiss_directive_copy(
+        &mut self,
+        p: &DismissDirectiveCopyParams,
+        actor: &WorkOutlineActor,
+        now_ms: i64,
+    ) -> Outcome<String> {
+        check_operation_id(&p.operation_id)?;
+        if actor.kind != WorkOutlineActorKind::User {
+            return Err(unauthorized("Only the user dismisses a directive copy"));
+        }
+        if let Some(reason) = &p.reason {
+            check_text("The dismissal reason", reason, dlimits::MAX_REASON_CHARS, true)?;
+        }
+        let copy = self.live_copy(&p.copy_id)?;
+        if copy.retirement.as_ref().is_some_and(|r| r.outcome == RetirementOutcome::Dismissed) {
+            return Ok(copy.id);
+        }
+        let next = CopyRetirement {
+            at: now_ms,
+            by_device_id: actor.device_id.clone(),
+            outcome: RetirementOutcome::Dismissed,
+            reason: p.reason.as_ref().map(|r| r.trim().to_owned()),
+            terminal_id: None,
+            terminal_state: None,
+            op_id: p.operation_id.clone(),
+        };
+        self.write_copy_retirement(&copy, Some(next))?;
+        Ok(copy.id)
+    }
+
+    /// `setDirectiveAutoAccept`: the project's rule for directives that cite
+    /// the user. One boolean on the work-items row plus a short ring of applied
+    /// operation ids, so a delayed retry of an earlier toggle changes nothing
+    /// and cannot override a later one. User action only (checked by the
+    /// dispatcher). It never approves anything.
+    pub fn set_directive_auto_accept(
+        &mut self,
+        p: &SetDirectiveAutoAcceptParams,
+        now_ms: i64,
+    ) -> Outcome<()> {
+        check_operation_id(&p.operation_id)?;
+        check_id("work item", &p.work_item_id)?;
+        let item = self.live_item(&p.work_item_id)?;
+        self.require_space(&item.space_id)?;
+        if !item.is_project {
+            return Err(invalid("Only a project has this setting"));
+        }
+        let row = self.overlay_row(KIND_WORK_ITEMS, &p.work_item_id);
+        let mut ops: Vec<String> = row
+            .as_ref()
+            .and_then(|row| row.fields.get(AUTO_ACCEPT_OPS_FIELD))
+            .and_then(Value::as_array)
+            .map(|ops| ops.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+            .unwrap_or_default();
+        if ops.contains(&p.operation_id) {
+            return Ok(());
+        }
+        ops.push(p.operation_id.clone());
+        if ops.len() > KEEP_AUTO_ACCEPT_OPS {
+            ops.drain(..ops.len() - KEEP_AUTO_ACCEPT_OPS);
+        }
+        let set = BTreeMap::from([
+            ("directiveAutoAccept".to_owned(), json!(p.enabled)),
+            (AUTO_ACCEPT_OPS_FIELD.to_owned(), json!(ops)),
+            ("updatedAt".to_owned(), json!(now_ms)),
+        ]);
+        self.commit(vec![Planned::update(KIND_WORK_ITEMS, &p.work_item_id, set)], &[])
+    }
+
     /// Agent policy for the directive ops (called from
     /// `authorize_agent_mutation`): propose for the agent's Space root, its
     /// item or an ancestor of it; record copies of its Space's directives.
@@ -854,10 +1047,16 @@ pub fn is_directive_op(op: &str) -> bool {
             | "recordDirectiveCopy"
             | "recordDirectiveSetRevision"
             | "expireDirective"
+            | "retireDirectiveCopy"
+            | "dismissDirectiveCopy"
+            | "setDirectiveAutoAccept"
     )
 }
 
-/// Whether a mutation is a directive op.
+/// Whether a mutation is a directive op. Nothing in production calls this:
+/// the dispatcher's actor checks are explicit `matches!` blocks (user-only
+/// `ReviewDirectives`, `DismissDirectiveCopy` and `SetDirectiveAutoAccept`, system-only
+/// `RetireDirectiveCopy`), and a test covers each.
 pub fn is_directive_mutation(mutation: &WorkOutlineMutation) -> bool {
     matches!(
         mutation,
@@ -866,8 +1065,13 @@ pub fn is_directive_mutation(mutation: &WorkOutlineMutation) -> bool {
             | WorkOutlineMutation::RecordDirectiveCopy(_)
             | WorkOutlineMutation::RecordDirectiveSetRevision(_)
             | WorkOutlineMutation::ExpireDirective(_)
+            | WorkOutlineMutation::RetireDirectiveCopy(_)
+            | WorkOutlineMutation::DismissDirectiveCopy(_)
+            | WorkOutlineMutation::SetDirectiveAutoAccept(_)
     )
 }
 
+#[cfg(test)]
+mod retire_tests;
 #[cfg(test)]
 mod tests;
