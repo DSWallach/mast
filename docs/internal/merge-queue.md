@@ -212,27 +212,65 @@ and evidence intact. An explicit submit can still start a new attempt after
 failure, conflict or cancellation, including an intentional attempt on a
 different lane.
 
+## Auto-landing
+
+A Manager arms one lane per lead with `merge_queue_arm`. An armed lane lands
+completions automatically, and only onto the local
+`refs/heads/mast/int/<project>/<lead>` ref. No code path pushes or lands to
+origin, `v0.3.0` or `david-rolling`; promoting those stays a manual
+fast-forward. `main` is never auto-landed.
+
+- **Arm store.** SQLite schema v3 adds `autoland_arm` (one row per
+  `(project, lead)`: repository, integration ref, build, arming chat,
+  `accept_same_family_reviewer`, `arm_generation`, strikes, disarm reason) and
+  `autoland_strikes`. A store with a newer version is refused. An unreadable
+  arm store turns auto-landing off. Arming needs the integration ref to exist
+  and a build that no approval rule is waiting on. A lane reads unarmed once
+  the arming chat stops being the project's Manager.
+- **Flag.** Only the completion path sets `LandRequest::auto`. The driver steps
+  only `auto` requests, and the first one of a lane: a non-auto request at the
+  head never starves them, and a non-auto request that is active holds the
+  lane. An explicit submit, to `main` or to an armed ref, stays Queued and is
+  never stepped by the driver.
+- **Resolver.** `merge_queue::host::HostResolver` plans a completion only when
+  its Manager's project has exactly one armed lane and exactly one local
+  non-`mast/int` branch points at the tested commit. Anything else returns no
+  plan and the completion lands by hand.
+- **Guards.** Run in `try_land` for `auto` requests. A hold waits; a failure
+  ends the request Failed. They require an armed lane with the same repository
+  and ref, the arming Manager still current, a succeeded build with at least
+  one passed test and none failed, a reviewer different from the implementer
+  and cross-family (or a same-family one the arm accepts), the branch tip equal
+  to the tested commit, no AI attribution trailer in the landed range, and no
+  open Required Action on the item.
+- **Strikes.** Three consecutive failed auto attempts (gate failed, review
+  rejected, conflicted) disarm the lane. A landed auto request clears them.
+  Cancelled and infrastructure outcomes count none, a conflicted explicit
+  submit is not a strike, and a replayed terminal event counts once.
+  Force-cancelling an auto request disarms the lane.
+- **Verdicts.** `review_publish` calls `MergeQueue::feed_review`, which records
+  the verdict on the auto request awaiting review at the named tested commit,
+  once, and only when the publishing chat is a reviewer dispatched for the
+  item. A moved commit, a replay, a cancelled request and a verdict from any
+  other chat are ignored.
+- **Notice.** An auto landing tells the Manager once per request id, naming the
+  item, the ref, the commit the ref held before (the pre-land SHA), the tested
+  commit and the landed commit; startup replays any notice a crash lost, and
+  the notice key makes a repeat a no-op.
+- **Arming is idempotent.** `merge_queue_arm` takes `expectedGeneration` (0 for
+  a lane never armed, else the lane's `armGeneration`). Arming succeeds only
+  from that generation. A replay of an arm that took, by the same Manager with
+  the same build, returns the lane unchanged; a replay after a later disarm or
+  re-arm is refused, so it cannot re-arm a lane the Manager has since disarmed.
+- **Driver.** `spawn_driver` sleeps while nothing is armed and otherwise wakes
+  on an arm, a landing or a 15 second period.
+
 ## Follow-ups
 
-Status: deferred, nothing is wired to land. No production code calls `submit`,
-`tick` or `set_completion_hook`; the items below need product policy first
-(where each project lands, the build-command approval rule, whether automatic
-landing is on).
-
-- A real `LandPlanResolver`: where a project lands (repository, `main` or the
-  Lead's integration branch), the build command checked against the approval
-  rules, the implementer's resolved model and effort and whether it is
-  experiment-pinned, and the reviewer from `select_reviewer` over
-  `signed_in_reviewers`. Install it with
-  `review_dispatch.set_completion_hook(completion_hook(workspace, queue, resolver))`
-  and drive `MergeQueue::tick` from an engine task.
-- Feed the reviewer's verdict (from `review_publish`) to `record_verdict`.
 - Make the UI use `work_queue_with_landed`. `work_queue_read` and the health
   probe already do. The UI needs the landed refs delivered to it first.
 - `ReviewerProvenance::effort` stays `None` until `ReviewerChoice` carries one.
 
-- Apply `ReviewerChoice::config` in `ReviewDispatcher::dispatch`, and record the
-  reviewer's verdict with `record_verdict`.
 - Queue build jobs belong to the request's owner chat. Archiving that chat
   already cancels its queued and awaiting-approval jobs (the owner's other
   waiters only detach), so wiring `submit` must fail the land as Cancelled when

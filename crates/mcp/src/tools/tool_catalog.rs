@@ -314,6 +314,20 @@ pub(super) fn work_outline_catalog() -> Vec<ToolDef> {
             }, "required": ["paused", "idempotencyKey"] }),
         },
         ToolDef {
+            name: agent_tool_names::MERGE_QUEUE_ARM,
+            description: "Arm or disarm auto-landing for one lead's integration branch. Armed, the merge queue lands reviewed, tested completions only onto the local mast/int/<project>/<lead> ref; it never touches origin, main, v0.3.0 or david-rolling, which stay a manual fast-forward. Arming needs buildArgv and expectedGeneration. Only the project's Manager can call it.",
+            input_schema: json!({ "type": "object", "properties": {
+                "lead": { "type": "string" },
+                "armed": { "type": "boolean" },
+                "buildArgv": { "type": "array", "items": { "type": "string" }, "description": "Required to arm." },
+                "buildTimeoutSecs": { "type": "integer" },
+                "acceptSameFamilyReviewer": { "type": "boolean" },
+                "reason": { "type": "string", "description": "Why, when disarming." },
+                "expectedGeneration": { "type": "integer", "minimum": 0, "description": "Required to arm: 0 for a lane never armed, else the armGeneration you last read. A replay of an arm that took is a no-op; a stale one is refused." },
+                "projectId": { "type": "string", "description": "Defaults to the project you manage." }
+            }, "required": ["lead", "armed"] }),
+        },
+        ToolDef {
             name: agent_tool_names::CREATE_CHILD,
             description: "Create a work item under your chat's item, a descendant, or an item inside your project. The item records your chat as its creator. Required: title and idempotencyKey. Optional: description, parentWorkItemId, status. Without parentWorkItemId, a chat inside a project creates the item in the project's worker destination (e.g. its \"Tasks\" container) when it has one, otherwise under your own item; the reply says which (resolvedToWorkerDestination). Inside a project you may also name any item of that project (e.g. a sibling Tasks container) as parentWorkItemId.",
             input_schema: json!({

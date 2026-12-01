@@ -45,6 +45,9 @@ pub struct LandPlan {
     /// The reviewer to record on the request, from
     /// [`select_reviewer`](crate::review_dispatch::select_reviewer).
     pub reviewer: Option<ReviewerChoice>,
+    /// Land through the auto-landing driver: the request is flagged `auto`
+    /// and its guards apply. Only a resolver that serves an armed lane sets it.
+    pub auto: bool,
 }
 
 /// Decides how a completion lands. `Ok(None)` means this item does not land
@@ -119,6 +122,7 @@ pub fn land_for_completion(
             },
             Some(&submission),
             plan.reviewer,
+            plan.auto,
         )
         .map(Some)
         .map_err(|error| error.to_string())

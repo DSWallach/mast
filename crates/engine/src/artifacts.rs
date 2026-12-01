@@ -746,6 +746,8 @@ struct Inner {
     agent_publish_serial: Mutex<()>,
     manager_publish_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     manager_commit_hook: Mutex<Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>>,
+    /// Told of every review a chat publishes, after the artifact is stored.
+    review_published_hook: Mutex<Option<ReviewPublishedHook>>,
     /// The watcher's file list (`(artifact id, stored path)` of this device's live
     /// artifacts) with the artifact-rows generation it was built at. The watcher polls
     /// every [`WATCH_INTERVAL`]; decoding every row (revision lists included) each time
@@ -759,6 +761,9 @@ struct Inner {
     /// The user's home directory (deny-list anchor); `$HOME` by default.
     home: Mutex<Option<PathBuf>>,
 }
+
+/// Called with the publishing chat and the stored review sidecar.
+pub type ReviewPublishedHook = Arc<dyn Fn(&str, &mast_proto::ReviewSidecar) + Send + Sync>;
 
 /// The engine's planning artifact service (one per engine; cheap to clone).
 #[derive(Clone)]
@@ -816,6 +821,7 @@ impl ArtifactsService {
                 agent_publish_serial: Mutex::new(()),
                 manager_publish_hook: Mutex::new(None),
                 manager_commit_hook: Mutex::new(None),
+                review_published_hook: Mutex::new(None),
                 watch_index: Mutex::new(None),
                 watch_index_builds: std::sync::atomic::AtomicU64::new(0),
                 render: Arc::new(RenderBroker::default()),
@@ -835,6 +841,11 @@ impl ArtifactsService {
     #[doc(hidden)]
     pub fn set_manager_commit_hook(&self, hook: Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>) {
         *lock(&self.inner.manager_commit_hook) = hook;
+    }
+
+    /// Install the observer of published reviews (the merge queue's verdict feed).
+    pub fn set_review_published_hook(&self, hook: Option<ReviewPublishedHook>) {
+        *lock(&self.inner.review_published_hook) = hook;
     }
 
     /// Test seam: while set, provenance stamp writes fail.
@@ -3029,6 +3040,10 @@ impl ArtifactsService {
             expected_base: None,
             by: caller.actor(),
         })?;
+        let hook = lock(&self.inner.review_published_hook).clone();
+        if let Some(hook) = hook {
+            hook(&caller.chat_id, &review);
+        }
         Ok(
             json!({"artifactId": reply.artifact_id, "revision": reply.revision,
             "url": reply.url, "storedPath": reply.stored_path, "changed": reply.changed}),

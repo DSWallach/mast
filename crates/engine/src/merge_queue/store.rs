@@ -1,13 +1,15 @@
 //! SQLite store for `merge-queue.sqlite3`. The pattern (user_version, WAL,
 //! `synchronous=FULL`, refuse a newer version) follows `build_jobs/store.rs`.
 //!
-//! # Schema (version 2)
+//! # Schema (version 3)
 //!
 //! ```text
 //! requests(seq PK AUTOINCREMENT, id UNIQUE, repo, target_ref, work_item_id, tested_sha, state,
 //!          data JSON)                              -- the whole LandRequest
 //! completion_attempts(operation_id PK, request_id)
 //! landings(request_id PK, work_item_id, landed_at, data JSON)   -- the whole LandedRecord
+//! autoland_arm(project_id, lead, PK(project_id, lead), data JSON)  -- see `autoland`
+//! autoland_strikes(attempt_id PK, project_id, lead)               -- one row per counted strike
 //! ```
 //!
 //! A partial unique index allows one `building` or `awaiting_review` row per
@@ -20,7 +22,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::de::DeserializeOwned;
 use std::{path::Path, sync::Mutex};
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 fn store_error(error: impl std::fmt::Display) -> MergeQueueError {
     MergeQueueError::Store(error.to_string())
@@ -75,7 +77,12 @@ impl Store {
                  CREATE INDEX IF NOT EXISTS landings_item ON landings(work_item_id, landed_at);
                  CREATE TABLE IF NOT EXISTS completion_attempts(
                    operation_id TEXT PRIMARY KEY, request_id TEXT NOT NULL);
-                 PRAGMA user_version=2;",
+                 CREATE TABLE IF NOT EXISTS autoland_arm(
+                   project_id TEXT NOT NULL, lead TEXT NOT NULL, data TEXT NOT NULL,
+                   PRIMARY KEY(project_id, lead));
+                 CREATE TABLE IF NOT EXISTS autoland_strikes(
+                   attempt_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, lead TEXT NOT NULL);
+                 PRAGMA user_version=3;",
             )
             .map_err(store_error)?;
             tx.commit().map_err(store_error)?;
@@ -333,5 +340,157 @@ impl Store {
             "SELECT data FROM landings WHERE work_item_id=?1 ORDER BY landed_at DESC, rowid DESC",
             &[work_item_id],
         )
+    }
+
+    /// The arm record of one lane, if it was ever armed.
+    pub fn arm(
+        &self,
+        project_id: &str,
+        lead: &str,
+    ) -> Result<Option<super::autoland::ArmRecord>, MergeQueueError> {
+        self.with(|c| {
+            c.query_row(
+                "SELECT data FROM autoland_arm WHERE project_id=?1 AND lead=?2",
+                [project_id, lead],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+        })?
+        .map(decode)
+        .transpose()
+    }
+
+    /// Every arm record: the driver reads them to know which lanes to step.
+    pub fn arms(&self) -> Result<Vec<super::autoland::ArmRecord>, MergeQueueError> {
+        self.rows("SELECT data FROM autoland_arm ORDER BY project_id, lead", &[])
+    }
+
+    /// Write an arm record. `expected_generation` is the `arm_generation` the
+    /// caller read (`None` for a lane never armed); a record changed since is
+    /// not overwritten, so two writers cannot interleave an arm and a disarm.
+    pub fn save_arm(
+        &self,
+        record: &super::autoland::ArmRecord,
+        expected_generation: Option<u64>,
+    ) -> Result<bool, MergeQueueError> {
+        let data = serde_json::to_string(record).map_err(store_error)?;
+        self.with(|c| {
+            let tx = c.transaction()?;
+            let current: Option<String> = tx
+                .query_row(
+                    "SELECT data FROM autoland_arm WHERE project_id=?1 AND lead=?2",
+                    [&record.project_id, &record.lead],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let current_generation = current
+                .as_deref()
+                .and_then(|text| serde_json::from_str::<super::autoland::ArmRecord>(text).ok())
+                .map(|arm| arm.arm_generation);
+            if current.is_some() != expected_generation.is_some()
+                || current_generation != expected_generation
+            {
+                return Ok(false);
+            }
+            tx.execute(
+                "INSERT INTO autoland_arm(project_id, lead, data) VALUES(?1,?2,?3)
+                 ON CONFLICT(project_id, lead) DO UPDATE SET data=excluded.data",
+                params![record.project_id, record.lead, data],
+            )?;
+            tx.commit()?;
+            Ok(true)
+        })
+    }
+
+    /// Count one strike for an attempt, once. Returns the lane's consecutive
+    /// strikes after the write and whether this attempt was new. Atomic with
+    /// the arm record, so a replay never counts twice and the third strike
+    /// disarms in the same transaction.
+    pub fn add_strike(
+        &self,
+        attempt_id: &str,
+        project_id: &str,
+        lead: &str,
+        limit: u32,
+    ) -> Result<(u32, bool), MergeQueueError> {
+        self.with(|c| {
+            let tx = c.transaction()?;
+            let new = tx.execute(
+                "INSERT OR IGNORE INTO autoland_strikes(attempt_id, project_id, lead)
+                 VALUES(?1,?2,?3)",
+                [attempt_id, project_id, lead],
+            )? == 1;
+            let data: Option<String> = tx
+                .query_row(
+                    "SELECT data FROM autoland_arm WHERE project_id=?1 AND lead=?2",
+                    [project_id, lead],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let mut strikes = 0;
+            if let Some(mut arm) = data
+                .as_deref()
+                .and_then(|text| serde_json::from_str::<super::autoland::ArmRecord>(text).ok())
+            {
+                if new {
+                    arm.strikes += 1;
+                    if arm.strikes >= limit && arm.armed {
+                        arm.armed = false;
+                        arm.arm_generation += 1;
+                        arm.disarm_reason = Some("three consecutive failed auto-lands".into());
+                    }
+                    tx.execute(
+                        "UPDATE autoland_arm SET data=?3 WHERE project_id=?1 AND lead=?2",
+                        params![project_id, lead, serde_json::to_string(&arm).unwrap_or_default()],
+                    )?;
+                }
+                strikes = arm.strikes;
+            }
+            tx.commit()?;
+            Ok((strikes, new))
+        })
+    }
+
+    /// A landed auto request clears the lane's strikes. Idempotent.
+    pub fn clear_strikes(&self, project_id: &str, lead: &str) -> Result<(), MergeQueueError> {
+        self.with(|c| {
+            let tx = c.transaction()?;
+            let data: Option<String> = tx
+                .query_row(
+                    "SELECT data FROM autoland_arm WHERE project_id=?1 AND lead=?2",
+                    [project_id, lead],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(mut arm) = data
+                .as_deref()
+                .and_then(|text| serde_json::from_str::<super::autoland::ArmRecord>(text).ok())
+                && arm.strikes != 0
+            {
+                arm.strikes = 0;
+                tx.execute(
+                    "UPDATE autoland_arm SET data=?3 WHERE project_id=?1 AND lead=?2",
+                    params![project_id, lead, serde_json::to_string(&arm).unwrap_or_default()],
+                )?;
+            }
+            tx.commit()
+        })
+    }
+
+    /// The oldest unfinished `auto` request of a lane, whatever sits ahead of it.
+    pub fn first_auto(
+        &self,
+        repo: &str,
+        target_ref: &str,
+    ) -> Result<Option<LandRequest>, MergeQueueError> {
+        Ok(self
+            .rows::<LandRequest>(
+                "SELECT data FROM requests WHERE repo=?1 AND target_ref=?2
+                   AND state IN ('queued','building','awaiting_review')
+                 ORDER BY (state='queued'), seq",
+                &[repo, target_ref],
+            )?
+            .into_iter()
+            .find(|request| request.auto))
     }
 }

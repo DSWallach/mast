@@ -36,6 +36,8 @@
 //! approval rules (or sets `awaiting_approval`), and is the one that decides
 //! whose verdict to record.
 
+pub mod autoland;
+pub mod host;
 pub mod changelog;
 pub mod completion;
 mod git;
@@ -261,6 +263,10 @@ pub struct LandRequest {
     pub(crate) completion_operation_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) retry: Option<SavedRetry>,
+    /// Submitted by an automatic completion, so the auto-landing driver may
+    /// step it and its guards apply. Only the completion path sets it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto: bool,
     /// Times the request was requeued because the target moved.
     pub attempts: u32,
     pub created_at: i64,
@@ -374,6 +380,10 @@ struct Inner {
     model_fit_sink: Mutex<Option<tokio::sync::mpsc::UnboundedSender<LandRequest>>>,
     /// Set while a [`MergeQueue::tick`] runs, so an overlapping tick does nothing.
     ticking: std::sync::atomic::AtomicBool,
+    /// The registry-backed checks and the Manager notice for auto-landing.
+    policy: Mutex<Option<Arc<dyn autoland::AutolandPolicy>>>,
+    /// Wakes the auto-landing driver when a lane is armed.
+    arm_wake: tokio::sync::Notify,
     /// Counts landings, so a watcher wakes on each one.
     landings: tokio::sync::watch::Sender<u64>,
 }
@@ -514,6 +524,8 @@ impl MergeQueue {
                 terminal_sink: Mutex::new(None),
                 model_fit_sink: Mutex::new(None),
                 ticking: std::sync::atomic::AtomicBool::new(false),
+                policy: Mutex::new(None),
+                arm_wake: tokio::sync::Notify::new(),
                 landings: tokio::sync::watch::channel(0).0,
             }),
         })
@@ -569,6 +581,7 @@ impl MergeQueue {
     }
 
     fn emit_terminal(&self, changes: &mut ChangeGuard<'_>, request: &LandRequest) {
+        self.account_auto_end(request);
         if self.inner.terminal_sink.lock().unwrap_or_else(|e| e.into_inner()).is_some()
             && let Some(result) = request.terminal_result()
         {
@@ -632,6 +645,11 @@ impl MergeQueue {
                         if let Some(hook) = hook {
                             hook(&landing.0, &landing.1);
                         }
+                        if landing.0.auto
+                            && let Some(policy) = self.policy()
+                        {
+                            policy.landed(&landing.0, &landing.1);
+                        }
                     }
                 },
             ));
@@ -655,7 +673,7 @@ impl MergeQueue {
     /// unfinished, landed or rejected request returns that request; one that
     /// conflicted, failed or was cancelled may be submitted again.
     pub fn submit(&self, new: NewLandRequest) -> Result<LandRequest, MergeQueueError> {
-        self.submit_attempt(new, None, None)
+        self.submit_attempt(new, None, None, false)
     }
 
     fn submit_attempt(
@@ -663,6 +681,7 @@ impl MergeQueue {
         new: NewLandRequest,
         completion: Option<&completion::CompletionSubmission<'_>>,
         reviewer: Option<ReviewerChoice>,
+        auto: bool,
     ) -> Result<LandRequest, MergeQueueError> {
         if !safe_id(&new.work_item_id) {
             return Err(invalid("workItemId must be letters, digits, '-' or '_'"));
@@ -809,6 +828,7 @@ impl MergeQueue {
             completion_operation_id: completion
                 .map(|submission| submission.operation_id.to_owned()),
             retry,
+            auto: auto && completion.is_some(),
             attempts: 0,
             created_at: now,
             updated_at: now,
@@ -1015,6 +1035,7 @@ impl MergeQueue {
             cut(&reason, MAX_NOTE_BYTES),
             TerminalOutcome::Cancelled,
         )?;
+        self.disarm_after_force_cancel(&request);
         Ok(request)
     }
 
@@ -1073,6 +1094,31 @@ impl MergeQueue {
     pub fn step(&self, repo: &str, target_ref: &str) -> Result<StepOutcome, MergeQueueError> {
         let mut changes = self.changes();
         let Some(mut request) = self.inner.store.lane_head(repo, target_ref)? else {
+            return Ok(StepOutcome::Idle);
+        };
+        if let Err(error) = retry_pin_intent(&self.inner.root, &self.inner.store, &request.id) {
+            return self.wait(&mut request, format!("tested pin recovery blocked: {error}"));
+        }
+        match request.state {
+            LandState::Queued => self.prepare(&mut changes, &mut request),
+            LandState::Building => self.check_build(&mut changes, &mut request),
+            LandState::AwaitingReview => self.try_land(&mut changes, &mut request),
+            _ => Ok(StepOutcome::Idle),
+        }
+    }
+
+    /// [`Self::step`] for the auto-landing driver: works on the oldest
+    /// unfinished `auto` request of the lane. A lane whose active request is
+    /// not `auto` is left to whoever drives that request.
+    pub(crate) fn step_auto(&self, repo: &str, target_ref: &str) -> Result<StepOutcome, MergeQueueError> {
+        let mut changes = self.changes();
+        let Some(head) = self.inner.store.lane_head(repo, target_ref)? else {
+            return Ok(StepOutcome::Idle);
+        };
+        if head.state != LandState::Queued && !head.auto {
+            return Ok(StepOutcome::Idle);
+        }
+        let Some(mut request) = self.inner.store.first_auto(repo, target_ref)? else {
             return Ok(StepOutcome::Idle);
         };
         if let Err(error) = retry_pin_intent(&self.inner.root, &self.inner.store, &request.id) {
@@ -1662,6 +1708,16 @@ impl MergeQueue {
                 TerminalOutcome::Infra(InfraKind::Store),
             );
         };
+        if request.auto
+            && let Err(refusal) = self.auto_guard(request)
+        {
+            return match refusal {
+                autoland::Refusal::Hold(reason) => self.wait(request, reason),
+                autoland::Refusal::Fail(reason, outcome) => {
+                    self.finish(changes, request, LandState::Failed, reason, outcome)
+                }
+            };
+        }
         let repo = PathBuf::from(&request.repo);
         if let Some(user) = git::branch_in_use(&repo, &request.target_ref)? {
             let reason = format!(

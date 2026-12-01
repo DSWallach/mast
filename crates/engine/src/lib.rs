@@ -1037,6 +1037,11 @@ impl EngineCore {
                 tracing::warn!(%error, "model-fit queue capture unavailable");
             }
         }
+        if !soak && let Some(queue) = &merge_queue {
+            merge_queue::host::install(
+                &workspace, &work_item_launch, queue, &review_dispatch, &artifacts, work_queue_cancel.clone(),
+            );
+        }
         let peer_outbound_cancel = tokio_util::sync::CancellationToken::new();
         if !soak {
             // Worker reports queued for chats here by devices this one paired with.
