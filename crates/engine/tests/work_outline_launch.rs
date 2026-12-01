@@ -3427,6 +3427,11 @@ fn mock_turns_with(mock: &InstructionMockHarness, text: &str) -> usize {
     mock.turns().iter().filter(|turn| turn.prompt.contains(text)).count()
 }
 
+/// Runs the mock was asked to start, including ones that failed before their turn began.
+fn mock_runs_with(mock: &InstructionMockHarness, text: &str) -> usize {
+    mock.runs().iter().filter(|run| run.prompt.contains(text)).count()
+}
+
 /// A Manager, settled and holding the role, handed off by hand to a settled successor.
 async fn handed_off_manager(rig: &Rig, name: &str) -> (String, String) {
     mark_project(rig).await;
@@ -8871,7 +8876,7 @@ async fn a_successor_first_turn_failure_after_takeover_stays_on_the_successor_an
     let args = json!({ "summary": "Continue late [fail-before-start]", "idempotencyKey": "late-key" });
     let reply = call_tool(&rig, lease.token(), "hand_off_orchestrator", args.clone()).await.unwrap();
     let successor = reply["chatId"].as_str().unwrap().to_owned();
-    wait_for(|| mock_turns_with(&rig.mock, "Continue late") >= 1, "the successor's first turn to be attempted").await;
+    wait_for(|| mock_runs_with(&rig.mock, "Continue late") >= 1, "the successor's first turn to be attempted").await;
     wait_for(|| !rig.core.sessions.turn_in_flight(&source), "the predecessor's turn to end").await;
     let chats = rig.core.workspace.read_chats().unwrap().len();
     // Asking again goes to the same successor; the predecessor is neither revived nor handed off again.

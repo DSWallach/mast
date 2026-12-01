@@ -840,7 +840,7 @@ pub(crate) fn peer_catalog() -> Vec<ToolDef> {
     vec![
         ToolDef {
             name: "peer_push_branch",
-            description: "Send a local branch to this paired device over the peer link (no SSH): it is filed as `peer/<peer>/<branch>` in the repository of one of its Spaces, with a worktree Mast creates for it. Nothing else on the device is touched, and a branch someone has checked out is never overwritten. Sending the same branch again fast-forwards a clean worktree. Returns `worktreePath` and `peerBranch`: start the worker there with create_chat (project, cwd = worktreePath, branch = peerBranch, parent = your own chat id), then bring its commits back with peer_fetch_branch. The device needs the `base` commit; omit `base` to send the whole history.",
+            description: "Send a local branch to this paired device over the peer link (no SSH): it is filed as `peer/<peer>/<branch>` in the repository of one of its Spaces, with a worktree Mast creates for it. Nothing else on the device is touched, and a branch someone has checked out is never overwritten. Returns `worktreePath` and `peerBranch`: start the worker there with create_chat (project, cwd = worktreePath, branch = peerBranch, parent = your own chat id), then bring its commits back with peer_fetch_branch. The device needs the `base` commit; omit `base` to send the whole history.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
