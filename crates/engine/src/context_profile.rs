@@ -899,8 +899,7 @@ mod tests {
             "# Space Rules\nRead the plan before editing. Keep commits small.\n\
              ## Git Habits\nOne branch per task; no force pushes.\n\
              ## Build Slots\nRun builds on the shared builder, one job per slot.\n\
-             \n\n[Dropped sections available via context_read_slice agents:<heading>: Crate Map, Storage Contracts, Review Rules, Code Fence Example]\n"
-                .replace("\n\n\n\n", "\n\n")
+             \n[Dropped sections available via context_read_slice agents:<heading>: Crate Map, Storage Contracts, Review Rules, Code Fence Example]\n"
         );
         let silent = compiled(ProfileRole::Worker, PacketTier::Tier1, &[], None, false);
         assert!(!silent.text.contains("Dropped sections"));
@@ -966,7 +965,7 @@ mod tests {
         let rows = usage_diagnostics(&slice);
         assert!(rows.iter().all(|r| r.category == "context_profile" && r.method == "bytesOnly"));
         let rules = rows.iter().find(|r| r.id == "context_profile:space-rules").unwrap();
-        assert_eq!((rules.stage.as_str(), rules.bytes), ("kept", 62));
+        assert_eq!((rules.stage.as_str(), rules.bytes), ("kept", 63));
         let map = rows.iter().find(|r| r.id == "context_profile:crate-map").unwrap();
         assert_eq!((map.stage.as_str(), map.bytes), ("dropped:otherTier", 0));
         assert_eq!(rows.last().unwrap().bytes, slice.text.len() as u64);

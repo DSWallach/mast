@@ -92,7 +92,7 @@ pub const INTERNAL_TOOL_CALLS: [&str; 7] = [
 ];
 
 /// Catalog description of `context_read_slice`.
-pub const TOOL_DESCRIPTION: &str = "Read part of your plan without loading all of it, cut at headings. Pass plan, plan#<anchor> or agents:<heading> (a Space rule section); the reply has nextAnchor when more follows and a replayId you can cite after dropping the text.";
+pub const TOOL_DESCRIPTION: &str = "Read part of your plan without loading all of it, cut at headings. Pass plan, plan#<anchor> or agents:<heading>; the reply has nextAnchor when more follows and a replayId you can cite after dropping the text.";
 
 /// Catalog input schema of `context_read_slice`.
 pub fn tool_input_schema() -> Value {
