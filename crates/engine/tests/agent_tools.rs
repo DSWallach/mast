@@ -12729,17 +12729,6 @@ struct ApprovedRig {
     _leases: Vec<mast_engine::agent_tools::AgentTokenLease>,
 }
 
-fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-C"])
-        .arg(dir)
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
-    String::from_utf8_lossy(&out.stdout).trim().to_owned()
-}
-
 /// A Manager (`CHAT`), a worker, a reviewer on the same item with a Started dispatch record, a
 /// real repository with one commit, and a build queue on a fake remote host.
 async fn approved_rig(with_queue: bool) -> ApprovedRig {
