@@ -52,6 +52,9 @@ use crate::composer::{ComposerInput, ComposerInputEvent, Wizard, WizardStep};
 use crate::state::{AppState, Indicator};
 use crate::theme::Theme;
 
+#[path = "directive_card.rs"]
+mod directive_card;
+
 /// Re-reads of a reply Turn the host still lists as queued before it counts
 /// as accepted (a remote or offline host drains it later).
 const REPLY_PROBES: usize = 6;
@@ -400,6 +403,10 @@ pub(crate) enum RequiredActionsEvent {
     OpenItem { space_id: String, item_id: String },
     /// Review proposals in the owning item's or Space's details.
     OpenProposals { space_id: String, item_id: String },
+    /// "Open diff" on a project's directive card: the hand-off contents.
+    OpenDirectiveDiff { space_id: String, item_id: String },
+    /// The compact directive line of an item page: reveal its Directives section.
+    OpenDirectives { space_id: String, item_id: String },
     /// The global surface's close button.
     Close,
 }
@@ -424,6 +431,8 @@ pub(crate) struct RequiredActionsList {
     handoff_chat_links_pending: HashSet<String>,
     /// The request whose resolve note is open (one at a time).
     pub(crate) resolving: Option<String>,
+    /// The directive cards drawn here, by project item id.
+    directive_cards: HashMap<String, directive_card::CardState>,
     decision: Option<String>,
     /// Explicit detail visibility choices for open requests.
     info_visibility: HashMap<String, bool>,
@@ -538,6 +547,7 @@ impl RequiredActionsList {
             handoff_chat_links: HashMap::new(),
             handoff_chat_links_pending: HashSet::new(),
             resolving: None,
+            directive_cards: HashMap::new(),
             decision: None,
             info_visibility: HashMap::new(),
             single_open: false,
@@ -1501,6 +1511,9 @@ impl RequiredActionsList {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if row.directive_review && row.resolution.is_none() {
+            return directive_card::render(self, &row, theme, cx);
+        }
         let id = row.request_id.clone();
         let open = row.resolution.is_none();
         // A card with a proposal's title but without the marker is a lookalike: Accept stays off.
@@ -2770,6 +2783,7 @@ fn group_heading(group: ActionGroup, count: usize, theme: &Theme) -> gpui::Div {
 impl Render for RequiredActionsList {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(cx).clone();
+        self.watch_directive_focus(window, cx);
         let rows = self.rows();
         let pending =
             pending_native_inputs(self.state.read(cx), &self.spaces, &self.chats, &self.scope);

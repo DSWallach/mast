@@ -5,8 +5,9 @@ steer future work, such as "Desktop slots a–f; heavy cap 2 in a–d, 1 in e/f"
 The ledger stores each directive once, with an identity, a source and a status,
 so a later directive can retire an earlier one everywhere instead of a model
 re-copying both into every hand-off. This page covers the model and the
-protocol (IS-T1). Successor delivery, the Needs You card and copy retirement
-come in later tasks.
+protocol (IS-T1) and, from "Enforcement" below, what successors and live chats
+get (IS-T2), then copy retirement (IS-T4) and the Needs You card and
+notices ("The review card" below, IS-T3).
 
 Code: `crates/proto/src/directives.rs` (wire types and the shared resolver),
 `crates/doc/src/registry/work_outline/directives.rs` (rows and write rules),
@@ -76,9 +77,10 @@ The view's `text` is the approved edit when there is one, else the proposal
 | `recordDirectiveCopy` | yes | its own Space's directives | yes |
 | `recordDirectiveSetRevision` | yes, and only the user may mark a set approved | never | yes |
 | `expireDirective` | yes | never | yes |
+| `setDirectiveAutoAccept` (a project's skip-review rule) | yes | **never**, admin grant or not | never |
 
-The dispatcher refuses a non-user `reviewDirectives` before the agent or admin
-policy runs. This is stricter than instruction proposals, which an
+The dispatcher refuses a non-user `reviewDirectives` (and a non-user
+`setDirectiveAutoAccept`) before the agent or admin policy runs. This is stricter than instruction proposals, which an
 admin-granted agent may approve.
 
 On the same device, rejecting an approved directive is refused ("retire it
@@ -171,6 +173,165 @@ proposal …") onto the old one in the same batch, so stale proposals no longer
 wait for someone to remember them (case C5). A proposal that was already
 reviewed cannot be superseded.
 
+## Retiring copies
+
+The status has no writer, so retirement is a level-triggered reconcile
+(`crates/engine/src/directives/retire.rs`): for each copy this device owns, it
+compares what the directive should show now (`retire_target`) with the copy's
+`retirement` value and moves it in either direction. It runs at startup, on any
+registry change (a synced batch included, which covers a peer connecting) and on
+a five-minute tick, single-flight, at most 64 copies per pass. A pass takes a window of the
+copies that need work, starting where the last pass of that Space stopped, so copies that stay
+stuck (a diagnostic is looked at again every pass) cannot starve the ones behind them.
+Acceptance and failure cases: `docs/internal/is-t4-acceptance-matrix.md`.
+
+**Which directives.** Only one that was ever in force: an approval is recorded, or
+its source is a verified user message, or it is superseded by an in-force directive
+and was not created by an agent (an imported rule a user-cited directive replaces).
+An agent-only directive never retires a copy, even when the resolver reads it
+`expired` (an `At` expiry) or `rejected (unreviewed)`. An `At` expiry counts only
+ten minutes after the time on the local clock; the skew beyond that is accepted.
+
+**The terminal replacement.** The copy names the replacement at the end of the
+`supersedes` chain (the earliest-created one when several remain) and its state. An
+expired replacement does not bring the old rule back: the banner reads
+"superseded by D-9 (expired)".
+
+**The `retirement` value.** One last-writer-wins value on the copy row
+(`at`, `byDeviceId`, `outcome`, `reason`, `terminalId`, `terminalState`, `opId`), written
+with `retiredAt` in one batch. Outcomes: `retired`, `owed` (a document that still
+holds the stale text), `refused`, `missing`, `unrelated`, `changedDuringWrite`,
+`editedSinceRetire`, `orphanedDevice`, `dismissed`, `unsupportedKind`, `overCap`
+(copies beyond the first 32 of a directive are left alone). The read side derives a
+typed `state` per copy (`pending`, `retired`, `owed`, ... with the owning device id)
+that IS-T3 draws; a copy whose device is not in the registry reads `orphanedDevice`.
+
+**Restore leaves a tombstone.** A restore does not remove the value: it writes
+`outcome: unknown` with the restore's operation id and clears `retiredAt`. Readers treat it
+as absent. The engine chains each write's operation id from the previous value's, and its
+replay ledger is permanent, so with the value gone retire, restore, retire again would reuse the
+first retire's id and replay as a no-op.
+
+**Who writes.** `retireDirectiveCopy` accepts only the system actor of the device that
+owns the copy. It is state based: it re-resolves the directive when it applies and
+refuses unless the directive is retired and ever in force and the named terminal
+still matches, so a late replay after a reversal cannot retire again. The engine
+derives the operation id from the copy, the desired state and the previous
+retirement's op id, so a retry replays and retire, restore, retire is three writes.
+`dismissDirectiveCopy` is user only and never touches a file. Both ops are in
+`is_directive_op`, which the assistant bridge refuses.
+
+**Claude memory notes** (`directives/memory.rs`). The owning device writes only inside
+the allowlist it computes itself: `<home>/.claude/projects/<key>/memory/` for the
+Space's folder and its `.worktrees/*` (`<key>` is the absolute path with every
+character outside `A-Za-z0-9-` replaced by `-`), plus directories from the
+`directive-memory-roots.json` file in the data directory (a JSON array of absolute
+paths; see "The extra-roots file" below). A locator from a row is a request: it must be an absolute path to a regular
+`*.md` note (not `MEMORY.md`, not a symlink, at most 256 KiB, UTF-8, no BOM or CRLF)
+whose canonical parent is an allowed `memory` directory, and the note must relate to
+the directive (its recorded hash matches, or the token matcher scores it at least 0.35).
+The marker is textual frontmatter under `metadata:` (`status: superseded`,
+`supersededById`, `terminalState`, `supersededBy`, `retiredIndexLine`, `retiredFrom`,
+`bannerSha`), one banner line first in the body, and the note's `MEMORY.md` index line
+rewritten (`... — SUPERSEDED by D-3`). Retire order is note, index, row; restore order
+is index, note, row; a crash between steps is finished by the next pass. `MEMORY.md` is held to the
+same rules as a note (no symlink, regular file, size cap, no BOM or CRLF) and is checked before
+the note is written, and a restore first checks that the note can be restored before it touches
+the index. The index line keeps the whole link (`- [Title](file.md)`), so a title with a dash in
+it is not cut. The wanted state is decided inside the note's lock from the ledger as it is then:
+a decision made before a rejection is never applied after it, and a retirement whose row the
+registry refuses is looked at again at once, so no banner, delta or proposal is left behind.
+A reversal whose restore is refused (a root no longer allowed, an unreadable note) keeps the
+`refused` claim with its reason and tries again; only a note that is gone clears it. Restore strips
+exactly what was added and checks the result against `retiredFrom`, so an edited note
+reads `editedSinceRetire` and is left alone. Every write is a temp file created with
+`O_EXCL|O_NOFOLLOW` in the same directory, the mode kept, the parent and content
+checked again just before the rename, under a per-note and per-directory lock.
+
+**The extra-roots file.** The engine setting that widens the memory allowlist is a file
+in the engine's data directory, with no UI: `directive-memory-roots.json`, a JSON array of
+absolute directory paths, edited by hand on the device that owns the notes. Worktrees
+outside the Space's folder (whose Claude memory the default roots do not cover) are the
+use. Each entry goes through the same checks as a default root: it must be an absolute path
+to an existing directory, it is canonicalized (a symlink becomes its target, and the
+filesystem root is never a root), and a note in it is still written only when its canonical
+parent is a directory named `memory`, it is a regular `*.md` file that is not `MEMORY.md`
+and not a symlink, and it relates to the directive. A malformed file is ignored whole and a
+relative entry is dropped. The file is read on every pass and the roots are checked again
+at each write, so an edit needs no restart; a copy that was refused as outside the allowed
+directories is retried on the next pass and written once its directory is listed.
+
+**Documents.** `artifact:` and `repo:` copies, and an absolute file path outside the
+repository (`file:<deviceId>:<path>`), get one owed-update delta
+(`docs/internal/living-docs.md`). The copy reads `owed` until the document stops holding
+the wording. The reconcile reads a `repo:` file under the Space folder, or an `artifact:`
+through the artifact store (same Space, this device, UTF-8, at most 256 KiB), and
+never a `file:` document. A reversal clears the delta; a document already updated to the
+replacement's wording (the copy read `retired`) is owed the inverse edit instead, a delta keyed
+`directive-restored:<id>` ("D-m is back in force: restore ..."), which clears when the
+directive retires again or the user dismisses it.
+
+**Instructions** (`directives/retire/instructions.rs`). The engine never rewrites a Work
+Outline instruction that holds retired wording. It proposes an edit (the replacement's
+wording, substituted into the instruction) or a remove (the directive expired, or its
+replacement did), and only the user approves, so there is no auto-approve. The 24-hour
+auto-confirm of a user-cited directive leaves the proposal pending: the copy reads
+`owed` and the instruction and the retired directive stay visible together until the user
+decides. The proposal id derives from the retiring directive, the instruction, the hash of
+the text it is made against and a generation, so a retry finds it and two peers with
+different base text never collide. The chain is read from the proposals themselves:
+
+| What the proposals say | The copy reads |
+|---|---|
+| none | one is created, `owed` |
+| one is approved, or the instruction is archived or no longer holds the wording | `retired` |
+| one is pending and current | `owed` |
+| the user rejected one | `dismissed` at once, never proposed again |
+| the pending one lapsed (see below) | one re-proposal, a second lapse reads `dismissed` |
+| the pending one is stale against the instruction's text | one re-proposal against the current text, a second stale reads `dismissed` |
+
+A re-proposal names the one it replaces (`supersedesProposalId`); when the copy ends as
+`dismissed` for either cause the pending ones are rejected. Registry proposals have no
+expiry of their own, so "lapsed" is a pending proposal older than the seven days an
+unreviewed directive proposal lasts. A proposal the system withdrew, or another
+approval replaced, is not the user's refusal. When the supersession is reversed the
+pending proposals of the chain are rejected by the system and the copy is cleared; an
+edit the user already approved is not reverted, and a later retirement starts a new
+proposal. An instruction that follows a child template reads `unsupportedKind` (change
+the template rule). A new replacement for a directive whose proposal is pending does not
+rewrite it: the user sees the old proposal's rationale and the newer retirement together.
+
+**Live-chat notice.** IS-T4 sends nothing. `directives/retirement_notice.rs` writes the text
+of one payload for a project's set, and IS-T2's update message (`directive_update_message`,
+queued by `queue_directive_update_message`) appends it after the block. IS-T2's key
+(`directive_update_message_id`, chat and delivery key) is the only key, so a chat gets one
+message per revision however many retirements it carries, and one that already has the
+revision gets none. The payload says, as statements, `D-m is replaced by D-n.` (or `D-m has
+expired.`, or `... which has expired.`), then under each retirement the copies still owed: a
+document that still holds the old wording, an instruction whose proposed change awaits the
+user's approval, a copy pending on another device (by its name) and a copy on a device that is
+no longer paired. At most 12 lines, then `N more.` The payload lists the retirements since the revision the chat
+last had (its selected revision's creation time), not the whole history, counts copies over the
+limit in one line, and shows an agent-supplied locator on one line with control characters
+removed. A chat that takes its revision in place
+(Claude on a host that reads envelope version 2) gets no message, so it sees only IS-T2's
+Retired section, which lists the retired wording and its replacement.
+
+## Import
+
+`ImportDirectives` (`crates/engine/src/directives/import.rs`) proposes the rules that
+already live elsewhere: Manager status Decisions and Standing preferences bullets
+(Open questions and Recent user requests are facts), live Work Outline instructions
+(source `instruction`), and Claude `feedback` and `project` notes inside the allowlist
+(linked as copies). Everything lands `proposed`: the scanner writes as the system actor,
+whose only sources are `import` and `instruction`, so nothing is in force until the user
+accepts. A row's id derives from `(locator, content hash, epoch)`; a second or partial run
+adds only what is missing, and the epoch rises only for a row that reads
+`rejected (unreviewed)`, never for one the user rejected. "Which holds?" pairs are
+computed from the rows at read time (the conflict matcher over proposed directives, other
+directives and instructions) and returned on `ListDirectives` and `ImportDirectives` as
+`conflictPairs`; nothing stores them.
+
 ## Protocol
 
 RPCs (local registry replica; forwardable with `targetDeviceId`):
@@ -182,4 +343,248 @@ local user and reply with `WorkOutlineMutateReply` (`directiveId`,
 `recordDirectiveSetRevision`, `expireDirective`), which is how agent tools and
 the engine reach them with their own actors. Every proto change is additive.
 
+Copy retirement (capability `directive-retire-v1`) adds `DismissDirectiveCopy`,
+`DismissOwedUpdate` and `ImportDirectives`, all forwardable (the caller addresses the
+device that holds the state; an engine that does not host the ledger refuses
+`DismissOwedUpdate` with "not hosted here"). They exist only on the control RPC surface,
+so an agent token cannot reach them, and no agent tool or assistant operation names them.
+
 MCP tools are documented in `docs/mcp.md` ("Directive ledger tools").
+
+## Enforcement (IS-T2)
+
+Code: `crates/proto/src/directives_render.rs` (the block and its keys),
+`crates/engine/src/directives/render.rs` and `nudge.rs` (hand-off text, the
+recorded generation, status substitution, update messages and the marker
+nudge), `crates/doc/src/registry/work_outline/instructions.rs`
+(`directive_refresh`, envelope version 2) and `DocHost::refresh_directive_revision`.
+
+### The block and its keys
+
+`render_directive_block` writes a `<mast_directives>` block for a project's set
+(the Space root plus the project's items): **In force**, **Provisional** (in
+force, pending confirmation), **Proposed, NOT in force** and **Retired**.
+Rules and decisions are never dropped. Over 40 entries or 6,000 characters the
+oldest in-force preferences collapse into a counted line, then proposals are
+cut with a count; Retired is capped at ten lines. A set too long for a
+hand-off adds a one-line note to the prompt.
+
+Three hashes, none of them the stored `set_hash` (which includes the state, and
+state changes with time and no write):
+
+| Key | Covers | Used for |
+|---|---|---|
+| Delivery key | active directives (id, text hash) and the retired set | whether a live chat needs an update |
+| `retiredSetHash` | sorted ids of the retired set, uncapped | stored in the version 2 body, so "since the selected revision" is a set comparison and never a clock comparison |
+| Mint key | active (in force and provisional merged) and proposed directives | whether a hand-off writes a set revision |
+
+The **retired set** is the superseded or expired directives of the project's
+scope that were *ever in force*: an approval was recorded, or the source is a
+user message. A proposal that was only ever proposed and then expires or is
+superseded is excluded, so it never changes a key and never respawns a chat.
+The 24-hour provisional confirmation changes neither the delivery key nor the
+mint key. A retired directive purged from the registry drops out of the set
+and changes the delivery key once (one Replace respawn with an empty diff).
+
+### Hand-offs
+
+Every successor prompt gets the block with the directives retired since the
+predecessor started (`handoff_directives`): the launch adds it after the
+hand-off lines for every recorded hand-off (dialog, `hand_off_orchestrator`,
+automatic Manager and coordinator, credit fallback, context swap), and
+`create_credit_successor` adds it to a successor that is not a recorded
+hand-off. The text is added after the launch inputs are claimed, so a retry
+keeps what the first attempt delivered.
+
+The hand-off records one set revision when the mint key differs from the latest
+revision's, as the system actor. The operation id hashes the project, the
+parent revision and the mint key, so a replay or a racing hand-off over the same
+parent writes one row. The shared row has no holder chat. Over the 60-entry
+revision limit nothing is recorded, the block renders from the live views and
+the prompt says to call `directive_list`.
+
+The Manager and Coordinator status seeds have the bodies of `## Decisions` and
+`## Standing preferences` replaced by "Replaced by Mast with the current
+directive set (...)" when the project has a directive in force. The headings,
+their order and every other line stay, so the stored status and the validator
+are unchanged.
+
+### Envelope version 2
+
+`InstructionRevisionBody.directives` holds the rendered block, the delivery key,
+`retiredSetHash` and `retiredCount`. A version 2 hash covers the section, and the
+envelope renders the block after the Work Outline instructions. Version 1 bodies
+serialize, hash and render exactly as before. A revision is built as version 2
+only when a launch runs on this host (which reads version 2) or when the hosting
+peer advertises `directive-ledger-v1` (`CreateInstructionRevisionParams.directives`),
+and only when the project has directives to show.
+
+### Live delivery
+
+At the next message to a chat (queue time, and for a user-authored send), the
+engine compares the selected revision's delivery key with the current one
+(`directive_refresh`). When they differ it creates a revision from the selected
+one, so unapplied instruction edits stay unapplied, and applies it at that
+message's turn boundary. Claude replaces it in place. Codex and Cursor, and a
+host that does not advertise `directive-ledger-v1`, get a system message
+instead, with an id derived from the chat and the delivery key. "Delivered" for
+that path means the id is already queued, a command or a transcript entry
+(`DocHost::message_id_seen`). Command ingestion (`queue_command`) refuses an
+existing id, but the queue of held messages (`push_queued_with_instructions`)
+does not, so the check is made before queueing, and a process remembers the
+ids it queued so a later send does not scan the transcript again. A set that
+became empty sends a message saying so.
+
+### Nudges
+
+The Manager and Coordinator status requests end with one sentence asking the
+chat to call `directive_list` and propose what is missing. At the end of a
+completed turn of a Manager, Lead or coordinator, a last message from David
+containing a marker word ("instead", "from now on", "never", "always", "any
+more", "replace", "correction", "stop") with no `directive_propose` call after it
+queues one system message, once per message id.
+
+### Hand-off record
+
+The revision recorded for a hand-off is stored on the successor's chat row as
+`directiveRevisionId` (`WorkspaceHost::hand_off_directive_revision`), next to
+the `orchestratorHandOff` provenance, so that register is not rewritten. It is
+absent when the set was over the 60-entry revision limit and nothing was
+recorded.
+
+### Drift
+
+`instruction_content_key` and the "Instructions changed" badge are unchanged on
+purpose. That badge is for instruction edits the user applies, and Apply on a
+Codex or Cursor chat forces a context reset. A directive change is delivered by
+`directive_refresh` at the next message instead, so the engine never needs the
+user to apply it, and a version 2 body's delivery key is compared there rather
+than in the snapshot.
+
+### Overflow
+
+When a hand-off or a live update leaves something out, the engine raises one
+`fyi` Needs You notice per project (`directives-overflow:<projectItemId>`, kind
+`notice`) as the system actor, and a hand-off prompt also carries a one-line
+note. A repeat with other counts is ignored, not an error.
+
+### Not covered
+
+`LeadContextPacket.directiveRevisionId` is on the wire and rendered as one line.
+The pin waiter (`wait_for_set_revision`) exists and is tested, but no
+production code builds the packet yet, so nothing calls it.
+
+## The review card (IS-T3)
+
+Status is derived at read time, so nothing writes when a change needs review,
+when a row confirms itself or when a proposal lapses. `directives/card.rs` is
+the level-triggered writer that turns the ledger into Needs You requests, per
+project, as the system actor of each device. The ledger stays the truth: the
+card is a pointer plus counts, and the UI draws every row from
+`ListDirectives`.
+
+### The card
+
+One `directives:<projectItemId>` request per project: kind `review`, origin
+`system`, priority `fyi` in every case (so it never banners and never lands in
+"Ready"). Text is `Hand-off contents: <project>`, or `Import N directives:
+<project>` when every pending row has an `import` source. Facts (at most 8,
+omitted when zero): `New` (pending rows that replace nothing), `Changed`
+(pending rows that replace an earlier directive), `Dropped` (the directives
+those rows replace), `Agent proposals` (proposed rows that are not imports) and
+`Auto-confirms at`, the earliest `createdAt + 24 hours` of a pending
+provisional row as a UTC epoch in milliseconds (a decimal string). The text,
+facts and priority hold no local clock string and nothing that depends on the
+device that wrote them, so two devices write the same content; the card
+renderer formats the epoch on the viewing device.
+
+A row is pending when it is provisional or proposed. The project's set is the
+Space-root directives plus its own (`in_project_set`), so one Space-root row
+raises a card in every project and one review clears them all.
+
+| Pending rows | Card | The reconciler |
+|---|---|---|
+| none | open | resolves it (`done`, note "No pending directive changes", no `via`) |
+| some | open | updates it only when the hash of its text, facts and priority differs |
+| some | none | creates one, unless the latest card for the key was resolved by a **person** and every pending row was created at or before that resolution |
+
+The engine is the only closer. A resolution written by the reconciler never
+suppresses a re-raise, so a row that synced late, a row from a device whose
+clock is behind, and rows that were pending when the skip-review rule was
+turned off all raise a card. Archived or removed projects get no card, and an
+open card and its notices resolve.
+
+Ids and replay: the create operation id hashes `("directive-card", space,
+project, the sorted ids of the pending rows, the newest creation time among
+them, previous card id or "none")`, so a retry, a restart or a second device
+converges on one row. The Space's request list holds only the open requests
+and the 50 most recently resolved, so the id is built from what the ledger
+keeps for good. The previous card id is an extra input only while that card is
+still in the list; an id built from it alone would repeat the first card's id
+once the last card had aged out, and the registry would then answer
+`OperationConflict` (or return the old row without writing) for ever. A create
+replayed with other inputs answers `OperationConflict`, which the reconciler
+reads as "already created": it reads the requests again and updates the card by
+its key. An update carries only a derived id (updates have no operation
+ledger); correctness comes from reading first and writing only when the hash
+differs, and a resolve is monotone. A person's resolution that has aged out of
+the list no longer suppresses.
+
+A pass remembers a Space as clean only when its last round had nothing left to
+do. A create that was skipped (the second round never creates) or refused
+leaves the Space unremembered, so the next pass tries again.
+
+### Notices
+
+`directive-autoconfirm:<projectItemId>` ("D-21, D-22 confirmed themselves
+after 24 hours") and `directive-lapsed:<projectItemId>` ("2 proposed
+directives lapsed unreviewed: D-12, D-13"): kind `notice`, priority `fyi`, at
+most five labels then "and N more", updated in place while open. An event
+counts when it happened after the last resolution of the key (by anyone) and
+not after now, so a notice a person closed returns only for a newer event. The
+auto-confirm instant is `autoConfirmedAt`; the lapse instant is `createdAt + 7
+days` of a row that reads `rejected` with reason `unreviewed` and no rejection
+record. A row a person approved or rejected never produces one, and neither
+does a row citing the user while the project's rule is on. The create
+operation id of a notice hashes its kind, the space and project, the sorted
+labels of the events it names, the newest event time and the previous notice
+id while that one is still in the list, for the same reason as the card's. A
+notice a person closed and that has since aged out of the list does not hold
+back older events: they are listed again with any newer one.
+
+### Skip review for changes citing the user
+
+`setDirectiveAutoAccept { workItemId, enabled, operationId }` (user only,
+refused through `mast_manage` and for agent, system and admin actors) sets
+`workItems.directiveAutoAccept` on a project's row, surfaced as
+`directiveAutoAccept` on `WorkItemView`. It works with or without a Manager. A
+short ring of the last 16 applied operation ids (`directiveAutoAcceptOps`, the
+pattern of `modelDefaultOps`) makes a retried toggle apply once, so a delayed
+retry of an earlier click cannot override a later one; each click carries its
+own operation id. The rule never writes an approval: user-cited rows stay
+provisional and in force and confirm by the clock, and while it is on they are
+not pending for the card or the notices. Agent and import rows are unaffected.
+
+### The loop and its timers
+
+`card::spawn` is its own task, started beside `retire::spawn` in `lib.rs`
+(not when the engine runs for a soak, unless the `ui-driver-hooks` feature is
+on: the embedded driver runs under soak and needs the card closed by the
+engine like a live one). It runs at startup, on a registry change after the
+same two second debounce, and on a timer that sleeps until the next
+auto-confirm, lapse or `At` expiry instant, at most five minutes. A pass is single-flight.
+The card's own writes are registry changes and trigger one more pass, which
+writes nothing. A pass skips a Space whose resolved directive rows and outline
+inputs are unchanged since its last clean pass, so a heartbeat costs no read of
+the outline. Between devices whose clocks differ, a row can read provisional on
+one and confirmed on the other for as long as the skew lasts (a few seconds in
+practice); each device converges as soon as its own clock passes the instant.
+
+### `approvedBase`
+
+`ListDirectivesReply.approvedBase` is `{ revisionId, generation, approvedAt }`
+of the latest revision (by generation) of the requested project (the request's
+`workItemId`; the Space-level set when there is none) whose `approvedAt` is
+set. Hand-offs record revisions with `approved: false`, and only the user
+records an approved one, so this is the base the diff view and the hand-off
+dialog compare against. It is absent on an older host or before any approval.

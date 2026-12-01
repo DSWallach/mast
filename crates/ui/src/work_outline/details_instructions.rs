@@ -98,7 +98,7 @@ impl WorkItemDetails {
             })
             .map(|instruction| instruction.text)
             .unwrap_or_default();
-        self.instructions_open = true;
+        self.reveal_section("instructions", cx);
         self.instructions_error = None;
         self.instruction_draft = Some(InstructionDraft {
             instruction_id,
@@ -394,10 +394,16 @@ impl WorkItemDetails {
         });
     }
 
+    /// Expand Instructions (the Outline menu's "Space instructions").
+    pub(crate) fn open_instructions(&mut self, cx: &mut Context<Self>) {
+        self.reveal_section("instructions", cx);
+        cx.notify();
+    }
+
     /// Expand Effective Instructions (palette "Open Effective Instructions",
     /// and later the pre-launch check of Milestone 3).
     pub(crate) fn open_effective(&mut self, cx: &mut Context<Self>) {
-        self.effective_open = true;
+        self.reveal_section("effective", cx);
         cx.notify();
     }
 
@@ -444,208 +450,204 @@ impl WorkItemDetails {
         snapshot: &WorkOutlineSnapshot,
         theme: &Theme,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> Option<AnyElement> {
         let list = instructions::live_instructions(snapshot, self.scope_item());
         let list: Vec<WorkItemInstructionView> = list.into_iter().cloned().collect();
-        let open = self.instructions_open || self.instruction_draft.is_some();
-        let mut section = crate::components::outline_section("work-item-instructions", theme)
-            .child(
-                crate::components::outline_section_header(
-                    "work-item-instructions-toggle",
-                    format!("Instructions ({})", list.len()),
-                    open,
-                    theme,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.instructions_open = !this.instructions_open;
-                    cx.notify();
-                })),
-            );
-        if !open {
-            return section.into_any_element();
-        }
-        // Inheritance applies only below a parent work item.
-        if let Some(item) = item.filter(|item| item.parent_work_item_id.is_some()) {
-            let inherit = item.inherit_parent_instructions;
-            section = section.child(
-                crate::components::outline_inheritance_toggle(inherit, theme)
-                    .on_click(
-                        cx.listener(move |this, _, _, cx| this.set_inheritance(!inherit, cx)),
-                    ),
-            );
-        }
-        let editing_id = self
-            .instruction_draft
-            .as_ref()
-            .map(|draft| draft.instruction_id.clone());
-        let last = list.len().saturating_sub(1);
-        for (ix, instruction) in list.iter().enumerate() {
-            let editing = editing_id.as_ref() == Some(&Some(instruction.id.clone()));
-            if editing {
-                section = section.child(self.draft_editor(theme, cx));
-                continue;
+        let inherited = item.map_or(0, |item| {
+            snapshot.effective_instructions(&item.id).entries.iter().filter(|entry| entry.inherited).count()
+        });
+        let summary = super::super::section_summaries::instructions_summary(list.len(), inherited);
+        let forced_open = self.instruction_draft.is_some();
+        let section = self.section("instructions", "Instructions", summary, forced_open, theme, cx, |this, cx| {
+            let mut section = crate::components::outline_detail_section(theme);
+            // Inheritance applies only below a parent work item.
+            if let Some(item) = item.filter(|item| item.parent_work_item_id.is_some()) {
+                let inherit = item.inherit_parent_instructions;
+                section = section.child(
+                    crate::components::outline_inheritance_toggle(inherit, theme)
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.set_inheritance(!inherit, cx)),
+                        ),
+                );
             }
-            let badge = instructions::provenance_badge(instruction);
-            let excerpt = instruction
-                .source
+            let editing_id = this
+                .instruction_draft
                 .as_ref()
-                .and_then(|source| source.excerpt.clone())
-                .filter(|_| self.excerpts_open.contains(&instruction.id));
-            let toggle_id = instruction.id.clone();
-            let (up_id, down_id, edit_id, archive_id, fold_id) = (
-                instruction.id.clone(),
-                instruction.id.clone(),
-                instruction.id.clone(),
-                instruction.id.clone(),
-                instruction.id.clone(),
-            );
-            // Template-linked rows (container templates): no text edits, and
-            // "Remove" reads "Mute" (the same archive).
-            let from_template = instruction.template_instruction_id.is_some();
-            let collapsible = needs_collapse(&instruction.text);
-            let expanded = self.instructions_expanded.contains(&instruction.id);
-            section =
-                section.child(
-                    crate::components::outline_instruction_row(ix, theme)
-                        // Header: the number, the controls, and the provenance
-                        // badge stay at the top whatever the text length.
-                        .child(
-                            crate::components::outline_instruction_header(ix, theme)
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .text_color(theme.text_faint)
-                                        .child(SharedString::from(format!("{}.", ix + 1))),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .gap(px(4.0))
-                                        .when(ix > 0, |el| {
-                                            el.child(
-                                                crate::work_outline::hints::details_button(
-                                                    ("work-item-instruction-up", ix),
-                                                    "\u{2191}",
-                                                    theme,
-                                                )
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.move_instruction(up_id.clone(), true, cx)
-                                                })),
-                                            )
-                                        })
-                                        .when(ix < last, |el| {
-                                            el.child(
-                                                crate::work_outline::hints::details_button(
-                                                    ("work-item-instruction-down", ix),
-                                                    "\u{2193}",
-                                                    theme,
-                                                )
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.move_instruction(
-                                                        down_id.clone(),
-                                                        false,
-                                                        cx,
+                .map(|draft| draft.instruction_id.clone());
+            let last = list.len().saturating_sub(1);
+            for (ix, instruction) in list.iter().enumerate() {
+                let editing = editing_id.as_ref() == Some(&Some(instruction.id.clone()));
+                if editing {
+                    section = section.child(this.draft_editor(theme, cx));
+                    continue;
+                }
+                let badge = instructions::provenance_badge(instruction);
+                let excerpt = instruction
+                    .source
+                    .as_ref()
+                    .and_then(|source| source.excerpt.clone())
+                    .filter(|_| this.excerpts_open.contains(&instruction.id));
+                let toggle_id = instruction.id.clone();
+                let (up_id, down_id, edit_id, archive_id, fold_id) = (
+                    instruction.id.clone(),
+                    instruction.id.clone(),
+                    instruction.id.clone(),
+                    instruction.id.clone(),
+                    instruction.id.clone(),
+                );
+                // Template-linked rows (container templates): no text edits, and
+                // "Remove" reads "Mute" (the same archive).
+                let from_template = instruction.template_instruction_id.is_some();
+                let collapsible = needs_collapse(&instruction.text);
+                let expanded = this.instructions_expanded.contains(&instruction.id);
+                section =
+                    section.child(
+                        crate::components::outline_instruction_row(ix, theme)
+                            // Header: the number, the controls, and the provenance
+                            // badge stay at the top whatever the text length.
+                            .child(
+                                crate::components::outline_instruction_header(ix, theme)
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .text_color(theme.text_faint)
+                                            .child(SharedString::from(format!("{}.", ix + 1))),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .gap(px(4.0))
+                                            .when(ix > 0, |el| {
+                                                el.child(
+                                                    crate::work_outline::hints::details_button(
+                                                        ("work-item-instruction-up", ix),
+                                                        "\u{2191}",
+                                                        theme,
                                                     )
-                                                })),
-                                            )
-                                        })
-                                        .when(!from_template, |el| {
-                                            el.child(
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.move_instruction(up_id.clone(), true, cx)
+                                                    })),
+                                                )
+                                            })
+                                            .when(ix < last, |el| {
+                                                el.child(
+                                                    crate::work_outline::hints::details_button(
+                                                        ("work-item-instruction-down", ix),
+                                                        "\u{2193}",
+                                                        theme,
+                                                    )
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.move_instruction(
+                                                            down_id.clone(),
+                                                            false,
+                                                            cx,
+                                                        )
+                                                    })),
+                                                )
+                                            })
+                                            .when(!from_template, |el| {
+                                                el.child(
+                                                    crate::work_outline::hints::details_button(
+                                                        ("work-item-instruction-edit", ix),
+                                                        "Edit",
+                                                        theme,
+                                                    )
+                                                    .debug_selector(move || {
+                                                        format!("work-item-instruction-edit-{ix}")
+                                                    })
+                                                    .on_click(
+                                                        cx.listener(move |this, _, window, cx| {
+                                                            this.begin_instruction_draft(
+                                                                Some(edit_id.clone()),
+                                                                window,
+                                                                cx,
+                                                            )
+                                                        }),
+                                                    ),
+                                                )
+                                            })
+                                            .child(
                                                 crate::work_outline::hints::details_button(
-                                                    ("work-item-instruction-edit", ix),
-                                                    "Edit",
+                                                    ("work-item-instruction-archive", ix),
+                                                    if from_template { "Mute" } else { "Remove" },
                                                     theme,
                                                 )
                                                 .debug_selector(move || {
-                                                    format!("work-item-instruction-edit-{ix}")
+                                                    format!("work-item-instruction-archive-{ix}")
                                                 })
                                                 .on_click(
-                                                    cx.listener(move |this, _, window, cx| {
-                                                        this.begin_instruction_draft(
-                                                            Some(edit_id.clone()),
-                                                            window,
-                                                            cx,
-                                                        )
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.archive_instruction(archive_id.clone(), cx)
                                                     }),
                                                 ),
-                                            )
-                                        })
-                                        .child(
-                                            crate::work_outline::hints::details_button(
-                                                ("work-item-instruction-archive", ix),
-                                                if from_template { "Mute" } else { "Remove" },
-                                                theme,
-                                            )
-                                            .debug_selector(move || {
-                                                format!("work-item-instruction-archive-{ix}")
-                                            })
-                                            .on_click(
-                                                cx.listener(move |this, _, _, cx| {
-                                                    this.archive_instruction(archive_id.clone(), cx)
-                                                }),
                                             ),
-                                        ),
-                                )
-                                .when(from_template, |el| {
-                                    el.child(
-                                        crate::components::outline_instruction_template_badge(ix, theme),
                                     )
-                                })
-                                .when_some(badge, |el, badge| {
-                                    el.child(
-                                        crate::components::outline_instruction_provenance(ix, badge, theme)
+                                    .when(from_template, |el| {
+                                        el.child(
+                                            crate::components::outline_instruction_template_badge(ix, theme),
+                                        )
+                                    })
+                                    .when_some(badge, |el, badge| {
+                                        el.child(
+                                            crate::components::outline_instruction_provenance(ix, badge, theme)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if !this.excerpts_open.remove(&toggle_id) {
+                                                        this.excerpts_open.insert(toggle_id.clone());
+                                                    }
+                                                    cx.notify();
+                                                })),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                crate::components::outline_instruction_text(ix, instruction.text.clone(), LINE_HEIGHT_REMS, (collapsible && !expanded).then_some(LINE_HEIGHT_REMS * COLLAPSED_LINES as f32), theme),
+                            )
+                            .when(collapsible, |el| {
+                                el.child(
+                                    div().ml(px(14.0)).flex().child(
+                                        crate::components::outline_instruction_fold(ix, expanded, theme)
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                if !this.excerpts_open.remove(&toggle_id) {
-                                                    this.excerpts_open.insert(toggle_id.clone());
+                                                if !this.instructions_expanded.remove(&fold_id) {
+                                                    this.instructions_expanded.insert(fold_id.clone());
                                                 }
                                                 cx.notify();
                                             })),
-                                    )
-                                }),
-                        )
-                        .child(
-                            crate::components::outline_instruction_text(ix, instruction.text.clone(), LINE_HEIGHT_REMS, (collapsible && !expanded).then_some(LINE_HEIGHT_REMS * COLLAPSED_LINES as f32), theme),
-                        )
-                        .when(collapsible, |el| {
-                            el.child(
-                                div().ml(px(14.0)).flex().child(
-                                    crate::components::outline_instruction_fold(ix, expanded, theme)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            if !this.instructions_expanded.remove(&fold_id) {
-                                                this.instructions_expanded.insert(fold_id.clone());
-                                            }
-                                            cx.notify();
-                                        })),
-                                ),
-                            )
-                        })
-                        .when_some(excerpt, |el, excerpt| {
-                            el.child(
-                                crate::components::outline_instruction_excerpt(ix, excerpt, theme),
-                            )
-                        }),
+                                    ),
+                                )
+                            })
+                            .when_some(excerpt, |el, excerpt| {
+                                el.child(
+                                    crate::components::outline_instruction_excerpt(ix, excerpt, theme),
+                                )
+                            }),
+                    );
+            }
+            if editing_id == Some(None) {
+                section = section.child(this.draft_editor(theme, cx));
+            } else {
+                section = section.child(
+                    div().child(
+                        crate::work_outline::hints::details_button("work-item-instruction-add", "Add instruction", theme)
+                            .debug_selector(|| "work-item-instruction-add".into())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.begin_instruction_draft(None, window, cx)
+                            })),
+                    ),
                 );
-        }
-        if editing_id == Some(None) {
-            section = section.child(self.draft_editor(theme, cx));
-        } else {
-            section = section.child(
-                div().child(
-                    crate::work_outline::hints::details_button("work-item-instruction-add", "Add instruction", theme)
-                        .debug_selector(|| "work-item-instruction-add".into())
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.begin_instruction_draft(None, window, cx)
-                        })),
-                ),
-            );
-        }
-        if let Some(error) = self.instructions_error.clone() {
-            section = section.child(
-                crate::components::outline_detail_text(error, 11.0, theme.warning, theme)
-                    .debug_selector(|| "work-item-instructions-error".into()),
-            );
-        }
-        section.into_any_element()
+            }
+            if let Some(error) = this.instructions_error.clone() {
+                section = section.child(
+                    crate::components::outline_detail_text(error, 11.0, theme.warning, theme)
+                        .debug_selector(|| "work-item-instructions-error".into()),
+                );
+            }
+            section.into_any_element()
+        });
+        Some(
+            crate::components::outline_section("work-item-instructions", theme)
+                .child(section)
+                .into_any_element(),
+        )
     }
 
     pub(super) fn render_effective_section(
@@ -654,89 +656,83 @@ impl WorkItemDetails {
         snapshot: &WorkOutlineSnapshot,
         theme: &Theme,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> Option<AnyElement> {
         let effective = snapshot.budgeted_instructions(&item.id);
-        let open = self.effective_open;
-        let mut section = crate::components::outline_section("work-item-effective", theme)
-            .child(
-                crate::components::outline_section_header(
-                    "work-item-effective-toggle",
-                    format!("Effective instructions ({})", effective.entry_count),
-                    open,
-                    theme,
+        let mut summary = vec![crate::components::SummaryChip::neutral(effective.entry_count.to_string())];
+        if !effective.within_budget {
+            summary.push(crate::components::SummaryChip::new("over budget", crate::components::SummaryTone::Warning));
+        }
+        let section = self.section("effective", "Effective instructions", summary, false, theme, cx, |this, cx| {
+            let mut section = crate::components::outline_detail_section(theme);
+            let over = !effective.within_budget;
+            section = section.child(
+                crate::components::outline_detail_text(format!("{} / {} characters · {} / {} entries", effective.rendered_chars, effective.budget.max_chars, effective.entry_count, effective.budget.max_entries), 10.5, if over { theme.danger } else { theme.text_faint }, theme)
+                    .debug_selector(|| "work-item-effective-budget".into()),
+            );
+            if let Some(error) = effective.budget_error.clone() {
+                section = section.child(
+                    crate::components::outline_detail_text(error, 11.0, theme.danger, theme)
+                        .debug_selector(|| "work-item-effective-budget-error".into()),
+                );
+            }
+            if effective.entries.is_empty() {
+                section = section.child(
+                    crate::components::outline_detail_text("No instructions apply".into(), 11.5, theme.text_faint, theme),
+                );
+            }
+            for (ix, entry) in effective.entries.iter().enumerate() {
+                let space_id = this.space_id.clone();
+                let target = match entry.source_kind {
+                    mast_proto::InstructionSourceKind::SpaceRoot => SPACE_ROOT_ITEM_ID.to_owned(),
+                    mast_proto::InstructionSourceKind::WorkItem => entry.scope_id.clone(),
+                };
+                let local = !entry.inherited;
+                section = section.child(
+                    crate::components::outline_effective_entry(ix, theme)
+                        .child(
+                            crate::components::outline_effective_header(ix, theme)
+                                .child(
+                                    crate::components::outline_effective_marker(ix, local, theme),
+                                )
+                                .child(
+                                    crate::components::outline_effective_source(ix, entry.scope_title.clone(), theme)
+                                        .when(!local && entry.instruction_id != mast_proto::MANAGER_ROLE_INSTRUCTION_ID, |el| {
+                                            el.on_click(cx.listener(move |_, _, _, cx| {
+                                                cx.emit(DetailsEvent::OpenItem {
+                                                    space_id: space_id.clone(),
+                                                    item_id: target.clone(),
+                                                })
+                                            }))
+                                        }),
+                                ),
+                        )
+                        .child(
+                            crate::components::outline_effective_text(entry.text.clone(), theme),
+                        ),
+                );
+            }
+            if let Some(boundary) = effective
+                .boundary_work_item_id
+                .as_deref()
+                .and_then(|id| snapshot.item(id))
+            {
+                section = section.child(
+                    crate::components::outline_detail_text(format!("Parent instructions stop at “{}”", boundary.title), 10.5, theme.text_faint, theme)
+                        .debug_selector(|| "work-item-effective-boundary".into()),
+                );
+            }
+            section
+                .child(
+                    crate::components::outline_detail_text(effective.precedence_rule.clone(), 10.5, theme.text_faint, theme)
+                        .debug_selector(|| "work-item-effective-precedence".into()),
                 )
-                .when(!effective.within_budget, |el| el.text_color(theme.danger))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.effective_open = !this.effective_open;
-                    cx.notify();
-                })),
-            );
-        if !open {
-            return section.into_any_element();
-        }
-        let over = !effective.within_budget;
-        section = section.child(
-            crate::components::outline_detail_text(format!("{} / {} characters · {} / {} entries", effective.rendered_chars, effective.budget.max_chars, effective.entry_count, effective.budget.max_entries), 10.5, if over { theme.danger } else { theme.text_faint }, theme)
-                .debug_selector(|| "work-item-effective-budget".into()),
-        );
-        if let Some(error) = effective.budget_error.clone() {
-            section = section.child(
-                crate::components::outline_detail_text(error, 11.0, theme.danger, theme)
-                    .debug_selector(|| "work-item-effective-budget-error".into()),
-            );
-        }
-        if effective.entries.is_empty() {
-            section = section.child(
-                crate::components::outline_detail_text("No instructions apply".into(), 11.5, theme.text_faint, theme),
-            );
-        }
-        for (ix, entry) in effective.entries.iter().enumerate() {
-            let space_id = self.space_id.clone();
-            let target = match entry.source_kind {
-                mast_proto::InstructionSourceKind::SpaceRoot => SPACE_ROOT_ITEM_ID.to_owned(),
-                mast_proto::InstructionSourceKind::WorkItem => entry.scope_id.clone(),
-            };
-            let local = !entry.inherited;
-            section = section.child(
-                crate::components::outline_effective_entry(ix, theme)
-                    .child(
-                        crate::components::outline_effective_header(ix, theme)
-                            .child(
-                                crate::components::outline_effective_marker(ix, local, theme),
-                            )
-                            .child(
-                                crate::components::outline_effective_source(ix, entry.scope_title.clone(), theme)
-                                    .when(!local && entry.instruction_id != mast_proto::MANAGER_ROLE_INSTRUCTION_ID, |el| {
-                                        el.on_click(cx.listener(move |_, _, _, cx| {
-                                            cx.emit(DetailsEvent::OpenItem {
-                                                space_id: space_id.clone(),
-                                                item_id: target.clone(),
-                                            })
-                                        }))
-                                    }),
-                            ),
-                    )
-                    .child(
-                        crate::components::outline_effective_text(entry.text.clone(), theme),
-                    ),
-            );
-        }
-        if let Some(boundary) = effective
-            .boundary_work_item_id
-            .as_deref()
-            .and_then(|id| snapshot.item(id))
-        {
-            section = section.child(
-                crate::components::outline_detail_text(format!("Parent instructions stop at “{}”", boundary.title), 10.5, theme.text_faint, theme)
-                    .debug_selector(|| "work-item-effective-boundary".into()),
-            );
-        }
-        section
-            .child(
-                crate::components::outline_detail_text(effective.precedence_rule.clone(), 10.5, theme.text_faint, theme)
-                    .debug_selector(|| "work-item-effective-precedence".into()),
-            )
-            .into_any_element()
+                .into_any_element()
+        });
+        Some(
+            crate::components::outline_section("work-item-effective", theme)
+                .child(section)
+                .into_any_element(),
+        )
     }
 
     /// The Space-root variant: Space-root instructions only.
@@ -782,13 +778,19 @@ impl WorkItemDetails {
             .update(cx, |input, cx| input.set_text(text.to_owned(), cx));
     }
 
-    fn render_pr_prompts(&self, theme: &Theme, cx: &mut Context<Self>) -> gpui::Div {
+    fn render_pr_prompts(&mut self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let forced_open = self.pr_prompts_editing;
+        self.section("pr-prompts", "Pull request prompts", Vec::new(), forced_open, theme, cx, |this, cx| {
+            this.pr_prompts_body(theme, cx).into_any_element()
+        })
+    }
+
+    fn pr_prompts_body(&self, theme: &Theme, cx: &mut Context<Self>) -> gpui::Div {
         let mut section = div()
             .debug_selector(|| "space-pr-prompts".into())
             .flex()
             .flex_col()
-            .gap(px(6.0))
-            .child(div().text_color(theme.text).child("PR review prompts"));
+            .gap(px(6.0));
         if self.pr_prompts_editing {
             section = section.child(
                 div()
@@ -893,13 +895,19 @@ impl WorkItemDetails {
 
     /// Agent and models for code review launches (PR code reviews and branch
     /// reviews). Blank fields keep the launcher's own defaults.
-    fn render_review_launch(&self, theme: &Theme, cx: &mut Context<Self>) -> gpui::Div {
+    fn render_review_launch(&mut self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let forced_open = self.review_launch_editing;
+        self.section("review-launch", "Review launch", Vec::new(), forced_open, theme, cx, |this, cx| {
+            this.review_launch_body(theme, cx).into_any_element()
+        })
+    }
+
+    fn review_launch_body(&self, theme: &Theme, cx: &mut Context<Self>) -> gpui::Div {
         let mut section = div()
             .debug_selector(|| "space-review-launch".into())
             .flex()
             .flex_col()
-            .gap(px(6.0))
-            .child(div().text_color(theme.text).child("Review launch defaults"));
+            .gap(px(6.0));
         if self.review_launch_editing {
             section = section.child(div().text_color(theme.text_muted).child(
                 "PR code reviews and branch reviews start with these. The agent runs on \
@@ -1075,13 +1083,21 @@ impl WorkItemDetails {
         self.approval_test_result.clone()
     }
 
-    fn render_approval_rules(&self, snapshot: &mast_proto::WorkOutlineSnapshot, theme: &Theme, cx: &mut Context<Self>) -> gpui::Div {
+    fn render_approval_rules(&mut self, snapshot: &mast_proto::WorkOutlineSnapshot, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let forced_open = self.approval_rule_draft.is_some();
+        let enabled = snapshot.space_settings.approval_rules.iter().filter(|rule| rule.enabled).count();
+        let summary = vec![crate::components::SummaryChip::neutral(format!("{enabled} on"))];
+        self.section("approval-rules", "Approval rules", summary, forced_open, theme, cx, |this, cx| {
+            this.approval_rules_body(snapshot, theme, cx).into_any_element()
+        })
+    }
+
+    fn approval_rules_body(&self, snapshot: &mast_proto::WorkOutlineSnapshot, theme: &Theme, cx: &mut Context<Self>) -> gpui::Div {
         let mut rules = snapshot.space_settings.approval_rules.clone();
         for suggestion in mast_proto::work_outline::suggested_approval_rules(&self.space_id) {
             if !rules.iter().any(|rule| rule.id == suggestion.id) { rules.push(suggestion); }
         }
-        let mut section = div().debug_selector(|| "space-approval-rules".into()).flex().flex_col().gap(px(6.0))
-            .child(div().text_color(theme.text).child("Approval rules"));
+        let mut section = div().debug_selector(|| "space-approval-rules".into()).flex().flex_col().gap(px(6.0));
         for rule in rules {
             let updated = rule.clone();
             let edit_rule = rule.clone();
@@ -1159,14 +1175,15 @@ impl WorkItemDetails {
             );
         };
         let required_actions = self.render_required_actions_section(&snapshot, theme, cx);
-        let section = self.render_instructions_section(None, &snapshot, theme, cx);
+        let instructions = self.render_instructions_section(None, &snapshot, theme, cx);
+        let directives = self.render_directives_section(None, &snapshot, theme, cx);
         let proposals = self.render_proposals_section(&snapshot, theme, cx);
         let execution = self.render_execution_section(&snapshot, theme, cx);
         let linear = self.render_space_linear(&snapshot, theme, cx);
         let worker_automation = self.render_worker_automation(&snapshot, theme, cx);
         let worker_context_window = self.render_worker_context_window(&snapshot, theme, cx);
         let worker_call_nudge = self.render_worker_call_nudge(&snapshot, theme, cx);
-        let role_models = self.render_role_default_models(&snapshot, theme, cx);
+        let models = self.render_models_section(None, &snapshot, theme, cx);
         let pr_sync = self.render_space_pr_sync(&snapshot, theme, cx);
         let pr_prompts = self.render_pr_prompts(theme, cx);
         let review_launch = self.render_review_launch(theme, cx);
@@ -1178,11 +1195,12 @@ impl WorkItemDetails {
                 .debug_selector(|| "space-root-details".into())
                 .child(crate::components::outline_space_title(theme))
                 .child(approval_rules)
-                .child(required_actions)
+                .children(required_actions)
                 .child(friction)
-                .child(section)
-                .when_some(proposals, |el, proposals| el.child(proposals))
-                .child(execution)
+                .children(instructions)
+                .children(directives)
+                .children(proposals)
+                .children(execution)
                 .child(templates)
                 .child(linear)
                 .child(pr_sync)
@@ -1190,7 +1208,7 @@ impl WorkItemDetails {
                 .child(worker_automation)
                 .child(worker_context_window)
                 .child(worker_call_nudge)
-                .child(role_models)
+                .children(models)
                 .child(review_launch),
         )
     }

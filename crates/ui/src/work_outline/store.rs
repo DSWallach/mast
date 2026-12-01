@@ -254,6 +254,7 @@ pub(crate) fn fixture_item(
         template_revision: None,
         container_template: None,
         template_node_id: None,
+        directive_auto_accept: false,
     }
 }
 

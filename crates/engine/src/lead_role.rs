@@ -237,6 +237,7 @@ pub fn context_packet(lead_item_id: &str, spec: &WorkItemTaskSpec, brief: &str) 
         req_ids: spec.req_ids.clone(),
         budget: spec.item_budget.clone(),
         brief: brief.to_owned(),
+        directive_revision_id: None,
     }
 }
 

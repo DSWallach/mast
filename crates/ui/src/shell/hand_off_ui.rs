@@ -5,7 +5,7 @@ use crate::work_outline::actions::OperationSlot;
 use crate::pickers::Pickers;
 
 pub(super) struct HandOffDialog {
-    chat_id: String,
+    pub(super) chat_id: String,
     input: Entity<ComposerInput>,
     default_summary: String,
     pickers: Entity<Pickers>,
@@ -14,9 +14,11 @@ pub(super) struct HandOffDialog {
     details_available: bool,
     archive: bool,
     archive_locked: bool,
-    submitting: bool,
+    pub(super) submitting: bool,
     error: Option<String>,
     operation: OperationSlot,
+    /// The project's directive changes since its last approved hand-off.
+    pub(super) directives: Option<super::hand_off_directives::DialogDirectives>,
 }
 
 impl HandOffDialog {
@@ -98,7 +100,9 @@ impl Shell {
             chat_id, input, default_summary: summary, pickers, _picker_observe: picker_observe, workers, details_available, archive: true, archive_locked: false, submitting: false,
             error: None,
             operation: OperationSlot::default(),
+            directives: None,
         }), cx);
+        self.start_hand_off_directives(cx);
     }
 
     pub(super) fn refresh_hand_off_details(&mut self, cx: &mut Context<Self>) {
@@ -128,6 +132,7 @@ impl Shell {
             }
         });
         dialog.default_summary = summary;
+        self.start_hand_off_directives(cx);
     }
 
     pub(super) fn note_local_pin_handoff_edit(&mut self, chat_id: &str) -> bool {
@@ -283,7 +288,7 @@ impl Shell {
 
     /// The hand-off is done: close the dialog, carry the sidebar pin over,
     /// open the successor and say so.
-    fn finish_hand_off(&mut self, source: String, successor: String, requested: String, local_pin_profile: Option<&str>, cx: &mut Context<Self>) {
+    fn finish_hand_off(&mut self, source: String, successor: String, requested: String, local_pin_profile: Option<&str>, unreviewed: usize, cx: &mut Context<Self>) {
         self.work_outline_modal = None;
         self.work_outline_modal_focus_pending = false;
         self.work_outline_prior_focus = None;
@@ -305,11 +310,16 @@ impl Shell {
             state.refresh_admin_grants(cx);
             state.refresh_personal_assistant(cx);
         });
-        self.show_notice("Handed off to a new chat", Some(("Open".into(), successor.clone())), cx);
+        let notice = if unreviewed > 0 {
+            format!("Handed off to a new chat. {}", super::hand_off_directives::unreviewed_text(unreviewed))
+        } else {
+            "Handed off to a new chat".to_owned()
+        };
+        self.show_notice(notice, Some(("Open".into(), successor.clone())), cx);
         self.open_chat(successor, cx);
     }
 
-    fn submit_hand_off(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn submit_hand_off(&mut self, cx: &mut Context<Self>) {
         let actions = self.state.read(cx).work_outline_actions();
         let local_pin_profile = (self.state.read(cx).workspace_scope == Some(WorkspaceScope::Local))
             .then(|| self.active_sidebar_pin_profile_key(cx))
@@ -338,7 +348,7 @@ impl Shell {
             cx.notify();
             return;
         }
-        let task = actions.hand_off_orchestrator(mast_proto::HandOffOrchestratorParams {
+        let params = mast_proto::HandOffOrchestratorParams {
             chat_id: source.clone(),
             summary,
             operation_id,
@@ -347,7 +357,15 @@ impl Shell {
             model,
             reasoning,
             model_options,
-        });
+        };
+        let review = match self.work_outline_modal.as_ref() {
+            Some(WorkOutlineModal::HandOff(dialog)) => super::hand_off_directives::plan(dialog.directives.as_ref(), cx),
+            _ => None,
+        };
+        let step = match review {
+            None => super::hand_off_directives::Step::Direct(actions.hand_off_orchestrator(params)),
+            Some(plan) => super::hand_off_directives::Step::AfterReview(Box::new((plan, params, actions))),
+        };
         let Some(WorkOutlineModal::HandOff(dialog)) = self.work_outline_modal.as_mut() else {
             return;
         };
@@ -356,20 +374,20 @@ impl Shell {
         dialog.error = None;
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let result = task.await;
+            let (result, unreviewed) = step.run(&this, cx).await;
             this.update(cx, |this, cx| {
                 let Some(WorkOutlineModal::HandOff(dialog)) = this.work_outline_modal.as_mut() else { return };
                 if dialog.chat_id != source { return; }
                 dialog.submitting = false;
                 match result {
                     Ok(reply) if reply.state != mast_proto::WorkItemLaunchState::Rejected => {
-                        this.finish_hand_off(source, reply.chat_id, requested, local_pin_profile.as_deref(), cx);
+                        this.finish_hand_off(source, reply.chat_id, requested, local_pin_profile.as_deref(), unreviewed, cx);
                     }
                     Ok(reply) => { dialog.error = Some(reply.detail.unwrap_or_else(|| "The host rejected the first turn".into())); cx.notify(); }
                     // A reply lost on the way can leave the successor made: if the chat
                     // the operation derives is already here, the hand-off happened.
                     Err(_) if this.state.read(cx).chats.iter().any(|chat| chat.id == requested) => {
-                        this.finish_hand_off(source, requested.clone(), requested, local_pin_profile.as_deref(), cx);
+                        this.finish_hand_off(source, requested.clone(), requested, local_pin_profile.as_deref(), unreviewed, cx);
                     }
                     Err(error) => { dialog.error = Some(error.message); cx.notify(); }
                 }
@@ -383,11 +401,13 @@ fn hand_off_summary(title: Option<&str>) -> String {
 }
 
 pub(super) fn hand_off_card(dialog: &HandOffDialog, theme: &Theme, cx: &mut Context<Shell>) -> AnyElement {
+    let directive_block = super::hand_off_directives::block(dialog.directives.as_ref(), dialog.submitting, theme, cx);
     let mut workers = div().flex().flex_col().gap(px(4.0));
     for worker in &dialog.workers { workers = workers.child(div().child(SharedString::from(worker.clone()))); }
     popover::dialog_card(theme)
         .debug_selector(|| "hand-off-dialog".into())
         .child(popover::dialog_title(theme, "Hand off to new chat"))
+        .children(directive_block)
         .child(div().mt(px(12.0)).child(popover::dialog_field(theme, dialog.input.clone().into_any_element())))
         .child(div().mt(px(12.0)).child(dialog.pickers.clone()))
         .when(!dialog.workers.is_empty(), |card| card

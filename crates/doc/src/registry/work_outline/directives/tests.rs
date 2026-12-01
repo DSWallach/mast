@@ -11,7 +11,8 @@ use mast_proto::directives::{
     DirectiveStatus, text_hash,
 };
 use mast_proto::work_outline::{
-    AssignChatToWorkItemParams, CreateWorkItemParams, UpdateWorkItemParams, WorkItemChanges,
+    AssignChatToWorkItemParams, CreateWorkItemParams, SetDirectiveAutoAcceptParams, UpdateWorkItemParams,
+    WorkItemChanges,
 };
 use mast_proto::work_outline_user_actions::{
     ApproveWorkItemInstructionProposalParams, InstructionProposalOrigin,
@@ -555,4 +556,287 @@ fn directive_op_tags_match_the_mutation_variants() {
         assert!(is_directive_op(op), "{op}");
     }
     assert!(!is_directive_op("updateWorkItem"));
+}
+
+// ── the per-project skip-review rule (IS-T3) ────────────────────────────────
+
+fn project(doc: &mut RegistryDoc, op: &str) -> String {
+    let id = item(doc, op, None);
+    apply(
+        doc,
+        WorkOutlineMutation::UpdateWorkItem(UpdateWorkItemParams {
+            work_item_id: id.clone(),
+            changes: WorkItemChanges { is_project: Some(true), ..Default::default() },
+            operation_id: format!("{op}-mark"),
+        }),
+    )
+    .unwrap();
+    id
+}
+
+fn toggle(project: &str, enabled: bool, op: &str) -> WorkOutlineMutation {
+    WorkOutlineMutation::SetDirectiveAutoAccept(Box::new(SetDirectiveAutoAcceptParams {
+        work_item_id: project.into(),
+        enabled,
+        operation_id: op.into(),
+    }))
+}
+
+fn auto_accept(doc: &RegistryDoc, project: &str) -> bool {
+    doc.live_item(project).unwrap().directive_auto_accept
+}
+
+#[test]
+fn set_directive_auto_accept_authorization() {
+    let mut doc = doc_with_spaces("dev-a");
+    let p = project(&mut doc, "op-p");
+    let plain = item(&mut doc, "op-plain", None);
+    for who in [agent("c1"), system()] {
+        let error = apply_as(&mut doc, &who, toggle(&p, true, "t-1")).unwrap_err();
+        assert_eq!(error.code, WorkOutlineErrorCode::Unauthorized);
+    }
+    // An admin grant does not widen it.
+    let error = doc
+        .with_admin_scope(Some(SPACE), |d| d.apply_work_outline_mutation(&toggle(&p, true, "t-2"), &agent("c1"), NOW))
+        .unwrap_err();
+    assert_eq!(error.code, WorkOutlineErrorCode::Unauthorized);
+    assert!(!auto_accept(&doc, &p), "nothing changed");
+    // The user may, on a project that has no Manager.
+    apply(&mut doc, toggle(&p, true, "t-3")).unwrap();
+    assert!(auto_accept(&doc, &p));
+    // Only a project has the rule.
+    assert_eq!(apply(&mut doc, toggle(&plain, true, "t-4")).unwrap_err().code, WorkOutlineErrorCode::Invalid);
+    // The assistant bridge refuses it by its tag.
+    let mutation = toggle(&p, true, "t-5");
+    assert!(is_directive_mutation(&mutation));
+    assert!(is_directive_op(mutation.op_name()));
+}
+
+#[test]
+fn set_directive_auto_accept_applies_once_per_operation_id() {
+    let mut doc = doc_with_spaces("dev-a");
+    let p = project(&mut doc, "op-p");
+    assert!(!auto_accept(&doc, &p), "a row that never stored the field reads off");
+    apply(&mut doc, toggle(&p, true, "t-1")).unwrap();
+    assert!(auto_accept(&doc, &p));
+    apply(&mut doc, toggle(&p, false, "t-2")).unwrap();
+    assert!(!auto_accept(&doc, &p));
+    // A replay of either id, in either order, writes nothing.
+    apply(&mut doc, toggle(&p, true, "t-1")).unwrap();
+    apply(&mut doc, toggle(&p, false, "t-2")).unwrap();
+    assert!(!auto_accept(&doc, &p));
+    // A new id is a new toggle and always applies.
+    apply(&mut doc, toggle(&p, true, "t-3")).unwrap();
+    assert!(auto_accept(&doc, &p));
+    // The rule approves nothing.
+    assert!(doc.directive_records(SPACE).is_empty());
+}
+
+#[test]
+fn set_directive_auto_accept_refuses_an_invalid_operation_id() {
+    let mut doc = doc_with_spaces("dev-a");
+    let p = project(&mut doc, "op-p");
+    for op in [String::new(), "   ".to_owned(), "x".repeat(65)] {
+        let error = apply(&mut doc, toggle(&p, true, &op)).unwrap_err();
+        assert_eq!(error.code, WorkOutlineErrorCode::Invalid, "{op:?}");
+    }
+    assert!(!auto_accept(&doc, &p), "nothing changed");
+    apply(&mut doc, toggle(&p, true, &"x".repeat(64))).unwrap();
+    assert!(auto_accept(&doc, &p));
+}
+
+#[test]
+fn delayed_retry_of_an_earlier_toggle_does_not_override_a_later_one() {
+    let mut doc = doc_with_spaces("dev-a");
+    let p = project(&mut doc, "op-p");
+    apply(&mut doc, toggle(&p, true, "t-1")).unwrap();
+    apply(&mut doc, toggle(&p, false, "t-2")).unwrap();
+    // The first click's retry arrives late.
+    apply(&mut doc, toggle(&p, true, "t-1")).unwrap();
+    assert!(!auto_accept(&doc, &p));
+    // The ring keeps the last 16 ids: after 16 more toggles the first two are gone.
+    for i in 0..16 {
+        apply(&mut doc, toggle(&p, i % 2 == 0, &format!("n-{i}"))).unwrap();
+    }
+    assert!(!auto_accept(&doc, &p), "the last toggle (n-15) turned it off");
+    // An id still in the ring is a replay.
+    apply(&mut doc, toggle(&p, true, "n-14")).unwrap();
+    assert!(!auto_accept(&doc, &p));
+    // One that left the ring applies as a new toggle (the documented bound).
+    apply(&mut doc, toggle(&p, true, "t-1")).unwrap();
+    assert!(auto_accept(&doc, &p));
+}
+
+// ── envelope version 2 and live refresh (IS-T2) ──────────────────────────────
+
+mod enforcement {
+    use super::*;
+    use crate::work_outline::instructions::DirectiveRefresh;
+    use mast_proto::work_outline::{ApplyInstructionRevisionParams, CreateInstructionRevisionParams};
+    use mast_proto::work_outline_instructions::{
+        InstructionApplicationReason, verify_revision_body,
+    };
+
+    const DAY: i64 = 24 * 60 * 60 * 1000;
+
+    fn revision(doc: &mut RegistryDoc, op: &str, work_item: &str, base: Option<&str>, directives: bool) -> String {
+        apply(
+            doc,
+            WorkOutlineMutation::CreateInstructionRevision(CreateInstructionRevisionParams {
+                work_item_id: work_item.into(),
+                operation_id: op.into(),
+                role: None,
+                base_revision_id: base.map(str::to_owned),
+                directives,
+            }),
+        )
+        .unwrap()
+        .revision_id
+        .unwrap()
+    }
+
+    fn select(doc: &mut RegistryDoc, op: &str, chat_id: &str, revision: &str) {
+        apply(
+            doc,
+            WorkOutlineMutation::ApplyInstructionRevision(ApplyInstructionRevisionParams {
+                chat_id: chat_id.into(),
+                revision_id: revision.into(),
+                reason: InstructionApplicationReason::Explicit,
+                turn_boundary: None,
+                operation_id: op.into(),
+            }),
+        )
+        .unwrap();
+    }
+
+    fn body_of(doc: &RegistryDoc, revision: &str) -> mast_proto::work_outline_instructions::InstructionRevisionBody {
+        doc.instruction_revision(revision).unwrap().body
+    }
+
+    /// One item with `c1` assigned.
+    fn started(doc: &mut RegistryDoc) -> String {
+        let work = item(doc, "w1", None);
+        assign(doc, "a1", "c1", &work);
+        work
+    }
+
+    #[test]
+    fn a_set_with_nothing_to_show_stays_version_1() {
+        let mut doc = doc_with_spaces("dev-a");
+        let work = started(&mut doc);
+        let rev = revision(&mut doc, "r1", &work, None, true);
+        let body = body_of(&doc, &rev);
+        assert_eq!(body.envelope_version, 1);
+        assert!(body.directives.is_none());
+        select(&mut doc, "s1", "c1", &rev);
+        assert_eq!(doc.directive_refresh("c1", NOW), DirectiveRefresh::NotNeeded);
+    }
+
+    #[test]
+    fn a_revision_with_directives_is_version_2_and_verifies() {
+        let mut doc = doc_with_spaces("dev-a");
+        let work = started(&mut doc);
+        let old = directive_id(apply(&mut doc, propose("d-old", "One job per slot a/b/c, cap 3 total.", &[], None)));
+        let new = directive_id(apply(&mut doc, propose("d-new", "Desktop slots a\u{2013}f.", &[old.as_str()], None)));
+        let rev = revision(&mut doc, "r1", &work, None, true);
+        let body = body_of(&doc, &rev);
+        assert_eq!(body.envelope_version, 2);
+        assert_eq!(verify_revision_body(&body), Ok(()));
+        let section = body.directives.as_ref().unwrap();
+        assert!(section.block.contains(&format!("{} [rule \u{b7} cargo.slots] Desktop slots", view(&doc, &new).label)));
+        assert!(section.block.contains("Retired"), "{}", section.block);
+        assert_eq!(section.retired_count, 1);
+        assert_eq!(section.block.matches("cap 3").count(), 1);
+        // Asking for directives is a different request from not asking.
+        let plain = revision(&mut doc, "r2", &work, None, false);
+        assert_eq!(body_of(&doc, &plain).envelope_version, 1);
+        // The same operation id and inputs replay to the same row.
+        assert_eq!(revision(&mut doc, "r1", &work, None, true), rev);
+    }
+
+    #[test]
+    fn a_chat_on_the_current_revision_needs_no_refresh() {
+        let mut doc = doc_with_spaces("dev-a");
+        let work = started(&mut doc);
+        directive_id(apply(&mut doc, propose("d1", "Item page uses option A", &[], None)));
+        let rev = revision(&mut doc, "r1", &work, None, true);
+        select(&mut doc, "s1", "c1", &rev);
+        assert_eq!(doc.directive_refresh("c1", NOW), DirectiveRefresh::NotNeeded);
+    }
+
+    #[test]
+    fn a_new_directive_makes_the_selected_revision_stale_and_the_refresh_builds_from_it() {
+        let mut doc = doc_with_spaces("dev-a");
+        let work = started(&mut doc);
+        directive_id(apply(&mut doc, propose("d1", "Item page uses option A", &[], None)));
+        let first = revision(&mut doc, "r1", &work, None, true);
+        select(&mut doc, "s1", "c1", &first);
+        directive_id(apply(&mut doc, propose("d2", "Desktop slots a\u{2013}f.", &[], None)));
+        let DirectiveRefresh::Needed { work_item_id, base_revision_id, from_delivery_key, to_delivery_key, .. } =
+            doc.directive_refresh("c1", NOW)
+        else {
+            panic!("the chat is behind the ledger");
+        };
+        assert_eq!((work_item_id.as_str(), base_revision_id.as_str()), (work.as_str(), first.as_str()));
+        assert_ne!(from_delivery_key, to_delivery_key);
+        // The new revision keeps the selected revision's instructions and
+        // adds the current block; applying it ends the refresh.
+        let second = revision(&mut doc, "r2", &work, Some(&base_revision_id), true);
+        assert_eq!(body_of(&doc, &second).entries, body_of(&doc, &first).entries);
+        assert_eq!(
+            body_of(&doc, &second).directives.as_ref().map(|d| d.delivery_key.clone()),
+            to_delivery_key
+        );
+        select(&mut doc, "s2", "c1", &second);
+        assert_eq!(doc.directive_refresh("c1", NOW), DirectiveRefresh::NotNeeded);
+    }
+
+    #[test]
+    fn a_chat_on_a_version_1_revision_is_refreshed_once_the_project_has_directives() {
+        let mut doc = doc_with_spaces("dev-a");
+        let work = started(&mut doc);
+        let plain = revision(&mut doc, "r1", &work, None, false);
+        select(&mut doc, "s1", "c1", &plain);
+        assert_eq!(doc.directive_refresh("c1", NOW), DirectiveRefresh::NotNeeded);
+        directive_id(apply(&mut doc, propose("d1", "Item page uses option A", &[], None)));
+        let DirectiveRefresh::Needed { from_delivery_key, to_delivery_key, .. } = doc.directive_refresh("c1", NOW) else {
+            panic!("a directive now applies");
+        };
+        assert_eq!((from_delivery_key, to_delivery_key.is_some()), (None, true));
+    }
+
+    #[test]
+    fn a_chat_with_no_selected_revision_is_never_refreshed() {
+        let mut doc = doc_with_spaces("dev-a");
+        started(&mut doc);
+        directive_id(apply(&mut doc, propose("d1", "Item page uses option A", &[], None)));
+        assert_eq!(doc.directive_refresh("c1", NOW), DirectiveRefresh::NotNeeded);
+    }
+
+    #[test]
+    fn a_proposal_appearing_or_expiring_never_refreshes_a_chat() {
+        let mut doc = doc_with_spaces("dev-a");
+        let work = started(&mut doc);
+        directive_id(apply(&mut doc, propose("d1", "Item page uses option A", &[], None)));
+        let rev = revision(&mut doc, "r1", &work, None, true);
+        select(&mut doc, "s1", "c1", &rev);
+        // An agent's own proposal: not in force, so not part of the key.
+        let agent_source = Some(DirectiveSource::Agent { chat_id: "c1".into() });
+        let proposal = apply_as(&mut doc, &agent("c1"), propose("p1", "Heavy builds on the laptop only", &[], agent_source));
+        assert!(proposal.is_ok(), "{proposal:?}");
+        assert_eq!(doc.directive_refresh("c1", NOW), DirectiveRefresh::NotNeeded);
+        // Seven days later it reads as rejected (unreviewed): still nothing.
+        assert_eq!(doc.directive_refresh("c1", NOW + 8 * DAY), DirectiveRefresh::NotNeeded);
+    }
+
+    #[test]
+    fn a_retirement_refreshes_the_chat() {
+        let mut doc = doc_with_spaces("dev-a");
+        let work = started(&mut doc);
+        let old = directive_id(apply(&mut doc, propose("d-old", "One job per slot a/b/c, cap 3 total.", &[], None)));
+        let rev = revision(&mut doc, "r1", &work, None, true);
+        select(&mut doc, "s1", "c1", &rev);
+        directive_id(apply(&mut doc, propose("d-new", "Desktop slots a\u{2013}f.", &[old.as_str()], None)));
+        assert!(matches!(doc.directive_refresh("c1", NOW), DirectiveRefresh::Needed { .. }));
+    }
 }

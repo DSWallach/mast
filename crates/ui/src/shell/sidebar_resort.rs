@@ -285,6 +285,7 @@ impl Shell {
             }
         };
         let user_menu = self.render_user_menu(user_line, menu_identity, theme, cx);
+        let settings_entry = self.render_sidebar_settings_entry(theme, cx);
 
         // The space filter lives ABOVE the scroll region (fixed) so its
         // dropdown can float without being clipped by the list's overflow.
@@ -413,7 +414,17 @@ impl Shell {
                     )
                 },
             )
-            .child(div().p(px(Theme::SPACE_SM)).flex_none().child(user_menu))
+            .child(
+                div()
+                    .p(px(Theme::SPACE_SM))
+                    .flex_none()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(settings_entry)
+                    .child(user_menu),
+            )
             .into_any_element()
     }
 }

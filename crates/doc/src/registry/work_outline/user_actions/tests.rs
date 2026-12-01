@@ -1763,6 +1763,7 @@ fn agent_is_denied_every_other_operation() {
             operation_id: "d9".into(),
             role: None,
             base_revision_id: None,
+            directives: false,
         }),
         WorkOutlineMutation::ConfigureExecution(ConfigureExecutionParams {
             scope: ExecutionScope::WorkItem {

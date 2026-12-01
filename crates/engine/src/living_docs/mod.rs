@@ -37,6 +37,22 @@ pub const REPO_PREFIX: &str = "repo:";
 /// `doc_id` prefix of a Mast artifact.
 pub const ARTIFACT_PREFIX: &str = "artifact:";
 
+/// `doc_id` prefix of a file outside the repository, on one device:
+/// `file:<deviceId>:<absolute path>`. Such rows are never read: land and
+/// drift checks skip them, and they clear only by reversal or a dismissal.
+pub const FILE_PREFIX: &str = "file:";
+
+/// `file:<deviceId>:<path>`. The device id has no colon, so the path may.
+pub fn file_doc_id(device_id: &str, path: &str) -> String {
+    format!("{FILE_PREFIX}{device_id}:{path}")
+}
+
+/// `(deviceId, path)` of a `file:` doc id, splitting once after the device id.
+pub fn parse_file_doc_id(doc_id: &str) -> Option<(&str, &str)> {
+    let (device, path) = doc_id.strip_prefix(FILE_PREFIX)?.split_once(':')?;
+    (!device.is_empty() && !path.is_empty()).then_some((device, path))
+}
+
 /// The repository path of a `repo:` document.
 pub fn repo_path(row: &LivingDocRow) -> Option<&str> {
     row.doc_id.strip_prefix(REPO_PREFIX)

@@ -25,6 +25,12 @@ use crate::work_outline::execution::{
 };
 
 impl WorkItemDetails {
+    /// Expand Execution (the Outline menu's "Execution setup").
+    pub(crate) fn open_execution(&mut self, cx: &mut Context<Self>) {
+        self.reveal_section("execution", cx);
+        cx.notify();
+    }
+
     /// The scope this surface configures (Space default for the Space root).
     pub(crate) fn execution_scope(&self) -> ExecutionScope {
         exec::scope_for(&self.space_id, &self.item_id)
@@ -139,7 +145,7 @@ impl WorkItemDetails {
         self.execution_root_input
             .update(cx, |input, cx| input.set_text(root, cx));
         self.execution_draft = Some(draft);
-        self.execution_open = true;
+        self.reveal_section("execution", cx);
         self.execution_error = None;
         self.execution_validation = ValidationState::Idle;
         // Worktree choices come from the owning device.
@@ -697,7 +703,7 @@ impl WorkItemDetails {
                     .map(|(ix, binding)| {
                         let tip: SharedString = binding.checkout_path().to_owned().into();
                         crate::components::outline_execution_repository(ix, exec::path_name(&binding.repo_path), exec::binding_summary(binding), theme)
-                            .tooltip(move |_, cx| cx.new(|_| TextTooltip(tip.clone())).into())
+                            .tooltip(move |_, cx| cx.new(|_| crate::work_outline::chips::TextTooltip(tip.clone())).into())
                     }),
             )
             .child(
@@ -942,58 +948,60 @@ impl WorkItemDetails {
         snapshot: &WorkOutlineSnapshot,
         theme: &Theme,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> Option<AnyElement> {
         let exception_count = if self.is_space_root() {
             0
         } else {
             snapshot.execution_exception_chats(&self.item_id).len()
         };
-        let open = self.execution_open || self.execution_draft.is_some();
         let title = if self.is_space_root() {
             "Execution (Space default)"
         } else {
             "Execution"
         };
-        let header = crate::components::outline_detail_row(theme)
-            .child(
-                crate::components::outline_section_header("work-item-execution-toggle", title.into(), open, theme)
-                    .debug_selector(|| "work-item-execution-toggle".into())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.execution_open = !this.execution_open;
-                        cx.notify();
-                    })),
-            )
-            .when(exception_count > 0, |el| {
-                let tip = exec::exception_tooltip(exception_count);
-                el.child(
-                    crate::components::outline_execution_exception_marker(exception_count, theme)
-                        .tooltip(move |_, cx| cx.new(|_| TextTooltip(tip.clone())).into()),
-                )
-            });
-        let mut section = crate::components::outline_section("work-item-execution", theme)
-            .child(header);
-        if !open {
-            return section.into_any_element();
-        }
-        if self.execution_draft.is_some() {
-            section = section.child(self.render_execution_editor(theme, cx));
-        } else if let Some(resolved) = self.resolved_execution() {
-            section = section.child(self.render_execution_view(snapshot, &resolved, theme, cx));
-        } else {
-            section = section.child(crate::components::outline_muted_line(
-                "Execution configuration needs the Space to be available",
-                theme,
+        let custom = exec::owns_row(snapshot, &self.execution_scope());
+        let mut summary = vec![crate::components::SummaryChip::neutral(if custom { "custom" } else { "inherited" })];
+        if exception_count > 0 {
+            summary.push(crate::components::SummaryChip::new(
+                format!("{exception_count} exception{}", if exception_count == 1 { "" } else { "s" }),
+                crate::components::SummaryTone::Warning,
             ));
         }
-        section
-            .children(self.render_validation(theme, cx))
-            .children(self.render_exceptions(snapshot, theme, cx))
-            .when_some(self.execution_error.clone(), |el, error| {
-                el.child(
-                    crate::components::outline_execution_line(error, 11.0, theme.warning, theme)
-                        .debug_selector(|| "work-item-execution-error".into()),
-                )
-            })
-            .into_any_element()
+        let forced_open = self.execution_draft.is_some();
+        let section = self.section("execution", title, summary, forced_open, theme, cx, |this, cx| {
+            let mut section = crate::components::outline_detail_section(theme);
+            if this.execution_draft.is_some() {
+                section = section.child(this.render_execution_editor(theme, cx));
+            } else if let Some(resolved) = this.resolved_execution() {
+                section = section.child(this.render_execution_view(snapshot, &resolved, theme, cx));
+            } else {
+                section = section.child(crate::components::outline_muted_line(
+                    "Execution configuration needs the Space to be available",
+                    theme,
+                ));
+            }
+            section
+                .children(this.render_validation(theme, cx))
+                .children(this.render_exceptions(snapshot, theme, cx))
+                .when_some(this.execution_error.clone(), |el, error| {
+                    el.child(
+                        crate::components::outline_execution_line(error, 11.0, theme.warning, theme)
+                            .debug_selector(|| "work-item-execution-error".into()),
+                    )
+                })
+                .into_any_element()
+        });
+        Some(
+            crate::components::outline_section("work-item-execution", theme)
+                .child(section)
+                .when(exception_count > 0, |el| {
+                    let tip = exec::exception_tooltip(exception_count);
+                    el.child(crate::components::outline_detail_row(theme).child(
+                        crate::components::outline_execution_exception_marker(exception_count, theme)
+                            .tooltip(move |_, cx| cx.new(|_| crate::work_outline::chips::TextTooltip(tip.clone())).into()),
+                    ))
+                })
+                .into_any_element(),
+        )
     }
 }

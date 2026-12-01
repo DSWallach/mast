@@ -253,6 +253,19 @@ pub mod methods {
     pub const GET_DIRECTIVE_SET: &str = "GetDirectiveSet";
     pub const COMPARE_DIRECTIVE_SETS: &str = "CompareDirectiveSets";
     pub const RECORD_DIRECTIVE_COPY: &str = "RecordDirectiveCopy";
+    /// Copy retirement (`directive-retire-v1`), reached only by an
+    /// authenticated user or relay session (an agent token reaches the
+    /// agent-tool path, which exposes none of these). Forwardable with
+    /// `targetDeviceId`: `DismissDirectiveCopyParams` →
+    /// `WorkOutlineMutateReply` (the user leaves a copy as it is);
+    /// `DismissOwedUpdateParams` → `{removed}` (acts on the engine hosting the
+    /// document's ledger; "not hosted here" elsewhere);
+    /// `ImportDirectivesParams` → `ImportDirectivesReply` (reads this device's
+    /// sources; the rows are written by the system actor, so they land
+    /// `proposed`).
+    pub const DISMISS_DIRECTIVE_COPY: &str = "DismissDirectiveCopy";
+    pub const DISMISS_OWED_UPDATE: &str = "DismissOwedUpdate";
+    pub const IMPORT_DIRECTIVES: &str = "ImportDirectives";
     /// Validate a Work Outline execution configuration on the Space's owning
     /// device: `mast_proto::ValidateExecutionConfigurationParams` (`{scope}`
     /// | `{chatId}` | `{resolved}`, `hostCapabilities`) →

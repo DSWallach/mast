@@ -11,9 +11,15 @@ use std::sync::Arc;
 use mast_engine::build_jobs::{BuildJobs, BuildJobsConfig, HostProfile, NewJob};
 use mast_engine::{EngineCore, EngineProfile, HarnessRegistry, InstanceLock};
 use mast_engine::driver_hooks::DriverRuntime;
+use mast_proto::directives::{
+    DIRECTIVE_CARD_KEY_PREFIX, DirectiveCopyKind, DirectiveDecision, DirectiveDecisionAction, DirectiveKind, DirectiveScope,
+    DirectiveSource, ExpireDirectiveParams, ProposeDirectiveParams, RecordDirectiveCopyParams,
+    RecordDirectiveSetRevisionParams, ReviewDirectivesParams, limits, text_hash,
+};
 use mast_proto::{
     ArtifactRegisterParams, ChatConfig, HarnessId, SandboxLevel, ScheduledChat, ScheduledTaskDraft,
-    ScheduledTasksRequest, SidebarPinChange, SidebarSectionChange, TaskSchedule,
+    ScheduledTasksRequest, SidebarPinChange, SidebarSectionChange, TaskSchedule, WorkOutlineActor,
+    WorkOutlineActorKind, WorkOutlineMutation,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -257,6 +263,347 @@ async fn outline(client: &mast_rpc::RpcClient, params: Value) -> Result<Value, S
         .map_err(|e| e.to_string())
 }
 
+/// The `item-model-defaults` preset: one item becomes a project, and the Space gets a Worker model
+/// and effort, so the project's Models section has something to inherit and Start Chat has a
+/// default to prefill from. Both go through the same mutations the UI sends.
+async fn seed_model_defaults(client: &mast_rpc::RpcClient, world: &SmallWorld) -> Result<(), String> {
+    let project = &world.items[SmallWorld::ITEM_MODEL_DEFAULTS_PROJECT];
+    let mark_project = mast_proto::WorkOutlineMutation::UpdateWorkItem(mast_proto::UpdateWorkItemParams {
+        work_item_id: project.id.clone(),
+        changes: mast_proto::WorkItemChanges { is_project: Some(true), ..Default::default() },
+        operation_id: format!("{}-project", project.operation_id),
+    });
+    outline(client, serde_json::to_value(mark_project).map_err(|e| e.to_string())?).await?;
+    let space_default = mast_proto::WorkOutlineMutation::SetRoleModelDefault(mast_proto::SetRoleModelDefaultParams {
+        space_id: project.space_id.clone(),
+        work_item_id: None,
+        role: mast_proto::LaunchRole::Worker,
+        model: Some(mast_proto::FieldSetting::Value(mast_proto::StandingRoleModel {
+            harness: "claude-code".into(),
+            model: Some("claude-opus-5-5".into()),
+        })),
+        effort: Some(mast_proto::FieldSetting::Value(mast_proto::ReasoningLevel::High)),
+        context_window: None,
+        dismissed: mast_proto::FieldPatch::Unchanged,
+        operation_id: format!("{}-space-worker-default", world.items[0].operation_id),
+    });
+    outline(client, serde_json::to_value(space_default).map_err(|e| e.to_string())?).await?;
+    Ok(())
+}
+
+/// A directive [`seed_directives`] writes: `name` stems its operation id.
+struct Proposal<'a> {
+    name: &'a str,
+    /// The project the directive is scoped to; `None` is the Space root.
+    project: Option<&'a str>,
+    kind: DirectiveKind,
+    topic: &'a str,
+    text: &'a str,
+    source: Option<DirectiveSource>,
+    supersedes: Vec<String>,
+}
+
+impl<'a> Proposal<'a> {
+    fn rule(name: &'a str, project: Option<&'a str>, topic: &'a str, text: &'a str) -> Self {
+        Self {
+            name,
+            project,
+            kind: DirectiveKind::Rule,
+            topic,
+            text,
+            source: None,
+            supersedes: Vec::new(),
+        }
+    }
+}
+
+/// Actor-labelled writes to the core's registry. The user RPC client cannot do these: a user's
+/// `proposeDirective` is approved at creation, so the rows that must read provisional or proposed
+/// (and the system's `import` row) can only come from an agent or system actor.
+struct DirectiveSeed<'a> {
+    core: &'a EngineCore,
+    space_id: &'a str,
+}
+
+impl DirectiveSeed<'_> {
+    fn actor(&self, kind: WorkOutlineActorKind, chat_id: Option<&str>) -> WorkOutlineActor {
+        WorkOutlineActor {
+            kind,
+            device_id: self.core.device_id.clone(),
+            chat_id: chat_id.map(str::to_owned),
+            message_id: None,
+        }
+    }
+
+    fn write(
+        &self,
+        actor: &WorkOutlineActor,
+        mutation: WorkOutlineMutation,
+    ) -> Result<mast_proto::WorkOutlineMutateReply, String> {
+        self.core
+            .workspace
+            .work_outline_mutate(&mutation, actor, &[])
+            .map_err(|error| format!("{}: {error}", mutation.op_name()))
+    }
+
+    fn operation_id(name: &str) -> String {
+        format!("handoff-directives-{name}")
+    }
+
+    /// Propose a directive and return its id.
+    fn propose(&self, actor: &WorkOutlineActor, row: Proposal<'_>) -> Result<String, String> {
+        let scope = match row.project {
+            Some(project) => DirectiveScope::work_item(project),
+            None => DirectiveScope::space_root(),
+        };
+        let reply = self.write(
+            actor,
+            WorkOutlineMutation::ProposeDirective(Box::new(ProposeDirectiveParams {
+                space_id: Some(self.space_id.to_owned()),
+                scope,
+                kind: row.kind,
+                topic: row.topic.to_owned(),
+                text: row.text.to_owned(),
+                source: row.source,
+                supersedes: row.supersedes,
+                expires_when: None,
+                rationale: None,
+                operation_id: Self::operation_id(row.name),
+            })),
+        )?;
+        reply
+            .directive_id
+            .ok_or_else(|| format!("proposing {} returned no directive id", row.name))
+    }
+
+    /// A `userMessage` source for a message the user typed in `chat_id`, built from the stored
+    /// transcript the way the engine's `directive_propose` verifies one.
+    fn cited_message(&self, chat_id: &str, message_id: &str) -> Result<DirectiveSource, String> {
+        let handle = self.core.doc_host.open(chat_id).map_err(|e| e.to_string())?;
+        let entries = handle.doc().read_entries().map_err(|e| e.to_string())?;
+        let entry = entries
+            .iter()
+            .find(|entry| entry.id == message_id)
+            .ok_or_else(|| format!("seeded message {message_id} is not in chat {chat_id}"))?;
+        if !matches!(entry.role, mast_doc::MessageRole::User) {
+            return Err(format!("seeded message {message_id} is not a user message"));
+        }
+        let text = entry
+            .parts
+            .iter()
+            .filter_map(|part| match part {
+                mast_doc::MessagePart::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let text = text.trim();
+        Ok(DirectiveSource::UserMessage {
+            chat_id: chat_id.to_owned(),
+            message_id: message_id.to_owned(),
+            excerpt: text.chars().take(limits::MAX_EXCERPT_CHARS).collect(),
+            content_hash: text_hash(text),
+        })
+    }
+
+    /// The user approves `project`'s current directive set as a recorded revision.
+    fn record_approved_revision(&self, name: &str, project: &str) -> Result<(), String> {
+        let user = self.actor(WorkOutlineActorKind::User, None);
+        self.write(
+            &user,
+            WorkOutlineMutation::RecordDirectiveSetRevision(Box::new(RecordDirectiveSetRevisionParams {
+                space_id: self.space_id.to_owned(),
+                project_item_id: Some(project.to_owned()),
+                holder_chat_id: None,
+                approved: true,
+                operation_id: Self::operation_id(name),
+            })),
+        )
+        .map(|_| ())
+    }
+
+    /// One card pass, then a read of the outline to confirm `project` has an open card. The
+    /// engine's own card loop also runs under `ui-driver-hooks` and may create the card first, so
+    /// the pass's `created` count proves nothing; the outline does. The caller proposes the next
+    /// project's rows only after this returns, so the cards are created in project order whichever
+    /// of the pass and the loop writes them.
+    fn raise_card(&self, project: &str) -> Result<(), String> {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| e.to_string())
+            .and_then(|elapsed| i64::try_from(elapsed.as_millis()).map_err(|e| e.to_string()))?;
+        let report = mast_engine::directives::card::reconcile_card_space(
+            &self.core.workspace,
+            self.space_id,
+            now_ms,
+        );
+        if report.failed != 0 {
+            return Err(format!("the directive card pass failed a write: {report:?}"));
+        }
+        let inputs = self.core.workspace.work_outline_inputs(self.space_id);
+        let snapshot = mast_doc::materialize_work_outline(self.space_id, &inputs);
+        let key = format!("{DIRECTIVE_CARD_KEY_PREFIX}{project}");
+        let raised = snapshot
+            .user_action_requests
+            .iter()
+            .any(|request| request.is_unresolved() && request.dedupe_key.as_deref() == Some(key.as_str()));
+        if !raised {
+            return Err(format!("expected an open directive card for project {project}, the pass did {report:?}"));
+        }
+        Ok(())
+    }
+}
+
+/// The `handoff-directives` preset: two projects whose directive sets await review.
+///
+/// Both projects first hold approved directives (written by the user) that the user approves as a
+/// recorded revision, so the diff has a base. Then the changes that await review arrive: agent
+/// proposals (proposed), agent rows citing a real message in the chat's transcript (provisional),
+/// one of which replaces an approved directive that has copies, an edited directive, an expired
+/// one, and an `import` row from the system. Project A (item 3) holds the card flow and project B
+/// (item 8, with its own chat) the hand-off dialog flow, so accepting A's rows cannot empty B's
+/// diff. A Space-root directive completes the sets. Labels follow the order written here:
+/// D-1 Space root; A base D-2 to D-7 (D-3 is edited, D-5 is replaced by D-11, D-6 expires); B base
+/// D-8, D-9; A pending D-10 (provisional), D-11 (provisional, replaces D-5), D-12 and D-13
+/// (proposed); B pending D-14 (provisional), D-15 (proposed), D-16 (import, proposed).
+///
+/// The first card is raised before B's rows exist, so A's card is older and sorts first in Needs You.
+async fn seed_directives(
+    core: &EngineCore,
+    client: &mast_rpc::RpcClient,
+    world: &SmallWorld,
+) -> Result<(), String> {
+    let project_a = &world.items[SmallWorld::HANDOFF_DIRECTIVES_PROJECT_A];
+    let project_b = &world.items[SmallWorld::HANDOFF_DIRECTIVES_PROJECT_B];
+    let chat_a = world.chats[SmallWorld::HANDOFF_DIRECTIVES_CHAT_A].id.as_str();
+    let chat_b = world.chats[SmallWorld::HANDOFF_DIRECTIVES_CHAT_B].id.as_str();
+    for project in [project_a, project_b] {
+        let mark_project =
+            WorkOutlineMutation::UpdateWorkItem(mast_proto::UpdateWorkItemParams {
+                work_item_id: project.id.clone(),
+                changes: mast_proto::WorkItemChanges { is_project: Some(true), ..Default::default() },
+                operation_id: format!("{}-project", project.operation_id),
+            });
+        outline(client, serde_json::to_value(mark_project).map_err(|e| e.to_string())?).await?;
+    }
+    let seed = DirectiveSeed { core, space_id: &project_a.space_id };
+    let user = seed.actor(WorkOutlineActorKind::User, None);
+    let system = seed.actor(WorkOutlineActorKind::System, None);
+    let agent_a = seed.actor(WorkOutlineActorKind::Agent, Some(chat_a));
+    let agent_b = seed.actor(WorkOutlineActorKind::Agent, Some(chat_b));
+    let (a, b) = (project_a.id.as_str(), project_b.id.as_str());
+
+    // Approved by the user: the sets the last hand-off was told about.
+    seed.propose(&user, Proposal::rule("space-pr", None, "git.main", "Never push to main without a pull request."))?;
+    seed.propose(&user, Proposal::rule("a-focus", Some(a), "testing.focus", "Run the focused test target before pushing."))?;
+    let slots = seed.propose(&user, Proposal::rule("a-slots", Some(a), "cargo.slots", "Use the desktop slots a to f for builds."))?;
+    seed.propose(&user, Proposal::rule("a-notes", Some(a), "release.notes", "Keep release notes in the changelog fragments."))?;
+    let store = seed.propose(&user, Proposal::rule("a-store", Some(a), "testing.store", "Prefer the sqlite fixture store in tests."))?;
+    let hold = seed.propose(
+        &user,
+        Proposal {
+            kind: DirectiveKind::Decision,
+            ..Proposal::rule("a-hold", Some(a), "merge.hold", "Hold merges until the search ticket completes.")
+        },
+    )?;
+    seed.propose(
+        &user,
+        Proposal {
+            kind: DirectiveKind::Preference,
+            ..Proposal::rule("a-branches", Some(a), "git.branches", "Name feature branches after the Linear ticket.")
+        },
+    )?;
+    seed.propose(&user, Proposal::rule("b-repro", Some(b), "crash.repro", "Reproduce a crash with a failing test first."))?;
+    seed.propose(&user, Proposal::rule("b-path", Some(b), "crash.reports", "Attach the worktree path to every crash report."))?;
+    seed.record_approved_revision("a-base", a)?;
+    seed.record_approved_revision("b-base", b)?;
+
+    // What changed in project A since: an edit, an expiry, and the rows awaiting review.
+    let edit = DirectiveDecision {
+        directive_id: slots,
+        action: DirectiveDecisionAction::Edit,
+        text: Some("Use the desktop slots a to f for builds, and slots g and h as overflow.".into()),
+        supersedes: None,
+        reason: None,
+    };
+    seed.write(
+        &user,
+        WorkOutlineMutation::ReviewDirectives(Box::new(ReviewDirectivesParams {
+            space_id: seed.space_id.to_owned(),
+            project_item_id: Some(a.to_owned()),
+            review_id: None,
+            decisions: vec![edit],
+            accept_all: None,
+            operation_id: DirectiveSeed::operation_id("a-slots-edit"),
+        })),
+    )?;
+    seed.write(
+        &system,
+        WorkOutlineMutation::ExpireDirective(Box::new(ExpireDirectiveParams {
+            directive_id: hold,
+            reason: "The search ticket completed".into(),
+            operation_id: DirectiveSeed::operation_id("a-hold-expire"),
+        })),
+    )?;
+    let slots_message = seed.cited_message(chat_a, crate::world::HANDOFF_DIRECTIVES_SLOTS_MESSAGE.0)?;
+    let store_message = seed.cited_message(chat_a, crate::world::HANDOFF_DIRECTIVES_STORE_MESSAGE.0)?;
+    seed.propose(
+        &agent_a,
+        Proposal {
+            kind: DirectiveKind::Preference,
+            source: Some(slots_message),
+            ..Proposal::rule("a-laptop", Some(a), "cargo.slots", "Build on the laptop only when the desktop slots are full.")
+        },
+    )?;
+    seed.propose(
+        &agent_a,
+        Proposal {
+            source: Some(store_message),
+            supersedes: vec![store.clone()],
+            ..Proposal::rule("a-memory-store", Some(a), "testing.store", "Use the in-memory store in tests; the sqlite fixture store is retired.")
+        },
+    )?;
+    seed.propose(&agent_a, Proposal::rule("a-clippy", Some(a), "lint.clippy", "Run clippy on every push."))?;
+    seed.propose(&agent_a, Proposal::rule("a-squash", Some(a), "git.history", "Squash fixup commits before asking for review."))?;
+    for (name, kind, locator) in [
+        ("a-store-doc", DirectiveCopyKind::RepoDoc, "docs/testing.md"),
+        ("a-store-memory", DirectiveCopyKind::ClaudeMemory, "memory/feedback_testing.md"),
+    ] {
+        seed.write(
+            &agent_a,
+            WorkOutlineMutation::RecordDirectiveCopy(Box::new(RecordDirectiveCopyParams {
+                directive_id: store.clone(),
+                kind,
+                locator: locator.to_owned(),
+                device_id: None,
+                hash: None,
+                operation_id: DirectiveSeed::operation_id(name),
+            })),
+        )?;
+    }
+    seed.raise_card(a)?;
+
+    // Project B's card is raised after A's, so it is the younger request.
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let crash_message = seed.cited_message(chat_b, crate::world::HANDOFF_DIRECTIVES_CRASH_MESSAGE.0)?;
+    seed.propose(
+        &agent_b,
+        Proposal {
+            source: Some(crash_message),
+            ..Proposal::rule("b-clean", Some(b), "crash.repro", "Reproduce a crash on a clean worktree before filing it.")
+        },
+    )?;
+    seed.propose(&agent_b, Proposal::rule("b-link", Some(b), "crash.reports", "Link the failing test in the crash report."))?;
+    seed.propose(
+        &system,
+        Proposal {
+            source: Some(DirectiveSource::Import { locator: "CLAUDE.md".into() }),
+            ..Proposal::rule("b-import", Some(b), "worktrees", "Ask before deleting a worktree.")
+        },
+    )?;
+    seed.raise_card(b)
+}
+
 /// Create spaces, chats, transcripts and the outline in the engine store under
 /// `scratch.data()`. The caller owns the engine and the final flush.
 pub(crate) async fn materialize_engine(
@@ -319,6 +666,9 @@ pub(crate) async fn materialize_engine(
             params["parentWorkItemId"] = json!(world.items[parent].id);
         }
         outline(&client, params).await?;
+    }
+    if world.preset == SmallWorld::ITEM_MODEL_DEFAULTS {
+        seed_model_defaults(&client, world).await?;
     }
     if let Some(shape) = &world.shape {
         if shape.chat_pr_links > 0 && world.chats.is_empty() {
@@ -423,6 +773,9 @@ pub(crate) async fn materialize_engine(
                 .record_friction(report)
                 .map_err(|e| e.to_string())?;
         }
+    }
+    if world.preset == SmallWorld::HANDOFF_DIRECTIVES {
+        seed_directives(core, &client, world).await?;
     }
     materialize_feature_data(scratch, world, core, &client).await
 }

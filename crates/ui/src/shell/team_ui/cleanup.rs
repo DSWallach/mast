@@ -3,7 +3,7 @@
 //! row says why the entry needs cleanup and carries the button for its fix.
 use super::queue::TrackerQueue;
 use super::*;
-use crate::components::shell_parts::{tracker_action, tracker_group_heading, tracker_metadata, worker_title};
+use crate::components::shell_parts::{tracker_action, tracker_metadata, worker_title};
 use crate::tracker_cleanup::{CleanAllPlan, CleanupContext, CleanupFix, CleanupKind, CleanupOutcome, CleanupRow, clean_all_plan, cleanup_rows};
 
 /// The settings key of the Cleanup section. It starts collapsed, as it did
@@ -21,28 +21,28 @@ impl Shell {
     /// `None` when there is nothing to clean up, whether the section is open or not.
     pub(super) fn render_tracker_cleanup_section(&self, chat_id: &str, queue: Option<&TrackerQueue>, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         let count = self.tracker.health_entries.len() + self.tracker.local_cleanup.len();
-        let expanded = !self.tracker_section_collapsed(CLEANUP_SECTION, true);
+        let expanded = self.tracker_section_open(CLEANUP_SECTION, true);
         if count == 0 && self.tracker.cleanup_result.is_none() && !self.tracker.cleanup_busy { return None; }
-        let heading = div().id("tracker-cleanup-heading").debug_selector(|| "tracker-cleanup-heading".into()).cursor_pointer()
-            .child(tracker_group_heading(theme, if expanded { "▾ Cleanup" } else { "▸ Cleanup" }, count))
-            .on_click(cx.listener(|this, _, _, cx| this.toggle_tracker_section(CLEANUP_SECTION, true, cx)));
         let (rows, plan) = self.cleanup_rows_and_plan(queue);
         let confirm = self.tracker.clean_all_confirm.as_ref().filter(|_| self.tracker.clean_all_chat == chat_id);
-        let mut top = div().flex().flex_wrap().items_center().gap(px(Theme::SPACE_SM)).child(heading);
+        // Clean all, its confirmation and its result stay visible while the section is closed.
+        let mut pinned: Vec<AnyElement> = Vec::new();
         if self.tracker.cleanup_busy {
-            top = top.child(tracker_metadata(theme, "Cleaning up…".into()));
+            pinned.push(tracker_metadata(theme, "Cleaning up…".into()).into_any_element());
         } else if !plan.is_empty() && confirm.is_none() {
-            top = top.child(tracker_action(theme, "tracker-cleanup-all".into(), "Clean all", false).debug_selector(|| "tracker-cleanup-all".into())
-                .on_click(cx.listener(|this, _, _, cx| this.start_clean_all(cx))));
+            pinned.push(tracker_action(theme, "tracker-cleanup-all".into(), "Clean all", false).debug_selector(|| "tracker-cleanup-all".into())
+                .on_click(cx.listener(|this, _, _, cx| this.start_clean_all(cx))).into_any_element());
         }
-        let mut section = div().flex().flex_col().gap(px(Theme::SPACE_SM)).child(top);
         if let Some(confirm) = confirm {
-            section = section.child(self.render_clean_all_confirm(confirm, theme, cx));
+            pinned.push(self.render_clean_all_confirm(confirm, theme, cx));
         }
         if let Some(result) = self.tracker.cleanup_result.as_ref().filter(|_| self.tracker.clean_all_chat == chat_id) {
-            section = section.child(div().debug_selector(|| "tracker-cleanup-result".into()).child(tracker_metadata(theme, result.clone())));
+            pinned.push(div().debug_selector(|| "tracker-cleanup-result".into()).child(tracker_metadata(theme, result.clone())).into_any_element());
         }
-        if expanded { section = section.child(self.render_tracker_health(&rows, theme, cx)); }
+        let body = if expanded { vec![self.render_tracker_health(&rows, theme, cx)] } else { Vec::new() };
+        let section = self.tracker_section_with_selector(
+            CLEANUP_SECTION, "Cleanup", "tracker-cleanup-heading", vec![SummaryChip::neutral(count.to_string())], true, pinned, body, theme, cx,
+        );
         Some(section.into_any_element())
     }
 

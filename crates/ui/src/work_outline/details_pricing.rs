@@ -4,11 +4,10 @@
 //! and the Space root's Default models section has a "Re-fetch pricing" button.
 //! Both talk to the engine that owns the Space (`GetPricingStatus` and
 //! `RefetchPricing`); the date is when that engine last got a price list.
-use gpui::{AnyElement, Context, div, prelude::*, px};
+use gpui::Context;
 use serde_json::Value;
 
 use super::WorkItemDetails;
-use crate::theme::Theme;
 
 #[derive(Default)]
 pub(super) struct PricingState {
@@ -51,7 +50,7 @@ impl WorkItemDetails {
         self.state.read(cx).space_row(&self.space_id).map(|space| space.device_id.clone())
     }
 
-    fn ensure_pricing_status(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn ensure_pricing_status(&mut self, cx: &mut Context<Self>) {
         let wanted = (self.space_id.clone(), self.pricing_target(cx));
         if self.pricing.requested_for.as_ref() == Some(&wanted) {
             return;
@@ -74,7 +73,7 @@ impl WorkItemDetails {
         .detach();
     }
 
-    fn refetch_pricing(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn refetch_pricing(&mut self, cx: &mut Context<Self>) {
         if self.pricing.refetching {
             return;
         }
@@ -102,54 +101,20 @@ impl WorkItemDetails {
         cx.notify();
     }
 
-    /// The read-only chip on project and item pages.
-    pub(super) fn render_price_chip(&mut self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
-        self.ensure_pricing_status(cx);
-        let synced = self.pricing.status.as_ref().is_some_and(|status| status["fetched_at_ms"].as_i64().is_some());
-        if !synced {
-            return None;
-        }
-        div()
-            .id("price-synced-chip")
-            .debug_selector(|| "price-synced-chip".into())
-            .px(px(8.0))
-            .py(px(2.0))
-            .border_1()
-            .border_color(theme.border)
-            .text_xs()
-            .text_color(theme.text_faint)
-            .child(synced_label(self.pricing.status.as_ref()))
-            .into_any_element()
-            .into()
+    /// The local date the last price list was fetched, once there is one.
+    pub(super) fn price_sync_date(&self) -> Option<String> {
+        let at = self.pricing.status.as_ref()?["fetched_at_ms"].as_i64()?;
+        let at = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(at)?;
+        Some(at.with_timezone(&chrono::Local).format("%Y-%m-%d").to_string())
     }
 
-    /// The button, last-sync line and outcome in the Space root's models section.
-    pub(super) fn render_price_controls(&mut self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        self.ensure_pricing_status(cx);
-        let line = |text: String, selector: &'static str| {
-            crate::components::outline_execution_line(text, 11.0, theme.text_faint, theme).debug_selector(move || selector.into())
-        };
-        let mut controls = div().flex().flex_col().gap(px(6.0)).child(line(
-            synced_label(self.pricing.status.as_ref()),
-            "pricing-synced-line",
-        ));
-        controls = controls.child(
-            div()
-                .id("pricing-refetch")
-                .debug_selector(|| "pricing-refetch".into())
-                .cursor_pointer()
-                .px(px(8.0))
-                .py(px(4.0))
-                .border_1()
-                .border_color(theme.border)
-                .text_color(theme.text)
-                .child(if self.pricing.refetching { "Fetching prices…" } else { "Re-fetch pricing" })
-                .on_click(cx.listener(|this, _, _, cx| this.refetch_pricing(cx))),
-        );
-        if let Some(message) = &self.pricing.message {
-            controls = controls.child(line(message.clone(), "pricing-message"));
-        }
-        controls.into_any_element()
+    pub(super) fn price_refetching(&self) -> bool {
+        self.pricing.refetching
+    }
+
+    /// What the last re-fetch said happened.
+    pub(super) fn price_message(&self) -> Option<&str> {
+        self.pricing.message.as_deref()
     }
 }
 

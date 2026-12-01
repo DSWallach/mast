@@ -15,6 +15,7 @@ use crate::team::{
 };
 use crate::tracker_cleanup::TrackerCleanup;
 use crate::tracker_lifecycle::{LifecycleRow, LifecycleStage};
+use crate::components::{SummaryChip, detail_group_label};
 
 mod cleanup;
 mod queue;
@@ -116,7 +117,6 @@ pub(super) struct TrackerState {
     review_generation: u64,
     review_task: Option<Task<()>>,
     filter: TrackerFilter,
-    wake_settings_open: bool,
     #[cfg(test)]
     pub(super) rebuilds: usize,
 }
@@ -128,6 +128,18 @@ fn tracker_matches(row: &LifecycleRow, filter: TrackerFilter) -> bool {
         TrackerFilter::Stage(stage) => row.stage == stage,
     }
 }
+
+/// Whether a worker's row offers Answer: it needs the user and sits in the
+/// needs-you group, or is done with a question still open. The Answer button on
+/// the row and the card in the Needs You section both read this.
+fn tracker_answer_eligible(row: &LifecycleRow, group: crate::team::TrackerGroup) -> bool {
+    row.needs_you && (group == crate::team::TrackerGroup::NeedsYou || row.stage == LifecycleStage::Done)
+}
+
+/// The settings key of the Needs You section.
+const ATTENTION_SECTION: &str = "attention";
+/// The settings key of the Wake settings section. It starts collapsed.
+const WAKE_SECTION: &str = "wake";
 
 fn tracker_sync_revision(value: &serde_json::Value, initial: bool, seen: &mut Option<u64>) -> bool {
     let Some(revision) = value.as_u64() else { return false; };
@@ -364,6 +376,20 @@ mod tracker_tests {
         assert!(tracker_matches(&row, TrackerFilter::NeedsYou));
         assert!(tracker_matches(&row, TrackerFilter::Stage(LifecycleStage::Building)));
         assert!(!tracker_matches(&row, TrackerFilter::Stage(LifecycleStage::Done)));
+    }
+
+    #[test]
+    fn tracker_answer_eligibility_needs_the_ask_and_the_needs_you_group_or_a_done_row() {
+        use crate::team::TrackerGroup;
+        let worker = worker("first", WorkerState::Waiting);
+        let mut row = crate::team::ticket_lifecycle(&[&worker], Some(false), None, false, chrono::Utc::now());
+        row.needs_you = false;
+        assert!(!tracker_answer_eligible(&row, TrackerGroup::NeedsYou));
+        row.needs_you = true;
+        assert!(tracker_answer_eligible(&row, TrackerGroup::NeedsYou));
+        assert!(!tracker_answer_eligible(&row, TrackerGroup::Working));
+        row.stage = LifecycleStage::Done;
+        assert!(tracker_answer_eligible(&row, TrackerGroup::Working));
     }
 
     #[test]
@@ -1937,8 +1963,12 @@ impl Shell {
         let queue = self.tracker_queue_for(&chat_id, cx);
         let runs = self.tracker_runs_for(&chat_id, cx);
         if team.is_empty() && self.tracker.other_chats.is_empty() && self.tracker.unassigned_rows.is_empty() && self.tracker.unassigned_pending.is_empty() {
-            if let Some(queue) = &queue { col = col.child(self.render_tracker_queue(queue, &team, &chat_id, &theme, cx)); }
-            if !runs.is_empty() { col = col.child(self.render_tracker_runs(&runs, &theme, cx)); }
+            if let Some(queue) = &queue {
+                col = col.child(detail_group_label("tracker-group-work", "Work", &theme)).child(self.render_tracker_queue(queue, &team, &chat_id, &theme, cx));
+            }
+            if !runs.is_empty() {
+                col = col.child(detail_group_label("tracker-group-maintenance", "Maintenance", &theme)).child(self.render_tracker_runs(&runs, &theme, cx));
+            }
             if queue.is_none() && runs.is_empty() {
                 col = col.child(
                     crate::components::shell_parts::team_notice(&theme, "team-empty", "No tickets yet."),
@@ -1974,26 +2004,21 @@ impl Shell {
             rollup = rollup.child(Self::chip(&theme, "tracker-cleanup-toggle".into(), format!("{} cleanup", self.tracker.health_entries.len() + self.tracker.local_cleanup.len()), ChipTone::Dim)
                 .debug_selector(|| "tracker-cleanup-toggle".into())
                 .cursor_pointer().on_click(cx.listener(|this, _, _, cx| this.toggle_tracker_section(cleanup::CLEANUP_SECTION, true, cx))));
-            let mut settings = div().relative().child(Self::chip(&theme, "tracker-wake-settings".into(), "Wake settings".into(), ChipTone::Dim)
-                .cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
-                    this.tracker.wake_settings_open = !this.tracker.wake_settings_open;
-                    cx.notify();
-                })));
-            if self.tracker.wake_settings_open {
-                let menu = crate::popover::popover_card(&theme).w(px(300.0)).p(px(Theme::SPACE_SM))
-                    .on_mouse_down_out(cx.listener(|this, _, _, cx| { this.tracker.wake_settings_open = false; cx.notify(); }))
-                    .child(self.render_team_wake_header(&chat_id, &theme, cx));
-                settings = settings.child(crate::popover::anchored_menu_below_end("tracker-wake-menu", menu.into_any_element(), None));
-            }
-            rollup = rollup.child(settings);
+            rollup = rollup.child(Self::chip(&theme, "tracker-wake-settings".into(), "Wake settings".into(), ChipTone::Dim)
+                .cursor_pointer().on_click(cx.listener(|this, _, _, cx| this.toggle_tracker_section(WAKE_SECTION, true, cx))));
             col = col.child(rollup);
+            let attention = self.render_tracker_attention(&team, &theme, cx);
+            if !attention.is_empty() {
+                col = col.child(detail_group_label("tracker-group-attention", "Attention", &theme)).children(attention);
+            }
             // With live queued work, the Queue replaces the Building and Not started groups:
             // queued work is listed once, in the Queue, in the same row as everywhere else, and
             // the rest of that work follows as "Not queued", each row with an Add button. A
             // paused queue with nothing live keeps its toggle and leaves the groups as they were.
+            let mut work: Vec<AnyElement> = Vec::new();
             let queue_replaces_groups = queue.as_ref().is_some_and(|queue| queue.live().next().is_some());
             if let Some(queue) = &queue {
-                col = col.child(self.render_tracker_queue(queue, &team, &chat_id, &theme, cx));
+                work.push(self.render_tracker_queue(queue, &team, &chat_id, &theme, cx).into_any_element());
                 let mut not_queued = Vec::new();
                 for group in [LifecycleStage::Building, LifecycleStage::NotStarted].into_iter().filter(|_| queue_replaces_groups) {
                     let workers = self.tracker.grouped_rows.get(&(self.tracker.filter, group)).map(Vec::as_slice).unwrap_or_default()
@@ -2004,26 +2029,24 @@ impl Shell {
                 }
                 let count: usize = not_queued.iter().map(|(_, workers, items)| workers.len() + items.len()).sum();
                 if count > 0 {
-                    col = col.child(div().debug_selector(|| "tracker-not-queued".into()).child(self.tracker_section_heading("not-queued", "Not queued", count, false, &theme, cx)));
-                    if self.tracker_section_collapsed("not-queued", false) { not_queued = Vec::new(); }
-                    for (group, workers, items) in not_queued {
-                        for index in workers {
-                            let worker = &team.workers[index];
-                            let add = queue.item_for_chat.get(&worker.chat_id).map(|item_id| self.queue_add_control(queue, item_id.clone(), &theme, cx));
-                            col = col.child(self.render_tracker_worker(worker, reports.get(&worker.chat_id), unseen.get(&worker.chat_id), add, &theme, cx));
-                        }
-                        for item in items {
-                            let add = self.queue_add_control(queue, item.id.clone(), &theme, cx);
-                            col = col.child(self.render_unassigned_tracker_item(item, group, Some(add), &theme, cx));
+                    let mut rows = Vec::new();
+                    if self.tracker_section_open("not-queued", false) {
+                        for (group, workers, items) in not_queued {
+                            for index in workers {
+                                let worker = &team.workers[index];
+                                let add = queue.item_for_chat.get(&worker.chat_id).map(|item_id| self.queue_add_control(queue, item_id.clone(), &theme, cx));
+                                rows.push(self.render_tracker_worker(worker, reports.get(&worker.chat_id), unseen.get(&worker.chat_id), add, &theme, cx));
+                            }
+                            for item in items {
+                                let add = self.queue_add_control(queue, item.id.clone(), &theme, cx);
+                                rows.push(self.render_unassigned_tracker_item(item, group, Some(add), &theme, cx));
+                            }
                         }
                     }
+                    work.push(self.tracker_section("not-queued", "Not queued", vec![SummaryChip::neutral(count.to_string())], false, Vec::new(), rows, &theme, cx)
+                        .debug_selector(|| "tracker-not-queued".into()).into_any_element());
                 }
             }
-            // The Cleanup section sits directly below the work queue and its "Not queued" rows.
-            col = col.children(self.render_tracker_cleanup_section(&chat_id, queue.as_ref(), &theme, cx));
-            if !runs.is_empty() { col = col.child(self.render_tracker_runs(&runs, &theme, cx)); }
-            col = col.child(self.render_team_archive_block(&chat_id, &all_workers, &theme, cx));
-            col = col.children(self.render_team_archived(&chat_id, &all_workers, &theme, cx));
             for group in [LifecycleStage::ReadyToMerge, LifecycleStage::PrReview, LifecycleStage::CodeReview,
                 LifecycleStage::Building, LifecycleStage::NotStarted, LifecycleStage::Done] {
                 if queue_replaces_groups && matches!(group, LifecycleStage::Building | LifecycleStage::NotStarted) { continue; }
@@ -2038,37 +2061,121 @@ impl Shell {
                 // A long Done list starts collapsed, as before; any other group starts expanded.
                 let default_collapsed = group == LifecycleStage::Done && group_count > 5;
                 let key = stage_section_key(group);
-                col = col.child(self.tracker_section_heading(key, label, group_count, default_collapsed, &theme, cx));
-                if self.tracker_section_collapsed(key, default_collapsed) { continue; }
-                for index in matching { let worker = &team.workers[index]; col = col.child(self.render_tracker_worker(worker, reports.get(&worker.chat_id), unseen.get(&worker.chat_id), None, &theme, cx)); }
-                for item in unassigned { col = col.child(self.render_unassigned_tracker_item(item, group, None, &theme, cx)); }
+                let mut rows = Vec::new();
+                if self.tracker_section_open(key, default_collapsed) {
+                    for index in matching { let worker = &team.workers[index]; rows.push(self.render_tracker_worker(worker, reports.get(&worker.chat_id), unseen.get(&worker.chat_id), None, &theme, cx)); }
+                    for item in unassigned { rows.push(self.render_unassigned_tracker_item(item, group, None, &theme, cx)); }
+                }
+                work.push(self.tracker_section(key, label, vec![SummaryChip::neutral(group_count.to_string())], default_collapsed, Vec::new(), rows, &theme, cx).into_any_element());
             }
             let pending_unqueued = self.tracker.unassigned_pending.iter().filter(|item| !queue.as_ref().is_some_and(|queue| queue.holds_item(&item.id))).collect::<Vec<_>>();
             if self.tracker.filter == TrackerFilter::All && !pending_unqueued.is_empty() {
-                col = col.child(self.tracker_section_heading("pr-details-unavailable", "PR details unavailable", pending_unqueued.len(), false, &theme, cx));
-                let shown = if self.tracker_section_collapsed("pr-details-unavailable", false) { Vec::new() } else { pending_unqueued };
-                for item in shown {
-                    col = col.child(crate::components::shell_parts::tracker_row(&theme, format!("tracker-item-{}", item.id))
-                        .child(div().flex().items_center().gap(px(Theme::SPACE_SM))
-                            .children(self.tracker.linear_project_linked.then(|| item.ticket.clone()).flatten().map(|ticket| crate::components::shell_parts::tracker_mono(&theme, ticket, theme.text_faint)))
-                            .children((self.tracker.linear_project_linked && item.ticket.is_none()).then(|| crate::components::shell_parts::tracker_metadata(&theme, "local".into())))
-                            .child(crate::components::shell_parts::worker_title(&theme, item.title.clone())))
-                        .child(crate::components::shell_parts::tracker_metadata(&theme, "PR status unavailable".into())));
+                let count = pending_unqueued.len();
+                let mut rows = Vec::new();
+                if self.tracker_section_open("pr-details-unavailable", false) {
+                    for item in pending_unqueued {
+                        rows.push(crate::components::shell_parts::tracker_row(&theme, format!("tracker-item-{}", item.id))
+                            .child(div().flex().items_center().gap(px(Theme::SPACE_SM))
+                                .children(self.tracker.linear_project_linked.then(|| item.ticket.clone()).flatten().map(|ticket| crate::components::shell_parts::tracker_mono(&theme, ticket, theme.text_faint)))
+                                .children((self.tracker.linear_project_linked && item.ticket.is_none()).then(|| crate::components::shell_parts::tracker_metadata(&theme, "local".into())))
+                                .child(crate::components::shell_parts::worker_title(&theme, item.title.clone())))
+                            .child(crate::components::shell_parts::tracker_metadata(&theme, "PR status unavailable".into()))
+                            .into_any_element());
+                    }
                 }
+                work.push(self.tracker_section("pr-details-unavailable", "PR details unavailable", vec![SummaryChip::neutral(count.to_string())], false, Vec::new(), rows, &theme, cx).into_any_element());
             }
             let stale = self.tracker.stale_rows.get(&self.tracker.filter).map(Vec::as_slice).unwrap_or_default().iter().copied()
                 .filter(|&index| !queue.as_ref().is_some_and(|queue| queue.queued_item_of_chat(&team.workers[index].chat_id).is_some())).collect::<Vec<_>>();
             if !stale.is_empty() {
                 // Stale and Other chats start collapsed, as before.
-                col = col.child(self.tracker_section_heading("stale", "Stale", stale.len(), true, &theme, cx));
-                if !self.tracker_section_collapsed("stale", true) { for index in stale { let worker = &team.workers[index]; col = col.child(self.render_tracker_worker(worker, reports.get(&worker.chat_id), unseen.get(&worker.chat_id), None, &theme, cx)); } }
+                let count = stale.len();
+                let mut rows = Vec::new();
+                if self.tracker_section_open("stale", true) { for index in stale { let worker = &team.workers[index]; rows.push(self.render_tracker_worker(worker, reports.get(&worker.chat_id), unseen.get(&worker.chat_id), None, &theme, cx)); } }
+                work.push(self.tracker_section("stale", "Stale", vec![SummaryChip::neutral(count.to_string())], true, Vec::new(), rows, &theme, cx).into_any_element());
             }
             if !self.tracker.other_chats.is_empty() && self.tracker.filter == TrackerFilter::All {
-                col = col.child(self.tracker_section_heading("other-chats", "Other chats", self.tracker.other_chats.len(), true, &theme, cx));
-                if !self.tracker_section_collapsed("other-chats", true) { for worker in &self.tracker.other_chats { col = col.child(self.render_tracker_worker(worker, reports.get(&worker.chat_id), unseen.get(&worker.chat_id), None, &theme, cx)); } }
+                let mut rows = Vec::new();
+                if self.tracker_section_open("other-chats", true) { for worker in &self.tracker.other_chats { rows.push(self.render_tracker_worker(worker, reports.get(&worker.chat_id), unseen.get(&worker.chat_id), None, &theme, cx)); } }
+                work.push(self.tracker_section("other-chats", "Other chats", vec![SummaryChip::neutral(self.tracker.other_chats.len().to_string())], true, Vec::new(), rows, &theme, cx).into_any_element());
             }
+            if !work.is_empty() {
+                col = col.child(detail_group_label("tracker-group-work", "Work", &theme)).children(work);
+            }
+            col = col.child(detail_group_label("tracker-group-maintenance", "Maintenance", &theme));
+            col = col.children(self.render_tracker_cleanup_section(&chat_id, queue.as_ref(), &theme, cx));
+            col = col.child(self.render_tracker_wake_section(&chat_id, &theme, cx));
+            if !runs.is_empty() { col = col.child(self.render_tracker_runs(&runs, &theme, cx)); }
+            col = col.child(self.render_team_archive_block(&chat_id, &all_workers, &theme, cx));
+            col = col.children(self.render_team_archived(&chat_id, &all_workers, &theme, cx));
         }
         self.panel_root("team-tab", focus, col, cx)
+    }
+
+    /// Answer on a row or on the Needs You card: stop the click and open the
+    /// chat that holds the question.
+    fn tracker_answer_listener(chat_id: String, cx: &mut Context<Self>) -> impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static {
+        cx.listener(move |this, _: &gpui::ClickEvent, _, cx| { cx.stop_propagation(); this.open_chat(chat_id.clone(), cx); })
+    }
+
+    /// The Needs You section, as the list it contributes to the Tracker: empty
+    /// unless a worker row offers Answer. It follows no stage filter.
+    fn render_tracker_attention(&self, team: &TeamFacts, theme: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let workers: Vec<&WorkerFacts> = team.live().chain(self.tracker.other_chats.iter())
+            .filter(|worker| self.tracker.lifecycle_rows.get(&worker.chat_id).is_some_and(|row| tracker_answer_eligible(row, worker.tracker_group())))
+            .collect();
+        if workers.is_empty() { return Vec::new(); }
+        let mut cards = Vec::new();
+        for worker in &workers { cards.push(self.render_tracker_attention_card(worker, theme, cx)); }
+        let open = self.tracker_attention_open(true);
+        vec![self.tracker_section_with_state(ATTENTION_SECTION, "Needs You", None, vec![SummaryChip::attention(workers.len().to_string())], open, true, false, Vec::new(), cards, theme, cx).into_any_element()]
+    }
+
+    fn render_tracker_attention_card(&self, worker: &WorkerFacts, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let id = worker.chat_id.clone();
+        let (_, harness, model) = self.tracker.metadata.get(&id).cloned().unwrap_or_default();
+        let source = model.filter(|model| !model.is_empty()).unwrap_or(harness);
+        let state = self.state.read(cx);
+        let device = state.chats.iter().find(|chat| chat.id == id)
+            .and_then(|chat| state.device_name(&chat.device_id)).filter(|name| !name.trim().is_empty()).map(str::to_owned);
+        let meta = [(!source.is_empty()).then_some(source), device].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+        let title = tracker_headline(worker.ticket.as_ref().filter(|_| self.tracker.linear_project_linked), worker.work_item_title.as_deref().unwrap_or("Unassigned work"));
+        let question = self.tracker.requests.get(&id).map(|request| format!("Asked: {request}"))
+            .or_else(|| self.tracker.stalled.get(&id).map(|(label, _)| label.clone()));
+        let mut card = div().id(SharedString::from(format!("tracker-attention-{id}")))
+            .debug_selector({ let id = id.clone(); move || format!("tracker-attention-{id}") })
+            .flex().flex_col().gap(px(Theme::SPACE_XS)).py(px(Theme::SPACE_SM)).pr(px(Theme::SPACE_SM))
+            .border_b_1().border_color(theme.border)
+            .child(div().flex().items_center().gap(px(Theme::SPACE_SM))
+                .child(crate::components::shell_parts::worker_title(theme, title))
+                .child(crate::components::shell_parts::tracker_action(theme, format!("tracker-attention-answer-{id}"), "Answer", true)
+                    .debug_selector({ let id = id.clone(); move || format!("tracker-attention-answer-{id}") })
+                    .on_click(Self::tracker_answer_listener(id.clone(), cx))));
+        if let Some(question) = question {
+            card = card.child(crate::components::shell_parts::worker_activity(theme, format!("tracker-attention-question-{id}"), question, true));
+        }
+        if !meta.is_empty() {
+            card = card.child(crate::components::shell_parts::tracker_metadata(theme, meta)
+                .debug_selector({ let id = id.clone(); move || format!("tracker-attention-source-{id}") }));
+        }
+        card.into_any_element()
+    }
+
+    /// Wake settings as a Maintenance section: the switches, held reason and
+    /// count, Deliver now and the unseen summary, inside `tracker-wake-menu`.
+    fn render_tracker_wake_section(&mut self, chat_id: &str, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let open = self.tracker_section_open(WAKE_SECTION, true);
+        let held = self.wakes.statuses.get(chat_id).map_or(0, |status| status.held.len());
+        let mut chips = Vec::new();
+        if held > 0 {
+            chips.push(SummaryChip::new(format!("{held} held"), crate::components::SummaryTone::Warning).with_selector("tracker-wake-held-chip"));
+        }
+        let body = if open {
+            vec![div().debug_selector(|| "tracker-wake-menu".into()).child(self.render_team_wake_header(chat_id, theme, cx)).into_any_element()]
+        } else {
+            Vec::new()
+        };
+        self.tracker_section(WAKE_SECTION, "Wake settings", chips, true, Vec::new(), body, theme, cx).into_any_element()
     }
 
     fn render_unassigned_tracker_item(&self, item: &crate::board::BoardItem, stage: LifecycleStage, controls: Option<AnyElement>, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -2108,7 +2215,6 @@ impl Shell {
     }
 
     fn render_tracker_worker(&self, worker: &WorkerFacts, report: Option<&String>, unseen: Option<&Vec<String>>, controls: Option<AnyElement>, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        use crate::team::TrackerGroup;
         let id = worker.chat_id.clone();
         let open_id = id.clone();
         let menu_id = id.clone();
@@ -2255,12 +2361,10 @@ impl Shell {
         }
         let mut actions = div().flex().items_center().gap(px(Theme::SPACE_SM))
             .debug_selector({ let id = id.clone(); move || format!("tracker-actions-{id}") });
-        if self.tracker.lifecycle_rows.get(&id).is_some_and(|row| row.needs_you)
-            && (group == TrackerGroup::NeedsYou || stage == LifecycleStage::Done) {
-            let answer_id = id.clone();
+        if self.tracker.lifecycle_rows.get(&id).is_some_and(|row| tracker_answer_eligible(row, group)) {
             actions = actions.child(crate::components::shell_parts::tracker_action(theme, format!("tracker-answer-{id}"), "Answer", true)
                 .debug_selector({ let id = id.clone(); move || format!("tracker-answer-{id}") })
-                .on_click(cx.listener(move |this, _, _, cx| { cx.stop_propagation(); this.open_chat(answer_id.clone(), cx); })));
+                .on_click(Self::tracker_answer_listener(id.clone(), cx)));
         } else if matches!(stage, LifecycleStage::PrReview | LifecycleStage::ReadyToMerge) && open_pr.is_some() {
             let pr = open_pr.unwrap();
             let review_id = id.clone();
@@ -2887,5 +2991,198 @@ mod board_link_tests {
             let many: Vec<_> = (0..100).map(|i| format!("worker-{i}")).collect();
             assert_eq!(shell.board_links_due(&many, cx).len(), 7);
         });
+    }
+}
+
+/// Tests that read the Tracker's private state: the checklist per worker and the review marks.
+#[cfg(test)]
+mod tracker_progress_tests {
+    use super::super::chat_item_tests::{add_workers, draw, has, mount};
+    use super::*;
+    use crate::work_outline::store::fixture_ids::CHAT_API;
+    use gpui::{Entity, TestAppContext, VisualTestContext};
+    use std::sync::{Arc, Mutex};
+
+    /// Report `todo` for `chat_id`'s session (adding an idle one when it has none) as a sync frame would.
+    fn set_todo(shell: &Entity<Shell>, vcx: &mut VisualTestContext, chat_id: &str, todo: Option<mast_proto::TodoProgress>) {
+        shell.update(vcx, |shell, cx| {
+            shell.state.update(cx, |state, _| {
+                let now = chrono::Utc::now();
+                if let Some(session) = state.sessions.iter_mut().find(|session| session.chat_id == chat_id) {
+                    session.todo_progress = todo;
+                } else {
+                    state.sessions.push(mast_proto::Session {
+                        last_completed_turn: None, awaiting_input: None, last_turn_tool_failures: None, todo_progress: todo,
+                        chat_id: chat_id.into(), device_id: "device".into(), status: mast_proto::SessionStatus::Idle,
+                        started_at: Some(now), updated_at: now,
+                    });
+                }
+                state.board_status_revision = state.board_status_revision.wrapping_add(1);
+            });
+            cx.notify();
+        });
+        draw(vcx);
+    }
+
+    /// The checklist label the Tracker would draw for the worker, `None` when it draws no checklist.
+    fn todo_label(shell: &Entity<Shell>, vcx: &mut VisualTestContext, chat_id: &str) -> Option<String> {
+        shell.read_with(vcx, |shell, _| shell.tracker.todos.get(chat_id).copied().map(tracker_todo_label))
+    }
+
+    /// The checklist has no selector of its own and `tracker-progress-{chat}` also holds the
+    /// lifecycle track, so the rows' progress lines are always drawn; what changes is the
+    /// Tracker's per-worker checklist state that the line is built from.
+    #[gpui::test]
+    fn checklist_progress_shows_3_of_7_then_4_of_7_then_nothing_on_one_worker_only(cx: &mut TestAppContext) {
+        let (shell, vcx) = mount(cx, CHAT_API, true, |_| {});
+        add_workers(&shell, vcx, 2);
+        shell.update(vcx, |shell, cx| shell.open_team_tab(cx));
+        draw(vcx);
+        // w-1 has a session that reports no checklist; w-0 reports nothing yet either.
+        set_todo(&shell, vcx, "w-1", None);
+        assert_eq!((todo_label(&shell, vcx, "w-0"), todo_label(&shell, vcx, "w-1")), (None, None));
+        assert!(has(vcx, "tracker-progress-w-0") && has(vcx, "tracker-progress-w-1"));
+
+        let rebuilds = shell.read_with(vcx, |shell, _| shell.tracker.rebuilds);
+        set_todo(&shell, vcx, "w-0", Some(mast_proto::TodoProgress { done: 3, total: 7 }));
+        assert_eq!(todo_label(&shell, vcx, "w-0").as_deref(), Some("3/7"));
+        assert_eq!(todo_label(&shell, vcx, "w-1"), None, "only the worker with progress has a checklist");
+        assert!(shell.read_with(vcx, |shell, _| shell.tracker.rebuilds) > rebuilds, "the change rebuilt the Tracker");
+        assert!(has(vcx, "tracker-progress-w-0") && has(vcx, "tracker-progress-w-1"));
+
+        set_todo(&shell, vcx, "w-0", Some(mast_proto::TodoProgress { done: 4, total: 7 }));
+        assert_eq!(todo_label(&shell, vcx, "w-0").as_deref(), Some("4/7"));
+        assert_eq!(todo_label(&shell, vcx, "w-1"), None);
+
+        set_todo(&shell, vcx, "w-0", None);
+        assert_eq!((todo_label(&shell, vcx, "w-0"), todo_label(&shell, vcx, "w-1")), (None, None));
+        assert!(has(vcx, "tracker-progress-w-0") && has(vcx, "tracker-progress-w-1"), "the lifecycle track stays");
+    }
+
+    fn status_with_open_pr(branch: &str, head: &str) -> mast_engine::pr_ticket_cache::ChatLinkStatus {
+        serde_json::from_value(serde_json::json!({
+            "isWorktree": false, "pr": {"number": 57, "url": "https://github.com/example/project/pull/57", "state": "OPEN",
+                "isDraft": false, "reviewDecision": "REVIEW_REQUIRED", "reviewers": [], "checks": "passing",
+                "title": "Review", "branch": branch, "headSha": head, "mergeable": "mergeable",
+                "hasReviewerRequested": true, "additions": 3, "deletions": 1}
+        })).unwrap()
+    }
+
+    /// Put a PR status on the worker and make the Tracker rebuild, which re-reads its review marks.
+    fn set_pr_head(shell: &Entity<Shell>, vcx: &mut VisualTestContext, chat_id: &str, branch: &str, head: &str) {
+        shell.update(vcx, |shell, cx| {
+            shell.chat_header_links.insert(chat_id.into(), ChatHeaderLinkCache {
+                checkout: None, status: Some(status_with_open_pr(branch, head)), fetched_at: Instant::now(),
+            });
+            shell.board_links_revision = shell.board_links_revision.wrapping_add(1);
+            cx.notify();
+        });
+        draw(vcx);
+    }
+
+    fn rebuild(shell: &Entity<Shell>, vcx: &mut VisualTestContext) {
+        shell.update(vcx, |shell, cx| {
+            shell.board_links_revision = shell.board_links_revision.wrapping_add(1);
+            cx.notify();
+        });
+        draw(vcx);
+    }
+
+    fn review_target(shell: &Entity<Shell>, vcx: &mut VisualTestContext, chat_id: &str) -> Option<(String, Option<String>)> {
+        shell.read_with(vcx, |shell, _| shell.tracker.review_targets.get(chat_id).cloned())
+    }
+
+    fn review_counts(shell: &Entity<Shell>, vcx: &mut VisualTestContext, target: &(String, Option<String>)) -> Option<(usize, usize)> {
+        shell.read_with(vcx, |shell, _| shell.tracker.review_progress.get(target).copied())
+    }
+
+    /// What the engine has saved for a review: the head the marks belong to, how many files are
+    /// marked viewed at it, and how many local drafts exist (drafts belong to the target, not a head).
+    type SavedReview = Arc<Mutex<(String, usize, usize)>>;
+
+    fn script_review_rpc(shell: &Entity<Shell>, vcx: &mut VisualTestContext, saved: &SavedReview) {
+        let saved = saved.clone();
+        shell.update(vcx, |shell, cx| {
+            shell.state.update(cx, |state, _| {
+                state.chat_diff_rpc_override = Some(Arc::new(move |method, params| {
+                    let (head, viewed, drafts) = saved.lock().unwrap().clone();
+                    if method == mast_rpc::methods::GET_DIFF_REVIEW_STATE {
+                        let files: Vec<String> = (0..viewed).map(|index| format!("file-{index}.rs")).collect();
+                        Ok(serde_json::json!({"state": {"target": params["target"], "headSha": head, "viewedFiles": files}}))
+                    } else if method == mast_rpc::methods::GET_REVIEW_DRAFTS {
+                        let drafts: Vec<serde_json::Value> = (0..drafts).map(|index| serde_json::json!({
+                            "id": format!("draft-{index}"), "target": params["target"],
+                            "anchor": {"file": "file-0.rs", "side": "right", "startLine": 1, "endLine": 1},
+                            "body": "note", "source": "user", "createdAt": 1
+                        })).collect();
+                        Ok(serde_json::Value::Array(drafts))
+                    } else {
+                        Err("not available in test".into())
+                    }
+                }));
+            });
+        });
+    }
+
+    /// The chip's text is not observable, so the counts are read from the state the chip is built
+    /// from, and the chip's presence shows whether the Tracker found counts for the row's head.
+    #[gpui::test]
+    fn review_viewed_and_draft_counts_use_the_current_head_and_fall_back_without_a_pr_line(cx: &mut TestAppContext) {
+        let (shell, vcx) = mount(cx, CHAT_API, true, |_| {});
+        add_workers(&shell, vcx, 2);
+        let saved: SavedReview = Arc::new(Mutex::new(("abc".to_owned(), 3, 2)));
+        script_review_rpc(&shell, vcx, &saved);
+        shell.update(vcx, |shell, cx| shell.open_team_tab(cx));
+        set_pr_head(&shell, vcx, "w-1", "feature/w-1", "abc");
+
+        // The PR is open at "abc" and the engine has three files marked at "abc" and two drafts.
+        let first = review_target(&shell, vcx, "w-1").expect("the PR row has a review target");
+        assert!(first.0.starts_with("pr:"), "{first:?}");
+        assert_eq!(first.1.as_deref(), Some("abc"));
+        assert_eq!(review_counts(&shell, vcx, &first), Some((3, 2)));
+        assert!(has(vcx, "team-pr-w-1-0") && has(vcx, "tracker-review-progress-w-1"));
+
+        // The author pushes: the head moves to "def" and the marks saved at "abc" earn no credit.
+        // The drafts belong to the target, so they still count.
+        set_pr_head(&shell, vcx, "w-1", "feature/w-1", "def");
+        let advanced = review_target(&shell, vcx, "w-1").unwrap();
+        assert_eq!((advanced.0.as_str(), advanced.1.as_deref()), (first.0.as_str(), Some("def")));
+        assert_eq!(review_counts(&shell, vcx, &advanced), Some((0, 2)));
+        assert_eq!(review_counts(&shell, vcx, &first), None, "nothing is kept for the old head");
+        assert!(has(vcx, "tracker-review-progress-w-1"));
+
+        // The reviewer marks one file at the new head: that mark counts.
+        *saved.lock().unwrap() = ("def".to_owned(), 1, 2);
+        rebuild(&shell, vcx);
+        assert_eq!(review_counts(&shell, vcx, &advanced), Some((1, 2)));
+
+        // No credit at this head and no drafts: nothing to show, so no chip.
+        *saved.lock().unwrap() = ("abc".to_owned(), 3, 0);
+        rebuild(&shell, vcx);
+        assert_eq!(review_counts(&shell, vcx, &advanced), None);
+        assert!(!has(vcx, "tracker-review-progress-w-1"));
+
+        // A worker with no PR line shows the same chip under its row, for its checkout's own head.
+        *saved.lock().unwrap() = ("def".to_owned(), 1, 2);
+        shell.update(vcx, |shell, cx| {
+            shell.state.update(cx, |state, _| {
+                state.set_chat_diff_targets_for_test(serde_json::from_value(serde_json::json!([
+                    {"chatId": "w-0", "targets": [{"path": "/repo", "checkoutId": "checkout", "source": "agent",
+                        "selected": true, "branch": "feature/w-0", "headSha": "def"}]}
+                ])).unwrap());
+            });
+            cx.notify();
+        });
+        draw(vcx);
+        let fallback = review_target(&shell, vcx, "w-0").expect("the checkout is the review target");
+        assert!(fallback.0.starts_with("diff:"), "{fallback:?}");
+        assert_eq!(fallback.1.as_deref(), Some("def"));
+        assert_eq!(review_counts(&shell, vcx, &fallback), Some((1, 2)));
+        assert!(!has(vcx, "team-pr-w-0-0"), "w-0 has no PR line");
+        assert!(has(vcx, "tracker-review-progress-w-0"));
+        // Its own marks at another head earn no credit either.
+        *saved.lock().unwrap() = ("abc".to_owned(), 3, 2);
+        rebuild(&shell, vcx);
+        assert_eq!(review_counts(&shell, vcx, &fallback), Some((0, 2)));
     }
 }

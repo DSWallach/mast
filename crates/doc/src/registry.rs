@@ -1582,6 +1582,36 @@ impl RegistryDoc {
         }
     }
 
+    /// Record the directive set revision a hand-off's successor was given
+    /// (IS-T2). A separate field on the successor's row, so the hand-off
+    /// provenance register is not rewritten; absent when the set was over the
+    /// revision limit or nothing was recorded.
+    pub fn record_hand_off_directive_revision(
+        &mut self,
+        chat_id: &str,
+        revision_id: &str,
+    ) -> Result<bool, DocError> {
+        if !self.row_exists(KIND_CHATS, chat_id) {
+            return Ok(false);
+        }
+        self.write(
+            KIND_CHATS,
+            chat_id,
+            OpKind::Update,
+            fields([("directiveRevisionId", json!(revision_id))]),
+        );
+        Ok(true)
+    }
+
+    /// The directive set revision recorded for `chat_id`'s hand-off, if any.
+    pub fn hand_off_directive_revision(&self, chat_id: &str) -> Option<String> {
+        self.overlay_row(KIND_CHATS, chat_id)?
+            .fields
+            .get("directiveRevisionId")?
+            .as_str()
+            .map(str::to_owned)
+    }
+
     /// The chat a recorded hand-off made out of `from` (the latest, when a
     /// retry recorded more than one).
     pub fn hand_off_successor(&self, from: &str) -> Option<String> {

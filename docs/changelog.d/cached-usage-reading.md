@@ -1,0 +1,1 @@
+- Usage: a cached account list (`check-quotas.py --cached`, and every list between Accounts page refreshes) no longer goes blank a minute after the last read or after an engine restart. It shows the last fresh reading up to 30 minutes old, including the quota broker's Claude reads.
