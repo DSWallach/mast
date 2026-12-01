@@ -2446,9 +2446,13 @@ async fn manager_status_request_is_not_repeated_after_restart_and_still_hands_of
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn manager_checkpoint_of_an_archived_chat_is_pruned_and_an_unknown_chat_is_kept() {
+async fn manager_checkpoint_of_an_archived_chat_is_pruned_and_unknown_and_role_less_chats_are_kept() {
     let rig = rig().await;
     let (source, _) = manager_asked_for_status(&rig, "pruned-checkpoint").await;
+    // A known chat that never held a role, as one whose role row has not
+    // synced yet looks.
+    let role_less = launch(&rig, &params(&rig, "role-less-checkpoint", "Plain chat")).await.unwrap().chat_id;
+    assert!(rig.core.workspace.standing_role_of_chat(&role_less).is_none());
     let Rig { _tmp, core, mock, client, root, .. } = rig;
     drop(client);
     core.shutdown().await;
@@ -2456,6 +2460,7 @@ async fn manager_checkpoint_of_an_archived_chat_is_pruned_and_an_unknown_chat_is
     // A record whose chat the registry does not know yet, as before a sync.
     let mut records = checkpoint_records(&root);
     records.insert("not-synced-yet".into(), json!({ "turn": "t", "revision": 2 }));
+    records.insert(role_less.clone(), json!({ "turn": "t", "revision": 2 }));
     std::fs::write(root.join("data/automatic-manager-checkpoints.json"), serde_json::to_vec(&records).unwrap()).unwrap();
     let registry = HarnessRegistry::new();
     registry.register(Arc::new(mock.clone()));
@@ -2464,6 +2469,7 @@ async fn manager_checkpoint_of_an_archived_chat_is_pruned_and_an_unknown_chat_is
     restarted.workspace.set_chat_archived(&source, true).unwrap();
     wait_for(|| !checkpoint_records(&root).contains_key(&source), "archived chat's checkpoint pruned").await;
     assert!(checkpoint_records(&root).contains_key("not-synced-yet"), "an unknown chat keeps its record");
+    assert!(checkpoint_records(&root).contains_key(&role_less), "a known chat without a role keeps its record");
     restarted.shutdown().await;
 }
 
@@ -2647,12 +2653,18 @@ async fn message_sent_after_the_hand_off_intent_is_saved_runs_once() {
     rig.core.sessions.agent_tokens().manager_status().set_test_hook(Some(Arc::new(move |event, _| {
         event == "automatic_handoff_attempt" && blocking.load(SeqCst)
     })));
+    // Cleared on any exit, so a failed assert cannot leave the hook blocking.
+    struct ClearHook(Arc<mast_engine::agent_tools::AgentTokens>);
+    impl Drop for ClearHook {
+        fn drop(&mut self) { self.0.manager_status().set_test_hook(None); }
+    }
+    let _clear_hook = ClearHook(rig.core.sessions.agent_tokens());
     publish_manager_status(&rig.core, &rig.client, &source, "warm-intent-status").await;
     continue_chat(&rig, &source, "warm-intent-publish", "Publish turn").await.unwrap();
     let intents_path = rig.root.join("data/automatic-manager-handoffs.json");
     wait_for(|| std::fs::read_to_string(&intents_path).is_ok_and(|text| text.contains(&source)), "durable hand-off intent").await;
     settle(&rig, &source).await;
-    assert_eq!(manager_chat(&rig).as_deref(), Some(source.as_str()), "the attempt is held");
+    assert_eq!(manager_chat(&rig).as_deref(), Some(source.as_str()), "the blocked attempt has not moved the role off the source");
 
     rig.client.call(methods::QUEUE_MESSAGE, json!({
         "chatId": source, "messageId": "after-intent-steer", "text": "Sent after the intent",
@@ -2669,7 +2681,6 @@ async fn message_sent_after_the_hand_off_intent_is_saved_runs_once() {
     let turns = rig.mock.turns();
     assert_eq!(turns.iter().filter(|turn| turn.prompt.contains("Sent after the intent")).count(), 1, "{turns:?}");
     assert_eq!(turns.iter().filter(|turn| turn.prompt.contains("checkpoint evidence")).count(), 1);
-    rig.core.sessions.agent_tokens().manager_status().set_test_hook(None);
     rig.core.shutdown().await;
 }
 
