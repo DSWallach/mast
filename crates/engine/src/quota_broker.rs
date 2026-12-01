@@ -103,7 +103,9 @@ pub struct ProbeReading {
 pub enum ProbeError {
     /// The single-use token needs a refresh; the broker must not do it.
     NeedsSignIn,
-    Incomplete,
+    /// The reading is missing a window the provider should have sent. The
+    /// text names the plan and the windows that did arrive, for the hold.
+    Incomplete(Option<String>),
     Unavailable(String),
     /// The provider rejected an access token that still has a refresh token.
     /// Only a started turn would refresh it, so this is held as its own
@@ -137,7 +139,7 @@ impl ProbeOutcome {
             Ok((reading, _)) if authoritative_fraction(reading).is_some() => ProbeOutcome::Ok,
             Ok(_) => ProbeOutcome::Empty,
             Err(ProbeError::NeedsSignIn) => ProbeOutcome::NeedsSignIn,
-            Err(ProbeError::Incomplete) => ProbeOutcome::Partial,
+            Err(ProbeError::Incomplete(_)) => ProbeOutcome::Partial,
             Err(ProbeError::TokenExpired) => ProbeOutcome::TokenExpired,
             Err(ProbeError::KeychainUnreadable) => ProbeOutcome::KeychainUnreadable,
             Err(ProbeError::AccountRemoved) => ProbeOutcome::AccountRemoved,
@@ -473,6 +475,8 @@ pub struct AccountAdmission {
     pub policy: ProviderQuotaPolicy,
     pub cap: f32,
     pub reservation: Option<u64>,
+    /// For `ReadingIncomplete`: the plan and the windows that did arrive.
+    pub reading_detail: Option<String>,
 }
 
 #[derive(Default)]
@@ -483,6 +487,7 @@ struct ProviderState {
     outcome: Option<ProbeOutcome>,
     needs_sign_in: bool,
     incomplete: bool,
+    incomplete_detail: Option<String>,
     fallback_fraction: Option<f32>,
     /// Smooth weighted round-robin credit.
     wrr: f32,
@@ -1303,12 +1308,17 @@ impl QuotaBroker {
                 entry.account = account;
                 entry.needs_sign_in = false;
                 entry.incomplete = false;
+                entry.incomplete_detail = None;
                 entry.fallback_fraction = None;
             }
             Err(error) => {
                 entry.reading = None;
                 entry.needs_sign_in = error == ProbeError::NeedsSignIn;
-                entry.incomplete = error == ProbeError::Incomplete;
+                entry.incomplete_detail = match &error {
+                    ProbeError::Incomplete(detail) => detail.clone(),
+                    _ => None,
+                };
+                entry.incomplete = matches!(error, ProbeError::Incomplete(_));
                 entry.fallback_fraction = fallback;
             }
         }
@@ -1556,6 +1566,7 @@ impl QuotaBroker {
             policy: config.policy,
             cap: config.cap_for(config.policy, provider),
             reservation: None,
+            reading_detail: None,
         };
         let entry = state.entry(provider, source);
         let failure = entry.and_then(|entry| failure_verdict(entry.outcome));
@@ -1586,6 +1597,7 @@ impl QuotaBroker {
         }
         if entry.incomplete {
             receipt.verdict = AdmissionVerdict::ReadingIncomplete;
+            receipt.reading_detail = entry.incomplete_detail.clone();
             return receipt;
         }
         let Some(reading) = entry.reading.as_ref().filter(|r| !r.windows.is_empty()) else {
@@ -3548,7 +3560,7 @@ mod tests {
                 Err(ProbeError::Unavailable("no usage data returned".into())),
                 ProbeOutcome::Empty,
             ),
-            (Err(ProbeError::Incomplete), ProbeOutcome::Partial),
+            (Err(ProbeError::Incomplete(None)), ProbeOutcome::Partial),
             (
                 Err(ProbeError::Unavailable(
                     "connect https://example.invalid/x".into(),
@@ -3819,6 +3831,53 @@ mod tests {
             ).verdict,
             AdmissionVerdict::Capped
         );
+    }
+
+    #[test]
+    fn a_week_only_codex_reading_admits_under_the_cap_and_holds_capped_over_it() {
+        let acct = ProbeAccount::new([6; 32], [7; 32]);
+        for (used, expected) in [(0.0, AdmissionVerdict::Reserved), (0.85, AdmissionVerdict::Capped)] {
+            let reading = ProbeReading {
+                windows: vec![ScopedUsageWindow {
+                    label: "Week".into(),
+                    used_fraction: used,
+                    ..Default::default()
+                }],
+                credit_budget_fraction: None,
+            };
+            let (b, _, _) = bound_broker(BrokerConfig::default(), reading, acct);
+            let receipt = b.dispatch_on_source_for_model(
+                Provider::Codex,
+                &Source::Default,
+                Some(acct),
+                None,
+                None,
+                0.02,
+            );
+            assert_eq!(receipt.verdict, expected, "used={used}");
+            assert_eq!(receipt.reading_detail, None);
+        }
+    }
+
+    #[test]
+    fn an_incomplete_reading_hold_carries_what_arrived() {
+        let acct = ProbeAccount::new([6; 32], [7; 32]);
+        let reading = ProbeReading::default();
+        let (b, clock, shared) = bound_broker(BrokerConfig::default(), reading, acct);
+        let detail = "plan ChatGPT Plus; windows received: Session".to_string();
+        *shared.lock().unwrap() = Err(ProbeError::Incomplete(Some(detail.clone())));
+        clock.advance(Duration::from_secs(900));
+        b.poll_due();
+        let receipt = b.dispatch_on_source_for_model(
+            Provider::Codex,
+            &Source::Default,
+            Some(acct),
+            None,
+            None,
+            0.02,
+        );
+        assert_eq!(receipt.verdict, AdmissionVerdict::ReadingIncomplete);
+        assert_eq!(receipt.reading_detail, Some(detail));
     }
 
     #[test]

@@ -825,23 +825,34 @@ impl TurnGate {
                 }))
             }
             SubmissionQuota::Hold(admission) => {
-                let reason = match admission.verdict {
-                    AdmissionVerdict::AccountUnverified => "the account could not be verified",
-                    AdmissionVerdict::AccountMismatch => "the reading belongs to a different login",
-                    AdmissionVerdict::NeedsSignIn => "sign-in is required",
-                    AdmissionVerdict::ReadingMissing => "no quota reading is available",
+                let reason: String = match admission.verdict {
+                    AdmissionVerdict::AccountUnverified => "the account could not be verified".into(),
+                    AdmissionVerdict::AccountMismatch => {
+                        "the reading belongs to a different login".into()
+                    }
+                    AdmissionVerdict::NeedsSignIn => "sign-in is required".into(),
+                    AdmissionVerdict::ReadingMissing => "no quota reading is available".into(),
                     AdmissionVerdict::ReadingIncomplete => {
-                        "the quota reading lacks a required window"
+                        // The plan and the windows that did arrive say what the
+                        // provider sent, so a hold is diagnosable from its text.
+                        match admission.reading_detail.as_deref() {
+                            Some(detail) => {
+                                format!("the quota reading lacks a required window ({detail})")
+                            }
+                            None => "the quota reading lacks a required window".into(),
+                        }
                     }
-                    AdmissionVerdict::ReadingStale => "the quota reading is stale",
-                    AdmissionVerdict::Capped => "the next request would exceed the effective cap",
-                    AdmissionVerdict::Reserved => "the submission could not be reserved",
-                    AdmissionVerdict::TokenExpired => "the login's access token expired",
+                    AdmissionVerdict::ReadingStale => "the quota reading is stale".into(),
+                    AdmissionVerdict::Capped => {
+                        "the next request would exceed the effective cap".into()
+                    }
+                    AdmissionVerdict::Reserved => "the submission could not be reserved".into(),
+                    AdmissionVerdict::TokenExpired => "the login's access token expired".into(),
                     AdmissionVerdict::KeychainUnreadable => {
-                        "the login's Keychain item could not be read"
+                        "the login's Keychain item could not be read".into()
                     }
-                    AdmissionVerdict::AccountRemoved => "the chat's login was removed",
-                    AdmissionVerdict::PinCleared => "the chat's login changed",
+                    AdmissionVerdict::AccountRemoved => "the chat's login was removed".into(),
+                    AdmissionVerdict::PinCleared => "the chat's login changed".into(),
                 };
                 let recovery = admission.verdict.recovery().map(|step| {
                     format!(

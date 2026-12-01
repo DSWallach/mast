@@ -1871,7 +1871,7 @@ impl AgentAccounts {
                         .and_then(|t| str_field(t, "refresh_token"))
                         .is_some(),
                 );
-                let usage = self.codex_probe(&credentials).await.map_err(rejected)?;
+                let usage = self.codex_quota_usage(&credentials, rejected).await?;
                 let account = if lock(&self.inner.usage_urls).1 == CODEX_USAGE_URL {
                     codex_probe_account(&credentials)
                 } else {
@@ -1893,7 +1893,7 @@ impl AgentAccounts {
             _ => return Err(unavailable()),
         };
         if !quota_windows_complete(harness, &usage) {
-            return Err(ProbeError::Incomplete);
+            return Err(ProbeError::Incomplete(Some(reading_detail(&usage, &[]))));
         }
         Ok((usage.windows, account))
     }
@@ -1943,9 +1943,8 @@ impl AgentAccounts {
                     .and_then(|tokens| str_field(tokens, "refresh_token"))
                     .is_some();
                 let usage = self
-                    .codex_probe(&credentials)
-                    .await
-                    .map_err(|reason| rejection(reason, refreshable))?;
+                    .codex_quota_usage(&credentials, |reason| rejection(reason, refreshable))
+                    .await?;
                 let account = if lock(&self.inner.usage_urls).1 == CODEX_USAGE_URL {
                     codex_probe_account(&credentials)
                 } else {
@@ -1956,7 +1955,7 @@ impl AgentAccounts {
             _ => return Err(ProbeError::Unavailable("no usage data returned".into())),
         };
         if !quota_windows_complete(harness, &usage) {
-            return Err(ProbeError::Incomplete);
+            return Err(ProbeError::Incomplete(Some(reading_detail(&usage, &[]))));
         }
         Ok((usage.windows, account))
     }
@@ -2131,7 +2130,10 @@ impl AgentAccounts {
                     None => Err("the sign-in has no access token".to_string()),
                 }
             }
-            HarnessId::Codex => self.codex_probe(credentials).await,
+            HarnessId::Codex => self
+                .codex_probe(credentials)
+                .await
+                .and_then(CodexProbe::display),
             _ => Err("usage is not available for this harness".to_string()),
         };
         let usage = match probed {
@@ -2258,11 +2260,17 @@ impl AgentAccounts {
     }
 
     async fn codex_usage(&self, credentials: &serde_json::Value) -> Option<UsageSnapshot> {
-        self.codex_probe(credentials).await.ok()
+        self.codex_probe(credentials)
+            .await
+            .and_then(CodexProbe::display)
+            .ok()
     }
 
-    /// The Codex usage probe with the reason it found nothing.
-    async fn codex_probe(&self, credentials: &serde_json::Value) -> Result<UsageSnapshot, String> {
+    /// The Codex usage probe with the reason it found nothing. The payload's
+    /// shape decides completeness: a window the plan lacks is absent or null,
+    /// so it is skipped; a window object with no finite `used_percent` is a
+    /// broken reading, which the quota paths treat as incomplete.
+    async fn codex_probe(&self, credentials: &serde_json::Value) -> Result<CodexProbe, String> {
         let no_login = || "no ChatGPT sign-in (API key login, or not signed in)".to_string();
         let tokens = credentials.get("tokens").ok_or_else(no_login)?;
         // api-key mode has no ChatGPT rate windows.
@@ -2294,29 +2302,57 @@ impl AgentAccounts {
         let rl = body.get("rate_limit").ok_or_else(no_data)?;
 
         let mut windows = Vec::new();
+        let mut broken = Vec::new();
         for key in ["primary_window", "secondary_window"] {
-            if let Some(w) = rl.get(key)
-                && let Some(used) = w.get("used_percent").and_then(|v| v.as_f64())
-            {
-                let span = w
-                    .get("limit_window_seconds")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0);
-                windows.push(AgentUsageWindow {
-                    label: codex_window_label(span).to_string(),
-                    used_fraction: (used / 100.0) as f32,
-                    resets_at: parse_when(w.get("reset_at")),
-                });
-            }
+            let Some(w) = rl.get(key).filter(|w| !w.is_null()) else {
+                continue;
+            };
+            let Some(used) = w
+                .get("used_percent")
+                .and_then(|v| v.as_f64())
+                .filter(|used| used.is_finite())
+            else {
+                broken.push(key);
+                continue;
+            };
+            let span = w
+                .get("limit_window_seconds")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            windows.push(AgentUsageWindow {
+                label: codex_window_label(span).to_string(),
+                used_fraction: (used / 100.0) as f32,
+                resets_at: parse_when(w.get("reset_at")),
+            });
         }
-        if windows.is_empty() {
+        if windows.is_empty() && broken.is_empty() {
             return Err(no_data());
         }
         // Live plan ("free"/"plus"/"pro"…) — beats the login-time JWT claim,
         // so a plan change shows up on the next forced refresh without a
         // re-login.
         let plan_label = codex_plan(str_field(&body, "plan_type").as_deref());
-        Ok(UsageSnapshot::account_wide(windows, plan_label))
+        Ok(CodexProbe {
+            usage: UsageSnapshot::account_wide(windows, plan_label),
+            broken,
+        })
+    }
+
+    /// A Codex probe as the quota broker reads it: complete, or incomplete
+    /// with the plan and the windows that did arrive.
+    async fn codex_quota_usage(
+        &self,
+        credentials: &serde_json::Value,
+        rejected: impl FnOnce(String) -> ProbeError,
+    ) -> Result<UsageSnapshot, ProbeError> {
+        let probe = self.codex_probe(credentials).await.map_err(rejected)?;
+        if !probe.broken.is_empty() {
+            return Err(ProbeError::Incomplete(Some(reading_detail(
+                &probe.usage,
+                &probe.broken,
+            ))));
+        }
+        Ok(probe.usage)
     }
 
     async fn cursor_usage(&self, slot: &Slot) -> Option<UsageSnapshot> {
@@ -2482,8 +2518,18 @@ fn quota_windows_complete(harness: HarnessId, usage: &UsageSnapshot) -> bool {
         })
     };
     match harness {
-        HarnessId::Codex if usage.plan_label.as_deref() == Some("ChatGPT Free") => has("Month"),
-        HarnessId::ClaudeCode | HarnessId::Codex => has("Session") && has("Week"),
+        // Which windows exist depends on the plan (Free has only a Month,
+        // some business plans only a Week), so any finite account-wide set
+        // is complete. The broker's cap applies to whatever arrives.
+        HarnessId::Codex => {
+            !usage.windows.is_empty()
+                && usage.windows.iter().all(|window| {
+                    window.scope == UsageWindowScope::AccountWide
+                        && window.used_fraction.is_finite()
+                        && window.used_fraction >= 0.0
+                })
+        }
+        HarnessId::ClaudeCode => has("Session") && has("Week"),
         HarnessId::Antigravity => {
             !usage.windows.is_empty()
                 && usage.windows.iter().all(|window| {
@@ -2765,6 +2811,47 @@ fn codex_plan(plan: Option<&str>) -> Option<String> {
         first.to_uppercase(),
         chars.as_str()
     ))
+}
+
+/// A parsed Codex usage payload. `broken` names the window objects that
+/// arrived without a finite `used_percent`; a window the plan does not have
+/// is absent or null and is not listed.
+struct CodexProbe {
+    usage: UsageSnapshot,
+    broken: Vec<&'static str>,
+}
+
+impl CodexProbe {
+    /// The reading as the accounts UI shows it: the windows that parsed.
+    fn display(self) -> Result<UsageSnapshot, String> {
+        if self.usage.windows.is_empty() {
+            return Err("no usage data returned".to_string());
+        }
+        Ok(self.usage)
+    }
+}
+
+/// The plan and the windows that arrived with a reading, plus any window
+/// objects that came without a usable figure. Carries nothing secret.
+fn reading_detail(usage: &UsageSnapshot, broken: &[&str]) -> String {
+    let labels = usage
+        .windows
+        .iter()
+        .map(|window| window.label.as_str())
+        .collect::<Vec<_>>();
+    let mut detail = format!(
+        "plan {}; windows received: {}",
+        usage.plan_label.as_deref().unwrap_or("unknown"),
+        if labels.is_empty() {
+            "none".to_string()
+        } else {
+            labels.join(", ")
+        },
+    );
+    if !broken.is_empty() {
+        detail.push_str(&format!("; no usable reading in: {}", broken.join(", ")));
+    }
+    detail
 }
 
 /// Meter label for a Codex rate-limit window from its `limit_window_seconds`:
@@ -3878,6 +3965,95 @@ mod tests {
         assert_eq!(codex_window_label(604_800), "Week");
         // Unknown/absent span falls back to the shortest label.
         assert_eq!(codex_window_label(0), "Session");
+    }
+
+    const CODEX_PROLITE_WEEK_ONLY: &str = r#"{"plan_type":"self_serve_business_prolite","rate_limit":{"primary_window":null,"secondary_window":{"used_percent":0,"limit_window_seconds":604800,"reset_at":null}}}"#;
+    const CODEX_PLUS_BROKEN_WEEK: &str = r#"{"plan_type":"plus","rate_limit":{"primary_window":{"used_percent":25.0,"limit_window_seconds":18000},"secondary_window":{}}}"#;
+    const CODEX_FREE_MONTH_ONLY: &str = r#"{"plan_type":"free","rate_limit":{"primary_window":{"used_percent":3.0,"limit_window_seconds":2592000}}}"#;
+    const CODEX_NO_WINDOWS: &str = r#"{"plan_type":"plus","rate_limit":{"primary_window":null}}"#;
+
+    /// The broker's Codex probe of `body`, served by a local usage service.
+    async fn codex_quota_probe(
+        body: &'static str,
+    ) -> Result<Vec<ScopedUsageWindow>, ProbeError> {
+        let home = tempfile::tempdir().unwrap();
+        let reply = Arc::new(Mutex::new((200, body, 0)));
+        let (accounts, _) = gated_accounts(home.path(), reply).await;
+        std::fs::create_dir_all(home.path().join("codex")).unwrap();
+        std::fs::write(
+            home.path().join("codex").join("auth.json"),
+            r#"{"tokens":{"access_token":"tok","account_id":"acct"}}"#,
+        )
+        .unwrap();
+        accounts
+            .quota_probe(HarnessId::Codex)
+            .await
+            .map(|(windows, _)| windows)
+    }
+
+    #[tokio::test]
+    async fn a_codex_plan_with_only_a_week_window_probes_complete() {
+        let windows = codex_quota_probe(CODEX_PROLITE_WEEK_ONLY).await.unwrap();
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].label, "Week");
+        assert_eq!(windows[0].used_fraction, 0.0);
+        assert_eq!(windows[0].scope, UsageWindowScope::AccountWide);
+    }
+
+    #[tokio::test]
+    async fn other_codex_plans_probe_complete_with_whatever_windows_they_have() {
+        let free = codex_quota_probe(CODEX_FREE_MONTH_ONLY).await.unwrap();
+        assert_eq!(free.iter().map(|w| w.label.as_str()).collect::<Vec<_>>(), ["Month"]);
+        let plus = codex_quota_probe(CODEX_BODY_BOTH).await.unwrap();
+        assert_eq!(plus.iter().map(|w| w.label.as_str()).collect::<Vec<_>>(), ["Session", "Week"]);
+    }
+
+    const CODEX_BODY_BOTH: &str = r#"{"plan_type":"plus","rate_limit":{"primary_window":{"used_percent":25.0,"limit_window_seconds":18000},"secondary_window":{"used_percent":10.0,"limit_window_seconds":604800}}}"#;
+
+    #[tokio::test]
+    async fn a_codex_window_without_a_figure_is_incomplete_and_says_what_arrived() {
+        let error = codex_quota_probe(CODEX_PLUS_BROKEN_WEEK).await.unwrap_err();
+        let ProbeError::Incomplete(Some(detail)) = error else {
+            panic!("expected an incomplete reading, got {error:?}");
+        };
+        assert!(detail.contains("plan ChatGPT Plus"), "{detail}");
+        assert!(detail.contains("windows received: Session"), "{detail}");
+        assert!(detail.contains("secondary_window"), "{detail}");
+    }
+
+    #[tokio::test]
+    async fn a_codex_payload_with_no_windows_at_all_is_no_data_not_incomplete() {
+        let error = codex_quota_probe(CODEX_NO_WINDOWS).await.unwrap_err();
+        assert!(matches!(error, ProbeError::Unavailable(_)), "{error:?}");
+    }
+
+    #[test]
+    fn codex_completeness_needs_only_finite_account_wide_windows() {
+        let snapshot = |windows: Vec<(&str, f32)>| {
+            UsageSnapshot::account_wide(
+                windows
+                    .into_iter()
+                    .map(|(label, used)| AgentUsageWindow {
+                        label: label.into(),
+                        used_fraction: used,
+                        resets_at: None,
+                    })
+                    .collect(),
+                Some("ChatGPT Plus".into()),
+            )
+        };
+        for windows in [vec![("Week", 0.0)], vec![("Month", 0.3)], vec![("Session", 0.2), ("Week", 0.1)]] {
+            assert!(quota_windows_complete(HarnessId::Codex, &snapshot(windows)));
+        }
+        for windows in [vec![], vec![("Week", f32::NAN)], vec![("Week", -0.1)], vec![("Session", 0.1), ("Week", f32::INFINITY)]] {
+            assert!(!quota_windows_complete(HarnessId::Codex, &snapshot(windows)));
+        }
+        // Claude still needs both of its windows.
+        assert!(!quota_windows_complete(HarnessId::ClaudeCode, &snapshot(vec![("Week", 0.1)])));
+        assert!(quota_windows_complete(
+            HarnessId::ClaudeCode,
+            &snapshot(vec![("Session", 0.1), ("Week", 0.1)])
+        ));
     }
 
     #[test]
