@@ -627,22 +627,24 @@ mod tests {
         let (codex, notes) = run(&worker(HarnessId::Codex), Some(settings.clone()));
         assert_eq!(codex.model_options["contextWindow"], "128000");
         assert!(notes.is_empty());
-        let refused = try_run(&worker(HarnessId::ClaudeCode), Some(settings)).unwrap_err();
-        assert!(refused.contains("128000") && refused.contains("The chat was not created"), "{refused}");
+        let claude_200k = windows(HarnessId::ClaudeCode, None).iter().find(|(n, _)| *n == 200_000).unwrap().1.clone();
+        let (rounded, notes) = run(&worker(HarnessId::ClaudeCode), Some(settings));
+        assert_eq!(rounded.model_options["contextWindow"], serde_json::Value::from(claude_200k.clone()));
+        assert!(notes.iter().any(|n| n.contains("128000") && n.contains("200000")), "{notes:?}");
         let wide = WorkOutlineSpaceSettings { worker_context_window: Some(1_000_000), ..Default::default() };
         let (claude, notes) = run(&worker(HarnessId::ClaudeCode), Some(wide));
         assert_eq!(claude.model_options["contextWindow"], "1m", "an offered window is applied as set");
         assert!(notes.is_empty());
         let between = WorkOutlineSpaceSettings { worker_context_window: Some(500_000), ..Default::default() };
-        assert!(
-            try_run(&worker(HarnessId::ClaudeCode), Some(between)).is_err(),
-            "a window between offered sizes is refused, never another size"
-        );
+        let (up, notes) = run(&worker(HarnessId::ClaudeCode), Some(between));
+        assert_eq!(up.model_options["contextWindow"], "1m", "a window between offered sizes rounds up");
+        assert!(notes.iter().any(|n| n.contains("500000") && n.contains("1000000")), "{notes:?}");
         let item_level = role_setting(
             LaunchRole::Worker,
             RoleModelSetting { context_window: FieldSetting::Value(64_000), ..Default::default() },
         );
-        assert!(try_run(&worker(HarnessId::ClaudeCode), Some(item_level.clone())).is_err());
+        let (below, _) = run(&worker(HarnessId::ClaudeCode), Some(item_level.clone()));
+        assert_eq!(below.model_options["contextWindow"], serde_json::Value::from(claude_200k), "below the smallest rounds up");
         let mut chosen = worker(HarnessId::ClaudeCode);
         chosen.config.as_mut().unwrap().model_options.insert("contextWindow".into(), "1m".into());
         assert_eq!(run(&chosen, Some(item_level.clone())).0.model_options["contextWindow"], "1m", "a chosen window wins");

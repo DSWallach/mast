@@ -425,24 +425,6 @@ async fn a_lost_reply_retried_under_a_new_operation_id_leaves_one_default_and_on
     rig.core.shutdown().await;
 }
 
-#[tokio::test]
-async fn a_window_the_model_cannot_take_refuses_the_launch() {
-    let rig = rig().await;
-    create_item(&rig, "w").await;
-    set_default(&rig, "narrow", None, "worker", json!({"contextWindow": {"value": 128_000}})).await;
-    let request = launch_params("w", "w", Some("manager"), None);
-    let refused = rig
-        .client
-        .call(methods::CREATE_CHAT_FOR_WORK_ITEM, serde_json::to_value(&request).unwrap())
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(refused.contains("128000") && refused.contains("The chat was not created"), "{refused}");
-    let chat = derive_id(&request.operation_id, roles::CHAT);
-    assert!(rig.core.workspace.chat(&chat).unwrap().is_none(), "no chat was created");
-    rig.core.shutdown().await;
-}
-
 fn write_overlay_model(rig: &Rig, id: &str, largest: &str) {
     let file = rig._tmp.path().join("data").join("models.json");
     std::fs::write(
@@ -463,6 +445,17 @@ async fn a_window_above_the_models_largest_launches_at_that_largest() {
     create_item(&rig, "w").await;
     write_overlay_model(&rig, "overlay-small", "272k");
     set_default(&rig, "huge", None, "worker", json!({"contextWindow": {"value": 500_000}})).await;
+    let config = start(&rig, &launch_params("w", "w", Some("manager"), Some("overlay-small"))).await;
+    assert_eq!(config.model_options["contextWindow"], "272k");
+    rig.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_window_the_model_does_not_offer_rounds_up_to_the_next_offered_size() {
+    let rig = rig().await;
+    create_item(&rig, "w").await;
+    write_overlay_model(&rig, "overlay-small", "272k");
+    set_default(&rig, "narrow", None, "worker", json!({"contextWindow": {"value": 128_000}})).await;
     let config = start(&rig, &launch_params("w", "w", Some("manager"), Some("overlay-small"))).await;
     assert_eq!(config.model_options["contextWindow"], "272k");
     rig.core.shutdown().await;
