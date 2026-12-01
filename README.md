@@ -138,6 +138,95 @@ Quit and reopen Mast. Your data stays in `~/.mast`.
 
 On macOS, if someone can't build from source, run `scripts/package-macos.sh` on your Mac and send them the DMG. It only runs on Macs with the same architecture as yours (Apple silicon or Intel). The app is ad-hoc signed, so on first launch they right-click Mast and choose **Open**. If macOS still blocks it, run `xattr -dr com.apple.quarantine /Applications/Mast.app`. Notarised builds are not available yet.
 
+## Setting up a separate build machine
+
+A Linux machine can build and test for your main machine: the main machine's engine pairs with a headless engine here and queues Cargo jobs onto it. These steps cover the Linux host. Names in angle brackets are yours to choose.
+
+1. **Build disk.** Put the Cargo targets on a dedicated disk, mounted for example at `/mnt/rust-builds`. Add it to `/etc/fstab` with `defaults,nofail` so it mounts at boot and a missing disk does not stop the machine booting:
+
+   ```text
+   UUID=<build-disk-uuid>  /mnt/rust-builds  ext4  defaults,nofail  0  2
+   ```
+
+   Run `sudo mount -a` and check `findmnt /mnt/rust-builds`.
+
+2. **Install checkout.** Keep one clean checkout that agents never edit, and build from it. Fetch, check out the release branch detached, and confirm nothing is modified:
+
+   ```bash
+   cd <install-checkout>
+   git fetch origin
+   git checkout --detach origin/<release-branch>
+   git status --short
+   ```
+
+   `git status --short` must print nothing.
+
+3. **Build and install.** Send the build to the disk with `CARGO_TARGET_DIR`, and pass the same value to the installer so it finds the binary:
+
+   ```bash
+   CARGO_TARGET_DIR=/mnt/rust-builds/<target> cargo build --profile installed -p mast
+   CARGO_TARGET_DIR=/mnt/rust-builds/<target> scripts/install-linux-app.sh
+   ```
+
+   This puts the binary in `~/.local/bin/mast`. Run step 5 with that binary, not one under the build disk: the unit runs the executable that installed it, so a copy on the build disk would tie the service to a disk that may not be mounted.
+
+4. **Remove an old `zeron.service`.** Mast never touches it, and `mast daemon install` fails if it still holds the engine port. Skip this step if you never ran Zeron on this machine:
+
+   ```bash
+   systemctl --user disable --now zeron.service
+   systemctl --user unmask zeron.service
+   rm ~/.config/systemd/user/zeron.service
+   systemctl --user daemon-reload
+   ```
+
+   `unmask` only matters if the unit was masked; it is harmless otherwise. A unit installed under `/etc/systemd/user` needs `systemctl --user stop zeron.service` and a `sudo` removal instead.
+
+5. **Run the engine headless.** Put the environment in `~/.mast/env`. The service reads it as a systemd `EnvironmentFile`: one `KEY=value` per line, `#` comments, no `export`, and it wins over values captured at install time. Set the peer listener there, because `mast daemon install` captures only a fixed list of variables (`PATH`, `MAST_DATA_DIR`, `MAST_IPC_PORT`, `RUST_LOG` and a few more) and `MAST_PEER_LISTEN` is not one of them:
+
+   ```text
+   MAST_PEER_LISTEN=127.0.0.1:<port>
+   CARGO_TARGET_DIR=/mnt/rust-builds/<target>
+   ```
+
+   The listener accepts only a loopback or tailnet address and refuses to start on a signed-in engine, so do not run `mast login` on this machine. Then install the service:
+
+   ```bash
+   ~/.local/bin/mast daemon install
+   ```
+
+   This writes `~/.config/systemd/user/mast.service` (it runs `mast headless`, restarts on failure and is wanted by `default.target`), reloads systemd, then enables and starts it. Before it writes anything it checks that the engine's IPC port is free (`MAST_IPC_PORT`, default 27654, with `~/.mast/env` applied) and fails without changing anything if something holds it; it does not check the peer port. Reinstalling over the running service is fine.
+
+   Make the service wait for the disk with a drop-in at `~/.config/systemd/user/mast.service.d/build-disk.conf`:
+
+   ```ini
+   [Unit]
+   RequiresMountsFor=/mnt/rust-builds
+   ```
+
+   Then run `systemctl --user daemon-reload && systemctl --user restart mast.service`. To start at boot without anyone logging in, run `loginctl enable-linger $USER`.
+
+   The desktop app must not run against the same `~/.mast` while the service owns it. Use a separate profile for the GUI (see the `MAST_DATA_DIR` example above), or stop the service first with `mast daemon stop`.
+
+6. **Verify.** On the build machine:
+
+   ```bash
+   systemctl --user status mast.service
+   ~/.local/bin/mast status
+   ```
+
+   `mast status` should report `Engine: running` and `IPC: listening on 127.0.0.1:27654` (or your port). Logs are in `journalctl --user -u mast.service`. Then pair from the main machine ([peer link](docs/internal/peer-link.md)): run `mast peer pair` here, `mast peer add <name> ws://<address>:<port>` there, and check that `mast peer list` on the main machine shows the peer and `list_devices` in an agent chat includes it. A loopback listener needs an SSH tunnel or a tailnet address to be reachable.
+
+7. **Send builds to it.** The main machine runs Cargo here through `scripts/remote-cargo.sh`. Each job runs in a slot (`a` to `f`) with its own checkout (`~/Work/mast-wt-build-<slot>`) and its own target directory (`~/Work/mast-target-<slot>`). The script accepts exactly that target path, so on a build disk make each one a symlink:
+
+   ```bash
+   mkdir -p /mnt/rust-builds/mast-target-<slot>
+   ln -s /mnt/rust-builds/mast-target-<slot> ~/Work/mast-target-<slot>
+   ```
+
+   Start a job with `scripts/remote-cargo.sh start --admit <host> <remote worktree> <slot> <name> -- cargo ...`. `--admit` runs slots side by side and refuses a start when too many jobs run or disk or memory is low; `--quiet-window` needs an idle host and is for benchmarks. The script records an owner for each job and accepts only `macbook` (the default); one manager owns every slot `a` to `f`, and any other `--owner` is refused. To let agents queue builds instead of running Cargo themselves, enable the engine's build queue with `build-queue.json` (slots, `maxRunners` and `startMode` such as `"admit"`); see [Build queue](docs/mcp.md#build-queue-build_) and [Remote Cargo builds](docs/reference/development.md#remote-cargo-builds). Host limits, slot rules and what to check when a build will not start are in [docs/internal/desktop-build-host.md](docs/internal/desktop-build-host.md). Pairing, scopes and the tunnel are in [docs/internal/peer-link.md](docs/internal/peer-link.md).
+
+   Keep build work items in their own project or Space, separate from day-to-day work, so build chats, queue approvals and their transcripts do not mix with the items you are tracking.
+
 ## First run
 
 1. Open Mast. Add a Space with `⇧⌘N`, or **New Space…** in the Space picker, and choose your repo folder.
