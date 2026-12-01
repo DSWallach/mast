@@ -3649,8 +3649,9 @@ impl ArtifactsService {
         if let Some(slice) = kept.or(discarded.map(|(slice, _)| slice)) {
             object.insert("profileTokens".to_owned(), json!(if kept.is_some() { slice.tokens } else { 0 }));
             object.insert("profileDropped".to_owned(), json!(slice.dropped));
-            // Per-section bytes of the `context_profile` diagnostics category;
-            // the launch records the same rows in the `diagnostics` table.
+            // Per-section bytes as `context_profile` diagnostics rows. Nothing
+            // writes them to the `diagnostics` table yet (W10-B); the reply is
+            // the only place they appear.
             let rows: Vec<Value> = context_profile::usage_diagnostics(slice)
                 .iter()
                 .map(|row| json!({"id": row.id, "bytes": row.bytes, "stage": row.stage}))

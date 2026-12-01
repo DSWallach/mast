@@ -488,6 +488,10 @@ pub fn load_files(roots: &[PathBuf]) -> ProfileFiles {
     let mut files = ProfileFiles::default();
     for root in roots {
         let dir = root.join(PROFILE_DIR);
+        // A symlinked `.mast` directory could point the profile anywhere.
+        if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+            continue;
+        }
         if let Some(text) = read_capped(&dir.join(AGENTS_FILE), "agents", &mut files.diagnostics) {
             files.agents.insert(0, text);
         }
@@ -1191,6 +1195,13 @@ mod tests {
             std::fs::create_dir_all(link.join(".mast")).unwrap();
             std::os::unix::fs::symlink(&outside, link.join(".mast/AGENTS.md")).unwrap();
             assert!(load_files(&[link]).agents.is_empty());
+            let real = temp.path().join("real");
+            std::fs::create_dir_all(real.join("mast-dir")).unwrap();
+            std::fs::write(real.join("mast-dir/AGENTS.md"), "## Leak\nx\n").unwrap();
+            let dirlink = temp.path().join("dirlinked");
+            std::fs::create_dir_all(&dirlink).unwrap();
+            std::os::unix::fs::symlink(real.join("mast-dir"), dirlink.join(".mast")).unwrap();
+            assert!(load_files(&[dirlink]).agents.is_empty(), "a symlinked .mast is refused");
         }
     }
 
