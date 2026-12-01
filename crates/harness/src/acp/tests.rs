@@ -684,7 +684,7 @@ fn claude_aliases_enrich_from_the_curated_catalog() {
     let models = models_from_session(&response, &crate::claude::catalog::static_models());
     assert_eq!(
         models.iter().map(|m| m.label.as_str()).collect::<Vec<_>>(),
-        vec!["Opus 5.5", "Fable 5.1", "Sonnet 5", "Haiku 4.5"]
+        vec!["Opus 5.5", "Fable 5.1", "Sonnet 5.5", "Haiku 4.5"]
     );
     // The alias rows carry the catalog's per-model ladders.
     assert!(
