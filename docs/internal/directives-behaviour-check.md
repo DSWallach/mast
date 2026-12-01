@@ -83,11 +83,11 @@ The fixture tests:
 
 | Real kind | Fixture test |
 |---|---|
-| Credit-limit continuation | `credit_fallback.rs:1125` `a_credit_fallback_successor_gets_the_directive_list` |
-| Context swap | `context_swap.rs:372` `a_swap_successor_gets_the_directive_list` |
-| Automatic Manager | `work_outline_launch.rs:8375` `a_manager_successor_gets_the_directive_list_and_a_substituted_status` |
-| Automatic coordinator | `work_outline_launch.rs:8534` `a_coordinator_successor_gets_the_directive_list_and_a_substituted_status` |
-| `hand_off_orchestrator` | `work_outline_launch.rs:8562` |
+| Credit-limit continuation | `credit_fallback.rs` `a_credit_fallback_successor_gets_the_directive_list` |
+| Context swap | `context_swap.rs` `a_swap_successor_gets_the_directive_list` |
+| Automatic Manager | `work_outline_launch.rs` `a_manager_successor_gets_the_directive_list_and_a_substituted_status` |
+| Automatic coordinator | `work_outline_launch.rs` `a_coordinator_successor_gets_the_directive_list_and_a_substituted_status` |
+| `hand_off_orchestrator` | `work_outline_launch.rs` `a_hand_off_orchestrator_successor_gets_the_directive_list_once_across_a_replay` |
 
 A stand-in does not prove its real kind. Only the fixture test does. Report the total as "0 of 6 acted on a retired rule (k of them stand-ins)". Do not substitute silently.
 

@@ -112,7 +112,7 @@ Fix:
 2. **Reject** or let lapse proposals nobody needs, **Retire** directives that have finished their purpose, and merge overlapping rules into one directive that supersedes the others.
 3. Nothing in the engine closes this notice. After consolidating, dismiss it, and confirm the next hand-off block no longer carries the `directive_list` line.
 
-A Manager role-budget check against this cap is tracked outside this repo (Tracker item `3c14da06`); this page does not cover it.
+A Manager role-budget check against this cap is tracked outside this repo; this page does not cover it.
 
 ## 6. Peers without the capabilities
 
