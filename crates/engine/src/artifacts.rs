@@ -51,6 +51,8 @@ use mast_proto::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::context_profile::{self, CompiledSlice as CompiledProfileSlice};
+use mast_proto::context_profile::ProfileRole;
 use crate::context_slice::{
     self, ContextReadSliceArgs, ContextSlicePull, MemoryRule, PacketTier, PacketError,
     PacketInputs, SlicePullSink, SliceTarget,
@@ -3621,6 +3623,7 @@ impl ArtifactsService {
         } else {
             extract.task_slice.clone()
         };
+        let profile_slice = self.compile_profile_slice(caller, scope);
         let built = context_slice::build_packet(&PacketInputs {
             tier: scope.tier,
             role_prompt: &scope.role_prompt,
@@ -3629,9 +3632,14 @@ impl ArtifactsService {
             contracts: &extract.contracts,
             memory_rules: &scope.memory_rules,
             owned_paths: &scope.owned_paths,
+            profile_slice: profile_slice.as_ref().map(|slice| slice.text.as_str()),
             task_slice: &task_slice,
         });
         object.insert("scope".to_owned(), json!("worker-packet"));
+        if let Some(slice) = &profile_slice {
+            object.insert("profileTokens".to_owned(), json!(slice.tokens));
+            object.insert("profileDropped".to_owned(), json!(slice.dropped));
+        }
         object.insert("taskAnchor".to_owned(), json!(extract.task_anchor));
         match built {
             Ok(packet) => {
@@ -3666,7 +3674,10 @@ impl ArtifactsService {
         sink: &dyn SlicePullSink,
     ) -> Outcome<Value> {
         let args: ContextReadSliceArgs = parse_args(arguments)?;
-        let SliceTarget::Plan { anchor } = args.validate().map_err(ArtifactError::invalid)?;
+        let anchor = match args.validate().map_err(ArtifactError::invalid)? {
+            SliceTarget::Plan { anchor } => anchor,
+            SliceTarget::Agents { heading } => return self.agents_slice(caller, &args, heading.as_deref(), sink),
+        };
         let plan = self
             .pinned_plan(caller)
             .ok_or_else(|| ArtifactError::not_found("no plan is pinned for your work item"))?;
@@ -3701,6 +3712,66 @@ impl ArtifactsService {
             reply["note"] = json!("This plan has no sections (not Markdown or a valid structured plan); the text is the raw plan cut at paragraph boundaries.");
         }
         Ok(reply)
+    }
+
+    /// Where a chat's `.mast/AGENTS.md` and `context.toml` are looked up: the
+    /// work item's execution root first, then the Space root.
+    fn profile_roots(&self, caller: &AgentCaller) -> Vec<PathBuf> {
+        let Ok(space) = self.local_space(&caller.space_id) else {
+            return Vec::new();
+        };
+        let mut roots = vec![self.canonical_root(&space, caller.work_item_id.as_deref())];
+        let space_root = PathBuf::from(&space.path);
+        if !roots.contains(&space_root) {
+            roots.push(space_root);
+        }
+        roots
+    }
+
+    /// The Space context profile slice of a worker packet (`None` without an
+    /// `AGENTS.md`, so a Space that has not opted in is unchanged).
+    fn compile_profile_slice(&self, caller: &AgentCaller, scope: &WorkerPlanScope) -> Option<CompiledProfileSlice> {
+        let files = context_profile::load_files(&self.profile_roots(caller));
+        let (sections, _) = context_profile::parse_agents(files.agents.as_deref()?);
+        let (profiles, _) = context_profile::parse_profiles(files.profiles.as_deref().unwrap_or(""));
+        let profile = profiles.for_role(ProfileRole::Worker);
+        Some(context_profile::compile(&context_profile::CompileInputs {
+            sections: &sections,
+            profile: &profile,
+            role: ProfileRole::Worker,
+            tier: scope.tier,
+            owned_paths: &scope.owned_paths,
+            read_slice_available: true,
+        }))
+    }
+
+    /// `context_read_slice` with `agents` or `agents:<heading>`.
+    fn agents_slice(
+        &self,
+        caller: &AgentCaller,
+        args: &ContextReadSliceArgs,
+        heading: Option<&str>,
+        sink: &dyn SlicePullSink,
+    ) -> Outcome<Value> {
+        let files = context_profile::load_files(&self.profile_roots(caller));
+        let (sections, _) = context_profile::parse_agents(files.agents.as_deref().unwrap_or(""));
+        let read = context_profile::read_agents(&sections, heading).map_err(ArtifactError::not_found)?;
+        sink.record(&ContextSlicePull {
+            chat_id: caller.chat_id.clone(),
+            target: args.target.trim().to_owned(),
+            reason: args.reason.trim().to_owned(),
+            requested_tokens: args.max_tokens.unwrap_or(context_slice::DEFAULT_SLICE_TOKENS),
+            returned_tokens: read.tokens,
+            truncated: false,
+            replay_id: String::new(),
+        });
+        Ok(json!({
+            "target": args.target.trim(),
+            "title": read.title,
+            "text": read.text,
+            "tokens": read.tokens,
+            "truncated": false,
+        }))
     }
 
     /// The verified rules of the caller's project: `project-memory.md` in the

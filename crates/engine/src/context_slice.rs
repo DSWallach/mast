@@ -212,6 +212,16 @@ pub fn rules_for_paths<'a>(rules: &'a [MemoryRule], owned_paths: &[String]) -> V
         .collect()
 }
 
+/// True when any of `scope_globs` intersects any of `owned_paths`, by the
+/// same rule as [`rules_for_paths`]. An empty `scope_globs` is a match.
+pub(crate) fn scope_intersects_paths(scope_globs: &[String], owned_paths: &[String]) -> bool {
+    if scope_globs.is_empty() {
+        return true;
+    }
+    let owned: Vec<String> = owned_paths.iter().flat_map(|p| expand_braces(p)).collect();
+    scope_globs.iter().flat_map(|g| expand_braces(g)).any(|glob| owned.iter().any(|path| globs_intersect(&glob, path)))
+}
+
 /// Expand one level of `{a,b}` alternation (nested braces are expanded
 /// recursively).
 fn expand_braces(pattern: &str) -> Vec<String> {
@@ -348,6 +358,9 @@ pub struct PacketInputs<'a> {
     /// All project-memory rules; those intersecting `owned_paths` are kept.
     pub memory_rules: &'a [MemoryRule],
     pub owned_paths: &'a [String],
+    /// The compiled Space context profile slice (`context_profile`), placed at
+    /// the head of layer 3, ahead of the memory rules.
+    pub profile_slice: Option<&'a str>,
     /// The task's own slice (the only per-task part).
     pub task_slice: &'a str,
 }
@@ -475,10 +488,14 @@ pub fn build_packet(inputs: &PacketInputs<'_>) -> Result<WorkerContextPacket, Pa
         memory_lines.truncate(TIER3_MEMORY_LINE_CAP);
     }
     let memory_rule_ids: Vec<String> = selected.iter().take(memory_lines.len()).map(|rule| rule.id.clone()).collect();
-    let layer3 = if memory_lines.is_empty() {
+    let memory_text = if memory_lines.is_empty() {
         "None apply to the owned paths.".to_owned()
     } else {
         memory_lines.join("\n")
+    };
+    let layer3 = match inputs.profile_slice.map(str::trim).filter(|slice| !slice.is_empty()) {
+        Some(slice) => format!("{slice}\n\n{memory_text}"),
+        None => memory_text,
     };
 
     let layers = [
@@ -965,19 +982,30 @@ pub fn plan_markdown(plan: &mast_proto::plan::Plan) -> String {
 pub enum SliceTarget {
     /// The work item's pinned plan, optionally from one heading.
     Plan { anchor: Option<String> },
+    /// A section of the Space's `.mast/AGENTS.md` (`agents` lists the
+    /// headings, `agents:<heading>` reads one), including those the profile
+    /// left out of the packet.
+    Agents { heading: Option<String> },
 }
 
 impl SliceTarget {
     /// `plan` or `plan#<anchor>`.
     pub fn parse(target: &str) -> Result<Self, String> {
         let target = target.trim();
+        // A heading may hold `#`, so the agents target is taken whole.
+        if target == "agents" {
+            return Ok(Self::Agents { heading: None });
+        }
+        if let Some(heading) = target.strip_prefix("agents:") {
+            return Ok(Self::Agents { heading: Some(heading.trim().to_owned()).filter(|h| !h.is_empty()) });
+        }
         let (kind, anchor) = match target.split_once('#') {
             Some((kind, anchor)) => (kind.trim(), Some(anchor.trim().to_owned()).filter(|a| !a.is_empty())),
             None => (target, None),
         };
         match kind {
             "plan" => Ok(Self::Plan { anchor }),
-            _ => Err(format!("unknown target {target:?}: use plan or plan#<heading-anchor>")),
+            _ => Err(format!("unknown target {target:?}: use plan, plan#<heading-anchor> or agents:<heading>")),
         }
     }
 }
@@ -1080,6 +1108,7 @@ mod tests {
             contracts: "CONTRACT: keep ids stable.",
             memory_rules: rules,
             owned_paths: owned,
+            profile_slice: None,
             task_slice: task,
         }
     }
