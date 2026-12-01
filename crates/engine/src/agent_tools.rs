@@ -1946,6 +1946,7 @@ impl AgentToolsService {
             tools::WORK_QUEUE_READ => self.work_queue_read(context, arguments),
             tools::WORK_QUEUE_SET => self.work_queue_set(context, arguments),
             tools::WORK_QUEUE_PAUSE => self.work_queue_pause(context, arguments),
+            tools::MERGE_QUEUE_ARM => self.merge_queue_arm(context, arguments),
             tools::CREATE_CHILD => self.create_child(context, arguments),
             tools::LINK => self.link(context, arguments),
             tools::EXTERNAL_RUN_UPSERT => self.external_run_upsert(context, arguments),

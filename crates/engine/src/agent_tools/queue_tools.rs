@@ -51,6 +51,23 @@ struct PauseArgs {
     reason: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ArmArgs {
+    #[serde(default)]
+    project_id: Option<String>,
+    lead: String,
+    armed: bool,
+    #[serde(default)]
+    build_argv: Option<Vec<String>>,
+    #[serde(default)]
+    build_timeout_secs: Option<u64>,
+    #[serde(default)]
+    accept_same_family_reviewer: bool,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
 fn invalid(message: impl Into<String>) -> AgentToolError {
     AgentToolError::invalid(message.into())
 }
@@ -313,5 +330,61 @@ impl AgentToolsService {
         let guard = self.queue_guard(context, by, &project, vec![project.clone()]);
         self.apply_scoped(context, &mutation, Some(&context.grant.space_id), guard.as_ref())?;
         self.work_queue_read(context, &json!({ "projectId": project }))
+    }
+
+    /// Arm or disarm auto-landing of one lead's integration branch. Only the
+    /// project's Manager may: an admin chat and every other caller is refused.
+    /// The queue lands only on the local `mast/int/<project>/<lead>` ref.
+    pub(super) fn merge_queue_arm(&self, context: &CallContext<'_>, arguments: &Value) -> Result<Value, AgentToolError> {
+        let args: ArmArgs = parse_args(arguments)?;
+        let (project, by) = self.queue_scope(context, non_empty(args.project_id))?;
+        if by != QueuePausedBy::Manager {
+            return Err(forbidden("only the project's Manager can arm or disarm auto-landing"));
+        }
+        let queue = super::lock(&self.merge_queue)
+            .clone()
+            .ok_or_else(|| invalid("the merge queue is unavailable"))?;
+        let lead = args.lead.trim().to_owned();
+        if !args.armed {
+            let reason = non_empty(args.reason).unwrap_or_else(|| "disarmed by the Manager".into());
+            let arm = queue.disarm(&project, &lead, &reason).map_err(|e| invalid(e.to_string()))?;
+            return Ok(json!({ "armed": false, "lane": arm }));
+        }
+        let argv = args
+            .build_argv
+            .filter(|argv| !argv.is_empty())
+            .ok_or_else(|| invalid("buildArgv is required to arm a lane"))?;
+        crate::approval_commands::validate_build_argv(&argv).map_err(invalid)?;
+        let chat_id = context.grant.chat_id.clone();
+        let chat = self
+            .workspace
+            .chat(&chat_id)
+            .ok()
+            .flatten()
+            .ok_or_else(|| invalid("the Chat no longer exists"))?;
+        let cwd = chat
+            .cwd
+            .as_deref()
+            .and_then(|c| std::fs::canonicalize(c).ok())
+            .ok_or_else(|| invalid("the Chat has no working directory"))?;
+        let sessions = super::lock(&self.sessions).clone();
+        let rule = sessions
+            .as_ref()
+            .and_then(|s| s.match_build_rule(&chat_id, &argv, &cwd.to_string_lossy()));
+        let arm = queue
+            .arm(crate::merge_queue::autoland::ArmRequest {
+                project_id: project,
+                lead,
+                repo: cwd,
+                build: crate::merge_queue::BuildSpec {
+                    argv,
+                    timeout_secs: args.build_timeout_secs,
+                    awaiting_approval: rule.is_none(),
+                },
+                armer_chat_id: chat_id,
+                accept_same_family_reviewer: args.accept_same_family_reviewer,
+            })
+            .map_err(|e| invalid(e.to_string()))?;
+        Ok(json!({ "armed": true, "lane": arm }))
     }
 }

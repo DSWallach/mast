@@ -1321,6 +1321,10 @@ pub mod agent_tools {
         /// Pause or resume auto-start for the project's queue (the project's
         /// Manager, with a reason, or an admin).
         pub const WORK_QUEUE_PAUSE: &str = "work_queue_pause";
+        /// Arm or disarm auto-landing of one lead's `mast/int/<project>/<lead>`
+        /// branch (the project's Manager only; never origin, `main`, v0.3.0
+        /// or david-rolling).
+        pub const MERGE_QUEUE_ARM: &str = "merge_queue_arm";
         /// Create a child under the Chat's item or one of its descendants.
         pub const CREATE_CHILD: &str = "work_outline_create_child";
         /// Attach an external reference to a work item.
@@ -1474,13 +1478,14 @@ pub mod agent_tools {
         pub const DIRECTIVES: [&str; 3] = [DIRECTIVE_PROPOSE, DIRECTIVE_LIST, DIRECTIVE_RECORD_COPY];
 
         /// The Work Outline tools, in catalog order.
-        pub const WORK_OUTLINE: [&str; 26] = [
+        pub const WORK_OUTLINE: [&str; 27] = [
             READ_CURRENT,
             READ_SUBTREE,
             HEALTH,
             WORK_QUEUE_READ,
             WORK_QUEUE_SET,
             WORK_QUEUE_PAUSE,
+            MERGE_QUEUE_ARM,
             CREATE_CHILD,
             LINK,
             EXTERNAL_RUN_UPSERT,
@@ -1724,6 +1729,18 @@ pub mod agent_tools {
                 p("projectId", "defaults to your managed project"),
             ],
             example: r#"{"paused": true, "reason": "waiting on the release freeze", "idempotencyKey": "pause-1"}"#,
+        },
+        ToolUsage {
+            tool: tools::MERGE_QUEUE_ARM,
+            required: &[p("lead", "the lead whose integration branch this is"), p("armed", "true to arm, false to disarm")],
+            optional: &[
+                p("buildArgv", "required to arm: the build argv the queue runs on every candidate, as a string array"),
+                p("buildTimeoutSecs", "build timeout in seconds"),
+                p("acceptSameFamilyReviewer", "accept a reviewer of the implementer's own model family"),
+                p("reason", "why, when disarming"),
+                p("projectId", "defaults to your managed project"),
+            ],
+            example: r#"{"lead": "alice", "armed": true, "buildArgv": ["cargo", "test", "--workspace"]}"#,
         },
         ToolUsage {
             tool: tools::CREATE_CHILD,
