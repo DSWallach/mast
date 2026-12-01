@@ -789,6 +789,60 @@ fn a_ref_moved_before_the_store_write_is_recorded_as_landed() {
 }
 
 #[test]
+fn a_cancel_after_the_land_reports_already_landed_and_changes_nothing() {
+    use mast_engine::merge_queue::CancelOutcome;
+    let f = Fixture::new(&[]);
+    let ready = ready_to_land(&f);
+    f.drive();
+    let landed = f.state(&ready);
+    assert_eq!(landed.state, LandState::Landed);
+    let tip = f.target();
+    for _ in 0..2 {
+        match f.queue.cancel_checked(&ready.id, "late").unwrap() {
+            CancelOutcome::AlreadyLanded(request) => assert_eq!(request.state, LandState::Landed),
+            other => panic!("expected AlreadyLanded, got {other:?}"),
+        }
+    }
+    assert_eq!(f.target(), tip);
+    assert_eq!(f.state(&ready).state, LandState::Landed);
+    f.assert_clean();
+}
+
+#[test]
+fn a_cancel_of_an_unfinished_request_still_cancels_and_a_landed_ref_wins() {
+    use mast_engine::merge_queue::CancelOutcome;
+    let f = Fixture::new(&[]);
+    let ready = ready_to_land(&f);
+    let candidate = ready.candidate_sha.clone().unwrap();
+    git(&f.repo, &["update-ref", LEAD_REF, &candidate]);
+    assert!(matches!(f.queue.cancel_checked(&ready.id, "x").unwrap(), CancelOutcome::AlreadyLanded(_)));
+    let g = Fixture::new(&[]);
+    let sha = g.branch("one", &[("one.txt", "1\n")]);
+    let request = g.queue.submit(g.request("item-1", &sha, None)).unwrap();
+    assert!(matches!(g.queue.cancel_checked(&request.id, "x").unwrap(), CancelOutcome::Cancelled(r) if r.state == LandState::Cancelled));
+}
+
+#[test]
+fn overlapping_ticks_make_one_transition_and_one_merge() {
+    let f = Fixture::new(&[]);
+    let ready = ready_to_land(&f);
+    assert_eq!(f.state(&ready).state, LandState::AwaitingReview);
+    let (a, b) = std::thread::scope(|scope| {
+        let first = scope.spawn(|| f.queue.tick());
+        let second = scope.spawn(|| f.queue.tick());
+        (first.join().unwrap(), second.join().unwrap())
+    });
+    let _ = (a, b);
+    assert_eq!(f.state(&ready).state, LandState::Landed);
+    let tip = f.target().unwrap();
+    // A further tick finds nothing to do and does not merge again.
+    assert!(f.queue.tick().is_empty());
+    assert_eq!(f.target().unwrap(), tip);
+    assert_eq!(f.queue.landings("item-1").unwrap().len(), 1);
+    f.assert_clean();
+}
+
+#[test]
 fn a_refused_ref_update_waits_when_the_target_has_not_moved() {
     let f = Fixture::new(&[]);
     let ready = ready_to_land(&f);
