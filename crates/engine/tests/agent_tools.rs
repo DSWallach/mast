@@ -11339,6 +11339,49 @@ async fn runs_whose_wake_was_delivered_long_ago_are_cleaned_up_at_the_next_start
     assert_eq!(tool(&rig, lease.token(), "command_status", json!({ "idempotencyKey": recent_key })).await.unwrap()["state"], "exited");
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_orphan_quiet_for_longer_than_the_retention_is_stopped_before_its_files_are_pruned() {
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    let rig = rig().await;
+    let dir = runs_dir_of(&rig);
+    let key = unique_key("orphan-old");
+    let run_id = run_id_of(CHAT, &key);
+    let mut orphan = Command::new("sh")
+        .arg("-c")
+        .arg("sleep 30; exit 0")
+        .arg(format!("mast-run-command-{run_id}"))
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    std::fs::write(dir.join(format!("{run_id}.log")), "partial\n").unwrap();
+    std::fs::write(dir.join(format!("{run_id}.pid")), orphan.id().to_string()).unwrap();
+    std::fs::write(
+        dir.join(format!("{run_id}.meta")),
+        json!({ "chatId": CHAT, "key": key, "command": "sleep 30", "enginePid": dead_engine_pid() }).to_string(),
+    )
+    .unwrap();
+    // Everything the run left is older than the retention.
+    let when = std::time::SystemTime::now() - Duration::from_secs(8 * 24 * 60 * 60);
+    for extension in ["log", "pid", "meta"] {
+        std::fs::File::options().write(true).open(dir.join(format!("{run_id}.{extension}"))).unwrap().set_modified(when).unwrap();
+    }
+    recovery_service(&rig).recover_command_runs();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = orphan.try_wait().unwrap() {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            orphan.kill().unwrap();
+            orphan.wait().unwrap();
+            panic!("the quiet orphan was never stopped: its pid file was pruned first");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(status.signal(), Some(15), "stopped by SIGTERM: {status:?}");
+}
+
 // ---- Manager queue tools --------------------------------------------------
 
 fn queue_ids(read: &Value) -> Vec<String> {
