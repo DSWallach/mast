@@ -130,6 +130,7 @@ async fn rig(policy: bool) -> Rig {
     let registry = HarnessRegistry::new();
     registry.register(Arc::new(Scripted { prompts: prompts.clone(), gate: gate.clone() }));
     let core = EngineCore::assemble(&data, Arc::new(registry), HarnessId::ClaudeCode, None).unwrap();
+    core.test_disable_quota_gate();
     let client = mast_rpc::memory_client(core.rpc_service());
     client
         .call(methods::MUTATE, json!({"op":"createSpace","spaceId":SPACE,"deviceId":DEVICE,"path":repo}))

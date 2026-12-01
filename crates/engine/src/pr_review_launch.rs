@@ -978,6 +978,10 @@ Work only inside {checkout}: run git and read files there. Never switch branches
             .map_err(engine)?;
         if !landed {
             self.doc_host
+                .quota_store()
+                .bind_quota_operation(&chat_id, &message_id, &p.operation_id)
+                .map_err(|error| engine(error.into()))?;
+            self.doc_host
                 .queue_command_with_id(
                     &chat_id,
                     &command_id,
@@ -1349,6 +1353,10 @@ Work only inside {checkout}: run git and read files there. Never switch branches
             .message_command_state(&chat_id, &message_id)
             .map_err(engine)?;
         if !landed {
+            self.doc_host
+                .quota_store()
+                .bind_quota_operation(&chat_id, &message_id, op)
+                .map_err(|error| engine(error.into()))?;
             self.doc_host
                 .queue_command_with_id(
                     &chat_id,

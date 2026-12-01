@@ -753,6 +753,7 @@ impl EngineRpc {
             &launch,
             &agent_accounts,
             &sessions,
+            &doc_host,
             &workspace,
         );
         Self {
