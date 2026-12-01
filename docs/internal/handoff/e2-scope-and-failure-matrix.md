@@ -23,6 +23,11 @@ Base: origin/v0.3.0 = 6ef90a91a. Branch work/v030-e2. Written for independent re
 7. E1: preflight (list selection and count; refuse zero or mismatch) and start/completion receipts in remote-cargo.sh.
 8. 7a32ee83 / 3957f429: carried as a follow-up, not scoped (see Additions).
 
+## Status after implementation (coordinator decisions)
+
+- Items 1 and 2 (real `LandPlanResolver`, `completion_hook` install, tick driver, `record_verdict` feed, reviewer effort/config): DEFERRED, nothing wired to land. They need product policy (per-project repo and target branch source, build-command approval rule, whether auto-land is on). No production code calls `MergeQueue::submit`, `tick` or `ReviewDispatcher::set_completion_hook` (checked with rg), so no path can trigger a land. Rows A and B stay as the acceptance for that follow-up; the queue-level rows (replay, restart mid-landing, single-flight tick, cancel-too-late) are implemented and tested in `crates/engine/tests/merge_queue.rs`.
+- Item 6 deviation from Rev 7: `scripts/build-revision.sh` keeps the full 40-hex HEAD (plus `-dirty`), not `--short=12`, because `scripts/ui-flow.py` and `apps/mast/build.rs` require 40 hex. Any short form shown to a user is derived at the display site.
+
 ## Failure matrix (durable state changes)
 
 Cases: R = replay of the same operation id/event; S = engine restart mid-operation; X = stale or missing ref (chat, job, request, SHA, branch, project, snapshot); C = competing cancellation.

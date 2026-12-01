@@ -214,6 +214,11 @@ different lane.
 
 ## Follow-ups
 
+Status: deferred, nothing is wired to land. No production code calls `submit`,
+`tick` or `set_completion_hook`; the items below need product policy first
+(where each project lands, the build-command approval rule, whether automatic
+landing is on).
+
 - A real `LandPlanResolver`: where a project lands (repository, `main` or the
   Lead's integration branch), the build command checked against the approval
   rules, the implementer's resolved model and effort and whether it is
