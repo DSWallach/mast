@@ -1236,6 +1236,7 @@ mod tests {
         assert!(lines.len() <= SUMMARY_MATCH_LINES + SUMMARY_TAIL_LINES + 1);
     }
 
+    #[allow(clippy::disallowed_methods)]
     fn run_wrapper(dir: &Path, command: &str) -> (RunPaths, String) {
         let paths = RunPaths::new(dir, "wrapped");
         let out = std::process::Command::new("sh")
@@ -1449,6 +1450,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[allow(clippy::disallowed_methods)]
     fn an_old_run_whose_pid_is_still_its_wrapper_is_kept_until_the_wrapper_is_gone() {
         use std::os::unix::process::CommandExt;
         let dir = tempfile::tempdir().unwrap();

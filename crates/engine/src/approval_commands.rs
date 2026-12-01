@@ -236,10 +236,10 @@ pub(crate) fn matching_rules<'a>(
                 return false;
             }
             if let Some(policy) = &rule.constraints {
-                if let Some(script) = &policy.repository_executable {
-                    if !repository_executable_matches(script, rule, &argv, &cwd, permitted_roots) {
-                        return false;
-                    }
+                if let Some(script) = &policy.repository_executable
+                    && !repository_executable_matches(script, rule, &argv, &cwd, permitted_roots)
+                {
+                    return false;
                 }
                 if let Some(expected) = &policy.environment {
                     let mut expected = expected.clone();
@@ -567,11 +567,11 @@ fn sourced_files(text: &str) -> Vec<String> {
         for command in line.split(|ch: char| matches!(ch, ';' | '&' | '|' | '(' | ')' | '{' | '`')) {
             let mut words = command.split_whitespace().peekable();
             while matches!(words.peek(), Some(&("then" | "do" | "else" | "!" | "command" | "builtin"))) { words.next(); }
-            if matches!(words.next(), Some("source" | ".")) {
-                if let Some(file) = words.next() {
-                    let file = file.trim_matches(|ch: char| matches!(ch, '"' | '\'')).to_owned();
-                    if found.len() < MAX_SOURCED_COLLECTED && seen.insert(file.clone()) { found.push(file); }
-                }
+            if matches!(words.next(), Some("source" | "."))
+                && let Some(file) = words.next()
+            {
+                let file = file.trim_matches(['"', '\'']).to_owned();
+                if found.len() < MAX_SOURCED_COLLECTED && seen.insert(file.clone()) { found.push(file); }
             }
         }
     }

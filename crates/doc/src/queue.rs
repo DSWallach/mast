@@ -737,18 +737,15 @@ impl SessionDoc {
             })();
             if let Err(error) = written {
                 let mut failures = Vec::new();
-                if row_inserted {
-                    // By id: a concurrent insert at the head cannot shift the target.
-                    if let Some(at) = index_of(&queue, id) {
-                        if let Err(e) = queue.delete(at, 1) {
-                            failures.push(format!("removing the restored row: {e}"));
-                        }
-                    }
+                // By id: a concurrent insert at the head cannot shift the target.
+                if row_inserted
+                    && let Some(at) = index_of(&queue, id)
+                    && let Err(e) = queue.delete(at, 1)
+                {
+                    failures.push(format!("removing the restored row: {e}"));
                 }
-                if notice_pushed {
-                    if let Err(e) = self.remove_uncommitted_message(&notice.id) {
-                        failures.push(format!("removing the notice: {e}"));
-                    }
+                if notice_pushed && let Err(e) = self.remove_uncommitted_message(&notice.id) {
+                    failures.push(format!("removing the notice: {e}"));
                 }
                 if failures.is_empty() {
                     return Err(error);

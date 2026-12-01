@@ -214,6 +214,7 @@ impl ScheduledTasks {
         written.is_ok()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn open(
         root: &Path,
         data_dir: &Path,

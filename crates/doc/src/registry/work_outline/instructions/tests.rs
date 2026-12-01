@@ -1844,7 +1844,7 @@ fn fill_instructions(doc: &mut RegistryDoc, scope: &str, tag: &str, total: usize
     let mut last = (String::new(), 0);
     let mut n = 0;
     while left > 0 {
-        let chunk = if n == 0 && left % 1_000 != 0 { left % 1_000 } else { 1_000 };
+        let chunk = if n == 0 && !left.is_multiple_of(1_000) { left % 1_000 } else { 1_000 };
         last = (instruct(doc, &format!("{tag}-{n}"), Some(scope), &"x".repeat(chunk)), chunk);
         left -= chunk;
         n += 1;

@@ -1633,7 +1633,7 @@ fn the_meter_flags_the_role_text_as_the_characters_that_tip_the_budget() {
     let room = limit - bare.rendered_chars as usize - role;
     // The room can exceed one instruction's limit, so it is split into chunks.
     let base = instructions.len();
-    let mut fill = |instructions: &mut Vec<_>, chars: usize| {
+    let fill = |instructions: &mut Vec<_>, chars: usize| {
         instructions.truncate(base);
         let mut left = chars;
         let mut n = 0;

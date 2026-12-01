@@ -103,11 +103,11 @@ impl ProposalLedger {
         let mut entries = lock(&self.entries);
         entries.retain(|_, entry| now_ms.saturating_sub(entry.created_at) < KEEP_MS);
         entries.insert(rule_id.to_owned(), Entry { space_id: space_id.to_owned(), chat_id: chat_id.to_owned(), fingerprint, created_at: now_ms });
-        if let Some(path) = lock(&self.path).as_deref() {
-            if let Err(error) = persist(path, &entries) {
-                // The entry still serves this run; after a restart the card is refused and must be proposed again.
-                tracing::warn!(%error, "could not save the approval proposal ledger");
-            }
+        if let Some(path) = lock(&self.path).as_deref()
+            && let Err(error) = persist(path, &entries)
+        {
+            // The entry still serves this run; after a restart the card is refused and must be proposed again.
+            tracing::warn!(%error, "could not save the approval proposal ledger");
         }
         Ok(())
     }
@@ -165,8 +165,10 @@ pub(crate) fn same_material(current: &ApprovalRule, new: &ApprovalRule) -> bool 
         rule.hit_count = 0;
         rule.last_used_at = None;
         // No constraints, none with no environment, and an empty environment are one thing.
-        if let Some(constraints) = rule.constraints.as_mut() {
-            if constraints.environment.as_ref().is_some_and(Vec::is_empty) { constraints.environment = None; }
+        if let Some(constraints) = rule.constraints.as_mut()
+            && constraints.environment.as_ref().is_some_and(Vec::is_empty)
+        {
+            constraints.environment = None;
         }
         if rule.constraints.as_ref().is_some_and(|constraints| constraints.environment.is_none() && constraints.repository_executable.is_none()) {
             rule.constraints = None;
