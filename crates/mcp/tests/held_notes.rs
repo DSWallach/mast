@@ -98,6 +98,8 @@ async fn rig() -> (EngineCore, Tools, String, tempfile::TempDir) {
         mast_rpc::memory_client(core.rpc_service()),
         Some(lease.token().to_owned()),
     )));
+    // The token is valid only while its lease lives; it must outlast the rig.
+    std::mem::forget(lease);
     let created = tools
         .call(
             "create_chat",
