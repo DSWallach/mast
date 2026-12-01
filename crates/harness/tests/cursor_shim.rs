@@ -148,7 +148,7 @@ impl SessionFixture {
             .unwrap();
         let mut stdin = child.stdin.take().unwrap();
         let lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
-        let mut frame = serde_json::json!({"op":"run","prompt":prompt,"cwd":self.dir.path(),"resume":resume.then_some("agent-fixture"),"mcpServers":{"mast-agent":{"type":"stdio","command":"zeron","args":["mcp"],"env":{}}}});
+        let mut frame = serde_json::json!({"op":"run","prompt":prompt,"cwd":self.dir.path(),"resume":resume.then_some("agent-fixture"),"mcpServers":{"mast-agent":{"type":"stdio","command":"mast","args":["mcp"],"env":{}}}});
         frame.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
         stdin
             .write_all(format!("{frame}\n").as_bytes())

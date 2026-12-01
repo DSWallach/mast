@@ -33,7 +33,8 @@ use mast_proto::{
 };
 
 pub use self::core::{
-    Batch, Ctx, DEDUPE_TTL_MS, Decision, USER_QUIET_MS, WAKE_WINDOW_MS, WakeCore, WakeEvent,
+    Batch, Ctx, DEDUPE_TTL_MS, DRAFT_STALE_MS, Decision, USER_HOLD_MAX_MS, USER_QUIET_MS,
+    WAKE_WINDOW_MS, WakeCore, WakeEvent,
     resolved_key,
 };
 use crate::doc_host::{ChatDocHandle, DocHost, queue_text_hash};
@@ -250,6 +251,18 @@ impl EventTurns {
                 persistence.legacy_retired.insert((chat_id.to_owned(), message_id.to_owned()), std::time::Instant::now());
             }
         }
+    }
+    fn record_withdrawn(&self, source: &str, at_ms: i64) -> Result<(), String> {
+        if let Some(persistence) = lock(&self.persistence).as_mut() {
+            let before = persistence.clone();
+            let slot = persistence.store.withdrawn_advisories.entry(source.to_owned()).or_insert(at_ms);
+            *slot = (*slot).max(at_ms);
+            if let Err(error) = persistence.write() {
+                *persistence = before;
+                return Err(error);
+            }
+        }
+        Ok(())
     }
     fn synchronize_held(&self, held: &HashMap<String, Vec<WakeEvent>>) -> Result<(), String> {
         if let Some(persistence) = lock(&self.persistence).as_mut() {
@@ -552,6 +565,11 @@ impl EventTurns {
         lock(&self.cancelled).remove(chat_id).unwrap_or_default()
     }
 
+    /// Chats with pulled-back events waiting for `evaluate` to restore them.
+    pub fn cancelled_chats(&self) -> Vec<String> {
+        lock(&self.cancelled).keys().cloned().collect()
+    }
+
     pub fn mark_dispatched(&self, chat_id: &str) {
         if let Some(turn) = lock(&self.turns).get_mut(chat_id) {
             turn.dispatched = true;
@@ -678,6 +696,8 @@ struct Inner {
     /// Where a report goes when its worker was started by a paired peer that
     /// named a parent chat on its own device (set once, when the peer listener starts).
     remote_reports: std::sync::OnceLock<Arc<dyn crate::peer_link::RemoteReportSink>>,
+    model_fit: std::sync::OnceLock<crate::model_fit::ModelFitLedger>,
+    pending_model_fit_usage: Mutex<HashSet<String>>,
 }
 
 /// What became of a report a paired device collected (see [`OrchestratorWakes::report_from_peer`]).
@@ -734,6 +754,7 @@ impl OrchestratorWakes {
             let path = settings_path.with_file_name("orchestrator-wake-events.json");
             let mut saved = store::WakeStore::read(&path);
             saved.establish_final_handback_history(workspace.has_locally_authenticated_final_handbacks());
+            state.core.seed_withdrawn(saved.withdrawn_advisories.clone());
             let mut retired_generations = HashMap::new();
             let mut generations = HashMap::new();
             let mut legacy_retired = HashMap::new();
@@ -983,6 +1004,8 @@ impl OrchestratorWakes {
                 store,
                 cancel: tokio_util::sync::CancellationToken::new(),
                 remote_reports: std::sync::OnceLock::new(),
+                model_fit: std::sync::OnceLock::new(),
+                pending_model_fit_usage: Mutex::new(HashSet::new()),
             }),
         }
     }
@@ -992,6 +1015,72 @@ impl OrchestratorWakes {
     pub fn set_remote_reports(&self, sink: Arc<dyn crate::peer_link::RemoteReportSink>) {
         self.inner.workspace.set_peer_leads(sink.clone());
         let _ = self.inner.remote_reports.set(sink);
+    }
+
+    pub(crate) fn set_model_fit(&self, ledger: crate::model_fit::ModelFitLedger) {
+        match crate::model_fit::pending_task_usage(&ledger) {
+            Ok(chats) => lock(&self.inner.pending_model_fit_usage).extend(chats),
+            Err(error) => tracing::warn!(%error, "could not recover pending model-fit token totals"),
+        }
+        let _ = self.inner.model_fit.set(ledger);
+    }
+
+    pub(crate) async fn capture_model_fit_attempt(
+        &self,
+        chat_id: &str,
+        end: crate::model_fit::AttemptEnd,
+        link: Option<crate::model_fit::RunLink>,
+    ) {
+        let Some(ledger) = self.inner.model_fit.get().cloned() else {
+            return;
+        };
+        let workspace = self.inner.workspace.clone();
+        let usage = (!self.inner.sessions.turn_in_flight(chat_id))
+            .then(|| self.inner.sessions.token_usage()).flatten();
+        let id = chat_id.to_owned();
+        let at_end = self.now();
+        match tokio::task::spawn_blocking(move || {
+            crate::model_fit::capture_task_run(&ledger, &workspace, usage.as_ref(), &id, at_end, end, link)
+        }).await {
+            Ok(Ok(true)) => {
+                lock(&self.inner.pending_model_fit_usage).insert(chat_id.to_owned());
+            }
+            Ok(Ok(false)) => {}
+            Ok(Err(error)) => tracing::warn!(%error, %chat_id, "could not record a model-fit attempt"),
+            Err(error) => tracing::warn!(%error, %chat_id, "model-fit attempt recorder failed"),
+        }
+        // The turn can settle while the blocking write is in progress.
+        if !self.inner.sessions.turn_in_flight(chat_id) {
+            self.settle_model_fit_usage(chat_id).await;
+        }
+    }
+
+    async fn recover_model_fit_usage(&self) {
+        let pending: Vec<_> = lock(&self.inner.pending_model_fit_usage).iter().cloned().collect();
+        for chat_id in pending {
+            if !self.inner.sessions.turn_in_flight(&chat_id) {
+                self.settle_model_fit_usage(&chat_id).await;
+            }
+        }
+    }
+
+    async fn settle_model_fit_usage(&self, chat_id: &str) {
+        let (Some(ledger), Some(usage)) = (self.inner.model_fit.get().cloned(), self.inner.sessions.token_usage()) else {
+            return;
+        };
+        if !lock(&self.inner.pending_model_fit_usage).remove(chat_id) {
+            return;
+        }
+        let id = chat_id.to_owned();
+        let result = tokio::task::spawn_blocking(move || crate::model_fit::settle_task_usage(&ledger, &usage, &id)).await;
+        if !matches!(result, Ok(Ok(()))) {
+            lock(&self.inner.pending_model_fit_usage).insert(chat_id.to_owned());
+        }
+        match result {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!(%error, %chat_id, "could not settle model-fit token totals"),
+            Err(error) => tracing::warn!(%error, %chat_id, "model-fit usage recorder failed"),
+        }
     }
 
     /// The paired device and chat `chat_id` reports to when its parent lives
@@ -1098,6 +1187,8 @@ impl OrchestratorWakes {
         let this = self.clone();
         tokio::spawn(async move {
             let mut rx = this.inner.sessions.watch_sessions();
+            // An already-finished chat may have no live session on restart.
+            this.recover_model_fit_usage().await;
             loop {
                 let sessions = rx.borrow_and_update().clone();
                 this.ingest_sessions(&sessions).await;
@@ -1926,6 +2017,7 @@ impl OrchestratorWakes {
         // Turn starts and finished turns, for the autonomous scope check.
         let mut turns_started = Vec::new();
         let mut turns_ended = Vec::new();
+        let mut usage_settled = Vec::new();
         // Recovery may read a journal once; never do that under the wake lock.
         let limited_sessions: HashSet<String> = sessions.iter()
             .filter(|session| session.status == SessionStatus::Errored)
@@ -1972,6 +2064,9 @@ impl OrchestratorWakes {
                 if !in_flight && prev.is_some_and(is_in_flight) {
                     crate::tool_watch::chat_turn_boundary(&session.chat_id);
                 }
+                if !in_flight && lock(&self.inner.pending_model_fit_usage).contains(&session.chat_id) {
+                    usage_settled.push(&session.chat_id);
+                }
                 if !seeded {
                     continue;
                 }
@@ -2016,6 +2111,9 @@ impl OrchestratorWakes {
         }
         for chat in turns_ended {
             self.check_scope(&chat, true).await;
+        }
+        for chat in usage_settled {
+            self.settle_model_fit_usage(chat).await;
         }
         for chat in turns_started {
             self.note_turn_head(&chat).await;
@@ -2424,22 +2522,30 @@ impl OrchestratorWakes {
         completion: Option<&mast_proto::ReportCompletion>,
     ) -> Result<mast_proto::ReportToParentResult, String> {
         let digest = self.worker_digest(from, completion.is_some()).await;
+        let normalized_completion = completion.and_then(|completion| completion.normalized().ok());
         if let Some(sink) = self.inner.remote_reports.get().cloned() {
             let title = self.inner.workspace.chat(from).ok().flatten().and_then(|chat| chat.title);
             let text = match &digest {
                 Some(digest) => format!("{}\n{digest}", text.trim_end()),
                 None => text.to_owned(),
             };
-            let from = from.to_owned();
+            let worker_id = from.to_owned();
             let done = completion.is_some();
-            let routed = tokio::task::spawn_blocking(move || sink.report_status(&from, title.as_deref(), &text, done))
+            let routed = tokio::task::spawn_blocking(move || sink.report_status(&worker_id, title.as_deref(), &text, done))
                 .await
                 .map_err(|error| format!("remote report worker failed: {error}"))?;
             if let Some(result) = routed {
+                if result.is_ok() && let Some(completion) = normalized_completion {
+                    self.capture_model_fit_attempt(from, crate::model_fit::AttemptEnd::Reported(completion.tested_sha), None).await;
+                }
                 return result;
             }
         }
-        self.report_to_parent_inner(from, text, None, digest, completion.is_some()).await
+        let result = self.report_to_parent_inner(from, text, None, digest, completion.is_some()).await;
+        if result.is_ok() && let Some(completion) = normalized_completion {
+            self.capture_model_fit_attempt(from, crate::model_fit::AttemptEnd::Reported(completion.tested_sha), None).await;
+        }
+        result
     }
 
     /// The lines added under a worker's report (see [`Self::report_to_parent_with`]).
@@ -2651,6 +2757,10 @@ impl OrchestratorWakes {
             let line = format!("{} — worker reports from {peer} are not arriving: the link to it is down", label(&state, &worker));
             let mut event = make_event(&mut state, &worker, WakeEventKind::WorkerReport, format!("peerdown:{peer}:{outage}"), &line, now);
             event.id = mast_proto::derive_id(&format!("{peer}:{outage}:{parent}"), "peer-unreachable-wake");
+            // Context, never a reason for a turn: an idle, finished or
+            // archived-soon parent must not be woken (and spend tokens) over a
+            // link that is down. It rides in the next real wake.
+            event.advisory = true;
             event.report = Some(format!(
                 "[The link to paired device {peer} is down: {detail}. Reports from your workers on it stay queued there and arrive once the link is back. Check the saved URL in `mast peer list`, or read a worker's chat through that peer's Mast MCP server.]"
             ));
@@ -2668,6 +2778,29 @@ impl OrchestratorWakes {
             }
         }
         told.len()
+    }
+
+    /// The link to `peer` is back: withdraw its link-down notices that no wake
+    /// has carried yet, so a recovered link is never reported as down later.
+    pub async fn note_peer_reachable(&self, peer: &str) -> bool {
+        let source = format!("peer:{peer}");
+        let now = self.now();
+        let dropped = lock(&self.inner.state).core.drop_advisory(&source, now);
+        // Remember it durably even when nothing was held: a notice may be out in
+        // a delivery that is cancelled (or survive a restart) and come back.
+        let this = self.clone();
+        match tokio::task::spawn_blocking(move || this.inner.event_turns.record_withdrawn(&source, now)).await {
+            Ok(Err(error)) => tracing::warn!(%error, "could not persist the withdrawn peer-unreachable marker"),
+            Err(error) => tracing::warn!(%error, "wake persistence worker failed"),
+            Ok(Ok(())) => {}
+        }
+        if dropped {
+            let this = self.clone();
+            if let Ok(Err(error)) = tokio::task::spawn_blocking(move || this.persist_held()).await {
+                tracing::warn!(%error, "could not persist the withdrawn peer-unreachable notice");
+            }
+        }
+        dropped
     }
 
     /// Whether `chat` is, or ever was, a Lead (its role row's chain, or a
@@ -2891,6 +3024,7 @@ impl OrchestratorWakes {
                         parent_chat_id: intent.parent_chat_id.clone(),
                         delivery: "delivered".into(),
                         held_reason: None,
+                        next_delivery_at_ms: None,
                         truncated: false,
                     });
                 }
@@ -2963,6 +3097,7 @@ impl OrchestratorWakes {
                     parent_chat_id: parent_id,
                     delivery: "parentReportsOff".into(),
                     held_reason: None,
+                    next_delivery_at_ms: None,
                     truncated,
                 });
             }
@@ -3018,6 +3153,7 @@ impl OrchestratorWakes {
                 parent_chat_id: parent_id,
                 delivery: "parentReportsOff".into(),
                 held_reason: None,
+                next_delivery_at_ms: None,
                 truncated,
             });
         }
@@ -3025,6 +3161,7 @@ impl OrchestratorWakes {
             parent_chat_id: parent_id,
             delivery: "queuedForParent".into(),
             held_reason: status.hold_reason,
+            next_delivery_at_ms: status.next_delivery_at_ms,
             truncated,
         })
     }
@@ -3119,9 +3256,12 @@ impl OrchestratorWakes {
             }
         }
         // Orchestrators that recorded something, plus any holding events
-        // whose blocker (a running turn) may just have ended.
+        // whose blocker (a running turn) may just have ended, plus any whose
+        // queued wake a user send pulled back: those events sit outside the
+        // core until `evaluate` restores them.
         let mut targets: HashSet<String> = recorded;
         targets.extend(lock(&self.inner.state).core.orchestrators_with_held());
+        targets.extend(self.inner.event_turns.cancelled_chats());
         for orch in targets {
             self.evaluate(&orch, false).await;
         }
@@ -3245,6 +3385,13 @@ impl OrchestratorWakes {
         }
         if let Some(persistence) = lock(&self.inner.event_turns.persistence).as_ref() {
             state.core.discard_cancelled_handbacks(orch, &persistence.store.cancelled_handbacks);
+        }
+        // Expiry is durable: an expired notice leaves the stored record too, so
+        // a restart does not reload it.
+        if state.core.expire_advisories(orch, now)
+            && let Err(error) = self.inner.event_turns.synchronize_held(&state.core.held_events())
+        {
+            tracing::warn!(%error, "could not save expired advisory removal");
         }
         match state.core.decide(orch, now, ctx, force) {
             Decision::Nothing | Decision::Hold(_) => {}
@@ -3455,6 +3602,7 @@ fn make_event(
         at_ms: now,
         repeats: 0,
         urgent: false,
+        advisory: false,
     }
 }
 

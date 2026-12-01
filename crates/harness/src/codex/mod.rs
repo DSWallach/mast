@@ -260,7 +260,7 @@ impl CodexHarness {
                     "initialize",
                     json!({
                         "clientInfo": {
-                            "name": "zeron-native",
+                            "name": "mast-native",
                             "title": "Mast",
                             "version": env!("CARGO_PKG_VERSION"),
                         },
@@ -315,7 +315,7 @@ impl CodexHarness {
                     "initialize",
                     json!({
                         "clientInfo": {
-                            "name": "zeron-native",
+                            "name": "mast-native",
                             "title": "Mast",
                             "version": env!("CARGO_PKG_VERSION"),
                         },
@@ -1192,7 +1192,7 @@ async fn run_session(session: Session) {
                 "initialize",
                 json!({
                     "clientInfo": {
-                        "name": "zeron-native",
+                        "name": "mast-native",
                         "title": "Mast",
                         "version": env!("CARGO_PKG_VERSION"),
                     },
@@ -2524,7 +2524,7 @@ mod tests {
     fn agent_tools_ride_thread_start_and_resume_config() {
         let tools = crate::AgentToolsInjection {
             server_name: "mast-agent".into(),
-            command: std::path::PathBuf::from("/opt/zeron/bin/zeron"),
+            command: std::path::PathBuf::from("/opt/mast/bin/mast"),
             args: vec!["mcp".into()],
             env: std::collections::BTreeMap::from([("MAST_AGENT_TOKEN".into(), "tok".into())]),
         };
@@ -2536,7 +2536,7 @@ mod tests {
         with_agent_tools(&mut start, Some(&tools));
         assert_eq!(
             start["config"]["mcp_servers.mast-agent.command"],
-            json!("/opt/zeron/bin/zeron")
+            json!("/opt/mast/bin/mast")
         );
         let resumed = thread_resume_params(&start, "th-1");
         assert_eq!(

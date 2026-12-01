@@ -38,7 +38,7 @@ pub fn login_shell_path() -> Option<&'static OsStr> {
 /// doesn't pay the shell-startup latency inline. Call at daemon startup.
 pub fn prewarm() {
     let _ = std::thread::Builder::new()
-        .name("zeron-shell-env".into())
+        .name("mast-shell-env".into())
         .spawn(|| {
             let _ = login_shell_path();
         });
@@ -53,8 +53,8 @@ mod unix {
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
-    const BEGIN_MARKER: &str = "__ZERON_SHELL_ENV_BEGIN__";
-    const END_MARKER: &str = "__ZERON_SHELL_ENV_END__";
+    const BEGIN_MARKER: &str = "__MAST_SHELL_ENV_BEGIN__";
+    const END_MARKER: &str = "__MAST_SHELL_ENV_END__";
     /// Enough for any sane environment; a runaway rc file can't OOM us.
     const MAX_OUTPUT: usize = 2 * 1024 * 1024;
     const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -178,7 +178,7 @@ mod unix {
         if let Some(mut stdout) = child.stdout.take() {
             let buf = Arc::clone(&buf);
             let _ = std::thread::Builder::new()
-                .name("zeron-shell-env-read".into())
+                .name("mast-shell-env-read".into())
                 .spawn(move || {
                     let mut chunk = [0u8; 8192];
                     loop {

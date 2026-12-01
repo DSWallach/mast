@@ -50,6 +50,9 @@ fn isolate_test_home() {
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    // Fake harnesses have no provider quota to read; the engine skips the gate for them.
+    // SAFETY: the constructor runs before the test harness starts threads.
+    unsafe { std::env::set_var("MAST_TEST_QUOTA_GATE_OFF", "1") };
     let original_home = std::env::var_os("MAST_TEST_ORIGINAL_HOME")
         .map(PathBuf::from)
         .or_else(test_home)

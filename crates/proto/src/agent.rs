@@ -84,10 +84,44 @@ impl HarnessId {
     /// `~/.claude/settings.json`). `None` for harnesses without a built-in
     /// default (their catalogs are discovered live).
     pub fn default_model(self) -> Option<&'static str> {
+        let configured = DEFAULT_MODEL_OVERRIDES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .find(|(harness, _)| *harness == self)
+            .map(|(_, model)| *model);
+        if configured.is_some() {
+            return configured;
+        }
         match self {
             HarnessId::ClaudeCode => Some(DEFAULT_CLAUDE_MODEL),
             _ => None,
         }
+    }
+}
+
+/// Per-harness defaults from the runtime model config file. Strings are
+/// leaked so `default_model` keeps its `'static` signature; a value is leaked
+/// only when it changes.
+static DEFAULT_MODEL_OVERRIDES: std::sync::Mutex<Vec<(HarnessId, &'static str)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Set, or clear with `None`, the default model the runtime config file names
+/// for `harness`.
+pub fn set_default_model_override(harness: HarnessId, model: Option<&str>) {
+    let mut overrides = DEFAULT_MODEL_OVERRIDES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let current = overrides
+        .iter()
+        .find(|(h, _)| *h == harness)
+        .map(|(_, m)| *m);
+    if current == model {
+        return;
+    }
+    overrides.retain(|(h, _)| *h != harness);
+    if let Some(model) = model {
+        overrides.push((harness, Box::leak(model.to_owned().into_boxed_str())));
     }
 }
 
@@ -910,6 +944,21 @@ mod tests {
     }
 
     #[test]
+    fn default_model_override_replaces_and_restores_the_default() {
+        // A harness no other test reads, since the override is process-wide.
+        let h = HarnessId::Pi;
+        assert_eq!(h.default_model(), None);
+        set_default_model_override(h, Some("pi-model"));
+        assert_eq!(h.default_model(), Some("pi-model"));
+        assert_eq!(resolve_model(h, None).as_deref(), Some("pi-model"));
+        assert_eq!(resolve_model(h, Some("pick")).as_deref(), Some("pick"));
+        set_default_model_override(h, Some("pi-model-2"));
+        assert_eq!(h.default_model(), Some("pi-model-2"));
+        set_default_model_override(h, None);
+        assert_eq!(h.default_model(), None);
+    }
+
+    #[test]
     fn resolve_model_keeps_a_pick_and_fills_empty() {
         let c = HarnessId::ClaudeCode;
         assert_eq!(
@@ -1220,8 +1269,8 @@ pub mod agent_tools {
     use serde_json::Value;
 
     /// Name of the injected MCP server (Claude tools surface as
-    /// `mcp__mast-agent__<tool>`). Distinct from a plain `mast`/`zeron`, so a
-    /// user-defined server (a terminal `zeron mcp`) never collides.
+    /// `mcp__mast-agent__<tool>`). Distinct from a plain `mast`/legacy `zeron`, so a
+    /// user-defined server (a terminal `mast mcp`) never collides.
     pub const SERVER_NAME: &str = "mast-agent";
     /// The server's name before the rename. Only a config key: the engine never
     /// matches on it, so chats whose history mentions `mcp__zeron-agent__<tool>`
@@ -1298,6 +1347,11 @@ pub mod agent_tools {
         /// Propose an instruction for the item, its parent, or the Space root.
         pub const PROPOSE_INSTRUCTION: &str = "work_outline_propose_instruction";
         pub const PROPOSE_APPROVAL_RULE: &str = "propose_approval_rule";
+        /// The directive ledger (IS-T1): propose a rule, decision or
+        /// preference the user stated, list the current set, record a copy.
+        pub const DIRECTIVE_PROPOSE: &str = "directive_propose";
+        pub const DIRECTIVE_LIST: &str = "directive_list";
+        pub const DIRECTIVE_RECORD_COPY: &str = "directive_record_copy";
         /// Make an item (or every direct child of a container) follow its
         /// container template: adopts existing items by title, creates the rest.
         pub const APPLY_CONTAINER_TEMPLATE: &str = "work_outline_apply_container_template";
@@ -1386,6 +1440,18 @@ pub mod agent_tools {
         /// auto-continue holds off until the next turn or expiry.
         pub const AWAIT_BACKGROUND: &str = "await_background";
         pub const FINAL_HANDBACK: &str = "final_handback";
+        /// A mutation the MCP server runs for an agent, as `{ method, params }`:
+        /// the engine admits it (a handed-off chat is refused), counts it until
+        /// it ends, and runs the engine call it names.
+        pub const AGENT_RPC: &str = "agent_rpc";
+        /// One call to a paired device, as `{ peer, method, params, snapshot? }`:
+        /// the engine admits it, records a write durably, runs it on its own
+        /// link as a keyed call and holds the count until the peer has answered.
+        pub const PEER_CALL: &str = "peer_call";
+        /// Admit a call that runs outside the engine (a paired device's MCP
+        /// server) and hold it on the chat's count until `call_release`.
+        pub const CALL_ADMIT: &str = "call_admit";
+        pub const CALL_RELEASE: &str = "call_release";
         pub const HAND_OFF_ORCHESTRATOR: &str = "hand_off_orchestrator";
 
         /// The planning artifact tools, in catalog order.
@@ -1399,6 +1465,10 @@ pub mod agent_tools {
             REVIEW_PUBLISH,
             REVIEW_GET,
         ];
+
+        /// The directive ledger tools, in catalog order. Not in the
+        /// Verifier catalog.
+        pub const DIRECTIVES: [&str; 3] = [DIRECTIVE_PROPOSE, DIRECTIVE_LIST, DIRECTIVE_RECORD_COPY];
 
         /// The Work Outline tools, in catalog order.
         pub const WORK_OUTLINE: [&str; 26] = [
@@ -1853,8 +1923,46 @@ pub mod agent_tools {
                 p("ruleNodeId", "child template rule; defaults to followed node"),
                 p("ruleNodePath", "child rule title path from template root; alternative to ruleNodeId"),
                 p("toolCallId", "string"),
+                p("supersedesProposalId", "pending proposal this one replaces; approving this one rejects it"),
             ],
             example: r#"{"text": "Run cargo fmt before committing.", "idempotencyKey": "propose-fmt"}"#,
+        },
+        ToolUsage {
+            tool: tools::DIRECTIVE_PROPOSE,
+            required: &[p("text", "the directive, imperative, at most 400 characters"), KEY_CREATE],
+            optional: &[
+                p("kind", "rule (default), decision, or preference"),
+                p("topic", "lowercase slug such as cargo.slots"),
+                p("scope", "project (default), item, or spaceRoot"),
+                p("sourceMessageId", "the user's own message in this chat that states it"),
+                p("sourceExcerpt", "words quoted from that message; defaults to its start"),
+                p("supersedes", "directive ids or labels (D-7) it replaces"),
+                p("coexists", "true when listed conflicts stay in force alongside it"),
+                p("expiresWhen", "{kind: itemCompleted, workItemId} | {kind: at, at} | {kind: commitLanded, sha}"),
+                p("rationale", "short reason"),
+            ],
+            example: r#"{"text": "Desktop slots a-f; heavy cap 2 in a-d, 1 in e/f.", "topic": "cargo.slots", "sourceMessageId": "<id from read_chat>", "supersedes": ["D-7"], "idempotencyKey": "slots-a-f"}"#,
+        },
+        ToolUsage {
+            tool: tools::DIRECTIVE_LIST,
+            required: &[],
+            optional: &[
+                p("status", "current (default: in force and proposed), retired, or all"),
+                p("topic", "topic slug"),
+                p("workItemId", "directives that apply to this item; defaults to your chat's item"),
+            ],
+            example: r#"{}"#,
+        },
+        ToolUsage {
+            tool: tools::DIRECTIVE_RECORD_COPY,
+            required: &[
+                p("directiveId", "directive id or label"),
+                p("kind", "instruction, claudeMemory, artifact, repoDoc, or chatPacket"),
+                p("locator", "path, artifact id or URL of the copy"),
+                KEY_CREATE,
+            ],
+            optional: &[p("hash", "sha256 of the copied text")],
+            example: r#"{"directiveId": "D-3", "kind": "claudeMemory", "locator": "memory/desktop-build-capacity.md", "idempotencyKey": "copy-d3"}"#,
         },
         ToolUsage {
             tool: tools::PROPOSE_APPROVAL_RULE,
@@ -2320,6 +2428,7 @@ pub mod agent_tools {
         fn every_engine_tool_has_usage_with_its_required_and_optional_parameters() {
             let mut names: Vec<&str> = tools::WORK_OUTLINE.to_vec();
             names.extend(tools::ARTIFACTS);
+            names.extend(tools::DIRECTIVES);
             names.extend([tools::BIND_CHAT_WORKTREE, tools::REPORT_FRICTION, tools::LIST_FRICTION, tools::DISMISS_FRICTION, tools::RUN_COMMAND, tools::COMMAND_STATUS, tools::PEER_COMMAND_STATUS, tools::AWAIT_BACKGROUND, tools::HAND_OFF_ORCHESTRATOR, "create_chat", "respond_to_input"]);
             for name in names {
                 let usage = usage_text(name).unwrap_or_else(|| panic!("no usage for {name}"));

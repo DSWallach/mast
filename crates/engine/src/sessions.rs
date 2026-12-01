@@ -284,6 +284,8 @@ struct Inner {
     retry_claims: Mutex<std::collections::HashSet<(String, String)>>,
     dispatch_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     turn_quota: OnceLock<TurnGate>,
+    /// Set by integration tests whose fake harnesses have no provider to read.
+    quota_off: std::sync::atomic::AtomicBool,
     /// Harness-native session ids per chat (resume continuity across turns) —
     /// the live-process cache over the durable copy on the workspace chat row
     /// (zeron kept the same pair on `chats.harness_session_id`). An empty
@@ -533,6 +535,7 @@ impl SessionsEngine {
                 retry_claims: Mutex::new(std::collections::HashSet::new()),
                 dispatch_locks: Mutex::new(HashMap::new()),
                 turn_quota: OnceLock::new(),
+                quota_off: std::sync::atomic::AtomicBool::new(false),
                 harness_sessions: Mutex::new(HashMap::new()),
                 titles: OnceLock::new(),
                 token_usage: OnceLock::new(),
@@ -690,6 +693,20 @@ impl SessionsEngine {
     /// Wire the chat auto-titler (called once at engine assembly). After each
     /// completed exchange the run task fires it for still-untitled chats.
     pub fn set_titles(&self, titles: crate::titles::TitleGenerator) {
+        let sessions = Arc::downgrade(&self.inner);
+        titles.set_quota(Arc::new(move |harness: HarnessId, account_id: Option<String>| {
+            let sessions = sessions.clone();
+            futures::FutureExt::boxed(async move {
+                let Some(inner) = sessions.upgrade() else {
+                    return Err("the engine stopped".into());
+                };
+                let usage = inner.token_usage.get().cloned();
+                match inner.turn_gate() {
+                    Some(gate) => gate.admit_optional(harness, account_id.as_deref(), usage).await,
+                    None => Ok(None),
+                }
+            })
+        }));
         let _ = self.inner.titles.set(titles);
     }
 
@@ -722,6 +739,10 @@ impl SessionsEngine {
                 "per-project accounts are not available here".into(),
             )),
         }
+    }
+
+    pub(crate) fn managed_accounts(&self) -> Option<crate::managed_accounts::ManagedAccounts> {
+        self.inner.managed_accounts.get().cloned()
     }
 
     pub(crate) fn chat_account_pin(&self, chat_id: &str, harness: HarnessId) -> Option<String> {
@@ -1001,6 +1022,18 @@ impl SessionsEngine {
         self.inner.registry.installed_for(harness)
     }
 
+    /// The reasoning levels a harness offers when it is installed on this
+    /// host, or `None` when it is not listed or its CLI is not installed (a
+    /// launch could not run on it). Catalog lookup only — never spawns.
+    pub(crate) fn reasoning_levels_of(&self, harness: HarnessId) -> Option<Vec<mast_proto::ReasoningLevel>> {
+        self.inner
+            .registry
+            .descriptors()
+            .into_iter()
+            .find(|d| d.id == harness && d.installed)
+            .map(|d| d.reasoning_levels)
+    }
+
     /// Whether this harness takes a prompt *during* a turn, rather than only at
     /// the boundary between turns. The queue drain's central question: a
     /// mid-turn agent gets the message now, everything else holds it until the
@@ -1196,7 +1229,7 @@ impl SessionsEngine {
             && strategy == InstructionReplaceStrategy::FreshSession
         {
             if !context_reset_confirmed {
-                return Err(EngineError::InstructionDelivery(
+                return Err(EngineError::InstructionDelivery(Box::new(
                     mast_proto::InstructionDeliveryRejection {
                         outcome:
                             mast_proto::InstructionDeliveryOutcome::InstructionContextResetRequired {
@@ -1209,7 +1242,7 @@ impl SessionsEngine {
                             },
                         message: crate::instruction_delivery::context_reset_message(harness_id),
                     },
-                ));
+                )));
             }
             return Ok(Some(InstructionPlan {
                 resume: None,
@@ -1295,12 +1328,21 @@ impl SessionsEngine {
     }
 
     pub(crate) fn has_turn_quota(&self) -> bool {
-        self.inner.turn_quota.get().is_some()
+        self.inner.turn_gate().is_some()
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn test_disable_quota(&self) {
+        self.inner.quota_off.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     pub(crate) fn quota_activity(&self, store: Arc<mast_sync::DocsStore>) -> Activity {
         let sessions = Arc::downgrade(&self.inner);
         Arc::new(move || {
+            // A hold whose command or chat is gone must not keep polling alive.
+            if let Some(host) = sessions.upgrade().and_then(|sessions| sessions.doc_host()) {
+                host.discard_stale_quota_holds();
+            }
             store.has_held_quota_attempts().unwrap_or(false)
                 || sessions.upgrade().is_some_and(|sessions| !lock(&sessions.runs).is_empty())
         })
@@ -1445,10 +1487,16 @@ impl SessionsEngine {
         if let Some(run_id) = retrying_run && !self.inner.is_retired_run(chat_id, run_id) {
             return Ok(run_id.to_owned());
         }
-        if let Some(workspace) = self.inner.workspace()
-            && workspace.chat(chat_id)?.is_some_and(|chat| chat.archived)
-        {
-            workspace.set_chat_archived(chat_id, false)?;
+        if let Some(workspace) = self.inner.workspace() {
+            // The one guard every run start passes: a chat a hand-off ended
+            // never runs again, and is never un-archived to do so.
+            if let Some(successor) = workspace.superseded_by(chat_id) {
+                return Err(EngineError::Other(format!(
+                    "this chat was handed off to chat {successor}; only the successor can act")));
+            }
+            if workspace.chat(chat_id)?.is_some_and(|chat| chat.archived) {
+                workspace.set_chat_archived(chat_id, false)?;
+            }
         }
         let user_retry = retry_error.is_some();
         if let Some(error_id) = retry_error {
@@ -1538,7 +1586,7 @@ impl SessionsEngine {
             request.scheduled_notion_writes = scheduled.as_ref().and_then(|task| task.write_to_notion);
             request.scheduled_task = scheduled.map(|task| task.task_name).filter(|name| !name.is_empty());
         }
-        let quota = self.inner.turn_quota.get().filter(|_| harness_id != HarnessId::Mock);
+        let quota = self.inner.turn_gate().filter(|_| harness_id != HarnessId::Mock);
         let command_id = DELIVERY_COMMAND.try_with(Clone::clone).ok();
         let routed = lock(&self.inner.runs).get(chat_id).map(|h| {
             (h.run_id.clone(), h.steerable && h.runtime_config.can_route(harness_id, &request), h.quota_account)
@@ -1560,13 +1608,41 @@ impl SessionsEngine {
                             command_id: command_id.as_deref(),
                         },
                         harness_id,
-                        self.chat_account_pin(chat_id, harness_id).is_some_and(|pin| !pin.is_empty()),
+                        self.chat_account_pin(chat_id, harness_id)
+                            .filter(|pin| !pin.is_empty())
+                            .as_deref(),
                         warm_account,
                         self.token_usage(),
                     ).await?
                 } else {
                     None
                 };
+                if quota.is_some()
+                    && !mid_turn
+                    && crate::quota_probes::provider_untracked(harness_id)
+                {
+                    self.inner.note_provider_untracked(
+                        chat_id,
+                        command_id.as_deref().unwrap_or(&user_id),
+                        harness_id,
+                    );
+                }
+                if quota.is_some()
+                    && mid_turn
+                    && let Some(command_id) = command_id.as_deref()
+                {
+                    // A mid-turn steer takes no claim, so nothing else records
+                    // it: mark it processed before it is sent, or a crash
+                    // replays it into the live turn.
+                    match self.inner.doc_host() {
+                        Some(host) => host.mark_gated_processed(command_id)?,
+                        None => {
+                            return Err(EngineError::Other(
+                                "The doc host is gone, so the steer was not delivered".into(),
+                            ));
+                        }
+                    }
+                }
                 self.note_turn_start(chat_id, &request.cwd);
                 let routed = self.accept_routed_steer(
                     chat_id, Some(&run_id), &request.prompt, &delivered_prompt, &user_id,
@@ -1608,7 +1684,7 @@ impl SessionsEngine {
         } else {
             None
         };
-        let harness = self.inner.harness_for_chat_account(chat_id, harness_id)?;
+        let (harness, quota_account) = self.inner.harness_for_chat_account(chat_id, harness_id)?;
         let handle = self.doc_handle(chat_id)?;
         let user_id = message_id.unwrap_or_else(new_id);
         if queued.is_none() && self.inner.queue_owns_user_message(chat_id, handle.doc(), &user_id) {
@@ -1694,9 +1770,8 @@ impl SessionsEngine {
         let run_id = new_id();
         let (quota_start, admission_result) = if let Some(quota) = quota {
             let (tx, rx) = oneshot::channel();
-            let managed = self.chat_account_pin(chat_id, harness_id).is_some_and(|pin| !pin.is_empty());
             (Some(PendingTurnAdmission {
-                gate: quota.clone(), command_id, managed, queued: queued.is_some(),
+                gate: quota.clone(), command_id, account_id: quota_account, queued: queued.is_some(),
                 queued_prompt: queued.as_ref().map(|_| shown_prompt.clone()), result: tx,
             }), Some(rx))
         } else {
@@ -2107,19 +2182,44 @@ impl SessionsEngine {
     }
 
     async fn interrupt_preserving_restart(&self, chat_id: &str) -> Result<bool, EngineError> {
+        let Some(run_id) = self.begin_interrupt(chat_id, false) else {
+            return Ok(false);
+        };
+        // Bounded settle wait (the run task appends Done + stamps `aborted`).
+        for _ in 0..500 {
+            if !self.is_live(chat_id, &run_id) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        Ok(true)
+    }
+
+    /// Signal the live run (running or parked) to wind down and return its id,
+    /// without waiting for it to settle.
+    ///
+    /// With `only_if_archived` the archived flag is re-read INSIDE the
+    /// transition fence, so a deliberate user resume that unarchived the chat
+    /// (and started a new run) after the caller wrote the flag is not stopped.
+    fn begin_interrupt(&self, chat_id: &str, only_if_archived: bool) -> Option<String> {
         let transition = self.inner.transition(chat_id);
         let fence = lock(&transition);
-        let target = lock(&self.inner.runs).get(chat_id).map(|h| {
+        if only_if_archived {
+            if !self.inner.chat_is_archived(chat_id) {
+                return None;
+            }
+            // Same fence hold as the stop: a winning resume is untouched.
+            self.inner.journal.clear_graceful_restart(chat_id);
+            self.inner.journal.clear_interrupted(chat_id);
+        }
+        let (run_id, token, cancel, pending) = lock(&self.inner.runs).get(chat_id).map(|h| {
             (
                 h.run_id.clone(),
                 h.interrupt_token.clone(),
                 h.cancel.clone(),
                 h.pending_inputs.clone(),
             )
-        });
-        let Some((run_id, token, cancel, pending)) = target else {
-            return Ok(false);
-        };
+        })?;
         // Publish cancellation BEFORE waking the harness. Otherwise a fast
         // EOF after token.cancel() can beat this watch notification and be
         // classified as an error instead of an interrupted turn.
@@ -2134,14 +2234,16 @@ impl SessionsEngine {
         // Harness-level interrupt (protocol + child teardown) …
         token.cancel();
         drop(fence);
-        // Bounded settle wait (the run task appends Done + stamps `aborted`).
-        for _ in 0..500 {
-            if !self.is_live(chat_id, &run_id) {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        Ok(true)
+        Some(run_id)
+    }
+
+    /// An archived chat must not keep a Claude child alive: its Monitors and
+    /// background tasks would otherwise wake the chat later. Stops the live
+    /// run (running or parked) without waiting, and clears any restart-resume
+    /// marker so the next boot does not revive it. Call after the archive
+    /// flag is written; the session loop also re-checks the flag itself.
+    pub fn stop_archived_chat(&self, chat_id: &str) {
+        self.begin_interrupt(chat_id, true);
     }
 
     /// Whether this request still belongs to the live run, including requests
@@ -2153,6 +2255,11 @@ impl SessionsEngine {
 
     pub(crate) fn has_interrupted_turn(&self, chat_id: &str) -> bool {
         self.inner.journal.has_interrupted_turn(chat_id)
+    }
+
+    /// Whether a terminal hand-off ended this chat: it never runs again.
+    pub(crate) fn is_superseded(&self, chat_id: &str) -> bool {
+        self.inner.workspace().is_some_and(|workspace| workspace.superseded_by(chat_id).is_some())
     }
 
     /// Apply the chat's current approval mode to its live run. Claude's CLI is
@@ -2503,7 +2610,16 @@ impl SessionsEngine {
             // crash signals survives. The marker is the durable evidence that
             // this was an app restart rather than the user's Stop.
             let fresh = crashed_stream_is_fresh || graceful_restart_is_fresh;
-            let will_resume = should_resume_stale(fresh, prompt.is_some(), attempts, MAX_AUTO_RESUME, standing_scheduled);
+            // A chat a hand-off ended is settled like any stale run but never
+            // resumed, and nothing is left that could resume it later.
+            let superseded = self.is_superseded(&chat_id);
+            if superseded {
+                self.inner.journal.clear_interrupted(&chat_id);
+            }
+            let archived = self.inner.chat_is_archived(&chat_id);
+            let will_resume = !superseded
+                && !archived
+                && should_resume_stale(fresh, prompt.is_some(), attempts, MAX_AUTO_RESUME, standing_scheduled);
 
             if graceful_restart && !will_resume {
                 // Do not make every later boot reconsider an unrecoverable or
@@ -2537,6 +2653,9 @@ impl SessionsEngine {
             self.set_status(&chat_id, SessionStatus::Idle, false);
             let outcome = if will_resume {
                 InterruptedOutcome::Resumed
+            } else if archived {
+                // Skipped on purpose, not out of attempts.
+                InterruptedOutcome::Stale
             } else if fresh && prompt.is_some() {
                 InterruptedOutcome::Exhausted
             } else {
@@ -2794,7 +2913,7 @@ impl SessionsEngine {
     /// re-dispatch the last user message on the saved harness session. `false`
     /// when a run is live or there is nothing to re-send.
     pub fn resume_interrupted(&self, chat_id: &str) -> bool {
-        if lock(&self.inner.runs).contains_key(chat_id) {
+        if lock(&self.inner.runs).contains_key(chat_id) || self.is_superseded(chat_id) {
             return false;
         }
         let Some((user_id, prompt)) = self.last_user_prompt(chat_id) else {
@@ -2902,6 +3021,34 @@ impl SessionsEngine {
 }
 
 impl Inner {
+    fn turn_gate(&self) -> Option<&TurnGate> {
+        if self.quota_off.load(std::sync::atomic::Ordering::SeqCst) {
+            return None;
+        }
+        self.turn_quota.get()
+    }
+
+    /// The visible label for a turn that started without a quota check
+    /// because its harness has no quota provider.
+    fn note_provider_untracked(&self, chat_id: &str, attempt_id: &str, harness_id: HarnessId) {
+        let Some(handle) = self.doc_host().and_then(|host| host.open(chat_id).ok()) else {
+            return;
+        };
+        let name = self
+            .registry
+            .resolve(harness_id)
+            .map(|harness| harness.display_name().to_owned())
+            .unwrap_or_else(|_| format!("{harness_id:?}"));
+        let text = format!(
+            "Quota is not tracked for {name}; this turn will start without a quota check."
+        );
+        if let Err(error) =
+            handle.write_system_notice(&format!("provider-untracked:{attempt_id}"), &text, now_ms())
+        {
+            tracing::warn!(chat = %chat_id, %error, "could not record the untracked quota notice");
+        }
+    }
+
     /// Journal + broadcast one event (the two unconditional legs of the pipeline).
     /// Sanitize before ANY journal/publish path, including nested subagent events.
     async fn prepare_generated_image(
@@ -3365,6 +3512,34 @@ impl Inner {
         self.doc_host().and_then(|host| host.workspace().cloned())
     }
 
+    /// Whether the chat's row is archived. Unreadable state counts as live:
+    /// a transient read error must not kill a working session.
+    fn chat_is_archived(&self, chat_id: &str) -> bool {
+        self.workspace()
+            .and_then(|ws| ws.chat(chat_id).ok().flatten())
+            .is_some_and(|chat| chat.archived)
+    }
+
+    /// End a parked session's child: archived chats must not keep background
+    /// work (Monitors, background tasks) alive.
+    /// Returns whether the child was ended: the archived flag is re-read INSIDE
+    /// the transition fence so a resume that won the race is not torn down.
+    fn cancel_run_token(&self, chat_id: &str, run_id: &str) -> bool {
+        let transition = self.transition(chat_id);
+        let _fence = lock(&transition);
+        if !self.chat_is_archived(chat_id) {
+            return false;
+        }
+        let token = lock(&self.runs)
+            .get(chat_id)
+            .filter(|h| h.run_id == run_id)
+            .map(|h| h.interrupt_token.clone());
+        if let Some(token) = token {
+            token.cancel();
+        }
+        true
+    }
+
     /// Sidebar freshness: push a message-persist preview into the chat's workspace row.
     /// Also the mining tap's choke point for user/assistant MESSAGE text
     /// (ticket 0xx design item 4): every call site already hands this the
@@ -3495,9 +3670,9 @@ impl Inner {
         &self,
         chat_id: &str,
         harness_id: HarnessId,
-    ) -> Result<Arc<dyn Harness>, EngineError> {
+    ) -> Result<(Arc<dyn Harness>, Option<String>), EngineError> {
         let Some(accounts) = self.managed_accounts.get() else {
-            return Ok(self.registry.resolve(harness_id)?);
+            return Ok((self.registry.resolve(harness_id)?, None));
         };
         let chat = self.workspace().and_then(|ws| ws.chat(chat_id).ok().flatten());
         // A follow-up chat starts on the account of the run it follows up on,
@@ -3521,9 +3696,10 @@ impl Inner {
             harness_id,
             has_prior_session,
         )?;
-        Ok(self
+        let harness = self
             .registry
-            .resolve_for_home(harness_id, account.as_ref().map(|a| a.home.as_path()))?)
+            .resolve_for_home(harness_id, account.as_ref().map(|a| a.home.as_path()))?;
+        Ok((harness, account.map(|account| account.id)))
     }
 
     fn checked_resume_for(&self, chat_id: &str, cwd: &str) -> Result<Option<String>, EngineError> {
@@ -4257,7 +4433,8 @@ struct RunResumeState {
 struct PendingTurnAdmission {
     gate: TurnGate,
     command_id: Option<String>,
-    managed: bool,
+    /// The managed login the run resolved to; `None` is the Default login.
+    account_id: Option<String>,
     queued: bool,
     queued_prompt: Option<String>,
     result: oneshot::Sender<Result<(), EngineError>>,
@@ -4550,12 +4727,17 @@ async fn drive_run(
                     command_id,
                 },
                 harness_id,
-                start.managed,
+                start.account_id.as_deref(),
                 None,
                 inner.token_usage.get().cloned(),
             ).await;
             match admitted {
-                Ok(admitted) => permit = admitted,
+                Ok(admitted) => {
+                    permit = admitted;
+                    if crate::quota_probes::provider_untracked(harness_id) {
+                        inner.note_provider_untracked(&chat_id, attempt_id, harness_id);
+                    }
+                }
                 Err(error) => {
                     inner.retire_run(&chat_id, &run_id, None);
                     let _ = start.result.send(Err(error));
@@ -4837,13 +5019,31 @@ async fn drive_run(
                 }
                 _ = tokio::time::sleep_until(
                     interrupt_deadline.unwrap_or_else(tokio::time::Instant::now)
-                ), if interrupt_deadline.is_some() => AgentEvent::Done {
-                    status: DoneStatus::Interrupted,
-                    result: None,
-                    error: None,
-                    session_id: None,
-                },
+                ), if interrupt_deadline.is_some() => {
+                    // A handed-off chat's turn ends only when its harness stream
+                    // ends (the harness reaps the process group, escalating to
+                    // SIGKILL): a synthesized Done here would report it stopped
+                    // while its process may still be writing.
+                    if inner.workspace().is_some_and(|workspace| workspace.superseded_by(&chat_id).is_some()) {
+                        interrupt_deadline = None;
+                        continue;
+                    }
+                    AgentEvent::Done {
+                        status: DoneStatus::Interrupted,
+                        result: None,
+                        error: None,
+                        session_id: None,
+                    }
+                }
                 _ = live_heartbeat.tick() => {
+                    // Catch-all for any archive path that did not stop the
+                    // run directly: a PARKED session of an archived chat ends.
+                    if idle_since.is_some() && inner.chat_is_archived(&chat_id) {
+                        tracing::info!(chat = %chat_id, "ending parked session of an archived chat");
+                        if inner.cancel_run_token(&chat_id, &run_id) {
+                            break SessionStatus::Idle;
+                        }
+                    }
                     inner.touch_session(&chat_id);
                     // A live driver keeps its agent token's absolute expiry ahead.
                     if let Some(lease) = &agent_token {
@@ -5301,6 +5501,14 @@ async fn drive_run(
                     AgentEvent::ToolCall { id, .. }
                         if id == mast_proto::LIVE_PLAN_TOOL_ID || !seen_tools.contains(id)
                 ));
+            if self_continued && inner.chat_is_archived(&chat_id) {
+                // A leftover Monitor/background task woke an archived chat:
+                // never start a turn for it; tear the child down instead.
+                tracing::info!(chat = %chat_id, "suppressed a self-continued wake on an archived chat");
+                if inner.cancel_run_token(&chat_id, &run_id) {
+                    break SessionStatus::Idle;
+                }
+            }
             if self_continued {
                 tracing::info!(
                     chat = %chat_id,
@@ -5615,6 +5823,12 @@ async fn drive_run(
                 ..
             } => {
                 saw_session_started = true;
+                // A resume the harness answered with a fresh session (ACP's
+                // `session/load` fallback, a rejected id's retry) starts empty:
+                // the old session's usage and peak no longer describe it.
+                if resumed_session.as_deref().is_some_and(|resumed| resumed != session_id.as_str()) {
+                    let _ = doc.clear_context_usage();
+                }
                 if let Some(model) = reported_model(*harness, model) {
                     inner.remember_actual_model(&chat_id, model);
                 }

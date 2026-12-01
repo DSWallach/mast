@@ -38,7 +38,7 @@ const DEMOTED_MODELS_TO_RAISE_FLOOR: u32 = 2;
 /// Clean canary passes in a row that lower a floor by one tier.
 pub const CANARY_PASSES_TO_DEESCALATE: u32 = 2;
 
-const SCHEMA_VERSION: i64 = 1;
+pub(super) const SCHEMA_VERSION: i64 = 5;
 
 /// A model as launched: the harness and its model id.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -151,7 +151,15 @@ impl ModelFitLedger {
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(fail)?;
-        tx.execute_batch(
+        // Another connection may have upgraded the database while we waited.
+        let version: i64 = tx
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .map_err(fail)?;
+        if version > SCHEMA_VERSION {
+            return Err(fail("ledger was written by a newer Mast version"));
+        }
+        if version < 1 {
+            tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS model_outcomes(
                seq INTEGER PRIMARY KEY AUTOINCREMENT, outcome_id TEXT NOT NULL UNIQUE, at INTEGER NOT NULL,
                task_id TEXT NOT NULL, task_class TEXT NOT NULL, harness TEXT NOT NULL, model TEXT NOT NULL,
@@ -172,15 +180,32 @@ impl ModelFitLedger {
                demoted_until_ms INTEGER NOT NULL, PRIMARY KEY(task_class, harness, model));
              CREATE TABLE IF NOT EXISTS model_versions(
                harness TEXT NOT NULL, model TEXT NOT NULL, version TEXT NOT NULL, first_seen INTEGER NOT NULL,
-               PRIMARY KEY(harness, model, version));
-             PRAGMA user_version=1;",
+               PRIMARY KEY(harness, model, version));",
         )
         .map_err(fail)?;
+        }
+        if version < 2 {
+            tx.execute_batch(super::runs::SCHEMA).map_err(fail)?;
+        }
+        if version < 3 {
+            tx.execute_batch(super::capture::SCHEMA).map_err(fail)?;
+        }
+        if version < 4 {
+            tx.execute_batch(super::capture::METERING_SCHEMA)
+                .map_err(fail)?;
+        }
+        if version < 5 {
+            tx.execute_batch(super::runs::HANDOFF_SCHEMA)
+                .map_err(fail)?;
+            tx.execute_batch(super::runs::RUNS_VIEW).map_err(fail)?;
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)
+                .map_err(fail)?;
+        }
         tx.commit().map_err(fail)?;
         Ok(Self(Arc::new(Mutex::new(db))))
     }
 
-    fn write<T>(
+    pub(super) fn write<T>(
         &self,
         work: impl FnOnce(&Transaction<'_>) -> rusqlite::Result<T>,
     ) -> Result<T, EngineError> {
@@ -193,7 +218,7 @@ impl ModelFitLedger {
         Ok(value)
     }
 
-    fn read<T>(
+    pub(super) fn read<T>(
         &self,
         work: impl FnOnce(&Connection) -> rusqlite::Result<T>,
     ) -> Result<T, EngineError> {
@@ -251,11 +276,23 @@ impl ModelFitLedger {
     }
 }
 
-fn record_in(
+pub(super) fn record_in(
     tx: &Transaction<'_>,
     class: &str,
     outcome: &Outcome,
     now_ms: i64,
+) -> rusqlite::Result<Recorded> {
+    record_in_with_build(
+        tx, class, outcome, now_ms, &crate::merge_queue::terminal::BuildProvenance::current(),
+    )
+}
+
+pub(super) fn record_in_with_build(
+    tx: &Transaction<'_>,
+    class: &str,
+    outcome: &Outcome,
+    now_ms: i64,
+    build: &crate::merge_queue::terminal::BuildProvenance,
 ) -> rusqlite::Result<Recorded> {
     let mut recorded = Recorded {
         attribution: Attribution::Success,
@@ -278,10 +315,7 @@ fn record_in(
     let model = &outcome.model;
     observe_version_in(tx, model, &outcome.version, now_ms)?;
 
-    let result = match outcome.result {
-        TaskResult::CleanPass => "clean_pass",
-        TaskResult::Failed(kind) => kind.as_str(),
-    };
+    let result = outcome.result.as_str();
     let earlier_review_rejects: i64 = tx.query_row(
         "SELECT COUNT(*) FROM model_outcomes
          WHERE task_id=?1 AND harness=?2 AND model=?3 AND result=?4",
@@ -302,8 +336,8 @@ fn record_in(
     );
     tx.execute(
         "INSERT INTO model_outcomes(outcome_id,at,task_id,task_class,harness,model,version,tier,result,
-           attribution,canary,peak_context_tokens,context_window_tokens)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+           attribution,canary,peak_context_tokens,context_window_tokens,build,build_revision)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
         params![
             outcome.outcome_id,
             now_ms,
@@ -318,6 +352,8 @@ fn record_in(
             outcome.canary,
             outcome.peak_context_tokens.map(sql_count),
             outcome.context_window_tokens.map(sql_count),
+            build.build,
+            build.build_revision,
         ],
     )?;
 
@@ -667,11 +703,11 @@ fn save_floor(db: &Connection, class: &str, floor: &FloorState) -> rusqlite::Res
 }
 
 /// The stored form of a task class.
-fn class_key(task_class: &TaskClass) -> Result<String, EngineError> {
+pub(super) fn class_key(task_class: &TaskClass) -> Result<String, EngineError> {
     serde_json::to_string(task_class).map_err(fail)
 }
 
-fn tier_number(tier: ModelTier) -> i64 {
+pub(super) fn tier_number(tier: ModelTier) -> i64 {
     match tier {
         ModelTier::Small => 1,
         ModelTier::Medium => 2,
@@ -679,7 +715,7 @@ fn tier_number(tier: ModelTier) -> i64 {
     }
 }
 
-fn tier_from(number: i64) -> ModelTier {
+pub(super) fn tier_from(number: i64) -> ModelTier {
     match number {
         ..=1 => ModelTier::Small,
         2 => ModelTier::Medium,
@@ -687,7 +723,7 @@ fn tier_from(number: i64) -> ModelTier {
     }
 }
 
-fn sql_count(count: u64) -> i64 {
+pub(super) fn sql_count(count: u64) -> i64 {
     i64::try_from(count).unwrap_or(i64::MAX)
 }
 

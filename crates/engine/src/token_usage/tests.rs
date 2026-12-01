@@ -780,6 +780,22 @@ fn slow_writer_does_not_block_collection_and_queue_overflow_is_visible() {
     );
 }
 
+#[cfg(feature = "ui-driver-hooks")]
+#[test]
+fn driver_shutdown_drains_token_usage_with_live_clones() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = TokenUsage::open(dir.path()).unwrap();
+    let retained = store.clone();
+    store.begin("a", "run", &request(), "Conversation");
+    store.observe("a", &measurement("first", "model", "request", 10, 2));
+
+    store.join_driver_writer(|| {});
+    assert_eq!(retained.snapshot(&Default::default()).unwrap().total, 12);
+    retained.observe("a", &measurement("late", "model", "request", 100, 0));
+    retained.join_driver_writer(|| {});
+    assert_eq!(retained.snapshot(&Default::default()).unwrap().total, 12);
+}
+
 mod efficiency;
 mod report;
 mod turns;

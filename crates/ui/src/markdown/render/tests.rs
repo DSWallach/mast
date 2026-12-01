@@ -720,3 +720,332 @@ fn style_generation_change_invalidates_cached_runs() {
     );
     assert!(cache.code.is_empty());
 }
+
+struct NeedsYouTextHarness;
+
+impl Render for NeedsYouTextHarness {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::of(cx).clone();
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(crate::components::outline_required_text(
+                "needs-you-text".into(),
+                "Approve the migration plan".into(),
+                true,
+                true,
+                &theme,
+            ))
+            .child(crate::components::outline_required_fact(
+                "needs-you-fact".into(),
+                "Branch: david/example".into(),
+                false,
+                &theme,
+            ))
+    }
+}
+
+#[gpui::test]
+fn needs_you_row_text_and_facts_are_selectable(cx: &mut TestAppContext) {
+    let _selection = super::super::selection::test_state_lock();
+    cx.update(|cx| cx.set_global(Theme::dark()));
+    let (_, cx) = cx.add_window_view(|_, _| NeedsYouTextHarness);
+    cx.simulate_resize(size(px(640.0), px(240.0)));
+    cx.update(|window, cx| {
+        window.refresh();
+        let _ = window.draw(cx);
+    });
+    // The fact line is inset 12px, so its text starts to the right of its bounds.
+    for (selector, inset, expected) in [
+        ("needs-you-text", 1.0, "Approve the migration plan"),
+        ("needs-you-fact", 13.0, "Branch: david/example"),
+    ] {
+        let bounds = cx.debug_bounds(selector).expect("row text painted");
+        cx.simulate_event(gpui::MouseDownEvent {
+            button: gpui::MouseButton::Left,
+            position: bounds.origin + point(px(inset), px(6.0)),
+            click_count: 1,
+            ..Default::default()
+        });
+        cx.simulate_event(gpui::MouseMoveEvent {
+            position: point(bounds.right() - px(1.0), bounds.top() + px(6.0)),
+            pressed_button: Some(gpui::MouseButton::Left),
+            ..Default::default()
+        });
+        assert_eq!(
+            super::super::selection::selected_text().as_deref(),
+            Some(expected),
+            "{selector} must select"
+        );
+        cx.simulate_event(gpui::MouseUpEvent {
+            button: gpui::MouseButton::Left,
+            position: point(bounds.right() - px(1.0), bounds.top() + px(6.0)),
+            ..Default::default()
+        });
+        super::super::selection::end_active_drag();
+        if let Some(key) = super::super::selection::anchor_key() {
+            super::super::selection::clear_if_owner(&key);
+        }
+    }
+}
+
+struct GapHarness;
+
+impl Render for GapHarness {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::of(cx).clone();
+        let opts = RenderOptions::settled("gap-test".into());
+        let plain = |text: &str| {
+            vec![InlineRun {
+                text: text.into(),
+                style: InlineStyle::default(),
+            }]
+        };
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap(px(16.0))
+            .child(selection_frame_reset())
+            .child(text_element(
+                &plain("first paragraph"),
+                MD_TEXT_SIZE,
+                MD_LINE_HEIGHT,
+                false,
+                0,
+                0,
+                &opts,
+                &theme,
+            ))
+            .child(text_element(
+                &plain("second paragraph"),
+                MD_TEXT_SIZE,
+                MD_LINE_HEIGHT,
+                false,
+                1,
+                1,
+                &opts,
+                &theme,
+            ))
+    }
+}
+
+#[gpui::test]
+fn press_in_gap_anchors_at_nearest_text(cx: &mut TestAppContext) {
+    let _selection = super::super::selection::test_state_lock();
+    cx.update(|cx| cx.set_global(Theme::dark()));
+    let (_, cx) = cx.add_window_view(|_, _| GapHarness);
+    cx.simulate_resize(size(px(640.0), px(240.0)));
+    cx.update(|window, cx| {
+        window.refresh();
+        let _ = window.draw(cx);
+    });
+    let first = selection_test_bounds("gap-test:0");
+    let second = selection_test_bounds("gap-test:1");
+    let gap = point(first.origin.x + px(2.0), first.bottom() + px(6.0));
+    assert!(gap.y < second.top(), "fixture needs a gap");
+
+    // The press misses both elements: nothing claims it.
+    cx.simulate_event(gpui::MouseDownEvent {
+        button: gpui::MouseButton::Left,
+        position: gap,
+        click_count: 1,
+        ..Default::default()
+    });
+    assert!(!super::super::selection::is_dragging());
+
+    // The transcript falls back to the nearest text within reach. A press
+    // below a paragraph lands at its end, as in a text editor.
+    assert!(begin_drag_near(gap));
+    assert!(update_drag_at(point(
+        second.right(),
+        second.top() + px(9.0)
+    )));
+    assert_eq!(
+        super::super::selection::selected_text().as_deref(),
+        Some("second paragraph")
+    );
+    super::super::selection::end_active_drag();
+    if let Some(key) = super::super::selection::anchor_key() {
+        super::super::selection::clear_if_owner(&key);
+    }
+
+    // Far from any text there is nothing to anchor.
+    assert!(!begin_drag_near(point(
+        px(2.0),
+        second.bottom() + px(200.0)
+    )));
+    assert!(!begin_drag_near(point(
+        second.right() + px(200.0),
+        second.center().y
+    )));
+    assert!(!super::super::selection::is_dragging());
+}
+
+struct SideBySideHarness;
+
+impl Render for SideBySideHarness {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::of(cx).clone();
+        let opts = RenderOptions::settled("columns-test".into());
+        let plain = |text: &str| {
+            vec![InlineRun {
+                text: text.into(),
+                style: InlineStyle::default(),
+            }]
+        };
+        let cell = |text: &str, ix: usize| {
+            div().w(px(200.0)).child(text_element(
+                &plain(text),
+                MD_TEXT_SIZE,
+                MD_LINE_HEIGHT,
+                false,
+                ix,
+                ix,
+                &opts,
+                &theme,
+            ))
+        };
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap(px(16.0))
+            .child(selection_frame_reset())
+            .child(div().child(text_element(
+                &plain("heading above"),
+                MD_TEXT_SIZE,
+                MD_LINE_HEIGHT,
+                false,
+                0,
+                0,
+                &opts,
+                &theme,
+            )))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .child(cell("left cell", 1))
+                    .child(cell("middle cell", 2))
+                    .child(cell("right cell", 3)),
+            )
+    }
+}
+
+#[gpui::test]
+fn drag_head_resolves_to_the_text_under_the_pointer_in_a_shared_row(cx: &mut TestAppContext) {
+    let _selection = super::super::selection::test_state_lock();
+    cx.update(|cx| cx.set_global(Theme::dark()));
+    let (_, cx) = cx.add_window_view(|_, _| SideBySideHarness);
+    cx.simulate_resize(size(px(640.0), px(240.0)));
+    cx.update(|window, cx| {
+        window.refresh();
+        let _ = window.draw(cx);
+    });
+    let above = selection_test_bounds("columns-test:0");
+    let right = selection_test_bounds("columns-test:3");
+    super::super::selection::begin("columns-test:0", 0);
+    // Head over the first characters of the right-hand cell.
+    assert!(update_drag_at(right.origin + point(px(30.0), px(9.0))));
+    assert_eq!(
+        super::super::selection::selected_text().as_deref(),
+        Some("heading above\nleft cell\nmiddle cell\nrig"),
+        "head must land in the right cell, not the first cell sharing its row"
+    );
+    super::super::selection::end_active_drag();
+    if let Some(key) = super::super::selection::anchor_key() {
+        super::super::selection::clear_if_owner(&key);
+    }
+    assert!(above.top() < right.top());
+}
+
+struct UnequalCellsHarness;
+
+impl Render for UnequalCellsHarness {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::of(cx).clone();
+        let opts = RenderOptions::settled("unequal-test".into());
+        let plain = |text: &str| {
+            vec![InlineRun {
+                text: text.into(),
+                style: InlineStyle::default(),
+            }]
+        };
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap(px(16.0))
+            .child(selection_frame_reset())
+            .child(div().child(text_element(
+                &plain("heading above"),
+                MD_TEXT_SIZE,
+                MD_LINE_HEIGHT,
+                false,
+                0,
+                0,
+                &opts,
+                &theme,
+            )))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .child(div().w(px(70.0)).child(text_element(
+                        &plain("a tall cell whose text wraps over many lines"),
+                        MD_TEXT_SIZE,
+                        MD_LINE_HEIGHT,
+                        false,
+                        1,
+                        1,
+                        &opts,
+                        &theme,
+                    )))
+                    .child(div().w(px(200.0)).child(text_element(
+                        &plain("short cell"),
+                        MD_TEXT_SIZE,
+                        MD_LINE_HEIGHT,
+                        false,
+                        2,
+                        2,
+                        &opts,
+                        &theme,
+                    ))),
+            )
+    }
+}
+
+#[gpui::test]
+fn drag_head_below_a_short_cell_stays_in_that_cell(cx: &mut TestAppContext) {
+    let _selection = super::super::selection::test_state_lock();
+    cx.update(|cx| cx.set_global(Theme::dark()));
+    let (_, cx) = cx.add_window_view(|_, _| UnequalCellsHarness);
+    cx.simulate_resize(size(px(640.0), px(400.0)));
+    cx.update(|window, cx| {
+        window.refresh();
+        let _ = window.draw(cx);
+    });
+    let tall = selection_test_bounds("unequal-test:1");
+    let short = selection_test_bounds("unequal-test:2");
+    assert!(
+        tall.bottom() > short.bottom() + px(20.0),
+        "fixture needs unequal heights"
+    );
+    super::super::selection::begin("unequal-test:0", 0);
+    // Below the short cell's only line, still inside the tall cell's band.
+    assert!(update_drag_at(point(
+        short.origin.x + px(30.0),
+        short.bottom() + px(12.0)
+    )));
+    let selected = super::super::selection::selected_text().unwrap();
+    assert!(
+        selected.ends_with("short cell"),
+        "head left the short cell: {selected:?}"
+    );
+    super::super::selection::end_active_drag();
+    if let Some(key) = super::super::selection::anchor_key() {
+        super::super::selection::clear_if_owner(&key);
+    }
+}

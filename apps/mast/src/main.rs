@@ -4,12 +4,14 @@
 
 #![allow(clippy::disallowed_methods)] // TODO(post-mortem P3): route direct spawns (1 non-test sites) through mast_harness::command / git_command
 mod agent_tool_cli;
+mod analytics_cli;
 mod auth_cli;
 mod build_supervise_cli;
 mod daemon;
 mod doctor;
 mod paths;
 mod peer_cli;
+mod stats_cli;
 mod update_cli;
 
 use clap::{Parser, Subcommand};
@@ -38,6 +40,11 @@ enum Command {
     Logout,
     /// Show workspace mode, optional auth, and engine status.
     Status,
+    /// Export local work and usage evidence for offline comparison.
+    Analytics {
+        #[command(subcommand)]
+        command: analytics_cli::AnalyticsCommand,
+    },
     /// Check local prerequisites without changing them.
     Doctor {
         /// Emit machine-readable JSON.
@@ -66,6 +73,11 @@ enum Command {
         /// Use one saved pairing instead of the local engine.
         #[arg(long, value_name = "NAME")]
         peer: Option<String>,
+    },
+    /// Show model performance and review observations for this profile.
+    Stats {
+        #[arg(long, value_enum, default_value = "json")]
+        format: stats_cli::StatsFormat,
     },
     /// Supervise one queued build job (started detached by the engine; not for manual use).
     #[command(name = "build-job-supervise", hide = true)]
@@ -242,7 +254,7 @@ fn main() -> anyhow::Result<()> {
         use tracing_subscriber::layer::SubscriberExt;
         use tracing_subscriber::util::SubscriberInitExt;
         // MCP and doctor --json reserve stdout for machine-readable output.
-        if matches!(&cli.command, Some(Command::Mcp { .. } | Command::Doctor { .. })) {
+        if matches!(&cli.command, Some(Command::Mcp { .. } | Command::Doctor { .. } | Command::Stats { .. })) {
             tracing_subscriber::registry()
                 .with(filter)
                 .with(
@@ -289,6 +301,10 @@ fn main() -> anyhow::Result<()> {
     }
 
     match cli.command {
+        Some(Command::Stats { format }) => {
+            let runtime = tokio::runtime::Runtime::new()?;
+            runtime.block_on(stats_cli::run(engine_config_from_env(), format))
+        }
         Some(Command::Headless) => {
             let runtime = tokio::runtime::Runtime::new()?;
             runtime.block_on(async {
@@ -308,6 +324,7 @@ fn main() -> anyhow::Result<()> {
             let runtime = tokio::runtime::Runtime::new()?;
             runtime.block_on(auth_cli::status(engine_config_from_env()))
         }
+        Some(Command::Analytics { command }) => analytics_cli::run(command),
         Some(Command::Doctor { json }) => {
             let runtime = tokio::runtime::Runtime::new()?;
             let port = mast_proto::env::var("MAST_IPC_PORT")
@@ -423,14 +440,14 @@ fn harness_from_env() -> mast_engine::HarnessId {
     }
 }
 
-/// `zeron sync`: dial the running engine's IPC and print per-room sync state.
+/// `mast sync`: dial the running engine's IPC and print per-room sync state.
 /// The introspection surface every 2026-08 incident was missing — "is this
 /// device's workspace room actually receiving?" as a one-liner.
 async fn sync_cli(ipc_port: u16) -> anyhow::Result<()> {
     let client = mast_rpc::connect_ws(&format!("ws://127.0.0.1:{ipc_port}"))
         .await
         .map_err(|e| {
-            anyhow::anyhow!("no engine listening on 127.0.0.1:{ipc_port} ({e}) — is zeron running?")
+            anyhow::anyhow!("no engine listening on 127.0.0.1:{ipc_port} ({e}) — is mast running?")
         })?;
     let status = client
         .call(mast_rpc::methods::SYNC_STATUS, serde_json::json!({}))

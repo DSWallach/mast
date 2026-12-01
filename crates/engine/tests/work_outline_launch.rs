@@ -162,6 +162,10 @@ async fn rig_with(mock: InstructionMockHarness, instructions: bool) -> Rig {
 }
 
 async fn rig_with_extra(mock: InstructionMockHarness, instructions: bool, extra: Option<Arc<dyn mast_harness::Harness>>) -> Rig {
+    rig_with_harnesses(mock, instructions, extra.into_iter().collect()).await
+}
+
+async fn rig_with_harnesses(mock: InstructionMockHarness, instructions: bool, extras: Vec<Arc<dyn mast_harness::Harness>>) -> Rig {
     let tmp = tempfile::tempdir().unwrap();
     let root = std::fs::canonicalize(tmp.path()).unwrap();
     let repo = root.join("repo");
@@ -171,7 +175,7 @@ async fn rig_with_extra(mock: InstructionMockHarness, instructions: bool, extra:
     std::fs::write(data.join("device-id"), DEVICE).unwrap();
     let harnesses = HarnessRegistry::new();
     harnesses.register(Arc::new(mock.clone()));
-    if let Some(extra) = extra {
+    for extra in extras {
         harnesses.register(extra);
     }
     let core = EngineCore::assemble(&data, Arc::new(harnesses), HarnessId::Mock, None)
@@ -241,6 +245,7 @@ fn params(rig: &Rig, op: &str, prompt: &str) -> CreateChatForWorkItemParams {
         target_device_id: None,
         account_id: None,
         standing_role: None,
+        launch_role: None,
     }
 }
 
@@ -307,7 +312,7 @@ async fn signed_out_claude_launch_reaches_transcript() {
         work_item_id: derive_id("first-item", roles::ITEM),
         initial_prompt: WorkItemPrompt { text: "scenario:signed-out".into(), attachments: Vec::new() },
         config: Some(mast_proto::ChatConfig { approval_rules: false, harness: HarnessId::ClaudeCode, model: None, reasoning: None, model_options: Default::default(), sandbox: SandboxLevel::WorkspaceWrite, auto_approve: true }),
-        execution_override: None, worktree_choice: None, operation_id: "first-launch".into(), parent_chat_id: None, target_device_id: None, account_id: None, standing_role: None,
+        execution_override: None, worktree_choice: None, operation_id: "first-launch".into(), parent_chat_id: None, target_device_id: None, account_id: None, standing_role: None, launch_role: None,
     };
     let reply: CreateChatForWorkItemReply = serde_json::from_value(client.call(methods::CREATE_CHAT_FOR_WORK_ITEM, serde_json::to_value(request).unwrap()).await.unwrap()).unwrap();
     wait_for(|| core.doc_host.open(&reply.chat_id).ok().and_then(|handle| handle.doc().read_entries().ok()).is_some_and(|entries| entries.iter().any(|entry| entry.parts.iter().any(|part| matches!(part, mast_doc::MessagePart::Error { message, .. } if message == "Authentication failed — sign in to Claude again.")))), "Claude authentication error in transcript").await;
@@ -352,7 +357,7 @@ async fn codex_only_launch_spawns_selected_executable() {
         work_item_id: derive_id("first-item", roles::ITEM),
         initial_prompt: WorkItemPrompt { text: "scenario:publication".into(), attachments: Vec::new() },
         config: Some(mast_proto::ChatConfig { approval_rules: false, harness: HarnessId::Codex, model: None, reasoning: None, model_options: Default::default(), sandbox: SandboxLevel::WorkspaceWrite, auto_approve: true }),
-        execution_override: None, worktree_choice: None, operation_id: "first-launch".into(), parent_chat_id: None, target_device_id: None, account_id: None, standing_role: None,
+        execution_override: None, worktree_choice: None, operation_id: "first-launch".into(), parent_chat_id: None, target_device_id: None, account_id: None, standing_role: None, launch_role: None,
     };
     let reply: CreateChatForWorkItemReply = serde_json::from_value(client.call(methods::CREATE_CHAT_FOR_WORK_ITEM, serde_json::to_value(request).unwrap()).await.unwrap()).unwrap();
     wait_for(|| core.doc_host.open(&reply.chat_id).ok().and_then(|handle| handle.doc().read_entries().ok()).is_some_and(|entries| entries.iter().any(|entry| entry.parts.iter().any(|part| matches!(part, mast_doc::MessagePart::Text { text, .. } if text.contains("Publication turn completed"))))), "fake Codex response in transcript").await;
@@ -862,6 +867,14 @@ async fn recloned_repository_fingerprint_mismatch_blocks_launch_and_resume() {
     )
     .await;
     settle(&rig, &chat).await;
+    // A turn start snapshots the checkout in the background, writing objects
+    // into its `.git`, so let that finish before deleting the repository.
+    let root = std::fs::canonicalize(&other).unwrap();
+    wait_for(
+        || rig.core.diff_sync.turn_snapshot(&chat, &root).is_some(),
+        "the turn-start snapshot",
+    )
+    .await;
 
     std::fs::remove_dir_all(&other).unwrap();
     init_repo(&other, "second-history");
@@ -2070,7 +2083,7 @@ async fn manager_context_threshold_starts_successor_with_project_status() {
     assert_eq!(rig.core.workspace.chat_assigned_work_item(&successor, SPACE).as_deref(), Some(rig.item.as_str()));
     // The transferred wake is held for one wake window, so it must not have reached the
     // successor yet. Then move the wake clock past the window instead of sleeping the
-    // real 45 s and evaluate the successor. The hook exists only in debug builds and the
+    // real 120 s and evaluate the successor. The hook exists only in debug builds and the
     // shift lasts for the rest of the test.
     assert!(!rig.mock.turns().iter().any(|turn| turn.prompt.contains("pending handoff wake")),
         "the transferred wake must stay held until the wake window elapses");
@@ -2433,9 +2446,13 @@ async fn manager_status_request_is_not_repeated_after_restart_and_still_hands_of
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn manager_checkpoint_of_an_archived_chat_is_pruned_and_an_unknown_chat_is_kept() {
+async fn manager_checkpoint_of_an_archived_chat_is_pruned_and_unknown_and_role_less_chats_are_kept() {
     let rig = rig().await;
     let (source, _) = manager_asked_for_status(&rig, "pruned-checkpoint").await;
+    // A known chat that never held a role, as one whose role row has not
+    // synced yet looks.
+    let role_less = launch(&rig, &params(&rig, "role-less-checkpoint", "Plain chat")).await.unwrap().chat_id;
+    assert!(rig.core.workspace.standing_role_of_chat(&role_less).is_none());
     let Rig { _tmp, core, mock, client, root, .. } = rig;
     drop(client);
     core.shutdown().await;
@@ -2443,6 +2460,7 @@ async fn manager_checkpoint_of_an_archived_chat_is_pruned_and_an_unknown_chat_is
     // A record whose chat the registry does not know yet, as before a sync.
     let mut records = checkpoint_records(&root);
     records.insert("not-synced-yet".into(), json!({ "turn": "t", "revision": 2 }));
+    records.insert(role_less.clone(), json!({ "turn": "t", "revision": 2 }));
     std::fs::write(root.join("data/automatic-manager-checkpoints.json"), serde_json::to_vec(&records).unwrap()).unwrap();
     let registry = HarnessRegistry::new();
     registry.register(Arc::new(mock.clone()));
@@ -2451,6 +2469,7 @@ async fn manager_checkpoint_of_an_archived_chat_is_pruned_and_an_unknown_chat_is
     restarted.workspace.set_chat_archived(&source, true).unwrap();
     wait_for(|| !checkpoint_records(&root).contains_key(&source), "archived chat's checkpoint pruned").await;
     assert!(checkpoint_records(&root).contains_key("not-synced-yet"), "an unknown chat keeps its record");
+    assert!(checkpoint_records(&root).contains_key(&role_less), "a known chat without a role keeps its record");
     restarted.shutdown().await;
 }
 
@@ -2492,8 +2511,10 @@ async fn manager_checkpoint_is_dropped_when_context_falls_below_the_threshold() 
     let rig = rig().await;
     let (source, evaluations) = manager_asked_for_status(&rig, "falling-checkpoint").await;
 
-    // A reset or compaction: a newer status no longer hands the Manager off.
-    rig.core.doc_host.open(&source).unwrap().doc().update_context_usage(Some(40), Some(100)).unwrap();
+    // A fresh harness session: a newer status no longer hands the Manager off.
+    let doc = rig.core.doc_host.open(&source).unwrap();
+    doc.doc().clear_context_usage().unwrap();
+    doc.doc().update_context_usage(Some(40), Some(100)).unwrap();
     publish_manager_status(&rig.core, &rig.client, &source, "falling-checkpoint-status").await;
     let judged = evaluations.count();
     continue_chat(&rig, &source, "falling-low", "Work at low usage").await.unwrap();
@@ -2508,6 +2529,62 @@ async fn manager_checkpoint_is_dropped_when_context_falls_below_the_threshold() 
     continue_chat(&rig, &source, "falling-high", "Work at high usage").await.unwrap();
     wait_for(|| status_nudges(&rig.mock) == 2, "second status request after the context fell").await;
     assert_eq!(manager_chat(&rig).as_deref(), Some(source.as_str()));
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_manager_the_harness_compacted_after_the_status_request_hands_off_without_one() {
+    let rig = rig().await;
+    let (source, _) = manager_asked_for_status(&rig, "compacted-checkpoint").await;
+
+    // The CLI compacted mid-turn: usage falls, the session's peak stays.
+    rig.core.doc_host.open(&source).unwrap().doc().update_context_usage(Some(20), Some(100)).unwrap();
+    continue_chat(&rig, &source, "compacted-low", "Work after compaction").await.unwrap();
+    wait_for(|| manager_chat(&rig).is_some_and(|chat| chat != source), "successor after the compaction").await;
+    // With no status published, the successor's prompt quotes the source's
+    // transcript, request included: count only what the source's session was asked.
+    let turns = rig.mock.turns();
+    let runs = rig.mock.runs();
+    let session = runs.iter().find(|run| run.prompt.contains("Start managing")).map(|run| run.session_id.clone()).unwrap();
+    let asked = turns.iter()
+        .filter(|turn| runs[turn.run_index].session_id == session)
+        .filter(|turn| turn.prompt.contains("Your last turn changed state"))
+        .count();
+    assert_eq!(asked, 1, "no second status request");
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resume_answered_with_a_fresh_session_drops_the_old_peak() {
+    let rig = rig().await;
+    let chat = settled_manager(&rig).await;
+    let peak = || rig.core.doc_host.open(&chat).unwrap().doc().context_peak();
+    let compacted = || {
+        let doc = rig.core.doc_host.open(&chat).unwrap();
+        // Below the status threshold, so the Manager is never asked or handed off.
+        doc.doc().update_context_usage(Some(70), Some(100)).unwrap();
+        doc.doc().update_context_usage(Some(20), Some(100)).unwrap();
+    };
+
+    // Resumed into the same session: the peak is still that session's.
+    crash_turn(&rig, &chat, "[crash] same session").await;
+    compacted();
+    steer(&rig, &chat, "resumed same");
+    wait_for(|| rig.mock.turns().iter().any(|turn| turn.prompt.contains("resumed same")), "the resumed turn").await;
+    settle(&rig, &chat).await;
+    let same = follow_up_run(&rig, "resumed same");
+    assert_eq!(same.resume.as_deref(), Some(same.session_id.as_str()));
+    assert_eq!(peak(), Some(70));
+
+    // The harness fell back to a fresh session: nothing of the old one counts.
+    crash_turn(&rig, &chat, "[crash] fresh session").await;
+    rig.mock.set_fresh_on_resume(true);
+    steer(&rig, &chat, "resumed fresh");
+    wait_for(|| rig.mock.turns().iter().any(|turn| turn.prompt.contains("resumed fresh")), "the fresh turn").await;
+    settle(&rig, &chat).await;
+    let fresh = follow_up_run(&rig, "resumed fresh");
+    assert!(fresh.resume.is_some_and(|resume| resume != fresh.session_id));
+    assert_eq!(peak(), None);
     rig.core.shutdown().await;
 }
 
@@ -2576,12 +2653,18 @@ async fn message_sent_after_the_hand_off_intent_is_saved_runs_once() {
     rig.core.sessions.agent_tokens().manager_status().set_test_hook(Some(Arc::new(move |event, _| {
         event == "automatic_handoff_attempt" && blocking.load(SeqCst)
     })));
+    // Cleared on any exit, so a failed assert cannot leave the hook blocking.
+    struct ClearHook(Arc<mast_engine::agent_tools::AgentTokens>);
+    impl Drop for ClearHook {
+        fn drop(&mut self) { self.0.manager_status().set_test_hook(None); }
+    }
+    let _clear_hook = ClearHook(rig.core.sessions.agent_tokens());
     publish_manager_status(&rig.core, &rig.client, &source, "warm-intent-status").await;
     continue_chat(&rig, &source, "warm-intent-publish", "Publish turn").await.unwrap();
     let intents_path = rig.root.join("data/automatic-manager-handoffs.json");
     wait_for(|| std::fs::read_to_string(&intents_path).is_ok_and(|text| text.contains(&source)), "durable hand-off intent").await;
     settle(&rig, &source).await;
-    assert_eq!(manager_chat(&rig).as_deref(), Some(source.as_str()), "the attempt is held");
+    assert_eq!(manager_chat(&rig).as_deref(), Some(source.as_str()), "the blocked attempt has not moved the role off the source");
 
     rig.client.call(methods::QUEUE_MESSAGE, json!({
         "chatId": source, "messageId": "after-intent-steer", "text": "Sent after the intent",
@@ -2598,7 +2681,6 @@ async fn message_sent_after_the_hand_off_intent_is_saved_runs_once() {
     let turns = rig.mock.turns();
     assert_eq!(turns.iter().filter(|turn| turn.prompt.contains("Sent after the intent")).count(), 1, "{turns:?}");
     assert_eq!(turns.iter().filter(|turn| turn.prompt.contains("checkpoint evidence")).count(), 1);
-    rig.core.sessions.agent_tokens().manager_status().set_test_hook(None);
     rig.core.shutdown().await;
 }
 
@@ -3314,6 +3396,144 @@ async fn manager_first_start_hands_off_to_one_successor_without_archiving() {
     rig.core.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn model_fit_records_one_handoff_for_same_successor_across_replay_and_restart() {
+    let rig = rig().await;
+    mark_project(&rig).await;
+    let source = launch(&rig, &manager_params(&rig, "metered-manager", "Manage"))
+        .await
+        .unwrap()
+        .chat_id;
+    settle(&rig, &source).await;
+
+    let org = std::env::var("MAST_ORG_ID").unwrap_or_else(|_| "dev-org".into());
+    let user = std::env::var("MAST_USER_ID").unwrap_or_else(|_| "dev-user".into());
+    let profile = mast_engine::EngineProfile::development(&rig.root.join("data"), &org, &user);
+    let store = profile.store_root();
+    let source_started = rig
+        .core
+        .workspace
+        .chat(&source)
+        .unwrap()
+        .unwrap()
+        .created_at
+        .timestamp_millis();
+    let usage = rusqlite::Connection::open(store.join("token-usage.sqlite3")).unwrap();
+    usage.busy_timeout(Duration::from_secs(2)).unwrap();
+    usage
+        .execute(
+            "INSERT INTO turns(id,chat,activity,configuration,at,status)
+         VALUES('metered-handoff-turn',?1,'main','{}',?2,'completed')",
+            rusqlite::params![source, source_started],
+        )
+        .unwrap();
+    usage
+        .execute(
+            "INSERT INTO measurements(turn_id,source,model,role,scope,input,output)
+         VALUES('metered-handoff-turn','synthetic','mock','main','turn',300,100)",
+            [],
+        )
+        .unwrap();
+    drop(usage);
+
+    let db = rusqlite::Connection::open(store.join("model-fit.sqlite3")).unwrap();
+    db.busy_timeout(Duration::from_secs(2)).unwrap();
+    let snapshots =
+        || serde_json::to_value(mast_engine::model_fit::read_model_stats(store).unwrap()).unwrap();
+    let params = |operation| {
+        json!({
+            "chatId": source, "summary": "Continue managing", "archive": false, "operationId": operation,
+        })
+    };
+    let initial_operation = "metered-handoff";
+    let replay_operation = "metered-handoff-retry";
+    let successor = derive_id(initial_operation, roles::CHAT);
+
+    rig.core
+        .test_inject_work_item_launch_fault(LaunchStep::RegistryPersisted);
+    let failed = rig
+        .client
+        .call(methods::HAND_OFF_ORCHESTRATOR, params(initial_operation))
+        .await;
+    assert!(
+        failed
+            .unwrap_err()
+            .to_string()
+            .contains("injected fault after RegistryPersisted")
+    );
+    assert!(snapshots()["runs"].as_array().unwrap().is_empty());
+
+    let reply = rig
+        .client
+        .call(methods::HAND_OFF_ORCHESTRATOR, params(replay_operation))
+        .await
+        .unwrap();
+    assert_eq!(reply["chatId"], successor);
+    settle(&rig, &successor).await;
+    let first = snapshots();
+    let [run] = first["runs"].as_array().unwrap().as_slice() else {
+        panic!("expected one run for the hand-off");
+    };
+    assert_eq!(run["chat_id"], source);
+    assert_eq!(run["successor_chat_id"], successor);
+    assert_eq!(run["link_kind"], "handoff");
+    assert_eq!(run["handoff_operation_id"], initial_operation);
+    assert!(run["input"].as_u64().unwrap_or_default() >= 300);
+    assert!(run["output"].as_u64().unwrap_or_default() >= 100);
+    assert!(run["estimated_cost_usd_micros"].is_null());
+    assert!(first["outcomes"].as_array().unwrap().is_empty());
+
+    for operation in [initial_operation, replay_operation] {
+        let replay = rig
+            .client
+            .call(methods::HAND_OFF_ORCHESTRATOR, params(operation))
+            .await
+            .unwrap();
+        assert_eq!(replay["chatId"], successor);
+    }
+    assert_eq!(snapshots(), first);
+
+    let Rig {
+        _tmp,
+        core,
+        mock,
+        client,
+        root,
+        ..
+    } = rig;
+    drop(client);
+    core.shutdown().await;
+    drop(core);
+    let registry = HarnessRegistry::new();
+    registry.register(Arc::new(mock));
+    let restarted = EngineCore::assemble(
+        &root.join("data"),
+        Arc::new(registry),
+        HarnessId::Mock,
+        None,
+    )
+    .unwrap();
+    let client = mast_rpc::memory_client(restarted.rpc_service());
+    for operation in [initial_operation, replay_operation] {
+        let replay = client
+            .call(methods::HAND_OFF_ORCHESTRATOR, params(operation))
+            .await
+            .unwrap();
+        assert_eq!(replay["chatId"], successor);
+    }
+    assert_eq!(snapshots(), first);
+    assert_eq!(
+        db.query_row(
+            "SELECT COUNT(*) FROM run_observations WHERE kind='handoff'",
+            [],
+            |row| row.get::<_, u32>(0),
+        )
+        .unwrap(),
+        1
+    );
+    restarted.shutdown().await;
+}
+
 // ---------------------------------------------------------------------------
 // Messages that reach a handed-off Manager after its hand-off
 // ---------------------------------------------------------------------------
@@ -3344,6 +3564,11 @@ fn queue_ids(core: &EngineCore, chat: &str) -> Vec<String> {
 
 fn mock_turns_with(mock: &InstructionMockHarness, text: &str) -> usize {
     mock.turns().iter().filter(|turn| turn.prompt.contains(text)).count()
+}
+
+/// Runs the mock was asked to start, including ones that failed before their turn began.
+fn mock_runs_with(mock: &InstructionMockHarness, text: &str) -> usize {
+    mock.runs().iter().filter(|run| run.prompt.contains(text)).count()
 }
 
 /// A Manager, settled and holding the role, handed off by hand to a settled successor.
@@ -5198,6 +5423,18 @@ async fn add_item_instruction(rig: &Rig, op: &str, text: &str) {
         .unwrap();
 }
 
+async fn move_item(rig: &Rig, op: &str, parent: Option<&str>) {
+    rig.client
+        .call(
+            methods::WORK_OUTLINE_MUTATE,
+            json!({ "op": "moveWorkItem", "workItemId": rig.item,
+                    "destinationParentWorkItemId": parent,
+                    "placement": { "type": "last" }, "operationId": op }),
+        )
+        .await
+        .unwrap();
+}
+
 /// An ordinary chat on the project (it predates Manager role instructions)
 /// that the Manager role then adopts.
 async fn pre_upgrade_manager(rig: &Rig, op: &str) -> String {
@@ -5427,8 +5664,42 @@ async fn existing_manager_upgrade_refuses_unsupported_harness_without_mutation()
 #[tokio::test(flavor = "multi_thread")]
 async fn existing_manager_failed_upgrade_does_not_send_or_change_selection() {
     let rig = rig_with(InstructionMockHarness::default(), false).await;
-    overflow_the_manager_envelope(&rig).await;
-    let chat = pre_upgrade_manager(&rig, "op-overflow-upgrade").await;
+    // Adopting an over-budget Manager is refused, so the project text reaches
+    // the Manager only after adoption, as it does when it grows on another
+    // device: the rules sit on a parent the item is moved under afterwards.
+    rig.client
+        .call(
+            methods::WORK_OUTLINE_MUTATE,
+            json!({ "op": "createWorkItem", "spaceId": SPACE, "title": "Big parent",
+                    "operationId": "op-big-parent" }),
+        )
+        .await
+        .unwrap();
+    let parent = derive_id("op-big-parent", roles::ITEM);
+    for (op, text) in [("op-parent-big-1", "a".repeat(6_000)), ("op-parent-big-2", "b".repeat(2_950))] {
+        rig.client
+            .call(
+                methods::WORK_OUTLINE_MUTATE,
+                json!({ "op": "createWorkItemInstruction", "spaceId": SPACE,
+                        "scope": { "type": "workItem", "workItemId": parent },
+                        "text": text, "operationId": op }),
+            )
+            .await
+            .unwrap();
+    }
+    // The chat starts under the parent, so its selected revision holds the
+    // rules; the item steps out while the role is adopted, then back under.
+    move_item(&rig, "op-move-under-1", Some(&parent)).await;
+    mark_project(&rig).await;
+    let launched = launch(&rig, &params(&rig, "op-overflow-upgrade", "start")).await.unwrap();
+    let chat = launched.chat_id;
+    settle(&rig, &chat).await;
+    move_item(&rig, "op-move-out", None).await;
+    rig.core
+        .workspace
+        .adopt_standing_role(mast_proto::StandingRoleKind::Manager, &rig.item, &chat, &[])
+        .unwrap();
+    move_item(&rig, "op-move-under-2", Some(&parent)).await;
     let old = rig.core.workspace.selected_instruction_revision(&chat).unwrap();
     let before = commands(&rig, &chat).len();
     let cwd = rig.repo.to_string_lossy().into_owned();
@@ -5699,6 +5970,7 @@ async fn a_completion_report_starts_one_review_across_duplicates_restart_and_ano
     wait_for(|| turns_with(&rig, "Review commit abcdef1234").len() == 1, "the reviewer's first turn").await;
     let turn = &turns_with(&rig, "Review commit abcdef1234")[0];
     assert!(turn.prompt.contains("nextest: 120 passed"), "the evidence reaches the reviewer");
+    assert!(turn.prompt.contains("git diff <base>...abcdef1234"), "the review covers the full range");
 
     // The record is queryable by item.
     let records = rig.core.review_dispatch.records_for_item(&item);
@@ -5741,6 +6013,307 @@ async fn a_completion_report_starts_one_review_across_duplicates_restart_and_ano
     assert_eq!(all_chats(&rig), after_first + 1, "only the worker chat was added");
     restarted.dispatch(&second_worker, &completion("7654321")).await.unwrap();
     assert_eq!(restarted.records_for_item(&item).len(), 2, "a new commit is a new review");
+    rig.core.shutdown().await;
+}
+
+/// A deterministic adapter under a real harness id, so a launch on it runs
+/// without a CLI.
+struct IdFixture(HarnessId);
+#[async_trait::async_trait]
+impl mast_harness::Harness for IdFixture {
+    fn id(&self) -> HarnessId {
+        self.0
+    }
+    fn display_name(&self) -> &str {
+        "Id fixture"
+    }
+    fn supports_steering(&self) -> bool {
+        false
+    }
+    fn steering_mode(&self) -> mast_proto::SteeringMode {
+        mast_proto::SteeringMode::TurnBoundary
+    }
+    fn reasoning_levels(&self) -> &[mast_proto::ReasoningLevel] {
+        &[mast_proto::ReasoningLevel::Medium]
+    }
+    async fn models(&self) -> Result<Vec<mast_proto::agent::Model>, mast_harness::HarnessError> {
+        Ok(Vec::new())
+    }
+    async fn run(
+        &self,
+        request: mast_proto::RunRequest,
+        _: mast_harness::RunControls,
+    ) -> Result<
+        futures::stream::BoxStream<'static, Result<mast_proto::AgentEvent, mast_harness::HarnessError>>,
+        mast_harness::HarnessError,
+    > {
+        Ok(Box::pin(futures::stream::iter(vec![
+            Ok(mast_proto::AgentEvent::SessionStarted {
+                harness: self.0,
+                model: request.model.clone().unwrap_or_default(),
+                tools: vec![],
+                cwd: request.cwd,
+                session_id: format!("fixture-{:?}", self.0),
+                assistant_message_id: "reply".into(),
+                chat_id: None,
+                space_id: None,
+            }),
+            Ok(mast_proto::AgentEvent::Done {
+                status: mast_proto::DoneStatus::Completed,
+                result: None,
+                error: None,
+                session_id: None,
+            }),
+        ])))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dispatched_review_runs_on_the_codex_reviewer_default_it_records_for_a_claude_implementer() {
+    use mast_engine::review_dispatch::{ReviewDispatcher, ReviewerCandidate};
+    use mast_proto::{DispatchKind, DispatchState, dispatch_operation_id};
+    let rig = rig_with_harnesses(
+        InstructionMockHarness::default(),
+        false,
+        vec![Arc::new(IdFixture(HarnessId::ClaudeCode)), Arc::new(IdFixture(HarnessId::Codex))],
+    )
+    .await;
+    mark_project(&rig).await;
+    let manager = launch(&rig, &manager_params(&rig, "rc-manager", "Plan")).await.unwrap().chat_id;
+    let item = create_child(&rig, "rc-item", "Feature").await;
+    let mut worker = CreateChatForWorkItemParams {
+        work_item_id: item.clone(),
+        parent_chat_id: Some(manager.clone()),
+        ..params(&rig, "rc-worker", "Build it")
+    };
+    let worker_config = worker.config.as_mut().unwrap();
+    worker_config.harness = HarnessId::ClaudeCode;
+    worker_config.model = Some("claude-sonnet-5-5".into());
+    let worker = launch(&rig, &worker).await.unwrap().chat_id;
+    rig.client
+        .call(methods::WORK_OUTLINE_MUTATE, json!({
+            "op": "setRoleModelDefault", "spaceId": SPACE, "role": "reviewer",
+            "model": { "value": { "harness": "codex", "model": "gpt-6.2-sol" } }, "operationId": "rc-reviewer-default"
+        }))
+        .await
+        .unwrap();
+
+    let dispatcher = ReviewDispatcher::new(rig.core.workspace.clone(), service(&rig), None).with_reviewer_candidates(vec![
+        ReviewerCandidate { harness: HarnessId::ClaudeCode, model: Some("claude-opus-5-5".into()) },
+        ReviewerCandidate { harness: HarnessId::Codex, model: Some("gpt-6.2-sol".into()) },
+    ]);
+    let line = dispatcher.dispatch(&worker, &completion("abcdef1")).await.unwrap().unwrap();
+    assert!(line.contains("Review dispatched"), "{line}");
+    let op = dispatch_operation_id(DispatchKind::Review, &item, "abcdef1");
+    let reviewer = derive_id(&op, roles::CHAT);
+    let record = dispatcher.records_for_item(&item).into_iter().next().unwrap();
+    assert_eq!(record.state, DispatchState::Started { chat_id: reviewer.clone() });
+    let recorded = record.reviewer.expect("the dispatch records its reviewer");
+    assert_eq!((recorded.harness, recorded.model.as_deref()), (HarnessId::Codex, Some("gpt-6.2-sol")));
+    assert!(!recorded.substituted && recorded.fallback_reason.is_none(), "{recorded:?}");
+    let stored = rig.core.workspace.chat(&reviewer).unwrap().unwrap().config.unwrap();
+    assert_eq!((stored.harness, stored.model.as_deref()), (HarnessId::Codex, Some("gpt-6.2-sol")), "the stored chat matches the record");
+    rig.core.shutdown().await;
+}
+
+/// Rev 7 §9.9 E3: the config a launch records is the resolved role default or
+/// the explicit override, field by field, and a hand-off successor keeps it
+/// after the defaults change (it inherits, it does not resolve again).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_launch_records_its_resolved_default_or_override_and_a_hand_off_successor_keeps_it() {
+    let rig = rig_with_harnesses(InstructionMockHarness::default(), false, vec![Arc::new(IdFixture(HarnessId::Codex))]).await;
+    mark_project(&rig).await;
+    let manager = launch(&rig, &manager_params(&rig, "e3-manager", "Plan")).await.unwrap().chat_id;
+    rig.client
+        .call(methods::WORK_OUTLINE_MUTATE, json!({
+            "op": "setRoleModelDefault", "spaceId": SPACE, "role": "worker",
+            "model": { "value": { "harness": "codex", "model": "gpt-6.2-sol" } },
+            "effort": { "value": "medium" }, "contextWindow": { "value": 128000 },
+            "operationId": "e3-default"
+        }))
+        .await
+        .unwrap();
+    let recorded = |chat: &str| {
+        let config = rig.core.workspace.chat(chat).unwrap().unwrap().config.unwrap();
+        (
+            config.harness,
+            config.model.clone(),
+            config.reasoning,
+            config.model_options.get("contextWindow").and_then(Value::as_str).map(str::to_owned),
+        )
+    };
+
+    // The default: no config of its own, every field from the Worker default.
+    let defaulted = CreateChatForWorkItemParams { config: None, parent_chat_id: Some(manager.clone()), ..params(&rig, "e3-worker", "Build it") };
+    let defaulted = launch(&rig, &defaulted).await.unwrap().chat_id;
+    let from_default = (HarnessId::Codex, Some("gpt-6.2-sol".to_owned()), Some(mast_proto::ReasoningLevel::Medium), Some("128000".to_owned()));
+    assert_eq!(recorded(&defaulted), from_default);
+
+    // The override: what the launch names wins, and what it leaves out (the
+    // effort here) still comes from the default.
+    let mut overridden = CreateChatForWorkItemParams { parent_chat_id: Some(manager.clone()), ..params(&rig, "e3-override", "Build it") };
+    let config = overridden.config.as_mut().unwrap();
+    config.harness = HarnessId::Codex;
+    config.model = Some("gpt-6-luna".into());
+    config.model_options.insert("contextWindow".into(), "272000".into());
+    let overridden = launch(&rig, &overridden).await.unwrap().chat_id;
+    assert_eq!(
+        recorded(&overridden),
+        (HarnessId::Codex, Some("gpt-6-luna".to_owned()), Some(mast_proto::ReasoningLevel::Medium), Some("272000".to_owned()))
+    );
+
+    // The effective defaults change before the hand-offs: a successor that
+    // re-resolved would pick these up, one that inherits keeps its
+    // predecessor's recorded config.
+    rig.client
+        .call(methods::WORK_OUTLINE_MUTATE, json!({
+            "op": "setRoleModelDefault", "spaceId": SPACE, "role": "worker",
+            "model": { "value": { "harness": "codex", "model": "gpt-6-terra" } },
+            "effort": "inherit", "contextWindow": { "value": 500000 },
+            "operationId": "e3-default-changed"
+        }))
+        .await
+        .unwrap();
+    let hand_off = |chat: &str, op: &str| {
+        rig.client.call(methods::HAND_OFF_ORCHESTRATOR, json!({ "chatId": chat, "summary": "Continue", "operationId": op, "archive": true }))
+    };
+    let from_override = recorded(&overridden);
+    let successor = hand_off(&overridden, "e3-handoff-override").await.unwrap()["chatId"].as_str().unwrap().to_owned();
+    assert_eq!(recorded(&successor), from_override, "the overridden chat's successor keeps its recorded config");
+    let successor = hand_off(&defaulted, "e3-handoff-default").await.unwrap()["chatId"].as_str().unwrap().to_owned();
+    assert_eq!(recorded(&successor), from_default, "the defaulted chat's successor keeps the old defaults");
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_review_retried_after_a_blocked_attempt_keeps_its_reviewer_when_the_default_changes_or_clears() {
+    use mast_engine::review_dispatch::{ReviewDispatcher, ReviewerCandidate};
+    use mast_proto::{DispatchKind, dispatch_operation_id};
+    let rig = rig_with_harnesses(
+        InstructionMockHarness::default(),
+        false,
+        vec![Arc::new(IdFixture(HarnessId::ClaudeCode)), Arc::new(IdFixture(HarnessId::Codex))],
+    )
+    .await;
+    mark_project(&rig).await;
+    let manager = launch(&rig, &manager_params(&rig, "rs-manager", "Plan")).await.unwrap().chat_id;
+    let item = create_child(&rig, "rs-item", "Feature").await;
+    let mut worker = CreateChatForWorkItemParams {
+        work_item_id: item.clone(),
+        parent_chat_id: Some(manager.clone()),
+        ..params(&rig, "rs-worker", "Build it")
+    };
+    let worker_config = worker.config.as_mut().unwrap();
+    worker_config.harness = HarnessId::ClaudeCode;
+    worker_config.model = Some("claude-sonnet-5-5".into());
+    let worker = launch(&rig, &worker).await.unwrap().chat_id;
+    let set_reviewer = |model: Value, op: &'static str| {
+        rig.client.call(methods::WORK_OUTLINE_MUTATE, json!({
+            "op": "setRoleModelDefault", "spaceId": SPACE, "role": "reviewer", "model": model, "operationId": op
+        }))
+    };
+    set_reviewer(json!({ "value": { "harness": "codex", "model": "gpt-6.2-sol" } }), "rs-default-1").await.unwrap();
+    let launcher = service(&rig);
+    let dispatcher = ReviewDispatcher::new(rig.core.workspace.clone(), launcher.clone(), None).with_reviewer_candidates(vec![
+        ReviewerCandidate { harness: HarnessId::ClaudeCode, model: Some("claude-opus-5-5".into()) },
+        ReviewerCandidate { harness: HarnessId::Codex, model: Some("gpt-6.2-sol".into()) },
+    ]);
+    let chosen = |dispatcher: &ReviewDispatcher| {
+        let record = dispatcher.records_for_item(&item).into_iter().next().unwrap();
+        let config = record.launch.and_then(|launch| launch.config).expect("the record keeps its launch");
+        let recorded = record.reviewer.expect("the record keeps its reviewer");
+        (config.harness, config.model, recorded.harness, recorded.model)
+    };
+    let first = (HarnessId::Codex, Some("gpt-6.2-sol".to_owned()), HarnessId::Codex, Some("gpt-6.2-sol".to_owned()));
+
+    // The first attempt claims its inputs and stops before making a chat.
+    launcher.inject_fault(Some(LaunchStep::Validated));
+    let line = dispatcher.dispatch(&worker, &completion("abcdef1")).await.unwrap().unwrap();
+    assert!(line.contains("not started yet"), "{line}");
+    assert_eq!(chosen(&dispatcher), first);
+
+    // The default changes, and an attempt is blocked: the record keeps its launch.
+    set_reviewer(json!({ "value": { "harness": "codex", "model": "gpt-6-luna" } }), "rs-default-2").await.unwrap();
+    rig.core.workspace.set_chat_archived(&manager, true).unwrap();
+    let line = dispatcher.dispatch(&worker, &completion("abcdef1")).await.unwrap().unwrap();
+    assert!(line.contains("blocked"), "{line}");
+    assert_eq!(chosen(&dispatcher), first);
+
+    // The default is cleared and the block lifts: the retry runs the claimed inputs.
+    set_reviewer(json!("inherit"), "rs-default-3").await.unwrap();
+    rig.core.workspace.set_chat_archived(&manager, false).unwrap();
+    let line = dispatcher.dispatch(&worker, &completion("abcdef1")).await.unwrap().unwrap();
+    assert!(line.contains("Review dispatched"), "{line}");
+    assert_eq!(chosen(&dispatcher), first);
+    let reviewer = derive_id(&dispatch_operation_id(DispatchKind::Review, &item, "abcdef1"), roles::CHAT);
+    let stored = rig.core.workspace.chat(&reviewer).unwrap().unwrap().config.unwrap();
+    assert_eq!((stored.harness, stored.model.as_deref()), (HarnessId::Codex, Some("gpt-6.2-sol")));
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dispatched_reviewer_cannot_complete_or_reopen_the_reviewed_item() {
+    use mast_proto::agent_tools::{TOOL_CALL_METHOD, tools::SET_STATUS};
+    use mast_proto::work_outline::WorkItemStatus;
+
+    let rig = rig().await;
+    let (owner, item, worker) = manager_with_worker(&rig, "review-status").await;
+    let reply = report_completion(&rig, &worker, "abcdef1").await;
+    assert!(reply["reviewDispatch"].as_str().unwrap().contains("Review dispatched"));
+    let operation = mast_proto::dispatch_operation_id(mast_proto::DispatchKind::Review, &item, "abcdef1");
+    let reviewer = derive_id(&operation, roles::CHAT);
+    let tokens = rig.core.sessions.agent_tokens();
+    let reviewer_token = tokens.mint(&reviewer, "review-status", SPACE, &rig.core.device_id);
+    let worker_token = tokens.mint(&worker, "worker-status", SPACE, &rig.core.device_id);
+    let owner_token = tokens.mint(&owner, "owner-status", SPACE, &rig.core.device_id);
+    let set_status = |token: &str, arguments| {
+        rig.client.call(TOOL_CALL_METHOD, json!({ "token": token, "tool": SET_STATUS, "arguments": arguments }))
+    };
+
+    set_status(worker_token.token(), json!({ "status": "active", "idempotencyKey": "activate" })).await.unwrap();
+    let error = set_status(reviewer_token.token(), json!({ "status": "completed" })).await.unwrap_err();
+    assert!(error.to_string().contains("A dispatched reviewer cannot change the status"), "{error}");
+    assert_eq!(outline(&rig).item(&item).unwrap().status, WorkItemStatus::Active);
+
+    set_status(worker_token.token(), json!({ "status": "completed", "idempotencyKey": "complete" })).await.unwrap();
+    let error = set_status(reviewer_token.token(), json!({ "workItemId": &item[..8], "status": "active" })).await.unwrap_err();
+    assert!(error.to_string().contains("A dispatched reviewer cannot change the status"), "{error}");
+    assert_eq!(outline(&rig).item(&item).unwrap().status, WorkItemStatus::Completed);
+    set_status(worker_token.token(), json!({ "status": "active", "idempotencyKey": "reopen" })).await.unwrap();
+    assert_eq!(outline(&rig).item(&item).unwrap().status, WorkItemStatus::Active);
+    set_status(owner_token.token(), json!({
+        "workItemId": &item, "status": "completed", "idempotencyKey": "owner-complete",
+    })).await.unwrap();
+    assert_eq!(outline(&rig).item(&item).unwrap().status, WorkItemStatus::Completed);
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dispatched_reviewer_cannot_hand_back_the_reviewed_item() {
+    use mast_proto::agent_tools::{TOOL_CALL_METHOD, operation_id, tools};
+
+    let rig = rig().await;
+    let (_, item, worker) = manager_with_worker(&rig, "review-handback").await;
+    report_completion(&rig, &worker, "abcdef2").await;
+    let operation = mast_proto::dispatch_operation_id(mast_proto::DispatchKind::Review, &item, "abcdef2");
+    let reviewer = derive_id(&operation, roles::CHAT);
+    let tokens = rig.core.sessions.agent_tokens();
+    let lease = tokens.mint(&reviewer, "review-handback", SPACE, &rig.core.device_id);
+    let call = |tool, arguments| rig.client.call(TOOL_CALL_METHOD, json!({
+        "token": lease.token(), "tool": tool, "arguments": arguments,
+    }));
+    let current = call(tools::READ_CURRENT, json!({})).await.unwrap();
+    assert_eq!(current["workItem"]["id"], item);
+    let generation = current["assignmentGeneration"].as_str().unwrap();
+    let key = "reviewer-handback";
+    let error = call(tools::FINAL_HANDBACK, json!({
+        "expectedGeneration": generation, "idempotencyKey": key, "report": "Review findings",
+    })).await.unwrap_err();
+    assert!(error.to_string().contains("A dispatched reviewer cannot hand back"), "{error}");
+    assert!(rig.core.workspace.registry_row(
+        mast_doc::registry::final_handback::KIND_FINAL_HANDBACKS, &operation_id(&reviewer, key),
+    ).is_none());
+    assert!(!rig.core.workspace.chat(&reviewer).unwrap().unwrap().archived);
     rig.core.shutdown().await;
 }
 
@@ -5977,8 +6550,9 @@ fn dispatch_line(reply: &Value) -> String {
     reply["reviewDispatch"].as_str().expect("a dispatch line").to_owned()
 }
 
-/// A review claimed but never given a chat starts over: the retry looks at the
-/// Manager and the blockers again instead of replaying a stale launch.
+/// A review claimed but never given a chat is finished by its retry: the retry
+/// checks the Manager and the blockers again, and replays the claimed launch
+/// once nothing blocks it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_claimed_review_with_no_chat_starts_over_on_retry() {
     use mast_proto::DispatchState;
@@ -6016,6 +6590,89 @@ async fn a_claimed_review_with_no_chat_starts_over_on_retry() {
     assert!(line.contains("blocked (user)"), "{line}");
     assert!(matches!(dispatch_state(&rig, &item, "1234567"), DispatchState::Blocked { .. }));
     assert_eq!(all_chats(&rig), chats, "nothing starts");
+    rig.core.shutdown().await;
+}
+
+/// A blocked claim that resumes is Claimed again before its launch runs, so a
+/// reviewer whose launch failed after queuing its first turn is still known
+/// as a reviewer and its own report dispatches nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resumed_review_is_claimed_again_so_its_reviewer_never_dispatches_another() {
+    use mast_proto::DispatchState;
+    let rig = rig().await;
+    let (manager, item, worker) = manager_with_worker(&rig, "rr").await;
+    rig.core.test_inject_work_item_launch_fault(LaunchStep::Validated);
+    let line = dispatch_line(&report_completion(&rig, &worker, "abcdef2").await);
+    assert!(line.contains("not started yet"), "{line}");
+
+    // A report to an archived parent is refused before dispatch, so the
+    // blocked attempt goes to the engine's dispatcher directly.
+    rig.core.workspace.set_chat_archived(&manager, true).unwrap();
+    let line = rig.core.review_dispatch.dispatch(&worker, &completion("abcdef2")).await.unwrap().unwrap();
+    assert!(line.contains("blocked"), "{line}");
+    assert!(matches!(dispatch_state(&rig, &item, "abcdef2"), DispatchState::Blocked { .. }));
+    rig.core.workspace.set_chat_archived(&manager, false).unwrap();
+
+    // The resumed launch fails after its first turn is queued.
+    rig.core.test_inject_work_item_launch_fault(LaunchStep::TurnQueued);
+    let line = dispatch_line(&report_completion(&rig, &worker, "abcdef2").await);
+    assert!(line.contains("not started yet"), "{line}");
+    assert_eq!(dispatch_state(&rig, &item, "abcdef2"), DispatchState::Claimed);
+    let reviewer = reviewer_of(&item, "abcdef2");
+    assert!(rig.core.workspace.chat(&reviewer).unwrap().is_some(), "the reviewer chat exists");
+
+    let chats = all_chats(&rig);
+    let reply = report_completion(&rig, &reviewer, "abcdef3").await;
+    assert!(reply["reviewDispatch"].is_null(), "a reviewer's report dispatches nothing: {reply}");
+    assert_eq!(all_chats(&rig), chats);
+    rig.core.shutdown().await;
+}
+
+/// A report that overlaps a resumed launch leaves that launch's record alone.
+/// The resume is held by the launch guard after it registers as running and
+/// before it makes its chat; the worker, now archived, reports again; then the
+/// resume goes on and fails after queuing its reviewer's first turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_overlapping_report_never_blocks_a_resumed_review_or_hides_its_reviewer() {
+    use mast_proto::DispatchState;
+    let rig = rig().await;
+    let (_, item, worker) = manager_with_worker(&rig, "ro").await;
+    rig.core.test_inject_work_item_launch_fault(LaunchStep::Validated);
+    let line = dispatch_line(&report_completion(&rig, &worker, "abcdef4").await);
+    assert!(line.contains("not started yet"), "{line}");
+
+    rig.core.test_inject_work_item_launch_fault(LaunchStep::TurnQueued);
+    let dispatcher = rig.core.review_dispatch.clone();
+    let op = mast_proto::dispatch_operation_id(mast_proto::DispatchKind::Review, &item, "abcdef4");
+    let launch_guard = rig.core.test_work_item_launch_guard().await;
+    let resume = {
+        let dispatcher = dispatcher.clone();
+        let worker = worker.clone();
+        tokio::spawn(async move { dispatcher.dispatch(&worker, &completion("abcdef4")).await })
+    };
+    wait_for(|| dispatcher.test_is_launching(&op), "the resume to register and wait at the launch guard").await;
+    let record = |dispatcher: &mast_engine::review_dispatch::ReviewDispatcher| {
+        dispatcher.records_for_item(&item).into_iter().find(|record| record.commit_sha == "abcdef4").unwrap()
+    };
+    let held = record(&dispatcher);
+    assert_eq!(held.state, DispatchState::Claimed);
+
+    // The overlapping report, from the now archived worker, writes nothing.
+    rig.core.workspace.set_chat_archived(&worker, true).unwrap();
+    let overlapping = dispatcher.dispatch(&worker, &completion("abcdef4")).await.unwrap().unwrap();
+    assert!(overlapping.contains("already starting"), "{overlapping}");
+    assert_eq!(record(&dispatcher), held, "the running launch keeps its record");
+
+    // The resume goes on and fails after its reviewer's first turn is queued.
+    drop(launch_guard);
+    let line = resume.await.unwrap().unwrap().unwrap();
+    assert!(line.contains("not started yet"), "{line}");
+    let reviewer = reviewer_of(&item, "abcdef4");
+    assert!(rig.core.workspace.chat(&reviewer).unwrap().is_some(), "the reviewer chat exists");
+    assert!(!matches!(dispatch_state(&rig, &item, "abcdef4"), DispatchState::Blocked { .. }));
+    let records_before = dispatcher.records_for_item(&item).len();
+    assert_eq!(dispatcher.dispatch(&reviewer, &completion("abcdef5")).await.unwrap(), None);
+    assert_eq!(dispatcher.records_for_item(&item).len(), records_before);
     rig.core.shutdown().await;
 }
 
@@ -7000,6 +7657,29 @@ impl mast_harness::Harness for NoReadOnlyHarness {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_worker_launch_refuses_an_unsupported_read_only_sandbox_before_creating_a_chat() {
+    let mock = InstructionMockHarness::default();
+    let rig = rig_with_extra(mock.clone(), true, Some(Arc::new(NoReadOnlyHarness(mock)))).await;
+    let mut request = params(&rig, "worker-read-only", "Read the work item");
+    let config = request.config.as_mut().unwrap();
+    config.harness = HarnessId::Antigravity;
+    config.sandbox = SandboxLevel::ReadOnly;
+    config.auto_approve = false;
+
+    let chats_before = all_chats(&rig);
+    let error = launch(&rig, &request).await.unwrap_err();
+    assert_eq!(error.code, WorkOutlineErrorCode::Capability);
+    assert!(error.message.contains("cannot enforce the read-only sandbox"), "{error:?}");
+    let target = derive_id(&request.operation_id, roles::CHAT);
+    assert!(rig.core.workspace.chat(&target).unwrap().is_none());
+    assert_eq!(all_chats(&rig), chats_before);
+
+    request.config.as_mut().unwrap().harness = HarnessId::Mock;
+    assert_eq!(launch(&rig, &request).await.unwrap().chat_id, target);
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_lead_is_refused_on_a_harness_with_no_read_only_mode() {
     use mast_harness::Harness as _;
     let mock = InstructionMockHarness::default();
@@ -7160,6 +7840,72 @@ async fn a_completed_lead_report_digests_as_done() {
     rig.core.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn model_fit_captures_a_completion_rpc_once_without_scoring_its_evidence() {
+    let (rig, manager) = lead_rig().await;
+    let item = lead_item(&rig, "Capture", None, json!({})).await;
+    let worker = start_lead(&rig, &item, "lead-capture", Some(&manager)).await.unwrap();
+    let chats = rig.core.workspace.read_chats().unwrap();
+    rig.core.orchestrator_wakes.ingest_chats(&chats).await;
+
+    for (text, sha) in [("Invalid completion.", "broken"), ("First delivery.", "ABCDEF1")] {
+        rig.client.call(methods::REPORT_TO_PARENT, json!({
+            "chatId": worker,
+            "text": text,
+            "completion": { "testedSha": sha, "evidence": "Tests passed." }
+        })).await.unwrap();
+    }
+
+    let Rig { _tmp, core, mock, client, root, .. } = rig;
+    drop(client);
+    core.shutdown().await;
+    drop(core);
+
+    let org = std::env::var("MAST_ORG_ID").unwrap_or_else(|_| "dev-org".into());
+    let user = std::env::var("MAST_USER_ID").unwrap_or_else(|_| "dev-user".into());
+    let profile = mast_engine::EngineProfile::development(&root.join("data"), &org, &user);
+    let db = rusqlite::Connection::open(profile.store_root().join("model-fit.sqlite3")).unwrap();
+    // Simulate a settled reporting turn whose usage snapshot was interrupted
+    // before it committed. The worker has no live session on the fresh engine.
+    db.execute("DELETE FROM run_usage_snapshots", []).unwrap();
+    db.execute("UPDATE run_records SET turns=NULL WHERE chat_id=?1", [&worker]).unwrap();
+
+    let registry = HarnessRegistry::new();
+    registry.register(Arc::new(mock));
+    let restarted = EngineCore::assemble(&root.join("data"), Arc::new(registry), HarnessId::Mock, None).unwrap();
+    wait_for(|| db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM run_usage_snapshots)", [], |row| row.get(0),
+    ).unwrap(), "startup settles the pending usage snapshot").await;
+    let chats = restarted.workspace.read_chats().unwrap();
+    restarted.orchestrator_wakes.ingest_chats(&chats).await;
+    let client = mast_rpc::memory_client(restarted.rpc_service());
+    for (text, sha) in [
+        ("Retried after a lost reply.", "abcdef1"),
+        ("Revised after review.", "abcdef2"),
+        ("Replayed old completion.", "ABCDEF1"),
+    ] {
+        client.call(methods::REPORT_TO_PARENT, json!({
+            "chatId": worker,
+            "text": text,
+            "completion": { "testedSha": sha, "evidence": "Tests passed." }
+        })).await.unwrap();
+    }
+
+    let stored: (u32, String, Option<String>) = db.query_row(
+        "SELECT COUNT(*), tested_sha, outcome FROM model_fit_runs WHERE chat_id=?1",
+        [&worker],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    ).unwrap();
+    assert_eq!(stored, (1, "abcdef2".into(), None));
+    let report_count: u32 = db.query_row(
+        "SELECT COUNT(*) FROM run_observations WHERE kind='report'", [],
+        |row| row.get(0),
+    ).unwrap();
+    assert_eq!(report_count, 2);
+    assert_eq!(db.query_row("SELECT COUNT(*) FROM model_outcomes", [], |row| row.get::<_, u32>(0)).unwrap(), 0);
+    restarted.shutdown().await;
+}
+
 // ---------------------------------------------------------------------------
 // A Lead on a paired device is admitted by the Manager's own engine.
 // ---------------------------------------------------------------------------
@@ -7232,6 +7978,38 @@ fn peer_lead_chats(b: &PeerB) -> Vec<String> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_retried_hand_off_of_a_peer_lead_names_the_same_role_and_replays_its_launch() {
+    let (rig, manager) = lead_rig().await;
+    let b = start_peer_b(&rig).await;
+    let slice = lead_item(&rig, "Slice", None, json!({ "ownedPaths": ["crates/a/**"] })).await;
+    let lead = peer_lead(&rig, &manager, "pl-ho", &slice).await.unwrap()["chatId"].as_str().unwrap().to_owned();
+    let client = mast_rpc::memory_client(b.core.rpc_service());
+    // The peer registers only the mock harness, so each hand-off names it.
+    let hand_off = |chat: &str, op: &str| {
+        json!({ "chatId": chat, "summary": "Continue the slice", "operationId": op, "archive": true, "harness": "mock" })
+    };
+    let first = client.call(methods::HAND_OFF_ORCHESTRATOR, hand_off(&lead, "peer-lead-ho")).await.unwrap();
+    let successor = derive_id("peer-lead-ho", roles::CHAT);
+    assert_eq!(first["chatId"], successor.as_str());
+    // The retry runs after the Lead's registration moved: it must name the
+    // same launch role, or its inputs no longer hash the same.
+    let again = client.call(methods::HAND_OFF_ORCHESTRATOR, hand_off(&lead, "peer-lead-ho")).await.expect("the retry replays the first launch");
+    assert_eq!(again["chatId"], successor.as_str());
+    // The successor hands off again; a late retry of the first hand-off still
+    // names the role its first attempt did.
+    let third = derive_id("peer-lead-ho-2", roles::CHAT);
+    let next = client.call(methods::HAND_OFF_ORCHESTRATOR, hand_off(&successor, "peer-lead-ho-2")).await.unwrap();
+    assert_eq!(next["chatId"], third.as_str());
+    let late = client.call(methods::HAND_OFF_ORCHESTRATOR, hand_off(&lead, "peer-lead-ho")).await.expect("a late retry replays too");
+    assert_eq!(late["chatId"], successor.as_str());
+    let chats = b.core.workspace.read_chats().unwrap();
+    assert_eq!(chats.iter().filter(|chat| chat.id == successor).count(), 1);
+    assert_eq!(chats.iter().filter(|chat| chat.id == third).count(), 1);
+    b.core.shutdown().await;
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_peer_lead_is_admitted_by_the_managers_engine_and_a_bare_create_chat_cannot_start_one() {
     let (rig, manager) = lead_rig().await;
     let b = start_peer_b(&rig).await;
@@ -7247,7 +8025,7 @@ async fn a_peer_lead_is_admitted_by_the_managers_engine_and_a_bare_create_chat_c
 
     // The peer honours a Lead only on the engine's path: the token a paired
     // MCP server holds cannot start one with a plain createChat.
-    let bare = mast_rpc::connect_ws_bearer(&b.url, Some(&b.token)).await.unwrap();
+    let bare = mast_rpc::connect_ws_peer(&b.url, Some(&b.token), Some(mast_engine::peer_link::CLIENT_ENGINE_LINK)).await.unwrap();
     for lead in [json!({ "leadItemId": "sneaky-item" }), json!({ "leadOwnedPaths": ["crates/**"] })] {
         let mut create = json!({ "op": "createChat", "chatId": "sneaky", "spaceId": PEER_SPACE, "deviceId": b.core.device_id,
                                  "parentChatId": manager, "config": PEER_CONFIG() });
@@ -7374,7 +8152,7 @@ async fn a_device_without_lead_tier_v1_is_refused_at_create() {
         listener,
         Arc::new({
             let service: Arc<dyn mast_rpc::RpcService> = Arc::new(OldPeer { calls: calls.clone() });
-            move |_token: Option<&str>| Some(mast_rpc::PeerSession { service: service.clone(), revoked: Arc::new(tokio::sync::Notify::new()) })
+            move |_token: Option<&str>, _tag: Option<&str>| Some(mast_rpc::PeerSession { service: service.clone(), revoked: Arc::new(tokio::sync::Notify::new()) })
         }),
     ));
     mast_engine::peer_outbound::save_links(
@@ -7734,6 +8512,26 @@ fn adopt_params(project: &str, chat: &str) -> mast_proto::AdoptManagerChatParams
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_retried_roleless_hand_off_keeps_its_coordinator_role_after_the_successor_becomes_the_manager() {
+    let rig = rig().await;
+    mark_project(&rig).await;
+    let source = launch(&rig, &params(&rig, "rl-source", "Coordinate this")).await.unwrap().chat_id;
+    let request = json!({ "chatId": source, "summary": "Keep coordinating", "operationId": "rl-ho", "archive": true });
+    let successor = derive_id("rl-ho", roles::CHAT);
+    let first = rig.client.call(methods::HAND_OFF_ORCHESTRATOR, request.clone()).await.unwrap();
+    assert_eq!(first["chatId"], successor.as_str());
+    // The successor later takes the project's vacant Manager slot.
+    adopt(&rig, &rig.item, &successor, "rl-adopt").await.unwrap();
+    assert_eq!(manager_chat(&rig).as_deref(), Some(successor.as_str()));
+    // A retry of the original hand-off still names the coordinator role its
+    // first attempt did, so its inputs match and it replays.
+    let again = rig.client.call(methods::HAND_OFF_ORCHESTRATOR, request).await.expect("the retry replays");
+    assert_eq!(again["chatId"], successor.as_str());
+    assert_eq!(rig.core.workspace.read_chats().unwrap().iter().filter(|chat| chat.id == successor).count(), 1);
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn adopting_an_existing_chat_fills_a_vacant_slot_once_and_refuses_a_second_holder() {
     let rig = rig().await;
     mark_project(&rig).await;
@@ -7873,4 +8671,1107 @@ async fn a_forwarded_held_row_does_not_wake_the_successor() {
     assert!(!rig.mock.turns().iter().any(|turn| turn.prompt.contains("held one") || turn.prompt.contains("held two")));
     assert_eq!(queue_ids(&rig, &successor), ["held-1", "held-2"]);
     rig.core.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Hand-off termination: after takeover only the successor can act
+// (docs/internal/handoff/handoff-termination-expected-outcomes.md)
+// ---------------------------------------------------------------------------
+
+async fn call_tool(rig: &Rig, token: &str, name: &str, arguments: Value) -> Result<Value, String> {
+    rig.client
+        .call(
+            mast_proto::agent_tools::TOOL_CALL_METHOD,
+            json!({ "token": token, "tool": name, "arguments": arguments }),
+        )
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// A chat with no role, past its first turn and in the middle of a second one
+/// the mock holds until the chat is interrupted.
+async fn chat_mid_turn(rig: &Rig, name: &str) -> String {
+    let chat = launch(rig, &params(rig, name, "Start")).await.unwrap().chat_id;
+    settle(rig, &chat).await;
+    let busy = format!("{name}-busy");
+    rig.mock.hold_matching(Some(&busy));
+    continue_chat(rig, &chat, &busy, &busy).await.unwrap();
+    wait_for(|| rig.core.sessions.turn_in_flight(&chat), "the turn to start").await;
+    chat
+}
+
+/// The chat hands itself off with the tool and returns the successor.
+async fn hand_off_by_tool(rig: &Rig, token: &str, summary: &str, key: &str) -> String {
+    let reply = call_tool(rig, token, "hand_off_orchestrator", json!({ "summary": summary, "idempotencyKey": key }))
+        .await
+        .unwrap();
+    reply["chatId"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn explicit_hand_off_ends_the_predecessors_running_turn() {
+    let rig = rig().await;
+    let source = chat_mid_turn(&rig, "ends").await;
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "ends-key", SPACE, &rig.core.device_id);
+    let successor = hand_off_by_tool(&rig, lease.token(), "Continue ends", "ends-key").await;
+    wait_for(|| !rig.core.sessions.turn_in_flight(&source), "the predecessor's turn to end").await;
+    assert!(rig.core.workspace.chat(&source).unwrap().unwrap().archived);
+    assert_eq!(rig.core.workspace.superseded_by(&source).as_deref(), Some(successor.as_str()));
+    assert!(rig.core.sessions.interrupted_runs().iter().all(|run| run.chat_id != source), "nothing left to resume it");
+    wait_for(|| rig.mock.turns().iter().any(|turn| turn.prompt.contains("Continue ends")), "the successor's first turn").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!rig.core.sessions.turn_in_flight(&source), "nothing revived the predecessor");
+    assert_eq!(mock_turns_with(&rig.mock, "ends-busy"), 1);
+    rig.mock.release();
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_admitted_before_the_commit_finishes_and_one_after_is_refused() {
+    let rig = rig().await;
+    let source = chat_mid_turn(&rig, "admit").await;
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "admit-key", SPACE, &rig.core.device_id);
+    call_tool(&rig, lease.token(), "work_outline_read_current", json!({})).await.unwrap();
+    let successor = hand_off_by_tool(&rig, lease.token(), "Continue admit", "admit-key").await;
+    wait_for(|| !rig.core.sessions.turn_in_flight(&source), "the predecessor's turn to end").await;
+    for (tool, arguments) in [
+        ("work_outline_read_current", json!({})),
+        ("work_outline_create_child", json!({ "title": "Late child item", "idempotencyKey": "late-child" })),
+        ("send_message", json!({ "chat": successor, "text": "Late word", "mode": "queue" })),
+    ] {
+        let refused = call_tool(&rig, lease.token(), tool, arguments).await.unwrap_err();
+        assert!(refused.contains("handed off"), "{tool}: {refused}");
+    }
+    // A child a call admitted before the commit made under the predecessor is
+    // moved to the successor when the hand-off's termination runs again.
+    rig.client.call(methods::MUTATE, json!({ "op": "createChat", "chatId": "late-child-chat", "spaceId": SPACE,
+        "deviceId": rig.core.device_id, "parentChatId": source })).await.unwrap();
+    hand_off_by_tool(&rig, lease.token(), "Continue admit", "admit-key").await;
+    wait_for(
+        || rig.core.workspace.chat("late-child-chat").unwrap().unwrap().parent_chat_id.as_deref() == Some(successor.as_str()),
+        "the late child under the successor",
+    ).await;
+    rig.mock.release();
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn queued_and_late_messages_for_a_superseded_chat_go_to_the_successor() {
+    let rig = rig().await;
+    let source = launch(&rig, &params(&rig, "queued", "Start")).await.unwrap().chat_id;
+    settle(&rig, &source).await;
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "queued-key", SPACE, &rig.core.device_id);
+    let successor = hand_off_by_tool(&rig, lease.token(), "Continue queued", "queued-key").await;
+    // A row another device wrote while offline merges in after the hand-off.
+    rig.core.doc_host.open(&source).unwrap().doc()
+        .push_queued(&left_behind("late-row", "Late synced question")).unwrap();
+    wait_for(|| entries_with(&rig.core, &successor, "late-row") == 1, "the late row at the successor").await;
+    assert_eq!(entries_with(&rig.core, &source, "late-row"), 0);
+    assert!(queue_ids(&rig.core, &source).is_empty());
+    // A send addressed to the predecessor is delivered to the successor and
+    // neither un-archives nor runs the predecessor.
+    rig.client.call(methods::QUEUE_MESSAGE, json!({
+        "chatId": source, "messageId": "send-after", "text": "Sent after the hand-off",
+        "attachments": [], "holdForTurnEnd": true,
+    })).await.unwrap();
+    wait_for(|| entries_with(&rig.core, &successor, "send-after") == 1, "the send at the successor").await;
+    assert_eq!(entries_with(&rig.core, &source, "send-after"), 0);
+    assert!(rig.core.workspace.chat(&source).unwrap().unwrap().archived);
+    assert!(!rig.core.sessions.turn_in_flight(&source));
+    assert_eq!(mock_turns_with(&rig.mock, "Late synced question"), 1);
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn replaying_a_hand_off_returns_the_same_successor_and_still_ends_the_predecessor() {
+    let rig = rig().await;
+    let source = chat_mid_turn(&rig, "replay").await;
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "replay-key", SPACE, &rig.core.device_id);
+    let successor = hand_off_by_tool(&rig, lease.token(), "Continue replay", "replay-key").await;
+    wait_for(|| !rig.core.sessions.turn_in_flight(&source), "the predecessor's turn to end").await;
+    let chats = rig.core.workspace.read_chats().unwrap().len();
+    let again = hand_off_by_tool(&rig, lease.token(), "Continue replay", "replay-key").await;
+    assert_eq!(again, successor);
+    assert_eq!(rig.core.workspace.read_chats().unwrap().len(), chats, "no second successor");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(mock_turns_with(&rig.mock, "Continue replay"), 1, "no second first turn");
+    assert!(!rig.core.sessions.turn_in_flight(&source));
+    // A different operation from a superseded chat is refused.
+    let refused = call_tool(&rig, lease.token(), "hand_off_orchestrator",
+        json!({ "summary": "Another", "idempotencyKey": "other-key" })).await.unwrap_err();
+    assert!(refused.contains("handed off"), "{refused}");
+    rig.mock.release();
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn restart_around_the_commit_point_never_resumes_the_predecessor() {
+    let rig = rig().await;
+    let handed = chat_mid_turn(&rig, "restart-a").await;
+    // Never handed off: a restart leaves it unmarked and able to run.
+    let kept = chat_mid_turn(&rig, "restart-b").await;
+    let lease = rig.core.sessions.agent_tokens().mint(&handed, "restart-key", SPACE, &rig.core.device_id);
+    hand_off_by_tool(&rig, lease.token(), "Continue restart", "restart-key").await;
+    wait_for(|| !rig.core.sessions.turn_in_flight(&handed), "the predecessor's turn to end").await;
+    drop(lease);
+    let Rig { _tmp, core, mock, client, root, .. } = rig;
+    drop(client);
+    core.shutdown().await;
+    drop(core);
+    let registry = HarnessRegistry::new();
+    registry.register(Arc::new(mock.clone()));
+    let restarted = EngineCore::assemble(&root.join("data"), Arc::new(registry), HarnessId::Mock, None).unwrap();
+    // The startup sweep runs after a couple of seconds.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert!(restarted.workspace.superseded_by(&handed).is_some());
+    assert!(!restarted.sessions.turn_in_flight(&handed), "the predecessor was not resumed");
+    assert_eq!(mock_turns_with(&mock, "restart-a-busy"), 1);
+    assert!(restarted.workspace.superseded_by(&kept).is_none());
+    assert!(!restarted.workspace.chat(&kept).unwrap().unwrap().archived);
+    mock.release();
+    restarted.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_missing_successor_keeps_the_predecessor_terminated_and_its_queue_intact() {
+    let rig = rig().await;
+    let source = launch(&rig, &params(&rig, "stale", "Start")).await.unwrap().chat_id;
+    settle(&rig, &source).await;
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "stale-key", SPACE, &rig.core.device_id);
+    let successor = hand_off_by_tool(&rig, lease.token(), "Continue stale", "stale-key").await;
+    rig.client.call(methods::MUTATE, json!({ "op": "deleteChat", "chatId": successor })).await.unwrap();
+    let refused = call_tool(&rig, lease.token(), "work_outline_read_current", json!({})).await.unwrap_err();
+    assert!(refused.contains("unavailable"), "{refused}");
+    rig.core.doc_host.open(&source).unwrap().doc()
+        .push_queued(&left_behind("stale-row", "Stale question")).unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(queue_ids(&rig.core, &source), vec!["stale-row".to_string()], "kept, visible and queued");
+    assert_eq!(entries_with(&rig.core, &source, "stale-row"), 0);
+    assert_eq!(mock_turns_with(&rig.mock, "Stale question"), 0);
+    assert!(rig.core.workspace.superseded_by(&source).is_some());
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_user_stop_racing_the_hand_off_leaves_one_terminal_turn_and_a_committed_hand_off() {
+    let rig = rig().await;
+    let source = chat_mid_turn(&rig, "race").await;
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "race-key", SPACE, &rig.core.device_id);
+    let (handed, stopped) = tokio::join!(
+        call_tool(&rig, lease.token(), "hand_off_orchestrator",
+            json!({ "summary": "Continue race", "idempotencyKey": "race-key" })),
+        rig.core.sessions.interrupt(&source),
+    );
+    let successor = handed.unwrap()["chatId"].as_str().unwrap().to_owned();
+    stopped.unwrap();
+    wait_for(|| !rig.core.sessions.turn_in_flight(&source), "the turn to end").await;
+    assert_eq!(rig.core.workspace.superseded_by(&source).as_deref(), Some(successor.as_str()));
+    // The queue is not left paused with a row stuck on the predecessor.
+    rig.core.doc_host.open(&source).unwrap().doc()
+        .push_queued(&left_behind("race-row", "Race question")).unwrap();
+    wait_for(|| entries_with(&rig.core, &successor, "race-row") == 1, "the row at the successor").await;
+    assert!(!rig.core.sessions.turn_in_flight(&source));
+    assert_eq!(mock_turns_with(&rig.mock, "race-busy"), 1, "the stop did not resume it");
+    rig.mock.release();
+    rig.core.shutdown().await;
+    // Exactly one terminal `Done { interrupted }` for the stopped turn, however the two stops raced.
+    let journal = mast_engine::RunJournal::open(rig.root.join("data/orgs/dev-org/dev-user/journals")).unwrap();
+    let interrupted = journal.replay(&source, 0).unwrap().into_iter()
+        .filter(|(_, event)| matches!(event, mast_proto::AgentEvent::Done { status: mast_proto::DoneStatus::Interrupted, .. }))
+        .count();
+    assert_eq!(interrupted, 1, "one terminal Done for the stopped turn");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hand_off_that_archives_nothing_never_refuses_or_blocks_its_source() {
+    let rig = rig().await;
+    let source = chat_mid_turn(&rig, "declined").await;
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "declined-key", SPACE, &rig.core.device_id);
+    rig.client.call(methods::HAND_OFF_ORCHESTRATOR, json!({
+        "chatId": source, "summary": "Continue declined", "archive": false, "operationId": "declined-handoff",
+    })).await.unwrap();
+    wait_for(|| !rig.core.sessions.turn_in_flight(&source), "the turn to end once").await;
+    assert!(rig.core.workspace.superseded_by(&source).is_none());
+    assert!(!rig.core.workspace.chat(&source).unwrap().unwrap().archived);
+    call_tool(&rig, lease.token(), "work_outline_read_current", json!({})).await.unwrap();
+    continue_chat(&rig, &source, "declined-again", "declined-again").await.unwrap();
+    wait_for(|| mock_turns_with(&rig.mock, "declined-again") == 1, "a new run on the kept chat").await;
+    rig.mock.release();
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_role_holder_handed_off_without_archiving_is_still_superseded() {
+    let rig = rig().await;
+    mark_project(&rig).await;
+    let source = chat_mid_turn(&rig, "role-declined").await;
+    rig.core.workspace
+        .adopt_standing_role(mast_proto::StandingRoleKind::Manager, &rig.item, &source, &[])
+        .unwrap();
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "role-declined-key", SPACE, &rig.core.device_id);
+    rig.client.call(methods::HAND_OFF_ORCHESTRATOR, json!({
+        "chatId": source, "summary": "Continue role-declined", "archive": false, "operationId": "role-declined-handoff",
+    })).await.unwrap();
+    wait_for(|| !rig.core.sessions.turn_in_flight(&source), "the turn to end once").await;
+    let successor = rig.core.workspace
+        .standing_role_chat(mast_proto::StandingRoleKind::Manager, &rig.item)
+        .unwrap();
+    assert_ne!(successor, source);
+    assert_eq!(rig.core.workspace.superseded_by(&source).as_deref(), Some(successor.as_str()));
+    assert!(!rig.core.workspace.chat(&source).unwrap().unwrap().archived, "declined archive still holds");
+    let refused = call_tool(&rig, lease.token(), "work_outline_read_current", json!({})).await.unwrap_err();
+    assert!(refused.contains("handed off"), "{refused}");
+    rig.mock.release();
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn after_takeover_only_the_successor_can_act() {
+    let rig = rig().await;
+    let source = chat_mid_turn(&rig, "e2e").await;
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "e2e-key", SPACE, &rig.core.device_id);
+    let successor = hand_off_by_tool(&rig, lease.token(), "Continue e2e", "e2e-key").await;
+    wait_for(|| !rig.core.sessions.turn_in_flight(&source), "the predecessor's turn to end").await;
+    let successor_lease = rig.core.sessions.agent_tokens().mint(&successor, "e2e-successor", SPACE, &rig.core.device_id);
+    for (tool, arguments) in [
+        ("work_outline_read_current", json!({})),
+        ("work_outline_create_child", json!({ "title": "Predecessor child", "idempotencyKey": "pred-child" })),
+        ("artifact_publish", json!({ "title": "Predecessor note", "content": "late", "note": "late", "idempotencyKey": "pred-note" })),
+        ("send_message", json!({ "chat": successor, "text": "From the predecessor", "mode": "queue" })),
+    ] {
+        let refused = call_tool(&rig, lease.token(), tool, arguments).await.unwrap_err();
+        assert!(refused.contains("handed off"), "{tool}: {refused}");
+    }
+    call_tool(&rig, successor_lease.token(), "work_outline_read_current", json!({})).await.unwrap();
+    call_tool(&rig, successor_lease.token(), "work_outline_create_child",
+        json!({ "title": "Successor child", "idempotencyKey": "succ-child" })).await.unwrap();
+    let outline = call_tool(&rig, successor_lease.token(), "work_outline_read_subtree", json!({})).await.unwrap().to_string();
+    assert!(outline.contains("Successor child"), "{outline}");
+    assert!(!outline.contains("Predecessor child"), "{outline}");
+    assert_eq!(mock_turns_with(&rig.mock, "From the predecessor"), 0);
+    // A message sent to the predecessor lands on the successor, and nothing runs on the predecessor.
+    rig.client.call(methods::QUEUE_MESSAGE, json!({
+        "chatId": source, "messageId": "e2e-late", "text": "Late user message",
+        "attachments": [], "holdForTurnEnd": true,
+    })).await.unwrap();
+    wait_for(|| entries_with(&rig.core, &successor, "e2e-late") == 1, "the message at the successor").await;
+    assert_eq!(entries_with(&rig.core, &source, "e2e-late"), 0);
+    assert!(!rig.core.sessions.turn_in_flight(&source));
+    rig.mock.release();
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn after_takeover_only_the_successor_can_act_for_a_delegated_hand_off() {
+    let rig = rig().await;
+    let (coordinator, worker) = coordinator_with_worker(&rig, "deleg").await;
+    rig.mock.hold_matching(Some("deleg-busy"));
+    continue_chat(&rig, &worker, "deleg-busy-worker", "deleg-busy-worker").await.unwrap();
+    continue_chat(&rig, &coordinator, "deleg-busy-coordinator", "deleg-busy-coordinator").await.unwrap();
+    wait_for(|| rig.core.sessions.turn_in_flight(&worker) && rig.core.sessions.turn_in_flight(&coordinator), "both turns to start").await;
+    let worker_lease = rig.core.sessions.agent_tokens().mint(&worker, "deleg-worker", SPACE, &rig.core.device_id);
+    let lease = rig.core.sessions.agent_tokens().mint(&coordinator, "deleg-key", SPACE, &rig.core.device_id);
+    let reply = call_tool(&rig, lease.token(), "hand_off_orchestrator", json!({
+        "summary": "Continue deleg", "idempotencyKey": "deleg-key", "sourceChat": worker,
+    })).await.unwrap();
+    let successor = reply["chatId"].as_str().unwrap().to_owned();
+    wait_for(|| !rig.core.sessions.turn_in_flight(&worker), "the stalled worker's turn to end").await;
+    assert_eq!(rig.core.workspace.superseded_by(&worker).as_deref(), Some(successor.as_str()));
+    // Only the source stops: the coordinator that asked keeps its turn and its tools.
+    assert!(rig.core.sessions.turn_in_flight(&coordinator));
+    assert!(rig.core.workspace.superseded_by(&coordinator).is_none());
+    call_tool(&rig, lease.token(), "work_outline_read_current", json!({})).await.unwrap();
+    let refused = call_tool(&rig, worker_lease.token(), "work_outline_read_current", json!({})).await.unwrap_err();
+    assert!(refused.contains("handed off"), "{refused}");
+    rig.mock.release();
+    rig.core.shutdown().await;
+}
+
+/// Make the interrupt that ends `source` after its hand-off not take effect. The
+/// returned counter is how many times the shutdown has been attempted; `stall`
+/// keeps it failing, and `release_after` lets attempts after that many succeed.
+/// Retries pause 20 ms instead of seconds.
+fn stall_the_interrupt(
+    rig: &Rig,
+    source: &str,
+    release_after: Option<usize>,
+) -> (Arc<std::sync::atomic::AtomicBool>, Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+    let stall = Arc::new(AtomicBool::new(true));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let (hook_stall, hook_attempts, ended) = (stall.clone(), attempts.clone(), source.to_owned());
+    rig.core.sessions.agent_tokens().manager_status().set_test_hook(Some(Arc::new(move |event, chat| {
+        if chat != ended {
+            return false;
+        }
+        match event {
+            "handoff_interrupt_stall" => {
+                let attempt = hook_attempts.fetch_add(1, SeqCst) + 1;
+                hook_stall.load(SeqCst) && release_after.is_none_or(|released| attempt <= released)
+            }
+            "handoff_short_bound" => true,
+            _ => false,
+        }
+    })));
+    (stall, attempts)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_predecessors_turn_has_ended_before_the_successors_first_turn_starts() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let rig = rig().await;
+    let source = chat_mid_turn(&rig, "gate").await;
+    let (stall, attempts) = stall_the_interrupt(&rig, &source, None);
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "gate-key", SPACE, &rig.core.device_id);
+    let successor = hand_off_by_tool(&rig, lease.token(), "Continue gate", "gate-key").await;
+    wait_for(|| attempts.load(SeqCst) > 0, "the hand-off to reach the interrupt of the predecessor").await;
+    // Committed, but the predecessor still runs and the successor has not started: its
+    // first turn is queued and waits, whatever else happens.
+    assert_eq!(rig.core.workspace.superseded_by(&source).as_deref(), Some(successor.as_str()));
+    assert_eq!(rig.core.workspace.hand_off_awaiting_stop(&successor).as_deref(), Some(source.as_str()));
+    assert!(rig.core.sessions.turn_in_flight(&source));
+    let waiting = commands(&rig, &successor);
+    assert!(waiting.iter().any(|c| c.status == SessionCommandStatus::Pending), "{waiting:?}");
+    assert_eq!(mock_turns_with(&rig.mock, "Continue gate"), 0);
+    // A message queued for the successor meanwhile cannot start a turn ahead of its first one.
+    rig.client.call(methods::QUEUE_MESSAGE, json!({
+        "chatId": successor, "messageId": "held-row", "text": "Row for the held successor",
+        "attachments": [], "holdForTurnEnd": false,
+    })).await.unwrap();
+    assert_eq!(mock_turns_with(&rig.mock, "Row for the held successor"), 0);
+    assert_eq!(entries_with(&rig.core, &successor, "held-row"), 0);
+    // The interrupt goes through: the predecessor ends, and only then does the successor run.
+    stall.store(false, SeqCst);
+    wait_for(|| mock_turns_with(&rig.mock, "Continue gate") == 1, "the successor's first turn").await;
+    assert!(!rig.core.sessions.turn_in_flight(&source), "the predecessor ended before the successor started");
+    assert!(rig.core.workspace.hand_off_awaiting_stop(&successor).is_none(), "the stop is recorded");
+    wait_for(|| entries_with(&rig.core, &successor, "held-row") == 1, "the held row after the first turn").await;
+    assert_eq!(mock_turns_with(&rig.mock, "gate-busy"), 1);
+    rig.mock.release();
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hand_off_whose_predecessor_cannot_be_stopped_keeps_the_successor_held_past_any_timeout() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let rig = rig().await;
+    let source = chat_mid_turn(&rig, "inflight").await;
+    // An effect already in flight that the shutdown cannot stop: every attempt fails.
+    let (stall, attempts) = stall_the_interrupt(&rig, &source, None);
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "inflight-key", SPACE, &rig.core.device_id);
+    let successor = hand_off_by_tool(&rig, lease.token(), "Continue inflight", "inflight-key").await;
+    // Several attempts pass (the old design released the successor after one bound).
+    wait_for(|| attempts.load(SeqCst) >= 5, "the shutdown to be attempted again and again").await;
+    assert!(rig.core.sessions.turn_in_flight(&source), "the predecessor is still running");
+    assert_eq!(mock_turns_with(&rig.mock, "Continue inflight"), 0, "the successor is still held");
+    assert_eq!(rig.core.workspace.hand_off_awaiting_stop(&successor).as_deref(), Some(source.as_str()));
+    // Refusing new calls is separate from stopping the one in flight.
+    let refused = call_tool(&rig, lease.token(), "work_outline_read_current", json!({})).await.unwrap_err();
+    assert!(refused.contains("handed off"), "{refused}");
+    // The effect stops (or is fenced): only then does the successor start.
+    stall.store(false, SeqCst);
+    wait_for(|| mock_turns_with(&rig.mock, "Continue inflight") == 1, "the successor to start once the predecessor stopped").await;
+    assert!(!rig.core.sessions.turn_in_flight(&source));
+    rig.mock.release();
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_shutdown_of_the_predecessor_is_retried_until_it_takes_effect() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let rig = rig().await;
+    let source = chat_mid_turn(&rig, "retry").await;
+    // The first three attempts do nothing; the fourth goes through.
+    let (_stall, attempts) = stall_the_interrupt(&rig, &source, Some(3));
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "retry-key", SPACE, &rig.core.device_id);
+    hand_off_by_tool(&rig, lease.token(), "Continue retry", "retry-key").await;
+    wait_for(|| mock_turns_with(&rig.mock, "Continue retry") == 1, "the successor after the retries").await;
+    assert!(attempts.load(SeqCst) >= 4, "attempts: {}", attempts.load(SeqCst));
+    assert!(!rig.core.sessions.turn_in_flight(&source));
+    assert_eq!(mock_turns_with(&rig.mock, "retry-busy"), 1);
+    rig.mock.release();
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_during_the_hold_re_checks_the_predecessor_and_starts_the_successor_once() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let rig = rig().await;
+    let source = chat_mid_turn(&rig, "gaterestart").await;
+    let (_stall, attempts) = stall_the_interrupt(&rig, &source, None);
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "gaterestart-key", SPACE, &rig.core.device_id);
+    let successor = hand_off_by_tool(&rig, lease.token(), "Continue gaterestart", "gaterestart-key").await;
+    wait_for(|| attempts.load(SeqCst) > 0, "the hand-off to reach the interrupt of the predecessor").await;
+    assert_eq!(mock_turns_with(&rig.mock, "Continue gaterestart"), 0, "the successor is waiting");
+    drop(lease);
+    let Rig { _tmp, core, mock, client, root, .. } = rig;
+    drop(client);
+    core.shutdown().await;
+    drop(core);
+    let registry = HarnessRegistry::new();
+    registry.register(Arc::new(mock.clone()));
+    let restarted = EngineCore::assemble(&root.join("data"), Arc::new(registry), HarnessId::Mock, None).unwrap();
+    // The hold is in the registry, so it is still there after the restart; the engine confirms
+    // the predecessor stopped (nothing runs it any more), records that, and only then dispatches.
+    wait_for(|| mock_turns_with(&mock, "Continue gaterestart") == 1, "the successor's first turn after the restart").await;
+    assert!(restarted.workspace.hand_off_awaiting_stop(&successor).is_none());
+    // A round of the startup sweep finishes: by then nothing was resumed or dispatched twice.
+    let rounds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = rounds.clone();
+    restarted.sessions.agent_tokens().manager_status().set_test_hook(Some(Arc::new(move |event, _| {
+        if event == "handoff_sweep_round" {
+            counted.fetch_add(1, SeqCst);
+        }
+        false
+    })));
+    wait_for(|| rounds.load(SeqCst) >= 1, "a round of the startup sweep to finish").await;
+    assert_eq!(mock_turns_with(&mock, "Continue gaterestart"), 1, "dispatched exactly once");
+    assert_eq!(restarted.workspace.superseded_by(&source).as_deref(), Some(successor.as_str()));
+    assert!(!restarted.sessions.turn_in_flight(&source), "the predecessor stayed ended");
+    assert_eq!(mock_turns_with(&mock, "gaterestart-busy"), 1);
+    mock.release();
+    restarted.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_successor_failure_before_takeover_leaves_the_original_usable() {
+    let rig = rig().await;
+    let source = chat_mid_turn(&rig, "early").await;
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "early-key", SPACE, &rig.core.device_id);
+    // A second service whose launch fails right before the successor's first turn is queued.
+    let service = rig.core.rpc_service();
+    service.inject_launch_fault(Some(LaunchStep::RegistryPersisted));
+    let failing = mast_rpc::memory_client(service);
+    let failed = failing
+        .call(
+            mast_proto::agent_tools::TOOL_CALL_METHOD,
+            json!({ "token": lease.token(), "tool": "hand_off_orchestrator",
+                    "arguments": { "summary": "Continue early", "idempotencyKey": "early-key" } }),
+        )
+        .await;
+    assert!(failed.is_err());
+    // Nothing is marked or ended: the original keeps its turn and its tools.
+    assert!(rig.core.workspace.superseded_by(&source).is_none());
+    assert!(!rig.core.workspace.chat(&source).unwrap().unwrap().archived);
+    assert!(rig.core.sessions.turn_in_flight(&source), "its turn was not ended");
+    call_tool(&rig, lease.token(), "work_outline_read_current", json!({})).await.unwrap();
+    assert_eq!(mock_turns_with(&rig.mock, "Continue early"), 0, "no successor turn ran");
+    rig.mock.release();
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_successor_first_turn_failure_after_takeover_stays_on_the_successor_and_the_predecessor_stays_ended() {
+    let rig = rig().await;
+    let source = chat_mid_turn(&rig, "late").await;
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "late-key", SPACE, &rig.core.device_id);
+    let args = json!({ "summary": "Continue late [fail-before-start]", "idempotencyKey": "late-key" });
+    let reply = call_tool(&rig, lease.token(), "hand_off_orchestrator", args.clone()).await.unwrap();
+    let successor = reply["chatId"].as_str().unwrap().to_owned();
+    wait_for(|| mock_runs_with(&rig.mock, "Continue late") >= 1, "the successor's first turn to be attempted").await;
+    wait_for(|| !rig.core.sessions.turn_in_flight(&source), "the predecessor's turn to end").await;
+    let chats = rig.core.workspace.read_chats().unwrap().len();
+    // Asking again goes to the same successor; the predecessor is neither revived nor handed off again.
+    let again = call_tool(&rig, lease.token(), "hand_off_orchestrator", args).await.unwrap();
+    assert_eq!(again["chatId"], successor.as_str());
+    assert_eq!(rig.core.workspace.read_chats().unwrap().len(), chats, "no second successor");
+    assert!(!rig.core.sessions.turn_in_flight(&source));
+    assert_eq!(rig.core.workspace.superseded_by(&source).as_deref(), Some(successor.as_str()));
+    assert_eq!(mock_turns_with(&rig.mock, "late-busy"), 1, "nothing ran on the predecessor again");
+    let refused = call_tool(&rig, lease.token(), "work_outline_read_current", json!({})).await.unwrap_err();
+    assert!(refused.contains("handed off"), "{refused}");
+    rig.mock.release();
+    rig.core.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// A predecessor that is a real child process which ignores INT and TERM
+// ---------------------------------------------------------------------------
+
+/// Run the named test of this file again in a child process whose profile (HOME, the Claude
+/// and Codex homes, the data dir) is a throwaway, so no real account or Keychain is touched.
+/// `true` means the child ran it and the caller is done.
+fn run_isolated(test: &str, flag: &str) -> bool {
+    if std::env::var_os(flag).is_some() {
+        return false;
+    }
+    let profile = tempfile::Builder::new().prefix("mast-handoff-").tempdir().unwrap();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &format!("work_outline_launch::{test}")])
+        .env(flag, "1")
+        .env("HOME", profile.path())
+        .env("MAST_DATA_DIR", profile.path().join("data"))
+        .env("CLAUDE_CONFIG_DIR", profile.path().join("claude"))
+        .env("CODEX_HOME", profile.path().join("codex"))
+        .env("TMPDIR", std::env::temp_dir())
+        .env("MAST_NO_LOGIN_SHELL", "1")
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&output.stdout).contains("test result: ok. 1 passed;"),
+        "child did not run exactly one test: {}", String::from_utf8_lossy(&output.stdout));
+    assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    true
+}
+
+/// A rig whose Claude harness runs `fake-claude-stubborn.sh`, with the given escalation graces
+/// (protocol interrupt, then SIGTERM to the group, then SIGKILL to the group).
+async fn stubborn_rig(interrupt_grace: Duration, kill_grace: Duration) -> (Rig, tempfile::TempDir) {
+    let account = tempfile::tempdir().unwrap();
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../harness/tests/fixtures/fake-claude-stubborn.sh");
+    let claude = mast_harness::ClaudeHarness::new()
+        .with_executable(fixture)
+        .with_account_home(account.path().join("claude"))
+        .with_graces(interrupt_grace, kill_grace);
+    (rig_with_extra(InstructionMockHarness::default(), true, Some(Arc::new(claude))).await, account)
+}
+
+fn log_len(log: &Path) -> u64 {
+    std::fs::metadata(log).map(|meta| meta.len()).unwrap_or(0)
+}
+
+/// The pid of the stubborn fixture, which leads its own process group.
+fn stubborn_pgid(log: &Path) -> i32 {
+    std::fs::read_to_string(format!("{}.pid", log.display())).unwrap().trim().parse::<i32>().unwrap()
+}
+
+/// Processes of group `pgid` that still exist and are not zombies. A zombie has exited and only
+/// waits to be reaped, so it cannot write; anything else listed is running.
+fn live_group_members(pgid: i32) -> Vec<String> {
+    let listing = Command::new("ps").args(["-A", "-o", "pid=,pgid=,stat="]).output().unwrap();
+    String::from_utf8_lossy(&listing.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let (pid, group, stat) = (fields.next()?, fields.next()?, fields.next()?);
+            (group.parse::<i32>().ok()? == pgid && !stat.starts_with('Z')).then(|| format!("{pid} ({stat})"))
+        })
+        .collect()
+}
+
+/// The world at the moment the first command of any chat other than `source` began to execute
+/// (the successor's first turn starts right after it).
+struct FirstAction {
+    live_members: Vec<String>,
+    log_len: u64,
+}
+
+fn watch_first_action(rig: &Rig, source: &str, log: &Path) -> Arc<std::sync::Mutex<Option<FirstAction>>> {
+    let seen = Arc::new(std::sync::Mutex::new(None));
+    let (record, ended, log) = (seen.clone(), source.to_owned(), log.to_path_buf());
+    rig.core.sessions.agent_tokens().manager_status().set_test_hook(Some(Arc::new(move |event, chat| {
+        if event == "command_execute" && chat != ended {
+            let mut slot = record.lock().unwrap();
+            if slot.is_none() {
+                *slot = Some(FirstAction { live_members: live_group_members(stubborn_pgid(&log)), log_len: log_len(&log) });
+            }
+        }
+        false
+    })));
+    seen
+}
+
+/// The stubborn predecessor: a Claude chat whose process is writing to `log`.
+async fn stubborn_predecessor(rig: &Rig, log: &Path) -> String {
+    let mut request = params(rig, "stubborn", &format!("scenario:stubborn file={}", log.display()));
+    request.config.as_mut().unwrap().harness = HarnessId::ClaudeCode;
+    let source = launch(rig, &request).await.unwrap().chat_id;
+    wait_for(|| log_len(log) > 0, "the stubborn process to start writing").await;
+    assert!(rig.core.sessions.turn_in_flight(&source));
+    source
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_process_that_ignores_the_interrupt_is_killed_with_its_group_before_the_successor_starts() {
+    if run_isolated("a_process_that_ignores_the_interrupt_is_killed_with_its_group_before_the_successor_starts", "MAST_TEST_HANDOFF_STUBBORN_ESCALATION") {
+        return;
+    }
+    // The escalation is the harness's own: protocol interrupt, SIGTERM to the group, SIGKILL to the group.
+    let (rig, _account) = stubborn_rig(Duration::from_millis(200), Duration::from_millis(300)).await;
+    let log = rig.root.join("stubborn.log");
+    let source = stubborn_predecessor(&rig, &log).await;
+    let pgid = stubborn_pgid(&log);
+    assert!(!live_group_members(pgid).is_empty(), "the writer is running before the hand-off");
+    let first_action = watch_first_action(&rig, &source, &log);
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "stubborn-key", SPACE, &rig.core.device_id);
+    let reply = call_tool(&rig, lease.token(), "hand_off_orchestrator",
+        json!({ "summary": "Continue stubborn", "idempotencyKey": "stubborn-key", "harness": "mock" })).await.unwrap();
+    let successor = reply["chatId"].as_str().unwrap().to_owned();
+    wait_for(|| mock_turns_with(&rig.mock, "Continue stubborn") == 1, "the successor to start once the process group was killed").await;
+    assert!(!rig.core.sessions.turn_in_flight(&source));
+    assert!(rig.core.workspace.hand_off_awaiting_stop(&successor).is_none());
+    // The successor's first action came after the writer was gone: at that moment no process of
+    // its group was running (a zombie only waits to be reaped), and the file stopped growing there.
+    let action = first_action.lock().unwrap().take().expect("the successor's first command was observed");
+    assert!(action.live_members.is_empty(), "the writer's group was still running when the successor acted: {:?}", action.live_members);
+    assert!(live_group_members(pgid).is_empty(), "the group is gone: {:?}", live_group_members(pgid));
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(log_len(&log), action.log_len, "the file kept growing after the successor acted");
+    assert_eq!(mock_turns_with(&rig.mock, "Continue stubborn"), 1);
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_live_process_that_ignores_the_interrupt_keeps_the_successor_held_until_it_is_fenced() {
+    if run_isolated("a_live_process_that_ignores_the_interrupt_keeps_the_successor_held_until_it_is_fenced", "MAST_TEST_HANDOFF_STUBBORN_HOLD") {
+        return;
+    }
+    // Long graces: the harness's own escalation does not fire during the test, so the process
+    // lives until the test fences its group itself.
+    let (rig, _account) = stubborn_rig(Duration::from_secs(60), Duration::from_secs(60)).await;
+    let log = rig.root.join("stubborn.log");
+    let source = stubborn_predecessor(&rig, &log).await;
+    let pgid = stubborn_pgid(&log);
+    let first_action = watch_first_action(&rig, &source, &log);
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "stubborn-key", SPACE, &rig.core.device_id);
+    let reply = call_tool(&rig, lease.token(), "hand_off_orchestrator",
+        json!({ "summary": "Continue stubborn", "idempotencyKey": "stubborn-key", "harness": "mock" })).await.unwrap();
+    let successor = reply["chatId"].as_str().unwrap().to_owned();
+    wait_for(|| rig.core.workspace.superseded_by(&source).is_some(), "the hand-off to commit").await;
+    // Committed, and the process is still writing: the successor is held, the predecessor refused.
+    let committed_at = log_len(&log);
+    wait_for(|| log_len(&log) > committed_at + 12, "the process to keep writing after the commit").await;
+    // Held for longer than any timeout an earlier design had (8 s): at every look the writer is
+    // running and still writing, no command of the successor has executed, and the predecessor is refused.
+    let committed = std::time::Instant::now();
+    let mut last_len = log_len(&log);
+    while committed.elapsed() < Duration::from_secs(9) {
+        assert!(rig.core.sessions.turn_in_flight(&source));
+        assert!(!live_group_members(pgid).is_empty(), "the writer is still running");
+        assert!(first_action.lock().unwrap().is_none(), "no command of the successor has executed");
+        assert_eq!(mock_turns_with(&rig.mock, "Continue stubborn"), 0, "the successor is held while the process lives");
+        assert_eq!(rig.core.workspace.hand_off_awaiting_stop(&successor).as_deref(), Some(source.as_str()));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let len = log_len(&log);
+        assert!(len > last_len, "the writer stopped writing before it was fenced");
+        last_len = len;
+    }
+    let refused = call_tool(&rig, lease.token(), "work_outline_read_current", json!({})).await.unwrap_err();
+    assert!(refused.contains("handed off"), "{refused}");
+    // Fence it: SIGKILL to the group the fixture leads. Sending the signal proves nothing by
+    // itself; what is checked below is that the group is gone and the file stopped growing.
+    let killed = Command::new("kill").args(["-KILL", "--", &format!("-{pgid}")]).status().unwrap();
+    assert!(killed.success());
+    wait_for(|| mock_turns_with(&rig.mock, "Continue stubborn") == 1, "the successor to start once the group was fenced").await;
+    assert!(!rig.core.sessions.turn_in_flight(&source));
+    let action = first_action.lock().unwrap().take().expect("the successor's first command was observed");
+    assert!(action.live_members.is_empty(), "the writer's group was still running when the successor acted: {:?}", action.live_members);
+    assert!(live_group_members(pgid).is_empty(), "the group is gone: {:?}", live_group_members(pgid));
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(log_len(&log), action.log_len, "the file kept growing after the successor acted");
+    assert_eq!(mock_turns_with(&rig.mock, "Continue stubborn"), 1, "exactly once");
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_predecessors_host_may_confirm_the_stop_so_another_device_never_releases_the_successor() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let rig = rig().await;
+    let source = chat_mid_turn(&rig, "elsewhere").await;
+    // The shutdown is stalled (so the stop cannot be recorded before the host moves); the
+    // hook also reports when the confirmation leaves because this device does not host the chat.
+    let stall = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let left = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (hook_stall, hook_attempts, hook_left, ended) = (stall.clone(), attempts.clone(), left.clone(), source.clone());
+    rig.core.sessions.agent_tokens().manager_status().set_test_hook(Some(Arc::new(move |event, chat| {
+        if chat != ended {
+            return false;
+        }
+        match event {
+            "handoff_interrupt_stall" => {
+                hook_attempts.fetch_add(1, SeqCst);
+                hook_stall.load(SeqCst)
+            }
+            "handoff_short_bound" => true,
+            "handoff_not_host" => {
+                hook_left.store(true, SeqCst);
+                false
+            }
+            _ => false,
+        }
+    })));
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "elsewhere-key", SPACE, &rig.core.device_id);
+    let successor = hand_off_by_tool(&rig, lease.token(), "Continue elsewhere", "elsewhere-key").await;
+    wait_for(|| attempts.load(SeqCst) > 0, "the hand-off to reach the interrupt of the predecessor").await;
+    // The chat's host is another device now (a sync, a host move): this device must not confirm.
+    rig.client.call(methods::MUTATE, json!({ "op": "setChatHost", "chatId": source, "deviceId": "dev-elsewhere" })).await.unwrap();
+    stall.store(false, SeqCst);
+    // The confirmation notices it no longer hosts the chat and leaves without recording a stop.
+    wait_for(|| left.load(SeqCst), "the confirmation to leave because this device is not the host").await;
+    assert!(rig.core.sessions.turn_in_flight(&source), "this device did not end a chat it does not host");
+    assert_eq!(mock_turns_with(&rig.mock, "Continue elsewhere"), 0, "the successor stays held");
+    assert_eq!(rig.core.workspace.hand_off_awaiting_stop(&successor).as_deref(), Some(source.as_str()), "no stop was recorded");
+    rig.mock.release();
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mast_write_admitted_before_the_commit_is_settled_before_the_stop_is_recorded_and_the_successor_starts() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let rig = rig().await;
+    let source = chat_mid_turn(&rig, "writer").await;
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "writer-key", SPACE, &rig.core.device_id);
+    let hold = Arc::new(AtomicBool::new(true));
+    let entered = Arc::new(AtomicBool::new(false));
+    let first = Arc::new(AtomicBool::new(true));
+    let sampled = Arc::new(std::sync::Mutex::new(None::<usize>));
+    let tokens = rig.core.sessions.agent_tokens();
+    let (held, seen_entered, is_first, sample, counted, ended) =
+        (hold.clone(), entered.clone(), first.clone(), sampled.clone(), tokens.clone(), source.clone());
+    tokens.manager_status().set_test_hook(Some(Arc::new(move |event, chat| {
+        match event {
+            // The first call of the predecessor is held after it was admitted.
+            "agent_call_admitted" if chat == ended && is_first.swap(false, SeqCst) => {
+                seen_entered.store(true, SeqCst);
+                while held.load(SeqCst) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            // How many of the predecessor's calls still ran when the successor's first command executed.
+            "command_execute" if chat != ended => {
+                sample.lock().unwrap().get_or_insert(counted.calls_in_flight(&ended));
+            }
+            _ => {}
+        }
+        false
+    })));
+    let held_write = call_tool(&rig, lease.token(), "work_outline_create_child",
+        json!({ "title": "Held write", "idempotencyKey": "held-write" }));
+    let orchestrate = async {
+        wait_for(|| entered.load(SeqCst), "the write to be admitted").await;
+        let successor = hand_off_by_tool(&rig, lease.token(), "Continue writer", "writer-key").await;
+        wait_for(|| !rig.core.sessions.turn_in_flight(&source), "the predecessor's turn to end").await;
+        // The run is over but the admitted write has not finished: the stop is not recorded and
+        // the successor is held.
+        assert_eq!(rig.core.sessions.agent_tokens().calls_in_flight(&source), 1);
+        assert_eq!(rig.core.workspace.hand_off_awaiting_stop(&successor).as_deref(), Some(source.as_str()));
+        assert_eq!(mock_turns_with(&rig.mock, "Continue writer"), 0);
+        hold.store(false, SeqCst);
+        wait_for(|| mock_turns_with(&rig.mock, "Continue writer") == 1, "the successor once the write settled").await;
+        successor
+    };
+    let (write, _successor) = tokio::join!(held_write, orchestrate);
+    // The write either landed or was refused by its own checks; it had ended before the successor acted.
+    let _ = write;
+    assert_eq!(*sampled.lock().unwrap(), Some(0), "an admitted call was still running when the successor acted");
+    rig.mock.release();
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_launch_admitted_before_the_commit_holds_the_stop_and_the_successor_until_it_settles() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let rig = rig().await;
+    let source = chat_mid_turn(&rig, "launcher").await;
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "launcher-key", SPACE, &rig.core.device_id);
+    let hold = Arc::new(AtomicBool::new(true));
+    let entered = Arc::new(AtomicBool::new(false));
+    let held_launch = Arc::new(std::sync::Mutex::new(None::<String>));
+    let successor_slot = Arc::new(std::sync::Mutex::new(None::<String>));
+    let sampled = Arc::new(std::sync::Mutex::new(None::<usize>));
+    let tokens = rig.core.sessions.agent_tokens();
+    let (held, seen_entered, first_launch, successor_of, sample, counted, ended) = (
+        hold.clone(), entered.clone(), held_launch.clone(), successor_slot.clone(), sampled.clone(), tokens.clone(), source.clone());
+    tokens.manager_status().set_test_hook(Some(Arc::new(move |event, key| match event {
+        // The first launch (the child's) is held after its call was prepared and before it runs.
+        "launch_hold" => {
+            let mut slot = first_launch.lock().unwrap();
+            match slot.as_deref() {
+                None => {
+                    *slot = Some(key.to_owned());
+                    seen_entered.store(true, SeqCst);
+                    held.load(SeqCst)
+                }
+                Some(first) if first == key => held.load(SeqCst),
+                Some(_) => false,
+            }
+        }
+        // How many of the predecessor's calls still counted when the successor's first command executed.
+        "command_execute" if successor_of.lock().unwrap().as_deref() == Some(key) => {
+            sample.lock().unwrap().get_or_insert(counted.calls_in_flight(&ended));
+            false
+        }
+        _ => false,
+    })));
+    let child_launch = call_tool(&rig, lease.token(), "chat_launch_child_for_item", json!({
+        "idempotencyKey": "child-key", "workItemId": rig.item, "prompt": "child go",
+        "config": { "harness": "mock", "model": null, "reasoning": null,
+                    "modelOptions": {}, "sandbox": "workspace-write", "autoApprove": false },
+    }));
+    let orchestrate = async {
+        wait_for(|| entered.load(SeqCst), "the child launch to be prepared and held").await;
+        // The call has returned from preparing, yet it still counts: its launch has not run.
+        assert_eq!(rig.core.sessions.agent_tokens().calls_in_flight(&source), 1);
+        let successor = hand_off_by_tool(&rig, lease.token(), "Continue launcher", "launcher-key").await;
+        *successor_slot.lock().unwrap() = Some(successor.clone());
+        wait_for(|| !rig.core.sessions.turn_in_flight(&source), "the predecessor's turn to end").await;
+        // The run is over but a launch it admitted has not run: no stop is recorded, the successor waits.
+        assert_eq!(rig.core.workspace.hand_off_awaiting_stop(&successor).as_deref(), Some(source.as_str()));
+        assert_eq!(mock_turns_with(&rig.mock, "Continue launcher"), 0);
+        hold.store(false, SeqCst);
+        wait_for(|| mock_turns_with(&rig.mock, "Continue launcher") == 1, "the successor once the launch settled").await;
+        successor
+    };
+    let (child, _successor) = tokio::join!(child_launch, orchestrate);
+    // The launch ran (or failed) before the successor acted.
+    let _ = child;
+    assert_eq!(*sampled.lock().unwrap(), Some(0), "an admitted launch was still pending when the successor acted");
+    rig.mock.release();
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rejected_first_turn_is_issued_again_on_the_successor_and_runs_once() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let rig = rig().await;
+    let source = launch(&rig, &params(&rig, "reject", "Start")).await.unwrap().chat_id;
+    settle(&rig, &source).await;
+    // The first command of any chat but the predecessor is rejected, once.
+    let reject_once = Arc::new(AtomicBool::new(true));
+    let ended = source.clone();
+    rig.core.sessions.agent_tokens().manager_status().set_test_hook(Some(Arc::new(move |event, chat| {
+        event == "reject_command" && chat != ended && reject_once.swap(false, SeqCst)
+    })));
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "reject-key", SPACE, &rig.core.device_id);
+    let successor = hand_off_by_tool(&rig, lease.token(), "Continue reject", "reject-key").await;
+    wait_for(|| mock_turns_with(&rig.mock, "Continue reject") == 1, "the successor's turn after the retry").await;
+    let attempts = commands(&rig, &successor);
+    assert!(attempts.iter().any(|c| c.status == SessionCommandStatus::Rejected), "the first attempt was rejected: {attempts:?}");
+    assert!(attempts.iter().any(|c| c.status == SessionCommandStatus::Applied), "a fresh attempt ran: {attempts:?}");
+    assert_eq!(mock_turns_with(&rig.mock, "Continue reject"), 1, "it ran once");
+    assert!(!rig.core.sessions.turn_in_flight(&source));
+    assert_eq!(mock_turns_with(&rig.mock, "reject-busy"), 0);
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_during_the_retry_of_a_rejected_first_turn_still_runs_it_once() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let rig = rig().await;
+    let source = launch(&rig, &params(&rig, "redrive", "Start")).await.unwrap().chat_id;
+    settle(&rig, &source).await;
+    // The first command of any chat but the predecessor is rejected, and the launch task's
+    // retry never goes through (as if the engine stopped right after the rejection).
+    let reject_once = Arc::new(AtomicBool::new(true));
+    let ended = source.clone();
+    rig.core.sessions.agent_tokens().manager_status().set_test_hook(Some(Arc::new(move |event, chat| match event {
+        "reject_command" => chat != ended && reject_once.swap(false, SeqCst),
+        "retry_first_turn_stall" => chat != ended,
+        _ => false,
+    })));
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "redrive-key", SPACE, &rig.core.device_id);
+    let successor = hand_off_by_tool(&rig, lease.token(), "Continue redrive", "redrive-key").await;
+    wait_for(|| commands(&rig, &successor).iter().any(|c| c.status == SessionCommandStatus::Rejected), "the first attempt to be rejected").await;
+    assert_eq!(mock_turns_with(&rig.mock, "Continue redrive"), 0, "nothing ran before the restart");
+    drop(lease);
+    let Rig { _tmp, core, mock, client, root, .. } = rig;
+    drop(client);
+    core.shutdown().await;
+    drop(core);
+    let registry = HarnessRegistry::new();
+    registry.register(Arc::new(mock.clone()));
+    let restarted = EngineCore::assemble(&root.join("data"), Arc::new(registry), HarnessId::Mock, None).unwrap();
+    let rounds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = rounds.clone();
+    restarted.sessions.agent_tokens().manager_status().set_test_hook(Some(Arc::new(move |event, _| {
+        if event == "handoff_sweep_round" {
+            counted.fetch_add(1, SeqCst);
+        }
+        false
+    })));
+    // The startup sweep issues the rejected first turn again, from the session doc.
+    wait_for(|| mock_turns_with(&mock, "Continue redrive") == 1, "the successor's first turn after the restart").await;
+    wait_for(|| rounds.load(SeqCst) >= 1, "a round of the startup sweep to finish").await;
+    assert_eq!(mock_turns_with(&mock, "Continue redrive"), 1, "it ran exactly once");
+    let attempts = restarted.doc_host.open(&successor).unwrap().doc().read_commands().unwrap();
+    assert!(attempts.iter().any(|c| c.status == SessionCommandStatus::Applied), "{attempts:?}");
+    assert!(!restarted.sessions.turn_in_flight(&source));
+    restarted.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// MCP-native mutations: refused for a handed-off chat, counted until they end
+// ---------------------------------------------------------------------------
+
+/// What the MCP server sends for a send_message: the engine call, wrapped for `agent_rpc`.
+fn agent_send(target: &str, message: &str, text: &str) -> Value {
+    json!({ "method": methods::QUEUE_MESSAGE, "params": {
+        "chatId": target, "messageId": message, "text": text, "attachments": [], "holdForTurnEnd": false } })
+}
+
+/// An idle chat the predecessor's mutations are aimed at.
+async fn send_target(rig: &Rig, name: &str) -> String {
+    let target = launch(rig, &params(rig, name, "Start")).await.unwrap().chat_id;
+    settle(rig, &target).await;
+    target
+}
+
+/// Samples, at the successor's first command, how many of `source`'s calls still counted.
+fn sample_calls_at_first_command(
+    rig: &Rig,
+    source: &str,
+    successor: &Arc<std::sync::Mutex<Option<String>>>,
+    hold_event: &'static str,
+    hold: &Arc<std::sync::atomic::AtomicBool>,
+    entered: &Arc<std::sync::atomic::AtomicBool>,
+) -> Arc<std::sync::Mutex<Option<usize>>> {
+    use std::sync::atomic::Ordering::SeqCst;
+    let sampled = Arc::new(std::sync::Mutex::new(None::<usize>));
+    let tokens = rig.core.sessions.agent_tokens();
+    let (record, counted, ended, successor_of, held, seen) =
+        (sampled.clone(), tokens.clone(), source.to_owned(), successor.clone(), hold.clone(), entered.clone());
+    tokens.manager_status().set_test_hook(Some(Arc::new(move |event, chat| {
+        if event == hold_event && chat == ended {
+            // A request held after it was admitted, for as long as the test says.
+            seen.store(true, SeqCst);
+            return held.load(SeqCst);
+        }
+        if event == "command_execute" && successor_of.lock().unwrap().as_deref() == Some(chat) {
+            record.lock().unwrap().get_or_insert(counted.calls_in_flight(&ended));
+        }
+        false
+    })));
+    sampled
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mutation_sent_after_the_commit_is_refused_for_the_predecessor_and_works_for_the_successor_and_users() {
+    let rig = rig().await;
+    let source = chat_mid_turn(&rig, "stale").await;
+    let target = send_target(&rig, "stale-target").await;
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "stale-key", SPACE, &rig.core.device_id);
+    let successor = hand_off_by_tool(&rig, lease.token(), "Continue stale", "stale-key").await;
+    wait_for(|| !rig.core.sessions.turn_in_flight(&source), "the predecessor's turn to end").await;
+    // Sent before the commit, arriving after it: refused, and nothing was delivered.
+    let refused = call_tool(&rig, lease.token(), "agent_rpc", agent_send(&target, "late-1", "late word")).await.unwrap_err();
+    assert!(refused.contains("handed off"), "{refused}");
+    // The paired-device path asks to be admitted first: refused the same way.
+    let refused = call_tool(&rig, lease.token(), "call_admit", json!({ "tool": "send_message" })).await.unwrap_err();
+    assert!(refused.contains("handed off"), "{refused}");
+    assert_eq!(mock_turns_with(&rig.mock, "late word"), 0);
+    // The successor's own calls work, and so does a user's plain call.
+    let successor_lease = rig.core.sessions.agent_tokens().mint(&successor, "stale-successor", SPACE, &rig.core.device_id);
+    call_tool(&rig, successor_lease.token(), "agent_rpc", agent_send(&target, "succ-1", "from the successor")).await.unwrap();
+    wait_for(|| mock_turns_with(&rig.mock, "from the successor") == 1, "the successor's send to land").await;
+    rig.client.call(methods::QUEUE_MESSAGE, json!({ "chatId": target, "messageId": "user-1", "text": "from the user",
+        "attachments": [], "holdForTurnEnd": false })).await.unwrap();
+    wait_for(|| mock_turns_with(&rig.mock, "from the user") == 1, "the user's send to land").await;
+    rig.mock.release();
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mutation_paused_after_admission_holds_the_successor_until_it_completes() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let rig = rig().await;
+    let source = chat_mid_turn(&rig, "paused").await;
+    let target = send_target(&rig, "paused-target").await;
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "paused-key", SPACE, &rig.core.device_id);
+    let hold = Arc::new(AtomicBool::new(true));
+    let entered = Arc::new(AtomicBool::new(false));
+    let successor_slot = Arc::new(std::sync::Mutex::new(None::<String>));
+    let sampled = sample_calls_at_first_command(&rig, &source, &successor_slot, "agent_rpc_admitted", &hold, &entered);
+    let held_send = call_tool(&rig, lease.token(), "agent_rpc", agent_send(&target, "held-1", "held word"));
+    let orchestrate = async {
+        wait_for(|| entered.load(SeqCst), "the request to be admitted and held").await;
+        let successor = hand_off_by_tool(&rig, lease.token(), "Continue paused", "paused-key").await;
+        *successor_slot.lock().unwrap() = Some(successor.clone());
+        wait_for(|| !rig.core.sessions.turn_in_flight(&source), "the predecessor's turn to end").await;
+        // The run is over but an admitted request has not finished: no stop is recorded, the successor waits.
+        assert_eq!(rig.core.sessions.agent_tokens().calls_in_flight(&source), 1);
+        assert_eq!(rig.core.workspace.hand_off_awaiting_stop(&successor).as_deref(), Some(source.as_str()));
+        assert_eq!(mock_turns_with(&rig.mock, "Continue paused"), 0);
+        assert_eq!(mock_turns_with(&rig.mock, "held word"), 0);
+        hold.store(false, SeqCst);
+        wait_for(|| mock_turns_with(&rig.mock, "Continue paused") == 1, "the successor once the request completed").await;
+    };
+    let (sent, ()) = tokio::join!(held_send, orchestrate);
+    sent.unwrap();
+    assert_eq!(*sampled.lock().unwrap(), Some(0), "the admitted request was still running when the successor acted");
+    wait_for(|| mock_turns_with(&rig.mock, "held word") == 1, "the held request's effect").await;
+    rig.mock.release();
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lease_admitted_before_the_commit_holds_the_successor_until_it_is_released() {
+    use std::sync::atomic::AtomicBool;
+    let rig = rig().await;
+    let source = chat_mid_turn(&rig, "lease").await;
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "lease-key", SPACE, &rig.core.device_id);
+    let admitted = call_tool(&rig, lease.token(), "call_admit", json!({ "tool": "peer_push_branch" })).await.unwrap();
+    let id = admitted["lease"].as_str().unwrap().to_owned();
+    assert_eq!(rig.core.sessions.agent_tokens().calls_in_flight(&source), 1);
+    let successor_slot = Arc::new(std::sync::Mutex::new(None::<String>));
+    let sampled = sample_calls_at_first_command(&rig, &source, &successor_slot, "no_such_hold", &Arc::new(AtomicBool::new(false)), &Arc::new(AtomicBool::new(false)));
+    let successor = hand_off_by_tool(&rig, lease.token(), "Continue lease", "lease-key").await;
+    *successor_slot.lock().unwrap() = Some(successor.clone());
+    wait_for(|| !rig.core.sessions.turn_in_flight(&source), "the predecessor's turn to end").await;
+    // The run is gone but the admitted mutation has not been released: the successor waits.
+    assert_eq!(rig.core.workspace.hand_off_awaiting_stop(&successor).as_deref(), Some(source.as_str()));
+    assert_eq!(mock_turns_with(&rig.mock, "Continue lease"), 0);
+    // A new admission is refused, but the admitted call may finish and release.
+    let refused = call_tool(&rig, lease.token(), "call_admit", json!({ "tool": "send_message" })).await.unwrap_err();
+    assert!(refused.contains("handed off"), "{refused}");
+    call_tool(&rig, lease.token(), "call_release", json!({ "lease": id })).await.unwrap();
+    wait_for(|| mock_turns_with(&rig.mock, "Continue lease") == 1, "the successor once the lease was released").await;
+    assert_eq!(*sampled.lock().unwrap(), Some(0), "the lease still counted when the successor acted");
+    rig.mock.release();
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replay_and_a_restart_with_an_admitted_mutation_pending_start_the_successor_once() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let rig = rig().await;
+    let source = chat_mid_turn(&rig, "pending").await;
+    let target = send_target(&rig, "pending-target").await;
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "pending-key", SPACE, &rig.core.device_id);
+    let hold = Arc::new(AtomicBool::new(true));
+    let entered = Arc::new(AtomicBool::new(false));
+    let successor_slot = Arc::new(std::sync::Mutex::new(None::<String>));
+    let _sampled = sample_calls_at_first_command(&rig, &source, &successor_slot, "agent_rpc_admitted", &hold, &entered);
+    // One admitted request (held), and one lease for a paired-device mutation, both pending.
+    let service = rig.core.rpc_service();
+    let held_client = mast_rpc::memory_client(service);
+    let token = lease.token().to_owned();
+    let request = json!({ "token": token, "tool": "agent_rpc", "arguments": agent_send(&target, "pending-1", "restart word") });
+    let held = tokio::spawn(async move { held_client.call(mast_proto::agent_tools::TOOL_CALL_METHOD, request).await });
+    wait_for(|| entered.load(SeqCst), "the request to be admitted and held").await;
+    call_tool(&rig, lease.token(), "call_admit", json!({ "tool": "peer_push_branch" })).await.unwrap();
+    let successor = hand_off_by_tool(&rig, lease.token(), "Continue pending", "pending-key").await;
+    *successor_slot.lock().unwrap() = Some(successor.clone());
+    // A replay of the hand-off changes nothing: the same successor, still held, no second turn.
+    let chats = rig.core.workspace.read_chats().unwrap().len();
+    assert_eq!(hand_off_by_tool(&rig, lease.token(), "Continue pending", "pending-key").await, successor);
+    assert_eq!(rig.core.workspace.read_chats().unwrap().len(), chats);
+    wait_for(|| !rig.core.sessions.turn_in_flight(&source), "the predecessor's turn to end").await;
+    assert_eq!(rig.core.workspace.hand_off_awaiting_stop(&successor).as_deref(), Some(source.as_str()));
+    assert_eq!(mock_turns_with(&rig.mock, "Continue pending"), 0);
+    // The engine restarts with both pending: they died with it, the registry still holds the successor.
+    drop(lease);
+    let Rig { _tmp, core, mock, client, root, .. } = rig;
+    drop(client);
+    core.shutdown().await;
+    drop(core);
+    held.abort();
+    let registry = HarnessRegistry::new();
+    registry.register(Arc::new(mock.clone()));
+    let restarted = EngineCore::assemble(&root.join("data"), Arc::new(registry), HarnessId::Mock, None).unwrap();
+    let rounds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = rounds.clone();
+    restarted.sessions.agent_tokens().manager_status().set_test_hook(Some(Arc::new(move |event, _| {
+        if event == "handoff_sweep_round" {
+            counted.fetch_add(1, SeqCst);
+        }
+        false
+    })));
+    wait_for(|| mock_turns_with(&mock, "Continue pending") == 1, "the successor's first turn after the restart").await;
+    wait_for(|| rounds.load(SeqCst) >= 1, "a round of the startup sweep to finish").await;
+    assert_eq!(mock_turns_with(&mock, "Continue pending"), 1, "dispatched exactly once");
+    assert_eq!(mock_turns_with(&mock, "restart word"), 0, "the request that died with the engine was not run");
+    assert!(restarted.workspace.hand_off_awaiting_stop(&successor).is_none());
+    assert!(!restarted.sessions.turn_in_flight(&source), "the predecessor stayed ended");
+    mock.release();
+    restarted.shutdown().await;
 }

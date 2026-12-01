@@ -39,6 +39,23 @@ the row. An acknowledged removal cannot subsequently be consumed by this host.
 Shutdown freezes open queues before stopping runs, and handles opened with
 recovered queued work start paused.
 
+## Provider quota holds
+
+A turn that would start a provider request first passes the quota gate on the
+host that runs it (`docs/guide/accounts.md`). A refused turn is a hold, not a
+failure: the row or command stays queued with its ID and position, a durable
+receipt records the reason, and a notice with that reason is written to the
+transcript. While the head is held, rows behind it do not deliver, and a
+relayed command is saved to this chat's own queue before the sender is told.
+The host wakes the chat's drain when a fresh reading for the held provider has
+room, and again at startup for holds that survived a restart. Taking the row out
+of the queue, cancelling or resolving the command, archiving the chat or moving
+it to another host deletes the hold. A hold left by a row that went some other
+way only wakes a drain that finds nothing to send. A
+harness with no quota provider skips the gate, and its turn records a
+`provider_untracked` receipt instead. An attempt ID reused for another
+operation or chat is rejected, never treated as an already-claimed replay.
+
 ## Protected editing
 
 `BeginQueuedMessageEdit` acquires a host-issued generation under the drain mutex

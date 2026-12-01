@@ -44,9 +44,8 @@ impl Transcript {
         let focus_targets = self.reference_focus_targets(row_id, &mentions, window, cx);
         let body = div()
             .id(SharedString::from(format!("{row_id}-body")))
-            // A long press toggles instead of double-click. A normal release
-            // remains available for text selection, and pointer movement
-            // cancels the pending toggle before a drag can select text.
+            // Text claims the press before it bubbles here. Leave the fold
+            // alone while the user holds the button to begin a selection.
             .when(collapsible, |el| {
                 let down_key = hold_key.clone();
                 let down_height = hold_height.clone();
@@ -54,6 +53,10 @@ impl Transcript {
                 el.on_mouse_down(
                     gpui::MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
+                        if crate::markdown::selection::drag_anchor(&down_selection).is_some() {
+                            this.cancel_user_hold();
+                            return;
+                        }
                         this.arm_user_hold(
                             down_key.clone(),
                             row_ix,

@@ -1321,8 +1321,8 @@ fn host_rejection(error: mast_engine::EngineError) -> mast_proto::InstructionDel
         .unwrap_or_else(|| panic!("not a typed rejection: {wire}"));
     match error {
         mast_engine::EngineError::InstructionDelivery(rejection) => {
-            assert_eq!(rejection, parsed);
-            rejection
+            assert_eq!(*rejection, parsed);
+            *rejection
         }
         other => panic!("{other:?}"),
     }

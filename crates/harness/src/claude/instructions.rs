@@ -78,7 +78,7 @@ fn help_text(exe: &Path) -> std::io::Result<String> {
 pub(super) fn default_dir(model_discovery_cwd: Option<&Path>) -> PathBuf {
     match model_discovery_cwd.and_then(Path::parent) {
         Some(store_root) => store_root.join("instructions"),
-        None => std::env::temp_dir().join(format!("zeron-instructions-{}", std::process::id())),
+        None => std::env::temp_dir().join(format!("mast-instructions-{}", std::process::id())),
     }
 }
 
@@ -194,10 +194,18 @@ mod tests {
         .unwrap();
         let env = InstructionEnvelope::from_revision("rev", &body).unwrap();
         assert!(env.rendered.starts_with("<mast_work_outline_instructions "));
-        assert!(
-            env.rendered
-                .ends_with("</mast_work_outline_instructions>\n")
+        // The verified envelope ends at its closing tag; the host's precedence
+        // order follows it and is the rest of the delivered text.
+        let boundary = env
+            .rendered
+            .find("</mast_work_outline_instructions>\n")
+            .unwrap()
+            + "</mast_work_outline_instructions>\n".len();
+        assert_eq!(
+            &env.rendered[boundary..],
+            format!("\n{}", mast_proto::PRECEDENCE_LADDER_GUIDANCE)
         );
+        assert_eq!(env.rendered.matches("</mast_work_outline_instructions>").count(), 1);
         let path = write_envelope_file(dir.path(), &env).unwrap();
         assert_eq!(path, dir.path().join(format!("{}.md", env.envelope_sha256)));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), env.rendered);

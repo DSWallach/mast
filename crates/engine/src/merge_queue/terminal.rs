@@ -26,9 +26,9 @@
 //!   when a call takes longer than [`SLOW_SINK`].
 //! - It cannot fail the land. The land, or the failure, has already been saved.
 //! - [`TerminalResult::attempt_id`] is the idempotency key. A sink that
-//!   persists results must treat a repeat of the same id as a no-op, because
-//!   the in-memory hand-off is not durable: a result is lost if the engine
-//!   stops between saving the request and the call, and is not replayed.
+//!   persists results must treat a repeat of the same id as a no-op.
+//!   Callbacks are in memory; model statistics can recover the saved typed
+//!   transition from the land request when the engine restarts.
 
 use mast_proto::{HarnessId, ReasoningLevel};
 use serde::{Deserialize, Serialize};
@@ -102,6 +102,58 @@ pub enum TerminalOutcome {
     /// because there was nothing left to land and nothing wrong with the work.
     /// A sink tells the two apart by `reason`.
     Cancelled,
+}
+
+/// Why an explicit resubmission of the same tested commit was possible.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RetryCause {
+    GateFailure,
+    Infrastructure,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SavedRetry {
+    pub attempt_id: String,
+    pub cause: RetryCause,
+}
+
+/// Mast build that observed an event. This is distinct from the tested
+/// revision and from the harness or model version.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct BuildProvenance {
+    pub build: String,
+    pub build_revision: String,
+}
+
+impl BuildProvenance {
+    pub(crate) fn current() -> Self {
+        Self {
+            build: env!("CARGO_PKG_VERSION").into(),
+            build_revision: env!("MAST_USAGE_BUILD_REVISION").into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SavedTerminal {
+    pub outcome: TerminalOutcome,
+    pub landed_sha: Option<String>,
+    pub build: BuildProvenance,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SavedVerdict {
+    pub reviewed_sha: String,
+    pub reviewer_chat_id: String,
+    pub approved: bool,
+    pub at: i64,
+    pub reviewer: Option<ReviewerProvenance>,
+    pub build: BuildProvenance,
 }
 
 /// The one record of a land attempt.

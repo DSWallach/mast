@@ -55,6 +55,7 @@ mod archive;
 mod await_background;
 pub use await_background::{clear_awaiting_background, declare_awaiting_background, is_awaiting_background};
 mod codespace;
+mod directive_tools;
 pub(crate) use codespace::is_codespace_approval_key;
 pub(crate) mod command_run;
 mod external_run_observed;
@@ -271,6 +272,16 @@ impl AgentGrant {
 
 type TokenKey = [u8; 32];
 
+/// The engine calls an MCP server may run for an agent through `agent_rpc`:
+/// the writes of its native tools (`create_chat`, `send_message`,
+/// `report_to_parent`, `interrupt_chat`, `respond_to_input`, `archive_chat`).
+const AGENT_RPC_METHODS: [&str; 4] = [
+    mast_rpc::methods::MUTATE,
+    mast_rpc::methods::QUEUE_COMMAND,
+    mast_rpc::methods::QUEUE_MESSAGE,
+    mast_rpc::methods::REPORT_TO_PARENT,
+];
+
 fn token_key(token: &str) -> TokenKey {
     Sha256::digest(token.as_bytes()).into()
 }
@@ -293,11 +304,110 @@ pub struct AgentTokens {
     /// Per manager chat: whether the turn in flight owes a status revision.
     manager_status: crate::manager_status::StatusTracker,
     pub(crate) pending_handoffs: crate::handoff_roles::PendingHandoffs,
+    /// Agent tool calls admitted and not yet finished, per calling chat. A
+    /// handed-off chat counts as stopped only when this is zero, since such a
+    /// call runs in the engine's handler, apart from the chat's run.
+    in_flight: Mutex<HashMap<String, usize>>,
+    /// Launches a call prepared that the RPC layer has yet to execute, by
+    /// operation id: each keeps its call on the count above until the launch
+    /// ends, or until [`PREPARED_LAUNCH_TTL`] passes (abandoned).
+    prepared: Mutex<HashMap<String, (std::time::Instant, InFlightCall)>>,
+    /// Calls a paired device's MCP server runs itself, admitted here and held
+    /// on the count until it releases them: lease id to (taken at, chat, call).
+    leases: Mutex<HashMap<String, (std::time::Instant, String, InFlightCall)>>,
+    /// Writes sent to a paired device whose answer is not in yet. Each is on its
+    /// chat's count until the peer answers for it, across restarts.
+    peer_calls: std::sync::OnceLock<Arc<crate::peer_call::PeerCallStore>>,
+}
+
+/// How long an admitted lease holds its chat's count if its MCP server never
+/// releases it (the server died with its run). A mutation that outlives this is
+/// no longer fenced; a dead server delays the successor by at most this long.
+const LEASE_TTL: Duration = Duration::from_secs(2 * 60);
+
+/// How long a prepared launch holds its calling chat's count when it is never
+/// executed. The RPC layer executes it right after preparing it.
+const PREPARED_LAUNCH_TTL: Duration = Duration::from_secs(30);
+
+/// One admitted agent tool call; dropping it (the call ended, or was refused)
+/// takes it off the count.
+pub(crate) struct InFlightCall {
+    tokens: Arc<AgentTokens>,
+    chat: String,
+}
+
+impl Drop for InFlightCall {
+    fn drop(&mut self) {
+        let mut calls = lock(&self.tokens.in_flight);
+        if let Some(count) = calls.get_mut(&self.chat) {
+            *count -= 1;
+            if *count == 0 {
+                calls.remove(&self.chat);
+            }
+        }
+    }
 }
 
 impl AgentTokens {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    /// Count one tool call of `chat` until the returned guard drops.
+    pub(crate) fn begin_call(self: &Arc<Self>, chat: &str) -> InFlightCall {
+        *lock(&self.in_flight).entry(chat.to_owned()).or_insert(0) += 1;
+        InFlightCall { tokens: self.clone(), chat: chat.to_owned() }
+    }
+
+    /// How many tool calls of `chat` are running right now, counting launches
+    /// a call prepared and nobody has executed or abandoned yet.
+    pub fn calls_in_flight(&self, chat: &str) -> usize {
+        // Abandoned launches drop off the count here (their guards release it).
+        lock(&self.prepared).retain(|_, (prepared_at, _)| prepared_at.elapsed() < PREPARED_LAUNCH_TTL);
+        lock(&self.leases).retain(|_, (taken_at, _, _)| taken_at.elapsed() < LEASE_TTL);
+        let recorded = self.peer_calls.get().map_or(0, |store| store.count(chat));
+        lock(&self.in_flight).get(chat).copied().unwrap_or(0) + recorded
+    }
+
+    #[doc(hidden)]
+    pub fn peer_call_store_for_test(&self) -> Option<Arc<crate::peer_call::PeerCallStore>> {
+        self.peer_calls.get().cloned()
+    }
+
+    /// The record of unresolved peer writes, opened from `data_dir` the first time.
+    pub(crate) fn peer_call_store(&self, data_dir: &std::path::Path) -> std::io::Result<Arc<crate::peer_call::PeerCallStore>> {
+        if let Some(store) = self.peer_calls.get() {
+            return Ok(store.clone());
+        }
+        let opened = crate::peer_call::PeerCallStore::open(data_dir)?;
+        Ok(self.peer_calls.get_or_init(|| opened).clone())
+    }
+
+    /// Admit one call that runs outside the engine and hold it on `chat`'s
+    /// count; the returned id releases it.
+    pub(crate) fn begin_lease(self: &Arc<Self>, chat: &str, call: InFlightCall) -> String {
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        lock(&self.leases).insert(id.clone(), (std::time::Instant::now(), chat.to_owned(), call));
+        id
+    }
+
+    /// Release a lease of `chat`; a lease of another chat is left alone.
+    pub(crate) fn end_lease(&self, chat: &str, id: &str) {
+        let mut leases = lock(&self.leases);
+        if leases.get(id).is_some_and(|(_, owner, _)| owner == chat) {
+            leases.remove(id);
+        }
+    }
+
+    /// Keep `chat`'s call on the count for the launch `key` (its operation id)
+    /// that the RPC layer is about to execute.
+    pub(crate) fn hold_prepared(&self, key: &str, call: InFlightCall) {
+        lock(&self.prepared).insert(key.to_owned(), (std::time::Instant::now(), call));
+    }
+
+    /// The launch `key` was executed (or failed): its call leaves the count.
+    pub(crate) fn release_prepared(&self, key: &str) {
+        lock(&self.prepared).remove(key);
     }
 
     /// The admin grant store (shared by every RPC surface of this engine).
@@ -598,6 +708,16 @@ struct CreateChildArgs {
     placement: Option<WorkOutlinePlacement>,
     #[serde(default)]
     linear_issue: Option<String>,
+    // A launch preflight, not part of the work item's contents or identity.
+    #[serde(skip_serializing)]
+    read_only_worker: Option<ReadOnlyWorkerPreflight>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReadOnlyWorkerPreflight {
+    harness: mast_proto::HarnessId,
+    use_manager_default: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -725,6 +845,9 @@ struct ProposeInstructionArgs {
     message_id: Option<String>,
     #[serde(default)]
     tool_call_id: Option<String>,
+    /// A pending proposal this one replaces.
+    #[serde(default)]
+    supersedes_proposal_id: Option<String>,
 }
 
 /// Only the prompt and attachments come from the caller; every other Run
@@ -777,6 +900,10 @@ struct LaunchChildArgs {
     harness_omitted: bool,
     #[serde(default)]
     model_omitted: bool,
+    #[serde(default)]
+    sandbox_requested: bool,
+    #[serde(default)]
+    auto_approve_requested: bool,
     /// An explicit separate (reviewer or parallel) assignment: skip the
     /// continuation of the item's existing worker.
     #[serde(default)]
@@ -835,8 +962,9 @@ fn effective_rank(level: SandboxLevel, auto_approve: bool) -> u8 {
     }
 }
 
-/// The config of a worker a Manager starts: the project's worker default
-/// fills in what the Manager left unsaid. A caller that named neither harness
+/// The config of a worker a Manager starts: the resolved Worker default
+/// (`worker_default`, see [`mast_proto::resolve`]) fills in what the Manager
+/// left unsaid. A caller that named neither harness
 /// nor model gets the default harness and model; one that named only the
 /// harness gets the default model when it is the default harness. An explicit
 /// model is always kept. With no config at all the worker takes the default
@@ -844,15 +972,12 @@ fn effective_rank(level: SandboxLevel, auto_approve: bool) -> u8 {
 /// inheriting its Auto and Rules modes, so it passes [`check_child_config`].
 fn manager_worker_config(
     caller: Option<&mast_proto::ChatConfig>,
-    role: &mast_proto::StandingRole,
+    worker_default: Option<mast_proto::StandingRoleModel>,
     config: Option<mast_proto::ChatConfig>,
     harness_omitted: bool,
     model_omitted: bool,
 ) -> Option<mast_proto::ChatConfig> {
-    let default = role
-        .worker_model
-        .clone()
-        .unwrap_or_else(mast_proto::default_manager_worker_model);
+    let default = worker_default.unwrap_or_else(mast_proto::default_manager_worker_model);
     let default_harness: Option<mast_proto::HarnessId> =
         serde_json::from_value(Value::String(default.harness.clone())).ok();
     match config {
@@ -1000,6 +1125,8 @@ struct CallContext<'a> {
     /// The Manager status revision the call being run inserted, if it did.
     publish_receipt: std::cell::Cell<Option<u32>>,
     admin_committed: std::cell::Cell<bool>,
+    /// Keeps the call on the chat's in-flight count while it runs.
+    in_flight: Option<InFlightCall>,
 }
 
 impl CallContext<'_> {
@@ -1087,6 +1214,13 @@ struct ClaimChildArgs {
     /// The managed account the caller named; authorized by the engine.
     #[serde(default)]
     account_id: Option<String>,
+    requested_sandbox: Option<SandboxLevel>,
+    requested_auto_approve: Option<bool>,
+    /// The fingerprint this request had before it carried the requested
+    /// posture. A key claimed under it replays instead of conflicting, so a
+    /// launch whose reply was lost across an upgrade is not stranded.
+    #[serde(default)]
+    legacy_inputs_hash: Option<String>,
 }
 
 /// Ledger keys binding a `create_chat` operation to its inputs (the same
@@ -1182,6 +1316,7 @@ pub struct AgentToolsService {
     diff_sync: Mutex<Option<crate::diff_sync::CheckoutDiffSync>>,
     /// PR state for the finished-worker rule.
     pr_ticket_cache: Mutex<Option<crate::pr_ticket_cache::PrTicketCache>>,
+    review_dispatch: Mutex<Option<crate::review_dispatch::ReviewDispatcher>>,
     external_runs: Mutex<Option<crate::external_runs::ExternalRuns>>,
     codespaces: Arc<Mutex<codespace::Launches>>,
     health_branches: crate::work_outline_health::DefaultBranchCache,
@@ -1211,6 +1346,7 @@ impl AgentToolsService {
             artifacts: Mutex::new(None),
             scheduled_task_names: Mutex::new(None),
             pr_ticket_cache: Mutex::new(None),
+            review_dispatch: Mutex::new(None),
             external_runs: Mutex::new(None),
             codespaces: Arc::default(),
             health_branches: crate::work_outline_health::DefaultBranchCache::default(),
@@ -1225,6 +1361,10 @@ impl AgentToolsService {
 
     pub fn set_build_jobs(&self, jobs: crate::build_jobs::BuildJobs) {
         *lock(&self.build_jobs) = Ok(jobs);
+    }
+
+    pub(crate) fn set_review_dispatch(&self, dispatch: crate::review_dispatch::ReviewDispatcher) {
+        *lock(&self.review_dispatch) = Some(dispatch);
     }
 
     pub(crate) fn set_build_queue_unavailable(&self, reason: String) {
@@ -1449,12 +1589,12 @@ impl AgentToolsService {
     /// `AgentAuthenticate`: who the token speaks for (token lookup and the
     /// Chat row only; no outline is materialized).
     pub fn authenticate(&self, token: &str) -> Result<AgentOrigin, AgentToolError> {
-        let context = self.context(token)?;
+        let context = self.context(token, None)?;
         Ok(self.origin_for(&context))
     }
 
     pub(crate) fn authenticate_tool(&self, params: &AgentToolCallParams) -> Result<AgentOrigin, AgentToolError> {
-        let context = self.context(&params.token)?;
+        let context = self.context(&params.token, Some(params))?;
         let origin = self.origin_for(&context);
         Self::require_listed_tool(origin.catalog_role, &params.tool)?;
         Ok(origin)
@@ -1524,7 +1664,7 @@ impl AgentToolsService {
         scope
     }
 
-    fn context(&self, token: &str) -> Result<CallContext<'_>, AgentToolError> {
+    fn context(&self, token: &str, call: Option<&AgentToolCallParams>) -> Result<CallContext<'_>, AgentToolError> {
         let grant = self.tokens.authenticate(token)?;
         // The Chat must still exist in the Space the token was minted for
         // (Space is write-once; a deleted Chat ends the grant's use).
@@ -1537,6 +1677,18 @@ impl AgentToolsService {
         if chat.space_id.as_deref() != Some(grant.space_id.as_str()) {
             return Err(AgentToolError::unauthenticated());
         }
+        // Counted before the check: a call that passes it before a hand-off
+        // commits is on the count from then until it ends, so the stop of the
+        // handed-off chat waits for it. A call that blocks for a long time
+        // without writing is not counted, or it would hold the successor.
+        let in_flight = call
+            .filter(|call| !Self::waits_without_writing(call))
+            .map(|_| self.tokens.begin_call(&grant.chat_id));
+        // Every call, read or write, passes here: a chat a hand-off ended is
+        // refused, whatever it was granted before the hand-off.
+        self.refuse_superseded(&grant.chat_id, call)?;
+        // Test seam: an admitted call that can be held while a hand-off commits.
+        self.tokens.manager_status().test_hook("agent_call_admitted", &grant.chat_id);
         let admin_space = self
             .tokens
             .admin()
@@ -1566,7 +1718,50 @@ impl AgentToolsService {
             chat_has_parent: chat.parent_chat_id.is_some(),
             publish_receipt: std::cell::Cell::new(None),
             admin_committed: std::cell::Cell::new(false),
+            in_flight,
         })
+    }
+
+    /// Tools that block for the length of someone else's turn or a timer and
+    /// write nothing themselves (a `send_message` with `wait` has already
+    /// written when it starts waiting).
+    fn waits_without_writing(call: &AgentToolCallParams) -> bool {
+        let tool: &str = &call.tool;
+        matches!(tool, "wait_for_turn" | "await_background" | "build_wait")
+            || (tool == "send_message" && call.arguments.get("wait").and_then(Value::as_bool) == Some(true))
+    }
+
+    /// Refuse a chat that a terminal hand-off ended. The only call let through
+    /// is a replay of the `hand_off_orchestrator` operation that made its
+    /// recorded successor, which returns the recorded result.
+    fn refuse_superseded(&self, chat_id: &str, call: Option<&AgentToolCallParams>) -> Result<(), AgentToolError> {
+        let Some(successor) = self.workspace.superseded_by(chat_id) else {
+            return Ok(());
+        };
+        if call.is_some_and(|call| Self::replays_hand_off(chat_id, &successor, call)) {
+            return Ok(());
+        }
+        let message = match self.workspace.chat(&successor) {
+            Ok(Some(_)) => format!("this chat was handed off to chat {successor}; only the successor can act"),
+            _ => "this chat was handed off and its successor is unavailable; it cannot act".to_owned(),
+        };
+        Err(AgentToolError::refused(AgentToolErrorCode::Forbidden, message))
+    }
+
+    /// Whether `call` repeats the caller's own hand-off whose successor is
+    /// `recorded` (the same idempotency key, no `sourceChat`).
+    fn replays_hand_off(chat_id: &str, recorded: &str, call: &AgentToolCallParams) -> bool {
+        if call.tool != mast_proto::agent_tools::tools::HAND_OFF_ORCHESTRATOR {
+            return false;
+        }
+        let delegated = call.arguments.get("sourceChat").and_then(Value::as_str).is_some_and(|source| !source.trim().is_empty());
+        let key = call.arguments.get("idempotencyKey").and_then(Value::as_str);
+        let Ok(key) = agent_tools::validate_idempotency_key(key) else {
+            return false;
+        };
+        let operation = agent_tools::operation_id(chat_id, key);
+        !delegated
+            && mast_proto::work_outline::derive_id(&operation, mast_proto::work_outline::roles::CHAT) == recorded
     }
 
     /// The project a manager chat manages right now: its role's scope item,
@@ -1599,6 +1794,11 @@ impl AgentToolsService {
     /// `request` map to the real parameter), and an argument error carries
     /// the tool's expected parameters and an example call.
     pub fn call(&self, params: &AgentToolCallParams) -> Result<Value, AgentToolError> {
+        match params.tool.as_str() {
+            agent_tools::tools::CALL_ADMIT => return self.admit_lease(params),
+            agent_tools::tools::CALL_RELEASE => return self.release_lease(params),
+            _ => {}
+        }
         let context = self.call_context(params)?;
         let arguments = agent_tools::normalize_arguments(&params.tool, &params.arguments);
         // Reminder tracking is disabled along with the watcher. In particular,
@@ -1614,9 +1814,70 @@ impl AgentToolsService {
             })
     }
 
+    /// Admit a mutation the MCP server runs for an agent through the engine
+    /// (`agent_rpc`): a handed-off chat is refused here, and the returned guard
+    /// keeps the call on the chat's count until the caller drops it, after the
+    /// engine call it names has run. Returns the guard, the chat, the method and
+    /// its params.
+    pub(crate) fn admit_rpc(
+        &self,
+        params: &AgentToolCallParams,
+    ) -> Result<(InFlightCall, String, String, Value), AgentToolError> {
+        let mut context = self.call_context(params)?;
+        let method = params.arguments.get("method").and_then(Value::as_str)
+            .filter(|method| AGENT_RPC_METHODS.contains(method))
+            .ok_or_else(|| AgentToolError::invalid("this call cannot be run for an agent"))?
+            .to_owned();
+        let inner = params.arguments.get("params").cloned().unwrap_or(Value::Null);
+        let guard = context.in_flight.take()
+            .ok_or_else(|| AgentToolError::invalid("this call cannot be counted"))?;
+        Ok((guard, context.grant.chat_id.clone(), method, inner))
+    }
+
+    /// Admit a `peer_call`: a handed-off chat is refused here, before anything
+    /// is sent, and the returned guard keeps the call on the chat's count. The
+    /// detached task that runs the call owns the guard from then on.
+    pub(crate) fn admit_peer_call(
+        &self,
+        params: &AgentToolCallParams,
+    ) -> Result<(InFlightCall, String, crate::peer_call::PeerCallArgs), AgentToolError> {
+        let mut context = self.call_context(params)?;
+        let text = |name: &str| {
+            params.arguments.get(name).and_then(Value::as_str).filter(|v| !v.trim().is_empty()).map(str::to_owned)
+        };
+        let peer = text("peer").ok_or_else(|| AgentToolError::invalid("peer is required"))?;
+        let method = text("method").ok_or_else(|| AgentToolError::invalid("method is required"))?;
+        let snapshot = params.arguments.get("snapshot").and_then(Value::as_bool).unwrap_or(false);
+        let inner = params.arguments.get("params").cloned().unwrap_or(Value::Null);
+        let guard = context.in_flight.take()
+            .ok_or_else(|| AgentToolError::invalid("this call cannot be counted"))?;
+        Ok((guard, context.grant.chat_id.clone(), crate::peer_call::PeerCallArgs { peer, method, params: inner, snapshot }))
+    }
+
+    /// Admit a call that runs outside the engine and hold it on the chat's
+    /// count until `call_release`: the paired-device MCP server asks before it
+    /// starts a mutation, so a handed-off chat is refused.
+    fn admit_lease(&self, params: &AgentToolCallParams) -> Result<Value, AgentToolError> {
+        let mut context = self.call_context(params)?;
+        let call = context.in_flight.take()
+            .ok_or_else(|| AgentToolError::invalid("this call cannot be counted"))?;
+        let lease = self.tokens.begin_lease(&context.grant.chat_id, call);
+        Ok(json!({ "lease": lease }))
+    }
+
+    /// End a lease. Deliberately not refused for a handed-off chat: the call it
+    /// guards was admitted before the hand-off and must be able to finish.
+    fn release_lease(&self, params: &AgentToolCallParams) -> Result<Value, AgentToolError> {
+        let grant = self.tokens.authenticate(&params.token)?;
+        if let Some(lease) = params.arguments.get("lease").and_then(Value::as_str) {
+            self.tokens.end_lease(&grant.chat_id, lease);
+        }
+        Ok(json!({}))
+    }
+
     /// Build and authorize one call context before entering a tool's own checks.
     fn call_context(&self, params: &AgentToolCallParams) -> Result<CallContext<'_>, AgentToolError> {
-        let context = self.context(&params.token)?;
+        let context = self.context(&params.token, Some(params))?;
         Self::require_listed_tool(self.catalog_role(&context), &params.tool)?;
         Ok(context)
     }
@@ -1700,6 +1961,9 @@ impl AgentToolsService {
             }
             tools::APPLY_CONTAINER_TEMPLATE => self.apply_container_template(context, arguments),
             tools::PROPOSE_INSTRUCTION => self.propose_instruction(context, arguments),
+            tools::DIRECTIVE_PROPOSE => self.directive_propose(context, arguments),
+            tools::DIRECTIVE_LIST => self.directive_list(context, arguments),
+            tools::DIRECTIVE_RECORD_COPY => self.directive_record_copy(context, arguments),
             tools::PROPOSE_APPROVAL_RULE => self.propose_approval_rule(context, arguments),
             tools::ADMIN => self.admin(context, arguments),
             tools::WORKFLOW_PACK_EXPORT
@@ -1709,7 +1973,7 @@ impl AgentToolsService {
             | tools::WORKFLOW_PACK_RECEIPTS => self.workflow_pack_tool(context, tool, arguments),
             tools::QUEUE_CHILD_CHAT_TURN => self.queue_child_chat_turn(context, arguments),
             tools::CLAIM_CHILD_CHAT => self.claim_child_chat(context, arguments),
-            tools::PROJECT_SCOPE_CHATS => Ok(self.project_scope_chats(context)),
+            tools::PROJECT_SCOPE_CHATS => Ok(self.project_scope_chats(context, arguments)),
             tools::CHAT_ARCHIVE_INFO => self.chat_archive_info(context, arguments),
             tools::CHAT_ARCHIVE => self.chat_archive(context, arguments),
             tools::REVIEW_GET => {
@@ -2364,6 +2628,39 @@ impl AgentToolsService {
     ) -> Result<Value, AgentToolError> {
         let args: CreateChildArgs = parse_args(arguments)?;
         let operation_id = context.operation_id(arguments)?;
+        if let Some(worker) = &args.read_only_worker {
+            let mut harness = worker.harness;
+            if worker.use_manager_default
+                && self.workspace.standing_role_of_chat(&context.grant.chat_id)
+                    .is_some_and(|role| role.role == mast_proto::StandingRoleKind::Manager)
+            {
+                // The same Worker default the launch resolves for this item.
+                let item = match non_empty(args.parent_work_item_id.clone()) {
+                    Some(id) => self.resolve_work_item_id(context, &id).ok(),
+                    None => context.current_item_id(),
+                };
+                let resolved = item.and_then(|item| {
+                    mast_proto::resolve(
+                        &self.work_outline.snapshot(&context.grant.space_id),
+                        &item,
+                        mast_proto::LaunchRole::Worker,
+                        &mast_proto::ExplicitChoice::default(),
+                    )
+                    .model
+                    .value
+                });
+                let default = resolved.unwrap_or_else(mast_proto::default_manager_worker_model);
+                if let Ok(default) = serde_json::from_value(Value::String(default.harness)) {
+                    harness = default;
+                }
+            }
+            if !mast_harness::capabilities(harness).read_only {
+                return Err(WorkOutlineError::new(
+                    mast_proto::work_outline::WorkOutlineErrorCode::Capability,
+                    format!("{harness:?} cannot enforce the read-only sandbox; choose Claude Code or Codex"),
+                ).into());
+            }
+        }
         let reference = args
             .linear_issue
             .as_deref()
@@ -2666,6 +2963,14 @@ impl AgentToolsService {
             Some(id) => self.resolve_work_item_id(context, &id)?,
             None => context.require_item("changing status")?,
         };
+        if lock(&self.review_dispatch).as_ref()
+            .is_some_and(|dispatch| dispatch.is_reviewer_for(&target, &context.grant.chat_id))
+        {
+            return Err(WorkOutlineError::unauthorized(
+                "A dispatched reviewer cannot change the status of the item it reviews. \
+                 Report your findings to the parent chat with report_to_parent.",
+            ).into());
+        }
         if context.admin_space.is_none() {
             let own_item = context.require_item("changing status")?;
             let snapshot = self.work_outline.snapshot(&context.grant.space_id);
@@ -3238,7 +3543,23 @@ impl AgentToolsService {
     /// leaves the request open; a replay of the same key never delivers twice.
     /// `chat_project_scope_chats`: the Chats on items inside the caller's
     /// project, or the caller's own item subtree when outside a project.
-    fn project_scope_chats(&self, context: &CallContext) -> Value {
+    fn project_scope_chats(&self, context: &CallContext, arguments: &Value) -> Value {
+        // Message reach also includes children and administrative scope. The
+        // Auto exception needs an actual shared project, including when two
+        // independently managed projects happen to share a Space.
+        if let Some(target) = arguments["sameProjectAsChatId"].as_str() {
+            let Some(caller_item) = context.current_item_id() else {
+                return json!({ "sameProject": false });
+            };
+            let space = &context.grant.space_id;
+            let target_item = self.workspace.chat_assigned_work_item(target, space);
+            let snapshot = self.work_outline.snapshot(space);
+            let caller_project = snapshot.project_root(&caller_item).map(|item| &item.id);
+            let target_project = target_item.as_deref()
+                .and_then(|item| snapshot.project_root(item))
+                .map(|item| &item.id);
+            return json!({ "sameProject": caller_project.is_some() && caller_project == target_project });
+        }
         // A Lead sees its own subtree, never the whole project: the chats on
         // items inside its item, and every chat below it in the chat tree.
         let lead = self.catalog_role(context) == Some(mast_proto::AgentRoleProfile::Lead);
@@ -3509,7 +3830,9 @@ impl AgentToolsService {
 
     fn propose_approval_rule(&self, context: &CallContext, arguments: &Value) -> Result<Value, AgentToolError> {
         let label = arguments.get("label").and_then(Value::as_str).unwrap_or("").trim();
-        if label.is_empty() || label.chars().count() > 100 || label.chars().any(char::is_control) { return Err(AgentToolError::invalid("label must contain 1 to 100 printable characters")); }
+        if label.is_empty() || label.chars().count() > 100 || label.chars().any(char::is_control) || label.chars().any(crate::approval_commands::is_hidden) {
+            return Err(AgentToolError::invalid("label must contain 1 to 100 printable characters, with no invisible or direction-changing ones"));
+        }
         let prefix = arguments.get("argvPrefix").cloned().unwrap_or_else(|| json!([]));
         let Some(words) = prefix.as_array() else { return Err(AgentToolError::invalid("argvPrefix must be an array of strings")); };
         if words.iter().any(|word| word.as_str().is_none_or(str::is_empty)) { return Err(AgentToolError::invalid("argvPrefix must contain nonempty strings")); }
@@ -3534,18 +3857,21 @@ impl AgentToolsService {
                 return Err(AgentToolError::invalid("A repository executable requires a relative path, checkout scope, and anchored command regex"));
             }
         }
+        // Before the card exists: a card whose proposal cannot be recorded could never be accepted.
+        self.workspace.approval_proposals().ready().map_err(AgentToolError::invalid)?;
         let mut rule = json!({"label": label, "harness": harness, "argvPrefix": prefix, "commandRegex": regex, "cwdScope": cwd});
-        let mut preview = String::new();
+        let mut description = None;
         if let Some(path) = script {
-            let Some(description) = crate::approval_commands::describe_repository_executable(cwd.unwrap_or_default(), path) else {
+            let Some(found) = crate::approval_commands::describe_repository_executable(cwd.unwrap_or_default(), path) else {
                 return Err(AgentToolError::invalid("repositoryExecutable must be an executable file inside cwdScope, at most 1 MiB"));
             };
             rule["repositoryExecutable"] = json!(path);
-            rule["sha256"] = json!(description.sha256);
-            preview = format!("Pinned contents: sha256 {}, {} bytes. Accepting fails if the file changes first. First lines:\n{}\n\n", description.sha256, description.size, description.head);
+            rule["sha256"] = json!(found.sha256);
+            description = Some(found);
         }
         let rationale = arguments.get("rationale").and_then(Value::as_str).unwrap_or("");
-        let detail = format!("Review this proposed rule. Accept rule enables it; agents cannot enable rules.\n\n{}\n\n{preview}{}", serde_json::to_string_pretty(&rule).unwrap_or_default(), rationale);
+        let detail = crate::approval_commands::proposal_detail(&rule, description.as_ref(), rationale, mast_proto::user_action_limits::MAX_REQUEST_INFO_CHARS)
+            .map_err(AgentToolError::invalid)?;
         // The marker is the request's `dedupeKey`, keyed by the proposing chat and the rule's
         // identity (not its digest): the same chat proposing the same rule again after the script
         // changed updates its one open card, and another chat's proposal is its own visible card.
@@ -3563,7 +3889,23 @@ impl AgentToolsService {
         if let Some(key) = arguments.get("idempotencyKey").filter(|key| key.as_str().is_some_and(|key| !key.trim().is_empty())) {
             request["idempotencyKey"] = key.clone();
         }
-        self.raise_user_action_request(context, &request, ReservedCard::RuleProposal)
+        // A call that replays an earlier idempotency key leaves the first card as it was, so it
+        // must not change the record of what that card proposes.
+        let replayed = request.get("idempotencyKey").is_some() && context.operation_id(&request).is_ok_and(|id| self.work_outline.operation_was_applied(&id));
+        let reply = self.raise_user_action_request(context, &request, ReservedCard::RuleProposal)?;
+        // The host's record of what this card proposes: Accept saves a rule only if it matches.
+        if let Some(request_id) = reply.get("userActionRequestId").and_then(Value::as_str).filter(|_| !replayed) {
+            let harness = serde_json::from_value::<mast_proto::work_outline::ApprovalRuleHarness>(json!(harness))
+                .map_err(|_| AgentToolError::invalid("invalid harness"))?;
+            let argv: Vec<String> = words.iter().filter_map(|word| word.as_str().map(str::to_owned)).collect();
+            let executable = script.map(|path| (path, description.as_ref().map(|found| found.sha256.as_str())));
+            let fingerprint = crate::approval_proposals::fingerprint(label, harness, &argv, regex, cwd, executable, &[], false);
+            let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_millis() as i64);
+            self.workspace.approval_proposals().record(
+                &mast_proto::work_outline::derive_id(request_id, "approval-rule"), &context.grant.space_id, &context.grant.chat_id, fingerprint, now_ms,
+            ).map_err(AgentToolError::invalid)?;
+        }
+        Ok(reply)
     }
 
     fn propose_instruction(
@@ -3655,6 +3997,7 @@ impl AgentToolsService {
                 action,
                 instruction_id: instruction_id.clone(),
                 rationale: non_empty(args.rationale),
+                supersedes_proposal_id: non_empty(args.supersedes_proposal_id),
                 operation_id,
             });
         let reply = self.apply(context, &mutation)?;
@@ -3742,6 +4085,11 @@ impl AgentToolsService {
         if hash.is_empty() || hash.len() > 128 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
             return Err(AgentToolError::invalid("inputsHash must be a hex digest"));
         }
+        if let Some(legacy) = args.legacy_inputs_hash.as_deref().map(str::trim)
+            && (legacy.is_empty() || legacy.len() > 128 || !legacy.chars().all(|c| c.is_ascii_hexdigit()))
+        {
+            return Err(AgentToolError::invalid("legacyInputsHash must be a hex digest"));
+        }
         // An explicit account is refused before anything is claimed, and a
         // reuse candidate is kept only when its own trusted pin is that account.
         if let Some(account) = self.authorized_child_account(context, args.harness, args.account_id.as_deref())?
@@ -3755,15 +4103,50 @@ impl AgentToolsService {
         let ledger = |e: crate::EngineError| AgentToolError::invalid(e.to_string());
         let _serial = lock(&self.child_claims);
         let selection_prefix = format!("agent-child-chat:reuse:{operation_id}:{hash}:");
-        let selection = || -> Result<Option<(String, String)>, AgentToolError> {
-            let stored = self.workspace.ledger_find_prefix(&selection_prefix).map_err(ledger)?;
-            Ok(stored.and_then(|value| value.strip_prefix(&selection_prefix)
+        let selection_under = |prefix: &str| -> Result<Option<(String, String)>, AgentToolError> {
+            let stored = self.workspace.ledger_find_prefix(prefix).map_err(ledger)?;
+            Ok(stored.and_then(|value| value.strip_prefix(prefix)
                 .and_then(|suffix| suffix.rsplit_once(':'))
                 .map(|(chat, mode)| (chat.to_owned(), mode.to_owned()))))
+        };
+        let selection = || selection_under(&selection_prefix);
+        let validate_posture = |chat_id: &str| -> Result<(), AgentToolError> {
+            if args.requested_sandbox.is_none() && args.requested_auto_approve.is_none() {
+                return Ok(());
+            }
+            let chat = self.workspace.chat(chat_id).ok().flatten()
+                .ok_or_else(|| AgentToolError::invalid("the existing chat is unavailable"))?;
+            let config = chat.config.as_ref();
+            let sandbox = config.map_or(SandboxLevel::WorkspaceWrite, |config| config.sandbox);
+            let auto = config.is_some_and(|config| config.auto_approve);
+            if args.requested_sandbox.is_some_and(|requested| requested != sandbox)
+                || args.requested_auto_approve.is_some_and(|requested| requested != auto)
+            {
+                return Err(AgentToolError::invalid(
+                    "The existing worker's sandbox or Auto mode differs from the request. Pass newChat with a fresh key to start a separate chat.",
+                ));
+            }
+            Ok(())
         };
         if self.workspace.ledger_holds(&operation_key) {
             if self.workspace.ledger_holds(&inputs_key) {
                 let selected = selection()?;
+                if let Some((chat, _)) = &selected {
+                    validate_posture(chat)?;
+                }
+                return Ok(json!({ "replayed": true, "reuseChatId": selected.as_ref().map(|v| &v.0), "deliveryMode": selected.as_ref().map(|v| &v.1) }));
+            }
+            // A claim made before the request carried its posture bound the
+            // old fingerprint. It is the same request, already accepted, so
+            // it replays what it selected; the posture check still guards a
+            // reused worker.
+            if let Some(legacy) = args.legacy_inputs_hash.as_deref().map(str::trim)
+                && self.workspace.ledger_holds(&child_chat_ledger_keys(&operation_id, legacy).1)
+            {
+                let selected = selection_under(&format!("agent-child-chat:reuse:{operation_id}:{legacy}:"))?;
+                if let Some((chat, _)) = &selected {
+                    validate_posture(chat)?;
+                }
                 return Ok(json!({ "replayed": true, "reuseChatId": selected.as_ref().map(|v| &v.0), "deliveryMode": selected.as_ref().map(|v| &v.1) }));
             }
             return Err(WorkOutlineError::new(
@@ -3776,12 +4159,16 @@ impl AgentToolsService {
         // Inputs first: a crash between the two marks leaves the operation
         // unclaimed, and the retry claims both.
         let selected = match selection()? {
-            Some(selected) => Some(selected),
+            Some(selected) => {
+                validate_posture(&selected.0)?;
+                Some(selected)
+            },
             None => match (args.reuse_chat_id.as_deref(), args.delivery_mode.as_deref()) {
                 (Some(chat_id), Some(mode)) if matches!(mode, "run" | "steer" | "queue" | "awaitingInput") => {
                     if chat_id.contains(':') || chat_id.is_empty() || chat_id.len() > 64 {
                         return Err(AgentToolError::invalid("invalid reuse chat id"));
                     }
+                    validate_posture(chat_id)?;
                     let key = format!("{selection_prefix}{chat_id}:{mode}");
                     self.workspace.ledger_mark(&key).map_err(ledger)?;
                     Some((chat_id.to_owned(), mode.to_owned()))
@@ -3954,6 +4341,14 @@ impl AgentToolsService {
         params: &AgentToolCallParams,
     ) -> Result<mast_doc::registry::final_handback::FinalHandbackIntent, AgentToolError> {
         let context = self.call_context(params)?;
+        if let Some(item) = context.current_item_id()
+            && lock(&self.review_dispatch).as_ref()
+                .is_some_and(|dispatch| dispatch.is_reviewer_for(&item, &context.grant.chat_id))
+        {
+            return Err(WorkOutlineError::unauthorized(
+                "A dispatched reviewer cannot hand back the item it reviews. Report your findings without finalHandback.",
+            ).into());
+        }
         let operation_id = context.operation_id(&params.arguments)?;
         let args: FinalHandbackArgs = parse_args(&params.arguments)?;
         let report = args.report.trim();
@@ -3966,8 +4361,20 @@ impl AgentToolsService {
         ).map_err(AgentToolError::invalid)
     }
 
+    /// Authorize and shape an engine-internal child launch, and keep the call on its chat's in-flight count until it is executed.
+    pub fn prepare_child_launch(&self, params: &AgentToolCallParams) -> Result<ChildLaunch, AgentToolError> {
+        // Counted from before the call is prepared until its launch ends, with
+        // no gap in between: the launch runs in the RPC layer after this returns.
+        let call = self.tokens.authenticate(&params.token).ok().map(|grant| self.tokens.begin_call(&grant.chat_id));
+        let prepared = self.prepare_child_launch_inner(params)?;
+        if let Some(call) = call {
+            self.tokens.hold_prepared(&prepared.launch.operation_id, call);
+        }
+        Ok(prepared)
+    }
+
     /// Authorize and shape an engine-internal child launch.
-    pub fn prepare_child_launch(
+    fn prepare_child_launch_inner(
         &self,
         params: &AgentToolCallParams,
     ) -> Result<ChildLaunch, AgentToolError> {
@@ -4016,9 +4423,16 @@ impl AgentToolsService {
             .standing_role_of_chat(&context.grant.chat_id)
             .filter(|role| role.role == mast_proto::StandingRoleKind::Manager)
         {
-            Some(role) => manager_worker_config(
+            Some(_) => manager_worker_config(
                 caller.config.as_ref(),
-                &role,
+                mast_proto::resolve(
+                    &snapshot,
+                    &args.work_item_id,
+                    mast_proto::LaunchRole::Worker,
+                    &mast_proto::ExplicitChoice::default(),
+                )
+                .model
+                .value,
                 args.config,
                 args.harness_omitted,
                 args.model_omitted,
@@ -4045,6 +4459,15 @@ impl AgentToolsService {
         if args.standing_role.is_some_and(|role| role != mast_proto::StandingRoleKind::Lead) {
             return Err(AgentToolError::invalid("a child can only be started as a lead"));
         }
+        let requested_sandbox = config.as_ref().filter(|_| args.sandbox_requested).map(|c| c.sandbox);
+        let requested_auto = config.as_ref().filter(|_| args.auto_approve_requested).map(|c| c.auto_approve);
+        if args.standing_role == Some(mast_proto::StandingRoleKind::Lead)
+            && requested_sandbox.is_some_and(|level| level != SandboxLevel::ReadOnly)
+        {
+            return Err(AgentToolError::invalid(
+                "sandbox refused: a Lead always runs read-only; request read-only or omit sandbox",
+            ));
+        }
         let continues = if args.separate || args.standing_role.is_some() || !(args.harness_omitted && args.model_omitted) {
             None
         } else {
@@ -4065,15 +4488,30 @@ impl AgentToolsService {
                 target_device_id: None,
                 account_id,
                 standing_role: args.standing_role,
+                launch_role: None,
             },
             continues,
+            requested_sandbox,
+            requested_auto,
         })
+    }
+
+    /// Authorize a Manager's Lead launch on a paired device, counted like a child launch.
+    pub fn prepare_peer_lead(&self, params: &AgentToolCallParams) -> Result<PeerLeadLaunch, AgentToolError> {
+        // Counted from before the call is prepared until its launch ends, with
+        // no gap in between: the launch runs in the RPC layer after this returns.
+        let call = self.tokens.authenticate(&params.token).ok().map(|grant| self.tokens.begin_call(&grant.chat_id));
+        let prepared = self.prepare_peer_lead_inner(params)?;
+        if let Some(call) = call {
+            self.tokens.hold_prepared(&prepared.launch.operation_id, call);
+        }
+        Ok(prepared)
     }
 
     /// Authorize a Manager's request to start a Lead on a paired device. The
     /// launch is for the caller's own item or a descendant, parented to the
     /// caller; the engine then admits it (see `RpcService::launch_peer_lead`).
-    pub fn prepare_peer_lead(&self, params: &AgentToolCallParams) -> Result<PeerLeadLaunch, AgentToolError> {
+    fn prepare_peer_lead_inner(&self, params: &AgentToolCallParams) -> Result<PeerLeadLaunch, AgentToolError> {
         let context = self.call_context(params)?;
         let operation_id = context.operation_id(&params.arguments)?;
         let args: LaunchPeerLeadArgs = parse_args(&params.arguments)?;
@@ -4105,6 +4543,7 @@ impl AgentToolsService {
                 target_device_id: None,
                 account_id: None,
                 standing_role: Some(mast_proto::StandingRoleKind::Lead),
+                launch_role: None,
             },
             peer,
             space_id: args.space_id.trim().to_owned(),
@@ -4168,13 +4607,25 @@ impl AgentToolsService {
         Ok(Some(source.id))
     }
 
+    /// Authorize a successor launch, counted like a child launch.
+    pub fn prepare_orchestrator_successor(&self, params: &AgentToolCallParams) -> Result<OrchestratorSuccessor, AgentToolError> {
+        // Counted from before the call is prepared until its launch ends, with
+        // no gap in between: the launch runs in the RPC layer after this returns.
+        let call = self.tokens.authenticate(&params.token).ok().map(|grant| self.tokens.begin_call(&grant.chat_id));
+        let prepared = self.prepare_orchestrator_successor_inner(params)?;
+        if let Some(call) = call {
+            self.tokens.hold_prepared(&prepared.launch.operation_id, call);
+        }
+        Ok(prepared)
+    }
+
     /// Authorize a successor launch. By default the caller hands itself off,
     /// with its own item and configuration. With `sourceChat` a coordinator or
     /// Manager hands off one of its own children, or a chat on an item in its
     /// subtree or project, that cannot run a turn (a worker at its usage
     /// limit): the successor takes the source's item, configuration and
     /// permission ceiling, never the caller's.
-    pub fn prepare_orchestrator_successor(
+    fn prepare_orchestrator_successor_inner(
         &self,
         params: &AgentToolCallParams,
     ) -> Result<OrchestratorSuccessor, AgentToolError> {
@@ -4232,9 +4683,16 @@ impl AgentToolsService {
             .ok_or_else(AgentToolError::unauthenticated)?;
         // A standing role archives its chat when it rotates; a retry of that
         // hand-off must reach the launch, which replays or refuses it.
-        if source == caller_id && source_row.archived && !source_row.is_standing_role_predecessor() {
+        // A chat a hand-off archived may repeat that hand-off's own operation.
+        let replay = mast_proto::work_outline::derive_id(&operation_id, mast_proto::work_outline::roles::CHAT);
+        if source == caller_id
+            && source_row.archived
+            && !source_row.is_standing_role_predecessor()
+            && !self.workspace.hand_off_recorded(&source, &replay)
+        {
             return Err(AgentToolError::invalid("an archived chat cannot hand off orchestration"));
         }
+        let launch_role = crate::model_defaults::hand_off_successor_role(&self.workspace, &source_row, &operation_id);
         let mut config = source_row.config;
         if selection.auto_approve == Some(true) {
             if source == caller_id {
@@ -4265,6 +4723,7 @@ impl AgentToolsService {
                 target_device_id: None,
                 account_id: None,
                 standing_role: None,
+                launch_role,
             },
             delegated: source != caller_id,
             source,
@@ -4330,6 +4789,8 @@ pub struct ChildLaunch {
     /// The caller's existing worker on the item that this launch continues as
     /// a hand-off, unless the caller asked for a separate assignment.
     pub continues: Option<String>,
+    pub requested_sandbox: Option<SandboxLevel>,
+    pub requested_auto: Option<bool>,
 }
 
 /// An authorized `hand_off_orchestrator` launch.
@@ -4705,20 +5166,6 @@ mod tests {
         note_bound_ipc_port(0);
     }
 
-    fn manager_role(worker_model: Option<mast_proto::StandingRoleModel>) -> mast_proto::StandingRole {
-        mast_proto::StandingRole {
-            id: "manager:p".into(),
-            role: mast_proto::StandingRoleKind::Manager,
-            scope_item_id: "p".into(),
-            current_chat_id: Some("m".into()),
-            chain: vec!["m".into()],
-            fallback_chain: Vec::new(),
-            state: mast_proto::StandingRoleState::Idle,
-            worker_model,
-            read_only: None,
-        }
-    }
-
     fn worker_config(model: Option<&str>) -> mast_proto::ChatConfig {
         mast_proto::ChatConfig {
             harness: mast_proto::HarnessId::ClaudeCode,
@@ -4735,7 +5182,7 @@ mod tests {
     fn a_manager_workers_default_to_sonnet_and_stay_within_the_managers_cap() {
         let mut caller = worker_config(Some("claude-opus-5-5"));
         caller.sandbox = SandboxLevel::ReadOnly;
-        let config = manager_worker_config(Some(&caller), &manager_role(None), None, true, true).unwrap();
+        let config = manager_worker_config(Some(&caller), None, None, true, true).unwrap();
         assert_eq!(config.harness, mast_proto::HarnessId::ClaudeCode);
         assert_eq!(config.model.as_deref(), Some("claude-sonnet-5-5"));
         assert!(!config.auto_approve);
@@ -4746,41 +5193,41 @@ mod tests {
     fn a_manager_worker_without_a_config_inherits_the_managers_auto_mode() {
         let mut caller = worker_config(Some("claude-opus-5-5"));
         caller.auto_approve = true;
-        let config = manager_worker_config(Some(&caller), &manager_role(None), None, true, true).unwrap();
+        let config = manager_worker_config(Some(&caller), None, None, true, true).unwrap();
         assert!(config.auto_approve);
         check_child_config(Some(&caller), &config).unwrap();
         caller.auto_approve = false;
-        let config = manager_worker_config(Some(&caller), &manager_role(None), None, true, true).unwrap();
+        let config = manager_worker_config(Some(&caller), None, None, true, true).unwrap();
         assert!(!config.auto_approve);
     }
 
     #[test]
     fn a_manager_workers_take_the_projects_worker_model_but_keep_an_explicit_one() {
-        let role = manager_role(Some(mast_proto::StandingRoleModel {
+        let role = Some(mast_proto::StandingRoleModel {
             harness: "claude-code".into(),
             model: Some("claude-haiku-5-5".into()),
-        }));
-        let filled = manager_worker_config(None, &role, Some(worker_config(None)), false, false).unwrap();
+        });
+        let filled = manager_worker_config(None, role.clone(), Some(worker_config(None)), false, false).unwrap();
         assert_eq!(filled.model.as_deref(), Some("claude-haiku-5-5"));
         let explicit =
-            manager_worker_config(None, &role, Some(worker_config(Some("claude-opus-5-5"))), false, false).unwrap();
+            manager_worker_config(None, role, Some(worker_config(Some("claude-opus-5-5"))), false, false).unwrap();
         assert_eq!(explicit.model.as_deref(), Some("claude-opus-5-5"));
     }
 
     #[test]
     fn a_public_create_chat_that_omits_the_model_gets_the_worker_default_but_an_explicit_one_wins() {
         // The MCP layer fills in the Mast default model whatever the caller said.
-        let role = manager_role(None);
+        let role: Option<mast_proto::StandingRoleModel> = None;
         let filled = worker_config(Some("claude-opus-5-5"));
-        let omitted = manager_worker_config(None, &role, Some(filled.clone()), true, true).unwrap();
+        let omitted = manager_worker_config(None, role.clone(), Some(filled.clone()), true, true).unwrap();
         assert_eq!(omitted.model.as_deref(), Some("claude-sonnet-5-5"));
-        let explicit = manager_worker_config(None, &role, Some(filled.clone()), true, false).unwrap();
+        let explicit = manager_worker_config(None, role.clone(), Some(filled.clone()), true, false).unwrap();
         assert_eq!(explicit.model.as_deref(), Some("claude-opus-5-5"));
         // A named harness other than the default keeps its filled-in model.
         let mut other = filled;
         other.harness = mast_proto::HarnessId::Codex;
         other.model = Some("gpt-codex".into());
-        let kept = manager_worker_config(None, &role, Some(other), false, true).unwrap();
+        let kept = manager_worker_config(None, role, Some(other), false, true).unwrap();
         assert_eq!(kept.harness, mast_proto::HarnessId::Codex);
         assert_eq!(kept.model.as_deref(), Some("gpt-codex"));
     }

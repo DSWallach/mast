@@ -31,6 +31,22 @@ pub enum ResyncStatus {
     Applied,
     Declined,
     Failed,
+    /// The model found a discrepancy it cannot settle without a decision from
+    /// the user; each open question is a Required Action on the project.
+    NeedsDecision,
+}
+
+/// A discrepancy the model could not settle: who approved the change, what
+/// it covers, or whether it supersedes the pinned plan. `key` identifies the
+/// discrepancy across retries and names its Required Action.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResyncQuestion {
+    pub key: String,
+    pub text: String,
+    /// The conflicting documents or revisions, as the model named them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<String>,
 }
 
 /// One re-sync run. The proposal body lives in an engine-local file keyed by
@@ -64,6 +80,10 @@ pub struct ResyncJob {
     pub declined_hashes: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<String>,
+    /// Questions the latest successful check raised; kept through a failed
+    /// retry so the project never reads as uneventful while they are open.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<ResyncQuestion>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -215,6 +235,7 @@ mod tests {
             status: ResyncStatus::ReadyForReview,
             proposal_hash: Some("p".into()),
             declined_hashes: vec!["x".into()],
+            questions: vec![ResyncQuestion { key: "k".into(), text: "q".into(), sources: vec!["s".into()] }],
             ..Default::default()
         };
         let text = serde_json::to_string(&job).unwrap();

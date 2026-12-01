@@ -5,7 +5,7 @@ Wire contract commit: `8e3bd0f1` (branch `artifacts-engine`). Code:
 `crates/proto/src/agent.rs` (`agent_tools::tools::ARTIFACTS`), RPC names in
 `crates/rpc/src/lib.rs` (`methods::*ARTIFACT*`). Capability: `artifacts-v1`
 (`capabilities::ARTIFACTS_V1`). Agent conventions (binding for agents):
-`docs/planning-artifact-conventions.md` v1. Design: `docs/plans/planning-artifacts-design.md`.
+`docs/planning-artifact-conventions.md` v1. Design: `docs/internal/plans/planning-artifacts-design.md`.
 
 ## Decisions
 

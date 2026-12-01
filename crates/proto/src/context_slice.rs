@@ -27,7 +27,7 @@ If your role changes, request tools/list again for the current catalog.";
 
 /// The tools a Worker's catalog lists, in catalog order. `mast-mcp` serves the
 /// schemas; the context packet names them.
-pub const WORKER_TOOL_NAMES: [&str; 25] = [
+pub const WORKER_TOOL_NAMES: [&str; 26] = [
     "whoami",
     "get_chat",
     "read_chat",
@@ -53,6 +53,7 @@ pub const WORKER_TOOL_NAMES: [&str; 25] = [
     tools::RUN_COMMAND,
     tools::COMMAND_STATUS,
     tools::AWAIT_BACKGROUND,
+    tools::DIRECTIVE_PROPOSE,
 ];
 
 /// Verifiers (reviewers and auditors) read and review: they publish a review, follow command
@@ -74,10 +75,14 @@ pub const VERIFIER_TOOL_NAMES: [&str; 17] = [
 /// catalog, so the engine's role gate lets them through; each one authorizes its caller itself.
 /// `get_chat` and `read_chat` resolve reach with the first two; `report_to_parent` with
 /// `finalHandback` is the third, which the RPC surface handles after the same gate.
-pub const INTERNAL_TOOL_CALLS: [&str; 3] = [
+pub const INTERNAL_TOOL_CALLS: [&str; 7] = [
     tools::PROJECT_SCOPE_CHATS,
     tools::CHAT_ARCHIVE_INFO,
     tools::FINAL_HANDBACK,
+    tools::AGENT_RPC,
+    tools::PEER_CALL,
+    tools::CALL_ADMIT,
+    tools::CALL_RELEASE,
 ];
 
 /// Catalog description of `context_read_slice`.

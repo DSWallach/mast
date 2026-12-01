@@ -41,6 +41,7 @@ pub mod completion;
 mod git;
 mod store;
 pub mod terminal;
+use terminal::{BuildProvenance, RetryCause, SavedRetry, SavedTerminal, SavedVerdict};
 
 use crate::build_jobs::{BuildJobError, BuildJobs, JobState, NewJob};
 use crate::review_dispatch::ReviewerChoice;
@@ -250,10 +251,79 @@ pub struct LandRequest {
     pub discarding: bool,
     pub reviewer: Option<ReviewerChoice>,
     pub verdict: Option<ReviewVerdict>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) terminal: Option<SavedTerminal>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) saved_verdicts: Vec<SavedVerdict>,
+    /// The operation that created this attempt. Later adoption of a manual
+    /// request does not rewrite the origin of that request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) completion_operation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) retry: Option<SavedRetry>,
     /// Times the request was requeued because the target moved.
     pub attempts: u32,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+impl LandRequest {
+    fn reviewer_provenance(&self, chat_id: Option<String>) -> Option<ReviewerProvenance> {
+        self.reviewer.as_ref().map(|choice| ReviewerProvenance {
+            harness: choice.harness,
+            model: choice.model.clone(),
+            effort: None,
+            cross_family: choice.is_cross_family(),
+            chat_id,
+        })
+    }
+
+    pub(crate) fn terminal_result(&self) -> Option<TerminalResult> {
+        let terminal = self.terminal.as_ref()?;
+        Some(TerminalResult {
+            attempt_id: self.id.clone(),
+            implementing_chat_id: self.owner.chat_id.clone(),
+            work_item_id: self.work_item_id.clone(),
+            project_id: self.project_id.clone(),
+            tested_sha: self.tested_sha.clone(),
+            landed_sha: terminal.landed_sha.clone(),
+            outcome: terminal.outcome,
+            reason: self.reason.clone(),
+            routing: self.routing.clone(),
+            reviewer: self.reviewer_provenance(
+                self.verdict.as_ref().map(|v| v.reviewer_chat_id.clone()),
+            ),
+        })
+    }
+
+    fn save_terminal(&mut self, outcome: TerminalOutcome, landed_sha: Option<String>) {
+        self.terminal = Some(SavedTerminal {
+            outcome,
+            landed_sha,
+            build: BuildProvenance::current(),
+            operation_id: self.completion_operation_id.clone(),
+            device_id: Some(&self.owner.device_id)
+                .filter(|id| !id.is_empty())
+                .cloned(),
+        });
+    }
+
+    fn save_verdict(&mut self, verdict: &ReviewVerdict) {
+        if self.saved_verdicts.iter().any(|saved| {
+            saved.reviewer_chat_id == verdict.reviewer_chat_id
+                && saved.reviewed_sha == verdict.reviewed_sha
+        }) {
+            return;
+        }
+        self.saved_verdicts.push(SavedVerdict {
+            reviewed_sha: verdict.reviewed_sha.clone(),
+            reviewer_chat_id: verdict.reviewer_chat_id.clone(),
+            approved: verdict.approved,
+            at: now_ms(),
+            reviewer: self.reviewer_provenance(Some(verdict.reviewer_chat_id.clone())),
+            build: BuildProvenance::current(),
+        });
+    }
 }
 
 /// A work item's change reached a target ref.
@@ -301,6 +371,7 @@ struct Inner {
     land_hook: Mutex<Option<LandHook>>,
     /// Called once per terminal transition; see [`terminal`].
     terminal_sink: Mutex<Option<Arc<dyn TerminalSink>>>,
+    model_fit_sink: Mutex<Option<tokio::sync::mpsc::UnboundedSender<LandRequest>>>,
     /// Counts landings, so a watcher wakes on each one.
     landings: tokio::sync::watch::Sender<u64>,
 }
@@ -314,6 +385,7 @@ struct Changes {
 /// A notification waiting for the change lock to be released.
 enum Pending {
     Terminal(TerminalResult),
+    ModelFit(Box<LandRequest>),
     Landed(Box<(LandRequest, LandedRecord)>),
 }
 
@@ -430,6 +502,7 @@ impl MergeQueue {
                 changes: Mutex::new(Changes::default()),
                 land_hook: Mutex::new(None),
                 terminal_sink: Mutex::new(None),
+                model_fit_sink: Mutex::new(None),
                 landings: tokio::sync::watch::channel(0).0,
             }),
         })
@@ -460,44 +533,37 @@ impl MergeQueue {
             .unwrap_or_else(|e| e.into_inner()) = Some(sink);
     }
 
-    /// Report the end of `request`'s attempt. Call exactly once, where its
-    /// state becomes terminal.
-    fn emit_terminal(
+    /// Install the live sink and queue recovery under the same change lock,
+    /// so a new transition cannot overtake the saved requests at startup.
+    pub(crate) fn subscribe_model_fit(
         &self,
-        changes: &mut ChangeGuard<'_>,
-        request: &LandRequest,
-        outcome: TerminalOutcome,
-        landed_sha: Option<String>,
-    ) {
-        let has_sink = self
-            .inner
-            .terminal_sink
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some();
-        if !has_sink {
-            return;
+    ) -> Result<tokio::sync::mpsc::UnboundedReceiver<LandRequest>, MergeQueueError> {
+        let mut changes = self.changes();
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let mut requests = self.list()?;
+        requests.sort_by_key(|request| (request.updated_at, request.seq));
+        *self.inner.model_fit_sink.lock().unwrap_or_else(|e| e.into_inner()) = Some(sender);
+        for request in requests {
+            if request.terminal.is_some() || !request.saved_verdicts.is_empty() {
+                changes.push(Pending::ModelFit(Box::new(request)));
+            }
         }
-        let reviewer = request.reviewer.as_ref().map(|choice| ReviewerProvenance {
-            harness: choice.harness,
-            model: choice.model.clone(),
-            effort: None,
-            cross_family: choice.is_cross_family(),
-            chat_id: request.verdict.as_ref().map(|v| v.reviewer_chat_id.clone()),
-        });
-        let result = TerminalResult {
-            attempt_id: request.id.clone(),
-            implementing_chat_id: request.owner.chat_id.clone(),
-            work_item_id: request.work_item_id.clone(),
-            project_id: request.project_id.clone(),
-            tested_sha: request.tested_sha.clone(),
-            landed_sha,
-            outcome,
-            reason: request.reason.clone(),
-            routing: request.routing.clone(),
-            reviewer,
-        };
-        changes.push(Pending::Terminal(result));
+        Ok(receiver)
+    }
+
+    fn emit_model_fit(&self, changes: &mut ChangeGuard<'_>, request: &LandRequest) {
+        if self.inner.model_fit_sink.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+            changes.push(Pending::ModelFit(Box::new(request.clone())));
+        }
+    }
+
+    fn emit_terminal(&self, changes: &mut ChangeGuard<'_>, request: &LandRequest) {
+        if self.inner.terminal_sink.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+            && let Some(result) = request.terminal_result()
+        {
+            changes.push(Pending::Terminal(result));
+        }
+        self.emit_model_fit(changes, request);
     }
 
     /// Only the elected drainer calls callbacks. Concurrent and reentrant
@@ -535,6 +601,14 @@ impl MergeQueue {
                                     "merge queue: the terminal sink is slow; it delays notification delivery"
                                 );
                             }
+                        }
+                    }
+                    Pending::ModelFit(request) => {
+                        let sender = self.inner.model_fit_sink.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(sender) = sender.as_ref()
+                            && sender.send(request.as_ref().clone()).is_err()
+                        {
+                            tracing::warn!(attempt = %request.id, "model-fit queue receiver closed");
                         }
                     }
                     Pending::Landed(landing) => {
@@ -619,6 +693,7 @@ impl MergeQueue {
         let pin_lock = completion
             .map(|_| lock_pin_intents(&self.inner.root))
             .transpose()?;
+        let mut retry = None;
         let existing = if let Some(completion) = completion {
             // Another report could have bound this operation during resolution.
             if let Some(bound) = self.inner.store.for_completion(completion.operation_id)? {
@@ -628,15 +703,30 @@ impl MergeQueue {
                 &repo_key, &target_ref, &new.work_item_id, &tested,
             )?
         } else {
-            self.inner
-                .store
-                .latest_matching(&repo_key, &target_ref, &new.work_item_id, &tested)?
-                .filter(|request| {
-                    !matches!(
-                        request.state,
-                        LandState::Conflicted | LandState::Failed | LandState::Cancelled
-                    )
-                })
+            let previous = self.inner.store.latest_matching(
+                &repo_key,
+                &target_ref,
+                &new.work_item_id,
+                &tested,
+            )?;
+            previous.filter(|request| {
+                let new_attempt = matches!(
+                    request.state,
+                    LandState::Conflicted | LandState::Failed | LandState::Cancelled
+                );
+                if new_attempt && request.owner == new.owner {
+                    let cause = match request.terminal.as_ref().map(|terminal| terminal.outcome) {
+                        Some(TerminalOutcome::GateFailed) => Some(RetryCause::GateFailure),
+                        Some(TerminalOutcome::Infra(_)) => Some(RetryCause::Infrastructure),
+                        _ => None,
+                    };
+                    retry = cause.map(|cause| SavedRetry {
+                        attempt_id: request.id.clone(),
+                        cause,
+                    });
+                }
+                !new_attempt
+            })
         };
         if let Some(existing) = existing {
             let same_inputs = existing.project_id == new.project_id
@@ -703,10 +793,18 @@ impl MergeQueue {
             discarding: false,
             reviewer,
             verdict: None,
+            terminal: None,
+            saved_verdicts: Vec::new(),
+            completion_operation_id: completion
+                .map(|submission| submission.operation_id.to_owned()),
+            retry,
             attempts: 0,
             created_at: now,
             updated_at: now,
         };
+        if request.state == LandState::Conflicted {
+            request.save_terminal(TerminalOutcome::Conflicted, None);
+        }
         if let Some(completion) = completion {
             let accept = |request: &mut LandRequest| {
                 completion.commit(|| self.inner.store.insert(request, Some(completion.operation_id)))
@@ -740,7 +838,7 @@ impl MergeQueue {
             self.inner.store.insert(&mut request, None)?;
         }
         if request.state == LandState::Conflicted {
-            self.emit_terminal(&mut changes, &request, TerminalOutcome::Conflicted, None);
+            self.emit_terminal(&mut changes, &request);
         }
         Ok(request)
     }
@@ -827,9 +925,11 @@ impl MergeQueue {
         verdict.summary = cut(&verdict.summary, MAX_NOTE_BYTES);
         let approved = verdict.approved;
         let summary = verdict.summary.clone();
+        request.save_verdict(&verdict);
         request.verdict = Some(verdict);
         if approved {
             self.save(&mut request)?;
+            self.emit_model_fit(&mut changes, &request);
         } else {
             self.cancel_build(&mut request);
             self.finish(
@@ -994,8 +1094,9 @@ impl MergeQueue {
     ) -> Result<StepOutcome, MergeQueueError> {
         request.state = state;
         request.reason = Some(reason);
+        request.save_terminal(outcome, None);
         self.save(request)?;
-        self.emit_terminal(changes, request, outcome, None);
+        self.emit_terminal(changes, request);
         self.clean_up(request);
         Ok(Self::advanced(request))
     }
@@ -1488,13 +1589,9 @@ impl MergeQueue {
             doc_deltas: request.doc_deltas.clone(),
             landed_at: request.updated_at,
         };
+        request.save_terminal(TerminalOutcome::Landed, Some(landing.landed_sha.clone()));
         self.inner.store.save_landed(request, &landing)?;
-        self.emit_terminal(
-            changes,
-            request,
-            TerminalOutcome::Landed,
-            Some(landing.landed_sha.clone()),
-        );
+        self.emit_terminal(changes, request);
         changes.push(Pending::Landed(Box::new((request.clone(), landing))));
         self.clean_up(request);
         Ok(())

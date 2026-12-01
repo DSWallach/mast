@@ -17,7 +17,10 @@ use mast_proto::agent_tools::{self, AgentOrigin};
 use mast_proto::{
     Chat, Device, HarnessId, Model, ReasoningLevel, Session, SessionStatus, Space, SteeringMode,
 };
-use mast_rpc::{RpcClient, RpcError, connect_ws_bearer, methods};
+use mast_rpc::{RpcClient, RpcError, connect_ws_bearer, connect_ws_peer, methods};
+
+/// Tag a paired-device dial from this server carries so the peer serves it its read allowlist only; a local engine ignores it.
+const PEER_CLIENT_TAG: &str = "mcp";
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc};
@@ -92,13 +95,58 @@ pub enum TurnOutcome {
     TimedOut,
 }
 
+/// The calls a paired-device server makes against its peer on an agent's
+/// behalf: the writes above plus the bundle calls of `peer_push_branch` and
+/// `peer_fetch_branch`.
+/// Each is admitted at the local engine just before it is sent, so a push
+/// stops at its next chunk once the chat is handed off.
+const PEER_WRITES: [&str; 7] = [
+    methods::MUTATE,
+    methods::QUEUE_COMMAND,
+    methods::QUEUE_MESSAGE,
+    methods::REPORT_TO_PARENT,
+    mast_proto::peer_link::PEER_GIT_PUT,
+    mast_proto::peer_link::PEER_GIT_APPLY,
+    // Starts a fetch, whose branch is then written to a local repo.
+    mast_proto::peer_link::PEER_GIT_BUNDLE,
+];
+
+/// The engine calls an agent's native tools write through. With a Run token
+/// they go through the engine's `agent_rpc` (admitted, counted, and refused
+/// once the chat was handed off) instead of as plain calls.
+const AGENT_WRITES: [&str; 4] = [
+    methods::MUTATE,
+    methods::QUEUE_COMMAND,
+    methods::QUEUE_MESSAGE,
+    methods::REPORT_TO_PARENT,
+];
+
 pub struct Mast {
     url: String,
     token: Option<String>,
+    /// For a paired-device server: the local engine's address and the Run
+    /// token, used only to admit a mutation there before it starts.
+    admission: Option<(String, String)>,
     /// Bearer for a paired peer's listener; `None` for the local engine.
     bearer: Option<String>,
     rpc: Mutex<Option<Arc<RpcClient>>>,
+    /// A view of a paired device that runs through the local engine: every call
+    /// goes out as that engine's `peer_call` with the Run token, so a handed-off
+    /// chat is refused there and a write is recorded until the peer answers.
+    via: Option<PeerVia>,
 }
+
+struct PeerVia {
+    peer: String,
+    local: Arc<Mast>,
+}
+
+/// The peer's capability probe before a bundle is sent; the engine's `peer_call`
+/// sends it as it is (it has no effect to settle).
+const PEER_PREFLIGHT: &str = "PeerPreflight";
+
+/// How often a watch opened through a peer view asks the peer again.
+const VIA_POLL: Duration = Duration::from_secs(2);
 
 impl Mast {
     /// Lazy dialer: nothing connects until the first tool call, so `zeron
@@ -107,8 +155,10 @@ impl Mast {
         Self {
             url,
             token,
+            admission: None,
             bearer: None,
             rpc: Mutex::new(None),
+            via: None,
         }
     }
 
@@ -118,8 +168,70 @@ impl Mast {
         Self {
             url,
             token: None,
+            admission: None,
             bearer: Some(bearer),
             rpc: Mutex::new(None),
+            via: None,
+        }
+    }
+
+    /// The paired device `peer`, reached through this server's own engine: its
+    /// reads and writes go out as `peer_call`, authenticated by the Run token
+    /// this server holds, which never leaves it.
+    pub fn peer_view(local: Arc<Mast>, peer: &str) -> anyhow::Result<Mast> {
+        if !local.has_token() || local.is_peer() {
+            bail!("`peer` is available to agents Mast started in a project's chat, through the mast-agent server");
+        }
+        Ok(Self {
+            url: String::new(),
+            token: None,
+            admission: None,
+            bearer: None,
+            rpc: Mutex::new(None),
+            via: Some(PeerVia { peer: peer.to_owned(), local }),
+        })
+    }
+
+    /// Let a paired-device server admit its mutations at the local engine
+    /// (`local_url`, with the Run `token`) before it starts them.
+    pub fn with_admission(mut self, local_url: String, token: String) -> Self {
+        self.admission = Some((local_url, token));
+        self
+    }
+
+    /// Ask the local engine to admit a mutation this paired-device server is
+    /// about to run for the agent: a chat that was handed off is refused, and
+    /// the call stays counted until [`Self::release`]. `None` without admission.
+    pub async fn admit(&self, tool: &str) -> anyhow::Result<Option<String>> {
+        let Some((url, token)) = &self.admission else {
+            return Ok(None);
+        };
+        let client = connect_ws_bearer(url, None)
+            .await
+            .map_err(|e| anyhow!("no Mast engine listening at {url} ({e}) — is Mast running?"))?;
+        let reply = client
+            .call(
+                agent_tools::TOOL_CALL_METHOD,
+                json!({ "token": token, "tool": agent_tools::tools::CALL_ADMIT, "arguments": { "tool": tool } }),
+            )
+            .await
+            .map_err(|e| anyhow!("{e}"))?;
+        Ok(reply.get("lease").and_then(Value::as_str).map(str::to_owned))
+    }
+
+    /// End an admission; best effort (the engine drops one that is never
+    /// released after two minutes).
+    pub async fn release(&self, lease: &str) {
+        let Some((url, token)) = &self.admission else {
+            return;
+        };
+        if let Ok(client) = connect_ws_bearer(url, None).await {
+            let _ = client
+                .call(
+                    agent_tools::TOOL_CALL_METHOD,
+                    json!({ "token": token, "tool": agent_tools::tools::CALL_RELEASE, "arguments": { "lease": lease } }),
+                )
+                .await;
         }
     }
 
@@ -128,8 +240,10 @@ impl Mast {
         Self {
             url: String::new(),
             token,
+            admission: None,
             bearer: None,
             rpc: Mutex::new(Some(Arc::new(client))),
+            via: None,
         }
     }
 
@@ -142,6 +256,12 @@ impl Mast {
 
     /// Whether this server proxies a paired device's engine (`MAST_PEER_URL`).
     pub fn is_peer(&self) -> bool {
+        self.bearer.is_some() || self.via.is_some()
+    }
+
+    /// Whether this server is a direct registration of a paired device: it
+    /// reads there and writes nothing.
+    pub fn is_direct_peer(&self) -> bool {
         self.bearer.is_some()
     }
 
@@ -173,10 +293,11 @@ impl Mast {
         let token = self.token.as_deref().ok_or_else(|| {
             anyhow!("{tool} is only available to agents Mast started in a project's chat")
         })?;
-        self.call(
+        // Boxed: `call` routes agent writes back through here.
+        Box::pin(self.call(
             agent_tools::TOOL_CALL_METHOD,
             json!({ "token": token, "tool": tool, "arguments": arguments }),
-        )
+        ))
         .await
     }
 
@@ -188,7 +309,7 @@ impl Mast {
         if self.url.is_empty() {
             bail!("engine connection closed");
         }
-        let client = connect_ws_bearer(&self.url, self.bearer.as_deref()).await.map_err(|e| {
+        let client = connect_ws_peer(&self.url, self.bearer.as_deref(), Some(PEER_CLIENT_TAG)).await.map_err(|e| {
             if self.bearer.is_some() && e.to_string().contains("401 Unauthorized") {
                 anyhow!(
                     "the peer at {} rejected this token (revoked, expired, or never paired); run `mast peer add` again",
@@ -213,6 +334,44 @@ impl Mast {
     /// Unary call with one reconnect on a closed socket (the engine
     /// restarted underneath a long-lived agent session).
     pub async fn call(&self, method: &str, params: Value) -> anyhow::Result<Value> {
+        if let Some(via) = &self.via {
+            return Self::call_via(via, method, params).await;
+        }
+        // A write made for an agent runs inside the engine's counted, hand-off
+        // checked `agent_rpc`, so a predecessor's late write is refused and an
+        // admitted one is finished before its successor starts.
+        if self.token.is_some() && !self.is_peer() && AGENT_WRITES.contains(&method) {
+            return self
+                .agent_tool(agent_tools::tools::AGENT_RPC, json!({ "method": method, "params": params }))
+                .await;
+        }
+        // A paired-device server admits each write at the local engine just before
+        // it sends it and releases it after the reply: the call is counted for
+        // exactly as long as the write runs, never through a wait.
+        if self.is_peer() && self.admission.is_some() && PEER_WRITES.contains(&method) {
+            let lease = self.admit(method).await?;
+            let result = self.call_direct(method, params).await;
+            if let Some(lease) = lease {
+                self.release(&lease).await;
+            }
+            return result;
+        }
+        self.call_direct(method, params).await
+    }
+
+    /// One call to the paired device, sent by the local engine as `peer_call`.
+    /// The peer's writes are recorded there until the peer has answered for
+    /// them; everything else is a read.
+    async fn call_via(via: &PeerVia, method: &str, params: Value) -> anyhow::Result<Value> {
+        let snapshot = !PEER_WRITES.contains(&method) && method != PEER_PREFLIGHT;
+        Box::pin(via.local.agent_tool(
+            agent_tools::tools::PEER_CALL,
+            json!({ "peer": via.peer, "method": method, "params": params, "snapshot": snapshot }),
+        ))
+        .await
+    }
+
+    async fn call_direct(&self, method: &str, params: Value) -> anyhow::Result<Value> {
         let client = self.client().await?;
         match client.call(method, params.clone()).await {
             Err(RpcError::Closed) => {
@@ -233,6 +392,9 @@ impl Mast {
         method: &str,
         params: Value,
     ) -> anyhow::Result<mpsc::Receiver<Value>> {
+        if let Some(via) = &self.via {
+            return Self::poll_via(via, method, params).await;
+        }
         let client = self.client().await?;
         match client.subscribe(method, params.clone()).await {
             Err(RpcError::Closed) => {
@@ -247,8 +409,42 @@ impl Mast {
         }
     }
 
+    /// A watch through a peer view: the engine can only return a watch's first
+    /// frame, so each item here is a fresh snapshot, asked again every
+    /// [`VIA_POLL`] until the receiver is dropped.
+    async fn poll_via(via: &PeerVia, method: &str, params: Value) -> anyhow::Result<mpsc::Receiver<Value>> {
+        let first = Self::call_via(via, method, params.clone()).await?;
+        let (tx, rx) = mpsc::channel(1);
+        let (peer, local, method) = (via.peer.clone(), via.local.clone(), method.to_owned());
+        tokio::spawn(async move {
+            let via = PeerVia { peer, local };
+            if tx.send(first).await.is_err() {
+                return;
+            }
+            loop {
+                tokio::select! {
+                    _ = tx.closed() => return,
+                    _ = tokio::time::sleep(VIA_POLL) => {}
+                }
+                match Self::call_via(&via, &method, params.clone()).await {
+                    Ok(item) => {
+                        if tx.send(item).await.is_err() {
+                            return;
+                        }
+                    }
+                    // The watch ends; the caller resubscribes or times out.
+                    Err(_) => return,
+                }
+            }
+        });
+        Ok(rx)
+    }
+
     /// First item of a watch stream, then cancel it.
     pub async fn snapshot(&self, method: &str, params: Value) -> anyhow::Result<Value> {
+        if let Some(via) = &self.via {
+            return Self::call_via(via, method, params).await;
+        }
         let mut rx = self.subscribe(method, params).await?;
         match tokio::time::timeout(SNAPSHOT_TIMEOUT, rx.recv()).await {
             Ok(Some(item)) => Ok(item),
@@ -657,6 +853,50 @@ pub fn short(id: &str) -> &str {
 mod tests {
     use super::*;
     use chrono::Utc;
+
+    /// Every method this server sends a paired device must be a write it hides
+    /// behind the `peer` argument or a read the peer's allowlist serves.
+    #[test]
+    fn every_peer_read_the_mcp_server_makes_is_on_the_peer_read_allowlist() {
+        let writes: Vec<&str> = PEER_WRITES.iter().chain(AGENT_WRITES.iter()).copied().collect();
+        let mut sent = Vec::new();
+        for source in [include_str!("mast.rs"), include_str!("peer_git.rs"), include_str!("tools.rs")] {
+            let source = source.split("#[cfg(test)]").next().unwrap();
+            for token in source.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == ':')) {
+                let is_method = token.starts_with("methods::");
+                let is_git_call = token.starts_with("wire::PEER_GIT_") && !token.contains("BYTES");
+                if is_method || is_git_call {
+                    sent.push(token.to_string());
+                }
+            }
+        }
+        assert!(sent.len() > 10, "the scan found the call sites");
+        for token in sent {
+            let value = match token.as_str() {
+                "methods::LOCAL_DEVICE" => methods::LOCAL_DEVICE,
+                "methods::ENGINE_INFO" => methods::ENGINE_INFO,
+                "methods::WATCH_DEVICES" => methods::WATCH_DEVICES,
+                "methods::WATCH_SPACES" => methods::WATCH_SPACES,
+                "methods::WATCH_CHATS" => methods::WATCH_CHATS,
+                "methods::WATCH_SESSIONS" => methods::WATCH_SESSIONS,
+                "methods::WATCH_DOC_MESSAGES" => methods::WATCH_DOC_MESSAGES,
+                "methods::WATCH_WORK_OUTLINE" => methods::WATCH_WORK_OUTLINE,
+                "methods::LIST_HARNESSES" => methods::LIST_HARNESSES,
+                "methods::LIST_MODELS" => methods::LIST_MODELS,
+                "wire::PEER_GIT_READ" => mast_proto::peer_link::PEER_GIT_READ,
+                "wire::PEER_GIT_BUNDLE" => mast_proto::peer_link::PEER_GIT_BUNDLE,
+                "methods::MUTATE" | "methods::QUEUE_COMMAND" | "methods::QUEUE_MESSAGE" | "methods::REPORT_TO_PARENT"
+                | "wire::PEER_GIT_PUT" | "wire::PEER_GIT_APPLY" => continue,
+                // Local-engine only: `with_remote_parent` skips it on a peer connection.
+                "methods::GET_REMOTE_PARENT" => continue,
+                other => panic!("{other} is sent by the MCP server but is neither a listed write nor a known peer read; add it to PEER_READ_ALLOWLIST or the write lists"),
+            };
+            assert!(
+                writes.contains(&value) || mast_engine::peer_link::PEER_READ_ALLOWLIST.contains(&value),
+                "{value} is sent to a peer but is not on PEER_READ_ALLOWLIST"
+            );
+        }
+    }
 
     fn chat(id: &str, title: Option<&str>) -> Chat {
         Chat {

@@ -48,6 +48,7 @@ fn item(id: &str, parent: Option<&str>, title: &str, inherit: bool) -> WorkItemV
         external_sync_state: None,
         is_project: false,
         worker_destination_id: None,
+        model_defaults: Default::default(),
         queue_order_key: None,
         queue_prerequisites: Vec::new(),
         queue_completion: Default::default(),
@@ -414,12 +415,66 @@ fn pre_rename_revision_preserves_its_pinned_envelope_bytes() {
     verify_revision_body(&body).unwrap();
     let envelope = InstructionEnvelope::from_revision("pre-rename", &body).unwrap();
     assert_eq!(envelope.revision_hash, GOLDEN_V1_HASH);
-    assert_eq!(envelope_sha256(&envelope.rendered), body.envelope_sha256);
-    assert!(
-        envelope
-            .rendered
-            .ends_with("</zeron_work_outline_instructions>\n")
+    let stored = verified_revision_envelope(&body).unwrap();
+    assert_eq!(envelope_sha256(&stored), body.envelope_sha256);
+    assert!(stored.ends_with("</zeron_work_outline_instructions>\n"));
+    assert_eq!(
+        envelope.rendered,
+        format!("{stored}\n{PRECEDENCE_LADDER_GUIDANCE}")
     );
+}
+
+#[test]
+fn the_ladder_is_host_owned_and_no_synced_field_changes_what_is_delivered() {
+    let fresh = build_revision_body(golden_entries()).unwrap();
+    // The stored digest and hash are what the build before the ladder wrote,
+    // so a host that predates it verifies the synced revision unchanged.
+    assert_eq!(fresh.hash, GOLDEN_V1_HASH);
+    assert_eq!(fresh.envelope_sha256, GOLDEN_V1_ENVELOPE_SHA256);
+    verify_revision_body(&fresh).unwrap();
+    let delivered = InstructionEnvelope::from_revision("r", &fresh).unwrap();
+    let stored = verified_revision_envelope(&fresh).unwrap();
+    assert_eq!(
+        delivered.rendered,
+        format!("{stored}\n{PRECEDENCE_LADDER_GUIDANCE}")
+    );
+    assert!(delivered.rendered.contains("5. History:"));
+
+    // A revision pinned before the ladder: its own bytes re-render exactly,
+    // and the delivered text is those bytes plus the same host block.
+    for (tag, closing) in [
+        (ENVELOPE_TAG, "</mast_work_outline_instructions>\n"),
+        (LEGACY_ENVELOPE_TAG, "</zeron_work_outline_instructions>\n"),
+    ] {
+        let mut pinned = fresh.clone();
+        let bytes = render_v1_envelope(&pinned.entries, &pinned.hash, tag);
+        pinned.envelope_sha256 = envelope_sha256(&bytes);
+        verify_revision_body(&pinned).unwrap();
+        let envelope = InstructionEnvelope::from_revision("pinned", &pinned).unwrap();
+        assert!(bytes.ends_with(closing));
+        assert_eq!(envelope.rendered, format!("{bytes}\n{PRECEDENCE_LADDER_GUIDANCE}"));
+    }
+
+    // Nothing in the synced row selects the rendering. A body that carries an
+    // extra field, whatever its value, delivers the same prompt under the
+    // same pin.
+    let wire = serde_json::to_value(&fresh).unwrap();
+    for flag in [true, false] {
+        let mut with = wire.clone();
+        with["ladder"] = json!(flag);
+        let body: InstructionRevisionBody = serde_json::from_value(with).unwrap();
+        let again = InstructionEnvelope::from_revision("r", &body).unwrap();
+        assert_eq!(again, delivered);
+    }
+    assert!(wire.get("ladder").is_none());
+
+    // A digest that names neither of the revision's renderings is refused.
+    let mut tampered = fresh;
+    tampered.envelope_sha256 = "0".repeat(64);
+    assert!(matches!(
+        InstructionEnvelope::from_revision("r", &tampered),
+        Err(IntegrityError::EnvelopeMismatch { .. })
+    ));
 }
 
 #[test]
@@ -625,7 +680,10 @@ fn envelope_from_revision_verifies_and_pins() {
     let body = build_revision_body(golden_entries()).unwrap();
     let envelope = InstructionEnvelope::from_revision("rev-1", &body).unwrap();
     assert_eq!(envelope.revision_hash, GOLDEN_V1_HASH);
-    assert_eq!(envelope.envelope_sha256, GOLDEN_V1_ENVELOPE_SHA256);
+    // The stored digest names the revision's own bytes; the delivered digest
+    // also covers the host's ladder.
+    assert_eq!(body.envelope_sha256, GOLDEN_V1_ENVELOPE_SHA256);
+    assert_ne!(envelope.envelope_sha256, GOLDEN_V1_ENVELOPE_SHA256);
     assert_eq!(
         envelope_sha256(&envelope.rendered),
         envelope.envelope_sha256
@@ -1463,4 +1521,147 @@ fn the_manager_role_text_follows_the_projects_worker_model() {
     let stacked = stack_manager_role_entry(Vec::new(), Some(&role));
     assert!(stacked[0].text.contains("gpt-codex"));
     assert!(!stacked[0].text.contains("claude-sonnet-5-5"));
+}
+
+// ── Manager role in the budget meter ────────────────────────────────────────
+
+fn role_chars_of(role: Option<&crate::StandingRole>) -> usize {
+    stack_manager_role_entry(Vec::new(), role)[0]
+        .text
+        .chars()
+        .count()
+}
+
+#[test]
+fn the_meter_puts_the_manager_role_first_and_recounts_the_totals() {
+    let (items, instructions) = fixture(true, true);
+    let bare = resolve_effective_instructions_in("w-leaf", &items, &instructions);
+    let metered = bare.clone().with_manager_role(None);
+    let role = role_chars_of(None);
+
+    assert_eq!(metered.entry_count, bare.entry_count + 1);
+    assert_eq!(metered.rendered_chars, bare.rendered_chars + role as u32);
+    assert_eq!(
+        metered.entries[0].instruction_id,
+        crate::MANAGER_ROLE_INSTRUCTION_ID
+    );
+    assert_eq!(&ids(&metered)[1..], ids(&bare).as_slice());
+    assert_eq!(
+        metered.entries.iter().map(|e| e.order).collect::<Vec<_>>(),
+        (0..metered.entry_count).collect::<Vec<_>>()
+    );
+    assert!(metered.within_budget);
+    assert!(metered.budget_error.is_none());
+    // The role text is the same one a Manager's revision stacks.
+    let texts = |entries: Vec<InstructionRevisionEntry>| {
+        entries
+            .into_iter()
+            .map(|e| (e.instruction_id, e.text))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        texts(metered.revision_entries()),
+        texts(stack_manager_role_entry(bare.revision_entries(), None))
+    );
+}
+
+#[test]
+fn the_meter_counts_the_role_of_the_projects_worker_model() {
+    let (items, instructions) = fixture(true, true);
+    let bare = resolve_effective_instructions_in("w-leaf", &items, &instructions);
+    let role = crate::StandingRole {
+        id: "manager:w-root".into(),
+        role: crate::StandingRoleKind::Manager,
+        scope_item_id: "w-root".into(),
+        current_chat_id: None,
+        chain: Vec::new(),
+        fallback_chain: Vec::new(),
+        state: crate::StandingRoleState::Idle,
+        worker_model: Some(crate::StandingRoleModel {
+            harness: "claude-code".into(),
+            model: Some("a-worker-model-with-a-long-name".into()),
+        }),
+        read_only: None,
+    };
+    let default_chars = role_chars_of(None);
+    let model_chars = role_chars_of(Some(&role));
+    assert!(model_chars > default_chars);
+
+    let metered = bare.clone().with_manager_role(Some(&role));
+    assert_eq!(metered.rendered_chars, bare.rendered_chars + model_chars as u32);
+    assert!(metered.entries[0]
+        .text
+        .contains("a-worker-model-with-a-long-name"));
+}
+
+#[test]
+fn the_meter_flags_the_role_entry_as_the_one_that_tips_the_entry_count() {
+    let (items, mut instructions) = fixture(true, true);
+    // The fixture leaf carries six entries; 25 more make 31, which fits
+    // with the role as the 32nd.
+    let extra = |count: usize| -> Vec<WorkItemInstructionView> {
+        (0..count)
+            .map(|n| instruction(&format!("i-z{n:02}"), Some("w-leaf"), "b0", "x"))
+            .collect()
+    };
+    instructions.extend(extra(25));
+    let bare = resolve_effective_instructions_in("w-leaf", &items, &instructions);
+    assert_eq!(bare.entry_count, 31);
+    let at_limit = bare.with_manager_role(None);
+    assert_eq!(at_limit.entry_count, 32);
+    assert!(at_limit.within_budget, "{:?}", at_limit.budget_error);
+
+    instructions.extend((25..26).map(|n| {
+        instruction(&format!("i-z{n:02}"), Some("w-leaf"), "b0", "x")
+    }));
+    let bare = resolve_effective_instructions_in("w-leaf", &items, &instructions);
+    assert!(bare.within_budget);
+    let over = bare.with_manager_role(None);
+    assert_eq!(over.entry_count, 33);
+    assert!(!over.within_budget);
+    let error = over.budget_error.unwrap();
+    assert!(error.contains("at most 32"), "{error}");
+    assert!(error.contains("built-in Manager role"), "{error}");
+}
+
+#[test]
+fn the_meter_flags_the_role_text_as_the_characters_that_tip_the_budget() {
+    let (items, mut instructions) = fixture(true, true);
+    let role = role_chars_of(None);
+    let bare = resolve_effective_instructions_in("w-leaf", &items, &instructions);
+    let limit = crate::limits::MAX_EFFECTIVE_INSTRUCTION_CHARS;
+    let room = limit - bare.rendered_chars as usize - role;
+    // The room can exceed one instruction's limit, so it is split into chunks.
+    let base = instructions.len();
+    let fill = |instructions: &mut Vec<_>, chars: usize| {
+        instructions.truncate(base);
+        let mut left = chars;
+        let mut n = 0;
+        while left > 0 {
+            let part = left.min(3_000);
+            instructions.push(instruction(&format!("i-fill{n}"), Some("w-leaf"), "b0", &"y".repeat(part)));
+            left -= part;
+            n += 1;
+        }
+    };
+
+    // Exactly filling the budget beside the role is within it.
+    fill(&mut instructions, room);
+    let fits = resolve_effective_instructions_in("w-leaf", &items, &instructions)
+        .with_manager_role(None);
+    assert_eq!(fits.rendered_chars as usize, limit);
+    assert!(fits.within_budget, "{:?}", fits.budget_error);
+
+    // One more character fits alone but not beside the role, and the error
+    // reports the role's own length.
+    fill(&mut instructions, room + 1);
+    let alone = resolve_effective_instructions_in("w-leaf", &items, &instructions);
+    assert!(alone.within_budget);
+    let over = alone.with_manager_role(None);
+    assert!(!over.within_budget);
+    let error = over.budget_error.unwrap();
+    assert!(
+        error.contains(&format!("the total includes the {role}-character built-in Manager role")),
+        "{error}"
+    );
 }

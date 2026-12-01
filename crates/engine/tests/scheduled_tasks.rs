@@ -101,6 +101,42 @@ async fn scheduled_launch_is_durable_idempotent_and_tagged() {
 }
 
 #[tokio::test]
+async fn a_model_only_models_json_offers_can_be_scheduled() {
+    let dir = tempfile::tempdir().unwrap();
+    let profile = EngineProfile::development(dir.path(), "org", "user");
+    let file = profile.device_root().join("models.json");
+    std::fs::create_dir_all(profile.device_root()).unwrap();
+    let core = EngineCore::assemble_with_profile(
+        profile,
+        Arc::new(default_registry()),
+        HarnessId::Mock,
+        None,
+    )
+    .unwrap();
+    let mut d = draft(dir.path());
+    d.enabled = true;
+    d.config.model = Some("file-only-model".into());
+    let save = |id: &str| ScheduledTasksRequest::Save {
+        id: id.into(),
+        expected_revision: 0,
+        draft: d.clone(),
+        operation_id: format!("save-{id}"),
+    };
+    assert!(
+        core.scheduled_tasks.request(save("without-file")).await.is_err(),
+        "an unknown model is refused"
+    );
+    std::fs::write(
+        &file,
+        r#"{"format":"mast.models/v1","harnesses":{"mock":{"models":[
+            {"id":"file-only-model","label":"File only","reasoningLevels":["medium"]}]}}}"#,
+    )
+    .unwrap();
+    core.scheduled_tasks.request(save("with-file")).await.unwrap();
+    core.shutdown().await;
+}
+
+#[tokio::test]
 async fn rejects_unavailable_model_options_and_foreign_space() {
     let dir = tempfile::tempdir().unwrap();
     let core = EngineCore::assemble_with_profile(
@@ -2130,6 +2166,10 @@ async fn context_heavy_standing_run_rotates_and_moves_assistant_designation() {
     let predecessor = core.workspace.chat(&before).unwrap().unwrap();
     assert!(predecessor.archived && predecessor.is_standing_role_predecessor());
     assert_eq!(core.sessions.agent_tokens().personal_assistant().get().unwrap().chat_id, after);
+    // No dialog recorded a pin intent, so the shell must move a local pin.
+    assert!(core.workspace.sidebar_preferences_snapshot().local_handoffs.iter().any(|handoff| {
+        handoff.source == before && handoff.successor == after && handoff.automatic
+    }));
     core.shutdown().await;
 }
 

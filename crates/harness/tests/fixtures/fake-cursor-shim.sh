@@ -24,7 +24,7 @@ case "$first" in
 *scenario:echo*)
   emit '{"ev":"ready","agentId":"agent-echo","model":"auto"}'
   case "$first" in
-  *'"mcpServers":{"mast-agent":{'*'"command":"/opt/zeron/bin/zeron"'*) emit '{"ev":"text","text":"mcp:yes"}' ;;
+  *'"mcpServers":{"mast-agent":{'*'"command":"/opt/mast/bin/mast"'*) emit '{"ev":"text","text":"mcp:yes"}' ;;
   *) emit '{"ev":"text","text":"mcp:no"}' ;;
   esac
   case "$first" in

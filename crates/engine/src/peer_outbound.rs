@@ -283,7 +283,7 @@ async fn client_for(link: &mut Link) -> Result<Arc<RpcClient>, PollError> {
     if let Some(client) = &link.client {
         return Ok(client.clone());
     }
-    match mast_rpc::connect_ws_bearer(&link.saved.url, Some(&link.saved.token)).await {
+    match mast_rpc::connect_ws_peer(&link.saved.url, Some(&link.saved.token), Some(crate::peer_link::CLIENT_ENGINE_LINK)).await {
         Ok(client) => {
             let client = Arc::new(client);
             link.client = Some(client.clone());
@@ -304,7 +304,19 @@ async fn poll_once(link: &mut Link, wakes: &OrchestratorWakes) -> Result<(), Pol
     let client = client_for(link).await?;
     let peer = link.saved.name.clone();
     let wakes = wakes.clone();
-    let parents = collect_reports(&client, &peer, move |peer, report| {
+    // The first reply proves the link is up. Withdraw the link-down notices
+    // before any recovered report is ingested, so no wake those reports start
+    // can still carry a stale "link is down".
+    let was_down = link.outage.is_some();
+    let reachable = {
+        let (wakes, peer) = (wakes.clone(), peer.clone());
+        async move {
+            if was_down {
+                wakes.note_peer_reachable(&peer).await;
+            }
+        }
+    };
+    let parents = collect_reports(&client, &peer, reachable, move |peer, report| {
         let wakes = wakes.clone();
         async move { wakes.report_from_peer(&peer, &report).await }
     })
@@ -319,8 +331,9 @@ async fn poll_once(link: &mut Link, wakes: &OrchestratorWakes) -> Result<(), Pol
 /// acknowledge the ones it took. A report `deliver` refuses (`Err`) stays on the
 /// peer and is passed over on the next page, so reports for one parent that
 /// cannot take them (an archived chat) never hold back the rest of the queue.
-async fn collect_reports<F, Fut>(client: &RpcClient, peer: &str, mut deliver: F) -> Result<Vec<String>, PollError>
+async fn collect_reports<R, F, Fut>(client: &RpcClient, peer: &str, reachable: R, mut deliver: F) -> Result<Vec<String>, PollError>
 where
+    R: std::future::Future<Output = ()>,
     F: FnMut(String, wire::PeerReportItem) -> Fut,
     Fut: std::future::Future<Output = Result<PeerReportOutcome, String>>,
 {
@@ -328,12 +341,16 @@ where
     let mut held = 0usize;
     let mut parents: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
+    let mut reachable = Some(reachable);
     for _ in 0..MAX_PAGES_PER_POLL {
         let reply = client
             .call(wire::PEER_REPORTS, serde_json::to_value(wire::PeerReportsParams { skip: held }).unwrap_or_default())
             .await
             .map_err(|e| PollError::Transient(e.to_string()))?;
         let reply: wire::PeerReportsReply = serde_json::from_value(reply).map_err(|e| PollError::Transient(format!("unexpected reply: {e}")))?;
+        if let Some(reachable) = reachable.take() {
+            reachable.await;
+        }
         let full_page = reply.reports.len() >= wire::PEER_REPORTS_PAGE;
         if parents.is_empty() {
             parents = reply.parents;
@@ -398,7 +415,7 @@ mod tests {
         let code = registry.open_pairing().unwrap();
         let pairing = mast_rpc::connect_ws_bearer(&url, Some(&format!("{PAIRING_PREFIX}{code}"))).await.unwrap();
         let token = pairing.call(PEER_PAIR_METHOD, serde_json::json!({"label": "fedora"})).await.unwrap()["token"].as_str().unwrap().to_string();
-        let client = mast_rpc::connect_ws_bearer(&url, Some(&token)).await.unwrap();
+        let client = mast_rpc::connect_ws_peer(&url, Some(&token), Some(crate::peer_link::CLIENT_ENGINE_LINK)).await.unwrap();
         let peer_id = registry.list()[0].id.clone();
         (dir, registry, client, peer_id)
     }
@@ -422,7 +439,7 @@ mod tests {
         let attempts = Arc::new(Mutex::new(0usize));
         let run = || {
             let (delivered, attempts) = (delivered.clone(), attempts.clone());
-            collect_reports(&client, "fedora", move |_, report| {
+            collect_reports(&client, "fedora", async {}, move |_, report| {
                 let (delivered, attempts) = (delivered.clone(), attempts.clone());
                 async move {
                     *attempts.lock().unwrap() += 1;
@@ -447,7 +464,7 @@ mod tests {
         // Once the parent can take them, they go out and the peer's queue empties.
         let delivered_late = Arc::new(Mutex::new(0usize));
         let counter = delivered_late.clone();
-        let late = collect_reports(&client, "fedora", move |_, _| {
+        let late = collect_reports(&client, "fedora", async {}, move |_, _| {
             let counter = counter.clone();
             async move {
                 *counter.lock().unwrap() += 1;
@@ -466,7 +483,44 @@ mod tests {
         registry.claim_chat(&peer_id, "w1", Some("mac-manager")).unwrap();
         registry.claim_chat(&peer_id, "w2", Some("mac-manager")).unwrap();
         registry.claim_chat(&peer_id, "w3", None).unwrap();
-        let parents = collect_reports(&client, "fedora", |_, _| async { Ok(PeerReportOutcome::Queued) }).await.ok().unwrap();
+        let parents = collect_reports(&client, "fedora", async {}, |_, _| async { Ok(PeerReportOutcome::Queued) }).await.ok().unwrap();
         assert_eq!(parents, ["mac-manager"]);
+    }
+
+    #[tokio::test]
+    async fn reachability_is_processed_before_any_recovered_report_is_ingested() {
+        let (_dir, registry, client, peer_id) = paired().await;
+        registry.claim_chat(&peer_id, "w1", Some("mac-manager")).unwrap();
+        let sink: &dyn RemoteReportSink = &*registry;
+        for n in 0..2 {
+            sink.report("w1", None, &format!("r{n}")).unwrap().unwrap();
+        }
+        let order = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = order.clone();
+        let reachable = async move { seen.lock().unwrap().push("reachable".into()) };
+        let seen = order.clone();
+        collect_reports(&client, "fedora", reachable, move |_, report| {
+            let seen = seen.clone();
+            async move {
+                seen.lock().unwrap().push(report.text);
+                Ok(PeerReportOutcome::Queued)
+            }
+        })
+        .await
+        .ok()
+        .unwrap();
+        assert_eq!(*order.lock().unwrap(), ["reachable", "r0", "r1"]);
+    }
+
+    #[tokio::test]
+    async fn reachability_runs_once_even_with_nothing_waiting() {
+        let (_dir, _registry, client, _peer_id) = paired().await;
+        let count = Arc::new(Mutex::new(0));
+        let c = count.clone();
+        collect_reports(&client, "fedora", async move { *c.lock().unwrap() += 1 }, |_, _| async { Ok(PeerReportOutcome::Queued) })
+            .await
+            .ok()
+            .unwrap();
+        assert_eq!(*count.lock().unwrap(), 1);
     }
 }

@@ -14,6 +14,14 @@ pub(super) struct PendingSidebarPins {
     pub unconfirmed: bool,
 }
 
+impl PendingSidebarPins {
+    pub(super) fn optimistic_edits(&self) -> impl ExactSizeIterator<Item = &SidebarPinChange> {
+        // An unconfirmed head still orders the requests but no longer
+        // contributes to the optimistic overlay.
+        self.queue.iter().skip(usize::from(self.unconfirmed))
+    }
+}
+
 pub(super) fn preferences_reply(
     value: serde_json::Value,
 ) -> Result<SidebarPreferencesState, String> {
@@ -47,14 +55,18 @@ impl Shell {
         let pending = self
             .sidebar_pin_write
             .as_ref()
-            .filter(|pending| !pending.unconfirmed && self.pin_write_is_current(pending, cx))?;
+            .filter(|pending| self.pin_write_is_current(pending, cx))?;
+        let edits = pending.optimistic_edits();
+        if edits.len() == 0 {
+            return None;
+        }
         let mut pins = self
             .state
             .read(cx)
             .sidebar_preferences
             .pinned_session_ids
             .clone();
-        for change in &pending.queue {
+        for change in edits {
             change.project(&mut pins);
         }
         Some(pins)
@@ -67,7 +79,30 @@ impl Shell {
             .is_some_and(|pending| !self.pin_write_is_current(pending, cx))
         {
             self.sidebar_pin_write = None;
+            #[cfg(feature = "ui-driver")]
+            {
+                self.sidebar_pin_restart_error =
+                    Some("Engine changed while sidebar writes were pending".into());
+            }
         }
+    }
+
+    #[cfg(feature = "ui-driver")]
+    pub(crate) fn fixture_freeze_pin_writes(&mut self, frozen: bool) {
+        self.sidebar_pin_restart_frozen = frozen;
+        if !frozen {
+            // The failed attempt has reported this batch error. A new attempt
+            // still waits for pending work and observes any subsequent failure.
+            self.sidebar_pin_restart_error = None;
+        }
+    }
+
+    #[cfg(feature = "ui-driver")]
+    pub(crate) fn fixture_pin_writes_pending(&self) -> Result<bool, String> {
+        if let Some(error) = &self.sidebar_pin_restart_error {
+            return Err(error.to_string());
+        }
+        Ok(self.sidebar_pin_write.is_some())
     }
 
     pub(super) fn queue_sidebar_pin_write(
@@ -76,6 +111,10 @@ impl Shell {
         change: SidebarPinChange,
         cx: &mut Context<Self>,
     ) -> bool {
+        #[cfg(feature = "ui-driver")]
+        if self.sidebar_pin_restart_frozen {
+            return false;
+        }
         self.discard_stale_sidebar_pin_writes(cx);
         let Some(engine) = self.state.read(cx).engine().cloned() else {
             self.set_pin_write_notice("Engine not connected. Sidebar was not changed.".into());
@@ -83,7 +122,11 @@ impl Shell {
             return false;
         };
         if let Some(pending) = &mut self.sidebar_pin_write {
-            if pending.unconfirmed {
+            #[cfg(feature = "ui-driver")]
+            let can_queue_behind_unconfirmed = engine.owns_driver_engine();
+            #[cfg(not(feature = "ui-driver"))]
+            let can_queue_behind_unconfirmed = false;
+            if pending.unconfirmed && !can_queue_behind_unconfirmed {
                 self.set_pin_write_notice(
                     "Waiting for the engine to confirm the previous sidebar change.".into(),
                 );
@@ -93,6 +136,10 @@ impl Shell {
             pending.queue.push_back(change);
             cx.notify();
             return true;
+        }
+        #[cfg(feature = "ui-driver")]
+        {
+            self.sidebar_pin_restart_error = None;
         }
         self.sidebar_pin_write_generation += 1;
         let id = self.sidebar_pin_write_generation;
@@ -125,8 +172,8 @@ impl Shell {
                             // intent whose execution order is uncertain.
                             this.update(cx, |shell, cx| shell.mark_pin_write_unconfirmed(id, cx))
                                 .ok();
-                            // Keep observing the original request. No later user
-                            // drop may overtake it until it resolves or disconnects.
+                            // Keep observing the original request so no later
+                            // drop can overtake it on the wire.
                             request
                                 .await
                                 .map_err(|error| error.to_string())
@@ -185,7 +232,12 @@ impl Shell {
                 });
             }
             Err(error) => {
-                self.set_pin_write_notice(format!("Couldn't save sidebar changes: {error}").into());
+                let notice: SharedString = format!("Couldn't save sidebar changes: {error}").into();
+                #[cfg(feature = "ui-driver")]
+                {
+                    self.sidebar_pin_restart_error = Some(notice.clone());
+                }
+                self.set_pin_write_notice(notice);
             }
         }
         if let Some(profile) = imported_profile {
@@ -195,6 +247,7 @@ impl Shell {
         }
         let pending = self.sidebar_pin_write.as_mut().unwrap();
         pending.queue.pop_front();
+        pending.unconfirmed = false;
         let next = pending.queue.front().cloned();
         if next.is_none() {
             // Removing the overlay reveals the latest watch/ack, not a stale
@@ -213,9 +266,22 @@ impl Shell {
             .is_some_and(|pending| pending.id == id)
         {
             let pending = self.sidebar_pin_write.as_mut().unwrap();
-            pending.queue.clear();
             pending.unconfirmed = true;
-            self.set_pin_write_notice("Couldn't confirm sidebar changes. Queued edits were cancelled; waiting for the engine before allowing more changes.".into());
+            #[cfg(feature = "ui-driver")]
+            let can_queue_behind_unconfirmed = pending.engine.owns_driver_engine();
+            #[cfg(not(feature = "ui-driver"))]
+            let can_queue_behind_unconfirmed = false;
+            pending.queue.truncate(usize::from(can_queue_behind_unconfirmed));
+            #[cfg(feature = "ui-driver")]
+            {
+                self.sidebar_pin_restart_error = Some("Sidebar write was not confirmed".into());
+            }
+            let notice = if can_queue_behind_unconfirmed {
+                "Couldn't confirm sidebar changes. Queued edits were cancelled. New edits will wait for the engine's reply."
+            } else {
+                "Couldn't confirm sidebar changes. Queued edits were cancelled; waiting for the engine before allowing more changes."
+            };
+            self.set_pin_write_notice(notice.into());
             cx.notify();
         }
     }

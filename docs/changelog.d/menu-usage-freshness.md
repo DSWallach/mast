@@ -1,0 +1,1 @@
+- The menu bar no longer shows old usage as current. A reading that could not be refreshed is marked stale in the menu, tooltip and near-limit warning, is dropped after 30 minutes, and failures show a fixed reason instead of the raw error. A login that reports a note such as "token expired" shows it instead of an old reading.

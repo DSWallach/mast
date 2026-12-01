@@ -421,8 +421,15 @@ async fn restart_restores_the_queue_frozen_until_an_explicit_send() {
 
     let (after_harness, after_prompts) = HeldHarness::new(SteeringMode::TurnBoundary);
     let after = assemble_at(&data_dir, after_harness.clone());
-    // The awaited drain must reach the paused decision even if startup
-    // already drained once. The observer records it synchronously.
+    // Startup revives the interrupted opening turn. Wait for that dispatch so
+    // the explicit send below never races it (a send that lost the race put
+    // the row back and failed this test one run in eight).
+    wait_for(
+        || after_prompts.lock().unwrap().iter().any(|p| p == "opening"),
+        "the interrupted opening turn to be revived",
+    )
+    .await;
+    // Observe a drain reaching the paused decision, even if startup already ran.
     let handle = after.doc_host.open(CHAT).unwrap();
     let paused_drain = handle.test_paused_drain_observer();
     after.doc_host.drain_queue(&handle).await;
@@ -2092,6 +2099,36 @@ async fn system_rows_do_not_get_a_delivery_claim() {
     assert!(handle.doc().delivery_claims().unwrap().is_empty());
     core.shutdown().await;
     crash_after_take(&core, false);
+    let _ = harness.finish.send(());
+}
+
+/// A claim this build cannot read back neither blocks recovery of a readable
+/// one beside it nor is deleted: another build or device may still read it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_claim_that_cannot_be_read_does_not_block_recovery_and_is_left_in_place() {
+    use loro::ToJson;
+    let (core, harness, _prompts) = setup(SteeringMode::TurnBoundary).await;
+    let handle = core.doc_host.open(CHAT).unwrap();
+    {
+        let _quiet = handle.test_queue_drain_guard().await;
+        let claims = handle.doc().doc().get_map("queueDeliveryClaims");
+        let broken = claims.insert_container("broken", loro::LoroMap::new()).unwrap();
+        broken.insert("id", "broken").unwrap();
+        broken.insert("text", "   ").unwrap();
+        handle.doc().doc().commit();
+        handle.doc().push_queued(&mast_doc::QueuedMessage::new("readable", "send me", "dev")).unwrap();
+        handle.doc().take_queued_for_delivery_claimed("readable", &core.device_id, 1).unwrap();
+        assert_eq!(handle.doc().delivery_claims().unwrap().len(), 1, "only the readable claim is listed");
+    }
+    core.doc_host.drain_queue(&handle).await;
+    let rows = handle.doc().read_queue().unwrap();
+    assert_eq!(rows.len(), 1, "the readable claim is restored: {rows:?}");
+    assert_eq!(rows[0].id, "readable");
+    assert_eq!(recovery_notices(&core), 1);
+    assert_eq!(handle.doc().unreadable_delivery_claim_ids(), vec!["broken"]);
+    let left = handle.doc().doc().get_map("queueDeliveryClaims").get_deep_value().to_json_value();
+    assert!(left.get("broken").is_some(), "the unreadable claim is still there: {left}");
+    core.shutdown().await;
     let _ = harness.finish.send(());
 }
 

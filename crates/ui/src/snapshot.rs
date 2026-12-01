@@ -378,6 +378,98 @@ pub fn world_boot_engine(shell: &Entity<crate::shell::Shell>, cx: &mut App) {
     crate::state::AppState::bootstrap(state, boot, cx);
 }
 
+/// Boot the scheduled-pins fixture without a daemon or a shared engine executor.
+#[cfg(feature = "ui-driver")]
+pub fn world_boot_restartable_engine(shell: &Entity<crate::shell::Shell>, cx: &mut App) {
+    let (state, boot) = shell.read(cx).fixture_boot_params();
+    crate::state::AppState::bootstrap_driver(state, boot, cx);
+}
+
+/// Wait for the live sidebar preferences frame, even when its pins are empty.
+#[cfg(feature = "ui-driver")]
+pub fn world_sidebar_preferences_observed(shell: &Entity<crate::shell::Shell>, cx: &App) -> bool {
+    let (state, _) = shell.read(cx).fixture_boot_params();
+    state.read(cx).sidebar_preferences_observed
+}
+
+/// The isolated engine attached when a fixture restart began.
+#[cfg(feature = "ui-driver")]
+#[derive(Clone)]
+pub struct WorldRestart(crate::state::EngineHandle);
+
+/// Freeze new pin edits and capture the engine that must acknowledge the queue.
+#[cfg(feature = "ui-driver")]
+pub fn world_begin_restart(
+    shell: &Entity<crate::shell::Shell>,
+    cx: &mut App,
+) -> Result<WorldRestart, String> {
+    let restart = world_restart_owner(shell, cx)?;
+    shell.update(cx, |shell, _| shell.fixture_freeze_pin_writes(true));
+    Ok(restart)
+}
+
+#[cfg(feature = "ui-driver")]
+pub fn world_restart_owner(
+    shell: &Entity<crate::shell::Shell>,
+    cx: &App,
+) -> Result<WorldRestart, String> {
+    let (state, _) = shell.read(cx).fixture_boot_params();
+    let handle = state
+        .read(cx)
+        .engine()
+        .cloned()
+        .ok_or("engine is not attached")?;
+    if !handle.owns_driver_engine() {
+        return Err("the driver does not own an isolated engine".into());
+    }
+    Ok(WorldRestart(handle))
+}
+
+/// A rejected or timed-out UI drain leaves the current session available.
+#[cfg(feature = "ui-driver")]
+pub fn world_cancel_restart(shell: &Entity<crate::shell::Shell>, cx: &mut App) {
+    shell.update(cx, |shell, _| shell.fixture_freeze_pin_writes(false));
+}
+
+#[cfg(feature = "ui-driver")]
+impl WorldRestart {
+    pub fn same_engine(&self, other: &Self) -> bool {
+        self.0.same_driver_connection(&other.0)
+    }
+
+    pub fn rpc(&self) -> &mast_rpc::RpcClient {
+        self.0.client()
+    }
+
+    pub fn pin_writes_pending(
+        &self,
+        shell: &Entity<crate::shell::Shell>,
+        cx: &App,
+    ) -> Result<bool, String> {
+        let shell = shell.read(cx);
+        let (state, _) = shell.fixture_boot_params();
+        if !state
+            .read(cx)
+            .engine()
+            .is_some_and(|engine| self.0.same_driver_connection(engine))
+        {
+            return Err("engine attachment changed during restart".into());
+        }
+        shell.fixture_pin_writes_pending()
+    }
+
+    pub async fn shutdown(self) -> Result<(), String> {
+        self.shutdown_with_progress(|_| {}).await
+    }
+
+    pub async fn shutdown_with_progress(
+        self,
+        progress: impl Fn(&'static str) + Send + 'static,
+    ) -> Result<(), String> {
+        self.0.shutdown_for_restart(progress).await
+    }
+}
+
 /// Connection, chat count, selection and splash state of a [`world_shell`].
 pub fn world_status(shell: &Entity<crate::shell::Shell>, cx: &App) -> String {
     shell.read(cx).fixture_status(cx)
@@ -875,6 +967,60 @@ fn outline_with_requests(space: &str) -> mast_proto::WorkOutlineSnapshot {
             origin_chat_available: true,
         });
     }
+    // `MAST_PREVIEW_APPROVAL_CARD=1` adds an approval-rule proposal card for a pinned script, with
+    // synthetic content laid out like the engine's `proposal_detail`: the rule, the pin and its
+    // limit, a sourced-file warning with a count, a cut preview and the agent's note.
+    if std::env::var_os("MAST_PREVIEW_APPROVAL_CARD").is_some() {
+        let rule = serde_json::json!({
+            "label": "Release tests", "harness": "codex", "argvPrefix": ["scripts/run_release_tests.sh"],
+            "commandRegex": r"^scripts/run_release_tests\.sh [0-9a-f]{40}$", "cwdScope": "/fixture/project",
+            "repositoryExecutable": "scripts/run_release_tests.sh",
+            "sha256": "9f2c1a7d4e5b8a063c7d1e2f4a5b6c8d9e0f1a2b3c4d5e6f708192a3b4c5d6e7",
+        });
+        let preview = [
+            "#!/bin/sh", "set -eu", ". ./lib/env.sh", ". ./lib/cargo.sh", "", "slot=${1:?slot}", "root=$(git rev-parse --show-toplevel)",
+            "cd \"$root\"", "", "cargo nextest run -p mast-engine --test engine", "cargo test -p mast-ui --lib -- --test-threads=1",
+        ];
+        let info = format!(
+            "Review this proposed rule. Accept rule enables it; agents cannot enable rules.\n\n{}\n\n\
+             Pinned contents: sha256 9f2c1a7d4e5b8a063c7d1e2f4a5b6c8d9e0f1a2b3c4d5e6f708192a3b4c5d6e7, 8364 bytes. Accepting fails if the file changes first.\n\n\
+             Only this script file is pinned. Anything it sources, runs or reads can change after you accept. The scan for sourced files below is a best-effort check and can miss some.\n\n\
+             WARNING: this script sources ./lib/env.sh, ./lib/cargo.sh, ./lib/slots.sh, ./lib/log.sh, ./lib/git.sh, ./lib/paths.sh, ./lib/retry.sh, $HOME/.mast-env, and 3 more.\n\n\
+             Showing the first {} of 214 lines. The rest is pinned but not shown here; read the whole file (repositoryExecutable under cwdScope) before accepting.\n\n{}\n\n\n\
+             Agent's note: Runs the release tests for one commit in a Fedora slot, so each run no longer needs its own approval.",
+            serde_json::to_string_pretty(&rule).unwrap_or_default(),
+            preview.len(),
+            preview.join("\n"),
+        );
+        snapshot.user_action_requests.push(UserActionRequestView {
+            id: "preview-approval-card".into(),
+            space_id: space.into(),
+            work_item_id: fixture_ids::API.into(),
+            chat_id: "fixture-chat".into(),
+            text: format!("{}Release tests", mast_proto::APPROVAL_RULE_PROPOSAL_TEXT_PREFIX),
+            state: UserActionRequestState::Open,
+            options: Vec::new(),
+            kind: Some(mast_proto::UserActionKind::Approve),
+            priority: None,
+            origin_kind: Default::default(),
+            message_id: None,
+            tool_call_id: None,
+            info: Some(info),
+            links: Vec::new(),
+            facts: Vec::new(),
+            dedupe_key: Some(format!("{}fixture-preview", mast_proto::APPROVAL_RULE_PROPOSAL_DEDUPE_PREFIX)),
+            created_by: Some(mast_proto::WorkOutlineActor {
+                kind: mast_proto::WorkOutlineActorKind::Agent,
+                device_id: "fixture-device".into(),
+                chat_id: Some("fixture-chat".into()),
+                message_id: None,
+            }),
+            created_at: 1_760_000_100_000,
+            resolution: None,
+            deduped: false,
+            origin_chat_available: true,
+        });
+    }
     if std::env::var_os("MAST_PREVIEW_QUEUE").is_some() {
         // "Launch v2" is a project whose queue holds API (running), UI
         // (ready) and the completed "Auth endpoints".
@@ -1036,8 +1182,21 @@ fn outline_fixture_with(data_dir: PathBuf, preview: DetailsPreview, cx: &mut App
             })),
             Arc::new(chats),
         );
-        // `MAST_PREVIEW_RESYNC=1` shows a project with a re-sync awaiting review.
-        if std::env::var_os("MAST_PREVIEW_RESYNC").is_some() {
+        // `MAST_PREVIEW_RESYNC=1` shows a project with a re-sync awaiting review;
+        // `MAST_PREVIEW_RESYNC=questions` one that needs the user's decision.
+        if std::env::var("MAST_PREVIEW_RESYNC").as_deref() == Ok("questions") {
+            details.set_preview_resync(serde_json::json!({
+                "taskId": "task", "coverageComplete": true,
+                "job": {
+                    "status": "needsDecision",
+                    "questions": [{
+                        "key": "a1", "text": "Does the 2026-11-24 note on Cargo slots replace the plan's limit of one slot?",
+                        "sources": ["Plan r7: one Cargo slot", "Mast development instruction, 2026-11-24: two slots"],
+                    }],
+                },
+                "diff": [],
+            }), cx);
+        } else if std::env::var_os("MAST_PREVIEW_RESYNC").is_some() {
             details.set_preview_resync(serde_json::json!({
                 "taskId": "task", "coverageComplete": true,
                 "job": {
