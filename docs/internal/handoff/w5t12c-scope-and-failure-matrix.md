@@ -222,7 +222,7 @@ drives `GetModelStats`, so I add one integration target and reuse `device_routin
 `ENG-LIB` = `-p mast-engine --lib model_fit::` (the `recommend_role` and `within_margin` modules);
 `ENG-INT` and `ENG-RPC` = `-p mast-engine --test model_recommendations` (new file `crates/engine/tests/model_recommendations.rs`,
 modelled on `quota_settings.rs` and `token_usage_rpc.rs`; ledger-level and dispatch-level tests live together);
-`ENG-FWD` = `-p mast-engine --test device_routing` (existing, extended); `MCP-LIB` = `-p mast-mcp --lib`; `UI-LIB` = `-p mast-ui --lib work_outline::details_models`;
+`ENG-FWD` = `-p mast-engine --test device_routing` (existing, extended); `MCP-LIB` = `-p mast-mcp --lib`; `UI-LIB` = `-p mast-ui --lib -E 'test(/models_section/)'`;
 `RPC-LIB` = `-p mast-rpc --lib`. Builds run later on the Fedora desktop only.
 
 | # | Case | Expected behaviour | Test (kind, target) |
@@ -327,7 +327,7 @@ never `cargo clean`. Per Rev 7's plan:
 1. Engine filter: `-p mast-engine --lib -E 'test(/model_fit|recommend/)'` (the spec's `test(/model_fit|recommend/)` filter, nextest
    expression), then `-p mast-engine --test model_recommendations` and `-p mast-engine --test device_routing`.
 2. `-p mast-mcp --lib` (row 50) and `-p mast-rpc --lib` (rows 70-72), as separate commands.
-3. `-p mast-ui --lib work_outline::details_models` (rows 37, 48, 68), a separate command; plus the UI flow and light preview only if the
+3. `-p mast-ui --lib -E 'test(/models_section/)'` (rows 37, 48, 68), a separate command; plus the UI flow and light preview only if the
    suggestion line layout changes.
 4. The workspace GO (the wire/RPC workspace gate over the touched crates) and `cargo clippy --workspace --all-targets`
    with matched-base lint comparison per Rev 7.

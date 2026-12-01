@@ -2387,3 +2387,45 @@ async fn documentation_inventory_requires_owner_capability_before_forwarding() {
     origin.shutdown().await;
     owner.shutdown().await;
 }
+
+#[tokio::test]
+async fn non_owner_forwards_recommendations_to_the_owner() {
+    let (relay_url, _relay) = fake_device_room().await;
+    let dirs = tempfile::tempdir().unwrap();
+    let cwd = dirs.path().join("space-cwd");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let core_b = assemble(&dirs.path().join("b"), "device-b");
+    core_b.workspace.create_space("rec-space", "device-b", cwd.to_str().unwrap(), None, false).unwrap();
+    // Only the owner has a ledger; the caller's store stays empty.
+    mast_engine::model_fit::ModelFitLedger::open(core_b.workspace.store_root()).unwrap();
+    let _host = core_b.start_host_relay(&relay_url);
+    let core_a = assemble(&dirs.path().join("a"), "device-a");
+    let mut link_config = LinkCacheConfig::new(relay_url.clone(), Arc::new(StaticToken("test-user".into())));
+    link_config.probe_timeout = Duration::from_secs(5);
+    core_a.set_links(LinkCache::new(link_config));
+    let client = mast_rpc::memory_client(core_a.rpc_service());
+    let params = serde_json::json!({"spaceId": "rec-space", "targetDeviceId": "device-b"});
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let reply = loop {
+        match client.call(methods::GET_MODEL_RECOMMENDATIONS, params.clone()).await {
+            Ok(value) => break value,
+            Err(err) => {
+                assert!(tokio::time::Instant::now() < deadline, "relay never came up: {err}");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+    };
+    assert_eq!(reply["ledgerAvailable"], true, "the owner's ledger answered: {reply}");
+    assert!(reply["recommendations"].is_array());
+
+    // The same call without a target reads the caller's own store, which has no such Space.
+    let local = client
+        .call(methods::GET_MODEL_RECOMMENDATIONS, serde_json::json!({"spaceId": "rec-space"}))
+        .await
+        .unwrap_err();
+    assert!(local.to_string().contains("Space not found"), "{local}");
+
+    core_a.shutdown().await;
+    core_b.shutdown().await;
+}

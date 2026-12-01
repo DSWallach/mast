@@ -290,6 +290,41 @@ devices). The ceiling used for attribution is still the tier's, not a
 per-model override. Follow-up: a test that dropping `EngineCore` frees the
 engine graph.
 
+## Recommendations
+
+`model_fit::recommend_role` turns the ledger into one suggestion per launch
+role. It is a read-time projection over the rows `read_model_stats` already
+loads: the schema stays at version 6 and nothing is written.
+
+- Scope: the project's rows first; when they are too few, the whole Space,
+  labelled "from all projects".
+- Weights: a 14-day half-life, and rows from an older model version count
+  half. Canary and pinned runs and duplicate rows do not count.
+- Worker and Verifier: the Wilson lower bound of the success rate; among
+  models within `MARGIN_PP` (5 points) of the best, the cheapest wins.
+  Reviewer ranks by yield (high and medium findings), cross-family first,
+  with a 0.25 margin. Lead, Manager and Coordinator get window advice only.
+- Escalation guard: a model whose runs escalate more than 20% is dropped;
+  exactly 20% stays.
+- Confidence: Low under 15 weighted runs, Medium from 15, High from 30 with
+  at least half of them recent and 10 on the current version.
+- Window: the smallest window whose p90 peak context, over at least 5 peaks,
+  stays under the ceiling. With 10% or more overloads only larger windows are
+  considered. No catalog exposes offered windows, so the windows the model's
+  own rows ran with are used. "Latest version" is likewise derived from the
+  rows' own versions.
+
+`model_stats.recommendations` holds at most one entry per role, at most three
+runner-ups each, a `why` of at most 240 characters, and stays under 8 KB.
+`get_model_recommendations` takes a Space, an optional item (whose project and
+effective settings choose the scope) and optional roles; it is forwardable to
+a peer like `model_stats`. A suggestion equal to the current setting is
+absent, and a dismissed one stays hidden until its fingerprint changes.
+
+The UI keeps its current suggestion source when the fetch fails, including
+`unknown method` from an older peer, and asks again only when the scope or
+target device changes. The UI test filter is `models_section`.
+
 ## Subagents
 
 Every Claude run starts with `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS=2` and
