@@ -1,0 +1,222 @@
+# W5-T12d: collapsible sections on the project and Space-root pages (spec)
+
+Status: SPEC ONLY, no code written. Base: origin/v0.3.0 at 19e805fbf. Branch `work/v030-w5t12d`.
+W5-T11 (Models section, pricing) is not landed. Its current head is 821e5992a on `work/v030-w5t11-c`
+(the brief said 21b581c41). Merge it here once it lands; never branch from it.
+
+## 1. What is already true (read this first)
+
+W5-T12b already did most of the original ask. This spec is about the remainder.
+
+- `detail_section` (`crates/ui/src/components/outline_parts/sections.rs:69`) is stateless. The
+  panel wrapper `WorkItemDetails::section` (`work_outline/details_sections.rs:55`) resolves open
+  state, builds the body only while open, and persists a toggle.
+- Every block on both pages renders through `self.section(...)`. The Space root has 16 sections,
+  a project 21, a plain item 17 (`work_outline/section_state.rs` registry). The test
+  `every_rendered_section_of_a_project_a_plain_item_and_the_space_root_uses_detail_section_and_toggles`
+  (`project_ui_tests.rs:467`) already asserts that every registry id draws and toggles.
+- Open state is stored per device in `overview-details-sections.json` as `open:<kind>:<id>` /
+  `closed:<kind>:<id>`, with `<kind>` one of `space-root`, `project`, `item`.
+- Expand all / Collapse all exist (`details_header.rs:155`, `set_all_sections`).
+
+Unsectioned content on the two pages is chrome only: the breadcrumb header and close button, the
+title, the status chips and action bar (project), the Space title (Space root), the error line and
+the Archive/Restore footer. These stay always visible and are not sections.
+
+What is NOT done, and is the scope of T12d:
+
+1. **Space root has no grouping.** `render_space_root` (`details_instructions.rs:1157`) renders 16
+   sections as one flat list. Item and project pages group sections under the labels Work, Models,
+   Context and Project (`section_group`, `details_panel.rs:1137`, call sites at `:1357-1360`).
+   The registry puts every Space-root section in the single `SectionGroup::SpaceRoot`.
+2. **Defaults are mostly open.** Space root: 12 of 16 sections default open. Project: 12 of 21.
+   A first visit is a long page, which is the navigation problem David described.
+3. **Nested cards auto-expand** (section 5 lists each one).
+4. **Section headers are not keyboard reachable.** The header in `detail_section_with_header`
+   (`sections.rs:101`) is a click-only `div`: no `tab_stop`, no key handler.
+
+## 2. Proposed section list
+
+Group labels reuse `section_group` and `detail_group_label` (non-collapsible text labels, as on item
+pages). Ids are the existing registry ids. No id is renamed, so stored choices survive.
+
+### (a) Space root: 5 groups, 16 sections, in this render order
+
+| Group (selector) | Sections (id: block) |
+| --- | --- |
+| Attention (`details-group-attention`) | `required-actions`: Required actions list; `friction`: friction reports; `proposals`: proposals |
+| Instructions (`details-group-instructions`) | `instructions`: Space instructions; `directives`: Directives; `execution`: Execution; `templates`: Blueprints |
+| Automation (`details-group-automation`) | `worker-automation`; `worker-context-window`; `worker-call-nudge`; `approval-rules` |
+| Models and review (`details-group-models-review`) | `models`: Models, including the model dropdown and the W5-T11 Re-fetch pricing button and price chip; `review-launch`; `pr-prompts` |
+| Integrations (`details-group-integrations`) | `linear`; `pr-sync` |
+
+Space-root render order changes only for `approval-rules` (first today, moves to Automation) and
+`proposals`/`execution` placement. Registry order must be updated to match, because Expand all and
+the registry test walk it.
+
+### (b) Project item: 4 groups, 21 sections (unchanged grouping, already shipped)
+
+| Group | Sections |
+| --- | --- |
+| Work | `required-actions`, `chats`, `items`, `queue`, `swarm`, `waiting` |
+| Models | `models` (W5-T11 content lands here) |
+| Context | `description`, `instructions`, `directives`, `proposals`, `effective`, `artifacts`, `documentation`, `references`, `integrations` |
+| Project | `project`, `manager`, `execution`, `container-template`, `resync` |
+
+Project page work is therefore defaults, nested rule, keyboard and tests, not regrouping.
+
+## 3. Default open or collapsed (first visit, no stored state)
+
+Rule: a section is closed on first visit unless the user would otherwise have to open it to do the
+page's main job. A section that needs the user (open Required actions, a draft being edited) is
+`forced_open`, which already exists and never writes the preference.
+
+- Space root: all 16 closed. Required actions opens through `forced_open` while it has open requests.
+  Closed headers still show their summary chips (counts, state), so the page reads as a status list.
+- Project: `chats` and `queue` open, the other 19 closed (same `forced_open` rule for Required actions,
+  Description/Instructions drafts, Execution drafts, Container template and Project drafts).
+- Plain item: unchanged by T12d, except nested rule fixes below.
+
+Defaults live in `SectionSpec.default_open`. A stored choice always wins, so nobody who already
+toggled a section sees it flip. Only people with no entry for an id get the new default.
+
+## 4. Persistence: recommend device-wide per (kind, section id)
+
+Keep W5-T12b's store unchanged: `open:<kind>:<id>` in `overview-details-sections.json`.
+
+Why this and not per Space or per item:
+
+- One mental model with item pages, no migration, no second store. A new key shape would need a
+  reader that tolerates both.
+- Space vs project independence is already given by `<kind>`: collapsing `instructions` on the
+  Space root does not touch the project one, because `space-root:instructions` and
+  `project:instructions` are different keys.
+- Per item would grow with every project and hit the 512-entry cap (`MAX_ENTRIES`) that evicts the
+  lexicographically last choices. Per Space adds `space_id` to every key for a benefit nobody has
+  asked for (a user has few Spaces and wants the same layout in each).
+- Cost accepted: two Spaces share one layout. If David wants per-Space later, the key becomes
+  `open:space-root:<space_id>:<id>` and `entry_id` parsing needs a version bump. Out of scope.
+
+A newly added section id has no entry, so it takes its registry default (closed unless listed).
+`cap_entries` already keeps unknown/retired ids until the cap.
+
+## 5. Nested rule
+
+Rule: every nested group or card starts collapsed and opens only by its own click. Opening a parent
+never opens a child. Parent-open and child-open are independent states.
+
+Where children auto-expand today, found by reading the code:
+
+| # | Where | Today | Change |
+| --- | --- | --- | --- |
+| N1 | `required_actions_view.rs:1534-1538` | `detail_default` is true when the request has options, when `single_open`, or when it is the `selected_request`. `info_open` is also always true for a rule proposal. So opening Required actions expands its cards. | `detail_default` becomes `false`. Rule proposals stop forcing `info_open` and read `info_visibility` like any card. An explicit click still sets `info_visibility`. A request that needs an answer keeps its Answer/Reply controls visible on the collapsed card, only the optional detail text is hidden. |
+| N2 | `directive_card.rs:425` | `CardState { collapsed: false }`: the directive review card starts expanded. | `collapsed: true`. `set_card_collapsed` is unchanged. |
+| N3 | `required_actions_view.rs:2587` | `selected_request` only moves the row to the top (and under a "Selected" heading in the global list). It opens the card through `detail_default` (N1). | Keep the reordering, drop the open with N1. Selecting (for example from a deep link) must not expand. |
+| N4 | In-memory sets `templates.expanded`, `friction.expanded`, `instructions_expanded`, `models.why_open`, `info_visibility` | Default closed, but they survive a parent collapse and reopen, so a reopened section can show a child open that the user opened a long time ago. | Session-only. Collapsing a section (click, Collapse all) clears the sets that belong to it. Reopening always shows every child collapsed. Deterministic, easy to test. |
+
+Out of scope on purpose: `forced_open` (a draft needs its section open). That opens the section, not
+its children, and the editor inside is the draft the user started.
+
+Expand all / Collapse all:
+
+- Expand all sets every section of the current kind open (existing `SectionStore::set_all`). It
+  never touches nested sets. After Expand all every card inside is still collapsed.
+- Collapse all closes every section and clears all nested sets (N4), so a later reopen starts clean.
+- Group labels are not collapsible, so they are not touched.
+- Buttons stay `details-expand-all` / `details-collapse-all`.
+
+## 6. Files and functions to change
+
+Reuse `detail_section`, `detail_group_label`, `section_group` and `WorkItemDetails::section`. Do not
+copy them.
+
+| File | Change |
+| --- | --- |
+| `work_outline/section_state.rs` | Replace `SectionGroup::SpaceRoot` with `SpaceAttention`, `SpaceInstructions`, `SpaceAutomation`, `SpaceModels`, `SpaceIntegrations`. Reorder `SPACE_ROOT_SECTIONS` into the group order above. Flip `default_open` per section 3. Update `section_defaults_match_pre_change_visibility` (its name and asserts describe the old defaults). |
+| `work_outline/details_instructions.rs` `render_space_root` (:1157) | Build five `Vec<Option<AnyElement>>` and render them through the existing `section_group`. Keep the 16 `render_*` calls. Move `section_group` to a place both pages reach (`details_sections.rs`), since it lives in `details_panel.rs` today and that file is at its line budget (`render_stays_under_the_line_budget`: 1700 lines). |
+| `work_outline/details_sections.rs` | Add `collapse_nested(id)` hook called from `toggle_section` when closing and from `set_all_sections(false)`. Add `focus handles` for header keys (see section 8). |
+| `components/outline_parts/sections.rs` `detail_section_with_header` | Make the header focusable (`tab_stop(true)`), and activate on Enter and Space. The Tracker uses the same function, so Tracker headers gain the same behavior. |
+| `work_outline/required_actions_view.rs` :1534, :1537 | N1 and N3 (the :2587 reordering stays). |
+| `work_outline/directive_card.rs` :425 | N2. |
+| `work_outline/details_templates.rs`, `details_friction.rs`, `details_instructions.rs`, `details_models.rs` (W5-T11) | Expose the nested-set clear used by N4. |
+| `crates/ui/src/snapshot.rs` `preseed_detail_sections` (:1200) | Reuse for the preview (section 9). |
+
+No engine, wire or RPC change. No new persisted file.
+
+## 7. Failure matrix
+
+Tests are unit (U) in `section_state.rs` / `details_sections_tests.rs`, or ui-flow (F) in
+`project_ui_tests.rs` using its existing helpers (`instruction_overview`, `open_details`, `draw`,
+`row_bounds`, `flip_section_and_check`, `drawn_section_ids`). Run targets are picked by the build
+worker later.
+
+| Case | Expected | Test |
+| --- | --- | --- |
+| First visit, no stored file (Space root) | Page draws five group labels and 16 section headers, all closed except forced-open Required actions. No section body is built (`detail-section-<id>` contains no body selector). | F: `space_root_first_visit_groups_and_all_closed` |
+| First visit (project) | `chats` and `queue` open, other 19 closed. | F: `project_first_visit_defaults` plus U: `section_defaults_match_first_visit_rules` |
+| Restart persistence | Toggle `instructions` open on the Space root, drop the store, reload from the same dir: still open. A choice stored before T12d is still honored over the new default. | U: `open_state_survives_a_restart` (extend with a Space-root id) and U: `a_stored_choice_beats_the_new_default` |
+| Open parent, children collapsed | Open Required actions with a decision that has options, a rule proposal and a selected request: every card shows collapsed detail. Open Directives: the directive review card is collapsed. | F: `opening_required_actions_keeps_every_card_collapsed`, F: `directive_card_starts_collapsed` |
+| Child opens only by its own click | Click one card: only that card opens, its siblings stay closed. | F: `clicking_a_card_opens_only_that_card` |
+| Collapse and reopen parent | Open a child, collapse the parent, reopen the parent: the child is collapsed again (N4). | F: `reopening_a_section_resets_its_children` |
+| Nested Expand all | Expand all opens all 16 sections (Space root) and no nested card, fold, "Why" row or template row. | F: `expand_all_opens_sections_but_no_nested_child` |
+| Nested Collapse all | Open a child, Collapse all, Expand all: child is collapsed. | F: `collapse_all_clears_nested_state` |
+| Newly added section id | Store has no entry for a registry id added later: it takes `default_open`. An id absent from the registry is closed. Unknown stored ids survive until the cap. | U: `a_new_registry_id_takes_its_default_and_unknown_ids_are_kept` (builds on `unknown_and_retired_ids_and_prefixes_are_ignored_and_kept_until_the_cap`) |
+| Space vs project independence | Closing `instructions` on the Space root leaves `project:instructions` and `item:instructions` unchanged, in memory and on disk. | U: extend `a_toggle_persists_per_kind_and_applies_to_every_item_of_that_kind` to cover SpaceRoot vs Project. F: toggle on Space root, open a project, same id keeps its own state |
+| Forced open never persists | A draft forces `instructions` open. Cancel the draft: the section returns to its stored choice and no entry was written. | U: `a_forced_open_for_a_draft_never_writes_the_preference` (exists) plus F for the Space root draft |
+| Keyboard toggle | Tab reaches a header (focus ring), Enter toggles, Space toggles, a second press toggles back. A forced-open section does not toggle. Focus stays on the header after toggling. | F: `section_header_toggles_from_the_keyboard` using `simulate_keystrokes("tab enter")` and `"space"` |
+| Registry and render agree | Every registry id of every kind draws a header and toggle, and sits under its declared group label. | F: extend `every_rendered_section_of_a_project_a_plain_item_and_the_space_root_...` to assert the group label precedes the section |
+| Line budget | `details_panel.rs` stays under 1700 lines after moving `section_group`. | U: `render_stays_under_the_line_budget` (exists) |
+| Missing data dir | Toggle before `data_dir` exists is flushed on load, as today. Unchanged. | U: existing tests |
+
+## 8. Keyboard detail
+
+`detail_section_with_header` returns the header as a click-only `div().id(..)`. Add a `FocusHandle`
+owned by the caller (the stateless component cannot own one) or use gpui's `tab_stop(true)` on the
+id'd div with `on_key_down` for `enter` and `space` calling the same `on_toggle`. The simplest
+reuse-friendly shape: add the key handling inside `detail_section_with_header` by cloning
+`on_toggle` behind an `Rc`. This is a signature-compatible change for `detail_section` and the
+Tracker. Confirm the exact gpui focus API when coding. If it needs a per-section handle, store them
+in a `HashMap<&'static str, FocusHandle>` on `WorkItemDetails`.
+
+## 9. Preview plan
+
+One light-theme image only, nothing linked as before/after, no dark variant, no grid.
+
+Subject: the Space root, because it carries both the new grouping and the W5-T11 Models section.
+Use `preseed_detail_sections` (`snapshot.rs:1200`) with kind `SpaceRoot`.
+
+The single image shows, top to bottom:
+
+1. The Attention group with `required-actions` collapsed (header and chips only).
+2. The Instructions group with `instructions` expanded, its instruction cards still collapsed.
+3. The Models and review group with `models` expanded and the model dropdown open on the
+   Worker role editor (preview helper `preview_catalog` / `open_models_editor` from W5-T11), with the
+   Re-fetch pricing button and price chip visible.
+
+If one frame cannot hold all three, tall viewport (`simulate_resize` as in the tests), not two images.
+Needs W5-T11 merged first. Until it lands the preview waits, the code does not.
+
+## 10. Needs David
+
+The grouping and default state is a real product choice. Recommendation: Option A.
+
+**Option A (recommended): labelled groups, collapsible sections, first-visit mostly closed.**
+Space root gets five non-collapsible group labels like item pages. Sections are the only collapsible
+level. Defaults per section 3. Fewest states, matches item pages, easiest to test. Cost: a Space-root
+user who liked the long open page sees it closed until they toggle once, then it persists.
+
+**Option B: two levels, collapsible groups and collapsible sections.**
+Group headers collapse too. Collapsing a group hides its sections without changing theirs, and
+opening a group never opens its sections (the nested rule applies one level higher). Cost: a second
+persisted key shape (`open:space-root:group:<id>`), another set of states in Expand all, and the
+cards are now three levels deep. Better only if the Space root grows well past 16 sections.
+
+**Option C: keep today's defaults, add Space-root group labels and the nested fixes only.**
+Smallest change, no default flip, nobody sees their layout move. Cost: first visit is still a long
+page (12 of 16 open), so the original "easier to navigate" complaint is only half met.
+
+Questions that change the work:
+
+1. A, B or C?
+2. Should Collapse all clear nested children (recommended, N4), or leave them as the user left them?
+3. Is a device-wide layout (one per kind, shared across Spaces) acceptable? Recommended yes.
