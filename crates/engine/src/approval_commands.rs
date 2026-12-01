@@ -564,7 +564,7 @@ fn sourced_files(text: &str) -> Vec<String> {
     let mut found = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for line in text.lines() {
-        for command in line.split(|ch: char| matches!(ch, ';' | '&' | '|' | '(' | ')' | '{' | '`')) {
+        for command in line.split([';', '&', '|', '(', ')', '{', '`']) {
             let mut words = command.split_whitespace().peekable();
             while matches!(words.peek(), Some(&("then" | "do" | "else" | "!" | "command" | "builtin"))) { words.next(); }
             if matches!(words.next(), Some("source" | "."))
