@@ -54,7 +54,7 @@ impl AgentToolsService {
         // reads behind chat activity would take again. Read them first; a chat
         // assigned after this read counts as working, which keeps its item live.
         let pr_cache = lock(&self.pr_ticket_cache).clone();
-        let landings = self.landing_refs(&snapshot);
+        let landings = self.landing_refs(snapshot);
         let unread = mast_proto::ChatActivity { working: true, ..Default::default() };
         let activity: HashMap<&str, mast_proto::ChatActivity> = snapshot.items.iter().flat_map(|item| item.chat_ids.iter())
             .map(|id| (id.as_str(), crate::work_queue::registry_chat_activity(&self.workspace, id))).collect();

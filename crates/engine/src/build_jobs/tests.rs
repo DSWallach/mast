@@ -1874,7 +1874,7 @@ fn cancel_before_the_start_is_recorded_is_applied_once_the_job_has_a_pid() {
         .unwrap();
     fx.advance(5_000);
     fx.jobs.tick();
-    assert_eq!(*fx.exec.stopped.lock().unwrap(), [queued.id.clone()]);
+    assert_eq!(*fx.exec.stopped.lock().unwrap(), std::slice::from_ref(&queued.id));
     fx.jobs.tick();
     assert_eq!(fx.jobs.get(&queued.id).unwrap().state, JobState::Cancelled);
 }
