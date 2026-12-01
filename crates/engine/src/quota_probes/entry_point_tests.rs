@@ -640,7 +640,7 @@ async fn create_worker_holds_failed_empty_and_reset_expired_readings() {
     assert!(fixture.broker.status_payload()["providers"]["claude"]["used"].is_null());
     assert_eq!(fixture.reservation_fraction(), 0.0);
 
-    lock(&fixture.readings)[Provider::ClaudeCode as usize] = Err(ProbeError::Incomplete);
+    lock(&fixture.readings)[Provider::ClaudeCode as usize] = Err(ProbeError::Incomplete(None));
     fixture.clock.advance(Duration::from_secs(90));
     fixture.poll();
     fixture.drain(&reply.chat_id).await;

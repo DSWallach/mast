@@ -1,0 +1,1 @@
+- Quota: Codex turns are no longer held forever on plans whose usage has only one window (for example a business plan with just a Week window). A window the plan lacks is skipped, a window with no usable figure is an incomplete reading, and the 85% cap applies to whatever windows arrive. An incomplete-reading hold now names the plan and the windows that did arrive.
