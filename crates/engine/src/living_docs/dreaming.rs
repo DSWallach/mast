@@ -361,14 +361,8 @@ pub fn dream(
         })
         .collect();
 
-    store.update(project, |ledger| {
-        for proposal in &proposals {
-            if !ledger.proposed_rules.contains(&proposal.rule_id) {
-                ledger.proposed_rules.push(proposal.rule_id.clone());
-            }
-        }
-        ledger.last_dream = Some(DreamRecord { rejected_notes: rejected, ignored_notes: ignored, memory_entries });
-    })?;
+    // Owed updates first: they dedupe by key, so a failure here repeats the whole pass,
+    // and the proposals are only recorded once everything else has succeeded.
     for note in &verified {
         let mut claim = Sha256::new();
         claim.update(note.claim.as_bytes());
@@ -383,6 +377,14 @@ pub fn dream(
             )?;
         }
     }
+    store.update(project, |ledger| {
+        for proposal in &proposals {
+            if !ledger.proposed_rules.contains(&proposal.rule_id) {
+                ledger.proposed_rules.push(proposal.rule_id.clone());
+            }
+        }
+        ledger.last_dream = Some(DreamRecord { rejected_notes: rejected, ignored_notes: ignored, memory_entries });
+    })?;
     Ok(DreamOutcome { trigger, verified, rejected, ignored, memory_entries, memory_dropped, proposals })
 }
 
