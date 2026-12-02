@@ -363,3 +363,5 @@ To restore user settings for workers, set the following in the Space root's
 A role's `settings_sources` and `memory_index` in `.mast/context.toml` take
 precedence. The usage ledger records the applied values for autonomous runs
 under `diagnostics.category = 'claude_launch_settings'`.
+
+Status: W9-B landed on v0.3.1 (L2 `--setting-sources` and L4 `autoMemoryEnabled: false` for autonomous workers; reviewers and interactive chats unchanged). User-facing note: `docs/guide/context-profiles.md`.
