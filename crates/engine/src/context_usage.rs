@@ -1363,7 +1363,7 @@ Keep using that checkout as it is. Only if it is gone or damaged, restore the co
 
         #[test]
         fn context_overload_is_not_reasoning_inadequacy() {
-            // Peak 70% of the window on a Tier 1 model, past the 60% ceiling.
+            // Peak 70% of the window on a Tier 1 model, past the 55% ceiling.
             let failed = TaskResult::Failed(FailureKind::GateCompileOrTestFail);
             assert!(context_overloaded(ModelTier::Small, Some(70), Some(100)));
             assert_eq!(

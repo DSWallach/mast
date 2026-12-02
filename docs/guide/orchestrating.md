@@ -207,7 +207,7 @@ A Manager or Lead can move one of its workers with `swap_worker`: `chat` (the ID
 
 ## One worker chat per item
 
-Start a new worker chat for each item: pass `newChat: true` to `create_chat` so a finished item's long context is not reused for the next one. When the worker has reported, archive it (`archive_chat`, or `finalHandback` on its final report). Reusing a chat across items makes it carry every earlier item's tool output on each call.
+Start a new worker chat for each item: pass `newChat: true` to `create_chat` so each item gets its own chat and a long earlier session is not reused. A worker chat belongs to one item. When it has reported, archive it (`archive_chat`, or `finalHandback` on its final report). This is guidance; Mast does not enforce it.
 
 Autonomous workers (a chat with a parent, on a work item) are swapped for a checkpointed successor on the same model when their context grows: Tier 1 clears old tool results at 40% of the window and swaps at 55%; Tier 2 at 55% and 70%. Replay pointers let the successor recover cleared outputs. Interactive chats (no parent) and standing-role chats such as the Manager never swap this way; a Manager hands off at about 250k tokens of context.
 
