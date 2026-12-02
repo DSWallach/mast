@@ -1472,9 +1472,15 @@ impl Pickers {
             let known_limit = value.as_str() == Some("default") || mast_proto::context_limit_tokens(&options).is_some();
             let lenient = model.is_some_and(|row| !row.options.iter().any(|option| option.id == "contextWindow"));
             let valid = match model.or(offline.as_ref()) {
+                // With only a static catalog row, a stored value is valid
+                // only if the model offers it. Legacy display choices do not
+                // establish capabilities for an offline model.
+                Some(row) if offline.is_some() => row.options.iter().any(|option| {
+                    option.id == "contextWindow" && option.choices.iter()
+                        .any(|choice| Some(choice.id.as_str()) == value.as_str())
+                }),
                 // A discovered row from a stale metadata cache may not
-                // advertise the option; keep a validated size like the
-                // unknown-model case. Known static capabilities stay strict.
+                // advertise the option; keep a validated size like the unknown-model case.
                 Some(_) if lenient => known_limit,
                 Some(row) => row.options.iter().any(|option| {
                     option.id == "contextWindow" && choices_with_legacy(option, &options)

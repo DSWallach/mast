@@ -4995,7 +4995,7 @@ impl RpcService for EngineRpc {
                 {
                     (hooks.before_pin_write)().await.map_err(RpcError::Failed)?;
                 }
-                self.mutate(p).await?;
+                boxed_future(|| self.mutate(p)).await?;
                 if sidebar_pins {
                     #[cfg(feature = "ui-driver-hooks")]
                     self.workspace.driver_hold_sidebar_pin_reply().await.map_err(RpcError::Failed)?;

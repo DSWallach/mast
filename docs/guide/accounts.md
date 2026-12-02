@@ -69,6 +69,15 @@ The hard and freeze caps must each stay above the soft cap. The hard cap applies
 
 ### Headroom bars
 
+If Claude's usage endpoint rate limits a probe, the broker can keep its last
+successful reading for up to three polling intervals (normally 270 seconds)
+from the original observation, including time spent in the account cache.
+Retries do not renew that age. A window reset, sign-out, rejected credentials,
+or a detected login change invalidates the reading. Expired windows disappear
+from the headroom bars and cannot authorize delivery. This exception applies
+only to verified Claude usage-endpoint throttling; other failed probes still
+hold delivery until a valid reading returns. Genuine cap denials remain in force.
+
 Under each slider are that provider's usage windows, read by the quota broker from the sign-in the provider's own app is using (normally every 90 seconds, 180 for Antigravity, or earlier at a known reset). If a provider can't be read, the section shows a single bar, **Estimated**: local usage scaled from the last reading of the past 5 hours by the tokens Mast has recorded since; with no such reading it shows "Usage unavailable". Until the broker answers, or if the chosen device runs an older Mast, the bars show the same windows as the account rows. A window is a bar with a small tick at the provider's effective cap, how much is used, and how much room is left before the cap ("23% left to cap"). A bar turns amber when it is within 10 points of the cap, and red, reading "over cap by 4%", once it passes it. Windows the provider reports per model, such as a Sonnet or Opus limit, are listed under **Per model**. Dragging a slider moves the ticks at once, before you save. A provider with no usage reading shows "Usage unavailable".
 
 The Mast menu bar's usage lines show the same cap: a tick in the bar at the cap's position, red once usage reaches it, and "cap 85%" after the percentage. The menu bar only shows it once it has the cap settings.
