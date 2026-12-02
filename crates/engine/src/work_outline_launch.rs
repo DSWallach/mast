@@ -744,7 +744,7 @@ impl WorkItemLaunchService {
                 Err(error(
                     WorkOutlineErrorCode::LimitExceeded,
                     format!(
-                        "The reviewer's harness {:?} has no room right now; the review starts when it has. {}",
+                        "The reviewer's harness {:?} cannot take the review yet; it starts when it can. {}",
                         config.harness, why.detail
                     ),
                 ))

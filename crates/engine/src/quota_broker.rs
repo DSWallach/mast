@@ -1697,6 +1697,11 @@ impl QuotaBroker {
         let now = self.clock.now();
         let cfg = self.config();
         let current_before = state.current;
+        let current_fraction = current_before.and_then(|c| {
+            let model = (c == pinned).then_some(model).flatten();
+            self.dispatchable_in_for_model(&state, c, &Source::Default, model, now)
+                .filter(|f| fits(*f, cost, cfg.hard_cap_for(c)))
+        });
         let pinned_fraction = self.dispatchable_in_for_model(&state, pinned, &Source::Default, model, now);
         let decision = self.decide_locked(&mut state, cfg.policy, pinned, model, cost, now, eligible);
         let Decision::Dispatch(to) = decision else {
@@ -1709,20 +1714,26 @@ impl QuotaBroker {
         let to_below_soft = state
             .effective_in_for_model(to, &Source::Default, None)
             .is_some_and(|f| f < cfg.soft_cap);
-        let why = match (current_before == Some(to), to_below_soft) {
-            (true, true) => format!("the current provider, under the {} soft cap", pct(cfg.soft_cap)),
-            (true, false) => "the current provider; no other provider is under the soft cap".to_owned(),
-            (false, _) => "the provider with the most headroom".to_owned(),
+        let soft = pct(cfg.soft_cap);
+        // The rule in `decide_balanced`: among eligible providers with a fresh
+        // reading that fit under their hard cap, keep the current one while it
+        // is under the soft cap (or while none of them is); otherwise take
+        // them by smooth weighted round-robin, weighted by headroom.
+        let why = match (current_before, to_below_soft) {
+            (Some(c), true) if c == to => format!("the current provider, kept while under the {soft} soft cap"),
+            (Some(c), false) if c == to => format!(
+                "the current provider, kept because no eligible provider that fits is under the {soft} soft cap"
+            ),
+            (None, _) => "no current provider yet, so weighted round-robin over eligible providers that fit, by headroom".to_owned(),
+            (Some(c), _) => {
+                let left = match current_fraction {
+                    None => format!("{} has no fresh reading or no longer fits", c.display()),
+                    Some(_) => format!("{} is at or past the {soft} soft cap", c.display()),
+                };
+                format!("{left}, so weighted round-robin over eligible providers that fit, by headroom")
+            }
         };
-        let pinned_state = if pinned_fits {
-            format!("{} fits under its {} hard cap", pinned.display(), pct(cfg.hard_cap_for(pinned)))
-        } else {
-            format!(
-                "{} cannot take it: over its {} hard cap or no fresh reading",
-                pinned.display(),
-                pct(cfg.hard_cap_for(pinned))
-            )
-        };
+        let pinned_state = Self::pinned_state_locked(&state, &cfg, pinned, model, cost, now);
         let detail = format!(
             "Balanced failover preferred {} ({why}); {}; {}; {pinned_state}.",
             to.display(),
@@ -1730,6 +1741,52 @@ impl QuotaBroker {
             Self::figures_locked(&state, pinned),
         );
         (decision, Some(RerouteWhy { pinned_fits, detail }))
+    }
+
+    /// What decides whether `provider` can take a launch: no reading, sign-in,
+    /// a stale reading, or the limiting window against the hard cap with the
+    /// in-flight share and the launch cost spelled out.
+    fn pinned_state_locked(
+        state: &State,
+        cfg: &BrokerConfig,
+        provider: Provider,
+        model: Option<&str>,
+        cost: f32,
+        now: DateTime<Utc>,
+    ) -> String {
+        let name = provider.display();
+        let cap = cfg.hard_cap_for(provider);
+        let cap_text = pct(cap);
+        let Some(entry) = state.providers.get(&provider) else {
+            return format!("{name} has not been read yet");
+        };
+        if entry.needs_sign_in {
+            return format!("{name} needs sign-in");
+        }
+        let Some(reading) = entry.reading.as_ref().filter(|r| !r.windows.is_empty()) else {
+            return format!("{name} has no usable reading");
+        };
+        let stale = entry.last_polled.is_none_or(|at| now - at > cfg.interval(provider) * STALE_AFTER_INTERVALS)
+            || reset_passed(reading, now);
+        let Some((_, limiting)) = evaluate_reading_for_model(state, provider, &Source::Default, reading, model) else {
+            return format!("{name} has an unreadable usage figure");
+        };
+        let label = source_label(reading, limiting.ordinal).unwrap_or_else(|| "usage".to_owned());
+        let figure = format!(
+            "{label} {} + {} in flight + {} launch cost vs the {cap_text} hard cap",
+            pct(limiting.used),
+            pct(limiting.pending),
+            pct(cost)
+        );
+        if stale {
+            format!("{name}'s reading is stale ({figure})")
+        } else if fits(limiting.used + limiting.pending, cost, cap) {
+            format!("{name} fits ({figure})")
+        } else if limiting.used + limiting.pending < cap {
+            format!("{name} fits only without the launch cost ({figure})")
+        } else {
+            format!("{name} is capped ({figure})")
+        }
     }
 
     /// "Claude Code Session 12% / Week 74%": every window the last reading had.
@@ -3432,6 +3489,83 @@ mod tests {
         assert!(payload.len() < 700, "{} bytes", payload.len());
     }
 
+    /// A multi-window reading with no model: the limiting window, not the
+    /// first one, decides, and the explanation names it with the launch cost.
+    #[test]
+    fn a_model_less_launch_names_the_limiting_window_and_the_launch_cost() {
+        let (b, _clock, readings) = rig_with(BrokerConfig::default());
+        let named = |label: &str, used| ScopedUsageWindow {
+            label: label.into(),
+            used_fraction: used,
+            ..Default::default()
+        };
+        put(&readings, Provider::ClaudeCode, vec![named("Session", 0.2), named("Week", 0.84)], None);
+        put(&readings, Provider::Codex, vec![named("Session", 0.1)], None);
+        put(&readings, Provider::Antigravity, vec![named("5h", 0.95)], None);
+        b.set_orchestration_active(true);
+        b.poll_due();
+        let (decision, why) = b.preview_launch_explained(Provider::ClaudeCode, None, 0.02, &Provider::ALL);
+        assert_eq!(decision, Decision::Dispatch(Provider::Codex));
+        let why = why.unwrap();
+        // 84% fits an 85% cap, but not with the 2% launch cost on top.
+        assert!(!why.pinned_fits, "{why:?}");
+        for part in [
+            "Week 84% + 0% in flight + 2% launch cost vs the 85% hard cap",
+            "fits only without the launch cost",
+            "no current provider yet",
+            "Session 20% / Week 84%",
+        ] {
+            assert!(why.detail.contains(part), "{part}: {}", why.detail);
+        }
+        // Free of the cost it fits.
+        let (_, why) = b.preview_launch_explained(Provider::ClaudeCode, None, 0.0, &Provider::ALL);
+        if let Some(why) = why {
+            assert!(why.pinned_fits, "{why:?}");
+        }
+    }
+
+    #[test]
+    fn a_stale_reading_is_called_stale_not_capped() {
+        let (b, clock, readings) = rig_with(BrokerConfig::default());
+        put(&readings, Provider::ClaudeCode, vec![window(0.3, None)], None);
+        put(&readings, Provider::Codex, vec![window(0.1, None)], None);
+        b.set_orchestration_active(true);
+        b.poll_due();
+        // Only Codex is read again; Claude's sample ages out.
+        readings.lock().unwrap().remove(&Provider::ClaudeCode);
+        clock.advance(Duration::from_secs(599));
+        b.poll_due();
+        let (decision, why) = b.preview_launch_explained(Provider::ClaudeCode, None, 0.02, &Provider::ALL);
+        assert_eq!(decision, Decision::Dispatch(Provider::Codex));
+        let why = why.unwrap();
+        assert!(!why.pinned_fits);
+        assert!(why.detail.contains("reading is stale") || why.detail.contains("no usable reading"), "{}", why.detail);
+        assert!(!why.detail.contains("is capped"), "{}", why.detail);
+    }
+
+    /// The preview takes no reservation, so a reviewer told to stay can find
+    /// the harness filled by the time its turn is admitted: that holds the
+    /// turn on its route rather than starting it past the cap.
+    #[test]
+    fn a_reviewer_told_to_stay_is_still_checked_at_admission() {
+        let (b, _clock, readings) = rig_with(BrokerConfig::default());
+        for (p, used) in [(Provider::ClaudeCode, 0.3), (Provider::Codex, 0.1), (Provider::Antigravity, 0.5)] {
+            put(&readings, p, vec![window(used, None)], None);
+        }
+        b.set_orchestration_active(true);
+        b.poll_due();
+        // Codex becomes current; a Claude-pinned preview moves but Claude fits.
+        let _ = b.preview_launch_explained(Provider::Codex, None, 0.02, &Provider::ALL);
+        let (_, why) = b.preview_launch_explained(Provider::ClaudeCode, None, 0.02, &Provider::ALL);
+        assert!(why.expect("moved").pinned_fits);
+        // Other launches fill Claude before the reviewer's turn is admitted.
+        b.reserve(Provider::ClaudeCode, 0.6);
+        let (_, why) = b.preview_launch_explained(Provider::ClaudeCode, None, 0.02, &Provider::ALL);
+        let why = why.expect("still moved");
+        assert!(!why.pinned_fits && why.detail.contains("is capped"), "{why:?}");
+        assert!(why.detail.contains("60% in flight"), "{}", why.detail);
+    }
+
     #[test]
     fn worst_case_payload_stays_under_700_bytes() {
         // Every optional field at once, with two-decimal values everywhere.
@@ -3439,14 +3573,21 @@ mod tests {
             provider_hard_caps: [Some(0.87); 3],
             ..Default::default()
         });
+        // Long labels full of characters JSON escapes: `win` keeps 16 of them.
+        let escaped = |used| ScopedUsageWindow {
+            label: "\"\\\n".repeat(20),
+            used_fraction: used,
+            ..Default::default()
+        };
         for p in Provider::ALL {
-            put(&readings, p, vec![window(0.87, None)], Some(0.87));
+            put(&readings, p, vec![escaped(0.87)], Some(0.87));
         }
         b.set_orchestration_active(true);
         b.poll_due();
         for p in Provider::ALL {
             b.reserve(p, 0.87);
         }
+        b.state.lock().unwrap().current = Some(Provider::ClaudeCode);
         {
             let mut state = b.state.lock().unwrap();
             for entry in state.providers.values_mut() {
@@ -3455,7 +3596,8 @@ mod tests {
         }
         clock.advance(Duration::from_secs(599));
         let payload = serde_json::to_string(&b.status_payload()).unwrap();
-        for key in ["cap", "stale", "signIn", "credit", "inflight"] {
+        assert!(payload.contains("\"current\":\"claude\""), "{payload}");
+        for key in ["cap", "stale", "signIn", "credit", "inflight", "win"] {
             assert_eq!(payload.matches(&format!("\"{key}\":")).count(), 3, "{key}");
         }
         assert!(payload.len() < 700, "{} bytes: {payload}", payload.len());

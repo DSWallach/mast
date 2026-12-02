@@ -1644,6 +1644,25 @@ mod tests {
         assert!(!why.pinned_fits && why.detail.contains("over its 85% hard cap"), "{why:?}");
     }
 
+    /// 84% fits an 85% cap with no launch cost, not with the 2% one.
+    #[test]
+    fn a_cost_edge_launch_is_not_held_for_being_over_the_cap() {
+        let broker = polled([Some(0.5), Some(0.84), Some(0.1)]);
+        broker
+            .set_config(BrokerConfig {
+                policy: ProviderQuotaPolicy::BalancedFailover,
+                ..broker.config()
+            })
+            .unwrap();
+        let (_, why) = broker.preview_launch_explained(Provider::ClaudeCode, None, LAUNCH_COST, &Provider::ALL);
+        let why = why.expect("moved");
+        assert!(!why.pinned_fits, "{why:?}");
+        assert!(why.detail.contains("fits only without the launch cost"), "{}", why.detail);
+        assert!(why.detail.contains("2% launch cost"), "{}", why.detail);
+        let (_, free) = broker.preview_launch_explained(Provider::ClaudeCode, None, 0.0, &Provider::ALL);
+        assert!(free.is_none_or(|why| why.pinned_fits));
+    }
+
     #[test]
     fn balanced_failover_moves_a_launch_to_the_most_headroom() {
         let broker = polled([Some(0.5), Some(0.9), Some(0.1)]);
