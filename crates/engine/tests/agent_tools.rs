@@ -10101,6 +10101,16 @@ async fn manager_child_retry_after_restart_preserves_the_first_queued_command() 
     tool(&rig, &token, "chat_launch_child_for_item", args.clone()).await.unwrap_err();
     let op = mast_proto::agent_tools::operation_id(CHAT, "lost-child-reply");
     let child = derive_id(&op, roles::CHAT);
+    let attempts = |rig: &Rig| {
+        rig.core.doc_host.open(&child).unwrap().doc().read_commands().unwrap().into_iter().filter_map(|cmd| {
+            match cmd.payload {
+                SessionCommandPayload::Run { message_id, request } | SessionCommandPayload::RunWithInstructions { message_id, request, .. }
+                    if request.prompt == "persisted first turn" => Some((cmd.id, message_id, cmd.status)),
+                _ => None,
+            }
+        }).collect::<Vec<_>>()
+    };
+    let queued = attempts(&rig);
     let first = rig.core.workspace.chat_config(&child).unwrap();
     assert_eq!(first.model.as_deref(), Some("first-model"));
     set_project_worker_model(&rig, &project.project, "mock", "other-model", "later-choice").await;
@@ -10116,16 +10126,12 @@ async fn manager_child_retry_after_restart_preserves_the_first_queued_command() 
     let client = mast_rpc::memory_client(service.clone());
     let rig = Rig { _tmp, core, service, client, harness, space_path };
     let (_lease, token) = mint_token(&rig, CHAT);
+    let restored = attempts(&rig);
     let replay = tool(&rig, &token, "chat_launch_child_for_item", args).await.unwrap();
     assert_eq!(replay["chatId"], child);
     assert_eq!(rig.core.workspace.chat_config(&child).unwrap(), first);
-    let commands = rig.core.doc_host.open(&child).unwrap().doc().read_commands().unwrap();
-    let matching = commands.iter().filter(|entry| match &entry.payload {
-        SessionCommandPayload::Run { request, .. } | SessionCommandPayload::RunWithInstructions { request, .. } =>
-            request.prompt == "persisted first turn",
-        _ => false,
-    }).count();
-    assert_eq!(matching, 1);
+    let replayed = attempts(&rig);
+    assert_eq!(replayed.len(), 1, "queued={queued:?}; restored={restored:?}; replayed={replayed:?}");
     rig.core.shutdown().await;
 }
 
