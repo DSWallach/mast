@@ -335,13 +335,13 @@ pub(super) fn work_outline_catalog() -> Vec<ToolDef> {
             name: agent_tool_names::LIVING_DOC_REGISTER,
             description: "Register/unregister a project Living Doc, link REQ ids; op exempt (Manager/admin; commit, reason) excuses a land from doc debt.",
             input_schema: json!({ "type": "object", "properties": {
-                "doc": { "type": "string", "description": "Repo path, or artifact:<id>." },
+                "doc": { "type": "string", "description": "Repo path or artifact:<id>." },
                 "op": { "type": "string", "enum": ["register", "unregister", "exempt"] },
                 "commit": { "type": "string" },
                 "reason": { "type": "string" },
-                "owner": { "type": "string", "description": "Owner item in the project." },
-                "linkedReqIds": { "type": "array", "items": { "type": "string" }, "description": "REQ ids of the pinned plan; [] clears." },
-                "watchGlobs": { "type": "array", "items": { "type": "string" }, "description": "Repo globs; a change to matching files re-flags the doc." },
+                "owner": { "type": "string", "description": "Owner item." },
+                "linkedReqIds": { "type": "array", "items": { "type": "string" }, "description": "Plan REQ ids; [] clears." },
+                "watchGlobs": { "type": "array", "items": { "type": "string" }, "description": "Repo globs; matching changes flag the doc." },
                 "projectId": { "type": "string", "description": "Defaults to your project." },
                 "idempotencyKey": idempotency_key_schema()
             }, "required": ["doc", "idempotencyKey"] }),
