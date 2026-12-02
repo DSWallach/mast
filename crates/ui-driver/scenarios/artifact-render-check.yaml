@@ -23,5 +23,4 @@ steps:
       expect_omitted: true
     criterion: render-check-budget-cap
     caption: Even with 25 long probe warnings, the serialized reply stays within 4 KiB and bounds warnings.
-  - settle
-    caption: The UI remains responsive after serving render checks.
+  - settle: quiet
