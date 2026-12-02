@@ -32,6 +32,7 @@ steps:
   - expect:
       visible: "#details-expand-all"
     caption: Full work item section controls (Expand all) are present in the tab.
+  - expect: { not_visible: "#right-plus-work-item-row" }
   - click: "#right-surface-add"
     caption: Reopen the '+' menu.
   - click: "#right-plus-settings-row"
@@ -39,6 +40,7 @@ steps:
   - expect:
       not_visible: "#work-item-details"
     caption: Settings is active instead of the Work item tab.
+  - expect: { not_visible: "#right-plus-settings-row" }
   - click: "#right-surface-add"
     caption: Open '+' again to focus the existing Work item tab.
   - click: "#right-plus-work-item-row"
@@ -51,6 +53,9 @@ steps:
       not_visible: "#right-surface-tab-2"
     criterion: right-sidebar-work-item.no-duplicate
     caption: Only two tabs exist (Work item and Settings); no duplicate tab was opened.
+  - expect: { not_visible: "#right-plus-work-item-row" }
+  - scroll: { at: "button[name='Review the workspace']", dy: -1800 }
+    caption: Scroll to the unassigned chats.
   - click: "button[name='Fresh chat']"
     caption: Switch to Fresh chat, which has no assigned work item.
   - key: "mod-r"
@@ -66,6 +71,11 @@ steps:
       not_visible: "#right-plus-work-item-row"
     criterion: right-sidebar-work-item.hidden-when-unassigned
     caption: Work item is hidden when the chat has no work item.
+  - key: "escape"
+    caption: Dismiss the menu.
+  - expect: { not_visible: "#right-plus-settings-row" }
+  - scroll: { at: "button[name='Fresh chat']", dy: 1800 }
+    caption: Scroll back to the first chat.
   - click: "button[name='Review the workspace']"
     caption: Switch back to Review the workspace.
   - expect:
