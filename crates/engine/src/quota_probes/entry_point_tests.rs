@@ -1614,6 +1614,58 @@ async fn an_expired_token_holds_with_its_own_reason_and_wakes_after_a_fresh_prob
 }
 
 #[tokio::test]
+async fn an_overridden_claim_starts_a_capped_provider_without_a_reservation() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::BalancedFailover).await;
+    fixture.reading(Provider::ClaudeCode, 0.99);
+    fixture.reading(Provider::Codex, 0.10);
+    fixture.poll();
+    let gate = fixture.gate();
+    let attempt = |id| SubmissionAttempt {
+        attempt_id: id,
+        operation_id: id,
+        chat_id: "override-chat",
+        command_id: None,
+    };
+    // Without the override the capped provider holds the turn.
+    let held = gate.claim(attempt("no-override"), HarnessId::ClaudeCode, None, None, None, None).await;
+    assert!(matches!(held, Err(EngineError::QuotaHeld(_))));
+    // Under the override it starts, takes no reservation, and records why.
+    let started = gate
+        .claim_scoped(attempt("override"), HarnessId::ClaudeCode, None, None, None, None, true)
+        .await
+        .unwrap();
+    assert!(started.is_none());
+    assert_eq!(fixture.receipt("override")["verdict"], "overridden");
+    assert_eq!(fixture.broker.reservations_issued(), 0);
+    fixture.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_overridden_launch_is_never_rerouted_off_its_capped_provider() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::BalancedFailover).await;
+    fixture.reading(Provider::ClaudeCode, 0.99);
+    fixture.reading(Provider::Codex, 0.10);
+    fixture.poll();
+    let gate = fixture.gate();
+    let admit = |overridden| {
+        fixture._quota.admit_launch(
+            &gate.accounts,
+            None,
+            gate.store_root.clone(),
+            HarnessId::ClaudeCode,
+            None,
+            true,
+            &[Provider::ClaudeCode, Provider::Codex],
+            overridden,
+        )
+    };
+    let (quota, reservation) = admit(true).await;
+    assert!(matches!(quota, LaunchQuota::Proceed) && reservation.is_none());
+    assert_eq!(fixture.broker.reservations_issued(), 0);
+    fixture.core.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_capped_pinned_reviewer_is_held_by_the_gate_and_not_rerouted() {
     let fixture = Fixture::new(ProviderQuotaPolicy::BalancedFailover).await;
     // Claude is past its hard cap while Codex has plenty of room.

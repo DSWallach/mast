@@ -1012,6 +1012,12 @@ fn window_hours(label: &str) -> Option<f32> {
 
 /// How long after a launch its usage may still be missing from a provider
 /// reading. A reservation older than this at observation time is dropped.
+///
+/// The lag is deliberate: a launch's usage can appear in a reading up to this
+/// long after it started, so a reservation taken inside the window before an
+/// observation still counts (the reading may not include it yet). One older
+/// than the window is assumed to be in the figure already. A reading that
+/// lags longer than this undercounts briefly until the next poll.
 const RESERVATION_SETTLE: Duration = Duration::from_secs(60);
 
 /// The 5-hour session window is the length `LAUNCH_COST` was sized for.
