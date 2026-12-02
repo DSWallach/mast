@@ -1108,8 +1108,14 @@ impl ToolCatalogProfile {
             agent_tool_names::MERGE_QUEUE_ARM => {
                 tool.description = "Arm or disarm auto-landing onto local mast/int/<project>/<lead> (Manager only). Arming needs buildArgv and expectedGeneration.";
             }
+            agent_tool_names::LIVING_DOC_REGISTER => {
+                tool.description = "Register or unregister a project Living Doc and link pinned-plan REQ ids (Manager/Lead/admin).";
+            }
             agent_tool_names::CREATE_CHILD => {
                 tool.description = "Create a work item under parentWorkItemId (defaults to project worker destination or your item). Needs title and idempotencyKey.";
+            }
+            agent_tool_names::LINK => {
+                tool.description = "Attach one Linear issue, Linear project, or GitHub PR to your work item or a descendant (offline).";
             }
             agent_tool_names::EXTERNAL_RUN_UPSERT => {
                 tool.description = "Record or update an external run (e.g. Codespace) keyed by (workItemId, runTag). Set expectedAlive=false or outcome to end; reopen to resume.";
@@ -1120,12 +1126,18 @@ impl ToolCatalogProfile {
             agent_tool_names::CODESPACE_TASK => {
                 tool.description = "Run Space Codespace playbook (launch, resume, inspect, stop, cleanup) via mode requestApproval, execute or status. launch/resume need scope.";
             }
+            agent_tool_names::ASSOCIATE_CURRENT_CHAT => {
+                tool.description = "Associate this chat with a Space work item (workItemId, optional idempotencyKey).";
+            }
             agent_tool_names::SET_STATUS => {
                 tool.description = "Set work item status (active|completed) or waitingUntil (epoch ms)/waitingReason (null to clear). Waiting changes need idempotencyKey.";
             }
             agent_tool_names::CREATE_USER_ACTION_REQUEST => {
                 tool.description = "Raise a Required Action when blocked: one-line request, detail, dedupeKey (or idempotencyKey), optional kind, options, links, facts.";
                 tool.input_schema["properties"]["links"]["items"]["properties"]["target"] = json!({"type": "object"});
+            }
+            agent_tool_names::GET_USER_ACTION_REQUEST => {
+                tool.description = "Read a Required Action in your scope with its kind and resolution (requestId or 6+ char prefix).";
             }
             agent_tool_names::RESOLVE_USER_ACTION_REQUEST => {
                 tool.description = "Resolve an open Required Action (userActionRequestId, optional resolution, outcome). If user answered in your chat, use answer_user_action_request instead.";
@@ -1138,6 +1150,9 @@ impl ToolCatalogProfile {
             }
             agent_tool_names::PROPOSE_INSTRUCTION => {
                 tool.description = "Propose an instruction add/edit/remove for user review (target item|parent|spaceRoot|childTemplate). Needs idempotencyKey and text for add/edit.";
+            }
+            agent_tool_names::PROPOSE_APPROVAL_RULE => {
+                tool.description = "Propose a command approval rule for user review via a Required Action; never enables a rule.";
             }
             agent_tool_names::ADMIN => {
                 tool.description = "Admin/Manager batch outline tool: pass read:true to inspect, or steps[] (dryRun:true previews; >10 steps returns confirmToken). Needs idempotencyKey.";
@@ -1172,10 +1187,14 @@ impl ToolCatalogProfile {
             agent_tool_names::RUN_COMMAND => {
                 tool.description = "Start an allowed long command or attach using its idempotencyKey. Returns the log path; end the turn and Mast wakes you on exit. Use command_status to check state.";
             }
+            agent_tool_names::COMMAND_STATUS => {
+                tool.description = "Check state, exit code, log path and failure summary of a run_command started by this chat.";
+            }
             agent_tool_names::BIND_CHAT_WORKTREE => {
                 tool.description = "Call immediately after git worktree add and on resume. Pass the absolute git rev-parse --show-toplevel path once per repository or submodule worktree.";
             }
             agent_tool_names::REPORT_FRICTION => {
+                tool.description = "Record a bug, tool, permission, environment, workflow, or docs friction report; Mast adds provenance and groups matches.";
                 tool.input_schema["properties"]["links"]["items"]["properties"]["target"] = json!({"type": "object"});
             }
             agent_tool_names::LIST_FRICTION => {

@@ -3784,7 +3784,7 @@ mod tests {
             "Week 84.9% + 0% in flight + 0.2% launch cost = 85.1% vs the 85% hard cap",
             "fits only without the launch cost",
             "no current provider yet",
-            "Session 20% / Week 84.9%",
+            "Claude Code Session 20% / Week 85%",
         ] {
             assert!(why.detail.contains(part), "{part}: {}", why.detail);
         }
