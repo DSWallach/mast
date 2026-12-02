@@ -1035,10 +1035,11 @@ pub(crate) fn compact_sidebar_status(
     theme: &Theme,
     id: String,
     selector: String,
-    label: &'static str,
+    label: impl Into<SharedString>,
     color: gpui::Hsla,
     glyph: AnyElement,
 ) -> AnyElement {
+    let label: SharedString = label.into();
     let guided = theme.ui_style.layout == crate::ui_style::UiLayout::Guided;
     div()
         .id(SharedString::from(id))
@@ -1049,7 +1050,7 @@ pub(crate) fn compact_sidebar_status(
         .flex()
         .items_center()
         .justify_center()
-        .aria_label(label)
+        .aria_label(label.clone())
         .child(glyph)
         .when(guided, |el| {
             el.child(
@@ -1149,10 +1150,11 @@ pub(crate) fn sidebar_archive_glyph(
 }
 
 pub(crate) fn sidebar_status_word(
-    label: &'static str,
+    label: impl Into<SharedString>,
     color: gpui::Hsla,
     glyph: AnyElement,
 ) -> AnyElement {
+    let label: SharedString = label.into();
     div()
         .flex()
         .flex_row()

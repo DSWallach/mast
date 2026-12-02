@@ -3012,7 +3012,7 @@ mod tracker_progress_tests {
                     session.todo_progress = todo;
                 } else {
                     state.sessions.push(mast_proto::Session {
-                        last_completed_turn: None, awaiting_input: None, last_turn_tool_failures: None, todo_progress: todo,
+                        last_completed_turn: None, awaiting_input: None, last_turn_tool_failures: None, todo_progress: todo, job_wait: None,
                         chat_id: chat_id.into(), device_id: "device".into(), status: mast_proto::SessionStatus::Idle,
                         started_at: Some(now), updated_at: now,
                     });
