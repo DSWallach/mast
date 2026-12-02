@@ -2490,6 +2490,12 @@ No active workers.");
                     wakes.hand_off_orchestrator_without_delivery(source, &chat_id, source).await
                         .map_err(|detail| error(WorkOutlineErrorCode::Invalid, detail))?;
                 }
+                if self.manager_transfer.is_some() {
+                    while self.sessions.agent_tokens().manager_status().test_hook("hold_before_worker_terminal_commit", source) {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                    self.complete_hand_off(source, &chat_id, requested, op, &space_id, origin)?;
+                }
                 let handle = self.doc_host.open(source).map_err(engine_error)?;
                 handle
                     .write_user_message(
@@ -2498,7 +2504,9 @@ No active workers.");
                         chrono::Utc::now().timestamp_millis(),
                     )
                     .map_err(|err| error(WorkOutlineErrorCode::Invalid, err.to_string()))?;
-                self.complete_hand_off(source, &chat_id, requested, op, &space_id, origin)?;
+                if self.manager_transfer.is_none() {
+                    self.complete_hand_off(source, &chat_id, requested, op, &space_id, origin)?;
+                }
             }
             if automatic.is_some() && source_is_assistant {
                 self.doc_host.kick_drains();
@@ -2630,9 +2638,12 @@ No active workers.");
         self.doc_host
             .persist_chat_now(successor)
             .map_err(engine_error)?;
-        self.workspace
-            .complete_user_chat_hand_off(source, successor, requested, operation_id, archive, automatic)
-            .map_err(invalid)?;
+        if let Some(request) = &self.manager_transfer {
+            self.workspace.complete_manager_worker_transfer(request).map_err(WorkOutlineError::unauthorized)?;
+        } else {
+            self.workspace.complete_user_chat_hand_off(source, successor, requested, operation_id, archive, automatic)
+                .map_err(invalid)?;
+        }
         self.workspace
             .persist_registry_now()
             .map_err(engine_error)?;

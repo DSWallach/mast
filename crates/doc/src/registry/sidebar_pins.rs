@@ -95,6 +95,30 @@ impl RegistryDoc {
         archive: Option<bool>,
         automatic: bool,
     ) -> Result<(), String> {
+        if self.has_manager_transfer(to) {
+            return Err("Manager continuation requires its authenticated request".into());
+        }
+        self.finish_chat_hand_off(from, to, requested, operation_id, archive, automatic, false)
+    }
+
+    pub fn manager_transfer_pending(&self, to: &str) -> bool {
+        self.overlay_row(KIND_CHATS, to).is_some_and(|row|
+            row.fields.get("orchestratorHandOff").and_then(|p| p.get("managerRequest")).is_some()
+                && row.fields.get("userHandOffCompleted").and_then(Value::as_bool) != Some(true))
+    }
+
+    pub fn complete_manager_worker_transfer(&mut self, request: &ManagerWorkerTransfer) -> Result<(), String> {
+        let to = request.successor();
+        if !self.has_manager_transfer(&to) {
+            return Err("missing committed Manager transfer".into());
+        }
+        self.check_manager_worker_transfer(request)?;
+        self.finish_chat_hand_off(&request.source, &to, &to, &request.operation, Some(true), false, true)
+    }
+
+    fn finish_chat_hand_off(&mut self, from: &str, to: &str, requested: &str, operation_id: &str,
+        archive: Option<bool>, automatic: bool, manager_worker: bool,
+    ) -> Result<(), String> {
         if !self.hand_off_recorded(from, to) {
             return Err("the chat hand-off was not recorded".into());
         }
@@ -131,7 +155,12 @@ impl RegistryDoc {
         if automatic {
             completion.insert("automaticHandOffCompleted".into(), json!(true));
         }
-        let mut rows = self.user_hand_off_role_rows(from, to, archive)?;
+        let mut rows = if manager_worker {
+            vec![(KIND_CHATS, from.to_owned(), OpKind::Update,
+                fields([("archived", json!(true)), ("handedOffTo", json!(to))]))]
+        } else {
+            self.user_hand_off_role_rows(from, to, archive)?
+        };
         rows.push((KIND_CHATS, to.to_owned(), OpKind::Update, completion));
         rows.extend(self.sidebar_pin_transfer_rows(from, to));
         self.commit_rows(rows)

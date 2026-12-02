@@ -3395,7 +3395,7 @@ impl OrchestratorWakes {
             tracing::info!(chat = %orch, "discarded wakes for archived or disabled coordinator");
             return;
         }
-        if state.hand_off_pending.contains(orch) {
+        if state.hand_off_pending.contains(orch) || self.inner.workspace.manager_transfer_pending(orch) {
             return;
         }
         if let Some(reset) = limit_reset {

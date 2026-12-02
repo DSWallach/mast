@@ -2782,6 +2782,10 @@ impl mast_engine::peer_link::RemoteReportSink for TransferProbe {
 }
 
 async fn refuse_worker_transfer_after_change(change: TransferChange) {
+    refuse_worker_change_at(change, false).await;
+}
+
+async fn refuse_worker_change_at(change: TransferChange, terminal: bool) {
     let case = WorkerTransfer::new().await;
     let (_lease, token) = mint_token(&case.rig, CHAT);
     let entered = Arc::new(Notify::new());
@@ -2790,7 +2794,8 @@ async fn refuse_worker_transfer_after_change(change: TransferChange) {
     case.rig.core.orchestrator_wakes.set_remote_reports(probe.clone());
     let tracker = case.rig.core.sessions.agent_tokens();
     tracker.manager_status().set_test_hook(Some(Arc::new(move |event, id| {
-        if event == "hold_before_worker_transfer" && id == TRANSFER_SOURCE {
+        let gate = if terminal { "hold_before_worker_terminal_commit" } else { "hold_before_worker_transfer" };
+        if event == gate && id == TRANSFER_SOURCE {
             signal.notify_one();
             return true;
         }
@@ -2822,10 +2827,38 @@ async fn refuse_worker_transfer_after_change(change: TransferChange) {
     let state = (case.parent(TRANSFER_WORKER), case.held_by(TRANSFER_SOURCE), case.held_by(&case.successor),
         case.rig.core.workspace.handed_off_to(TRANSFER_SOURCE), case.rig.core.workspace.superseded_by(TRANSFER_SOURCE),
         case.commands(), case.wake_dispatches());
-    assert_eq!(state, (Some(TRANSFER_SOURCE.into()), 1, 0, None, None, 0, 0), "launch result: {result:?}");
+    if terminal {
+        assert_eq!(state, (Some(case.successor.clone()), 0, 1, Some(case.successor.clone()), None, 1, 0));
+        let workspace = &case.rig.core.workspace;
+        assert!(!workspace.chat(TRANSFER_SOURCE).unwrap().unwrap().archived);
+        assert!(workspace.manager_transfer_pending(&case.successor));
+        let expected_item = if matches!(change, TransferChange::Reassign) { &case.project.planning } else { &case.project.ticket };
+        assert_eq!(workspace.chat_assigned_work_item(TRANSFER_SOURCE, SPACE).as_ref(), Some(expected_item));
+        if matches!(change, TransferChange::StandingLead) {
+            assert_eq!(workspace.standing_role_chat(mast_proto::StandingRoleKind::Lead, expected_item).as_deref(), Some(TRANSFER_SOURCE));
+        }
+        if matches!(change, TransferChange::Rotate) {
+            assert_eq!(workspace.standing_role_chat(mast_proto::StandingRoleKind::Manager, &case.project.project).as_deref(), Some(HAND_CHAT));
+        }
+        assert_eq!(turns_with(&case.rig, "Continue the interrupted transfer fixture"), 0);
+    } else {
+        assert_eq!(state, (Some(TRANSFER_SOURCE.into()), 1, 0, None, None, 0, 0), "launch result: {result:?}");
+    }
     let error = result.unwrap_err();
     assert!(error.contains("unauthorized"), "{error}");
-    if matches!(change, TransferChange::ReassignBack) {
+    if terminal && matches!(change, TransferChange::PeerLead) {
+        probe.peer_lead.store(false, std::sync::atomic::Ordering::SeqCst);
+        drop(_lease);
+        drop(tracker);
+        let case = case.reopen().await;
+        assert!(case.rig.core.workspace.manager_transfer_pending(&case.successor));
+        case.rig.core.sessions.agent_tokens().manager_status().set_test_hook(None);
+        case.rig.core.orchestrator_wakes.evaluate(&case.successor, true).await;
+        assert_eq!((case.commands(), case.wake_dispatches()), (1, 0));
+        assert_eq!(turns_with(&case.rig, "Continue the interrupted transfer fixture"), 0);
+        case.rig.core.sessions.agent_tokens().manager_status().set_test_hook(Some(Arc::new(|event, _| event == "hold_transfer_wake_delivery")));
+        verify_settled_transfer(case).await;
+    } else if matches!(change, TransferChange::ReassignBack) {
         drop(_lease);
         drop(tracker);
         let case = case.reopen().await;
@@ -2837,6 +2870,26 @@ async fn refuse_worker_transfer_after_change(change: TransferChange) {
         assert!(case.rig.core.workspace.handed_off_to(TRANSFER_SOURCE).is_none());
         assert!(case.rig.core.workspace.superseded_by(TRANSFER_SOURCE).is_none());
     }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn terminal_refusal_recovers_once_after_peer_lead_release_and_restart() {
+    refuse_worker_change_at(TransferChange::PeerLead, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn terminal_commit_refuses_new_standing_lead() {
+    refuse_worker_change_at(TransferChange::StandingLead, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn terminal_commit_refuses_reassigned_source() {
+    refuse_worker_change_at(TransferChange::Reassign, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn terminal_commit_refuses_retired_manager() {
+    refuse_worker_change_at(TransferChange::Rotate, true).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -2890,6 +2943,10 @@ async fn recover_worker_transfer(archive: bool) {
     let case = case.reopen().await;
     assert_eq!(case.rig.core.workspace.chat(TRANSFER_SOURCE).unwrap().unwrap().archived, archive);
     case.assert_split();
+    verify_settled_transfer(case).await;
+}
+
+async fn verify_settled_transfer(case: WorkerTransfer) {
     let (_lease, token) = mint_token(&case.rig, CHAT);
     assert_eq!(case.replay(&token).await.unwrap()["chatId"], case.successor);
     assert_eq!(case.commands(), 1);

@@ -946,6 +946,19 @@ impl WorkspaceHost {
         self.mutate(|doc| doc.hand_off_chat_children(from, to, actor, at_ms))
     }
 
+    pub fn manager_transfer_pending(&self, to: &str) -> bool {
+        self.read(|doc| doc.manager_transfer_pending(to))
+    }
+
+    pub(crate) fn complete_manager_worker_transfer(&self, request: &mast_doc::ManagerWorkerTransfer) -> Result<(), String> {
+        self.mutate(|doc| {
+            if self.peer_lead_item(&request.source).is_some() {
+                return Err("a peer Lead cannot be continued as a worker".into());
+            }
+            doc.complete_manager_worker_transfer(request)
+        })
+    }
+
     pub(crate) fn has_manager_transfer(&self, to: &str) -> bool {
         self.read(|doc| doc.has_manager_transfer(to))
     }

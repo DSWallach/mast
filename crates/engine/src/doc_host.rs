@@ -3619,6 +3619,9 @@ impl DocHost {
         if lock(&self.inner.first_dispatch_holds).contains_key(chat_id) {
             return true;
         }
+        if self.workspace().is_some_and(|workspace| workspace.manager_transfer_pending(chat_id)) {
+            return true;
+        }
         if let Some(from) = self.workspace().and_then(|workspace| workspace.hand_off_awaiting_stop(chat_id)) {
             self.confirm_handed_off_stopped_soon(&from);
             return true;
