@@ -1,0 +1,17 @@
+[profile.default]
+budget_tokens = 2000
+
+[profile.worker]
+capabilities = ["shell", "edit", "search", "mcp:mast-agent", "teleport"]
+servers = ["mast-agent"]
+settings_sources = ["project", "local"]
+memory_index = false
+
+[profile.worker.sections]
+exclude = ["Code Fence Example"]
+
+[profile.title]
+budget_tokens = 100
+
+[profile.interactive]
+deliver = true

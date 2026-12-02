@@ -787,6 +787,20 @@ fn render_check_returns_no_images_unless_asked() {
 }
 
 #[test]
+fn render_check_passes_through_local_screenshot_paths() {
+    let reply = json!({
+        "renderUnavailable": false,
+        "warnings": [],
+        "screenshots": [{ "path": "/tmp/render.png", "width": 800, "height": 800, "bytes": 42 }],
+    });
+    for with_images in [false, true] {
+        let (value, content) = render_check_content(reply.clone(), with_images);
+        assert_eq!(value, reply);
+        assert!(content.is_empty());
+    }
+}
+
+#[test]
 fn render_check_schema_lists_viewports_and_themes() {
     let catalog = artifact_catalog();
     let tool = catalog

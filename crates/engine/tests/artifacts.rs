@@ -1144,16 +1144,23 @@ async fn render_checks_route_to_the_ui_or_report_unavailable() {
     .await;
     let id = reply["artifactId"].as_str().unwrap().to_owned();
 
-    // No UI: renderUnavailable.
-    let err = tool(
+    // A missing UI returns the same compact shape.
+    let result = tool(
         &rig,
         &rig.token,
         "artifact_render_check",
         json!({ "artifactId": id }),
     )
     .await
-    .unwrap_err();
-    assert!(err.contains("artifact/renderUnavailable"), "{err}");
+    .unwrap();
+    assert_eq!(result["renderUnavailable"], true);
+    assert_eq!(result["screenshots"], json!([]));
+    assert!(
+        result["warnings"][0]
+            .as_str()
+            .unwrap()
+            .contains("no Mast window")
+    );
 
     // A fake headed UI subscribes and answers.
     let ui = mast_rpc::memory_client(rig.core.rpc_service());
@@ -1240,10 +1247,15 @@ async fn render_checks_route_to_the_ui_or_report_unavailable() {
     )
     .await
     .unwrap();
-    assert_eq!(result["artifactId"], id.as_str());
+    assert_eq!(result["renderUnavailable"], false);
     assert_eq!(result["warnings"][0], "horizontal overflow");
-    assert_eq!(result["screenshot"]["mimeType"], "image/png");
-    assert_eq!(result["screenshot"]["data"], "iVBORw0KGgo=");
+    let shot = &result["screenshots"][0];
+    assert_eq!(shot["width"], 900);
+    assert_eq!(shot["height"], 600);
+    assert_eq!(shot["bytes"], 8);
+    let path = Path::new(shot["path"].as_str().unwrap());
+    assert_eq!(std::fs::read(path).unwrap(), b"\x89PNG\r\n\x1a\n");
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     let result = tool(
         &rig,
         &rig.token,
@@ -1254,12 +1266,15 @@ async fn render_checks_route_to_the_ui_or_report_unavailable() {
     .unwrap();
     let shots = result["screenshots"].as_array().unwrap();
     assert_eq!(shots.len(), 2);
-    assert_eq!(shots[1]["viewport"], "wide");
-    assert_eq!(shots[1]["theme"], "dark");
-    assert_eq!(shots[1]["png"], "BBBB");
-    // The old single field is the first image.
-    assert_eq!(result["screenshot"]["data"], "AAAA");
-    assert_eq!(result["layoutWarnings"][0]["kind"], "clippedText");
+    assert_eq!(shots[1]["width"], 1440);
+    assert_eq!(shots[1]["height"], 900);
+    assert_eq!(shots[1]["bytes"], 3);
+    assert!(shots[1].get("png").is_none());
+    assert!(result.get("screenshot").is_none());
+    assert_eq!(result["warnings"][0], "clippedText (narrow, light): p.x");
+    let path = Path::new(shots[1]["path"].as_str().unwrap());
+    assert_eq!(std::fs::read(path).unwrap(), [4, 16, 65]);
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     let (_ui, _requests) = responder.await.unwrap();
 
     // Another item's chat may not check this artifact.
@@ -3540,6 +3555,16 @@ async fn a_tier1_budget_refuses_an_oversized_packet_with_an_outline() {
                     "taskClass": { "role": "implementer" } } } }),
     )
     .await;
+    let reply = tool(&rig, &token, "artifact_get_plan", json!({})).await.unwrap();
+    assert_eq!(reply["tier"], "tier1");
+    let packet = reply["packet"].as_str().unwrap();
+    assert!(packet.contains("Run git diff --stat before git diff."));
+    assert!(packet.contains("Ask your parent for a fresh chat before taking on a different item."));
+    let tokens = reply["packetTokens"].as_u64().unwrap();
+    assert_eq!(tokens, packet.len().div_ceil(4) as u64);
+    eprintln!("Representative Tier-1 packet: {} bytes, {tokens} estimated tokens", packet.len());
+    assert!(packet.contains("If a subagent tool is available, use an Explore subagent on Haiku"));
+
     let big = format!("{}\n## Task W3-T4 · packets\n{}\n", WORKER_PLAN.split("## Task W3-T4").next().unwrap(), "x ".repeat(8_000));
     let path = rig.worktree.join("worker-plan.md");
     std::fs::write(&path, big).unwrap();
@@ -3559,9 +3584,9 @@ async fn a_tier1_budget_refuses_an_oversized_packet_with_an_outline() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn non_workers_still_get_the_whole_plan() {
+async fn parentless_and_interactive_chats_get_the_plan_byte_for_byte() {
     // The parentless chat has no catalog role, so it reads the whole plan.
-    let (rig, _token) = worker_rig().await;
+    let (rig, token) = worker_rig().await;
     let plan = rig.worktree.join("plain.md");
     std::fs::write(&plan, WORKER_PLAN).unwrap();
     publish(
@@ -3572,6 +3597,20 @@ async fn non_workers_still_get_the_whole_plan() {
     )
     .await;
     let whole = tool(&rig, &rig.token, "artifact_get_plan", json!({})).await.unwrap();
+    assert_eq!(whole["content"].as_str().unwrap(), WORKER_PLAN);
+    assert!(whole.get("packet").is_none() && whole.get("scope").is_none());
+
+    // A parented chat with a Tier-1 budget is interactive without a required report.
+    outline(
+        &rig.client,
+        json!({ "op": "updateWorkItem", "operationId": "op-interactive-budget",
+                "workItemId": derive_id("op-worker-item", roles::ITEM),
+                "changes": { "taskSpec": { "goal": "packets", "requiredReport": false,
+                    "contextBudget": { "launchTokens": 3000 },
+                    "taskClass": { "role": "implementer" } } } }),
+    )
+    .await;
+    let whole = tool(&rig, &token, "artifact_get_plan", json!({})).await.unwrap();
     assert_eq!(whole["content"].as_str().unwrap(), WORKER_PLAN);
     assert!(whole.get("packet").is_none() && whole.get("scope").is_none());
 }
@@ -3626,6 +3665,153 @@ async fn context_read_slice_returns_heading_bounded_text_of_the_callers_own_plan
             .await
             .is_err()
     );
+}
+
+fn write_space_profile(rig: &Rig, agents: &str) {
+    let dir = rig.space_path.join(".mast");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("AGENTS.md"), agents).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_space_profile_heads_the_worker_packet_and_reports_what_it_left_out() {
+    let (rig, token) = worker_rig().await;
+    write_space_profile(
+        &rig,
+        "# Space Rules\n<!-- mast: priority=high -->\nKeep commits small.\n\n## Reviewer Notes\n<!-- mast: roles=reviewer -->\nOnly for reviewers.\n\n## Tier Three Only\n<!-- mast: tiers=3 -->\nBig-model guidance.\n",
+    );
+    let usage = rig.core.sessions.token_usage().unwrap();
+    let request = serde_json::from_value(json!({
+        "prompt": "Read the plan", "cwd": rig.worktree, "sandbox": "workspace-write"
+    })).unwrap();
+    usage.begin("chat-worker", "run-w", &request, "worker");
+    let reply = tool(&rig, &token, "artifact_get_plan", json!({})).await.unwrap();
+    let packet = reply["packet"].as_str().unwrap();
+    assert!(packet.contains("Keep commits small."), "{packet}");
+    assert!(!packet.contains("Only for reviewers.") && !packet.contains("Big-model guidance."), "{packet}");
+    assert!(reply["profileTokens"].as_u64().unwrap() > 0, "{reply}");
+    // Only the tier omission is listed; another role's section is not.
+    let dropped: Vec<&str> = reply["profileDropped"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+    assert_eq!(dropped, ["Tier Three Only"], "{reply}");
+    let rows = reply["profileSections"].as_array().unwrap();
+    assert!(rows.iter().any(|r| r["label"] == "Space Rules" && r["stage"] == "kept" && r["bytes"].as_u64().unwrap() > 0), "{rows:?}");
+    assert!(rows.iter().any(|r| r["id"] == "context_profile:total"), "{rows:?}");
+    assert!(reply.get("profileOverCap").is_none() && reply.get("profileDiagnostics").is_none(), "{reply}");
+    // Snapshot waits for the asynchronous usage writer.
+    usage.snapshot(&mast_proto::token_usage::TokenUsageQuery::default()).unwrap();
+    let db = rusqlite::Connection::open(rig.store_root.join("token-usage.sqlite3")).unwrap();
+    let stored: (u64, String) = db.query_row(
+        "SELECT bytes, stage FROM diagnostics WHERE turn_id = 'run-w:0'
+         AND category = 'context_profile' AND label = 'Space Rules'",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    let reply_row = rows.iter().find(|row| row["label"] == "Space Rules").unwrap();
+    assert_eq!(stored, (reply_row["bytes"].as_u64().unwrap(), "kept".into()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn profile_recompile_replaces_only_the_current_turn_and_dedupes_retries() {
+    let (rig, token) = worker_rig().await;
+    let usage = rig.core.sessions.token_usage().unwrap();
+    let request = serde_json::from_value(json!({
+        "prompt": "Read the plan", "cwd": rig.worktree, "sandbox": "workspace-write"
+    })).unwrap();
+    usage.begin("chat-worker", "run-w", &request, "worker");
+    let db = rusqlite::Connection::open(rig.store_root.join("token-usage.sqlite3")).unwrap();
+    let read_rows = |turn: &str| {
+        usage.snapshot(&mast_proto::token_usage::TokenUsageQuery::default()).unwrap();
+        let mut statement = db.prepare(
+            "SELECT d.source, d.label, d.stage, d.bytes, a.agent_type FROM diagnostics d
+             LEFT JOIN usage_agents a ON a.turn_id = d.turn_id AND a.source = d.source
+                 AND a.kind = d.category || ':' || d.stage
+             WHERE d.turn_id = ?1 AND d.category = 'context_profile'
+                 AND d.source <> 'context_profile:total' ORDER BY d.label",
+        ).unwrap();
+        statement.query_map([turn], |row| Ok((
+            row.get::<_, String>(0)?, row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?, row.get::<_, u64>(3)?, row.get::<_, String>(4)?,
+        ))).unwrap().collect::<Result<Vec<_>, _>>().unwrap()
+    };
+    write_space_profile(&rig, "# C++\nC++ guidance.\n\n## C#\nC# guidance.\n");
+    tool(&rig, &token, "artifact_get_plan", json!({})).await.unwrap();
+    let initial = read_rows("run-w:0");
+    assert_eq!(initial.iter().map(|(_, label, stage, _, _)| (label.as_str(), stage.as_str()))
+        .collect::<Vec<_>>(), [("C#", "kept"), ("C++", "kept")]);
+    assert_ne!(initial[0].0, initial[1].0);
+
+    use mast_proto::{AgentEvent, DoneStatus};
+    usage.observe("chat-worker", &AgentEvent::Done {
+        status: DoneStatus::Completed, result: None, error: None, session_id: None,
+    });
+    usage.observe("chat-worker", &AgentEvent::Steered {
+        assistant_message_id: None, next_assistant_message_id: None,
+    });
+    tool(&rig, &token, "artifact_get_plan", json!({})).await.unwrap();
+    assert_eq!(read_rows("run-w:1"), initial);
+
+    write_space_profile(&rig, "# C++\n<!-- mast: tiers=3 -->\nOnly for tier three.\n\n## Rust\nRust guidance.\n");
+    tool(&rig, &token, "artifact_get_plan", json!({})).await.unwrap();
+    let updated = read_rows("run-w:1");
+    assert_eq!(updated.len(), 2);
+    assert_eq!(updated[0], (
+        initial[1].0.clone(), "C++".into(), "dropped:otherTier".into(), 0, initial[1].4.clone(),
+    ));
+    assert_eq!((updated[1].1.as_str(), updated[1].2.as_str()), ("Rust", "kept"));
+    tool(&rig, &token, "artifact_get_plan", json!({})).await.unwrap();
+    assert_eq!(read_rows("run-w:1"), updated);
+
+    write_space_profile(&rig, "");
+    tool(&rig, &token, "artifact_get_plan", json!({})).await.unwrap();
+    assert!(read_rows("run-w:1").is_empty());
+    assert_eq!(read_rows("run-w:0"), initial);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bad_tag_and_bad_toml_are_reported_not_silent() {
+    let (rig, token) = worker_rig().await;
+    write_space_profile(&rig, "# Space Rules\n<!-- mast: priority=urgent -->\nKeep commits small.\n");
+    std::fs::write(rig.space_path.join(".mast/context.toml"), "[profile.default\nbudget_tokens = ").unwrap();
+    let reply = tool(&rig, &token, "artifact_get_plan", json!({})).await.unwrap();
+    let problems = reply["profileDiagnostics"].as_array().expect("diagnostics in the reply");
+    assert!(problems.len() >= 2, "{problems:?}");
+    assert!(problems.iter().any(|p| p["file"].as_str().unwrap_or("").ends_with("context.toml")), "{problems:?}");
+    assert!(reply["packet"].is_string(), "a bad profile never fails the launch");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_oversized_profile_slice_is_left_out_and_the_reply_says_so() {
+    let (rig, token) = worker_rig().await;
+    let big = "word ".repeat(10_000);
+    write_space_profile(&rig, &format!("# Space Rules\n<!-- mast: priority=high -->\n{big}\n"));
+    let reply = tool(&rig, &token, "artifact_get_plan", json!({})).await.unwrap();
+    assert_eq!(reply["profileOverCap"], true, "{reply}");
+    assert_eq!(reply["profileTokens"], 0);
+    assert!(reply["profileNote"].as_str().unwrap().contains("Space Rules"), "{reply}");
+    let packet = reply["packet"].as_str().expect("the packet still builds without the slice");
+    assert!(!packet.contains("word word word"), "the slice is not in the packet");
+    // Still reachable by name.
+    let section = tool(&rig, &token, "context_read_slice", json!({ "target": "agents:Space Rules", "reason": "need it" }))
+        .await
+        .unwrap();
+    assert!(section["text"].as_str().unwrap().starts_with("# Space Rules"), "{section}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn context_read_slice_lists_and_reads_agents_sections() {
+    let (rig, token) = worker_rig().await;
+    write_space_profile(&rig, "# Space Rules\nKeep commits small.\n\n## Build Slots\nOne job per slot.\n");
+    let list = tool(&rig, &token, "context_read_slice", json!({ "target": "agents", "reason": "what is there" }))
+        .await
+        .unwrap();
+    let text = list["text"].as_str().unwrap();
+    assert!(text.contains("Space Rules") && text.contains("Build Slots"), "{list}");
+    let one = tool(&rig, &token, "context_read_slice", json!({ "target": "agents:Build Slots", "reason": "slots" }))
+        .await
+        .unwrap();
+    assert!(one["text"].as_str().unwrap().contains("One job per slot."), "{one}");
+    assert!(one["replayId"].as_str().unwrap().starts_with("cs_"), "{one}");
+    assert!(tool(&rig, &token, "context_read_slice", json!({ "target": "agents:Nope", "reason": "x" })).await.is_err());
 }
 
 /// The worker rig with the plan replaced by the structured example plan
