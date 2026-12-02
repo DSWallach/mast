@@ -127,6 +127,8 @@ case "$turnline" in
   emit "{\"id\":$tid,\"result\":{\"turn\":{\"id\":\"t-1\"}}}"
   escaped_thread=$(printf '%s' "$thread_line" | sed 's/"/\\"/g')
   emit "{\"method\":\"item/agentMessage/delta\",\"params\":{\"threadId\":\"th-1\",\"delta\":\"$escaped_thread\"}}"
+  escaped_turn=$(printf '%s' "$turnline" | sed 's/"/\\"/g')
+  emit "{\"method\":\"item/agentMessage/delta\",\"params\":{\"threadId\":\"th-1\",\"delta\":\"$escaped_turn\"}}"
   emit '{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"t-1"}}}'
   ;;
 

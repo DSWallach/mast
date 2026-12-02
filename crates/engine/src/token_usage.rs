@@ -52,6 +52,17 @@ struct Active {
     calls: HashMap<String, (String, String, std::time::Instant)>,
     agent_types: HashMap<String, String>,
 }
+impl Active {
+    fn observed_turn_id(&self) -> String {
+        let turn = if self.has_turn {
+            self.turn
+        } else {
+            self.turn.saturating_sub(1)
+        };
+        format!("{}:{turn}", self.run)
+    }
+}
+
 struct Inner {
     db: Connection,
     active: HashMap<String, Active>,
@@ -434,21 +445,20 @@ impl TokenUsage {
         let (chat, run) = (chat.to_owned(), run.to_owned());
         self.dispatch(move |usage| {
             let mut inner = usage.0.lock().unwrap_or_else(|p| p.into_inner());
-            if inner.active.get(&chat).is_none_or(|active| active.run != run) {
+            let Some(active) = inner.active.get(&chat).filter(|active| active.run == run) else {
                 return;
-            }
+            };
+            let turn = active.observed_turn_id();
             let result = (|| {
                 inner.db.execute_batch("BEGIN IMMEDIATE").map_err(fail)?;
-                let start = format!("{run}:");
-                let end = format!("{run};");
                 let category = crate::context_profile::DIAGNOSTIC_CATEGORY;
                 inner.db.execute(
-                    "DELETE FROM usage_agents WHERE turn_id >= ?1 AND turn_id < ?2 AND kind GLOB ?3",
-                    params![start, end, format!("{category}:*")],
+                    "DELETE FROM usage_agents WHERE turn_id = ?1 AND kind GLOB ?2",
+                    params![turn, format!("{category}:*")],
                 ).map_err(fail)?;
                 inner.db.execute(
-                    "DELETE FROM diagnostics WHERE turn_id >= ?1 AND turn_id < ?2 AND category = ?3",
-                    params![start, end, category],
+                    "DELETE FROM diagnostics WHERE turn_id = ?1 AND category = ?2",
+                    params![turn, category],
                 ).map_err(fail)?;
                 for diagnostic in rows {
                     inner.observe(&chat, &AgentEvent::UsageDiagnostic { diagnostic })?;
@@ -551,15 +561,7 @@ impl Inner {
         if role == "main" && !active.has_turn && matches!(leaf, AgentEvent::Done { .. }) {
             return Ok(());
         }
-        let turn = format!(
-            "{}:{}",
-            active.run,
-            if active.has_turn {
-                active.turn
-            } else {
-                active.turn.saturating_sub(1)
-            }
-        );
+        let turn = active.observed_turn_id();
         // Avoid writes for the high-frequency text/reasoning stream.
         if !matches!(
             leaf,

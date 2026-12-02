@@ -108,7 +108,8 @@ while [ "$#" -gt 0 ]; do
   if [ "$1" = --mcp-config ]; then cp "$2" mcp.json || exit 1; shift; fi
   shift
 done
-read -r _ || exit 1
+IFS= read -r first || exit 1
+printf '%s\n' "$first" > first-prompt
 printf '%s\n' '{"type":"result","subtype":"success","result":"ok"}'
 "#).unwrap();
     std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -138,6 +139,15 @@ printf '%s\n' '{"type":"result","subtype":"success","result":"ok"}'
     let (interactive, _steer, _token) = controls("A");
     run_to_end(&harness, req.clone(), interactive).await;
     assert_eq!(read_argv(), encode_argv(&baseline));
+    let first_prompt = serde_json::json!({
+        "type": "user",
+        "message": {"role": "user", "content": "test profile"},
+        "parent_tool_use_id": null,
+    });
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("first-prompt")).unwrap(),
+        format!("{first_prompt}\n"),
+    );
     assert!(!dir.path().join("mcp.json").exists());
 
     let (mut profiled, _steer, _token) = controls("A");

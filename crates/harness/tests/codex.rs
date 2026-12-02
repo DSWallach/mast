@@ -112,10 +112,13 @@ async fn context_profile_launch_disables_runtime_mcp_and_preserves_interactive_p
         let mut req = request(scenario);
         req.sandbox = SandboxLevel::DangerFullAccess;
         let events = run_to_end(&harness(), req, controls).await;
-        let wire = events.iter().find_map(|event| match event {
+        let deltas: Vec<_> = events.iter().filter_map(|event| match event {
             AgentEvent::TextDelta { text } => Some(text.as_str()),
             _ => None,
-        }).unwrap_or_else(|| panic!("{scenario}: {events:?}"));
+        }).collect();
+        let [wire, first_turn] = deltas.as_slice() else {
+            panic!("{scenario}: {events:?}");
+        };
         if restricted {
             let wire: serde_json::Value = serde_json::from_str(wire).unwrap();
             let config = &wire["params"]["config"];
@@ -134,7 +137,12 @@ async fn context_profile_launch_disables_runtime_mcp_and_preserves_interactive_p
                     "model": "gpt-5.6-sol"
                 }
             });
-            assert_eq!(wire, baseline.to_string());
+            assert_eq!(*wire, baseline.to_string());
+            let first_turn: serde_json::Value = serde_json::from_str(first_turn).unwrap();
+            assert_eq!(first_turn["method"], "turn/start");
+            assert_eq!(first_turn["params"]["input"], serde_json::json!([
+                {"type": "text", "text": "scenario:context-profile-interactive"}
+            ]));
         }
     }
 }
