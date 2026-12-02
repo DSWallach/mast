@@ -63,35 +63,94 @@ pub fn classify(text: &str) -> (MessageSource, &str) {
             body,
         );
     }
-    if let Some(rest) = trimmed.strip_prefix("[Message from Mast chat ")
-        && let Some((identity, remainder)) =
-            rest.split_once(". Reply to it with the Mast `send_message` tool, chat ")
-        && let Some((reply, body)) = remainder.split_once(']')
-    {
-        let chat_id = reply.trim_end_matches('.').trim();
-        if !chat_id.is_empty() {
-            let admin = identity.contains(" (an admin chat,");
-            let identity = identity
-                .split(" (an admin chat,")
-                .next()
-                .unwrap_or(identity);
-            let suffix = format!(" ({chat_id})");
-            let title = identity.strip_suffix(&suffix).unwrap_or(identity).trim();
-            let source = if admin {
-                MessageSource::Admin {
-                    chat_id: chat_id.into(),
-                    title: title.into(),
+    if let Some(rest) = trimmed.strip_prefix("[Message from Mast chat ") {
+        const SEND_MARKER: &str = ". Reply to it with the Mast `send_message` tool, chat ";
+        const REPORT_MARKER: &str = ". Reply to it with the Mast `report_to_parent` tool.]";
+        let send_idx = rest.find(SEND_MARKER);
+        let report_idx = rest.find(REPORT_MARKER);
+        match (send_idx, report_idx) {
+            (Some(s), r) if r.is_none_or(|r| s < r) => {
+                let identity = &rest[..s];
+                let remainder = &rest[s + SEND_MARKER.len()..];
+                if let Some((reply, body)) = remainder.split_once(']')
+                    && let Some(source) =
+                        parse_relayed_identity(identity, Some(reply.trim_end_matches('.')))
+                {
+                    return (source, body.trim_start());
                 }
-            } else {
-                MessageSource::OtherChat {
-                    chat_id: chat_id.into(),
-                    title: title.into(),
+            }
+            (_, Some(r)) => {
+                let identity = &rest[..r];
+                let body = &rest[r + REPORT_MARKER.len()..];
+                if let Some(source) = parse_relayed_identity(identity, None) {
+                    return (source, body.trim_start());
                 }
-            };
-            return (source, body.trim_start());
+            }
+            (None, None) => {}
         }
     }
     (MessageSource::Human, text)
+}
+
+fn parse_relayed_identity(identity: &str, explicit_chat_id: Option<&str>) -> Option<MessageSource> {
+    let admin = identity.contains(" (an admin chat,");
+    let identity = [
+        " (an admin chat,",
+        " (the user's personal assistant chat;",
+        " (the project's manager chat;",
+    ]
+    .iter()
+    .fold(identity, |acc, marker| acc.split(marker).next().unwrap_or(acc))
+    .trim();
+
+    let (chat_id, title) = match explicit_chat_id {
+        Some(chat_id) => {
+            let chat_id = chat_id.trim();
+            if chat_id.is_empty() {
+                return None;
+            }
+            let full_suffix = format!(" ({chat_id})");
+            let short_end = chat_id
+                .char_indices()
+                .nth(8)
+                .map_or(chat_id.len(), |(idx, _)| idx);
+            let short_suffix = format!(" ({})", &chat_id[..short_end]);
+            let title = identity
+                .strip_suffix(&full_suffix)
+                .or_else(|| identity.strip_suffix(&short_suffix))
+                .unwrap_or(identity)
+                .trim();
+            (chat_id, title)
+        }
+        None => {
+            if identity.is_empty() {
+                return None;
+            }
+            if let Some((title, id_part)) = identity.rsplit_once(" (")
+                && let Some(id) = id_part.strip_suffix(')')
+                && !id.is_empty()
+                && !id.chars().any(char::is_whitespace)
+            {
+                (id, title.trim())
+            } else if !identity.chars().any(char::is_whitespace) {
+                (identity, identity)
+            } else {
+                return None;
+            }
+        }
+    };
+
+    Some(if admin {
+        MessageSource::Admin {
+            chat_id: chat_id.into(),
+            title: title.into(),
+        }
+    } else {
+        MessageSource::OtherChat {
+            chat_id: chat_id.into(),
+            title: title.into(),
+        }
+    })
 }
 
 /// Prepare a concise sidebar preview before truncating the transport text.
@@ -206,6 +265,126 @@ mod tests {
             "Mast: - done"
         );
         assert_eq!(preview("Human text"), "Human text");
+    }
+
+    #[test]
+    fn classifies_parent_report_envelopes_and_role_notes() {
+        let parent = "[Message from Mast chat Coordinator (abc). Reply to it with the Mast `report_to_parent` tool.]\n\nhello";
+        assert_eq!(
+            classify(parent),
+            (
+                MessageSource::OtherChat {
+                    chat_id: "abc".into(),
+                    title: "Coordinator".into(),
+                },
+                "hello",
+            )
+        );
+        assert!(crate::is_relayed_or_system_message(parent));
+        assert_eq!(preview(parent), "From Coordinator: hello");
+
+        let manager = "[Message from Mast chat Manager (92a090d1) (the project's manager chat; this is not the user's own message). Reply to it with the Mast `report_to_parent` tool.]\n\nRun tests";
+        assert_eq!(
+            classify(manager),
+            (
+                MessageSource::OtherChat {
+                    chat_id: "92a090d1".into(),
+                    title: "Manager".into(),
+                },
+                "Run tests",
+            )
+        );
+        assert!(crate::is_relayed_or_system_message(manager));
+        assert_eq!(preview(manager), "From Manager: Run tests");
+
+        let assistant = "[Message from Mast chat Assistant (12345678) (the user's personal assistant chat; this is not the user's own message). Reply to it with the Mast `report_to_parent` tool.]\n\nCheck status";
+        assert_eq!(
+            classify(assistant),
+            (
+                MessageSource::OtherChat {
+                    chat_id: "12345678".into(),
+                    title: "Assistant".into(),
+                },
+                "Check status",
+            )
+        );
+
+        let admin = "[Message from Mast chat Admin (abc) (an admin chat, granted by Mikey; this is not Mikey's own message). Reply to it with the Mast `report_to_parent` tool.]\n\nhello";
+        assert_eq!(
+            classify(admin),
+            (
+                MessageSource::Admin {
+                    chat_id: "abc".into(),
+                    title: "Admin".into(),
+                },
+                "hello",
+            )
+        );
+
+        let untitled = "[Message from Mast chat 92a090d1. Reply to it with the Mast `report_to_parent` tool.]\n\nping";
+        assert_eq!(
+            classify(untitled),
+            (
+                MessageSource::OtherChat {
+                    chat_id: "92a090d1".into(),
+                    title: "92a090d1".into(),
+                },
+                "ping",
+            )
+        );
+
+        let with_brackets_and_parens = "[Message from Mast chat Worker [review] (v2) (92a090d1). Reply to it with the Mast `report_to_parent` tool.]\n\nbody";
+        assert_eq!(
+            classify(with_brackets_and_parens),
+            (
+                MessageSource::OtherChat {
+                    chat_id: "92a090d1".into(),
+                    title: "Worker [review] (v2)".into(),
+                },
+                "body",
+            )
+        );
+
+        // Legacy envelope with long chat id and manager note also strips cleanly.
+        let legacy_manager = "[Message from Mast chat Manager (92a090d1) (the project's manager chat; this is not the user's own message). Reply to it with the Mast `send_message` tool, chat 92a090d10d64.]\n\nhello";
+        assert_eq!(
+            classify(legacy_manager),
+            (
+                MessageSource::OtherChat {
+                    chat_id: "92a090d10d64".into(),
+                    title: "Manager".into(),
+                },
+                "hello",
+            )
+        );
+
+        // A body quoting the other envelope marker must not hijack header parsing.
+        let quotes_legacy = "[Message from Mast chat Manager (92a090d1). Reply to it with the Mast `report_to_parent` tool.]\n\nOld text: . Reply to it with the Mast `send_message` tool, chat fake.]";
+        assert_eq!(
+            classify(quotes_legacy),
+            (
+                MessageSource::OtherChat {
+                    chat_id: "92a090d1".into(),
+                    title: "Manager".into(),
+                },
+                "Old text: . Reply to it with the Mast `send_message` tool, chat fake.]",
+            )
+        );
+        let quotes_new = "[Message from Mast chat Peer (peer-123). Reply to it with the Mast `send_message` tool, chat peer-123456.]\n\nNew text: . Reply to it with the Mast `report_to_parent` tool.]";
+        assert_eq!(
+            classify(quotes_new),
+            (
+                MessageSource::OtherChat {
+                    chat_id: "peer-123456".into(),
+                    title: "Peer".into(),
+                },
+                "New text: . Reply to it with the Mast `report_to_parent` tool.]",
+            )
+        );
+
+        // Malformed empty identity falls back to Human.
+        let empty_identity = "[Message from Mast chat . Reply to it with the Mast `report_to_parent` tool.]\n\nhello";
+        assert_eq!(classify(empty_identity), (MessageSource::Human, empty_identity));
     }
 
     #[test]
