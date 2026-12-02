@@ -2720,6 +2720,7 @@ impl WorkerTransfer {
         let workspace = &self.rig.core.workspace;
         workspace.reserve_standing_role_hand_off(CHAT, HAND_CHAT, "rotate-before-transfer", None).unwrap();
         workspace.rotate_standing_role_for_chat(CHAT, HAND_CHAT).unwrap();
+        assert_eq!(workspace.standing_role_chat(mast_proto::StandingRoleKind::Manager, &self.project.project).as_deref(), Some(HAND_CHAT));
     }
 
     async fn interrupt_after_registry_save(&self, token: &str) {
@@ -2756,7 +2757,6 @@ async fn refuse_worker_transfer_after_change(rotate: bool) {
         tokio::time::timeout(Duration::from_secs(10), entered.notified()).await.expect("transfer reached gate");
         if rotate {
             case.rotate();
-            assert_eq!(case.rig.core.workspace.standing_role_chat(mast_proto::StandingRoleKind::Manager, &case.project.project).as_deref(), Some(HAND_CHAT));
         } else {
             assign_chat(&case.rig, "reassign-before-transfer", TRANSFER_SOURCE, &case.project.planning).await;
             assert_eq!(case.rig.core.workspace.chat_assigned_work_item(TRANSFER_SOURCE, SPACE).as_ref(), Some(&case.project.planning));
