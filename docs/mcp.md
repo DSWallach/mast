@@ -690,9 +690,11 @@ less by default. Each has an opt-in to get everything.
 - `artifact_render_check` returns at most 4 KiB of JSON. Its `warnings` array
   contains up to 20 diagnostics, each at most 200 characters, with render
   errors listed first and prefixed with `Error:`. The byte limit can reduce
-  the number of entries. Each screenshot has `path`, `width`, `height`, and
+  the number of entries. `warningsOmitted` counts diagnostics left out by either
+  limit. Each screenshot has `path`, `width`, `height`, and
   `bytes` fields. Open the PNGs at those temporary paths on the rendering
-  device. If rendering is unavailable, `renderUnavailable` is true and
+  device. Mast cleans up these files after an hour on a later check or when
+  the engine shuts down. If rendering is unavailable, `renderUnavailable` is true and
   `warnings` explains why.
 
 `read_chat` and `wait_for_turn` already cut long replies to their tail (see

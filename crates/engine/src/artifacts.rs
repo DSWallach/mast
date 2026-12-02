@@ -711,13 +711,16 @@ impl RenderBroker {
         let timeout = *lock(&self.timeout);
         match rx.recv_timeout(timeout) {
             Ok(Ok(result)) => Ok(result),
-            Ok(Err(error)) if error.starts_with("artifact/renderUnavailable:") => Err(
-                ArtifactError::new(ArtifactErrorCode::RenderUnavailable, error),
-            ),
-            Ok(Err(error)) => Err(ArtifactError::new(
-                ArtifactErrorCode::RenderFailed,
-                format!("the renderer failed: {error}"),
-            )),
+            Ok(Err(error)) => match error.strip_prefix("artifact/renderUnavailable:") {
+                Some(message) => Err(ArtifactError::new(
+                    ArtifactErrorCode::RenderUnavailable,
+                    message.trim_start(),
+                )),
+                None => Err(ArtifactError::new(
+                    ArtifactErrorCode::RenderFailed,
+                    format!("the renderer failed: {error}"),
+                )),
+            },
             Err(_) => {
                 lock(&self.pending).remove(&request_id);
                 Err(ArtifactError::new(
@@ -759,6 +762,7 @@ struct Inner {
     /// How many times `watch_index` was rebuilt (budget test).
     watch_index_builds: std::sync::atomic::AtomicU64,
     render: Arc<RenderBroker>,
+    render_screenshot_dirs: Mutex<Vec<(Instant, tempfile::TempDir)>>,
     /// Test seam: make provenance stamp writes fail.
     fail_stamp_writes: std::sync::atomic::AtomicBool,
     /// The user's home directory (deny-list anchor); `$HOME` by default.
@@ -828,6 +832,7 @@ impl ArtifactsService {
                 watch_index: Mutex::new(None),
                 watch_index_builds: std::sync::atomic::AtomicU64::new(0),
                 render: Arc::new(RenderBroker::default()),
+                render_screenshot_dirs: Mutex::new(Vec::new()),
                 fail_stamp_writes: std::sync::atomic::AtomicBool::new(false),
                 home: Mutex::new(std::env::var_os("HOME").map(PathBuf::from)),
             }),
@@ -3870,10 +3875,13 @@ impl ArtifactsService {
             }
         }
         self.inner.render.check_rate(&caller.run_id)?;
+        lock(&self.inner.render_screenshot_dirs)
+            .retain(|(created, _)| created.elapsed() < RENDER_SCREENSHOT_RETENTION);
         let viewport = request.viewport;
         match self.inner.render.request(request) {
             Ok(result) => {
-                let screenshots = save_render_screenshots(&result, viewport)?;
+                let screenshots =
+                    save_render_screenshots(&result, viewport, &self.inner.render_screenshot_dirs)?;
                 let warnings = result
                     .errors
                     .into_iter()
@@ -4003,6 +4011,7 @@ impl ArtifactsService {
     }
 }
 
+const RENDER_SCREENSHOT_RETENTION: Duration = Duration::from_secs(60 * 60);
 const RENDER_CHECK_REPLY_MAX_BYTES: usize = 4 * 1024;
 const RENDER_CHECK_MAX_WARNINGS: usize = 20;
 const RENDER_CHECK_WARNING_MAX_CHARS: usize = 200;
@@ -4012,23 +4021,22 @@ fn render_check_reply(
     screenshots: Vec<Value>,
     warnings: impl IntoIterator<Item = String>,
 ) -> Value {
+    let mut warnings = warnings.into_iter();
+    let bounded_warnings: Vec<_> = warnings
+        .by_ref()
+        .take(RENDER_CHECK_MAX_WARNINGS)
+        .map(|warning| json!(clip_chars(&warning, RENDER_CHECK_WARNING_MAX_CHARS)))
+        .collect();
+    let warning_count = bounded_warnings.len() + warnings.count();
     let mut reply = json!({
         "renderUnavailable": unavailable,
         "screenshots": [],
         "warnings": [],
+        // Reserve enough bytes to report every warning as omitted.
+        "warningsOmitted": warning_count,
     });
     let mut bytes = reply.to_string().len();
-    for (field, entries) in [
-        ("screenshots", screenshots),
-        (
-            "warnings",
-            warnings
-                .into_iter()
-                .take(RENDER_CHECK_MAX_WARNINGS)
-                .map(|warning| json!(clip_chars(&warning, RENDER_CHECK_WARNING_MAX_CHARS)))
-                .collect(),
-        ),
-    ] {
+    for (field, entries) in [("screenshots", screenshots), ("warnings", bounded_warnings)] {
         let array = reply[field]
             .as_array_mut()
             .expect("reply field is an array");
@@ -4041,12 +4049,18 @@ fn render_check_reply(
             bytes += entry_bytes;
         }
     }
+    let included = reply["warnings"]
+        .as_array()
+        .expect("warnings is an array")
+        .len();
+    reply["warningsOmitted"] = json!(warning_count - included);
     reply
 }
 
 fn save_render_screenshots(
     result: &ArtifactRenderCheckResult,
     viewport: ArtifactViewport,
+    dirs: &Mutex<Vec<(Instant, tempfile::TempDir)>>,
 ) -> Outcome<Vec<Value>> {
     let mut images = result
         .screenshots
@@ -4081,8 +4095,8 @@ fn save_render_screenshots(
         screenshots
             .push(json!({ "path": path, "width": width, "height": height, "bytes": bytes.len() }));
     }
-    // Keep the files available to the caller after this tool call returns.
-    let _ = dir.keep();
+    // The engine owns the directory until retention expires or it shuts down.
+    lock(dirs).push((Instant::now(), dir));
     Ok(screenshots)
 }
 
@@ -4156,11 +4170,13 @@ mod tests {
         assert_eq!(reply["renderUnavailable"], false);
         let warnings = reply["warnings"].as_array().unwrap();
         assert!(!warnings.is_empty() && warnings.len() < 20);
+        assert_eq!(reply["warningsOmitted"], 30 - warnings.len());
         assert_eq!(warnings[0].as_str().unwrap().chars().count(), 200);
 
         let reply = render_check_reply(true, Vec::new(), std::iter::repeat_n("short".into(), 30));
         assert_eq!(reply["warnings"].as_array().unwrap().len(), 20);
         assert_eq!(reply["renderUnavailable"], true);
+        assert_eq!(reply["warningsOmitted"], 10);
     }
 
     fn git_init(dir: &Path) {

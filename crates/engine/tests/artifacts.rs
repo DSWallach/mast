@@ -1229,6 +1229,15 @@ async fn render_checks_route_to_the_ui_or_report_unavailable() {
         )
         .await
         .unwrap();
+        let item = requests.recv().await.unwrap();
+        let request: mast_proto::ArtifactRenderRequest = serde_json::from_value(item).unwrap();
+        ui.call(
+            methods::ARTIFACT_RENDER_RESULT,
+            json!({ "requestId": request.request_id,
+                    "error": "artifact/renderUnavailable: offscreen rendering is unavailable" }),
+        )
+        .await
+        .unwrap();
         (ui, requests)
     });
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -1255,7 +1264,6 @@ async fn render_checks_route_to_the_ui_or_report_unavailable() {
     assert_eq!(shot["bytes"], 8);
     let path = Path::new(shot["path"].as_str().unwrap());
     assert_eq!(std::fs::read(path).unwrap(), b"\x89PNG\r\n\x1a\n");
-    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     let result = tool(
         &rig,
         &rig.token,
@@ -1274,7 +1282,20 @@ async fn render_checks_route_to_the_ui_or_report_unavailable() {
     assert_eq!(result["warnings"][0], "clippedText (narrow, light): p.x");
     let path = Path::new(shots[1]["path"].as_str().unwrap());
     assert_eq!(std::fs::read(path).unwrap(), [4, 16, 65]);
-    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    let result = tool(
+        &rig,
+        &rig.token,
+        "artifact_render_check",
+        json!({ "artifactId": id }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result["renderUnavailable"], true);
+    assert_eq!(
+        result["warnings"],
+        json!(["offscreen rendering is unavailable"])
+    );
+    assert_eq!(result["warningsOmitted"], 0);
     let (_ui, _requests) = responder.await.unwrap();
 
     // Another item's chat may not check this artifact.
