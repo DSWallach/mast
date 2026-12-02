@@ -90,6 +90,7 @@ fn start_inner(
         if let Some(paused) = paused {
             tokio::select! { _ = stopped.cancelled() => return, _ = paused => {} }
         }
+        launch.recover_manual_manager_handoffs(&wakes).await;
         let mut recheck = tokio::time::interval(std::time::Duration::from_secs(1));
         recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let tokens = sessions.agent_tokens();
@@ -103,6 +104,7 @@ fn start_inner(
         let mut deferred = HashSet::new();
         let mut retries = HashMap::<String, tokio::time::Instant>::new();
         let mut failures = HashMap::<String, u32>::new();
+        let mut rechecked_parked = HashSet::new();
         let mut rescan_all = true;
         // Role-less chats judged not to be coordinators, by the turn judged. A
         // change to what the judgement reads (a role adopted, a worker started
@@ -135,6 +137,8 @@ fn start_inner(
                 if let Some(entry) = intent.credit_entry.as_deref()
                     && !committed
                     && sessions.moved_past_error(&intent.source, entry)
+                    && !workspace.part_done_hand_off_from(&intent.source)
+                        .is_some_and(|pending| pending.operation_id == intent.request.operation_id)
                 {
                     // A manual Retry (or anything else) moved the chat past
                     // this error before the hand-off committed: the Manager
@@ -145,10 +149,20 @@ fn start_inner(
                         &intent.source, &intent.request.operation_id, false)
                     {
                         tracing::warn!(chat = %intent.source, %error, "superseded credit hand-off intent could not be cleared");
+                    } else {
+                        let operation = &intent.request.operation_id;
+                        let successor = mast_proto::derive_id(operation, mast_proto::work_outline::roles::CHAT);
+                        wakes.finish_automatic_manager_handoff(&successor, operation);
                     }
                     continue;
                 }
-                if intent.parked && !committed {
+                let resume_parked = intent.parked && !committed
+                    && workspace.standing_role_of_chat(&intent.source)
+                        .is_some_and(|role| role.role == StandingRoleKind::Manager)
+                    && workspace.part_done_hand_off_from(&intent.source)
+                        .is_some_and(|pending| pending.operation_id == intent.request.operation_id)
+                    && !rechecked_parked.contains(&intent.request.operation_id);
+                if intent.parked && !committed && !resume_parked {
                     // A parked intent whose source lost the role, or no
                     // longer exists, can never finish. Drop it so the source
                     // is scanned again instead of being excluded forever.
@@ -159,6 +173,9 @@ fn start_inner(
                         {
                             tracing::warn!(chat = %intent.source, %error, "stale automatic handoff intent could not be cleared");
                         } else {
+                            let operation = &intent.request.operation_id;
+                            let successor = mast_proto::derive_id(operation, mast_proto::work_outline::roles::CHAT);
+                            wakes.finish_automatic_manager_handoff(&successor, operation);
                             // A manual hand-off took the role: whatever
                             // reached the source while the intent held it
                             // belongs to that successor.
@@ -194,6 +211,9 @@ fn start_inner(
                 retries.insert(intent.source.clone(), now + std::time::Duration::from_secs(1));
                 let result = launch.resume_automatic_handoff(intent, &wakes).await;
                 let operation = &intent.request.operation_id;
+                if resume_parked && result.as_ref().is_err_and(|error| error.code == WorkOutlineErrorCode::OperationConflict) {
+                    rechecked_parked.insert(operation.clone());
+                }
                 match result {
                     Ok(WorkItemLaunchState::Started) => {
                         // Messages queued on the stalled Manager after its
@@ -242,6 +262,11 @@ fn start_inner(
                         // watching it: say so after a minute of tries.
                         let tries = failures.entry(intent.source.clone()).or_default();
                         *tries += 1;
+                        if *tries == 1 && error.code != WorkOutlineErrorCode::OperationConflict {
+                            let successor = mast_proto::derive_id(operation, mast_proto::work_outline::roles::CHAT);
+                            let _ = notify_handoff_retry(&handle, operation,
+                                &format!("Automatic handoff {operation} to chat {successor} could not finish. {}", error.message));
+                        }
                         if *tries == CREDIT_HANDOFF_ATTEMPTS
                             && let Some(entry) = intent.credit_entry.as_deref()
                         {

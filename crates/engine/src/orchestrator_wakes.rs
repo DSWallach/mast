@@ -3319,7 +3319,9 @@ impl OrchestratorWakes {
         // Keep selection and queueing under the same lock: several watchers can
         // evaluate the same orchestrator concurrently.
         let mut state = lock(&self.inner.state);
-        if state.automatic_handoff_pending.contains_key(orch) {
+        if state.automatic_handoff_pending.contains_key(orch)
+            || self.inner.workspace.pending_manager_handoff_to(orch).is_some()
+        {
             return;
         }
         // Sample the queue under the same lock that queues a wake row. A

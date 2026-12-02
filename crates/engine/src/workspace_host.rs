@@ -276,6 +276,35 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+fn check_manager_handoff_reservation(
+    doc: &RegistryDoc,
+    from: &str,
+    to: &str,
+    operation: &str,
+    scope: Option<&str>,
+) -> Result<(), String> {
+    let Some(scope) = scope else { return Ok(()) };
+    let kind = mast_proto::StandingRoleKind::Manager;
+    let owns_role = doc.standing_role_chat(kind, scope).as_deref() == Some(from);
+    let owns_reservation = doc
+        .pending_standing_hand_off(kind, scope)
+        .is_some_and(|pending| {
+            pending.from_chat_id == from
+                && pending.to_chat_id == to
+                && pending.operation_id == operation
+        });
+    let active = doc
+        .chat(from)
+        .map_err(|error| error.to_string())?
+        .is_some_and(|chat| !chat.archived);
+    if !owns_role || !owns_reservation || !active {
+        return Err(
+            "The Manager role or its saved reservation changed before handoff could commit".into(),
+        );
+    }
+    Ok(())
+}
+
 /// Pure sidebar-preference projection shared by startup watch construction and
 /// [`WorkspaceHostInner::publish_sidebar_preferences`].
 ///
@@ -1261,6 +1290,22 @@ impl WorkspaceHost {
         self.read(|doc| doc.pending_standing_hand_off(role, scope_item_id))
     }
 
+    pub(crate) fn pending_manager_handoff_to(
+        &self,
+        chat: &str,
+    ) -> Option<mast_proto::PendingStandingHandOff> {
+        self.read(|doc| {
+            doc.standing_roles()
+                .into_iter()
+                .filter(|role| {
+                    role.role == mast_proto::StandingRoleKind::Manager
+                        && role.state == mast_proto::StandingRoleState::HandingOff
+                })
+                .filter_map(|role| doc.pending_standing_hand_off(role.role, &role.scope_item_id))
+                .find(|pending| pending.to_chat_id == chat)
+        })
+    }
+
     /// Read-only precheck of a hand-off launch against the standing role
     /// `from` holds. `to_space` stands in for a successor not yet created.
     pub fn check_standing_role_hand_off(&self, from: &str, to: &str, to_space: Option<&str>) -> Result<(), String> {
@@ -1273,6 +1318,19 @@ impl WorkspaceHost {
     /// already replaced by a different chat is an error.
     pub fn rotate_standing_role_for_chat(&self, from: &str, to: &str) -> Result<Option<mast_proto::StandingRole>, String> {
         self.mutate(|doc| doc.rotate_standing_role_for_chat(from, to))
+    }
+
+    pub(crate) fn rotate_standing_role_for_handoff(
+        &self,
+        from: &str,
+        to: &str,
+        operation: &str,
+        manager_scope: Option<&str>,
+    ) -> Result<Option<mast_proto::StandingRole>, String> {
+        self.mutate(|doc| {
+            check_manager_handoff_reservation(doc, from, to, operation, manager_scope)?;
+            doc.rotate_standing_role_for_chat(from, to)
+        })
     }
 
     pub(crate) fn hand_off_recorded(&self, from: &str, to: &str) -> bool {
@@ -1320,6 +1378,7 @@ impl WorkspaceHost {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn complete_user_chat_hand_off(
         &self,
         from: &str,
@@ -1328,8 +1387,10 @@ impl WorkspaceHost {
         operation_id: &str,
         archive: Option<bool>,
         automatic: bool,
+        manager_scope: Option<&str>,
     ) -> Result<(), String> {
         self.mutate(|doc| {
+            check_manager_handoff_reservation(doc, from, to, operation_id, manager_scope)?;
             doc.complete_user_chat_hand_off(from, to, requested, operation_id, archive, automatic)
         })
     }

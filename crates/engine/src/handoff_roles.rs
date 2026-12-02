@@ -57,6 +57,8 @@ struct PendingRoleTransfer {
     roles: RoleObservations,
     #[serde(default)]
     assistant_standing: bool,
+    #[serde(default)]
+    automatic: bool,
 }
 
 impl PendingHandoff {
@@ -290,6 +292,7 @@ impl PendingHandoffs {
         intent: &PendingHandoff,
         roles: &RoleObservations,
         workspace: &WorkspaceHost,
+        automatic: bool,
     ) -> io::Result<()> {
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if !state.pending.iter().any(|entry| &entry.intent == intent) {
@@ -297,12 +300,44 @@ impl PendingHandoffs {
             pending.push(PendingRoleTransfer {
                 intent: intent.clone(),
                 roles: roles.clone(),
+                automatic,
                 assistant_standing: workspace.standing_role_of_chat(&intent.source)
                     .is_some_and(|role| role.role == mast_proto::StandingRoleKind::Assistant),
             });
             state.replace(pending)?;
         }
         Ok(())
+    }
+
+    /// The user-approved archive choice and grants for the saved successor.
+    pub(crate) fn manager_transfer(
+        &self,
+        source: &str,
+        successor: &str,
+        device: &str,
+        space: &str,
+    ) -> Option<(Option<bool>, RoleObservations, bool)> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending
+            .iter()
+            .find(|entry| {
+                entry.intent.source == source
+                    && entry.intent.requested_successor == successor
+                    && entry.intent.device == device
+                    && entry.intent.space == space
+            })
+            .map(|entry| (entry.intent.archive, entry.roles.clone(), entry.automatic))
+    }
+
+    pub(crate) fn automatic_successor(&self, source: &str, operation: &str) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .automatic
+            .iter()
+            .any(|intent| intent.source == source && intent.request.operation_id == operation)
     }
 
     pub(crate) fn blocks_assistant_successor(&self, chat_id: &str) -> bool {

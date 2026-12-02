@@ -2893,6 +2893,486 @@ async fn automatic_handoff_parks_when_a_manual_handoff_changes_the_owner() {
     rig.core.shutdown().await;
 }
 
+async fn restart_manager_handoff_rig(rig: Rig) -> Rig {
+    let Rig {
+        _tmp,
+        core,
+        mock,
+        client,
+        root,
+        repo,
+        item,
+    } = rig;
+    drop(client);
+    core.shutdown().await;
+    drop(core);
+    let registry = HarnessRegistry::new();
+    registry.register(Arc::new(mock.clone()));
+    let core = EngineCore::assemble(
+        &root.join("data"),
+        Arc::new(registry),
+        HarnessId::Mock,
+        None,
+    )
+    .unwrap();
+    let client = mast_rpc::memory_client(core.rpc_service());
+    Rig {
+        _tmp,
+        core,
+        mock,
+        client,
+        root,
+        repo,
+        item,
+    }
+}
+
+#[tokio::test]
+async fn manager_handoff_recovers_legacy_transferred_workers_without_a_saved_turn() {
+    let rig = rig().await;
+    mark_project(&rig).await;
+    let source = launch(
+        &rig,
+        &manager_params(&rig, "legacy-manager", "Start managing"),
+    )
+    .await
+    .unwrap()
+    .chat_id;
+    settle(&rig, &source).await;
+    let operation = "legacy-manual-reservation";
+    let successor = derive_id(operation, roles::CHAT);
+    for worker in ["legacy-worker", "legacy-reviewer"] {
+        rig.core
+            .workspace
+            .create_chat_with_parent(
+                worker,
+                Some(SPACE),
+                Some(DEVICE),
+                None,
+                None,
+                Some(source.clone()),
+            )
+            .unwrap();
+    }
+    rig.core
+        .test_inject_work_item_launch_fault(LaunchStep::BindingCaptured);
+    let first = rig.client.call(methods::HAND_OFF_ORCHESTRATOR, json!({
+        "chatId": source, "summary": "Lost original summary", "operationId": operation, "archive": false,
+    })).await;
+    assert!(first.is_err());
+    let original_config = rig.core.workspace.chat_config(&successor).unwrap();
+    let original_binding = rig
+        .core
+        .workspace
+        .chat_execution_binding(&successor)
+        .unwrap();
+    // The installed format could persist reparenting before the revision and
+    // command. Recreate its on-disk boundary using the production wake path.
+    rig.core
+        .orchestrator_wakes
+        .hand_off_orchestrator(&source, &successor, &source)
+        .await
+        .unwrap();
+    rig.core.workspace.persist_registry_now().unwrap();
+    assert!(commands(&rig, &successor).is_empty());
+    let saved = rig.core.workspace.part_done_hand_off_from(&source).unwrap();
+    let report_text = "Legacy report held for the original successor";
+    let report = rig
+        .core
+        .orchestrator_wakes
+        .report_to_parent("legacy-reviewer", report_text)
+        .await
+        .unwrap();
+    assert_eq!(report.parent_chat_id, successor);
+    assert_eq!(report.delivery, "queuedForParent");
+
+    let rig = restart_manager_handoff_rig(rig).await;
+    wait_for(
+        || {
+            rig.core
+                .doc_host
+                .open(&source)
+                .unwrap()
+                .doc()
+                .read_entries()
+                .unwrap()
+                .iter()
+                .any(|entry| {
+                    entry.parts.iter().any(|part| {
+                        matches!(part, mast_doc::MessagePart::Text { text, .. }
+            if text.contains(operation) && text.contains("first turn was not saved"))
+                    })
+                })
+        },
+        "recovery instructions on the original Manager",
+    )
+    .await;
+    assert_eq!(manager_chat(&rig).as_deref(), Some(source.as_str()));
+    let tokens = rig.core.sessions.agent_tokens();
+    let successor_lease = tokens.mint(&successor, "legacy-successor", SPACE, DEVICE);
+    assert!(
+        call_tool(&rig, successor_lease.token(), "work_queue_read", json!({}))
+            .await
+            .is_err()
+    );
+    assert!(tokens.admin().live(&successor).is_none());
+
+    // The 92% automatic entry point must identify the saved manual operation
+    // even if it captures a different prompt for the same source.
+    continue_role_at_context(
+        &rig,
+        &source,
+        "legacy-competing-automatic",
+        "Competing automatic attempt",
+        92,
+    )
+    .await;
+    wait_for(|| rig.core.doc_host.open(&source).unwrap().doc().read_entries().unwrap().iter()
+        .any(|entry| entry.parts.iter().any(|part| matches!(part, mast_doc::MessagePart::Text { text, .. }
+            if text.contains("Automatic handoff paused") && text.contains(operation) && text.contains(successor.as_str())))),
+        "automatic conflict names the original operation").await;
+
+    overflow_the_manager_envelope(&rig).await;
+    let retry = json!({
+        "chatId": source, "summary": "Recover the saved worker transfer", "operationId": "legacy-reopened-dialog", "archive": true,
+    });
+    let blocked = rig
+        .client
+        .call(methods::HAND_OFF_ORCHESTRATOR, retry.clone())
+        .await
+        .unwrap_err();
+    let blocked = outline_error(blocked.to_string());
+    assert_eq!(
+        blocked.code,
+        WorkOutlineErrorCode::LimitExceeded,
+        "{blocked:?}"
+    );
+    assert_eq!(
+        rig.core.workspace.part_done_hand_off_from(&source),
+        Some(saved)
+    );
+    assert!(commands(&rig, &successor).is_empty());
+    rig.client
+        .call(
+            methods::WORK_OUTLINE_MUTATE,
+            json!({
+                "op": "archiveWorkItemInstruction",
+                "instructionId": derive_id("op-big-2", roles::INSTRUCTION),
+                "operationId": "shorten-legacy-manager-instructions",
+            }),
+        )
+        .await
+        .unwrap();
+
+    let expected_count = chat_count(&rig);
+    let reply = rig
+        .client
+        .call(methods::HAND_OFF_ORCHESTRATOR, retry.clone())
+        .await
+        .unwrap();
+    assert_eq!(reply["chatId"], successor);
+    assert_eq!(reply["messageId"], derive_id(operation, roles::MESSAGE));
+    let replay = rig
+        .client
+        .call(methods::HAND_OFF_ORCHESTRATOR, retry)
+        .await
+        .unwrap();
+    assert_eq!(replay["chatId"], successor);
+    assert_eq!(replay["messageId"], reply["messageId"]);
+    assert_eq!(chat_count(&rig), expected_count);
+    assert_eq!(manager_chat(&rig).as_deref(), Some(successor.as_str()));
+    assert_eq!(
+        rig.core.workspace.superseded_by(&source).as_deref(),
+        Some(successor.as_str())
+    );
+    assert!(
+        !rig.core.workspace.chat(&source).unwrap().unwrap().archived,
+        "the original archive choice wins"
+    );
+    assert_eq!(
+        rig.core.workspace.chat_config(&successor).unwrap(),
+        original_config
+    );
+    assert_eq!(
+        rig.core
+            .workspace
+            .chat_execution_binding(&successor)
+            .unwrap(),
+        original_binding
+    );
+    for worker in ["legacy-worker", "legacy-reviewer"] {
+        assert_eq!(
+            rig.core
+                .workspace
+                .chat(worker)
+                .unwrap()
+                .unwrap()
+                .parent_chat_id
+                .as_deref(),
+            Some(successor.as_str())
+        );
+    }
+    call_tool(&rig, successor_lease.token(), "work_queue_read", json!({}))
+        .await
+        .unwrap();
+    let source_lease = tokens.mint(&source, "legacy-predecessor", SPACE, DEVICE);
+    assert!(
+        call_tool(&rig, source_lease.token(), "work_queue_read", json!({}))
+            .await
+            .is_err()
+    );
+    wait_for(
+        || mock_turns_with(&rig.mock, "Recover the saved worker transfer") == 1,
+        "first recovered turn",
+    )
+    .await;
+    settle(&rig, &successor).await;
+    rig.client
+        .call(methods::WAKE_DELIVER_NOW, json!({ "chatId": successor }))
+        .await
+        .unwrap();
+    wait_for(
+        || mock_turns_with(&rig.mock, report_text) == 1,
+        "the moved report",
+    )
+    .await;
+    assert_eq!(mock_turns_with(&rig.mock, "coordinator hand-off"), 1);
+    rig.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn manager_handoff_recovers_a_durable_manual_first_turn_after_restart() {
+    for step in [LaunchStep::TurnQueued, LaunchStep::WorkersTransferred] {
+        let rig = rig().await;
+        mark_project(&rig).await;
+        let source = launch(
+            &rig,
+            &manager_params(&rig, "journal-manager", "Start managing"),
+        )
+        .await
+        .unwrap()
+        .chat_id;
+        settle(&rig, &source).await;
+        rig.core
+            .workspace
+            .create_chat_with_parent(
+                "journal-worker",
+                Some(SPACE),
+                Some(DEVICE),
+                None,
+                None,
+                Some(source.clone()),
+            )
+            .unwrap();
+        rig.core
+            .doc_host
+            .hold_message(
+                &source,
+                "journal-held-row",
+                "Preserve this queued instruction",
+                "peer-chat",
+            )
+            .await
+            .unwrap();
+        rig.core.doc_host.persist_chat_now(&source).unwrap();
+        let operation = "journal-manual-reservation";
+        let successor = derive_id(operation, roles::CHAT);
+        let request = json!({
+            "chatId": source, "summary": "Continue from the durable journal", "operationId": operation, "archive": true,
+        });
+        rig.core.test_inject_work_item_launch_fault(step);
+        assert!(
+            rig.client
+                .call(methods::HAND_OFF_ORCHESTRATOR, request.clone())
+                .await
+                .is_err()
+        );
+        assert_eq!(manager_chat(&rig).as_deref(), Some(source.as_str()));
+        assert_eq!(
+            rig.core
+                .workspace
+                .part_done_hand_off_from(&source)
+                .is_some(),
+            step == LaunchStep::WorkersTransferred
+        );
+        assert_eq!(commands(&rig, &successor).len(), 1);
+        assert_eq!(mock_turns_with(&rig.mock, "coordinator hand-off"), 0);
+        let expected_count = chat_count(&rig);
+        let rig = restart_manager_handoff_rig(rig).await;
+        wait_for(
+            || manager_chat(&rig).as_deref() == Some(successor.as_str()),
+            "startup commits the saved role transfer",
+        )
+        .await;
+        let replay = rig
+            .client
+            .call(methods::HAND_OFF_ORCHESTRATOR, request)
+            .await
+            .unwrap();
+        assert_eq!(replay["chatId"], successor);
+        assert_eq!(replay["messageId"], derive_id(operation, roles::MESSAGE));
+        wait_for(
+            || mock_turns_with(&rig.mock, "Continue from the durable journal") == 1,
+            "first turn after startup recovery",
+        )
+        .await;
+        settle(&rig, &successor).await;
+        assert_eq!(mock_turns_with(&rig.mock, "coordinator hand-off"), 1);
+        wait_for(
+            || held_queue_ids(&rig, &successor) == ["journal-held-row"],
+            "queued instruction moved to the successor exactly once",
+        )
+        .await;
+        assert!(held_queue_ids(&rig, &source).is_empty());
+        assert_eq!(chat_count(&rig), expected_count);
+        assert!(rig.core.workspace.chat(&source).unwrap().unwrap().archived);
+        assert_eq!(
+            rig.core
+                .workspace
+                .chat("journal-worker")
+                .unwrap()
+                .unwrap()
+                .parent_chat_id
+                .as_deref(),
+            Some(successor.as_str())
+        );
+        rig.core.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn manager_handoff_checks_instruction_budget_before_reserving_or_moving_workers() {
+    let rig = rig().await;
+    mark_project(&rig).await;
+    let source = launch(
+        &rig,
+        &manager_params(&rig, "budget-manager", "Start managing"),
+    )
+    .await
+    .unwrap()
+    .chat_id;
+    settle(&rig, &source).await;
+    rig.core
+        .workspace
+        .create_chat_with_parent(
+            "budget-worker",
+            Some(SPACE),
+            Some(DEVICE),
+            None,
+            None,
+            Some(source.clone()),
+        )
+        .unwrap();
+    let (_, mut events) = rig.core.sessions.subscribe(&source, 0).unwrap();
+    continue_chat(
+        &rig,
+        &source,
+        "budget-threshold",
+        "Reach the handoff threshold [ack:budget-threshold] [hold]",
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let event = events.recv().await.expect("the Manager event stream");
+            if matches!(event.event, mast_proto::AgentEvent::TextDelta { text } if text == "ack budget-threshold") {
+                break;
+            }
+        }
+    }).await.expect("the threshold turn reached the harness");
+    overflow_the_manager_envelope(&rig).await;
+    let original_count = chat_count(&rig);
+    let failed = rig.client.call(methods::HAND_OFF_ORCHESTRATOR, json!({
+        "chatId": source, "summary": "Continue", "operationId": "budget-manual", "archive": true,
+    })).await.unwrap_err();
+    assert_eq!(
+        outline_error(failed.to_string()).code,
+        WorkOutlineErrorCode::LimitExceeded
+    );
+    assert_eq!(chat_count(&rig), original_count);
+    assert!(
+        rig.core
+            .workspace
+            .pending_standing_hand_off(mast_proto::StandingRoleKind::Manager, &rig.item)
+            .is_none()
+    );
+    assert_eq!(
+        rig.core
+            .workspace
+            .chat("budget-worker")
+            .unwrap()
+            .unwrap()
+            .parent_chat_id
+            .as_deref(),
+        Some(source.as_str())
+    );
+    rig.core
+        .doc_host
+        .open(&source)
+        .unwrap()
+        .doc()
+        .update_context_usage(Some(92), Some(100))
+        .unwrap();
+    rig.mock.release();
+    let mut blocked_operation = None;
+    wait_for(
+        || {
+            let entries = rig
+                .core
+                .doc_host
+                .open(&source)
+                .unwrap()
+                .doc()
+                .read_entries()
+                .unwrap();
+            blocked_operation = entries
+                .iter()
+                .flat_map(|entry| &entry.parts)
+                .find_map(|part| {
+                    let mast_doc::MessagePart::Text { text, .. } = part else {
+                        return None;
+                    };
+                    let (operation, _) = text
+                        .split_once("Automatic handoff ")?
+                        .1
+                        .split_once(" to chat ")?;
+                    (text.contains("could not finish") && text.contains("14000"))
+                        .then(|| operation.to_owned())
+                });
+            blocked_operation.is_some()
+        },
+        "automatic handoff reports the instruction budget",
+    )
+    .await;
+    let operation = blocked_operation.unwrap();
+    let successor = derive_id(&operation, roles::CHAT);
+    assert_eq!(chat_count(&rig), original_count);
+    assert!(
+        rig.core
+            .workspace
+            .pending_standing_hand_off(mast_proto::StandingRoleKind::Manager, &rig.item)
+            .is_none()
+    );
+    rig.client
+        .call(
+            methods::WORK_OUTLINE_MUTATE,
+            json!({
+                "op": "archiveWorkItemInstruction",
+                "instructionId": derive_id("op-big-2", roles::INSTRUCTION),
+                "operationId": "shorten-automatic-manager-instructions",
+            }),
+        )
+        .await
+        .unwrap();
+    wait_for(
+        || manager_chat(&rig).as_deref() == Some(successor.as_str()),
+        "the original automatic operation resumes when its instructions fit",
+    )
+    .await;
+    assert_eq!(chat_count(&rig), original_count + 1);
+    rig.core.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn manager_defers_handoff_until_queued_user_message_runs() {
     let rig = rig().await;
