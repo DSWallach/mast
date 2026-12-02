@@ -1138,17 +1138,37 @@ impl Tools {
             ),
             None => None,
         };
+        // A Lead always runs read-only, but its workers do not: a Lead parent
+        // may start children up to workspace-write (the engine re-checks it).
+        let caller_is_lead = match (origin, &caller) {
+            (Some(_), Some(caller))
+                if caller.config.as_ref().is_some_and(|c| c.sandbox == SandboxLevel::ReadOnly) =>
+            {
+                self.mast
+                    .agent_tool(agent_tool_names::READ_CURRENT, json!({}))
+                    .await
+                    .ok()
+                    .and_then(|current| current.get("callerIsLead").and_then(Value::as_bool))
+                    .unwrap_or(false)
+            }
+            _ => false,
+        };
         let sandbox = match &caller {
             Some(caller) => {
-                let cap = caller
-                    .config
-                    .as_ref()
-                    .map(|c| c.sandbox)
-                    .unwrap_or(SandboxLevel::WorkspaceWrite);
+                let cap = if caller_is_lead {
+                    SandboxLevel::WorkspaceWrite
+                } else {
+                    caller
+                        .config
+                        .as_ref()
+                        .map(|c| c.sandbox)
+                        .unwrap_or(SandboxLevel::WorkspaceWrite)
+                };
                 match requested_sandbox {
                     Some(level) if sandbox_rank(level) > sandbox_rank(cap) => anyhow::bail!(
                         "sandbox {} is more permissive than this chat's ({}); a child chat \
-                         can never have a wider sandbox than its parent",
+                         can never have a wider sandbox than its parent (only a Lead's \
+                         workers may exceed their read-only parent, up to workspace-write)",
                         sandbox_name(level),
                         sandbox_name(cap)
                     ),

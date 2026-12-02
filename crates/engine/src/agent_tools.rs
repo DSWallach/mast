@@ -1054,14 +1054,23 @@ fn check_child_auto_approve(
 /// access, never asks) needs an Auto parent; it forces full access in the
 /// Codex harness (read-only is never widened), so an Auto child counts as
 /// full access in the sandbox cap.
+///
+/// One exemption: a Lead always runs read-only, but its workers do not, so
+/// a Lead parent may start children up to workspace-write whatever harness
+/// they run on (Antigravity cannot enforce read-only at all). The Lead's own
+/// sandbox stays read-only, and Auto and Rules are still never wider than the
+/// Lead's.
 fn check_child_config(
     parent: Option<&mast_proto::ChatConfig>,
     child: &mast_proto::ChatConfig,
+    parent_is_lead: bool,
 ) -> Result<(), AgentToolError> {
     let parent_auto = parent.is_some_and(|c| c.auto_approve);
-    let cap = parent
-        .map(|c| c.sandbox)
-        .unwrap_or(SandboxLevel::WorkspaceWrite);
+    let cap = match parent {
+        Some(_) if parent_is_lead => SandboxLevel::WorkspaceWrite,
+        Some(c) => c.sandbox,
+        None => SandboxLevel::WorkspaceWrite,
+    };
     check_child_auto_approve(parent, child.auto_approve)?;
     let parent_rules = parent.is_some_and(|c| c.approval_rules);
     if child.approval_rules && !child.auto_approve && !parent_auto && !parent_rules {
@@ -1074,7 +1083,7 @@ fn check_child_config(
     if effective_rank(child.sandbox, child.auto_approve) > effective_rank(cap, parent_auto) {
         return Err(AgentToolError::refused(
             AgentToolErrorCode::Forbidden,
-            "a child chat can never have a wider sandbox than its parent",
+            "a child chat can never have a wider sandbox than its parent (only a Lead's workers may exceed their read-only parent, up to workspace-write)",
         ));
     }
     Ok(())
@@ -2645,6 +2654,9 @@ impl AgentToolsService {
                 "path": path,
                 "children": children,
             },
+            "callerIsLead": self.workspace.standing_role_of_chat(&context.grant.chat_id)
+                .is_some_and(|role| role.role == mast_proto::StandingRoleKind::Lead)
+                || self.workspace.peer_lead_item(&context.grant.chat_id).is_some(),
             "effectiveInstructions": agent.effective_instructions,
             "openUserActionRequests": agent.open_user_action_requests,
             "userActionRequests": snapshot.user_action_requests.iter().filter(|r| r.chat_id == context.grant.chat_id).collect::<Vec<_>>(),
@@ -4485,7 +4497,10 @@ impl AgentToolsService {
             None => args.config,
         };
         if let Some(config) = &config {
-            check_child_config(caller.config.as_ref(), config)?;
+            let caller_is_lead = self.workspace.standing_role_of_chat(&context.grant.chat_id)
+                .is_some_and(|role| role.role == mast_proto::StandingRoleKind::Lead)
+                || self.workspace.peer_lead_item(&context.grant.chat_id).is_some();
+            check_child_config(caller.config.as_ref(), config, caller_is_lead)?;
             if config.auto_approve {
                 tracing::info!(
                     parent_chat_id = %context.grant.chat_id,
@@ -5350,7 +5365,7 @@ mod tests {
         assert_eq!(config.harness, mast_proto::HarnessId::ClaudeCode);
         assert_eq!(config.model.as_deref(), Some("claude-sonnet-5-5"));
         assert!(!config.auto_approve);
-        check_child_config(Some(&caller), &config).unwrap();
+        check_child_config(Some(&caller), &config, false).unwrap();
     }
 
     #[test]
@@ -5359,7 +5374,7 @@ mod tests {
         caller.auto_approve = true;
         let config = manager_worker_config(Some(&caller), None, None, true, true).unwrap();
         assert!(config.auto_approve);
-        check_child_config(Some(&caller), &config).unwrap();
+        check_child_config(Some(&caller), &config, false).unwrap();
         caller.auto_approve = false;
         let config = manager_worker_config(Some(&caller), None, None, true, true).unwrap();
         assert!(!config.auto_approve);
@@ -5432,27 +5447,47 @@ mod tests {
     fn auto_children_need_an_auto_parent() {
         use SandboxLevel::*;
         let auto_parent = cfg(WorkspaceWrite, true);
-        assert!(check_child_config(Some(&auto_parent), &cfg(WorkspaceWrite, true)).is_ok());
-        assert!(check_child_config(Some(&auto_parent), &cfg(DangerFullAccess, true)).is_ok());
+        assert!(check_child_config(Some(&auto_parent), &cfg(WorkspaceWrite, true), false).is_ok());
+        assert!(check_child_config(Some(&auto_parent), &cfg(DangerFullAccess, true), false).is_ok());
         // An Ask parent is refused, even with a full-access sandbox.
         for parent in [cfg(WorkspaceWrite, false), cfg(DangerFullAccess, false)] {
-            let err = check_child_config(Some(&parent), &cfg(WorkspaceWrite, true)).unwrap_err();
+            let err = check_child_config(Some(&parent), &cfg(WorkspaceWrite, true), false).unwrap_err();
             assert!(
                 format!("{err:?}").contains("autoApprove refused"),
                 "{err:?}"
             );
         }
-        assert!(check_child_config(None, &cfg(WorkspaceWrite, true)).is_err());
+        assert!(check_child_config(None, &cfg(WorkspaceWrite, true), false).is_err());
         // Omitted (Ask) stays allowed under either parent.
-        assert!(check_child_config(Some(&auto_parent), &cfg(WorkspaceWrite, false)).is_ok());
+        assert!(check_child_config(Some(&auto_parent), &cfg(WorkspaceWrite, false), false).is_ok());
         let ask = cfg(WorkspaceWrite, false);
-        assert!(check_child_config(Some(&ask), &cfg(WorkspaceWrite, false)).is_ok());
-        assert!(check_child_config(Some(&ask), &cfg(DangerFullAccess, false)).is_err());
+        assert!(check_child_config(Some(&ask), &cfg(WorkspaceWrite, false), false).is_ok());
+        assert!(check_child_config(Some(&ask), &cfg(DangerFullAccess, false), false).is_err());
         // Read-only children stay read-only and never count as full access.
         assert_eq!(effective_rank(ReadOnly, true), sandbox_rank(ReadOnly));
         let ro_auto = cfg(ReadOnly, true);
-        assert!(check_child_config(Some(&ro_auto), &cfg(ReadOnly, true)).is_ok());
-        assert!(check_child_config(Some(&ro_auto), &cfg(WorkspaceWrite, true)).is_err());
+        assert!(check_child_config(Some(&ro_auto), &cfg(ReadOnly, true), false).is_ok());
+        assert!(check_child_config(Some(&ro_auto), &cfg(WorkspaceWrite, true), false).is_err());
+    }
+
+    #[test]
+    fn a_lead_may_start_workspace_write_children_on_every_harness_and_no_other_read_only_parent_may() {
+        use SandboxLevel::*;
+        // A Lead runs read-only; its workers do not.
+        let lead = cfg(ReadOnly, false);
+        for harness in ["claude-code", "codex", "antigravity"] {
+            let child: mast_proto::ChatConfig = serde_json::from_value(json!({
+                "harness": harness, "model": "m", "sandbox": "workspace-write", "autoApprove": false,
+            })).unwrap();
+            assert!(check_child_config(Some(&lead), &child, true).is_ok(), "{harness} under a Lead");
+            // Any other read-only parent is still refused.
+            let err = check_child_config(Some(&lead), &child, false).unwrap_err();
+            assert!(format!("{err:?}").contains("wider sandbox"), "{harness}: {err:?}");
+        }
+        // The exemption stops at workspace-write, and Auto still needs an Auto parent.
+        assert!(check_child_config(Some(&lead), &cfg(DangerFullAccess, false), true).is_err());
+        assert!(check_child_config(Some(&lead), &cfg(WorkspaceWrite, true), true).is_err());
+        assert!(check_child_config(Some(&lead), &cfg(ReadOnly, false), true).is_ok());
     }
 
     #[test]

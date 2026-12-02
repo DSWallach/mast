@@ -55,6 +55,9 @@ struct World {
     relay_message: Option<&'static str>,
     /// When set, `list_harnesses` reports Codex as installed.
     installed_codex: bool,
+    /// The agent (chat-beta-2) is a Lead, and Antigravity is installed.
+    caller_is_lead: bool,
+    with_antigravity: bool,
     /// When set, the work item's launch chats include alpha, so a
     /// `create_chat` may reuse it (alpha is working; see `working`).
     reuse_candidates: bool,
@@ -163,12 +166,20 @@ impl RpcService for World {
                 "lastTurnToolFailures": { "count": 2, "tools": ["bind_chat_worktree"] }
             }])),
             methods::WATCH_SESSIONS => stream(json!([])),
-            methods::LIST_HARNESSES => RpcReply::Value(json!([
-                { "id": "claude-code", "name": "Claude Code", "supportsSteering": true,
-                  "steeringMode": "step-boundary", "reasoningLevels": [], "installed": true, "enabled": true },
-                { "id": "codex", "name": "Codex", "supportsSteering": true,
-                  "steeringMode": "turn-boundary", "reasoningLevels": [], "installed": self.installed_codex, "enabled": true }
-            ])),
+            methods::LIST_HARNESSES => {
+                let mut harnesses = json!([
+                    { "id": "claude-code", "name": "Claude Code", "supportsSteering": true,
+                      "steeringMode": "step-boundary", "reasoningLevels": [], "installed": true, "enabled": true },
+                    { "id": "codex", "name": "Codex", "supportsSteering": true,
+                      "steeringMode": "turn-boundary", "reasoningLevels": [], "installed": self.installed_codex, "enabled": true }
+                ]);
+                if self.with_antigravity {
+                    harnesses.as_array_mut().unwrap().push(json!(
+                        { "id": "antigravity", "name": "Antigravity", "supportsSteering": false,
+                          "steeringMode": "turn-boundary", "reasoningLevels": [], "installed": true, "enabled": true }));
+                }
+                RpcReply::Value(harnesses)
+            }
             methods::LIST_MODELS => RpcReply::Value(json!([
                 { "id": "opus", "label": "Opus" },
                 { "id": "sonnet", "label": "Sonnet", "options": [
@@ -256,10 +267,12 @@ impl RpcService for World {
                     })));
                 }
                 if params["tool"] == agent_tool_names::READ_CURRENT {
-                    return Ok(RpcReply::Value(match self.destination {
+                    let mut current = match self.destination {
                         Some(id) => json!({ "workerDestinationId": id }),
                         None => json!({}),
-                    }));
+                    };
+                    current["callerIsLead"] = json!(self.caller_is_lead);
+                    return Ok(RpcReply::Value(current));
                 }
                 if params["tool"] == agent_tool_names::PROJECT_SCOPE_CHATS {
                     if let Some(chat) = params["arguments"]["sameProjectAsChatId"].as_str() {
@@ -2242,6 +2255,48 @@ async fn read_only_parent_clamps_every_child_to_read_only() {
         assert_eq!(create["config"]["sandbox"], "read-only");
         assert_eq!(create["config"]["autoApprove"], false);
     }
+}
+
+#[tokio::test]
+async fn a_lead_starts_workspace_write_children_on_every_harness() {
+    for harness in ["claude-code", "codex", "antigravity"] {
+        let world = Arc::new(World {
+            beta_sandbox: Some("read-only"),
+            caller_is_lead: true,
+            installed_codex: true,
+            with_antigravity: true,
+            ..Default::default()
+        });
+        let tools = tools(world.clone(), Some(BETA_TOKEN));
+        // Explicit workspace-write and the default both give a workspace-write child.
+        tools
+            .call("create_chat", json!({ "idempotency_key": "explicit", "harness": harness, "sandbox": "workspace-write" }))
+            .await
+            .unwrap_or_else(|e| panic!("{harness}: {e}"));
+        tools
+            .call("create_chat", json!({ "idempotency_key": "default", "harness": harness }))
+            .await
+            .unwrap_or_else(|e| panic!("{harness}: {e}"));
+        // Never beyond workspace-write.
+        let err = tools
+            .call("create_chat", json!({ "idempotency_key": "full", "harness": harness, "sandbox": "danger-full-access" }))
+            .await
+            .unwrap_err();
+        assert!(err.contains("more permissive"), "{harness}: {err}");
+        let creates: Vec<Value> = world.writes_of(methods::MUTATE).into_iter().filter(|m| m["op"] == "createChat").collect();
+        assert_eq!(creates.len(), 2, "{harness}");
+        for create in &creates {
+            assert_eq!(create["config"]["sandbox"], "workspace-write", "{harness}");
+            assert_eq!(create["config"]["harness"], harness);
+        }
+    }
+    // A read-only parent that is not a Lead is still refused.
+    let world = Arc::new(World { beta_sandbox: Some("read-only"), with_antigravity: true, ..Default::default() });
+    let err = tools(world, Some(BETA_TOKEN))
+        .call("create_chat", json!({ "idempotency_key": "wide", "harness": "antigravity", "sandbox": "workspace-write" }))
+        .await
+        .unwrap_err();
+    assert!(err.contains("more permissive"), "{err}");
 }
 
 #[tokio::test]
