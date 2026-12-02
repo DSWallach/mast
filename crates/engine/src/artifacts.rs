@@ -4027,16 +4027,16 @@ fn render_check_reply(
     });
     // Leave room for the `warningsOmitted` count added below.
     let mut bytes = reply.to_string().len() + RENDER_CHECK_OMITTED_RESERVE_BYTES;
-    let mut warning_total = 0usize;
+    let warnings: Vec<String> = warnings.into_iter().collect();
+    let warning_total = warnings.len();
     for (field, entries) in [
         ("screenshots", screenshots),
         (
             "warnings",
             warnings
-                .into_iter()
-                .inspect(|_| warning_total += 1)
+                .iter()
                 .take(RENDER_CHECK_MAX_WARNINGS)
-                .map(|warning| json!(clip_chars(&warning, RENDER_CHECK_WARNING_MAX_CHARS)))
+                .map(|warning| json!(clip_chars(warning, RENDER_CHECK_WARNING_MAX_CHARS)))
                 .collect(),
         ),
     ] {
