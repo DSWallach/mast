@@ -1750,27 +1750,9 @@ impl QuotaBroker {
     }
 
     /// The provider balanced failover currently favours.
+    #[cfg(test)]
     pub(crate) fn current_provider(&self) -> Option<Provider> {
         self.lock_state().current
-    }
-
-    pub(crate) fn preview_launch(
-        &self,
-        pinned: Provider,
-        model: Option<&str>,
-        cost: f32,
-        eligible: &[Provider],
-    ) -> Decision {
-        let mut state = self.lock_state();
-        self.decide_locked(
-            &mut state,
-            self.config().policy,
-            pinned,
-            model,
-            cost,
-            self.clock.now(),
-            eligible,
-        )
     }
 
     /// Whether a source holds a fresh, account-bound reading with room for
