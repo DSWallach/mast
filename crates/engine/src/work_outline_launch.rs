@@ -567,7 +567,11 @@ pub(crate) trait LaunchQuotaGate: Send + Sync {
 #[derive(Default)]
 struct QuotaTicket {
     reservation: Option<crate::quota_probes::LaunchReservation>,
-    rerouted: Option<(mast_proto::HarnessId, mast_proto::HarnessId)>,
+    rerouted: Option<(
+        mast_proto::HarnessId,
+        mast_proto::HarnessId,
+        crate::quota_broker::RerouteReason,
+    )>,
 }
 
 impl QuotaTicket {
@@ -679,7 +683,12 @@ impl WorkItemLaunchService {
             return Ok(None);
         }
         let existing = self.workspace.chat(chat_id).map_err(engine_error)?;
-        let allow_reroute = existing.is_none() && p.account_id.is_none();
+        // Reviewers stay pinned to the family-independent harness review
+        // dispatch recorded, so balanced failover must not reroute them off it;
+        // send-time admission still enforces the reviewer harness's own cap.
+        let allow_reroute = existing.is_none()
+            && p.account_id.is_none()
+            && p.launch_role != Some(mast_proto::LaunchRole::Reviewer);
         let mut resumed = None;
         if let Some(chat) = existing {
             // A registry row can survive a failure before the first command
@@ -732,15 +741,15 @@ impl WorkItemLaunchService {
             // A review runs on the reviewer its dispatch recorded and chose for
             // family independence; moving it would leave the record wrong and
             // a retry's stored config on another harness. It waits instead.
-            crate::quota_probes::LaunchQuota::Reroute(_) if p.launch_role == Some(mast_proto::LaunchRole::Reviewer) => {
+            crate::quota_probes::LaunchQuota::Reroute(_, _) if p.launch_role == Some(mast_proto::LaunchRole::Reviewer) => {
                 Err(error(
                     WorkOutlineErrorCode::LimitExceeded,
                     format!("The reviewer's harness {:?} is over its usage limit; the review starts when it has room.", config.harness),
                 ))
             }
-            crate::quota_probes::LaunchQuota::Reroute(harness) => {
-                tracing::info!(target: "usage", from = ?config.harness, to = ?harness, "quota failover");
-                ticket.rerouted = Some((config.harness, harness));
+            crate::quota_probes::LaunchQuota::Reroute(harness, reason) => {
+                tracing::info!(target: "usage", from = ?config.harness, to = ?harness, ?reason, "quota failover");
+                ticket.rerouted = Some((config.harness, harness, reason));
                 let mut moved = p.clone();
                 if let Some(config) = moved.config.as_mut() {
                     // Model ids and options mean nothing on another harness.
@@ -2472,10 +2481,27 @@ No active workers.");
                 None => note,
             })
         });
-        // A launch the broker moved to another provider says so.
+        // A launch the broker moved to another provider says accurately why.
         let detail = match ticket.rerouted {
-            Some((from, to)) => {
-                let note = format!("Quota: {from:?} was over its cap, so this worker started on {to:?} (balanced failover).");
+            Some((from, to, reason)) => {
+                use crate::quota_broker::RerouteReason;
+                let note = match reason {
+                    RerouteReason::HardCap => format!(
+                        "Quota: {from:?} reached its hard cap, so this worker started on {to:?} (balanced failover)."
+                    ),
+                    RerouteReason::SoftCapHeadroom => format!(
+                        "Quota: {from:?} was at or past the soft cap and {to:?} had more headroom under its hard cap, so this worker started on {to:?} (balanced failover)."
+                    ),
+                    RerouteReason::NoUsableReading => format!(
+                        "Quota: {from:?} had no usable quota reading, so this worker started on {to:?} (balanced failover)."
+                    ),
+                    RerouteReason::CurrentUnderSoftCap => format!(
+                        "Quota: balanced failover kept {to:?} while under the soft cap instead of {from:?}."
+                    ),
+                    RerouteReason::HeadroomBalance => format!(
+                        "Quota: balanced failover started this worker on {to:?} instead of {from:?} by available headroom."
+                    ),
+                };
                 Some(match detail {
                     Some(existing) => format!("{existing} {note}"),
                     None => note,
@@ -3889,7 +3915,10 @@ mod launch_quota_tests {
         assert!(gate.released.lock().unwrap().is_empty(), "a launch that started keeps its reservation");
 
         // Rerouted: the chat runs on the other harness and the reply says so.
-        script(vec![(LaunchQuota::Reroute(HarnessId::Codex), Some(2))]);
+        script(vec![(
+            LaunchQuota::Reroute(HarnessId::Codex, crate::quota_broker::RerouteReason::HardCap),
+            Some(2),
+        )]);
         let moved = launch.create_chat_for_work_item(&params("quota-reroute", HarnessId::ClaudeCode)).await.unwrap();
         assert_eq!(core.workspace.chat_config(&moved.chat_id).unwrap().harness, HarnessId::Codex);
         assert!(moved.detail.as_deref().is_some_and(|detail| detail.contains("balanced failover")), "{:?}", moved.detail);
@@ -3899,7 +3928,16 @@ mod launch_quota_tests {
         let mut review = params("quota-review", HarnessId::Codex);
         review.launch_role = Some(mast_proto::LaunchRole::Reviewer);
         review.config.as_mut().unwrap().model = Some("gpt-6.2-sol".into());
-        script(vec![(LaunchQuota::Reroute(HarnessId::ClaudeCode), None), (LaunchQuota::Proceed, Some(4))]);
+        script(vec![
+            (
+                LaunchQuota::Reroute(
+                    HarnessId::ClaudeCode,
+                    crate::quota_broker::RerouteReason::HardCap,
+                ),
+                None,
+            ),
+            (LaunchQuota::Proceed, Some(4)),
+        ]);
         let held = launch.create_chat_for_work_item(&review).await.unwrap_err();
         assert_eq!(held.code, WorkOutlineErrorCode::LimitExceeded);
         assert!(core.workspace.chat(&derive_id("quota-review", roles::CHAT)).unwrap().is_none());
@@ -3926,7 +3964,10 @@ mod launch_quota_tests {
         // A row created before the first command was queued still needs a
         // new admission. A refused retry leaves the first command absent.
         script(vec![
-            (LaunchQuota::Reroute(HarnessId::Codex), Some(3)),
+            (
+                LaunchQuota::Reroute(HarnessId::Codex, crate::quota_broker::RerouteReason::HardCap),
+                Some(3),
+            ),
             (LaunchQuota::Refuse("no room".into()), None),
             (LaunchQuota::Proceed, Some(4)),
         ]);

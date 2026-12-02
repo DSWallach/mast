@@ -6,9 +6,12 @@
 //! OAuth tokens: probes are read-only, and a probe that finds a single-use
 //! token expired marks the provider `needs_sign_in` instead of refreshing it.
 //!
-//! - `BalancedFailover`: dispatch is weighted by headroom below `hard_cap`;
-//!   stay on the current provider until it reaches `soft_cap` and another one
-//!   below `soft_cap` has room; pause when no provider is eligible.
+//! - `BalancedFailover`: while the current provider stays below `soft_cap`, it
+//!   keeps new work. Once it reaches `soft_cap` (or has no room), work moves to
+//!   providers still below `soft_cap` weighted by headroom below `hard_cap`;
+//!   when every provider with room is at or past `soft_cap`, work goes to the
+//!   provider with the most headroom below `hard_cap`; pause when no provider
+//!   is eligible.
 //! - `PinnedFreeze`: never fail over; answer `Freeze` when the work would
 //!   pass the lower of the hard cap and `freeze_cap`.
 //!
@@ -93,16 +96,26 @@ impl Clock for MockClock {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ProbeReading {
     pub windows: Vec<ScopedUsageWindow>,
     pub credit_budget_fraction: Option<f32>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ProbeError {
     /// Verified throttling of the Claude usage endpoint, not a turn limit.
     ClaudeUsageRateLimited([u8; 32]),
+    /// Verified throttling of the Claude usage endpoint where the token's gate
+    /// still holds a recent verified reading from an earlier probe of the same
+    /// login generation. Used only to seed a cold source with its original
+    /// observation age preserved.
+    ClaudeUsageRateLimitedCached {
+        login_generation: [u8; 32],
+        reading: ProbeReading,
+        account: Option<ProbeAccount>,
+        observed_age: Duration,
+    },
     /// The single-use token needs a refresh; the broker must not do it.
     NeedsSignIn,
     /// The reading is missing a window the provider should have sent. The
@@ -138,7 +151,10 @@ pub enum ProbeOutcome {
 impl ProbeOutcome {
     fn of<T>(result: &Result<(ProbeReading, T), ProbeError>) -> Self {
         match result {
-            Err(ProbeError::ClaudeUsageRateLimited(_)) => ProbeOutcome::RateLimited,
+            Err(
+                ProbeError::ClaudeUsageRateLimited(_)
+                | ProbeError::ClaudeUsageRateLimitedCached { .. },
+            ) => ProbeOutcome::RateLimited,
             Ok((reading, _)) if authoritative_fraction(reading).is_some() => ProbeOutcome::Ok,
             Ok(_) => ProbeOutcome::Empty,
             Err(ProbeError::NeedsSignIn) => ProbeOutcome::NeedsSignIn,
@@ -163,6 +179,12 @@ impl ProbeOutcome {
 pub struct ProbeAccount {
     pool: [u8; 32],
     login_generation: [u8; 32],
+}
+
+impl std::fmt::Debug for ProbeAccount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ProbeAccount(..)")
+    }
 }
 
 impl ProbeAccount {
@@ -292,6 +314,10 @@ pub const MAX_POLL_INTERVAL: Duration = Duration::from_secs(60 * 60);
 pub const MAX_RESERVATION_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 /// A reading older than this many poll intervals takes no new work.
 const STALE_AFTER_INTERVALS: i32 = 3;
+/// Upper bound on how long a verified Claude usage-endpoint rate-limited
+/// reading remains usable for admission (further bounded by `reservation_ttl`
+/// so every launch admitted during throttling stays reserved until expiry).
+const CLAUDE_RATE_LIMITED_MAX_AGE: Duration = Duration::from_secs(15 * 60);
 
 impl BrokerConfig {
     /// Both hard and freeze caps must be above the soft cap and at most 1.
@@ -387,6 +413,21 @@ impl std::fmt::Display for InvalidBrokerConfig {
 }
 
 impl std::error::Error for InvalidBrokerConfig {}
+
+/// Why balanced failover chose a provider other than the requested one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RerouteReason {
+    /// The requested provider had no usable quota reading (or needed sign-in).
+    NoUsableReading,
+    /// The requested provider would exceed its hard cap.
+    HardCap,
+    /// The requested provider reached the soft cap and the chosen provider has more headroom.
+    SoftCapHeadroom,
+    /// Balanced failover stayed on the current provider while it remained under the soft cap.
+    CurrentUnderSoftCap,
+    /// Balanced failover selected the chosen provider by available headroom.
+    HeadroomBalance,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Decision {
@@ -1165,6 +1206,25 @@ impl QuotaBroker {
         }
     }
 
+    /// How long a source's last good reading stays usable before expiring.
+    /// Verified Claude usage-endpoint throttling extends the grace window up to
+    /// `reservation_ttl` (capped at [`CLAUDE_RATE_LIMITED_MAX_AGE`]) so backoff
+    /// retries do not block launches while every in-flight reservation remains
+    /// counted against the cached sample.
+    fn reading_max_age(
+        &self,
+        provider: Provider,
+        outcome: Option<ProbeOutcome>,
+    ) -> chrono::Duration {
+        let base = self.interval(provider) * STALE_AFTER_INTERVALS;
+        if provider == Provider::ClaudeCode && outcome == Some(ProbeOutcome::RateLimited) {
+            let cap = chrono::Duration::from_std(CLAUDE_RATE_LIMITED_MAX_AGE).unwrap();
+            base.max(self.reservation_ttl().min(cap))
+        } else {
+            base
+        }
+    }
+
     /// Each source's reading ages on its own.
     fn is_stale_in(
         &self,
@@ -1173,8 +1233,8 @@ impl QuotaBroker {
         source: &Source,
         now: DateTime<Utc>,
     ) -> bool {
-        let max_age = self.interval(provider) * STALE_AFTER_INTERVALS;
         state.entry(provider, source).is_none_or(|entry| {
+            let max_age = self.reading_max_age(provider, entry.outcome);
             entry.last_polled.is_none()
                 || entry.reading_at.is_none_or(|at| now - at > max_age)
                 || entry
@@ -1400,10 +1460,21 @@ impl QuotaBroker {
         if state.entry_mut(provider, source).invalidation_epoch != epoch {
             return;
         }
+        let rate_limit_gen = match &result {
+            Err(ProbeError::ClaudeUsageRateLimited(generation)) => Some(*generation),
+            Err(ProbeError::ClaudeUsageRateLimitedCached {
+                login_generation, ..
+            }) => Some(*login_generation),
+            _ => None,
+        };
         let retain = provider == Provider::ClaudeCode
-            && matches!(&result, Err(ProbeError::ClaudeUsageRateLimited(generation))
-                if state.entry(provider, source).and_then(|e| e.account)
-                    .is_some_and(|account| account.login_generation == *generation));
+            && rate_limit_gen.is_some_and(|generation| {
+                state.entry(provider, source).is_some_and(|e| {
+                    e.reading.is_some()
+                        && e.account
+                            .is_some_and(|account| account.login_generation == generation)
+                })
+            });
         if let Ok((reading, account)) = &result
             && authoritative_fraction(reading).is_some()
             && !reset_passed(reading, self.clock.now())
@@ -1440,10 +1511,34 @@ impl QuotaBroker {
                 entry.fallback_fraction = fallback;
                 // Preserve a recent sample only across usage-endpoint rate
                 // limits. Failed probes never renew its age; resets and max_age
-                // still expire it, and dispatch still verifies the login.
+                // still expire it, and dispatch still verifies the login. When
+                // a cold source has no reading yet, a verified cached sample
+                // from the token's gate can seed it with its original age.
                 if !retain {
-                    entry.reading = None;
-                    entry.reading_at = None;
+                    match error {
+                        ProbeError::ClaudeUsageRateLimitedCached {
+                            login_generation,
+                            reading,
+                            account,
+                            observed_age,
+                        } if provider == Provider::ClaudeCode
+                            && account.is_some_and(|a| a.login_generation == login_generation)
+                            && authoritative_fraction(&reading).is_some() =>
+                        {
+                            let cached_at = chrono::TimeDelta::from_std(observed_age)
+                                .ok()
+                                .and_then(|age| now.checked_sub_signed(age))
+                                .unwrap_or(DateTime::<Utc>::MIN_UTC);
+                            entry.reading = Some(reading);
+                            entry.reading_at = Some(cached_at);
+                            entry.account = account;
+                            entry.fallback_fraction = None;
+                        }
+                        _ => {
+                            entry.reading = None;
+                            entry.reading_at = None;
+                        }
+                    }
                 }
             }
         }
@@ -1772,9 +1867,9 @@ impl QuotaBroker {
         model: Option<&str>,
         cost: f32,
         eligible: &[Provider],
-    ) -> Decision {
+    ) -> (Decision, Option<RerouteReason>) {
         let mut state = self.lock_state();
-        self.decide_locked(
+        self.decide_locked_with_reason(
             &mut state,
             self.config().policy,
             pinned,
@@ -1876,17 +1971,35 @@ impl QuotaBroker {
         now: DateTime<Utc>,
         eligible: &[Provider],
     ) -> Decision {
+        self.decide_locked_with_reason(state, policy, pinned, model, cost, now, eligible)
+            .0
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decide_locked_with_reason(
+        &self,
+        state: &mut State,
+        policy: ProviderQuotaPolicy,
+        pinned: Provider,
+        model: Option<&str>,
+        cost: f32,
+        now: DateTime<Utc>,
+        eligible: &[Provider],
+    ) -> (Decision, Option<RerouteReason>) {
         match policy {
-            ProviderQuotaPolicy::PinnedFreeze => self.decide_exact(
-                state,
-                BrokerConfig {
-                    policy,
-                    ..self.config()
-                },
-                pinned,
-                model,
-                cost,
-                now,
+            ProviderQuotaPolicy::PinnedFreeze => (
+                self.decide_exact(
+                    state,
+                    BrokerConfig {
+                        policy,
+                        ..self.config()
+                    },
+                    pinned,
+                    model,
+                    cost,
+                    now,
+                ),
+                None,
             ),
             ProviderQuotaPolicy::BalancedFailover => {
                 self.decide_balanced(state, pinned, model, cost, now, eligible)
@@ -1935,10 +2048,23 @@ impl QuotaBroker {
         cost: f32,
         now: DateTime<Utc>,
         eligible: &[Provider],
-    ) -> Decision {
+    ) -> (Decision, Option<RerouteReason>) {
         let cfg = self.config();
         let model_for = |p: Provider| (p == pinned).then_some(model).flatten();
-        let mut headroom: Vec<(Provider, f32)> = eligible
+        let pinned_reading = eligible
+            .contains(&pinned)
+            .then(|| {
+                self.dispatchable_in_for_model(
+                    state,
+                    pinned,
+                    &Source::Default,
+                    model_for(pinned),
+                    cost,
+                    now,
+                )
+            })
+            .flatten();
+        let mut candidates: Vec<(Provider, f32, f32)> = eligible
             .iter()
             .copied()
             .filter_map(|p| {
@@ -1946,52 +2072,77 @@ impl QuotaBroker {
                     .map(|(f, c)| (p, f, c))
             })
             .filter(|(p, f, c)| fits(*f, *c, cfg.hard_cap_for(*p)))
-            .map(|(p, f, _)| (p, f))
-            .map(|(p, f)| (p, cfg.hard_cap_for(p) - f))
+            .map(|(p, f, _)| (p, f, cfg.hard_cap_for(p) - f))
             .collect();
-        if headroom.is_empty() {
+        if candidates.is_empty() {
             let resume_at = eligible
                 .iter()
                 .copied()
                 .filter_map(|p| self.room_again_at(state, p, model_for(p), cost, now))
                 .min();
-            return Decision::PauseAll { resume_at };
+            return (Decision::PauseAll { resume_at }, None);
         }
-        // Sticky: leave the current provider only once it is at or past the
-        // soft cap and another one with room is still below it, and then pick
-        // among those. When every provider with room is past the soft cap,
-        // stay put; moving between them would only alternate.
+        let reroute_reason = |chosen: Provider, kept_current: bool| -> Option<RerouteReason> {
+            if chosen == pinned {
+                return None;
+            }
+            Some(match pinned_reading {
+                None => RerouteReason::NoUsableReading,
+                Some((f, c)) if !fits(f, c, cfg.hard_cap_for(pinned)) => RerouteReason::HardCap,
+                Some((f, _)) if f >= cfg.soft_cap => RerouteReason::SoftCapHeadroom,
+                Some(_) if kept_current => RerouteReason::CurrentUnderSoftCap,
+                Some(_) => RerouteReason::HeadroomBalance,
+            })
+        };
+        // Sticky while the current provider stays below the soft cap. Once it
+        // reaches the soft cap (or drops out), prefer any eligible provider
+        // still below the soft cap. When every eligible provider with room is
+        // at or past the soft cap, choose the one with the most headroom below
+        // its hard cap (breaking ties by keeping `current`) rather than staying
+        // stuck on a more-saturated provider.
         let current = state
             .current
-            .filter(|c| headroom.iter().any(|(p, _)| p == c));
-        if let Some(current) = current {
-            let below_soft = |p: Provider| {
-                state
-                    .effective_in_for_model(p, &Source::Default, model_for(p))
-                    .is_some_and(|f| f < cfg.soft_cap)
-            };
-            if below_soft(current) || !headroom.iter().any(|(p, _)| below_soft(*p)) {
-                return Decision::Dispatch(current);
-            }
-            headroom.retain(|(p, _)| below_soft(*p));
+            .filter(|c| candidates.iter().any(|(p, _, _)| p == c));
+        if let Some(current) = current
+            && candidates
+                .iter()
+                .find(|(p, _, _)| *p == current)
+                .is_some_and(|(_, f, _)| *f < cfg.soft_cap)
+        {
+            return (Decision::Dispatch(current), reroute_reason(current, true));
         }
-        // Smooth weighted round-robin over headroom.
-        let total: f32 = headroom.iter().map(|(_, h)| h).sum();
-        for (provider, weight) in &headroom {
+        if candidates.iter().any(|(_, f, _)| *f < cfg.soft_cap) {
+            candidates.retain(|(_, f, _)| *f < cfg.soft_cap);
+        } else {
+            let chosen = candidates
+                .iter()
+                .max_by(|a, b| {
+                    a.2.total_cmp(&b.2)
+                        .then_with(|| (Some(a.0) == current).cmp(&(Some(b.0) == current)))
+                        .then_with(|| b.0.cmp(&a.0))
+                })
+                .map(|(p, _, _)| *p)
+                .expect("candidates is non-empty");
+            state.current = Some(chosen);
+            return (Decision::Dispatch(chosen), reroute_reason(chosen, false));
+        }
+        // Smooth weighted round-robin over headroom among below-soft-cap providers.
+        let total: f32 = candidates.iter().map(|(_, _, h)| h).sum();
+        for (provider, _, weight) in &candidates {
             state.providers.entry(*provider).or_default().wrr += weight;
         }
-        let chosen = headroom
+        let chosen = candidates
             .iter()
             .max_by(|a, b| {
                 let wa = state.providers[&a.0].wrr;
                 let wb = state.providers[&b.0].wrr;
                 wa.total_cmp(&wb).then(b.0.cmp(&a.0))
             })
-            .map(|(p, _)| *p)
-            .expect("headroom is non-empty");
+            .map(|(p, _, _)| *p)
+            .expect("candidates is non-empty");
         state.providers.entry(chosen).or_default().wrr -= total;
         state.current = Some(chosen);
-        Decision::Dispatch(chosen)
+        (Decision::Dispatch(chosen), reroute_reason(chosen, false))
     }
 
     /// The earliest time a provider capped for `cost` may fit it. Every capped
@@ -2700,24 +2851,96 @@ mod tests {
     }
 
     #[test]
-    fn balanced_stays_put_when_every_provider_with_room_is_past_soft_cap() {
-        for claude in [0.84, 0.849, 0.78] {
-            let (b, clock, readings, _) = rig(None);
-            b.set_orchestration_active(true);
-            repoll(&b, &clock, &readings, [0.1, 0.90, 0.90]);
+    fn balanced_prefers_most_headroom_when_every_provider_with_room_is_past_soft_cap() {
+        let (b, clock, readings, _) = rig(None);
+        b.set_orchestration_active(true);
+        repoll(&b, &clock, &readings, [0.1, 0.90, 0.90]);
+        assert_eq!(balanced(&b), Decision::Dispatch(Provider::Antigravity));
+
+        // When every eligible provider with room is at or past the soft cap,
+        // prefer the one with more headroom below its hard cap.
+        repoll(&b, &clock, &readings, [0.79, 0.84, 0.90]);
+        for _ in 0..10 {
             assert_eq!(balanced(&b), Decision::Dispatch(Provider::Antigravity));
-            repoll(&b, &clock, &readings, [0.79, claude, 0.90]);
-            for _ in 0..50 {
-                assert_eq!(balanced(&b), Decision::Dispatch(Provider::Antigravity));
-            }
-            // It moves, and stays, once the current provider has no room.
-            repoll(&b, &clock, &readings, [0.86, claude, 0.90]);
-            assert_eq!(balanced(&b), Decision::Dispatch(Provider::ClaudeCode));
-            repoll(&b, &clock, &readings, [0.79, claude, 0.90]);
-            for _ in 0..50 {
-                assert_eq!(balanced(&b), Decision::Dispatch(Provider::ClaudeCode));
-            }
         }
+        // Claude at 0.78 has more headroom (0.07) than Antigravity at 0.79 (0.06).
+        repoll(&b, &clock, &readings, [0.79, 0.78, 0.90]);
+        assert_eq!(balanced(&b), Decision::Dispatch(Provider::ClaudeCode));
+
+        // Equal headroom breaks ties by keeping `current`, avoiding oscillation.
+        repoll(&b, &clock, &readings, [0.80, 0.80, 0.90]);
+        for _ in 0..10 {
+            assert_eq!(balanced(&b), Decision::Dispatch(Provider::ClaudeCode));
+        }
+
+        // Once Antigravity has more headroom again, work moves back rather than
+        // draining Claude toward its hard cap.
+        repoll(&b, &clock, &readings, [0.79, 0.84, 0.90]);
+        assert_eq!(balanced(&b), Decision::Dispatch(Provider::Antigravity));
+    }
+
+    #[test]
+    fn balanced_routes_to_claude_over_antigravity_in_d13_incident() {
+        let (b, clock, readings, _) = rig(None);
+        b.set_orchestration_active(true);
+        let acct_window = |label: &str, used: f32| ScopedUsageWindow {
+            label: label.into(),
+            used_fraction: used,
+            resets_at: None,
+            scope: UsageWindowScope::AccountWide,
+            credit_budget_fraction: None,
+            models: Vec::new(),
+        };
+        // Earlier launches left Antigravity as the current provider.
+        put(&readings, Provider::Antigravity, vec![acct_window("Session", 0.50)], None);
+        put(&readings, Provider::ClaudeCode, vec![acct_window("Session", 0.12), acct_window("Week", 0.78)], None);
+        put(&readings, Provider::Codex, vec![acct_window("Session", 1.00)], None);
+        b.poll_due();
+        assert_eq!(
+            b.preview_launch(Provider::Codex, None, 0.02, &Provider::ALL),
+            (Decision::Dispatch(Provider::Antigravity), Some(RerouteReason::HardCap))
+        );
+
+        // Observed incident: Codex 100%, Antigravity 80%, Claude Session 12% / Week 78%
+        // plus two in-flight launches (0.04 raw, scaled to 0.004 on Week -> 78.4% effective).
+        put(&readings, Provider::Antigravity, vec![acct_window("Session", 0.80)], None);
+        put(&readings, Provider::ClaudeCode, vec![acct_window("Session", 0.12), acct_window("Week", 0.78)], None);
+        put(&readings, Provider::Codex, vec![acct_window("Session", 1.00)], None);
+        clock.advance(Duration::from_secs(180));
+        b.poll_due();
+        b.reserve(Provider::ClaudeCode, 0.02);
+        b.reserve(Provider::ClaudeCode, 0.02);
+
+        // Claude (headroom 0.066) beats Antigravity (headroom 0.050) for both Codex
+        // and Antigravity launches, with accurate reroute reasons.
+        assert_eq!(
+            b.preview_launch(Provider::Codex, None, 0.02, &Provider::ALL),
+            (Decision::Dispatch(Provider::ClaudeCode), Some(RerouteReason::HardCap))
+        );
+        assert_eq!(
+            b.preview_launch(Provider::Antigravity, None, 0.02, &Provider::ALL),
+            (Decision::Dispatch(Provider::ClaudeCode), Some(RerouteReason::SoftCapHeadroom))
+        );
+
+        // If Claude rises past Antigravity (81% vs 80%), Antigravity takes over so
+        // Claude's weekly cap is not unnecessarily drained.
+        put(&readings, Provider::ClaudeCode, vec![acct_window("Session", 0.12), acct_window("Week", 0.81)], None);
+        clock.advance(Duration::from_secs(180));
+        b.poll_due();
+        assert_eq!(
+            b.preview_launch(Provider::Codex, None, 0.02, &Provider::ALL),
+            (Decision::Dispatch(Provider::Antigravity), Some(RerouteReason::HardCap))
+        );
+
+        // The 85% hard cap stays absolute for every provider.
+        put(&readings, Provider::Antigravity, vec![acct_window("Session", 0.84)], None);
+        put(&readings, Provider::ClaudeCode, vec![acct_window("Session", 0.12), acct_window("Week", 0.849)], None);
+        clock.advance(Duration::from_secs(180));
+        b.poll_due();
+        assert!(matches!(
+            b.preview_launch(Provider::Codex, None, 0.02, &Provider::ALL),
+            (Decision::PauseAll { .. }, None)
+        ));
     }
 
     fn capped(codex: f32) -> BrokerConfig {
@@ -4222,7 +4445,16 @@ mod tests {
         let fresh = b.dispatch_on_account(Provider::ClaudeCode, Some(acct), 0.02);
         assert_eq!(fresh.verdict, AdmissionVerdict::Reserved);
         b.release(fresh.reservation.unwrap());
+        // Still usable past normal 270s staleness while verified Claude rate-limit
+        // backoff is in force (up to reservation_ttl = 600s from original observation).
         clock.advance(Duration::from_secs(131));
+        b.poll_due();
+        let during_backoff = b.dispatch_on_account(Provider::ClaudeCode, Some(acct), 0.02);
+        assert_eq!(during_backoff.verdict, AdmissionVerdict::Reserved);
+        b.release(during_backoff.reservation.unwrap());
+        // Once original observation age crosses 600s (50 + 90 + 131 + 330 = 601s),
+        // it expires cleanly to ReadingStale and drops headroom + wake header.
+        clock.advance(Duration::from_secs(330));
         b.poll_due();
         assert_eq!(b.dispatch_on_account(Provider::ClaudeCode, Some(acct), 0.02).verdict,
             AdmissionVerdict::ReadingStale);
@@ -4266,8 +4498,9 @@ mod tests {
         };
         let (b, clock, shared) = bound_broker(BrokerConfig::default(), reading, acct);
 
-        // A transient Unavailable (e.g. Claude 429 rate-limit) keeps the recent
-        // reading within max_age (270s) so healthy sessions are not held.
+        // A verified Claude 429 rate-limit keeps the recent reading usable across
+        // backoff intervals up to reservation_ttl (600s) so healthy sessions and
+        // reviewers are not held while in-flight reservations stay counted.
         *shared.lock().unwrap() = Err(ProbeError::ClaudeUsageRateLimited([12; 32]));
         clock.advance(Duration::from_secs(90));
         b.poll_due();
@@ -4285,11 +4518,25 @@ mod tests {
         );
         assert_eq!(under_cap.verdict, AdmissionVerdict::Reserved);
 
-        // Once reading_at ages past max_age (270s), even with another poll at 180s,
-        // the preserved reading expires and fails closed as ReadingStale.
-        clock.advance(Duration::from_secs(90));
+        // Still usable at 300s (past 270s, inside the 600s rate-limit grace window),
+        // with the reservation from T=90s still counted.
+        clock.advance(Duration::from_secs(210));
         b.poll_due();
-        clock.advance(Duration::from_secs(91));
+        let still_usable = b.dispatch_on_source_for_model(
+            Provider::ClaudeCode,
+            &Source::Default,
+            Some(acct),
+            None,
+            None,
+            0.02,
+        );
+        assert_eq!(still_usable.verdict, AdmissionVerdict::Reserved);
+        assert_eq!(still_usable.pending_fraction, Some(0.02));
+
+        // Once reading_at ages past reservation_ttl (600s), retries never renew
+        // its age and it fails closed as ReadingStale.
+        clock.advance(Duration::from_secs(301));
+        b.poll_due();
         let stale = b.dispatch_on_source_for_model(
             Provider::ClaudeCode,
             &Source::Default,
@@ -4547,5 +4794,71 @@ mod tests {
         );
         assert!(b.has_bound_headroom_for_model(Provider::Antigravity, &Source::Default, Some("claude-sonnet-5-5"), 0.02));
         assert!(!b.has_bound_headroom_for_model(Provider::Antigravity, &Source::Default, Some("gemini-4-neon"), 0.02));
+    }
+
+    #[test]
+    fn cold_broker_seeds_verified_claude_rate_limited_cached_reading() {
+        let acct = ProbeAccount::new([11; 32], [12; 32]);
+        let cached = ProbeReading {
+            windows: vec![
+                ScopedUsageWindow {
+                    label: "Session".into(),
+                    used_fraction: 0.12,
+                    resets_at: None,
+                    scope: UsageWindowScope::AccountWide,
+                    credit_budget_fraction: None,
+                    models: Vec::new(),
+                },
+                ScopedUsageWindow {
+                    label: "Week".into(),
+                    used_fraction: 0.78,
+                    resets_at: None,
+                    scope: UsageWindowScope::AccountWide,
+                    credit_budget_fraction: None,
+                    models: Vec::new(),
+                },
+            ],
+            credit_budget_fraction: None,
+        };
+        let (b, clock, shared) = bound_broker(BrokerConfig::default(), cached.clone(), acct);
+
+        // Simulate a cold broker whose first probe hits 429 while the Claude token
+        // gate holds a 120s-old verified reading for the same login generation.
+        b.lock_state().providers.remove(&Provider::ClaudeCode);
+        *shared.lock().unwrap() = Err(ProbeError::ClaudeUsageRateLimitedCached {
+            login_generation: [12; 32],
+            reading: cached.clone(),
+            account: Some(acct),
+            observed_age: Duration::from_secs(120),
+        });
+        b.poll_source_now(Provider::ClaudeCode, &Source::Default);
+        assert_eq!(
+            b.probe_outcome(Provider::ClaudeCode).map(|(o, _)| o),
+            Some(ProbeOutcome::RateLimited)
+        );
+        let admitted = b.dispatch_on_account(Provider::ClaudeCode, Some(acct), 0.02);
+        assert_eq!(admitted.verdict, AdmissionVerdict::Reserved);
+        b.release(admitted.reservation.unwrap());
+
+        // Original 120s age is preserved: expires after 481s more (601s total).
+        clock.advance(Duration::from_secs(481));
+        assert_eq!(
+            b.dispatch_on_account(Provider::ClaudeCode, Some(acct), 0.02).verdict,
+            AdmissionVerdict::ReadingStale
+        );
+
+        // Mismatched login generation is never seeded onto a cold source.
+        b.lock_state().providers.remove(&Provider::ClaudeCode);
+        *shared.lock().unwrap() = Err(ProbeError::ClaudeUsageRateLimitedCached {
+            login_generation: [99; 32],
+            reading: cached,
+            account: Some(acct),
+            observed_age: Duration::from_secs(60),
+        });
+        b.poll_source_now(Provider::ClaudeCode, &Source::Default);
+        assert_eq!(
+            b.dispatch_on_account(Provider::ClaudeCode, Some(acct), 0.02).verdict,
+            AdmissionVerdict::ReadingMissing
+        );
     }
 }

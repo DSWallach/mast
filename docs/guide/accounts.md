@@ -70,13 +70,17 @@ The hard and freeze caps must each stay above the soft cap. The hard cap applies
 ### Headroom bars
 
 If Claude's usage endpoint rate limits a probe, the broker can keep its last
-successful reading for up to three polling intervals (normally 270 seconds)
-from the original observation, including time spent in the account cache.
-Retries do not renew that age. A window reset, sign-out, rejected credentials,
-or a detected login change invalidates the reading. Expired windows disappear
-from the headroom bars and cannot authorize delivery. This exception applies
-only to verified Claude usage-endpoint throttling; other failed probes still
-hold delivery until a valid reading returns. Genuine cap denials remain in force.
+successful reading (or seed a cold broker from the token gate's verified last
+good reading for the same login generation) for up to `reservation_ttl`
+(normally 10 minutes, capped at 15 minutes) from the original observation,
+including time spent in the account cache. Keeping the grace window within
+`reservation_ttl` guarantees every launch admitted during throttling stays
+reserved against the cached sample until the reading expires. Retries do not
+renew that age. A window reset, sign-out, rejected credentials, or a detected
+login change invalidates the reading. Expired windows disappear from the
+headroom bars and cannot authorize delivery. This exception applies only to
+verified Claude usage-endpoint throttling; other failed probes still hold
+delivery until a valid reading returns. Genuine cap denials remain in force.
 
 Under each slider are that provider's usage windows, read by the quota broker from the sign-in the provider's own app is using (normally every 90 seconds, 180 for Antigravity, or earlier at a known reset). If a provider can't be read, the section shows a single bar, **Estimated**: local usage scaled from the last reading of the past 5 hours by the tokens Mast has recorded since; with no such reading it shows "Usage unavailable". Until the broker answers, or if the chosen device runs an older Mast, the bars show the same windows as the account rows. A window is a bar with a small tick at the provider's effective cap, how much is used, and how much room is left before the cap ("23% left to cap"). A bar turns amber when it is within 10 points of the cap, and red, reading "over cap by 4%", once it passes it. Windows the provider reports per model, such as a Sonnet or Opus limit, are listed under **Per model**. Dragging a slider moves the ticks at once, before you save. A provider with no usage reading shows "Usage unavailable".
 
@@ -92,7 +96,7 @@ A cap you don't adjust is saved exactly as it was. If something other than this 
 
 Once connected, it will check each provider's usage every 90 seconds (180 seconds for Antigravity `/usage`) while orchestration is active, or earlier at a known reset. It will only read usage and never refresh a single-use sign-in token. If a provider can't be read, the usage bars can show a local estimate. Admission requires a fresh provider reading.
 
-- **Balanced failover** (default): new work will be spread by the room each provider has below the hard cap. A provider will keep the work until it reaches the soft cap and another provider below that cap has room. When no provider can take work, orchestration will pause and try again when one may have room.
+- **Balanced failover** (default): while the current provider stays below the soft cap, it keeps new launches. Once it reaches the soft cap (or has no room under its hard cap), new launches go to eligible providers still below the soft cap, weighted by headroom below each provider's hard cap. When every eligible provider with room is at or past the soft cap, balanced failover prefers the provider with the most headroom below its hard cap (breaking ties by keeping the current provider), while keeping each provider's hard cap absolute. Launch notes report the actual reason a worker was routed to another provider. Family-pinned reviewers are not rerouted by balanced failover and are checked directly against their own harness's cap. When no provider can take work, orchestration pauses and tries again when one may have room.
 - **Pinned freeze**: work will never move to another provider. New work waits when the reading is missing or stale, or the work would exceed the lower of the provider's hard cap and the freeze cap.
 
 ## Antigravity account homes

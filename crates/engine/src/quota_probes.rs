@@ -29,7 +29,7 @@ use crate::agent_accounts::{AgentAccounts, lock};
 use crate::quota_admission::{AccountRoute, SubmissionAttempt, SubmissionQuota, claim_submission};
 use crate::quota_broker::{
     AdmissionVerdict, BrokerConfig, Clock, Decision, LocalUsageFallback, ProbeAccount, ProbeError,
-    ProbeReading, Provider, QuotaBroker, Source, SystemClock, UsageProbe,
+    ProbeReading, Provider, QuotaBroker, RerouteReason, Source, SystemClock, UsageProbe,
 };
 use crate::quota_settings::{self, QuotaSettings};
 use crate::token_usage::TokenUsage;
@@ -613,9 +613,13 @@ impl QuotaService {
             }
         }
         match broker.preview_launch(pinned, model, LAUNCH_COST, &matched) {
-            Decision::Dispatch(provider) if provider != pinned => {
-                (LaunchQuota::Reroute(harness(provider)), None)
-            }
+            (Decision::Dispatch(provider), reason) if provider != pinned => (
+                LaunchQuota::Reroute(
+                    harness(provider),
+                    reason.unwrap_or(RerouteReason::HeadroomBalance),
+                ),
+                None,
+            ),
             _ => (LaunchQuota::Proceed, None),
         }
     }
@@ -1169,9 +1173,9 @@ impl LaunchReservation {
 pub(crate) enum LaunchQuota {
     /// Keep the requested launch route. Submission still requires admission.
     Proceed,
-    /// BalancedFailover: the asked-for provider is over its hard cap; launch
-    /// on this one, which has the most headroom.
-    Reroute(HarnessId),
+    /// BalancedFailover: launch on another provider with the reason the broker
+    /// moved off the requested one.
+    Reroute(HarnessId, RerouteReason),
     /// Do not launch; the message says why and when to retry.
     #[cfg(test)]
     Refuse(String),
@@ -1231,7 +1235,9 @@ fn launch_decision_reserved(
     };
     let quota = match decision {
         Decision::Dispatch(provider) if provider == pinned => LaunchQuota::Proceed,
-        Decision::Dispatch(provider) => LaunchQuota::Reroute(harness(provider)),
+        Decision::Dispatch(provider) => {
+            LaunchQuota::Reroute(harness(provider), RerouteReason::HardCap)
+        }
         Decision::Freeze { provider, fraction } => LaunchQuota::Refuse(format!(
             "Launch held: {} is at {} of its quota and needs a fresh reading with room under its {} cap.",
             provider.slug(),
@@ -1601,7 +1607,10 @@ mod tests {
             ProviderQuotaPolicy::BalancedFailover,
             Provider::ClaudeCode,
         );
-        assert_eq!(verdict, LaunchQuota::Reroute(HarnessId::Codex));
+        assert_eq!(
+            verdict,
+            LaunchQuota::Reroute(HarnessId::Codex, RerouteReason::HardCap)
+        );
         let none = polled([Some(0.9), Some(0.9), Some(0.9)]);
         assert!(matches!(
             launch_decision(
@@ -1619,7 +1628,7 @@ mod tests {
         let policy = ProviderQuotaPolicy::BalancedFailover;
         assert_eq!(
             launch_decision(&broker, policy, Provider::ClaudeCode),
-            LaunchQuota::Reroute(HarnessId::Antigravity),
+            LaunchQuota::Reroute(HarnessId::Antigravity, RerouteReason::HardCap),
         );
         let read_only: Vec<_> = Provider::ALL
             .into_iter()
@@ -1627,7 +1636,7 @@ mod tests {
             .collect();
         assert_eq!(
             launch_decision_reserved(&broker, Provider::ClaudeCode, true, &read_only).0,
-            LaunchQuota::Reroute(HarnessId::Codex),
+            LaunchQuota::Reroute(HarnessId::Codex, RerouteReason::HardCap),
         );
     }
 
