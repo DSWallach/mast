@@ -1625,7 +1625,7 @@ async fn a_capped_pinned_reviewer_is_held_by_the_gate_and_not_rerouted() {
         attempt_id: "pinned-reviewer",
         operation_id: "pinned-reviewer",
         chat_id: "pinned-reviewer-chat",
-        command_id: None,
+        command_id: None, origin: mast_proto::TurnOrigin::Agent,
     };
     // The reviewer is pinned to Claude: the gate holds it, and no reservation
     // is taken on Codex's room instead.
@@ -1649,7 +1649,7 @@ async fn a_warm_steer_after_a_mid_run_token_refresh_admits_on_the_same_pool_only
             attempt_id: id,
             operation_id: id,
             chat_id: "warm-chat",
-            command_id: None,
+            command_id: None, origin: mast_proto::TurnOrigin::Agent,
         }
     }
     let started = gate
@@ -1759,7 +1759,7 @@ async fn a_changed_pin_holds_and_names_the_login() {
                 attempt_id: "pin-1",
                 operation_id: "pin-1",
                 chat_id: "unpinned-chat",
-                command_id: None,
+                command_id: None, origin: mast_proto::TurnOrigin::Agent,
             },
             HarnessId::ClaudeCode,
             None,
@@ -1785,7 +1785,7 @@ fn plain_attempt(id: &str) -> SubmissionAttempt<'_> {
         attempt_id: id,
         operation_id: id,
         chat_id: "untracked-chat",
-        command_id: None,
+        command_id: None, origin: mast_proto::TurnOrigin::Agent,
     }
 }
 
@@ -2033,7 +2033,7 @@ async fn an_attempt_id_reused_for_another_chat_is_a_mismatch_not_a_replay() {
         attempt_id: "reused-attempt",
         operation_id: "reused-operation",
         chat_id,
-        command_id: None,
+        command_id: None, origin: mast_proto::TurnOrigin::Agent,
     };
     // No reading yet: the first claim holds, and the hold belongs to chat one.
     let first = gate
@@ -2250,7 +2250,7 @@ async fn retiring_a_held_queue_row_drops_its_hold() {
                 attempt_id: &row,
                 operation_id: &row,
                 chat_id: &chat,
-                command_id: None,
+                command_id: None, origin: mast_proto::TurnOrigin::Agent,
             },
             HarnessId::ClaudeCode,
             None,
@@ -2316,7 +2316,7 @@ async fn emptying_a_held_queued_message_drops_its_hold() {
                 attempt_id: &row,
                 operation_id: &row,
                 chat_id: &chat,
-                command_id: None,
+                command_id: None, origin: mast_proto::TurnOrigin::Agent,
             },
             HarnessId::ClaudeCode,
             None,
@@ -2376,7 +2376,7 @@ async fn finishing_a_queue_edit_with_blank_text_or_discard_drops_the_hold() {
                     attempt_id: &row,
                     operation_id: &row,
                     chat_id: &chat,
-                    command_id: None,
+                    command_id: None, origin: mast_proto::TurnOrigin::Agent,
                 },
                 HarnessId::ClaudeCode,
                 None,
@@ -2996,4 +2996,63 @@ fn an_auto_continue_message_is_agent_led_even_if_its_request_says_user() {
     assert!(crate::doc_host::agent_led_entry(&run).is_none());
     run.source_chat_id = Some("mgr".into());
     assert!(crate::doc_host::agent_led_entry(&run).is_some());
+}
+
+fn agent_attempt<'a>(id: &'a str, chat: &'a str) -> SubmissionAttempt<'a> {
+    SubmissionAttempt {
+        attempt_id: id,
+        operation_id: id,
+        chat_id: chat,
+        command_id: None,
+        origin: mast_proto::TurnOrigin::Agent,
+    }
+}
+
+#[tokio::test]
+async fn an_active_override_lets_an_agent_turn_through_at_the_cap_and_enforces_again_without_it() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    let chat = chat_at(&fixture, "override-agent", 0.97).await;
+    let claim = |id: &'static str, overridden: bool| {
+        let gate = fixture.gate();
+        let chat = chat.clone();
+        async move {
+            gate.claim_scoped(
+                agent_attempt(id, &chat),
+                HarnessId::ClaudeCode,
+                None,
+                None,
+                None,
+                None,
+                overridden,
+            )
+            .await
+        }
+    };
+    // No override: the agent turn is held past the cap.
+    assert!(matches!(claim("agent-no-override", false).await, Err(EngineError::QuotaHeld(_))));
+    // An active override: the same agent turn proceeds, and nothing is reserved.
+    let permit = claim("agent-override", true).await.expect("override admits an agent turn");
+    drop(permit);
+    // The override expires: enforcement resumes for the next agent turn.
+    assert!(matches!(claim("agent-expired", false).await, Err(EngineError::QuotaHeld(_))));
+    fixture.core.shutdown().await;
+}
+
+#[test]
+fn an_override_is_active_only_until_its_expiry() {
+    use crate::quota_settings::{OverrideScope, QuotaOverride};
+    let now = Utc::now();
+    let scope = OverrideScope::Space { space_id: "space".into() };
+    let mut settings = QuotaSettings::default();
+    settings.overrides.push(QuotaOverride {
+        scope: scope.clone(),
+        until: Some(now + chrono::Duration::minutes(30)),
+    });
+    let resolve = |at| crate::quota_override::for_chat(&settings, "space", "chat", || unreachable!(), at);
+    assert!(resolve(now).is_some(), "active before its expiry");
+    assert!(resolve(now + chrono::Duration::minutes(31)).is_none(), "enforced again once expired");
+    assert!(
+        crate::quota_override::for_chat(&settings, "other-space", "chat", || unreachable!(), now).is_none(),
+        "another Space is not covered"
+    );
 }
