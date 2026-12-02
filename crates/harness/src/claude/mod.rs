@@ -835,10 +835,7 @@ fn worker_settings(
     use mast_proto::context_profile::SettingsSource;
 
     let mut settings = serde_json::Map::new();
-    if let Some(default_sources) = worker_sources {
-        let sources = profile
-            .and_then(|profile| profile.settings_sources.as_deref())
-            .unwrap_or(default_sources);
+    if let Some(sources) = worker_sources {
         if !sources.contains(&SettingsSource::User) {
             settings.insert("attribution".into(), serde_json::json!({"commit": "", "pr": ""}));
         }
@@ -869,7 +866,12 @@ impl ClaudeHarness {
         extra_args.extend(tool_args);
         let worker_sources = agent_tools
             .and_then(|tools| tools.claude_worker_setting_sources.as_deref())
-            .filter(|_| !title_only);
+            .filter(|_| !title_only)
+            .map(|defaults| {
+                profile
+                    .and_then(|profile| profile.settings_sources.as_deref())
+                    .unwrap_or(defaults)
+            });
         let mut cmd = self.build_command(
             &exe,
             &request,
@@ -945,6 +947,25 @@ impl ClaudeHarness {
         let _ = stdin_tx.send(StdinMsg::Line(first));
 
         let (event_tx, event_rx) = mpsc::channel::<Result<AgentEvent, HarnessError>>(256);
+        if let Some(sources) = worker_sources {
+            use mast_proto::context_profile::SettingsSource;
+            let user = if sources.contains(&SettingsSource::User) { "on" } else { "off" };
+            let memory = if profile.and_then(|profile| profile.memory_index).unwrap_or(false) {
+                "on"
+            } else {
+                "off"
+            };
+            let _ = event_tx.try_send(Ok(AgentEvent::UsageDiagnostic {
+                diagnostic: mast_proto::token_usage::UsageDiagnostic {
+                    id: format!("user={user},memory={memory}"),
+                    category: "claude_launch_settings".into(),
+                    label: format!("Claude worker user settings {user}, auto memory {memory}"),
+                    stage: "submittedToHarness".into(),
+                    method: "configuration".into(),
+                    ..Default::default()
+                },
+            }));
+        }
         let session = run_session(Session {
             resumed: request.resume.is_some() || request.fork_from.is_some(),
             title_only,

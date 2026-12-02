@@ -227,6 +227,9 @@ printf '%s\n' '{"type":"result","subtype":"success","result":"ok"}'
     assert_worker_argv("project,local", serde_json::json!({
         "attribution": {"commit":"", "pr":""}, "autoMemoryEnabled": false, "ultracode": true,
     }));
+    assert!(events.iter().any(|event| matches!(event, Ok(AgentEvent::UsageDiagnostic { diagnostic })
+        if diagnostic.category == "claude_launch_settings" && diagnostic.id == "user=off,memory=off"
+    )), "{events:?}");
 
     let (mut worker, _steer, _token) = controls("A");
     worker.context_profile = Some(ContextProfile {
