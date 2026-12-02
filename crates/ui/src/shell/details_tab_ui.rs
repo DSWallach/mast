@@ -1,0 +1,174 @@
+//! The right pane's sticky Details tab (roles A4): the Overview's item
+//! Details, embedded beside a role chat. Present while the active chat holds
+//! a role on an item and roles combine with items. It leads the strip, is
+//! never stored in `right_tabs` and is never closed; the Item tab reads
+//! "Chat" while it is present, and shows who the chat reports to.
+use super::*;
+use crate::work_outline::details_panel::{DetailsEvent, WorkItemDetails};
+
+/// The Details tab's item Details and what keeps it alive.
+pub(super) struct DetailsTab {
+    key: (String, String, String),
+    details: Entity<WorkItemDetails>,
+    _subscription: Subscription,
+}
+
+/// Whether roles combine with their items. TODO(A3): read the
+/// `combineRoleWithItem` setting once work/roles-a3-rows lands; until then
+/// the tab is on for every role chat.
+pub(super) fn combine_role_with_item(_cx: &App) -> bool {
+    true
+}
+
+impl Shell {
+    /// `(space, item)` of the role the active chat holds, when the tab applies.
+    pub(super) fn details_tab_target(&self, cx: &App) -> Option<(String, String)> {
+        if self.active_chat.is_empty() || !combine_role_with_item(cx) {
+            return None;
+        }
+        let state = self.state.read(cx);
+        let space_id = state.chats.iter().find(|chat| chat.id == self.active_chat)?.space_id.clone()?;
+        let snapshot = state.work_outline(&space_id).snapshot()?;
+        let role = snapshot
+            .standing_roles
+            .iter()
+            .find(|role| role.current_chat_id.as_deref() == Some(self.active_chat.as_str()))?;
+        Some((space_id, role.scope_item_id.clone()))
+    }
+
+    pub(super) fn details_tab_present(&self, cx: &App) -> bool {
+        self.details_tab_target(cx).is_some()
+    }
+
+    /// Open the side panel on the Details tab; the combined row's status glyph
+    /// calls this.
+    pub(crate) fn open_details_tab(&mut self, cx: &mut Context<Self>) {
+        if !self.details_tab_present(cx) {
+            return;
+        }
+        self.leave_overview_for_chat(cx);
+        self.set_surfaces_open(true, cx);
+        self.set_right_active(RightSurface::Details, cx);
+        self.chat_item_card.dismiss();
+        cx.notify();
+    }
+
+    /// The tab's item Details for the active chat's role, created on first use
+    /// and dropped when the chat or role changes (or the tab goes away).
+    fn ensure_details_tab(&mut self, cx: &mut Context<Self>) -> Option<Entity<WorkItemDetails>> {
+        let Some((space_id, item_id)) = self.details_tab_target(cx) else {
+            self.details_tab = None;
+            return None;
+        };
+        let key = (self.active_chat.clone(), space_id.clone(), item_id.clone());
+        if let Some(tab) = self.details_tab.as_ref().filter(|tab| tab.key == key) {
+            return Some(tab.details.clone());
+        }
+        let state = self.state.clone();
+        let shell = cx.weak_entity();
+        let details = cx.new(|cx| WorkItemDetails::new_embedded(state, shell, space_id, item_id, cx));
+        let subscription = cx.subscribe(&details, |this, _, event: &DetailsEvent, cx| match event {
+            DetailsEvent::Close => this.set_right_active(RightSurface::Item, cx),
+            DetailsEvent::OpenChat(chat_id) => this.open_chat(chat_id.clone(), cx),
+            DetailsEvent::OpenItem { space_id, item_id } | DetailsEvent::OpenProposals { space_id, item_id } => {
+                this.open_work_item_in_overview(space_id.clone(), item_id.clone(), cx)
+            }
+            // TODO(A4 follow-up): the Overview owns the start-chat, PR review,
+            // template, Linear and diff flows; the tab leaves them to it.
+            _ => {}
+        });
+        self.details_tab = Some(DetailsTab { key, details: details.clone(), _subscription: subscription });
+        Some(details)
+    }
+
+    /// The Details tab's body, 420px wide in the usual right pane.
+    pub(super) fn render_details_tab_surface(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(details) = self.ensure_details_tab(cx) else {
+            return div().size_full().into_any_element();
+        };
+        let (snapshot, chats) = {
+            let state = self.state.read(cx);
+            let space_id = details.read(cx).space_id.clone();
+            (
+                state.work_outline(&space_id).snapshot().cloned(),
+                std::sync::Arc::new(chat_item_ui::outline_chats(state)),
+            )
+        };
+        details.update(cx, |details, cx| {
+            details.set_data(snapshot, chats);
+            cx.notify();
+        });
+        div()
+            .id("details-tab")
+            .debug_selector(|| "details-tab".into())
+            .size_full()
+            .min_w_0()
+            .child(details)
+            .into_any_element()
+    }
+
+    /// The sticky first chip while the tab applies.
+    pub(super) fn render_details_tab_chip(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.details_tab_present(cx) {
+            return None;
+        }
+        let theme = Theme::of(cx).clone();
+        let active = self.resolved_right_active(cx) == RightSurface::Details;
+        Some(
+            crate::components::shell_parts::panel_tab(&theme, "right-surface-details-tab", "Details", "Details".into(), active)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.set_right_active(RightSurface::Details, cx);
+                }))
+                .into_any_element(),
+        )
+    }
+
+    /// Leaving the Details tab with an unsaved edit asks "Keep Editing /
+    /// Discard" first; on Discard the move goes ahead. `true` = the move is
+    /// held back (the question is on its way).
+    pub(super) fn guard_leaving_details(&mut self, to: RightSurface, cx: &mut Context<Self>) -> bool {
+        if to == RightSurface::Details || self.resolved_right_active(cx) != RightSurface::Details {
+            return false;
+        }
+        let Some(details) = self.details_tab.as_ref().map(|tab| tab.details.clone()) else {
+            return false;
+        };
+        if !details.read(cx).has_unsaved_draft(cx) {
+            return false;
+        }
+        let shell = cx.weak_entity();
+        // Deferred: the question opens a Shell surface, and we are mid-update.
+        cx.defer(move |cx| {
+            details.update(cx, |details, cx| {
+                details.confirm_discard(cx, move |cx| {
+                    shell.update(cx, |shell, cx| shell.set_right_active(to, cx)).ok();
+                });
+            });
+        });
+        true
+    }
+
+    /// "Reports to: <role chat>" for a chat that sits under a role chat.
+    pub(super) fn reports_to(&self, chat_id: &str, cx: &App) -> Option<(String, String, &'static str)> {
+        if !combine_role_with_item(cx) {
+            return None;
+        }
+        let state = self.state.read(cx);
+        let chat = state.chats.iter().find(|chat| chat.id == chat_id)?;
+        let parent_id = chat.parent_chat_id.clone()?;
+        let space_id = chat.space_id.as_deref()?;
+        let snapshot = state.work_outline(space_id).snapshot()?;
+        let role = snapshot
+            .standing_roles
+            .iter()
+            .find(|role| role.current_chat_id.as_deref() == Some(parent_id.as_str()))?;
+        let parent = state.chats.iter().find(|chat| chat.id == parent_id)?;
+        let kind = match role.role {
+            mast_proto::StandingRoleKind::Manager => "Manager",
+            mast_proto::StandingRoleKind::Assistant => "Assistant",
+            mast_proto::StandingRoleKind::Lead => "Lead",
+        };
+        Some((parent_id, parent.title.clone().unwrap_or_else(|| "New session".to_owned()), kind))
+    }
+}

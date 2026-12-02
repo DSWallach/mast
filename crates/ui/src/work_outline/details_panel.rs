@@ -56,6 +56,9 @@ mod pr_sync_section;
 #[path = "details_friction.rs"]
 mod friction_section;
 
+#[path = "details_tab.rs"]
+mod tab_section;
+
 #[path = "details_swarm.rs"]
 mod swarm_section;
 #[cfg(feature = "snapshot")]
@@ -347,6 +350,11 @@ pub(crate) struct WorkItemDetails {
     resync_busy: bool,
     /// The one instruction being written or edited (explicit Save/Cancel).
     pub(crate) instruction_draft: Option<InstructionDraft>,
+    /// The right-pane Details tab's copy: no close button or breadcrumb, the
+    /// sections in the tab's order (`details_tab.rs`).
+    embedded: bool,
+    /// The draft text this surface last saw in the shared store.
+    draft_seen: Option<String>,
     instruction_input: Entity<ComposerInput>,
     pr_review_input: Entity<ComposerInput>,
     pr_self_review_input: Entity<ComposerInput>,
@@ -638,6 +646,8 @@ impl WorkItemDetails {
             in_flight: HashSet::new(),
             error: None,
             instruction_draft: None,
+            embedded: false,
+            draft_seen: None,
             instruction_input,
             pr_review_input,
             pr_self_review_input,
@@ -791,6 +801,7 @@ impl WorkItemDetails {
                 let discarded = weak
                     .update(cx, |this, cx| {
                         this.discard_drafts();
+                        this.clear_shared_draft(cx);
                         cx.notify();
                     })
                     .is_ok();
@@ -1248,6 +1259,7 @@ impl Render for WorkItemDetails {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(cx).clone();
         self.sync_skill_sources(cx);
+        self.sync_shared_draft(cx);
         let shell_frame = crate::components::outline_details_frame(&theme)
             .track_focus(&self.focus)
             .children(crate::ui_style::help_card("item-details", "Use item details to manage instructions, references, and work status.", &theme, cx))
@@ -1265,7 +1277,7 @@ impl Render for WorkItemDetails {
                     if this.instruction_draft_dirty(cx) {
                         this.confirm_discard(cx, |_| {});
                     } else {
-                        this.instruction_draft = None;
+                        this.cancel_instruction(cx);
                     }
                 } else if this.proposal_review.is_some() {
                     if this.proposal_review_dirty(cx) {
@@ -1308,6 +1320,9 @@ impl Render for WorkItemDetails {
                 );
         };
         let snapshot = self.snapshot.clone().expect("item implies snapshot");
+        if self.embedded {
+            return self.render_details_tab(shell_frame, &item, &snapshot, &theme, window, cx);
+        }
         let header = self.render_breadcrumb_header(&item, &snapshot, close, &theme, cx);
         let title = self.render_title(&item, &theme, cx);
         let title_synced = self.linear_sync_marker(&item, &snapshot, mast_proto::linear::SYNC_FIELD_TITLE, &theme);
