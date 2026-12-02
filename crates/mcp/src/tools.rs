@@ -143,7 +143,7 @@ fn render_check_content(mut value: Value, with_images: bool) -> (Value, Vec<Valu
         if omitted {
             object.insert(
                 "screenshotsOmitted".into(),
-                json!("Pass screenshots: true to attach the images."),
+                json!("Older engines only: pass screenshots: true to attach the images. Current engines return PNG paths instead."),
             );
         }
         return (value, content);

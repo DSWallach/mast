@@ -690,7 +690,7 @@ less by default. Each has an opt-in to get everything.
 - `artifact_render_check` returns at most 4 KiB of JSON. Its `warnings` array
   contains up to 20 diagnostics, each at most 200 characters, with render
   errors listed first and prefixed with `Error:`. The byte limit can reduce
-  the number of entries. Each screenshot has `path`, `width`, `height`, and
+  the number of entries. `warningsOmitted` gives how many were dropped. Each screenshot has `path`, `width`, `height`, and
   `bytes` fields. Open the PNGs at those temporary paths on the rendering
   device. If rendering is unavailable, `renderUnavailable` is true and
   `warnings` explains why.
