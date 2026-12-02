@@ -2441,3 +2441,47 @@ async fn antigravity_model_group_gating_wakes_reset_group_without_starvation_or_
     );
     fixture.core.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claude_queued_message_delivers_across_transient_rate_limit_within_max_age() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    lock(&fixture.readings)[Provider::ClaudeCode as usize] = Ok(ProbeReading {
+        windows: vec![
+            ScopedUsageWindow {
+                label: "Session".into(),
+                used_fraction: 0.0,
+                resets_at: None,
+                scope: mast_proto::UsageWindowScope::AccountWide,
+                credit_budget_fraction: None,
+                models: Vec::new(),
+            },
+            ScopedUsageWindow {
+                label: "Week".into(),
+                used_fraction: 0.09,
+                resets_at: None,
+                scope: mast_proto::UsageWindowScope::AccountWide,
+                credit_budget_fraction: None,
+                models: Vec::new(),
+            },
+        ],
+        credit_budget_fraction: None,
+    });
+    fixture.poll();
+
+    // Subsequent probe hits Anthropic 429 rate-limit; recent reading is still within max_age.
+    lock(&fixture.readings)[Provider::ClaudeCode as usize] = Err(ProbeError::Unavailable(
+        "usage service rate limited; showing a reading 90s old".into(),
+    ));
+    fixture.clock.advance(Duration::from_secs(90));
+    fixture.poll();
+
+    let prompt = "claude turn during transient 429";
+    let mut args = Fixture::args("claude-429-delivery", prompt);
+    args["config"]["harness"] = json!("claude-code");
+    let reply = fixture.create(&args).await.unwrap();
+    fixture.drain(&reply.chat_id).await;
+    fixture.wait_for_start(prompt).await;
+    assert_eq!(fixture.starts(prompt), [HarnessId::ClaudeCode]);
+    assert_eq!(fixture.broker.reservations_issued(), 1);
+    fixture.core.shutdown().await;
+}

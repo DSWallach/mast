@@ -143,7 +143,9 @@ impl ProbeOutcome {
             Err(ProbeError::TokenExpired) => ProbeOutcome::TokenExpired,
             Err(ProbeError::KeychainUnreadable) => ProbeOutcome::KeychainUnreadable,
             Err(ProbeError::AccountRemoved) => ProbeOutcome::AccountRemoved,
-            Err(ProbeError::Unavailable(reason)) if reason.contains("429") => {
+            Err(ProbeError::Unavailable(reason))
+                if reason.contains("429") || reason.contains("rate limited") =>
+            {
                 ProbeOutcome::RateLimited
             }
             Err(ProbeError::Unavailable(reason)) if reason.contains("no usage data") => {
@@ -483,6 +485,7 @@ pub struct AccountAdmission {
 #[derive(Default)]
 struct ProviderState {
     reading: Option<ProbeReading>,
+    reading_at: Option<DateTime<Utc>>,
     account: Option<ProbeAccount>,
     last_polled: Option<DateTime<Utc>>,
     outcome: Option<ProbeOutcome>,
@@ -1090,7 +1093,8 @@ impl QuotaBroker {
     ) -> bool {
         let max_age = self.interval(provider) * STALE_AFTER_INTERVALS;
         state.entry(provider, source).is_none_or(|entry| {
-            entry.last_polled.is_none_or(|at| now - at > max_age)
+            entry.last_polled.is_none()
+                || entry.reading_at.is_none_or(|at| now - at > max_age)
                 || entry
                     .reading
                     .as_ref()
@@ -1306,6 +1310,7 @@ impl QuotaBroker {
         match result {
             Ok((reading, account)) => {
                 entry.reading = Some(reading);
+                entry.reading_at = Some(now);
                 entry.account = account;
                 entry.needs_sign_in = false;
                 entry.incomplete = false;
@@ -1313,7 +1318,6 @@ impl QuotaBroker {
                 entry.fallback_fraction = None;
             }
             Err(error) => {
-                entry.reading = None;
                 entry.needs_sign_in = error == ProbeError::NeedsSignIn;
                 entry.incomplete_detail = match &error {
                     ProbeError::Incomplete(detail) => detail.clone(),
@@ -1321,6 +1325,13 @@ impl QuotaBroker {
                 };
                 entry.incomplete = matches!(error, ProbeError::Incomplete(_));
                 entry.fallback_fraction = fallback;
+                // Preserve a recent sample only across usage-endpoint rate
+                // limits. Failed probes never renew its age; resets and max_age
+                // still expire it, and dispatch still verifies the login.
+                if outcome != ProbeOutcome::RateLimited {
+                    entry.reading = None;
+                    entry.reading_at = None;
+                }
             }
         }
     }
@@ -3886,6 +3897,129 @@ mod tests {
         );
         assert_eq!(receipt.verdict, AdmissionVerdict::ReadingIncomplete);
         assert_eq!(receipt.reading_detail, Some(detail));
+    }
+
+    #[test]
+    fn rate_limit_preserves_recent_reading_until_stale_or_auth_error() {
+        let acct = ProbeAccount::new([11; 32], [12; 32]);
+        let reading = ProbeReading {
+            windows: vec![window(0.0, None), window(0.09, None)],
+            credit_budget_fraction: None,
+        };
+        let (b, clock, shared) = bound_broker(BrokerConfig::default(), reading, acct);
+
+        // A transient Unavailable (e.g. Claude 429 rate-limit) keeps the recent
+        // reading within max_age (270s) so healthy sessions are not held.
+        *shared.lock().unwrap() = Err(ProbeError::Unavailable(
+            "the last reading is 1m old; usage service rate limited".into(),
+        ));
+        clock.advance(Duration::from_secs(90));
+        b.poll_due();
+        assert_eq!(
+            b.probe_outcome(Provider::ClaudeCode).map(|(o, _)| o),
+            Some(ProbeOutcome::RateLimited)
+        );
+        let under_cap = b.dispatch_on_source_for_model(
+            Provider::ClaudeCode,
+            &Source::Default,
+            Some(acct),
+            None,
+            None,
+            0.02,
+        );
+        assert_eq!(under_cap.verdict, AdmissionVerdict::Reserved);
+
+        // Once reading_at ages past max_age (270s), even with another poll at 180s,
+        // the preserved reading expires and fails closed as ReadingStale.
+        clock.advance(Duration::from_secs(90));
+        b.poll_due();
+        clock.advance(Duration::from_secs(91));
+        let stale = b.dispatch_on_source_for_model(
+            Provider::ClaudeCode,
+            &Source::Default,
+            Some(acct),
+            None,
+            None,
+            0.02,
+        );
+        assert_eq!(stale.verdict, AdmissionVerdict::ReadingStale);
+
+        // Genuine over-cap readings remain capped across a transient Unavailable.
+        *shared.lock().unwrap() = Ok(ProbeReading {
+            windows: vec![window(0.86, None), window(0.09, None)],
+            credit_budget_fraction: None,
+        });
+        clock.advance(Duration::from_secs(90));
+        b.poll_due();
+        *shared.lock().unwrap() = Err(ProbeError::Unavailable("usage service rate limited".into()));
+        clock.advance(Duration::from_secs(90));
+        b.poll_due();
+        let capped = b.dispatch_on_source_for_model(
+            Provider::ClaudeCode,
+            &Source::Default,
+            Some(acct),
+            None,
+            None,
+            0.02,
+        );
+        assert_eq!(capped.verdict, AdmissionVerdict::Capped);
+
+        // Auth/account failures clear the preserved reading immediately.
+        *shared.lock().unwrap() = Err(ProbeError::TokenExpired);
+        clock.advance(Duration::from_secs(90));
+        b.poll_due();
+        let expired = b.dispatch_on_source_for_model(
+            Provider::ClaudeCode,
+            &Source::Default,
+            Some(acct),
+            None,
+            None,
+            0.02,
+        );
+        assert_eq!(expired.verdict, AdmissionVerdict::TokenExpired);
+    }
+
+    #[test]
+    fn rate_limit_never_supplies_a_missing_or_reset_reading() {
+        let acct = ProbeAccount::new([11; 32], [12; 32]);
+        let (b, clock, shared) = bound_broker(
+            BrokerConfig::default(),
+            ProbeReading {
+                windows: vec![window(0.09, None)],
+                credit_budget_fraction: None,
+            },
+            acct,
+        );
+        let admit = || b.dispatch_on_account(Provider::ClaudeCode, Some(acct), 0.02);
+
+        // A cold source that has never supplied a reading must fail closed.
+        b.lock_state().providers.remove(&Provider::ClaudeCode);
+        *shared.lock().unwrap() = Err(ProbeError::Unavailable("HTTP 429".into()));
+        b.poll_source_now(Provider::ClaudeCode, &Source::Default);
+        assert_eq!(admit().verdict, AdmissionVerdict::ReadingMissing);
+
+        // A successful refresh recovers, but a reset expires that sample even
+        // when its age remains below max_age and the next poll is rate limited.
+        *shared.lock().unwrap() = Ok(ProbeReading {
+            windows: vec![window(
+                0.09,
+                Some(clock.now() + chrono::TimeDelta::seconds(30)),
+            )],
+            credit_budget_fraction: None,
+        });
+        b.poll_source_now(Provider::ClaudeCode, &Source::Default);
+        let fresh = admit();
+        assert_eq!(fresh.verdict, AdmissionVerdict::Reserved);
+        b.release(fresh.reservation.unwrap());
+        *shared.lock().unwrap() = Err(ProbeError::Unavailable("HTTP 429".into()));
+        clock.advance(Duration::from_secs(30));
+        b.poll_source_now(Provider::ClaudeCode, &Source::Default);
+        assert_eq!(admit().verdict, AdmissionVerdict::ReadingStale);
+
+        // Unknown outages do not get the rate-limit exception.
+        *shared.lock().unwrap() = Err(ProbeError::Unavailable("connection failed".into()));
+        b.poll_source_now(Provider::ClaudeCode, &Source::Default);
+        assert_eq!(admit().verdict, AdmissionVerdict::ReadingMissing);
     }
 
     #[test]

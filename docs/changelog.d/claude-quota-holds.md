@@ -1,0 +1,1 @@
+- Quota: Transient provider usage-endpoint outages (such as Anthropic `/api/oauth/usage` 429 rate-limit responses) no longer discard a recent good reading within the staleness window (`max_age`), preventing healthy Claude chats from being held as missing a reading. Stale readings past `max_age`, window resets, and auth/incomplete failures still fail closed.
