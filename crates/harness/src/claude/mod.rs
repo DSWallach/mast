@@ -1751,10 +1751,10 @@ mod tests {
         request.model_options = json!({"contextWindow": "250k", "fastMode": "on"})
             .as_object().unwrap().clone();
         let exe = PathBuf::from("/bin/claude");
-        let interactive = harness.build_command(&exe, &request, vec![], None);
+        let interactive = harness.build_command(&exe, &request, vec![], Default::default(), None);
         let hook = hooks::PreCompact::prepare(root.path(), 250_000, 1_000_000)
             .unwrap().unwrap();
-        let worker = harness.build_command(&exe, &request, vec![], Some(&hook));
+        let worker = harness.build_command(&exe, &request, vec![], Default::default(), Some(&hook));
 
         let args = |cmd: &Command| {
             cmd.as_std().get_args().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>()
