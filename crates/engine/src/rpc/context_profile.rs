@@ -1,5 +1,8 @@
-//! `GetSpaceContextProfile` / `SaveSpaceContextProfile`: read and atomically
-//! save a Space's `<space root>/.mast/AGENTS.md` and `<space root>/.mast/context.toml`.
+//! `GetSpaceContextProfile` / `SaveSpaceContextProfile`: read and save a Space's `<space root>/.mast/AGENTS.md` and `<space root>/.mast/context.toml`.
+//! Each file is replaced atomically (temp file + rename); a save of both files
+//! is not atomic across the pair, though both are validated before either is
+//! written. Files that cannot be previewed faithfully (over the size limit or
+//! not valid UTF-8) are read-only: the reply flags them and saves are refused.
 //! Both methods forward via `targetDeviceId` to the device hosting the Space.
 
 use std::io::{Read, Write};
@@ -41,6 +44,7 @@ struct ReadEntry {
     text: String,
     exists: bool,
     hash: Option<String>,
+    read_only: bool,
 }
 
 fn read_profile_file(
@@ -53,7 +57,12 @@ fn read_profile_file(
     let meta = match std::fs::symlink_metadata(&path) {
         Ok(meta) => meta,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return ReadEntry { text: String::new(), exists: false, hash: None };
+            return ReadEntry {
+                text: String::new(),
+                exists: false,
+                hash: None,
+                read_only: false,
+            };
         }
         Err(err) => {
             diagnostics.push(ProfileDiagnostic {
@@ -62,7 +71,12 @@ fn read_profile_file(
                 line: 0,
                 message: format!("could not stat file: {err}"),
             });
-            return ReadEntry { text: String::new(), exists: false, hash: None };
+            return ReadEntry {
+                text: String::new(),
+                exists: false,
+                hash: None,
+                read_only: false,
+            };
         }
     };
     if !meta.is_file() {
@@ -72,7 +86,12 @@ fn read_profile_file(
             line: 0,
             message: "expected a regular file (symlinks and directories are ignored)".to_owned(),
         });
-        return ReadEntry { text: String::new(), exists: false, hash: None };
+        return ReadEntry {
+            text: String::new(),
+            exists: false,
+            hash: None,
+            read_only: false,
+        };
     }
     let mut bytes = Vec::new();
     let read_result = std::fs::File::open(&path)
@@ -84,7 +103,12 @@ fn read_profile_file(
             line: 0,
             message: format!("could not read file: {err}"),
         });
-        return ReadEntry { text: String::new(), exists: false, hash: None };
+        return ReadEntry {
+            text: String::new(),
+            exists: false,
+            hash: None,
+            read_only: false,
+        };
     }
     let truncated = bytes.len() > MAX_FILE_BYTES;
     if truncated {
@@ -105,16 +129,31 @@ fn read_profile_file(
     } else {
         Some(sha256_hex(&bytes))
     };
+    let lossy = std::str::from_utf8(&bytes).is_err();
+    if lossy {
+        diagnostics.push(ProfileDiagnostic {
+            severity: DiagnosticSeverity::Warning,
+            file: diag_name.to_owned(),
+            line: 0,
+            message: "file is not valid UTF-8; shown read-only".to_owned(),
+        });
+    }
     ReadEntry {
         text: String::from_utf8_lossy(&bytes).into_owned(),
         exists: true,
         hash,
+        read_only: truncated || lossy,
     }
 }
 
-pub(crate) fn read_space_files(space_id: &str, space_root: &Path) -> Result<SpaceContextProfileFiles, RpcError> {
+pub(crate) fn read_space_files(
+    space_id: &str,
+    space_root: &Path,
+) -> Result<SpaceContextProfileFiles, RpcError> {
     if !space_root.is_dir() {
-        return Err(RpcError::Failed("Space root directory is unavailable".into()));
+        return Err(RpcError::Failed(
+            "Space root directory is unavailable".into(),
+        ));
     }
     let dir = space_root.join(PROFILE_DIR);
     let mut diagnostics = Vec::new();
@@ -140,7 +179,9 @@ pub(crate) fn read_space_files(space_id: &str, space_root: &Path) -> Result<Spac
             });
         }
         Err(err) => {
-            return Err(RpcError::Failed(format!("Could not inspect .mast directory: {err}")));
+            return Err(RpcError::Failed(format!(
+                "Could not inspect .mast directory: {err}"
+            )));
         }
     }
     let agents = read_profile_file(&dir, AGENTS_FILE, "agents", &mut diagnostics);
@@ -150,9 +191,11 @@ pub(crate) fn read_space_files(space_id: &str, space_root: &Path) -> Result<Spac
         agents_md: agents.text,
         agents_exists: agents.exists,
         agents_hash: agents.hash,
+        agents_read_only: agents.read_only,
         context_toml: profiles.text,
         context_toml_exists: profiles.exists,
         context_toml_hash: profiles.hash,
+        context_toml_read_only: profiles.read_only,
         diagnostics,
     })
 }
@@ -180,12 +223,19 @@ fn validate_write<'a>(
         Ok(meta) if meta.is_file() => {
             let mut prefix = Vec::new();
             std::fs::File::open(&path)
-                .and_then(|file| file.take(MAX_FILE_BYTES as u64 + 1).read_to_end(&mut prefix))
+                .and_then(|file| {
+                    file.take(MAX_FILE_BYTES as u64 + 1)
+                        .read_to_end(&mut prefix)
+                })
                 .map_err(|err| RpcError::Failed(format!("Could not read {filename}: {err}")))?;
             if prefix.len() > MAX_FILE_BYTES {
-                let hash = sha256_file(&path)
-                    .map_err(|err| RpcError::Failed(format!("Could not hash {filename}: {err}")))?;
-                (false, Some(hash))
+                return Err(RpcError::Failed(format!(
+                    "Refusing to write {filename}: it is over {MAX_FILE_BYTES} bytes and was only previewed"
+                )));
+            } else if std::str::from_utf8(&prefix).is_err() {
+                return Err(RpcError::Failed(format!(
+                    "Refusing to write {filename}: it is not valid UTF-8 and was only previewed lossily"
+                )));
             } else {
                 let matches = prefix == write.text.as_bytes();
                 let hash = sha256_hex(&prefix);
@@ -199,18 +249,28 @@ fn validate_write<'a>(
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => (false, None),
         Err(err) => {
-            return Err(RpcError::Failed(format!("Could not inspect {filename}: {err}")));
+            return Err(RpcError::Failed(format!(
+                "Could not inspect {filename}: {err}"
+            )));
         }
     };
     if current_matches {
-        return Ok(PendingWrite { filename, write, skip: true });
+        return Ok(PendingWrite {
+            filename,
+            write,
+            skip: true,
+        });
     }
     if current_hash != write.expected_hash {
         return Err(RpcError::Failed(format!(
             "{filename} changed on disk since it was loaded. Reload before saving."
         )));
     }
-    Ok(PendingWrite { filename, write, skip: false })
+    Ok(PendingWrite {
+        filename,
+        write,
+        skip: false,
+    })
 }
 
 struct TempGuard(Option<PathBuf>);
@@ -231,7 +291,9 @@ fn write_atomic(dir: &Path, filename: &str, bytes: &[u8]) -> Result<(), RpcError
         .write(true)
         .create_new(true)
         .open(&temp_path)
-        .map_err(|err| RpcError::Failed(format!("Could not create temp file for {filename}: {err}")))?;
+        .map_err(|err| {
+            RpcError::Failed(format!("Could not create temp file for {filename}: {err}"))
+        })?;
     file.write_all(bytes)
         .and_then(|_| file.flush())
         .and_then(|_| file.sync_all())
@@ -247,10 +309,14 @@ pub(crate) fn save_space_files(
     params: &SaveSpaceContextProfileParams,
 ) -> Result<SpaceContextProfileFiles, RpcError> {
     if !space_root.is_dir() {
-        return Err(RpcError::Failed("Space root directory is unavailable".into()));
+        return Err(RpcError::Failed(
+            "Space root directory is unavailable".into(),
+        ));
     }
     if params.agents_md.is_none() && params.context_toml.is_none() {
-        return Err(RpcError::BadParams("Nothing to save: provide agentsMd or contextToml".into()));
+        return Err(RpcError::BadParams(
+            "Nothing to save: provide agentsMd or contextToml".into(),
+        ));
     }
     let dir = space_root.join(PROFILE_DIR);
     let mut dir_exists = false;
@@ -263,7 +329,9 @@ pub(crate) fn save_space_files(
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(err) => {
-            return Err(RpcError::Failed(format!("Could not inspect .mast directory: {err}")));
+            return Err(RpcError::Failed(format!(
+                "Could not inspect .mast directory: {err}"
+            )));
         }
     }
     // Validate every requested file before writing any of them.
@@ -276,10 +344,13 @@ pub(crate) fn save_space_files(
     }
     if pending.iter().any(|item| !item.skip) {
         if !dir_exists {
-            std::fs::create_dir(&dir)
-                .map_err(|err| RpcError::Failed(format!("Could not create .mast directory: {err}")))?;
+            std::fs::create_dir(&dir).map_err(|err| {
+                RpcError::Failed(format!("Could not create .mast directory: {err}"))
+            })?;
             if !std::fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir()) {
-                return Err(RpcError::Failed("`.mast` is not a regular directory".into()));
+                return Err(RpcError::Failed(
+                    "`.mast` is not a regular directory".into(),
+                ));
             }
         }
         for item in pending {
@@ -320,7 +391,10 @@ mod tests {
 
     #[test]
     fn both_methods_follow_target_device_id() {
-        for method in [methods::GET_SPACE_CONTEXT_PROFILE, methods::SAVE_SPACE_CONTEXT_PROFILE] {
+        for method in [
+            methods::GET_SPACE_CONTEXT_PROFILE,
+            methods::SAVE_SPACE_CONTEXT_PROFILE,
+        ] {
             assert!(super::super::forwardable(method), "{method}");
         }
     }
@@ -348,8 +422,14 @@ mod tests {
             dir.path(),
             &SaveSpaceContextProfileParams {
                 space_id: "s1".into(),
-                agents_md: Some(ContextProfileFileWrite { text: agents_v1.clone(), expected_hash: None }),
-                context_toml: Some(ContextProfileFileWrite { text: toml_v1.clone(), expected_hash: None }),
+                agents_md: Some(ContextProfileFileWrite {
+                    text: agents_v1.clone(),
+                    expected_hash: None,
+                }),
+                context_toml: Some(ContextProfileFileWrite {
+                    text: toml_v1.clone(),
+                    expected_hash: None,
+                }),
             },
         )
         .unwrap();
@@ -364,8 +444,14 @@ mod tests {
             dir.path(),
             &SaveSpaceContextProfileParams {
                 space_id: "s1".into(),
-                agents_md: Some(ContextProfileFileWrite { text: agents_v1.clone(), expected_hash: None }),
-                context_toml: Some(ContextProfileFileWrite { text: toml_v1.clone(), expected_hash: None }),
+                agents_md: Some(ContextProfileFileWrite {
+                    text: agents_v1.clone(),
+                    expected_hash: None,
+                }),
+                context_toml: Some(ContextProfileFileWrite {
+                    text: toml_v1.clone(),
+                    expected_hash: None,
+                }),
             },
         )
         .unwrap();
@@ -437,11 +523,58 @@ mod tests {
                 dir.path(),
                 &SaveSpaceContextProfileParams {
                     space_id: "s1".into(),
-                    agents_md: Some(ContextProfileFileWrite { text: "# Hi\n".into(), expected_hash: None }),
+                    agents_md: Some(ContextProfileFileWrite {
+                        text: "# Hi\n".into(),
+                        expected_hash: None,
+                    }),
                     context_toml: None,
                 },
             );
             assert!(saved.is_err());
         }
+    }
+
+    #[test]
+    fn truncated_and_non_utf8_files_are_read_only() {
+        let dir = tempdir().unwrap();
+        let mast = dir.path().join(".mast");
+        std::fs::create_dir(&mast).unwrap();
+        let big = "a".repeat(MAX_FILE_BYTES + 10);
+        std::fs::write(mast.join(AGENTS_FILE), &big).unwrap();
+        let mut bad = b"# ok\n".to_vec();
+        bad.extend_from_slice(&[0xff, 0xfe, b'\n']);
+        std::fs::write(mast.join(PROFILE_FILE), &bad).unwrap();
+
+        let read = read_space_files("s1", dir.path()).unwrap();
+        assert!(read.agents_read_only);
+        assert!(read.context_toml_read_only);
+        let save = |agents: bool, text: &str, hash: Option<String>| {
+            let write = ContextProfileFileWrite {
+                text: text.to_owned(),
+                expected_hash: hash,
+            };
+            save_space_files(
+                dir.path(),
+                &SaveSpaceContextProfileParams {
+                    space_id: "s1".into(),
+                    agents_md: agents.then(|| write.clone()),
+                    context_toml: (!agents).then_some(write),
+                },
+            )
+        };
+        assert!(save(true, &read.agents_md, read.agents_hash.clone()).is_err());
+        assert!(save(false, &read.context_toml, read.context_toml_hash.clone()).is_err());
+        // Disk is untouched.
+        assert_eq!(
+            std::fs::read(mast.join(AGENTS_FILE)).unwrap(),
+            big.as_bytes()
+        );
+        assert_eq!(std::fs::read(mast.join(PROFILE_FILE)).unwrap(), bad);
+
+        // A normal file is writable.
+        std::fs::write(mast.join(AGENTS_FILE), "# fine\n").unwrap();
+        let read = read_space_files("s1", dir.path()).unwrap();
+        assert!(!read.agents_read_only);
+        assert!(save(true, "# new\n", read.agents_hash).is_ok());
     }
 }

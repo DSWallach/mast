@@ -108,7 +108,11 @@ pub(crate) fn compile_preview(
                 read_slice_available: true,
                 headroom_tokens: None,
             });
-            RolePreview { role, profile, slice }
+            RolePreview {
+                role,
+                profile,
+                slice,
+            }
         })
         .collect();
     PreviewReport {
@@ -139,7 +143,11 @@ pub(crate) fn summary_chips(
     let mut chips = vec![SummaryChip::neutral(format!(
         "{} {}",
         report.section_count,
-        if report.section_count == 1 { "section" } else { "sections" }
+        if report.section_count == 1 {
+            "section"
+        } else {
+            "sections"
+        }
     ))];
     if let Some(worker) = report.roles.iter().find(|r| r.role == ProfileRole::Worker) {
         let label = format!("{} tok (worker)", worker.slice.tokens);
@@ -170,7 +178,10 @@ pub(crate) fn summary_chips(
         ));
     } else if warnings > 0 {
         chips.push(SummaryChip::new(
-            format!("{warnings} {}", if warnings == 1 { "warning" } else { "warnings" }),
+            format!(
+                "{warnings} {}",
+                if warnings == 1 { "warning" } else { "warnings" }
+            ),
             SummaryTone::Warning,
         ));
     }
@@ -233,7 +244,11 @@ pub(crate) fn profile_knobs_summary(profile: &ContextProfile) -> Option<String> 
         VariantChoice::Full => parts.push("variant: full".to_owned()),
     }
     if let Some(caps) = &profile.capabilities {
-        let joined = caps.iter().map(capability_name).collect::<Vec<_>>().join(", ");
+        let joined = caps
+            .iter()
+            .map(capability_name)
+            .collect::<Vec<_>>()
+            .join(", ");
         parts.push(format!("capabilities: [{joined}]"));
     }
     if let Some(servers) = &profile.servers {
@@ -309,11 +324,7 @@ impl WorkItemDetails {
         self.fetch_context_profile(wanted, cx);
     }
 
-    fn fetch_context_profile(
-        &mut self,
-        wanted: (String, Option<String>),
-        cx: &mut Context<Self>,
-    ) {
+    fn fetch_context_profile(&mut self, wanted: (String, Option<String>), cx: &mut Context<Self>) {
         self.context_profile.requested_for = Some(wanted.clone());
         self.context_profile.loading = true;
         self.context_profile.error = None;
@@ -382,7 +393,18 @@ impl WorkItemDetails {
         self.context_profile.error = None;
     }
 
+    /// A file whose preview is truncated or lossy must not be saved from here.
+    pub(crate) fn context_profile_read_only(&self) -> bool {
+        self.context_profile
+            .files
+            .as_ref()
+            .is_some_and(|files| files.agents_read_only || files.context_toml_read_only)
+    }
+
     pub(crate) fn begin_context_profile_edit(&mut self, cx: &mut Context<Self>) {
+        if self.context_profile_read_only() {
+            return;
+        }
         let (agents_md, context_toml) = match &self.context_profile.files {
             Some(files) => (files.agents_md.clone(), files.context_toml.clone()),
             None => (String::new(), String::new()),
@@ -423,7 +445,7 @@ impl WorkItemDetails {
     }
 
     pub(crate) fn save_context_profile(&mut self, cx: &mut Context<Self>) {
-        if self.context_profile.saving {
+        if self.context_profile.saving || self.context_profile_read_only() {
             return;
         }
         let agents_dirty = self.context_profile_agents_dirty(cx);
@@ -434,7 +456,12 @@ impl WorkItemDetails {
             return;
         }
         let agents_text = self.context_profile.agents_input.read(cx).text().to_owned();
-        let toml_text = self.context_profile.context_toml_input.read(cx).text().to_owned();
+        let toml_text = self
+            .context_profile
+            .context_toml_input
+            .read(cx)
+            .text()
+            .to_owned();
         if agents_dirty && agents_text.len() > MAX_FILE_BYTES {
             self.context_profile.error = Some(format!(
                 "AGENTS.md is {} bytes; the limit is {MAX_FILE_BYTES} bytes.",
@@ -509,7 +536,10 @@ impl WorkItemDetails {
         cx.notify();
     }
 
-    fn active_profile_sources(&self, cx: &Context<Self>) -> (String, String, Vec<ProfileDiagnostic>) {
+    fn active_profile_sources(
+        &self,
+        cx: &Context<Self>,
+    ) -> (String, String, Vec<ProfileDiagnostic>) {
         let load_diags = self
             .context_profile
             .files
@@ -519,11 +549,19 @@ impl WorkItemDetails {
         if self.context_profile.editing {
             (
                 self.context_profile.agents_input.read(cx).text().to_owned(),
-                self.context_profile.context_toml_input.read(cx).text().to_owned(),
+                self.context_profile
+                    .context_toml_input
+                    .read(cx)
+                    .text()
+                    .to_owned(),
                 load_diags,
             )
         } else if let Some(files) = &self.context_profile.files {
-            (files.agents_md.clone(), files.context_toml.clone(), load_diags)
+            (
+                files.agents_md.clone(),
+                files.context_toml.clone(),
+                load_diags,
+            )
         } else {
             (String::new(), String::new(), load_diags)
         }
@@ -589,7 +627,11 @@ impl WorkItemDetails {
         };
         let mut actions = div().flex().items_center().gap(px(6.0));
         if self.context_profile.editing {
-            let save_label = if self.context_profile.saving { "Saving\u{2026}" } else { "Save" };
+            let save_label = if self.context_profile.saving {
+                "Saving\u{2026}"
+            } else {
+                "Save"
+            };
             actions = actions
                 .child(
                     crate::components::button(
@@ -625,7 +667,17 @@ impl WorkItemDetails {
                 .debug_selector(|| "context-profile-reload".into())
                 .on_click(cx.listener(|this, _, _, cx| this.reload_context_profile(cx))),
             );
-            if !self.context_profile.loading || self.context_profile.files.is_some() {
+            if self.context_profile_read_only() {
+                actions = actions.child(
+                    crate::components::outline_detail_text(
+                        "Read-only".into(),
+                        11.0,
+                        theme.warning,
+                        theme,
+                    )
+                    .debug_selector(|| "context-profile-read-only".into()),
+                );
+            } else if !self.context_profile.loading || self.context_profile.files.is_some() {
                 actions = actions.child(
                     crate::components::button(
                         "context-profile-edit",
@@ -654,6 +706,20 @@ impl WorkItemDetails {
                 .child(actions),
         );
 
+        if self.context_profile_read_only() {
+            body = body.child(
+                crate::components::outline_notice_box(theme.warning, theme)
+                    .debug_selector(|| "context-profile-read-only-warning".into())
+                    .child(crate::components::outline_detail_text(
+                        format!(
+                            "A file is over {MAX_FILE_BYTES} bytes or not valid UTF-8, so only a preview is shown. Editing is disabled to avoid losing data; edit it in a text editor."
+                        ),
+                        11.0,
+                        theme.warning,
+                        theme,
+                    )),
+            );
+        }
         if let Some(error) = &self.context_profile.error {
             body = body.child(
                 crate::components::outline_notice_box(theme.warning, theme)
@@ -668,8 +734,13 @@ impl WorkItemDetails {
         }
         if let Some(notice) = &self.context_profile.notice {
             body = body.child(
-                crate::components::outline_detail_text(notice.clone(), 11.0, theme.text_muted, theme)
-                    .debug_selector(|| "context-profile-notice".into()),
+                crate::components::outline_detail_text(
+                    notice.clone(),
+                    11.0,
+                    theme.text_muted,
+                    theme,
+                )
+                .debug_selector(|| "context-profile-notice".into()),
             );
         }
 
@@ -705,11 +776,7 @@ impl WorkItemDetails {
         body
     }
 
-    fn render_context_profile_editor(
-        &self,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> gpui::Div {
+    fn render_context_profile_editor(&self, theme: &Theme, cx: &mut Context<Self>) -> gpui::Div {
         let active_tab = self.context_profile.active_tab;
         let agents_dirty = self.context_profile_agents_dirty(cx);
         let toml_dirty = self.context_profile_toml_dirty(cx);
@@ -721,8 +788,16 @@ impl WorkItemDetails {
         let over_limit = active_bytes > MAX_FILE_BYTES;
         let is_empty = active_input.read(cx).text().trim().is_empty();
 
-        let agents_label = if agents_dirty { ".mast/AGENTS.md \u{2022}" } else { ".mast/AGENTS.md" };
-        let toml_label = if toml_dirty { ".mast/context.toml \u{2022}" } else { ".mast/context.toml" };
+        let agents_label = if agents_dirty {
+            ".mast/AGENTS.md \u{2022}"
+        } else {
+            ".mast/AGENTS.md"
+        };
+        let toml_label = if toml_dirty {
+            ".mast/context.toml \u{2022}"
+        } else {
+            ".mast/context.toml"
+        };
 
         let mut tab_bar = div()
             .flex()
@@ -779,7 +854,11 @@ impl WorkItemDetails {
         right_meta = right_meta.child(crate::components::outline_detail_text(
             format!("{active_bytes} / {MAX_FILE_BYTES} B"),
             10.5,
-            if over_limit { theme.danger } else { theme.text_muted },
+            if over_limit {
+                theme.danger
+            } else {
+                theme.text_muted
+            },
             theme,
         ));
         tab_bar = tab_bar.child(right_meta);
@@ -818,7 +897,10 @@ impl WorkItemDetails {
         let mut tier_group = crate::components::overview_group_frame(theme);
         for tier in [PacketTier::Tier1, PacketTier::Tier2, PacketTier::Tier3] {
             let label = tier_label(tier);
-            let id = format!("context-profile-tier-{}", label.replace(' ', "").to_lowercase());
+            let id = format!(
+                "context-profile-tier-{}",
+                label.replace(' ', "").to_lowercase()
+            );
             tier_group = tier_group.child(
                 crate::components::overview_group_button(
                     SharedString::from(id.clone()),
@@ -890,7 +972,9 @@ impl WorkItemDetails {
                 .px(px(8.0))
                 .py(px(5.0))
                 .cursor_pointer()
-                .when(index > 0, |el| el.border_t_1().border_color(theme.border.opacity(0.6)))
+                .when(index > 0, |el| {
+                    el.border_t_1().border_color(theme.border.opacity(0.6))
+                })
                 .when(active, |el| el.bg(theme.element_active))
                 .when(!active, |el| el.hover(|el| el.bg(theme.element_hover)))
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -918,11 +1002,14 @@ impl WorkItemDetails {
                             theme,
                         ))
                         .when(entry.slice.over_budget, |el| {
-                            el.child(crate::components::outline_metadata_tag(
-                                theme.warning,
-                                theme.warning.opacity(0.14),
-                                5.0,
-                            ).child("over budget"))
+                            el.child(
+                                crate::components::outline_metadata_tag(
+                                    theme.warning,
+                                    theme.warning.opacity(0.14),
+                                    5.0,
+                                )
+                                .child("over budget"),
+                            )
                         })
                         .child(crate::components::outline_detail_text(
                             section_text,
@@ -942,7 +1029,8 @@ impl WorkItemDetails {
             .child(rows);
 
         if let Some(selected) = report.roles.iter().find(|r| r.role == selected_role) {
-            container = container.child(self.render_selected_slice_detail(selected, selected_tier, theme));
+            container =
+                container.child(self.render_selected_slice_detail(selected, selected_tier, theme));
         }
 
         container
@@ -964,10 +1052,7 @@ impl WorkItemDetails {
         let mut detail = crate::components::outline_card_frame(theme)
             .debug_selector(|| "context-profile-slice-detail".into())
             .child(crate::components::outline_detail_text(
-                heading,
-                11.5,
-                theme.text,
-                theme,
+                heading, 11.5, theme.text, theme,
             ));
 
         if let Some(knobs) = profile_knobs_summary(&entry.profile) {
@@ -1070,23 +1155,39 @@ deliver = false
         assert!(tier2.diagnostics.is_empty());
         assert_eq!(tier2.roles.len(), ProfileRole::ALL.len());
 
-        let worker = tier2.roles.iter().find(|r| r.role == ProfileRole::Worker).unwrap();
+        let worker = tier2
+            .roles
+            .iter()
+            .find(|r| r.role == ProfileRole::Worker)
+            .unwrap();
         assert!(worker.profile.deliver);
         assert!(worker.slice.tokens > 0);
         assert_eq!(worker.slice.budget_tokens, 800);
         assert_eq!(worker.slice.uses.iter().filter(|u| u.kept).count(), 3);
 
-        let reviewer = tier2.roles.iter().find(|r| r.role == ProfileRole::Reviewer).unwrap();
+        let reviewer = tier2
+            .roles
+            .iter()
+            .find(|r| r.role == ProfileRole::Reviewer)
+            .unwrap();
         assert_eq!(reviewer.slice.uses.iter().filter(|u| u.kept).count(), 1);
 
-        let interactive = tier2.roles.iter().find(|r| r.role == ProfileRole::Interactive).unwrap();
+        let interactive = tier2
+            .roles
+            .iter()
+            .find(|r| r.role == ProfileRole::Interactive)
+            .unwrap();
         assert!(!interactive.profile.deliver);
         assert_eq!(interactive.slice.tokens, 0);
         assert!(interactive.slice.text.is_empty());
 
         // Tier 1 drops the tiers=2,3 section and records it in dropped.
         let tier1 = compile_preview(SAMPLE_AGENTS, SAMPLE_TOML, &[], PacketTier::Tier1);
-        let worker_t1 = tier1.roles.iter().find(|r| r.role == ProfileRole::Worker).unwrap();
+        let worker_t1 = tier1
+            .roles
+            .iter()
+            .find(|r| r.role == ProfileRole::Worker)
+            .unwrap();
         assert_eq!(worker_t1.slice.uses.iter().filter(|u| u.kept).count(), 2);
         assert_eq!(worker_t1.slice.dropped, vec!["Repository Map"]);
     }
@@ -1121,15 +1222,29 @@ deliver = false
             context_toml_exists: true,
             ..Default::default()
         };
-        let report = compile_preview(&present.agents_md, &present.context_toml, &[], PacketTier::Tier2);
+        let report = compile_preview(
+            &present.agents_md,
+            &present.context_toml,
+            &[],
+            PacketTier::Tier2,
+        );
         let chips = summary_chips(Some(&present), false, Some(&report));
         assert_eq!(chips[0].label.as_ref(), "3 sections");
         assert!(chips[1].label.ends_with(" tok (worker)"));
         assert_eq!(chips[1].tone, SummaryTone::Neutral);
 
-        let bad_report = compile_preview(SAMPLE_AGENTS, "[profile.worker\nbroken", &[], PacketTier::Tier2);
+        let bad_report = compile_preview(
+            SAMPLE_AGENTS,
+            "[profile.worker\nbroken",
+            &[],
+            PacketTier::Tier2,
+        );
         let bad_chips = summary_chips(Some(&present), false, Some(&bad_report));
-        assert!(bad_chips.iter().any(|c| c.label.as_ref() == "1 error" && c.tone == SummaryTone::Warning));
+        assert!(
+            bad_chips
+                .iter()
+                .any(|c| c.label.as_ref() == "1 error" && c.tone == SummaryTone::Warning)
+        );
     }
 
     #[test]
@@ -1138,11 +1253,17 @@ deliver = false
         let (profiles, _) = context_profile::parse_profiles(SAMPLE_TOML);
         let worker = profiles.for_role(ProfileRole::Worker);
         let summary = profile_knobs_summary(&worker).unwrap();
-        assert!(summary.contains("capabilities: [shell, edit, search]"), "{summary}");
+        assert!(
+            summary.contains("capabilities: [shell, edit, search]"),
+            "{summary}"
+        );
         assert!(summary.contains("memory index: off"), "{summary}");
 
         let interactive = profiles.for_role(ProfileRole::Interactive);
-        assert_eq!(profile_knobs_summary(&interactive).as_deref(), Some("deliver: off"));
+        assert_eq!(
+            profile_knobs_summary(&interactive).as_deref(),
+            Some("deliver: off")
+        );
     }
 
     #[gpui::test]
@@ -1150,7 +1271,13 @@ deliver = false
         use gpui::AppContext;
         let state = cx.new(|_| crate::state::AppState::new());
         let details = cx.new(|cx| {
-            WorkItemDetails::new(state, gpui::WeakEntity::new_invalid(), "s1".into(), "".into(), cx)
+            WorkItemDetails::new(
+                state,
+                gpui::WeakEntity::new_invalid(),
+                "s1".into(),
+                "".into(),
+                cx,
+            )
         });
         details.update(cx, |details, cx| {
             details.context_profile.files = Some(SpaceContextProfileFiles {
@@ -1158,8 +1285,28 @@ deliver = false
                 ..Default::default()
             });
             assert!(!details.has_unsaved_draft(cx));
+            details
+                .context_profile
+                .files
+                .as_mut()
+                .unwrap()
+                .agents_read_only = true;
             details.begin_context_profile_edit(cx);
-            assert!(!details.has_unsaved_draft(cx), "unchanged buffer is not dirty");
+            assert!(
+                !details.context_profile.editing,
+                "read-only previews cannot be edited"
+            );
+            details
+                .context_profile
+                .files
+                .as_mut()
+                .unwrap()
+                .agents_read_only = false;
+            details.begin_context_profile_edit(cx);
+            assert!(
+                !details.has_unsaved_draft(cx),
+                "unchanged buffer is not dirty"
+            );
 
             details.insert_context_profile_starter(cx);
             assert!(details.context_profile_agents_dirty(cx));

@@ -201,12 +201,17 @@ pub struct SpaceContextProfileFiles {
     pub agents_exists: bool,
     #[serde(default)]
     pub agents_hash: Option<String>,
+    /// Preview is truncated or lossy; the file must not be saved from the UI.
+    #[serde(default)]
+    pub agents_read_only: bool,
     #[serde(default)]
     pub context_toml: String,
     #[serde(default)]
     pub context_toml_exists: bool,
     #[serde(default)]
     pub context_toml_hash: Option<String>,
+    #[serde(default)]
+    pub context_toml_read_only: bool,
     #[serde(default)]
     pub diagnostics: Vec<ProfileDiagnostic>,
 }
