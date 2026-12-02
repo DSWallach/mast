@@ -1558,30 +1558,37 @@ impl OrchestratorWakes {
     }
 
     pub(crate) async fn hand_off_orchestrator_without_delivery(&self, from: &str, to: &str, actor: &str) -> Result<Vec<String>, String> {
+        self.transfer_worker_without_delivery(from, to, actor, None).await.map_err(|error| error.message)
+    }
+
+    pub(crate) async fn transfer_worker_without_delivery(&self, from: &str, to: &str, actor: &str,
+        request: Option<mast_doc::registry::ManagerWorkerTransfer>,
+    ) -> Result<Vec<String>, mast_proto::WorkOutlineError> {
         // Race fixture: pause after launch authorization, before the wake and registry locks.
         while self.inner.sessions.agent_tokens().manager_status().test_hook("hold_before_worker_transfer", from) {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         let this = self.clone();
         let (from, to, actor) = (from.to_owned(), to.to_owned(), actor.to_owned());
-        tokio::task::spawn_blocking(move || this.hand_off_orchestrator_blocking(&from, &to, &actor)).await
-            .map_err(|error| format!("wake hand-off worker failed: {error}"))?
+        tokio::task::spawn_blocking(move || this.hand_off_orchestrator_blocking(&from, &to, &actor, request.as_ref())).await
+            .map_err(|error| mast_proto::WorkOutlineError::new(mast_proto::WorkOutlineErrorCode::Invalid, format!("wake hand-off worker failed: {error}")))?
     }
 
-    fn hand_off_orchestrator_blocking(&self, from: &str, to: &str, actor: &str) -> Result<Vec<String>, String> {
+    fn hand_off_orchestrator_blocking(&self, from: &str, to: &str, actor: &str, request: Option<&mast_doc::registry::ManagerWorkerTransfer>) -> Result<Vec<String>, mast_proto::WorkOutlineError> {
+        let invalid = |detail: String| mast_proto::WorkOutlineError::new(mast_proto::WorkOutlineErrorCode::Invalid, detail);
         let workers = {
             let mut state = lock(&self.inner.state);
             if lock(&self.inner.event_turns.persistence).as_ref().is_some_and(|persistence| persistence.unavailable.contains(from)) {
-                return Err("wake recovery is blocked for the source chat; restart and retry the hand-off".into());
+                return Err(invalid("wake recovery is blocked for the source chat; restart and retry the hand-off".into()));
             }
             if state.handed_off_to.get(from).is_some_and(|existing| existing != to) {
-                return Err("source already handed off to another chat".into());
+                return Err(invalid("source already handed off to another chat".into()));
             }
             let mut cursor = to;
             let mut remaining = state.handed_off_to.len() + 1;
             while let Some(next) = state.handed_off_to.get(cursor) {
                 if next == from || remaining == 0 {
-                    return Err("hand-off would create a routing cycle".into());
+                    return Err(invalid("hand-off would create a routing cycle".into()));
                 }
                 cursor = next;
                 remaining -= 1;
@@ -1591,11 +1598,18 @@ impl OrchestratorWakes {
             // Worker moves to it, so no Worker can be admitted past the Lead's
             // limits and no event of the subtree falls outside its firewall in
             // between. Repeating it (a retried hand-off) changes nothing.
-            let lead_moved = match self.inner.remote_reports.get() {
-                Some(sink) => sink.transfer_lead(from, to)?,
-                None => false,
+            let (lead_moved, moved) = if let Some(request) = request {
+                (false, self.inner.workspace.transfer_manager_worker(from, to, actor, self.now(), request))
+            } else {
+                if self.inner.workspace.has_manager_transfer(to) {
+                    return Err(mast_proto::WorkOutlineError::unauthorized("Manager continuation requires its authenticated request"));
+                }
+                let lead_moved = match self.inner.remote_reports.get() {
+                    Some(sink) => sink.transfer_lead(from, to).map_err(invalid)?,
+                    None => false,
+                };
+                (lead_moved, self.inner.workspace.hand_off_chat_children(from, to, actor, self.now()))
             };
-            let moved = self.inner.workspace.hand_off_chat_children(from, to, actor, self.now());
             let (workers, replayed) = match moved {
                 Ok(moved) => moved,
                 Err(error) => {
@@ -1608,12 +1622,15 @@ impl OrchestratorWakes {
                     {
                         tracing::warn!(%from, %to, error = %undo, "could not give a Lead's role back after a failed hand-off");
                     }
-                    return Err(error);
+                    return Err(if request.is_some() { mast_proto::WorkOutlineError::unauthorized(error) } else { invalid(error) });
                 }
             };
-            if self.inner.sessions.agent_tokens().manager_status().test_hook("interrupt_before_wake_save", from) {
-                self.inner.workspace.persist_registry_now().map_err(|error| error.to_string())?;
-                return Err("injected interruption after durable registry transfer".into());
+            let interrupted = self.inner.sessions.agent_tokens().manager_status().test_hook("interrupt_before_wake_save", from);
+            if request.is_some() || interrupted {
+                self.inner.workspace.persist_registry_now().map_err(|error| invalid(error.to_string()))?;
+            }
+            if interrupted {
+                return Err(invalid("injected interruption after durable registry transfer".into()));
             }
             state.hand_off_pending.insert(to.to_owned());
             // Registry and wake settings use separate stores. If a process
@@ -1627,9 +1644,9 @@ impl OrchestratorWakes {
                 }
             }
             if let Some(persistence) = lock(&self.inner.event_turns.persistence).as_mut() {
-                persistence.write().map_err(|error| format!("could not save transferred wake events: {error}"))?;
+                persistence.write().map_err(|error| invalid(format!("could not save transferred wake events: {error}")))?;
             }
-            self.persist_checked(&state).map_err(|error| format!("could not save wake settings: {error}"))?;
+            self.persist_checked(&state).map_err(|error| invalid(format!("could not save wake settings: {error}")))?;
             workers
         };
         Ok(workers)

@@ -528,6 +528,7 @@ impl HandOffOrigin<'_> {
 pub struct WorkItemLaunchService {
     manager_caller: Option<(String, String)>,
     manager_intent_hash: Option<String>,
+    pub(crate) manager_transfer: Option<mast_doc::registry::ManagerWorkerTransfer>,
     workspace: WorkspaceHost,
     doc_host: DocHost,
     sessions: SessionsEngine,
@@ -638,6 +639,7 @@ impl WorkItemLaunchService {
             fault: Arc::new(Mutex::new(None)),
             manager_caller: None,
             manager_intent_hash: None,
+            manager_transfer: None,
             peer_leads: Arc::new(Mutex::new(std::collections::HashMap::new())),
             quota: Arc::new(Mutex::new(None)),
             quota_off: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -878,6 +880,12 @@ impl WorkItemLaunchService {
 
     fn check_manager_continuation(&self, source: &str, successor: &str, item: &str, space: &str) -> Result<(), WorkOutlineError> {
         let Some((caller, _)) = &self.manager_caller else { return Ok(()) };
+        if let Some(request) = &self.manager_transfer {
+            if request.successor() != successor || request.source != source || request.item != item || request.space != space {
+                return Err(WorkOutlineError::unauthorized("Continuation does not match the original request"));
+            }
+            self.workspace.check_manager_worker_transfer(request).map_err(WorkOutlineError::unauthorized)?;
+        }
         if self.workspace.handed_off_to(source).as_deref() == Some(successor) {
             return Ok(());
         }
@@ -1174,12 +1182,12 @@ impl WorkItemLaunchService {
         // again with the same summary and settings, even from a reopened
         // dialog or after a restart that minted a fresh operation id.
         let swap = crate::credit_fallback::worker_swap_holds_turn(&self.workspace, source);
-        if !swap && let Some(operation) = self
+        if self.manager_transfer.is_none() && !swap && let Some(operation) = self
             .workspace
             .completed_hand_off_retry_operation(source, &requested_successor)
         {
             successor.operation_id = operation;
-        } else if !swap && let Some(pending) = self.workspace.part_done_hand_off_from(source)
+        } else if self.manager_transfer.is_none() && !swap && let Some(pending) = self.workspace.part_done_hand_off_from(source)
             && pending.operation_id != successor.operation_id
         {
             let hash = mast_doc::registry::work_outline::inputs_hash(&LaunchInputs {
@@ -1754,7 +1762,7 @@ No active workers.");
         let swap_source = hand_off.and_then(|(_, source, _, _)| {
             crate::credit_fallback::worker_swap_holds_turn(&self.workspace, source).then_some(source)
         });
-        if swap_source.is_some_and(|source| crate::credit_fallback::worker_swap_successor(source) != chat_id) {
+        if swap_source.is_some_and(|source| self.manager_transfer.is_some() || crate::credit_fallback::worker_swap_successor(source) != chat_id) {
             return Err(conflict("a swap already owns this worker's next turn"));
         }
         let message_id = derive_id(op, roles::MESSAGE);
@@ -1896,7 +1904,7 @@ No active workers.");
         // the role cannot follow, or another part-done hand-off ends the
         // launch here, with nothing written. The gate held above serializes
         // launches; the reservation survives a restart.
-        if let Some((_, source, _, _)) = hand_off {
+        if let Some((_, source, _, _)) = hand_off && self.manager_transfer.is_none() {
             self.workspace
                 .reserve_standing_role_hand_off(source, &chat_id, op, Some(&space_id))
                 .map_err(conflict)?;
@@ -2311,6 +2319,8 @@ No active workers.");
                     self.workspace.read_chats().map_err(engine_error)?.into_iter()
                         .filter(|chat| !chat.archived && chat.parent_chat_id.as_deref() == Some(source))
                         .map(|chat| chat.id).collect()
+                } else if let Some(request) = &self.manager_transfer {
+                    wakes.transfer_worker_without_delivery(source, &chat_id, source, Some(request.clone())).await?
                 } else {
                     wakes.hand_off_orchestrator_without_delivery(source, &chat_id, source).await
                         .map_err(|detail| error(WorkOutlineErrorCode::Invalid, detail))?

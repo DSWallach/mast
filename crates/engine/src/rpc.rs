@@ -204,10 +204,11 @@ impl EngineRpc {
     async fn launch_child(
         &self, child: crate::agent_tools::ChildLaunch,
     ) -> Result<mast_proto::CreateChatForWorkItemReply, mast_proto::work_outline::WorkOutlineError> {
-        let crate::agent_tools::ChildLaunch { mut launch, continues, manager_project, intent_hash, call: _call, requested_sandbox, requested_auto } = child;
+        let crate::agent_tools::ChildLaunch { mut launch, continues, manager_project, intent_hash, transfer, call: _call, requested_sandbox, requested_auto } = child;
         let mut launcher = self.launch.clone();
         if let (Some(project), Some(caller)) = (manager_project, launch.parent_chat_id.as_ref()) {
             launcher.restrict_to_manager(caller, &project, intent_hash);
+            launcher.manager_transfer = transfer;
         }
         if launch.standing_role == Some(mast_proto::StandingRoleKind::Lead) {
             self.refresh_peer_leads_for_local().await;
@@ -266,7 +267,7 @@ impl EngineRpc {
         ).await.map_err(|error| mast_proto::work_outline::WorkOutlineError::new(
             error.code,
             format!(
-                "Continuing worker {source} as a hand-off did not start ({}); {source} still owns this assignment. Retry with the same idempotency key, or pass newChat to start a separate assignment.",
+                "Continuing worker {source} as a hand-off did not finish ({}). Retry with the same idempotency key to resume this request.",
                 error.message
             ),
         ))?;

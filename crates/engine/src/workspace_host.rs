@@ -946,6 +946,28 @@ impl WorkspaceHost {
         self.mutate(|doc| doc.hand_off_chat_children(from, to, actor, at_ms))
     }
 
+    pub(crate) fn has_manager_transfer(&self, to: &str) -> bool {
+        self.read(|doc| doc.has_manager_transfer(to))
+    }
+
+    pub(crate) fn check_manager_worker_transfer(&self, request: &mast_doc::registry::ManagerWorkerTransfer) -> Result<(), String> {
+        if self.peer_lead_item(&request.source).is_some() {
+            return Err("a peer Lead cannot be continued as a worker".into());
+        }
+        self.read(|doc| doc.check_manager_worker_transfer(request))
+    }
+
+    pub(crate) fn transfer_manager_worker(&self, from: &str, to: &str, actor: &str, at_ms: i64,
+        request: &mast_doc::registry::ManagerWorkerTransfer,
+    ) -> Result<(Vec<String>, bool), String> {
+        self.mutate(|doc| {
+            if self.peer_lead_item(from).is_some() {
+                return Err("a peer Lead cannot be continued as a worker".into());
+            }
+            doc.transfer_chat_children(from, to, actor, at_ms, Some(request))
+        })
+    }
+
     /// The live chat `chat_id`'s parent resolves to once recorded hand-offs
     /// are followed through archived chats (`None` without a parent).
     pub fn live_parent(&self, chat_id: &str) -> Option<String> {

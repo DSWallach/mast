@@ -2689,10 +2689,29 @@ impl WorkerTransfer {
         let wake_id = rig.core.orchestrator_wakes.status(TRANSFER_SOURCE).held.into_iter()
             .find(|event| event.report.as_deref() == Some(TRANSFER_REPORT)).expect("held worker report").id;
         let mut args = launch_args(TRANSFER_KEY, &project.ticket, "workspace-write");
+        args["prompt"] = json!("Continue the interrupted transfer fixture");
         args["harnessOmitted"] = json!(true);
         args["modelOmitted"] = json!(true);
         let successor = derive_id(&mast_proto::agent_tools::operation_id(CHAT, TRANSFER_KEY), roles::CHAT);
         Self { rig, project, successor, args, wake_id }
+    }
+
+    async fn reopen(self) -> Self {
+        self.rig.core.shutdown().await;
+        let WorkerTransfer { rig, project, successor, wake_id, args } = self;
+        let Rig { _tmp, core, client, service, harness, space_path } = rig;
+        drop((client, service, core));
+        let registry = HarnessRegistry::new();
+        registry.register(Arc::new(harness.clone()));
+        let core = EngineCore::assemble(&_tmp.path().join("data"), Arc::new(registry), HarnessId::Mock, None).unwrap();
+        core.sessions.agent_tokens().manager_status().set_test_hook(Some(Arc::new(|event, _| event == "hold_transfer_wake_delivery")));
+        core.sessions.set_agent_tools_launch(Some(AgentToolsLaunch {
+            command: "/opt/zeron/bin/zeron".into(), args: vec!["mcp".into()], ipc_port: Some(27999),
+        }));
+        let service = core.rpc_service();
+        let client = mast_rpc::memory_client(service.clone());
+        let rig = Rig { _tmp, core, service, client, harness, space_path };
+        Self { rig, project, successor, wake_id, args }
     }
 
     fn parent(&self, worker: &str) -> Option<String> {
@@ -2740,11 +2759,35 @@ impl WorkerTransfer {
     }
 }
 
-async fn refuse_worker_transfer_after_change(rotate: bool) {
+#[derive(Clone, Copy)]
+enum TransferChange { Rotate, Reassign, ReassignBack, Archive, PeerLead, StandingLead }
+
+#[derive(Default)]
+struct TransferProbe {
+    peer_lead: std::sync::atomic::AtomicBool,
+    transfers: std::sync::atomic::AtomicUsize,
+}
+
+impl mast_engine::peer_link::RemoteReportSink for TransferProbe {
+    fn report(&self, _: &str, _: Option<&str>, _: &str) -> Option<Result<mast_proto::ReportToParentResult, String>> { None }
+
+    fn lead_item_of(&self, chat: &str) -> Option<String> {
+        (chat == TRANSFER_SOURCE && self.peer_lead.load(std::sync::atomic::Ordering::SeqCst)).then(|| "peer-ticket".into())
+    }
+
+    fn transfer_lead(&self, _: &str, _: &str) -> Result<bool, String> {
+        self.transfers.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(false)
+    }
+}
+
+async fn refuse_worker_transfer_after_change(change: TransferChange) {
     let case = WorkerTransfer::new().await;
     let (_lease, token) = mint_token(&case.rig, CHAT);
     let entered = Arc::new(Notify::new());
     let signal = entered.clone();
+    let probe = Arc::new(TransferProbe::default());
+    case.rig.core.orchestrator_wakes.set_remote_reports(probe.clone());
     let tracker = case.rig.core.sessions.agent_tokens();
     tracker.manager_status().set_test_hook(Some(Arc::new(move |event, id| {
         if event == "hold_before_worker_transfer" && id == TRANSFER_SOURCE {
@@ -2753,56 +2796,99 @@ async fn refuse_worker_transfer_after_change(rotate: bool) {
         }
         event == "hold_transfer_wake_delivery"
     })));
-    let change = async {
+    let mutate = async {
         tokio::time::timeout(Duration::from_secs(10), entered.notified()).await.expect("transfer reached gate");
-        if rotate {
-            case.rotate();
-        } else {
-            assign_chat(&case.rig, "reassign-before-transfer", TRANSFER_SOURCE, &case.project.planning).await;
-            assert_eq!(case.rig.core.workspace.chat_assigned_work_item(TRANSFER_SOURCE, SPACE).as_ref(), Some(&case.project.planning));
+        match change {
+            TransferChange::Rotate => case.rotate(),
+            TransferChange::Reassign | TransferChange::ReassignBack => {
+                assign_chat(&case.rig, "reassign-before-transfer", TRANSFER_SOURCE, &case.project.planning).await;
+                assert_eq!(case.rig.core.workspace.chat_assigned_work_item(TRANSFER_SOURCE, SPACE).as_ref(), Some(&case.project.planning));
+                if matches!(change, TransferChange::ReassignBack) {
+                    assign_chat(&case.rig, "restore-before-transfer", TRANSFER_SOURCE, &case.project.ticket).await;
+                }
+            }
+            TransferChange::Archive => {
+                case.rig.core.workspace.set_chat_archived(TRANSFER_SOURCE, true).unwrap();
+            }
+            TransferChange::StandingLead => {
+                case.rig.core.workspace.adopt_standing_role(mast_proto::StandingRoleKind::Lead, &case.project.ticket, TRANSFER_SOURCE, &[]).unwrap();
+            }
+            TransferChange::PeerLead => probe.peer_lead.store(true, std::sync::atomic::Ordering::SeqCst),
         }
         tracker.manager_status().set_test_hook(Some(Arc::new(|event, _| event == "hold_transfer_wake_delivery")));
     };
-    let (result, ()) = tokio::join!(case.replay(&token), change);
+    let (result, ()) = tokio::join!(case.replay(&token), mutate);
+    assert_eq!(probe.transfers.load(std::sync::atomic::Ordering::SeqCst), 0);
     let state = (case.parent(TRANSFER_WORKER), case.held_by(TRANSFER_SOURCE), case.held_by(&case.successor),
         case.rig.core.workspace.handed_off_to(TRANSFER_SOURCE), case.rig.core.workspace.superseded_by(TRANSFER_SOURCE),
         case.commands(), case.wake_dispatches());
     assert_eq!(state, (Some(TRANSFER_SOURCE.into()), 1, 0, None, None, 0, 0), "launch result: {result:?}");
     let error = result.unwrap_err();
     assert!(error.contains("unauthorized"), "{error}");
+    if matches!(change, TransferChange::ReassignBack) {
+        drop(_lease);
+        drop(tracker);
+        let case = case.reopen().await;
+        let (_lease, token) = mint_token(&case.rig, CHAT);
+        assert_eq!(case.rig.core.workspace.chat_assigned_work_item(TRANSFER_SOURCE, SPACE).as_ref(), Some(&case.project.ticket));
+        assert!(case.replay(&token).await.unwrap_err().contains("unauthorized"));
+        assert_eq!(case.parent(TRANSFER_WORKER).as_deref(), Some(TRANSFER_SOURCE));
+        assert_eq!((case.held_by(TRANSFER_SOURCE), case.held_by(&case.successor), case.commands(), case.wake_dispatches()), (1, 0, 0, 0));
+        assert!(case.rig.core.workspace.handed_off_to(TRANSFER_SOURCE).is_none());
+        assert!(case.rig.core.workspace.superseded_by(TRANSFER_SOURCE).is_none());
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn assignment_aba_before_worker_transfer_refuses_after_restart() {
+    refuse_worker_transfer_after_change(TransferChange::ReassignBack).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn archive_before_worker_transfer_refuses_continuation() {
+    refuse_worker_transfer_after_change(TransferChange::Archive).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_lead_before_worker_transfer_refuses_without_remote_transfer() {
+    refuse_worker_transfer_after_change(TransferChange::PeerLead).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn standing_lead_before_worker_transfer_refuses_without_remote_transfer() {
+    refuse_worker_transfer_after_change(TransferChange::StandingLead).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn manager_rotation_before_worker_transfer_refuses_continuation() {
-    refuse_worker_transfer_after_change(true).await;
+    refuse_worker_transfer_after_change(TransferChange::Rotate).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn same_project_source_reassignment_before_worker_transfer_refuses_continuation() {
-    refuse_worker_transfer_after_change(false).await;
+    refuse_worker_transfer_after_change(TransferChange::Reassign).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn manager_continuation_recovers_committed_registry_before_wake_save() {
+    recover_worker_transfer(false).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn archived_worker_recovers_committed_transfer_once_after_restart() {
+    recover_worker_transfer(true).await;
+}
+
+async fn recover_worker_transfer(archive: bool) {
     let case = WorkerTransfer::new().await;
     let (lease, token) = mint_token(&case.rig, CHAT);
     case.interrupt_after_registry_save(&token).await;
-    case.rig.core.shutdown().await;
+    if archive {
+        case.rig.core.workspace.set_chat_archived(TRANSFER_SOURCE, true).unwrap();
+    }
     drop(lease);
-    let WorkerTransfer { rig, project, successor, wake_id, args } = case;
-    let Rig { _tmp, core, client, service, harness, space_path } = rig;
-    drop((client, service, core));
-    let registry = HarnessRegistry::new();
-    registry.register(Arc::new(harness.clone()));
-    let core = EngineCore::assemble(&_tmp.path().join("data"), Arc::new(registry), HarnessId::Mock, None).unwrap();
-    core.sessions.agent_tokens().manager_status().set_test_hook(Some(Arc::new(|event, _| event == "hold_transfer_wake_delivery")));
-    core.sessions.set_agent_tools_launch(Some(AgentToolsLaunch {
-        command: "/opt/zeron/bin/zeron".into(), args: vec!["mcp".into()], ipc_port: Some(27999),
-    }));
-    let service = core.rpc_service();
-    let client = mast_rpc::memory_client(service.clone());
-    let rig = Rig { _tmp, core, service, client, harness, space_path };
-    let case = WorkerTransfer { rig, project, successor, wake_id, args };
+    let case = case.reopen().await;
+    assert_eq!(case.rig.core.workspace.chat(TRANSFER_SOURCE).unwrap().unwrap().archived, archive);
     case.assert_split();
     let (_lease, token) = mint_token(&case.rig, CHAT);
     assert_eq!(case.replay(&token).await.unwrap()["chatId"], case.successor);
@@ -2830,8 +2916,28 @@ async fn manager_continuation_recovers_committed_registry_before_wake_save() {
     }).count(), 1);
     assert_eq!((case.held_by(TRANSFER_SOURCE), case.held_by(&case.successor)), (0, 0));
     assert_eq!(case.wake_dispatches(), 1);
+    assert_eq!(turns_with(&case.rig, "Continue the interrupted transfer fixture"), 1);
     assert_eq!(case.rig.core.orchestrator_wakes.status(&case.successor).recent.iter()
         .filter(|event| event.id == case.wake_id && event.delivered).count(), 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn archived_reassigned_source_cannot_resume_committed_transfer() {
+    let case = WorkerTransfer::new().await;
+    let (lease, token) = mint_token(&case.rig, CHAT);
+    case.interrupt_after_registry_save(&token).await;
+    assign_chat(&case.rig, "move-after-commit", TRANSFER_SOURCE, &case.project.planning).await;
+    assign_chat(&case.rig, "restore-after-commit", TRANSFER_SOURCE, &case.project.ticket).await;
+    case.rig.core.workspace.set_chat_archived(TRANSFER_SOURCE, true).unwrap();
+    drop(lease);
+    let case = case.reopen().await;
+    case.rig.core.workspace.create_chat_with_parent("late-worker", Some(SPACE), Some(&case.rig.core.device_id),
+        None, None, Some(TRANSFER_SOURCE.into())).unwrap();
+    let (_lease, token) = mint_token(&case.rig, CHAT);
+    assert!(case.replay(&token).await.unwrap_err().contains("unauthorized"));
+    assert_eq!(case.parent("late-worker").as_deref(), Some(TRANSFER_SOURCE));
+    assert!(case.rig.core.workspace.superseded_by(TRANSFER_SOURCE).is_none());
+    case.assert_split();
 }
 
 #[tokio::test(flavor = "multi_thread")]

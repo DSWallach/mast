@@ -437,6 +437,26 @@ struct PersistedState {
     pending: Vec<PendingBatch>,
 }
 
+/// Identity captured when an authenticated Manager selects an existing worker.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManagerWorkerTransfer {
+    pub caller: String,
+    pub project: String,
+    pub space: String,
+    pub source: String,
+    pub item: String,
+    pub generation: String,
+    pub operation: String,
+    pub intent_hash: String,
+}
+
+impl ManagerWorkerTransfer {
+    pub fn successor(&self) -> String {
+        mast_proto::work_outline::derive_id(&self.operation, mast_proto::work_outline::roles::CHAT)
+    }
+}
+
 /// The local registry replica. Pure data — no I/O, no async; the transport
 /// (`mast_sync::RegistryClient`) and the engine host drive it under a lock.
 pub struct RegistryDoc {
@@ -1695,11 +1715,73 @@ impl RegistryDoc {
         actor: &str,
         at_ms: i64,
     ) -> Result<(Vec<String>, bool), String> {
+        self.transfer_chat_children(from, to, actor, at_ms, None)
+    }
+
+    pub fn has_manager_transfer(&self, to: &str) -> bool {
+        self.overlay_row(KIND_CHATS, to).is_some_and(|row| row.fields.get("orchestratorHandOff")
+            .and_then(|provenance| provenance.get("managerRequest")).is_some())
+    }
+
+    /// Called both during preparation and inside the registry mutation. An
+    /// archived source can resume only the transfer committed for this request.
+    pub fn check_manager_worker_transfer(&self, request: &ManagerWorkerTransfer) -> Result<(), String> {
+        let source = self.chat(&request.source).map_err(|e| e.to_string())?.ok_or("continuation source disappeared")?;
+        let caller = self.chat(&request.caller).map_err(|e| e.to_string())?;
+        let snapshot = crate::materialize_work_outline(&request.space, &self.work_outline_inputs(&request.space, false));
+        if caller.is_none_or(|chat| chat.archived || chat.space_id.as_ref() != Some(&request.space))
+            || self.standing_role_chat(mast_proto::StandingRoleKind::Manager, &request.project).as_ref() != Some(&request.caller)
+            || source.space_id.as_ref() != Some(&request.space)
+            || source.parent_chat_id.as_ref() != Some(&request.caller)
+            || self.standing_role_of_chat(&request.source).is_some() || source.is_standing_role_predecessor()
+            || snapshot.item(&request.project).is_none_or(|item| !item.is_project || item.archived_at.is_some())
+            || snapshot.item(&request.item).is_none_or(|item| item.archived_at.is_some())
+            || !snapshot.is_within(&request.project, &request.item)
+            || !snapshot.assignments.iter().any(|a| a.chat_id == request.source && a.space_id == request.space
+                && a.work_item_id.as_ref() == Some(&request.item) && a.generation.as_ref() == Some(&request.generation))
+        {
+            return Err("Manager authority or original worker assignment changed".into());
+        }
+        let successor = request.successor();
+        if self.hand_off_successor(&request.source).is_some_and(|recorded| recorded != successor) {
+            return Err("source already transferred to another successor".into());
+        }
+        let saved = self.overlay_row(KIND_CHATS, &successor)
+            .and_then(|row| row.fields.get("orchestratorHandOff").cloned());
+        if let Some(saved) = saved {
+            if saved.get("managerRequest") != Some(&json!(request))
+                || saved["fromChatId"].as_str() != Some(request.source.as_str())
+                || saved["actorChatId"].as_str() != Some(request.source.as_str())
+            {
+                return Err("hand-off provenance does not match this Manager request".into());
+            }
+        } else if source.archived {
+            return Err("continuation source archived before transfer".into());
+        }
+        Ok(())
+    }
+
+    pub fn transfer_chat_children(&mut self, from: &str, to: &str, actor: &str, at_ms: i64,
+        request: Option<&ManagerWorkerTransfer>,
+    ) -> Result<(Vec<String>, bool), String> {
+        if let Some(request) = request {
+            if request.source != from || request.successor() != to || actor != from {
+                return Err("Manager request does not match the transfer".into());
+            }
+            self.check_manager_worker_transfer(request)?;
+        }
         let source = self.chat(from).map_err(|e| e.to_string())?
             .ok_or("source chat does not exist")?;
         let destination = self.chat(to).map_err(|e| e.to_string())?
             .ok_or("destination chat does not exist")?;
-        // A recorded hand-off replays before any live check: the source may
+        if let Some(request) = request
+            && (destination.archived || destination.space_id.as_ref() != Some(&request.space)
+                || destination.device_id != source.device_id || destination.parent_chat_id.as_ref() != Some(&request.caller)
+                || self.chat_assigned_work_item(to, &request.space).as_ref() != Some(&request.item))
+        {
+            return Err("continuation successor no longer matches the Manager request".into());
+        }
+        // An ordinary recorded hand-off replays before any live check: the source may
         // since have been archived by a standing role rotation, and the
         // destination may itself have handed off again (A to B, then B to C).
         // The saved workers come back and nothing is redone, except that a
@@ -1707,6 +1789,9 @@ impl RegistryDoc {
         if let Some(provenance) = self.overlay_row(KIND_CHATS, to)
             .and_then(|row| row.fields.get("orchestratorHandOff").cloned())
         {
+            if provenance.get("managerRequest").is_some() && request.is_none() {
+                return Err("Manager continuation requires its authenticated request".into());
+            }
             if provenance.get("fromChatId").and_then(Value::as_str) != Some(from)
                 || provenance.get("actorChatId").and_then(Value::as_str) != Some(actor)
             {
@@ -1750,9 +1835,13 @@ impl RegistryDoc {
             self.write(KIND_CHATS, worker, OpKind::Update,
                 fields([("parentChatId", json!(to))]));
         }
-        self.write(KIND_CHATS, to, OpKind::Update, fields([("orchestratorHandOff", json!({
+        let mut provenance = json!({
             "fromChatId": from, "actorChatId": actor, "at": at_ms, "workerChatIds": workers,
-        }))]));
+        });
+        if let Some(request) = request {
+            provenance["managerRequest"] = json!(request);
+        }
+        self.write(KIND_CHATS, to, OpKind::Update, fields([("orchestratorHandOff", provenance)]));
         Ok((workers, false))
     }
 

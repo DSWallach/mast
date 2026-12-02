@@ -4470,11 +4470,49 @@ impl AgentToolsService {
                 "sandbox refused: a Lead always runs read-only; request read-only or omit sandbox",
             ));
         }
-        let continues = if args.separate || args.standing_role.is_some() || args.launch_role.is_some() || !(args.harness_omitted && args.model_omitted) {
+        let intent_hash = mast_doc::registry::work_outline::inputs_hash(&params.arguments);
+        let prefix = format!("work-outline:manager-worker-transfer:{operation_id}:");
+        let ledger_error = |e: crate::EngineError| AgentToolError::invalid(e.to_string());
+        let saved = self.workspace.ledger_find_prefix(&prefix).map_err(ledger_error)?;
+        let mut transfer: Option<mast_doc::registry::ManagerWorkerTransfer> = saved.as_deref()
+            .map(|key| serde_json::from_str(&key[prefix.len()..]))
+            .transpose().map_err(|err| AgentToolError::invalid(format!("invalid saved continuation: {err}")))?;
+        let continues = if let Some(request) = &transfer {
+            if request.operation != operation_id || request.intent_hash != intent_hash
+                || request.caller != caller.id || manager_project.as_ref() != Some(&request.project)
+                || request.space != context.grant.space_id || request.item != args.work_item_id
+            {
+                return Err(WorkOutlineError::unauthorized("The saved Manager continuation no longer matches the caller or request").into());
+            }
+            Some(request.source.clone())
+        } else if args.separate || args.standing_role.is_some() || args.launch_role.is_some() || !(args.harness_omitted && args.model_omitted) {
             None
         } else {
-            self.continuation_source(&context, &snapshot, &args.work_item_id, &operation_id)?
+            self.continuation_source(&context, &snapshot, &args.work_item_id, &operation_id, manager_project.is_some())?
         };
+        if let (Some(source), Some(project)) = (&continues, &manager_project) {
+            if transfer.is_none() {
+                let generation = snapshot.assignments.iter().find(|a| a.chat_id == *source
+                    && a.space_id == context.grant.space_id && a.work_item_id.as_ref() == Some(&args.work_item_id))
+                    .and_then(|a| a.generation.clone())
+                    .ok_or_else(|| WorkOutlineError::unauthorized("The worker has no verifiable assignment generation"))?;
+                transfer = Some(mast_doc::registry::ManagerWorkerTransfer {
+                    caller: caller.id.clone(), project: project.clone(), space: context.grant.space_id.clone(),
+                    source: source.clone(), item: args.work_item_id.clone(), generation,
+                    operation: operation_id.clone(), intent_hash: intent_hash.clone(),
+                });
+            }
+            let request = transfer.as_ref().expect("selected Manager continuation");
+            self.workspace.check_manager_worker_transfer(request).map_err(WorkOutlineError::unauthorized)?;
+            if saved.is_none() {
+                let value = serde_json::to_string(request).map_err(|e| AgentToolError::invalid(e.to_string()))?;
+                if !self.workspace.ledger_claim(&prefix, &value).map_err(ledger_error)?
+                    && !self.workspace.ledger_holds(&format!("{prefix}{value}"))
+                {
+                    return Err(WorkOutlineError::unauthorized("A different continuation already owns this request").into());
+                }
+            }
+        }
         Ok(ChildLaunch {
             launch: mast_proto::CreateChatForWorkItemParams {
                 work_item_id: args.work_item_id,
@@ -4494,7 +4532,8 @@ impl AgentToolsService {
             },
             continues,
             manager_project,
-            intent_hash: mast_doc::registry::work_outline::inputs_hash(&params.arguments),
+            intent_hash,
+            transfer,
             call: None,
             requested_sandbox,
             requested_auto,
@@ -4572,6 +4611,7 @@ impl AgentToolsService {
         snapshot: &mast_proto::WorkOutlineSnapshot,
         item: &str,
         operation_id: &str,
+        manager: bool,
     ) -> Result<Option<String>, AgentToolError> {
         let caller = &context.grant.chat_id;
         let Some(view) = snapshot.item(item) else { return Ok(None) };
@@ -4588,7 +4628,15 @@ impl AgentToolsService {
             if self.workspace.handed_off_to(id).as_deref() == Some(successor.as_str()) {
                 return Ok(Some(id.clone()));
             }
-            if chat.archived || self.workspace.chat_in_standing_role(id) {
+            if chat.archived {
+                continue;
+            }
+            if self.workspace.chat_in_standing_role(id) {
+                if manager && lock(&self.sessions).as_ref().and_then(|s| s.session_status(id))
+                    .is_some_and(|s| s.status == mast_proto::SessionStatus::Errored)
+                {
+                    return Err(WorkOutlineError::unauthorized("A stopped standing role cannot be continued as a worker").into());
+                }
                 continue;
             }
             candidates.push(chat);
@@ -4860,6 +4908,7 @@ pub struct PeerLeadLaunch {
 pub struct ChildLaunch {
     pub(crate) call: Option<InFlightCall>,
     pub(crate) intent_hash: String,
+    pub(crate) transfer: Option<mast_doc::registry::ManagerWorkerTransfer>,
     pub manager_project: Option<String>,
     pub launch: mast_proto::CreateChatForWorkItemParams,
     /// The caller's existing worker on the item that this launch continues as
