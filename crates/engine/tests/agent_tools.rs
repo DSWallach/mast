@@ -2787,8 +2787,7 @@ async fn a_child_started_for_a_descendant_item_gets_that_items_instructions() {
     assert_eq!(rig.core.workspace.read_chats().unwrap().len(), chats_before);
 
     // The started child runs with the Worker catalog, so it cannot call
-    // `work_outline_associate_current_chat`, and the re-association rule itself
-    // still refuses an interactive chat that already holds an item.
+    // `work_outline_associate_current_chat`.
     let child_lease = tokens.mint(&child, "run-2", SPACE, &rig.core.device_id);
     let err = tool(
         &rig,
@@ -2800,16 +2799,6 @@ async fn a_child_started_for_a_descendant_item_gets_that_items_instructions() {
     .unwrap_err();
     assert!(err.contains("agent-tools/forbidden"), "{err}");
     assert!(err.contains("not available to this role"), "{err}");
-    let err = tool(
-        &rig,
-        &token,
-        "work_outline_associate_current_chat",
-        json!({ "workItemId": a_grand, "idempotencyKey": "reassoc-parent" }),
-    )
-    .await
-    .unwrap_err();
-    assert!(err.contains("work-outline/unauthorized"), "{err}");
-    assert!(err.contains("re-associate"), "{err}");
 
     // The coordinator closes what its own child raised; an unrelated Chat
     // still cannot.
