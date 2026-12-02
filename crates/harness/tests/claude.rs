@@ -159,6 +159,7 @@ printf '%s\n' '{"type":"result","subtype":"success","result":"ok"}'
         ..Default::default()
     });
     let events: Vec<_> = harness.run_with_agent_tools(req, profiled, mast_harness::AgentToolsInjection {
+        claude_tool_set: None,
         server_name: "mast-agent".into(),
         command: "/opt/mast/bin/mast".into(),
         args: vec!["mcp".into()],
