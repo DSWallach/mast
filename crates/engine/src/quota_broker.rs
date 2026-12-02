@@ -5024,7 +5024,7 @@ mod tests {
         );
     }
 
-    fn bound_broker(used: f32) -> (QuotaBroker, ProbeAccount) {
+    fn override_broker(used: f32) -> (QuotaBroker, ProbeAccount) {
         let clock = Arc::new(MockClock::new(Utc::now()));
         let login = ProbeAccount::new([1; 32], [2; 32]);
         let sample = ProbeReading {
@@ -5057,7 +5057,7 @@ mod tests {
 
     #[test]
     fn override_skips_caps_and_reservations_only_for_its_scope() {
-        let (broker, login) = bound_broker(0.97);
+        let (broker, login) = override_broker(0.97);
         // Past the 85% hard cap: the plain scope is capped, the overridden one runs.
         let plain = submit(&broker, login, false);
         assert_eq!(plain.verdict, AdmissionVerdict::Capped);
@@ -5074,7 +5074,7 @@ mod tests {
 
     #[test]
     fn override_ignores_in_flight_reservations_and_leaves_none_behind() {
-        let (broker, login) = bound_broker(0.10);
+        let (broker, login) = override_broker(0.10);
         let stale = broker.reserve(Provider::ClaudeCode, 0.80);
         assert_eq!(submit(&broker, login, false).verdict, AdmissionVerdict::Capped);
         assert_eq!(submit(&broker, login, true).verdict, AdmissionVerdict::Overridden);
@@ -5086,13 +5086,13 @@ mod tests {
 
     #[test]
     fn override_still_holds_when_the_provider_is_exhausted_or_the_login_is_wrong() {
-        let (broker, login) = bound_broker(1.0);
+        let (broker, login) = override_broker(1.0);
         let exhausted = submit(&broker, login, true);
         assert_eq!(exhausted.verdict, AdmissionVerdict::OverriddenExhausted);
         assert!(!exhausted.admitted());
         assert_eq!(exhausted.usage_fraction, Some(1.0));
         let other = ProbeAccount::new([9; 32], [9; 32]);
-        let (broker, _) = bound_broker(0.2);
+        let (broker, _) = override_broker(0.2);
         assert_eq!(submit(&broker, other, true).verdict, AdmissionVerdict::AccountMismatch);
         assert_eq!(
             broker
