@@ -102,7 +102,7 @@ pub struct ProbeReading {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProbeError {
     /// Verified throttling of the Claude usage endpoint, not a turn limit.
-    ClaudeUsageRateLimited,
+    ClaudeUsageRateLimited([u8; 32]),
     /// The single-use token needs a refresh; the broker must not do it.
     NeedsSignIn,
     /// The reading is missing a window the provider should have sent. The
@@ -138,7 +138,7 @@ pub enum ProbeOutcome {
 impl ProbeOutcome {
     fn of<T>(result: &Result<(ProbeReading, T), ProbeError>) -> Self {
         match result {
-            Err(ProbeError::ClaudeUsageRateLimited) => ProbeOutcome::RateLimited,
+            Err(ProbeError::ClaudeUsageRateLimited(_)) => ProbeOutcome::RateLimited,
             Ok((reading, _)) if authoritative_fraction(reading).is_some() => ProbeOutcome::Ok,
             Ok(_) => ProbeOutcome::Empty,
             Err(ProbeError::NeedsSignIn) => ProbeOutcome::NeedsSignIn,
@@ -497,6 +497,7 @@ pub struct AccountAdmission {
 struct ProviderState {
     reading: Option<ProbeReading>,
     reading_at: Option<DateTime<Utc>>,
+    invalidation_epoch: u64,
     account: Option<ProbeAccount>,
     last_polled: Option<DateTime<Utc>>,
     outcome: Option<ProbeOutcome>,
@@ -1187,6 +1188,7 @@ impl QuotaBroker {
         if changed {
             entry.reading = None;
             entry.reading_at = None;
+            entry.invalidation_epoch += 1;
         }
         changed
     }
@@ -1196,6 +1198,7 @@ impl QuotaBroker {
         let entry = state.entry_mut(provider, source);
         entry.reading = None;
         entry.reading_at = None;
+        entry.invalidation_epoch += 1;
     }
 
     /// Whether the source's last probe found its login's token expired.
@@ -1307,18 +1310,27 @@ impl QuotaBroker {
             broker: self,
             key: (provider, source.clone()),
         };
+        let epoch = self.lock_state().entry_mut(provider, source).invalidation_epoch;
         let (result, age) = match self.probe.probe_observed(provider, source) {
             Ok((sample, age)) => (Ok(sample), age),
             Err(error) => (Err(error), Duration::ZERO),
         };
-        let retain = provider == Provider::ClaudeCode
-            && matches!(&result, Err(ProbeError::ClaudeUsageRateLimited));
+        let observed_at = chrono::TimeDelta::from_std(age).ok()
+            .and_then(|age| now.checked_sub_signed(age))
+            .unwrap_or(DateTime::<Utc>::MIN_UTC);
         // Only the Default login has a local ledger to estimate from.
         let fallback = match (&result, source) {
             (Err(_), Source::Default) => self.fallback.local_fraction(provider),
             _ => None,
         };
         let mut state = self.lock_state();
+        if state.entry_mut(provider, source).invalidation_epoch != epoch {
+            return;
+        }
+        let retain = provider == Provider::ClaudeCode
+            && matches!(&result, Err(ProbeError::ClaudeUsageRateLimited(generation))
+                if state.entry(provider, source).and_then(|e| e.account)
+                    .is_some_and(|account| account.login_generation == *generation));
         if let Ok((reading, account)) = &result
             && authoritative_fraction(reading).is_some()
             && !reset_passed(reading, self.clock.now())
@@ -1326,7 +1338,8 @@ impl QuotaBroker {
             let max_age = self.interval(provider);
             let pool = account.map(|account| account.pool);
             state.reservations.retain(|_, r| {
-                r.provider != provider || r.pool != pool || now - r.taken_at < max_age
+                r.provider != provider || r.pool != pool
+                    || now - r.taken_at < max_age || r.taken_at >= observed_at
             });
         }
         let outcome = ProbeOutcome::of(&result);
@@ -1337,11 +1350,7 @@ impl QuotaBroker {
         match result {
             Ok((reading, account)) => {
                 entry.reading = Some(reading);
-                entry.reading_at = Some(
-                    chrono::TimeDelta::from_std(age).ok()
-                        .and_then(|age| now.checked_sub_signed(age))
-                        .unwrap_or(DateTime::<Utc>::MIN_UTC),
-                );
+                entry.reading_at = Some(observed_at);
                 entry.account = account;
                 entry.needs_sign_in = false;
                 entry.incomplete = false;
@@ -2008,6 +2017,7 @@ impl QuotaBroker {
         let parts: Vec<String> = Provider::ALL
             .into_iter()
             .filter_map(|p| {
+                if self.is_stale(&state, p, self.clock.now()) { return None; }
                 let f = state.effective(p)?;
                 (f >= self.config().soft_cap).then(|| format!("{} {:.0}%", p.slug(), f * 100.0))
             })
@@ -3950,14 +3960,89 @@ mod tests {
     }
 
     #[test]
+    fn cached_observation_does_not_retire_newer_reservations() {
+        let acct = ProbeAccount::new([11; 32], [12; 32]);
+        let (b, clock, _) = bound_broker_aged(
+            BrokerConfig { poll_interval: Duration::from_secs(20), ..BrokerConfig::default() },
+            ProbeReading { windows: vec![window(0.09, None)], credit_budget_fraction: None },
+            acct, Duration::from_secs(50),
+        );
+        let reservation = b.reserve(Provider::ClaudeCode, 0.02);
+        clock.advance(Duration::from_secs(30));
+        b.poll_source_now(Provider::ClaudeCode, &Source::Default);
+        assert!(b.lock_state().reservations.contains_key(&reservation));
+    }
+
+    #[test]
+    fn throttle_binding_and_inflight_invalidation_are_source_local() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct Script {
+            result: SharedReading,
+            account: ProbeAccount,
+            block: Arc<AtomicBool>,
+            entered: Arc<std::sync::Barrier>,
+            resume: Arc<std::sync::Barrier>,
+        }
+        impl UsageProbe for Script {
+            fn probe(&self, _: Provider) -> Result<ProbeReading, ProbeError> {
+                self.result.lock().unwrap().clone()
+            }
+            fn probe_source(&self, p: Provider, _: &Source)
+                -> Result<(ProbeReading, Option<ProbeAccount>), ProbeError>
+            {
+                let result = self.probe(p).map(|reading| (reading, Some(self.account)));
+                if self.block.swap(false, Ordering::SeqCst) {
+                    self.entered.wait();
+                    self.resume.wait();
+                }
+                result
+            }
+        }
+        let account = ProbeAccount::new([11; 32], [12; 32]);
+        let rotated = ProbeAccount::new([11; 32], [13; 32]);
+        let good = ProbeReading { windows: vec![window(0.09, None)], credit_budget_fraction: None };
+        let result = Arc::new(Mutex::new(Ok(good.clone())));
+        let block = Arc::new(AtomicBool::new(false));
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let resume = Arc::new(std::sync::Barrier::new(2));
+        let b = QuotaBroker::new(BrokerConfig::default(), Box::new(SystemClock),
+            Box::new(Script { result: result.clone(), account, block: block.clone(),
+                entered: entered.clone(), resume: resume.clone() }), Box::new(FakeFallback(None))).unwrap();
+        b.set_orchestration_active(true);
+        for source in [Source::Default, Source::Managed("fixture".into())] {
+            *result.lock().unwrap() = Ok(good.clone());
+            b.poll_source_now(Provider::ClaudeCode, &source);
+            *result.lock().unwrap() = Err(ProbeError::ClaudeUsageRateLimited([13; 32]));
+            b.poll_source_now(Provider::ClaudeCode, &source);
+            assert!(!b.has_bound_headroom(Provider::ClaudeCode, &source, 0.02));
+            assert!(b.lock_state().entry(Provider::ClaudeCode, &source).unwrap().reading.is_none());
+
+            *result.lock().unwrap() = Ok(good.clone());
+            b.poll_source_now(Provider::ClaudeCode, &source);
+            block.store(true, Ordering::SeqCst);
+            std::thread::scope(|scope| {
+                let source_ref = &source;
+                let broker = &b;
+                scope.spawn(move || broker.poll_source_now(Provider::ClaudeCode, source_ref));
+                entered.wait();
+                assert!(b.account_changed(Provider::ClaudeCode, &source, rotated));
+                resume.wait();
+            });
+            assert!(b.lock_state().entry(Provider::ClaudeCode, &source).unwrap().reading.is_none(),
+                "an old in-flight success must not restore invalidated windows");
+        }
+    }
+
+    #[test]
     fn cached_success_keeps_original_age_and_login_change_invalidates_headroom() {
         let acct = ProbeAccount::new([11; 32], [12; 32]);
         let (b, clock, shared) = bound_broker_aged(
             BrokerConfig::default(),
-            ProbeReading { windows: vec![window(0.09, None)], credit_budget_fraction: None },
+            ProbeReading { windows: vec![window(0.79, None)], credit_budget_fraction: None },
             acct, Duration::from_secs(50),
         );
-        *shared.lock().unwrap() = Err(ProbeError::ClaudeUsageRateLimited);
+        assert!(b.wake_header().is_some());
+        *shared.lock().unwrap() = Err(ProbeError::ClaudeUsageRateLimited([12; 32]));
         clock.advance(Duration::from_secs(90));
         b.poll_due();
         let fresh = b.dispatch_on_account(Provider::ClaudeCode, Some(acct), 0.02);
@@ -3969,15 +4054,18 @@ mod tests {
             AdmissionVerdict::ReadingStale);
         assert!(b.headroom().providers[Provider::ClaudeCode as usize].windows.is_empty());
 
+        assert!(b.wake_header().is_none());
+
         // Successful refresh then a changed credential generation. A failed
         // re-poll cannot bring the previous login's windows back.
         *shared.lock().unwrap() = Ok(ProbeReading {
             windows: vec![window(0.09, None)], credit_budget_fraction: None,
         });
         b.poll_source_now(Provider::ClaudeCode, &Source::Default);
+        assert!(b.has_bound_headroom(Provider::ClaudeCode, &Source::Default, 0.02));
         let rotated = ProbeAccount::new(acct.pool, [13; 32]);
         assert!(b.account_changed(Provider::ClaudeCode, &Source::Default, rotated));
-        *shared.lock().unwrap() = Err(ProbeError::ClaudeUsageRateLimited);
+        *shared.lock().unwrap() = Err(ProbeError::ClaudeUsageRateLimited([12; 32]));
         b.poll_source_now(Provider::ClaudeCode, &Source::Default);
         assert!(b.headroom().providers[Provider::ClaudeCode as usize].windows.is_empty());
         assert_ne!(b.dispatch_on_account(Provider::ClaudeCode, Some(rotated), 0.02).verdict,
@@ -4006,7 +4094,7 @@ mod tests {
 
         // A transient Unavailable (e.g. Claude 429 rate-limit) keeps the recent
         // reading within max_age (270s) so healthy sessions are not held.
-        *shared.lock().unwrap() = Err(ProbeError::ClaudeUsageRateLimited);
+        *shared.lock().unwrap() = Err(ProbeError::ClaudeUsageRateLimited([12; 32]));
         clock.advance(Duration::from_secs(90));
         b.poll_due();
         assert_eq!(
@@ -4045,7 +4133,7 @@ mod tests {
         });
         clock.advance(Duration::from_secs(90));
         b.poll_due();
-        *shared.lock().unwrap() = Err(ProbeError::ClaudeUsageRateLimited);
+        *shared.lock().unwrap() = Err(ProbeError::ClaudeUsageRateLimited([12; 32]));
         clock.advance(Duration::from_secs(90));
         b.poll_due();
         let capped = b.dispatch_on_source_for_model(
@@ -4088,7 +4176,7 @@ mod tests {
 
         // A cold source that has never supplied a reading must fail closed.
         b.lock_state().providers.remove(&Provider::ClaudeCode);
-        *shared.lock().unwrap() = Err(ProbeError::ClaudeUsageRateLimited);
+        *shared.lock().unwrap() = Err(ProbeError::ClaudeUsageRateLimited([12; 32]));
         b.poll_source_now(Provider::ClaudeCode, &Source::Default);
         assert_eq!(admit().verdict, AdmissionVerdict::ReadingMissing);
 
@@ -4105,7 +4193,7 @@ mod tests {
         let fresh = admit();
         assert_eq!(fresh.verdict, AdmissionVerdict::Reserved);
         b.release(fresh.reservation.unwrap());
-        *shared.lock().unwrap() = Err(ProbeError::ClaudeUsageRateLimited);
+        *shared.lock().unwrap() = Err(ProbeError::ClaudeUsageRateLimited([12; 32]));
         clock.advance(Duration::from_secs(30));
         b.poll_source_now(Provider::ClaudeCode, &Source::Default);
         assert_eq!(admit().verdict, AdmissionVerdict::ReadingStale);

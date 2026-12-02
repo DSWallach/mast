@@ -739,7 +739,14 @@ impl TurnGate {
         route: &AccountRoute,
     ) {
         let Some(account) = route.account else {
-            broker.invalidate_reading(provider, &route.source);
+            // A stale chat pin or warm-session pool mismatch is local to that
+            // chat. Only a source-wide credential failure invalidates its data.
+            if matches!(route.unverified_because,
+                Some(AdmissionVerdict::NeedsSignIn | AdmissionVerdict::TokenExpired
+                    | AdmissionVerdict::KeychainUnreadable | AdmissionVerdict::AccountRemoved))
+            {
+                broker.invalidate_reading(provider, &route.source);
+            }
             return;
         };
         if !broker.account_changed(provider, &route.source, account) {

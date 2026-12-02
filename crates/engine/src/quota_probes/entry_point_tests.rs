@@ -2469,7 +2469,7 @@ async fn claude_queued_message_delivers_across_transient_rate_limit_within_max_a
     fixture.poll();
 
     // Subsequent probe hits Anthropic 429 rate-limit; recent reading is still within max_age.
-    lock(&fixture.readings)[Provider::ClaudeCode as usize] = Err(ProbeError::ClaudeUsageRateLimited);
+    lock(&fixture.readings)[Provider::ClaudeCode as usize] = Err(ProbeError::ClaudeUsageRateLimited([5; 32]));
     fixture.clock.advance(Duration::from_secs(90));
     fixture.poll();
 
@@ -2485,25 +2485,64 @@ async fn claude_queued_message_delivers_across_transient_rate_limit_within_max_a
 }
 
 #[tokio::test]
-async fn claude_already_held_row_recovers_once_after_usage_throttling() {
+async fn stale_chat_routes_do_not_erase_shared_usage_during_throttling() {
     let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
-    lock(&fixture.readings)[Provider::ClaudeCode as usize] = Err(ProbeError::ClaudeUsageRateLimited);
-    let prompt = "claude held before any usage sample";
-    let reply = fixture.create(&Fixture::args("claude-cold-throttle", prompt)).await.unwrap();
-    fixture.drain(&reply.chat_id).await;
-    fixture.wait_for_verdict(&reply.command_id, "reading_missing").await;
-    assert!(fixture.starts(prompt).is_empty());
-
     fixture.reading(Provider::ClaudeCode, 0.09);
+    fixture.poll();
+    let gate = fixture.gate();
+    for refusal in [AdmissionVerdict::PinCleared, AdmissionVerdict::AccountMismatch] {
+        gate.repoll_if_changed(&fixture.broker, Provider::ClaudeCode, &AccountRoute {
+            source: Source::Default, account: None, unverified_because: Some(refusal), login: None,
+        }).await;
+    }
+    lock(&fixture.readings)[Provider::ClaudeCode as usize] =
+        Err(ProbeError::ClaudeUsageRateLimited([5; 32]));
     fixture.clock.advance(Duration::from_secs(90));
     fixture.poll();
-    fixture.wait_for_start(prompt).await;
-    fixture.wait_for_first_completion(&reply.chat_id).await;
-    lock(&fixture.readings)[Provider::ClaudeCode as usize] = Err(ProbeError::ClaudeUsageRateLimited);
-    fixture.clock.advance(Duration::from_secs(90));
-    fixture.poll();
-    fixture.drain(&reply.chat_id).await;
-    assert_eq!(fixture.starts(prompt), [HarnessId::ClaudeCode]);
-    assert_eq!(fixture.broker.reservations_issued(), 1);
+    assert!(fixture.broker.has_bound_headroom(Provider::ClaudeCode, &Source::Default, 0.02));
+    gate.repoll_if_changed(&fixture.broker, Provider::ClaudeCode, &AccountRoute {
+        source: Source::Default, account: None,
+        unverified_because: Some(AdmissionVerdict::NeedsSignIn), login: None,
+    }).await;
+    assert!(!fixture.broker.has_bound_headroom(Provider::ClaudeCode, &Source::Default, 0.02));
     fixture.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn claude_already_held_row_recovers_once_after_usage_throttling() {
+    for cancel in [false, true] {
+        let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+        lock(&fixture.readings)[Provider::ClaudeCode as usize] =
+            Err(ProbeError::ClaudeUsageRateLimited([5; 32]));
+        let prompt = "claude held before any usage sample";
+        let reply = fixture.create(&Fixture::args("claude-cold-throttle", prompt)).await.unwrap();
+        fixture.drain(&reply.chat_id).await;
+        fixture.wait_for_verdict(&reply.command_id, "reading_missing").await;
+        assert!(fixture.starts(prompt).is_empty());
+
+        // Populate a valid observation without notifying the held-row waker.
+        // Only the subsequent throttled poll's retained headroom may wake it.
+        fixture.reading(Provider::ClaudeCode, 0.09);
+        fixture.clock.advance(Duration::from_secs(90));
+        fixture.broker.poll_due();
+        if cancel {
+            fixture.core.doc_host.open(&reply.chat_id).unwrap().doc()
+                .set_command_status(&reply.command_id, SessionCommandStatus::Cancelled, None).unwrap();
+            let activity = fixture.core.sessions.quota_activity(fixture.core.doc_host.quota_store());
+            assert!(!activity());
+        }
+        lock(&fixture.readings)[Provider::ClaudeCode as usize] =
+            Err(ProbeError::ClaudeUsageRateLimited([5; 32]));
+        fixture.clock.advance(Duration::from_secs(90));
+        fixture.poll();
+        if !cancel {
+            fixture.wait_for_start(prompt).await;
+            fixture.wait_for_first_completion(&reply.chat_id).await;
+        }
+        fixture.poll();
+        fixture.drain(&reply.chat_id).await;
+        assert_eq!(fixture.starts(prompt).len(), usize::from(!cancel));
+        assert_eq!(fixture.broker.reservations_issued(), u64::from(!cancel));
+        fixture.core.shutdown().await;
+    }
 }

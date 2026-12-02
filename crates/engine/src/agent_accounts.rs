@@ -316,9 +316,9 @@ impl ClaudeUsageError {
         match self { Self::RateLimited(reason) | Self::Other(reason) => reason }
     }
 
-    fn probe(self, refreshable: bool) -> ProbeError {
+    fn probe(self, refreshable: bool, token: &str) -> ProbeError {
         match self {
-            Self::RateLimited(_) => ProbeError::ClaudeUsageRateLimited,
+            Self::RateLimited(_) => ProbeError::ClaudeUsageRateLimited(quota_login_generation(token)),
             Self::Other(reason) => rejection(reason, refreshable),
         }
     }
@@ -1888,11 +1888,11 @@ impl AgentAccounts {
                 let usage = self
                     .claude_usage_request_typed(&token)
                     .await
-                    .map_err(|error| error.probe(refreshable.get()))?
+                    .map_err(|error| error.probe(refreshable.get(), &token))?
                     .ok_or_else(unavailable)?;
                 // The broker estimates from its own last reading instead.
                 if usage.stale_for.is_some() {
-                    return Err(ProbeError::ClaudeUsageRateLimited);
+                    return Err(ProbeError::ClaudeUsageRateLimited(quota_login_generation(&token)));
                 }
                 let account = self.claude_probe_account(&token).await;
                 (usage, account)
@@ -1964,11 +1964,11 @@ impl AgentAccounts {
                 let usage = self
                     .claude_usage_request_typed(&token)
                     .await
-                    .map_err(|error| error.probe(refreshable))?
+                    .map_err(|error| error.probe(refreshable, &token))?
                     .ok_or_else(|| ProbeError::Unavailable("no usage data returned".into()))?;
                 // A rate-limited token's last good reading is not a current one.
                 if usage.stale_for.is_some() {
-                    return Err(ProbeError::ClaudeUsageRateLimited);
+                    return Err(ProbeError::ClaudeUsageRateLimited(quota_login_generation(&token)));
                 }
                 (usage, self.claude_probe_account(&token).await)
             }
@@ -3800,7 +3800,7 @@ mod tests {
         let probed = accounts
             .quota_probe_managed(&managed, HarnessId::ClaudeCode, &id)
             .await;
-        assert!(matches!(probed, Err(ProbeError::ClaudeUsageRateLimited)));
+        assert!(matches!(probed, Err(ProbeError::ClaudeUsageRateLimited(_))));
     }
 
     #[tokio::test]
