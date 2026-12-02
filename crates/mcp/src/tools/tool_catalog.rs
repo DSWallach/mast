@@ -101,7 +101,7 @@ pub(super) fn catalog() -> Vec<ToolDef> {
         },
         ToolDef {
             name: agent_tool_names::MCP_ONLY[7],
-            description: "With workItemId, reuse a live chat on that item and send it the prompt using the composer's auto delivery (a running worker is steered, unlike a plain send_message note); set newChat to true to force a new chat. Create a chat in a Space (or without a Space on a device) with a harness and model. Mast tools, worker reports and Required Actions work for claude-code and codex workers; worker approvals reach the user as prompts, and pending approvals wake the orchestrator. The new chat records your chat as its parent (parentChatId); a child in your Space inherits your work item and instructions. To run work on an allowed work item, pass `workItemId`: the child is started for that item (the same way Start Chat on an item is), attached to it with that item's effective instructions and execution setup, and a `prompt` is required when starting a new chat (`cwd` and `branch` come from the item, so they are refused). `workItemId` must be your own item, one of its descendants, or anything inside your project (the nearest ancestor marked as a project; see `work_outline_read_subtree`; create items with `work_outline_create_child`). If `workItemId` is a project that has a worker destination (e.g. its \"Tasks\" container), the chat starts for that destination. Without `workItemId`, a chat inside a project that has a worker destination (and a `prompt`) starts its worker on a NEW item created under that destination, titled from `title` or the prompt, instead of nesting under your own item. Finished workers (`archivable: true` in list_chats / get_chat) can be archived with `archive_chat`. A child reports back with `report_to_parent` (queued, batched into your next \"Worker updates:\" when you are idle); suggest a compact STATUS / RESULT / NEXT report of at most 5 lines, without restating the task; you can also collect its result with `wait_for_turn` / `read_chat`, or from the Required Actions it raises (use `work_outline_read_subtree` for open requests). Optionally send a first prompt and wait for the reply. Returns the new chat id. When you run inside a Mast chat, idempotency_key (idempotencyKey also works) is required: reuse it when retrying the same request and you get the same chat back (never a duplicate; the same key with different inputs is an error), and the chat is created in your own Space on your device, with a sandbox no wider than yours (a child is Ask unless `autoApprove: true`, allowed only when you are on Auto).",
+            description: "With workItemId, reuse a live chat on that item and send it the prompt using the composer's auto delivery (a running worker is steered, unlike a plain send_message note); set newChat to true to force a new chat. Create a chat in a Space (or without a Space on a device) with a harness and model. Mast tools, worker reports and Required Actions work for claude-code, codex and antigravity workers; worker approvals reach the user as prompts, and pending approvals wake the orchestrator. The new chat records your chat as its parent (parentChatId); a child in your Space inherits your work item and instructions. To run work on an allowed work item, pass `workItemId`: the child is started for that item (the same way Start Chat on an item is), attached to it with that item's effective instructions and execution setup, and a `prompt` is required when starting a new chat (`cwd` and `branch` come from the item, so they are refused). `workItemId` must be your own item, one of its descendants, or anything inside your project (the nearest ancestor marked as a project; see `work_outline_read_subtree`; create items with `work_outline_create_child`). If `workItemId` is a project that has a worker destination (e.g. its \"Tasks\" container), the chat starts for that destination. Without `workItemId`, a chat inside a project that has a worker destination (and a `prompt`) starts its worker on a NEW item created under that destination, titled from `title` or the prompt, instead of nesting under your own item. Finished workers (`archivable: true` in list_chats / get_chat) can be archived with `archive_chat`. A child reports back with `report_to_parent` (queued, batched into your next \"Worker updates:\" when you are idle); suggest a compact STATUS / RESULT / NEXT report of at most 5 lines, without restating the task; you can also collect its result with `wait_for_turn` / `read_chat`, or from the Required Actions it raises (use `work_outline_read_subtree` for open requests). Optionally send a first prompt and wait for the reply. Returns the new chat id. When you run inside a Mast chat, idempotency_key (idempotencyKey also works) is required: reuse it when retrying the same request and you get the same chat back (never a duplicate; the same key with different inputs is an error), and the chat is created in your own Space on your device, with a sandbox no wider than yours (a child is Ask unless `autoApprove: true`, allowed only when you are on Auto).",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -1039,33 +1039,120 @@ impl ToolCatalogProfile {
             return;
         }
         match tool.name {
+            "list_chats" => {
+                tool.description = "List chats with Space, device, harness, model, status and Mast session url. Link sessions as [title](url).";
+            }
+            "hand_off_orchestrator" => {
+                tool.description = "Start a successor on this item (or sourceChat's item) transferring workers and wakes. Supply summary and idempotencyKey; hand off last.";
+            }
+            agent_tool_names::SWAP_WORKER => {
+                tool.description = "Move a worker chat to another harness, model or account on the same item, checkpointing first. Supply chat and idempotencyKey.";
+            }
             "create_chat" => {
-                tool.description = "Start a child in a Space or on a device. With workItemId, supply prompt and omit cwd/branch; set newChat to skip reuse. A child defaults to Ask; autoApprove requires the caller to be on Auto.";
+                tool.description = "Start or reuse a child chat. With workItemId, pass prompt and omit cwd/branch; newChat skips reuse. Defaults to Ask; autoApprove needs Auto.";
+            }
+            "read_chat" => {
+                tool.description = "Read a chat's transcript (newest first, capped ~48 KB; page back with offset: nextOffset). Reads own, child, subtree, project and handoff chats.";
             }
             "send_message" => {
-                tool.description = "Message a chat. Parent messages queue as reports; prefer report_to_parent. mode: auto, run, queue or steer (redirects work); wait collects the reply. holdUntilWork holds a note.";
+                tool.description = "Message a reachable chat. Parent messages queue as reports (prefer report_to_parent). mode: auto|run|steer|queue; wait collects reply.";
             }
             "report_to_parent" => {
-                tool.description = "Report to your parent in at most 5 lines using STATUS / RESULT / NEXT. completion carries testedSha and evidence and can start review. For finalHandback use assignmentGeneration from work_outline_read_current and reuse a stable idempotencyKey on retry.";
+                tool.description = "Report to parent in at most 5 lines (STATUS / RESULT / NEXT). completion (testedSha, evidence) starts review. finalHandback uses assignmentGeneration + idempotencyKey.";
+            }
+            "wait_for_turn" => {
+                tool.description = "Block until a reachable chat finishes its turn (max 1500 s, then stillRunning). Returns status, pendingInput (use respond_to_input) and reply tail.";
+            }
+            "respond_to_input" => {
+                tool.description = "Answer a pending question on a child or project chat using option labels or free text. Omit question_id for a single question.";
+            }
+            "archive_chat" => {
+                tool.description = "Archive (or restore with archived=false) a child, project worker, or Space chat (admin). Non-archivable project workers need force=true and reason.";
+            }
+            "model_stats" => {
+                tool.description = "Read-only model-fit ledger stats: runs, outcomes, terminal_attempts, and per-launch_role token and cost totals.";
+            }
+            "refetch_pricing" => {
+                tool.description = "Refresh the cached LiteLLM model price list now; failed fetches keep previous prices.";
             }
             agent_tool_names::READ_CURRENT => {
                 tool.description = "Read your work item, status, effective instructions and open user action requests. Returns null if unassigned.";
             }
-            agent_tool_names::SET_STATUS => {
-                tool.description = "Set work item status or update waitingUntil (Unix milliseconds) and waitingReason. Use null to clear a waiting field. A waiting-only update requires a stable idempotencyKey; reuse it on retry.";
+            agent_tool_names::READ_SUBTREE => {
+                tool.description = "Read your item (or workItemId) and descendants with attached chats and open requests. Completed subtrees omitted unless includeCompleted=true.";
+            }
+            agent_tool_names::HEALTH => {
+                tool.description = "Read-only cleanup checks for your work item or a descendant using cached Linear and PR facts.";
+            }
+            agent_tool_names::WORK_QUEUE_READ => {
+                tool.description = "Read your project's work queue order, entry states, waiting reasons and pause state (Manager/admin only).";
+            }
+            agent_tool_names::WORK_QUEUE_SET => {
+                tool.description = "Update project work queue (Manager/admin): place (position), remove, prerequisites, completion (reported|landed), offload (reason, waitingUntil) or resume. Needs idempotencyKey.";
+            }
+            agent_tool_names::WORK_QUEUE_PAUSE => {
+                tool.description = "Pause or resume project work-queue auto-start (Manager/admin; Manager must give reason). Needs idempotencyKey.";
+            }
+            agent_tool_names::MERGE_QUEUE_ARM => {
+                tool.description = "Arm or disarm auto-landing onto local mast/int/<project>/<lead> (Manager only). Arming needs buildArgv and expectedGeneration.";
+            }
+            agent_tool_names::CREATE_CHILD => {
+                tool.description = "Create a work item under parentWorkItemId (defaults to project worker destination or your item). Needs title and idempotencyKey.";
+            }
+            agent_tool_names::EXTERNAL_RUN_UPSERT => {
+                tool.description = "Record or update an external run (e.g. Codespace) keyed by (workItemId, runTag). Set expectedAlive=false or outcome to end; reopen to resume.";
             }
             agent_tool_names::EXTERNAL_RUN_LIST => {
                 tool.description = "List external runs. Pass observed=false to omit observation and capacity, or observed=\"full\" for exit code and idle seconds.";
             }
+            agent_tool_names::CODESPACE_TASK => {
+                tool.description = "Run Space Codespace playbook (launch, resume, inspect, stop, cleanup) via mode requestApproval, execute or status. launch/resume need scope.";
+            }
+            agent_tool_names::SET_STATUS => {
+                tool.description = "Set work item status (active|completed) or waitingUntil (epoch ms)/waitingReason (null to clear). Waiting changes need idempotencyKey.";
+            }
+            agent_tool_names::CREATE_USER_ACTION_REQUEST => {
+                tool.description = "Raise a Required Action when blocked. Pass one-line request, detail, dedupeKey (or idempotencyKey), optional kind, priority, options, links, facts.";
+                tool.input_schema["properties"]["links"]["items"]["properties"]["target"] = json!({"type": "object"});
+            }
+            agent_tool_names::RESOLVE_USER_ACTION_REQUEST => {
+                tool.description = "Resolve an open Required Action (userActionRequestId, optional resolution, outcome). If user answered in your chat, use answer_user_action_request instead.";
+            }
+            agent_tool_names::ANSWER_USER_ACTION_REQUEST => {
+                tool.description = "Forward the user's own chat message (userMessageId from read_chat) to answer and resolve an open Required Action (requestId, idempotencyKey).";
+            }
+            agent_tool_names::APPLY_CONTAINER_TEMPLATE => {
+                tool.description = "Apply a container's child template to workItemId (or its direct children), matching existing titles and creating missing sub-items.";
+            }
+            agent_tool_names::PROPOSE_INSTRUCTION => {
+                tool.description = "Propose an instruction add/edit/remove for user review (target item|parent|spaceRoot|childTemplate). Needs idempotencyKey and text for add/edit.";
+            }
+            agent_tool_names::ADMIN => {
+                tool.description = "Admin/Manager batch outline tool: pass read:true to inspect, or steps[] (dryRun:true previews; >10 steps returns confirmToken). Needs idempotencyKey.";
+            }
+            agent_tool_names::WORKFLOW_PACK_EXPORT => {
+                tool.description = "Admin only: export Space instructions and templates as a workflow pack (mode share|full).";
+            }
+            agent_tool_names::WORKFLOW_PACK_PREVIEW_IMPORT => {
+                tool.description = "Admin only: preview importing a workflow pack file at path; returns previewId, scopes and template conflicts.";
+            }
+            agent_tool_names::WORKFLOW_PACK_APPLY => {
+                tool.description = "Admin only: apply previewId atomically with conflict resolutions (skip|append|replace); returns receiptId.";
+            }
+            agent_tool_names::WORKFLOW_PACK_UNDO => {
+                tool.description = "Admin only: undo a workflow pack import by receiptId if untouched since apply.";
+            }
             agent_tool_names::ARTIFACT_PUBLISH => {
-                tool.description = "Publish a file as a planning artifact and link its mast-artifact URL. Supply path, or content for the Manager status record (Manager only). Reuse idempotencyKey on retry. Use pinAsPlan for the current plan and addressedComments for comments resolved by this revision.";
+                tool.description = "Publish a file (or Manager status content) as an artifact and link mast-artifact:<id>. Reuse idempotencyKey; pinAsPlan pins it; addressedComments resolves comments.";
             }
             agent_tool_names::ARTIFACT_GET_PLAN => {
                 tool.description = "Read your work item's pinned plan, answers, open comments and picked options. Call at chat start and build on the pinned revision when present.";
             }
-            agent_tool_names::CREATE_USER_ACTION_REQUEST => {
-                tool.description = "Ask the user in chat and in Required Actions when this item is blocked. Use a one-line request, detail for context and dedupeKey per topic (updates an open request; replaces idempotencyKey). Options use id and label. Link targets use type and id (artifact/chat), path and optional line (file), optional branch (diff), or url (pr/url).";
-                tool.input_schema["properties"]["links"]["items"]["properties"]["target"] = json!({"type": "object"});
+            agent_tool_names::ARTIFACT_GET_DECISIONS => {
+                tool.description = "Read sent decisions for a decision sheet (artifactId): row IDs, outcomes, notes and revisions.";
+            }
+            agent_tool_names::BRIEFING_READ => {
+                tool.description = "Read scheduled-task briefings (or kind=manager-status for project Manager status) and open needYou count. Pass task for one, index:true for run times only.";
             }
             agent_tool_names::ARTIFACT_RENDER_CHECK => {
                 tool.description = "Check by artifactId or path after visual edits. Read warnings and open local screenshot paths. Report renderUnavailable.";
@@ -1076,11 +1163,29 @@ impl ToolCatalogProfile {
             agent_tool_names::BIND_CHAT_WORKTREE => {
                 tool.description = "Call immediately after git worktree add and on resume. Pass the absolute git rev-parse --show-toplevel path once per repository or submodule worktree.";
             }
+            agent_tool_names::REPORT_FRICTION => {
+                tool.input_schema["properties"]["links"]["items"]["properties"]["target"] = json!({"type": "object"});
+            }
+            agent_tool_names::LIST_FRICTION => {
+                tool.description = "List grouped friction reports for this Space (or scope=allSpaces if allowed), filtered by kind, status, since, limit, full.";
+            }
+            agent_tool_names::PEER_COMMAND_STATUS => {
+                tool.description = "Check state, exit code and log tail of a runner's run_command on paired device peer (chatId, idempotencyKey).";
+            }
+            agent_tool_names::AWAIT_BACKGROUND => {
+                tool.description = "Tell Mast you are ending your turn to wait on external background work (reason, maxMinutes 1-60) to suppress auto-continue nudges.";
+            }
+            "peer_push_branch" => {
+                tool.description = "Push local branch of repo to paired device Space project (optional base) as peer/<peer>/<branch> with a worktree.";
+            }
+            "peer_fetch_branch" => {
+                tool.description = "Fetch commits from paired device branch into local branch (default peer/<branch>; pass base for new commits only).";
+            }
             agent_tool_names::REVIEW_GET => {
                 tool.description = "Read this chat's published review, or null. Select with prUrl or target (kind pr or branch, headSha, repo, base fields); omit both for the latest.";
             }
             agent_tool_names::REVIEW_PUBLISH => {
-                tool.description = "Publish a mast.review/v1 review. Supply target, or prUrl with headSha and review.pr (repo, number, headSha, baseSha). Include a 3–8 line summary, steps, highlights, questions and suggestedComments. Each step includes id, title, file, hunks, what, why, risk, riskNote and tags. Anchors and hunks must match the merge-base diff.";
+                tool.description = "Publish a mast.review/v1 review with target (or prUrl+headSha+review.pr), 3-8 line summary, steps, highlights, questions and suggestedComments.";
                 tool.input_schema["properties"]["review"] = json!({
                     "type": "object",
                     "properties": {
@@ -1096,19 +1201,17 @@ impl ToolCatalogProfile {
                     "required": ["schema", "summary", "steps", "highlights", "questions", "suggestedComments"]
                 });
             }
+            mast_proto::mast_management::TOOL => {
+                tool.description = "Personal assistant only: view/manage Mast across all Spaces (schedules, sessions, Spaces, devices, outline, settings). Call with {} for guide.";
+                // The empty-call guide already provides the current method names.
+                tool.input_schema["properties"]["method"] = json!({"type": "string"});
+            }
             _ => {}
         }
-        let trim = matches!(tool.name,
-            agent_tool_names::CREATE_USER_ACTION_REQUEST | agent_tool_names::ARTIFACT_RENDER_CHECK
-                | agent_tool_names::REVIEW_PUBLISH | agent_tool_names::REVIEW_GET);
-        normalize_schema(&mut tool.input_schema, trim);
-        if tool.input_schema.to_string().len() >= 1400 {
-            normalize_schema(&mut tool.input_schema, true);
-        }
-        if tool.name == mast_proto::mast_management::TOOL {
-            // The empty-call guide already provides the current method names.
-            tool.input_schema["properties"]["method"] = json!({"type": "string"});
-        }
+        // Strip nested schema descriptions across the whole compact catalog so
+        // every role (including Lead, Manager and interactive/plain child chats)
+        // stays well inside Antigravity's total MCP tool-declaration budget.
+        normalize_schema(&mut tool.input_schema, true);
     }
 }
 
@@ -1164,11 +1267,8 @@ fn normalize_schema(schema: &mut Value, trim: bool) {
         }
     }
     if let Some(properties) = object.get_mut("properties").and_then(Value::as_object_mut) {
-        for (name, field) in properties {
-            normalize_schema(
-                field,
-                trim && !matches!(name.as_str(), "idempotencyKey" | "idempotency_key"),
-            );
+        for field in properties.values_mut() {
+            normalize_schema(field, trim);
         }
     }
     if let Some(items) = object.get_mut("items") {
