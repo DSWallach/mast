@@ -2439,6 +2439,7 @@ mod tests {
         let tools = crate::AgentToolsInjection {
             claude_worker_setting_sources: None,
             tool_policy: None,
+            autonomous_leaf: false,
             server_name: "mast-agent".into(), command: "/opt/mast".into(),
             args: vec!["mcp".into()], env: Default::default(),
         };
@@ -2547,6 +2548,7 @@ mod tests {
         let tools = crate::AgentToolsInjection {
             claude_worker_setting_sources: None,
             tool_policy: None,
+            autonomous_leaf: false,
             server_name: "mast-agent".into(),
             command: std::path::PathBuf::from("/opt/mast/bin/mast"),
             args: vec!["mcp".into()],

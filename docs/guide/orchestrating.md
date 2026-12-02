@@ -209,6 +209,8 @@ A Manager or Lead can move one of its workers with `swap_worker`: `chat` (the ID
 
 Start a new worker chat for each item: pass `newChat: true` to `create_chat` so each item gets its own chat and a long earlier session is not reused. A worker chat belongs to one item. When it has reported, archive it (`archive_chat`, or `finalHandback` on its final report). This is guidance; Mast does not enforce it.
 
+For autonomous Claude workers, reviewers and verifiers with a window below the model's full window, Mast gives Claude Code an auto-compaction window set to 85% of the chat's window. The compaction summary is prompted to preserve the base SHA and branch, owned paths, failing tests, review findings, the last build job ID and the next verification step.
+
 Autonomous workers (a chat with a parent, on a work item) are swapped for a checkpointed successor on the same model when their context grows: Tier 1 clears old tool results at 40% of the window and swaps at 55%; Tier 2 at 55% and 70%. Replay pointers let the successor recover cleared outputs. Interactive chats (no parent) and standing-role chats such as the Manager never swap this way; a Manager hands off at about 250k tokens of context.
 
 ## Archive finished workers

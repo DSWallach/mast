@@ -57,6 +57,15 @@ the composer, to run larger. Codex receives the limit as
 `model_context_window` on thread start and resume. An older host's catalog has no
 such choice and keeps the 200K default.
 
+Claude Code receives `--autocompact` at 85% of the configured window for
+autonomous worker and review runs whose window is below the model's full
+window. The launch keeps the model suffix and clears
+`CLAUDE_CODE_AUTO_COMPACT_WINDOW` because Claude Code gives that override
+precedence over the flag. The flag sets Claude Code's compaction window, and
+the CLI applies its own reserve. Mast adds an automatic `PreCompact` hook
+through the run's existing `--settings` argument. The hook script lives in
+a private directory for the lifetime of the run and is mode `0600` on Unix.
+
 `AgentEvent::ContextUsage` updates one atomic `meta.contextUsage` value in the
 session document. Partial measurements preserve known fields; a zero capacity is
 ignored. New non-resumed runs clear old usage. `meta.contextPeak` records the largest used-token count the session has reported and only rises, so a compaction does not hide that the chat crossed its limit; it is cleared with the usage, including when a resume comes back with a different session id. Post-turn updates can refresh the

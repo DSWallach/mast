@@ -1043,6 +1043,7 @@ fn antigravity_session_params_include_mcp_servers_and_system_prompt_append() {
     let tools = crate::AgentToolsInjection {
         claude_worker_setting_sources: None,
         tool_policy: None,
+        autonomous_leaf: false,
         server_name: "mast-agent".into(),
         command: PathBuf::from("/usr/local/bin/mast"),
         args: vec!["mcp".into()],
@@ -1369,6 +1370,7 @@ fn interactive_antigravity_launch_argv_and_session_params_are_unchanged() {
     let mut tools = crate::AgentToolsInjection {
         claude_worker_setting_sources: None,
         tool_policy: None,
+        autonomous_leaf: false,
         server_name: "mast-agent".into(),
         command: PathBuf::from("/opt/mast/bin/mast"),
         args: vec!["mcp".into()],
@@ -1404,6 +1406,7 @@ fn launch_tool_policy_leaves_antigravity_session_params_unchanged() {
     let mut tools = crate::AgentToolsInjection {
         claude_worker_setting_sources: None,
         tool_policy: None,
+        autonomous_leaf: false,
         server_name: "mast-agent".into(),
         command: PathBuf::from("/opt/mast/bin/mast"),
         args: vec!["mcp".into()],

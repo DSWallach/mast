@@ -39,6 +39,8 @@ pub struct AgentToolsInjection {
     pub claude_worker_setting_sources: Option<Vec<mast_proto::context_profile::SettingsSource>>,
     /// Host-side tool policy, omitted from the MCP server config.
     pub tool_policy: Option<LaunchToolPolicy>,
+    /// Autonomous worker or review run, independent of its built-in tool policy.
+    pub autonomous_leaf: bool,
     /// MCP server name (`mast-agent`).
     pub server_name: String,
     /// Executable to spawn (the running `mast` binary).
@@ -252,6 +254,7 @@ mod tests {
         AgentToolsInjection {
             claude_worker_setting_sources: None,
             tool_policy: None,
+            autonomous_leaf: false,
             server_name: "mast-agent".into(),
             command: PathBuf::from("/opt/mast/bin/mast"),
             args: vec!["mcp".into()],

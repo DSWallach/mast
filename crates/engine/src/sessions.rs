@@ -650,6 +650,12 @@ impl SessionsEngine {
             let root = space.as_ref().map(|space| std::path::Path::new(&space.path));
             injection.claude_worker_setting_sources = Some(claude_worker_setting_sources(root));
         }
+        let launch_role = workspace.chat_launch_role(&chat.id);
+        if harness.id() == HarnessId::ClaudeCode && workspace.standing_role_of_chat(&chat.id).is_none() {
+            injection.autonomous_leaf = autonomous_launch_role(
+                chat.parent_chat_id.is_some(), spec.as_ref(), launch_role.as_deref(),
+            ).is_some_and(|role| role != mast_proto::LaunchRole::Coordinator);
+        }
         injection.tool_policy = launch_tool_policy_for(
             chat.parent_chat_id.is_some(),
             spec,
@@ -7205,10 +7211,30 @@ fn claude_worker_setting_sources(
     defaults()
 }
 
+fn autonomous_launch_role(
+    has_parent: bool,
+    spec: Option<&mast_proto::WorkItemTaskSpec>,
+    launch_role: Option<&str>,
+) -> Option<mast_proto::LaunchRole> {
+    use mast_proto::{LaunchRole, TaskRole};
+    let spec = spec.filter(|spec| has_parent && spec.required_report)?;
+    Some(match launch_role {
+        Some("reviewer") => LaunchRole::Reviewer,
+        Some("verifier") => LaunchRole::Verifier,
+        Some("lead" | "manager" | "coordinator") => LaunchRole::Coordinator,
+        _ => match spec.task_class.role {
+            TaskRole::Reviewer => LaunchRole::Reviewer,
+            TaskRole::SpecAuditor => LaunchRole::Verifier,
+            TaskRole::LeadIntegrator | TaskRole::ArchitectPlanner => LaunchRole::Coordinator,
+            TaskRole::Implementer | TaskRole::TestAuthor | TaskRole::DocWriter => LaunchRole::Worker,
+        },
+    })
+}
+
 #[cfg(test)]
 mod launch_tool_policy_tests {
-    use super::{claude_worker_setting_sources, isolates_claude_settings, launch_tool_policy_for};
-    use mast_proto::{TaskRole, WorkItemTaskSpec};
+    use super::{autonomous_launch_role, claude_worker_setting_sources, isolates_claude_settings, launch_tool_policy_for};
+    use mast_proto::{LaunchRole, TaskRole, WorkItemTaskSpec};
 
     fn spec(role: TaskRole) -> WorkItemTaskSpec {
         let mut spec = WorkItemTaskSpec { required_report: true, extra_tools: vec!["Skill".into()], ..Default::default() };
@@ -7252,6 +7278,7 @@ mod launch_tool_policy_tests {
     fn opt_out_missing_report_or_no_parent_keep_harness_defaults() {
         let mut opted_out = spec(TaskRole::Implementer);
         opted_out.claude_restrict_tools = Some(false);
+        assert_eq!(autonomous_launch_role(true, Some(&opted_out), None), Some(LaunchRole::Worker));
         assert!(launch_tool_policy_for(true, Some(opted_out)).is_none());
         let mut no_report = spec(TaskRole::Implementer);
         no_report.required_report = false;
@@ -7290,6 +7317,7 @@ mod worker_scrub_tests {
         AgentToolsInjection {
             claude_worker_setting_sources: None,
             tool_policy: None,
+            autonomous_leaf: false,
             server_name: "mast-agent".into(),
             command: "/bin/true".into(),
             args: Vec::new(),

@@ -1,0 +1,1 @@
+printf '%s\n' 'Preserve the current base SHA and branch, owned paths, failing tests and their error messages, open review findings, the last build job ID, and the next verification step in the compaction summary. Drop raw logs and file contents.'

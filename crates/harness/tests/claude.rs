@@ -164,6 +164,7 @@ printf '%s\n' '{"type":"result","subtype":"success","result":"ok"}'
     let mut tools = mast_harness::AgentToolsInjection {
         claude_worker_setting_sources: None,
         tool_policy: None,
+        autonomous_leaf: false,
         server_name: "mast-agent".into(),
         command: "/opt/mast/bin/mast".into(),
         args: vec!["mcp".into()],

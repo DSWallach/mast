@@ -119,6 +119,7 @@ fn tools(flagged: bool) -> AgentToolsInjection {
     AgentToolsInjection {
         claude_worker_setting_sources: None,
         tool_policy: None,
+        autonomous_leaf: false,
         server_name: "mast-agent".into(),
         command: PathBuf::from("/bin/true"),
         args: vec!["mcp".into()],

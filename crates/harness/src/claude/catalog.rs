@@ -386,6 +386,15 @@ fn long_context_family(id: &str) -> bool {
             .any(|family| id.starts_with(family))
 }
 
+pub(super) fn native_context_window(id: &str) -> u64 {
+    let base = id.strip_suffix("[1m]").or_else(|| id.strip_suffix("-1m")).unwrap_or(id);
+    if base != id || base == HAIKU_5_5 || long_context_family(base) {
+        1_000_000
+    } else {
+        super::DEFAULT_CONTEXT_LIMIT_TOKENS
+    }
+}
+
 pub fn static_models() -> Vec<Model> {
     vec![
         model(
