@@ -644,11 +644,11 @@ impl SessionsEngine {
                 spec.as_ref(),
                 workspace.chat_launch_role(&chat.id).as_deref(),
             )
-            && let Some(space) = workspace.space(&space_id).ok().flatten()
-            && space.device_id == self.inner.device_id
         {
-            injection.claude_worker_setting_sources =
-                Some(claude_worker_setting_sources(std::path::Path::new(&space.path)));
+            let space = workspace.space(&space_id).ok().flatten()
+                .filter(|space| space.device_id == self.inner.device_id);
+            let root = space.as_ref().map(|space| std::path::Path::new(&space.path));
+            injection.claude_worker_setting_sources = Some(claude_worker_setting_sources(root));
         }
         injection.tool_policy = launch_tool_policy_for(
             chat.parent_chat_id.is_some(),
@@ -7173,10 +7173,14 @@ fn isolates_claude_settings(
     })
 }
 
-fn claude_worker_setting_sources(root: &std::path::Path) -> Vec<mast_proto::context_profile::SettingsSource> {
+fn claude_worker_setting_sources(
+    root: Option<&std::path::Path>,
+) -> Vec<mast_proto::context_profile::SettingsSource> {
     use mast_proto::context_profile::SettingsSource;
     use std::io::Read as _;
 
+    let defaults = || vec![SettingsSource::Project, SettingsSource::Local];
+    let Some(root) = root else { return defaults() };
     let path = root.join(".mast/settings.json");
     let read = || -> anyhow::Result<Option<Vec<SettingsSource>>> {
         let mut bytes = Vec::new();
@@ -7198,7 +7202,7 @@ fn claude_worker_setting_sources(root: &std::path::Path) -> Vec<mast_proto::cont
             }
         }
     }
-    vec![SettingsSource::Project, SettingsSource::Local]
+    defaults()
 }
 
 #[cfg(test)]
@@ -7236,11 +7240,12 @@ mod launch_tool_policy_tests {
         let mast = space.path().join(".mast");
         std::fs::create_dir(&mast).unwrap();
         let settings = mast.join("settings.json");
-        assert_eq!(claude_worker_setting_sources(space.path()), [Project, Local]);
+        assert_eq!(claude_worker_setting_sources(None), [Project, Local]);
+        assert_eq!(claude_worker_setting_sources(Some(space.path())), [Project, Local]);
         std::fs::write(&settings, r#"{"claude":{"workerSettingSources":["user","project","local"]}}"#).unwrap();
-        assert_eq!(claude_worker_setting_sources(space.path()), [User, Project, Local]);
+        assert_eq!(claude_worker_setting_sources(Some(space.path())), [User, Project, Local]);
         std::fs::write(&settings, r#"{"claude":{"workerSettingSources":["invalid"]}}"#).unwrap();
-        assert_eq!(claude_worker_setting_sources(space.path()), [Project, Local]);
+        assert_eq!(claude_worker_setting_sources(Some(space.path())), [Project, Local]);
     }
 
     #[test]
