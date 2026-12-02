@@ -59,7 +59,7 @@ pub const TIER1_SCAFFOLD: [&str; 6] = [
     "Read the contracts and verified project-memory rules below BEFORE your first tool call.",
     "Issue independent read and search tool calls in parallel (3 or more calls per turn). If a subagent tool is available, use an Explore subagent on Haiku for grep-heavy searches and bring back the conclusion.",
     "Read pinned plans by heading with context_read_slice and read only the relevant sections of state docs. For files over 300 lines, read by symbol or offset/limit.",
-    "Run git diff --stat before git diff. Work only this item in this fresh chat; if unrelated work or a different item comes up, report it to your parent instead of continuing here.",
+    "Run git diff --stat before git diff. Keep this chat on its assigned item. Ask your parent for a fresh chat before taking on a different item.",
     "After each tool output, say whether your hypothesis held before you edit code.",
     "Checkpoint only what the repo cannot show: a rule or decision, the command that verifies it, a blocker. Never copy git status or raw logs.",
 ];
@@ -1134,20 +1134,20 @@ mod tests {
     #[test]
     fn tier1_carries_the_six_line_scaffold_and_tier3_does_not() {
         let tier1 = build_packet(&inputs(PacketTier::Tier1, "t", &[], &[])).unwrap();
-        for line in TIER1_SCAFFOLD {
-            assert!(tier1.layers[0].contains(line), "{line}");
+        let (_, protocol) = tier1.layers[0].split_once("OPERATING PROTOCOL:\n").unwrap();
+        let lines: Vec<_> = protocol.lines().collect();
+        assert_eq!(lines.len(), 6);
+        for (line, expected) in lines.iter().zip([
+            "Read the contracts",
+            "If a subagent tool is available, use an Explore subagent on Haiku",
+            "context_read_slice",
+            "Run git diff --stat before git diff. Keep this chat on its assigned item. Ask your parent for a fresh chat",
+            "say whether your hypothesis held",
+            "Checkpoint only what the repo cannot show",
+        ]) {
+            assert!(line.starts_with("- ") && line.contains(expected), "{line}");
         }
-        assert_eq!(TIER1_SCAFFOLD.len(), 6);
-        // Git diff ordering, delegated exploration and fresh-chat guidance.
-        let text = &tier1.layers[0];
-        let stat = text.find("git diff --stat before git diff").unwrap();
-        assert!(stat > text.find("context_read_slice").unwrap());
-        assert!(text.find("fresh chat").unwrap() > stat);
-        // C1 workers have no Agent tool, so the subagent advice must be conditional.
-        assert!(text.contains("If a subagent tool is available, use an Explore subagent on Haiku"));
-        assert!(!text.contains("one worker chat per item"));
-        // The scaffold sits in layer 1, so it is part of the cached prefix.
-        assert!(!tier1.layers[3].contains("hypothesis"));
+        assert!(!tier1.layers[3].contains("OPERATING PROTOCOL"));
         let tier3 = build_packet(&inputs(PacketTier::Tier3, "t", &[], &[])).unwrap();
         assert!(!tier3.render().contains("OPERATING PROTOCOL"));
     }

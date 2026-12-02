@@ -3542,9 +3542,12 @@ async fn a_tier1_budget_refuses_an_oversized_packet_with_an_outline() {
     .await;
     let reply = tool(&rig, &token, "artifact_get_plan", json!({})).await.unwrap();
     assert_eq!(reply["tier"], "tier1");
-    assert!(reply["packet"].as_str().unwrap().contains("Run git diff --stat before git diff."));
     let packet = reply["packet"].as_str().unwrap();
-    assert!(packet.find("Run git diff --stat").unwrap() < packet.find("fresh chat").unwrap());
+    assert!(packet.contains("Run git diff --stat before git diff."));
+    assert!(packet.contains("Ask your parent for a fresh chat before taking on a different item."));
+    let tokens = reply["packetTokens"].as_u64().unwrap();
+    assert_eq!(tokens, packet.len().div_ceil(4) as u64);
+    eprintln!("Representative Tier-1 packet: {} bytes, {tokens} estimated tokens", packet.len());
     assert!(packet.contains("If a subagent tool is available, use an Explore subagent on Haiku"));
 
     let big = format!("{}\n## Task W3-T4 · packets\n{}\n", WORKER_PLAN.split("## Task W3-T4").next().unwrap(), "x ".repeat(8_000));
