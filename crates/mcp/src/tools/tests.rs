@@ -984,6 +984,11 @@ async fn send_attributes_and_refuses_self() {
         prompt.starts_with("[Message from Mast chat Beta (chat-bet)"),
         "{prompt}"
     );
+    assert!(
+        prompt.contains("Reply to it with the Mast `report_to_parent` tool.]"),
+        "parent->child message must direct report_to_parent: {prompt}"
+    );
+    assert!(!prompt.contains("`send_message`"), "{prompt}");
     assert!(prompt.ends_with("please review"));
     assert_eq!(params["command"]["request"]["cwd"], "/repo/comet");
     assert_eq!(params["command"]["request"]["harness"], "claude-code");
@@ -1173,39 +1178,106 @@ async fn admin_cannot_reach_archived_chat() {
 }
 
 #[tokio::test]
-async fn an_agent_may_message_its_parent_and_nobody_else_it_did_not_create() {
+async fn send_message_envelope_uses_report_to_parent_for_children_and_send_message_for_non_children() {
+    // Manager parent messaging its own direct child gets the report_to_parent envelope.
+    let parent_world = Arc::new(World {
+        alpha_parent: Some("chat-beta-2"),
+        manager_chats: vec!["chat-alpha-1"],
+        ..World::default()
+    });
+    tools(parent_world.clone(), Some(MANAGER_TOKEN))
+        .call(
+            "send_message",
+            json!({ "chat": "chat-alpha-1", "text": "run focused tests" }),
+        )
+        .await
+        .unwrap();
+    let parent_prompt = parent_world.writes_of(methods::QUEUE_COMMAND)[0]["command"]["request"]
+        ["prompt"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        parent_prompt.starts_with(mast_proto::RELAYED_MESSAGE_PREFIX),
+        "{parent_prompt}"
+    );
+    assert!(
+        parent_prompt.contains("Reply to it with the Mast `report_to_parent` tool.]"),
+        "{parent_prompt}"
+    );
+    assert!(!parent_prompt.contains("`send_message`"), "{parent_prompt}");
+    assert!(mast_proto::is_relayed_or_system_message(&parent_prompt));
+    assert_eq!(
+        mast_proto::message_source::classify(&parent_prompt),
+        (
+            mast_proto::message_source::MessageSource::OtherChat {
+                chat_id: "chat-bet".into(),
+                title: "Beta".into(),
+            },
+            "run focused tests",
+        )
+    );
+
+    // Non-parent (same-project peer or Manager messaging a Lead's child) keeps send_message.
+    let non_parent_world = Arc::new(World {
+        alpha_parent: Some("chat-lead-9"),
+        manager_chats: vec!["chat-alpha-1"],
+        ..World::default()
+    });
+    tools(non_parent_world.clone(), Some(MANAGER_TOKEN))
+        .call(
+            "send_message",
+            json!({ "chat": "chat-alpha-1", "text": "status check" }),
+        )
+        .await
+        .unwrap();
+    let peer_prompt = non_parent_world.writes_of(methods::QUEUE_COMMAND)[0]["command"]["request"]
+        ["prompt"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        peer_prompt.contains("Reply to it with the Mast `send_message` tool, chat chat-beta-2.]"),
+        "{peer_prompt}"
+    );
+    assert!(!peer_prompt.contains("`report_to_parent`"), "{peer_prompt}");
+    assert!(mast_proto::is_relayed_or_system_message(&peer_prompt));
+    assert_eq!(
+        mast_proto::message_source::classify(&peer_prompt),
+        (
+            mast_proto::message_source::MessageSource::OtherChat {
+                chat_id: "chat-beta-2".into(),
+                title: "Beta".into(),
+            },
+            "status check",
+        )
+    );
+}
+
+#[tokio::test]
+async fn an_agent_must_use_report_to_parent_instead_of_send_message_for_its_parent() {
     let world = Arc::new(World {
         beta_parent: Some("chat-alpha-1"),
         ..World::default()
     });
     let tools = tools(world.clone(), Some(BETA_TOKEN));
-    let sent = tools
-        .call(
-            "send_message",
-            json!({ "chat": "alpha", "text": "all done", "wait": false }),
-        )
-        .await
-        .unwrap();
-    assert_eq!(sent["sent"]["delivery"], "queuedForParent");
-    assert_eq!(sent["sent"]["heldReason"], "window");
-    let reports = world.writes_of(methods::REPORT_TO_PARENT);
-    assert_eq!(reports.len(), 1);
-    assert_eq!(reports[0]["chatId"], "chat-beta-2");
-    assert_eq!(reports[0]["text"], "all done");
+    for args in [
+        json!({ "chat": "alpha", "text": "all done", "wait": false }),
+        json!({ "chat": "alpha", "text": "x", "wait": true }),
+        json!({ "chat": "alpha", "text": "hold", "holdUntilWork": true, "idempotencyKey": "k" }),
+    ] {
+        let err = tools.call("send_message", args).await.unwrap_err();
+        assert!(
+            err.contains("report_to_parent") && err.contains("completion") && err.contains("finalHandback"),
+            "{err}"
+        );
+    }
     assert!(
-        world.writes_of(methods::QUEUE_COMMAND).is_empty()
+        world.writes_of(methods::REPORT_TO_PARENT).is_empty()
+            && world.writes_of(methods::QUEUE_COMMAND).is_empty()
             && world.writes_of(methods::QUEUE_MESSAGE).is_empty(),
-        "a parent message goes through the report queue, not a direct send"
+        "refused send_message to parent must not queue a report or direct send"
     );
-    // Waiting on a parent makes no sense.
-    let err = tools
-        .call(
-            "send_message",
-            json!({ "chat": "alpha", "text": "x", "wait": true }),
-        )
-        .await
-        .unwrap_err();
-    assert!(err.contains("not supported"), "{err}");
     // A chat that is neither created by nor the parent of the caller.
     let child = tools
         .call(
@@ -1222,7 +1294,7 @@ async fn an_agent_may_message_its_parent_and_nobody_else_it_did_not_create() {
         .unwrap();
     assert_eq!(reported["parentChatId"], "chat-alpha-1");
     assert_eq!(reported["sent"]["delivery"], "queuedForParent");
-    assert_eq!(world.writes_of(methods::REPORT_TO_PARENT).len(), 2);
+    assert_eq!(world.writes_of(methods::REPORT_TO_PARENT).len(), 1);
 }
 
 #[tokio::test]
@@ -1887,18 +1959,27 @@ async fn create_chat_claim_distinguishes_omitted_and_explicit_posture() {
 }
 
 #[tokio::test]
-async fn read_only_worker_can_message_wider_parent() {
+async fn read_only_worker_reports_to_wider_parent_via_report_to_parent() {
     let world = Arc::new(World {
         beta_sandbox: Some("read-only"),
         beta_parent: Some("chat-alpha-1"),
         alpha_auto_approve: true,
         ..World::default()
     });
-    let sent = tools(world, Some(BETA_TOKEN))
+    let agent = tools(world.clone(), Some(BETA_TOKEN));
+    // send_message points to report_to_parent rather than failing with a sandbox error.
+    let err = agent
         .call(
             "send_message",
             json!({"chat":"chat-alpha-1", "text":"Done"}),
         )
+        .await
+        .unwrap_err();
+    assert!(err.contains("report_to_parent"), "{err}");
+    assert!(!err.contains("sandbox"), "{err}");
+    // report_to_parent succeeds across the sandbox/approval boundary.
+    let sent = agent
+        .call("report_to_parent", json!({"text":"Done"}))
         .await
         .unwrap();
     assert_eq!(sent["sent"]["delivery"], "queuedForParent");

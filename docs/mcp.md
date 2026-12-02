@@ -47,7 +47,9 @@ engine-command result by run key with `peer_command_status`. See [Peer link](int
 Every tool call re-authenticates the token (`AgentAuthenticate`); the engine
 answers with the Chat the token was minted for. `MAST_CHAT_ID` is no longer
 read: no self-declared origin is trusted. With a token, every `send_message` is
-prefixed with a `[Message from Mast chat <title> (<id8>) …]` line, the server
+prefixed with a `[Message from Mast chat <title> (<id8>) …]` line (directing the
+recipient to reply with `report_to_parent` when the sender is its parent, and
+`send_message` otherwise), the server
 refuses to message its own chat, and the Work Outline agent tools
 (`work_outline_*`, forwarded to `AgentToolCall`) are listed. The server
 instructions and the create/resolve tool descriptions tell agents to raise
@@ -76,7 +78,7 @@ may discard it when rewriting the options.
 | `interrupt_chat`, `respond_to_input` | Only chats the caller created. On approval prompts, an agent caller may always answer `"No"`, while `"Yes"` requires caller `Auto` (`autoApprove` with a writable sandbox, never `read-only`) or caller `Rules` matching an enabled Space approval rule on the command; `"Always allow"` is always refused for agents. |
 | `wait_for_turn`, `read_chat` | Chats the caller created, plus non-archived chats on items in its subtree or project; `read_chat` also reads the caller and recorded handoff predecessors in scope even after archiving. |
 | `archive_chat` | Chats the caller created; eligible project workers can also be archived. Archiving also cancels the build jobs the chat waits on (a job another chat still waits on only drops this chat), unless a hand-off successor took over. |
-| `send_message` | Chats the caller created, its parent, or non-archived chats on items in its subtree or project. A non-child, non-parent target cannot have a wider sandbox. An Ask chat can send a plain note to an Auto chat in the same nearest project using the default delivery or queue mode without waiting. Unknown argument fields now return an error. |
+| `send_message` | Chats the caller created or non-archived chats on items in its subtree or project; messaging your own parent via `send_message` is refused and directs you to `report_to_parent`. A non-child target cannot have a wider sandbox. An Ask chat can send a plain note to an Auto chat in the same nearest project using the default delivery or queue mode without waiting. Unknown argument fields now return an error. |
 | `report_to_parent` | Needs a parent chat. Optional `completion` (`testedSha`, `evidence`, and optional `changelogFragmentPath`, `docDeltaPaths`, `artifactRefs`) starts one reviewer for the full diff against the integration base, ending at that commit. The pointers are listed in the reviewer's prompt. Each path must be repo-relative with no `..` (at most 16, 256 bytes each) and each artifact ref must be `mast-artifact:<id>`; an invalid one is dropped on its own and the commit and evidence still count. The reviewer cannot change the reviewed item's status or use final handback for that item. The reply gains `reviewDispatch`. Not combinable with `finalHandback`. |
 | `hand_off_orchestrator` | Starts a successor on the same work item and transfers worker chats, including idle and archived workers. Use the same `idempotencyKey` to retry. Pass `autoApprove: true` only from an Auto chat. Omitting it keeps the source's approval settings. Pass `false` to turn off Auto. A delegated hand-off also requires the source chat to be on Auto when explicitly requesting Auto. |
 | `list_chats` | Lists the caller and its child chats. `workers: true` also lists workers in project scope. Each summary includes `autoApprove` and the configured `contextWindow` option, or `null` when no window is configured. |
@@ -623,7 +625,9 @@ Decisions, Open questions, Standing preferences and Recent user requests, in tha
 order. `content` and `kind` are optional fields: a host that predates them
 rejects the call or reads the default kind, and nothing else changes.
 
-A message to the parent chat (and `report_to_parent`) is not a direct send: the
+`report_to_parent` is not a direct send (calling `send_message` targeting your
+own parent is refused and directs you to `report_to_parent` so `completion` and
+`finalHandback` are not lost): the
 engine queues a "worker report" wake event (text capped at 4 KB, cut text marked)
 and delivers it in the parent's next "Worker updates:" batch, only while the
 parent is idle and the user is not drafting or recently active there (a user

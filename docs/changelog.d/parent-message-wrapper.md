@@ -1,0 +1,3 @@
+- Parent-to-child `send_message` relays now wrap the message with a prompt to reply via `report_to_parent` instead of `send_message`; chat-to-chat messages between non-parents keep the `send_message` reply wrapper.
+- `message_source::classify` now parses both the new `report_to_parent` envelope and the legacy `send_message` envelope (including Manager and personal assistant role notes), keeping transcript rendering, previews, and automated-queue filtering compatible.
+- `send_message` targeting the caller's own parent chat is now refused with an error pointing to `report_to_parent` so `completion` and `finalHandback` are not silently dropped.

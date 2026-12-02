@@ -33,7 +33,7 @@ type Readings = Arc<Mutex<[Result<ProbeReading, ProbeError>; 3]>>;
 /// What a managed login's probe returns, by account id.
 type ManagedScript = Arc<Mutex<BTreeMap<String, Result<(ProbeReading, ProbeAccount), ProbeError>>>>;
 /// The login each provider's Default probe reports.
-type ProbeAccounts = Arc<Mutex<[ProbeAccount; 3]>>;
+type ProbeAccounts = Arc<Mutex<[Option<ProbeAccount>; 3]>>;
 
 fn fixture_account(index: usize) -> ProbeAccount {
     ProbeAccount::new([index as u8 + 1; 32], [index as u8 + 4; 32])
@@ -55,7 +55,7 @@ impl UsageProbe for ScriptedProbe {
         provider: Provider,
     ) -> Result<(ProbeReading, Option<ProbeAccount>), ProbeError> {
         self.probe(provider)
-            .map(|reading| (reading, Some(lock(&self.accounts)[provider as usize])))
+            .map(|reading| (reading, lock(&self.accounts)[provider as usize]))
     }
 
     fn probe_source(
@@ -299,7 +299,7 @@ impl Fixture {
         let clock = Arc::new(MockClock::new(Utc::now()));
         let managed_script = ManagedScript::default();
         let probe_accounts: ProbeAccounts =
-            Arc::new(Mutex::new(std::array::from_fn(fixture_account)));
+            Arc::new(Mutex::new(std::array::from_fn(|i| Some(fixture_account(i)))));
         let mut config = BrokerConfig::default();
         settings.apply_to(&mut config);
         let broker = Arc::new(
@@ -381,7 +381,7 @@ impl Fixture {
 
     /// The Default login the next probe reads; the gate is unchanged.
     fn probe_reads_default(&self, account: ProbeAccount) {
-        *lock(&self.probe_accounts) = [account; 3];
+        *lock(&self.probe_accounts) = [Some(account); 3];
     }
 
     /// Create a chat and run its create command to the gate.
@@ -1764,6 +1764,67 @@ fn plain_attempt(id: &str) -> SubmissionAttempt<'_> {
         chat_id: "untracked-chat",
         command_id: None,
     }
+}
+
+#[tokio::test]
+async fn team_seat_admission_requires_verified_identity_and_checks_model_windows() {
+    use crate::agent_accounts::claude_profile_quota_account;
+
+    let fixture = Fixture::new(ProviderQuotaPolicy::BalancedFailover).await;
+    let provider = Provider::ClaudeCode;
+    let harness = HarnessId::ClaudeCode;
+    let sonnet = Some("claude-sonnet-5-5");
+    let mut profile = json!({
+        "organization": {"uuid": "8c1bdfdc-5ca8-4378-9376-d0be07b2aada", "organization_type": "claude_team"},
+        "account": {"uuid": "741e2d08-eae4-40c1-bc4b-415edc19371f"}
+    });
+    let generation = [7; 32];
+    let verified = claude_profile_quota_account(&profile, generation).unwrap();
+    fixture.gate_sees_default(verified);
+    profile["account"] = json!({});
+    lock(&fixture.probe_accounts)[provider as usize] = claude_profile_quota_account(&profile, generation);
+    lock(&fixture.readings)[provider as usize] = Ok(ProbeReading {
+        windows: vec![
+            ScopedUsageWindow { label: "Session".into(), used_fraction: 0.0, ..Default::default() },
+            ScopedUsageWindow { label: "Week".into(), used_fraction: 0.09, ..Default::default() },
+            ScopedUsageWindow {
+                label: "Opus Week".into(),
+                used_fraction: 0.99,
+                scope: mast_proto::UsageWindowScope::ModelFamily("Opus".into()),
+                ..Default::default()
+            },
+        ],
+        credit_budget_fraction: None,
+    });
+    fixture.poll();
+    let gate = fixture.gate();
+    let attempt = || plain_attempt("team-sonnet");
+    let held = gate.claim(attempt(), harness, sonnet, None, None, None).await;
+    assert!(matches!(held, Err(EngineError::QuotaHeld(_))));
+    let receipt = fixture.receipt("team-sonnet");
+    assert_eq!(receipt["admission"]["probe_outcome"], "ok");
+    assert_eq!(receipt["admission"]["verdict"], "account_mismatch");
+    assert!(receipt["admission"]["reservation"].is_null());
+    assert_eq!(fixture.broker.reservations_issued(), 0);
+
+    lock(&fixture.probe_accounts)[provider as usize] = Some(verified);
+    fixture.clock.advance(Duration::from_secs(90));
+    fixture.poll();
+    let permit = gate.claim(attempt(), harness, sonnet, None, None, None).await.unwrap().unwrap();
+    let admitted = fixture.receipt("team-sonnet");
+    assert_eq!(admitted["admission"]["verdict"], "reserved");
+    assert_eq!(admitted["source"], "default");
+    assert_eq!(admitted["admission"]["account_matched"], true);
+    let cap = admitted["admission"]["cap"].as_f64().unwrap();
+    assert!((cap - 0.85).abs() < 1e-6);
+    let opus = gate.claim(plain_attempt("team-opus"), harness, Some("claude-opus-5-5"), None, None, None).await;
+    assert!(matches!(opus, Err(EngineError::QuotaHeld(_))));
+    let capped = fixture.receipt("team-opus");
+    assert_eq!(capped["admission"]["verdict"], "capped");
+    assert_eq!(capped["admission"]["cap"], admitted["admission"]["cap"]);
+    assert_eq!(fixture.broker.reservations_issued(), 1);
+    drop(permit);
+    fixture.core.shutdown().await;
 }
 
 #[tokio::test]
