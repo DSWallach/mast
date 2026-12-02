@@ -314,6 +314,8 @@ pub(crate) fn parse_reference(raw: &str) -> Option<ParsedReference> {
 }
 
 pub(crate) struct WorkItemDetails {
+    /// Paint the right-sidebar panel surface (like every other right tab) instead of the page surface.
+    pub(crate) panel_surface: bool,
     state: Entity<AppState>,
     shell: WeakEntity<Shell>,
     pub(crate) space_id: String,
@@ -731,6 +733,7 @@ impl WorkItemDetails {
             captured_drift: None,
             #[cfg(test)]
             captured_folder_pick: None,
+            panel_surface: false,
         }
     }
 
@@ -1282,6 +1285,7 @@ impl Render for WorkItemDetails {
         let theme = Theme::of(cx).clone();
         self.sync_skill_sources(cx);
         let shell_frame = crate::components::outline_details_frame(&theme)
+            .when(self.panel_surface, |el| el.bg(theme.panel_bg()))
             .track_focus(&self.focus)
             .children(crate::ui_style::help_card("item-details", "Use item details to manage instructions, references, and work status.", &theme, cx))
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
