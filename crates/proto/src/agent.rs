@@ -1418,7 +1418,8 @@ pub mod agent_tools {
         pub const REVIEW_PUBLISH: &str = "review_publish";
         /// Read the calling Chat's published review.
         pub const REVIEW_GET: &str = "review_get";
-        /// The pinned plan of the Chat's work item (or of the Chat).
+        /// The pinned plan of the Chat's work item (or of the Chat), else the nearest
+        /// ancestor's within its project, plus the project's readable Living Doc rows.
         pub const ARTIFACT_GET_PLAN: &str = "artifact_get_plan";
         pub const ARTIFACT_GET_DECISIONS: &str = "artifact_get_decisions";
         /// Read part of the caller's own pinned plan, cut at headings.

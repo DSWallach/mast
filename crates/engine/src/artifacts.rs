@@ -3501,6 +3501,22 @@ impl ArtifactsService {
             })
     }
 
+    /// The caller scoped to the item whose pinned plan it reads: its own item,
+    /// else the first of `ancestors` (nearest first) with a pinned plan. The
+    /// second value is that ancestor when the plan is inherited.
+    pub fn plan_reader(&self, caller: &AgentCaller, ancestors: &[String]) -> (AgentCaller, Option<String>) {
+        if self.pinned_plan(caller).is_some() {
+            return (caller.clone(), None);
+        }
+        for ancestor in ancestors {
+            let scoped = AgentCaller { work_item_id: Some(ancestor.clone()), ..caller.clone() };
+            if self.pinned_plan(&scoped).is_some() {
+                return (scoped, Some(ancestor.clone()));
+            }
+        }
+        (caller.clone(), None)
+    }
+
     /// The `REQ` ids of the plan pinned for a project item. `Err` names why
     /// there is nothing to check against: no pinned plan, no requirements
     /// matrix, a plan stored on another device, or one that does not parse.

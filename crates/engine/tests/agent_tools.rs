@@ -14029,10 +14029,14 @@ async fn artifact_get_plan_falls_back_to_the_project_plan_and_lists_its_living_d
     assert_eq!(reply["inheritedFromItemId"], p.project);
     let docs: Vec<&str> = reply["livingDocs"]["rows"].as_array().unwrap().iter().map(|r| r["docId"].as_str().unwrap()).collect();
     assert_eq!(docs, ["repo:docs/a.md"]);
+    let slice = tool(&rig, &worker, "context_read_slice", json!({ "target": "plan", "reason": "inherited plan" })).await.unwrap();
+    assert!(slice["text"].as_str().is_some_and(|t| !t.is_empty()), "{slice}");
 
-    // Another project's chat gets neither.
+    // Another project's chat gets neither the plan nor this project's rows.
     let (_l, outsider) = mint_token(&rig, OUTSIDE_CHAT);
-    let reply = get_plan(outsider).await;
+    let reply = get_plan(outsider.clone()).await;
     assert!(reply["artifactId"].is_null() && reply.get("inheritedFromItemId").is_none(), "{reply}");
-    assert!(reply["livingDocs"]["rows"].as_array().is_none_or(|r| r.is_empty()), "{reply}");
+    assert_eq!(reply["livingDocs"]["projectId"], p.other);
+    assert_eq!(reply["livingDocs"]["rows"], json!([]));
+    assert!(tool(&rig, &outsider, "context_read_slice", json!({ "target": "plan", "reason": "x" })).await.is_err());
 }

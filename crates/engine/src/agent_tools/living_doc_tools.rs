@@ -84,16 +84,21 @@ impl AgentToolsService {
         serde_json::to_value(reply).map_err(|e| AgentToolError::invalid(e.to_string()))
     }
 
-    /// The item's ancestors, nearest first (the item itself excluded).
-    pub(super) fn item_ancestors(&self, space_id: &str, item: Option<&str>) -> Vec<String> {
+    /// The item's ancestors up to and including its project root, nearest
+    /// first (the item itself excluded). Empty outside a project.
+    pub(super) fn project_ancestors(&self, space_id: &str, item: Option<&str>) -> Vec<String> {
         let snapshot = self.work_outline.snapshot(space_id);
+        let Some(root) = item.and_then(|id| snapshot.project_root(id)).map(|root| root.id.clone()) else {
+            return Vec::new();
+        };
         let mut chain = Vec::new();
         let mut cursor = item.and_then(|id| snapshot.item(id)).and_then(|i| i.parent_work_item_id.clone());
         while let Some(id) = cursor {
             if chain.len() > snapshot.items.len() {
                 break;
             }
-            cursor = snapshot.item(&id).and_then(|i| i.parent_work_item_id.clone());
+            let at_root = id == root;
+            cursor = if at_root { None } else { snapshot.item(&id).and_then(|i| i.parent_work_item_id.clone()) };
             chain.push(id);
         }
         chain
