@@ -1043,6 +1043,10 @@ Keep using that checkout as it is. Only if it is gone or damaged, restore the co
         let eligible: Eligibility = Box::new(move |chat_id| {
             let ws = &eligible_workspace;
             let chat = ws.chat(chat_id).ok().flatten().filter(|c| !c.archived)?;
+            // Interactive chats stop here, before any hand-off lookups.
+            if chat.parent_chat_id.is_none() {
+                return None;
+            }
             if !is_governed_worker(
                 chat.parent_chat_id.as_deref(),
                 ws.chat_in_standing_role(chat_id),
