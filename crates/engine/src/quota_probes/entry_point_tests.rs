@@ -1641,6 +1641,61 @@ async fn an_overridden_claim_starts_a_capped_provider_without_a_reservation() {
 }
 
 #[tokio::test]
+async fn an_overridden_chat_is_admitted_and_the_providers_own_error_reaches_it_unchanged() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::BalancedFailover).await;
+    // Claude is past every cap, so without the override this turn is held.
+    fixture.reading(Provider::ClaudeCode, 0.99);
+    fixture.poll();
+    let mut settings = crate::quota_settings::QuotaSettings::default();
+    settings.overrides.push(crate::quota_settings::QuotaOverride {
+        scope: crate::quota_settings::OverrideScope::Space { space_id: "quota-space".into() },
+        until: None,
+    });
+    crate::quota_settings::save(fixture.core.workspace.store_root(), &settings).unwrap();
+
+    let mut states = fixture.core.sessions.watch_sessions();
+    // The harness answers this prompt with its own startup error.
+    let reply = fixture
+        .create(&Fixture::args("override-error", "quota fixture manual retry"))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if states.borrow_and_update().iter().any(|session| {
+                session.chat_id == reply.chat_id
+                    && session.status == mast_proto::SessionStatus::Errored
+            }) {
+                break;
+            }
+            states.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("the provider's error ends the turn");
+    // The turn reached the provider: no quota hold, no reservation.
+    assert_eq!(fixture.starts("quota fixture manual retry"), [HarnessId::ClaudeCode]);
+    assert_eq!(fixture.broker.reservations_issued(), 0);
+    let handle = fixture.core.doc_host.open(&reply.chat_id).unwrap();
+    let errors: Vec<String> = handle
+        .doc()
+        .read_entries()
+        .unwrap()
+        .into_iter()
+        .flat_map(|entry| entry.parts)
+        .filter_map(|part| match part {
+            mast_doc::MessagePart::Error { .. } => Some(format!("{part:?}")),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        errors.iter().any(|e| e.contains("synthetic startup error")),
+        "the provider's error is passed through: {errors:?}"
+    );
+    assert!(!errors.iter().any(|e| e.to_lowercase().contains("quota")), "{errors:?}");
+    fixture.core.shutdown().await;
+}
+
+#[tokio::test]
 async fn an_overridden_launch_is_never_rerouted_off_its_capped_provider() {
     let fixture = Fixture::new(ProviderQuotaPolicy::BalancedFailover).await;
     fixture.reading(Provider::ClaudeCode, 0.99);

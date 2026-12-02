@@ -76,20 +76,18 @@ pub fn claim_submission(
     route: &AccountRoute,
     model: Option<&str>,
     estimated_share: f32,
-    overridden: bool,
 ) -> Result<SubmissionQuota, EngineError> {
     if store.quota_attempt_state(attempt.attempt_id)? == Some(QuotaAttemptState::Claimed) {
         return Ok(SubmissionQuota::AlreadyClaimed);
     }
     let operation_id = store.quota_operation(attempt.chat_id, attempt.operation_id)?;
-    let checked = broker.dispatch_on_source_scoped(
+    let checked = broker.dispatch_on_source_for_model(
         provider,
         &route.source,
         route.account,
         route.unverified_because,
         model,
         estimated_share,
-        overridden,
     );
     let write = || -> Result<QuotaWrite, EngineError> {
         let receipt = serde_json::to_string(&Receipt {
@@ -202,7 +200,6 @@ mod tests {
                 &AccountRoute::default_login(Some(account)),
                 None,
                 0.02,
-                false,
             )
             .unwrap()
         };

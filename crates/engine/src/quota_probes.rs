@@ -613,7 +613,7 @@ impl QuotaService {
                 matched.push(provider);
             }
         }
-        match broker.preview_launch_scoped(pinned, model, LAUNCH_COST, &matched, overridden) {
+        match broker.preview_launch_explained(pinned, model, LAUNCH_COST, &matched) {
             (Decision::Dispatch(provider), Some(why)) if provider != pinned => {
                 (LaunchQuota::Reroute(harness(provider), why), None)
             }
@@ -846,7 +846,6 @@ impl TurnGate {
             &route,
             model,
             LAUNCH_COST,
-            overridden,
         )? {
             SubmissionQuota::Proceed { reservation } => {
                 let account = route
@@ -887,11 +886,6 @@ impl TurnGate {
                     }
                     AdmissionVerdict::AccountRemoved => "the chat's login was removed".into(),
                     AdmissionVerdict::PinCleared => "the chat's login changed".into(),
-                    AdmissionVerdict::Overridden => "the submission could not be admitted".into(),
-                    AdmissionVerdict::OverriddenExhausted => {
-                        "the provider's own usage limit is exhausted (quota override active)"
-                            .into()
-                    }
                 };
                 let recovery = admission.verdict.recovery().map(|step| {
                     format!(
