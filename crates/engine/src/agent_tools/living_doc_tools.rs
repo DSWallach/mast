@@ -26,6 +26,10 @@ struct Args {
     linked_req_ids: Option<Vec<String>>,
     #[serde(default)]
     watch_globs: Vec<String>,
+    #[serde(default)]
+    commit: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
 }
 
 fn refuse(code: AgentToolErrorCode, message: impl Into<String>) -> AgentToolError {
@@ -58,6 +62,13 @@ impl AgentToolsService {
                 "only the project's Manager, a Lead of the project or an admin chat can register Living Docs",
             ));
         }
+        let exempting = args.op.as_deref().map(str::trim) == Some("exempt");
+        if exempting && !(admin || manager) {
+            return Err(refuse(
+                AgentToolErrorCode::Forbidden,
+                "only the project's Manager or an admin chat can exempt a land from doc debt",
+            ));
+        }
         crate::living_docs::env::require_hosting(&self.workspace, &space)
             .map_err(|message| refuse(AgentToolErrorCode::Unsupported, message))?;
         let store = self
@@ -65,6 +76,15 @@ impl AgentToolsService {
             .pending_handoffs
             .living_docs()
             .ok_or_else(|| refuse(AgentToolErrorCode::Unsupported, "the living-docs ledger is unavailable on this engine"))?;
+        if exempting {
+            let reason = non_empty(args.reason).ok_or_else(|| refuse(AgentToolErrorCode::Invalid, "an exemption needs a reason"))?;
+            let commit = non_empty(args.commit).ok_or_else(|| refuse(AgentToolErrorCode::Invalid, "name the commit that lands (commit)"))?;
+            let doc_id = register::normalize_doc_id(&args.doc).map_err(|message| refuse(AgentToolErrorCode::Invalid, message))?;
+            let applies = store
+                .record_exempt(&project, &doc_id, &commit, &reason)
+                .map_err(|message| refuse(AgentToolErrorCode::Invalid, message))?;
+            return Ok(serde_json::json!({ "docId": doc_id, "commit": commit, "exempt": true, "applies": applies }));
+        }
         let artifacts = super::lock(&self.artifacts)
             .clone()
             .ok_or_else(|| refuse(AgentToolErrorCode::Unsupported, "planning artifacts are not available on this engine"))?;

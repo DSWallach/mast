@@ -13953,6 +13953,41 @@ async fn living_doc_register_is_for_the_projects_manager_lead_and_admin_only() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn only_a_manager_or_admin_can_exempt_a_land_and_must_give_a_reason() {
+    use mast_proto::StandingRoleKind;
+    let (rig, p) = living_doc_rig().await;
+    let exempt = |token: String, key: &'static str, reason: Value| {
+        let rig = &rig;
+        let project = p.project.clone();
+        async move {
+            tool(rig, &token, "living_doc_register", json!({ "doc": "docs/a.md", "op": "exempt", "commit": "c1", "reason": reason, "projectId": project, "idempotencyKey": key })).await
+        }
+    };
+    let (_l, manager) = mint_token(&rig, CHAT);
+    tool(&rig, &manager, "living_doc_register", json!({ "doc": "docs/a.md", "projectId": p.project, "idempotencyKey": "ex-reg" })).await.unwrap();
+    // A Lead of the project and a role-less chat are refused.
+    rig.core.workspace.adopt_standing_role(StandingRoleKind::Lead, &p.ticket, HAND_CHAT, &[]).unwrap();
+    for chat in [HAND_CHAT, OTHER_CHAT] {
+        let (_l, token) = mint_token(&rig, chat);
+        let err = exempt(token, "ex-denied", json!("version bump")).await.unwrap_err();
+        assert!(err.contains("only the project's Manager or an admin") || err.contains("not available") || err.contains("forbidden"), "{chat}: {err}");
+    }
+    assert!(rig.client.call(methods::GET_LIVING_DOCS, json!({ "projectId": p.project })).await.unwrap().get("exemptReceipts").is_none_or(|r| r.as_array().is_none_or(|a| a.is_empty())));
+    // A reason is required.
+    for reason in [json!(""), json!("   "), Value::Null] {
+        let err = exempt(manager.clone(), "ex-blank", reason).await.unwrap_err();
+        assert!(err.contains("needs a reason"), "{err}");
+    }
+    // The Manager records it; an admin may too.
+    let reply = exempt(manager.clone(), "ex-mgr", json!("version bump")).await.unwrap();
+    assert_eq!((reply["exempt"].as_bool(), reply["applies"].as_bool()), (Some(true), Some(true)));
+    extra_chat(&rig, "chat-ex-admin", &p.bystander).await;
+    rig.core.sessions.agent_tokens().admin().grant("chat-ex-admin", SPACE, Some(600), true);
+    let (_l, admin) = mint_token(&rig, "chat-ex-admin");
+    assert_eq!(exempt(admin, "ex-admin", json!("typo")).await.unwrap()["exempt"], true);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn living_doc_register_tool_takes_watch_globs_and_refuses_unsafe_ones() {
     let (rig, p) = living_doc_rig().await;
     let (_l, manager) = mint_token(&rig, CHAT);

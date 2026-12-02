@@ -1981,7 +1981,9 @@ pub mod agent_tools {
             tool: tools::LIVING_DOC_REGISTER,
             required: &[p("doc", "repo path or artifact:<id>"), KEY_CREATE],
             optional: &[
-                p("op", "register (default) or unregister"),
+                p("op", "register (default), unregister or exempt"),
+                p("commit", "exempt: the SHA that lands"),
+                p("reason", "exempt: why no doc update is needed"),
                 p("owner", "owner item in the project"),
                 p("linkedReqIds", "plan REQ ids; [] clears"),
                 p("projectId", "defaults to your project"),
