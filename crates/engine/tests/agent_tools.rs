@@ -13879,3 +13879,114 @@ async fn both_approved_build_tools_say_so_when_the_engine_has_no_build_queue() {
     .unwrap_err();
     assert!(control.contains("build queue is unavailable"), "{control}");
 }
+
+// ---- living_doc_register / RegisterLivingDoc -------------------------------
+
+const PLAN_EXAMPLE: &str = include_str!("../../../docs/artifact-kit/plan-example.json");
+
+/// The example plan with `reqs` requirements (REQ-1..N), each traced to a ticket.
+fn plan_with_reqs(reqs: usize) -> String {
+    let mut v: Value = serde_json::from_str(PLAN_EXAMPLE).unwrap();
+    let ids: Vec<String> = v["tickets"].as_array().unwrap().iter().map(|t| t["id"].as_str().unwrap().to_owned()).collect();
+    for i in 0..ids.len() {
+        v["tickets"][i]["contextPacket"] = json!({"tier": 2, "estimatedTokens": 4000});
+    }
+    v["requirements"] = json!((1..=reqs)
+        .map(|n| json!({"id": format!("REQ-{n}"), "text": "r", "tickets": [ids[0]], "acceptanceCommands": ["cargo test"], "docRequirements": ["docs/a.md"]}))
+        .collect::<Vec<_>>());
+    v.to_string()
+}
+
+async fn living_doc_rig() -> (Rig, ProjectRig) {
+    let (rig, p) = manager_rig().await;
+    std::fs::create_dir_all(std::path::Path::new(&rig.space_path).join("docs")).unwrap();
+    std::fs::write(std::path::Path::new(&rig.space_path).join("docs/a.md"), "# A\n").unwrap();
+    (rig, p)
+}
+
+async fn extra_chat(rig: &Rig, chat: &str, item: &str) {
+    rig.client
+        .call(methods::MUTATE, json!({ "op": "createChat", "chatId": chat, "spaceId": SPACE, "deviceId": rig.core.device_id }))
+        .await
+        .unwrap();
+    assign_chat(rig, &format!("lr-{chat}"), chat, item).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn living_doc_register_is_for_the_projects_manager_lead_and_admin_only() {
+    use mast_proto::StandingRoleKind;
+    let (rig, p) = living_doc_rig().await;
+    let reg = |token: String, key: &'static str| {
+        let rig = &rig;
+        let project = p.project.clone();
+        async move { tool(rig, &token, "living_doc_register", json!({ "doc": "docs/a.md", "projectId": project, "idempotencyKey": key })).await }
+    };
+    // Another project's Manager and Lead, and a Worker of the project.
+    extra_chat(&rig, "chat-lr-mgr2", &p.other_tickets).await;
+    rig.core.workspace.adopt_standing_role(StandingRoleKind::Manager, &p.other, "chat-lr-mgr2", &[]).unwrap();
+    rig.core.workspace.adopt_standing_role(StandingRoleKind::Lead, &p.other_tickets, OUTSIDE_CHAT, &[]).unwrap();
+    for (chat, why) in [("chat-lr-mgr2", "other Manager"), (OUTSIDE_CHAT, "other Lead"), (OTHER_CHAT, "role-less chat")] {
+        let (_l, token) = mint_token(&rig, chat);
+        let err = reg(token, "lr-denied").await.unwrap_err();
+        assert!(err.contains("only the project's Manager") || err.contains("not available") || err.contains("forbidden"), "{why}: {err}");
+    }
+    let none = rig.client.call(methods::GET_LIVING_DOCS, json!({ "projectId": p.project })).await.unwrap();
+    assert!(none["rows"].as_array().is_none_or(|r| r.is_empty()), "refused callers wrote nothing: {none}");
+    // A Worker started inside the project is not given the tool.
+    let (_l, worker) = mint_token(&rig, HAND_CHAT);
+    let err = reg(worker, "lr-worker").await.unwrap_err();
+    assert!(err.contains("not available") || err.contains("only the project's Manager"), "{err}");
+
+    // The Manager, a Lead of the project and an admin chat succeed.
+    let (_l, manager) = mint_token(&rig, CHAT);
+    let reply = reg(manager, "lr-mgr").await.unwrap();
+    assert_eq!(reply["row"]["docId"], "repo:docs/a.md");
+    assert_eq!(reply["row"]["registered"], true);
+    rig.core.workspace.adopt_standing_role(StandingRoleKind::Lead, &p.ticket, HAND_CHAT, &[]).unwrap();
+    let (_l, lead) = mint_token(&rig, HAND_CHAT);
+    let reply = reg(lead, "lr-lead").await.unwrap();
+    assert_eq!(reply["changed"], false, "same fields: nothing to write");
+    extra_chat(&rig, "chat-lr-admin", &p.bystander).await;
+    rig.core.sessions.agent_tokens().admin().grant("chat-lr-admin", SPACE, Some(600), true);
+    let (_l, admin) = mint_token(&rig, "chat-lr-admin");
+    assert_eq!(reg(admin, "lr-admin").await.unwrap()["row"]["registered"], true);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn register_living_doc_rpc_registers_replays_and_flags_a_requirement_the_plan_dropped() {
+    let (rig, p) = living_doc_rig().await;
+    // The project's plan is pinned on the project item itself.
+    extra_chat(&rig, "chat-lr-plan", &p.project).await;
+    let (_l, manager) = mint_token(&rig, "chat-lr-plan");
+    let plan_file = std::path::Path::new(&rig.space_path).join("plan.json");
+    let publish = |reqs: usize, key: &'static str| {
+        std::fs::write(&plan_file, plan_with_reqs(reqs)).unwrap();
+        tool(&rig, &manager, "artifact_publish", json!({ "path": "plan.json", "title": "Plan", "role": "plan", "kind": "plan", "note": "n", "pinAsPlan": true, "idempotencyKey": key }))
+    };
+    publish(2, "lr-plan-1").await.unwrap();
+    let register = |key: &str, reqs: Value| {
+        rig.client.call(
+            methods::REGISTER_LIVING_DOC,
+            json!({ "spaceId": SPACE, "projectId": p.project, "docId": "docs/a.md", "linkedReqIds": reqs, "operationId": key }),
+        )
+    };
+    let first = register("rpc-1", json!(["REQ-1", "REQ-2"])).await.unwrap();
+    assert_eq!(first["changed"], true);
+    assert_eq!(first["row"]["linkedReqIds"], json!(["REQ-1", "REQ-2"]));
+    let replay = register("rpc-1", json!(["REQ-1", "REQ-2"])).await.unwrap();
+    assert_eq!((replay["replayed"].as_bool(), replay["changed"].as_bool()), (Some(true), Some(false)));
+    assert!(register("rpc-1", json!(["REQ-1"])).await.is_err(), "the same key with other inputs");
+    assert!(register("rpc-2", json!(["REQ-7"])).await.is_err(), "an id the plan does not have");
+
+    let read = || rig.client.call(methods::GET_LIVING_DOCS, json!({ "projectId": p.project, "spaceId": SPACE }));
+    assert!(read().await.unwrap().get("staleReqIds").is_none());
+    // The plan loses REQ-2: the link stays stored and is reported stale.
+    publish(1, "lr-plan-2").await.unwrap();
+    let reply = read().await.unwrap();
+    assert_eq!(reply["rows"][0]["linkedReqIds"], json!(["REQ-1", "REQ-2"]));
+    assert_eq!(reply["staleReqIds"], json!({ "repo:docs/a.md": ["REQ-2"] }));
+    // Without `spaceId` there is no plan to compare against.
+    let bare = rig.client.call(methods::GET_LIVING_DOCS, json!({ "projectId": p.project })).await.unwrap();
+    assert!(bare.get("staleReqIds").is_none());
+    assert!(register("rpc-3", json!(["REQ-2"])).await.is_err(), "a dropped id cannot be linked again");
+}

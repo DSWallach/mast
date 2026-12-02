@@ -101,3 +101,76 @@ impl RegisterEnv for LedgerEnv<'_> {
 fn input_key(project: &str, operation_id: &str, inputs: &str) -> String {
     format!("living-doc:in:{project}:{operation_id}:{}", mast_proto::work_outline::derive_id(inputs, "living-doc-inputs"))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workspace_host::WorkspaceHostConfig;
+    use std::sync::Arc;
+
+    fn host() -> (tempfile::TempDir, WorkspaceHost) {
+        let dir = tempfile::tempdir().unwrap();
+        let host = WorkspaceHost::open(
+            Arc::new(mast_sync::DocsStore::open(dir.path()).unwrap()),
+            WorkspaceHostConfig {
+                device_id: "dev".into(),
+                device_name: "Dev".into(),
+                platform: "linux".into(),
+                org_id: "org".into(),
+                user_id: "user".into(),
+                edge: None,
+            },
+        )
+        .unwrap();
+        (dir, host)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn require_hosting_names_the_device_that_hosts_the_ledger() {
+        let (_dir, host) = host();
+        host.create_space("mine", "dev", "/tmp/mine", None, false).unwrap();
+        host.create_space("theirs", "other-dev", "/tmp/theirs", None, false).unwrap();
+        assert_eq!(require_hosting(&host, "mine").unwrap().id, "mine");
+        let remote = require_hosting(&host, "theirs").unwrap_err();
+        assert!(remote.contains("hosted on device other-dev"), "{remote}");
+        assert!(require_hosting(&host, "nope").unwrap_err().contains("not known"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_repo_file_hash_is_its_git_blob_and_never_escapes_the_checkout() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("docs")).unwrap();
+        std::fs::write(root.path().join("docs/a.md"), "hello\n").unwrap();
+        std::fs::write(outside.path().join("secret.md"), "secret\n").unwrap();
+        // `git hash-object` of "hello\n".
+        assert_eq!(
+            repo_file_hash(root.path(), "docs/a.md").unwrap().as_deref(),
+            Some("ce013625030ba8dba906f756967f9e9ca394464a")
+        );
+        // A missing file and a directory are "no such document", not errors.
+        assert_eq!(repo_file_hash(root.path(), "docs/gone.md").unwrap(), None);
+        assert_eq!(repo_file_hash(root.path(), "docs").unwrap(), None);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(outside.path().join("secret.md"), root.path().join("docs/link.md")).unwrap();
+            std::os::unix::fs::symlink(outside.path(), root.path().join("out")).unwrap();
+            assert_eq!(repo_file_hash(root.path(), "docs/link.md").unwrap(), None, "a symlinked file");
+            assert_eq!(repo_file_hash(root.path(), "out/secret.md").unwrap(), None, "a symlinked directory");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_replay_key_is_per_project_operation_and_inputs() {
+        let (_dir, host) = host();
+        let artifacts = ArtifactsService::new(host.clone());
+        let snapshot = mast_doc::materialize_work_outline("s", &host.work_outline_inputs("s"));
+        let env = LedgerEnv { workspace: &host, artifacts: &artifacts, snapshot: &snapshot, space_id: "s" };
+        assert!(!env.replayed("p", "op", "in").unwrap());
+        env.mark_applied("p", "op", "in").unwrap();
+        assert!(env.replayed("p", "op", "in").unwrap());
+        assert!(env.replayed("p", "op", "other").unwrap_err().contains("different inputs"));
+        assert!(!env.replayed("q", "op", "in").unwrap(), "another project's operation id is its own");
+        assert_ne!(input_key("p", "op", "a"), input_key("p", "op", "b"));
+    }
+}

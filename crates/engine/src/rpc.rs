@@ -358,8 +358,7 @@ impl EngineRpc {
     /// `RegisterLivingDoc`: a plain fn, so the arm adds nothing to `handle`'s frame.
     fn register_living_doc(&self, params: serde_json::Value) -> Result<RpcReply, RpcError> {
         let p: mast_proto::RegisterLivingDocParams = parse_params(params)?;
-        let space = crate::living_docs::env::require_hosting(&self.workspace, &p.space_id).map_err(RpcError::Failed)?;
-        let _ = space;
+        crate::living_docs::env::require_hosting(&self.workspace, &p.space_id).map_err(RpcError::Failed)?;
         let store = self
             .sessions
             .agent_tokens()
