@@ -321,6 +321,7 @@ pub mod account_home;
 pub mod claude;
 pub mod codex;
 mod context_profile;
+mod launch_policy;
 pub mod cursor;
 pub(crate) mod executable;
 pub(crate) mod jsonrpc;

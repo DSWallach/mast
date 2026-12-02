@@ -1041,7 +1041,7 @@ fn antigravity_session_params_include_mcp_servers_and_system_prompt_append() {
         transition: mast_proto::InstructionTransition::Fresh,
     });
     let tools = crate::AgentToolsInjection {
-        claude_tool_set: None,
+        tool_policy: None,
         server_name: "mast-agent".into(),
         command: PathBuf::from("/usr/local/bin/mast"),
         args: vec!["mcp".into()],
@@ -1366,7 +1366,7 @@ fn interactive_antigravity_launch_argv_and_session_params_are_unchanged() {
     // When Mast injects agent tools for Antigravity, configure_catalog selects
     // the compact profile over the same mast-agent server entry.
     let mut tools = crate::AgentToolsInjection {
-        claude_tool_set: None,
+        tool_policy: None,
         server_name: "mast-agent".into(),
         command: PathBuf::from("/opt/mast/bin/mast"),
         args: vec!["mcp".into()],
@@ -1388,4 +1388,31 @@ fn interactive_antigravity_launch_argv_and_session_params_are_unchanged() {
             ]
         }])
     );
+}
+
+#[test]
+fn launch_tool_policy_leaves_antigravity_session_params_unchanged() {
+    // ACP has no native tool allowlist: the policy is logged as unenforced
+    // (launch_policy::warn_unenforced), never faked into the wire params.
+    let req: RunRequest = serde_json::from_value(json!({
+        "prompt": "hi", "model": "gemini-4-argon", "reasoning": "high",
+        "cwd": "/work", "sandbox": "workspace-write", "resume": null
+    }))
+    .unwrap();
+    let mut tools = crate::AgentToolsInjection {
+        tool_policy: None,
+        server_name: "mast-agent".into(),
+        command: PathBuf::from("/opt/mast/bin/mast"),
+        args: vec!["mcp".into()],
+        env: Default::default(),
+    };
+    tools.configure_catalog(HarnessId::Antigravity);
+    let before = build_session_params(HarnessId::Antigravity, &req, Some(&tools), None);
+    tools.tool_policy = Some(crate::agent_tools::LaunchToolPolicy {
+        role: mast_proto::LaunchRole::Worker,
+        extra_tools: vec!["Skill".into()],
+    });
+    let after = build_session_params(HarnessId::Antigravity, &req, Some(&tools), None);
+    assert_eq!(before, after);
+    assert_eq!(after["mcpServers"][0]["env"][0]["value"], "compact");
 }

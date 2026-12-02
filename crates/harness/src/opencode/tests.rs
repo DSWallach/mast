@@ -2019,7 +2019,7 @@ async fn spawned_server_gets_the_mast_mcp_server_in_its_inline_config() {
     .unwrap();
     std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
     let tools = crate::AgentToolsInjection {
-        claude_tool_set: None,
+        tool_policy: None,
         server_name: "mast-agent".into(),
         command: PathBuf::from("/opt/zeron/bin/zeron"),
         args: vec!["mcp".into()],

@@ -24,9 +24,11 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-/// Built-in Claude tools selected by the engine for an autonomous run.
+/// The lean launch tool policy the engine selects for an autonomous run;
+/// each adapter translates it (see `launch_policy`). `extra_tools` are
+/// harness-native names.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ClaudeToolSet {
+pub struct LaunchToolPolicy {
     pub role: mast_proto::LaunchRole,
     pub extra_tools: Vec<String>,
 }
@@ -35,7 +37,7 @@ pub struct ClaudeToolSet {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentToolsInjection {
     /// Host-side launch metadata, omitted from the MCP server config.
-    pub claude_tool_set: Option<ClaudeToolSet>,
+    pub tool_policy: Option<LaunchToolPolicy>,
     /// MCP server name (`mast-agent`).
     pub server_name: String,
     /// Executable to spawn (the running `mast` binary).
@@ -246,7 +248,7 @@ mod tests {
 
     fn injection() -> AgentToolsInjection {
         AgentToolsInjection {
-            claude_tool_set: None,
+            tool_policy: None,
             server_name: "mast-agent".into(),
             command: PathBuf::from("/opt/mast/bin/mast"),
             args: vec!["mcp".into()],

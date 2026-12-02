@@ -1192,6 +1192,13 @@ async fn run_session(session: Session) {
     if let Some(profile) = profile {
         context_profile::apply(&mut start_params, profile);
     }
+    if !title_only {
+        context_profile::apply_launch_policy(
+            &mut start_params,
+            profile,
+            agent_tools.as_ref().and_then(|tools| tools.tool_policy.as_ref()),
+        );
+    }
     let mcp_tools = crate::context_profile::injected_server(profile, agent_tools.as_ref());
     with_agent_tools(&mut start_params, mcp_tools);
 
@@ -2430,7 +2437,7 @@ mod tests {
         let mut start = thread_start_params(&request, false);
         assert_eq!(start["config"]["model_context_window"], json!(872000));
         let tools = crate::AgentToolsInjection {
-            claude_tool_set: None,
+            tool_policy: None,
             server_name: "mast-agent".into(), command: "/opt/mast".into(),
             args: vec!["mcp".into()], env: Default::default(),
         };
@@ -2537,7 +2544,7 @@ mod tests {
     #[test]
     fn agent_tools_ride_thread_start_and_resume_config() {
         let tools = crate::AgentToolsInjection {
-            claude_tool_set: None,
+            tool_policy: None,
             server_name: "mast-agent".into(),
             command: std::path::PathBuf::from("/opt/mast/bin/mast"),
             args: vec!["mcp".into()],

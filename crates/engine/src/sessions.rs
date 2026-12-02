@@ -631,15 +631,14 @@ impl SessionsEngine {
         // The harness scrubs a sandboxed worker's child environment (P12) only
         // on this flag; it cannot see roles itself.
         stamp_worker_flag(&mut injection, self.is_task_worker_chat(&chat, &space_id));
-        if harness.id() == HarnessId::ClaudeCode {
-            let workspace = self.inner.workspace()?;
-            let spec = workspace.chat_task_spec(&chat.id, &space_id);
-            injection.claude_tool_set = claude_tool_set_for(
-                chat.parent_chat_id.is_some(),
-                spec,
-                workspace.chat_launch_role(&chat.id).as_deref(),
-            );
-        }
+        // The lean tool policy is harness-neutral; each adapter translates it.
+        let workspace = self.inner.workspace()?;
+        let spec = workspace.chat_task_spec(&chat.id, &space_id);
+        injection.tool_policy = launch_tool_policy_for(
+            chat.parent_chat_id.is_some(),
+            spec,
+            workspace.chat_launch_role(&chat.id).as_deref(),
+        );
         Some((lease, injection))
     }
 
@@ -7102,12 +7101,12 @@ fn is_task_worker(
         && assigned_role == Some(mast_proto::AgentRoleProfile::Worker)
 }
 
-/// Built-in Claude tools for an autonomous child run, or `None` to keep Claude's defaults.
-fn claude_tool_set_for(
+/// The lean tool policy for an autonomous child run, or `None` to keep the harness's defaults.
+fn launch_tool_policy_for(
     has_parent: bool,
     spec: Option<mast_proto::WorkItemTaskSpec>,
     launch_role: Option<&str>,
-) -> Option<mast_harness::agent_tools::ClaudeToolSet> {
+) -> Option<mast_harness::agent_tools::LaunchToolPolicy> {
     use mast_proto::{LaunchRole, TaskRole};
     let spec = spec.filter(|spec| has_parent && spec.required_report && spec.claude_restrict_tools != Some(false))?;
     let role = match launch_role {
@@ -7121,12 +7120,12 @@ fn claude_tool_set_for(
             TaskRole::Implementer | TaskRole::TestAuthor | TaskRole::DocWriter => LaunchRole::Worker,
         },
     };
-    Some(mast_harness::agent_tools::ClaudeToolSet { role, extra_tools: spec.extra_tools })
+    Some(mast_harness::agent_tools::LaunchToolPolicy { role, extra_tools: spec.extra_tools })
 }
 
 #[cfg(test)]
-mod claude_tool_set_tests {
-    use super::claude_tool_set_for;
+mod launch_tool_policy_tests {
+    use super::launch_tool_policy_for;
     use mast_proto::{LaunchRole, TaskRole, WorkItemTaskSpec};
 
     fn spec(role: TaskRole) -> WorkItemTaskSpec {
@@ -7137,7 +7136,7 @@ mod claude_tool_set_tests {
 
     #[test]
     fn launch_role_and_task_role_pick_the_tool_set_role() {
-        let role = |spec, launch| claude_tool_set_for(true, Some(spec), launch).unwrap().role;
+        let role = |spec, launch| launch_tool_policy_for(true, Some(spec), launch).unwrap().role;
         assert_eq!(role(spec(TaskRole::Implementer), Some("reviewer")), LaunchRole::Reviewer);
         assert_eq!(role(spec(TaskRole::Implementer), Some("verifier")), LaunchRole::Verifier);
         for launch in ["lead", "manager", "coordinator"] {
@@ -7147,19 +7146,19 @@ mod claude_tool_set_tests {
         assert_eq!(role(spec(TaskRole::SpecAuditor), None), LaunchRole::Verifier);
         assert_eq!(role(spec(TaskRole::LeadIntegrator), None), LaunchRole::Coordinator);
         assert_eq!(role(spec(TaskRole::DocWriter), Some("other")), LaunchRole::Worker);
-        assert_eq!(claude_tool_set_for(true, Some(spec(TaskRole::Implementer)), None).unwrap().extra_tools, ["Skill"]);
+        assert_eq!(launch_tool_policy_for(true, Some(spec(TaskRole::Implementer)), None).unwrap().extra_tools, ["Skill"]);
     }
 
     #[test]
-    fn opt_out_missing_report_or_no_parent_keep_claude_defaults() {
+    fn opt_out_missing_report_or_no_parent_keep_harness_defaults() {
         let mut opted_out = spec(TaskRole::Implementer);
         opted_out.claude_restrict_tools = Some(false);
-        assert!(claude_tool_set_for(true, Some(opted_out), None).is_none());
+        assert!(launch_tool_policy_for(true, Some(opted_out), None).is_none());
         let mut no_report = spec(TaskRole::Implementer);
         no_report.required_report = false;
-        assert!(claude_tool_set_for(true, Some(no_report), None).is_none());
-        assert!(claude_tool_set_for(false, Some(spec(TaskRole::Implementer)), None).is_none());
-        assert!(claude_tool_set_for(true, None, None).is_none());
+        assert!(launch_tool_policy_for(true, Some(no_report), None).is_none());
+        assert!(launch_tool_policy_for(false, Some(spec(TaskRole::Implementer)), None).is_none());
+        assert!(launch_tool_policy_for(true, None, None).is_none());
     }
 }
 
@@ -7190,7 +7189,7 @@ mod worker_scrub_tests {
 
     fn injection(preset: Option<&str>) -> AgentToolsInjection {
         AgentToolsInjection {
-            claude_tool_set: None,
+            tool_policy: None,
             server_name: "mast-agent".into(),
             command: "/bin/true".into(),
             args: Vec::new(),

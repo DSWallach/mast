@@ -779,32 +779,16 @@ fn check_agent_option(request: &RunRequest) -> Result<(), HarnessError> {
     crate::agent_definition::request_agent(HarnessId::ClaudeCode, request).map(|_| ())
 }
 
-/// The one place Claude's `--tools` is emitted. An explicit Space profile
-/// (`capabilities`) wins over the engine's role default; the task spec's
-/// `extra_tools` are Claude-native names appended to either.
+/// The one place Claude's `--tools` is emitted: the shared launch policy
+/// (`launch_policy::resolve`) translated to Claude's built-in names. The task
+/// spec's `extra_tools` are Claude-native names appended to the list.
 fn claude_tools_arg(
     profile: Option<&mast_proto::context_profile::ContextProfile>,
-    tool_set: Option<&crate::agent_tools::ClaudeToolSet>,
+    policy: Option<&crate::agent_tools::LaunchToolPolicy>,
 ) -> Option<String> {
-    use mast_proto::context_profile::Capability;
-
-    let mut tools = match profile.and_then(|profile| profile.capabilities.as_deref()) {
-        Some(capabilities) => context_profile::tools_for(capabilities),
-        None => {
-            let tool_set = tool_set?;
-            // Subagents are part of every autonomous role's default; a profile's
-            // explicit `capabilities` is how a Space takes them away.
-            let capabilities = [
-                Capability::Shell,
-                Capability::Edit,
-                Capability::Search,
-                Capability::Mcp(String::new()),
-                Capability::Subagents,
-            ];
-            context_profile::tools_for(&capabilities)
-        }
-    };
-    for tool in tool_set.map(|set| set.extra_tools.as_slice()).unwrap_or_default() {
+    let resolved = crate::launch_policy::resolve(profile, policy)?;
+    let mut tools = context_profile::tools_for(&resolved.capabilities);
+    for tool in &resolved.extra_tools {
         // Claude treats separators and the literal "default" specially.
         let valid = !tool.is_empty()
             && tool != "default"
@@ -838,7 +822,7 @@ fn apply_tool_mode(
             "",
         ]);
     } else if let Some(list) =
-        claude_tools_arg(profile, agent_tools.and_then(|tools| tools.claude_tool_set.as_ref()))
+        claude_tools_arg(profile, agent_tools.and_then(|tools| tools.tool_policy.as_ref()))
     {
         cmd.arg("--tools").arg(list);
     }
@@ -1859,7 +1843,7 @@ mod tests {
             (LaunchRole::Reviewer, ",Agent"),
             (LaunchRole::Coordinator, ",Agent"),
         ] {
-            tools.claude_tool_set = Some(crate::agent_tools::ClaudeToolSet {
+            tools.tool_policy = Some(crate::agent_tools::LaunchToolPolicy {
                 role,
                 extra_tools: vec!["Skill".into(), "ToolSearch".into()],
             });
@@ -1880,7 +1864,7 @@ mod tests {
     fn explicit_profile_capabilities_beat_the_role_default_and_keep_extras() {
         use mast_proto::context_profile::{Capability, ContextProfile};
 
-        let set = |role, extra: &[&str]| crate::agent_tools::ClaudeToolSet {
+        let set = |role, extra: &[&str]| crate::agent_tools::LaunchToolPolicy {
             role,
             extra_tools: extra.iter().map(|tool| tool.to_string()).collect(),
         };
@@ -1916,7 +1900,7 @@ mod tests {
     #[test]
     fn extra_tools_drops_default_empty_and_non_builtin_names() {
         let list = |extra: &[&str]| {
-            claude_tools_arg(None, Some(&crate::agent_tools::ClaudeToolSet {
+            claude_tools_arg(None, Some(&crate::agent_tools::LaunchToolPolicy {
                 role: mast_proto::LaunchRole::Worker,
                 extra_tools: extra.iter().map(|tool| tool.to_string()).collect(),
             }))
@@ -2065,7 +2049,7 @@ mod tests {
 
     fn tools_injection() -> crate::AgentToolsInjection {
         crate::AgentToolsInjection {
-            claude_tool_set: None,
+            tool_policy: None,
             server_name: "mast-agent".into(),
             command: PathBuf::from("/opt/mast/bin/mast"),
             args: vec!["mcp".into()],
