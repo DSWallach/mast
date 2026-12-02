@@ -3,7 +3,7 @@
 `crates/engine/src/living_docs/` tracks which documents a project keeps current,
 which are owed an update and which no longer match the code. It calls no model.
 
-**Partly wired.** Automatic Manager hand-offs read the ledger (`PendingHandoffs::living_docs`, opened beside the pending-hand-off file, keyed by the Manager's scope item id) and put every row owed work in the successor prompt. `MergeQueue::set_land_hook(land::merge_queue_hook(store))` applies each landed commit; `spec_orchestrator::open_merge_queue` installs it (called at `lib.rs:1020`), and the queue's `project_id` must equal that scope item id. A hook failure (for example a failed blob lookup) logs a warning and abandons that land's row changes: the owed document stays unrecorded until the next land (known loss). The `living_doc_register` tool and the `RegisterLivingDoc` RPC (see "Registering") add and link rows; no other tool or manual hand-off calls the ledger.
+**Partly wired.** Automatic Manager hand-offs read the ledger (`PendingHandoffs::living_docs`, opened beside the pending-hand-off file, keyed by the Manager's scope item id) and put every row owed work in the successor prompt. `MergeQueue::set_land_hook(land::merge_queue_hook(store))` applies each landed commit and then runs the structural drift check against it; `spec_orchestrator::open_merge_queue` installs it (the engine calls it where it opens the merge queue in `lib.rs`), and the queue's `project_id` must equal that scope item id. The `merge_queue_arm` tool decides which Lead branches land on their own; every land the queue records reaches the hook. The hook only queues the land: one background thread (`living-docs-land`) applies lands in order, so the delivering thread, which may be an async worker, never waits on git or the store lock. A failure to apply (for example a failed blob lookup) logs a warning and abandons that land's row changes: the owed document stays unrecorded until the next land (known loss). A failure of the drift check only logs. The `living_doc_register` tool and the `RegisterLivingDoc` RPC (see "Registering") add and link rows; no other tool or manual hand-off calls the ledger.
 
 Added with W4-T4: `inventory.rs` (the repo-doc allowlist; filters the seed rules), `doc_gate.rs` (post-turn `cargo doc` and link check, library only), `dreaming.rs` (note verification, `project-memory.md`, proposals) and a dreaming line in `manager_prompt`. Follow-ups: nothing calls `doc_gate` after a turn yet (no engine post-turn seam); nothing calls `dream` yet, because `SpecWorld::consolidate_docs` has no production impl and the 80% status checkpoint does not run it; the worker `docDeltaPaths` field is Task 3's `ReportCompletion` change, so notes reach `dream` only once that lands; the idle build wait trigger (`Trigger::IdleWait`) has no engine seam; manual hand-offs do not carry the ledger; the matrix's `check_repo_docs(root, known)` drift pass over repo docs is not added (Tier-A drift stays in `drift.rs` over the existing rows). Rows are stored
 engine-side only; syncing them into the project document inventory is deferred.
@@ -91,7 +91,17 @@ except changelogs, with `check_markdown`. It reads files while holding the
 store lock, so call it off async threads. The caller supplies the known MCP
 tool names and `mast` subcommands (`daemon install` form checks nested ones;
 include hidden commands). An empty set skips that check and keeps what it
-found earlier. It flags:
+found earlier.
+
+After every land the hook calls `land::process_landed`: `apply_landed_commit`,
+then `land::check_drift_at_commit`, which reads the repo documents and the file
+tree from git at the landed commit (a land's `repo` is a git directory, so
+`GitRepoTree` stands in for a checkout). The names come from the process-wide
+set `land::set_known_symbols`, which the `mast` binary fills at startup in
+long-running modes (`apps/mast/src/drift_symbols.rs`) with the tools the MCP
+server lists for a token and every `mast` subcommand, hidden ones included.
+Until it is set, those two checks stay off. Artifact documents are not read.
+It flags:
 
 - a relative link, or a code span under a top-level repo directory, naming a
   file that is gone, or a line past its end;

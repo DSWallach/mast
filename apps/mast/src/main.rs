@@ -9,6 +9,7 @@ mod auth_cli;
 mod build_supervise_cli;
 mod daemon;
 mod doctor;
+mod drift_symbols;
 mod paths;
 mod peer_cli;
 mod stats_cli;
@@ -301,6 +302,10 @@ fn main() -> anyhow::Result<()> {
                 "application panic");
             default_hook(info);
         }));
+    }
+
+    if long_running {
+        mast_engine::living_docs::land::set_known_symbols(drift_symbols::known_symbols());
     }
 
     match cli.command {

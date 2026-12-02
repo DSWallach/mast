@@ -1,11 +1,12 @@
 //! The land step's call into the ledger: read what a landed commit changed
 //! from git, then apply it with [`LivingDocStore::on_landed`].
 
-use std::path::Path;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 use std::process::Output;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, RwLock, mpsc};
 
-use super::{DocStatusChange, LivingDocStore};
+use super::{DocStatusChange, KnownSymbols, LivingDocStore, REPO_PREFIX, RepoTree};
 use crate::merge_queue::LandHook;
 
 fn git(dir: &Path, args: &[&str]) -> Result<Output, String> {
@@ -102,24 +103,192 @@ pub fn apply_landed_commit(
     )
 }
 
-/// A [`MergeQueue`](crate::merge_queue::MergeQueue) land hook that keeps
-/// `store` current. A failure is logged, never raised: the land has happened.
-pub fn merge_queue_hook(store: Arc<LivingDocStore>) -> LandHook {
-    Arc::new(move |request, landed| {
-        if let Err(error) = apply_landed_commit(
-            &store,
-            &landed.project_id,
-            Path::new(&request.repo),
-            &landed.landed_sha,
-        ) {
-            tracing::warn!(
-                project = %landed.project_id,
-                commit = %landed.landed_sha,
-                %error,
-                "living documents were not updated for a landed commit"
-            );
+static KNOWN_SYMBOLS: RwLock<KnownSymbols> = RwLock::new(KnownSymbols {
+    tool_names: BTreeSet::new(),
+    cli_subcommands: BTreeSet::new(),
+});
+
+/// Set the names the drift check treats as real. The engine does not know the
+/// MCP tool catalog or the `mast` command line, so the application supplies
+/// them at startup. Until it does, both checks stay off (see [`KnownSymbols`]).
+pub fn set_known_symbols(known: KnownSymbols) {
+    *KNOWN_SYMBOLS.write().unwrap_or_else(|e| e.into_inner()) = known;
+}
+
+pub fn known_symbols() -> KnownSymbols {
+    KNOWN_SYMBOLS.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// The repository as it is at one commit, read through git: a land's
+/// `repo` is a git directory with no checked-out files.
+struct GitRepoTree<'a> {
+    dir: &'a Path,
+    rev: &'a str,
+    files: BTreeSet<String>,
+    dirs: BTreeSet<String>,
+    modules: BTreeSet<String>,
+}
+
+impl<'a> GitRepoTree<'a> {
+    fn at(dir: &'a Path, rev: &'a str) -> Result<Self, String> {
+        let out = git_ok(dir, &["ls-tree", "-r", "--name-only", "-z", rev])?;
+        let files: BTreeSet<String> = nul_list(&out.stdout).into_iter().collect();
+        let mut dirs = BTreeSet::new();
+        let mut modules = BTreeSet::new();
+        for file in &files {
+            let parts: Vec<&str> = file.split('/').collect();
+            for end in 1..parts.len() {
+                dirs.insert(parts[..end].join("/"));
+            }
+            // `crates/<name>/src/...` and `apps/<name>/src/...`: each directory
+            // and each `.rs` file stem below `src` is a module name.
+            if parts.len() > 3 && matches!(parts[0], "crates" | "apps") && parts[2] == "src" {
+                for part in &parts[3..parts.len() - 1] {
+                    modules.insert((*part).to_owned());
+                }
+                if let Some(stem) = parts[parts.len() - 1].strip_suffix(".rs") {
+                    modules.insert(stem.to_owned());
+                }
+            }
         }
+        Ok(Self { dir, rev, files, dirs, modules })
+    }
+
+    fn read(&self, path: &str) -> Option<Vec<u8>> {
+        let spec = format!("{}:{path}", self.rev);
+        git_ok(self.dir, &["cat-file", "blob", &spec]).ok().map(|out| out.stdout)
+    }
+}
+
+impl RepoTree for GitRepoTree<'_> {
+    fn is_dir(&self, path: &str) -> bool {
+        self.dirs.contains(path)
+    }
+
+    fn line_count(&self, path: &str) -> Option<usize> {
+        if !self.files.contains(path) {
+            return None;
+        }
+        // A file that exists but cannot be read must not look missing or short.
+        let Some(bytes) = self.read(path) else {
+            return Some(usize::MAX);
+        };
+        let newlines = bytes.iter().filter(|byte| **byte == b'\n').count();
+        Some(newlines + usize::from(bytes.last().is_some_and(|last| *last != b'\n')))
+    }
+
+    fn is_module(&self, name: &str) -> bool {
+        self.modules.contains(name)
+    }
+}
+
+/// Run the structural check over the project's repo documents as they are at
+/// `landed`. Documents that are not repo files (artifacts) are not read.
+pub fn check_drift_at_commit(
+    store: &LivingDocStore,
+    project: &str,
+    git_dir: &Path,
+    landed: &str,
+    known: &KnownSymbols,
+) -> Result<Vec<DocStatusChange>, String> {
+    let tree = GitRepoTree::at(git_dir, landed)?;
+    store.check_drift(project, landed, known, &tree, |doc_id| {
+        let path = doc_id.strip_prefix(REPO_PREFIX)?;
+        tree.files
+            .contains(path)
+            .then(|| tree.read(path))
+            .flatten()
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
     })
+}
+
+/// Apply a landed commit, then check structural drift against it. Only the
+/// apply step can fail the call: a drift failure is logged, since the rows
+/// are already current and the next land runs the check again.
+pub fn process_landed(
+    store: &LivingDocStore,
+    project: &str,
+    git_dir: &Path,
+    landed: &str,
+    known: &KnownSymbols,
+) -> Result<Vec<DocStatusChange>, String> {
+    let mut changes = apply_landed_commit(store, project, git_dir, landed)?;
+    match check_drift_at_commit(store, project, git_dir, landed, known) {
+        Ok(drift) => changes.extend(drift),
+        Err(error) => tracing::warn!(
+            project,
+            commit = landed,
+            %error,
+            "the drift check did not run for a landed commit"
+        ),
+    }
+    Ok(changes)
+}
+
+struct LandJob {
+    project: String,
+    repo: PathBuf,
+    landed: String,
+}
+
+fn run_job(store: &LivingDocStore, job: &LandJob) {
+    let known = known_symbols();
+    if let Err(error) = process_landed(store, &job.project, &job.repo, &job.landed, &known) {
+        tracing::warn!(
+            project = %job.project,
+            commit = %job.landed,
+            %error,
+            "living documents were not updated for a landed commit"
+        );
+    }
+}
+
+/// A [`MergeQueue`](crate::merge_queue::MergeQueue) land hook that keeps
+/// `store` current: the land's row changes, then the drift check. The hook
+/// runs on the thread that delivers a landing, which may be an async worker,
+/// so it only queues the land; one background thread works the queue in land
+/// order. A failure is logged, never raised: the land has happened.
+pub fn merge_queue_hook(store: Arc<LivingDocStore>) -> LandHook {
+    let queue = LandQueue::start(store);
+    Arc::new(move |request, landed| {
+        queue.enqueue(&landed.project_id, Path::new(&request.repo), &landed.landed_sha);
+    })
+}
+
+/// Lands waiting for the background worker, which ends when this is dropped.
+struct LandQueue {
+    sender: Mutex<mpsc::Sender<LandJob>>,
+}
+
+impl LandQueue {
+    fn start(store: Arc<LivingDocStore>) -> Self {
+        let (sender, receiver) = mpsc::channel::<LandJob>();
+        let worker = std::thread::Builder::new()
+            .name("living-docs-land".into())
+            .spawn(move || {
+                for job in receiver {
+                    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_job(&store, &job)));
+                    if run.is_err() {
+                        tracing::error!(project = %job.project, commit = %job.landed, "living documents land job panicked");
+                    }
+                }
+            });
+        if let Err(error) = worker {
+            tracing::error!(%error, "living documents land worker did not start; lands will not be recorded");
+        }
+        Self { sender: Mutex::new(sender) }
+    }
+
+    fn enqueue(&self, project: &str, repo: &Path, landed: &str) {
+        let job = LandJob {
+            project: project.to_owned(),
+            repo: repo.to_owned(),
+            landed: landed.to_owned(),
+        };
+        if self.sender.lock().unwrap_or_else(|e| e.into_inner()).send(job).is_err() {
+            tracing::warn!(project, commit = landed, "living documents were not updated for a landed commit");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -295,5 +464,117 @@ mod tests {
         let findings = &store.ledger("p").findings["repo:docs/mcp.md"];
         assert!(findings.iter().any(|f| f.kind == DriftKind::UnknownCliSubcommand
             && f.symbol == "mast daemon install"));
+    }
+
+    fn known_for(tools: &[&str], subs: &[&str]) -> KnownSymbols {
+        KnownSymbols {
+            tool_names: tools.iter().map(|s| (*s).to_owned()).collect(),
+            cli_subcommands: subs.iter().map(|s| (*s).to_owned()).collect(),
+        }
+    }
+
+    fn drifted_ids(store: &LivingDocStore) -> Vec<DriftKind> {
+        store.ledger("p").findings.get("repo:docs/mcp.md").into_iter().flatten().map(|f| f.kind).collect()
+    }
+
+    #[test]
+    fn a_land_that_leaves_a_doc_naming_a_missing_tool_or_subcommand_is_drift_until_fixed() {
+        let (repo, _data, store) = fixture();
+        let known = known_for(&["whoami"], &["daemon", "daemon install"]);
+        let bad = commit(
+            repo.path(),
+            &[("docs/mcp.md", "# MCP\n\nCall `mcp__mast-agent__no_such_tool`, then `mast nonesuch`.\n")],
+            "doc names things that do not exist",
+        );
+        process_landed(&store, "p", repo.path(), &bad, &known).unwrap();
+        assert_eq!(status(&store, "repo:docs/mcp.md"), DocDriftStatus::DriftDetected);
+        let kinds = drifted_ids(&store);
+        assert!(kinds.contains(&DriftKind::UnknownTool), "{kinds:?}");
+        assert!(kinds.contains(&DriftKind::UnknownCliSubcommand), "{kinds:?}");
+
+        let fixed = commit(
+            repo.path(),
+            &[("docs/mcp.md", "# MCP\n\nCall `mcp__mast-agent__whoami`, then `mast daemon install`.\n")],
+            "fix the doc",
+        );
+        process_landed(&store, "p", repo.path(), &fixed, &known).unwrap();
+        assert_eq!(status(&store, "repo:docs/mcp.md"), DocDriftStatus::Fresh);
+        assert!(drifted_ids(&store).is_empty());
+    }
+
+    #[test]
+    fn fixing_a_drifted_doc_that_is_still_owed_returns_to_owed() {
+        let (repo, _data, store) = fixture();
+        let known = known_for(&["whoami"], &["daemon"]);
+        let bad = commit(
+            repo.path(),
+            &[("docs/mcp.md", "# MCP\n\n`mcp__mast-agent__gone`\n")],
+            "bad doc",
+        );
+        process_landed(&store, "p", repo.path(), &bad, &known).unwrap();
+        assert_eq!(status(&store, "repo:docs/mcp.md"), DocDriftStatus::DriftDetected);
+        // Watched code lands without the doc, so the doc is owed; the doc is
+        // still wrong, then a later land fixes only the drift.
+        let code = commit(repo.path(), &[("crates/mcp/src/tools/echo.rs", "// 2\n")], "code");
+        apply_landed_commit(&store, "p", repo.path(), &code).unwrap();
+        // Rewrite the drifted row as owed-and-drifted the way a doc-less code land leaves it.
+        store
+            .update("p", |ledger| {
+                let row = ledger.rows.iter_mut().find(|r| r.doc_id == "repo:docs/mcp.md").unwrap();
+                row.owed_since_commit = Some(code.clone());
+            })
+            .unwrap();
+        let fixed = commit(repo.path(), &[("docs/mcp.md", "# MCP\n\n`mcp__mast-agent__whoami`\n")], "fix");
+        check_drift_at_commit(&store, "p", repo.path(), &fixed, &known).unwrap();
+        assert_eq!(status(&store, "repo:docs/mcp.md"), DocDriftStatus::OwedUpdate);
+    }
+
+    #[test]
+    fn file_references_are_checked_against_the_landed_tree() {
+        let (repo, _data, store) = fixture();
+        let landed = commit(
+            repo.path(),
+            &[("docs/mcp.md", "# MCP\n\nSee `crates/mcp/src/tools/echo.rs` and `crates/mcp/src/tools/absent.rs`.\n")],
+            "refs",
+        );
+        process_landed(&store, "p", repo.path(), &landed, &KnownSymbols::default()).unwrap();
+        let findings = &store.ledger("p").findings["repo:docs/mcp.md"];
+        assert!(findings.iter().any(|f| f.kind == DriftKind::MissingFile && f.symbol.contains("absent.rs")));
+        assert!(!findings.iter().any(|f| f.symbol.contains("echo.rs")));
+    }
+
+    #[test]
+    fn a_drift_failure_leaves_the_applied_land_in_place() {
+        let (repo, _data, store) = fixture();
+        let landed = commit(repo.path(), &[("crates/mcp/src/tools/echo.rs", "// 2\n")], "tool");
+        assert!(check_drift_at_commit(&store, "p", repo.path(), "not-a-rev", &KnownSymbols::default()).is_err());
+        let changes = process_landed(&store, "p", repo.path(), &landed, &KnownSymbols::default()).unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(status(&store, "repo:docs/mcp.md"), DocDriftStatus::OwedUpdate);
+    }
+
+    #[test]
+    fn the_queue_applies_the_land_and_checks_drift_on_its_own_thread_in_order() {
+        let (repo, _data, store) = fixture();
+        let store = Arc::new(store);
+        set_known_symbols(known_for(&["whoami"], &["daemon"]));
+        let bad = commit(repo.path(), &[("docs/mcp.md", "# MCP\n\n`mcp__mast-agent__queue_missing`\n")], "bad doc");
+        let fixed = commit(repo.path(), &[("docs/mcp.md", "# MCP\n\n`mcp__mast-agent__whoami`\n")], "fixed doc");
+        let queue = LandQueue::start(store.clone());
+        queue.enqueue("p", repo.path(), &bad);
+        queue.enqueue("p", repo.path(), &fixed);
+        // Order matters: the drift from the first land must not outlive the second.
+        let fixed_blob = blob_at(repo.path(), &fixed, "docs/mcp.md").unwrap().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            let ledger = store.ledger("p");
+            let row = ledger.rows.iter().find(|r| r.doc_id == "repo:docs/mcp.md").unwrap();
+            if row.current_hash == fixed_blob && row.drift_status == DocDriftStatus::Fresh && ledger.findings.is_empty() {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "the worker did not finish both lands");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        set_known_symbols(KnownSymbols::default());
     }
 }
