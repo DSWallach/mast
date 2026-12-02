@@ -8945,10 +8945,13 @@ impl DocHost {
     /// itself refuses file-writing and shell tools. The setting is read at each
     /// dispatch, so a change applies from the next run, never mid-turn. With
     /// the setting off the run keeps the chat's own sandbox. Idempotent.
+    ///
+    /// A Lead is restricted the same way, always: its stored config is the cap
+    /// for its Workers, so only its own runs are read-only.
     fn restrict_manager_request(&self, chat_id: &str, request: &mut mast_proto::RunRequest) {
         if self
             .workspace()
-            .is_some_and(|workspace| workspace.manager_runs_read_only(chat_id))
+            .is_some_and(|workspace| workspace.manager_runs_read_only(chat_id) || workspace.chat_is_lead(chat_id))
         {
             request.restrict_to_read_only();
         }

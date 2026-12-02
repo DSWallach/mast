@@ -1593,13 +1593,12 @@ impl PeerGate {
                 if remote_parent.is_none() {
                     return Err(crate::lead_role::LeadRefusal::LeadNeedsManager.to_string());
                 }
-                // A Lead is read-only whatever the Manager asked for, and a Lead
-                // with no config to restrict is refused rather than given a
-                // partial one.
+                // A Lead with no config is refused rather than given a partial
+                // one. Its runs are read-only at dispatch; the config is the
+                // cap for its Workers.
                 if !params.get("config").is_some_and(serde_json::Value::is_object) {
                     return Err("a Lead needs a config".to_string());
                 }
-                params["config"]["sandbox"] = serde_json::to_value(mast_proto::SandboxLevel::ReadOnly).unwrap_or_default();
                 Some(PeerLeadClaim { item_id, owned_paths: lead_paths })
             }
             None => None,

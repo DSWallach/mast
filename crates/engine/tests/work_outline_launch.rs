@@ -7395,8 +7395,15 @@ async fn lead_launch_is_read_only_under_the_manager_and_refused_elsewhere() {
     }
     let lead = start_lead(&rig, &item, "lead-a", Some(&manager)).await.unwrap();
     let chat = rig.core.workspace.chat(&lead).unwrap().unwrap();
-    assert_eq!(chat.config.as_ref().unwrap().sandbox, SandboxLevel::ReadOnly, "a Lead never writes");
+    assert_eq!(chat.config.as_ref().unwrap().sandbox, SandboxLevel::WorkspaceWrite, "the stored config is the cap for its Workers");
+    wait_for(|| rig.mock.turns().iter().any(|t| t.prompt.contains("Lead this slice")), "the Lead's first turn").await;
+    assert_eq!(follow_up_run(&rig, "Lead this slice").sandbox, SandboxLevel::ReadOnly, "a Lead's own run never writes");
     assert_eq!(chat.parent_chat_id.as_deref(), Some(manager.as_str()));
+    // A Worker the Lead owns keeps its own write access.
+    let leaf = lead_item(&rig, "Leaf A", Some(&item), json!({ "ownedPaths": ["crates/a/x.rs"] })).await;
+    start_worker(&rig, &leaf, "leaf-a", &lead).await.unwrap();
+    wait_for(|| rig.mock.turns().iter().any(|t| t.prompt.contains("Do the leaf work")), "the Worker's first turn").await;
+    assert_eq!(follow_up_run(&rig, "Do the leaf work").sandbox, SandboxLevel::WorkspaceWrite, "a Lead's Worker can edit and run commands");
     // A project is not a Lead's slice.
     let project = start_lead(&rig, &rig.item.clone(), "lead-project", Some(&manager)).await.unwrap_err();
     assert!(project.message.contains("not the project"), "{}", project.message);
@@ -7685,7 +7692,9 @@ async fn a_lead_handed_off_keeps_its_role_slice_and_workers() {
     wait_for(|| rig.core.workspace.standing_role_chat(Lead, &slice).is_some_and(|chat| chat != lead), "Lead successor").await;
     let successor = rig.core.workspace.standing_role_chat(Lead, &slice).unwrap();
     let chat = rig.core.workspace.chat(&successor).unwrap().unwrap();
-    assert_eq!(chat.config.as_ref().unwrap().sandbox, SandboxLevel::ReadOnly);
+    assert_eq!(chat.config.as_ref().unwrap().sandbox, SandboxLevel::WorkspaceWrite);
+    wait_for(|| rig.mock.turns().iter().any(|t| t.prompt.contains("Continue the slice")), "the successor's first turn").await;
+    assert_eq!(follow_up_run(&rig, "Continue the slice").sandbox, SandboxLevel::ReadOnly, "the successor's run is read-only too");
     assert_eq!(chat.parent_chat_id.as_deref(), Some(manager.as_str()));
     assert!(rig.core.workspace.chat(&lead).unwrap().unwrap().archived);
     assert_eq!(rig.core.workspace.standing_role(Lead, &slice).unwrap().chain, vec![lead.clone(), successor.clone()]);
@@ -8099,7 +8108,7 @@ async fn a_peer_lead_is_admitted_by_the_managers_engine_and_a_bare_create_chat_c
     let made = peer_lead(&rig, &manager, "pl-1", &slice).await.unwrap();
     let chat = made["chatId"].as_str().unwrap().to_owned();
     let row = b.core.workspace.chat(&chat).unwrap().unwrap();
-    assert_eq!(row.config.unwrap().sandbox, SandboxLevel::ReadOnly, "a Lead never writes");
+    assert_eq!(row.config.unwrap().sandbox, SandboxLevel::WorkspaceWrite, "the stored config is the cap for its Workers");
     assert_eq!(b.core.workspace.peer_lead_item(&chat).as_deref(), Some(slice.as_str()));
     // A retry of the same launch is the same Lead.
     assert_eq!(peer_lead(&rig, &manager, "pl-1", &slice).await.unwrap()["chatId"], chat.as_str());

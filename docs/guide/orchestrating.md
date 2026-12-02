@@ -100,7 +100,7 @@ A big project can add a middle tier. A **Lead** owns one slice of the project (o
 | Tier | Depth | Sandbox | Starts |
 | --- | --- | --- | --- |
 | Manager | 0 | read-only | Leads and its own Workers |
-| Lead | 1 | read-only | its Workers |
+| Lead | 1 | read-only runs; its Workers can still write | its Workers |
 | Worker | 2 | writes in its own worktree | nothing |
 
 Start a Lead with `create_chat` on the slice's item, `standingRole: lead` and the Manager's chat as `parentChatId`. Mast refuses:

@@ -1055,6 +1055,12 @@ impl WorkspaceHost {
         self.read(|doc| doc.chat_is_manager(chat_id))
     }
 
+    /// Whether `chat_id` is a Lead (local, a reserved successor, a first start
+    /// or one a paired Manager started here), whose runs are always read-only.
+    pub fn chat_is_lead(&self, chat_id: &str) -> bool {
+        self.read(|doc| doc.chat_is_lead(chat_id)) || self.peer_lead_item(chat_id).is_some()
+    }
+
     /// Whether `chat_id` is a Manager whose runs are read-only right now.
     pub fn manager_runs_read_only(&self, chat_id: &str) -> bool {
         self.read(|doc| doc.manager_runs_read_only(chat_id))
