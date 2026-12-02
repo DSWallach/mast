@@ -41,6 +41,21 @@ pub(super) fn within_model_limit(mut request: RunRequest, account_home: Option<&
     request
 }
 
+/// The window a run actually has: the selected one, else the model's own
+/// default from the CLI's model-info cache. `None` when neither is known.
+pub(super) fn effective_window(request: &RunRequest, account_home: Option<&Path>) -> Option<u64> {
+    selected(request).or_else(|| {
+        let model = request.model.as_deref()?;
+        let metadata = read_metadata(account_home)?;
+        metadata["models"]
+            .as_array()?
+            .iter()
+            .find(|info| info["slug"].as_str() == Some(model))?["context_window"]
+            .as_u64()
+            .filter(|n| *n > 0 && *n <= i64::MAX as u64)
+    })
+}
+
 fn exceeds_model_limit(metadata: &Value, model: &str, tokens: u64) -> bool {
     metadata["models"]
         .as_array()
