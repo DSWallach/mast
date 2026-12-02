@@ -502,7 +502,7 @@ impl WorkItemDetails {
     /// The role tree: one row per role, indented by level, each with an accent
     /// strip for its kind, its state, last digest and blockers. A row with a
     /// chat opens it. `None` when nothing holds a role around the item.
-    pub(super) fn render_role_tree(&mut self, snapshot: &WorkOutlineSnapshot, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn render_role_tree(&mut self, snapshot: &WorkOutlineSnapshot, node_cards: bool, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         let rows = role_tree_rows(snapshot, &self.item_id, &self.swarm.digests);
         if rows.is_empty() {
             return None;
@@ -523,7 +523,8 @@ impl WorkItemDetails {
                 .flex_row()
                 .items_stretch()
                 .gap(px(6.0))
-                .pl(px(12.0 * row.depth as f32))
+                .ml(px(12.0 * row.depth as f32))
+                .when(node_cards, |el| el.rounded(px(6.0)).border_1().border_color(theme.border).bg(theme.surface).p(px(6.0)))
                 .when(chat.is_some(), |el| el.cursor_pointer().hover(|el| el.bg(theme.element_hover)))
                 .child(div().flex_none().w(px(2.0)).rounded(px(1.0)).bg(accent))
                 .child(

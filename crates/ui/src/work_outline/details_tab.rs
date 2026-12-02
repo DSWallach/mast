@@ -21,6 +21,30 @@ pub(crate) const TAB_SECTION_ORDER: [&str; 8] = [
     "references",
 ];
 
+/// Which of the three layouts of the stacked-card design to draw: 1 is closest
+/// to today's Details panel, 2 puts each section on a card, 3 is nearer the
+/// mockup (hero header card, node cards in the role tree).
+// TODO(roles-variants): remove after David's pick
+fn roles_variant() -> u8 {
+    std::env::var("MAST_ROLES_VARIANT")
+        .ok()
+        .and_then(|value| value.trim().parse::<u8>().ok())
+        .filter(|variant| (1..=3).contains(variant))
+        .unwrap_or(1)
+}
+
+/// A section on a card, using the theme's own surface and border.
+fn on_card(element: AnyElement, theme: &Theme) -> AnyElement {
+    div()
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.surface)
+        .p(px(8.0))
+        .child(element)
+        .into_any_element()
+}
+
 impl WorkItemDetails {
     /// The tab's copy of the item Details.
     pub(crate) fn new_embedded(
@@ -113,6 +137,7 @@ impl WorkItemDetails {
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let _ = window;
+        let variant = roles_variant();
         let role = snapshot
             .standing_roles
             .iter()
@@ -129,6 +154,9 @@ impl WorkItemDetails {
             .flex()
             .flex_row()
             .gap(px(8.0))
+            .when(variant >= 3, |el| {
+                el.rounded(px(10.0)).border_1().border_color(theme.border).bg(theme.surface).p(px(10.0))
+            })
             .child(
                 div()
                     .flex_none()
@@ -137,9 +165,13 @@ impl WorkItemDetails {
                     .bg(role.map_or(theme.border, |kind| super::swarm_section::role_accent(kind, theme))),
             )
             .child(div().flex_1().min_w_0().flex().flex_col().gap(px(8.0)).child(title).child(chips).child(actions));
-        let tree = self.render_role_tree(snapshot, theme, cx);
+        let tree = self.render_role_tree(snapshot, variant >= 3, theme, cx);
         let manager = self.render_manager_section(snapshot, theme, cx);
-        let coordination = section_group("details-tab-coordination", "Coordination", vec![manager, tree], theme);
+        let mut coordination = section_group("details-tab-coordination", "Coordination", vec![manager, tree], theme);
+        if variant >= 2 {
+            // The group label stays bare; the cards under it sit on surfaces.
+            coordination = coordination.into_iter().enumerate().map(|(ix, el)| if ix == 0 { el } else { on_card(el, theme) }).collect();
+        }
         let sections = vec![
             self.render_required_actions_section(snapshot, theme, cx),
             self.render_artifacts_section(item, snapshot, theme, cx),
@@ -154,7 +186,7 @@ impl WorkItemDetails {
             crate::components::outline_details_body(theme)
                 .child(header)
                 .children(coordination)
-                .children(sections.into_iter().flatten())
+                .children(sections.into_iter().flatten().map(|el| if variant >= 2 { on_card(el, theme) } else { el }))
                 .when_some(error, |el, error| {
                     el.child(
                         crate::components::outline_detail_text(error, 11.0, theme.warning, theme)
