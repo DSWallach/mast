@@ -174,9 +174,10 @@ impl CapEditor {
         }
     }
 
-    /// The override the draft holds for `scope`, active or not.
-    pub fn override_of(&self, scope: &OverrideScope) -> Option<&QuotaOverride> {
-        self.draft.overrides.iter().find(|entry| entry.scope == *scope)
+    /// The override the draft holds for `scope` at `now`: an expired entry
+    /// reads as off, like the broker treats it.
+    pub fn override_of(&self, scope: &OverrideScope, now: chrono::DateTime<chrono::Utc>) -> Option<&QuotaOverride> {
+        self.draft.overrides.iter().find(|entry| entry.scope == *scope && entry.is_active(now))
     }
 
     /// Switch "ignore quota limits" for `scope`. Turning it on expires after
@@ -556,7 +557,7 @@ impl QuotaCaps {
                 card.child(widgets::card_row(theme, false).child(widgets::page_subtitle(theme, "No Spaces yet.")))
             })
             .children(rows.into_iter().enumerate().map(|(ix, (scope, label, nested))| {
-                let entry = editor.override_of(&scope).cloned();
+                let entry = editor.override_of(&scope, now).cloned();
                 let on = entry.is_some();
                 let toggle_scope = scope.clone();
                 let expiry_scope = scope.clone();
@@ -606,7 +607,7 @@ impl QuotaCaps {
                                 let scope = toggle_scope.clone();
                                 this.edit(
                                     |editor| {
-                                        let on = editor.override_of(&scope).is_none();
+                                        let on = editor.override_of(&scope, chrono::Utc::now()).is_none();
                                         editor.set_override(&scope, on, chrono::Utc::now())
                                     },
                                     cx,
@@ -1070,23 +1071,28 @@ mod tests {
         let scope = OverrideScope::Space { space_id: "s1".into() };
         let other = OverrideScope::Space { space_id: "s2".into() };
         let mut editor = CapEditor::new(QuotaSettings::default());
-        assert!(editor.override_of(&scope).is_none());
+        assert!(editor.override_of(&scope, now).is_none());
         editor.set_override(&scope, true, now);
         assert!(editor.dirty(), "a switch is an unsaved change");
         assert!(editor.can_save());
-        assert!(editor.override_of(&other).is_none(), "other scopes stay off");
+        assert!(editor.override_of(&other, now).is_none(), "other scopes stay off");
         assert_eq!(
-            editor.override_of(&scope).unwrap().until,
+            editor.override_of(&scope, now).unwrap().until,
             Some(now + chrono::Duration::hours(DEFAULT_OVERRIDE_HOURS))
         );
         editor.cycle_override_expiry(&scope, now);
-        assert_eq!(editor.override_of(&scope).unwrap().until, Some(now + chrono::Duration::days(7)));
+        assert_eq!(editor.override_of(&scope, now).unwrap().until, Some(now + chrono::Duration::days(7)));
         editor.cycle_override_expiry(&scope, now);
-        assert_eq!(editor.override_of(&scope).unwrap().until, None);
+        assert_eq!(editor.override_of(&scope, now).unwrap().until, None);
         editor.cycle_override_expiry(&scope, now);
-        assert!(editor.override_of(&scope).unwrap().until.is_some());
+        assert!(editor.override_of(&scope, now).unwrap().until.is_some());
+        // An expired entry reads as off, and switching it on starts a fresh one.
+        editor.draft.overrides[0].until = Some(now - chrono::Duration::minutes(1));
+        assert!(editor.override_of(&scope, now).is_none());
+        editor.set_override(&scope, true, now);
+        assert!(editor.override_of(&scope, now).is_some());
         editor.set_override(&scope, false, now);
-        assert!(editor.override_of(&scope).is_none());
+        assert!(editor.override_of(&scope, now).is_none());
         assert!(!editor.dirty(), "switching back off restores the saved record");
     }
 

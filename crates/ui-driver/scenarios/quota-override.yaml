@@ -29,6 +29,7 @@ steps:
     caption: The row reads "Quota limits ignored" with a default expiry.
   - expect:
       visible: "#quota-override-expiry-0"
+    criterion: quota-override.8
     caption: A Change expiry button appears.
   - expect:
       visible: "#quota-caps-save-enabled"
@@ -38,6 +39,7 @@ steps:
     caption: Cycle the expiry (24 hours, then 7 days).
   - expect:
       visible: "#quota-override-0-on"
+    criterion: quota-override.9
     caption: The override is still on with the new expiry.
   - click: "#quota-caps-save-enabled"
     caption: Save.
