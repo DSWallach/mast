@@ -18,6 +18,7 @@ use super::WorkItemDetails;
 use crate::components::{ButtonSize, ButtonVariant, SummaryChip, SummaryTone};
 use crate::composer::ComposerInput;
 use crate::theme::Theme;
+use mast_proto::WorkOutlineError;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum ProfileFileTab {
@@ -29,8 +30,11 @@ pub(super) enum ProfileFileTab {
 pub(super) struct ContextProfileState {
     /// `(space_id, device_id)` that was last fetched.
     requested_for: Option<(String, Option<String>)>,
-    /// Bumped per request so late replies for an older Space are ignored.
-    generation: u64,
+    /// Bumped per fetch so late replies for an older Space are ignored.
+    fetch_generation: u64,
+    /// Bumped per save. Kept apart from `fetch_generation` so a fetch never
+    /// strands a running save in `saving`, nor a save a running fetch in `loading`.
+    save_generation: u64,
     loading: bool,
     saving: bool,
     files: Option<SpaceContextProfileFiles>,
@@ -51,7 +55,8 @@ impl ContextProfileState {
     ) -> Self {
         Self {
             requested_for: None,
-            generation: 0,
+            fetch_generation: 0,
+            save_generation: 0,
             loading: false,
             saving: false,
             files: None,
@@ -320,6 +325,9 @@ impl WorkItemDetails {
     }
 
     pub(super) fn reload_context_profile(&mut self, cx: &mut Context<Self>) {
+        if self.context_profile.saving {
+            return;
+        }
         let wanted = (self.space_id.clone(), self.context_profile_target(cx));
         self.fetch_context_profile(wanted, cx);
     }
@@ -329,8 +337,8 @@ impl WorkItemDetails {
         self.context_profile.loading = true;
         self.context_profile.error = None;
         self.context_profile.notice = None;
-        self.context_profile.generation += 1;
-        let generation = self.context_profile.generation;
+        self.context_profile.fetch_generation += 1;
+        let generation = self.context_profile.fetch_generation;
         let task = self
             .state
             .read(cx)
@@ -339,24 +347,65 @@ impl WorkItemDetails {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
-                if this.context_profile.generation != generation {
-                    return;
-                }
-                this.context_profile.loading = false;
-                match result {
-                    Ok(files) => {
-                        this.context_profile.files = Some(files);
-                        this.context_profile.error = None;
-                    }
-                    Err(error) => {
-                        this.context_profile.error = Some(error.message);
-                    }
-                }
-                cx.notify();
+                this.apply_fetch_result(generation, result, cx)
             })
             .ok();
         })
         .detach();
+        cx.notify();
+    }
+
+    fn apply_fetch_result(
+        &mut self,
+        generation: u64,
+        result: Result<SpaceContextProfileFiles, WorkOutlineError>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.context_profile.fetch_generation != generation {
+            return;
+        }
+        self.context_profile.loading = false;
+        match result {
+            Ok(files) => {
+                self.context_profile.files = Some(files);
+                self.context_profile.error = None;
+            }
+            Err(error) => {
+                self.context_profile.error = Some(error.message);
+            }
+        }
+        cx.notify();
+    }
+
+    fn apply_save_result(
+        &mut self,
+        generation: u64,
+        saved_for: (String, Option<String>),
+        saved_label: &str,
+        result: Result<SpaceContextProfileFiles, WorkOutlineError>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.context_profile.save_generation != generation {
+            return;
+        }
+        self.context_profile.saving = false;
+        if self.context_profile.requested_for.as_ref() != Some(&saved_for) {
+            // The panel moved to another Space/device mid-save: the reply
+            // describes files that are no longer shown.
+            cx.notify();
+            return;
+        }
+        match result {
+            Ok(files) => {
+                self.context_profile.files = Some(files);
+                self.context_profile.editing = false;
+                self.context_profile.error = None;
+                self.context_profile.notice = Some(saved_label.to_owned());
+            }
+            Err(error) => {
+                self.context_profile.error = Some(error.message);
+            }
+        }
         cx.notify();
     }
 
@@ -422,6 +471,9 @@ impl WorkItemDetails {
     }
 
     pub(crate) fn cancel_context_profile_edit(&mut self, cx: &mut Context<Self>) {
+        if self.context_profile.saving {
+            return;
+        }
         self.context_profile.editing = false;
         self.context_profile.error = None;
         cx.notify();
@@ -502,9 +554,10 @@ impl WorkItemDetails {
         self.context_profile.saving = true;
         self.context_profile.error = None;
         self.context_profile.notice = None;
-        self.context_profile.generation += 1;
-        let generation = self.context_profile.generation;
+        self.context_profile.save_generation += 1;
+        let generation = self.context_profile.save_generation;
         let target = self.context_profile_target(cx);
+        let saved_for = (self.space_id.clone(), target.clone());
         let task = self
             .state
             .read(cx)
@@ -513,22 +566,7 @@ impl WorkItemDetails {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
-                if this.context_profile.generation != generation {
-                    return;
-                }
-                this.context_profile.saving = false;
-                match result {
-                    Ok(files) => {
-                        this.context_profile.files = Some(files);
-                        this.context_profile.editing = false;
-                        this.context_profile.error = None;
-                        this.context_profile.notice = Some(saved_label.to_owned());
-                    }
-                    Err(error) => {
-                        this.context_profile.error = Some(error.message);
-                    }
-                }
-                cx.notify();
+                this.apply_save_result(generation, saved_for, saved_label, result, cx)
             })
             .ok();
         })
@@ -656,29 +694,41 @@ impl WorkItemDetails {
                     .debug_selector(|| "context-profile-save".into())
                     .on_click(cx.listener(|this, _, _, cx| this.save_context_profile(cx))),
                 )
-                .child(
-                    crate::components::button(
+                .child({
+                    let saving = self.context_profile.saving;
+                    let cancel = crate::components::button_disabled(
                         "context-profile-cancel",
                         "Cancel",
                         ButtonVariant::Secondary,
                         ButtonSize::Sm,
                         theme,
+                        saving,
                     )
-                    .debug_selector(|| "context-profile-cancel".into())
-                    .on_click(cx.listener(|this, _, _, cx| this.cancel_context_profile_edit(cx))),
-                );
+                    .debug_selector(|| "context-profile-cancel".into());
+                    if saving {
+                        cancel
+                    } else {
+                        cancel.on_click(
+                            cx.listener(|this, _, _, cx| this.cancel_context_profile_edit(cx)),
+                        )
+                    }
+                });
         } else {
-            actions = actions.child(
-                crate::components::button(
-                    "context-profile-reload",
-                    "Reload",
-                    ButtonVariant::Secondary,
-                    ButtonSize::Sm,
-                    theme,
-                )
-                .debug_selector(|| "context-profile-reload".into())
-                .on_click(cx.listener(|this, _, _, cx| this.reload_context_profile(cx))),
-            );
+            let saving = self.context_profile.saving;
+            let reload = crate::components::button_disabled(
+                "context-profile-reload",
+                "Reload",
+                ButtonVariant::Secondary,
+                ButtonSize::Sm,
+                theme,
+                saving,
+            )
+            .debug_selector(|| "context-profile-reload".into());
+            actions = actions.child(if saving {
+                reload
+            } else {
+                reload.on_click(cx.listener(|this, _, _, cx| this.reload_context_profile(cx)))
+            });
             if self.context_profile_read_only() {
                 actions = actions.child(
                     crate::components::outline_detail_text(
@@ -907,8 +957,10 @@ impl WorkItemDetails {
                 theme.text_muted,
                 theme,
             ))
-            .child(crate::components::outline_input_frame(active_input, theme)
-                    .debug_selector(|| "context-profile-input".into()))
+            .child(
+                crate::components::outline_input_frame(active_input, theme)
+                    .debug_selector(|| "context-profile-input".into()),
+            )
     }
 
     fn render_role_slices(
@@ -1344,6 +1396,105 @@ deliver = false
 
             details.cancel_context_profile_edit(cx);
             assert!(!details.has_unsaved_draft(cx));
+        });
+    }
+
+    fn details_for_test(cx: &mut gpui::TestAppContext) -> Entity<WorkItemDetails> {
+        use gpui::AppContext;
+        let state = cx.new(|_| crate::state::AppState::new());
+        cx.new(|cx| {
+            WorkItemDetails::new(
+                state,
+                gpui::WeakEntity::new_invalid(),
+                "s1".into(),
+                "".into(),
+                cx,
+            )
+        })
+    }
+
+    fn files(space: &str, agents: &str) -> SpaceContextProfileFiles {
+        SpaceContextProfileFiles {
+            space_id: space.into(),
+            agents_md: agents.into(),
+            ..Default::default()
+        }
+    }
+
+    #[gpui::test]
+    fn reload_and_cancel_are_ignored_while_a_save_runs(cx: &mut gpui::TestAppContext) {
+        let details = details_for_test(cx);
+        details.update(cx, |details, cx| {
+            details.context_profile.files = Some(files("s1", "saved"));
+            details.begin_context_profile_edit(cx);
+            details.context_profile.saving = true;
+            let fetches = details.context_profile.fetch_generation;
+
+            details.cancel_context_profile_edit(cx);
+            assert!(
+                details.context_profile.editing,
+                "Cancel is disabled mid-save"
+            );
+
+            details.reload_context_profile(cx);
+            assert_eq!(
+                details.context_profile.fetch_generation, fetches,
+                "Reload is disabled mid-save"
+            );
+            assert!(!details.context_profile.loading);
+        });
+    }
+
+    #[gpui::test]
+    fn a_fetch_never_strands_a_running_save_or_the_reverse(cx: &mut gpui::TestAppContext) {
+        let details = details_for_test(cx);
+        details.update(cx, |details, cx| {
+            let target = (details.space_id.clone(), None);
+            details.context_profile.requested_for = Some(target.clone());
+            details.context_profile.files = Some(files("s1", "old"));
+            details.begin_context_profile_edit(cx);
+            details.context_profile.saving = true;
+            details.context_profile.save_generation = 1;
+            // A fetch starts and finishes while the save is still in flight.
+            details.context_profile.loading = true;
+            details.context_profile.fetch_generation = 1;
+            details.apply_fetch_result(1, Ok(files("s1", "fetched")), cx);
+            assert!(!details.context_profile.loading);
+            assert!(
+                details.context_profile.saving,
+                "fetch must not touch saving"
+            );
+
+            details.apply_save_result(1, target, "Saved.", Ok(files("s1", "new")), cx);
+            assert!(!details.context_profile.saving, "save reply clears saving");
+            assert!(!details.context_profile.editing);
+            assert_eq!(
+                details.context_profile.files.as_ref().unwrap().agents_md,
+                "new"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn switching_target_mid_save_drops_the_reply_but_clears_saving(cx: &mut gpui::TestAppContext) {
+        let details = details_for_test(cx);
+        details.update(cx, |details, cx| {
+            let saved_for = (details.space_id.clone(), Some("device-a".to_owned()));
+            details.context_profile.requested_for = Some(saved_for.clone());
+            details.context_profile.files = Some(files("s1", "a"));
+            details.context_profile.saving = true;
+            details.context_profile.save_generation = 1;
+            // The user switches to another device; its fetch lands first.
+            details.context_profile.requested_for =
+                Some((details.space_id.clone(), Some("device-b".to_owned())));
+            details.context_profile.fetch_generation = 2;
+            details.apply_fetch_result(2, Ok(files("s1", "b")), cx);
+
+            details.apply_save_result(1, saved_for, "Saved.", Ok(files("s1", "a-new")), cx);
+            assert!(!details.context_profile.saving, "saving must not stick");
+            let shown = &details.context_profile.files.as_ref().unwrap().agents_md;
+            assert_eq!(shown, "b", "the other target's files stay on screen");
+            assert!(details.context_profile.notice.is_none());
         });
     }
 }
