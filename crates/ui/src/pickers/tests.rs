@@ -1428,6 +1428,7 @@ fn offline_context_picks_follow_known_capabilities(cx: &mut gpui::TestAppContext
     let pickers = cx.new(|cx| Pickers::new(state.clone(), cx));
     for (model, stored, expected) in [
         ("claude-opus-5-5", "200k", Some("200k")),
+        ("claude-haiku-4-5", "200k", Some("200k")),
         ("claude-haiku-4-5", "1m", None),
         ("discovered-model", "500k", Some("500k")),
         ("discovered-model", "invalid", None),
@@ -1997,7 +1998,7 @@ fn normalize_gives_claude_rows_their_versioned_catalog_labels() {
     );
     assert_eq!(
         models.iter().map(|m| m.label.as_str()).collect::<Vec<_>>(),
-        vec!["Opus 5.5", "Fable 5", "Sonnet 5", "Haiku 4.5", "Nova 1"]
+        vec!["Opus 5.5", "Fable 5", "Sonnet 5.5", "Haiku 4.5", "Nova 1"]
     );
     assert_eq!(
         models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
