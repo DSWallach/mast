@@ -1940,6 +1940,7 @@ impl QuotaBroker {
             == Some(account)
     }
 
+    #[cfg(test)]
     pub(crate) fn preview_launch(
         &self,
         pinned: Provider,

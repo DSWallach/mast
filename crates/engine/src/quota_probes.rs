@@ -771,6 +771,7 @@ impl TurnGate {
 
     /// Admit a provider submission on its own source. `account_id` is the
     /// managed login the chat resolved to (`None` is the Default login).
+    #[cfg(test)]
     pub(crate) async fn claim(
         &self,
         attempt: SubmissionAttempt<'_>,
