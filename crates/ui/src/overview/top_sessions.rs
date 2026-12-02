@@ -174,7 +174,16 @@ impl Overview {
             .py(px(7.0))
             .rounded(px(6.0))
             .border_1()
-            .when(id == "overview-assistant", |el| el.bg(theme.role_fill(RoleColorKey::MastManager)))
+            .relative()
+            .when(id == "overview-assistant", |el| {
+                el.when_some(
+                    crate::components::role_accent_strip(
+                        theme.role_strip(RoleColorKey::MastManager),
+                        theme,
+                    ),
+                    |el, strip| el.child(strip),
+                )
+            })
             .border_color(if id == "overview-assistant" {
                 theme.assistant_slot_border()
             } else {
@@ -284,8 +293,14 @@ impl Overview {
             .py(px(7.0))
             .rounded(px(6.0))
             .border_1()
-            .bg(theme.role_fill(RoleColorKey::MastManager))
             .border_color(theme.assistant_slot_border())
+            .when_some(
+                crate::components::role_accent_strip(
+                    theme.role_strip(RoleColorKey::MastManager),
+                    theme,
+                ),
+                |el, strip| el.child(strip),
+            )
             .cursor_pointer()
             .hover(|el| el.bg(theme.element_hover))
             .child("Personal assistant")

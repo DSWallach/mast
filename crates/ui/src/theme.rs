@@ -868,11 +868,6 @@ impl Theme {
             })
     }
 
-    /// Low-emphasis Manager row fill, at the weight of [`Self::accent_wash`].
-    pub fn manager_wash(&self) -> Hsla {
-        self.manager_accent().opacity(self.role_wash_alpha())
-    }
-
     fn coordinator_accent(&self) -> Hsla {
         let protected = [
             (self.manager_accent(), 0.12),
@@ -908,10 +903,6 @@ impl Theme {
         self.role_colors.get(&key).copied().unwrap_or_default()
     }
 
-    fn role_wash_alpha(&self) -> f32 {
-        if self.appearance.is_dark() { 0.22 } else { 0.12 }
-    }
-
     fn resolve_outline_color(&self, color: OutlineColor) -> Option<Hsla> {
         let appearance = if self.appearance.is_dark() {
             mast_theme::Appearance::Dark
@@ -928,34 +919,20 @@ impl Theme {
         Some(model_color(ModelColor::rgb(rgb.r, rgb.g, rgb.b)))
     }
 
-    pub fn role_fill(&self, key: RoleColorKey) -> Hsla {
+    /// The accent strip a role paints along the edge of its row or card. It is
+    /// a solid edge, never a wash behind the text; a role with no strip is
+    /// fully transparent.
+    pub fn role_strip(&self, key: RoleColorKey) -> Hsla {
         if let Some(color) = self.resolve_outline_color(self.role_colors(key).highlight) {
-            return self.contrast_checked_role_wash(color, self.role_wash_alpha());
+            return color;
         }
         match key {
-            RoleColorKey::Pinned => self.accent_wash,
-            RoleColorKey::ProjectManager | RoleColorKey::SpaceManager => self.manager_wash(),
-            RoleColorKey::ItemManager => self.manager_wash().opacity(0.6),
-            RoleColorKey::Coordinator => self.coordinator_accent().opacity(self.role_wash_alpha()),
+            RoleColorKey::Pinned => self.pinned_accent(),
+            RoleColorKey::ProjectManager | RoleColorKey::SpaceManager => self.manager_accent(),
+            RoleColorKey::ItemManager => self.manager_accent().opacity(0.6),
+            RoleColorKey::Coordinator => self.coordinator_accent(),
             RoleColorKey::MastManager => hsla(0.0, 0.0, 0.0, 0.0),
         }
-    }
-
-    fn contrast_checked_role_wash(&self, color: Hsla, alpha: f32) -> Hsla {
-        // Keep the chosen hue and wash opacity, adjusting the pigment only
-        // when full strength would make the existing theme text hard to read.
-        let target = if self.appearance.is_dark() { 0.0 } else { 1.0 };
-        for step in 0..=16 {
-            let lightness = color.l + (target - color.l) * step as f32 / 16.0;
-            let fill = hsla(color.h, color.s, lightness, alpha);
-            if [self.bg, self.surface]
-                .into_iter()
-                .all(|base| painted_contrast(self.text, flatten(fill, base)) >= 4.5)
-            {
-                return fill;
-            }
-        }
-        hsla(color.h, color.s, target, alpha)
     }
 
     pub fn role_border(&self, key: RoleColorKey) -> Option<Hsla> {
@@ -2180,8 +2157,8 @@ mod tests {
 
         for appearance in [mast_theme::Appearance::Light, mast_theme::Appearance::Dark] {
             let fallback = Theme::for_preferences(model_appearance(appearance), AccentColor::Mast);
-            assert_eq!(fallback.role_fill(Pinned), fallback.accent_wash);
-            assert_eq!(fallback.role_fill(Pinned).a, if appearance.is_dark() { 0.45 } else { 0.10 });
+            assert_eq!(fallback.role_strip(Pinned), fallback.pinned_accent());
+            assert_eq!(fallback.role_strip(Pinned).a, 1.0);
 
             for variant in ThemeRegistry::builtin().variants_for(appearance) {
                 let selections = std::iter::once(AccentSelection::ThemeDefault)
@@ -2190,14 +2167,13 @@ mod tests {
                     let theme = Theme::from_variant(variant, selection, SurfacePreference::Opaque);
                     let manager = theme.manager_accent();
                     let pinned = theme.pinned_accent();
-                    let alpha = if appearance.is_dark() { 0.22 } else { 0.12 };
-                    assert_eq!(theme.role_fill(Pinned), model_color(variant.accent_for(selection).wash));
+                    assert_eq!(theme.role_strip(Pinned), pinned);
                     assert_eq!(theme.pinned_icon(), pinned);
-                    assert_eq!(theme.role_fill(ProjectManager), theme.manager_wash());
-                    assert_eq!(theme.role_fill(ItemManager), manager.opacity(alpha * 0.6));
-                    assert_eq!(theme.role_fill(SpaceManager), theme.role_fill(ProjectManager));
+                    assert_eq!(theme.role_strip(ProjectManager), manager);
+                    assert_eq!(theme.role_strip(ItemManager), manager.opacity(0.6));
+                    assert_eq!(theme.role_strip(SpaceManager), theme.role_strip(ProjectManager));
                     assert_eq!(theme.role_border(SpaceManager), Some(manager));
-                    assert_eq!(theme.role_fill(MastManager).a, 0.0);
+                    assert_eq!(theme.role_strip(MastManager).a, 0.0);
                     assert_eq!(theme.assistant_slot_border(), theme.border);
                     assert_eq!(theme.pinned_role_border(), Some(pinned));
                     for key in [Pinned, ProjectManager, ItemManager, Coordinator, MastManager] {
@@ -2212,9 +2188,9 @@ mod tests {
                             other.s < 0.15 || hue_distance(candidate.h, other.h) > gap
                         })
                     });
-                    let fill = theme.role_fill(Coordinator);
+                    let fill = theme.role_strip(Coordinator);
                     if let Some(expected) = first_clear {
-                        assert_eq!(fill, expected.opacity(alpha), "{} {selection:?}", variant.id);
+                        assert_eq!(fill, expected, "{} {selection:?}", variant.id);
                     } else {
                         let score = |candidate: Hsla| protected.iter()
                             .filter(|(other, _)| other.s >= 0.15)
@@ -2224,29 +2200,59 @@ mod tests {
                             .filter(|candidate| candidate.s >= 0.15)
                             .max_by(|a, b| score(*a).total_cmp(&score(*b)))
                             .unwrap_or_else(|| flatten(theme.text_muted, theme.bg));
-                        assert_eq!(fill, expected.opacity(alpha), "{} {selection:?}", variant.id);
+                        assert_eq!(fill, expected, "{} {selection:?}", variant.id);
                     }
                 }
             }
         }
     }
 
+    const ALL_ROLE_KEYS: [RoleColorKey; 6] = [
+        RoleColorKey::Pinned,
+        RoleColorKey::ProjectManager,
+        RoleColorKey::ItemManager,
+        RoleColorKey::Coordinator,
+        RoleColorKey::SpaceManager,
+        RoleColorKey::MastManager,
+    ];
+
     #[test]
-    fn role_colours_keep_theme_text_legible_on_each_preset_wash() {
+    fn every_role_key_resolves_in_light_and_dark_and_defaults_stay_distinct() {
+        use RoleColorKey::*;
         for appearance in [mast_theme::Appearance::Light, mast_theme::Appearance::Dark] {
             for variant in ThemeRegistry::builtin().variants_for(appearance) {
                 let theme = Theme::from_variant(variant, AccentSelection::ThemeDefault, SurfacePreference::Opaque);
-                for preset in AccentPreset::ALL {
-                    let wash = theme.contrast_checked_role_wash(model_color(preset.color(appearance)), 0.22);
-                    assert_eq!(wash.a, 0.22);
-                    for base in [theme.bg, theme.surface] {
-                        assert!(
-                            painted_contrast(theme.text, flatten(wash, base)) >= 4.5,
-                            "{} {preset:?} on {base:?}",
+                for key in ALL_ROLE_KEYS {
+                    let strip = theme.role_strip(key);
+                    assert!((0.0..=1.0).contains(&strip.a), "{} {key:?}", variant.id);
+                    for preset in AccentPreset::ALL {
+                        let mut custom = theme.clone();
+                        custom.role_colors = Arc::new(BTreeMap::from([(
+                            key,
+                            RoleColors { highlight: OutlineColor::Preset(preset), border: OutlineColor::ThemeDefault },
+                        )]));
+                        assert_eq!(custom.role_strip(key).a, 1.0, "{} {key:?} {preset:?}", variant.id);
+                    }
+                }
+                // Manager-family keys share one hue by design; every other pair differs.
+                let alias = |a: RoleColorKey, b: RoleColorKey| {
+                    let family = [ProjectManager, ItemManager, SpaceManager];
+                    family.contains(&a) && family.contains(&b)
+                };
+                for (i, a) in ALL_ROLE_KEYS.iter().enumerate() {
+                    for b in &ALL_ROLE_KEYS[i + 1..] {
+                        if alias(*a, *b) || *a == MastManager || *b == MastManager {
+                            continue;
+                        }
+                        assert_ne!(
+                            flatten(theme.role_strip(*a), theme.bg),
+                            flatten(theme.role_strip(*b), theme.bg),
+                            "{} {a:?} vs {b:?}",
                             variant.id
                         );
                     }
                 }
+                assert_eq!(theme.role_strip(MastManager).a, 0.0);
             }
         }
     }
@@ -2274,7 +2280,7 @@ mod tests {
                     },
                 ),
             ]));
-            assert_eq!(theme.role_fill(RoleColorKey::Pinned).h, model_color(expected).h);
+            assert_eq!(theme.role_strip(RoleColorKey::Pinned).h, model_color(expected).h);
             assert_eq!(theme.role_border(RoleColorKey::Coordinator), Some(model_color(expected)));
             assert_eq!(theme.pinned_role_border(), None);
         }
@@ -2307,8 +2313,8 @@ mod tests {
                         variant.id
                     );
                     assert_ne!(
-                        flatten(theme.manager_wash(), theme.surface),
-                        flatten(theme.accent_wash, theme.surface),
+                        flatten(theme.role_strip(RoleColorKey::ProjectManager), theme.surface),
+                        flatten(theme.role_strip(RoleColorKey::Pinned), theme.surface),
                         "{} {selection:?}",
                         variant.id
                     );

@@ -138,24 +138,28 @@ impl AppearancePage {
                 div()
                     .id(SharedString::from(id.clone()))
                     .debug_selector(move || id.clone())
-                    .px(px(8.0))
+                    .relative()
+                    .px(px(12.0))
                     .py(px(3.0))
-                    .rounded(px(4.0))
+                    .rounded(px(theme.ui_style.tokens.panel_radius.unwrap_or(4.0)))
                     .border_1()
                     .border_color(
                         theme
                             .role_border(key)
                             .unwrap_or_else(|| theme.border.opacity(0.0)),
                     )
-                    .bg(theme.role_fill(key))
+                    .when_some(
+                        crate::components::role_accent_strip(theme.role_strip(key), theme),
+                        |el, strip| el.child(strip),
+                    )
                     .text_color(theme.text)
                     .child(key.label())
             }));
         let mut warnings = Vec::new();
         for (index, key) in VISIBLE_ROLES.into_iter().enumerate() {
-            let fill = theme.role_fill(key);
+            let fill = theme.role_strip(key);
             for other in &VISIBLE_ROLES[..index] {
-                let other_fill = theme.role_fill(*other);
+                let other_fill = theme.role_strip(*other);
                 if fill.s >= 0.15 && other_fill.s >= 0.15 && hue_distance(fill, other_fill) < 0.12 {
                     warnings.push(SharedString::from(format!(
                         "{} and {} have similar highlights.",

@@ -3385,11 +3385,14 @@ impl OutlineView {
         .when(highlighted, |el| {
             el.border_color(crate::components::outline_row_highlight(theme))
         })
-        // A Manager keeps its own fill; pinning one adds the pinned accent as
-        // its outline.
-        .when_some(paint_key.filter(|_| !(selected || in_group)), |el, key| {
-            el.bg(theme.role_fill(key))
-        })
+        // A Manager keeps its own accent strip; pinning one adds the pinned
+        // accent as its outline.
+        .when_some(
+            paint_key
+                .filter(|_| !(selected || in_group))
+                .and_then(|key| crate::components::role_accent_strip(theme.role_strip(key), theme)),
+            |el, strip| el.child(strip),
+        )
         .when_some(role_border, |el, border| {
             el.border_color(border)
         })

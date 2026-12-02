@@ -427,7 +427,13 @@ impl Shell {
             .aria_label(title.clone())
             .aria_selected(is_selected)
             .when(pinned_row && !is_selected, |el| {
-                el.bg(row_theme.role_fill(RoleColorKey::Pinned))
+                el.when_some(
+                    crate::components::role_accent_strip(
+                        row_theme.role_strip(RoleColorKey::Pinned),
+                        &row_theme,
+                    ),
+                    |el, strip| el.child(strip),
+                )
                     .when_some(row_theme.role_border(RoleColorKey::Pinned), |el, border| {
                         el.border_color(border)
                     })

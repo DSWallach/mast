@@ -1,1 +1,0 @@
-- Added role colours in Appearance settings, with independent highlights and borders for pinned chats, Project Managers, Item Managers, and Coordinators. Choose presets or custom light and dark colours, preview changes, and reset to theme defaults.

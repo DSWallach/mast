@@ -1,0 +1,1 @@
+- Added role colours in Appearance settings: each role (pinned chats, Project Managers, Item Managers, Coordinators) gets a highlight, drawn as a slim accent strip on the row or card rather than a tinted row, and an optional border. Choose presets or custom light and dark colours, see the strip in a live preview, and reset to theme defaults.
