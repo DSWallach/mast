@@ -1,5 +1,5 @@
 # Space settings → Context profiles, on the embedded engine: open the panel on a Space with no .mast
-# files, insert the starter AGENTS.md and save it, type a context.toml and save it, then reload from disk.
+# files, insert the starter AGENTS.md and save it, type a context.toml and save it, then reload from disk. Reload posts a notice (selector context-profile-notice-reloaded) only once its reply lands.
 # The world seeds engine data only (no .mast files and no view state); every step below is a UI action.
 # State is read through the section chips, the file-status line and the save notice.
 name: context-profiles
@@ -25,6 +25,9 @@ steps:
     caption: Insert the starter AGENTS.md.
   - expect:
       visible: "#context-profile-editor"
+    caption: The editor is open with the starter text.
+  - expect:
+      visible: "#context-profile-status-none-2-sections"
       not_visible: "#context-profile-status-none-0-sections"
     criterion: context-profiles.2
     caption: The starter fills the editor and the preview counts its two sections.
@@ -57,8 +60,12 @@ steps:
   - click: "#context-profile-reload"
     caption: Reload from disk.
   - expect:
-      visible: "#context-profile-status-both-2-sections"
+      visible: "#context-profile-notice-reloaded"
       not_visible: "#context-profile-error"
       timeout_ms: 10000
+    caption: The reload reply landed (this notice only exists after it).
+  - expect:
+      visible: "#context-profile-status-both-2-sections"
+      not_visible: "#context-profile-error"
     criterion: context-profiles.5
-    caption: After a reload both files are still there and the preview still shows two sections.
+    caption: After the reply both files are still there and the preview still shows two sections.

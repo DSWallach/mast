@@ -27,6 +27,9 @@ pub(super) enum ProfileFileTab {
     ContextToml,
 }
 
+/// Posted when a user Reload's reply lands; its selector only exists after the reply.
+const RELOADED_NOTICE: &str = "Reloaded from disk.";
+
 pub(super) struct ContextProfileState {
     /// `(space_id, device_id)` that was last fetched.
     requested_for: Option<(String, Option<String>)>,
@@ -40,6 +43,8 @@ pub(super) struct ContextProfileState {
     files: Option<SpaceContextProfileFiles>,
     error: Option<String>,
     notice: Option<String>,
+    /// The in-flight fetch is a user Reload, so its reply posts a notice.
+    reload_in_flight: bool,
     selected_role: ProfileRole,
     selected_tier: PacketTier,
     pub(super) editing: bool,
@@ -62,6 +67,7 @@ impl ContextProfileState {
             files: None,
             error: None,
             notice: None,
+            reload_in_flight: false,
             selected_role: ProfileRole::Worker,
             selected_tier: PacketTier::Tier2,
             editing: false,
@@ -330,6 +336,7 @@ impl WorkItemDetails {
         }
         let wanted = (self.space_id.clone(), self.context_profile_target(cx));
         self.fetch_context_profile(wanted, cx);
+        self.context_profile.reload_in_flight = true;
     }
 
     fn fetch_context_profile(&mut self, wanted: (String, Option<String>), cx: &mut Context<Self>) {
@@ -337,6 +344,7 @@ impl WorkItemDetails {
         self.context_profile.loading = true;
         self.context_profile.error = None;
         self.context_profile.notice = None;
+        self.context_profile.reload_in_flight = false;
         self.context_profile.fetch_generation += 1;
         let generation = self.context_profile.fetch_generation;
         let task = self
@@ -369,11 +377,15 @@ impl WorkItemDetails {
             Ok(files) => {
                 self.context_profile.files = Some(files);
                 self.context_profile.error = None;
+                if std::mem::take(&mut self.context_profile.reload_in_flight) {
+                    self.context_profile.notice = Some(RELOADED_NOTICE.to_owned());
+                }
             }
             Err(error) => {
                 self.context_profile.error = Some(error.message);
             }
         }
+        self.context_profile.reload_in_flight = false;
         cx.notify();
     }
 
@@ -800,7 +812,9 @@ impl WorkItemDetails {
         if let Some(notice) = &self.context_profile.notice {
             let notice_selector = format!(
                 "context-profile-notice-{}",
-                if notice.contains("AGENTS.md") && notice.contains("context.toml") {
+                if notice == RELOADED_NOTICE {
+                    "reloaded"
+                } else if notice.contains("AGENTS.md") && notice.contains("context.toml") {
                     "both"
                 } else if notice.contains("AGENTS.md") {
                     "agents"
@@ -1495,6 +1509,28 @@ deliver = false
             let shown = &details.context_profile.files.as_ref().unwrap().agents_md;
             assert_eq!(shown, "b", "the other target's files stay on screen");
             assert!(details.context_profile.notice.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn only_a_reload_reply_posts_the_reloaded_notice(cx: &mut gpui::TestAppContext) {
+        let details = details_for_test(cx);
+        details.update(cx, |details, cx| {
+            details.context_profile.fetch_generation = 1;
+            details.apply_fetch_result(1, Ok(files("s1", "a")), cx);
+            assert!(
+                details.context_profile.notice.is_none(),
+                "plain fetch is silent"
+            );
+
+            details.context_profile.reload_in_flight = true;
+            details.context_profile.fetch_generation = 2;
+            details.apply_fetch_result(2, Ok(files("s1", "b")), cx);
+            assert_eq!(
+                details.context_profile.notice.as_deref(),
+                Some(RELOADED_NOTICE)
+            );
+            assert!(!details.context_profile.reload_in_flight);
         });
     }
 }
