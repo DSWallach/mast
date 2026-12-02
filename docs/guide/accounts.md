@@ -44,7 +44,7 @@ Besides the 5-hour **Session** and **Week** windows, an account shows every othe
 
 Chats on Antigravity, Grok, Devin, Hermes, Pi and opencode tag a quota error the same way Claude Code and Codex do: **5-hour limit**, **weekly limit** (a weekly limit that names one model is treated as that model's own), a general **usage limit** (out of credits or plan usage), or a **temporary rate limit**. A temporary rate limit never reads as out of credits: its message says the account is being throttled and to retry shortly, so Mast does not offer to switch your default model for it. Reset times are not known for these agents.
 
-## Cap modes (upcoming)
+## Quota cap modes
 
 Cap modes apply when a worker is launched (a child chat started by a Manager or Lead). Before it starts, the quota broker checks its provider. **Balanced failover** moves the launch to the provider with the most room if the asked-for one would pass its hard cap, and refuses it only when none has room. **Pinned freeze** keeps the provider and refuses the launch with a message naming the usage and cap, so you can checkpoint and retry after the window resets. A new worker needs a fresh provider reading. A signed-out account, an unknown reading or a local estimate cannot authorize the launch. Each launch reserves a small share of the provider until the next reading includes it. The broker polls in the background only while a Manager or worker is running, and otherwise shows the last readings. Moving work between providers while it runs, and notifications, are not done yet.
 
@@ -92,7 +92,7 @@ When the menu bar can't read a login's usage, it keeps showing that login's last
 
 Automatic chat titles use a provider turn, so they respect quota too. While the provider is held, a new chat gets a title made from your first message, with no provider call, instead of staying untitled.
 
-Nothing changes until you click **Save**. The device switcher at the top of the page picks whose settings you see and change; switching devices drops unsaved edits, while **Refresh** keeps them. Each device keeps one set of settings per Mast profile. The mode and caps are not set per project: you can't pick projects individually yet. Caps are per provider, not per account: two accounts of one provider share its hard cap, and the bars show the one in use.
+Nothing changes until you click **Save**. The device switcher at the top of the page picks whose settings you see and change; switching devices drops unsaved edits, while **Refresh** keeps them. Each device keeps one set of settings per Mast profile. The base mode and cap values apply across projects on that device. The scope switches under **Ignore quota limits** bypass those values for selected Spaces or projects. Two accounts of one provider share its hard cap, and the bars show the account in use.
 
 A cap you don't adjust is saved exactly as it was. If something other than this page saved a fraction of a percent, or a hard cap outside 50% to 95%, the section shows that value, and you can change the mode without changing it.
 

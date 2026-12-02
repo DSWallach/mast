@@ -38,6 +38,8 @@ deliver = true              # interactive chats get nothing unless the Space opt
 
 `budget_tokens` defaults to half the tier's packet cap (1,500 for Tier 1, 3,000 for Tiers 2 and 3). Over budget, Mast drops `low` sections, switches full variants to short ones, then drops `normal` sections. The packet layer order is fixed.
 
+Mast’s own Space uses these files to keep worker instructions within the packet budget. Use the compiler diagnostics to check the delivered size when you change a section or add a role.
+
 ## Launch capabilities
 
 The execution host reads launch preferences from the Space root's `.mast/context.toml` when it starts a harness process. Omitted launch fields preserve the harness defaults. An explicit `[profile.interactive]` table opts parentless chats into launch preferences.
