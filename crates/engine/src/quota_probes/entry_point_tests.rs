@@ -2469,9 +2469,7 @@ async fn claude_queued_message_delivers_across_transient_rate_limit_within_max_a
     fixture.poll();
 
     // Subsequent probe hits Anthropic 429 rate-limit; recent reading is still within max_age.
-    lock(&fixture.readings)[Provider::ClaudeCode as usize] = Err(ProbeError::Unavailable(
-        "usage service rate limited; showing a reading 90s old".into(),
-    ));
+    lock(&fixture.readings)[Provider::ClaudeCode as usize] = Err(ProbeError::ClaudeUsageRateLimited);
     fixture.clock.advance(Duration::from_secs(90));
     fixture.poll();
 
@@ -2481,6 +2479,30 @@ async fn claude_queued_message_delivers_across_transient_rate_limit_within_max_a
     let reply = fixture.create(&args).await.unwrap();
     fixture.drain(&reply.chat_id).await;
     fixture.wait_for_start(prompt).await;
+    assert_eq!(fixture.starts(prompt), [HarnessId::ClaudeCode]);
+    assert_eq!(fixture.broker.reservations_issued(), 1);
+    fixture.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn claude_already_held_row_recovers_once_after_usage_throttling() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    lock(&fixture.readings)[Provider::ClaudeCode as usize] = Err(ProbeError::ClaudeUsageRateLimited);
+    let prompt = "claude held before any usage sample";
+    let reply = fixture.create(&Fixture::args("claude-cold-throttle", prompt)).await.unwrap();
+    fixture.drain(&reply.chat_id).await;
+    fixture.wait_for_verdict(&reply.command_id, "reading_missing").await;
+    assert!(fixture.starts(prompt).is_empty());
+
+    fixture.reading(Provider::ClaudeCode, 0.09);
+    fixture.clock.advance(Duration::from_secs(90));
+    fixture.poll();
+    fixture.wait_for_start(prompt).await;
+    fixture.wait_for_first_completion(&reply.chat_id).await;
+    lock(&fixture.readings)[Provider::ClaudeCode as usize] = Err(ProbeError::ClaudeUsageRateLimited);
+    fixture.clock.advance(Duration::from_secs(90));
+    fixture.poll();
+    fixture.drain(&reply.chat_id).await;
     assert_eq!(fixture.starts(prompt), [HarnessId::ClaudeCode]);
     assert_eq!(fixture.broker.reservations_issued(), 1);
     fixture.core.shutdown().await;

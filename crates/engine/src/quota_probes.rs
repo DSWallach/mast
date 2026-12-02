@@ -196,57 +196,50 @@ impl UsageProbe for LiveProbe {
         self.probe_bound(provider).map(|(reading, _)| reading)
     }
 
-    /// Blocks; the service calls `poll_due` on a blocking thread.
     fn probe_bound(
         &self,
         provider: Provider,
     ) -> Result<(ProbeReading, Option<ProbeAccount>), ProbeError> {
-        if self.offline.get().is_some() {
-            return Err(ProbeError::Unavailable("offline quota fixture".into()));
-        }
-        let runtime = lock(&self.runtime)
-            .clone()
-            .ok_or_else(|| ProbeError::Unavailable("no runtime".into()))?;
-        let (windows, account) = runtime.block_on(self.accounts.quota_probe(harness(provider)))?;
-        let reading = ProbeReading {
-            windows,
-            credit_budget_fraction: None,
-        };
-        self.estimator.record(provider, &reading);
-        Ok((reading, account))
+        self.probe_observed(provider, &Source::Default).map(|(sample, _)| sample)
     }
 
-    /// A managed login is read from its own home, never refreshed, and does
-    /// not feed the Default login's estimate.
     fn probe_source(
         &self,
         provider: Provider,
         source: &Source,
     ) -> Result<(ProbeReading, Option<ProbeAccount>), ProbeError> {
-        let Source::Managed(account_id) = source else {
-            return self.probe_bound(provider);
-        };
+        self.probe_observed(provider, source).map(|(sample, _)| sample)
+    }
+
+    /// Blocks on the read-only account probe, retaining the age of a reused
+    /// observation rather than giving it a new broker freshness budget.
+    fn probe_observed(
+        &self,
+        provider: Provider,
+        source: &Source,
+    ) -> Result<((ProbeReading, Option<ProbeAccount>), Duration), ProbeError> {
         if self.offline.get().is_some() {
             return Err(ProbeError::Unavailable("offline quota fixture".into()));
         }
-        let managed = self.managed.get().ok_or_else(|| {
-            ProbeError::Unavailable("per-project accounts are not available".into())
-        })?;
         let runtime = lock(&self.runtime)
             .clone()
             .ok_or_else(|| ProbeError::Unavailable("no runtime".into()))?;
-        let (windows, account) = runtime.block_on(self.accounts.quota_probe_managed(
-            managed,
-            harness(provider),
-            account_id,
-        ))?;
-        Ok((
-            ProbeReading {
-                windows,
-                credit_budget_fraction: None,
-            },
-            account,
-        ))
+        let (windows, account, age) = match source {
+            Source::Default => runtime.block_on(self.accounts.quota_probe_sample(harness(provider)))?,
+            Source::Managed(account_id) => {
+                let managed = self.managed.get().ok_or_else(|| {
+                    ProbeError::Unavailable("per-project accounts are not available".into())
+                })?;
+                runtime.block_on(self.accounts.quota_probe_managed_sample(
+                    managed, harness(provider), account_id,
+                ))?
+            }
+        };
+        let reading = ProbeReading { windows, credit_budget_fraction: None };
+        if matches!(source, Source::Default) {
+            self.estimator.record(provider, &reading);
+        }
+        Ok(((reading, account), age))
     }
 }
 
@@ -745,7 +738,10 @@ impl TurnGate {
         provider: Provider,
         route: &AccountRoute,
     ) {
-        let Some(account) = route.account else { return };
+        let Some(account) = route.account else {
+            broker.invalidate_reading(provider, &route.source);
+            return;
+        };
         if !broker.account_changed(provider, &route.source, account) {
             return;
         }
