@@ -238,12 +238,28 @@ printf '%s\n' '{"type":"result","subtype":"success","result":"ok"}'
         memory_index: Some(true),
         ..Default::default()
     });
-    let events: Vec<_> = harness.run_with_agent_tools(req, worker, tools)
+    let events: Vec<_> = harness.run_with_agent_tools(req.clone(), worker, tools.clone())
         .await.unwrap().collect().await;
     assert!(events.iter().any(|event| matches!(event, Ok(AgentEvent::Done {
         status: DoneStatus::Completed, ..
     }))), "{events:?}");
     assert_worker_argv("user", serde_json::json!({"ultracode": true}));
+
+    tools.autonomous_leaf = true;
+    req.model_options.insert("contextWindow".into(), "250k".into());
+    let (worker, _steer, _token) = controls("A");
+    let events: Vec<_> = harness.run_with_agent_tools(req, worker, tools)
+        .await.unwrap().collect().await;
+    assert!(events.iter().any(|event| matches!(event, Ok(AgentEvent::Done {
+        status: DoneStatus::Completed, ..
+    }))), "{events:?}");
+    let argv = read_argv();
+    let argv = std::str::from_utf8(&argv).unwrap().split('\0').collect::<Vec<_>>();
+    let value = |flag| argv.windows(2).find(|pair| pair[0] == flag).unwrap()[1];
+    assert_eq!(value("--model"), "claude-fable-5[1m]");
+    assert_eq!(value("--autocompact"), "212500");
+    let settings: serde_json::Value = serde_json::from_str(value("--settings")).unwrap();
+    assert_eq!(settings["hooks"]["PreCompact"][0]["matcher"], "auto");
 }
 
 #[tokio::test]
