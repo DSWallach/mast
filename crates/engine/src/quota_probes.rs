@@ -1625,7 +1625,7 @@ mod tests {
         assert_eq!(decision, Decision::Dispatch(Provider::Codex));
         let why = why.expect("the launch moved");
         assert!(why.pinned_fits, "{why:?}");
-        for part in ["preferred Codex", "current provider, kept while under the 78% soft cap", "Claude Code", "20%", "fits under its 85% hard cap"] {
+        for part in ["preferred Codex", "current provider, kept while under the 78% soft cap", "Claude Code", "20%", "Claude Code fits (usage 20% + 0% in flight + 2% launch cost vs the 85% hard cap)"] {
             assert!(why.detail.contains(part), "{part}: {}", why.detail);
         }
         assert!(!why.detail.contains("over its cap"), "{}", why.detail);
@@ -1641,7 +1641,7 @@ mod tests {
             .unwrap();
         let (_, why) = capped.preview_launch_explained(Provider::ClaudeCode, None, LAUNCH_COST, &Provider::ALL);
         let why = why.expect("the launch moved");
-        assert!(!why.pinned_fits && why.detail.contains("over its 85% hard cap"), "{why:?}");
+        assert!(!why.pinned_fits && why.detail.contains("Claude Code is capped (usage 90%"), "{why:?}");
     }
 
     /// 84% fits an 85% cap with no launch cost, not with the 2% one.
