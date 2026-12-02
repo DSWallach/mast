@@ -1089,6 +1089,7 @@ impl EngineCore {
                 Arc::new(work_outline::WorkOutlineService::new(workspace.clone())), Some(doc_host.clone()),
             ));
             service.set_sessions(sessions.clone());
+            service.resume_job_watches();
             service.set_pr_ticket_cache(pr_ticket_cache.clone());
             let cancel = work_queue_cancel.clone();
             tokio::spawn(async move {

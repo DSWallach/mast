@@ -2,6 +2,14 @@
 //! engine cannot see (a harness background build or subagent). It only mutes
 //! auto-continue: the next turn of the chat, from a wake or any message,
 //! clears it, and it lapses after at most an hour.
+//!
+//! With a `job`, the engine also watches a remote-cargo job's receipts and
+//! wakes the chat when it ends. Who acts on what: the engine only reads the
+//! receipts (`<name>.done`, `.exit`, `.pid`, `.claim`) and never deletes them;
+//! `scripts/remote-cargo.sh consume` stays the worker's. For a chat, the
+//! engine's wake is authoritative: a worker should not also poll `.done`.
+//! The watch survives an engine restart: the persisted `Session.job_wait`
+//! is re-armed on boot (`resume_job_watches`).
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -15,6 +23,9 @@ use super::{AgentToolError, AgentToolsService, CallContext, lock, parse_args};
 const JOB_POLL: std::time::Duration = std::time::Duration::from_secs(15);
 /// Consecutive probes that find no trace of the job before it counts as lost.
 const JOB_UNKNOWN_PROBES: u32 = 3;
+/// How long a remote job may leave no trace at all before "no record" counts:
+/// a start queued behind `--admit` or a worker that registers before starting.
+const JOB_UNKNOWN_GRACE_MS: i64 = 3 * 60_000;
 /// The longest a job is watched before the chat is woken to look itself.
 const JOB_WATCH_MAX_MS: i64 = 4 * 60 * 60_000;
 
@@ -58,6 +69,7 @@ enum Probe {
 const REMOTE_PROBE: &str = r#"f=${2:-/tmp}/$1
 if [ -s "$f.done" ]; then echo done; cat "$f.done"; exit 0; fi
 if [ -e "$f.exit" ]; then echo done; echo "exit=$(cat "$f.exit")"; exit 0; fi
+if [ "$(cat "$f.claim" 2>/dev/null)" = abandoned ]; then echo died; exit 0; fi
 if [ -e "$f.pid" ]; then
     p=$(head -n1 "$f.pid" | tr -dc 0-9)
     if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then echo running; else echo died; fi
@@ -69,15 +81,13 @@ echo unknown"#;
 /// Looks at a job. `local` reads `/tmp/<name>.done` on this machine.
 fn probe_job(host: &str, name: &str) -> Probe {
     if host == "local" {
-        let out = std::process::Command::new("sh").arg("-c").arg(REMOTE_PROBE).arg("sh").arg(name)
-            .arg(std::env::var("MAST_JOB_RECEIPT_DIR").unwrap_or_else(|_| "/tmp".into())).output();
-        return match out {
-            Ok(out) if out.status.success() => parse_probe(&String::from_utf8_lossy(&out.stdout)),
-            _ => Probe::Unreachable,
-        };
+        return probe_local(name, &std::env::var("MAST_JOB_RECEIPT_DIR").unwrap_or_else(|_| "/tmp".into()));
     }
     let out = std::process::Command::new("ssh")
-        .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", host, "sh", "-c"])
+        .args([
+            "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+            "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=3", "--", host, "sh", "-c",
+        ])
         .arg(format!("'{}' sh '{name}'", REMOTE_PROBE.replace('\'', "'\\''")))
         .stdin(std::process::Stdio::null())
         .output();
@@ -86,6 +96,14 @@ fn probe_job(host: &str, name: &str) -> Probe {
         return Probe::Unreachable;
     }
     parse_probe(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn probe_local(name: &str, dir: &str) -> Probe {
+    let out = std::process::Command::new("sh").arg("-c").arg(REMOTE_PROBE).arg("sh").arg(name).arg(dir).output();
+    match out {
+        Ok(out) if out.status.success() => parse_probe(&String::from_utf8_lossy(&out.stdout)),
+        _ => Probe::Unreachable,
+    }
 }
 
 fn parse_probe(text: &str) -> Probe {
@@ -259,23 +277,29 @@ impl AgentToolsService {
         };
         let workspace = self.workspace.clone();
         let sessions = lock(&self.sessions).clone();
-        if let Some(sessions) = &sessions {
-            sessions.set_job_wait(chat_id, Some(wait.clone()));
-        }
+        // The row shows the oldest watched job, whatever order jobs were added.
+        publish_job_wait(sessions.as_ref(), chat_id);
         let chat_id = chat_id.to_owned();
         std::thread::spawn(move || {
-            let chat_archived = || workspace.chat(&chat_id).ok().flatten().is_none_or(|chat| chat.archived);
-            let interval = if wait.host == "local" { std::time::Duration::from_secs(1) } else { JOB_POLL };
+            let chat_gone = || workspace.chat(&chat_id).ok().flatten().is_none_or(|chat| chat.archived);
+            let watched = || chat_job_waits(&chat_id).iter().any(|job| job.name == wait.name && job.since_ms == wait.since_ms);
+            let local = wait.host == "local";
+            let interval = if local { std::time::Duration::from_secs(1) } else { JOB_POLL };
             let mut unknown = 0;
-            let end = loop {
-                if chat_archived() {
+            let end = 'watch: loop {
+                if chat_gone() {
                     break None;
                 }
+                let now = chrono::Utc::now().timestamp_millis();
                 match probe_job(&wait.host, &wait.name) {
                     Probe::Done(receipt) => break Some(JobEnd::Done(receipt)),
                     Probe::Died => break Some(JobEnd::Lost("its runner exited without a completion receipt")),
                     Probe::Unknown => {
-                        unknown += 1;
+                        // A local job leaves its receipts at once; a remote one may still
+                        // be queued behind admission or not yet started.
+                        if local || now - wait.since_ms > JOB_UNKNOWN_GRACE_MS {
+                            unknown += 1;
+                        }
                         if unknown >= JOB_UNKNOWN_PROBES {
                             break Some(JobEnd::Lost("the host has no record of it (never started, or the name is wrong)"));
                         }
@@ -283,20 +307,30 @@ impl AgentToolsService {
                     Probe::Running => unknown = 0,
                     Probe::Unreachable => {}
                 }
-                if chrono::Utc::now().timestamp_millis() - wait.since_ms > JOB_WATCH_MAX_MS {
+                if now - wait.since_ms > JOB_WATCH_MAX_MS {
                     break Some(JobEnd::TimedOut);
                 }
-                // A watch dropped from the registry stops.
-                if !chat_job_waits(&chat_id).iter().any(|job| job.name == wait.name) {
-                    return;
+                // Sleep in short steps so a dropped watch or an archived chat stops it promptly.
+                let mut slept = std::time::Duration::ZERO;
+                while slept < interval {
+                    if !watched() {
+                        break 'watch None;
+                    }
+                    let step = std::time::Duration::from_millis(500).min(interval - slept);
+                    std::thread::sleep(step);
+                    slept += step;
                 }
-                std::thread::sleep(interval);
             };
             if let Some(end) = end {
                 let text = job_wake_text(&wait, &end);
-                let id = mast_proto::work_outline::derive_id(&format!("{chat_id}:{}", wait.name), "job-wake");
+                // Unique per run, so a reused job name still wakes; stable across a restart.
+                let id = mast_proto::work_outline::derive_id(&format!("{chat_id}:{}:{}", wait.name, wait.since_ms), "job-wake");
+                let mut sent = Err(String::new());
                 for attempt in 0..6 {
-                    let sent = handle.block_on(doc_host.queue_user_message(&chat_id, Some(id.as_str()), &text, Vec::new(), true, None));
+                    sent = handle
+                        .block_on(doc_host.queue_user_message(&chat_id, Some(id.as_str()), &text, Vec::new(), true, None))
+                        .map(|_| ())
+                        .map_err(|error| error.to_string());
                     if sent.is_ok() {
                         break;
                     }
@@ -304,12 +338,39 @@ impl AgentToolsService {
                         std::thread::sleep(std::time::Duration::from_secs(2));
                     }
                 }
+                if let Err(error) = sent {
+                    tracing::warn!(chat = %chat_id, job = %wait.name, %error, "could not wake the chat for its finished background job");
+                }
             }
             forget_job(&chat_id, &wait.name);
-            if let Some(sessions) = &sessions {
-                sessions.set_job_wait(&chat_id, chat_job_waits(&chat_id).into_iter().next());
-            }
+            publish_job_wait(sessions.as_ref(), &chat_id);
         });
+    }
+
+    /// Boot recovery: re-arms the watch of every job this device's chats were
+    /// waiting on when the engine stopped, so a persisted "waiting on build"
+    /// ends with a wake (done, lost or timed out) instead of staying forever.
+    pub fn resume_job_watches(&self) {
+        let Some(sessions) = lock(&self.sessions).clone() else { return };
+        let Ok(rows) = self.workspace.read_sessions() else { return };
+        let device = sessions.device_id();
+        for row in rows.into_iter().filter(|row| row.device_id == device) {
+            let Some(wait) = row.job_wait else { continue };
+            let live = self.workspace.chat(&row.chat_id).ok().flatten().is_some_and(|chat| !chat.archived);
+            if live {
+                self.watch_job(&row.chat_id, wait);
+            }
+            // A chat that is gone, or a watch that could not start, must not stay marked.
+            if !live || chat_job_waits(&row.chat_id).is_empty() {
+                sessions.set_job_wait(&row.chat_id, None);
+            }
+        }
+    }
+}
+
+fn publish_job_wait(sessions: Option<&crate::sessions::SessionsEngine>, chat_id: &str) {
+    if let Some(sessions) = sessions {
+        sessions.set_job_wait(chat_id, chat_job_waits(chat_id).into_iter().next());
     }
 }
 
@@ -367,5 +428,22 @@ mod tests {
         map.declare("live", 120_000, 1);
         assert_eq!(map.0.len(), 1);
         assert!(map.0.contains_key("live"));
+    }
+
+    #[test]
+    fn the_probe_tells_queued_running_abandoned_and_unknown_jobs_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path().to_str().unwrap();
+        assert_eq!(probe_local("j", d), Probe::Unknown);
+        // Queued behind --admit: the launcher's own pid is the only trace.
+        std::fs::write(dir.path().join("j.pid"), format!("{}\n", std::process::id())).unwrap();
+        assert_eq!(probe_local("j", d), Probe::Running);
+        // The launcher gave up on it.
+        std::fs::write(dir.path().join("j.claim"), "abandoned\n").unwrap();
+        assert_eq!(probe_local("j", d), Probe::Died);
+        std::fs::write(dir.path().join("j.claim"), "run\n").unwrap();
+        assert_eq!(probe_local("j", d), Probe::Running);
+        std::fs::write(dir.path().join("j.done"), "exit=0\n").unwrap();
+        assert!(matches!(probe_local("j", d), Probe::Done(_)));
     }
 }

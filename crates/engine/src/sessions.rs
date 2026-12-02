@@ -484,6 +484,7 @@ fn acknowledge_skill_notices(journal: &RunJournal, chat_id: &str, changes: &[(st
 
 impl SessionsEngine {
     /// Records (or clears) the background job a chat waits on in its status row.
+    pub fn device_id(&self) -> String { self.inner.device_id.clone() }
     pub fn set_job_wait(&self, chat_id: &str, wait: Option<mast_proto::JobWait>) { self.inner.set_job_wait_inner(chat_id, wait); }
 
     pub fn set_chat_start_notice(&self, notice: ChatStartNotice) { *lock(&self.inner.chat_start_notice) = Some(notice); }

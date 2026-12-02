@@ -11199,7 +11199,7 @@ async fn a_finished_watched_job_wakes_the_chat_and_clears_its_waiting_state() {
     assert_eq!(waits.len(), 1);
     assert_eq!(waits[0].slot.as_deref(), Some("h"));
     assert!(tool(&rig, lease.token(), "await_background", json!({ "reason": "x", "maxMinutes": 1, "job": { "host": "-oProxy", "name": "a" } })).await.is_err());
-    let id = mast_proto::work_outline::derive_id(&format!("{chat}:{name}"), "job-wake");
+    let id = mast_proto::work_outline::derive_id(&format!("{chat}:{name}:{}", waits[0].since_ms), "job-wake");
     assert_eq!(wake_count(&rig, chat, &id), 0, "still running: no wake");
     std::fs::write(format!("/tmp/{name}.done"), "name=x\nexit=0\n").unwrap();
     wait_for(|| wake_count(&rig, chat, &id) == 1, "the job-finish wake").await;
@@ -11215,10 +11215,86 @@ async fn a_watched_job_that_was_never_registered_wakes_the_chat_as_lost() {
     let lease = rig.core.sessions.agent_tokens().mint(chat, "job-lost", SPACE, &rig.core.device_id);
     let name = format!("joblost-{}", unique_key("n"));
     tool(&rig, lease.token(), "await_background", json!({ "reason": "ghost", "maxMinutes": 5, "job": { "host": "local", "name": name } })).await.unwrap();
-    let id = mast_proto::work_outline::derive_id(&format!("{chat}:{name}"), "job-wake");
+    let since = mast_engine::agent_tools::chat_job_waits(chat)[0].since_ms;
+    let id = mast_proto::work_outline::derive_id(&format!("{chat}:{name}:{since}"), "job-wake");
     wait_for(|| wake_count(&rig, chat, &id) == 1, "the lost-job wake").await;
     assert!(wake_text_of(&rig, chat, &id).unwrap().contains("is lost"));
     wait_for(|| mast_engine::agent_tools::chat_job_waits(chat).is_empty(), "the waiting state to clear").await;
+}
+
+fn job_wake_id(chat: &str, name: &str, since_ms: i64) -> String {
+    mast_proto::work_outline::derive_id(&format!("{chat}:{name}:{since_ms}"), "job-wake")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reused_job_name_wakes_the_chat_again() {
+    let rig = rig().await;
+    let chat = "chat-job-reuse";
+    rig.core.workspace.create_chat(chat, Some(SPACE), Some(&rig.core.device_id), None, None).unwrap();
+    let lease = rig.core.sessions.agent_tokens().mint(chat, "job-reuse", SPACE, &rig.core.device_id);
+    let name = format!("jobreuse-{}", unique_key("n"));
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        tool(&rig, lease.token(), "await_background", json!({ "reason": "again", "maxMinutes": 5, "job": { "host": "local", "name": name } })).await.unwrap();
+        let since = mast_engine::agent_tools::chat_job_waits(chat)[0].since_ms;
+        let id = job_wake_id(chat, &name, since);
+        std::fs::write(format!("/tmp/{name}.done"), "exit=0\n").unwrap();
+        wait_for(|| wake_count(&rig, chat, &id) == 1, "the wake of this run").await;
+        wait_for(|| mast_engine::agent_tools::chat_job_waits(chat).is_empty(), "the watch to clear").await;
+        std::fs::remove_file(format!("/tmp/{name}.done")).unwrap();
+        ids.push(id);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_ne!(ids[0], ids[1]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_whose_start_was_abandoned_wakes_the_chat_as_lost() {
+    let rig = rig().await;
+    let chat = "chat-job-abandoned";
+    rig.core.workspace.create_chat(chat, Some(SPACE), Some(&rig.core.device_id), None, None).unwrap();
+    let lease = rig.core.sessions.agent_tokens().mint(chat, "job-abandoned", SPACE, &rig.core.device_id);
+    let name = format!("jobabandon-{}", unique_key("n"));
+    std::fs::write(format!("/tmp/{name}.claim"), "abandoned\n").unwrap();
+    tool(&rig, lease.token(), "await_background", json!({ "reason": "x", "maxMinutes": 5, "job": { "host": "local", "name": name } })).await.unwrap();
+    let since = mast_engine::agent_tools::chat_job_waits(chat)[0].since_ms;
+    let id = job_wake_id(chat, &name, since);
+    wait_for(|| wake_count(&rig, chat, &id) == 1, "the abandoned-job wake").await;
+    assert!(wake_text_of(&rig, chat, &id).unwrap().contains("is lost"));
+    let _ = std::fs::remove_file(format!("/tmp/{name}.claim"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_persisted_job_wait_is_rearmed_after_a_restart_and_ends_with_a_wake() {
+    let rig = rig().await;
+    let chat = "chat-job-restart";
+    rig.core.workspace.create_chat(chat, Some(SPACE), Some(&rig.core.device_id), None, None).unwrap();
+    let name = format!("jobrestart-{}", unique_key("n"));
+    let since = chrono::Utc::now().timestamp_millis() - 60_000;
+    // What a previous engine run left behind: a waiting row and no live watch.
+    rig.core.workspace.record_session(&mast_proto::Session {
+        last_completed_turn: None,
+        awaiting_input: None,
+        last_turn_tool_failures: None,
+        todo_progress: None,
+        job_wait: Some(mast_proto::JobWait { host: "local".into(), name: name.clone(), slot: Some("a".into()), since_ms: since }),
+        chat_id: chat.into(),
+        device_id: rig.core.device_id.clone(),
+        status: mast_proto::SessionStatus::Idle,
+        started_at: None,
+        updated_at: chrono::Utc::now(),
+    });
+    assert!(mast_engine::agent_tools::chat_job_waits(chat).is_empty());
+    std::fs::write(format!("/tmp/{name}.done"), "exit=0\n").unwrap();
+    rig.service.agent_tools().resume_job_watches();
+    let id = job_wake_id(chat, &name, since);
+    wait_for(|| wake_count(&rig, chat, &id) == 1, "the wake after the restart").await;
+    wait_for(
+        || rig.core.workspace.session(chat).is_some_and(|session| session.job_wait.is_none()),
+        "the persisted waiting state to clear",
+    )
+    .await;
+    let _ = std::fs::remove_file(format!("/tmp/{name}.done"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
