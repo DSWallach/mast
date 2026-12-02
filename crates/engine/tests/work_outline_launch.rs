@@ -10051,13 +10051,14 @@ async fn wait_for_first_role_turn(rig: &Rig, chat: &str) {
 
 async fn continue_role_at_context(rig: &Rig, chat: &str, op: &str, prompt: &str, tokens: u64) {
     let (_, mut events) = rig.core.sessions.subscribe(chat, 0).unwrap();
-    continue_chat(rig, chat, op, &format!("{prompt} [hold]")).await.unwrap();
+    let acknowledgement = format!("ack {op}");
+    continue_chat(rig, chat, op, &format!("{prompt} [ack:{op}] [hold]")).await.unwrap();
     // A working status can precede the harness starting and clearing context.
-    // The held mock turn's first text arrives after that initialization.
+    // Only this held prompt's acknowledgement proves it reached the harness.
     tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             let event = events.recv().await.expect("the role's event stream");
-            if matches!(event.event, mast_proto::AgentEvent::TextDelta { .. }) {
+            if matches!(event.event, mast_proto::AgentEvent::TextDelta { text } if text == acknowledgement) {
                 break;
             }
         }

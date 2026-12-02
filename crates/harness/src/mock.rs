@@ -676,7 +676,8 @@ struct InstructionMockState {
 /// and reports a native session id (`resume` when given, else a fresh one).
 ///
 /// Prompt directives, for tests: a prompt containing `[hold]` keeps its Turn
-/// running until [`Self::release`]; `[crash]` ends the stream without a
+/// running until [`Self::release`]; `[ack:<id>]` uses that id in the Turn's
+/// text acknowledgement instead of its index; `[crash]` ends the stream without a
 /// `Done` (the child died mid-Turn); a first prompt containing
 /// `[hang-before-start]` emits nothing (no `SessionStarted`) until
 /// [`Self::release`], like a child still starting up; a first prompt
@@ -859,8 +860,12 @@ impl Harness for InstructionMockHarness {
             let mut turn = 0usize;
             loop {
                 let hold_matching = record(&prompt);
+                let acknowledgement = prompt
+                    .split_once("[ack:")
+                    .and_then(|(_, rest)| rest.split_once(']'))
+                    .map_or_else(|| format!("ack {turn}"), |(id, _)| format!("ack {id}"));
                 let _ = tx.send(Ok(AgentEvent::TextDelta {
-                    text: format!("ack {turn}"),
+                    text: acknowledgement,
                 }));
                 if prompt.contains("[subagent]") {
                     let spawn_id = format!("{session_id}-agent{turn}");
