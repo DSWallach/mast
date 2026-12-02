@@ -1373,6 +1373,14 @@ pub struct AgentToolsService {
 }
 
 impl AgentToolsService {
+    /// Whether this chat is a Lead (or a peer-hosted Lead). Kept out of line:
+    /// the async callers sit close to the debug worker stack budget.
+    #[inline(never)]
+    fn chat_is_lead(&self, chat_id: &str) -> bool {
+        self.workspace.standing_role_of_chat(chat_id).is_some_and(|role| role.role == mast_proto::StandingRoleKind::Lead)
+            || self.workspace.peer_lead_item(chat_id).is_some()
+    }
+
     pub fn new(
         tokens: Arc<AgentTokens>,
         workspace: WorkspaceHost,
@@ -2654,9 +2662,7 @@ impl AgentToolsService {
                 "path": path,
                 "children": children,
             },
-            "callerIsLead": self.workspace.standing_role_of_chat(&context.grant.chat_id)
-                .is_some_and(|role| role.role == mast_proto::StandingRoleKind::Lead)
-                || self.workspace.peer_lead_item(&context.grant.chat_id).is_some(),
+            "callerIsLead": self.chat_is_lead(&context.grant.chat_id),
             "effectiveInstructions": agent.effective_instructions,
             "openUserActionRequests": agent.open_user_action_requests,
             "userActionRequests": snapshot.user_action_requests.iter().filter(|r| r.chat_id == context.grant.chat_id).collect::<Vec<_>>(),
@@ -4497,9 +4503,7 @@ impl AgentToolsService {
             None => args.config,
         };
         if let Some(config) = &config {
-            let caller_is_lead = self.workspace.standing_role_of_chat(&context.grant.chat_id)
-                .is_some_and(|role| role.role == mast_proto::StandingRoleKind::Lead)
-                || self.workspace.peer_lead_item(&context.grant.chat_id).is_some();
+            let caller_is_lead = self.chat_is_lead(&context.grant.chat_id);
             check_child_config(caller.config.as_ref(), config, caller_is_lead)?;
             if config.auto_approve {
                 tracing::info!(
