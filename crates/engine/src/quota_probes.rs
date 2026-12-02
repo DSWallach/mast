@@ -619,9 +619,9 @@ impl QuotaService {
                 matched.push(provider);
             }
         }
-        match broker.preview_launch(pinned, model, LAUNCH_COST, &matched) {
-            Decision::Dispatch(provider) if provider != pinned => {
-                (LaunchQuota::Reroute(harness(provider)), None)
+        match broker.preview_launch_explained(pinned, model, LAUNCH_COST, &matched) {
+            (Decision::Dispatch(provider), Some(why)) if provider != pinned => {
+                (LaunchQuota::Reroute(harness(provider), why), None)
             }
             _ => (LaunchQuota::Proceed, None),
         }
@@ -1166,9 +1166,10 @@ impl LaunchReservation {
 pub(crate) enum LaunchQuota {
     /// Keep the requested launch route. Submission still requires admission.
     Proceed,
-    /// BalancedFailover: the asked-for provider is over its hard cap; launch
-    /// on this one, which has the most headroom.
-    Reroute(HarnessId),
+    /// BalancedFailover prefers this provider for the launch. The asked-for
+    /// one may still fit under its hard cap (`why.pinned_fits`); a launch that
+    /// must stay on its harness then proceeds.
+    Reroute(HarnessId, crate::quota_broker::RerouteWhy),
     /// Do not launch; the message says why and when to retry.
     #[cfg(test)]
     Refuse(String),
@@ -1228,7 +1229,13 @@ fn launch_decision_reserved(
     };
     let quota = match decision {
         Decision::Dispatch(provider) if provider == pinned => LaunchQuota::Proceed,
-        Decision::Dispatch(provider) => LaunchQuota::Reroute(harness(provider)),
+        Decision::Dispatch(provider) => LaunchQuota::Reroute(
+            harness(provider),
+            crate::quota_broker::RerouteWhy {
+                pinned_fits: true,
+                detail: String::new(),
+            },
+        ),
         Decision::Freeze { provider, fraction } => LaunchQuota::Refuse(format!(
             "Launch held: {} is at {} of its quota and needs a fresh reading with room under its {} cap.",
             provider.slug(),
@@ -1590,6 +1597,72 @@ mod tests {
         assert_eq!(ok, LaunchQuota::Proceed);
     }
 
+    fn rerouted(quota: &LaunchQuota) -> Option<HarnessId> {
+        match quota {
+            LaunchQuota::Reroute(to, _) => Some(*to),
+            _ => None,
+        }
+    }
+
+    /// Balanced failover sticks to the current provider while it is under the
+    /// soft cap, so a launch pinned to a healthy Claude can still be moved.
+    /// The explanation says so, with figures, and that Claude still fits.
+    #[test]
+    fn a_sticky_reroute_says_the_pinned_provider_still_fits() {
+        let broker = polled([Some(0.3), Some(0.2), Some(0.1)]);
+        broker
+            .set_config(BrokerConfig {
+                policy: ProviderQuotaPolicy::BalancedFailover,
+                ..broker.config()
+            })
+            .unwrap();
+        // Codex becomes the current provider.
+        let (decision, _) = broker.preview_launch_explained(Provider::Codex, None, LAUNCH_COST, &Provider::ALL);
+        assert_eq!(decision, Decision::Dispatch(Provider::Codex));
+        assert_eq!(broker.current_provider(), Some(Provider::Codex));
+        let (decision, why) =
+            broker.preview_launch_explained(Provider::ClaudeCode, None, LAUNCH_COST, &Provider::ALL);
+        assert_eq!(decision, Decision::Dispatch(Provider::Codex));
+        let why = why.expect("the launch moved");
+        assert!(why.pinned_fits, "{why:?}");
+        for part in ["preferred Codex", "current provider, kept while under the 78% soft cap", "Claude Code", "20%", "Claude Code fits (usage 20% + 0% in flight + 2% launch cost = 22% vs the 85% hard cap)"] {
+            assert!(why.detail.contains(part), "{part}: {}", why.detail);
+        }
+        assert!(!why.detail.contains("over its cap"), "{}", why.detail);
+        assert_eq!(broker.status_payload()["current"], "codex");
+
+        // Past the hard cap the explanation says that instead.
+        let capped = polled([Some(0.1), Some(0.9), Some(0.3)]);
+        capped
+            .set_config(BrokerConfig {
+                policy: ProviderQuotaPolicy::BalancedFailover,
+                ..capped.config()
+            })
+            .unwrap();
+        let (_, why) = capped.preview_launch_explained(Provider::ClaudeCode, None, LAUNCH_COST, &Provider::ALL);
+        let why = why.expect("the launch moved");
+        assert!(!why.pinned_fits && why.detail.contains("Claude Code is capped (usage 90%"), "{why:?}");
+    }
+
+    /// 84% fits an 85% cap with no launch cost, not with the 2% one.
+    #[test]
+    fn a_cost_edge_launch_is_not_held_for_being_over_the_cap() {
+        let broker = polled([Some(0.5), Some(0.84), Some(0.1)]);
+        broker
+            .set_config(BrokerConfig {
+                policy: ProviderQuotaPolicy::BalancedFailover,
+                ..broker.config()
+            })
+            .unwrap();
+        let (_, why) = broker.preview_launch_explained(Provider::ClaudeCode, None, LAUNCH_COST, &Provider::ALL);
+        let why = why.expect("moved");
+        assert!(!why.pinned_fits, "{why:?}");
+        assert!(why.detail.contains("fits only without the launch cost"), "{}", why.detail);
+        assert!(why.detail.contains("2% launch cost"), "{}", why.detail);
+        let (_, free) = broker.preview_launch_explained(Provider::ClaudeCode, None, 0.0, &Provider::ALL);
+        assert!(free.is_none_or(|why| why.pinned_fits));
+    }
+
     #[test]
     fn balanced_failover_moves_a_launch_to_the_most_headroom() {
         let broker = polled([Some(0.5), Some(0.9), Some(0.1)]);
@@ -1598,7 +1671,7 @@ mod tests {
             ProviderQuotaPolicy::BalancedFailover,
             Provider::ClaudeCode,
         );
-        assert_eq!(verdict, LaunchQuota::Reroute(HarnessId::Codex));
+        assert_eq!(rerouted(&verdict), Some(HarnessId::Codex));
         let none = polled([Some(0.9), Some(0.9), Some(0.9)]);
         assert!(matches!(
             launch_decision(
@@ -1615,16 +1688,16 @@ mod tests {
         let broker = polled([Some(0.1), Some(0.9), Some(0.5)]);
         let policy = ProviderQuotaPolicy::BalancedFailover;
         assert_eq!(
-            launch_decision(&broker, policy, Provider::ClaudeCode),
-            LaunchQuota::Reroute(HarnessId::Antigravity),
+            rerouted(&launch_decision(&broker, policy, Provider::ClaudeCode)),
+            Some(HarnessId::Antigravity),
         );
         let read_only: Vec<_> = Provider::ALL
             .into_iter()
             .filter(|p| mast_harness::capabilities(harness(*p)).read_only)
             .collect();
         assert_eq!(
-            launch_decision_reserved(&broker, Provider::ClaudeCode, true, &read_only).0,
-            LaunchQuota::Reroute(HarnessId::Codex),
+            rerouted(&launch_decision_reserved(&broker, Provider::ClaudeCode, true, &read_only).0),
+            Some(HarnessId::Codex),
         );
     }
 
