@@ -19,13 +19,14 @@ steps:
   - click: "#queue-fixture-reply-edit"
     caption: Edit the queued reply.
   - expect:
-      visible: "#composer-input"
+      visible: 'multilinetextinput[name="Do anything…"]'
       value: 'Re: "Review the workspace": Approved'
     criterion: reply-can-be-edited
     caption: The composer opens the original quoted reply for editing.
   - click: "#queue-fixture-reply-cancel"
     caption: Cancel the edit.
   - expect:
-      visible: "#queue-fixture-reply-row"
+      visible: "#queue-fixture-reply-edit"
+      not_visible: "#queue-fixture-reply-cancel"
     criterion: cancelled-edit-preserves-reply
-    caption: Cancelling restores the original queued reply.
+    caption: Cancelling exits edit mode and preserves the original queued reply.
