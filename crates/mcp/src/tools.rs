@@ -1173,7 +1173,7 @@ impl Tools {
                  omit autoApprove to start the child on Ask"
             );
         }
-        let lead_requested = args.standing_role.as_deref().map(str::trim) == Some("lead");
+        let lead_requested = matches!(args.standing_role.as_deref().map(str::trim), Some("lead" | "manager"));
         let may_reuse = !args.new_chat && !lead_requested
             && args.work_item_id.as_deref().is_some_and(|item| !item.trim().is_empty());
         // An item worker can reuse a live chat or continue a stopped one with
@@ -1458,12 +1458,15 @@ impl Tools {
             model: args.model.as_deref().map(str::trim).filter(|m| !m.is_empty()).map(str::to_owned),
             account_id: args.account_id.as_deref().map(str::trim).filter(|a| !a.is_empty()).map(str::to_owned),
         };
-        let lead = match args.standing_role.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
-            None => false,
-            Some("lead") if work_item_id.is_some() => true,
-            Some("lead") => anyhow::bail!("standingRole lead needs a workItemId"),
-            Some(other) => anyhow::bail!("standingRole must be \"lead\", not {other:?}"),
+        // `lead` is true for any standing role the child starts in; the name says which.
+        let standing_name: Option<&'static str> = match args.standing_role.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
+            None => None,
+            Some("lead") if work_item_id.is_some() => Some("lead"),
+            Some("manager") if work_item_id.is_some() => Some("manager"),
+            Some(role @ ("lead" | "manager")) => anyhow::bail!("standingRole {role} needs a workItemId"),
+            Some(other) => anyhow::bail!("standingRole must be \"lead\" or \"manager\", not {other:?}"),
         };
+        let lead = standing_name.is_some();
         let review_role: Option<&'static str> = match args.role.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
             None => None,
             Some("verifier" | "reviewer") if lead => anyhow::bail!("role cannot be combined with standingRole"),
@@ -1520,7 +1523,7 @@ impl Tools {
                     inputs["workItemId"] = json!(item);
                 }
                 if args.new_chat { inputs["newChat"] = json!(true); }
-                if lead { inputs["standingRole"] = json!("lead"); }
+                if let Some(name) = standing_name { inputs["standingRole"] = json!(name); }
                 if let Some(role) = review_role { inputs["role"] = json!(role); }
                 let mut legacy_inputs_hash = None;
                 if work_item_id.is_some() && !args.new_chat && !lead {
@@ -1610,7 +1613,7 @@ impl Tools {
                             // parallel) assignment; otherwise the engine continues the
                             // item's existing worker as a hand-off.
                             "separate": args.new_chat || lead || review,
-                            "standingRole": lead.then_some("lead"),
+                            "standingRole": standing_name,
                             "launchRole": review_role,
                             "sandboxRequested": requested_sandbox.is_some(),
                             "autoApproveRequested": args.auto_approve.is_some(),

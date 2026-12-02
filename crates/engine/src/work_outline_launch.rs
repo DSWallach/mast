@@ -2101,8 +2101,8 @@ No active workers.");
             p.parent_chat_id.as_deref(),
             p.standing_role.map(|kind| ProvisionalRole {
                 tag: mast_proto::standing_role_provisional_marker(kind, &p.work_item_id, op),
-                // Only a Lead has a parent (its Manager); other roles start unparented.
-                keeps_parent: kind == mast_proto::StandingRoleKind::Lead,
+                // A Lead and a Manager keep the parent that started them (the Manager above); a launch from the UI has none.
+                keeps_parent: true,
             }),
         )?;
         // A Work Outline launch has no Run worktree directive, so stamp the

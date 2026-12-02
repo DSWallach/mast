@@ -945,6 +945,12 @@ impl WorkspaceHost {
         Ok(self.read(|doc| doc.read_chats())?)
     }
 
+    /// Point `chat_id` at `new_parent` (`None` detaches it); see
+    /// `RegistryDoc::set_chat_parent`. `Ok(false)` when nothing changed.
+    pub fn set_chat_parent(&self, chat_id: &str, new_parent: Option<&str>, actor: &str, at_ms: i64) -> Result<bool, String> {
+        self.mutate(|doc| doc.set_chat_parent(chat_id, new_parent, actor, at_ms))
+    }
+
     pub fn hand_off_chat_children(&self, from: &str, to: &str, actor: &str, at_ms: i64) -> Result<(Vec<String>, bool), String> {
         self.mutate(|doc| doc.hand_off_chat_children(from, to, actor, at_ms))
     }

@@ -346,6 +346,10 @@ pub mod methods {
     /// `mast_proto::AdoptManagerChatParams` → `AdoptManagerChatReply`.
     /// Forwardable to the chat's host (`manager-adopt-v1`).
     pub const ADOPT_MANAGER_CHAT: &str = "AdoptManagerChat";
+    /// Make a chat a child of another chat (or detach it).
+    /// `mast_proto::ReparentChatParams` → `ReparentChatReply`.
+    /// Forwardable to the chat's host (`chat-reparent-v1`).
+    pub const REPARENT_CHAT: &str = "ReparentChat";
     /// Send a side chat's not-yet-absorbed exchanges to its main chat as
     /// context: a Run when the main chat is idle, else a held queue row.
     /// `{ chatId }` (the side chat) → `mast_proto::AbsorbSideChatReply`.

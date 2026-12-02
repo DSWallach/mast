@@ -1756,6 +1756,54 @@ impl RegistryDoc {
         Ok((workers, false))
     }
 
+    /// Point `chat_id` at a new parent chat (`None` detaches it). Policy
+    /// (who may ask, scope) lives in the engine; this refuses what would
+    /// corrupt the tree: a missing or archived chat, another Space, and a
+    /// cycle. Returns `Ok(false)` when the parent is already `new_parent`.
+    pub fn set_chat_parent(&mut self, chat_id: &str, new_parent: Option<&str>, actor: &str, at_ms: i64) -> Result<bool, String> {
+        let chat = self.chat(chat_id).map_err(|e| e.to_string())?.ok_or("chat does not exist")?;
+        if chat.parent_chat_id.as_deref() == new_parent {
+            return Ok(false);
+        }
+        if chat.archived {
+            return Err("an archived chat cannot be reparented".into());
+        }
+        if let Some(parent_id) = new_parent {
+            let parent = self.chat(parent_id).map_err(|e| e.to_string())?.ok_or("the new parent chat does not exist")?;
+            if parent.archived {
+                return Err("the new parent chat is archived".into());
+            }
+            if parent.space_id != chat.space_id {
+                return Err("the chats belong to different Spaces".into());
+            }
+            if self.chat_parent_would_cycle(chat_id, parent_id) {
+                return Err("reparenting would create a cycle".into());
+            }
+        }
+        self.write(KIND_CHATS, chat_id, OpKind::Update, fields([
+            ("parentChatId", new_parent.map_or(Value::Null, |p| json!(p))),
+            ("reparentedBy", json!({"actor": actor, "fromParentChatId": chat.parent_chat_id, "at": at_ms})),
+        ]));
+        Ok(true)
+    }
+
+    /// True when making `new_parent` the parent of `chat_id` closes a loop:
+    /// `new_parent` is `chat_id` or one of its descendants, or the existing
+    /// chain above `new_parent` is already cyclic.
+    pub fn chat_parent_would_cycle(&self, chat_id: &str, new_parent: &str) -> bool {
+        let chats = self.read_chats().unwrap_or_default();
+        let mut remaining = chats.len() + 1;
+        let mut cursor = Some(new_parent);
+        while let Some(id) = cursor {
+            if id == chat_id || remaining == 0 {
+                return true;
+            }
+            remaining -= 1;
+            cursor = chats.iter().find(|chat| chat.id == id).and_then(|chat| chat.parent_chat_id.as_deref());
+        }
+        false
+    }
+
     pub fn rename_chat(&mut self, chat_id: &str, title: &str) -> Result<bool, DocError> {
         if !self.row_exists(KIND_CHATS, chat_id) {
             return Ok(false);

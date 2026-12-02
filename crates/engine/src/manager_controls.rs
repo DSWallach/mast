@@ -6,7 +6,7 @@
 //! hand-off or adoption path.
 
 use crate::{WorkspaceHost, work_outline::WorkOutlineService};
-use mast_proto::{AdoptManagerChatParams, AdoptManagerChatReply, AdoptRefusal, StandingRoleKind};
+use mast_proto::{AdoptManagerChatParams, AdoptManagerChatReply, AdoptRefusal, ReparentChatParams, ReparentChatReply, ReparentRefusal, StandingRoleKind};
 
 /// Who is asking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -15,6 +15,9 @@ pub enum Actor<'a> {
     User,
     /// A chat's own agent tools.
     Chat(&'a str),
+    /// An admin chat whose change the user has already approved (the caller
+    /// checked the approval; nothing here substitutes for it).
+    ApprovedAdmin,
 }
 
 /// Replay is by chat, not by `operationId`: a retry while `chat_id` still holds
@@ -51,7 +54,10 @@ pub fn adopt_manager_chat(
     if chat.space_id.as_deref() != Some(space_id.as_str()) {
         return Err(AdoptRefusal::OtherSpace);
     }
-    if chat.parent_chat_id.is_some()
+    // A Manager may adopt a chat it parents (one it started); the new Manager
+    // keeps that parent and reports to it.
+    let parented_by_actor = matches!(actor, Actor::Chat(caller) if chat.parent_chat_id.as_deref() == Some(caller));
+    if (chat.parent_chat_id.is_some() && !parented_by_actor)
         || chat.side_of.is_some()
         || chat.scheduled_task.is_some()
         || workspace.chat_in_standing_role(&p.chat_id)
@@ -63,4 +69,44 @@ pub fn adopt_manager_chat(
         .adopt_standing_role(StandingRoleKind::Manager, &p.project_item_id, &p.chat_id, &[])
         .map_err(AdoptRefusal::Other)?;
     Ok(AdoptManagerChatReply { role, replayed: false })
+}
+
+/// Reparent `p.chat_id` under `p.parent_chat_id`. The user and an approved
+/// admin may move any chat within a Space; a Manager only chats assigned inside
+/// its own project, under itself or another chat assigned there. Cycles,
+/// archived chats and cross-Space moves are refused by the registry.
+pub fn reparent_chat(
+    workspace: &WorkspaceHost,
+    outline: &WorkOutlineService,
+    actor: Actor<'_>,
+    p: &ReparentChatParams,
+) -> Result<ReparentChatReply, ReparentRefusal> {
+    if p.operation_id.trim().is_empty() {
+        return Err(ReparentRefusal::Other("operationId is required".into()));
+    }
+    let chat = workspace.chat(&p.chat_id).ok().flatten().ok_or(ReparentRefusal::ChatMissing)?;
+    let replay = ReparentChatReply { chat_id: p.chat_id.clone(), parent_chat_id: p.parent_chat_id.clone(), replayed: true };
+    if let Actor::Chat(caller) = actor {
+        let held = workspace.standing_role_of_chat(caller).filter(|role| role.role == StandingRoleKind::Manager);
+        let (Some(role), Some(space_id)) = (held, chat.space_id.as_deref()) else { return Err(ReparentRefusal::NotInScope) };
+        let snapshot = outline.snapshot(space_id);
+        let assigned_in_scope = |id: &str| {
+            snapshot.assignments.iter().find(|a| a.chat_id == id).and_then(|a| a.work_item_id.as_deref()).is_some_and(|item| snapshot.is_within(&role.scope_item_id, item))
+        };
+        let parent_ok = p.parent_chat_id.as_deref().is_some_and(|parent| parent == caller || assigned_in_scope(parent));
+        if p.chat_id == caller || !assigned_in_scope(&p.chat_id) || !parent_ok {
+            return Err(ReparentRefusal::NotInScope);
+        }
+    }
+    let now = chrono::Utc::now().timestamp_millis();
+    let actor_label = match actor {
+        Actor::User => "user".to_owned(),
+        Actor::ApprovedAdmin => "admin".to_owned(),
+        Actor::Chat(caller) => caller.to_owned(),
+    };
+    let changed = workspace.set_chat_parent(&p.chat_id, p.parent_chat_id.as_deref(), &actor_label, now).map_err(ReparentRefusal::Other)?;
+    if !changed {
+        return Ok(replay);
+    }
+    Ok(ReparentChatReply { replayed: false, ..replay })
 }
