@@ -1726,6 +1726,10 @@ impl RegistryDoc {
     /// Called both during preparation and inside the registry mutation. An
     /// archived source can resume only the transfer committed for this request.
     pub fn check_manager_worker_transfer(&self, request: &ManagerWorkerTransfer) -> Result<(), String> {
+        self.validate_manager_worker_transfer(request, false)
+    }
+
+    fn validate_manager_worker_transfer(&self, request: &ManagerWorkerTransfer, require_successor: bool) -> Result<(), String> {
         let source = self.chat(&request.source).map_err(|e| e.to_string())?.ok_or("continuation source disappeared")?;
         let caller = self.chat(&request.caller).map_err(|e| e.to_string())?;
         let snapshot = crate::materialize_work_outline(&request.space, &self.work_outline_inputs(&request.space, false));
@@ -1748,6 +1752,17 @@ impl RegistryDoc {
         }
         let saved = self.overlay_row(KIND_CHATS, &successor)
             .and_then(|row| row.fields.get("orchestratorHandOff").cloned());
+        // Before creation, there is no successor to validate. Once workers
+        // move, every replay and terminal commit must validate the live row.
+        if require_successor || saved.is_some() {
+            let destination = self.chat(&successor).map_err(|e| e.to_string())?.ok_or("destination chat does not exist")?;
+            if destination.archived || destination.space_id.as_ref() != Some(&request.space)
+                || destination.device_id != source.device_id || destination.parent_chat_id.as_ref() != Some(&request.caller)
+                || self.chat_assigned_work_item(&successor, &request.space).as_ref() != Some(&request.item)
+            {
+                return Err("continuation successor no longer matches the Manager request".into());
+            }
+        }
         if let Some(saved) = saved {
             if saved.get("managerRequest") != Some(&json!(request))
                 || saved["fromChatId"].as_str() != Some(request.source.as_str())
@@ -1768,19 +1783,12 @@ impl RegistryDoc {
             if request.source != from || request.successor() != to || actor != from {
                 return Err("Manager request does not match the transfer".into());
             }
-            self.check_manager_worker_transfer(request)?;
+            self.validate_manager_worker_transfer(request, true)?;
         }
         let source = self.chat(from).map_err(|e| e.to_string())?
             .ok_or("source chat does not exist")?;
         let destination = self.chat(to).map_err(|e| e.to_string())?
             .ok_or("destination chat does not exist")?;
-        if let Some(request) = request
-            && (destination.archived || destination.space_id.as_ref() != Some(&request.space)
-                || destination.device_id != source.device_id || destination.parent_chat_id.as_ref() != Some(&request.caller)
-                || self.chat_assigned_work_item(to, &request.space).as_ref() != Some(&request.item))
-        {
-            return Err("continuation successor no longer matches the Manager request".into());
-        }
         // An ordinary recorded hand-off replays before any live check: the source may
         // since have been archived by a standing role rotation, and the
         // destination may itself have handed off again (A to B, then B to C).

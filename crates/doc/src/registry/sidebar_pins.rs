@@ -112,7 +112,7 @@ impl RegistryDoc {
         if !self.has_manager_transfer(&to) {
             return Err("missing committed Manager transfer".into());
         }
-        self.check_manager_worker_transfer(request)?;
+        self.validate_manager_worker_transfer(request, true)?;
         self.finish_chat_hand_off(&request.source, &to, &to, &request.operation, Some(true), false, true)
     }
 

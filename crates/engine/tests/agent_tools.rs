@@ -2760,7 +2760,7 @@ impl WorkerTransfer {
 }
 
 #[derive(Clone, Copy)]
-enum TransferChange { Rotate, Reassign, ReassignBack, Archive, PeerLead, StandingLead }
+enum TransferChange { Rotate, ReassignSuccessor, Reassign, ReassignBack, Archive, PeerLead, StandingLead }
 
 #[derive(Default)]
 struct TransferProbe {
@@ -2805,6 +2805,10 @@ async fn refuse_worker_change_at(change: TransferChange, terminal: bool) {
         tokio::time::timeout(Duration::from_secs(10), entered.notified()).await.expect("transfer reached gate");
         match change {
             TransferChange::Rotate => case.rotate(),
+            TransferChange::ReassignSuccessor => {
+                assert_eq!(case.commands(), 1);
+                assign_chat(&case.rig, "move-successor-before-terminal-commit", &case.successor, &case.project.other_tickets).await;
+            }
             TransferChange::Reassign | TransferChange::ReassignBack => {
                 assign_chat(&case.rig, "reassign-before-transfer", TRANSFER_SOURCE, &case.project.planning).await;
                 assert_eq!(case.rig.core.workspace.chat_assigned_work_item(TRANSFER_SOURCE, SPACE).as_ref(), Some(&case.project.planning));
@@ -2858,6 +2862,22 @@ async fn refuse_worker_change_at(change: TransferChange, terminal: bool) {
         assert_eq!(turns_with(&case.rig, "Continue the interrupted transfer fixture"), 0);
         case.rig.core.sessions.agent_tokens().manager_status().set_test_hook(Some(Arc::new(|event, _| event == "hold_transfer_wake_delivery")));
         verify_settled_transfer(case).await;
+    } else if matches!(change, TransferChange::ReassignSuccessor) {
+        drop(_lease);
+        drop(tracker);
+        let case = case.reopen().await;
+        let (_lease, token) = mint_token(&case.rig, CHAT);
+        assert!(case.replay(&token).await.unwrap_err().contains("continuation successor"));
+        case.rig.core.sessions.agent_tokens().manager_status().set_test_hook(None);
+        case.rig.core.orchestrator_wakes.evaluate(&case.successor, true).await;
+        let workspace = &case.rig.core.workspace;
+        assert_eq!(workspace.chat_assigned_work_item(&case.successor, SPACE).as_ref(), Some(&case.project.other_tickets));
+        assert!(workspace.manager_transfer_pending(&case.successor));
+        assert_eq!(workspace.handed_off_to(TRANSFER_SOURCE).as_ref(), Some(&case.successor));
+        assert!(!workspace.chat(TRANSFER_SOURCE).unwrap().unwrap().archived);
+        assert!(workspace.superseded_by(TRANSFER_SOURCE).is_none());
+        assert_eq!((case.commands(), case.held_by(&case.successor), case.wake_dispatches()), (1, 1, 0));
+        assert_eq!(turns_with(&case.rig, "Continue the interrupted transfer fixture"), 0);
     } else if matches!(change, TransferChange::ReassignBack) {
         drop(_lease);
         drop(tracker);
@@ -2875,6 +2895,11 @@ async fn refuse_worker_change_at(change: TransferChange, terminal: bool) {
 #[tokio::test(flavor = "current_thread")]
 async fn terminal_refusal_recovers_once_after_peer_lead_release_and_restart() {
     refuse_worker_change_at(TransferChange::PeerLead, true).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn terminal_commit_refuses_reassigned_successor_across_restart() {
+    refuse_worker_change_at(TransferChange::ReassignSuccessor, true).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
