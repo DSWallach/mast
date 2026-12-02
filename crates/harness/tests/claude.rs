@@ -243,7 +243,6 @@ printf '%s\n' '{"type":"result","subtype":"success","result":"ok"}'
         status: DoneStatus::Completed, ..
     }))), "{events:?}");
     assert_worker_argv("user", serde_json::json!({"ultracode": true}));
-
 }
 
 #[tokio::test]

@@ -59,6 +59,20 @@ When both lists are present, a server must appear in `capabilities` as `mcp:<nam
 | Cursor | SDK tool allowlist, project and user settings sources, and selection of the injected Mast server. |
 | ACP | Selection of the injected Mast server. The agent controls its own built-in tools and settings. |
 
+### Claude worker settings and auto memory
+
+Autonomous Claude chats with a required report (workers) load only project and local settings and start with auto memory off. Reviewers and interactive chats keep Claude's ordinary defaults, so user agents and plugins stay available to them. To give workers user settings back, put this in the Space root's `.mast/settings.json`:
+
+```json
+{
+  "claude": {
+    "workerSettingSources": ["user", "project", "local"]
+  }
+}
+```
+
+A role's `settings_sources` and `memory_index` in `.mast/context.toml` take precedence over this setting. The usage ledger records the applied values under `diagnostics.category = 'claude_launch_settings'`.
+
 ## What the chat sees
 
 The slice heads layer 3 of the worker packet, ahead of the memory rules. It ends with one line listing the headings left out for budget, tier or paths (not sections for other roles or excluded ones); read any of them with `context_read_slice {target: "agents:<heading>"}` (`agents` alone lists the headings). The line is left out when the chat cannot call `context_read_slice`, and always for the `title` role. The `artifact_get_plan` reply reports `profileTokens`, `profileDropped`, per-section bytes in `profileSections` and any parse problems in `profileDiagnostics`. Mast records those rows in the active turn’s `diagnostics` table under `context_profile`, with zero delivered bytes for any slice omitted from the packet. If the slice cannot fit under the packet cap it is left out whole, and the reply says `profileOverCap: true` with a note naming its sections; they stay readable with `context_read_slice`.
