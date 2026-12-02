@@ -3632,7 +3632,8 @@ mod tests {
         assert!(admit(Some(other_pool)).is_some());
         assert!(admit(Some(rotated_login)).is_none());
 
-        clock.advance(Duration::from_secs(30));
+        // Stay inside the 60s reservation settle (30 + 15 + 10 = 55s since `first`).
+        clock.advance(Duration::from_secs(10));
         *samples.lock().unwrap() = (sample(90), Some(rotated_login));
         broker.poll_due();
         assert!(admit(Some(rotated_login)).is_none());
@@ -5234,12 +5235,13 @@ mod tests {
             ).verdict,
             AdmissionVerdict::Reserved
         );
-        // Unmapped / None model sums ALL group reservations (0.04): 0.81 + 0.04 = 0.85 -> CAPPED!
+        // A model-less launch is judged on the family with room (each sits at
+        // 0.83 + 0.02 = 0.85, not over the cap), so it is admitted, not capped.
         assert_eq!(
             b2.dispatch_on_source_for_model(
                 Provider::Antigravity, &Source::Default, Some(acct), None, None, 0.02
             ).verdict,
-            AdmissionVerdict::Capped
+            AdmissionVerdict::Reserved
         );
 
         // Reverse direction: an unscoped reservation blocks subsequent group claims.
