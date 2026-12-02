@@ -48,6 +48,10 @@ plan's own row.
 - `unregister` of a row an automatic seed rule would recreate keeps the row without owner and links; any other registered row is removed unless it carries owed updates. An unregistered or unknown document changes nothing.
 - The ledger lives on the Space's owning device. The tool on another device refuses with "this project's ledger is hosted on device X"; it does not forward. The RPC is forwardable with `targetDeviceId`.
 
+## Reading the project's plan and docs from a Lead or Worker
+
+`artifact_get_plan` (every role) falls back to the nearest ancestor's pinned plan when the caller's own item has none, so a Lead and its Workers read the project plan; the reply then carries `inheritedFromItemId`. A Worker's scope-fenced packet is still cut for its own item's task. The reply also carries `livingDocs: {projectId, rows}`, the project's ledger rows (freshness, owed or drifted status, `linkedReqIds`): every row for a Lead, Manager or admin, only the rows owned by its own item or an ancestor for any other role. The key is absent outside a project or on an engine that hosts no ledger. This is read only; registering stays with `living_doc_register`. A `mast-artifact:` link in the project is not yet readable from a Lead's chat; that is a follow-up.
+
 ## Staleness on land
 
 The land step calls `LivingDocStore::on_landed(project, commit_sha,
