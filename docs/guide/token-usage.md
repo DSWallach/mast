@@ -208,7 +208,7 @@ work. Routing is not yet connected to launch.
 
 ### Context swap
 
-Past 45% of the context window (65% for larger models) Mast clears old tool
-results where the harness allows it. Past 60% (78%) it saves a checkpoint and
+Past 40% of the context window (55% for mid-size models, 65% for the largest)
+Mast clears old tool results where the harness allows it. Past 55% (70%, 78%) it saves a checkpoint and
 continues the work in a fresh session on the same model. A failure in an
 overfull context is not counted against the model.

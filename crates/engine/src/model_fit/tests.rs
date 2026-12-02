@@ -518,7 +518,7 @@ fn context_overload_does_not_demote() {
 fn context_ceiling_depends_on_the_tier() {
     let at = |tier, peak| context_overloaded(tier, Some(peak), Some(100_000));
     for (tier, ceiling) in [
-        (ModelTier::Small, 60_000),
+        (ModelTier::Small, 55_000),
         (ModelTier::Medium, 78_000),
         (ModelTier::Large, 78_000),
     ] {

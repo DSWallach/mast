@@ -119,16 +119,18 @@ impl PacketTier {
     /// replaced by replay ids (P11).
     pub fn soft_wrap_fraction(self) -> f32 {
         match self {
-            Self::Tier1 => 0.45,
-            Self::Tier2 | Self::Tier3 => 0.65,
+            Self::Tier1 => 0.40,
+            Self::Tier2 => 0.55,
+            Self::Tier3 => 0.65,
         }
     }
 
     /// Fraction at which the session is swapped for a checkpointed one (P11).
     pub fn hard_swap_fraction(self) -> f32 {
         match self {
-            Self::Tier1 => 0.60,
-            Self::Tier2 | Self::Tier3 => 0.78,
+            Self::Tier1 => 0.55,
+            Self::Tier2 => 0.70,
+            Self::Tier3 => 0.78,
         }
     }
 

@@ -205,6 +205,12 @@ A Manager or Lead can move one of its workers with `swap_worker`: `chat` (the ID
 
 **Hard-cap drain.** Mast also moves a worker by itself when its provider reaches its hard cap (Settings → Accounts → Quota caps, per provider). When a worker's turn ends and the provider's used share, counting what launches have reserved, is at or over the cap, Mast checks the other enabled harnesses: it swaps the worker only when a destination is known to have room under its own cap, so workers do not hop between full providers. The turn is never cut short. A chat already swapped, handed off, or swapped by hand is left alone, and the drain and `swap_worker` share one record per chat, so only one of them wins. The broker reads one login per provider, so the drain moves between providers, not between managed accounts of one. It does nothing until Mast has a quota reading for the provider (the first launch or a quota check takes one).
 
+## One worker chat per item
+
+Start a new worker chat for each item: pass `newChat: true` to `create_chat` so a finished item's long context is not reused for the next one. When the worker has reported, archive it (`archive_chat`, or `finalHandback` on its final report). Reusing a chat across items makes it carry every earlier item's tool output on each call.
+
+Autonomous workers (a chat with a parent, on a work item) are swapped for a checkpointed successor on the same model when their context grows: Tier 1 clears old tool results at 40% of the window and swaps at 55%; Tier 2 at 55% and 70%. Replay pointers let the successor recover cleared outputs. Interactive chats (no parent) and standing-role chats such as the Manager never swap this way; a Manager hands off at about 250k tokens of context.
+
 ## Archive finished workers
 
 A worker can explicitly relinquish its assignment with `report_to_parent`. Pass the final report as `text` and set `finalHandback` to an object with `assignmentGeneration` from `work_outline_read_current` and an `idempotencyKey` that stays the same on retries. Mast can archive the chat once the report is saved in its Manager’s transcript and the worker has no pending input, queued work, or open Required Actions. Set `keepChat: true` in `finalHandback` to keep the worker’s chat available. The final handback requires a worker and Manager on the same device. Editing or removing the queued report in the Manager chat cancels automatic archive for that handback.
