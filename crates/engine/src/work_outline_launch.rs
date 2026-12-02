@@ -3952,7 +3952,8 @@ mod launch_quota_tests {
         // The move is structured in the reply and recorded on the chat, and a
         // replay of the same operation still reports it.
         let failover = moved.failover.clone().expect("a rerouted launch reports its failover");
-        assert_eq!((failover.requested_harness, failover.requested_model.as_deref()), (HarnessId::ClaudeCode, None));
+        // The requested model is the one the launch resolved before the broker moved it.
+        assert_eq!((failover.requested_harness, failover.requested_model.as_deref()), (HarnessId::ClaudeCode, Some("claude-sonnet-5-5")));
         assert_eq!(failover.actual_harness, HarnessId::Codex);
         assert!(failover.reason.contains("Balanced failover preferred Codex"), "{failover:?}");
         assert_eq!(core.workspace.chat_launch_failover(&moved.chat_id), Some(failover.clone()));
