@@ -1025,6 +1025,23 @@ fn pct(fraction: f32) -> String {
     format!("{:.0}%", (fraction + 0.0) * 100.0)
 }
 
+/// Tenths of a percent, rounded up or down, ignoring f32 noise so `0.84`
+/// stays 84.0. The figures in a verdict note round the way the verdict
+/// leans, so the sum shown never contradicts it.
+fn tenths(fraction: f32, up: bool) -> i64 {
+    let x = (f64::from(fraction + 0.0) * 1000.0 * 1e3).round() / 1e3;
+    (if up { x.ceil() } else { x.floor() }) as i64
+}
+
+/// `834` tenths as `83.4%`, `840` as `84%`.
+fn from_tenths(tenths: i64) -> String {
+    if tenths % 10 == 0 {
+        format!("{}%", tenths / 10)
+    } else {
+        format!("{}.{}%", tenths / 10, tenths % 10)
+    }
+}
+
 /// Two decimals, widened to f64 first so `0.85` does not print as
 /// `0.8500000238418579`.
 fn percent(fraction: f32) -> Value {
@@ -1703,6 +1720,12 @@ impl QuotaBroker {
             self.dispatchable_in_for_model(&state, c, &Source::Default, model, now)
                 .filter(|f| fits(*f, cost, cfg.hard_cap_for(c)))
         });
+        let current_eligible = current_before.is_some_and(|c| eligible.contains(&c));
+        let below_soft_exists = eligible.iter().any(|&p| {
+            let model = (p == pinned).then_some(model).flatten();
+            self.dispatchable_in_for_model(&state, p, &Source::Default, model, now)
+                .is_some_and(|f| fits(f, cost, cfg.hard_cap_for(p)) && f < cfg.soft_cap)
+        });
         let pinned_fraction = self.dispatchable_in_for_model(&state, pinned, &Source::Default, model, now);
         let decision = self.decide_locked(&mut state, cfg.policy, pinned, model, cost, now, eligible);
         let Decision::Dispatch(to) = decision else {
@@ -1727,11 +1750,25 @@ impl QuotaBroker {
             ),
             (None, _) => "no current provider yet, so weighted round-robin over eligible providers that fit, by headroom".to_owned(),
             (Some(c), _) => {
-                let left = match current_fraction {
-                    None => format!("{} has no fresh reading or no longer fits", c.display()),
-                    Some(_) => format!("{} is at or past the {soft} soft cap", c.display()),
+                let rotation = if current_eligible && current_fraction.is_some() && below_soft_exists {
+                    format!(
+                        "{} is at or past the {soft} soft cap, so weighted round-robin is restricted to eligible providers below it, by headroom",
+                        c.display()
+                    )
+                } else if !current_eligible {
+                    format!(
+                        "{} is not eligible for this launch (its login or capabilities do not match), so weighted round-robin over eligible providers that fit, by headroom",
+                        c.display()
+                    )
+                } else if current_fraction.is_none() {
+                    format!(
+                        "{} has no fresh reading or no longer fits under its hard cap, so weighted round-robin over eligible providers that fit, by headroom",
+                        c.display()
+                    )
+                } else {
+                    "weighted round-robin over eligible providers that fit, by headroom".to_owned()
                 };
-                format!("{left}, so weighted round-robin over eligible providers that fit, by headroom")
+                rotation
             }
         };
         let pinned_state = self.pinned_state_locked(&state, &cfg, pinned, model, cost, now);
@@ -1758,7 +1795,7 @@ impl QuotaBroker {
     ) -> String {
         let name = provider.display();
         let cap = cfg.hard_cap_for(provider);
-        let cap_text = pct(cap);
+        let cap_text = from_tenths(tenths(cap, false));
         let Some(entry) = state.providers.get(&provider) else {
             return format!("{name} has not been read yet");
         };
@@ -1775,15 +1812,25 @@ impl QuotaBroker {
         let label = source_label(reading, limiting.ordinal)
             .filter(|label| !label.is_empty())
             .unwrap_or_else(|| "usage".to_owned());
+        // Round up when the verdict is "no" and down when it is "yes", so the
+        // sum shown always agrees with it.
+        let fit = fits(limiting.used + limiting.pending, cost, cap);
+        let up = !fit;
+        let (u, f, c) = (
+            tenths(limiting.used, up),
+            tenths(limiting.pending, up),
+            tenths(cost, up),
+        );
         let figure = format!(
-            "{label} {} + {} in flight + {} launch cost vs the {cap_text} hard cap",
-            pct(limiting.used),
-            pct(limiting.pending),
-            pct(cost)
+            "{label} {} + {} in flight + {} launch cost = {} vs the {cap_text} hard cap",
+            from_tenths(u),
+            from_tenths(f),
+            from_tenths(c),
+            from_tenths(u + f + c),
         );
         if stale {
             format!("{name}'s reading is stale ({figure})")
-        } else if fits(limiting.used + limiting.pending, cost, cap) {
+        } else if fit {
             format!("{name} fits ({figure})")
         } else if limiting.used + limiting.pending < cap {
             format!("{name} fits only without the launch cost ({figure})")
@@ -3513,7 +3560,7 @@ mod tests {
         // 84% fits an 85% cap, but not with the 2% launch cost on top.
         assert!(!why.pinned_fits, "{why:?}");
         for part in [
-            "Week 84% + 0% in flight + 2% launch cost vs the 85% hard cap",
+            "Week 84% + 0% in flight + 2% launch cost = 86% vs the 85% hard cap",
             "fits only without the launch cost",
             "no current provider yet",
             "Session 20% / Week 84%",
@@ -3534,16 +3581,87 @@ mod tests {
         put(&readings, Provider::Codex, vec![window(0.1, None)], None);
         b.set_orchestration_active(true);
         b.poll_due();
-        // Only Codex is read again; Claude's sample ages out.
-        readings.lock().unwrap().remove(&Provider::ClaudeCode);
-        clock.advance(Duration::from_secs(599));
-        b.poll_due();
+        // Claude keeps its reading but it ages past the stale limit; Codex is
+        // read again so it stays fresh.
+        clock.advance(Duration::from_secs(3600));
+        {
+            let mut state = b.state.lock().unwrap();
+            state.providers.get_mut(&Provider::Codex).unwrap().last_polled = Some(clock.now());
+        }
+        assert!(b.state.lock().unwrap().providers[&Provider::ClaudeCode].reading.is_some());
         let (decision, why) = b.preview_launch_explained(Provider::ClaudeCode, None, 0.02, &Provider::ALL);
         assert_eq!(decision, Decision::Dispatch(Provider::Codex));
         let why = why.unwrap();
         assert!(!why.pinned_fits);
-        assert!(why.detail.contains("reading is stale") || why.detail.contains("no usable reading"), "{}", why.detail);
+        assert!(why.detail.contains("Claude Code's reading is stale"), "{}", why.detail);
         assert!(!why.detail.contains("is capped"), "{}", why.detail);
+    }
+
+    /// The current provider is healthy but left out of this launch's
+    /// eligibility (for example a login that doesn't match): the note says
+    /// that, not that it is past the soft cap.
+    #[test]
+    fn a_healthy_current_provider_outside_eligibility_is_not_called_past_the_soft_cap() {
+        let (b, _clock, readings) = rig_with(BrokerConfig::default());
+        for (p, used) in [(Provider::ClaudeCode, 0.9), (Provider::Codex, 0.1), (Provider::Antigravity, 0.2)] {
+            put(&readings, p, vec![window(used, None)], None);
+        }
+        b.set_orchestration_active(true);
+        b.poll_due();
+        let _ = b.preview_launch_explained(Provider::Codex, None, 0.02, &Provider::ALL);
+        assert_eq!(b.current_provider(), Some(Provider::Codex));
+        let eligible = [Provider::ClaudeCode, Provider::Antigravity];
+        let (decision, why) = b.preview_launch_explained(Provider::ClaudeCode, None, 0.02, &eligible);
+        assert_eq!(decision, Decision::Dispatch(Provider::Antigravity));
+        let why = why.unwrap();
+        assert!(why.detail.contains("Codex is not eligible for this launch"), "{}", why.detail);
+        assert!(!why.detail.contains("soft cap, so"), "{}", why.detail);
+    }
+
+    /// An eligible current provider past the soft cap, with a below-soft
+    /// option: rotation is restricted to the below-soft providers.
+    #[test]
+    fn leaving_a_current_provider_past_the_soft_cap_restricts_the_rotation() {
+        let (b, clock, readings) = rig_with(BrokerConfig::default());
+        for (p, used) in [(Provider::ClaudeCode, 0.5), (Provider::Codex, 0.1), (Provider::Antigravity, 0.6)] {
+            put(&readings, p, vec![window(used, None)], None);
+        }
+        b.set_orchestration_active(true);
+        b.poll_due();
+        let _ = b.preview_launch_explained(Provider::Codex, None, 0.02, &Provider::ALL);
+        assert_eq!(b.current_provider(), Some(Provider::Codex));
+        put(&readings, Provider::Codex, vec![window(0.8, None)], None);
+        clock.advance(Duration::from_secs(181));
+        b.poll_due();
+        let (decision, why) = b.preview_launch_explained(Provider::ClaudeCode, None, 0.02, &Provider::ALL);
+        assert_ne!(decision, Decision::Dispatch(Provider::Codex));
+        let why = why.unwrap_or_else(|| panic!("{decision:?} should have moved"));
+        assert!(
+            why.detail.contains("Codex is at or past the 78% soft cap, so weighted round-robin is restricted to eligible providers below it"),
+            "{}",
+            why.detail
+        );
+    }
+
+    /// Whole-percent rounding must not make a refusal look like it fits:
+    /// 83.2% + 2% is over 85%, and the note shows it that way.
+    #[test]
+    fn a_refusal_shows_figures_rounded_the_way_the_verdict_leans() {
+        let (b, _clock, readings) = rig_with(BrokerConfig::default());
+        put(&readings, Provider::ClaudeCode, vec![window(0.832, None)], None);
+        put(&readings, Provider::Codex, vec![window(0.1, None)], None);
+        b.set_orchestration_active(true);
+        b.poll_due();
+        let (_, why) = b.preview_launch_explained(Provider::ClaudeCode, None, 0.02, &Provider::ALL);
+        let why = why.unwrap();
+        assert!(!why.pinned_fits);
+        assert!(why.detail.contains("83.2% + 0% in flight + 2% launch cost = 85.2% vs the 85% hard cap"), "{}", why.detail);
+        // A fit rounds down, so its sum never shows above the cap; a "no"
+        // rounds up. f32 noise does not nudge 0.84 to 84.1%.
+        assert_eq!(from_tenths(tenths(0.8296, false)), "82.9%");
+        assert_eq!(from_tenths(tenths(0.8296, true)), "83%");
+        assert_eq!(from_tenths(tenths(0.84, true)), "84%");
+        assert_eq!(from_tenths(tenths(-0.0, true)), "0%");
     }
 
     /// The preview takes no reservation, so a reviewer told to stay can find
@@ -3563,6 +3681,11 @@ mod tests {
         assert!(why.expect("moved").pinned_fits);
         // Other launches fill Claude before the reviewer's turn is admitted.
         b.reserve(Provider::ClaudeCode, 0.6);
+        // Real admission of the reviewer on its own harness: held, no reservation.
+        let (admitted, reservation, _) = b.dispatch_exact_configured(Provider::ClaudeCode, 0.02);
+        assert!(matches!(admitted, Decision::Freeze { provider: Provider::ClaudeCode, .. }), "{admitted:?}");
+        assert_eq!(reservation, None);
+        // A later preview says so with the in-flight figure.
         let (_, why) = b.preview_launch_explained(Provider::ClaudeCode, None, 0.02, &Provider::ALL);
         let why = why.expect("still moved");
         assert!(!why.pinned_fits && why.detail.contains("is capped"), "{why:?}");
