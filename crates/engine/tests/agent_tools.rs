@@ -9886,6 +9886,27 @@ async fn a_read_only_manager_cannot_start_commands_until_the_project_turns_it_of
     assert!(error.to_string().contains("read-only Manager"), "{error}");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lead_cannot_start_commands_even_with_a_writable_stored_sandbox() {
+    let (rig, p) = manager_rig().await;
+    let config = mast_proto::ChatConfig {
+        approval_rules: false,
+        harness: HarnessId::Mock,
+        model: None,
+        reasoning: None,
+        model_options: Default::default(),
+        sandbox: SandboxLevel::WorkspaceWrite,
+        auto_approve: true,
+    };
+    rig.core.workspace.set_chat_config(HAND_CHAT, &config).unwrap();
+    rig.core.workspace.adopt_standing_role(mast_proto::StandingRoleKind::Lead, &p.ticket, HAND_CHAT, &[]).unwrap();
+    let (_lease, token) = mint_token(&rig, HAND_CHAT);
+    let error = tool(&rig, &token, "run_command", json!({ "command": "true", "idempotencyKey": "lead-cmd" }))
+        .await
+        .expect_err("a Lead's commands would bypass its read-only runs");
+    assert!(error.to_string().contains("Lead cannot start commands"), "{error}");
+}
+
 fn spawned_token(rig: &Rig, index: usize) -> String {
     let Spawn::WithTools { tools, .. } = rig.harness.spawns.lock().unwrap()[index].clone() else {
         panic!("run {index} has no agent tools")

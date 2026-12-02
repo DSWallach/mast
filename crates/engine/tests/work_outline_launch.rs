@@ -7684,7 +7684,7 @@ async fn a_lead_handed_off_keeps_its_role_slice_and_workers() {
     let leaf = lead_item(&rig, "Leaf", Some(&slice), json!({ "ownedPaths": ["crates/engine/src/a.rs"] })).await;
     let worker = start_worker(&rig, &leaf, "leaf", &lead).await.unwrap();
     // The existing hand-off path, as an agent calls it. It adds no Lead and
-    // carries the Lead's read-only sandbox and parent over.
+    // carries the Lead's stored sandbox (read-only runs) and parent over.
     rig.client
         .call(methods::HAND_OFF_ORCHESTRATOR, json!({ "chatId": lead, "summary": "Continue the slice", "operationId": "lead-handoff" }))
         .await
