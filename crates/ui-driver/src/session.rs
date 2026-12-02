@@ -730,10 +730,11 @@ impl Session {
             .block_on(engine.mint_agent_token(chat_id, &run_id, space_id))?;
         let token = lease.token().to_owned();
         let rel_str = rel_path.to_string_lossy().into_owned();
-        let rpc = engine.rpc().clone();
+        let task_engine = engine.clone();
 
         let call_task = self._runtime.spawn(async move {
             let _keep_lease = lease;
+            let rpc = task_engine.rpc();
             let published: serde_json::Value = rpc
                 .call(
                     mast_proto::agent_tools::TOOL_CALL_METHOD,
