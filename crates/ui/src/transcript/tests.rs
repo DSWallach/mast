@@ -4440,6 +4440,10 @@ fn user_rows_strip_mast_envelopes_but_keep_human_text() {
             "Hello",
         ),
         (
+            "[Message from Mast chat Manager (abc) (the project's manager chat; this is not the user's own message). Reply to it with the Mast `report_to_parent` tool.]\n\nHello parent",
+            "Hello parent",
+        ),
+        (
             "[Mast system message, not from the user: worker updates for you, the orchestrator.]\nWorker updates:\n- Done",
             "- Done",
         ),
@@ -4565,6 +4569,10 @@ fn relayed_row_renders_source_and_expands(cx: &mut gpui::TestAppContext) {
             "[Message from Mast chat Admin (abc) (an admin chat, granted by Mikey; this is not Mikey's own message). Reply to it with the Mast `send_message` tool, chat abc.]\n\nHello",
             true,
         ),
+        (
+            "[Message from Mast chat Worker (abc) (the project's manager chat; this is not the user's own message). Reply to it with the Mast `report_to_parent` tool.]\n\nHello",
+            true,
+        ),
         ("Human text", false),
     ] {
         entry.parts = vec![text_part("text", input)];
@@ -4575,6 +4583,20 @@ fn relayed_row_renders_source_and_expands(cx: &mut gpui::TestAppContext) {
         vcx.run_until_parked();
         assert_eq!(vcx.debug_bounds("relay-source").is_some(), has_header);
     }
+    // Clicking the source header on a parent->child report_to_parent relay still opens the parent chat.
+    entry.parts = vec![text_part(
+        "text",
+        "[Message from Mast chat Worker (abc) (the project's manager chat; this is not the user's own message). Reply to it with the Mast `report_to_parent` tool.]\n\nFollow up",
+    )];
+    transcript.update(vcx, |this, _| {
+        this.rows = rows_for_entry(&entry, false, &mut parse)
+    });
+    fixture.update(vcx, |_, cx| cx.notify());
+    vcx.run_until_parked();
+    *opened.borrow_mut() = None;
+    let source = vcx.debug_bounds("relay-source").unwrap().center();
+    vcx.simulate_click(source, gpui::Modifiers::default());
+    assert_eq!(opened.borrow().as_deref(), Some("abcdef"));
 }
 
 #[gpui::test]

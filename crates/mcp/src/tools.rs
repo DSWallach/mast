@@ -1947,18 +1947,11 @@ impl Tools {
             && chat.parent_chat_id.as_deref() != Some(origin.chat_id.as_str())
             && caller_parent.as_deref() == Some(chat.id.as_str())
         {
-            // Not one of its children, so reach_chat let it through as the
-            // caller's parent (an admin chat's other reach is an ordinary send).
-            if args.wait {
-                anyhow::bail!(
-                    "wait is not supported when messaging your parent chat; the report is queued"
-                );
-            }
-            if args.hold_until_work {
-                anyhow::bail!("holdUntilWork does not apply to your parent chat; the report is queued");
-            }
-            let sent = self.send_report(origin, text, None).await?;
-            return Ok(json!({ "chatId": chat.id, "title": chat.title, "sent": sent }));
+            anyhow::bail!(
+                "use `report_to_parent` instead of `send_message` to message your parent chat ({}); \
+                 `report_to_parent` queues your update for the parent and supports `completion` and `finalHandback`",
+                short(&chat.id)
+            );
         }
         let (spaces, sessions, harnesses) = tokio::try_join!(
             self.mast.spaces(),
@@ -2492,11 +2485,18 @@ impl Tools {
         } else {
             ""
         };
-        format!(
-            "{} {label}{admin}. Reply to it with the Mast `send_message` tool, chat {}.]\n\n{text}",
-            mast_proto::RELAYED_MESSAGE_PREFIX,
-            origin_id
-        )
+        if target.parent_chat_id.as_deref() == Some(origin_id) {
+            format!(
+                "{} {label}{admin}. Reply to it with the Mast `report_to_parent` tool.]\n\n{text}",
+                mast_proto::RELAYED_MESSAGE_PREFIX,
+            )
+        } else {
+            format!(
+                "{} {label}{admin}. Reply to it with the Mast `send_message` tool, chat {}.]\n\n{text}",
+                mast_proto::RELAYED_MESSAGE_PREFIX,
+                origin_id
+            )
+        }
     }
 
     /// Pick and perform the delivery the composer would.
