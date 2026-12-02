@@ -852,7 +852,7 @@ impl TurnGate {
                     AdmissionVerdict::Reserved => "the submission could not be reserved".into(),
                     AdmissionVerdict::TokenExpired => "the login's access token expired".into(),
                     AdmissionVerdict::KeychainUnreadable => {
-                        "the login's Keychain item could not be read".into()
+                        "the login's credentials could not be read".into()
                     }
                     AdmissionVerdict::AccountRemoved => "the chat's login was removed".into(),
                     AdmissionVerdict::PinCleared => "the chat's login changed".into(),

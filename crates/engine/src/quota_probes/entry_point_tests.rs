@@ -2487,7 +2487,8 @@ async fn claude_queued_message_delivers_across_transient_rate_limit_within_max_a
 #[tokio::test]
 #[cfg(not(target_os = "macos"))]
 async fn real_default_claude_lookup_errors_do_not_masquerade_as_signout() {
-    for kind in ["parse", "read", "keychain-timeout", "keychain-error", "keychain-absent"] {
+    for kind in ["parse", "read", "null", "array", "scalar", "bad-oauth", "bad-token",
+        "keychain-timeout", "keychain-error", "keychain-absent"] {
         let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
         fixture.reading(Provider::ClaudeCode, 0.09);
         fixture.poll();
@@ -2499,6 +2500,11 @@ async fn real_default_claude_lookup_errors_do_not_masquerade_as_signout() {
         match kind {
             "parse" => std::fs::write(dir.join(".credentials.json"), "{").unwrap(),
             "read" => std::fs::create_dir(dir.join(".credentials.json")).unwrap(),
+            "null" => std::fs::write(dir.join(".credentials.json"), "null").unwrap(),
+            "array" => std::fs::write(dir.join(".credentials.json"), "[]").unwrap(),
+            "scalar" => std::fs::write(dir.join(".credentials.json"), "42").unwrap(),
+            "bad-oauth" => std::fs::write(dir.join(".credentials.json"), r#"{"claudeAiOauth": []}"#).unwrap(),
+            "bad-token" => std::fs::write(dir.join(".credentials.json"), r#"{"claudeAiOauth": {"accessToken": 42}}"#).unwrap(),
             "keychain-timeout" => gate.accounts.set_keychain_lookup_result(None),
             "keychain-error" => gate.accounts.set_keychain_lookup_result(Some(1)),
             "keychain-absent" => gate.accounts.set_keychain_lookup_result(Some(44)),
@@ -2515,6 +2521,11 @@ async fn real_default_claude_lookup_errors_do_not_masquerade_as_signout() {
         assert_eq!(fixture.broker.probe_outcome(Provider::ClaudeCode), before);
         assert_eq!(fixture.broker.headroom().providers[Provider::ClaudeCode as usize].windows.is_empty(),
             absent, "{kind}");
+        if !absent {
+            let recovery = route.unverified_because.unwrap().recovery().unwrap();
+            assert!(recovery.contains("credential store"));
+            assert!(!recovery.contains("Keychain"));
+        }
         fixture.core.shutdown().await;
     }
 }

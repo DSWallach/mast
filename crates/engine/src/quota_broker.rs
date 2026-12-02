@@ -457,7 +457,7 @@ impl AdmissionVerdict {
                 "Sign in to this login again in Settings; held work resumes after the next successful usage check.",
             ),
             AdmissionVerdict::KeychainUnreadable => {
-                Some("Allow Mast to read this login's Keychain item, or sign in to it again.")
+                Some("Check that this login's credential store is readable and contains valid credentials, or sign in to it again.")
             }
             AdmissionVerdict::AccountRemoved => {
                 Some("Start a new chat on another login; this chat's login was removed.")

@@ -1631,12 +1631,27 @@ impl AgentAccounts {
 
     // ── Claude credential store (Keychain on macOS, file elsewhere) ─────────
 
+    /// Activation keeps the established file-to-Keychain fallback so a bad
+    /// file does not hide live MCP/plugin OAuth when switching accounts.
+    async fn read_claude_credentials(&self) -> (Option<serde_json::Value>, Option<String>) {
+        if let Some(creds) = read_json(&self.inner.config.claude_creds_file()) {
+            return (Some(creds), None);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            keychain::read_credentials().await
+        }
+        #[cfg(not(target_os = "macos"))]
+        (None, None)
+    }
+
     /// Read the live Claude credentials. No payload and no warning means
     /// confirmed absence; a warning means the lookup was indeterminate.
-    async fn read_claude_credentials(&self) -> (Option<serde_json::Value>, Option<String>) {
+    async fn read_claude_quota_credentials(&self) -> (Option<serde_json::Value>, Option<String>) {
         match std::fs::read(self.inner.config.claude_creds_file()) {
             Ok(bytes) => return match serde_json::from_slice(&bytes) {
-                Ok(creds) => (Some(creds), None),
+                Ok(creds) if claude_credentials_shape_valid(&creds) => (Some(creds), None),
+                Ok(_) => (None, Some("The Claude Code credentials file has an invalid object shape.".into())),
                 Err(_) => (None, Some("The Claude Code credentials file could not be parsed.".into())),
             },
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
@@ -1652,7 +1667,11 @@ impl AgentAccounts {
         }
         #[cfg(target_os = "macos")]
         {
-            keychain::read_credentials().await
+            let (credentials, warning) = keychain::read_credentials().await;
+            if credentials.as_ref().is_some_and(|value| !claude_credentials_shape_valid(value)) {
+                return (None, Some("The Claude Code Keychain entry is not a credential object.".into()));
+            }
+            (credentials, warning)
         }
         #[cfg(not(target_os = "macos"))]
         (None, None)
@@ -1894,7 +1913,7 @@ impl AgentAccounts {
         let unavailable = || ProbeError::Unavailable("no usage data returned".into());
         let (usage, account) = match harness {
             HarnessId::ClaudeCode => {
-                let (credentials, warning) = self.read_claude_credentials().await;
+                let (credentials, warning) = self.read_claude_quota_credentials().await;
                 let token = credentials
                     .as_ref()
                     .and_then(|c| c.get("claudeAiOauth"))
@@ -2069,7 +2088,7 @@ impl AgentAccounts {
                     "CLAUDE_CODE_USE_FOUNDRY",
                 ]) =>
             {
-                let (credentials, warning) = self.read_claude_credentials().await;
+                let (credentials, warning) = self.read_claude_quota_credentials().await;
                 let Some(credentials) = credentials else {
                     // A read/parse failure is indeterminate, not sign-out.
                     return Err(if warning.is_some() {
@@ -2692,6 +2711,12 @@ fn codex_probe_account(credentials: &serde_json::Value) -> Option<ProbeAccount> 
 // from "not logged in". Writes use `add-generic-password -U` (update in place).
 // Every call is bounded at 15s: an unanswered Keychain consent dialog blocks
 // `security` INDEFINITELY, and this runs on every list.
+fn claude_credentials_shape_valid(credentials: &serde_json::Value) -> bool {
+    credentials.is_object() && credentials.get("claudeAiOauth").is_none_or(|oauth| {
+        oauth.is_object() && oauth.get("accessToken").is_none_or(serde_json::Value::is_string)
+    })
+}
+
 #[cfg(any(target_os = "macos", test))]
 fn claude_keychain_presence(exit_code: Option<i32>) -> Result<bool, String> {
     match exit_code {
