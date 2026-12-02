@@ -10138,6 +10138,152 @@ async fn manager_child_retry_after_restart_preserves_the_first_queued_command() 
     rig.core.shutdown().await;
 }
 
+
+/// Stop the first command before dispatch. The launch fault models a lost
+/// reply after queueing, leaving a real claim, child config, and command.
+struct HeldChildLaunch {
+    rig: Rig,
+    _lease: mast_engine::agent_tools::AgentTokenLease,
+    token: String,
+    args: Value,
+    child: String,
+    command: String,
+    message: String,
+    saved: mast_proto::ChatConfig,
+}
+
+impl HeldChildLaunch {
+    async fn new() -> Self {
+        let (rig, project) = manager_rig().await;
+        let (lease, token) = mint_token(&rig, CHAT);
+        let key = "controlled-replay";
+        let op = mast_proto::agent_tools::operation_id(CHAT, key);
+        let child = derive_id(&op, roles::CHAT);
+        let command = derive_id(&op, roles::COMMAND);
+        let message = derive_id(&op, roles::MESSAGE);
+        let held = child.clone();
+        rig.core.sessions.agent_tokens().manager_status().set_test_hook(Some(Arc::new(move |event, id| {
+            event == "hold_command_drain" && id == held
+        })));
+        set_project_worker_model(&rig, &project.project, "mock", "saved-model", "first").await;
+        let args = json!({
+            "workItemId": project.ticket, "prompt":"controlled first turn", "idempotencyKey":key,
+            "config":{"harness":"mock", "model":null, "sandbox":"read-only", "reasoning":null},
+            "harnessOmitted":true, "modelOmitted":true, "separate":true
+        });
+        rig.core.test_inject_work_item_launch_fault(mast_engine::work_outline_launch::LaunchStep::TurnQueued);
+        tool(&rig, &token, "chat_launch_child_for_item", args.clone()).await.unwrap_err();
+        assert!(rig.core.workspace.ledger_holds(&format!("work-outline:launch:{op}")));
+        let saved = rig.core.workspace.chat_config(&child).unwrap();
+        assert_eq!(saved.model.as_deref(), Some("saved-model"));
+        set_project_worker_model(&rig, &project.project, "mock", "changed-model", "changed").await;
+        let case = Self { rig, _lease: lease, token, args, child, command, message, saved };
+        assert_eq!(case.attempts(&case.message), vec![(case.command.clone(), mast_doc::SessionCommandStatus::Pending)]);
+        case.assert_delivery(0);
+        case
+    }
+
+    fn attempts(&self, message: &str) -> Vec<(String, mast_doc::SessionCommandStatus)> {
+        self.rig.core.doc_host.open(&self.child).unwrap().doc().read_commands().unwrap()
+            .into_iter().filter_map(|c| match c.payload {
+                SessionCommandPayload::Run { message_id, .. } | SessionCommandPayload::RunWithInstructions { message_id, .. }
+                    if message_id == message => Some((c.id, c.status)),
+                _ => None,
+            }).collect()
+    }
+
+    async fn replay(&self) {
+        let reply = tool(&self.rig, &self.token, "chat_launch_child_for_item", self.args.clone()).await.unwrap();
+        assert_eq!(reply["chatId"], self.child);
+        assert_eq!(self.rig.core.workspace.chat_config(&self.child).unwrap(), self.saved);
+    }
+
+    fn assert_delivery(&self, count: usize) {
+        let entries = self.rig.core.doc_host.open(&self.child).unwrap().doc().read_entries().unwrap();
+        assert_eq!(entries.iter().filter(|entry| entry.id == self.message).count(), count);
+        assert_eq!(self.dispatches(), count);
+    }
+
+    fn dispatches(&self) -> usize {
+        self.rig.harness.requests.lock().unwrap().iter().filter(|r| r.prompt == "controlled first turn").count()
+    }
+
+    async fn deliver(&self) {
+        self.rig.core.sessions.agent_tokens().manager_status().set_test_hook(None);
+        self.rig.core.doc_host.kick_drains();
+        wait_for(|| self.dispatches() != 0, "controlled first turn").await;
+        self.assert_delivery(1);
+    }
+
+    fn reject(&self, id: &str, reason: &'static str) {
+        let handle = self.rig.core.doc_host.open(&self.child).unwrap();
+        handle.doc().set_command_status(id, mast_doc::SessionCommandStatus::Rejected, Some(reason)).unwrap();
+        let entry = handle.doc().read_commands().unwrap().into_iter().find(|entry| entry.id == id).unwrap();
+        assert_eq!(entry.resolution.as_deref(), Some(reason));
+        println!("fixture rejection: {reason}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pending_child_launch_replay_keeps_original_attempt() {
+    let case = HeldChildLaunch::new().await;
+    case.replay().await;
+    assert_eq!(case.attempts(&case.message), vec![(case.command.clone(), mast_doc::SessionCommandStatus::Pending)]);
+    case.assert_delivery(0);
+    case.deliver().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rejected_child_launch_replay_replaces_only_one_attempt() {
+    use mast_doc::SessionCommandStatus::{Pending, Rejected};
+    let case = HeldChildLaunch::new().await;
+    case.reject(&case.command, "fixture transient delivery rejection");
+    case.assert_delivery(0);
+    case.replay().await;
+    let attempts = case.attempts(&case.message);
+    assert_eq!(attempts.len(), 2);
+    assert!(attempts.contains(&(case.command.clone(), Rejected)));
+    assert!(attempts.iter().any(|(id, status)| id != &case.command && *status == Pending));
+    case.replay().await;
+    assert_eq!(case.attempts(&case.message), attempts);
+    case.assert_delivery(0);
+    case.deliver().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn terminal_child_launch_rejection_is_not_reissued() {
+    let case = HeldChildLaunch::new().await;
+    case.reject(&case.command, "this Manager has not started yet");
+    case.replay().await;
+    assert_eq!(case.attempts(&case.message), vec![(case.command.clone(), mast_doc::SessionCommandStatus::Rejected)]);
+    case.assert_delivery(0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn landed_child_launch_replay_preserves_attempt_and_dispatch_count() {
+    let case = HeldChildLaunch::new().await;
+    case.deliver().await;
+    case.replay().await;
+    let attempts = case.attempts(&case.message);
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].0, case.command);
+    case.assert_delivery(1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn child_launch_replay_leaves_unrelated_rejected_message_alone() {
+    let case = HeldChildLaunch::new().await;
+    let payload = run_command("unrelated message", &case.rig.space_path);
+    let SessionCommandPayload::Run { message_id, .. } = &payload else { unreachable!() };
+    let unrelated = message_id.clone();
+    case.rig.core.doc_host.queue_command_with_id(&case.child, "other-command", payload).unwrap();
+    case.reject("other-command", "fixture unrelated rejection");
+    case.reject(&case.command, "fixture transient delivery rejection");
+    case.replay().await;
+    assert_eq!(case.attempts(&unrelated), vec![("other-command".into(), mast_doc::SessionCommandStatus::Rejected)]);
+    assert_eq!(case.attempts(&case.message).len(), 2);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn manager_rotation_during_a_prepared_child_launch_prevents_the_first_write() {
     let (rig, project) = manager_rig().await;
