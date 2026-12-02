@@ -54,11 +54,12 @@ pub const MAX_REASON_CHARS: usize = 200;
 /// Longest `target` accepted, in characters.
 pub const MAX_TARGET_CHARS: usize = 200;
 
-/// The four lines every Tier-1 packet carries: read first, parallel tool
-/// calls, an interleaved hypothesis test, and a non-derivable checkpoint.
-pub const TIER1_SCAFFOLD: [&str; 4] = [
+/// The operating protocol carried in every Tier-1 worker packet.
+pub const TIER1_SCAFFOLD: [&str; 6] = [
     "Read the contracts and verified project-memory rules below BEFORE your first tool call.",
-    "Issue independent read and search tool calls in parallel (3 or more calls per turn).",
+    "Issue independent read and search tool calls in parallel (3 or more calls per turn). If a subagent tool is available, use an Explore subagent on Haiku for grep-heavy searches and bring back the conclusion.",
+    "Read pinned plans by heading with context_read_slice and read only the relevant sections of state docs. For files over 300 lines, read by symbol or offset/limit.",
+    "Run git diff --stat before git diff. Keep this chat on its assigned item. Ask your parent for a fresh chat before taking on a different item.",
     "After each tool output, say whether your hypothesis held before you edit code.",
     "Checkpoint only what the repo cannot show: a rule or decision, the command that verifies it, a blocker. Never copy git status or raw logs.",
 ];
@@ -211,6 +212,16 @@ pub fn rules_for_paths<'a>(rules: &'a [MemoryRule], owned_paths: &[String]) -> V
         .collect()
 }
 
+/// True when any of `scope_globs` intersects any of `owned_paths`, by the
+/// same rule as [`rules_for_paths`]. An empty `scope_globs` is a match.
+pub(crate) fn scope_intersects_paths(scope_globs: &[String], owned_paths: &[String]) -> bool {
+    if scope_globs.is_empty() {
+        return true;
+    }
+    let owned: Vec<String> = owned_paths.iter().flat_map(|p| expand_braces(p)).collect();
+    scope_globs.iter().flat_map(|g| expand_braces(g)).any(|glob| owned.iter().any(|path| globs_intersect(&glob, path)))
+}
+
 /// Expand one level of `{a,b}` alternation (nested braces are expanded
 /// recursively).
 fn expand_braces(pattern: &str) -> Vec<String> {
@@ -347,6 +358,9 @@ pub struct PacketInputs<'a> {
     /// All project-memory rules; those intersecting `owned_paths` are kept.
     pub memory_rules: &'a [MemoryRule],
     pub owned_paths: &'a [String],
+    /// The compiled Space context profile slice (`context_profile`), placed at
+    /// the head of layer 3, ahead of the memory rules.
+    pub profile_slice: Option<&'a str>,
     /// The task's own slice (the only per-task part).
     pub task_slice: &'a str,
 }
@@ -474,10 +488,14 @@ pub fn build_packet(inputs: &PacketInputs<'_>) -> Result<WorkerContextPacket, Pa
         memory_lines.truncate(TIER3_MEMORY_LINE_CAP);
     }
     let memory_rule_ids: Vec<String> = selected.iter().take(memory_lines.len()).map(|rule| rule.id.clone()).collect();
-    let layer3 = if memory_lines.is_empty() {
+    let memory_text = if memory_lines.is_empty() {
         "None apply to the owned paths.".to_owned()
     } else {
         memory_lines.join("\n")
+    };
+    let layer3 = match inputs.profile_slice.map(str::trim).filter(|slice| !slice.is_empty()) {
+        Some(slice) => format!("{slice}\n\n{memory_text}"),
+        None => memory_text,
     };
 
     let layers = [
@@ -964,19 +982,30 @@ pub fn plan_markdown(plan: &mast_proto::plan::Plan) -> String {
 pub enum SliceTarget {
     /// The work item's pinned plan, optionally from one heading.
     Plan { anchor: Option<String> },
+    /// A section of the Space's `.mast/AGENTS.md` (`agents` lists the
+    /// headings, `agents:<heading>` reads one), including those the profile
+    /// left out of the packet.
+    Agents { heading: Option<String> },
 }
 
 impl SliceTarget {
     /// `plan` or `plan#<anchor>`.
     pub fn parse(target: &str) -> Result<Self, String> {
         let target = target.trim();
+        // A heading may hold `#`, so the agents target is taken whole.
+        if target == "agents" {
+            return Ok(Self::Agents { heading: None });
+        }
+        if let Some(heading) = target.strip_prefix("agents:") {
+            return Ok(Self::Agents { heading: Some(heading.trim().to_owned()).filter(|h| !h.is_empty()) });
+        }
         let (kind, anchor) = match target.split_once('#') {
             Some((kind, anchor)) => (kind.trim(), Some(anchor.trim().to_owned()).filter(|a| !a.is_empty())),
             None => (target, None),
         };
         match kind {
             "plan" => Ok(Self::Plan { anchor }),
-            _ => Err(format!("unknown target {target:?}: use plan or plan#<heading-anchor>")),
+            _ => Err(format!("unknown target {target:?}: use plan, plan#<heading-anchor> or agents:<heading>")),
         }
     }
 }
@@ -1079,6 +1108,7 @@ mod tests {
             contracts: "CONTRACT: keep ids stable.",
             memory_rules: rules,
             owned_paths: owned,
+            profile_slice: None,
             task_slice: task,
         }
     }
@@ -1131,14 +1161,22 @@ mod tests {
     }
 
     #[test]
-    fn tier1_carries_the_four_line_scaffold_and_tier3_does_not() {
+    fn tier1_carries_the_six_line_scaffold_and_tier3_does_not() {
         let tier1 = build_packet(&inputs(PacketTier::Tier1, "t", &[], &[])).unwrap();
-        for line in TIER1_SCAFFOLD {
-            assert!(tier1.layers[0].contains(line), "{line}");
+        let (_, protocol) = tier1.layers[0].split_once("OPERATING PROTOCOL:\n").unwrap();
+        let lines: Vec<_> = protocol.lines().collect();
+        assert_eq!(lines.len(), 6);
+        for (line, expected) in lines.iter().zip([
+            "Read the contracts",
+            "If a subagent tool is available, use an Explore subagent on Haiku",
+            "context_read_slice",
+            "Run git diff --stat before git diff. Keep this chat on its assigned item. Ask your parent for a fresh chat",
+            "say whether your hypothesis held",
+            "Checkpoint only what the repo cannot show",
+        ]) {
+            assert!(line.starts_with("- ") && line.contains(expected), "{line}");
         }
-        assert_eq!(TIER1_SCAFFOLD.len(), 4);
-        // The scaffold sits in layer 1, so it is part of the cached prefix.
-        assert!(!tier1.layers[3].contains("hypothesis"));
+        assert!(!tier1.layers[3].contains("OPERATING PROTOCOL"));
         let tier3 = build_packet(&inputs(PacketTier::Tier3, "t", &[], &[])).unwrap();
         assert!(!tier3.render().contains("OPERATING PROTOCOL"));
     }
@@ -1350,6 +1388,7 @@ mod tests {
         let extract = extract_plan(doc, Some("T2"), "");
         assert!(extract.contracts.contains("c1"), "{extract:?}");
         assert!(!extract.contracts.contains("ticket-level") && !extract.contracts.contains("other ticket"), "{extract:?}");
+        assert!(!extract.task_slice.contains("c1"), "C1 stays in the shared contracts layer, not the task slice: {extract:?}");
         assert!(extract.task_slice.contains("other ticket"));
     }
 

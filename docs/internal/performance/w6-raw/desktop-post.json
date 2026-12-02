@@ -1,0 +1,86 @@
+{
+  "by_build": [],
+  "by_harness": [],
+  "by_model": [],
+  "by_role_and_class": [],
+  "claude_transcript_tools": {
+    "compact_boundaries": 0,
+    "read_metrics": {
+      "bounded_read_calls": 0,
+      "read_bytes": 0,
+      "read_bytes_per_session": 0.0,
+      "read_calls": 0,
+      "unbounded_read_calls": 0,
+      "whole_file_reads_over_300_bytes": 0,
+      "whole_file_reads_over_300_lines": 0,
+      "whole_file_reads_over_300_per_session": 0.0
+    },
+    "sessions_scanned": 0,
+    "top_breakdown": [],
+    "total_bytes": 0,
+    "total_carried_byte_requests": 0,
+    "total_repeated_read_bytes": 0,
+    "total_repeated_reads": 0,
+    "total_tool_results": 0,
+    "unique_tool_heads": 0
+  },
+  "context_percentiles": [],
+  "diagnostic_categories": [],
+  "feature_flag_sets": {},
+  "filters": {
+    "build": null,
+    "claude_project_filter": "-Work-mast",
+    "since_ms": 1796171640000,
+    "until_ms": null
+  },
+  "fresh_autonomous_starting_load": [],
+  "gaps": [
+    {
+      "detail": "0 outcome-confirmed landings in 0 outcome rows (used tracker status=done: 0 items)",
+      "metric": "outcome_landed",
+      "status": "gap"
+    },
+    {
+      "detail": "pass --sqlite <token-usage.sqlite3> for context_samples percentiles, request counts, and Mast tool payloads",
+      "metric": "sqlite_enrichment",
+      "status": "not_provided"
+    }
+  ],
+  "manifests": [],
+  "mast_tool_payloads": [],
+  "provenance": {
+    "exporter_gaps": {},
+    "outcome_build_revisions": [],
+    "sqlite_turn_build_revisions": [],
+    "total_measurements_all_builds": 0,
+    "turn_build_revisions": [],
+    "unknown_revision_measurements": 0
+  },
+  "requests_per_task": [],
+  "role_attribution_sources": {},
+  "schema_version": 1,
+  "totals": {
+    "cache_complete": false,
+    "cache_known_input": 0,
+    "cache_known_measurements": 0,
+    "cache_read": null,
+    "cache_read_complete": false,
+    "cache_read_known_measurements": 0,
+    "cache_read_share_pct": null,
+    "cache_unknown_input": 0,
+    "cache_write": null,
+    "cache_write_complete": false,
+    "cache_write_known_measurements": 0,
+    "cache_write_share_pct": null,
+    "chats": 0,
+    "input": 0,
+    "landed_tasks": 0,
+    "measurements": 0,
+    "output": 0,
+    "reasoning": null,
+    "tasks": 0,
+    "turns": 0,
+    "uncached_input": null,
+    "uncached_share_pct": null
+  }
+}

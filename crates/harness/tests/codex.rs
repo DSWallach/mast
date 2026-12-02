@@ -75,6 +75,7 @@ fn controls(
         }),
         steering: steer_rx,
         interrupt: token.clone(),
+        context_profile: None,
         approval: None,
     };
     (controls, steer_tx, token)
@@ -92,6 +93,58 @@ async fn run_to_end(
     )
     .await
     .expect("run finished in time")
+}
+
+#[tokio::test]
+async fn context_profile_launch_disables_runtime_mcp_and_preserves_interactive_params() {
+    use mast_proto::context_profile::ContextProfile;
+
+    for (scenario, profile) in [
+        ("scenario:context-profile-interactive", None),
+        ("scenario:context-profile-empty", Some(ContextProfile {
+            servers: Some(vec![]),
+            ..Default::default()
+        })),
+    ] {
+        let (mut controls, _steer, _token) = controls("Yes");
+        let restricted = profile.is_some();
+        controls.context_profile = profile;
+        let mut req = request(scenario);
+        req.sandbox = SandboxLevel::DangerFullAccess;
+        let events = run_to_end(&harness(), req, controls).await;
+        let deltas: Vec<_> = events.iter().filter_map(|event| match event {
+            AgentEvent::TextDelta { text } => Some(text.as_str()),
+            _ => None,
+        }).collect();
+        let [wire, first_turn] = deltas.as_slice() else {
+            panic!("{scenario}: {events:?}");
+        };
+        if restricted {
+            let wire: serde_json::Value = serde_json::from_str(wire).unwrap();
+            let config = &wire["params"]["config"];
+            assert_eq!(config["features.apps"], false);
+            assert_eq!(config["features.plugins"], false);
+            assert_eq!(config["mcp_servers.test.enabled"], false);
+        } else {
+            let baseline = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "thread/start",
+                "params": {
+                    "cwd": "",
+                    "approvalPolicy": "never",
+                    "sandbox": "danger-full-access",
+                    "model": "gpt-5.6-sol"
+                }
+            });
+            assert_eq!(*wire, baseline.to_string());
+            let first_turn: serde_json::Value = serde_json::from_str(first_turn).unwrap();
+            assert_eq!(first_turn["method"], "turn/start");
+            assert_eq!(first_turn["params"]["input"], serde_json::json!([
+                {"type": "text", "text": "scenario:context-profile-interactive"}
+            ]));
+        }
+    }
 }
 
 #[tokio::test]
@@ -484,6 +537,7 @@ async fn approvals_round_trip_as_input_requests() {
         }),
         steering: steer_rx,
         interrupt: token.clone(),
+        context_profile: None,
         approval: None,
     };
     let mut req = request("scenario:approve");
@@ -540,6 +594,7 @@ async fn mast_elicitation_is_accepted_and_other_servers_require_input() {
         }),
         steering,
         interrupt: CancellationToken::new(),
+        context_profile: None,
         approval: None,
     };
     let events = run_to_end(&harness(), gated_request("scenario:elicitation"), controls).await;
@@ -610,6 +665,7 @@ fn silent_controls() -> (
         }),
         steering: steer_rx,
         interrupt: token.clone(),
+        context_profile: None,
         approval: None,
     };
     (controls, steer_tx, token, asked_rx)
@@ -633,6 +689,7 @@ async fn auto_approve_keeps_yolo_wire_and_never_asks_the_user() {
         }),
         steering: steer_rx,
         interrupt: CancellationToken::new(),
+        context_profile: None,
         approval: None,
     };
     let mut req = request("scenario:ask-yolo");
@@ -697,6 +754,7 @@ async fn file_change_approval_lists_paths_from_the_item_and_carries_reason() {
         }),
         steering: steer_rx,
         interrupt: CancellationToken::new(),
+        context_profile: None,
         approval: None,
     };
     let events = run_to_end(&harness(), gated_request("scenario:approve"), controls).await;
@@ -735,6 +793,7 @@ async fn subagent_thread_approval_is_labelled_and_declined_on_no() {
         }),
         steering: steer_rx,
         interrupt: CancellationToken::new(),
+        context_profile: None,
         approval: None,
     };
     run_to_end(&harness(), gated_request("scenario:ask-subagent"), controls).await;
@@ -772,6 +831,7 @@ async fn dropped_input_channel_cancels_instead_of_allowing() {
         request_input: Box::new(|_| oneshot::channel().1),
         steering: steer_rx,
         interrupt: CancellationToken::new(),
+        context_profile: None,
         approval: None,
     };
     let events = run_to_end(&harness(), gated_request("scenario:ask-dropped"), controls).await;

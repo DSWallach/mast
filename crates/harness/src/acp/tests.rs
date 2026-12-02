@@ -1332,3 +1332,58 @@ fn initialize_identifies_the_client_as_mast() {
     assert_eq!(params["clientInfo"]["title"], "Mast");
     assert!(!params.to_string().to_lowercase().contains("zeron"), "{params}");
 }
+
+#[test]
+fn interactive_antigravity_launch_argv_and_session_params_are_unchanged() {
+    let spec = antigravity_spec();
+    assert_eq!(spec.executable, "agy");
+    assert_eq!(spec.args, &["acp", "--dangerously-skip-permissions"]);
+
+    let req: RunRequest = serde_json::from_value(json!({
+        "prompt": "hello",
+        "model": "gemini-4-argon",
+        "reasoning": "high",
+        "cwd": "/work/space",
+        "sandbox": "workspace-write",
+        "resume": null
+    }))
+    .unwrap();
+    let params = build_session_params(HarnessId::Antigravity, &req, None, None);
+    let expected = json!({
+        "cwd": "/work/space",
+        "mcpServers": [],
+        "_meta": {
+            "antigravity": {
+                "systemPrompt": {
+                    "append": ANTIGRAVITY_BACKGROUND_TASK_GUIDANCE,
+                }
+            }
+        }
+    });
+    assert_eq!(params.to_string(), expected.to_string());
+
+    // When Mast injects agent tools for Antigravity, configure_catalog selects
+    // the compact profile over the same mast-agent server entry.
+    let mut tools = crate::AgentToolsInjection {
+        server_name: "mast-agent".into(),
+        command: PathBuf::from("/opt/mast/bin/mast"),
+        args: vec!["mcp".into()],
+        env: [("MAST_AGENT_TOKEN".to_owned(), "tok-1".to_owned())]
+            .into_iter()
+            .collect(),
+    };
+    tools.configure_catalog(HarnessId::Antigravity, false);
+    let with_tools = build_session_params(HarnessId::Antigravity, &req, Some(&tools), None);
+    assert_eq!(
+        with_tools["mcpServers"],
+        json!([{
+            "name": "mast-agent",
+            "command": "/opt/mast/bin/mast",
+            "args": ["mcp"],
+            "env": [
+                {"name": "MAST_AGENT_TOKEN", "value": "tok-1"},
+                {"name": "MAST_MCP_CATALOG", "value": "compact"}
+            ]
+        }])
+    );
+}

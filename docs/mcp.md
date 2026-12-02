@@ -30,6 +30,13 @@ variables are ignored). It is launched with:
 | `MAST_PEER_URL` / `MAST_PEER_TOKEN` | Legacy way to configure a peer MCP server. Prefer `mast mcp --peer NAME` for a pairing saved on this device. |
 | `MAST_AGENT_TOKEN` | Engine-minted per-Run capability token (revoked at Run end). |
 
+Child runs use the Compact schema profile across supported harnesses. Parentless
+runs keep the usual profile, including Compact for Antigravity. The engine
+resolves tool access separately. A child with a Worker launch role uses the
+Worker catalog when its work item has no task spec. Reviewer or Verifier
+launches use the Verifier catalog, and standing Manager and Lead roles retain
+their orchestration catalogs.
+
 To dispatch workers to a saved paired device, explicitly register a separate
 stdio server in Claude Code or Codex. In both, set the command to your
 installed Mast executable and the arguments to `["mcp", "--peer", "NAME"]`.
@@ -702,8 +709,13 @@ less by default. Each has an opt-in to get everything.
   `omitted` appear when some were left out), cuts `whatHappened`, `workaround`
   and `suggestion` to 300 characters (`<field>Truncated: true`) and leaves out
   `occurrenceHistory`. `full: true` lifts the text cut and returns history.
-- `artifact_render_check` returns errors, warnings and metrics only. Pass
-  `screenshots: true` for the images.
+- `artifact_render_check` returns at most 4 KiB of JSON. Its `warnings` array
+  contains up to 20 diagnostics, each at most 200 characters, with render
+  errors listed first and prefixed with `Error:`. The byte limit can reduce
+  the number of entries. `warningsOmitted` gives how many were dropped. Each screenshot has `path`, `width`, `height`, and
+  `bytes` fields. Open the PNGs at those temporary paths on the rendering
+  device. If rendering is unavailable, `renderUnavailable` is true and
+  `warnings` explains why.
 
 `read_chat` and `wait_for_turn` already cut long replies to their tail (see
 their descriptions); `work_outline_read_subtree` caps items and rows per item.

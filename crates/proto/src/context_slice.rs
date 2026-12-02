@@ -92,14 +92,14 @@ pub const INTERNAL_TOOL_CALLS: [&str; 7] = [
 ];
 
 /// Catalog description of `context_read_slice`.
-pub const TOOL_DESCRIPTION: &str = "Read part of your plan without loading all of it, cut at headings. Pass plan or plan#<anchor>; the reply has nextAnchor when more follows and a replayId you can cite after dropping the text.";
+pub const TOOL_DESCRIPTION: &str = "Read part of your plan without loading all of it, cut at headings. Pass plan, plan#<anchor> or agents:<heading>; the reply has nextAnchor when more follows and a replayId you can cite after dropping the text.";
 
 /// Catalog input schema of `context_read_slice`.
 pub fn tool_input_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "target": { "type": "string", "description": "plan or plan#<heading-anchor>" },
+            "target": { "type": "string", "description": "plan, plan#<anchor> or agents:<heading>" },
             "maxTokens": { "type": "integer", "description": "100-6000, default 1500" },
             "reason": { "type": "string", "description": "Why you need it" }
         },

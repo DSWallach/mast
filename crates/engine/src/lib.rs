@@ -40,6 +40,7 @@ mod chat_links;
 mod chat_persistence;
 pub mod build_jobs;
 pub mod chat_workspace_plan;
+pub mod context_profile;
 pub mod context_slice;
 pub mod context_usage;
 pub mod diff_sync;
