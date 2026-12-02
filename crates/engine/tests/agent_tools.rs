@@ -13973,6 +13973,28 @@ async fn living_doc_register_is_for_the_projects_manager_lead_and_admin_only() {
     assert_eq!(reg(admin, "lr-admin").await.unwrap()["row"]["registered"], true);
 }
 
+/// Exempt receipts in the engine's persisted living-docs ledger.
+fn exempt_receipts_on_disk(rig: &Rig) -> usize {
+    fn find(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+        for entry in std::fs::read_dir(dir).ok()?.flatten() {
+            let path = entry.path();
+            if path.file_name().is_some_and(|n| n == "living-docs.json") {
+                return Some(path);
+            }
+            if path.is_dir() && let Some(found) = find(&path) {
+                return Some(found);
+            }
+        }
+        None
+    }
+    let root = std::path::Path::new(&rig.space_path).parent().unwrap().join("data");
+    let Some(file) = find(&root) else { return 0 };
+    let value: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+    value.pointer("/projects").and_then(Value::as_object).map_or(0, |projects| {
+        projects.values().map(|l| l["exemptReceipts"].as_array().map_or(0, Vec::len)).sum()
+    })
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn only_a_manager_or_admin_can_exempt_a_land_and_must_give_a_reason() {
     use mast_proto::StandingRoleKind;
@@ -13993,8 +14015,8 @@ async fn only_a_manager_or_admin_can_exempt_a_land_and_must_give_a_reason() {
         let err = exempt(token, "ex-denied", json!("version bump")).await.unwrap_err();
         assert!(err.contains("only the project's Manager or an admin") || err.contains("not available") || err.contains("forbidden"), "{chat}: {err}");
     }
-    let store = rig.core.sessions.agent_tokens().pending_handoffs.living_docs().expect("ledger");
-    assert!(store.ledger(&p.project).exempt_receipts.is_empty(), "refused callers recorded no receipt");
+    let receipts = || exempt_receipts_on_disk(&rig);
+    assert_eq!(receipts(), 0, "refused callers recorded no receipt");
     // A reason is required.
     for reason in [json!(""), json!("   "), Value::Null] {
         let err = exempt(manager.clone(), "ex-blank", reason).await.unwrap_err();
@@ -14003,7 +14025,7 @@ async fn only_a_manager_or_admin_can_exempt_a_land_and_must_give_a_reason() {
     // The Manager records it; an admin may too.
     let reply = exempt(manager.clone(), "ex-mgr", json!("version bump")).await.unwrap();
     assert_eq!((reply["exempt"].as_bool(), reply["applies"].as_bool()), (Some(true), Some(true)));
-    assert_eq!(store.ledger(&p.project).exempt_receipts.len(), 1);
+    assert_eq!(receipts(), 1);
     extra_chat(&rig, "chat-ex-admin", &p.bystander).await;
     rig.core.sessions.agent_tokens().admin().grant("chat-ex-admin", SPACE, Some(600), true);
     let (_l, admin) = mint_token(&rig, "chat-ex-admin");
