@@ -14025,7 +14025,7 @@ async fn artifact_get_plan_falls_back_to_the_project_plan_and_lists_its_living_d
     // A worker in the same item sees the plan and only the rows its item owns.
     extra_chat(&rig, "chat-gp-worker", &p.ticket).await;
     let (_l, worker) = mint_token(&rig, "chat-gp-worker");
-    let reply = get_plan(worker).await;
+    let reply = get_plan(worker.clone()).await;
     assert_eq!(reply["inheritedFromItemId"], p.project);
     let docs: Vec<&str> = reply["livingDocs"]["rows"].as_array().unwrap().iter().map(|r| r["docId"].as_str().unwrap()).collect();
     assert_eq!(docs, ["repo:docs/a.md"]);
