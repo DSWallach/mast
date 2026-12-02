@@ -13972,7 +13972,8 @@ async fn only_a_manager_or_admin_can_exempt_a_land_and_must_give_a_reason() {
         let err = exempt(token, "ex-denied", json!("version bump")).await.unwrap_err();
         assert!(err.contains("only the project's Manager or an admin") || err.contains("not available") || err.contains("forbidden"), "{chat}: {err}");
     }
-    assert!(rig.client.call(methods::GET_LIVING_DOCS, json!({ "projectId": p.project })).await.unwrap().get("exemptReceipts").is_none_or(|r| r.as_array().is_none_or(|a| a.is_empty())));
+    let store = rig.core.sessions.agent_tokens().pending_handoffs.living_docs().expect("ledger");
+    assert!(store.ledger(&p.project).exempt_receipts.is_empty(), "refused callers recorded no receipt");
     // A reason is required.
     for reason in [json!(""), json!("   "), Value::Null] {
         let err = exempt(manager.clone(), "ex-blank", reason).await.unwrap_err();
@@ -13981,6 +13982,7 @@ async fn only_a_manager_or_admin_can_exempt_a_land_and_must_give_a_reason() {
     // The Manager records it; an admin may too.
     let reply = exempt(manager.clone(), "ex-mgr", json!("version bump")).await.unwrap();
     assert_eq!((reply["exempt"].as_bool(), reply["applies"].as_bool()), (Some(true), Some(true)));
+    assert_eq!(store.ledger(&p.project).exempt_receipts.len(), 1);
     extra_chat(&rig, "chat-ex-admin", &p.bystander).await;
     rig.core.sessions.agent_tokens().admin().grant("chat-ex-admin", SPACE, Some(600), true);
     let (_l, admin) = mint_token(&rig, "chat-ex-admin");

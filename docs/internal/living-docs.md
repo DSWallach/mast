@@ -89,6 +89,11 @@ not the one a worker tested, and record it **before** the land. It returns
 `false` when that commit already landed (the last 512 are remembered). It does
 not clear earlier debt. Receipts are not pruned.
 
+Agents reach it through `living_doc_register` with `op: exempt` (`doc`,
+`commit`, `reason`). Only the project's Manager or an admin chat may; a Lead or
+any other caller is refused, and a blank reason is refused. A receipt is one
+row per `(doc, commit)`, so a repeat overwrites the reason.
+
 ## Structural drift check
 
 `LivingDocStore::check_drift` (after `on_landed`) reads each Markdown row,
