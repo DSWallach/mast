@@ -794,7 +794,7 @@ impl WorkItemLaunchService {
     /// the recorded move. Kept out of the launch workflow's future: that async
     /// fn is large and its frame is already near the worker-stack budget.
     #[inline(never)]
-    fn record_failover(&self, chat_id: &str, ticket: &QuotaTicket) -> Result<Option<mast_proto::LaunchFailover>, WorkOutlineError> {
+    fn record_failover(&self, chat_id: &str, ticket: &QuotaTicket) -> Result<Option<Box<mast_proto::LaunchFailover>>, WorkOutlineError> {
         if let (Some(why), Some((requested_harness, requested_model))) = (ticket.rerouted.as_deref(), ticket.requested.clone()) {
             let actual = self.workspace.chat_config(chat_id);
             let record = mast_proto::LaunchFailover {
@@ -805,9 +805,9 @@ impl WorkItemLaunchService {
                 reason: why.to_owned(),
             };
             self.workspace.set_chat_launch_failover_if_absent(chat_id, &record).map_err(engine_error)?;
-            return Ok(Some(record));
+            return Ok(Some(Box::new(record)));
         }
-        Ok(self.workspace.chat_launch_failover(chat_id))
+        Ok(self.workspace.chat_launch_failover(chat_id).map(Box::new))
     }
 
     /// Record the Lead items paired device `peer` holds (replacing its last list).
@@ -3961,7 +3961,7 @@ mod launch_quota_tests {
         assert_eq!((failover.requested_harness, failover.requested_model.as_deref()), (HarnessId::ClaudeCode, Some("claude-sonnet-5-5")));
         assert_eq!(failover.actual_harness, HarnessId::Codex);
         assert!(failover.reason.contains("Balanced failover preferred Codex"), "{failover:?}");
-        assert_eq!(core.workspace.chat_launch_failover(&moved.chat_id), Some(failover.clone()));
+        assert_eq!(core.workspace.chat_launch_failover(&moved.chat_id), Some((*failover).clone()));
         script(vec![(LaunchQuota::Proceed, Some(2))]);
         let replayed = launch.create_chat_for_work_item(&params("quota-reroute", HarnessId::ClaudeCode)).await.unwrap();
         assert_eq!(replayed.failover, Some(failover));

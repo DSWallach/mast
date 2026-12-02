@@ -265,8 +265,10 @@ pub struct CreateChatForWorkItemReply {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
     /// Set when quota failover moved the launch off the requested harness.
+    /// Boxed: this reply travels through many debug-build frames that sit
+    /// close to the worker stack budget.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub failover: Option<LaunchFailover>,
+    pub failover: Option<Box<LaunchFailover>>,
 }
 
 /// Reply of `ContinueChatForWorkItem`.
