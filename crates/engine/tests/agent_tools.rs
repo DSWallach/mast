@@ -11257,10 +11257,16 @@ async fn a_job_whose_start_was_abandoned_wakes_the_chat_as_lost() {
     let name = format!("jobabandon-{}", unique_key("n"));
     std::fs::write(format!("/tmp/{name}.claim"), "abandoned\n").unwrap();
     tool(&rig, lease.token(), "await_background", json!({ "reason": "x", "maxMinutes": 5, "job": { "host": "local", "name": name } })).await.unwrap();
-    let since = mast_engine::agent_tools::chat_job_waits(chat)[0].since_ms;
-    let id = job_wake_id(chat, &name, since);
-    wait_for(|| wake_count(&rig, chat, &id) == 1, "the abandoned-job wake").await;
-    assert!(wake_text_of(&rig, chat, &id).unwrap().contains("is lost"));
+    // The first probe already finds it lost, so the watch can be gone before this
+    // reads it: find the wake by its text.
+    let wake_text = || {
+        let doc = rig.core.doc_host.open(chat).unwrap();
+        let doc = doc.doc();
+        let queued = doc.read_queue().unwrap().into_iter().map(|row| format!("{row:?}"));
+        let entries = doc.read_entries().unwrap().into_iter().map(|entry| format!("{entry:?}"));
+        queued.chain(entries).find(|text| text.contains(&name) && text.contains("is lost"))
+    };
+    wait_for(|| wake_text().is_some(), "the abandoned-job wake").await;
     let _ = std::fs::remove_file(format!("/tmp/{name}.claim"));
 }
 
