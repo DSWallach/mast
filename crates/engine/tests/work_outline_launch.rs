@@ -2896,7 +2896,20 @@ async fn automatic_handoff_parks_when_a_manual_handoff_changes_the_owner() {
 async fn overflow_encoded_handoff_revision(rig: &Rig) {
     use mast_doc::registry::work_outline::KIND_WORK_ITEM_INSTRUCTIONS;
 
-    for (operation, size) in [("op-big-1", 3_600), ("op-big-2", 1_400)] {
+    let effective_entries = || {
+        mast_doc::materialize_work_outline(SPACE, &rig.core.workspace.work_outline_inputs(SPACE))
+            .effective_instructions(&rig.item)
+            .revision_entries()
+    };
+    let total_chars = |entries: &[mast_proto::InstructionRevisionEntry]| {
+        entries
+            .iter()
+            .map(|entry| entry.text.chars().count())
+            .sum::<usize>()
+    };
+    let baseline_chars = total_chars(&effective_entries());
+    let historical = [("op-big-1", 3_600), ("op-big-2", 1_400)];
+    for (operation, size) in historical {
         add_item_instruction(rig, operation, "Valid before the historical peer edit").await;
         let id = derive_id(operation, roles::INSTRUCTION);
         let mut row = rig
@@ -2921,33 +2934,19 @@ async fn overflow_encoded_handoff_revision(rig: &Rig) {
             "operationId": format!("historical-handoff-directive-{n}"),
         })).await.unwrap();
     }
-    let snapshot =
-        mast_doc::materialize_work_outline(SPACE, &rig.core.workspace.work_outline_inputs(SPACE));
+    let effective = effective_entries();
+    assert_eq!(
+        total_chars(&effective),
+        baseline_chars + historical.iter().map(|(_, size)| *size).sum::<usize>()
+    );
     let role = rig
         .core
         .workspace
         .standing_role(mast_proto::StandingRoleKind::Manager, &rig.item)
         .unwrap();
-    let entries = mast_proto::stack_manager_role_entry(
-        snapshot
-            .effective_instructions(&rig.item)
-            .revision_entries(),
-        Some(&role),
-    );
-    assert_eq!(
-        entries
-            .iter()
-            .skip(1)
-            .map(|entry| entry.text.chars().count())
-            .sum::<usize>(),
-        5_000
-    );
+    let entries = mast_proto::stack_manager_role_entry(effective, Some(&role));
     assert!(
-        entries
-            .iter()
-            .map(|entry| entry.text.chars().count())
-            .sum::<usize>()
-            <= mast_proto::work_outline::limits::MAX_EFFECTIVE_INSTRUCTION_CHARS
+        total_chars(&entries) <= mast_proto::work_outline::limits::MAX_EFFECTIVE_INSTRUCTION_CHARS
     );
     mast_proto::build_revision_body(entries).expect("the otherwise identical v1 envelope fits");
 }
@@ -3445,14 +3444,35 @@ async fn automatic_manager_replays_saved_command_after_directives_change_and_res
         })));
     rig.core
         .test_inject_work_item_launch_fault(LaunchStep::TurnQueued);
-    continue_role_at_context(
+    let (_, mut events) = rig.core.sessions.subscribe(&source, 0).unwrap();
+    let threshold = "Reach automatic threshold for frozen command";
+    // Keep the mock control out of the prompt so it cannot be replayed as history.
+    rig.mock.hold_matching(Some(threshold));
+    continue_chat(
         &rig,
         &source,
         "frozen-command-threshold",
-        "Reach automatic threshold",
-        92,
+        &format!("{threshold} [ack:frozen-command-threshold]"),
     )
-    .await;
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let event = events.recv().await.expect("the Manager event stream");
+            if matches!(event.event, mast_proto::AgentEvent::TextDelta { text } if text == "ack frozen-command-threshold") {
+                break;
+            }
+        }
+    }).await.expect("the threshold turn reached the harness");
+    rig.core
+        .doc_host
+        .open(&source)
+        .unwrap()
+        .doc()
+        .update_context_usage(Some(92), Some(100))
+        .unwrap();
+    rig.mock.hold_matching(None);
+    rig.mock.release();
     wait_for(
         || {
             attempts.load(SeqCst) >= 2
