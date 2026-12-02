@@ -1234,39 +1234,9 @@ impl Tools {
         if args.model.as_deref().is_none_or(|m| m.trim().is_empty()) {
             tracing::debug!(?harness, model = ?model, "create_chat had no model; filled in the Mast default");
         }
-        let mut model_options = serde_json::Map::new();
-        if let Some(window) = &args.context_window {
-            let window = match window {
-                Value::String(s) => s.trim().to_owned(),
-                Value::Number(n) => n.to_string(),
-                _ => anyhow::bail!("contextWindow must be a token count or \"default\""),
-            };
-            if model.is_none() {
-                anyhow::bail!(
-                    "pass `model` with contextWindow: {harness:?} has no default model, so its \
-                     context choices cannot be checked"
-                );
-            }
-            let models = match &catalog {
-                Some(Ok(models)) => models,
-                Some(Err(e)) => anyhow::bail!("could not check contextWindow: {e}"),
-                None => anyhow::bail!("could not check contextWindow: no model catalog"),
-            };
-            let choices: Vec<&str> = models
-                .iter()
-                .filter(|m| Some(&m.id) == model.as_ref())
-                .flat_map(|m| &m.options)
-                .filter(|o| o.id == "contextWindow")
-                .flat_map(|o| &o.choices)
-                .map(|c| c.id.as_str())
-                .collect();
-            let window = resolve_context_window(&window, &choices).ok_or_else(|| anyhow::anyhow!(
-                "contextWindow {window:?} is not offered by {harness:?} for this model; \
-                 available: {} (see list_models)",
-                if choices.is_empty() { "none".to_owned() } else { choices.join(", ") }
-            ))?;
-            model_options.insert("contextWindow".into(), Value::String(window));
-        }
+        let model_options = context_window_options(
+            args.context_window.as_ref(), harness, model.as_ref(), catalog.as_ref(),
+        )?;
         let config = ChatConfig {
             approval_rules: false,
             harness,
@@ -1729,14 +1699,7 @@ impl Tools {
             "parentChatId": parent_chat_id,
             "replayed": replayed,
         });
-        // Never silent: say what was asked for next to what runs, and when the
-        // quota broker moved the launch, why.
-        result["requested"] = json!({ "harness": requested_harness, "model": requested_model });
-        let failover = launched.as_ref().and_then(|r| r.get("failover")).filter(|f| f.is_object());
-        result["failedOver"] = json!(failover.is_some());
-        if let Some(failover) = failover {
-            result["failover"] = failover.clone();
-        }
+        add_failover_report(&mut result, requested_harness, requested_model, launched.as_ref());
         if let Some(item) = &work_item_id {
             result["workItemId"] = json!(item);
             result["executionRoot"] = json!(cwd);
@@ -2825,6 +2788,70 @@ fn check_existing_posture(chat: &Chat, args: &CreateChatArgs) -> anyhow::Result<
 /// `200000` and `200K` are one size; Claude Code lists `200k` and Codex
 /// `200000`, so the request is matched by tokens and the catalog's choice id
 /// is what is stored. `None` when the model does not offer that size.
+/// The `contextWindow` model option for a request, checked against the model's
+/// catalog (see [`resolve_context_window`]). Out of `create_chat` for the same
+/// stack-frame reason as [`add_failover_report`].
+#[inline(never)]
+fn context_window_options(
+    requested: Option<&Value>,
+    harness: HarnessId,
+    model: Option<&String>,
+    catalog: Option<&anyhow::Result<Vec<mast_proto::Model>>>,
+) -> anyhow::Result<serde_json::Map<String, Value>> {
+    let mut model_options = serde_json::Map::new();
+    if let Some(window) = requested {
+        let window = match window {
+            Value::String(s) => s.trim().to_owned(),
+            Value::Number(n) => n.to_string(),
+            _ => anyhow::bail!("contextWindow must be a token count or \"default\""),
+        };
+        if model.is_none() {
+            anyhow::bail!(
+                "pass `model` with contextWindow: {harness:?} has no default model, so its \
+                 context choices cannot be checked"
+            );
+        }
+        let models = match catalog {
+            Some(Ok(models)) => models,
+            Some(Err(e)) => anyhow::bail!("could not check contextWindow: {e}"),
+            None => anyhow::bail!("could not check contextWindow: no model catalog"),
+        };
+        let choices: Vec<&str> = models
+            .iter()
+            .filter(|m| Some(&m.id) == model)
+            .flat_map(|m| &m.options)
+            .filter(|o| o.id == "contextWindow")
+            .flat_map(|o| &o.choices)
+            .map(|c| c.id.as_str())
+            .collect();
+        let window = resolve_context_window(&window, &choices).ok_or_else(|| anyhow::anyhow!(
+            "contextWindow {window:?} is not offered by {harness:?} for this model; \
+             available: {} (see list_models)",
+            if choices.is_empty() { "none".to_owned() } else { choices.join(", ") }
+        ))?;
+        model_options.insert("contextWindow".into(), Value::String(window));
+    }
+    Ok(model_options)
+}
+
+/// Say what was asked for next to what runs and, when the quota broker moved
+/// the launch, why. Out of `create_chat` so its (debug-build) stack frame stays
+/// small: the in-process engine tests run it beside the engine's own frames.
+#[inline(never)]
+fn add_failover_report(
+    result: &mut Value,
+    requested_harness: HarnessId,
+    requested_model: Option<String>,
+    launched: Option<&Value>,
+) {
+    result["requested"] = json!({ "harness": requested_harness, "model": requested_model });
+    let failover = launched.and_then(|r| r.get("failover")).filter(|f| f.is_object());
+    result["failedOver"] = json!(failover.is_some());
+    if let Some(failover) = failover {
+        result["failover"] = failover.clone();
+    }
+}
+
 fn resolve_context_window(requested: &str, choices: &[&str]) -> Option<String> {
     if let Some(exact) = choices.iter().find(|c| **c == requested) {
         return Some((*exact).to_owned());
