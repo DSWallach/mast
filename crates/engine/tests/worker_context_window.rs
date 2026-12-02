@@ -1,5 +1,5 @@
 //! A worker started for a work item on Codex without a context window gets
-//! the Space's default (200K) in its `thread/start` params. An explicit
+//! the resolved Worker default (200K if unset) in its `thread/start` params. An explicit
 //! choice (even `default`) and a chat that is not a worker keep the model's
 //! own window.
 
@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use mast_engine::{EngineCore, HarnessRegistry};
 use mast_proto::{
-    CreateChatForWorkItemParams, CreateChatForWorkItemReply, HarnessId, SandboxLevel,
+    CreateChatForWorkItemParams, CreateChatForWorkItemReply, FieldSetting, HarnessId, SandboxLevel,
     WorkItemPrompt, derive_id, roles,
 };
 use mast_rpc::{RpcClient, methods};
@@ -171,11 +171,11 @@ async fn codex_worker_started_without_a_window_reports_200k_in_thread_start() {
     rig.core.shutdown().await;
 }
 
-async fn set_window(rig: &Rig, key: &str, tokens: Option<u64>) -> Result<Value, mast_rpc::RpcError> {
-    let mut params = json!({"op":"setWorkerContextWindow","spaceId":SPACE,"operationId":key});
-    if let Some(tokens) = tokens {
-        params["tokens"] = json!(tokens);
-    }
+async fn set_window(rig: &Rig, key: &str, window: FieldSetting<u64>) -> Result<Value, mast_rpc::RpcError> {
+    let params = json!({
+        "op": "setRoleModelDefault", "spaceId": SPACE, "role": "worker",
+        "contextWindow": window, "operationId": key,
+    });
     rig.client.call(methods::WORK_OUTLINE_MUTATE, params).await
 }
 
@@ -187,26 +187,26 @@ async fn the_space_setting_changes_the_window_of_the_next_worker_only() {
     assert_eq!(reported, "window:200000");
 
     // No cap: the next worker carries no window.
-    set_window(&rig, "window-none", Some(0)).await.unwrap();
+    set_window(&rig, "window-none", FieldSetting::Auto).await.unwrap();
     let (reported, stored) = launch(&rig, "uncapped", Some("manager"), json!({})).await;
     assert_eq!(reported, "window:none");
     assert_eq!(stored, json!({}));
 
     // A size.
-    set_window(&rig, "window-272k", Some(272_000)).await.unwrap();
+    set_window(&rig, "window-272k", FieldSetting::Value(272_000)).await.unwrap();
     let (reported, stored) = launch(&rig, "sized", Some("manager"), json!({})).await;
     // The fixture only names 200K; any other window reports as "other".
     assert_eq!(reported, "window:other");
     assert_eq!(stored, json!({"contextWindow": "272000"}));
 
     // Back to Default.
-    set_window(&rig, "window-default", None).await.unwrap();
+    set_window(&rig, "window-default", FieldSetting::Inherit).await.unwrap();
     let (reported, stored) = launch(&rig, "again", Some("manager"), json!({})).await;
     assert_eq!(reported, "window:200000");
     assert_eq!(stored, json!({"contextWindow": "200000"}));
 
     // A size outside the offered list is refused and changes nothing.
-    let refused = set_window(&rig, "window-odd", Some(150_000)).await.unwrap_err();
+    let refused = set_window(&rig, "window-odd", FieldSetting::Value(150_000)).await.unwrap_err();
     assert!(refused.to_string().contains("offered sizes"), "{refused}");
     let (reported, _) = launch(&rig, "after-refusal", Some("manager"), json!({})).await;
     assert_eq!(reported, "window:200000");

@@ -9985,27 +9985,30 @@ async fn a_manager_that_is_also_the_personal_assistant_cannot_turn_off_its_own_r
     assert_eq!(stored(), Some(false));
 }
 
+async fn set_project_worker_model(rig: &Rig, project: &str, harness: &str, model: &str, operation_id: &str) {
+    rig.client.call(methods::WORK_OUTLINE_MUTATE, json!({
+        "op": "setRoleModelDefault", "spaceId": SPACE, "workItemId": project, "role": "worker",
+        "model": { "value": { "harness": harness, "model": model } }, "operationId": operation_id,
+    })).await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn read_only_worker_destination_checks_manager_default_before_creating_item() {
     let (rig, p) = manager_rig().await;
     let (_lease, token) = mint_token(&rig, CHAT);
-    let set = |harness: &str, op: &str| rig.client.call(methods::WORK_OUTLINE_MUTATE, json!({
-        "op": "setManagerWorkerModel", "workItemId": p.project,
-        "workerModel": { "harness": harness, "model": "model-a" }, "operationId": op,
-    }));
     let create = json!({
         "idempotencyKey": "read-only-worker", "title": "Read-only worker",
         "parentWorkItemId": p.tickets,
         "readOnlyWorker": { "harness": "mock", "useManagerDefault": true },
     });
-    set("antigravity", "wm-unsupported").await.unwrap();
+    set_project_worker_model(&rig, &p.project, "antigravity", "model-a", "wm-unsupported").await;
     let before = snapshot(&rig).items.len();
     let refused = tool(&rig, &token, "work_outline_create_child", create.clone())
         .await.unwrap_err();
     assert!(refused.contains("Antigravity cannot enforce the read-only sandbox"), "{refused}");
     assert_eq!(snapshot(&rig).items.len(), before);
 
-    set("mock", "wm-supported").await.unwrap();
+    set_project_worker_model(&rig, &p.project, "mock", "model-a", "wm-supported").await;
     let created = tool(&rig, &token, "work_outline_create_child", create)
         .await.unwrap();
     let after = snapshot(&rig);
@@ -10027,19 +10030,16 @@ async fn a_projects_worker_model_applies_to_the_managers_next_worker_and_survive
         let child = derive_id(&mast_proto::agent_tools::operation_id(CHAT, key), roles::CHAT);
         rig.core.workspace.chat_config(&child).map(|config| (config.harness, config.model))
     };
-    let set = |model: Value, op: &str| rig.client.call(methods::WORK_OUTLINE_MUTATE, json!({
-        "op": "setManagerWorkerModel", "workItemId": p.project, "workerModel": model, "operationId": op,
-    }));
     // The rig installs only the mock harness, so the project picks a mock model.
-    set(json!({ "harness": "mock", "model": "model-a" }), "wm-a").await.unwrap();
+    set_project_worker_model(&rig, &p.project, "mock", "model-a", "wm-a").await;
     tool(&rig, &token, "chat_launch_child_for_item", args("wm-a-1")).await.unwrap();
     assert_eq!(child_model("wm-a-1"), Some((HarnessId::Mock, Some("model-a".into()))));
-    set(json!({ "harness": "mock", "model": "model-b" }), "wm-b").await.unwrap();
+    set_project_worker_model(&rig, &p.project, "mock", "model-b", "wm-b").await;
     tool(&rig, &token, "chat_launch_child_for_item", args("wm-b-1")).await.unwrap();
     assert_eq!(child_model("wm-b-1"), Some((HarnessId::Mock, Some("model-b".into()))));
     assert_eq!(child_model("wm-a-1"), Some((HarnessId::Mock, Some("model-a".into()))), "earlier workers keep theirs");
 
-    // The successor holds the same role record, so the setting carries over.
+    // The Worker default belongs to the project, so the successor uses it too.
     rig.core.workspace.reserve_standing_role_hand_off(CHAT, HAND_CHAT, "wm-handoff", None).unwrap();
     rig.core.workspace.rotate_standing_role_for_chat(CHAT, HAND_CHAT).unwrap();
     let (_lease2, token2) = mint_token(&rig, HAND_CHAT);
