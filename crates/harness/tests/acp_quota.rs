@@ -79,6 +79,7 @@ fn controls() -> RunControls {
         }),
         steering: steer_rx,
         interrupt: CancellationToken::new(),
+        context_profile: None,
         approval: None,
     }
 }

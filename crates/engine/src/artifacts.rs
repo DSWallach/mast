@@ -3572,6 +3572,7 @@ impl ArtifactsService {
         caller: &AgentCaller,
         role: Option<AgentRoleProfile>,
         scope: &WorkerPlanScope,
+        record_profile: impl FnOnce(Vec<mast_proto::token_usage::UsageDiagnostic>),
     ) -> Outcome<Value> {
         let mut reply = self.agent_get_plan(caller)?;
         if role != Some(AgentRoleProfile::Worker) || reply["artifactId"].is_null() {
@@ -3650,14 +3651,21 @@ impl ArtifactsService {
         if let Some(slice) = kept.or(discarded.map(|(slice, _)| slice)) {
             object.insert("profileTokens".to_owned(), json!(if kept.is_some() { slice.tokens } else { 0 }));
             object.insert("profileDropped".to_owned(), json!(slice.dropped));
-            // Per-section bytes as `context_profile` diagnostics rows. Nothing
-            // writes them to the `diagnostics` table yet (W10-B); the reply is
-            // the only place they appear.
-            let rows: Vec<Value> = context_profile::usage_diagnostics(slice)
-                .iter()
-                .map(|row| json!({"id": row.id, "bytes": row.bytes, "stage": row.stage}))
+            let mut rows = context_profile::usage_diagnostics(slice);
+            let sections: Vec<Value> = rows.iter()
+                .map(|row| json!({"id": row.id, "label": row.label, "bytes": row.bytes, "stage": row.stage}))
                 .collect();
-            object.insert("profileSections".to_owned(), json!(rows));
+            object.insert("profileSections".to_owned(), json!(sections));
+            let delivered = kept.is_some() && built.is_ok();
+            for row in &mut rows {
+                if !delivered && row.bytes != 0 {
+                    row.bytes = 0;
+                    row.stage = "dropped:packet".to_owned();
+                }
+            }
+            record_profile(rows);
+        } else {
+            record_profile(Vec::new());
         }
         if let Some((slice, headroom)) = discarded {
             let names: Vec<&str> = slice.uses.iter().filter(|u| u.kept).map(|u| u.title.as_str()).collect();
