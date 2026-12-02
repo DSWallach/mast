@@ -6219,13 +6219,15 @@ async fn an_antigravity_worker_completion_report_reaches_parent_and_starts_a_rev
     rig.core.orchestrator_wakes.test_advance_clock(WAKE_WINDOW_MS + 1_000);
     rig.core.orchestrator_wakes.evaluate(&manager, false).await;
     wait_for(
-        || turns_with(&rig, "Worker updates:").iter().any(|t| t.prompt.contains("STATUS: done")),
+        || rig.mock.turns().iter().any(|t| t.prompt.contains("Worker updates:") && t.prompt.contains("STATUS: done")),
         "the parent receives Worker updates from the Antigravity worker",
     )
     .await;
-    let update_turn = turns_with(&rig, "Worker updates:")
+    let update_turn = rig
+        .mock
+        .turns()
         .into_iter()
-        .find(|t| t.prompt.contains("STATUS: done"))
+        .find(|t| t.prompt.contains("Worker updates:") && t.prompt.contains("STATUS: done"))
         .unwrap();
     assert!(update_turn.prompt.contains(&reviewer), "{}", update_turn.prompt);
 
