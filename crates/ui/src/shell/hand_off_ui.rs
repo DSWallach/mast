@@ -62,10 +62,11 @@ impl Shell {
     pub(super) fn reparent_targets(&self, chat_id: &str, cx: &App) -> Vec<(String, String)> {
         let state = self.state.read(cx);
         let Some(chat) = state.chats.iter().find(|c| c.id == chat_id) else { return Vec::new() };
-        let descends_from_chat = |mut id: &str| {
+        let descends_from_chat = |holder: &str| {
+            let mut id = holder.to_owned();
             for _ in 0..=state.chats.len() {
                 if id == chat_id { return true; }
-                match state.chats.iter().find(|c| c.id == id).and_then(|c| c.parent_chat_id.as_deref()) {
+                match state.chats.iter().find(|c| c.id == id).and_then(|c| c.parent_chat_id.clone()) {
                     Some(parent) => id = parent,
                     None => return false,
                 }
@@ -75,7 +76,8 @@ impl Shell {
         let mut targets = Vec::new();
         for space in &state.spaces {
             if chat.space_id.as_deref() != Some(space.id.as_str()) { continue; }
-            let Some(snapshot) = state.work_outline(&space.id).snapshot() else { continue };
+            let outline = state.work_outline(&space.id);
+            let Some(snapshot) = outline.snapshot() else { continue };
             for role in &snapshot.standing_roles {
                 let Some(holder) = role.current_chat_id.as_deref() else { continue };
                 if chat.parent_chat_id.as_deref() == Some(holder) || descends_from_chat(holder) { continue; }
