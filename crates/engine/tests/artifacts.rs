@@ -3760,3 +3760,27 @@ async fn project_memory_rules_and_instructions_reach_the_worker_packet() {
     // Layers 1-3 are the cached prefix: the instructions come before the rules.
     assert!(packet.find("Keep commits small.").unwrap() < packet.find("PM-1").unwrap());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_revision_tells_the_publish_hook_and_an_unchanged_one_does_not() {
+    let rig = rig().await;
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+    let sink = seen.clone();
+    rig.core.artifacts.set_revision_published_hook(Some(Arc::new(move |id, hash| {
+        sink.lock().unwrap().push((id.to_owned(), hash.to_owned()));
+    })));
+    let source = rig.worktree.join("work/doc.md");
+    std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+    let args = |key: &str| json!({ "path": "work/doc.md", "title": "Doc", "idempotencyKey": key });
+    std::fs::write(&source, "# v1\n").unwrap();
+    let first = publish(&rig, &rig.token, args("k1")).await;
+    let id = first["artifactId"].as_str().unwrap().to_owned();
+    publish(&rig, &rig.token, args("k2")).await; // same content: no new revision
+    std::fs::write(&source, "# v2\n").unwrap();
+    publish(&rig, &rig.token, args("k3")).await;
+    let seen = seen.lock().unwrap().clone();
+    let row = artifact(&rig, &id);
+    assert_eq!(row.revisions.len(), 2);
+    let expected: Vec<_> = row.revisions.iter().rev().map(|r| (id.clone(), r.hash.clone())).collect();
+    assert_eq!(seen, expected);
+}
