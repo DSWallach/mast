@@ -746,7 +746,11 @@ fn compiled_build_revision_matches_checkout_git_head_and_records_on_turns() {
         let sha = rev.strip_suffix("-dirty").unwrap_or(rev);
         assert_eq!(sha.len(), 40, "expected 40-char hex SHA in {rev:?}");
         assert!(sha.bytes().all(|b| b.is_ascii_hexdigit()), "non-hex SHA in {rev:?}");
-        assert_eq!(sha, head, "build_revision SHA must match checkout HEAD");
+        // An explicit MAST_USAGE_BUILD_REVISION (remote-cargo, install scripts) may
+        // legitimately name a commit other than the local checkout's HEAD.
+        if std::env::var_os("MAST_USAGE_BUILD_REVISION").is_none() {
+            assert_eq!(sha, head, "build_revision SHA must match checkout HEAD");
+        }
     }
 
     let dir = tempfile::tempdir().unwrap();

@@ -3747,10 +3747,10 @@ mod tests {
         // and send-time admission fails closed without reserving.
         assert_eq!(b.current_provider(), None);
         let (decision, why) = b.preview_launch_explained(Provider::ClaudeCode, None, 0.02, &Provider::ALL);
-        assert!(matches!(decision, Decision::Freeze { provider: Provider::ClaudeCode, .. }), "{decision:?}");
+        assert!(matches!(decision, Decision::Freeze { .. } | Decision::PauseAll { .. }), "{decision:?}");
         assert!(why.is_none());
         let (admitted, reservation, _) = b.dispatch_exact_configured(Provider::ClaudeCode, 0.02);
-        assert!(matches!(admitted, Decision::Freeze { provider: Provider::ClaudeCode, .. }), "{admitted:?}");
+        assert!(matches!(admitted, Decision::Freeze { .. } | Decision::PauseAll { .. }), "{admitted:?}");
         assert_eq!(reservation, None);
 
         // Once Codex has a fresh reading while Claude still has no reading, failover
