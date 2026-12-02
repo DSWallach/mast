@@ -26,7 +26,6 @@ license = "MIT"
 publish = false
 
 [workspace.dependencies]
-toml = "0.8"
 mast-proto = { path = "crates/proto" }
 mast-preview = { path = "crates/preview" }
 mast-doc = { path = "crates/doc" }
@@ -39,6 +38,7 @@ mast-ui = { path = "crates/ui" }
 mast-syntax = { path = "crates/syntax" }
 mast-theme = { path = "crates/theme" }
 mast-mcp = { path = "crates/mcp" }
+toml = "0.8"
 
 # CRDT
 loro = "1.17"

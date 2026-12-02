@@ -51,8 +51,9 @@ use mast_proto::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::context_profile::{self, CompiledSlice as CompiledProfileSlice};
 use mast_proto::context_profile::ProfileRole;
+
+use crate::context_profile::{self, CompiledSlice as CompiledProfileSlice};
 use crate::context_slice::{
     self, ContextReadSliceArgs, ContextSlicePull, MemoryRule, PacketTier, PacketError,
     PacketInputs, SlicePullSink, SliceTarget,

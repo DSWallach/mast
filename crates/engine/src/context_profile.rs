@@ -8,6 +8,7 @@
 //! text for every provider. Reading never fails a launch; a bad tag, key or
 //! profile is ignored and reported as a [`ProfileDiagnostic`].
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use mast_proto::context_profile::{
@@ -372,8 +373,8 @@ fn overlay(base: &ContextProfile, over: &ContextProfile, set: &toml::Table) -> C
     let mut merged = base.clone();
     if has("budget_tokens") { merged.budget_tokens = over.budget_tokens.or(merged.budget_tokens); }
     if has("tiers") { merged.tiers = over.tiers.or(merged.tiers); }
-    if has("variant") { merged.variant = over.variant; }
-    if has("deliver") { merged.deliver = over.deliver; }
+    if has("variant") { merged.variant = over.variant.or(merged.variant); }
+    if has("deliver") { merged.deliver = over.deliver.or(merged.deliver); }
     if has("capabilities") { merged.capabilities = over.capabilities.clone().or(merged.capabilities); }
     if has("servers") { merged.servers = over.servers.clone().or(merged.servers); }
     if has("settings_sources") { merged.settings_sources = over.settings_sources.clone().or(merged.settings_sources); }
@@ -459,12 +460,13 @@ fn read_capped(path: &Path, file: &str, out: &mut Vec<ProfileDiagnostic>) -> Opt
     if !std::fs::symlink_metadata(path).ok()?.is_file() {
         return None;
     }
-    let bytes = std::fs::read(path).ok()?;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path).ok()?.take(MAX_FILE_BYTES as u64 + 1).read_to_end(&mut bytes).ok()?;
     if bytes.len() > MAX_FILE_BYTES {
-        out.push(warn(file, 0, format!("file is {} bytes; only the first {MAX_FILE_BYTES} are read", bytes.len())));
+        out.push(warn(file, 0, format!("file is over {MAX_FILE_BYTES} bytes; only the first {MAX_FILE_BYTES} are read")));
+        bytes.truncate(MAX_FILE_BYTES);
     }
-    let bytes = &bytes[..bytes.len().min(MAX_FILE_BYTES)];
-    Some(String::from_utf8_lossy(bytes).into_owned())
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 impl ProfileFiles {
@@ -593,14 +595,21 @@ fn matches_entry(section: &AgentSection, entry: &str) -> bool {
             _ => false,
         };
     }
-    section.title.eq_ignore_ascii_case(entry.trim()) || section.slug() == slugify(entry)
+    let slug = slugify(entry);
+    section.title.eq_ignore_ascii_case(entry.trim()) || (!slug.is_empty() && section.slug() == slug)
+}
+
+/// A heading in the dropped list; one containing a comma is quoted so the
+/// list splits unambiguously.
+fn list_title(title: &str) -> String {
+    if title.contains([',', '"']) { format!("\"{}\"", title.replace('"', "'")) } else { title.to_owned() }
 }
 
 fn render(bodies: &[&AgentSection], dropped: &[String], footer: bool) -> String {
     let mut text = bodies.iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join("\n");
     if footer && !dropped.is_empty() {
         let lead = if text.is_empty() { "" } else { "\n\n" };
-        text.push_str(&format!("{lead}[Dropped sections available via context_read_slice agents:<heading>: {}]\n", dropped.join(", ")));
+        text.push_str(&format!("{lead}[Dropped sections available via context_read_slice agents:<heading>: {}]\n", dropped.iter().map(|t| list_title(t)).collect::<Vec<_>>().join(", ")));
     } else if !text.is_empty() {
         text.push('\n');
     }
@@ -1033,6 +1042,31 @@ mod tests {
         assert!(caps.contains(&Capability::Unknown("teleport".into())), "unknown names are carried, not rejected");
         assert_eq!(set.for_role(ProfileRole::Title).budget_tokens, Some(100));
         assert_eq!(set.for_role(ProfileRole::Lead).budget_tokens, Some(2000));
+    }
+
+    #[test]
+    fn an_invalid_role_value_does_not_override_the_default() {
+        let (set, diagnostics) = parse_profiles(
+            "[profile.default]\nvariant = \"short\"\ndeliver = true\n[profile.worker]\nvariant = \"bogus\"\ndeliver = \"yes\"\n",
+        );
+        assert!(!diagnostics.is_empty());
+        let worker = set.for_role(ProfileRole::Worker);
+        assert_eq!(worker.variant, set.for_role(ProfileRole::Lead).variant, "the default's variant stays");
+        assert!(worker.variant.is_some());
+        assert_eq!(worker.deliver, Some(true));
+    }
+
+    #[test]
+    fn an_entry_with_no_slug_matches_no_title() {
+        let (sections, _) = parse_agents("# !!!\nbody\n\n## Real\nbody\n");
+        assert!(!matches_entry(&sections[0], "???"));
+        assert!(matches_entry(&sections[1], "real"));
+    }
+
+    #[test]
+    fn a_comma_in_a_heading_is_quoted_in_the_dropped_list() {
+        assert_eq!(list_title("Build, Test"), "\"Build, Test\"");
+        assert_eq!(list_title("Build"), "Build");
     }
 
     #[test]

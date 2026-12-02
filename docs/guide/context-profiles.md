@@ -19,7 +19,7 @@ Plain Markdown. Each `#` or `##` heading starts a section. An optional tag line 
 | `variant` | `short`, `full`: a heading may appear twice, once per variant | none |
 | `paths` | globs; kept only when the item's owned paths intersect | none |
 
-Unknown keys and values are ignored and reported as diagnostics; they never fail a launch. A later file (project, then item) replaces an earlier section with the same heading and variant.
+Unknown keys and values are ignored and reported as diagnostics; they never fail a launch. A worktree's file is layered over the Space root's (the item's worktree first), and a worktree section replaces the Space root's section with the same heading and variant.
 
 ## `.mast/context.toml`
 
