@@ -80,6 +80,7 @@ mod stale_needs_you;
 pub mod quota_admission;
 pub mod quota_broker;
 pub mod quota_probes;
+mod quota_override;
 pub mod quota_settings;
 pub mod permission_rules;
 pub mod personal_assistant;

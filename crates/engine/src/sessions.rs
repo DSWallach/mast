@@ -1713,7 +1713,7 @@ impl SessionsEngine {
                     return Err(EngineError::ProviderTurnBusy);
                 }
                 let permit = if let Some(quota) = quota.filter(|_| !mid_turn) {
-                    quota.claim(
+                    quota.claim_scoped(
                         SubmissionAttempt {
                             attempt_id: command_id.as_deref().unwrap_or(&user_id),
                             operation_id: &user_id,
@@ -1727,6 +1727,7 @@ impl SessionsEngine {
                             .as_deref(),
                         warm_account,
                         self.token_usage(),
+                        self.inner.quota_overridden(chat_id),
                     ).await?
                 } else {
                     None
@@ -3627,6 +3628,39 @@ impl Inner {
         self.doc_host().and_then(|host| host.workspace().cloned())
     }
 
+    /// Whether an "ignore quota limits" override covers `chat_id`: its Space,
+    /// or its work item or an ancestor. Nothing is read unless an override is
+    /// saved, and the work outline only when one names a work item.
+    fn quota_overridden(&self, chat_id: &str) -> bool {
+        let Some(gate) = self.turn_gate() else {
+            return false;
+        };
+        let settings = crate::quota_settings::load(gate.store_root());
+        if settings.overrides.is_empty() {
+            return false;
+        }
+        let Some(workspace) = self.workspace() else {
+            return false;
+        };
+        let Some(space_id) = workspace
+            .chat(chat_id)
+            .ok()
+            .flatten()
+            .and_then(|chat| chat.space_id)
+            .filter(|space| !space.is_empty())
+        else {
+            return false;
+        };
+        crate::quota_override::for_chat(
+            &settings,
+            &space_id,
+            chat_id,
+            || mast_doc::materialize_work_outline(&space_id, &workspace.work_outline_inputs(&space_id)),
+            chrono::Utc::now(),
+        )
+        .is_some()
+    }
+
     /// Whether the chat's row is archived. Unreadable state counts as live:
     /// a transient read error must not kill a working session.
     fn chat_is_archived(&self, chat_id: &str) -> bool {
@@ -4834,7 +4868,8 @@ async fn drive_run(
             let attempt_id = command_id.unwrap_or_else(|| {
                 if start.queued { &resume_state.user_message_id } else { &run_id }
             });
-            let admitted = start.gate.claim(
+            let overridden = inner.quota_overridden(&chat_id);
+            let admitted = start.gate.claim_scoped(
                 SubmissionAttempt {
                     attempt_id,
                     operation_id: &resume_state.user_message_id,
@@ -4846,6 +4881,7 @@ async fn drive_run(
                 start.account_id.as_deref(),
                 None,
                 inner.token_usage.get().cloned(),
+                overridden,
             ).await;
             match admitted {
                 Ok(admitted) => {

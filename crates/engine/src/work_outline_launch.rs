@@ -559,7 +559,19 @@ pub(crate) trait LaunchQuotaGate: Send + Sync {
         model: Option<&str>,
         allow_reroute: bool,
         read_only: bool,
+        space_id: &str,
+        work_items: &[String],
     ) -> (crate::quota_probes::LaunchQuota, Option<crate::quota_probes::LaunchReservation>);
+
+    /// The "ignore quota limits" override covering a launch under
+    /// `work_items` (innermost first) in `space_id`, if one is active.
+    fn override_for(
+        &self,
+        _space_id: &str,
+        _work_items: &[String],
+    ) -> Option<crate::quota_settings::QuotaOverride> {
+        None
+    }
 }
 
 /// What a launch attempt holds from the quota broker: a reservation to give
@@ -567,6 +579,8 @@ pub(crate) trait LaunchQuotaGate: Send + Sync {
 #[derive(Default)]
 struct QuotaTicket {
     reservation: Option<crate::quota_probes::LaunchReservation>,
+    /// The override note for the launch detail, when one applied.
+    override_note: Option<String>,
     rerouted: Option<(
         mast_proto::HarnessId,
         mast_proto::HarnessId,
@@ -723,12 +737,18 @@ impl WorkItemLaunchService {
         if read_only && !mast_harness::capabilities(config.harness).read_only {
             return Err(read_only_unsupported(config.harness));
         }
+        let work_items = crate::quota_override::work_item_chain(snapshot, &p.work_item_id);
+        ticket.override_note = gate
+            .override_for(&snapshot.space_id, &work_items)
+            .map(|entry| crate::quota_override::note(&entry, Some(snapshot)));
         let (quota, reservation) = gate
             .admit(
                 config.harness,
                 config.model.as_deref(),
                 allow_reroute,
                 read_only,
+                &snapshot.space_id,
+                &work_items,
             )
             .await;
         ticket.reservation = reservation;
@@ -2475,7 +2495,7 @@ No active workers.");
         // Nothing left to wait for (no hand-off, one that archived nothing, or
         // one that failed): the successor's turn may run.
         drop(first_dispatch_hold);
-        let detail = launch_notes.into_iter().fold(detail, |detail, note| {
+        let detail = launch_notes.into_iter().chain(ticket.override_note.take()).fold(detail, |detail, note| {
             Some(match detail {
                 Some(existing) => format!("{existing} {note}"),
                 None => note,
@@ -2500,6 +2520,9 @@ No active workers.");
                     ),
                     RerouteReason::HeadroomBalance => format!(
                         "Quota: balanced failover started this worker on {to:?} instead of {from:?} by available headroom."
+                    ),
+                    RerouteReason::ProviderExhausted => format!(
+                        "Quota: {from:?} is exhausted (quota override active), so this worker started on {to:?}."
                     ),
                 };
                 Some(match detail {
@@ -3843,7 +3866,7 @@ mod launch_quota_tests {
 
     #[async_trait]
     impl LaunchQuotaGate for FakeGate {
-        async fn admit(&self, _: HarnessId, _: Option<&str>, _: bool, _: bool) -> (LaunchQuota, Option<LaunchReservation>) {
+        async fn admit(&self, _: HarnessId, _: Option<&str>, _: bool, _: bool, _: &str, _: &[String]) -> (LaunchQuota, Option<LaunchReservation>) {
             self.admissions.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let (quota, id) = self.script.lock().unwrap().pop_front().expect("one scripted answer per admission");
             let released = self.released.clone();

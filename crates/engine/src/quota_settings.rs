@@ -34,6 +34,40 @@ pub struct QuotaSettings {
     /// in older files, which load as an empty map.
     #[serde(default)]
     pub provider_hard_caps: BTreeMap<String, f32>,
+    /// "Ignore quota limits" switches, one per scope. Absent in older files.
+    #[serde(default)]
+    pub overrides: Vec<QuotaOverride>,
+}
+
+/// What a quota override covers. A work item covers itself and its
+/// descendants; a Space covers every chat in it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum OverrideScope {
+    #[serde(rename_all = "camelCase")]
+    Space { space_id: String },
+    #[serde(rename_all = "camelCase")]
+    WorkItem {
+        space_id: String,
+        work_item_id: String,
+    },
+}
+
+/// One active "ignore quota limits" switch. With it on, the scope's chats
+/// skip the soft, hard and freeze caps and in-flight reservations, and run
+/// until the provider itself refuses. `until` is an optional expiry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuotaOverride {
+    pub scope: OverrideScope,
+    #[serde(default)]
+    pub until: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl QuotaOverride {
+    pub fn is_active(&self, now: chrono::DateTime<chrono::Utc>) -> bool {
+        self.until.is_none_or(|until| now < until)
+    }
 }
 
 /// The range a per-provider hard cap may take (50%..=95%).
@@ -48,6 +82,7 @@ impl Default for QuotaSettings {
             hard_cap: caps.hard_cap,
             freeze_cap: caps.freeze_cap,
             provider_hard_caps: BTreeMap::new(),
+            overrides: Vec::new(),
         }
     }
 }
@@ -58,6 +93,20 @@ impl QuotaSettings {
         let mut config = BrokerConfig::default();
         self.apply_to(&mut config);
         config.validate()?;
+        let mut seen = std::collections::BTreeSet::new();
+        let bad_override = self.overrides.iter().any(|entry| {
+            let named = match &entry.scope {
+                OverrideScope::Space { space_id } => !space_id.is_empty(),
+                OverrideScope::WorkItem {
+                    space_id,
+                    work_item_id,
+                } => !space_id.is_empty() && !work_item_id.is_empty(),
+            };
+            !named || !seen.insert(entry.scope.clone())
+        });
+        if bad_override {
+            return Err(InvalidBrokerConfig::Override);
+        }
         for (provider, cap) in &self.provider_hard_caps {
             let fits = !provider.is_empty()
                 && PROVIDER_HARD_CAP_RANGE.contains(cap)
@@ -71,6 +120,43 @@ impl QuotaSettings {
             }
         }
         Ok(())
+    }
+
+    /// The active override covering a chat in `space_id` whose work item and
+    /// ancestors are `work_items` (innermost first). The nearest work item wins
+    /// over the Space. Expired entries never match.
+    pub fn override_for(
+        &self,
+        space_id: &str,
+        work_items: &[String],
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Option<&QuotaOverride> {
+        let active = |scope: &OverrideScope| {
+            self.overrides
+                .iter()
+                .find(|entry| entry.is_active(now) && entry.scope == *scope)
+        };
+        work_items
+            .iter()
+            .find_map(|id| {
+                active(&OverrideScope::WorkItem {
+                    space_id: space_id.to_owned(),
+                    work_item_id: id.clone(),
+                })
+            })
+            .or_else(|| {
+                active(&OverrideScope::Space {
+                    space_id: space_id.to_owned(),
+                })
+            })
+    }
+
+    /// Whether any work-item override exists for `space_id`, so callers can
+    /// skip reading the work outline when none does.
+    pub fn has_work_item_override(&self, space_id: &str) -> bool {
+        self.overrides.iter().any(|entry| {
+            matches!(&entry.scope, OverrideScope::WorkItem { space_id: s, .. } if s == space_id)
+        })
     }
 
     /// The hard cap a provider is held to: its own entry, else the global one.
@@ -139,7 +225,10 @@ pub fn load(store_root: &Path) -> QuotaSettings {
 /// Validate, then replace the file atomically. Invalid caps write nothing.
 pub fn save(store_root: &Path, settings: &QuotaSettings) -> Result<(), SaveError> {
     settings.validate()?;
-    let json = serde_json::to_vec_pretty(settings).map_err(io::Error::from)?;
+    let now = chrono::Utc::now();
+    let mut settings = settings.clone();
+    settings.overrides.retain(|entry| entry.is_active(now));
+    let json = serde_json::to_vec_pretty(&settings).map_err(io::Error::from)?;
     // A unique temp file per save, so concurrent saves cannot interleave.
     let mut file = tempfile::NamedTempFile::new_in(store_root)?;
     file.write_all(&json)?;
@@ -160,6 +249,104 @@ mod tests {
             hard_cap: 0.70,
             freeze_cap: 0.80,
             provider_hard_caps: BTreeMap::from([("codex".to_owned(), 0.75)]),
+            overrides: Vec::new(),
+        }
+    }
+
+    fn at(hour: u32) -> chrono::DateTime<chrono::Utc> {
+        use chrono::TimeZone;
+        chrono::Utc.with_ymd_and_hms(2030, 1, 1, hour, 0, 0).unwrap()
+    }
+
+    fn space(id: &str, until: Option<chrono::DateTime<chrono::Utc>>) -> QuotaOverride {
+        QuotaOverride {
+            scope: OverrideScope::Space { space_id: id.into() },
+            until,
+        }
+    }
+
+    fn item(space_id: &str, id: &str) -> QuotaOverride {
+        QuotaOverride {
+            scope: OverrideScope::WorkItem {
+                space_id: space_id.into(),
+                work_item_id: id.into(),
+            },
+            until: None,
+        }
+    }
+
+    #[test]
+    fn overrides_default_empty_and_round_trip_with_camel_case() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            path(dir.path()),
+            r#"{"policy":"pinnedFreeze","softCap":0.6,"hardCap":0.7,"freezeCap":0.8}"#,
+        )
+        .unwrap();
+        assert!(load(dir.path()).overrides.is_empty());
+        let far = chrono::Utc::now() + chrono::Duration::days(2);
+        let saved = QuotaSettings {
+            overrides: vec![space("s1", Some(far)), item("s1", "w1")],
+            ..custom()
+        };
+        save(dir.path(), &saved).unwrap();
+        assert_eq!(load(dir.path()), saved);
+        let value = serde_json::to_value(&saved).unwrap();
+        assert_eq!(value["overrides"][0]["scope"]["kind"], "space");
+        assert_eq!(value["overrides"][0]["scope"]["spaceId"], "s1");
+        assert_eq!(value["overrides"][1]["scope"]["workItemId"], "w1");
+        assert!(value["overrides"][1]["until"].is_null());
+    }
+
+    #[test]
+    fn override_scopes_isolate_and_the_nearest_work_item_wins() {
+        let settings = QuotaSettings {
+            overrides: vec![item("s1", "project"), space("s2", None)],
+            ..custom()
+        };
+        let chain = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>();
+        // A child of the overridden project is covered; a sibling project is not.
+        assert!(settings.override_for("s1", &chain(&["child", "project"]), at(0)).is_some());
+        assert!(settings.override_for("s1", &chain(&["child", "other"]), at(0)).is_none());
+        assert!(settings.override_for("s1", &[], at(0)).is_none());
+        // The same item id in another Space does not match.
+        assert!(settings.override_for("s3", &chain(&["project"]), at(0)).is_none());
+        // A Space override covers every chat in that Space only.
+        assert!(settings.override_for("s2", &[], at(0)).is_some());
+        assert!(settings.has_work_item_override("s1"));
+        assert!(!settings.has_work_item_override("s2"));
+    }
+
+    #[test]
+    fn expired_overrides_never_match_and_are_pruned_on_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = QuotaSettings {
+            overrides: vec![space("s1", Some(at(12)))],
+            ..custom()
+        };
+        assert!(settings.override_for("s1", &[], at(11)).is_some());
+        assert!(settings.override_for("s1", &[], at(12)).is_none(), "expiry instant is exclusive");
+        assert!(settings.override_for("s1", &[], at(13)).is_none());
+        // 2030 is still in the future, so it survives a save; a past one is dropped.
+        save(dir.path(), &settings).unwrap();
+        assert_eq!(load(dir.path()).overrides.len(), 1);
+        let past = QuotaSettings {
+            overrides: vec![space("s1", Some(at(0) - chrono::Duration::days(3650)))],
+            ..custom()
+        };
+        save(dir.path(), &past).unwrap();
+        assert!(load(dir.path()).overrides.is_empty());
+    }
+
+    #[test]
+    fn invalid_overrides_are_rejected() {
+        for overrides in [
+            vec![space("", None)],
+            vec![item("s1", "")],
+            vec![space("s1", None), space("s1", None)],
+        ] {
+            let settings = QuotaSettings { overrides, ..custom() };
+            assert!(matches!(settings.validate(), Err(InvalidBrokerConfig::Override)));
         }
     }
 

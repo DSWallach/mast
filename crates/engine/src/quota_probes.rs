@@ -591,6 +591,7 @@ impl QuotaService {
         model: Option<&str>,
         allow_reroute: bool,
         eligible: &[Provider],
+        overridden: bool,
     ) -> (LaunchQuota, Option<LaunchReservation>) {
         let Some(pinned) = provider_of(pinned) else {
             return (LaunchQuota::Proceed, None);
@@ -612,7 +613,7 @@ impl QuotaService {
                 matched.push(provider);
             }
         }
-        match broker.preview_launch(pinned, model, LAUNCH_COST, &matched) {
+        match broker.preview_launch_scoped(pinned, model, LAUNCH_COST, &matched, overridden) {
             (Decision::Dispatch(provider), reason) if provider != pinned => (
                 LaunchQuota::Reroute(
                     harness(provider),
@@ -637,17 +638,24 @@ pub(crate) struct TurnGate {
 
 pub(crate) struct TurnPermit {
     broker: Arc<QuotaBroker>,
-    reservation: u64,
+    /// `None` under a quota override, which reserves nothing.
+    reservation: Option<u64>,
     pub(crate) account: ProbeAccount,
 }
 
 impl TurnPermit {
     pub(crate) fn release(self) {
-        self.broker.release(self.reservation);
+        if let Some(reservation) = self.reservation {
+            self.broker.release(reservation);
+        }
     }
 }
 
 impl TurnGate {
+    pub(crate) fn store_root(&self) -> &Path {
+        &self.store_root
+    }
+
     /// The source a submission is judged on and the login behind it. A
     /// managed login is verified from its own home; the Default login from
     /// the live sign-in. When `chat_id` is given the chat's pin is read again
@@ -772,6 +780,22 @@ impl TurnGate {
         warm_account: Option<ProbeAccount>,
         usage: Option<TokenUsage>,
     ) -> Result<Option<TurnPermit>, EngineError> {
+        self.claim_scoped(attempt, harness_id, model, account_id, warm_account, usage, false)
+            .await
+    }
+
+    /// [`Self::claim`] under a quota override when `overridden`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn claim_scoped(
+        &self,
+        attempt: SubmissionAttempt<'_>,
+        harness_id: HarnessId,
+        model: Option<&str>,
+        account_id: Option<&str>,
+        warm_account: Option<ProbeAccount>,
+        usage: Option<TokenUsage>,
+        overridden: bool,
+    ) -> Result<Option<TurnPermit>, EngineError> {
         if harness_id == HarnessId::Mock {
             return Ok(None);
         }
@@ -820,6 +844,7 @@ impl TurnGate {
             &route,
             model,
             LAUNCH_COST,
+            overridden,
         )? {
             SubmissionQuota::Proceed { reservation } => {
                 let account = route
@@ -860,6 +885,11 @@ impl TurnGate {
                     }
                     AdmissionVerdict::AccountRemoved => "the chat's login was removed".into(),
                     AdmissionVerdict::PinCleared => "the chat's login changed".into(),
+                    AdmissionVerdict::Overridden => "the submission could not be admitted".into(),
+                    AdmissionVerdict::OverriddenExhausted => {
+                        "the provider's own usage limit is exhausted (quota override active)"
+                            .into()
+                    }
                 };
                 let recovery = admission.verdict.recovery().map(|step| {
                     format!(
@@ -921,7 +951,7 @@ impl TurnGate {
         match (checked.reservation, route.account) {
             (Some(reservation), Some(account)) => Ok(Some(TurnPermit {
                 broker,
-                reservation,
+                reservation: Some(reservation),
                 account,
             })),
             (Some(reservation), None) => {
@@ -1012,7 +1042,10 @@ impl crate::work_outline_launch::LaunchQuotaGate for LaunchGate {
         model: Option<&str>,
         allow_reroute: bool,
         read_only: bool,
+        space_id: &str,
+        work_items: &[String],
     ) -> (LaunchQuota, Option<LaunchReservation>) {
+        let overridden = self.override_for(space_id, work_items).is_some();
         let eligible: Vec<_> = self
             .sessions
             .enabled_harnesses()
@@ -1029,8 +1062,19 @@ impl crate::work_outline_launch::LaunchQuotaGate for LaunchGate {
                 model,
                 allow_reroute,
                 &eligible,
+                overridden,
             )
             .await
+    }
+
+    fn override_for(
+        &self,
+        space_id: &str,
+        work_items: &[String],
+    ) -> Option<crate::quota_settings::QuotaOverride> {
+        quota_settings::load(&self.store_root)
+            .override_for(space_id, work_items, chrono::Utc::now())
+            .cloned()
     }
 }
 
