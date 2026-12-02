@@ -204,14 +204,15 @@ impl EngineRpc {
     async fn launch_child(
         &self, child: crate::agent_tools::ChildLaunch,
     ) -> Result<mast_proto::CreateChatForWorkItemReply, mast_proto::work_outline::WorkOutlineError> {
-        let crate::agent_tools::ChildLaunch { mut launch, continues, requested_sandbox, requested_auto } = child;
+        let crate::agent_tools::ChildLaunch { mut launch, continues, manager_project, requested_sandbox, requested_auto } = child;
+        let mut launcher = self.launch.clone();
+        if let (Some(project), Some(caller)) = (manager_project, launch.parent_chat_id.as_ref()) {
+            launcher.restrict_to_manager(caller, &project);
+        }
         if launch.standing_role == Some(mast_proto::StandingRoleKind::Lead) {
             self.refresh_peer_leads_for_local().await;
         }
-        let source = continues.and_then(|id| {
-            self.workspace.chat(&id).ok().flatten().map(|chat| (id, chat))
-        });
-        let Some((source, source_chat)) = source else {
+        let Some(source) = continues else {
             if launch.standing_role.is_none()
                 && requested_auto == Some(true)
                 && requested_sandbox.is_none()
@@ -223,8 +224,24 @@ impl EngineRpc {
                      Request sandbox read-only explicitly for a read-only child, or omit autoApprove to reuse or continue the item's existing worker",
                 ));
             }
-            return self.launch.create_chat_for_work_item(&launch).await;
+            return launcher.create_chat_for_work_item(&launch).await;
         };
+        let unauthorized = mast_proto::work_outline::WorkOutlineError::unauthorized;
+        let source_chat = self.workspace.chat(&source).ok().flatten()
+            .ok_or_else(|| unauthorized("Continuation source is no longer available"))?;
+        let parent_id = launch.parent_chat_id.as_deref()
+            .ok_or_else(|| unauthorized("Child launch has no caller"))?;
+        let caller = self.workspace.chat(parent_id).ok().flatten().filter(|chat| !chat.archived)
+            .ok_or_else(|| unauthorized("Child launch caller is no longer active"))?;
+        if source_chat.parent_chat_id.as_deref() != Some(parent_id) {
+            return Err(unauthorized("Continuation source no longer belongs to the caller"));
+        }
+        if let Some(config) = &source_chat.config {
+            crate::agent_tools::check_child_config(caller.config.as_ref(), config)
+                .map_err(|err| mast_proto::work_outline::WorkOutlineError::unauthorized(err.to_string()))?;
+        } else if caller.config.as_ref().is_some_and(|config| config.sandbox == mast_proto::SandboxLevel::ReadOnly) {
+            return Err(unauthorized("Continuation source has no read-only sandbox"));
+        }
         let source_config = source_chat.config.as_ref();
         let source_sandbox = source_config.map_or(mast_proto::SandboxLevel::WorkspaceWrite, |c| c.sandbox);
         let source_auto = source_config.is_some_and(|c| c.auto_approve);
@@ -243,7 +260,7 @@ impl EngineRpc {
         let observed = crate::handoff_roles::RoleObservations::capture(
             &self.workspace, &self.sessions.agent_tokens(), &source_chat,
         );
-        let reply = self.launch.create_orchestrator_successor(
+        let reply = launcher.create_orchestrator_successor(
             &launch, &self.orchestrator_wakes, &source,
             crate::work_outline_launch::HandOffOrigin::User { archive: Some(true), observed_roles: &observed, automatic: false },
         ).await.map_err(|error| mast_proto::work_outline::WorkOutlineError::new(

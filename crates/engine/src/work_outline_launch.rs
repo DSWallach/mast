@@ -526,6 +526,7 @@ impl HandOffOrigin<'_> {
 /// The launch workflow and Turn continuation. Cheap to clone.
 #[derive(Clone)]
 pub struct WorkItemLaunchService {
+    manager_caller: Option<(String, String)>,
     workspace: WorkspaceHost,
     doc_host: DocHost,
     sessions: SessionsEngine,
@@ -630,6 +631,7 @@ impl WorkItemLaunchService {
             gate: Arc::new(tokio::sync::Mutex::new(())),
             settling: Arc::default(),
             fault: Arc::new(Mutex::new(None)),
+            manager_caller: None,
             peer_leads: Arc::new(Mutex::new(std::collections::HashMap::new())),
             quota: Arc::new(Mutex::new(None)),
             quota_off: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -838,6 +840,51 @@ impl WorkItemLaunchService {
     }
 
     // ── createChatForWorkItem ───────────────────────────────────────────
+
+    /// Attach the initiating Manager to this call's private service clone.
+    pub(crate) fn restrict_to_manager(&mut self, caller: &str, project: &str) {
+        self.manager_caller = Some((caller.to_owned(), project.to_owned()));
+    }
+
+    fn check_manager_authority(&self, p: &CreateChatForWorkItemParams, space: &str) -> Result<(), WorkOutlineError> {
+        let Some((caller, project)) = &self.manager_caller else { return Ok(()) };
+        let parent = self.workspace.chat(caller).map_err(engine_error)?.filter(|chat| !chat.archived)
+            .ok_or_else(|| WorkOutlineError::unauthorized("The Manager is no longer active"))?;
+        let snapshot = mast_doc::materialize_work_outline(space, &self.workspace.work_outline_inputs(space));
+        if snapshot.item(project).is_none_or(|item| item.archived_at.is_some())
+            || snapshot.item(&p.work_item_id).is_none_or(|item| item.archived_at.is_some())
+            || self.workspace.standing_role_chat(mast_proto::StandingRoleKind::Manager, project).as_deref() != Some(caller.as_str())
+            || !snapshot.is_within(project, &p.work_item_id)
+        {
+            return Err(WorkOutlineError::unauthorized("The Manager no longer owns this project or target item"));
+        }
+        let config = p.config.as_ref().ok_or_else(|| WorkOutlineError::unauthorized("The child configuration is unresolved"))?;
+        crate::agent_tools::check_child_config(parent.config.as_ref(), config)
+            .map_err(|err| WorkOutlineError::unauthorized(err.to_string()))?;
+        if let Some(account) = &p.account_id
+            && self.sessions.chat_account_pin(caller, config.harness).as_ref() != Some(account)
+        {
+            return Err(WorkOutlineError::unauthorized("The Manager does not hold the requested account"));
+        }
+        Ok(())
+    }
+
+    fn check_manager_continuation(&self, source: &str, successor: &str, item: &str, space: &str) -> Result<(), WorkOutlineError> {
+        let Some((caller, _)) = &self.manager_caller else { return Ok(()) };
+        if self.workspace.handed_off_to(source).as_deref() == Some(successor) {
+            return Ok(());
+        }
+        let chat = self.workspace.chat(source).map_err(engine_error)?
+            .ok_or_else(|| WorkOutlineError::unauthorized("The continuation source disappeared"))?;
+        if chat.archived || chat.parent_chat_id.as_ref() != Some(caller)
+            || self.workspace.chat_in_standing_role(source)
+            || self.workspace.chat_assigned_work_item(source, space).as_deref() != Some(item)
+            || self.sessions.session_status(source).is_none_or(|s| s.status != mast_proto::SessionStatus::Errored)
+        {
+            return Err(WorkOutlineError::unauthorized("The continuation source is no longer eligible"));
+        }
+        Ok(())
+    }
 
     /// Run (or resume) the launch workflow on this device, which must own
     /// the work item's Space.
@@ -1399,6 +1446,16 @@ impl WorkItemLaunchService {
         let stored = self.workspace.chat(chat_id).ok().flatten().and_then(|chat| chat.config);
         let (mut filled, notes) =
             self.with_role_defaults(p, self.doc_host.harness_for(chat_id), chat_id, snapshot, stored.as_ref(), successor).await?;
+        if let Some((caller, _)) = &self.manager_caller
+            && p.config.is_none() && !successor
+            && let Some(config) = filled.config.as_mut()
+        {
+            if let Some(stored) = stored {
+                *config = stored;
+            } else if self.workspace.chat_config(caller).is_some_and(|c| c.sandbox == SandboxLevel::ReadOnly) {
+                config.sandbox = SandboxLevel::ReadOnly;
+            }
+        }
         let parent_rules = p.parent_chat_id.as_deref()
             .and_then(|id| self.workspace.chat_config(id))
             .is_some_and(|config| config.approval_rules && !config.auto_approve);
@@ -1957,6 +2014,10 @@ No active workers.");
         if let Some(source) = swap_source {
             self.check_worker_swap_source(source, &chat_id, op, Some(&p.work_item_id))?;
         }
+        self.check_manager_authority(p, &space_id)?;
+        if let Some((_, source, _, _)) = hand_off {
+            self.check_manager_continuation(source, &chat_id, &p.work_item_id, &space_id)?;
+        }
         self.claim_inputs(op, &inputs_hash)?;
         if let Some((
             _,
@@ -2067,6 +2128,7 @@ No active workers.");
             self.check_automatic_handoff(intent, &chat_id)?;
         }
 
+        self.check_manager_authority(p, &space_id)?;
         // ── 3. Chat ──
         self.ensure_chat(
             &chat_id,
@@ -2232,6 +2294,8 @@ No active workers.");
             if let Some(intent) = automatic {
                 request.prompt.push_str(&intent.worker_appendix);
             } else {
+                self.check_manager_authority(p, &space_id)?;
+                self.check_manager_continuation(source, &chat_id, &p.work_item_id, &space_id)?;
                 let workers = if swap_source.is_some() {
                     self.workspace.read_chats().map_err(engine_error)?.into_iter()
                         .filter(|chat| !chat.archived && chat.parent_chat_id.as_deref() == Some(source))
@@ -2300,6 +2364,7 @@ No active workers.");
             (None, None, payload)
         };
 
+        self.check_manager_authority(p, &space_id)?;
         // ── 7. first Turn, last ──
         if let Some(kind) = p.standing_role
             && self

@@ -2576,6 +2576,11 @@ async fn launching_for_an_item_with_a_stopped_worker_continues_it_as_a_hand_off(
     let fresh_id = mast_proto::derive_id(&mast_proto::agent_tools::operation_id(CHAT, "cont-fresh"), mast_proto::roles::CHAT);
     assert!(workspace.chat(&fresh_id).unwrap().is_none());
 
+    let denied = tool(&rig, &token, "chat_launch_child_for_item", inherited_auto("wider-source")).await.unwrap_err();
+    assert!(denied.contains("wider sandbox"), "{denied}");
+    assert!(workspace.handed_off_to("cont-old").is_none());
+    workspace.set_chat_config(CHAT, &worker_config).unwrap();
+
     let reply = tool(&rig, &token, "chat_launch_child_for_item", inherited_auto(key)).await.unwrap();
     let successor = reply["chatId"].as_str().unwrap().to_owned();
     let config = workspace.chat_config(&successor).unwrap();
@@ -9990,6 +9995,55 @@ async fn set_project_worker_model(rig: &Rig, project: &str, harness: &str, model
         "op": "setRoleModelDefault", "spaceId": SPACE, "workItemId": project, "role": "worker",
         "model": { "value": { "harness": harness, "model": model } }, "operationId": operation_id,
     })).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn omitted_manager_reviewer_config_uses_target_defaults_within_parent_sandbox() {
+    let (rig, p) = manager_rig().await;
+    let mut parent = hand_off_test_config(false);
+    parent.sandbox = SandboxLevel::ReadOnly;
+    rig.core.workspace.set_chat_config(CHAT, &parent).unwrap();
+    set_project_worker_model(&rig, &p.project, "mock", "worker-only", "worker-model").await;
+    rig.client.call(methods::WORK_OUTLINE_MUTATE, json!({
+        "op":"setRoleModelDefault", "spaceId":SPACE, "workItemId":p.ticket, "role":"reviewer",
+        "model":{"value":{"harness":"mock","model":"reviewer-only"}}, "operationId":"reviewer-model"
+    })).await.unwrap();
+    let (_lease, token) = mint_token(&rig, CHAT);
+    let args = json!({
+        "idempotencyKey":"review-default", "workItemId":p.ticket, "launchRole":"reviewer",
+        "prompt":"review with saved settings"
+    });
+    rig.core.test_inject_work_item_launch_fault(mast_engine::work_outline_launch::LaunchStep::ChatCreated);
+    tool(&rig, &token, "chat_launch_child_for_item", args.clone()).await.unwrap_err();
+    rig.client.call(methods::WORK_OUTLINE_MUTATE, json!({
+        "op":"setRoleModelDefault", "spaceId":SPACE, "workItemId":p.ticket, "role":"reviewer",
+        "model":{"value":{"harness":"mock","model":"changed"}}, "operationId":"changed-default"
+    })).await.unwrap();
+    rig.core.test_inject_work_item_launch_fault(mast_engine::work_outline_launch::LaunchStep::TurnQueued);
+    tool(&rig, &token, "chat_launch_child_for_item", args.clone()).await.unwrap_err();
+    let (first, second) = tokio::join!(
+        tool(&rig, &token, "chat_launch_child_for_item", args.clone()),
+        tool(&rig, &token, "chat_launch_child_for_item", args.clone()),
+    );
+    let reply = first.unwrap();
+    assert_eq!(reply["chatId"], second.unwrap()["chatId"]);
+    let mut changed = args;
+    changed["prompt"] = json!("different request");
+    tool(&rig, &token, "chat_launch_child_for_item", changed).await.unwrap_err();
+    let child = reply["chatId"].as_str().unwrap();
+    let saved = rig.core.workspace.chat_config(child).unwrap();
+    assert_eq!(saved.harness, HarnessId::Mock);
+    assert_eq!(saved.model.as_deref(), Some("reviewer-only"));
+    assert_eq!(saved.sandbox, SandboxLevel::ReadOnly);
+    assert!(!saved.auto_approve);
+    wait_for(|| rig.harness.requests.lock().unwrap().iter().any(|r| r.prompt == "review with saved settings"), "reviewer first run").await;
+    let requests = rig.harness.requests.lock().unwrap();
+    let mut matching = requests.iter().filter(|r| r.prompt == "review with saved settings");
+    let run = matching.next().unwrap();
+    assert!(matching.next().is_none());
+    assert_eq!(run.model, saved.model);
+    assert_eq!(run.sandbox, saved.sandbox);
+    assert_eq!(run.auto_approve, saved.auto_approve);
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -1024,7 +1024,7 @@ fn check_child_auto_approve(
 /// access, never asks) needs an Auto parent; it forces full access in the
 /// Codex harness (read-only is never widened), so an Auto child counts as
 /// full access in the sandbox cap.
-fn check_child_config(
+pub(crate) fn check_child_config(
     parent: Option<&mast_proto::ChatConfig>,
     child: &mast_proto::ChatConfig,
 ) -> Result<(), AgentToolError> {
@@ -4426,27 +4426,16 @@ impl AgentToolsService {
             .ok()
             .flatten()
             .ok_or_else(AgentToolError::unauthenticated)?;
-        let config = match self
-            .workspace
-            .standing_role_of_chat(&context.grant.chat_id)
-            .filter(|role| role.role == mast_proto::StandingRoleKind::Manager)
-        {
-            Some(_) => args.config.map(|config| {
-                manager_worker_config(
-                    mast_proto::resolve(
-                        &snapshot,
-                        &args.work_item_id,
-                        mast_proto::LaunchRole::Worker,
-                        &mast_proto::ExplicitChoice::default(),
-                    )
-                    .model
-                    .value,
-                    config,
-                    args.harness_omitted,
-                    args.model_omitted,
-                )
-            }),
-            None => args.config,
+        let manager_project = self.manager_scope_of(&caller);
+        let config = if manager_project.is_some() {
+            let role = args.standing_role.map(mast_proto::LaunchRole::of_standing_role)
+                .or(args.launch_role).unwrap_or(mast_proto::LaunchRole::Worker);
+            args.config.map(|config| manager_worker_config(
+                mast_proto::resolve(&snapshot, &args.work_item_id, role, &mast_proto::ExplicitChoice::default()).model.value,
+                config, args.harness_omitted, args.model_omitted,
+            ))
+        } else {
+            args.config
         };
         if let Some(config) = &config {
             check_child_config(caller.config.as_ref(), config)?;
@@ -4506,6 +4495,7 @@ impl AgentToolsService {
                 launch_role: args.launch_role,
             },
             continues,
+            manager_project,
             requested_sandbox,
             requested_auto,
         })
@@ -4868,6 +4858,7 @@ pub struct PeerLeadLaunch {
 
 /// An authorized child launch for a work item.
 pub struct ChildLaunch {
+    pub manager_project: Option<String>,
     pub launch: mast_proto::CreateChatForWorkItemParams,
     /// The caller's existing worker on the item that this launch continues as
     /// a hand-off, unless the caller asked for a separate assignment.
