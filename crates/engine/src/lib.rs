@@ -101,6 +101,7 @@ pub mod repos;
 pub mod repository_discovery;
 pub mod review_dispatch;
 pub mod spec_loop_driver;
+pub mod spec_audit;
 pub mod spec_orchestrator;
 pub mod spec_world;
 pub mod review_sidecar;

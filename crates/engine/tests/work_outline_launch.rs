@@ -9409,6 +9409,7 @@ async fn a_spec_audit_starts_one_read_only_cross_family_auditor_per_commit() {
         implementer_harness: HarnessId::Mock,
         implementer_model: Some("gpt-test".into()),
         candidates: vec![ReviewerCandidate { harness: HarnessId::Mock, model: Some("claude-test".into()) }],
+        packet: Default::default(),
     };
     let dispatcher = records_at(&rig, Some(rig.root.join("spec-audit-test.json")));
     let before = all_chats(&rig);
@@ -9440,6 +9441,66 @@ async fn a_spec_audit_starts_one_read_only_cross_family_auditor_per_commit() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_oversized_spec_audit_starts_one_read_only_auditor_per_shard() {
+    use mast_engine::review_dispatch::{ReviewerCandidate, SpecAuditRequest};
+    use mast_engine::spec_audit::{MatrixRow, SpecAuditPacket};
+    use mast_proto::{HarnessId, SandboxLevel};
+    let rig = rig().await;
+    let (manager, item, _worker) = manager_with_worker(&rig, "sh").await;
+    let row = |req: &str, sub: &str| MatrixRow {
+        req_id: req.into(),
+        subsystem: sub.into(),
+        acceptance: "cargo test".into(),
+        diff_tokens: 150,
+    };
+    let spec = "REQ-1 a. REQ-2 b.";
+    let request = SpecAuditRequest {
+        project_item_id: item.clone(),
+        manager_chat_id: manager.clone(),
+        integrated_sha: "abcdef1".into(),
+        spec_text: spec.into(),
+        req_ids: vec!["REQ-1".into(), "REQ-2".into()],
+        diff_range: "base..abcdef1".into(),
+        updated_docs: vec![],
+        pr_review_evidence: "pr-review: CLEAR".into(),
+        implementer_harness: HarnessId::Mock,
+        implementer_model: Some("gpt-test".into()),
+        candidates: vec![ReviewerCandidate { harness: HarnessId::Mock, model: Some("claude-test".into()) }],
+        packet: SpecAuditPacket {
+            spec_sha256: Some(mast_proto::artifacts::content_hash(spec.as_bytes())),
+            window_tokens: 800,
+            matrix: vec![row("REQ-1", "a"), row("REQ-2", "b")],
+            manifest: vec!["repo:ARCHITECTURE.md: fresh".into()],
+            test_logs: "ok 12 passed".into(),
+        },
+    };
+    let dispatcher = records_at(&rig, None);
+    let before = all_chats(&rig);
+    let started = dispatcher.dispatch_spec_audit_shards(&request).await.unwrap();
+    assert_eq!(started.len(), 2);
+    assert_ne!(started[0].operation_id, started[1].operation_id);
+    assert_eq!(all_chats(&rig), before + 2);
+    wait_for(|| turns_with(&rig, "You are the spec auditor").len() == 2, "both auditors' first turns").await;
+    let prompts: Vec<String> = turns_with(&rig, "You are the spec auditor").into_iter().map(|t| t.prompt).collect();
+    assert!(prompts.iter().any(|p| p.contains("shard 1 of 2") && p.contains("Requirements: REQ-1") && !p.contains("Requirements: REQ-1, REQ-2")));
+    assert!(prompts.iter().all(|p| p.contains("specSha256: ") && p.contains("repo:ARCHITECTURE.md: fresh") && p.contains("ok 12 passed")));
+    for record in dispatcher.records_for_item(&item) {
+        let config = record.launch.as_ref().and_then(|l| l.config.as_ref()).expect("a launch config");
+        assert_eq!(config.sandbox, SandboxLevel::ReadOnly);
+    }
+    // A repeat starts nothing; the single-auditor entry point refuses a sharded audit.
+    assert!(dispatcher.dispatch_spec_audit_shards(&request).await.unwrap().iter().all(|d| d.replayed));
+    assert!(dispatcher.dispatch_spec_audit(&request).await.is_err());
+    assert_eq!(all_chats(&rig), before + 2);
+    // A spec that is not the pinned one is refused before anything starts.
+    let mut tampered = request.clone();
+    tampered.spec_text = "REQ-1 weakened.".into();
+    let error = dispatcher.dispatch_spec_audit_shards(&tampered).await.unwrap_err();
+    assert!(matches!(error, mast_engine::review_dispatch::SpecAuditError::Packet(_)), "{error}");
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_spec_audit_is_never_started_without_an_independent_family() {
     use mast_engine::review_dispatch::{ReviewerCandidate, SpecAuditError, SpecAuditRequest};
     use mast_proto::HarnessId;
@@ -9460,6 +9521,7 @@ async fn a_spec_audit_is_never_started_without_an_independent_family() {
             .iter()
             .map(|m| ReviewerCandidate { harness: HarnessId::Mock, model: Some((*m).into()) })
             .collect(),
+        packet: Default::default(),
     };
     let dispatcher = records_at(&rig, None);
     let before = all_chats(&rig);
@@ -9493,6 +9555,7 @@ async fn spec_audit_dispatch_is_refused_while_docs_are_owed() {
         implementer_harness: HarnessId::Mock,
         implementer_model: Some("gpt-test".into()),
         candidates: vec![ReviewerCandidate { harness: HarnessId::Mock, model: Some("claude-test".into()) }],
+        packet: Default::default(),
     };
     let dir = tempfile::tempdir().unwrap();
     let store = std::sync::Arc::new(LivingDocStore::open(dir.path()).unwrap());
