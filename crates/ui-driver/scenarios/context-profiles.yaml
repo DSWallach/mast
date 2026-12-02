@@ -1,0 +1,64 @@
+# Space settings → Context profiles, on the embedded engine: open the panel on a Space with no .mast
+# files, insert the starter AGENTS.md and save it, type a context.toml and save it, then reload from disk.
+# The world seeds engine data only (no .mast files and no view state); every step below is a UI action.
+# State is read through the section chips, the file-status line and the save notice.
+name: context-profiles
+world: { preset: small, seed: 1 }
+screenshot: every-step
+steps:
+  - settle
+  - click: "#outline-space-root-entry"
+    caption: Open the Space root page.
+  - click: "#detail-section-context-profiles-toggle"
+    caption: Open the Context profiles section.
+  - expect:
+      visible: "#space-context-profiles"
+      timeout_ms: 10000
+    criterion: context-profiles.1
+    caption: The panel opens and the Space has no profile files yet.
+  - expect:
+      visible: "#context-profile-status-none-0-sections"
+    caption: Neither file exists.
+  - click: "#context-profile-edit"
+    caption: Edit files.
+  - click: "#context-profile-starter"
+    caption: Insert the starter AGENTS.md.
+  - expect:
+      visible: "#context-profile-editor"
+      not_visible: "#context-profile-status-none-0-sections"
+    criterion: context-profiles.2
+    caption: The starter fills the editor and the preview counts its two sections.
+  - click: "#context-profile-save"
+    caption: Save.
+  - expect:
+      visible: "#context-profile-notice-agents"
+      timeout_ms: 10000
+    criterion: context-profiles.3
+    caption: The save succeeded and the notice names the file.
+  - expect:
+      visible: "#context-profile-status-agents-2-sections"
+    caption: Only AGENTS.md exists on disk now.
+  - click: "#context-profile-edit"
+    caption: Edit files again.
+  - click: "#context-profile-tab-toml"
+    caption: Switch to context.toml.
+  - type: { into: "#context-profile-input", text: "[profile.default]\nbudget_tokens = 900\n" }
+    caption: Type a profile into context.toml.
+  - click: "#context-profile-save"
+    caption: Save.
+  - expect:
+      visible: "#context-profile-notice-toml"
+      timeout_ms: 10000
+    criterion: context-profiles.4
+    caption: context.toml saved.
+  - expect:
+      visible: "#context-profile-status-both-2-sections"
+    caption: Both files exist.
+  - click: "#context-profile-reload"
+    caption: Reload from disk.
+  - expect:
+      visible: "#context-profile-status-both-2-sections"
+      not_visible: "#context-profile-error"
+      timeout_ms: 10000
+    criterion: context-profiles.5
+    caption: After a reload both files are still there and the preview still shows two sections.

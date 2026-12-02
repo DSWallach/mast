@@ -1176,6 +1176,7 @@ impl WorkItemDetails {
         };
         let required_actions = self.render_required_actions_section(&snapshot, theme, cx);
         let instructions = self.render_instructions_section(None, &snapshot, theme, cx);
+        let context_profiles = self.render_context_profiles_section(theme, cx);
         let directives = self.render_directives_section(None, &snapshot, theme, cx);
         let proposals = self.render_proposals_section(&snapshot, theme, cx);
         let execution = self.render_execution_section(&snapshot, theme, cx);
@@ -1199,7 +1200,13 @@ impl WorkItemDetails {
         let instruction_group = section_group(
             "details-group-instructions",
             "Instructions",
-            vec![one(instructions), one(directives), one(execution), one(Some(templates))],
+            vec![
+                one(instructions),
+                one(Some(context_profiles)),
+                one(directives),
+                one(execution),
+                one(Some(templates)),
+            ],
             theme,
         );
         let automation = section_group(
