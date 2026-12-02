@@ -5159,13 +5159,12 @@ mod tests {
             ).verdict,
             AdmissionVerdict::Reserved
         );
-        // A model-less launch is judged on the family with room (each sits at
-        // 0.83 + 0.02 = 0.85, not over the cap), so it is admitted, not capped.
+        // Unmapped / None model sums ALL group reservations (0.04): 0.81 + 0.04 = 0.85 -> CAPPED!
         assert_eq!(
             b2.dispatch_on_source_for_model(
                 Provider::Antigravity, &Source::Default, Some(acct), None, None, 0.02
             ).verdict,
-            AdmissionVerdict::Reserved
+            AdmissionVerdict::Capped
         );
 
         // Reverse direction: an unscoped reservation blocks subsequent group claims.
@@ -5183,9 +5182,7 @@ mod tests {
             ).verdict,
             AdmissionVerdict::Reserved
         );
-        // The model-less launch was booked on one family (Gemini, the first at
-        // equal use): it sees 0.82 + 0.02 = 0.84 -> +0.02 = 0.86 > 0.85 -> CAPPED,
-        // while the other family is untouched and still has room.
+        // Both groups now see 0.82 + 0.02 = 0.84 -> +0.02 = 0.86 > 0.85 -> CAPPED!
         assert_eq!(
             b3.dispatch_on_source_for_model(
                 Provider::Antigravity, &Source::Default, Some(acct), None, Some("gemini-4-neon"), 0.02
@@ -5196,7 +5193,7 @@ mod tests {
             b3.dispatch_on_source_for_model(
                 Provider::Antigravity, &Source::Default, Some(acct), None, Some("claude-sonnet-5-5"), 0.02
             ).verdict,
-            AdmissionVerdict::Reserved
+            AdmissionVerdict::Capped
         );
     }
 
