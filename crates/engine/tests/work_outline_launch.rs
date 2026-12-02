@@ -6215,6 +6215,20 @@ async fn an_antigravity_worker_completion_report_reaches_parent_and_starts_a_rev
     let review_turn = &turns_with(&rig, "Review commit deadbeef01")[0];
     assert!(review_turn.prompt.contains("nextest: 120 passed"));
 
+    // Wakes are batched for one window; move the wake clock past it instead of sleeping.
+    rig.core.orchestrator_wakes.test_advance_clock(WAKE_WINDOW_MS + 1_000);
+    rig.core.orchestrator_wakes.evaluate(&manager, false).await;
+    wait_for(
+        || turns_with(&rig, "Worker updates:").iter().any(|t| t.prompt.contains("STATUS: done")),
+        "the parent receives Worker updates from the Antigravity worker",
+    )
+    .await;
+    let update_turn = turns_with(&rig, "Worker updates:")
+        .into_iter()
+        .find(|t| t.prompt.contains("STATUS: done"))
+        .unwrap();
+    assert!(update_turn.prompt.contains(&reviewer), "{}", update_turn.prompt);
+
     rig.core.shutdown().await;
 }
 
