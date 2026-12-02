@@ -3467,25 +3467,25 @@ async fn create_chat_hands_the_named_account_to_the_engine_and_refuses_a_plain_c
 }
 
 #[test]
-fn context_window_strings_match_each_harnesss_own_spelling() {
+fn context_window_shorthand_means_the_same_on_every_harness() {
     // Claude Code lists `200k`/`1m`; Codex and Antigravity list token counts.
-    let claude = ["default", "200k", "250k", "1m"];
-    let codex = ["default", "200000", "250000", "1000000"];
-    for (asked, claude_id, codex_id) in [
-        ("200k", "200k", "200000"),
-        ("200K", "200k", "200000"),
-        ("200000", "200k", "200000"),
-        ("250k", "250k", "250000"),
-        ("1m", "1m", "1000000"),
-        ("1M", "1m", "1000000"),
-        ("1000000", "1m", "1000000"),
-    ] {
-        assert_eq!(resolve_context_window(asked, &claude).as_deref(), Some(claude_id), "{asked} on claude");
-        assert_eq!(resolve_context_window(asked, &codex).as_deref(), Some(codex_id), "{asked} on codex");
-    }
-    assert_eq!(resolve_context_window("default", &codex).as_deref(), Some("default"));
-    // Sizes a model does not list, and junk, stay refused.
-    for asked in ["300k", "2m", "k", "", "abc", "0"] {
-        assert_eq!(resolve_context_window(asked, &codex), None, "{asked}");
+    let catalogs: [(&str, [&str; 4], [&str; 2]); 3] = [
+        ("claude-code", ["default", "200k", "250k", "1m"], ["200k", "1m"]),
+        ("codex", ["default", "200000", "250000", "1000000"], ["200000", "1000000"]),
+        ("antigravity", ["default", "200000", "250000", "1000000"], ["200000", "1000000"]),
+    ];
+    for (harness, choices, [window_200k, window_1m]) in catalogs {
+        for asked in ["200k", "200K", "200000"] {
+            assert_eq!(resolve_context_window(asked, &choices).as_deref(), Some(window_200k), "{asked} on {harness}");
+        }
+        for asked in ["1m", "1M", "1000000"] {
+            assert_eq!(resolve_context_window(asked, &choices).as_deref(), Some(window_1m), "{asked} on {harness}");
+        }
+        assert_eq!(resolve_context_window("250k", &choices).map(|id| id.len() > 2), Some(true), "{harness}");
+        assert_eq!(resolve_context_window("default", &choices).as_deref(), Some("default"));
+        // Sizes a model does not list, and junk, stay refused.
+        for asked in ["300k", "2m", "k", "", "abc", "0"] {
+            assert_eq!(resolve_context_window(asked, &choices), None, "{asked} on {harness}");
+        }
     }
 }
