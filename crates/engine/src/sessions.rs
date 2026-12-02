@@ -3444,9 +3444,23 @@ impl Inner {
     fn set_job_wait_inner(&self, chat_id: &str, wait: Option<mast_proto::JobWait>) {
         {
             let mut statuses = lock(&self.statuses);
-            let Some(entry) = statuses.get_mut(chat_id) else { return; };
+            if wait.is_none() && !statuses.contains_key(chat_id) { return; }
+            let now = Utc::now();
+            let entry = statuses.entry(chat_id.to_string()).or_insert_with(|| Session {
+                last_completed_turn: None,
+                awaiting_input: None,
+                last_turn_tool_failures: None,
+                todo_progress: None,
+                job_wait: None,
+                chat_id: chat_id.to_string(),
+                device_id: self.device_id.clone(),
+                status: SessionStatus::Idle,
+                started_at: None,
+                updated_at: now,
+            });
             if entry.job_wait == wait { return; }
             entry.job_wait = wait;
+            entry.updated_at = now;
             let mut list: Vec<Session> = statuses.values().cloned().collect();
             list.sort_by(|a, b| a.chat_id.cmp(&b.chat_id));
             self.sessions_tx.send_replace(list);

@@ -8,11 +8,14 @@ steps:
     caption: Open the seeded chat.
   - job_wait: { name: ui-flow-job-wait, slot: h }
     caption: The worker declares it is waiting on a desktop build on slot h.
-  - expect: { text: "Waiting on build", within: "#chat-header-chips" }
+  - expect: { visible: "#chat-header-chip-job-wait" }
     criterion: header-shows-waiting-on-build
     caption: The chat header names the build wait instead of idle.
   - job_finish: { name: ui-flow-job-wait }
     caption: The build finishes; its completion receipt appears.
+  - expect: { not_visible: "#chat-header-chip-job-wait" }
+    criterion: indicator-clears-when-job-ends
+    caption: The waiting indicator is gone once the job has ended.
   - expect: { text: "Background job ui-flow-job-wait", within: "#transcript-region" }
     criterion: finished-job-wakes-chat
     caption: The engine wakes the chat with the job result.
