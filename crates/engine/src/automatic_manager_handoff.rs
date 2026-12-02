@@ -358,7 +358,9 @@ fn start_inner(
                     crate::directives::nudge::nudge_if_due(&host, &session.chat_id);
                 }
                 deferred.insert(session.chat_id.clone());
-                if role.state != StandingRoleState::Idle { continue; }
+                let manager_reserved = role.role == StandingRoleKind::Manager
+                    && role.state == StandingRoleState::HandingOff;
+                if role.state != StandingRoleState::Idle && !manager_reserved { continue; }
                 let Ok(source_handle) = host.open(&session.chat_id) else { continue; };
                 // A drain can have removed a user row but not yet started its
                 // turn. Hold the same gate through the role rotation so a
@@ -440,6 +442,26 @@ fn start_inner(
                 {
                     // Tells a test that the gate held this chat back.
                     tokens.manager_status().test_hook("handoff_deferred", &session.chat_id);
+                    continue;
+                }
+                if manager_reserved {
+                    if verdict.warn {
+                        let message = if let Some(saved) = workspace.pending_standing_hand_off(role.role, &role.scope_item_id) {
+                            format!(
+                                "Automatic handoff paused. Handoff {} to chat {} owns this standing role. Retry Hand Off on the original Manager to resume the saved operation.",
+                                saved.operation_id, saved.to_chat_id,
+                            )
+                        } else {
+                            "Automatic handoff paused. The Manager role is mid-handoff, but its reservation is missing.".into()
+                        };
+                        if notify_handoff_retry(&source_handle, &role.id, &message).is_err()
+                            || host.persist_chat_now(&session.chat_id).is_err()
+                        {
+                            continue;
+                        }
+                    }
+                    deferred.remove(&session.chat_id);
+                    previous.insert(session.chat_id.clone(), Some(turn.into()));
                     continue;
                 }
                 if usage.is_none() && !verdict.warn {

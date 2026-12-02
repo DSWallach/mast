@@ -2893,6 +2893,13 @@ async fn automatic_handoff_parks_when_a_manual_handoff_changes_the_owner() {
     rig.core.shutdown().await;
 }
 
+async fn overflow_encoded_handoff_revision(rig: &Rig) {
+    // This fits the effective character limit with the Manager role. JSON
+    // escaping each quote makes the encoded revision exceed its own limit.
+    add_item_instruction(rig, "op-big-1", &r#"""#.repeat(5_100)).await;
+    add_item_instruction(rig, "op-big-2", &r#"""#.repeat(1_800)).await;
+}
+
 async fn restart_manager_handoff_rig(rig: Rig) -> Rig {
     let Rig {
         _tmp,
@@ -3032,7 +3039,7 @@ async fn manager_handoff_recovers_legacy_transferred_workers_without_a_saved_tur
             if text.contains("Automatic handoff paused") && text.contains(operation) && text.contains(successor.as_str())))),
         "automatic conflict names the original operation").await;
 
-    overflow_the_manager_envelope(&rig).await;
+    overflow_encoded_handoff_revision(&rig).await;
     let retry = json!({
         "chatId": source, "summary": "Recover the saved worker transfer", "operationId": "legacy-reopened-dialog", "archive": true,
     });
@@ -3280,7 +3287,7 @@ async fn manager_handoff_checks_instruction_budget_before_reserving_or_moving_wo
             }
         }
     }).await.expect("the threshold turn reached the harness");
-    overflow_the_manager_envelope(&rig).await;
+    overflow_encoded_handoff_revision(&rig).await;
     let original_count = chat_count(&rig);
     let failed = rig.client.call(methods::HAND_OFF_ORCHESTRATOR, json!({
         "chatId": source, "summary": "Continue", "operationId": "budget-manual", "archive": true,
