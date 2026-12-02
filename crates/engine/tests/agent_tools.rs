@@ -13990,3 +13990,110 @@ async fn register_living_doc_rpc_registers_replays_and_flags_a_requirement_the_p
     assert!(bare.get("staleReqIds").is_none());
     assert!(register("rpc-3", json!(["REQ-2"])).await.is_err(), "a dropped id cannot be linked again");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn artifact_get_plan_falls_back_to_the_project_plan_and_lists_its_living_docs() {
+    use mast_proto::StandingRoleKind;
+    let (rig, p) = living_doc_rig().await;
+    std::fs::write(std::path::Path::new(&rig.space_path).join("docs/b.md"), "# B\n").unwrap();
+    extra_chat(&rig, "chat-gp-plan", &p.project).await;
+    let (_l, planner) = mint_token(&rig, "chat-gp-plan");
+    std::fs::write(std::path::Path::new(&rig.space_path).join("plan.json"), plan_with_reqs(2)).unwrap();
+    tool(&rig, &planner, "artifact_publish", json!({ "path": "plan.json", "title": "Plan", "role": "plan", "kind": "plan", "note": "n", "pinAsPlan": true, "idempotencyKey": "gp-plan" }))
+        .await
+        .unwrap();
+    for (doc, owner, key) in [("docs/a.md", &p.ticket, "gp-a"), ("docs/b.md", &p.planning, "gp-b")] {
+        rig.client
+            .call(methods::REGISTER_LIVING_DOC, json!({ "spaceId": SPACE, "projectId": p.project, "docId": doc, "ownerScopeItemId": owner, "linkedReqIds": ["REQ-1"], "operationId": key }))
+            .await
+            .unwrap();
+    }
+    let get_plan = |token: String| {
+        let rig = &rig;
+        async move { tool(rig, &token, "artifact_get_plan", json!({})).await.unwrap() }
+    };
+
+    // A Lead sees the project's plan, marked as inherited, and every row.
+    rig.core.workspace.adopt_standing_role(StandingRoleKind::Lead, &p.ticket, HAND_CHAT, &[]).unwrap();
+    let (_l, lead) = mint_token(&rig, HAND_CHAT);
+    let reply = get_plan(lead).await;
+    assert!(!reply["artifactId"].is_null(), "{reply}");
+    assert_eq!(reply["inheritedFromItemId"], p.project);
+    let docs: Vec<&str> = reply["livingDocs"]["rows"].as_array().unwrap().iter().map(|r| r["docId"].as_str().unwrap()).collect();
+    assert_eq!(docs, ["repo:docs/a.md", "repo:docs/b.md"]);
+
+    // A worker in the same item sees the plan and only the rows its item owns.
+    extra_chat(&rig, "chat-gp-worker", &p.ticket).await;
+    let (_l, worker) = mint_token(&rig, "chat-gp-worker");
+    let reply = get_plan(worker.clone()).await;
+    assert_eq!(reply["inheritedFromItemId"], p.project);
+    let docs: Vec<&str> = reply["livingDocs"]["rows"].as_array().unwrap().iter().map(|r| r["docId"].as_str().unwrap()).collect();
+    assert_eq!(docs, ["repo:docs/a.md"]);
+    let slice = tool(&rig, &worker, "context_read_slice", json!({ "target": "plan", "reason": "inherited plan" })).await.unwrap();
+    assert!(slice["text"].as_str().is_some_and(|t| !t.is_empty()), "{slice}");
+
+    // Another project's chat gets neither the plan nor this project's rows.
+    let (_l, outsider) = mint_token(&rig, OUTSIDE_CHAT);
+    let reply = get_plan(outsider.clone()).await;
+    assert!(reply["artifactId"].is_null() && reply.get("inheritedFromItemId").is_none(), "{reply}");
+    assert_eq!(reply["livingDocs"]["projectId"], p.other);
+    assert_eq!(reply["livingDocs"]["rows"], json!([]));
+    assert!(tool(&rig, &outsider, "context_read_slice", json!({ "target": "plan", "reason": "x" })).await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_reads_an_inherited_project_plan_as_a_packet_cut_for_its_own_task() {
+    let (rig, p) = living_doc_rig().await;
+    extra_chat(&rig, "chat-gw-plan", &p.project).await;
+    let (_l, planner) = mint_token(&rig, "chat-gw-plan");
+    std::fs::write(
+        std::path::Path::new(&rig.space_path).join("plan.md"),
+        "# Plan\n\n## Task T1 · own task\nOWN-TASK text.\n\n## Task T2 · sibling\nSIBLING-ONLY text.\n",
+    )
+    .unwrap();
+    tool(&rig, &planner, "artifact_publish", json!({ "path": "plan.md", "title": "Plan", "role": "plan", "note": "n", "pinAsPlan": true, "idempotencyKey": "gw-plan" }))
+        .await
+        .unwrap();
+    update_item(
+        &rig,
+        "gw-spec",
+        &p.ticket,
+        json!({ "title": "T1 · own task", "taskSpec": { "goal": "g", "requiredReport": true, "ownedPaths": ["a.rs"], "taskClass": { "role": "implementer" } } }),
+    )
+    .await
+    .unwrap();
+    rig.client
+        .call(methods::MUTATE, json!({ "op": "createChat", "chatId": "chat-gw-worker", "spaceId": SPACE, "deviceId": rig.core.device_id, "parentChatId": CHAT }))
+        .await
+        .unwrap();
+    assign_chat(&rig, "gw-assign", "chat-gw-worker", &p.ticket).await;
+    let (_l, worker) = mint_token(&rig, "chat-gw-worker");
+    let reply = tool(&rig, &worker, "artifact_get_plan", json!({})).await.unwrap();
+    assert_eq!(reply["scope"], "worker-packet", "{reply}");
+    assert_eq!(reply["inheritedFromItemId"], p.project);
+    let packet = reply["packet"].as_str().unwrap();
+    assert!(packet.contains("OWN-TASK") && !packet.contains("SIBLING-ONLY"), "{packet}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_plan_fallback_does_not_climb_above_a_project_root() {
+    let (rig, p) = living_doc_rig().await;
+    let above = create_item(&rig, "gr-above", "Above", None).await;
+    rig.client
+        .call(
+            methods::WORK_OUTLINE_MUTATE,
+            json!({ "op": "moveWorkItem", "workItemId": p.project, "destinationParentWorkItemId": above, "operationId": "gr-reparent" }),
+        )
+        .await
+        .unwrap();
+    extra_chat(&rig, "chat-gr-above", &above).await;
+    let (_l, planner) = mint_token(&rig, "chat-gr-above");
+    std::fs::write(std::path::Path::new(&rig.space_path).join("plan.json"), plan_with_reqs(1)).unwrap();
+    tool(&rig, &planner, "artifact_publish", json!({ "path": "plan.json", "title": "Plan", "role": "plan", "kind": "plan", "note": "n", "pinAsPlan": true, "idempotencyKey": "gr-plan" }))
+        .await
+        .unwrap();
+    extra_chat(&rig, "chat-gr-root", &p.project).await;
+    let (_l, root) = mint_token(&rig, "chat-gr-root");
+    let reply = tool(&rig, &root, "artifact_get_plan", json!({})).await.unwrap();
+    assert!(reply["artifactId"].is_null(), "a plan above the project is not the project plan: {reply}");
+}

@@ -3501,6 +3501,22 @@ impl ArtifactsService {
             })
     }
 
+    /// The caller scoped to the item whose pinned plan it reads: its own item,
+    /// else the first of `ancestors` (nearest first) with a pinned plan. The
+    /// second value is that ancestor when the plan is inherited.
+    pub fn plan_reader(&self, caller: &AgentCaller, ancestors: &[String]) -> (AgentCaller, Option<String>) {
+        if self.pinned_plan(caller).is_some() {
+            return (caller.clone(), None);
+        }
+        for ancestor in ancestors {
+            let scoped = AgentCaller { work_item_id: Some(ancestor.clone()), ..caller.clone() };
+            if self.pinned_plan(&scoped).is_some() {
+                return (scoped, Some(ancestor.clone()));
+            }
+        }
+        (caller.clone(), None)
+    }
+
     /// The `REQ` ids of the plan pinned for a project item. `Err` names why
     /// there is nothing to check against: no pinned plan, no requirements
     /// matrix, a plan stored on another device, or one that does not parse.
@@ -3596,11 +3612,24 @@ impl ArtifactsService {
         role: Option<AgentRoleProfile>,
         scope: &WorkerPlanScope,
     ) -> Outcome<Value> {
-        let mut reply = self.agent_get_plan(caller)?;
+        self.agent_get_plan_from(caller, caller, role, scope)
+    }
+
+    /// [`Self::agent_get_plan_for_role`] reading the plan pinned for
+    /// `plan_caller`'s item (an ancestor of `caller`'s) while the Worker's
+    /// task slice is still cut for `caller`'s own item.
+    pub fn agent_get_plan_from(
+        &self,
+        caller: &AgentCaller,
+        plan_caller: &AgentCaller,
+        role: Option<AgentRoleProfile>,
+        scope: &WorkerPlanScope,
+    ) -> Outcome<Value> {
+        let mut reply = self.agent_get_plan(plan_caller)?;
         if role != Some(AgentRoleProfile::Worker) || reply["artifactId"].is_null() {
             return Ok(reply);
         }
-        let kind = self.pinned_plan(caller).map(|plan| plan.kind).unwrap_or_default();
+        let kind = self.pinned_plan(plan_caller).map(|plan| plan.kind).unwrap_or_default();
         let content = reply["content"].as_str().map(str::to_owned);
         let Some(object) = reply.as_object_mut() else {
             return Ok(reply);
@@ -3683,8 +3712,9 @@ impl ArtifactsService {
         Ok(reply)
     }
 
-    /// `context_read_slice`: part of the caller's own pinned plan, cut at
-    /// headings. Nothing but the caller's plan can be named.
+    /// `context_read_slice`: part of the pinned plan the caller reads (its own
+    /// item's, or the ancestor plan the caller is scoped to by
+    /// [`Self::plan_reader`]), cut at headings. Nothing else can be named.
     pub fn agent_context_read_slice(
         &self,
         caller: &AgentCaller,
@@ -3695,7 +3725,7 @@ impl ArtifactsService {
         let SliceTarget::Plan { anchor } = args.validate().map_err(ArtifactError::invalid)?;
         let plan = self
             .pinned_plan(caller)
-            .ok_or_else(|| ArtifactError::not_found("no plan is pinned for your work item"))?;
+            .ok_or_else(|| ArtifactError::not_found("no plan is pinned for your work item or its project"))?;
         if plan.device_id != self.device_id() {
             return Err(ArtifactError::not_found("the plan is on another device"));
         }

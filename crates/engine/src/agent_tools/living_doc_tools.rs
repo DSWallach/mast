@@ -83,4 +83,54 @@ impl AgentToolsService {
             .map_err(|message| refuse(AgentToolErrorCode::Invalid, message))?;
         serde_json::to_value(reply).map_err(|e| AgentToolError::invalid(e.to_string()))
     }
+
+    /// The item's ancestors up to and including its project root, nearest
+    /// first (the item itself excluded). Empty outside a project.
+    pub(super) fn project_ancestors(&self, space_id: &str, item: Option<&str>) -> Vec<String> {
+        let snapshot = self.work_outline.snapshot(space_id);
+        let Some(root) = item.and_then(|id| snapshot.project_root(id)).map(|root| root.id.clone()) else {
+            return Vec::new();
+        };
+        if item == Some(root.as_str()) {
+            return Vec::new();
+        }
+        let mut chain = Vec::new();
+        let mut cursor = item.and_then(|id| snapshot.item(id)).and_then(|i| i.parent_work_item_id.clone());
+        while let Some(id) = cursor {
+            if chain.len() > snapshot.items.len() {
+                break;
+            }
+            let at_root = id == root;
+            cursor = if at_root { None } else { snapshot.item(&id).and_then(|i| i.parent_work_item_id.clone()) };
+            chain.push(id);
+        }
+        chain
+    }
+
+    /// The Living Doc ledger rows of the caller's project, for `artifact_get_plan`.
+    /// A Lead, Manager or admin sees every row of the project; any other role
+    /// only the rows owned by its own item or an ancestor. `None` outside a
+    /// project or when this engine hosts no ledger. Read only: registering
+    /// stays with `living_doc_register`.
+    pub(super) fn readable_living_docs(
+        &self,
+        space_id: &str,
+        role: Option<AgentRoleProfile>,
+        item: Option<&str>,
+        ancestors: &[String],
+    ) -> Option<Value> {
+        let snapshot = self.work_outline.snapshot(space_id);
+        let project = snapshot.project_root(item?)?.id.clone();
+        let store = self.tokens.pending_handoffs.living_docs()?;
+        let full = matches!(role, Some(AgentRoleProfile::Lead | AgentRoleProfile::Manager | AgentRoleProfile::Admin));
+        let rows: Vec<_> = store
+            .ledger(&project)
+            .rows
+            .into_iter()
+            .filter(|row| {
+                full || row.owner_scope_item_id == item.unwrap_or_default() || ancestors.contains(&row.owner_scope_item_id)
+            })
+            .collect();
+        Some(serde_json::json!({ "projectId": project, "rows": rows }))
+    }
 }
