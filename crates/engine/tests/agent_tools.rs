@@ -13953,6 +13953,22 @@ async fn living_doc_register_is_for_the_projects_manager_lead_and_admin_only() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn living_doc_register_tool_takes_watch_globs_and_refuses_unsafe_ones() {
+    let (rig, p) = living_doc_rig().await;
+    let (_l, manager) = mint_token(&rig, CHAT);
+    let register = |key: &'static str, globs: Value| {
+        tool(&rig, &manager, "living_doc_register", json!({ "doc": "docs/a.md", "projectId": p.project, "watchGlobs": globs, "idempotencyKey": key }))
+    };
+    let reply = register("wg-1", json!(["crates/engine/**", "crates/engine/**"])).await.unwrap();
+    assert_eq!(reply["row"]["watchGlobs"], json!(["crates/engine/**"]));
+    assert_eq!(reply["changed"], true);
+    assert!(register("wg-2", json!(["/etc/**"])).await.is_err());
+    assert!(register("wg-3", json!(["../x/**"])).await.is_err());
+    let read = rig.client.call(methods::GET_LIVING_DOCS, json!({ "projectId": p.project })).await.unwrap();
+    assert_eq!(read["rows"][0]["watchGlobs"], json!(["crates/engine/**"]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn register_living_doc_rpc_registers_replays_and_flags_a_requirement_the_plan_dropped() {
     let (rig, p) = living_doc_rig().await;
     // The project's plan is pinned on the project item itself.

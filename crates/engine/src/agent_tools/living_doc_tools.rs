@@ -24,6 +24,8 @@ struct Args {
     owner: Option<String>,
     #[serde(default)]
     linked_req_ids: Option<Vec<String>>,
+    #[serde(default)]
+    watch_globs: Vec<String>,
 }
 
 fn refuse(code: AgentToolErrorCode, message: impl Into<String>) -> AgentToolError {
@@ -77,6 +79,7 @@ impl AgentToolsService {
                 None => String::new(),
             },
             linked_req_ids: args.linked_req_ids,
+            watch_globs: args.watch_globs,
             operation_id,
         };
         let reply = register::apply(&store, &env, &params)
