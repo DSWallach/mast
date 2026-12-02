@@ -588,6 +588,7 @@ impl QuotaCaps {
                         row.child(
                             widgets::ghost_action(theme)
                                 .id(("quota-override-expiry", ix))
+                                .debug_selector(move || format!("quota-override-expiry-{ix}"))
                                 .hover(|s| widgets::ghost_hover(theme, s))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     let scope = expiry_scope.clone();
@@ -599,6 +600,7 @@ impl QuotaCaps {
                     .child(
                         div()
                             .id(("quota-override-switch", ix))
+                            .debug_selector(move || format!("quota-override-switch-{ix}"))
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let scope = toggle_scope.clone();
