@@ -3698,7 +3698,7 @@ mod tests {
     #[test]
     fn a_capped_current_provider_is_called_capped() {
         let (b, _clock, readings) = rig_with(BrokerConfig::default());
-        for (p, used) in [(Provider::ClaudeCode, 0.3), (Provider::Codex, 0.1), (Provider::Antigravity, 0.5)] {
+        for (p, used) in [(Provider::ClaudeCode, 0.7), (Provider::Codex, 0.01), (Provider::Antigravity, 0.05)] {
             put(&readings, p, vec![window(used, None)], None);
         }
         b.set_orchestration_active(true);
