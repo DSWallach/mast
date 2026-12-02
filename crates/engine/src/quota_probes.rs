@@ -596,7 +596,7 @@ impl QuotaService {
         let Some(pinned) = provider_of(pinned) else {
             return (LaunchQuota::Proceed, None);
         };
-        if !allow_reroute {
+        if overridden || !allow_reroute {
             return (LaunchQuota::Proceed, None);
         }
         let Ok(broker) = self.broker(accounts, usage, &store_root) else {
@@ -807,6 +807,11 @@ impl TurnGate {
         let Some(provider) = provider_of(harness_id) else {
             return self.hold_unavailable(&attempt, harness_id, None);
         };
+        if overridden {
+            // "Ignore quota limits" turns quota management off for this scope:
+            // no probe, no reading, no login check, no reservation.
+            return self.record_overridden(&attempt, harness_id, provider);
+        }
         if let Some(readings) = self.service.0.offline.get() {
             // The offline fixture stands in for the broker: a turn is admitted
             // while its harness reads under the cap, and held otherwise.
@@ -971,6 +976,38 @@ impl TurnGate {
             "provider": null,
             "harness": harness,
             "verdict": "provider_untracked",
+        });
+        let operation = self
+            .store
+            .quota_operation(attempt.chat_id, attempt.operation_id)?;
+        let claimed = self.store.claim_quota_attempt_checked(
+            &mast_sync::QuotaAttemptRecord {
+                attempt_id: attempt.attempt_id,
+                operation_id: operation.as_deref().unwrap_or(attempt.operation_id),
+                chat_id: attempt.chat_id,
+                receipt: &receipt.to_string(),
+            },
+            attempt.command_id,
+        )?;
+        match claimed {
+            mast_sync::QuotaWrite::Written => Ok(None),
+            mast_sync::QuotaWrite::AlreadyClaimed => Err(EngineError::QuotaAlreadyClaimed),
+            mast_sync::QuotaWrite::Mismatch => Err(EngineError::QuotaMismatch),
+        }
+    }
+
+    /// A turn under a quota override starts with no quota check at all. The
+    /// claim and its receipt are still written so a replay is free.
+    fn record_overridden(
+        &self,
+        attempt: &SubmissionAttempt<'_>,
+        harness: HarnessId,
+        provider: Provider,
+    ) -> Result<Option<TurnPermit>, EngineError> {
+        let receipt = serde_json::json!({
+            "provider": provider.slug(),
+            "harness": harness,
+            "verdict": "overridden",
         });
         let operation = self
             .store
