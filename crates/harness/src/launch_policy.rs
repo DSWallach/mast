@@ -26,9 +26,9 @@ pub(crate) struct LaunchTools {
     pub from_profile: bool,
 }
 
-/// The default every autonomous role gets: core tools, `mast-agent`'s MCP
-/// tools and subagents. A role can only narrow it through a profile.
-pub(crate) fn default_capabilities(_role: mast_proto::LaunchRole) -> Vec<Capability> {
+/// The default every autonomous run gets: core tools, `mast-agent`'s MCP
+/// tools and subagents. Only a profile can narrow it.
+pub(crate) fn default_capabilities() -> Vec<Capability> {
     vec![
         Capability::Shell,
         Capability::Edit,
@@ -52,7 +52,7 @@ pub(crate) fn resolve(
             from_profile: true,
         }),
         None => policy.map(|policy| LaunchTools {
-            capabilities: default_capabilities(policy.role),
+            capabilities: default_capabilities(),
             extra_tools,
             from_profile: false,
         }),
@@ -74,14 +74,12 @@ pub(crate) fn warn_unenforced(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mast_proto::LaunchRole;
-
-    fn policy(role: LaunchRole, extra: &[&str]) -> LaunchToolPolicy {
-        LaunchToolPolicy { role, extra_tools: extra.iter().map(ToString::to_string).collect() }
+    fn policy(extra: &[&str]) -> LaunchToolPolicy {
+        LaunchToolPolicy { extra_tools: extra.iter().map(ToString::to_string).collect() }
     }
 
     #[test]
-    fn role_default_profile_override_and_extras() {
+    fn default_profile_override_and_extras() {
         let default = [
             Capability::Shell,
             Capability::Edit,
@@ -93,22 +91,17 @@ mod tests {
             capabilities: Some(vec![Capability::Search]),
             ..Default::default()
         };
-        for role in [
-            LaunchRole::Worker,
-            LaunchRole::Reviewer,
-            LaunchRole::Verifier,
-            LaunchRole::Coordinator,
-        ] {
-            let tools = resolve(None, Some(&policy(role, &["Skill"]))).unwrap();
+        {
+            let tools = resolve(None, Some(&policy(&["Skill"]))).unwrap();
             assert_eq!((tools.capabilities.as_slice(), tools.from_profile), (&default[..], false));
             assert_eq!(tools.extra_tools, ["Skill"]);
             // An explicit profile replaces the default (and may drop subagents)...
-            let tools = resolve(Some(&profile), Some(&policy(role, &["Skill"]))).unwrap();
+            let tools = resolve(Some(&profile), Some(&policy(&["Skill"]))).unwrap();
             assert_eq!(tools.capabilities, [Capability::Search]);
             assert!(tools.from_profile);
             assert_eq!(tools.extra_tools, ["Skill"]);
             // ...but a profile without capabilities keeps it.
-            let tools = resolve(Some(&ContextProfile::default()), Some(&policy(role, &[]))).unwrap();
+            let tools = resolve(Some(&ContextProfile::default()), Some(&policy(&[]))).unwrap();
             assert_eq!(tools.capabilities, default);
         }
         // Profile alone, or nothing at all.

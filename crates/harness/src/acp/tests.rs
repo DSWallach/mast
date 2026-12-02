@@ -1409,7 +1409,6 @@ fn launch_tool_policy_leaves_antigravity_session_params_unchanged() {
     tools.configure_catalog(HarnessId::Antigravity, false);
     let before = build_session_params(HarnessId::Antigravity, &req, Some(&tools), None);
     tools.tool_policy = Some(crate::agent_tools::LaunchToolPolicy {
-        role: mast_proto::LaunchRole::Worker,
         extra_tools: vec!["Skill".into()],
     });
     let after = build_session_params(HarnessId::Antigravity, &req, Some(&tools), None);

@@ -641,7 +641,6 @@ impl SessionsEngine {
         injection.tool_policy = launch_tool_policy_for(
             chat.parent_chat_id.is_some(),
             spec,
-            workspace.chat_launch_role(&chat.id).as_deref(),
         );
         Some((lease, injection))
     }
@@ -5037,7 +5036,7 @@ async fn drive_run(
     let mut stream = match started {
         Ok(stream) => stream,
         Err(err) => {
-            if matches!(err, mast_harness::HarnessError::NotInstalled(_) | mast_harness::HarnessError::Install(_) | mast_harness::HarnessError::Agent { .. } | mast_harness::HarnessError::Capability { .. } | mast_harness::HarnessError::Sandbox { .. })
+            if matches!(err, mast_harness::HarnessError::NotInstalled(_) | mast_harness::HarnessError::Install(_) | mast_harness::HarnessError::Agent { .. } | mast_harness::HarnessError::Capability { .. } | mast_harness::HarnessError::Sandbox { .. } | mast_harness::HarnessError::Discovery(_) | mast_harness::HarnessError::Io(_))
                 && let Some(permit) = permit.take()
             {
                 permit.release();
@@ -7145,28 +7144,15 @@ fn is_task_worker(
 fn launch_tool_policy_for(
     has_parent: bool,
     spec: Option<mast_proto::WorkItemTaskSpec>,
-    launch_role: Option<&str>,
 ) -> Option<mast_harness::agent_tools::LaunchToolPolicy> {
-    use mast_proto::{LaunchRole, TaskRole};
     let spec = spec.filter(|spec| has_parent && spec.required_report && spec.claude_restrict_tools != Some(false))?;
-    let role = match launch_role {
-        Some("reviewer") => LaunchRole::Reviewer,
-        Some("verifier") => LaunchRole::Verifier,
-        Some("lead" | "manager" | "coordinator") => LaunchRole::Coordinator,
-        _ => match spec.task_class.role {
-            TaskRole::Reviewer => LaunchRole::Reviewer,
-            TaskRole::SpecAuditor => LaunchRole::Verifier,
-            TaskRole::LeadIntegrator | TaskRole::ArchitectPlanner => LaunchRole::Coordinator,
-            TaskRole::Implementer | TaskRole::TestAuthor | TaskRole::DocWriter => LaunchRole::Worker,
-        },
-    };
-    Some(mast_harness::agent_tools::LaunchToolPolicy { role, extra_tools: spec.extra_tools })
+    Some(mast_harness::agent_tools::LaunchToolPolicy { extra_tools: spec.extra_tools })
 }
 
 #[cfg(test)]
 mod launch_tool_policy_tests {
     use super::launch_tool_policy_for;
-    use mast_proto::{LaunchRole, TaskRole, WorkItemTaskSpec};
+    use mast_proto::{TaskRole, WorkItemTaskSpec};
 
     fn spec(role: TaskRole) -> WorkItemTaskSpec {
         let mut spec = WorkItemTaskSpec { required_report: true, extra_tools: vec!["Skill".into()], ..Default::default() };
@@ -7175,30 +7161,20 @@ mod launch_tool_policy_tests {
     }
 
     #[test]
-    fn launch_role_and_task_role_pick_the_tool_set_role() {
-        let role = |spec, launch| launch_tool_policy_for(true, Some(spec), launch).unwrap().role;
-        assert_eq!(role(spec(TaskRole::Implementer), Some("reviewer")), LaunchRole::Reviewer);
-        assert_eq!(role(spec(TaskRole::Implementer), Some("verifier")), LaunchRole::Verifier);
-        for launch in ["lead", "manager", "coordinator"] {
-            assert_eq!(role(spec(TaskRole::Implementer), Some(launch)), LaunchRole::Coordinator);
-        }
-        assert_eq!(role(spec(TaskRole::Reviewer), None), LaunchRole::Reviewer);
-        assert_eq!(role(spec(TaskRole::SpecAuditor), None), LaunchRole::Verifier);
-        assert_eq!(role(spec(TaskRole::LeadIntegrator), None), LaunchRole::Coordinator);
-        assert_eq!(role(spec(TaskRole::DocWriter), Some("other")), LaunchRole::Worker);
-        assert_eq!(launch_tool_policy_for(true, Some(spec(TaskRole::Implementer)), None).unwrap().extra_tools, ["Skill"]);
+    fn the_policy_carries_the_task_spec_extra_tools() {
+        assert_eq!(launch_tool_policy_for(true, Some(spec(TaskRole::Implementer))).unwrap().extra_tools, ["Skill"]);
     }
 
     #[test]
     fn opt_out_missing_report_or_no_parent_keep_harness_defaults() {
         let mut opted_out = spec(TaskRole::Implementer);
         opted_out.claude_restrict_tools = Some(false);
-        assert!(launch_tool_policy_for(true, Some(opted_out), None).is_none());
+        assert!(launch_tool_policy_for(true, Some(opted_out)).is_none());
         let mut no_report = spec(TaskRole::Implementer);
         no_report.required_report = false;
-        assert!(launch_tool_policy_for(true, Some(no_report), None).is_none());
-        assert!(launch_tool_policy_for(false, Some(spec(TaskRole::Implementer)), None).is_none());
-        assert!(launch_tool_policy_for(true, None, None).is_none());
+        assert!(launch_tool_policy_for(true, Some(no_report)).is_none());
+        assert!(launch_tool_policy_for(false, Some(spec(TaskRole::Implementer))).is_none());
+        assert!(launch_tool_policy_for(true, None).is_none());
     }
 }
 

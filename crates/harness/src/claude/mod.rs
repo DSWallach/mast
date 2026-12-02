@@ -1824,7 +1824,6 @@ mod tests {
 
     #[test]
     fn autonomous_tool_mode_only_adds_the_selected_builtin_tools() {
-        use mast_proto::LaunchRole;
 
         let harness = ClaudeHarness::new();
         let request = plain_request();
@@ -1837,20 +1836,14 @@ mod tests {
         let mut tools = tools_injection();
         let baseline = args_for(false, None);
         assert_eq!(args_for(false, Some(&tools)), baseline);
-        for (role, role_tools) in [
-            (LaunchRole::Worker, ",Agent"),
-            (LaunchRole::Verifier, ",Agent"),
-            (LaunchRole::Reviewer, ",Agent"),
-            (LaunchRole::Coordinator, ",Agent"),
-        ] {
+        {
             tools.tool_policy = Some(crate::agent_tools::LaunchToolPolicy {
-                role,
                 extra_tools: vec!["Skill".into(), "ToolSearch".into()],
             });
             let args = args_for(false, Some(&tools));
             assert_eq!(args[..baseline.len()], baseline);
             assert_eq!(args[baseline.len()], "--tools");
-            assert_eq!(args[baseline.len() + 1], format!("{}{role_tools},Skill", CORE));
+            assert_eq!(args[baseline.len() + 1], format!("{CORE},Agent,Skill"));
             assert_eq!(args.len(), baseline.len() + 2);
         }
 
@@ -1864,8 +1857,7 @@ mod tests {
     fn explicit_profile_capabilities_beat_the_role_default_and_keep_extras() {
         use mast_proto::context_profile::{Capability, ContextProfile};
 
-        let set = |role, extra: &[&str]| crate::agent_tools::LaunchToolPolicy {
-            role,
+        let set = |extra: &[&str]| crate::agent_tools::LaunchToolPolicy {
             extra_tools: extra.iter().map(|tool| tool.to_string()).collect(),
         };
         let profile = ContextProfile {
@@ -1875,21 +1867,21 @@ mod tests {
         let no_agent = ContextProfile { capabilities: Some(vec![Capability::Search]), ..Default::default() };
         // No explicit profile: an autonomous worker keeps Agent. An explicit profile can drop it.
         assert_eq!(
-            claude_tools_arg(None, Some(&set(mast_proto::LaunchRole::Worker, &[]))).unwrap(),
+            claude_tools_arg(None, Some(&set(&[]))).unwrap(),
             format!("{CORE},Agent")
         );
         assert_eq!(
-            claude_tools_arg(Some(&no_agent), Some(&set(mast_proto::LaunchRole::Worker, &[]))).unwrap(),
+            claude_tools_arg(Some(&no_agent), Some(&set(&[]))).unwrap(),
             "Read,Grep,Glob"
         );
         // The profile wins: no Bash/Edit/ToolSearch from the worker default; extras are appended.
         assert_eq!(
-            claude_tools_arg(Some(&profile), Some(&set(mast_proto::LaunchRole::Worker, &["WebSearch"]))).unwrap(),
+            claude_tools_arg(Some(&profile), Some(&set(&["WebSearch"]))).unwrap(),
             "Read,Grep,Glob,Agent,WebSearch"
         );
         // A profile without capabilities leaves the role default alone.
         assert_eq!(
-            claude_tools_arg(Some(&ContextProfile::default()), Some(&set(mast_proto::LaunchRole::Reviewer, &[]))).unwrap(),
+            claude_tools_arg(Some(&ContextProfile::default()), Some(&set(&[]))).unwrap(),
             format!("{CORE},Agent")
         );
         // Profile alone, no engine tool set: the profile list is emitted.
@@ -1901,7 +1893,6 @@ mod tests {
     fn extra_tools_drops_default_empty_and_non_builtin_names() {
         let list = |extra: &[&str]| {
             claude_tools_arg(None, Some(&crate::agent_tools::LaunchToolPolicy {
-                role: mast_proto::LaunchRole::Worker,
                 extra_tools: extra.iter().map(|tool| tool.to_string()).collect(),
             }))
             .unwrap()

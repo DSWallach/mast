@@ -2494,7 +2494,7 @@ impl Tools {
             format!(
                 "{} {label}{admin}. Reply to it with the Mast `send_message` tool, chat {}.]\n\n{text}",
                 mast_proto::RELAYED_MESSAGE_PREFIX,
-                origin_id
+                short(origin_id)
             )
         }
     }

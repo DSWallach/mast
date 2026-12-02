@@ -2492,8 +2492,8 @@ impl OrchestratorWakes {
         }
     }
 
-    /// A worker's report to its parent chat (`report_to_parent`, or
-    /// `send_message` to the parent): queued as a "worker report" event and
+    /// A worker's report to its parent chat (`report_to_parent`; `send_message`
+    /// to the parent is refused): queued as a "worker report" event and
     /// delivered in the next "Worker updates:" batch under the usual
     /// idle / user-first rules. Parent only, same Space, and only when this
     /// device hosts the parent (only the host delivers).

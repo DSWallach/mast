@@ -1614,6 +1614,25 @@ async fn an_expired_token_holds_with_its_own_reason_and_wakes_after_a_fresh_prob
 }
 
 #[tokio::test]
+async fn a_capped_pinned_reviewer_is_held_by_the_gate_and_not_rerouted() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::BalancedFailover).await;
+    // Claude is past its hard cap while Codex has plenty of room.
+    fixture.reading(Provider::ClaudeCode, 0.95);
+    fixture.reading(Provider::Codex, 0.10);
+    fixture.poll();
+    let prompt = "reviewer pinned to a capped claude";
+    let mut args = Fixture::args("capped-pinned-reviewer", prompt);
+    args["config"]["harness"] = json!("claude-code");
+    args["launchRole"] = json!("reviewer");
+    let reply = fixture.create(&args).await.unwrap();
+    fixture.drain(&reply.chat_id).await;
+    fixture.wait_for_verdict(&reply.command_id, "capped").await;
+    assert!(fixture.starts(prompt).is_empty());
+    assert_eq!(fixture.broker.reservations_issued(), 0);
+    fixture.core.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_warm_steer_after_a_mid_run_token_refresh_admits_on_the_same_pool_only() {
     let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
     fixture.reading(Provider::ClaudeCode, 0.30);
@@ -2741,7 +2760,8 @@ async fn balanced_failover_moves_to_claude_with_more_headroom_and_accurate_note(
     assert_eq!(fixture.starts(prompt), [HarnessId::ClaudeCode]);
     let detail = reply.detail.as_deref().unwrap_or_default();
     assert!(
-        detail.contains("Balanced failover preferred Claude Code") && detail.contains("Claude Code Session 12% / Week 78%"),
+        detail.contains("Balanced failover preferred Claude Code") && detail.contains("Claude Code Session 12% / Week 78%")
+            && detail.contains("soft cap") && detail.contains("most headroom"),
         "unexpected launch note: {detail}"
     );
     fixture.core.shutdown().await;

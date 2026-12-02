@@ -514,6 +514,20 @@ mod catalog_tests {
     }
 
     #[tokio::test]
+    async fn compact_worker_catalog_keeps_the_final_handback_contract() {
+        let engine = Arc::new(CatalogEngine::default());
+        let tools = agent_tools(engine.clone());
+        *engine.role.lock().unwrap() = Some(AgentRoleProfile::Worker);
+        let reply = handle_request_with_catalog(&tools, ToolCatalogProfile::Compact, json!(1), "tools/list", json!({})).await;
+        let listed = reply["result"]["tools"].as_array().unwrap();
+        let report = listed.iter().find(|tool| tool["name"] == "report_to_parent").expect("report_to_parent is listed");
+        assert_eq!(
+            report["inputSchema"]["properties"]["finalHandback"]["required"],
+            json!(["assignmentGeneration", "idempotencyKey"])
+        );
+    }
+
+    #[tokio::test]
     async fn worker_catalog_keeps_contracts_and_refreshes_roles_on_list_and_call() {
         let engine = Arc::new(CatalogEngine::default());
         let tools = agent_tools(engine.clone());

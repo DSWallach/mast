@@ -1273,7 +1273,8 @@ impl QuotaBroker {
 
     /// How long a source's last good reading stays usable before expiring.
     /// Verified Claude usage-endpoint throttling extends the grace window up to
-    /// `reservation_ttl` (capped at [`CLAUDE_RATE_LIMITED_MAX_AGE`]) so backoff
+    /// `reservation_ttl` (that extension is capped at
+    /// [`CLAUDE_RATE_LIMITED_MAX_AGE`]; it never shortens the base window) so backoff
     /// retries do not block launches while every in-flight reservation remains
     /// counted against the cached sample.
     fn reading_max_age(
@@ -1594,10 +1595,15 @@ impl QuotaBroker {
                                 .ok()
                                 .and_then(|age| now.checked_sub_signed(age))
                                 .unwrap_or(DateTime::<Utc>::MIN_UTC);
+                            // A seed already older than the reading's max age
+                            // is stale on arrival, so it must not displace the
+                            // fallback estimate.
+                            if now - cached_at <= self.reading_max_age(provider, Some(outcome)) {
+                                entry.fallback_fraction = None;
+                            }
                             entry.reading = Some(reading);
                             entry.reading_at = Some(cached_at);
                             entry.account = account;
-                            entry.fallback_fraction = None;
                         }
                         _ => {
                             entry.reading = None;
@@ -2404,7 +2410,8 @@ impl QuotaBroker {
     ) -> Decision {
         let cfg = self.config();
         let model_for = |p: Provider| (p == pinned).then_some(model).flatten();
-        let mut headroom: Vec<(Provider, f32)> = eligible
+        // (provider, headroom under the hard cap, usage of the cost-selected window)
+        let mut headroom: Vec<(Provider, f32, f32)> = eligible
             .iter()
             .copied()
             .filter_map(|p| {
@@ -2412,8 +2419,7 @@ impl QuotaBroker {
                     .map(|(f, c)| (p, f, c))
             })
             .filter(|(p, f, c)| fits(*f, *c, cfg.hard_cap_for(*p)))
-            .map(|(p, f, _)| (p, f))
-            .map(|(p, f)| (p, cfg.hard_cap_for(p) - f))
+            .map(|(p, f, _)| (p, cfg.hard_cap_for(p) - f, f))
             .collect();
         if headroom.is_empty() {
             let resume_at = eligible
@@ -2428,27 +2434,14 @@ impl QuotaBroker {
         // provider with the most headroom under its hard cap.
         let current = state
             .current
-            .filter(|c| headroom.iter().any(|(p, _)| p == c));
-        if let Some(current) = current {
-            let below_soft = |p: Provider| {
-                state
-                    .effective_in_for_model(p, &Source::Default, model_for(p))
-                    .is_some_and(|f| f < cfg.soft_cap)
-            };
-            if below_soft(current) {
-                return Decision::Dispatch(current);
-            }
+            .filter(|c| headroom.iter().any(|(p, ..)| p == c));
+        if let Some(current) = current
+            && headroom.iter().any(|(p, _, used)| *p == current && *used < cfg.soft_cap)
+        {
+            return Decision::Dispatch(current);
         }
-        if headroom.iter().any(|(p, _)| {
-            state
-                .effective_in_for_model(*p, &Source::Default, model_for(*p))
-                .is_some_and(|f| f < cfg.soft_cap)
-        }) {
-            headroom.retain(|(p, _)| {
-                state
-                    .effective_in_for_model(*p, &Source::Default, model_for(*p))
-                    .is_some_and(|f| f < cfg.soft_cap)
-            });
+        if headroom.iter().any(|(_, _, used)| *used < cfg.soft_cap) {
+            headroom.retain(|(_, _, used)| *used < cfg.soft_cap);
         } else {
             // Every provider with room is at or past the soft cap: take the
             // one with the most headroom below its hard cap (ties keep the
@@ -2460,14 +2453,14 @@ impl QuotaBroker {
                         .then_with(|| (Some(a.0) == current).cmp(&(Some(b.0) == current)))
                         .then_with(|| b.0.cmp(&a.0))
                 })
-                .map(|(p, _)| *p)
+                .map(|(p, ..)| *p)
                 .expect("headroom is non-empty");
             state.current = Some(chosen);
             return Decision::Dispatch(chosen);
         }
         // Smooth weighted round-robin over headroom.
-        let total: f32 = headroom.iter().map(|(_, h)| h).sum();
-        for (provider, weight) in &headroom {
+        let total: f32 = headroom.iter().map(|(_, h, _)| h).sum();
+        for (provider, weight, _) in &headroom {
             state.providers.entry(*provider).or_default().wrr += weight;
         }
         let chosen = headroom
@@ -2477,7 +2470,7 @@ impl QuotaBroker {
                 let wb = state.providers[&b.0].wrr;
                 wa.total_cmp(&wb).then(b.0.cmp(&a.0))
             })
-            .map(|(p, _)| *p)
+            .map(|(p, ..)| *p)
             .expect("headroom is non-empty");
         state.providers.entry(chosen).or_default().wrr -= total;
         state.current = Some(chosen);
