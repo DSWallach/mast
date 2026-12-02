@@ -72,7 +72,7 @@ pub use admin::*;
 pub use agent::*;
 pub use build_jobs::*;
 pub use model_fit::*;
-pub use project_document_inventory::{DocDeltaRef, DocDriftStatus, DocLedgerSummary, LivingDocClass, LivingDocRow};
+pub use project_document_inventory::{DocDeltaRef, DocDriftStatus, DocLedgerSummary, LivingDocClass, LivingDocRow, RegisterLivingDocParams, RegisterLivingDocReply};
 pub use quota_policy::*;
 pub use artifacts::{
     ArtifactAddCommentParams, ArtifactAddCommentReply, ArtifactAnswerQuestionParams,

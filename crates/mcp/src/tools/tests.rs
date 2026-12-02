@@ -412,6 +412,17 @@ async fn queue_pause_schema_leaves_the_reason_optional() {
 }
 
 #[tokio::test]
+async fn living_doc_register_is_an_orchestrator_tool_with_a_short_description() {
+    use mast_proto::agent_tools::tools;
+    let def = work_outline_catalog().into_iter().find(|d| d.name == agent_tool_names::LIVING_DOC_REGISTER).unwrap();
+    assert!(def.description.len() <= 200, "{}", def.description.len());
+    assert!(def.input_schema.to_string().len() < 800);
+    assert!(tools::WORK_OUTLINE.contains(&tools::LIVING_DOC_REGISTER));
+    assert!(!mast_proto::context_slice::WORKER_TOOL_NAMES.contains(&tools::LIVING_DOC_REGISTER));
+    assert!(!mast_proto::context_slice::VERIFIER_TOOL_NAMES.contains(&tools::LIVING_DOC_REGISTER));
+}
+
+#[tokio::test]
 async fn catalog_is_well_formed() {
     let mut defs = catalog();
     defs.extend(work_outline_catalog());
@@ -451,6 +462,7 @@ async fn catalog_is_well_formed() {
                     agent_tool_names::LINK,
                     agent_tool_names::WORK_QUEUE_SET,
                     agent_tool_names::WORK_QUEUE_PAUSE,
+                    agent_tool_names::LIVING_DOC_REGISTER,
                     agent_tool_names::ANSWER_USER_ACTION_REQUEST,
                     agent_tool_names::PROPOSE_INSTRUCTION,
                     agent_tool_names::PROPOSE_APPROVAL_RULE,

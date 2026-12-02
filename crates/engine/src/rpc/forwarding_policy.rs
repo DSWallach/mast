@@ -58,6 +58,7 @@ pub(super) fn forwardable(method: &str) -> bool {
             | methods::SET_QUOTA_SETTINGS
             | methods::GET_QUOTA_HEADROOM
             | methods::GET_LIVING_DOCS
+            | methods::REGISTER_LIVING_DOC
             | methods::GET_MODEL_STATS
             | methods::GET_MODEL_RECOMMENDATIONS
             | methods::GET_PRICING_STATUS

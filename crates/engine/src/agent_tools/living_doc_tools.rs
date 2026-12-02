@@ -1,0 +1,86 @@
+//! `living_doc_register`: a Manager, a Lead of the project or an admin chat
+//! registers, updates or unregisters a project's Living Doc row and links it
+//! to the pinned plan's `REQ` ids. The ledger lives on the Space's owning
+//! device; any other device answers an error naming that device. The core is
+//! `living_docs::register`, shared with the `RegisterLivingDoc` RPC.
+
+use mast_proto::AgentRoleProfile;
+use mast_proto::project_document_inventory::RegisterLivingDocParams;
+use serde::Deserialize;
+use serde_json::Value;
+
+use super::{AgentToolError, AgentToolErrorCode, AgentToolsService, CallContext, non_empty, parse_args};
+use crate::living_docs::{env::LedgerEnv, register};
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Args {
+    #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default)]
+    op: Option<String>,
+    doc: String,
+    #[serde(default)]
+    owner: Option<String>,
+    #[serde(default)]
+    linked_req_ids: Option<Vec<String>>,
+}
+
+fn refuse(code: AgentToolErrorCode, message: impl Into<String>) -> AgentToolError {
+    AgentToolError::refused(code, message.into())
+}
+
+impl AgentToolsService {
+    pub(super) fn living_doc_register(&self, context: &CallContext<'_>, arguments: &Value) -> Result<Value, AgentToolError> {
+        let args: Args = parse_args(arguments)?;
+        let operation_id = context.operation_id(arguments)?;
+        let space = context.grant.space_id.clone();
+        let snapshot = self.work_outline.snapshot(&space);
+        let named = non_empty(args.project_id).map(|id| self.resolve_work_item_id(context, &id)).transpose()?;
+        let current_root = context
+            .current_item_id()
+            .and_then(|item| snapshot.project_root(&item).map(|root| root.id.clone()));
+        let project = named
+            .or_else(|| context.manager_scope.clone())
+            .or(current_root.clone())
+            .ok_or_else(|| refuse(AgentToolErrorCode::Invalid, "name the projectId"))?;
+        if !snapshot.item(&project).is_some_and(|item| item.is_project && item.archived_at.is_none()) {
+            return Err(refuse(AgentToolErrorCode::Invalid, "that item is not a live project"));
+        }
+        let admin = context.admin_space.as_deref() == Some(space.as_str());
+        let manager = context.manager_scope.as_deref() == Some(project.as_str());
+        let lead = self.catalog_role(context) == Some(AgentRoleProfile::Lead) && current_root.as_deref() == Some(project.as_str());
+        if !(admin || manager || lead) {
+            return Err(refuse(
+                AgentToolErrorCode::Forbidden,
+                "only the project's Manager, a Lead of the project or an admin chat can register Living Docs",
+            ));
+        }
+        crate::living_docs::env::require_hosting(&self.workspace, &space)
+            .map_err(|message| refuse(AgentToolErrorCode::Unsupported, message))?;
+        let store = self
+            .tokens
+            .pending_handoffs
+            .living_docs()
+            .ok_or_else(|| refuse(AgentToolErrorCode::Unsupported, "the living-docs ledger is unavailable on this engine"))?;
+        let artifacts = super::lock(&self.artifacts)
+            .clone()
+            .ok_or_else(|| refuse(AgentToolErrorCode::Unsupported, "planning artifacts are not available on this engine"))?;
+        let env = LedgerEnv { workspace: &self.workspace, artifacts: &artifacts, snapshot: &snapshot, space_id: &space };
+        let params = RegisterLivingDocParams {
+            space_id: space.clone(),
+            project_id: project,
+            op: args.op.unwrap_or_default(),
+            doc_id: args.doc,
+            owner_scope_item_id: match non_empty(args.owner) {
+                Some(owner) => self.resolve_work_item_id(context, &owner)?,
+                None => String::new(),
+            },
+            linked_req_ids: args.linked_req_ids,
+            operation_id,
+        };
+        let reply = register::apply(&store, &env, &params)
+            .map_err(|message| refuse(AgentToolErrorCode::Invalid, message))?;
+        serde_json::to_value(reply).map_err(|e| AgentToolError::invalid(e.to_string()))
+    }
+}

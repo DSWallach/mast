@@ -3501,6 +3501,35 @@ impl ArtifactsService {
             })
     }
 
+    /// The `REQ` ids of the plan pinned for a project item. `Err` names why
+    /// there is nothing to check against: no pinned plan, no requirements
+    /// matrix, a plan stored on another device, or one that does not parse.
+    pub(crate) fn project_plan_req_ids(&self, space_id: &str, project: &str) -> Result<Vec<String>, String> {
+        let plan = self
+            .workspace()
+            .artifacts_of_space(space_id)
+            .into_iter()
+            .find(|a| {
+                a.pinned_as_plan
+                    && a.archived_at.is_none()
+                    && matches!(a.plan_scope(), Some(PlanScope::WorkItem(item)) if item == project)
+            })
+            .ok_or("the project has no pinned plan to link requirements to")?;
+        if plan.device_id != self.device_id() {
+            return Err(format!(
+                "the project's pinned plan is stored on device {}; register from there",
+                plan.device_id
+            ));
+        }
+        let bytes = self.current_bytes(&plan).map_err(|e| format!("cannot read the pinned plan: {e:?}"))?;
+        let text = String::from_utf8_lossy(&bytes);
+        let plan = mast_proto::plan::Plan::parse(&text).map_err(|e| format!("the pinned plan does not parse: {e}"))?;
+        plan.requirements
+            .filter(|reqs| !reqs.is_empty())
+            .map(|reqs| reqs.into_iter().map(|r| r.id).collect())
+            .ok_or_else(|| "the pinned plan has no requirements matrix (REQ-1..N)".to_owned())
+    }
+
     /// `artifact_get_plan`: the pinned plan of the Chat's work item (else of
     /// the Chat), or `null`.
     pub fn agent_get_plan(&self, caller: &AgentCaller) -> Outcome<Value> {

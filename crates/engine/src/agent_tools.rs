@@ -57,6 +57,7 @@ pub use await_background::{clear_awaiting_background, declare_awaiting_backgroun
 mod codespace;
 mod approved_build;
 mod directive_tools;
+mod living_doc_tools;
 pub(crate) use codespace::is_codespace_approval_key;
 pub(crate) mod command_run;
 mod external_run_observed;
@@ -1968,6 +1969,7 @@ impl AgentToolsService {
             tools::WORK_QUEUE_SET => self.work_queue_set(context, arguments),
             tools::WORK_QUEUE_PAUSE => self.work_queue_pause(context, arguments),
             tools::MERGE_QUEUE_ARM => self.merge_queue_arm(context, arguments),
+            tools::LIVING_DOC_REGISTER => self.living_doc_register(context, arguments),
             tools::CREATE_CHILD => self.create_child(context, arguments),
             tools::LINK => self.link(context, arguments),
             tools::EXTERNAL_RUN_UPSERT => self.external_run_upsert(context, arguments),

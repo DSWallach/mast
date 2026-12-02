@@ -287,11 +287,87 @@ impl LivingDocStore {
                 && row.current_hash.is_empty()
                 && row.verified_at_commit.is_none()
                 && row.owed_since_commit.is_none()
+                && !row.registered
                 && row.drift_status == DocDriftStatus::Fresh;
             if removed && bare {
                 ledger.rows.remove(index);
             }
             removed
+        })
+    }
+
+    /// Register `doc_id`, or update its registration: mark it `registered`,
+    /// set the owner when given and the links when `linked` is `Some`. A new
+    /// row takes `hash` and `class`; an existing row keeps its hash, status,
+    /// globs and deltas, so a register never undoes what the land hook
+    /// recorded. Returns the row and whether anything changed.
+    pub fn register(
+        &self,
+        project: &str,
+        doc_id: &str,
+        class: LivingDocClass,
+        owner: &str,
+        linked: Option<Vec<String>>,
+        hash: &str,
+    ) -> Result<(LivingDocRow, bool), String> {
+        self.update(project, |ledger| {
+            let index = match ledger.rows.iter().position(|row| row.doc_id == doc_id) {
+                Some(index) => index,
+                None => {
+                    ledger.rows.push(LivingDocRow {
+                        doc_id: doc_id.to_owned(),
+                        class,
+                        owner_scope_item_id: project.to_owned(),
+                        current_hash: hash.to_owned(),
+                        ..LivingDocRow::default()
+                    });
+                    ledger.rows.len() - 1
+                }
+            };
+            let row = &mut ledger.rows[index];
+            let before = row.clone();
+            row.registered = true;
+            if !owner.is_empty() {
+                row.owner_scope_item_id = owner.to_owned();
+            }
+            if let Some(linked) = linked {
+                row.linked_req_ids = linked;
+            }
+            let changed = *row != before;
+            (row.clone(), changed)
+        })
+    }
+
+    /// Undo a registration. A row an automatic seed rule would recreate
+    /// (`keep_row`) stays, without its owner and links; any other row goes,
+    /// unless it carries owed updates, which stay. Returns whether anything
+    /// changed (an unregistered or unknown document changes nothing).
+    pub fn unregister(
+        &self,
+        project: &str,
+        doc_id: &str,
+        keep_row: bool,
+    ) -> Result<bool, String> {
+        self.update(project, |ledger| {
+            let Some(index) = ledger
+                .rows
+                .iter()
+                .position(|row| row.doc_id == doc_id && row.registered)
+            else {
+                return false;
+            };
+            let row = &mut ledger.rows[index];
+            row.registered = false;
+            if keep_row || !row.pending_deltas.is_empty() {
+                row.linked_req_ids.clear();
+                if keep_row {
+                    row.owner_scope_item_id = project.to_owned();
+                }
+            } else {
+                ledger.rows.remove(index);
+                ledger.findings.remove(doc_id);
+            }
+            true
         })
     }
 

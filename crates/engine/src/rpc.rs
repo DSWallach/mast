@@ -342,8 +342,41 @@ impl EngineRpc {
     /// `GetLivingDocs`: a small plain fn, so the arm adds nothing to `handle`'s frame.
     fn get_living_docs(&self, params: &serde_json::Value) -> Result<RpcReply, RpcError> {
         let store = self.sessions.agent_tokens().pending_handoffs.living_docs();
-        let reply = crate::living_docs::read::read(store.as_deref(), params).map_err(RpcError::Failed)?;
+        let mut reply = crate::living_docs::read::read(store.as_deref(), params).map_err(RpcError::Failed)?;
+        // With `spaceId`, flag linked REQ ids the pinned plan no longer has.
+        if let (Some(space), Some(project)) = (params["spaceId"].as_str(), params["projectId"].as_str())
+            && let Ok(known) = self.artifacts.project_plan_req_ids(space, project)
+        {
+            let stale = crate::living_docs::read::stale_req_ids(&reply, &known);
+            if stale.as_object().is_some_and(|m| !m.is_empty()) {
+                reply["staleReqIds"] = stale;
+            }
+        }
         Ok(RpcReply::Value(reply))
+    }
+
+    /// `RegisterLivingDoc`: a plain fn, so the arm adds nothing to `handle`'s frame.
+    fn register_living_doc(&self, params: serde_json::Value) -> Result<RpcReply, RpcError> {
+        let p: mast_proto::RegisterLivingDocParams = parse_params(params)?;
+        crate::living_docs::env::require_hosting(&self.workspace, &p.space_id).map_err(RpcError::Failed)?;
+        let store = self
+            .sessions
+            .agent_tokens()
+            .pending_handoffs
+            .living_docs()
+            .ok_or_else(|| RpcError::Failed("the living-docs ledger is unavailable on this engine".into()))?;
+        let snapshot = self.work_outline.snapshot(&p.space_id);
+        if !snapshot.item(&p.project_id).is_some_and(|item| item.is_project && item.archived_at.is_none()) {
+            return Err(RpcError::BadParams("projectId is not a live project".into()));
+        }
+        let env = crate::living_docs::env::LedgerEnv {
+            workspace: &self.workspace,
+            artifacts: &self.artifacts,
+            snapshot: &snapshot,
+            space_id: &p.space_id,
+        };
+        let reply = crate::living_docs::register::apply(&store, &env, &p).map_err(RpcError::Failed)?;
+        RpcReply::value(&reply)
     }
 
     /// `GetModelRecommendations`: behind a plain fn returning a boxed future, so the arm adds
@@ -2766,6 +2799,7 @@ impl RpcService for EngineRpc {
                 RpcReply::value(&headroom)
             }
             methods::GET_LIVING_DOCS => self.get_living_docs(&params),
+            methods::REGISTER_LIVING_DOC => self.register_living_doc(params),
             methods::GET_MODEL_STATS => {
                 let stats = crate::model_fit::read_model_stats(&self.workspace.store_root())
                     .map_err(|e| RpcError::Failed(e.to_string()))?;

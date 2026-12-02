@@ -15,9 +15,11 @@
 pub mod doc_gate;
 pub mod dreaming;
 pub mod drift;
+pub mod env;
 pub mod inventory;
 pub mod land;
 pub mod read;
+pub mod register;
 pub mod rules;
 pub mod staleness;
 pub mod store;
