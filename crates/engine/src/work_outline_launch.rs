@@ -2484,7 +2484,7 @@ No active workers.");
             })
         });
         // A launch the broker moved to another provider says so.
-        let detail = match ticket.rerouted {
+        let detail = match ticket.rerouted.as_deref() {
             Some(why) => {
                 let note = format!("Quota: {why}");
                 Some(match detail {
