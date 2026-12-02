@@ -1251,7 +1251,7 @@ async fn send_message_envelope_uses_report_to_parent_for_children_and_send_messa
         .unwrap()
         .to_owned();
     assert!(
-        peer_prompt.contains("Reply to it with the Mast `send_message` tool, chat chat-bet.]"),
+        peer_prompt.contains("Reply to it with the Mast `send_message` tool, chat chat-beta-2.]"),
         "{peer_prompt}"
     );
     assert!(!peer_prompt.contains("`report_to_parent`"), "{peer_prompt}");

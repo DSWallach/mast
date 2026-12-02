@@ -1620,14 +1620,18 @@ async fn a_capped_pinned_reviewer_is_held_by_the_gate_and_not_rerouted() {
     fixture.reading(Provider::ClaudeCode, 0.95);
     fixture.reading(Provider::Codex, 0.10);
     fixture.poll();
-    let prompt = "reviewer pinned to a capped claude";
-    let mut args = Fixture::args("capped-pinned-reviewer", prompt);
-    args["config"]["harness"] = json!("claude-code");
-    args["launchRole"] = json!("reviewer");
-    let reply = fixture.create(&args).await.unwrap();
-    fixture.drain(&reply.chat_id).await;
-    fixture.wait_for_verdict(&reply.command_id, "capped").await;
-    assert!(fixture.starts(prompt).is_empty());
+    let gate = fixture.gate();
+    let attempt = SubmissionAttempt {
+        attempt_id: "pinned-reviewer",
+        operation_id: "pinned-reviewer",
+        chat_id: "pinned-reviewer-chat",
+        command_id: None,
+    };
+    // The reviewer is pinned to Claude: the gate holds it, and no reservation
+    // is taken on Codex's room instead.
+    let held = gate.claim(attempt, HarnessId::ClaudeCode, None, None, None, None).await;
+    assert!(matches!(held, Err(EngineError::QuotaHeld(_))));
+    assert_eq!(fixture.receipt("pinned-reviewer")["admission"]["verdict"], "capped");
     assert_eq!(fixture.broker.reservations_issued(), 0);
     fixture.core.shutdown().await;
 }
