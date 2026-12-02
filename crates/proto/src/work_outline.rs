@@ -2211,10 +2211,11 @@ pub struct SetCoordinatorHandoffTokensParams {
 /// action only (hosts with [`crate::capabilities::ROLE_MODEL_DEFAULTS_V1`]); a
 /// retried operation id applies once, even after a later change.
 ///
-/// This is the only writer of these defaults. It also clears the value an
-/// older build kept in `managerDefaultModel` / `workerDefaultModel` /
-/// `workerContextWindow` (Space) or a Manager's `workerModel` (project) for the
-/// field it sets, so a cleared field does not read the old value back.
+/// When reading saved defaults, Mast can fill an unset field from the Space's
+/// `managerDefaultModel`, `workerDefaultModel`, or `workerContextWindow`, or
+/// from a project Manager's `workerModel`. Saving the corresponding field,
+/// including `inherit`, takes precedence for upgraded readers. The legacy
+/// value stays in storage and older peers can still use it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetRoleModelDefaultParams {
