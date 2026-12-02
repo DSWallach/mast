@@ -49,32 +49,30 @@ pub(super) fn apply(params: &mut Map<String, Value>, profile: &ContextProfile) {
 }
 
 fn apply_capabilities(params: &mut Map<String, Value>, caps: &[Capability]) {
-    {
-        let config = params.entry("config").or_insert_with(|| json!({}));
-        config["features.shell_tool"] = json!(caps.contains(&Capability::Shell));
-        config["web_search"] = json!(if caps.contains(&Capability::Web) {
-            "cached"
-        } else {
-            "disabled"
-        });
-        let subagents = caps.contains(&Capability::Subagents);
-        config["agents.enabled"] = json!(subagents);
-        if !subagents {
-            config["features.multi_agent"] = json!(false);
-            config["features.multi_agent_v2"] = json!(false);
-        }
-        config["features.browser_use"] = json!(caps.contains(&Capability::Browser));
-        if !caps.contains(&Capability::Browser) {
-            config["features.computer_use"] = json!(false);
-        }
-        for cap in caps {
-            match cap {
-                Capability::Search if !caps.contains(&Capability::Shell) => {
-                    warn_unmapped(HarnessId::Codex, "search without shell")
-                }
-                Capability::Unknown(name) => warn_unmapped(HarnessId::Codex, name),
-                _ => {}
+    let config = params.entry("config").or_insert_with(|| json!({}));
+    config["features.shell_tool"] = json!(caps.contains(&Capability::Shell));
+    config["web_search"] = json!(if caps.contains(&Capability::Web) {
+        "cached"
+    } else {
+        "disabled"
+    });
+    let subagents = caps.contains(&Capability::Subagents);
+    config["agents.enabled"] = json!(subagents);
+    if !subagents {
+        config["features.multi_agent"] = json!(false);
+        config["features.multi_agent_v2"] = json!(false);
+    }
+    config["features.browser_use"] = json!(caps.contains(&Capability::Browser));
+    if !caps.contains(&Capability::Browser) {
+        config["features.computer_use"] = json!(false);
+    }
+    for cap in caps {
+        match cap {
+            Capability::Search if !caps.contains(&Capability::Shell) => {
+                warn_unmapped(HarnessId::Codex, "search without shell")
             }
+            Capability::Unknown(name) => warn_unmapped(HarnessId::Codex, name),
+            _ => {}
         }
     }
 }
