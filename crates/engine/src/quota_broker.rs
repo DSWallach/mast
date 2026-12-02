@@ -810,6 +810,52 @@ fn resolve_model_scope(reading: &ProbeReading, model: Option<&str>) -> (Reservat
     }
 }
 
+/// [`resolve_model_scope`] for a launch on `provider`. A model-less launch on
+/// Antigravity (a failover destination: the pinned model belongs to another
+/// provider) is judged on the one model family with the most room, with
+/// account-wide windows, rather than on every window. Its Gemini weekly limit
+/// being spent must not cap Claude and GPT models that still have room. The
+/// launch can only go to that family, so only it is reserved against.
+fn resolve_scope_for(
+    provider: Provider,
+    reading: &ProbeReading,
+    model: Option<&str>,
+) -> (ReservationScope, Vec<usize>) {
+    let modelless = model.map(str::trim).is_none_or(str::is_empty);
+    if provider != Provider::Antigravity || !modelless {
+        return resolve_model_scope(reading, model);
+    }
+    let mut account_wide = Vec::new();
+    let mut families: Vec<(String, f32, Vec<usize>)> = Vec::new();
+    for (idx, w) in reading.windows.iter().enumerate() {
+        match &w.scope {
+            UsageWindowScope::AccountWide => account_wide.push(idx),
+            UsageWindowScope::ModelFamily(fam) => {
+                let fam = canonical_family(fam);
+                // A non-finite figure sorts last and fails the evaluation closed.
+                let used = if w.used_fraction.is_finite() { w.used_fraction } else { f32::INFINITY };
+                match families.iter_mut().find(|(name, _, _)| *name == fam) {
+                    Some((_, worst, indices)) => {
+                        *worst = worst.max(used);
+                        indices.push(idx);
+                    }
+                    None => families.push((fam, used, vec![idx])),
+                }
+            }
+        }
+    }
+    let Some((fam, _, indices)) = families
+        .into_iter()
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+    else {
+        return resolve_model_scope(reading, model);
+    };
+    let mut all = account_wide;
+    all.extend(indices);
+    all.sort_unstable();
+    (ReservationScope::Families(BTreeSet::from([fam])), all)
+}
+
 #[derive(Default)]
 struct State {
     active: bool,
@@ -1010,6 +1056,10 @@ fn window_hours(label: &str) -> Option<f32> {
     }
 }
 
+/// How long after a launch its usage may still be missing from a provider
+/// reading. A reservation older than this at observation time is dropped.
+const RESERVATION_SETTLE: Duration = Duration::from_secs(60);
+
 /// The 5-hour session window is the length `LAUNCH_COST` was sized for.
 const WINDOW_COST_REFERENCE_HOURS: f32 = 5.0;
 
@@ -1063,7 +1113,7 @@ fn evaluate_reading_for_model(
     model: Option<&str>,
     cost: f32,
 ) -> Option<(ReservationScope, EvaluatedSource)> {
-    let (res_scope, window_indices) = resolve_model_scope(reading, model);
+    let (res_scope, window_indices) = resolve_scope_for(provider, reading, model);
     if window_indices.is_empty() && reading.credit_budget_fraction.is_none() {
         return None;
     }
@@ -1591,11 +1641,14 @@ impl QuotaBroker {
             && authoritative_fraction(reading).is_some()
             && !reset_passed(reading, self.clock.now())
         {
-            let max_age = self.interval(provider);
+            // A reservation taken a settle period before this observation is
+            // already inside the reading's usage; keeping it would count the
+            // launch twice (94% used + 6% reserved read as 100%).
+            let settle = chrono::Duration::from_std(self.interval(provider).min(RESERVATION_SETTLE))
+                .unwrap_or_else(|_| chrono::Duration::zero());
             let pool = account.map(|account| account.pool);
             state.reservations.retain(|_, r| {
-                r.provider != provider || r.pool != pool
-                    || now - r.taken_at < max_age || r.taken_at >= observed_at
+                r.provider != provider || r.pool != pool || r.taken_at + settle >= observed_at
             });
         }
         let outcome = ProbeOutcome::of(&result);
@@ -1762,7 +1815,7 @@ impl QuotaBroker {
             return AutomaticTransferQuota::WaitForReading;
         };
         let cap = config.cap_for(config.policy, provider);
-        let (_, window_indices) = resolve_model_scope(reading, model);
+        let (_, window_indices) = resolve_scope_for(provider, reading, model);
         let applicable = window_indices
             .into_iter()
             .flat_map(|idx| {
@@ -2200,12 +2253,13 @@ impl QuotaBroker {
         // comparison instead, so the figure never contradicts the verdict.
         let (total, versus) = if !fit && u + f + c <= tenths(cap, true) {
             let exact = (f64::from(limiting.used) + f64::from(limiting.pending) + f64::from(limiting.cost)) * 100.0;
-            let digits = format!("{exact:.6}");
+            // A window cannot be more than full, so the sum shows at most 100%.
+            let digits = format!("{:.6}", exact.min(100.0));
             let digits = digits.trim_end_matches('0').trim_end_matches('.');
             let op = if exact > f64::from(cap) * 100.0 + 1e-9 { ">" } else { ">=" };
             (format!("{digits}%"), format!("{op} the {cap_text} hard cap"))
         } else {
-            (from_tenths(u + f + c), format!("vs the {cap_text} hard cap"))
+            (from_tenths((u + f + c).min(1000)), format!("vs the {cap_text} hard cap"))
         };
         let figure = format!(
             "{label} {} + {} in flight + {} launch cost = {total} {versus}",
@@ -2311,7 +2365,7 @@ impl QuotaBroker {
                     .providers
                     .get(&provider)
                     .and_then(|entry| entry.reading.as_ref())
-                    .map(|reading| resolve_model_scope(reading, target_model).0)
+                    .map(|reading| resolve_scope_for(provider, reading, target_model).0)
                     .unwrap_or(ReservationScope::All);
                 Some(Self::reserve_locked(
                     &mut state,
@@ -2581,7 +2635,7 @@ impl QuotaBroker {
         let Some(reading) = entry.reading.as_ref() else {
             return Some(next_poll);
         };
-        let (res_scope, window_indices) = resolve_model_scope(reading, model);
+        let (res_scope, window_indices) = resolve_scope_for(provider, reading, model);
         let conservative = res_scope == ReservationScope::All;
 
         // Each applicable source carries its window scope so we only count
@@ -4825,6 +4879,111 @@ mod tests {
             credit_budget_fraction: None,
             models: models.iter().map(|s| (*s).into()).collect(),
         }
+    }
+
+    fn agy_split_reading(gemini_week: f32, claude_gpt: f32) -> Result<ProbeReading, ProbeError> {
+        Ok(ProbeReading {
+            windows: vec![
+                agy_window("Gemini Models · Week", "Gemini Models", gemini_week, None, &["Gemini 4 Neon"]),
+                agy_window(
+                    "Claude and GPT models · 5h",
+                    "Claude and GPT models",
+                    claude_gpt,
+                    None,
+                    &["Claude Sonnet 5.5", "GPT 4o"],
+                ),
+            ],
+            credit_budget_fraction: None,
+        })
+    }
+
+    #[test]
+    fn a_spent_gemini_week_does_not_cap_antigravity_as_a_failover_destination() {
+        let (b, _c, readings, _) = rig(None);
+        set(&readings, 0.0, 0.1, 0.1);
+        readings
+            .lock()
+            .unwrap()
+            .insert(Provider::Antigravity, agy_split_reading(1.0, 0.2));
+        b.set_orchestration_active(true);
+        b.poll_due();
+        // A model-less launch is judged on the family with room, not all windows.
+        let (decision, _) = b.preview_launch_explained(Provider::Codex, None, 0.02, &[Provider::Antigravity]);
+        assert_eq!(decision, Decision::Dispatch(Provider::Antigravity));
+        let seen = b.effective_fraction_for_model(Provider::Antigravity, None).unwrap();
+        assert!((seen - 0.2).abs() < 1e-6, "{seen}");
+        // The exhausted Gemini family itself stays capped when asked for by model.
+        let (decision, _) = b.preview_launch_explained(
+            Provider::Antigravity,
+            Some("gemini-4-neon"),
+            0.02,
+            &[Provider::Antigravity],
+        );
+        assert!(matches!(decision, Decision::PauseAll { .. }));
+        // Every family spent still caps the provider.
+        readings
+            .lock()
+            .unwrap()
+            .insert(Provider::Antigravity, agy_split_reading(1.0, 1.0));
+        b.invalidate_reading(Provider::Antigravity, &Source::Default);
+        b.poll_due();
+        let (decision, _) = b.preview_launch_explained(Provider::Codex, None, 0.02, &[Provider::Antigravity]);
+        assert!(matches!(decision, Decision::PauseAll { .. }));
+    }
+
+    #[test]
+    fn a_reservation_older_than_the_settle_is_not_counted_again_after_a_fresh_reading() {
+        let (b, clock, readings, _) = rig(None);
+        set(&readings, 0.1, 0.94, 0.1);
+        b.set_orchestration_active(true);
+        b.poll_due();
+        clock.advance(Duration::from_secs(20));
+        for _ in 0..3 {
+            b.reserve(Provider::ClaudeCode, 0.02);
+        }
+        assert!((b.effective_fraction(Provider::ClaudeCode).unwrap() - 1.0).abs() < 1e-5);
+        // The next poll (90s) reads the launches' usage, so 94% stays 94%.
+        clock.advance(Duration::from_secs(70));
+        b.poll_due();
+        let seen = b.effective_fraction(Provider::ClaudeCode).unwrap();
+        assert!((seen - 0.94).abs() < 1e-5, "{seen}");
+    }
+
+    #[test]
+    fn a_reservation_inside_the_settle_still_counts_after_a_fresh_reading() {
+        let (b, clock, readings, _) = rig(None);
+        set(&readings, 0.1, 0.5, 0.1);
+        b.set_orchestration_active(true);
+        b.poll_due();
+        clock.advance(Duration::from_secs(80));
+        b.reserve(Provider::ClaudeCode, 0.02);
+        clock.advance(Duration::from_secs(10));
+        b.poll_due();
+        let seen = b.effective_fraction(Provider::ClaudeCode).unwrap();
+        assert!((seen - 0.52).abs() < 1e-5, "{seen}");
+    }
+
+    #[test]
+    fn the_capped_note_never_shows_a_total_above_a_full_window() {
+        let (b, _c, readings, _) = rig(None);
+        set(&readings, 0.0, 0.1, 0.1);
+        readings
+            .lock()
+            .unwrap()
+            .insert(Provider::Antigravity, agy_split_reading(1.0, 0.2));
+        b.set_orchestration_active(true);
+        b.poll_due();
+        b.reserve(Provider::Antigravity, 0.01);
+        let state = b.lock_state();
+        let note = b.pinned_state_locked(
+            &state,
+            &b.config(),
+            Provider::Antigravity,
+            Some("gemini-4-neon"),
+            0.02,
+            b.clock.now(),
+        );
+        assert!(!note.contains("101%") && note.contains("= 100%"), "{note}");
     }
 
     #[test]
