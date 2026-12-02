@@ -35,6 +35,11 @@ pub fn require_hosting(workspace: &WorkspaceHost, space_id: &str) -> Result<mast
     Ok(space)
 }
 
+// NOTE: the hash is `git hash-object` of the working-tree file in the Space
+// folder, while the land hook records committed blob hashes. A dirty checkout
+// can therefore record a hash that differs from the committed one until the
+// next land overwrites it. Harmless today: staleness compares the parent and
+// after blobs, not this value.
 fn repo_file_hash(root: &Path, rel: &str) -> Result<Option<String>, String> {
     let root = root.canonicalize().map_err(|e| format!("project folder: {e}"))?;
     let Ok(file) = root.join(rel).canonicalize() else {

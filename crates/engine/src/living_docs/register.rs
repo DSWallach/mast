@@ -151,6 +151,10 @@ pub fn apply(
         let changed = store.unregister(project, &doc_id, keep)?;
         RegisterLivingDocReply { row: current_row(), changed, replayed: false }
     };
+    // `replayed()` ran before the write and `mark_applied` runs after it. A crash
+    // between the two, or a `mark_applied` error, fails the call although the
+    // write happened. The retry then reports `changed: false`, so it is safe,
+    // but the first caller sees a failure.
     env.mark_applied(project, operation_id, &inputs)?;
     Ok(reply)
 }
