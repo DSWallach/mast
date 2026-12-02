@@ -2458,6 +2458,22 @@ impl WorkspaceHost {
         self.read(|doc| doc.work_item_space(work_item_id))
     }
 
+    pub(crate) fn prepare_launch_instruction_revision(
+        &self,
+        params: &mast_proto::CreateInstructionRevisionParams,
+    ) -> Result<mast_proto::InstructionRevisionBody, mast_proto::WorkOutlineError> {
+        self.read(|doc| doc.instruction_revision_body(params, crate::now_ms()))
+    }
+
+    pub(crate) fn save_launch_instruction_revision(
+        &self,
+        params: &mast_proto::CreateInstructionRevisionParams,
+        actor: &mast_proto::WorkOutlineActor,
+        body: mast_proto::InstructionRevisionBody,
+    ) -> Result<String, mast_proto::WorkOutlineError> {
+        self.mutate(|doc| doc.save_instruction_revision(params, actor, crate::now_ms(), Some(body)))
+    }
+
     /// A live instruction revision with its integrity verified.
     pub fn instruction_revision(
         &self,

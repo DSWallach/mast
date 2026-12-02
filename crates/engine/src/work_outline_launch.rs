@@ -339,8 +339,12 @@ fn ledger_launch_inputs_key(inputs_hash: &str, operation_id: &str) -> String {
     )
 }
 
-fn manager_recovery_key(operation: &str) -> String {
-    format!("{}manager-handoff-recovery:{operation}", crate::work_outline::LEDGER_KEY_PREFIX)
+fn manager_recovery_key(alias: &str, original: &str) -> String {
+    format!(
+        "{}manager-handoff-recovery:{alias}:{}",
+        crate::work_outline::LEDGER_KEY_PREFIX,
+        derive_id(original, "manager-handoff-alias"),
+    )
 }
 
 /// Ledger key: this operation is about to create the worktree at `path`
@@ -377,6 +381,8 @@ pub enum LaunchStep {
     Assigned,
     BindingCaptured,
     WorkersTransferred,
+    /// A reopened Manager operation is durably bound to the original launch.
+    ManagerRecoveryClaimed,
     RevisionCreated,
     RevisionApplied,
     /// The provisional chat, its binding and records are saved (role launches).
@@ -1163,23 +1169,24 @@ impl WorkItemLaunchService {
         let mut legacy_recovery = false;
         let tokens = self.sessions.agent_tokens();
         let mut saved_transfer = None;
+        // Startup may complete the canonical operation after the reopened
+        // request saved its alias, but before that request recorded a reply.
+        // Resolve the alias against the canonical successor on the source.
+        if !swap
+            && let Some(to) = self.workspace.superseded_by(source)
+            && let Some(binding) = self.workspace.chat_execution_binding(&to)
+            && let Some(op) = binding.operation_id
+            && derive_id(&op, roles::CHAT) == to
+            && self.workspace.ledger_holds(&manager_recovery_key(&p.operation_id, &op))
+        {
+            self.claim_inputs(&p.operation_id, &submitted_hash)?;
+            return self.finish_committed_manager_handoff(wakes, source, &to, &op);
+        }
         if !swap
             && let Some(operation) = self
                 .workspace
                 .completed_hand_off_retry_operation(source, &requested_successor)
         {
-            if self
-                .workspace
-                .ledger_holds(&manager_recovery_key(&p.operation_id))
-            {
-                self.claim_inputs(&p.operation_id, &submitted_hash)?;
-                return self.finish_committed_manager_handoff(
-                    wakes,
-                    source,
-                    &derive_id(&operation, roles::CHAT),
-                    &operation,
-                );
-            }
             successor.operation_id = operation;
         } else if !swap {
             let pending = self.workspace.part_done_hand_off_from(source);
@@ -1208,7 +1215,7 @@ impl WorkItemLaunchService {
                     }
                     if has_turn {
                         if p.operation_id != *op {
-                            self.claim_manager_recovery(&p.operation_id, &submitted_hash)?;
+                            self.claim_manager_recovery(&p.operation_id, &submitted_hash, op)?;
                         }
                         return self
                             .finish_saved_manager_handoff(
@@ -1238,7 +1245,7 @@ impl WorkItemLaunchService {
                     }
                     let (space, item) = self.validate_saved_manager_handoff(manager, &reserved)?;
                     if p.operation_id != *op {
-                        self.claim_manager_recovery(&p.operation_id, &submitted_hash)?;
+                        self.claim_manager_recovery(&p.operation_id, &submitted_hash, op)?;
                     }
                     saved_transfer = tokens.pending_handoffs.manager_transfer(
                         source,
@@ -1291,13 +1298,19 @@ impl WorkItemLaunchService {
         .await
     }
 
-    fn claim_manager_recovery(&self, operation: &str, hash: &str) -> Result<(), WorkOutlineError> {
-        check_operation_id(operation)?;
-        self.claim_inputs(operation, hash)?;
+    fn claim_manager_recovery(
+        &self,
+        alias: &str,
+        hash: &str,
+        original: &str,
+    ) -> Result<(), WorkOutlineError> {
+        check_operation_id(alias)?;
+        self.claim_inputs(alias, hash)?;
         self.workspace
-            .ledger_mark(&manager_recovery_key(operation))
-            .map(drop)
-            .map_err(engine_error)
+            .ledger_mark(&manager_recovery_key(alias, original))
+            .map_err(engine_error)?;
+        self.workspace.persist_registry_now().map_err(engine_error)?;
+        self.checkpoint(LaunchStep::ManagerRecoveryClaimed)
     }
 
     fn has_handoff_turn(
@@ -2372,17 +2385,15 @@ No active workers.");
         // A retry keeps the immutable revision its operation already wrote,
         // so project instructions edited since cannot block recovery after
         // workers moved.
-        if manager_role.is_some() && existing_revision.is_none() {
-            let role = self
-                .workspace
-                .standing_role(mast_proto::StandingRoleKind::Manager, &p.work_item_id);
-            let entries = mast_proto::stack_manager_role_entry(
-                snapshot
-                    .effective_instructions(&p.work_item_id)
-                    .revision_entries(),
-                role.as_ref(),
-            );
-            let body = mast_proto::build_revision_body(entries)?;
+        let revision_params = CreateInstructionRevisionParams {
+            work_item_id: p.work_item_id.clone(),
+            operation_id: op.to_owned(),
+            role: manager_role,
+            base_revision_id: None,
+            directives: true,
+        };
+        let prepared_revision = if manager_role.is_some() && existing_revision.is_none() {
+            let body = self.workspace.prepare_launch_instruction_revision(&revision_params)?;
             let envelope = mast_proto::InstructionEnvelope::from_revision("preflight", &body)
                 .map_err(|err| error(WorkOutlineErrorCode::Invalid, err.to_string()))?;
             let support = self.sessions.instruction_support(harness).map_err(|err| {
@@ -2393,7 +2404,21 @@ No active workers.");
             })?;
             crate::instruction_delivery::check_support(harness, &support, &envelope)
                 .map_err(|message| error(WorkOutlineErrorCode::Capability, message))?;
-        }
+            Some(body)
+        } else {
+            None
+        };
+        let saved_automatic_command = if automatic.is_some()
+            && let Some(scope) = manager_reservation_scope.as_deref()
+            && let Some(pending) = self.workspace.pending_standing_hand_off(
+                mast_proto::StandingRoleKind::Manager, scope,
+            )
+            && self.has_handoff_turn(&pending)?
+        {
+            self.doc_host.message_command_state(&chat_id, &message_id).map_err(engine_error)?.0
+        } else {
+            None
+        };
 
         if let Some(source) = swap_source {
             self.check_worker_swap_source(source, &chat_id, op, Some(&p.work_item_id))?;
@@ -2653,7 +2678,7 @@ No active workers.");
                 .check_standing_role_hand_off(source, &chat_id, None)
                 .map_err(conflict)?;
         }
-        if let Some((wakes, source, _, _)) = hand_off {
+        if saved_automatic_command.is_none() && let Some((wakes, source, _, _)) = hand_off {
             // The summary is the predecessor's own words: history. A seed that
             // already carries the header is not labelled twice.
             let header = history_header_prefix(&request.prompt);
@@ -2700,18 +2725,13 @@ No active workers.");
 
         // ── 6. revision + launch application (only with instructions) ──
         let (revision_id, application_id, payload) = if deliver_instructions {
-            let revision_id = self
-                .mutate(WorkOutlineMutation::CreateInstructionRevision(
-                    CreateInstructionRevisionParams {
-                        work_item_id: p.work_item_id.clone(),
-                        operation_id: op.to_owned(),
-                        role: manager_role,
-                        base_revision_id: None,
-                        // A launch runs on this host, which reads version 2.
-                        directives: true,
-                    },
-                ))?
-                .into_revision_id()?;
+            let revision_id = match prepared_revision {
+                Some(body) => self.workspace.save_launch_instruction_revision(
+                    &revision_params, &self.actor(), body,
+                )?,
+                None => self.mutate(WorkOutlineMutation::CreateInstructionRevision(revision_params))?
+                    .into_revision_id()?,
+            };
             self.checkpoint(LaunchStep::RevisionCreated)?;
             let application_id = self
                 .mutate(WorkOutlineMutation::ApplyInstructionRevision(
@@ -2804,11 +2824,12 @@ No active workers.");
         self.doc_host.quota_store()
             .bind_quota_operation(&chat_id, &message_id, op)
             .map_err(|error| engine_error(error.into()))?;
+        let payload = saved_automatic_command.map_or(payload, |entry| entry.payload);
         self.ensure_turn_queued(&chat_id, &command_id, &message_id, payload)?;
-        if manager_manual {
-            // The command is the recovery journal. Persist it before workers
-            // or their pending wakes move. The reservation holds dispatch until
-            // role commit, including across a crash or a cancelled request.
+        if manager_reservation_scope.is_some() && (manager_manual || automatic.is_some()) {
+            // The launch command is the recovery journal. Manual transfer
+            // must save it before moving workers. Automatic recovery reuses
+            // that exact command once it exists.
             self.doc_host.persist_chat_now(&chat_id).map_err(engine_error)?;
         }
         self.checkpoint(LaunchStep::TurnQueued)?;
