@@ -373,8 +373,10 @@ fn overlay(base: &ContextProfile, over: &ContextProfile, set: &toml::Table) -> C
     let mut merged = base.clone();
     if has("budget_tokens") { merged.budget_tokens = over.budget_tokens.or(merged.budget_tokens); }
     if has("tiers") { merged.tiers = over.tiers.or(merged.tiers); }
-    if has("variant") { merged.variant = over.variant.or(merged.variant); }
-    if has("deliver") { merged.deliver = over.deliver.or(merged.deliver); }
+    if set.get("variant").and_then(|v| v.as_str()).is_some_and(|v| matches!(v, "auto" | "short" | "full")) {
+        merged.variant = over.variant;
+    }
+    if set.get("deliver").is_some_and(|v| v.is_bool()) { merged.deliver = over.deliver; }
     if has("capabilities") { merged.capabilities = over.capabilities.clone().or(merged.capabilities); }
     if has("servers") { merged.servers = over.servers.clone().or(merged.servers); }
     if has("settings_sources") { merged.settings_sources = over.settings_sources.clone().or(merged.settings_sources); }
@@ -1051,9 +1053,8 @@ mod tests {
         );
         assert!(!diagnostics.is_empty());
         let worker = set.for_role(ProfileRole::Worker);
-        assert_eq!(worker.variant, set.for_role(ProfileRole::Lead).variant, "the default's variant stays");
-        assert!(worker.variant.is_some());
-        assert_eq!(worker.deliver, Some(true));
+        assert_eq!(worker.variant, VariantChoice::Short, "the default's variant stays");
+        assert!(worker.deliver, "the default's deliver stays");
     }
 
     #[test]
