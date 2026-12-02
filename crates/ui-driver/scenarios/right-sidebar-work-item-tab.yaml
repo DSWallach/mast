@@ -1,0 +1,74 @@
+# Right sidebar '+' menu: open the active chat's work item as a full-page tab.
+# Verifies:
+# 1. '+' offers "Work item" when the chat has a work item and opens the full WorkItemDetails view.
+# 2. Clicking "Work item" again focuses the existing tab instead of opening a duplicate.
+# 3. '+' hides "Work item" when a chat has no work item.
+# 4. Returning to the first chat keeps its open work item tab.
+name: right-sidebar-work-item-tab
+world: { preset: small, seed: 1 }
+screenshot: every-step
+steps:
+  - open: { chat: "Review the workspace" }
+    caption: Open Review the workspace (assigned to Add search to the sidebar).
+  - key: "mod-r"
+    caption: Open the right sidebar.
+  - click: "#right-surface-item-tab"
+    caption: Select the sticky Item tab so the '+' menu button is shown.
+  - click: "#right-surface-add"
+    caption: Open the right sidebar '+' menu.
+  - expect:
+      visible: "#right-plus-work-item-row"
+    criterion: right-sidebar-work-item.menu-entry
+    caption: The '+' menu offers the Work item entry for a chat with a work item.
+  - click: "#right-plus-work-item-row"
+    caption: Click Work item to open the chat's work item in a right-sidebar tab.
+  - expect:
+      visible: "#work-item-details"
+    criterion: right-sidebar-work-item.full-view
+    caption: The full WorkItemDetails view renders inside the right-sidebar tab.
+  - expect:
+      visible: "#work-item-start-chat"
+    caption: Full work item actions (Start Chat) are present in the tab.
+  - expect:
+      visible: "#details-expand-all"
+    caption: Full work item section controls (Expand all) are present in the tab.
+  - click: "#right-surface-add"
+    caption: Reopen the '+' menu.
+  - click: "#right-plus-settings-row"
+    caption: Open Settings so the Work item tab is no longer active.
+  - expect:
+      not_visible: "#work-item-details"
+    caption: Settings is active instead of the Work item tab.
+  - click: "#right-surface-add"
+    caption: Open '+' again to focus the existing Work item tab.
+  - click: "#right-plus-work-item-row"
+    caption: Click Work item again.
+  - expect:
+      visible: "#work-item-details"
+    criterion: right-sidebar-work-item.focus-existing
+    caption: Clicking Work item again focuses the already-open tab.
+  - expect:
+      not_visible: "#right-surface-tab-2"
+    criterion: right-sidebar-work-item.no-duplicate
+    caption: Only two tabs exist (Work item and Settings); no duplicate tab was opened.
+  - click: "button[name='Fresh chat']"
+    caption: Switch to Fresh chat, which has no assigned work item.
+  - key: "mod-r"
+    caption: Open the right sidebar on Fresh chat.
+  - click: "#right-surface-item-tab"
+    caption: Select the sticky Item tab so '+' is shown.
+  - click: "#right-surface-add"
+    caption: Open the '+' menu on Fresh chat.
+  - expect:
+      visible: "#right-plus-settings-row"
+    caption: The '+' menu opens normally with Settings.
+  - expect:
+      not_visible: "#right-plus-work-item-row"
+    criterion: right-sidebar-work-item.hidden-when-unassigned
+    caption: Work item is hidden when the chat has no work item.
+  - click: "button[name='Review the workspace']"
+    caption: Switch back to Review the workspace.
+  - expect:
+      visible: "#work-item-details"
+    criterion: right-sidebar-work-item.persisted-per-chat
+    caption: The open Work item tab persisted for Review the workspace.
