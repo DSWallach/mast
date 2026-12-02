@@ -39,9 +39,10 @@ pub struct AgentToolsInjection {
 }
 
 impl AgentToolsInjection {
-    /// Select the input schema profile for this harness.
-    pub fn configure_catalog(&mut self, harness: mast_proto::HarnessId) {
-        if harness == mast_proto::HarnessId::Antigravity {
+    /// Autonomous runs use Compact on every harness. Antigravity also
+    /// needs Compact for interactive runs to fit its declaration budget.
+    pub fn configure_catalog(&mut self, harness: mast_proto::HarnessId, autonomous: bool) {
+        if autonomous || harness == mast_proto::HarnessId::Antigravity {
             self.env.insert("MAST_MCP_CATALOG".into(), "compact".into());
         }
     }
@@ -248,15 +249,18 @@ mod tests {
     }
 
     #[test]
-    fn catalog_profile_is_compact_only_for_antigravity() {
+    fn autonomous_and_antigravity_runs_use_compact_catalogs() {
         for harness in mast_proto::HarnessId::ALL {
-            let mut injection = injection();
-            injection.configure_catalog(harness);
-            assert_eq!(
-                injection.env.get("MAST_MCP_CATALOG").map(String::as_str),
-                (harness == mast_proto::HarnessId::Antigravity).then_some("compact")
-            );
-            assert!(!injection.env.contains_key("MAST_AGENT_ROLE"));
+            for autonomous in [false, true] {
+                let mut injection = injection();
+                injection.configure_catalog(harness, autonomous);
+                assert_eq!(
+                    injection.env.get("MAST_MCP_CATALOG").map(String::as_str),
+                    (autonomous || harness == mast_proto::HarnessId::Antigravity).then_some("compact"),
+                    "{harness:?}, autonomous={autonomous}"
+                );
+                assert!(!injection.env.contains_key("MAST_AGENT_ROLE"));
+            }
         }
     }
 

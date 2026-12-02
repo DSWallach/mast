@@ -627,7 +627,11 @@ impl SessionsEngine {
             .inner
             .agent_tokens
             .mint(chat_id, run_id, &space_id, &self.inner.device_id);
-        let mut injection = launch.injection_for_harness(lease.token(), harness.id())?;
+        let mut injection = launch.injection_for_harness(
+            lease.token(),
+            harness.id(),
+            chat.parent_chat_id.is_some(),
+        )?;
         // The harness scrubs a sandboxed worker's child environment (P12) only
         // on this flag; it cannot see roles itself.
         stamp_worker_flag(&mut injection, self.is_task_worker_chat(&chat, &space_id));

@@ -30,6 +30,13 @@ variables are ignored). It is launched with:
 | `MAST_PEER_URL` / `MAST_PEER_TOKEN` | Legacy way to configure a peer MCP server. Prefer `mast mcp --peer NAME` for a pairing saved on this device. |
 | `MAST_AGENT_TOKEN` | Engine-minted per-Run capability token (revoked at Run end). |
 
+Child runs use the Compact schema profile across supported harnesses. Parentless
+runs keep the usual profile, including Compact for Antigravity. The engine
+resolves tool access separately. A child with a Worker launch role uses the
+Worker catalog when its work item has no task spec. Reviewer or Verifier
+launches use the Verifier catalog, and standing Manager and Lead roles retain
+their orchestration catalogs.
+
 To dispatch workers to a saved paired device, explicitly register a separate
 stdio server in Claude Code or Codex. In both, set the command to your
 installed Mast executable and the arguments to `["mcp", "--peer", "NAME"]`.

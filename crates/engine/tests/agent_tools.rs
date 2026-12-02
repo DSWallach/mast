@@ -453,6 +453,7 @@ async fn new_and_recovered_chats_get_run_scoped_tools() {
     assert_eq!(tools.args, vec!["mcp".to_owned()]);
     let token = tools.env["MAST_AGENT_TOKEN"].clone();
     assert_eq!(tools.env["MAST_IPC_PORT"], "27999");
+    assert!(!tools.env.contains_key("MAST_MCP_CATALOG"));
     assert_eq!(tokens.live_count(), 1);
 
     let origin = rig
@@ -464,6 +465,7 @@ async fn new_and_recovered_chats_get_run_scoped_tools() {
         .await
         .expect("a live Run's token authenticates");
     assert_eq!(origin["chatId"], CHAT);
+    assert!(origin.get("catalogRole").is_none());
     assert_eq!(origin["spaceId"], SPACE);
     assert_eq!(origin["deviceId"], rig.core.device_id);
     assert!(!origin["runId"].as_str().unwrap().is_empty());
@@ -13253,6 +13255,40 @@ async fn a_verifier_reads_the_builds_of_its_own_work_item_only() {
         let refused = tool(&rig, here.token(), name, json!({ "jobId": job })).await.unwrap_err();
         assert!(refused.contains("not available to this role"), "{name}: {refused}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_launched_child_without_a_task_spec_authenticates_as_worker() {
+    let rig = rig().await;
+    let item = create_item(&rig, "catalog-item", "Catalog", None).await;
+    assign_chat(&rig, "catalog-parent", CHAT, &item).await;
+    let lease = build_token(&rig, CHAT);
+    let mut args = launch_args("catalog-worker", &item, "workspace-write");
+    args["separate"] = json!(true);
+    let reply = tool(&rig, lease.token(), "chat_launch_child_for_item", args).await.unwrap();
+    let chat = reply["chatId"].as_str().unwrap();
+    assert_eq!(rig.core.workspace.chat_launch_role(chat).as_deref(), Some("worker"));
+
+    wait_for(
+        || !rig.harness.spawns.lock().unwrap().is_empty(),
+        "worker harness spawn",
+    )
+    .await;
+    let Spawn::WithTools { tools, .. } = rig.harness.spawns.lock().unwrap()[0].clone() else {
+        panic!("worker must receive Mast agent tools");
+    };
+    assert_eq!(tools.env["MAST_MCP_CATALOG"], "compact");
+
+    let token = &tools.env["MAST_AGENT_TOKEN"];
+    let origin = rig.client
+        .call(mast_proto::agent_tools::AUTHENTICATE_METHOD, json!({ "token": token }))
+        .await
+        .unwrap();
+    assert_eq!(origin["chatId"], chat);
+    assert_eq!(origin["catalogRole"], "worker");
+    let refused = tool(&rig, token, "work_outline_set_status", json!({})).await.unwrap_err();
+    assert!(refused.contains("not available to this role"), "{refused}");
+    rig.harness.release.notify_one();
 }
 
 #[tokio::test(flavor = "multi_thread")]
