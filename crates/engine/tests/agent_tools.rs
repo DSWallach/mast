@@ -11180,6 +11180,34 @@ async fn await_background_declares_a_capped_wait_for_this_chat() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_finished_watched_job_wakes_the_chat_and_clears_its_waiting_state() {
+    let rig = rig().await;
+    let chat = "chat-job-wake";
+    rig.core.workspace.create_chat(chat, Some(SPACE), Some(&rig.core.device_id), None, None).unwrap();
+    let lease = rig.core.sessions.agent_tokens().mint(chat, "job-wake", SPACE, &rig.core.device_id);
+    let name = format!("jobwake-{}", unique_key("n"));
+    let reply = tool(
+        &rig,
+        lease.token(),
+        "await_background",
+        json!({ "reason": "nextest on slot h", "maxMinutes": 30, "job": { "host": "local", "name": name, "slot": "h" } }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply["watching"], true);
+    let waits = mast_engine::agent_tools::chat_job_waits(chat);
+    assert_eq!(waits.len(), 1);
+    assert_eq!(waits[0].slot.as_deref(), Some("h"));
+    assert!(tool(&rig, lease.token(), "await_background", json!({ "reason": "x", "maxMinutes": 1, "job": { "host": "-oProxy", "name": "a" } })).await.is_err());
+    let id = mast_proto::work_outline::derive_id(&format!("{chat}:{name}"), "job-wake");
+    assert_eq!(wake_count(&rig, chat, &id), 0, "still running: no wake");
+    std::fs::write(format!("/tmp/{name}.done"), "name=x\nexit=0\n").unwrap();
+    wait_for(|| wake_count(&rig, chat, &id) == 1, "the job-finish wake").await;
+    wait_for(|| mast_engine::agent_tools::chat_job_waits(chat).is_empty(), "the waiting state to clear").await;
+    let _ = std::fs::remove_file(format!("/tmp/{name}.done"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn run_command_wakes_the_chat_once_with_the_exit_code_and_failure_summary() {
     let rig = rig().await;
     configure_command_chat(&rig, CHAT, command_config(true, false, SandboxLevel::WorkspaceWrite));

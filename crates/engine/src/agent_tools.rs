@@ -53,7 +53,7 @@ use sha2::{Digest, Sha256};
 
 mod archive;
 mod await_background;
-pub use await_background::{clear_awaiting_background, declare_awaiting_background, is_awaiting_background};
+pub use await_background::{chat_job_waits, JobWait, clear_awaiting_background, declare_awaiting_background, is_awaiting_background};
 mod codespace;
 mod approved_build;
 mod directive_tools;

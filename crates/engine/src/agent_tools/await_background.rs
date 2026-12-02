@@ -11,6 +11,81 @@ use serde_json::{Value, json};
 
 use super::{AgentToolError, AgentToolsService, CallContext, lock, parse_args};
 
+/// How often a watched job's completion receipt is checked.
+const JOB_POLL: std::time::Duration = std::time::Duration::from_secs(15);
+/// The longest a job is watched before the chat is woken to look itself.
+const JOB_WATCH_MAX_MS: i64 = 4 * 60 * 60_000;
+
+/// A background job a chat waits on, as the engine shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobWait {
+    pub host: String,
+    pub name: String,
+    pub slot: Option<String>,
+    pub since_ms: i64,
+}
+
+fn job_waits() -> &'static Mutex<HashMap<String, Vec<JobWait>>> {
+    static WAITS: OnceLock<Mutex<HashMap<String, Vec<JobWait>>>> = OnceLock::new();
+    WAITS.get_or_init(Default::default)
+}
+
+/// The jobs `chat_id` is waiting on, so the chat list and header can show
+/// "waiting on build" apart from idle.
+pub fn chat_job_waits(chat_id: &str) -> Vec<JobWait> {
+    lock(job_waits()).get(chat_id).cloned().unwrap_or_default()
+}
+
+fn forget_job(chat_id: &str, name: &str) {
+    let mut waits = lock(job_waits());
+    if let Some(list) = waits.get_mut(chat_id) {
+        list.retain(|job| job.name != name);
+        if list.is_empty() {
+            waits.remove(chat_id);
+        }
+    }
+}
+
+/// The completion receipt of a job, or `None` while it runs (or the host
+/// cannot be reached). `local` reads `/tmp/<name>.done` on this machine.
+fn read_done(host: &str, name: &str) -> Option<String> {
+    let path = format!("/tmp/{name}.done");
+    let text = if host == "local" {
+        std::fs::read_to_string(&path).ok()?
+    } else {
+        let out = std::process::Command::new("ssh")
+            .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", host, "cat", &path])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    (!text.trim().is_empty()).then_some(text)
+}
+
+fn valid_token(value: &str, extra: &[char]) -> bool {
+    !value.is_empty()
+        && !value.starts_with('-')
+        && value.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-' || extra.contains(&c))
+}
+
+fn job_wake_text(job: &JobWait, receipt: Option<&str>) -> String {
+    let slot = job.slot.as_deref().map(|s| format!(" (slot {s})")).unwrap_or_default();
+    match receipt {
+        Some(receipt) => format!(
+            "Background job {}{slot} on {} finished. Completion receipt:\n{}\nContinue your work with its result.",
+            job.name, job.host, receipt.trim()
+        ),
+        None => format!(
+            "Background job {}{slot} on {} was still running after the engine's watch limit. Check it with `scripts/remote-cargo.sh status {} {}`.",
+            job.name, job.host, job.host, job.name
+        ),
+    }
+}
+
 /// The longest a declared background wait mutes auto-continue.
 pub(super) const MAX_MINUTES: u64 = 60;
 
@@ -67,7 +142,7 @@ pub fn declare_awaiting_background(chat_id: &str, now_ms: i64, max_minutes: u64)
 }
 
 pub fn is_awaiting_background(chat_id: &str, now_ms: i64) -> bool {
-    lock(declared()).is_awaiting(chat_id, now_ms)
+    lock(declared()).is_awaiting(chat_id, now_ms) || !chat_job_waits(chat_id).is_empty()
 }
 
 /// A new turn of the chat, which began at `turn_started_ms`, ends the
@@ -83,6 +158,16 @@ pub fn clear_awaiting_background(chat_id: &str, turn_started_ms: Option<i64>) {
 struct Args {
     reason: String,
     max_minutes: u64,
+    /// A remote-cargo job to watch: the chat is woken when it finishes.
+    job: Option<JobArg>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JobArg {
+    host: String,
+    name: String,
+    slot: Option<String>,
 }
 
 impl AgentToolsService {
@@ -96,7 +181,71 @@ impl AgentToolsService {
             chrono::Utc::now().timestamp_millis(),
             args.max_minutes,
         );
-        Ok(json!({"awaiting": true, "maxMinutes": minutes}))
+        let mut reply = json!({"awaiting": true, "maxMinutes": minutes});
+        if let Some(job) = args.job {
+            if !valid_token(&job.host, &['@', ':']) || !valid_token(&job.name, &[]) {
+                return Err(AgentToolError::invalid("job host and name must be plain tokens (letters, digits, . _ -)"));
+            }
+            if job.slot.as_deref().is_some_and(|slot| !valid_token(slot, &[])) {
+                return Err(AgentToolError::invalid("job slot must be a plain token"));
+            }
+            let chat_id = context.grant.chat_id.clone();
+            let wait = JobWait { host: job.host, name: job.name, slot: job.slot, since_ms: chrono::Utc::now().timestamp_millis() };
+            self.watch_job(&chat_id, wait);
+            reply["watching"] = json!(true);
+        }
+        Ok(reply)
+    }
+
+    /// Registers the watch (once per chat and job name) and starts the poller
+    /// that wakes the chat when the completion receipt appears.
+    fn watch_job(&self, chat_id: &str, wait: JobWait) {
+        {
+            let mut waits = lock(job_waits());
+            let list = waits.entry(chat_id.to_owned()).or_default();
+            if list.iter().any(|job| job.name == wait.name) {
+                return;
+            }
+            list.push(wait.clone());
+        }
+        let (Some(doc_host), Ok(handle)) = (self.doc_host.clone(), tokio::runtime::Handle::try_current()) else {
+            forget_job(chat_id, &wait.name);
+            return;
+        };
+        let workspace = self.workspace.clone();
+        let chat_id = chat_id.to_owned();
+        std::thread::spawn(move || {
+            let receipt = loop {
+                if let Some(receipt) = read_done(&wait.host, &wait.name) {
+                    break Some(receipt);
+                }
+                if chrono::Utc::now().timestamp_millis() - wait.since_ms > JOB_WATCH_MAX_MS {
+                    break None;
+                }
+                // A watch dropped from the registry (the chat cleared it) stops.
+                if !chat_job_waits(&chat_id).iter().any(|job| job.name == wait.name) {
+                    return;
+                }
+                // Quick checks first (a short job), then the steady poll.
+                let waited = chrono::Utc::now().timestamp_millis() - wait.since_ms;
+                std::thread::sleep(if waited < 30_000 { std::time::Duration::from_secs(1) } else { JOB_POLL });
+            };
+            let archived = workspace.chat(&chat_id).ok().flatten().is_none_or(|chat| chat.archived);
+            if !archived {
+                let text = job_wake_text(&wait, receipt.as_deref());
+                let id = mast_proto::work_outline::derive_id(&format!("{chat_id}:{}", wait.name), "job-wake");
+                for attempt in 0..6 {
+                    let sent = handle.block_on(doc_host.queue_user_message(&chat_id, Some(id.as_str()), &text, Vec::new(), true, None));
+                    if sent.is_ok() {
+                        break;
+                    }
+                    if attempt < 5 {
+                        std::thread::sleep(std::time::Duration::from_secs(2));
+                    }
+                }
+            }
+            forget_job(&chat_id, &wait.name);
+        });
     }
 }
 
