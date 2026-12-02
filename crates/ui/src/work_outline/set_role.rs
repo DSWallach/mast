@@ -25,7 +25,9 @@ pub(crate) fn roles_variant() -> u8 {
 pub(crate) const PACKET_LIMIT: usize = 8_000;
 
 /// Whether this host can run Coordinators.
-// TODO(A2): true once `StandingRoleKind::Coordinator` and item roles land.
+// TODO(A2): item roles (Lead/Coordinator via create_chat standingRole) come from
+// work/roles-a2-coordinator; the integration pass flips this and wires the Start
+// path in `open_start_chat_as`. True once `StandingRoleKind::Coordinator` and item roles land.
 pub(crate) const COORDINATORS_SUPPORTED: bool = false;
 
 /// The role the user is setting on an item.

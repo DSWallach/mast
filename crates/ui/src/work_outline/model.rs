@@ -1673,6 +1673,146 @@ pub(crate) mod tests {
         assert_eq!(second.rows[at(&second)].role().unwrap().model.as_deref(), Some("Sonnet 5.5"));
     }
 
+    /// Give `item` extra ordinary chats (`ids`), each assigned to it.
+    fn add_chats(snapshot: &mut WorkOutlineSnapshot, item: &str, ids: &[&str]) {
+        let template = snapshot.assignments.iter().find(|a| a.chat_id == CHAT_API).unwrap().clone();
+        for id in ids {
+            let mut assignment = template.clone();
+            assignment.chat_id = (*id).into();
+            assignment.work_item_id = Some(item.into());
+            snapshot.assignments.push(assignment);
+            snapshot.items.iter_mut().find(|i| i.id == item).unwrap().chat_ids.push((*id).into());
+        }
+    }
+
+    fn combined(options: OutlineOptions) -> OutlineOptions {
+        OutlineOptions { combine_role_with_item: true, ..options }
+    }
+
+    /// API is a project with a live Manager (`CHAT_API`), a Manager sub-chat,
+    /// a pinned chat and a plain chat; `API_AUTH` is its child item.
+    fn combined_fixture() -> ([OutlineSpace; 1], Vec<OutlineChat>) {
+        let mut snapshot = project_snapshot(Some(manager_role(API, Some(CHAT_API), &[CHAT_API])));
+        add_chats(&mut snapshot, API, &["pinned", "plain", "sub"]);
+        let mut chats = fixture_chats("s1");
+        for id in ["pinned", "plain", "sub"] {
+            chats.push(chat(id, Some("s1")));
+        }
+        chats.iter_mut().find(|c| c.id == "sub").unwrap().parent_chat_id = Some(CHAT_API.into());
+        ([ready("s1", "Repo", snapshot)], chats)
+    }
+
+    fn keys_under(model: &OutlineModel, parent: usize) -> Vec<String> {
+        model.rows.iter().filter(|r| r.parent == Some(parent)).map(|r| r.key.clone()).collect()
+    }
+
+    #[test]
+    fn combined_role_folds_into_the_item_row_in_child_order() {
+        let (spaces, chats) = combined_fixture();
+        let options = combined(OutlineOptions {
+            pinned_chats: ["pinned".to_string()].into_iter().collect(),
+            ..opts()
+        });
+        let model = flatten(&spaces, &chats, &HashSet::new(), &options);
+        assert_unique_rows(&model);
+        let project = model.position(&row_key::item("s1", API)).unwrap();
+        let item = model.rows[project].item().unwrap();
+        assert_eq!(item.combined_role.as_ref().unwrap().chat_id.as_deref(), Some(CHAT_API));
+        assert_eq!(item.combined_chat.as_ref().map(|c| c.chat.id.as_str()), Some(CHAT_API));
+        assert!(model.rows.iter().all(|r| r.role().is_none()), "no separate role row");
+        // Pinned chat, the role's sub-chat, the child item, then other chats.
+        assert_eq!(
+            keys_under(&model, project),
+            vec![
+                row_key::chat("pinned"),
+                row_key::chat("sub"),
+                row_key::item("s1", API_AUTH),
+                row_key::chat("plain"),
+            ]
+        );
+    }
+
+    #[test]
+    fn combined_row_keys_all_resolve_to_the_item_row() {
+        let (spaces, chats) = combined_fixture();
+        let model = flatten(&spaces, &chats, &HashSet::new(), &combined(opts()));
+        let project = model.position(&row_key::item("s1", API)).unwrap();
+        assert_eq!(model.position(&row_key::chat(CHAT_API)), Some(project));
+        assert_eq!(model.position(&row_key::manager("s1", API)), Some(project));
+    }
+
+    #[test]
+    fn a_placeholder_role_never_combines() {
+        let spaces = [ready("s1", "Repo", project_snapshot(None))];
+        let model = flatten(&spaces, &[], &HashSet::new(), &combined(opts()));
+        let project = model.position(&row_key::item("s1", API)).unwrap();
+        assert!(model.rows[project].item().unwrap().combined_role.is_none());
+        let role = model.position(&row_key::manager("s1", API)).unwrap();
+        assert_eq!(role, project + 1);
+        assert!(model.rows[role].role().unwrap().is_placeholder());
+    }
+
+    #[test]
+    fn with_the_setting_off_the_role_keeps_its_own_row() {
+        let (spaces, chats) = combined_fixture();
+        let model = flatten(&spaces, &chats, &HashSet::new(), &opts());
+        let project = model.position(&row_key::item("s1", API)).unwrap();
+        assert!(model.rows[project].item().unwrap().combined_role.is_none());
+        let role = model.position(&row_key::manager("s1", API)).unwrap();
+        assert_eq!(role, project + 1);
+        assert_eq!(model.rows[role].role().unwrap().chat_id.as_deref(), Some(CHAT_API));
+    }
+
+    #[test]
+    fn single_chat_compaction_never_applies_to_an_item_with_a_role() {
+        let mut snapshot = project_snapshot(Some(manager_role(API, Some(CHAT_API), &[CHAT_API])));
+        add_chats(&mut snapshot, API, &["plain"]);
+        let mut chats = fixture_chats("s1");
+        chats.push(chat("plain", Some("s1")));
+        let spaces = [ready("s1", "Repo", snapshot)];
+        let options = combined(OutlineOptions { compact_single_chat: true, ..opts() });
+        let model = flatten(&spaces, &chats, &HashSet::new(), &options);
+        let item = model.row(&row_key::item("s1", API)).unwrap().item().unwrap();
+        assert!(item.compact_chat.is_none());
+        assert!(model.position(&row_key::chat("plain")).is_some(), "the plain chat keeps its row");
+    }
+
+    #[test]
+    fn an_item_with_a_manager_gets_a_role_row_and_no_placeholder_without_one() {
+        let mut snapshot = fixture_snapshot("s1");
+        snapshot.standing_roles.push(manager_role(API_AUTH, Some(CHAT_AUTH), &[CHAT_AUTH]));
+        let spaces = [ready("s1", "Repo", snapshot)];
+        let model = flatten(&spaces, &fixture_chats("s1"), &HashSet::new(), &opts());
+        let item = model.position(&row_key::item("s1", API_AUTH)).unwrap();
+        let role = model.position(&row_key::manager("s1", API_AUTH)).unwrap();
+        assert_eq!(role, item + 1, "the role row comes first among the children");
+        assert_eq!(model.rows[role].role().unwrap().kind, RoleRowKind::ItemManager);
+        assert!(model.row(&row_key::manager("s1", UI)).is_none(), "no placeholder for a plain item");
+    }
+
+    #[test]
+    fn the_combined_row_follows_a_successor_and_the_pin_carries() {
+        let mut role = manager_role(API, Some("successor"), &[CHAT_API, "successor"]);
+        role.state = mast_proto::StandingRoleState::HandingOff;
+        let mut snapshot = project_snapshot(Some(role));
+        add_chats(&mut snapshot, API, &["successor"]);
+        snapshot.items.iter_mut().find(|i| i.id == API).unwrap().chat_ids.retain(|id| id != CHAT_API);
+        let spaces = [ready("s1", "Repo", snapshot)];
+        let mut chats = fixture_chats("s1");
+        chats.push(chat("successor", Some("s1")));
+        // The shell moves the pin from the superseded chat to the successor.
+        let options = combined(OutlineOptions {
+            pinned_chats: ["successor".to_string()].into_iter().collect(),
+            ..opts()
+        });
+        let model = flatten(&spaces, &chats, &HashSet::new(), &options);
+        let item = model.row(&row_key::item("s1", API)).unwrap().item().unwrap();
+        let folded = item.combined_role.as_ref().unwrap();
+        assert_eq!(folded.chat_id.as_deref(), Some("successor"));
+        assert!(folded.handing_off, "a hand-off in flight shows its chip");
+        assert_eq!(model.position(&row_key::chat("successor")), model.position(&row_key::item("s1", API)));
+    }
+
     /// Every shown row key appears once.
     fn assert_unique_rows(model: &OutlineModel) {
         let mut seen = HashSet::new();
