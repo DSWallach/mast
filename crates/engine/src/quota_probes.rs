@@ -743,7 +743,7 @@ impl TurnGate {
             // chat. Only a source-wide credential failure invalidates its data.
             if matches!(route.unverified_because,
                 Some(AdmissionVerdict::NeedsSignIn | AdmissionVerdict::TokenExpired
-                    | AdmissionVerdict::KeychainUnreadable | AdmissionVerdict::AccountRemoved))
+                    | AdmissionVerdict::AccountRemoved))
             {
                 broker.invalidate_reading(provider, &route.source);
             }

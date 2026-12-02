@@ -403,6 +403,8 @@ impl UsageSnapshot {
 }
 
 struct Inner {
+    #[cfg(test)]
+    keychain_lookup_result: Mutex<Option<Option<i32>>>,
     config: AgentAccountsConfig,
     sign_in_cache: Mutex<HashMap<HarnessId, (LocalSignInStatus, Instant)>>,
     sign_in_generation: std::sync::atomic::AtomicU64,
@@ -510,6 +512,8 @@ impl AgentAccounts {
                 usage_urls: Mutex::new(usage_urls),
                 claude_quota_account: Mutex::new(HashMap::new()),
                 claude_usage_gates: Mutex::new(HashMap::new()),
+                #[cfg(test)]
+                keychain_lookup_result: Mutex::new(None),
                 last_readings: Mutex::new(last_readings),
                 inflight_refreshes: Mutex::new(std::collections::HashSet::new()),
                 last_active: Mutex::new(None),
@@ -1627,11 +1631,24 @@ impl AgentAccounts {
 
     // ── Claude credential store (Keychain on macOS, file elsewhere) ─────────
 
-    /// Read the live Claude credentials. `None` payload + warning ⇒ we know a
-    /// login exists but couldn't read the secret (Keychain denied us).
+    /// Read the live Claude credentials. No payload and no warning means
+    /// confirmed absence; a warning means the lookup was indeterminate.
     async fn read_claude_credentials(&self) -> (Option<serde_json::Value>, Option<String>) {
-        if let Some(creds) = read_json(&self.inner.config.claude_creds_file()) {
-            return (Some(creds), None);
+        match std::fs::read(self.inner.config.claude_creds_file()) {
+            Ok(bytes) => return match serde_json::from_slice(&bytes) {
+                Ok(creds) => (Some(creds), None),
+                Err(_) => (None, Some("The Claude Code credentials file could not be parsed.".into())),
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+            Err(_) => return (None, Some("The Claude Code credentials file could not be read.".into())),
+        }
+        #[cfg(test)]
+        if let Some(code) = *lock(&self.inner.keychain_lookup_result) {
+            return match claude_keychain_presence(code) {
+                Ok(false) => (None, None),
+                Err(reason) => (None, Some(reason)),
+                Ok(true) => (None, Some("The test did not supply a credential secret.".into())),
+            };
         }
         #[cfg(target_os = "macos")]
         {
@@ -1639,6 +1656,11 @@ impl AgentAccounts {
         }
         #[cfg(not(target_os = "macos"))]
         (None, None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_keychain_lookup_result(&self, exit_code: Option<i32>) {
+        *lock(&self.inner.keychain_lookup_result) = Some(exit_code);
     }
 
     async fn write_claude_credentials(
@@ -1872,12 +1894,16 @@ impl AgentAccounts {
         let unavailable = || ProbeError::Unavailable("no usage data returned".into());
         let (usage, account) = match harness {
             HarnessId::ClaudeCode => {
-                let (credentials, _) = self.read_claude_credentials().await;
+                let (credentials, warning) = self.read_claude_credentials().await;
                 let token = credentials
                     .as_ref()
                     .and_then(|c| c.get("claudeAiOauth"))
                     .and_then(|oauth| str_field(oauth, "accessToken"))
-                    .ok_or(ProbeError::NeedsSignIn)?;
+                    .ok_or_else(|| if warning.is_some() {
+                        ProbeError::KeychainUnreadable
+                    } else {
+                        ProbeError::NeedsSignIn
+                    })?;
                 refreshable.set(
                     credentials
                         .as_ref()
@@ -2045,8 +2071,7 @@ impl AgentAccounts {
             {
                 let (credentials, warning) = self.read_claude_credentials().await;
                 let Some(credentials) = credentials else {
-                    // A login exists but its secret could not be read (the
-                    // Keychain denied us): held with its own reason.
+                    // A read/parse failure is indeterminate, not sign-out.
                     return Err(if warning.is_some() {
                         ProbeError::KeychainUnreadable
                     } else {
@@ -2667,6 +2692,15 @@ fn codex_probe_account(credentials: &serde_json::Value) -> Option<ProbeAccount> 
 // from "not logged in". Writes use `add-generic-password -U` (update in place).
 // Every call is bounded at 15s: an unanswered Keychain consent dialog blocks
 // `security` INDEFINITELY, and this runs on every list.
+#[cfg(any(target_os = "macos", test))]
+fn claude_keychain_presence(exit_code: Option<i32>) -> Result<bool, String> {
+    match exit_code {
+        Some(0) => Ok(true),
+        Some(44) => Ok(false),
+        _ => Err("The Claude Code Keychain lookup could not be completed.".into()),
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod keychain {
     use super::*;
@@ -2687,18 +2721,18 @@ mod keychain {
         }
     }
 
-    async fn exec(args: &[&str]) -> (bool, String, String) {
+    async fn exec(args: &[&str]) -> (Option<i32>, String, String) {
         let run = mast_harness::command_async("security")
             .args(args)
             .stdin(std::process::Stdio::null())
             .output();
         match tokio::time::timeout(EXEC_TIMEOUT, run).await {
             Ok(Ok(out)) => (
-                out.status.success(),
+                out.status.code(),
                 String::from_utf8_lossy(&out.stdout).to_string(),
                 String::from_utf8_lossy(&out.stderr).to_string(),
             ),
-            _ => (false, String::new(), "security timed out".into()),
+            _ => (None, String::new(), "security timed out".into()),
         }
     }
 
@@ -2707,9 +2741,11 @@ mod keychain {
     }
 
     pub(super) async fn read_credentials() -> (Option<serde_json::Value>, Option<String>) {
-        let (probe_ok, ..) = exec(&["find-generic-password", "-s", KEYCHAIN_SERVICE]).await;
-        if !probe_ok {
-            return (None, None);
+        let (probe_code, ..) = exec(&["find-generic-password", "-s", KEYCHAIN_SERVICE]).await;
+        match claude_keychain_presence(probe_code) {
+            Ok(false) => return (None, None),
+            Err(reason) => return (None, Some(reason)),
+            Ok(true) => {},
         }
         let (ok, stdout, _) = exec(&[
             "find-generic-password",
@@ -2720,7 +2756,7 @@ mod keychain {
             "-w",
         ])
         .await;
-        if !ok {
+        if ok != Some(0) {
             return (
                 None,
                 Some(
@@ -2751,7 +2787,7 @@ mod keychain {
             json,
         ])
         .await;
-        if ok {
+        if ok == Some(0) {
             Ok(())
         } else {
             Err(EngineError::Other(format!(

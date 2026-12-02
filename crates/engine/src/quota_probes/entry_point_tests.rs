@@ -2486,6 +2486,41 @@ async fn claude_queued_message_delivers_across_transient_rate_limit_within_max_a
 
 #[tokio::test]
 #[cfg(not(target_os = "macos"))]
+async fn real_default_claude_lookup_errors_do_not_masquerade_as_signout() {
+    for kind in ["parse", "read", "keychain-timeout", "keychain-error", "keychain-absent"] {
+        let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+        fixture.reading(Provider::ClaudeCode, 0.09);
+        fixture.poll();
+        let before = fixture.broker.probe_outcome(Provider::ClaudeCode);
+        *lock(&fixture._quota.0.test_accounts) = None;
+        let gate = fixture.gate();
+        let dir = fixture._dir.path().join("gate-claude");
+        std::fs::create_dir_all(&dir).unwrap();
+        match kind {
+            "parse" => std::fs::write(dir.join(".credentials.json"), "{").unwrap(),
+            "read" => std::fs::create_dir(dir.join(".credentials.json")).unwrap(),
+            "keychain-timeout" => gate.accounts.set_keychain_lookup_result(None),
+            "keychain-error" => gate.accounts.set_keychain_lookup_result(Some(1)),
+            "keychain-absent" => gate.accounts.set_keychain_lookup_result(Some(44)),
+            _ => unreachable!(),
+        }
+        let route = gate.route(Provider::ClaudeCode, None, None, None).await;
+        let absent = kind == "keychain-absent";
+        assert_eq!(route.unverified_because, Some(if absent {
+            AdmissionVerdict::NeedsSignIn
+        } else {
+            AdmissionVerdict::KeychainUnreadable
+        }), "{kind}");
+        gate.repoll_if_changed(&fixture.broker, Provider::ClaudeCode, &route).await;
+        assert_eq!(fixture.broker.probe_outcome(Provider::ClaudeCode), before);
+        assert_eq!(fixture.broker.headroom().providers[Provider::ClaudeCode as usize].windows.is_empty(),
+            absent, "{kind}");
+        fixture.core.shutdown().await;
+    }
+}
+
+#[tokio::test]
+#[cfg(not(target_os = "macos"))]
 async fn real_default_claude_signout_invalidates_before_the_next_poll() {
     // Missing-file semantics are tested on the file-backed platform, so this
     // test never consults a developer's macOS Keychain.
