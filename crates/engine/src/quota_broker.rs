@@ -5549,6 +5549,32 @@ mod tests {
         assert!(entry.reading.is_none() && entry.reading_at.is_none());
     }
 
+    #[test]
+    fn a_cached_seed_whose_window_already_reset_is_dropped_and_keeps_the_fallback() {
+        let acct = ProbeAccount::new([11; 32], [12; 32]);
+        let (b, clock, shared) = bound_broker(
+            BrokerConfig::default(),
+            ProbeReading { windows: vec![window(0.1, None)], credit_budget_fraction: None },
+            acct,
+        );
+        b.lock_state().providers.remove(&Provider::ClaudeCode);
+        // Fresh by age, but its window reset before the poll.
+        let cached = ProbeReading {
+            windows: vec![window(0.12, Some(clock.now() - chrono::TimeDelta::seconds(30)))],
+            credit_budget_fraction: None,
+        };
+        *shared.lock().unwrap() = Err(ProbeError::ClaudeUsageRateLimitedCached {
+            login_generation: [12; 32],
+            reading: cached,
+            account: Some(acct),
+            observed_age: Duration::from_secs(60),
+        });
+        b.poll_source_now(Provider::ClaudeCode, &Source::Default);
+        let state = b.lock_state();
+        let entry = state.entry(Provider::ClaudeCode, &Source::Default).unwrap();
+        assert!(entry.reading.is_none() && entry.reading_at.is_none());
+    }
+
     fn override_broker(used: f32) -> (QuotaBroker, ProbeAccount) {
         let clock = Arc::new(MockClock::new(Utc::now()));
         let login = ProbeAccount::new([1; 32], [2; 32]);
