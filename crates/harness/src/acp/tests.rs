@@ -1374,7 +1374,7 @@ fn interactive_antigravity_launch_argv_and_session_params_are_unchanged() {
             .into_iter()
             .collect(),
     };
-    tools.configure_catalog(HarnessId::Antigravity);
+    tools.configure_catalog(HarnessId::Antigravity, false);
     let with_tools = build_session_params(HarnessId::Antigravity, &req, Some(&tools), None);
     assert_eq!(
         with_tools["mcpServers"],

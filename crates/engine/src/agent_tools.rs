@@ -627,9 +627,10 @@ impl AgentToolsLaunch {
         &self,
         token: &str,
         harness: mast_proto::HarnessId,
+        autonomous: bool,
     ) -> Option<AgentToolsInjection> {
         let mut injection = self.injection(token)?;
-        injection.configure_catalog(harness);
+        injection.configure_catalog(harness, autonomous);
         Some(injection)
     }
 }
@@ -654,13 +655,21 @@ pub(crate) fn is_review_launch_role(stored: Option<&str>) -> bool {
     matches!(stored, Some("reviewer" | "verifier"))
 }
 
-/// The narrower of a chat's stored launch role and its item's spec: a review stamp or a
-/// Reviewer spec gives Verifier, and no stamp ever widens a Reviewer-spec chat.
+/// A review stamp wins even on a Worker's item. A Worker stamp fills in for an
+/// absent spec, while a present spec continues to govern non-review launches.
 pub(crate) fn narrowed_catalog_role(
     stored: Option<&str>,
-    assigned: Option<mast_proto::AgentRoleProfile>,
+    spec: Option<&mast_proto::WorkItemTaskSpec>,
 ) -> Option<mast_proto::AgentRoleProfile> {
-    if is_review_launch_role(stored) { Some(mast_proto::AgentRoleProfile::Verifier) } else { assigned }
+    use mast_proto::AgentRoleProfile::{Verifier, Worker};
+
+    if is_review_launch_role(stored) {
+        Some(Verifier)
+    } else if stored == Some("worker") && spec.is_none() {
+        Some(Worker)
+    } else {
+        assigned_catalog_role(spec)
+    }
 }
 
 /// Arguments every mutating tool shares.
@@ -1648,7 +1657,7 @@ impl AgentToolsService {
             _ if context.chat_has_parent => {
                 let spec = self.workspace.chat_task_spec(&context.grant.chat_id, &context.grant.space_id);
                 let stored = self.workspace.chat_launch_role(&context.grant.chat_id);
-                narrowed_catalog_role(stored.as_deref(), assigned_catalog_role(spec.as_ref()))
+                narrowed_catalog_role(stored.as_deref(), spec.as_ref())
             }
             _ => None,
         }
@@ -5160,27 +5169,34 @@ mod tests {
     }
 
     #[test]
-    fn a_stored_review_role_or_a_reviewer_spec_gives_the_verifier_catalog_and_nothing_widens_it() {
+    fn child_catalog_role_respects_review_roles_and_worker_fallback() {
         use mast_proto::AgentRoleProfile::{Verifier, Worker};
+        use mast_proto::{TaskRole, WorkItemTaskSpec};
 
-        // (stored launchRole, role the item spec gives) -> catalog
+        let spec = |role| WorkItemTaskSpec {
+            required_report: true,
+            task_class: mast_proto::TaskClass { role, ..Default::default() },
+            ..Default::default()
+        };
+        let worker = spec(TaskRole::Implementer);
+        let reviewer = spec(TaskRole::Reviewer);
+        let coordinator = spec(TaskRole::LeadIntegrator);
+        let optional = WorkItemTaskSpec { required_report: false, ..worker.clone() };
         for (stored, spec, expected) in [
             (Some("reviewer"), None, Some(Verifier)),
             (Some("verifier"), None, Some(Verifier)),
-            (Some("reviewer"), Some(Worker), Some(Verifier)),
-            (Some("verifier"), Some(Verifier), Some(Verifier)),
-            // A stale or wrong `worker` stamp never widens a Reviewer-spec chat.
-            (Some("worker"), Some(Verifier), Some(Verifier)),
-            (None, Some(Verifier), Some(Verifier)),
-            // Older chats, unknown values and non-review roles read the spec alone.
-            (None, Some(Worker), Some(Worker)),
+            (Some("reviewer"), Some(&worker), Some(Verifier)),
+            (Some("worker"), Some(&reviewer), Some(Verifier)),
+            (None, Some(&reviewer), Some(Verifier)),
+            (None, Some(&worker), Some(Worker)),
             (None, None, None),
-            (Some("worker"), Some(Worker), Some(Worker)),
-            (Some("worker"), None, None),
-            (Some("build_runner"), Some(Worker), Some(Worker)),
+            (Some("worker"), Some(&worker), Some(Worker)),
+            (Some("worker"), None, Some(Worker)),
+            (Some("worker"), Some(&coordinator), None),
+            (Some("worker"), Some(&optional), None),
             (Some("unknown"), None, None),
-            (Some("coordinator"), Some(Worker), Some(Worker)),
-            (Some(""), None, None),
+            (Some("coordinator"), None, None),
+            (Some("coordinator"), Some(&worker), Some(Worker)),
         ] {
             assert_eq!(narrowed_catalog_role(stored, spec), expected, "stored {stored:?}, spec {spec:?}");
         }

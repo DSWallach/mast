@@ -517,7 +517,7 @@ mod catalog_tests {
     async fn worker_catalog_keeps_contracts_and_refreshes_roles_on_list_and_call() {
         let engine = Arc::new(CatalogEngine::default());
         let tools = agent_tools(engine.clone());
-        let profile = ToolCatalogProfile::Compact;
+        let profile = ToolCatalogProfile::Full;
         let request =
             |method, params| handle_request_with_catalog(&tools, profile, json!(1), method, params);
         *engine.role.lock().unwrap() = Some(AgentRoleProfile::Worker);
@@ -535,9 +535,11 @@ mod catalog_tests {
         }
         let response = request("tools/list", json!({})).await;
         let listed = response["result"]["tools"].as_array().unwrap();
-        assert_eq!(listed.len(), 27);
-        assert!(listed.iter().any(|tool| tool["name"] == "context_read_slice"));
-        assert!(listed.iter().any(|tool| tool["name"] == "directive_propose"));
+        let mut names: Vec<_> = listed.iter().map(|tool| tool["name"].as_str().unwrap()).collect();
+        names.sort_unstable();
+        let mut expected = mast_proto::context_slice::WORKER_TOOL_NAMES;
+        expected.sort_unstable();
+        assert_eq!(names.as_slice(), expected.as_slice());
         let bind = listed
             .iter()
             .find(|tool| tool["name"] == "bind_chat_worktree")
