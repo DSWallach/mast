@@ -4495,13 +4495,6 @@ impl AgentToolsService {
         }
         let requested_sandbox = config.as_ref().filter(|_| args.sandbox_requested).map(|c| c.sandbox);
         let requested_auto = config.as_ref().filter(|_| args.auto_approve_requested).map(|c| c.auto_approve);
-        if args.standing_role == Some(mast_proto::StandingRoleKind::Lead)
-            && requested_sandbox.is_some_and(|level| level != SandboxLevel::ReadOnly)
-        {
-            return Err(AgentToolError::invalid(
-                "sandbox refused: a Lead always runs read-only; request read-only or omit sandbox",
-            ));
-        }
         let continues = if args.separate || args.standing_role.is_some() || args.launch_role.is_some() || !(args.harness_omitted && args.model_omitted) {
             None
         } else {
@@ -5316,6 +5309,21 @@ mod tests {
             auto_approve: false,
             approval_rules: false,
         }
+    }
+
+    #[test]
+    fn a_leads_workers_can_write_but_never_beyond_the_lead_which_is_bounded_by_the_manager() {
+        let manager = worker_config(Some("claude-opus-5-5"));
+        let mut lead = manager.clone();
+        lead.sandbox = SandboxLevel::WorkspaceWrite;
+        let mut worker = lead.clone();
+        check_child_config(Some(&manager), &lead).unwrap();
+        check_child_config(Some(&lead), &worker).unwrap();
+        worker.sandbox = SandboxLevel::DangerFullAccess;
+        assert!(check_child_config(Some(&lead), &worker).is_err(), "no wider than the Lead");
+        let mut wide_lead = manager.clone();
+        wide_lead.sandbox = SandboxLevel::DangerFullAccess;
+        assert!(check_child_config(Some(&manager), &wide_lead).is_err(), "a Lead is no wider than the Manager");
     }
 
     #[test]

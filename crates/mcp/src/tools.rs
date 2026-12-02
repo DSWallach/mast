@@ -1165,9 +1165,6 @@ impl Tools {
             );
         }
         let lead_requested = args.standing_role.as_deref().map(str::trim) == Some("lead");
-        if lead_requested && requested_sandbox.is_some_and(|level| level != SandboxLevel::ReadOnly) {
-            anyhow::bail!("sandbox refused: a Lead always runs read-only; request read-only or omit sandbox");
-        }
         let may_reuse = !args.new_chat && !lead_requested
             && args.work_item_id.as_deref().is_some_and(|item| !item.trim().is_empty());
         // An item worker can reuse a live chat or continue a stopped one with

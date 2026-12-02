@@ -165,6 +165,27 @@ impl RegistryDoc {
             })
     }
 
+    /// Whether `chat_id` is, or is about to become, a Lead: the role's current
+    /// chat, the successor a reserved hand-off names, or a provisional first
+    /// start of a Lead. A Lead's runs are always read-only.
+    pub fn chat_is_lead(&self, chat_id: &str) -> bool {
+        let held = self
+            .read_kind::<RawStandingRole>(KIND_STANDING_ROLES)
+            .into_iter()
+            .any(|raw| {
+                raw.role == StandingRoleKind::Lead
+                    && (raw.current_chat_id.as_deref() == Some(chat_id)
+                        || raw
+                            .pending_hand_off
+                            .as_ref()
+                            .is_some_and(|pending| pending.to_chat_id == chat_id))
+            });
+        let lead_prefix = mast_proto::standing_role_provisional_tag(StandingRoleKind::Lead, "");
+        held || self.chat(chat_id).ok().flatten().is_some_and(|chat| {
+            chat.standing_role_provisional().is_some_and(|tag| tag.starts_with(&lead_prefix))
+        })
+    }
+
     /// Whether `chat_id` is a Manager whose runs are read-only: the setting of
     /// the role it holds, will hold (a reserved hand-off successor) or is
     /// first starting, read now. A Manager of a project that never chose is
