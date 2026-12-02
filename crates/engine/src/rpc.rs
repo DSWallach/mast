@@ -204,10 +204,10 @@ impl EngineRpc {
     async fn launch_child(
         &self, child: crate::agent_tools::ChildLaunch,
     ) -> Result<mast_proto::CreateChatForWorkItemReply, mast_proto::work_outline::WorkOutlineError> {
-        let crate::agent_tools::ChildLaunch { mut launch, continues, manager_project, requested_sandbox, requested_auto } = child;
+        let crate::agent_tools::ChildLaunch { mut launch, continues, manager_project, intent_hash, call: _call, requested_sandbox, requested_auto } = child;
         let mut launcher = self.launch.clone();
         if let (Some(project), Some(caller)) = (manager_project, launch.parent_chat_id.as_ref()) {
-            launcher.restrict_to_manager(caller, &project);
+            launcher.restrict_to_manager(caller, &project, intent_hash);
         }
         if launch.standing_role == Some(mast_proto::StandingRoleKind::Lead) {
             self.refresh_peer_leads_for_local().await;
@@ -236,12 +236,6 @@ impl EngineRpc {
         if source_chat.parent_chat_id.as_deref() != Some(parent_id) {
             return Err(unauthorized("Continuation source no longer belongs to the caller"));
         }
-        if let Some(config) = &source_chat.config {
-            crate::agent_tools::check_child_config(caller.config.as_ref(), config)
-                .map_err(|err| mast_proto::work_outline::WorkOutlineError::unauthorized(err.to_string()))?;
-        } else if caller.config.as_ref().is_some_and(|config| config.sandbox == mast_proto::SandboxLevel::ReadOnly) {
-            return Err(unauthorized("Continuation source has no read-only sandbox"));
-        }
         let source_config = source_chat.config.as_ref();
         let source_sandbox = source_config.map_or(mast_proto::SandboxLevel::WorkspaceWrite, |c| c.sandbox);
         let source_auto = source_config.is_some_and(|c| c.auto_approve);
@@ -253,6 +247,12 @@ impl EngineRpc {
                 "The existing worker's sandbox or Auto mode differs from the request. \
                  Pass newChat to start a separate chat, or omit the settings to continue the worker.",
             ));
+        }
+        if let Some(config) = &source_chat.config {
+            crate::agent_tools::check_child_config(caller.config.as_ref(), config)
+                .map_err(|err| mast_proto::work_outline::WorkOutlineError::unauthorized(err.to_string()))?;
+        } else if caller.config.as_ref().is_some_and(|config| config.sandbox == mast_proto::SandboxLevel::ReadOnly) {
+            return Err(unauthorized("Continuation source has no read-only sandbox"));
         }
         // The continuation runs on the worker's effective configuration:
         // its model, context window and Auto choice, never a wider one.

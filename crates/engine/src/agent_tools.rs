@@ -4374,10 +4374,8 @@ impl AgentToolsService {
         // Counted from before the call is prepared until its launch ends, with
         // no gap in between: the launch runs in the RPC layer after this returns.
         let call = self.tokens.authenticate(&params.token).ok().map(|grant| self.tokens.begin_call(&grant.chat_id));
-        let prepared = self.prepare_child_launch_inner(params)?;
-        if let Some(call) = call {
-            self.tokens.hold_prepared(&prepared.launch.operation_id, call);
-        }
+        let mut prepared = self.prepare_child_launch_inner(params)?;
+        prepared.call = call;
         Ok(prepared)
     }
 
@@ -4496,6 +4494,8 @@ impl AgentToolsService {
             },
             continues,
             manager_project,
+            intent_hash: mast_doc::registry::work_outline::inputs_hash(&params.arguments),
+            call: None,
             requested_sandbox,
             requested_auto,
         })
@@ -4858,6 +4858,8 @@ pub struct PeerLeadLaunch {
 
 /// An authorized child launch for a work item.
 pub struct ChildLaunch {
+    pub(crate) call: Option<InFlightCall>,
+    pub(crate) intent_hash: String,
     pub manager_project: Option<String>,
     pub launch: mast_proto::CreateChatForWorkItemParams,
     /// The caller's existing worker on the item that this launch continues as

@@ -10053,6 +10053,8 @@ async fn manager_rotation_during_a_prepared_child_launch_prevents_the_first_writ
     let key = "stale-manager-child";
     let operation = mast_proto::agent_tools::operation_id(CHAT, key);
     let child = derive_id(&operation, roles::CHAT);
+    let message = derive_id(&operation, roles::MESSAGE);
+    let claim = format!("work-outline:launch:{operation}");
     let entered = Arc::new(tokio::sync::Notify::new());
     let signal = entered.clone();
     let tracker = rig.core.sessions.agent_tokens();
@@ -10077,6 +10079,9 @@ async fn manager_rotation_during_a_prepared_child_launch_prevents_the_first_writ
     let refusal = reply.expect_err("former Manager cannot finish the prepared launch");
     assert!(refusal.contains("Manager"), "{refusal}");
     assert!(rig.core.workspace.chat(&child).unwrap().is_none());
+    assert!(!rig.core.workspace.ledger_holds(&claim));
+    let (command, landed) = rig.core.doc_host.message_command_state(&child, &message).unwrap();
+    assert!(command.is_none() && !landed);
     assert!(rig.harness.requests.lock().unwrap().iter().all(|r| r.prompt != "stale launch"));
 }
 

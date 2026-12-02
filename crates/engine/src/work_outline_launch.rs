@@ -527,6 +527,7 @@ impl HandOffOrigin<'_> {
 #[derive(Clone)]
 pub struct WorkItemLaunchService {
     manager_caller: Option<(String, String)>,
+    manager_intent_hash: Option<String>,
     workspace: WorkspaceHost,
     doc_host: DocHost,
     sessions: SessionsEngine,
@@ -569,6 +570,10 @@ pub(crate) trait LaunchQuotaGate: Send + Sync {
 struct QuotaTicket {
     reservation: Option<crate::quota_probes::LaunchReservation>,
     rerouted: Option<(mast_proto::HarnessId, mast_proto::HarnessId)>,
+}
+
+impl Drop for QuotaTicket {
+    fn drop(&mut self) { self.release(); }
 }
 
 impl QuotaTicket {
@@ -632,6 +637,7 @@ impl WorkItemLaunchService {
             settling: Arc::default(),
             fault: Arc::new(Mutex::new(None)),
             manager_caller: None,
+            manager_intent_hash: None,
             peer_leads: Arc::new(Mutex::new(std::collections::HashMap::new())),
             quota: Arc::new(Mutex::new(None)),
             quota_off: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -842,7 +848,8 @@ impl WorkItemLaunchService {
     // ── createChatForWorkItem ───────────────────────────────────────────
 
     /// Attach the initiating Manager to this call's private service clone.
-    pub(crate) fn restrict_to_manager(&mut self, caller: &str, project: &str) {
+    pub(crate) fn restrict_to_manager(&mut self, caller: &str, project: &str, intent_hash: String) {
+        self.manager_intent_hash = Some(intent_hash);
         self.manager_caller = Some((caller.to_owned(), project.to_owned()));
     }
 
@@ -1450,13 +1457,17 @@ impl WorkItemLaunchService {
             && p.config.is_none() && !successor
             && let Some(config) = filled.config.as_mut()
         {
-            if let Some(stored) = stored {
-                *config = stored;
+            if let Some(saved) = &stored {
+                *config = saved.clone();
             } else if self.workspace.chat_config(caller).is_some_and(|c| c.sandbox == SandboxLevel::ReadOnly) {
                 config.sandbox = SandboxLevel::ReadOnly;
             }
         }
-        let parent_rules = p.parent_chat_id.as_deref()
+        if self.manager_caller.is_some() && !successor && let Some(saved) = stored {
+            filled.config = Some(saved);
+            return Ok((filled, notes));
+        }
+        let parent_rules = !successor && p.parent_chat_id.as_deref()
             .and_then(|id| self.workspace.chat_config(id))
             .is_some_and(|config| config.approval_rules && !config.auto_approve);
         if let Some(config) = filled.config.as_mut().filter(|_| parent_rules) {
@@ -1716,8 +1727,8 @@ No active workers.");
         self.sessions.agent_tokens().release_prepared(&p.operation_id);
         // Return a failed launch's share. If the first command was never
         // queued, a retry must earn a fresh reservation on the saved route.
-        if result.is_err() {
-            ticket.release();
+        if result.is_ok() {
+            drop(ticket.reservation.take());
         }
         result
     }
@@ -2018,7 +2029,7 @@ No active workers.");
         if let Some((_, source, _, _)) = hand_off {
             self.check_manager_continuation(source, &chat_id, &p.work_item_id, &space_id)?;
         }
-        self.claim_inputs(op, &inputs_hash)?;
+        self.claim_inputs(op, self.manager_intent_hash.as_deref().unwrap_or(&inputs_hash))?;
         if let Some((
             _,
             source,
