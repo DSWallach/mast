@@ -341,3 +341,25 @@ except where specified.
 | C3 | Switch fixture mode to `worker27_compact` |
 | C4 | Add `--settings '{"autoMemoryEnabled":false}'` |
 | C5 | Add `--setting-sources project,local` and use `--settings '{"autoMemoryEnabled":false,"attribution":{"commit":"","pr":""}}'` |
+
+## W9-B candidate settings
+
+Autonomous Claude chats with a required report use project and local settings
+and start with auto memory disabled. Reviewers keep Claude's ordinary defaults
+so their user agents, including `pr-review`, remain available. The title launch
+continues to use its existing empty source list.
+
+To restore user settings for workers, set the following in the Space root's
+`.mast/settings.json`.
+
+```json
+{
+  "claude": {
+    "workerSettingSources": ["user", "project", "local"]
+  }
+}
+```
+
+A role's `settings_sources` and `memory_index` in `.mast/context.toml` take
+precedence. The usage ledger records the applied values for autonomous runs
+under `diagnostics.category = 'claude_launch_settings'`.
