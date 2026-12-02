@@ -1609,7 +1609,7 @@ mod tests {
     /// The explanation says so, with figures, and that Claude still fits.
     #[test]
     fn a_sticky_reroute_says_the_pinned_provider_still_fits() {
-        let broker = polled([Some(0.1), Some(0.2), Some(0.3)]);
+        let broker = polled([Some(0.3), Some(0.2), Some(0.1)]);
         broker
             .set_config(BrokerConfig {
                 policy: ProviderQuotaPolicy::BalancedFailover,
