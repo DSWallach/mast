@@ -1273,7 +1273,8 @@ impl QuotaBroker {
 
     /// How long a source's last good reading stays usable before expiring.
     /// Verified Claude usage-endpoint throttling extends the grace window up to
-    /// `reservation_ttl` (capped at [`CLAUDE_RATE_LIMITED_MAX_AGE`]) so backoff
+    /// `reservation_ttl` (that extension is capped at
+    /// [`CLAUDE_RATE_LIMITED_MAX_AGE`]; it never shortens the base window) so backoff
     /// retries do not block launches while every in-flight reservation remains
     /// counted against the cached sample.
     fn reading_max_age(
@@ -1594,10 +1595,21 @@ impl QuotaBroker {
                                 .ok()
                                 .and_then(|age| now.checked_sub_signed(age))
                                 .unwrap_or(DateTime::<Utc>::MIN_UTC);
-                            entry.reading = Some(reading);
-                            entry.reading_at = Some(cached_at);
-                            entry.account = account;
-                            entry.fallback_fraction = None;
+                            // A seed already stale on arrival (older than the
+                            // reading's max age, or past a window reset) is
+                            // dropped whole, so it never displaces the
+                            // fallback estimate.
+                            if now - cached_at <= self.reading_max_age(provider, Some(outcome))
+                                && !reset_passed(&reading, now)
+                            {
+                                entry.reading = Some(reading);
+                                entry.reading_at = Some(cached_at);
+                                entry.account = account;
+                                entry.fallback_fraction = None;
+                            } else {
+                                entry.reading = None;
+                                entry.reading_at = None;
+                            }
                         }
                         _ => {
                             entry.reading = None;
@@ -2412,8 +2424,7 @@ impl QuotaBroker {
                     .map(|(f, c)| (p, f, c))
             })
             .filter(|(p, f, c)| fits(*f, *c, cfg.hard_cap_for(*p)))
-            .map(|(p, f, _)| (p, f))
-            .map(|(p, f)| (p, cfg.hard_cap_for(p) - f))
+            .map(|(p, f, _)| (p, cfg.hard_cap_for(p) - f))
             .collect();
         if headroom.is_empty() {
             let resume_at = eligible
@@ -2429,26 +2440,21 @@ impl QuotaBroker {
         let current = state
             .current
             .filter(|c| headroom.iter().any(|(p, _)| p == c));
-        if let Some(current) = current {
-            let below_soft = |p: Provider| {
-                state
-                    .effective_in_for_model(p, &Source::Default, model_for(p))
-                    .is_some_and(|f| f < cfg.soft_cap)
-            };
-            if below_soft(current) {
-                return Decision::Dispatch(current);
-            }
-        }
-        if headroom.iter().any(|(p, _)| {
+        // The soft cap reads the provider's effective usage (cost 0), as the
+        // launch preview and wake header do, not the cost-selected window.
+        let below_soft = |state: &State, p: Provider| {
             state
-                .effective_in_for_model(*p, &Source::Default, model_for(*p))
+                .effective_in_for_model(p, &Source::Default, model_for(p))
                 .is_some_and(|f| f < cfg.soft_cap)
-        }) {
-            headroom.retain(|(p, _)| {
-                state
-                    .effective_in_for_model(*p, &Source::Default, model_for(*p))
-                    .is_some_and(|f| f < cfg.soft_cap)
-            });
+        };
+        if let Some(current) = current
+            && below_soft(state, current)
+        {
+            return Decision::Dispatch(current);
+        }
+        if headroom.iter().any(|(p, _)| below_soft(state, *p)) {
+            let keep: Vec<Provider> = headroom.iter().map(|(p, _)| *p).filter(|p| below_soft(state, *p)).collect();
+            headroom.retain(|(p, _)| keep.contains(p));
         } else {
             // Every provider with room is at or past the soft cap: take the
             // one with the most headroom below its hard cap (ties keep the
@@ -3182,6 +3188,28 @@ mod tests {
         // Past it, work moves to the provider below it.
         repoll(&b, &clock, &readings, [0.79, 0.50, 0.90]);
         assert_eq!(balanced(&b), Decision::Dispatch(Provider::ClaudeCode));
+    }
+
+    #[test]
+    fn balanced_soft_cap_reads_effective_usage_not_the_cost_selected_window() {
+        let (b, _clock, readings, _) = rig(None);
+        b.set_orchestration_active(true);
+        set(&readings, 0.1, 0.1, 0.5);
+        // With a 0.02 launch cost the cost-selected window is Session (77.5% + 2%),
+        // but the effective usage is Week at 78.5%, past the 78% soft cap.
+        put(&readings, Provider::ClaudeCode, vec![
+            ScopedUsageWindow { label: "Session".into(), used_fraction: 0.775, ..Default::default() },
+            ScopedUsageWindow { label: "Week".into(), used_fraction: 0.785, ..Default::default() },
+        ], None);
+        b.poll_due();
+        let now = b.clock.now();
+        let mut state = b.lock_state();
+        state.current = Some(Provider::ClaudeCode);
+        let eligible = [Provider::ClaudeCode, Provider::Codex];
+        assert_eq!(
+            b.decide_balanced(&mut state, Provider::ClaudeCode, None, 0.02, now, &eligible),
+            Decision::Dispatch(Provider::Codex)
+        );
     }
 
     #[test]
@@ -5497,6 +5525,54 @@ mod tests {
             b.dispatch_on_account(Provider::ClaudeCode, Some(acct), 0.02).verdict,
             AdmissionVerdict::ReadingMissing
         );
+    }
+
+    #[test]
+    fn a_stale_on_arrival_cached_seed_is_dropped_and_keeps_the_fallback() {
+        let acct = ProbeAccount::new([11; 32], [12; 32]);
+        let cached = ProbeReading {
+            windows: vec![ScopedUsageWindow { label: "Session".into(), used_fraction: 0.12, ..Default::default() }],
+            credit_budget_fraction: None,
+        };
+        let (b, _clock, shared) = bound_broker(BrokerConfig::default(), cached.clone(), acct);
+        b.lock_state().providers.remove(&Provider::ClaudeCode);
+        // Older than the reading's max age on arrival.
+        *shared.lock().unwrap() = Err(ProbeError::ClaudeUsageRateLimitedCached {
+            login_generation: [12; 32],
+            reading: cached,
+            account: Some(acct),
+            observed_age: Duration::from_secs(3600),
+        });
+        b.poll_source_now(Provider::ClaudeCode, &Source::Default);
+        let state = b.lock_state();
+        let entry = state.entry(Provider::ClaudeCode, &Source::Default).unwrap();
+        assert!(entry.reading.is_none() && entry.reading_at.is_none());
+    }
+
+    #[test]
+    fn a_cached_seed_whose_window_already_reset_is_dropped_and_keeps_the_fallback() {
+        let acct = ProbeAccount::new([11; 32], [12; 32]);
+        let (b, clock, shared) = bound_broker(
+            BrokerConfig::default(),
+            ProbeReading { windows: vec![window(0.1, None)], credit_budget_fraction: None },
+            acct,
+        );
+        b.lock_state().providers.remove(&Provider::ClaudeCode);
+        // Fresh by age, but its window reset before the poll.
+        let cached = ProbeReading {
+            windows: vec![window(0.12, Some(clock.now() - chrono::TimeDelta::seconds(30)))],
+            credit_budget_fraction: None,
+        };
+        *shared.lock().unwrap() = Err(ProbeError::ClaudeUsageRateLimitedCached {
+            login_generation: [12; 32],
+            reading: cached,
+            account: Some(acct),
+            observed_age: Duration::from_secs(60),
+        });
+        b.poll_source_now(Provider::ClaudeCode, &Source::Default);
+        let state = b.lock_state();
+        let entry = state.entry(Provider::ClaudeCode, &Source::Default).unwrap();
+        assert!(entry.reading.is_none() && entry.reading_at.is_none());
     }
 
     fn override_broker(used: f32) -> (QuotaBroker, ProbeAccount) {

@@ -133,7 +133,6 @@ mod tests {
     #[test]
     fn launch_policy_maps_the_role_default_and_defers_to_a_profile() {
         let policy = crate::agent_tools::LaunchToolPolicy {
-            role: mast_proto::LaunchRole::Worker,
             extra_tools: vec!["Skill".into()],
         };
         let mut params = Map::new();

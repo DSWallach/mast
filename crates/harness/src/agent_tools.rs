@@ -29,7 +29,6 @@ use serde_json::{Value, json};
 /// harness-native names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaunchToolPolicy {
-    pub role: mast_proto::LaunchRole,
     pub extra_tools: Vec<String>,
 }
 

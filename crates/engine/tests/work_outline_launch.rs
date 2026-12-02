@@ -6407,7 +6407,7 @@ async fn dispatched_reviewer_cannot_complete_or_reopen_the_reviewed_item() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_unstamped_reviewer_on_a_worker_item_is_still_stopped_by_the_reviewer_guard() {
+async fn a_worker_stamped_reviewer_is_stopped_by_the_role_catalog() {
     use mast_proto::agent_tools::{TOOL_CALL_METHOD, tools::SET_STATUS};
     use mast_proto::work_outline::WorkItemStatus;
 
@@ -6439,6 +6439,59 @@ async fn an_unstamped_reviewer_on_a_worker_item_is_still_stopped_by_the_reviewer
     // before the older reviewer guard is reached.
     assert!(error.to_string().contains("not available to this role"), "{error}");
     assert_ne!(outline(&rig).item(&item).unwrap().status, WorkItemStatus::Completed);
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_manager_stamped_reviewer_is_stopped_by_the_reviewer_status_guard() {
+    use mast_proto::agent_tools::{TOOL_CALL_METHOD, tools::SET_STATUS};
+    use mast_proto::work_outline::WorkItemStatus;
+
+    let rig = rig().await;
+    let (owner, item, worker) = manager_with_worker(&rig, "review-status-guard").await;
+    // A chat that already holds a Manager stamp keeps the Manager catalog, which
+    // lists set_status, so only the reviewer guard stands between it and the item.
+    let operation = mast_proto::dispatch_operation_id(mast_proto::DispatchKind::Review, &item, "abcdef4");
+    let reviewer = derive_id(&operation, roles::CHAT);
+    rig.core.workspace
+        .create_chat_with_parent(&reviewer, Some(SPACE), None, None, None, Some(owner.clone()))
+        .unwrap();
+    assert!(rig.core.workspace.set_chat_launch_role_if_absent(&reviewer, mast_proto::LaunchRole::Manager).unwrap());
+    let reply = report_completion(&rig, &worker, "abcdef4").await;
+    assert!(reply["reviewDispatch"].as_str().unwrap().contains("Review dispatched"));
+    assert_eq!(rig.core.workspace.chat_launch_role(&reviewer).as_deref(), Some("manager"));
+
+    let tokens = rig.core.sessions.agent_tokens();
+    let reviewer_token = tokens.mint(&reviewer, "review-status-guard", SPACE, &rig.core.device_id);
+    let error = rig
+        .client
+        .call(TOOL_CALL_METHOD, json!({
+            "token": reviewer_token.token(), "tool": SET_STATUS,
+            "arguments": { "workItemId": &item, "status": "completed", "idempotencyKey": "guard" },
+        }))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("A dispatched reviewer cannot change the status"), "{error}");
+    assert_ne!(outline(&rig).item(&item).unwrap().status, WorkItemStatus::Completed);
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_started_for_a_work_item_cannot_re_associate_with_another() {
+    let rig = rig().await;
+    let (_, item, worker) = manager_with_worker(&rig, "reassoc").await;
+    let other = create_child(&rig, "reassoc-other", "Other").await;
+    let service = rig.core.rpc_service();
+    let assign = |target: &str| {
+        serde_json::from_value(json!({
+            "op": "assignChatToWorkItem", "chatId": &worker, "workItemId": target, "operationId": "reassoc-op",
+        }))
+        .unwrap()
+    };
+    let error = service.work_outline().authorize_agent(&worker, &assign(&other)).unwrap_err();
+    assert!(error.to_string().contains("cannot re-associate a Chat started for a work item"), "{error:?}");
+    // Re-associating with the item it was started for is a no-op the rule allows.
+    service.work_outline().authorize_agent(&worker, &assign(&item)).unwrap();
     rig.core.shutdown().await;
 }
 
