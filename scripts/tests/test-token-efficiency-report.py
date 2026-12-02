@@ -42,21 +42,24 @@ def write_bundle(
         "turn_id,chat_id,item_id,at_ms,harness,model,measurement_role,scope,input,output,cache_read,cache_write,reasoning,build,build_revision\r\n"
     ]
     for t in snapshot["turns"]:
-        b = t["build"]
+        b = t.get("build") or {}
+        cr = t.get("cache_read")
+        cw = t.get("cache_write")
+        rs = t.get("reasoning")
         fields = [
             t["turn_id"],
             t["chat_id"],
             t.get("item_id") or "",
             str(t["at_ms"]),
             t.get("harness") or "",
-            t["model"],
-            t["measurement_role"],
-            t["scope"],
+            t.get("model") or "unknown",
+            t.get("measurement_role") or "unknown",
+            t.get("scope") or "unknown",
             str(t["input"]),
             str(t["output"]),
-            "" if t["cache_read"] is None else str(t["cache_read"]),
-            "" if t["cache_write"] is None else str(t["cache_write"]),
-            "" if t["reasoning"] is None else str(t["reasoning"]),
+            "" if cr is None else str(cr),
+            "" if cw is None else str(cw),
+            "" if rs is None else str(rs),
             b.get("version") or "",
             b.get("revision") or "",
         ]
@@ -428,6 +431,279 @@ class TokenEfficiencyReportTests(unittest.TestCase):
             bad_res = self.run_cli("--bundle", str(bundle_dir), "--format", "json")
             self.assertNotEqual(bad_res.returncode, 0)
             self.assertIn("SHA256SUMS mismatch", bad_res.stderr)
+
+    def test_overlapping_bundle_and_csv_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bundle_dir = root / "bundle"
+            snapshot = {
+                "work_items": [],
+                "chats": [],
+                "turns": [
+                    {
+                        "turn_id": "turn-shared",
+                        "chat_id": "c1",
+                        "item_id": None,
+                        "at_ms": 1000,
+                        "harness": "ClaudeCode",
+                        "model": "claude-sonnet-5-5",
+                        "measurement_role": "main",
+                        "scope": "request",
+                        "input": 1000,
+                        "output": 50,
+                        "cache_read": 900,
+                        "cache_write": 50,
+                        "reasoning": None,
+                        "build": {"version": "0.3.0", "revision": "abc1234"},
+                    },
+                    {
+                        "turn_id": "turn-shared",
+                        "chat_id": "c1",
+                        "item_id": None,
+                        "at_ms": 1000,
+                        "harness": "ClaudeCode",
+                        "model": "claude-haiku-5-5",
+                        "measurement_role": "subagent",
+                        "scope": "request",
+                        "input": 200,
+                        "output": 10,
+                        "cache_read": 150,
+                        "cache_write": 20,
+                        "reasoning": None,
+                        "build": {"version": "0.3.0", "revision": "abc1234"},
+                    },
+                ],
+                "outcomes": [],
+                "gaps": [],
+            }
+            write_bundle(bundle_dir, "inst-overlap", "abc1234", snapshot)
+
+            # 1. Single standalone turns.csv with multiple rows sharing turn_id is valid
+            solo = self.run_cli("--turns-csv", str(bundle_dir / "turns.csv"), "--format", "json")
+            self.assertEqual(solo.returncode, 0, solo.stderr)
+            solo_data = json.loads(solo.stdout)
+            self.assertEqual(solo_data["totals"]["turns"], 1)
+            self.assertEqual(solo_data["totals"]["measurements"], 2)
+            self.assertEqual(solo_data["totals"]["input"], 1200)
+
+            # 2. Bundle + its own turns.csv must be rejected (no double counting)
+            same_dir = self.run_cli(
+                "--bundle", str(bundle_dir),
+                "--turns-csv", str(bundle_dir / "turns.csv"),
+                "--format", "json",
+            )
+            self.assertNotEqual(same_dir.returncode, 0)
+            self.assertIn("overlapping inputs", same_dir.stderr)
+
+            # 3. Bundle + copied turns.csv at another path sharing turn_id must be rejected
+            copied_csv = root / "copied-turns.csv"
+            copied_csv.write_bytes((bundle_dir / "turns.csv").read_bytes())
+            copied = self.run_cli(
+                "--bundle", str(bundle_dir),
+                "--turns-csv", str(copied_csv),
+                "--format", "json",
+            )
+            self.assertNotEqual(copied.returncode, 0)
+            self.assertIn("overlapping inputs", copied.stderr)
+
+            # 4. Duplicate --turns-csv of the same file must be rejected
+            dup_csv = self.run_cli(
+                "--turns-csv", str(copied_csv),
+                "--turns-csv", str(copied_csv),
+                "--format", "json",
+            )
+            self.assertNotEqual(dup_csv.returncode, 0)
+            self.assertIn("duplicate --turns-csv", dup_csv.stderr)
+
+            # 5. Two distinct CSV files sharing a turn_id must be rejected
+            other_csv = root / "other-turns.csv"
+            other_csv.write_bytes(copied_csv.read_bytes())
+            overlap_csvs = self.run_cli(
+                "--turns-csv", str(copied_csv),
+                "--turns-csv", str(other_csv),
+                "--format", "json",
+            )
+            self.assertNotEqual(overlap_csvs.returncode, 0)
+            self.assertIn("overlapping inputs", overlap_csvs.stderr)
+
+    def test_omitted_optional_keys_and_missing_cache_telemetry(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bundle_dir = root / "bundle"
+            # item-full: complete cache telemetry (cache_read=900, cache_write=80, uncached=20)
+            # item-missing: cache_read, cache_write, reasoning keys OMITTED entirely (not null)
+            # item-partial: cache_read present (600), cache_write OMITTED (so uncached unknown!)
+            snapshot = {
+                "work_items": [
+                    {
+                        "id": "item-full",
+                        "parent_id": None,
+                        "title": "W1-T1 full",
+                        "status": "done",
+                        "evidence": {"w_task": "W1-T1", "branch": "work/a", "landing_sha": None},
+                        "class": {
+                            "class": {"role": "implementer", "domain": "engine", "complexity": "standard"},
+                            "source": "recorded",
+                        },
+                    },
+                    {
+                        "id": "item-missing",
+                        "parent_id": None,
+                        "title": "W1-T2 missing",
+                        "status": "done",
+                        "evidence": {"w_task": "W1-T2", "branch": "work/b", "landing_sha": None},
+                        "class": {
+                            "class": {"role": "implementer", "domain": "engine", "complexity": "standard"},
+                            "source": "recorded",
+                        },
+                    },
+                    {
+                        "id": "item-partial",
+                        "parent_id": None,
+                        "title": "W1-T3 partial",
+                        "status": "done",
+                        "evidence": {"w_task": "W1-T3", "branch": "work/c", "landing_sha": None},
+                        "class": {
+                            "class": {"role": "implementer", "domain": "engine", "complexity": "standard"},
+                            "source": "recorded",
+                        },
+                    },
+                ],
+                "chats": [
+                    {
+                        "id": "c-full",
+                        "item_id": "item-full",
+                        "role": "implementer",
+                        "harness": "ClaudeCode",
+                        "model": "claude-sonnet-5-5",
+                        "effort": "medium",
+                        "context_window": 200000,
+                        "parent_id": None,
+                        "successor_id": None,
+                    },
+                    {
+                        "id": "c-missing",
+                        "item_id": "item-missing",
+                        "role": "implementer",
+                        "harness": "Antigravity",
+                        "model": "gemini-4-neon",
+                        "effort": None,
+                        "context_window": 1000000,
+                        "parent_id": None,
+                        "successor_id": None,
+                    },
+                    {
+                        "id": "c-partial",
+                        "item_id": "item-partial",
+                        "role": "implementer",
+                        "harness": "Custom",
+                        "model": "custom-1",
+                        "effort": None,
+                        "context_window": None,
+                        "parent_id": None,
+                        "successor_id": None,
+                    },
+                ],
+                "turns": [
+                    {
+                        "turn_id": "t-full",
+                        "chat_id": "c-full",
+                        "item_id": "item-full",
+                        "at_ms": 1000,
+                        "harness": "ClaudeCode",
+                        "model": "claude-sonnet-5-5",
+                        "measurement_role": "main",
+                        "scope": "turn",
+                        "input": 1000,
+                        "output": 100,
+                        "cache_read": 900,
+                        "cache_write": 80,
+                        "reasoning": None,
+                        "build": {"version": "0.3.0", "revision": "abc1234"},
+                    },
+                    {
+                        "turn_id": "t-missing",
+                        "chat_id": "c-missing",
+                        "item_id": "item-missing",
+                        "at_ms": 2000,
+                        "harness": "Antigravity",
+                        "model": "gemini-4-neon",
+                        "measurement_role": "main",
+                        "scope": "turn",
+                        "input": 5000,
+                        "output": 200,
+                        # cache_read, cache_write, reasoning omitted intentionally
+                        "build": {"version": "0.3.0", "revision": "abc1234"},
+                    },
+                    {
+                        "turn_id": "t-partial",
+                        "chat_id": "c-partial",
+                        "item_id": "item-partial",
+                        "at_ms": 3000,
+                        "harness": "Custom",
+                        "model": "custom-1",
+                        "measurement_role": "main",
+                        "scope": "turn",
+                        "input": 1000,
+                        "output": 50,
+                        "cache_read": 600,
+                        # cache_write and reasoning omitted intentionally
+                        "build": {"version": "0.3.0", "revision": "abc1234"},
+                    },
+                ],
+                "outcomes": [],
+                "gaps": [],
+            }
+            write_bundle(bundle_dir, "inst-omitted", "abc1234", snapshot)
+
+            res_json = self.run_cli("--bundle", str(bundle_dir), "--format", "json")
+            self.assertEqual(res_json.returncode, 0, res_json.stderr)
+            data = json.loads(res_json.stdout)
+
+            # Totals: cache_read known on 2/3 rows (1500 / 2000 = 75.0%), cache_write & uncached on 1/3 rows
+            tot = data["totals"]
+            self.assertEqual(tot["input"], 7000)
+            self.assertEqual(tot["cache_read"], 1500)
+            self.assertEqual(tot["cache_write"], 80)
+            self.assertEqual(tot["uncached_input"], 20)
+            self.assertEqual(tot["cache_unknown_input"], 6000)
+            self.assertFalse(tot["cache_read_complete"])
+            self.assertFalse(tot["cache_write_complete"])
+            self.assertFalse(tot["cache_complete"])
+            self.assertEqual(tot["cache_read_share_pct"], 75.0)
+            self.assertEqual(tot["cache_write_share_pct"], 8.0)
+            self.assertEqual(tot["uncached_share_pct"], 2.0)
+
+            # Antigravity harness: 0 known cache rows -> cache fields are None (not 0)
+            by_h = {r["harness"]: r for r in data["by_harness"]}
+            self.assertIsNone(by_h["Antigravity"]["cache_read"])
+            self.assertIsNone(by_h["Antigravity"]["cache_write"])
+            self.assertIsNone(by_h["Antigravity"]["uncached_input"])
+
+            # Per-landed-task: missing-telemetry task must NOT contribute 0 to cache distributions!
+            plt = data["by_role_and_class"][0]["per_landed_task"]
+            self.assertEqual(plt["n"], 3)
+            self.assertEqual(plt["cache_read_covered_n"], 2)  # item-full (900) and item-partial (600)
+            self.assertEqual(plt["cache_write_covered_n"], 1)  # item-full (80) only
+            self.assertEqual(plt["uncached_covered_n"], 1)  # item-full (20) only
+            self.assertTrue(plt["cache_read_incomplete"])
+            self.assertTrue(plt["cache_write_incomplete"])
+            self.assertTrue(plt["uncached_incomplete"])
+            self.assertEqual(plt["cache_read_mean"], 750.0)
+            self.assertEqual(plt["cache_read_median"], 750.0)
+            self.assertEqual(plt["cache_write_mean"], 80.0)
+            self.assertEqual(plt["uncached_mean"], 20.0)
+
+            # Gap entry recorded for incomplete landed-task cache coverage
+            gap_metrics = {g["metric"] for g in data["gaps"]}
+            self.assertIn("landed_task_cache_coverage", gap_metrics)
+
+            # Markdown renders gaps and partial flags cleanly without crashing
+            res_md = self.run_cli("--bundle", str(bundle_dir), "--format", "markdown")
+            self.assertEqual(res_md.returncode, 0, res_md.stderr)
+            self.assertIn("r:2 w:1/3 (gap)", res_md.stdout)
+            self.assertIn("(partial)", res_md.stdout)
+            self.assertIn("landed_task_cache_coverage", res_md.stdout)
 
 
 if __name__ == "__main__":

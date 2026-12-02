@@ -2,8 +2,14 @@
 """Read-only, stdlib-only token-efficiency report for Mast analytics bundles.
 
 Runs under ``python3 -I``. Produces deterministic aggregate reports from:
-  - ``mast analytics export`` bundle directories (``--bundle``)
-  - Standalone ``turns.csv`` exports (``--turns-csv``)
+  - ``mast analytics export`` bundle directories (``--bundle``), whose
+    ``snapshot.json`` turn measurements are already filtered by Mast's billing
+    ``FILTER`` (``crates/engine/src/token_usage/query.rs``)
+  - Standalone pre-filtered ``turns.csv`` exports (``--turns-csv``): rows MUST
+    already satisfy Mast's billing ``FILTER`` (e.g., produced by
+    ``mast analytics export`` or the fallback ``FILTER`` SQL query). Passing
+    overlapping ``--bundle`` and ``--turns-csv`` inputs (same file or shared
+    ``turn_id`` across inputs) is rejected to prevent double-counting.
   - Optional read-only ``token-usage.sqlite3`` ledgers (``--sqlite``) for
     per-request context percentiles, fresh-chat starting load, request counts,
     agent-type role enrichment, and Mast tool payload diagnostics
@@ -663,6 +669,7 @@ def _new_token_bucket() -> dict[str, Any]:
         "cache_read_known_input": 0,
         "cache_write_known_measurements": 0,
         "cache_write_known_input": 0,
+        "reasoning_known_measurements": 0,
     }
 
 
@@ -681,46 +688,57 @@ def _add_turn_to_bucket(
             bucket["landed_tasks"].add(task_id)
     inp = int(turn["input"])
     out = int(turn["output"])
-    cr = turn["cache_read"]
-    cw = turn["cache_write"]
-    rs = turn["reasoning"]
+    cr = parse_opt_int(turn.get("cache_read"))
+    cw = parse_opt_int(turn.get("cache_write"))
+    rs = parse_opt_int(turn.get("reasoning"))
     bucket["input"] += inp
     bucket["output"] += out
     if cr is not None:
-        bucket["cache_read"] += int(cr)
+        bucket["cache_read"] += cr
         bucket["cache_read_known_measurements"] += 1
         bucket["cache_read_known_input"] += inp
     if cw is not None:
-        bucket["cache_write"] += int(cw)
+        bucket["cache_write"] += cw
         bucket["cache_write_known_measurements"] += 1
         bucket["cache_write_known_input"] += inp
     if cr is not None and cw is not None:
-        bucket["uncached_input"] += max(0, inp - int(cr) - int(cw))
+        bucket["uncached_input"] += max(0, inp - cr - cw)
         bucket["cache_known_measurements"] += 1
         bucket["cache_known_input"] += inp
     if rs is not None:
-        bucket["reasoning"] += int(rs)
+        bucket["reasoning"] += rs
+        bucket["reasoning_known_measurements"] += 1
 
 
 def _finalize_bucket(bucket: dict[str, Any]) -> dict[str, Any]:
+    total_rows = bucket["measurements"]
     known_in = bucket["cache_known_input"]
     cr_in = bucket["cache_read_known_input"]
     cw_in = bucket["cache_write_known_input"]
+    cr_rows = bucket["cache_read_known_measurements"]
+    cw_rows = bucket["cache_write_known_measurements"]
+    both_rows = bucket["cache_known_measurements"]
+    rs_rows = bucket["reasoning_known_measurements"]
     return {
-        "measurements": bucket["measurements"],
+        "measurements": total_rows,
         "turns": len(bucket["turns"]),
         "chats": len(bucket["chats"]),
         "tasks": len(bucket["tasks"]),
         "landed_tasks": len(bucket["landed_tasks"]),
         "input": bucket["input"],
-        "cache_read": bucket["cache_read"],
-        "cache_write": bucket["cache_write"],
-        "uncached_input": bucket["uncached_input"],
+        "cache_read": bucket["cache_read"] if cr_rows > 0 else None,
+        "cache_write": bucket["cache_write"] if cw_rows > 0 else None,
+        "uncached_input": bucket["uncached_input"] if both_rows > 0 else None,
         "cache_unknown_input": max(0, bucket["input"] - known_in),
         "output": bucket["output"],
-        "reasoning": bucket["reasoning"],
-        "cache_known_measurements": bucket["cache_known_measurements"],
+        "reasoning": bucket["reasoning"] if rs_rows > 0 else None,
+        "cache_known_measurements": both_rows,
+        "cache_read_known_measurements": cr_rows,
+        "cache_write_known_measurements": cw_rows,
         "cache_known_input": known_in,
+        "cache_read_complete": total_rows > 0 and cr_rows == total_rows,
+        "cache_write_complete": total_rows > 0 and cw_rows == total_rows,
+        "cache_complete": total_rows > 0 and both_rows == total_rows,
         "cache_read_share_pct": round(100.0 * bucket["cache_read"] / cr_in, 2) if cr_in > 0 else None,
         "cache_write_share_pct": round(100.0 * bucket["cache_write"] / cw_in, 2) if cw_in > 0 else None,
         "uncached_share_pct": round(100.0 * bucket["uncached_input"] / known_in, 2) if known_in > 0 else None,
@@ -739,6 +757,21 @@ def build_report(
     verify_bundles: bool,
     top_n: int,
 ) -> dict[str, Any]:
+    # Reject overlapping bundle + turns.csv or duplicate turns.csv inputs before loading
+    resolved_bundle_dirs = [d.resolve() for d in bundle_dirs]
+    seen_csv_paths: set[Path] = set()
+    for csv_path in turns_csvs:
+        resolved_csv = csv_path.resolve()
+        if resolved_csv in seen_csv_paths:
+            raise ValueError(f"duplicate --turns-csv input: {csv_path}")
+        seen_csv_paths.add(resolved_csv)
+        for bdir in resolved_bundle_dirs:
+            if resolved_csv == (bdir / "turns.csv") or bdir in resolved_csv.parents:
+                raise ValueError(
+                    f"overlapping inputs: --turns-csv {csv_path} belongs to --bundle {bdir}; "
+                    "pass either --bundle or a standalone pre-filtered --turns-csv, not both"
+                )
+
     bundles = [verify_and_load_bundle(d, verify=verify_bundles) for d in bundle_dirs]
     # Sort bundles deterministically matching report.rs: newest export first, then path
     bundles.sort(key=lambda b: (-int(b["manifest"]["exported_at_ms"]), b["path"]))
@@ -751,6 +784,7 @@ def build_report(
     turns: list[tuple[str, dict[str, Any]]] = []
     exporter_gaps: collections.Counter[str] = collections.Counter()
     seen_turns_by_inst: dict[str, set[str]] = collections.defaultdict(set)
+    all_loaded_turn_ids: set[str] = set()
 
     for b in bundles:
         m = b["manifest"]
@@ -783,11 +817,21 @@ def build_report(
             batch_turn_ids.add(t["turn_id"])
             turns.append((inst, t))
         inst_seen.update(batch_turn_ids)
+        all_loaded_turn_ids.update(batch_turn_ids)
 
-    # Standalone turns.csv inputs
+    # Standalone pre-filtered turns.csv inputs (reject turn_id overlap across inputs)
     for idx, csv_path in enumerate(sorted(turns_csvs, key=lambda p: str(p))):
         inst = f"csv:{idx}"
-        for t in load_turns_csv(csv_path):
+        csv_rows = load_turns_csv(csv_path)
+        csv_turn_ids = {t["turn_id"] for t in csv_rows}
+        overlap = sorted(csv_turn_ids & all_loaded_turn_ids)
+        if overlap:
+            raise ValueError(
+                f"overlapping inputs: {len(overlap)} turn_id(s) in {csv_path} "
+                f"(first: {overlap[0]!r}) already appear in an earlier --bundle or --turns-csv input"
+            )
+        all_loaded_turn_ids.update(csv_turn_ids)
+        for t in csv_rows:
             turns.append((inst, t))
 
     # Optional SQLite enrichment
@@ -931,6 +975,8 @@ def build_report(
                     "cache_write": 0,
                     "uncached_input": 0,
                     "output": 0,
+                    "cache_read_known_rows": 0,
+                    "cache_write_known_rows": 0,
                     "cache_known_rows": 0,
                     "total_rows": 0,
                 },
@@ -939,20 +985,23 @@ def build_report(
             rec["total_rows"] += 1
             rec["input"] += int(t["input"])
             rec["output"] += int(t["output"])
-            cr = t["cache_read"]
-            cw = t["cache_write"]
+            cr = parse_opt_int(t.get("cache_read"))
+            cw = parse_opt_int(t.get("cache_write"))
             if cr is not None:
-                rec["cache_read"] += int(cr)
+                rec["cache_read"] += cr
+                rec["cache_read_known_rows"] += 1
             if cw is not None:
-                rec["cache_write"] += int(cw)
+                rec["cache_write"] += cw
+                rec["cache_write_known_rows"] += 1
             if cr is not None and cw is not None:
-                rec["uncached_input"] += max(0, int(t["input"]) - int(cr) - int(cw))
+                rec["uncached_input"] += max(0, int(t["input"]) - cr - cw)
                 rec["cache_known_rows"] += 1
             task_turns_by_role_class[tk].add(t["turn_id"])
 
     # Per-landed-task distributions & requests per task by (role, task_class)
     role_class_rows: list[dict[str, Any]] = []
     requests_per_task_rows: list[dict[str, Any]] = []
+    incomplete_landed_cache_cohorts: list[str] = []
 
     for (eff_role, t_class), bucket in sorted(
         by_role_class.items(), key=lambda kv: (-kv[1]["input"], kv[0][0], kv[0][1])
@@ -989,11 +1038,16 @@ def build_report(
                 all_task_main_reqs.append(task_reqs)
             if rec["landed"]:
                 landed_inputs.append(rec["input"])
-                landed_cache_reads.append(rec["cache_read"])
-                landed_cache_writes.append(rec["cache_write"])
-                landed_uncached.append(rec["uncached_input"])
                 landed_outputs.append(rec["output"])
                 landed_turns_counts.append(len(tids))
+                # Only include tasks with complete telemetry for each cache metric;
+                # missing or partial telemetry must never enter distributions as zero.
+                if rec["total_rows"] > 0 and rec["cache_read_known_rows"] == rec["total_rows"]:
+                    landed_cache_reads.append(rec["cache_read"])
+                if rec["total_rows"] > 0 and rec["cache_write_known_rows"] == rec["total_rows"]:
+                    landed_cache_writes.append(rec["cache_write"])
+                if rec["total_rows"] > 0 and rec["cache_known_rows"] == rec["total_rows"]:
+                    landed_uncached.append(rec["uncached_input"])
                 if has_req_data:
                     landed_main_reqs.append(task_reqs)
 
@@ -1007,6 +1061,13 @@ def build_report(
         all_task_main_reqs.sort()
 
         n_landed = len(landed_inputs)
+        n_cr = len(landed_cache_reads)
+        n_cw = len(landed_cache_writes)
+        n_uc = len(landed_uncached)
+        if n_landed > 0 and (n_cr < n_landed or n_cw < n_landed or n_uc < n_landed):
+            incomplete_landed_cache_cohorts.append(
+                f"{eff_role}/{t_class} (cache_read={n_cr}/{n_landed}, cache_write={n_cw}/{n_landed}, uncached={n_uc}/{n_landed})"
+            )
         role_class_rows.append(
             {
                 "role": eff_role,
@@ -1014,13 +1075,19 @@ def build_report(
                 **fin,
                 "per_landed_task": {
                     "n": n_landed,
+                    "cache_read_covered_n": n_cr,
+                    "cache_write_covered_n": n_cw,
+                    "uncached_covered_n": n_uc,
+                    "cache_read_incomplete": n_landed > 0 and n_cr < n_landed,
+                    "cache_write_incomplete": n_landed > 0 and n_cw < n_landed,
+                    "uncached_incomplete": n_landed > 0 and n_uc < n_landed,
                     "input_mean": round(sum(landed_inputs) / n_landed, 1) if n_landed else None,
                     "input_median": median_float(landed_inputs) if n_landed else None,
-                    "cache_read_mean": round(sum(landed_cache_reads) / n_landed, 1) if n_landed else None,
-                    "cache_read_median": median_float(landed_cache_reads) if n_landed else None,
-                    "cache_read_p90": percentile(landed_cache_reads, 90) if n_landed else None,
-                    "cache_write_mean": round(sum(landed_cache_writes) / n_landed, 1) if n_landed else None,
-                    "uncached_mean": round(sum(landed_uncached) / n_landed, 1) if n_landed else None,
+                    "cache_read_mean": round(sum(landed_cache_reads) / n_cr, 1) if n_cr else None,
+                    "cache_read_median": median_float(landed_cache_reads) if n_cr else None,
+                    "cache_read_p90": percentile(landed_cache_reads, 90) if n_cr else None,
+                    "cache_write_mean": round(sum(landed_cache_writes) / n_cw, 1) if n_cw else None,
+                    "uncached_mean": round(sum(landed_uncached) / n_uc, 1) if n_uc else None,
                     "output_mean": round(sum(landed_outputs) / n_landed, 1) if n_landed else None,
                     "turns_median": median_float(landed_turns_counts) if n_landed else None,
                 },
@@ -1213,6 +1280,15 @@ def build_report(
                 "detail": f"0 outcome-confirmed landings in {len(outcomes)} outcome rows (used tracker status=done: {len(tracker_done_items)} items)",
             }
         )
+    if incomplete_landed_cache_cohorts:
+        gaps.append(
+            {
+                "metric": "landed_task_cache_coverage",
+                "status": "gap",
+                "detail": "incomplete cache telemetry excluded from landed-task distributions: "
+                + "; ".join(incomplete_landed_cache_cohorts),
+            }
+        )
     if sqlite_data is None:
         gaps.append(
             {
@@ -1331,14 +1407,22 @@ def render_markdown(report: dict[str, Any]) -> str:
     lines.append("| Slice | Turns | Tasks (Landed) | Total Input | Cache Read | Cache Write | Uncached Input | Output | Cache Read % | Cache Write % | Uncached % |")
     lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
 
+    def fmt_opt_int_metric(val: int | None, complete: bool) -> str:
+        if val is None:
+            return "gap"
+        return fmt_int(val) if complete else f"{fmt_int(val)} (partial)"
+
     def bucket_row(label: str, b: dict[str, Any]) -> str:
-        cr_pct = f"{b['cache_read_share_pct']:.1f}%" if b["cache_read_share_pct"] is not None else "n/a"
-        cw_pct = f"{b['cache_write_share_pct']:.1f}%" if b["cache_write_share_pct"] is not None else "n/a"
-        uc_pct = f"{b['uncached_share_pct']:.1f}%" if b["uncached_share_pct"] is not None else "n/a"
+        cr_pct = f"{b['cache_read_share_pct']:.1f}%" if b["cache_read_share_pct"] is not None else "gap"
+        cw_pct = f"{b['cache_write_share_pct']:.1f}%" if b["cache_write_share_pct"] is not None else "gap"
+        uc_pct = f"{b['uncached_share_pct']:.1f}%" if b["uncached_share_pct"] is not None else "gap"
+        cr_val = fmt_opt_int_metric(b["cache_read"], b["cache_read_complete"])
+        cw_val = fmt_opt_int_metric(b["cache_write"], b["cache_write_complete"])
+        uc_val = fmt_opt_int_metric(b["uncached_input"], b["cache_complete"])
         return (
             f"| {label} | {fmt_int(b['turns'])} | {fmt_int(b['tasks'])} ({fmt_int(b['landed_tasks'])}) | "
-            f"{fmt_int(b['input'])} | {fmt_int(b['cache_read'])} | {fmt_int(b['cache_write'])} | "
-            f"{fmt_int(b['uncached_input'])} | {fmt_int(b['output'])} | {cr_pct} | {cw_pct} | {uc_pct} |"
+            f"{fmt_int(b['input'])} | {cr_val} | {cw_val} | "
+            f"{uc_val} | {fmt_int(b['output'])} | {cr_pct} | {cw_pct} | {uc_pct} |"
         )
 
     lines.append(bucket_row("**Total**", tot))
@@ -1350,21 +1434,38 @@ def render_markdown(report: dict[str, Any]) -> str:
     lines.append("## 3. Cached Input & Cache Split by Role and Task Class")
     lines.append("")
     lines.append(
-        "| Role | Task Class | Tasks (Landed) | Cache Read / Landed Task (Median) | Cache Read / Landed Task (Mean) | Cache Write / Landed Task (Mean) | Uncached / Landed Task (Mean) | Cache Read % | Cache Write % | Uncached % |"
+        "| Role | Task Class | Tasks (Landed) | Cache Coverage (Landed) | Cache Read / Landed Task (Median) | Cache Read / Landed Task (Mean) | Cache Write / Landed Task (Mean) | Uncached / Landed Task (Mean) | Cache Read % | Cache Write % | Uncached % |"
     )
-    lines.append("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|")
+    lines.append("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+
+    def fmt_landed_metric(val: float | None, incomplete: bool) -> str:
+        if val is None:
+            return "gap"
+        rendered = fmt_float(val, 0)
+        return f"{rendered} (partial)" if incomplete else rendered
+
     for row in report["by_role_and_class"]:
         plt = row["per_landed_task"]
-        med_cr = fmt_float(plt["cache_read_median"], 0) if plt["cache_read_median"] is not None else "gap"
-        mean_cr = fmt_float(plt["cache_read_mean"], 0) if plt["cache_read_mean"] is not None else "gap"
-        mean_cw = fmt_float(plt["cache_write_mean"], 0) if plt["cache_write_mean"] is not None else "gap"
-        mean_uc = fmt_float(plt["uncached_mean"], 0) if plt["uncached_mean"] is not None else "gap"
-        cr_pct = f"{row['cache_read_share_pct']:.1f}%" if row["cache_read_share_pct"] is not None else "n/a"
-        cw_pct = f"{row['cache_write_share_pct']:.1f}%" if row["cache_write_share_pct"] is not None else "n/a"
-        uc_pct = f"{row['uncached_share_pct']:.1f}%" if row["uncached_share_pct"] is not None else "n/a"
+        n_l = plt["n"]
+        if n_l == 0:
+            cov = "0/0"
+        elif plt["cache_read_incomplete"] or plt["cache_write_incomplete"] or plt["uncached_incomplete"]:
+            if plt["cache_read_covered_n"] != plt["cache_write_covered_n"]:
+                cov = f"r:{plt['cache_read_covered_n']} w:{plt['cache_write_covered_n']}/{n_l} (gap)"
+            else:
+                cov = f"{plt['uncached_covered_n']}/{n_l} (gap)"
+        else:
+            cov = f"{plt['uncached_covered_n']}/{n_l}"
+        med_cr = fmt_landed_metric(plt["cache_read_median"], plt["cache_read_incomplete"])
+        mean_cr = fmt_landed_metric(plt["cache_read_mean"], plt["cache_read_incomplete"])
+        mean_cw = fmt_landed_metric(plt["cache_write_mean"], plt["cache_write_incomplete"])
+        mean_uc = fmt_landed_metric(plt["uncached_mean"], plt["uncached_incomplete"])
+        cr_pct = f"{row['cache_read_share_pct']:.1f}%" if row["cache_read_share_pct"] is not None else "gap"
+        cw_pct = f"{row['cache_write_share_pct']:.1f}%" if row["cache_write_share_pct"] is not None else "gap"
+        uc_pct = f"{row['uncached_share_pct']:.1f}%" if row["uncached_share_pct"] is not None else "gap"
         lines.append(
             f"| `{row['role']}` | `{row['task_class']}` | {fmt_int(row['tasks'])} ({fmt_int(row['landed_tasks'])}) | "
-            f"{med_cr} | {mean_cr} | {mean_cw} | {mean_uc} | {cr_pct} | {cw_pct} | {uc_pct} |"
+            f"{cov} | {med_cr} | {mean_cr} | {mean_cw} | {mean_uc} | {cr_pct} | {cw_pct} | {uc_pct} |"
         )
     lines.append("")
 
@@ -1501,7 +1602,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         action="append",
         default=[],
         type=Path,
-        help="Path to a standalone turns.csv file (repeatable).",
+        help=(
+            "Path to a standalone turns.csv file (repeatable). Rows MUST already be "
+            "pre-filtered by Mast's billing FILTER (crates/engine/src/token_usage/query.rs). "
+            "Must not overlap with any --bundle or other --turns-csv input."
+        ),
     )
     parser.add_argument(
         "--sqlite",
@@ -1564,18 +1669,22 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(sys.argv[1:] if argv is None else argv)
-    report = build_report(
-        bundle_dirs=args.bundle,
-        turns_csvs=args.turns_csv,
-        sqlite_paths=args.sqlite,
-        claude_dirs=args.claude_dir,
-        project_filter=args.claude_project_filter,
-        build_filter=args.build,
-        since_ms=args.since_ms,
-        until_ms=args.until_ms,
-        verify_bundles=not args.no_verify,
-        top_n=max(1, args.top),
-    )
+    try:
+        report = build_report(
+            bundle_dirs=args.bundle,
+            turns_csvs=args.turns_csv,
+            sqlite_paths=args.sqlite,
+            claude_dirs=args.claude_dir,
+            project_filter=args.claude_project_filter,
+            build_filter=args.build,
+            since_ms=args.since_ms,
+            until_ms=args.until_ms,
+            verify_bundles=not args.no_verify,
+            top_n=max(1, args.top),
+        )
+    except ValueError as exc:
+        sys.stderr.write(f"error: {exc}\n")
+        return 2
     if args.format == "json":
         sys.stdout.write(json.dumps(report, indent=2, sort_keys=True) + "\n")
     else:
