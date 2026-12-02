@@ -3632,12 +3632,16 @@ mod tests {
         assert!(admit(Some(other_pool)).is_some());
         assert!(admit(Some(rotated_login)).is_none());
 
-        // Stay inside the 60s reservation settle (30 + 15 + 10 = 55s since `first`).
-        clock.advance(Duration::from_secs(10));
+        // 75s after `first`: a fresh reading has settled it, so it no longer
+        // counts a second time and one more launch fits under the cap.
+        clock.advance(Duration::from_secs(30));
         *samples.lock().unwrap() = (sample(90), Some(rotated_login));
         broker.poll_due();
+        let settled = admit(Some(rotated_login)).unwrap();
         assert!(admit(Some(rotated_login)).is_none());
         broker.release(first);
+        assert!(admit(Some(rotated_login)).is_none());
+        broker.release(settled);
         assert!(admit(Some(rotated_login)).is_some());
     }
 
@@ -5259,7 +5263,9 @@ mod tests {
             ).verdict,
             AdmissionVerdict::Reserved
         );
-        // Both groups now see 0.82 + 0.02 = 0.84 -> +0.02 = 0.86 > 0.85 -> CAPPED!
+        // The model-less launch was booked on one family (Gemini, the first at
+        // equal use): it sees 0.82 + 0.02 = 0.84 -> +0.02 = 0.86 > 0.85 -> CAPPED,
+        // while the other family is untouched and still has room.
         assert_eq!(
             b3.dispatch_on_source_for_model(
                 Provider::Antigravity, &Source::Default, Some(acct), None, Some("gemini-4-neon"), 0.02
@@ -5270,7 +5276,7 @@ mod tests {
             b3.dispatch_on_source_for_model(
                 Provider::Antigravity, &Source::Default, Some(acct), None, Some("claude-sonnet-5-5"), 0.02
             ).verdict,
-            AdmissionVerdict::Capped
+            AdmissionVerdict::Reserved
         );
     }
 
