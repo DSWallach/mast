@@ -8893,6 +8893,19 @@ async fn only_the_manager_of_an_enclosing_project_may_adopt_for_a_descendant() {
     rig.core.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_manager_started_by_a_chat_keeps_that_chat_as_its_parent() {
+    let rig = rig().await;
+    mark_project(&rig).await;
+    rig.client.call(methods::MUTATE, json!({"op":"createChat", "chatId":"above", "spaceId":SPACE, "deviceId":DEVICE})).await.unwrap();
+    let mut started = manager_params(&rig, "keeps-parent", "Manage this project");
+    started.parent_chat_id = Some("above".into());
+    let chat = launch(&rig, &started).await.unwrap().chat_id;
+    wait_for(|| manager_chat(&rig).as_deref() == Some(chat.as_str()), "Manager role").await;
+    assert_eq!(rig.core.workspace.chat(&chat).unwrap().unwrap().parent_chat_id.as_deref(), Some("above"));
+    rig.core.shutdown().await;
+}
+
 fn reparent_params(chat: &str, parent: Option<&str>, op: &str) -> mast_proto::ReparentChatParams {
     mast_proto::ReparentChatParams { chat_id: chat.into(), parent_chat_id: parent.map(Into::into), operation_id: op.into(), target_device_id: None }
 }
