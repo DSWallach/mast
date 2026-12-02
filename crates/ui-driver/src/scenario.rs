@@ -164,6 +164,12 @@ pub enum Action {
         max_bytes: usize,
         expect_omitted: bool,
     },
+    /// The seeded chat declares `await_background` with a watched job (host
+    /// `local`), as a worker waiting on a build does.
+    JobWait { name: String, slot: String },
+    /// The watched job finishes: its completion receipt appears and the engine
+    /// wakes the chat.
+    JobFinish { name: String },
     Expect(Expect),
 }
 
@@ -231,6 +237,24 @@ struct ArtifactRenderCheckArgs {
     expect_omitted: bool,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JobWaitArgs {
+    name: String,
+    #[serde(default = "default_job_slot")]
+    slot: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JobFinishArgs {
+    name: String,
+}
+
+fn default_job_slot() -> String {
+    "h".into()
+}
+
 fn default_true() -> bool {
     true
 }
@@ -239,7 +263,7 @@ fn default_render_check_max_bytes() -> usize {
     4096
 }
 
-const STEP_NAMES: &str = "open, click, right_click, hover, type, key, scroll, settle, reset, restart, artifact_render_check, expect";
+const STEP_NAMES: &str = "open, click, right_click, hover, type, key, scroll, settle, reset, restart, artifact_render_check, job_wait, job_finish, expect";
 
 fn string_arg(value: &Value, step: &str) -> Result<String, String> {
     value
@@ -321,6 +345,14 @@ fn parse_step(value: &Value) -> Result<Action, String> {
                 max_bytes: a.max_bytes,
                 expect_omitted: a.expect_omitted,
             })
+        }
+        "job_wait" => {
+            let a: JobWaitArgs = serde_yaml::from_value(arg.clone()).map_err(args)?;
+            Ok(Action::JobWait { name: a.name, slot: a.slot })
+        }
+        "job_finish" => {
+            let a: JobFinishArgs = serde_yaml::from_value(arg.clone()).map_err(args)?;
+            Ok(Action::JobFinish { name: a.name })
         }
         "expect" => {
             let e: Expect = serde_yaml::from_value(arg.clone()).map_err(args)?;
@@ -835,6 +867,14 @@ impl Runner<'_> {
                     *max_bytes,
                     *expect_omitted,
                 )?
+            }
+            Action::JobWait { name, slot } => {
+                let chat = self.world.chats.first().ok_or("`job_wait`: world has no seeded chat")?;
+                let (chat_id, space_id) = (chat.id.clone(), chat.space_id.clone());
+                self.session().job_wait(&chat_id, &space_id, name, slot)?
+            }
+            Action::JobFinish { name } => {
+                self.session().job_finish(name)?
             }
             Action::Expect(_) => unreachable!("handled by the caller"),
         };

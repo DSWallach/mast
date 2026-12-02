@@ -1,0 +1,18 @@
+# A chat waiting on a background build reads as waiting, not idle, in the sidebar and the chat
+# header, and a finished job wakes the chat and clears the indicator.
+name: job-wait
+world: { preset: small, seed: 1 }
+screenshot: every-step
+steps:
+  - open: { chat: "Review the workspace" }
+    caption: Open the seeded chat.
+  - job_wait: { name: ui-flow-job-wait, slot: h }
+    caption: The worker declares it is waiting on a desktop build on slot h.
+  - expect: { text: "Waiting on build", within: "#chat-header-chips" }
+    criterion: header-shows-waiting-on-build
+    caption: The chat header names the build wait instead of idle.
+  - job_finish: { name: ui-flow-job-wait }
+    caption: The build finishes; its completion receipt appears.
+  - expect: { text: "Background job ui-flow-job-wait", within: "#transcript-region" }
+    criterion: finished-job-wakes-chat
+    caption: The engine wakes the chat with the job result.

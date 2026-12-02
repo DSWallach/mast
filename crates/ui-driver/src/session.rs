@@ -655,6 +655,64 @@ impl Session {
         image.save(path).map_err(|e| e.to_string())
     }
 
+    /// The chat declares `await_background` watching a local job, the way a
+    /// worker waits on a desktop build.
+    pub fn job_wait(&mut self, chat_id: &str, space_id: &str, name: &str, slot: &str) -> Result<Timing, String> {
+        let started = Instant::now();
+        let engine = self.cx.update(|cx| mast_ui::snapshot::world_engine(&self.shell, cx))?;
+        let lease = self._runtime.block_on(engine.mint_agent_token(chat_id, "driver-job-wait", space_id))?;
+        let token = lease.token().to_owned();
+        let task_engine = engine.clone();
+        let (name, slot) = (name.to_owned(), slot.to_owned());
+        let task = self._runtime.spawn(async move {
+            let _keep_lease = lease;
+            task_engine
+                .rpc()
+                .call::<serde_json::Value>(
+                    mast_proto::agent_tools::TOOL_CALL_METHOD,
+                    serde_json::json!({
+                        "token": token,
+                        "tool": "await_background",
+                        "arguments": {
+                            "reason": "nextest --workspace on the desktop",
+                            "maxMinutes": 30,
+                            "job": { "host": "local", "name": name, "slot": slot },
+                        }
+                    }),
+                )
+                .await
+                .map_err(|e| format!("await_background failed: {e}"))
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !task.is_finished() {
+            if Instant::now() >= deadline {
+                task.abort();
+                return Err("await_background timed out".into());
+            }
+            self.cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        self._runtime.block_on(task).map_err(|e| format!("await_background panicked: {e}"))??;
+        let mut timing = self.settle();
+        timing.wall_ms = started.elapsed().as_secs_f64() * 1000.0;
+        Ok(timing)
+    }
+
+    /// The watched job's completion receipt appears; the engine wakes the chat.
+    pub fn job_finish(&mut self, name: &str) -> Result<Timing, String> {
+        let started = Instant::now();
+        std::fs::write(format!("/tmp/{name}.done"), format!("name={name}\nexit=0\n")).map_err(|e| e.to_string())?;
+        let end = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < end {
+            self.cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = std::fs::remove_file(format!("/tmp/{name}.done"));
+        let mut timing = self.settle();
+        timing.wall_ms = started.elapsed().as_secs_f64() * 1000.0;
+        Ok(timing)
+    }
+
     /// Publish an HTML fragment for `chat_id`, call `artifact_render_check`
     /// through the live engine + UI `WatchArtifactRenderRequests` loop, and
     /// validate the W1 compact-reply contract (<= `max_bytes`, local PNG paths
