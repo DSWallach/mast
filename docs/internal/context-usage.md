@@ -66,6 +66,15 @@ the CLI applies its own reserve. Mast adds an automatic `PreCompact` hook
 through the run's existing `--settings` argument. The hook script lives in
 a private directory for the lifetime of the run and is mode `0600` on Unix.
 
+The hook runs as `sh "$MAST_CLAUDE_PRECOMPACT_SCRIPT"`, so it needs `sh`;
+Windows is not supported for autonomous Claude workers (a missing `sh` fails
+the hook without blocking compaction, and the custom summary instructions are
+lost). Whether Claude Code actually uses the hook's stdout as compaction
+instructions is **unverified**: the smoke test confirms the launch, both hooks
+running, and the base SHA surviving the summary, not that the hook text
+shaped it. The existing swap tiers at 55% and 70% usually fire before the 85%
+compaction, so it acts as a backstop.
+
 `AgentEvent::ContextUsage` updates one atomic `meta.contextUsage` value in the
 session document. Partial measurements preserve known fields; a zero capacity is
 ignored. New non-resumed runs clear old usage. `meta.contextPeak` records the largest used-token count the session has reported and only rises, so a compaction does not hide that the chat crossed its limit; it is cleared with the usage, including when a resume comes back with a different session id. Post-turn updates can refresh the
