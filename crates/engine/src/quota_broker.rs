@@ -1021,7 +1021,8 @@ fn failure_verdict(outcome: Option<ProbeOutcome>) -> Option<AdmissionVerdict> {
 
 /// Whole percent for words, e.g. `78%`.
 fn pct(fraction: f32) -> String {
-    format!("{:.0}%", fraction * 100.0)
+    // `+ 0.0` turns an empty sum's -0.0 into 0.0, so it never prints "-0%".
+    format!("{:.0}%", (fraction + 0.0) * 100.0)
 }
 
 /// Two decimals, widened to f64 first so `0.85` does not print as
@@ -1771,7 +1772,9 @@ impl QuotaBroker {
         let Some((_, limiting)) = evaluate_reading_for_model(state, provider, &Source::Default, reading, model) else {
             return format!("{name} has an unreadable usage figure");
         };
-        let label = source_label(reading, limiting.ordinal).unwrap_or_else(|| "usage".to_owned());
+        let label = source_label(reading, limiting.ordinal)
+            .filter(|label| !label.is_empty())
+            .unwrap_or_else(|| "usage".to_owned());
         let figure = format!(
             "{label} {} + {} in flight + {} launch cost vs the {cap_text} hard cap",
             pct(limiting.used),
@@ -1798,7 +1801,7 @@ impl QuotaBroker {
             .map(|r| {
                 r.windows
                     .iter()
-                    .map(|w| format!("{} {}", w.label, pct(w.used_fraction)))
+                    .map(|w| format!("{} {}", w.label, pct(w.used_fraction)).trim_start().to_owned())
                     .collect::<Vec<_>>()
                     .join(" / ")
             })
