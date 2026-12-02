@@ -51,7 +51,7 @@ pub(crate) fn resolve(
             extra_tools,
             from_profile: true,
         }),
-        None => policy.map(|policy| LaunchTools {
+        None => policy.map(|_| LaunchTools {
             capabilities: default_capabilities(),
             extra_tools,
             from_profile: false,

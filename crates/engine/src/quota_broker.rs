@@ -1595,15 +1595,21 @@ impl QuotaBroker {
                                 .ok()
                                 .and_then(|age| now.checked_sub_signed(age))
                                 .unwrap_or(DateTime::<Utc>::MIN_UTC);
-                            // A seed already older than the reading's max age
-                            // is stale on arrival, so it must not displace the
+                            // A seed already stale on arrival (older than the
+                            // reading's max age, or past a window reset) is
+                            // dropped whole, so it never displaces the
                             // fallback estimate.
-                            if now - cached_at <= self.reading_max_age(provider, Some(outcome)) {
+                            if now - cached_at <= self.reading_max_age(provider, Some(outcome))
+                                && !reset_passed(&reading, now)
+                            {
+                                entry.reading = Some(reading);
+                                entry.reading_at = Some(cached_at);
+                                entry.account = account;
                                 entry.fallback_fraction = None;
+                            } else {
+                                entry.reading = None;
+                                entry.reading_at = None;
                             }
-                            entry.reading = Some(reading);
-                            entry.reading_at = Some(cached_at);
-                            entry.account = account;
                         }
                         _ => {
                             entry.reading = None;
@@ -2410,8 +2416,7 @@ impl QuotaBroker {
     ) -> Decision {
         let cfg = self.config();
         let model_for = |p: Provider| (p == pinned).then_some(model).flatten();
-        // (provider, headroom under the hard cap, usage of the cost-selected window)
-        let mut headroom: Vec<(Provider, f32, f32)> = eligible
+        let mut headroom: Vec<(Provider, f32)> = eligible
             .iter()
             .copied()
             .filter_map(|p| {
@@ -2419,7 +2424,7 @@ impl QuotaBroker {
                     .map(|(f, c)| (p, f, c))
             })
             .filter(|(p, f, c)| fits(*f, *c, cfg.hard_cap_for(*p)))
-            .map(|(p, f, _)| (p, cfg.hard_cap_for(p) - f, f))
+            .map(|(p, f, _)| (p, cfg.hard_cap_for(p) - f))
             .collect();
         if headroom.is_empty() {
             let resume_at = eligible
@@ -2434,14 +2439,22 @@ impl QuotaBroker {
         // provider with the most headroom under its hard cap.
         let current = state
             .current
-            .filter(|c| headroom.iter().any(|(p, ..)| p == c));
+            .filter(|c| headroom.iter().any(|(p, _)| p == c));
+        // The soft cap reads the provider's effective usage (cost 0), as the
+        // launch preview and wake header do, not the cost-selected window.
+        let below_soft = |state: &State, p: Provider| {
+            state
+                .effective_in_for_model(p, &Source::Default, model_for(p))
+                .is_some_and(|f| f < cfg.soft_cap)
+        };
         if let Some(current) = current
-            && headroom.iter().any(|(p, _, used)| *p == current && *used < cfg.soft_cap)
+            && below_soft(state, current)
         {
             return Decision::Dispatch(current);
         }
-        if headroom.iter().any(|(_, _, used)| *used < cfg.soft_cap) {
-            headroom.retain(|(_, _, used)| *used < cfg.soft_cap);
+        if headroom.iter().any(|(p, _)| below_soft(state, *p)) {
+            let keep: Vec<Provider> = headroom.iter().map(|(p, _)| *p).filter(|p| below_soft(state, *p)).collect();
+            headroom.retain(|(p, _)| keep.contains(p));
         } else {
             // Every provider with room is at or past the soft cap: take the
             // one with the most headroom below its hard cap (ties keep the
@@ -2453,14 +2466,14 @@ impl QuotaBroker {
                         .then_with(|| (Some(a.0) == current).cmp(&(Some(b.0) == current)))
                         .then_with(|| b.0.cmp(&a.0))
                 })
-                .map(|(p, ..)| *p)
+                .map(|(p, _)| *p)
                 .expect("headroom is non-empty");
             state.current = Some(chosen);
             return Decision::Dispatch(chosen);
         }
         // Smooth weighted round-robin over headroom.
-        let total: f32 = headroom.iter().map(|(_, h, _)| h).sum();
-        for (provider, weight, _) in &headroom {
+        let total: f32 = headroom.iter().map(|(_, h)| h).sum();
+        for (provider, weight) in &headroom {
             state.providers.entry(*provider).or_default().wrr += weight;
         }
         let chosen = headroom
@@ -2470,7 +2483,7 @@ impl QuotaBroker {
                 let wb = state.providers[&b.0].wrr;
                 wa.total_cmp(&wb).then(b.0.cmp(&a.0))
             })
-            .map(|(p, ..)| *p)
+            .map(|(p, _)| *p)
             .expect("headroom is non-empty");
         state.providers.entry(chosen).or_default().wrr -= total;
         state.current = Some(chosen);
@@ -3175,6 +3188,28 @@ mod tests {
         // Past it, work moves to the provider below it.
         repoll(&b, &clock, &readings, [0.79, 0.50, 0.90]);
         assert_eq!(balanced(&b), Decision::Dispatch(Provider::ClaudeCode));
+    }
+
+    #[test]
+    fn balanced_soft_cap_reads_effective_usage_not_the_cost_selected_window() {
+        let (b, _clock, readings, _) = rig(None);
+        b.set_orchestration_active(true);
+        set(&readings, 0.1, 0.1, 0.5);
+        // With a 0.02 launch cost the cost-selected window is Session (77.5% + 2%),
+        // but the effective usage is Week at 78.5%, past the 78% soft cap.
+        put(&readings, Provider::ClaudeCode, vec![
+            ScopedUsageWindow { label: "Session".into(), used_fraction: 0.775, ..Default::default() },
+            ScopedUsageWindow { label: "Week".into(), used_fraction: 0.785, ..Default::default() },
+        ], None);
+        b.poll_due();
+        let now = b.clock.now();
+        let mut state = b.lock_state();
+        state.current = Some(Provider::ClaudeCode);
+        let eligible = [Provider::ClaudeCode, Provider::Codex];
+        assert_eq!(
+            b.decide_balanced(&mut state, Provider::ClaudeCode, None, 0.02, now, &eligible),
+            Decision::Dispatch(Provider::Codex)
+        );
     }
 
     #[test]
@@ -5490,6 +5525,28 @@ mod tests {
             b.dispatch_on_account(Provider::ClaudeCode, Some(acct), 0.02).verdict,
             AdmissionVerdict::ReadingMissing
         );
+    }
+
+    #[test]
+    fn a_stale_on_arrival_cached_seed_is_dropped_and_keeps_the_fallback() {
+        let acct = ProbeAccount::new([11; 32], [12; 32]);
+        let cached = ProbeReading {
+            windows: vec![ScopedUsageWindow { label: "Session".into(), used_fraction: 0.12, ..Default::default() }],
+            credit_budget_fraction: None,
+        };
+        let (b, _clock, shared) = bound_broker(BrokerConfig::default(), cached.clone(), acct);
+        b.lock_state().providers.remove(&Provider::ClaudeCode);
+        // Older than the reading's max age on arrival.
+        *shared.lock().unwrap() = Err(ProbeError::ClaudeUsageRateLimitedCached {
+            login_generation: [12; 32],
+            reading: cached,
+            account: Some(acct),
+            observed_age: Duration::from_secs(3600),
+        });
+        b.poll_source_now(Provider::ClaudeCode, &Source::Default);
+        let state = b.lock_state();
+        let entry = state.entry(Provider::ClaudeCode, &Source::Default).unwrap();
+        assert!(entry.reading.is_none() && entry.reading_at.is_none());
     }
 
     fn override_broker(used: f32) -> (QuotaBroker, ProbeAccount) {
