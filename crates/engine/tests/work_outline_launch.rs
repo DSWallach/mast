@@ -8379,6 +8379,47 @@ async fn a_spec_audit_is_never_started_without_an_independent_family() {
     rig.core.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn spec_audit_dispatch_is_refused_while_docs_are_owed() {
+    use mast_engine::living_docs::{DocDriftStatus, LivingDocRow, LivingDocStore};
+    use mast_proto::HarnessId;
+    let rig = rig().await;
+    let (manager, item, _worker) = manager_with_worker(&rig, "sd").await;
+    let request = SpecAuditRequest {
+        project_item_id: item.clone(),
+        manager_chat_id: manager.clone(),
+        integrated_sha: "abcdef1".into(),
+        spec_text: "REQ-1".into(),
+        req_ids: vec!["REQ-1".into()],
+        diff_range: "base..abcdef1".into(),
+        updated_docs: vec![],
+        pr_review_evidence: "CLEAR".into(),
+        implementer_harness: HarnessId::Mock,
+        implementer_model: Some("gpt-test".into()),
+        candidates: vec![ReviewerCandidate { harness: HarnessId::Mock, model: Some("claude-test".into()) }],
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let store = std::sync::Arc::new(LivingDocStore::open(dir.path()).unwrap());
+    store
+        .update(&item, |ledger| {
+            ledger.rows.push(LivingDocRow {
+                doc_id: "repo:docs/mcp.md".into(),
+                drift_status: DocDriftStatus::OwedUpdate,
+                ..LivingDocRow::default()
+            })
+        })
+        .unwrap();
+    let dispatcher = records_at(&rig, None).with_living_docs(Some(store.clone()));
+    let before = all_chats(&rig);
+    let error = dispatcher.dispatch_spec_audit(&request).await.unwrap_err();
+    assert!(matches!(&error, SpecAuditError::DocsOwed(text) if text.contains("repo:docs/mcp.md") && text.contains("no override")), "{error}");
+    assert_eq!(all_chats(&rig), before, "no auditor chat while docs are owed");
+    // Clearing the debt lets the audit start.
+    store.update(&item, |ledger| ledger.rows[0].drift_status = DocDriftStatus::Fresh).unwrap();
+    assert!(dispatcher.dispatch_spec_audit(&request).await.is_ok());
+    rig.core.shutdown().await;
+}
+
 // ---- Coordinator auto hand-off (absolute token limit, quiet point) ----
 
 fn coordinator_nudges(mock: &InstructionMockHarness) -> usize {

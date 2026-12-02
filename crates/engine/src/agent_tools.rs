@@ -351,6 +351,13 @@ impl Drop for InFlightCall {
 }
 
 impl AgentTokens {
+    /// The doc debt ledger, for integration tests that need to owe a document.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn test_living_docs(&self) -> Option<Arc<crate::living_docs::LivingDocStore>> {
+        self.pending_handoffs.living_docs()
+    }
+
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
     }
@@ -2982,6 +2989,29 @@ impl AgentToolsService {
         Ok(json!({ "workItemId": target, "applied": true }))
     }
 
+    /// Closeout gate: a project, or an item that owns documents, cannot be
+    /// completed while its documents are owed an update. Hard refusal; only
+    /// clearing the debt lifts it.
+    fn refuse_completion_with_doc_debt(&self, space_id: &str, target: &str) -> Result<(), AgentToolError> {
+        let Some(store) = self.tokens.pending_handoffs.living_docs() else { return Ok(()) };
+        let snapshot = self.work_outline.snapshot(space_id);
+        let Some(project) = snapshot.project_root(target).map(|item| item.id.clone()) else { return Ok(()) };
+        let rows: Vec<_> = store
+            .ledger(&project)
+            .rows
+            .into_iter()
+            .filter(|row| {
+                project == target
+                    || row.owner_scope_item_id == target
+                    || in_subtree(&snapshot, target, &row.owner_scope_item_id)
+            })
+            .collect();
+        match crate::living_docs::debt_gate::refusal("completing this work item", &rows) {
+            Some(refusal) => Err(AgentToolError::invalid(refusal)),
+            None => Ok(()),
+        }
+    }
+
     fn set_status(
         &self,
         context: &CallContext,
@@ -3019,6 +3049,9 @@ impl AgentToolsService {
                 let own_title = snapshot.item(&own_item).map(|item| item.title.replace(['\n', '\r'], " ")).unwrap_or_else(|| "unknown".into());
                 return Err(WorkOutlineError::unauthorized(format!("Cannot change {target_title} ({target}); your item is {own_title} ({own_item}); allowed subtree: {allowed}")).into());
             }
+        }
+        if status == Some(WorkItemStatus::Completed) {
+            self.refuse_completion_with_doc_debt(&context.grant.space_id, &target)?;
         }
         let waiting_changed = !args.waiting_until.is_unchanged() || !args.waiting_reason.is_unchanged();
         if status.is_none() && !waiting_changed {

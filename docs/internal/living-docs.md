@@ -94,6 +94,23 @@ Agents reach it through `living_doc_register` with `op: exempt` (`doc`,
 any other caller is refused, and a blank reason is refused. A receipt is one
 row per `(doc, commit)`, so a repeat overwrites the reason.
 
+## Doc debt gate
+
+While a project has a row owed an update or drifted (`blocking_rows` in
+`living_docs/debt_gate.rs`), these are refused. The refusal is hard: no warning
+mode, no override. Only clearing the debt lifts it.
+
+- `SpecOrchestrator` S5 settle, S6 `audit` and S7 `closeout` return `Step::Blocked` with the refusal.
+- `ReviewDispatcher::dispatch_spec_audit` (given the ledger by `with_living_docs`) returns `SpecAuditError::DocsOwed` and starts no auditor.
+- `work_outline_set_status` with `completed` is refused for a project (any owed row) or an item (rows it, or an item under it, owns).
+
+`debt_gate::refusal(action, rows)` builds the text. It lists each document with
+how long it has been owed and says how to clear it: update the repo document and
+land it, publish a new revision of the artifact document (`on_artifact_published`
+clears it), or a Manager or admin records `living_doc_register` `op: exempt` for
+the commit **before it lands**. An exempt receipt does not clear debt already
+owed. A document that is only pending review does not block.
+
 ## Structural drift check
 
 `LivingDocStore::check_drift` (after `on_landed`) reads each Markdown row,

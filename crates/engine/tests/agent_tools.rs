@@ -14033,6 +14033,36 @@ async fn only_a_manager_or_admin_can_exempt_a_land_and_must_give_a_reason() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn completing_a_project_or_item_is_refused_while_its_docs_are_owed() {
+    use mast_engine::living_docs::{DocDriftStatus, LivingDocRow};
+    let (rig, p) = living_doc_rig().await;
+    let store = rig.core.sessions.agent_tokens().test_living_docs().expect("ledger");
+    store
+        .update(&p.project, |ledger| {
+            ledger.rows.push(LivingDocRow {
+                doc_id: "artifact:arch".into(),
+                owner_scope_item_id: p.ticket.clone(),
+                drift_status: DocDriftStatus::OwedUpdate,
+                owed_since_commit: Some("abc1234567890".into()),
+                current_hash: "h1".into(),
+                ..LivingDocRow::default()
+            })
+        })
+        .unwrap();
+    let (_l, manager) = mint_token(&rig, CHAT);
+    for (target, key) in [(&p.ticket, "dg-item"), (&p.project, "dg-project")] {
+        let err = tool(&rig, &manager, "work_outline_set_status", json!({ "workItemId": target, "status": "completed", "idempotencyKey": key })).await.unwrap_err();
+        assert!(err.contains("artifact:arch") && err.contains("no override") && err.contains("publish"), "{target}: {err}");
+    }
+    // An unrelated item is not held by the debt.
+    assert!(!tool(&rig, &manager, "work_outline_set_status", json!({ "workItemId": p.planning, "status": "active", "idempotencyKey": "dg-active" })).await.is_err_and(|e| e.contains("Refused")));
+    // Publishing the artifact clears the debt, which lifts the refusal.
+    store.on_artifact_published(&p.project, "artifact:arch", "h2").unwrap();
+    let done = tool(&rig, &manager, "work_outline_set_status", json!({ "workItemId": p.ticket, "status": "completed", "idempotencyKey": "dg-done" })).await;
+    assert!(!done.as_ref().is_err_and(|e| e.contains("Refused")), "{done:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn living_doc_register_tool_takes_watch_globs_and_refuses_unsafe_ones() {
     let (rig, p) = living_doc_rig().await;
     let (_l, manager) = mint_token(&rig, CHAT);

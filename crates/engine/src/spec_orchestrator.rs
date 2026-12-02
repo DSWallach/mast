@@ -112,9 +112,7 @@ pub fn classify_scale(plan: &Plan) -> ExecutionScale {
 
 /// Rows that block the audit and closeout: documentation still owed or drifted.
 pub fn blocking_doc_rows(rows: &[LivingDocRow]) -> Vec<&LivingDocRow> {
-    rows.iter()
-        .filter(|row| matches!(row.drift_status, DocDriftStatus::OwedUpdate | DocDriftStatus::DriftDetected))
-        .collect()
+    crate::living_docs::debt_gate::blocking_rows(rows)
 }
 
 /// Where the state lives between steps.
@@ -458,11 +456,7 @@ impl SpecOrchestrator {
             }
         }
         let rows = self.world.living_docs().await?;
-        let owed = blocking_doc_rows(&rows);
-        Ok((!owed.is_empty()).then(|| {
-            let ids: Vec<&str> = owed.iter().map(|r| r.doc_id.as_str()).collect();
-            format!("living documents still owed or drifted: {}", ids.join(", "))
-        }))
+        Ok(crate::living_docs::debt_gate::refusal("the spec audit", &rows))
     }
 
     async fn integrate(&self, state: &mut OrchestrationState) -> Result<Step, String> {
@@ -513,8 +507,8 @@ impl SpecOrchestrator {
         let spec = self.pinned_spec(state).await?;
         let integrated = self.world.integrate().await?;
         let rows = self.world.living_docs().await?;
-        if !blocking_doc_rows(&rows).is_empty() {
-            return Ok(Step::Blocked("living documents became owed again before closeout".into()));
+        if let Some(refusal) = crate::living_docs::debt_gate::refusal("project closeout", &rows) {
+            return Ok(Step::Blocked(refusal));
         }
         // Never prune a worktree that still holds work: unlanded commits or
         // uncommitted files. This runs in the engine, ahead of the world's

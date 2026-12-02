@@ -52,6 +52,8 @@ pub struct ReviewDispatcher {
     launching: Arc<Mutex<std::collections::BTreeSet<String>>>,
     /// The engine has a build queue, so the reviewer is told about `approved_build_verdict`.
     verdict_tool: bool,
+    /// The doc debt ledger: a spec audit is refused while the project owes documents.
+    living_docs: Option<Arc<crate::living_docs::LivingDocStore>>,
 }
 
 /// What a review prompt says about the verdict tool when the engine has it. It never makes the
@@ -202,7 +204,14 @@ impl ReviewDispatcher {
             reviewers: ReviewerSource::None,
             launching: Arc::new(Mutex::new(Default::default())),
             verdict_tool: false,
+            living_docs: None,
         }
+    }
+
+    /// Refuse a spec audit while the project has outstanding doc debt.
+    pub fn with_living_docs(mut self, store: Option<Arc<crate::living_docs::LivingDocStore>>) -> Self {
+        self.living_docs = store;
+        self
     }
 
     /// Tell each reviewer about `approved_build_verdict` when the engine reports it available.
@@ -642,6 +651,12 @@ impl ReviewDispatcher {
                 "Spec audit dispatch needs one authoritative engine; start the auditor by hand.".into(),
             ));
         }
+        if let Some(store) = &self.living_docs
+            && let Some(refusal) =
+                crate::living_docs::debt_gate::refusal("the spec audit", &store.ledger(&request.project_item_id).rows)
+        {
+            return Err(SpecAuditError::DocsOwed(refusal));
+        }
         let choice = select_reviewer(request.implementer_harness, request.implementer_model.as_deref(), &request.candidates)
             .ok_or_else(|| SpecAuditError::NoIndependentAuditor("No signed-in harness can run the spec auditor.".into()))?;
         // The audit must not share the implementer's blind spots. A same-family
@@ -749,6 +764,8 @@ pub enum SpecAuditError {
     /// stage waits (and the user is told) rather than auditing with a
     /// same-family or unknown-family model.
     NoIndependentAuditor(String),
+    /// Documents are owed an update; the text says which and how to clear them.
+    DocsOwed(String),
     Other(String),
 }
 
@@ -756,7 +773,7 @@ impl std::fmt::Display for SpecAuditError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NoIndependentAuditor(reason) => write!(f, "no independent auditor: {reason}"),
-            Self::Other(reason) => f.write_str(reason),
+            Self::DocsOwed(reason) | Self::Other(reason) => f.write_str(reason),
         }
     }
 }

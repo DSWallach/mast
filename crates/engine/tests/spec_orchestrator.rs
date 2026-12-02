@@ -369,7 +369,7 @@ async fn owed_documentation_hard_blocks_the_audit_until_it_is_fresh() {
     }
     world.with(|w| w.owed = true);
     let blocked = orchestrator(&store, &world, true).run("p").await.unwrap();
-    assert!(matches!(&blocked, Step::Blocked(reason) if reason.contains("artifact:arch")), "{blocked:?}");
+    assert!(matches!(&blocked, Step::Blocked(reason) if reason.contains("artifact:arch") && reason.contains("no override") && reason.contains("publish")), "{blocked:?}");
     assert_eq!(world.with(|w| w.audits), 0, "no audit while a row is owed");
     let state = store.load("p").unwrap().unwrap();
     assert_eq!(state.stage, SpecStage::S6SpecAudit);
@@ -377,6 +377,18 @@ async fn owed_documentation_hard_blocks_the_audit_until_it_is_fresh() {
     // A re-sync that patches the document unblocks the same stage.
     assert_eq!(orchestrator(&store, &world, false).run("p").await.unwrap(), Step::Finished);
     assert!(store.load("p").unwrap().unwrap().blocked.is_none());
+}
+
+#[tokio::test]
+async fn owed_documentation_hard_blocks_closeout_with_the_reason() {
+    let (store, world) = started();
+    while store.load("p").unwrap().unwrap().stage != SpecStage::S7CloseoutArchive {
+        orchestrator(&store, &world, false).step("p").await.unwrap();
+    }
+    world.with(|w| w.owed = true);
+    let blocked = orchestrator(&store, &world, true).step("p").await.unwrap();
+    assert!(matches!(&blocked, Step::Blocked(reason) if reason.contains("artifact:arch") && reason.contains("project closeout") && reason.contains("exempt")), "{blocked:?}");
+    assert_eq!(store.load("p").unwrap().unwrap().stage, SpecStage::S7CloseoutArchive);
 }
 
 #[tokio::test]

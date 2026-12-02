@@ -12,6 +12,7 @@
 //!
 //! See `docs/internal/living-docs.md`.
 
+pub mod debt_gate;
 pub mod doc_gate;
 pub mod dreaming;
 pub mod drift;
