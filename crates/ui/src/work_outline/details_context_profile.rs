@@ -882,7 +882,8 @@ impl WorkItemDetails {
                 theme.text_muted,
                 theme,
             ))
-            .child(crate::components::outline_input_frame(active_input, theme))
+            .child(crate::components::outline_input_frame(active_input, theme)
+                    .debug_selector(|| "context-profile-input".into()))
     }
 
     fn render_role_slices(
