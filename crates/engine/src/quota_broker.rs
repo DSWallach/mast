@@ -1761,9 +1761,10 @@ impl QuotaBroker {
                         c.display()
                     )
                 } else if current_fraction.is_none() {
+                    let current_model = (c == pinned).then_some(model).flatten();
                     format!(
-                        "{} has no fresh reading or no longer fits under its hard cap, so weighted round-robin over eligible providers that fit, by headroom",
-                        c.display()
+                        "{}, so weighted round-robin over eligible providers that fit, by headroom",
+                        self.pinned_state_locked(&state, &cfg, c, current_model, cost, now)
                     )
                 } else {
                     "weighted round-robin over eligible providers that fit, by headroom".to_owned()
@@ -1820,12 +1821,23 @@ impl QuotaBroker {
             tenths(limiting.pending, up),
             tenths(cost, up),
         );
+        // A refusal whose rounded total would only tie the cap (f32 noise, or
+        // used + in flight already at the cap) shows the exact total and the
+        // comparison instead, so the figure never contradicts the verdict.
+        let (total, versus) = if !fit && u + f + c <= tenths(cap, true) {
+            let exact = (f64::from(limiting.used) + f64::from(limiting.pending) + f64::from(cost)) * 100.0;
+            let digits = format!("{exact:.6}");
+            let digits = digits.trim_end_matches('0').trim_end_matches('.');
+            let op = if exact > f64::from(cap) * 100.0 + 1e-9 { ">" } else { ">=" };
+            (format!("{digits}%"), format!("{op} the {cap_text} hard cap"))
+        } else {
+            (from_tenths(u + f + c), format!("vs the {cap_text} hard cap"))
+        };
         let figure = format!(
-            "{label} {} + {} in flight + {} launch cost = {} vs the {cap_text} hard cap",
+            "{label} {} + {} in flight + {} launch cost = {total} {versus}",
             from_tenths(u),
             from_tenths(f),
             from_tenths(c),
-            from_tenths(u + f + c),
         );
         if stale {
             format!("{name}'s reading is stale ({figure})")
@@ -3661,6 +3673,42 @@ mod tests {
         assert_eq!(from_tenths(tenths(0.8296, true)), "83%");
         assert_eq!(from_tenths(tenths(0.84, true)), "84%");
         assert_eq!(from_tenths(tenths(-0.0, true)), "0%");
+    }
+
+    /// f32 usage just over the edge: 0.8300001 + 0.02 > 0.85 refuses, and the
+    /// note must show the strict comparison, not "85% vs 85%".
+    #[test]
+    fn a_cap_edge_refusal_shows_the_inequality() {
+        let (b, _clock, readings) = rig_with(BrokerConfig::default());
+        put(&readings, Provider::ClaudeCode, vec![window(0.8300001, None)], None);
+        put(&readings, Provider::Codex, vec![window(0.1, None)], None);
+        b.set_orchestration_active(true);
+        b.poll_due();
+        assert!(!fits(0.8300001_f32, 0.02, 0.85));
+        let (_, why) = b.preview_launch_explained(Provider::ClaudeCode, None, 0.02, &Provider::ALL);
+        let why = why.unwrap();
+        assert!(!why.pinned_fits);
+        assert!(why.detail.contains("= 85.0000"), "{}", why.detail);
+        assert!(why.detail.contains("> the 85% hard cap"), "{}", why.detail);
+        assert!(!why.detail.contains("= 85% vs"), "{}", why.detail);
+    }
+
+    /// A current provider that left the rotation says why: capped, not "no
+    /// reading or capped".
+    #[test]
+    fn a_capped_current_provider_is_called_capped() {
+        let (b, _clock, readings) = rig_with(BrokerConfig::default());
+        for (p, used) in [(Provider::ClaudeCode, 0.3), (Provider::Codex, 0.1), (Provider::Antigravity, 0.5)] {
+            put(&readings, p, vec![window(used, None)], None);
+        }
+        b.set_orchestration_active(true);
+        b.poll_due();
+        let _ = b.preview_launch_explained(Provider::Codex, None, 0.02, &Provider::ALL);
+        b.reserve(Provider::Codex, 0.9);
+        let (_, why) = b.preview_launch_explained(Provider::ClaudeCode, None, 0.02, &Provider::ALL);
+        let why = why.expect("moved");
+        assert!(why.detail.contains("Codex is capped"), "{}", why.detail);
+        assert!(!why.detail.contains("no fresh reading or"), "{}", why.detail);
     }
 
     /// The preview takes no reservation, so a reviewer told to stay can find
