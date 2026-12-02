@@ -1112,7 +1112,7 @@ impl ToolCatalogProfile {
                 tool.description = "Set work item status (active|completed) or waitingUntil (epoch ms)/waitingReason (null to clear). Waiting changes need idempotencyKey.";
             }
             agent_tool_names::CREATE_USER_ACTION_REQUEST => {
-                tool.description = "Raise a Required Action when blocked. Pass one-line request, detail, dedupeKey (or idempotencyKey), optional kind, priority, options, links, facts.";
+                tool.description = "Raise a Required Action when blocked: one-line request, detail, dedupeKey (or idempotencyKey), optional kind, options, links, facts.";
                 tool.input_schema["properties"]["links"]["items"]["properties"]["target"] = json!({"type": "object"});
             }
             agent_tool_names::RESOLVE_USER_ACTION_REQUEST => {
