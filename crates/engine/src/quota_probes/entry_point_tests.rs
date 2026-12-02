@@ -2680,7 +2680,7 @@ async fn balanced_failover_moves_to_claude_with_more_headroom_and_accurate_note(
     assert_eq!(fixture.starts(prompt), [HarnessId::ClaudeCode]);
     let detail = reply.detail.as_deref().unwrap_or_default();
     assert!(
-        detail.contains("soft cap") && detail.contains("more headroom") && detail.contains("balanced failover"),
+        detail.contains("Balanced failover preferred Claude Code") && detail.contains("Claude Code Session 12% / Week 78%"),
         "unexpected launch note: {detail}"
     );
     fixture.core.shutdown().await;

@@ -1945,9 +1945,13 @@ impl QuotaBroker {
         let soft = pct(cfg.soft_cap);
         // The rule in `decide_balanced`: among eligible providers with a fresh
         // reading that fit under their hard cap, keep the current one while it
-        // is under the soft cap (or while none of them is); otherwise take
-        // them by smooth weighted round-robin, weighted by headroom.
+        // is under the soft cap; otherwise take those under the soft cap by
+        // smooth weighted round-robin, weighted by headroom, or, when none is,
+        // the one with the most headroom under its hard cap.
         let why = match (current_before, to_below_soft) {
+            _ if !to_below_soft && !below_soft_exists => format!(
+                "every eligible provider that fits is at or past the {soft} soft cap, so the one with the most headroom under its hard cap"
+            ),
             (Some(c), true) if c == to => format!("the current provider, kept while under the {soft} soft cap"),
             (Some(c), false) if c == to => format!(
                 "the current provider, kept because no eligible provider that fits is under the {soft} soft cap"
