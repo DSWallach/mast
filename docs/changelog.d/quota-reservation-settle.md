@@ -1,0 +1,1 @@
+- Quota: in-flight reservations that a fresh usage reading already counts are dropped after a 60-second settle, so a provider at 94% with a few launches in flight is no longer held as if full. The "capped" note never shows a total above 100%.
