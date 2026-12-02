@@ -1,6 +1,11 @@
-# W1: Call artifact_render_check through the live embedded engine and headed UI
-# render-check executor, asserting the <=4 KiB compact reply, bounded warnings,
-# and local PNG screenshot paths with no inline image/HTML payload.
+# W1: drive `artifact_render_check` through the embedded engine's RPC and the UI's render-request
+# subscription (WatchArtifactRenderRequests). The driver swaps the platform renderer for a stub that
+# returns a fixed 1x1 PNG, because the sandbox has no display. So this scenario covers the routing
+# (engine -> UI executor -> reply), the compact-reply contract and the saved PNG path. It does NOT
+# cover the real offscreen page render.
+# The `artifact_render_check` steps assert the reply and fail the step when it breaks the contract:
+# <= max_bytes, no inline image/HTML, <= 20 warnings of <= 200 chars, a readable PNG on disk, and
+# `warningsOmitted` > 0 under stress. The `expect` steps after them prove the UI is still live.
 name: artifact-render-check
 world: { preset: small, seed: 1 }
 screenshot: on-fail
@@ -14,13 +19,16 @@ steps:
       html: "<main><h1>W1 Compact Check</h1><p>Rendered via WatchArtifactRenderRequests.</p></main>"
       screenshots: true
       max_bytes: 4096
+    caption: artifact_render_check routes to the UI executor and returns <=4 KiB with a local PNG path.
+  - expect: { text: "Walk me through the design.", within: "#transcript-region" }
     criterion: render-check-compact
-    caption: artifact_render_check routes to the UI executor and returns <=4 KiB with local PNG paths.
+    caption: The compact check completed without an error and the UI still shows the chat.
   - artifact_render_check:
       html: "<main data-test='MAST_OVERFLOW_TEST'><h1>Budget Stress</h1></main>"
       screenshots: true
       max_bytes: 4096
       expect_omitted: true
+    caption: Even with 25 long probe warnings the reply stays within 4 KiB and bounds warnings.
+  - expect: { text: "Walk me through the design.", within: "#transcript-region" }
     criterion: render-check-budget-cap
-    caption: Even with 25 long probe warnings, the serialized reply stays within 4 KiB and bounds warnings.
-  - settle: quiet
+    caption: The budget-stress check completed and the UI is still responsive.

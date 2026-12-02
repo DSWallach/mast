@@ -19,6 +19,16 @@ fn valid_explicit_revision(value: &str) -> bool {
         && value.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
 }
 
+/// Mirror `scripts/build-revision.sh`: a tree with tracked changes is not its commit. The check runs
+/// when this script runs (new commit, branch move or a changed env var). Edits made after that do not
+/// re-run it, so the suffix can lag; `scripts/build-revision.sh` is the accurate stamp for releases.
+fn stamp_dirty(sha: String) -> String {
+    match git(&["status", "--porcelain", "--untracked-files=no"]) {
+        Some(_) => format!("{sha}-dirty"),
+        None => sha,
+    }
+}
+
 fn main() {
     // Explicit invocation metadata (such as `scripts/build-revision.sh`, which also
     // marks dirty trees) takes precedence. Inside a Git checkout without the env var,
@@ -29,7 +39,7 @@ fn main() {
     let revision = std::env::var("MAST_USAGE_BUILD_REVISION")
         .ok()
         .filter(|s| valid_explicit_revision(s))
-        .or_else(|| git(&["rev-parse", "HEAD"]))
+        .or_else(|| git(&["rev-parse", "HEAD"]).map(|sha| stamp_dirty(sha)))
         .unwrap_or_else(|| "unknown".into());
     println!("cargo:rustc-env=MAST_USAGE_BUILD_REVISION={revision}");
     for path in ["HEAD", "packed-refs"] {

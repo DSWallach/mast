@@ -12,12 +12,16 @@ Measurement record for **W6** (Tier-1 scaffold landed `321b6ff71` + Work Outline
 |---|---:|---|---:|---:|---:|---:|---|
 | Laptop pre-W6 (`< 19:34 EST`) | 348 | 610 (402 / 208) | 52,565.0 B | 33 (970,112 B) | 0.095 | 169 | `measured` (baseline) |
 | Desktop pre-W6 (`< 19:34 EST`) | 71 | 180 (62 / 118) | 135,352.9 B | 28 (1,027,669 B) | 0.394 | 42 | `measured` (baseline) |
-| Laptop post-W6 (`≥ 19:34 EST`) | 6 | 2 (1 / 1) | 5,823.8 B | 0 (0 B) | 0.000 | 0 | `insufficient evidence` (`n < 10`) |
+| Laptop post-W6 (`≥ 19:34 EST`, re-run 2026-12-02) | 19 | 10 (8 / 2) | 7,495.3 B | 0 (0 B) | 0.000 | 7399 | `insufficient evidence` (sessions, not landed tasks; scaffold not live) |
 | Desktop post-W6 (`≥ 19:34 EST`) | 0 | 0 (0 / 0) | 0.0 B | 0 (0 B) | 0.000 | 0 | `insufficient evidence` (`n < 10`) |
+
+**Cutoff behavior.** A transcript is assigned whole to one window by its earliest event timestamp (file mtime when none). `--since-ms` keeps sessions that started at or after the cutoff and `--until-ms` keeps those that started before it. A session that straddles the cutoff counts entirely in the pre-cutoff window, so the post window holds only sessions that began after the landing. Both bounds apply to `--bundle`, CSV and SQLite enrichment inputs per event instead.
+
+**Raw outputs.** The JSON the table was read from is committed in `docs/internal/performance/w6-raw/` (`{laptop,desktop}-{pre,post}.json`, `--format json`, same cutoff). The laptop post file is the 2026-12-02 re-run; the other three match the table.
 
 ## 2. Verdict (Plan §5)
 
-- **Current verdict:** **`insufficient evidence`** (`n = 6` post-W6 Claude sessions on laptop, `0` on desktop — below the 10-task minimum; additionally, `TIER1_SCAFFOLD` from `321b6ff71` is not yet live in the running engine until David restarts on the rebuilt v0.3.1 binary, so only Work Outline instruction `20222936` was active during this window).
+- **Current verdict:** **`insufficient evidence`** (`n = 19` post-W6 Claude sessions on laptop at the 2026-12-02 re-run (6 at the first run), `0` on desktop. Sessions are not landed tasks, and the 10-task minimum counts landed tasks; additionally, `TIER1_SCAFFOLD` from `321b6ff71` is not yet live in the running engine until David restarts on the rebuilt v0.3.1 binary, so only Work Outline instruction `20222936` was active during this window).
 - **Release impact:** Per Plan §5, W6 is in the **Process and text** evidence class — its verdict is recorded here and **does not block v0.3.1 release**. Keep the instruction and Tier-1 scaffold active and re-evaluate once `≥ 20` post-rebuild tasks land.
 
 ## 3. Re-Run Commands (20-Task Post-Rebuild Checkpoint)

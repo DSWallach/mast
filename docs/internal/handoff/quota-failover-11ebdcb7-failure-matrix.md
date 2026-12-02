@@ -50,7 +50,7 @@ Run this checklist **after** David restarts the Mast app / headless daemon on a 
    - Verify non-`unknown` 40-hex SHA in both ledgers:
      ```sh
      sqlite3 -readonly ~/.mast/profiles/local/token-usage.sqlite3 \
-       "SELECT json_extract(context,'$.build'), json_extract(context,'$.buildRevision'), COUNT(*) FROM turns ORDER BY at DESC LIMIT 5;"
+       "SELECT json_extract(context,'$.build'), json_extract(context,'$.buildRevision'), COUNT(*), MAX(at) FROM turns GROUP BY 1, 2 ORDER BY MAX(at) DESC LIMIT 5;"
      sqlite3 -readonly ~/.mast/profiles/local/model-fit.sqlite3 \
        "SELECT build, build_revision, COUNT(*) FROM run_records GROUP BY 1, 2;"
      ```

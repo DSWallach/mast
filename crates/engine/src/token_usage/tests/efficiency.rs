@@ -744,11 +744,14 @@ fn compiled_build_revision_matches_checkout_git_head_and_records_on_turns() {
         let head = String::from_utf8_lossy(&out.stdout).trim().to_owned();
         assert_ne!(rev, "unknown", "builds inside a Git checkout must report a commit SHA");
         let sha = rev.strip_suffix("-dirty").unwrap_or(rev);
-        assert_eq!(sha.len(), 40, "expected 40-char hex SHA in {rev:?}");
-        assert!(sha.bytes().all(|b| b.is_ascii_hexdigit()), "non-hex SHA in {rev:?}");
+        assert!(
+            !sha.is_empty() && sha.bytes().all(|b| b.is_ascii_hexdigit()),
+            "expected a hex commit SHA in {rev:?}"
+        );
         // An explicit MAST_USAGE_BUILD_REVISION (remote-cargo, install scripts) may
         // legitimately name a commit other than the local checkout's HEAD.
         if std::env::var_os("MAST_USAGE_BUILD_REVISION").is_none() {
+            assert_eq!(sha.len(), 40, "the git fallback stamps the full SHA in {rev:?}");
             assert_eq!(sha, head, "build_revision SHA must match checkout HEAD");
         }
     }
