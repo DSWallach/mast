@@ -172,7 +172,11 @@ fn with_dialog(shell: &mut Shell, cx: &mut Context<Shell>, edit: impl FnOnce(&mu
 }
 
 pub(super) fn set_role_card(dialog: &SetRoleDialog, viewport_height: f32, theme: &Theme, cx: &mut Context<Shell>) -> AnyElement {
+    let variant = set_role::roles_variant();
     let mut cards = div().flex().gap(px(8.0));
+    if variant == 1 {
+        cards = cards.flex_col().gap(px(2.0));
+    }
     for (ix, choice) in [RoleChoice::Manager, RoleChoice::Coordinator].into_iter().enumerate() {
         let selected = dialog.choice == choice;
         let refused = dialog.refusals[ix].clone();
@@ -185,16 +189,24 @@ pub(super) fn set_role_card(dialog: &SetRoleDialog, viewport_height: f32, theme:
         let mut card = div()
             .id(SharedString::from(selector.clone()))
             .debug_selector(move || selector.clone())
-            .flex_1()
-            .p(px(10.0))
-            .rounded(px(6.0))
-            .border_1()
-            .border_color(if selected { accent } else { theme.border })
+            .when(variant != 1, |el| el.flex_1().p(px(10.0)).rounded(px(6.0)).border_1())
+            .when(variant == 1, |el| el.py(px(2.0)).pl(px(8.0)).border_l_2())
+            .border_color(if selected { accent } else if variant == 1 { gpui::transparent_black() } else { theme.border })
+            .when(variant == 3 && selected, |el| el.bg(accent.opacity(0.1)))
             .flex()
             .flex_col()
             .gap(px(4.0))
             .child(div().font_weight(gpui::FontWeight::SEMIBOLD).text_color(accent).child(choice.name()))
             .child(div().text_sm().text_color(theme.text_muted).child(choice.blurb()));
+        if variant == 1 && !selected {
+            card = div()
+                .id(SharedString::from(format!("set-role-card-{}", choice.name().to_lowercase())))
+                .py(px(2.0))
+                .pl(px(8.0))
+                .border_l_2()
+                .border_color(gpui::transparent_black())
+                .child(div().font_weight(gpui::FontWeight::SEMIBOLD).text_color(accent).child(choice.name()));
+        }
         card = match refused {
             Some(reason) => card
                 .opacity(0.55)
@@ -207,7 +219,10 @@ pub(super) fn set_role_card(dialog: &SetRoleDialog, viewport_height: f32, theme:
     }
 
     let mut chain = div().flex().flex_col().gap(px(2.0));
-    for (ix, label) in dialog.chain.iter().enumerate() {
+    if variant == 1 {
+        chain = chain.child(div().text_color(theme.text_muted).child(SharedString::from(dialog.chain.join(" \u{203a} "))));
+    }
+    for (ix, label) in dialog.chain.iter().enumerate().filter(|_| variant != 1) {
         chain = chain.child(
             div()
                 .pl(px(12.0 * ix as f32))
@@ -227,15 +242,15 @@ pub(super) fn set_role_card(dialog: &SetRoleDialog, viewport_height: f32, theme:
             "Context packet: {} / {} characters",
             dialog.packet.chars, dialog.packet.limit
         ))))
-        .child(
-            div().h(px(4.0)).w_full().rounded_full().bg(theme.border).child(
+        .when(variant != 1, |el| el.child(
+            div().h(px(if variant == 3 { 6.0 } else { 3.0 })).w_full().rounded_full().bg(theme.border).child(
                 div()
                     .h_full()
                     .w(gpui::relative(fraction))
                     .rounded_full()
                     .bg(if over { theme.warning } else { theme.accent }),
             ),
-        );
+        ));
 
     let mode = |label: &'static str, existing: bool, selector: &'static str, cx: &mut Context<Shell>| {
         let on = dialog.use_existing == existing;

@@ -10,6 +10,17 @@ use mast_proto::{StandingRoleKind, WorkItemView, WorkOutlineSnapshot};
 
 use super::model;
 
+/// Which of the three design-A variations the dialog draws:
+/// `MAST_ROLES_VARIANT` = 1, 2 or 3 (default 1).
+// TODO(roles-variants): remove after David's pick
+pub(crate) fn roles_variant() -> u8 {
+    match std::env::var("MAST_ROLES_VARIANT").as_deref() {
+        Ok("2") => 2,
+        Ok("3") => 3,
+        _ => 1,
+    }
+}
+
 /// Largest context packet a role's first prompt may carry, in characters.
 pub(crate) const PACKET_LIMIT: usize = 8_000;
 
