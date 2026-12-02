@@ -22,6 +22,8 @@ pub const MAX_CHAT_ROWS: usize = 8;
 pub const MAX_TITLE_CHARS: usize = 44;
 /// Cells in a usage bar.
 pub const BAR_CELLS: usize = 10;
+/// Heading of the usage block; the Linux tray pins that block to the top level.
+pub(crate) const USAGE_SECTION: &str = "Usage";
 /// Usage is re-probed at most this often (the engine's own cache is 60 s).
 pub const USAGE_REFRESH_SECS: u64 = 60;
 
@@ -765,25 +767,25 @@ where
 {
     let accounts = match usage {
         UsageView::Loading => {
-            return vec![Item::Section("Usage".into()), quiet_line("Loading\u{2026}", 0)];
+            return vec![Item::Section(USAGE_SECTION.into()), quiet_line("Loading\u{2026}", 0)];
         }
         UsageView::Failed(reason) => {
             return vec![
-                Item::Section("Usage".into()),
+                Item::Section(USAGE_SECTION.into()),
                 quiet_line(&format!("usage unavailable \u{2014} {}", reason.label()), 0),
             ];
         }
         UsageView::Accounts(accounts) => accounts,
     };
     if accounts.is_empty() {
-        return vec![Item::Section("Usage".into()), quiet_line("no accounts signed in", 0)];
+        return vec![Item::Section(USAGE_SECTION.into()), quiet_line("no accounts signed in", 0)];
     }
     let tone_of = |level| match level {
         UsageLevel::Normal => Tone::Clover,
         UsageLevel::Warn => Tone::Bromine,
         UsageLevel::Critical => Tone::Cadmium,
     };
-    let mut items = vec![Item::Section("Usage".into())];
+    let mut items = vec![Item::Section(USAGE_SECTION.into())];
     for account in accounts {
         let mut head = Styled::default();
         head.push(&account.name, None);

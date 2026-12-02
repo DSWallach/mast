@@ -18,7 +18,8 @@ type LayoutGroup = (i32, Properties, Vec<OwnedValue>);
 
 // Leave room for system decoration and larger fonts on small screens. Bound
 // each submenu too, since Qt can turn any sufficiently tall menu into columns.
-const MAX_LABEL_WIDTH: usize = 40;
+// 50% wider than the original 40 so quota rows fit unabridged.
+const MAX_LABEL_WIDTH: usize = 60;
 const MAX_MENU_ROWS: usize = 12;
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -214,25 +215,69 @@ impl MenuBuilder<'_> {
     }
 
     fn build(&mut self, items: &[Item]) {
-        let children = if items.len() <= MAX_MENU_ROWS {
-            self.leaves(0, items)
-        } else {
-            // Keep the heading and first few actions immediately reachable,
-            // along with the trailing Open Mast action.
-            let head = MAX_MENU_ROWS - 2;
-            let tail = items.len() - 1;
-            let mut rows = self.leaves(0, &items[..head]);
-            rows.push(self.add_submenu(
-                0,
-                ItemKind::Overflow,
-                "More items…".into(),
-                &items[head..tail],
-                head,
-            ));
-            rows.extend(self.leaves(0, &items[tail..]));
-            rows
+        let usage_start = items
+            .iter()
+            .position(|item| matches!(item, Item::Section(text) if text == USAGE_SECTION));
+        let children = match usage_start {
+            Some(start) if items.len() > MAX_MENU_ROWS => self.pinned_usage(items, start),
+            _ if items.len() <= MAX_MENU_ROWS => self.leaves(0, items),
+            _ => {
+                // Keep the heading and first few actions immediately reachable,
+                // along with the trailing Open Mast action.
+                let head = MAX_MENU_ROWS - 2;
+                let tail = items.len() - 1;
+                let mut rows = self.leaves(0, &items[..head]);
+                rows.push(self.add_submenu(
+                    0,
+                    ItemKind::Overflow,
+                    "More items…".into(),
+                    &items[head..tail],
+                    head,
+                ));
+                rows.extend(self.leaves(0, &items[tail..]));
+                rows
+            }
         };
         self.menu.rows.insert(0, submenu(None, children));
+    }
+
+    /// Top level: title, every usage row, then "More items…" for everything
+    /// else, with Open and Quit last. Usage is never paged or truncated.
+    fn pinned_usage(&mut self, items: &[Item], start: usize) -> Vec<i32> {
+        let end = items[start..]
+            .iter()
+            .position(|item| matches!(item, Item::Separator))
+            .map_or(items.len(), |at| start + at);
+        let is_essential = |item: &Item| {
+            matches!(
+                item,
+                Item::Action { action: MenuAction::OpenMast | MenuAction::Quit, label }
+                    if !label.contains("more in Mast")
+            )
+        };
+        let mut top = Vec::new();
+        let mut more = Vec::new();
+        let mut essential = Vec::new();
+        for (index, item) in items.iter().enumerate() {
+            if (start..end).contains(&index) || (index == 0 && matches!(item, Item::Title(_))) {
+                top.push(item.clone());
+            } else if is_essential(item) {
+                essential.push(item.clone());
+            } else if !matches!(item, Item::Separator)
+                || more.last().is_some_and(|last| !matches!(last, Item::Separator))
+            {
+                more.push(item.clone());
+            }
+        }
+        if matches!(more.last(), Some(Item::Separator)) {
+            more.pop();
+        }
+        let mut rows = self.leaves(0, &top);
+        if !more.is_empty() {
+            rows.push(self.add_submenu(0, ItemKind::Overflow, "More items…".into(), &more, 0));
+        }
+        rows.extend(self.leaves(0, &essential));
+        rows
     }
 
     fn add_submenu(
@@ -1151,5 +1196,41 @@ mod tests {
         );
         click(&menu, id);
         assert!(events.try_recv().is_err());
+    }
+
+    #[test]
+    fn usage_rows_stay_top_level_and_other_items_move_to_more() {
+        let line = |text: &str| Item::Line {
+            text: Styled::plain(text),
+            indent: 1,
+        };
+        let mut items = vec![Item::Title("Mast".into())];
+        items.extend((0..8).map(|i| chat(i.to_string(), format!("Chat {i}"))));
+        items.push(Item::Separator);
+        items.push(Item::Section(USAGE_SECTION.into()));
+        let quota = "5h  ██████████  100%  cap 100%   resets in 4h 59m on Mon";
+        for p in 0..4 {
+            items.push(line(&format!("Provider {p}")));
+            items.extend((0..3).map(|_| line(quota)));
+        }
+        items.push(Item::Separator);
+        for (action, label) in [(MenuAction::OpenMast, "Open Mast"), (MenuAction::Quit, "Quit Mast")] {
+            items.push(Item::Action { action, label: label.into() });
+        }
+        let (menu, _events) = interface(LinuxMenuState::default());
+        menu.state.lock().unwrap().update(Some(view(items)));
+        let state = menu.state.lock().unwrap();
+        let label = |id: &i32| {
+            let value = state.menu.rows[id].properties.get("label").cloned();
+            value.map(|v| String::try_from(v).unwrap()).unwrap_or_default()
+        };
+        let top: Vec<String> = state.menu.rows[&0].children.iter().map(label).collect();
+        assert_eq!(top.first().map(String::as_str), Some("Mast"));
+        assert_eq!(top.iter().filter(|l| l.contains("5h")).count(), 12);
+        assert!(top.iter().all(|l| !l.contains('…') || l == "More items…"));
+        assert!(top.iter().all(|l| !l.starts_with("Chat ")));
+        assert_eq!(top[top.len() - 2..], ["Open Mast", "Quit Mast"]);
+        assert!(top.iter().any(|l| l == "More items…"));
+        assert_eq!(MAX_LABEL_WIDTH, 60);
     }
 }
