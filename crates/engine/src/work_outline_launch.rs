@@ -1766,21 +1766,11 @@ No active workers.");
         } else {
             p
         };
-        // Lead tier: admission (parent, depth, limits, budget, lease) and the
-        // read-only sandbox. A hand-off successor of a Lead only keeps the
-        // sandbox: it takes the role over, so it adds no Lead.
+        // Lead tier admission (parent, depth, limits, budget, lease). A Lead's
+        // stored sandbox stays the cap for its Workers; its own runs are
+        // restricted to read-only at dispatch, like a Manager's. A hand-off
+        // successor of a Lead adds no Lead: it takes the role over.
         let under_lead = self.admit_lead_tier(p, &chat_id, &snapshot, &outline_inputs, item, lead_launch, hand_off.is_some())?;
-        let read_only_lead;
-        let p = if lead_launch && p.config.as_ref().is_some_and(|c| c.sandbox != SandboxLevel::ReadOnly) {
-            let mut changed = p.clone();
-            if let Some(config) = changed.config.as_mut() {
-                config.sandbox = SandboxLevel::ReadOnly;
-            }
-            read_only_lead = changed;
-            &read_only_lead
-        } else {
-            p
-        };
         // A role launch is the role's first start: only a project can have a
         // Manager, and a start that finds the Manager already started sends
         // nothing. Each operation creates its own hidden provisional chat; the
