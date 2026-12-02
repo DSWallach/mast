@@ -3929,6 +3929,32 @@ mod launch_quota_tests {
         let stayed = launch.create_chat_for_work_item(&fits).await.unwrap();
         assert_eq!(core.workspace.chat_config(&stayed.chat_id).unwrap().harness, HarnessId::Codex);
         assert!(!stayed.detail.as_deref().unwrap_or_default().contains("Quota:"), "{:?}", stayed.detail);
+        // Replaying the stayed-put reviewer takes no second admission and keeps its harness & role.
+        let admitted_before_review_replay = gate.admissions.load(std::sync::atomic::Ordering::SeqCst);
+        let stayed_replay = launch.create_chat_for_work_item(&fits).await.unwrap();
+        assert_eq!(stayed_replay.chat_id, stayed.chat_id);
+        assert_eq!(gate.admissions.load(std::sync::atomic::Ordering::SeqCst), admitted_before_review_replay);
+        assert_eq!(core.workspace.chat_config(&stayed.chat_id).unwrap().harness, HarnessId::Codex);
+        assert_eq!(core.workspace.chat_launch_role(&stayed.chat_id).as_deref(), Some("reviewer"));
+
+        // A reviewer whose own harness has a stale reading (pinned_fits = false)
+        // is refused with the stale explanation and creates no chat; retry succeeds once fresh.
+        let mut stale_review = params("quota-review-stale", HarnessId::ClaudeCode);
+        stale_review.launch_role = Some(mast_proto::LaunchRole::Reviewer);
+        let stale_why = crate::quota_broker::RerouteWhy {
+            pinned_fits: false,
+            detail: "Balanced failover preferred Codex; Claude Code's reading is stale (Session 20% + 0% in flight + 2% launch cost = 22% vs the 85% hard cap).".into(),
+        };
+        script(vec![
+            (LaunchQuota::Reroute(HarnessId::Codex, stale_why), None),
+            (LaunchQuota::Proceed, Some(5)),
+        ]);
+        let stale_err = launch.create_chat_for_work_item(&stale_review).await.unwrap_err();
+        assert_eq!(stale_err.code, WorkOutlineErrorCode::LimitExceeded);
+        assert!(stale_err.message.contains("reading is stale"), "{stale_err:?}");
+        assert!(core.workspace.chat(&derive_id("quota-review-stale", roles::CHAT)).unwrap().is_none());
+        let stale_ok = launch.create_chat_for_work_item(&stale_review).await.unwrap();
+        assert_eq!(core.workspace.chat_config(&stale_ok.chat_id).unwrap().harness, HarnessId::ClaudeCode);
 
         // The launch role is stored on the chat once, and a replay keeps it.
         assert_eq!(core.workspace.chat_launch_role(&started.chat_id).as_deref(), Some("reviewer"));

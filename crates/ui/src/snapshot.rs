@@ -475,6 +475,113 @@ pub fn world_status(shell: &Entity<crate::shell::Shell>, cx: &App) -> String {
     shell.read(cx).fixture_status(cx)
 }
 
+/// Driver-only handle to the live embedded engine behind [`world_shell`], for
+/// exercising agent-tool RPCs (such as `artifact_render_check`) end to end.
+#[cfg(feature = "ui-driver")]
+#[derive(Clone)]
+pub struct WorldEngine(crate::state::EngineHandle);
+
+#[cfg(feature = "ui-driver")]
+impl WorldEngine {
+    pub fn rpc(&self) -> &mast_rpc::RpcClient {
+        self.0.client()
+    }
+
+    pub async fn mint_agent_token(
+        &self,
+        chat_id: &str,
+        run_id: &str,
+        space_id: &str,
+    ) -> Result<mast_engine::agent_tools::AgentTokenLease, String> {
+        self.0.driver_mint_agent_token(chat_id, run_id, space_id).await
+    }
+
+    pub async fn render_subscriber_count(&self) -> Result<usize, String> {
+        self.0.driver_render_subscriber_count().await
+    }
+}
+
+#[cfg(feature = "ui-driver")]
+pub fn world_engine(shell: &Entity<crate::shell::Shell>, cx: &App) -> Result<WorldEngine, String> {
+    let (state, _) = shell.read(cx).fixture_boot_params();
+    let handle = state
+        .read(cx)
+        .engine()
+        .cloned()
+        .ok_or("engine is not attached")?;
+    Ok(WorldEngine(handle))
+}
+
+#[cfg(feature = "ui-driver")]
+struct DriverArtifactRenderer;
+
+#[cfg(feature = "ui-driver")]
+impl crate::artifacts::render_check::ArtifactRenderer for DriverArtifactRenderer {
+    fn render(
+        &self,
+        document: String,
+        viewport: mast_proto::ArtifactViewport,
+        _cx: &mut gpui::AsyncApp,
+    ) -> crate::artifacts::render_check::RenderFuture {
+        // Minimal valid 1x1 transparent PNG so engine screenshot writing and
+        // header validation run end to end inside a display-free sandbox.
+        const TINY_PNG: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let warnings = if document.contains("MAST_OVERFLOW_TEST") {
+            (0..25)
+                .map(|i| format!("synthetic warning {i:02}: {}", "w".repeat(240)))
+                .collect()
+        } else {
+            vec!["driver synthetic render ok".to_owned()]
+        };
+        let output = crate::artifacts::render_check::RenderOutput {
+            png: Some(TINY_PNG.to_vec()),
+            report: Some(crate::artifacts::document::ProbeReport {
+                warnings,
+                content_height: Some(viewport.height),
+                ..Default::default()
+            }),
+        };
+        Box::pin(async move { Ok(output) })
+    }
+}
+
+#[cfg(feature = "ui-driver")]
+pub fn world_stop_artifact_render_executor(shell: &Entity<crate::shell::Shell>, cx: &mut App) {
+    let (state, _) = shell.read(cx).fixture_boot_params();
+    state.update(cx, |state, _| state.stop_artifact_render_executor());
+}
+
+/// Replace the UI's offscreen renderer with a deterministic display-free
+/// renderer on the live `WatchArtifactRenderRequests` loop so sandboxed
+/// `ui-driver` scenarios can exercise `artifact_render_check` end to end.
+#[cfg(feature = "ui-driver")]
+pub fn world_install_driver_artifact_renderer(
+    shell: &Entity<crate::shell::Shell>,
+    cx: &mut App,
+) -> Result<(), String> {
+    let (state, _) = shell.read(cx).fixture_boot_params();
+    let handle = state
+        .read(cx)
+        .engine()
+        .cloned()
+        .ok_or("engine is not attached")?;
+    state.update(cx, |state, cx| {
+        state.start_artifact_render_executor(
+            handle,
+            Some(std::rc::Rc::new(DriverArtifactRenderer)),
+            crate::artifacts::render_check::RenderConfig::default(),
+            cx,
+        );
+    });
+    Ok(())
+}
+
 /// Construct the chat fixture with its hand-off dialog open.
 pub fn handoff_fixture(data_dir: PathBuf, cx: &mut App) -> Entity<crate::shell::Shell> {
     let shell = chat_fixture(data_dir, cx);

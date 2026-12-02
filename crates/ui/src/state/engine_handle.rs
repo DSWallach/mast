@@ -44,6 +44,19 @@ trait EngineBackend: Send + Sync {
     fn mode(&self) -> EngineMode;
     /// Graceful teardown (drains runs / flushes docs for the in-process engine).
     async fn shutdown(&self);
+    #[cfg(feature = "ui-driver")]
+    async fn driver_mint_agent_token(
+        &self,
+        _chat_id: &str,
+        _run_id: &str,
+        _space_id: &str,
+    ) -> Result<mast_engine::agent_tools::AgentTokenLease, String> {
+        Err("agent token minting requires the embedded in-process engine".into())
+    }
+    #[cfg(feature = "ui-driver")]
+    async fn driver_render_subscriber_count(&self) -> Result<usize, String> {
+        Err("render subscriber count requires the embedded in-process engine".into())
+    }
 }
 
 /// Embedded engine: owns the [`EngineCore`] and an in-memory RPC loop.
@@ -80,6 +93,31 @@ impl EngineBackend for InProcessEngine {
             runtime.shutdown().await;
         }
         self.refresh_task.abort();
+    }
+    #[cfg(feature = "ui-driver")]
+    async fn driver_mint_agent_token(
+        &self,
+        chat_id: &str,
+        run_id: &str,
+        space_id: &str,
+    ) -> Result<mast_engine::agent_tools::AgentTokenLease, String> {
+        let guard = self.runtime.lock().await;
+        let runtime = guard
+            .as_ref()
+            .ok_or_else(|| "embedded engine runtime is not ready".to_owned())?;
+        let core = runtime.core();
+        Ok(core
+            .sessions
+            .agent_tokens()
+            .mint(chat_id, run_id, space_id, &core.device_id))
+    }
+    #[cfg(feature = "ui-driver")]
+    async fn driver_render_subscriber_count(&self) -> Result<usize, String> {
+        let guard = self.runtime.lock().await;
+        let runtime = guard
+            .as_ref()
+            .ok_or_else(|| "embedded engine runtime is not ready".to_owned())?;
+        Ok(runtime.core().artifacts.render().subscriber_count())
     }
 }
 
@@ -198,6 +236,23 @@ impl EngineHandle {
     #[cfg(feature = "ui-driver")]
     pub(crate) fn owns_driver_engine(&self) -> bool {
         self.driver.is_some()
+    }
+
+    #[cfg(feature = "ui-driver")]
+    pub(crate) async fn driver_mint_agent_token(
+        &self,
+        chat_id: &str,
+        run_id: &str,
+        space_id: &str,
+    ) -> Result<mast_engine::agent_tools::AgentTokenLease, String> {
+        self.inner
+            .driver_mint_agent_token(chat_id, run_id, space_id)
+            .await
+    }
+
+    #[cfg(feature = "ui-driver")]
+    pub(crate) async fn driver_render_subscriber_count(&self) -> Result<usize, String> {
+        self.inner.driver_render_subscriber_count().await
     }
 
     #[cfg(feature = "ui-driver")]
