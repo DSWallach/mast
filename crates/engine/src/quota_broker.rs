@@ -1954,7 +1954,13 @@ impl QuotaBroker {
             return receipt;
         };
         let Some(entry) = entry else {
-            receipt.verdict = AdmissionVerdict::ReadingMissing;
+            // No reading yet says nothing about the provider's own limit, and
+            // under a quota override only that limit can refuse.
+            receipt.verdict = if overridden {
+                AdmissionVerdict::Overridden
+            } else {
+                AdmissionVerdict::ReadingMissing
+            };
             return receipt;
         };
         receipt.polled_at = entry.last_polled;
@@ -5791,6 +5797,27 @@ mod tests {
         assert_eq!(submit(&broker, login, false).verdict, AdmissionVerdict::Reserved);
         // The override took nothing from the plain scope's share.
         assert_eq!(broker.reservations_issued(), 2);
+    }
+
+    #[test]
+    fn override_admits_when_no_reading_exists_yet() {
+        let acct = ProbeAccount::new([12; 32], [13; 32]);
+        let b = QuotaBroker::new(
+            BrokerConfig::default(),
+            Box::new(MockClock::new(Utc::now())),
+            Box::new(FakeProbe(Default::default(), Default::default())),
+            Box::new(FakeFallback(None)),
+        )
+        .unwrap();
+        let plain = b.dispatch_on_source_scoped(
+            Provider::ClaudeCode, &Source::Default, Some(acct), None, None, 0.02, false,
+        );
+        assert_eq!(plain.verdict, AdmissionVerdict::ReadingMissing);
+        let over = b.dispatch_on_source_scoped(
+            Provider::ClaudeCode, &Source::Default, Some(acct), None, None, 0.02, true,
+        );
+        assert_eq!(over.verdict, AdmissionVerdict::Overridden);
+        assert!(over.admitted());
     }
 
     #[test]
