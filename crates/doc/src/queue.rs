@@ -1491,7 +1491,7 @@ mod tests {
         assert!(!doc.queue_row_releases_held("user-row"));
     }
 
-    fn item(id: &str, text: &str) -> QueuedMessage { origin: Default::default(),
+    fn item(id: &str, text: &str) -> QueuedMessage {
         QueuedMessage { origin: Default::default(),
             id: id.into(),
             text: text.into(),
@@ -1505,7 +1505,7 @@ mod tests {
         }
     }
 
-    fn from_sender(id: &str, text: &str, sender: &str) -> QueuedMessage { origin: Default::default(),
+    fn from_sender(id: &str, text: &str, sender: &str) -> QueuedMessage {
         QueuedMessage { origin: Default::default(),
             source_chat_id: Some(sender.into()),
             ..item(id, text)
@@ -1565,7 +1565,7 @@ mod tests {
         assert_eq!(taken.len(), 1);
     }
 
-    fn held(id: &str, text: &str, sender: &str) -> QueuedMessage { origin: Default::default(),
+    fn held(id: &str, text: &str, sender: &str) -> QueuedMessage {
         QueuedMessage { origin: Default::default(),
             delivery_gate: Some(QueueDeliveryGate::HeldUntilWork { since_ms: 7 }),
             ..from_sender(id, text, sender)

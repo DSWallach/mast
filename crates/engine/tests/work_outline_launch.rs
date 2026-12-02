@@ -3538,7 +3538,7 @@ async fn model_fit_records_one_handoff_for_same_successor_across_replay_and_rest
 // Messages that reach a handed-off Manager after its hand-off
 // ---------------------------------------------------------------------------
 
-fn left_behind(id: &str, text: &str) -> mast_doc::QueuedMessage { origin: Default::default(),
+fn left_behind(id: &str, text: &str) -> mast_doc::QueuedMessage {
     mast_doc::QueuedMessage { origin: Default::default(),
         id: id.into(),
         text: text.into(),

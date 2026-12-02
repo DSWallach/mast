@@ -10049,7 +10049,7 @@ mod held_release_decision_tests {
 
     /// A held note, written straight to the queue: `hold_message` needs a workspace to follow
     /// hand-offs, which these document-level tests do not wire.
-    fn held_row(id: &str, text: &str) -> QueuedMessage { origin: Default::default(),
+    fn held_row(id: &str, text: &str) -> QueuedMessage {
         let mut row = QueuedMessage::new(id, text, "writer");
         row.delivery_gate = Some(QueueDeliveryGate::HeldUntilWork { since_ms: now_ms() });
         row.source_chat_id = Some("mgr".into());
