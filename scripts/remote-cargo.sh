@@ -143,13 +143,22 @@ num() { case $2 in ('' | *[!0-9]*) fail "refused: $1 is not a number: '$2'" ;; e
 # With --checkout the directory may not exist yet: it is created under the slot lock below.
 [ "$sha" = - ] || case $dir in (/*) ;; (*) dir=$HOME/$dir ;; esac
 if [ "$sha" = - ] && [ ! -d "$dir" ]; then echo "infrastructure cwd: no such directory on host: $dir"; exit 1; fi
-# fsinfo <slot>: "<device> <mount> <free KiB>" for the filesystem that holds the slot's Cargo target
-# (~/Work/mast-target-<slot>), following symlinks; an absent target is measured at its nearest
-# existing parent. Prints nothing when df cannot be read.
+# fsinfo <slot>: "<device id> <free KiB> <mount point>" for the filesystem that holds the slot's Cargo
+# target (~/Work/mast-target-<slot>). A symlinked target is resolved and must resolve to an existing
+# directory (a dangling link or an unmounted /mnt/... is not measured on some other filesystem); a plain
+# absent target is measured at its nearest existing parent. The device id (stat %d) decides which
+# filesystem a path is on; df only supplies the free space. Prints nothing on any failure.
 fsinfo() {
-    fp=$(readlink -f "$HOME/Work/mast-target-$1" 2>/dev/null) || fp=$HOME/Work/mast-target-$1
-    while [ ! -e "$fp" ] && [ "$fp" != / ]; do fp=$(dirname "$fp"); done
-    df -Pk "$fp" 2>/dev/null | awk 'NR == 2 { print $1, $6, $4 }'
+    ft=$HOME/Work/mast-target-$1
+    if [ -L "$ft" ]; then
+        fp=$(readlink -f "$ft" 2>/dev/null) && [ -d "$fp" ] || return 0
+    else
+        fp=$ft
+        while [ ! -e "$fp" ] && [ "$fp" != / ]; do fp=$(dirname "$fp"); done
+    fi
+    fdev=$(stat -c %d "$fp" 2>/dev/null) || return 0
+    case $fdev in ('' | *[!0-9]*) return 0 ;; esac
+    df -Pk "$fp" 2>/dev/null | awk -v d="$fdev" 'NR == 2 && $4 ~ /^[0-9]+$/ { print d, $4, $6 }'
 }
 # physical <path>: the physical path of a directory, or of its parent when it does not exist yet.
 physical() {
@@ -201,10 +210,10 @@ if [ "$device" != - ] || [ "$mode" != - ]; then
 fi
 if [ "$device" != - ]; then
     # Free space on the filesystem that holds the worktrees and the shared Cargo target.
-    read -r fsdev fsmnt avail <<EOF_FS
+    read -r fsdev avail fsmnt <<EOF_FS
 $(fsinfo "$slot")
 EOF_FS
-    case $avail in ('' | *[!0-9]*) fail "cannot read free space for the slot $slot target on device $device" ;; esac
+    case $avail in ('' | *[!0-9]*) fail "refused: cannot resolve or measure the filesystem of the slot $slot target ~/Work/mast-target-$slot (dangling link, unmounted disk or df failure)" ;; esac
     if [ "$avail" -lt 15728640 ]; then
         fail "refused: device $device has $((avail / 1048576)) GiB free on $fsmnt (slot $slot target), below the 15 GiB floor"
     fi
@@ -227,7 +236,7 @@ if [ "$mode" != - ]; then
     # once this job's slot file is written.
     exec 7> "$admitlock"
     if ! flock -w 10 7; then fail "admission lock timeout"; fi
-    read -r fsdev fsmnt avail <<EOF_FS
+    read -r fsdev avail fsmnt <<EOF_FS
 $(fsinfo "$slot")
 EOF_FS
     running=0; samefs=0
@@ -238,10 +247,11 @@ EOF_FS
             running=$((running + 1))
             # Only jobs whose slot target is on this target's filesystem take its disk.
             jslot=${jf#"$pfx"}; jslot=${jslot%.job}
-            read -r jdev jmnt _ <<EOF_FS
+            read -r jdev _ <<EOF_FS
 $(fsinfo "$jslot")
 EOF_FS
-            if [ "$jdev" = "$fsdev" ] && [ "$jmnt" = "$fsmnt" ]; then samefs=$((samefs + 1)); fi
+            # An unreadable slot target is counted, to stay on the safe side.
+            if [ -z "$jdev" ] || [ "$jdev" = "$fsdev" ]; then samefs=$((samefs + 1)); fi
         fi
     done
     if [ "$mode" = quiet ]; then
@@ -249,7 +259,7 @@ EOF_FS
     else
         [ "$running" -lt "$max" ] || fail "refused: $running job(s) already run, limit $max"
     fi
-    case $avail in ('' | *[!0-9]*) fail "refused: cannot read free space for the slot $slot target" ;; esac
+    case $avail in ('' | *[!0-9]*) fail "refused: cannot resolve or measure the filesystem of the slot $slot target ~/Work/mast-target-$slot (dangling link, unmounted disk or df failure)" ;; esac
     proj=$((avail - samefs * reserve))
     if [ "$proj" -lt 15728640 ]; then
         fail "refused: $((avail / 1048576)) GiB free on $fsmnt (slot $slot target), $((proj / 1048576)) GiB after reserving for $samefs running job(s) on it, below the 15 GiB floor"

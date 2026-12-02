@@ -29,6 +29,7 @@ EOF
 cat > "$tmp/bin/df" <<'EOF'
 #!/bin/sh
 # Fake `df -Pk`: one data line whose Available column is FAKE_DF_AVAIL_KIB.
+[ -z "${FAKE_DF_FAIL:-}" ] || exit 1
 echo "Filesystem 1024-blocks Used Available Capacity Mounted on"
 # A path under FAKE_DF_ALT_DIR (after symlinks) is on a second filesystem with FAKE_DF_ALT_AVAIL_KIB.
 for last; do :; done
@@ -37,6 +38,14 @@ case "${FAKE_DF_ALT_DIR:-}" in ('') ;; (*)
     case $real in ("$FAKE_DF_ALT_DIR"*) echo "/dev/alt 1 1 ${FAKE_DF_ALT_AVAIL_KIB:-104857600} 1% /alt"; exit 0 ;; esac ;;
 esac
 echo "/dev/fake 1 1 ${FAKE_DF_AVAIL_KIB:-104857600} 1% /"
+EOF
+cat > "$tmp/bin/stat" <<'EOF'
+#!/bin/sh
+# Fake `stat -c %d`: a path under FAKE_DF_ALT_DIR is on device 99999, everything else on the real one.
+for last; do :; done
+real=$(readlink -f "$last" 2>/dev/null || echo "$last")
+case "${FAKE_DF_ALT_DIR:-}" in ('') ;; (*) case $real in ("$FAKE_DF_ALT_DIR"*) echo 99999; exit 0 ;; esac ;; esac
+exec /usr/bin/stat "$@"
 EOF
 cat > "$tmp/bin/setsid" <<'EOF'
 #!/bin/sh
@@ -387,6 +396,11 @@ rm -f $W/mast-target-e
 export FAKE_DF_AVAIL_KIB=$((40 * 1048576))
 check "jobs on the other filesystem reserve nothing against \$HOME (40 GiB, not 20)" 0 "40 GiB projected free" -- $A $W/mast-wt-build-a a $tag-fs4 -- cargo sleep
 for n in fs1 fs2 fs4; do check "stop $n" 0 "stopped" -- rc stop h $tag-$n; done
+# Fail closed: a dangling target link (unmounted disk) and a df failure are refused, not measured on $HOME.
+ln -sfn "$tmp/nonexistent-mount/t-a" $W/mast-target-a
+check "a target on an unmounted disk (dangling link) is refused" 1 "cannot resolve or measure" -- $A $W/mast-wt-build-a a $tag-fs5 -- cargo ok
+rm -f $W/mast-target-a
+check "a df failure is refused" 1 "cannot resolve or measure" -- env FAKE_DF_FAIL=1 sh "$script" start --admit h $W/mast-wt-build-a a $tag-fs7 -- cargo ok
 rm -f $W/mast-target-c $W/mast-target-d
 unset FAKE_DF_ALT_DIR FAKE_DF_ALT_AVAIL_KIB
 export FAKE_DF_AVAIL_KIB=$((100 * 1048576))
