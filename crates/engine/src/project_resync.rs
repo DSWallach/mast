@@ -1609,25 +1609,65 @@ enum Begun {
 mod tests {
     use super::*;
 
+    struct RecordingOneShot {
+        id: mast_proto::HarnessId,
+        requests: Arc<Mutex<Vec<mast_proto::RunRequest>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl mast_harness::Harness for RecordingOneShot {
+        fn id(&self) -> mast_proto::HarnessId { self.id }
+        fn display_name(&self) -> &str { "Recording one-shot" }
+        fn reasoning_levels(&self) -> &[mast_proto::ReasoningLevel] { &[] }
+
+        async fn models(&self) -> Result<Vec<mast_proto::Model>, mast_harness::HarnessError> {
+            Ok(Vec::new())
+        }
+
+        async fn run(
+            &self, _: mast_proto::RunRequest, _: mast_harness::RunControls,
+        ) -> Result<futures::stream::BoxStream<'static, Result<mast_proto::AgentEvent, mast_harness::HarnessError>>, mast_harness::HarnessError> {
+            panic!("Re-sync must use the isolated one-shot entry point")
+        }
+
+        async fn run_oneshot(
+            &self, request: mast_proto::RunRequest, system_prompt: &str, _: mast_harness::RunControls,
+        ) -> Result<futures::stream::BoxStream<'static, Result<mast_proto::AgentEvent, mast_harness::HarnessError>>, mast_harness::HarnessError> {
+            assert_eq!(request.harness, Some(self.id));
+            assert_eq!(system_prompt, SYSTEM_PROMPT);
+            self.requests.lock().unwrap().push(request);
+            Ok(Box::pin(futures::stream::iter([Ok(mast_proto::AgentEvent::Done {
+                status: mast_proto::DoneStatus::Completed, result: None, error: None, session_id: None,
+            })])))
+        }
+    }
+
     #[tokio::test]
     async fn worker_model_step_uses_the_selected_one_shot_harness() {
-        use mast_proto::{AgentEvent, DoneStatus, StandingRoleModel};
+        use mast_proto::{HarnessId, SandboxLevel, StandingRoleModel, DEFAULT_WORKER_CLAUDE_MODEL};
         let registry = Arc::new(crate::registry::HarnessRegistry::new());
-        registry.register(Arc::new(mast_harness::mock::MockHarness {
-            script: vec![
-                AgentEvent::TextDelta { text: "ok".into() },
-                AgentEvent::Done { status: DoneStatus::Completed, result: None, error: None, session_id: None },
-            ],
-        }));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        for id in [HarnessId::Mock, HarnessId::ClaudeCode, HarnessId::Codex] {
+            registry.register(Arc::new(RecordingOneShot { id, requests: requests.clone() }));
+        }
         let paired = |harness: &str, model: &str| Some(StandingRoleModel {
             harness: harness.to_owned(), model: Some(model.to_owned()),
         });
-        let mock = worker_model_step(registry.clone(), paired("mock", "mock-1"));
-        assert_eq!(mock("check".into()).await.unwrap(), "ok");
-        let unsupported = worker_model_step(registry.clone(), paired("codex", "codex-model"));
+        worker_model_step(registry.clone(), paired("mock", "chosen-model"))("check".into()).await.unwrap();
+        worker_model_step(registry.clone(), None)("check".into()).await.unwrap();
+        let unsupported = worker_model_step(registry, paired("codex", "codex-model"));
         assert!(unsupported("check".into()).await.unwrap_err().contains("codex does not support"));
-        let unset = worker_model_step(registry, None);
-        assert!(unset("check".into()).await.unwrap_err().contains("ClaudeCode"));
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        for (request, (id, model)) in requests.iter().zip([
+            (HarnessId::Mock, "chosen-model"), (HarnessId::ClaudeCode, DEFAULT_WORKER_CLAUDE_MODEL),
+        ]) {
+            assert_eq!(request.harness, Some(id));
+            assert_eq!(request.model.as_deref(), Some(model));
+            assert_eq!(request.sandbox, SandboxLevel::ReadOnly);
+            assert!(!request.auto_approve && !request.approval_rules);
+            assert!(request.instructions.is_none() && request.worktree.is_none() && request.resume.is_none());
+        }
     }
 
     fn reply(new_plan: Option<&str>, summary: &str, evidence: &[&str]) -> String {
