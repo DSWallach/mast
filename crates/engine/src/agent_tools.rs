@@ -2050,11 +2050,22 @@ impl AgentToolsService {
                 let (service, caller) = self.artifact_call(context)?;
                 let role = self.catalog_role(context);
                 let scope = self.worker_plan_scope(context, role, &service, &caller);
-                Ok(service.agent_get_plan_for_role(&caller, role, &scope)?)
+                let ancestors = self.project_ancestors(&caller.space_id, caller.work_item_id.as_deref());
+                let (plan_caller, inherited_from) = service.plan_reader(&caller, &ancestors);
+                let mut reply = service.agent_get_plan_from(&caller, &plan_caller, role, &scope)?;
+                if let Some(item) = inherited_from {
+                    reply["inheritedFromItemId"] = json!(item);
+                }
+                if let Some(docs) = self.readable_living_docs(&caller.space_id, role, caller.work_item_id.as_deref(), &ancestors) {
+                    reply["livingDocs"] = docs;
+                }
+                Ok(reply)
             }
             tools::CONTEXT_READ_SLICE => {
                 let (service, caller) = self.artifact_call(context)?;
                 let usage = lock(&self.sessions).as_ref().and_then(|sessions| sessions.token_usage());
+                let ancestors = self.project_ancestors(&caller.space_id, caller.work_item_id.as_deref());
+                let (caller, _) = service.plan_reader(&caller, &ancestors);
                 let reply = match usage {
                     Some(usage) => service.agent_context_read_slice(&caller, arguments, &usage),
                     None => service.agent_context_read_slice(&caller, arguments, &crate::context_slice::NoSink),
