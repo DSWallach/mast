@@ -108,7 +108,7 @@ pub struct WorkOutlineInputs {
     pub standing_roles: Vec<mast_proto::StandingRole>,
     /// The Worker model an older build stored on each project's Manager
     /// record, by project id; folded into the project's Worker default.
-    pub legacy_worker_models: std::collections::BTreeMap<String, mast_proto::StandingRoleModel>,
+    pub legacy_worker_models: std::collections::BTreeMap<String, RegistryRow>,
 }
 
 // ── lenient row decoding ────────────────────────────────────────────────────
@@ -181,6 +181,7 @@ pub(crate) struct DecodedItem {
     pub worker_destination_id: Option<String>,
     /// `modelDefault:<role>` fields: per-role model, effort and window.
     pub model_defaults: mast_proto::RoleModelDefaults,
+    pub worker_model_clock: Option<String>,
     /// `queueOrderKey` (project work queue).
     pub queue_order_key: Option<String>,
     /// `queuePrerequisites` (project work queue): ids of items that must be
@@ -266,6 +267,7 @@ pub(crate) fn decode_item(row: &RegistryRow) -> Result<DecodedItem, WorkOutlineR
             .unwrap_or(false),
         worker_destination_id: str_field(row, "workerDestinationId").filter(|id| !id.is_empty()),
         model_defaults: super::role_model_defaults::decode_role_model_defaults(Some(row)),
+        worker_model_clock: row.clocks.get("modelDefault:worker:model").cloned(),
         queue_order_key: str_field(row, "queueOrderKey").filter(|key| !key.is_empty()),
         queue_prerequisites: row
             .fields
@@ -1134,7 +1136,7 @@ pub fn materialize_work_outline(space_id: &str, inputs: &WorkOutlineInputs) -> W
                 if item.is_project
                     && let Some(legacy) = inputs.legacy_worker_models.get(item.id.as_str())
                 {
-                    super::role_model_defaults::fold_project_worker_model(&mut defaults, legacy);
+                    super::role_model_defaults::fold_project_worker_model(&mut defaults, item.worker_model_clock.as_deref(), legacy);
                 }
                 defaults
             },

@@ -199,6 +199,24 @@ fn seed_ops_preserve_original_causality() {
         &update(&[("status", json!("errored"))], hlc(5000)),
     );
     assert!(!changed);
+    let cleared = applied(Some(&row), &update(&[("status", Value::Null)], hlc(10000)));
+    let seeded_clear = applied(None, &row_to_seed_op(&cleared));
+    assert!(!seeded_clear.fields.contains_key("status"));
+    assert_eq!(seeded_clear.clocks.get("status"), cleared.clocks.get("status"));
+    let (_, changed) = apply_op(Some(&seeded_clear), &update(&[("status", json!("stale"))], hlc(9000)));
+    assert!(!changed, "an old value must not defeat a reseeded clear");
+    let (_, changed) = apply_op(Some(&seeded_clear), &update(&[("status", json!("tie"))], hlc(10000)));
+    assert!(!changed, "an equal clock must not defeat the clear");
+    let newer = applied(Some(&seeded_clear), &update(&[("status", json!("new"))], hlc(11000)));
+    assert_eq!(newer.fields["status"], json!("new"), "a later write wins");
+    // A receiver using the existing merge protocol must apply a reseeded
+    // field tombstone without disturbing an unrelated, newer field.
+    let receiver = applied(None, &upsert(&[("status", json!("stale")), ("title", json!("remote"))], 5000));
+    let receiver = applied(Some(&receiver), &update(&[("title", json!("newer title"))], hlc(11000)));
+    let receiver = applied(Some(&receiver), &row_to_seed_op(&cleared));
+    assert!(!receiver.fields.contains_key("status"));
+    assert_eq!(receiver.fields["title"], json!("newer title"));
+    assert_eq!(receiver.clocks["status"], hlc(10000));
     // Tombstones round-trip too.
     let gone = applied(None, &delete(7000));
     let reseeded = applied(None, &row_to_seed_op(&gone));

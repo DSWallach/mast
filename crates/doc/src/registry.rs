@@ -372,12 +372,12 @@ pub fn row_to_seed_op(row: &RegistryRow) -> RowOp {
         kind: row.kind.clone(),
         id: row.id.clone(),
         op: OpKind::Upsert,
-        set: Some(
-            row.fields
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect(),
-        ),
+        // A cleared field has no value but retains its clock. Re-seed that
+        // tombstone too, otherwise an older server value can reappear.
+        set: Some(row.clocks.keys().map(|key| {
+            (key.clone(), row.fields.get(key).cloned().unwrap_or(Value::Null))
+        }).chain(row.fields.iter().filter(|(key, _)| !row.clocks.contains_key(*key))
+            .map(|(key, value)| (key.clone(), value.clone()))).collect()),
         hlc: row
             .max_clock()
             .map(str::to_string)

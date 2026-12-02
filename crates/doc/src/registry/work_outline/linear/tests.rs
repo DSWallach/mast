@@ -394,6 +394,20 @@ fn legacy_space_settings(doc: &mut RegistryDoc, fields: serde_json::Value) {
 }
 
 #[test]
+fn semantic_fields_survive_a_legacy_role_blob_reset() {
+    use mast_proto::{FieldSetting, LaunchRole};
+    let mut doc = doc();
+    legacy_space_settings(&mut doc, json!({
+        "modelDefault:worker": null,
+        "modelDefault:worker:model": {"value": {"harness": "codex", "model": "gpt-test"}},
+        "modelDefault:worker:window": "auto"
+    }));
+    let setting = snap(&doc).space_settings.role_model_defaults.get(LaunchRole::Worker).cloned().unwrap();
+    assert_eq!(setting.model, FieldSetting::Value(mast_proto::StandingRoleModel { harness: "codex".into(), model: Some("gpt-test".into()) }));
+    assert_eq!(setting.context_window, FieldSetting::Auto);
+}
+
+#[test]
 fn legacy_space_fields_fill_the_role_cells_that_are_still_inherit() {
     use mast_proto::{FieldSetting, LaunchRole};
     let mut doc = doc();
@@ -456,6 +470,19 @@ fn writing_a_cell_clears_the_legacy_field_so_resetting_does_not_bring_it_back() 
     role_default(&mut doc, user, None, LaunchRole::Manager, |p| p.model = Some(claude("a")), "op-1").unwrap();
     assert_eq!(manager(&doc).model, claude("b"), "the replay changes nothing");
     assert_eq!(doc.batches_written(), before);
+    assert!(role_default(&mut doc, user, None, LaunchRole::Manager, |p| p.model = Some(claude("different")), "op-1").is_err());
+    assert_eq!(manager(&doc).model, claude("b"), "conflicting replay changes nothing");
+}
+
+#[test]
+fn an_initial_noop_clear_is_recorded_before_a_later_edit() {
+    use mast_proto::{FieldSetting, LaunchRole};
+    let mut doc = doc();
+    let user = WorkOutlineActorKind::User;
+    role_default(&mut doc, user, None, LaunchRole::Worker, |p| p.model = Some(FieldSetting::Inherit), "clear").unwrap();
+    role_default(&mut doc, user, None, LaunchRole::Worker, |p| p.model = Some(claude("later")), "set").unwrap();
+    role_default(&mut doc, user, None, LaunchRole::Worker, |p| p.model = Some(FieldSetting::Inherit), "clear").unwrap();
+    assert_eq!(snap(&doc).space_settings.role_model_defaults.get(LaunchRole::Worker).unwrap().model, claude("later"));
 }
 
 #[test]
@@ -481,7 +508,9 @@ fn a_projects_legacy_manager_worker_model_folds_into_its_worker_cell_and_is_clea
     assert_eq!(resolved.model.source, mast_proto::FieldSource::Project { id: project.clone() });
 
     // Resetting the cell does not bring the old Manager value back.
+    let before = doc.batches_written();
     role_default(&mut doc, user, Some(&project), LaunchRole::Worker, |p| p.model = Some(FieldSetting::Inherit), "reset").unwrap();
+    assert_eq!(doc.batches_written(), before + 1, "legacy clear and canonical receipt share one batch");
     assert!(worker(&doc).model.is_inherit());
     // A cell the user set stays as set.
     role_default(&mut doc, user, Some(&project), LaunchRole::Worker, |p| p.model = Some(claude("claude-haiku-5-5")), "set").unwrap();
@@ -966,4 +995,37 @@ fn manager_fallback_chain_setter_validates_replays_once_and_keeps_other_settings
     assert_eq!(current(&doc), Some(Vec::new()), "an empty chain turns the fallback off");
     set(&mut doc, user, chain, "fc-1").unwrap();
     assert_eq!(current(&doc), Some(Vec::new()), "a retried operation applies once");
+}
+
+#[test]
+fn legacy_model_mutations_dispatch_once_and_change_watch_content() {
+    use mast_proto::{FieldSetting, LaunchRole};
+    let mut doc = doc();
+    let project = plain_item(&mut doc, "legacy-project", "Project", None);
+    apply(&mut doc, WorkOutlineMutation::UpdateWorkItem(UpdateWorkItemParams {
+        work_item_id: project.clone(),
+        changes: WorkItemChanges { is_project: Some(true), ..Default::default() },
+        operation_id: "mark".into(),
+    })).unwrap();
+    for wire in [
+        json!({"op":"setWorkerContextWindow","spaceId":SPACE,"tokens":0,"operationId":"window"}),
+        json!({"op":"setRoleDefaultModel","spaceId":SPACE,"role":"worker","model":"m","operationId":"model"}),
+        json!({"op":"setManagerWorkerModel","workItemId":project,"workerModel":{"harness":"claude-code","model":"p"},"operationId":"project-model"}),
+    ] {
+        let mutation: WorkOutlineMutation = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&mutation).unwrap(), wire);
+        let err = apply_as(&mut doc, WorkOutlineActorKind::Agent, mutation.clone()).unwrap_err();
+        assert_eq!(err.code, WorkOutlineErrorCode::Unauthorized);
+        let before = snap(&doc);
+        let batches = doc.batches_written();
+        apply(&mut doc, mutation.clone()).unwrap();
+        assert!(!snap(&doc).same_content_as(&before));
+        apply(&mut doc, mutation).unwrap();
+        assert_eq!(doc.batches_written(), batches + 1);
+    }
+    let snapshot = snap(&doc);
+    let space = snapshot.space_settings.role_model_defaults.get(LaunchRole::Worker).unwrap();
+    assert_eq!(space.context_window, FieldSetting::Auto);
+    assert_eq!(space.model, claude("m"));
+    assert_eq!(snapshot.item(&project).unwrap().model_defaults.get(LaunchRole::Worker).unwrap().model, claude("p"));
 }

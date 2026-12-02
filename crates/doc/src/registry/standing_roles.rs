@@ -189,37 +189,15 @@ impl RegistryDoc {
         self.set_manager_setting(scope_item_id, operation_id, "readOnly", json!(read_only))
     }
 
-    /// The Worker model an older build stored on a project's Manager record,
-    /// folded into the project's Worker default when that is unset.
-    pub(crate) fn legacy_manager_worker_model(&self, scope_item_id: &str) -> Option<StandingRoleModel> {
-        let id = standing_role_id(StandingRoleKind::Manager, scope_item_id);
-        self.overlay_row(KIND_STANDING_ROLES, &id)
-            .and_then(|row| row_to::<RawStandingRole>(&row))
-            .and_then(|raw| raw.worker_model)
-    }
-
     /// Every such stored model, by the project it belongs to.
-    pub(crate) fn legacy_manager_worker_models(&self) -> BTreeMap<String, StandingRoleModel> {
-        self.read_kind::<RawStandingRole>(KIND_STANDING_ROLES)
+    pub(crate) fn legacy_manager_worker_models(&self) -> BTreeMap<String, RegistryRow> {
+        self.overlay_rows(KIND_STANDING_ROLES)
             .into_iter()
-            .filter(|raw| raw.role == StandingRoleKind::Manager)
-            .filter_map(|raw| raw.worker_model.map(|model| (raw.scope_item_id, model)))
+            .filter_map(|row| {
+                let raw = row_to::<RawStandingRole>(&row)?;
+                (raw.role == StandingRoleKind::Manager).then_some((raw.scope_item_id, row))
+            })
             .collect()
-    }
-
-    /// Clear that stored model once a Worker default is written for the
-    /// project, so resetting the default does not bring it back. Writes
-    /// nothing when none is stored.
-    pub(crate) fn clear_legacy_manager_worker_model(&mut self, scope_item_id: &str) -> Result<(), String> {
-        if self.legacy_manager_worker_model(scope_item_id).is_none() {
-            return Ok(());
-        }
-        self.commit_rows(vec![(
-            KIND_STANDING_ROLES,
-            standing_role_id(StandingRoleKind::Manager, scope_item_id),
-            OpKind::Update,
-            fields([("workerModel", Value::Null)]),
-        )])
     }
 
     /// Replace a Manager's credit fallback chain; same placeholder and replay

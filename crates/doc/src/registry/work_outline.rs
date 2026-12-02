@@ -629,6 +629,14 @@ impl RegistryDoc {
     /// rows) into the local clock (R3), mint one fresh clock per op, gate
     /// every op's size (R4), then enqueue all ops as one logical batch (R6).
     fn commit(&mut self, plan: Vec<Planned>, extra: &[(&str, &str)]) -> Outcome<()> {
+        self.commit_inner(plan, extra, false)
+    }
+
+    fn commit_atomic(&mut self, plan: Vec<Planned>, extra: &[(&str, &str)]) -> Outcome<()> {
+        self.commit_inner(plan, extra, true)
+    }
+
+    fn commit_inner(&mut self, plan: Vec<Planned>, extra: &[(&str, &str)], atomic: bool) -> Outcome<()> {
         if plan.is_empty() {
             return Ok(());
         }
@@ -639,8 +647,9 @@ impl RegistryDoc {
             self.observe_row(planned.kind, &planned.id);
         }
         let mut ops = Vec::with_capacity(plan.len());
+        let atomic_hlc = atomic.then(|| self.next_hlc());
         for planned in plan {
-            let hlc = self.next_hlc();
+            let hlc = atomic_hlc.clone().unwrap_or_else(|| self.next_hlc());
             let mut set = planned.set;
             if let (Some(field), Some(set)) = (planned.stamp_hlc, set.as_mut()) {
                 set.insert(field.to_owned(), json!(hlc));
@@ -658,6 +667,9 @@ impl RegistryDoc {
             if check_op_size(op).is_err() {
                 return Err(op_too_large(op));
             }
+        }
+        if atomic && (ops.len() > MAX_OPS_PER_BATCH || ops.iter().map(op_utf16_units).sum::<usize>() > MAX_BATCH_UTF16_UNITS) {
+            return Err(invalid("Atomic registry mutation exceeds the batch size limit"));
         }
         self.enqueue_ops(ops);
         Ok(())
@@ -821,7 +833,7 @@ impl RegistryDoc {
                 "Only a user may change approval rules",
             ));
         }
-        if matches!(mutation, WorkOutlineMutation::SetRoleModelDefault(_))
+        if matches!(mutation, WorkOutlineMutation::SetRoleModelDefault(_) | WorkOutlineMutation::SetWorkerContextWindow(_) | WorkOutlineMutation::SetRoleDefaultModel(_) | WorkOutlineMutation::SetManagerWorkerModel(_))
             && actor.kind != WorkOutlineActorKind::User
         {
             return Err(WorkOutlineError::unauthorized(
@@ -1031,6 +1043,48 @@ impl RegistryDoc {
             }
             WorkOutlineMutation::SetResolveMergedHandoffs(p) => {
                 self.set_resolve_merged_handoffs(p, now_ms).map(|_| empty)
+            }
+            WorkOutlineMutation::SetWorkerContextWindow(p) => {
+                use mast_proto::FieldSetting;
+                self.set_role_model_default(&mast_proto::work_outline::SetRoleModelDefaultParams {
+                    space_id: p.space_id.clone(),
+                    work_item_id: None,
+                    role: mast_proto::LaunchRole::Worker,
+                    model: None,
+                    effort: None,
+                    context_window: Some(match p.tokens { None => FieldSetting::Inherit, Some(0) => FieldSetting::Auto, Some(n) => FieldSetting::Value(n) }),
+                    dismissed: mast_proto::work_outline::FieldPatch::Unchanged,
+                    operation_id: p.operation_id.clone(),
+                }, now_ms).map(|_| empty)
+            }
+            WorkOutlineMutation::SetRoleDefaultModel(p) => {
+                use mast_proto::FieldSetting;
+                use mast_proto::work_outline::DefaultModelRole;
+                self.set_role_model_default(&mast_proto::work_outline::SetRoleModelDefaultParams {
+                    space_id: p.space_id.clone(),
+                    work_item_id: None,
+                    role: match p.role { DefaultModelRole::Manager => mast_proto::LaunchRole::Manager, DefaultModelRole::Worker => mast_proto::LaunchRole::Worker },
+                    model: Some(p.model.as_deref().map(str::trim).filter(|m| !m.is_empty()).map_or(FieldSetting::Inherit, |m| FieldSetting::Value(mast_proto::StandingRoleModel { harness: "claude-code".into(), model: Some(m.into()) }))),
+                    effort: None,
+                    context_window: None,
+                    dismissed: mast_proto::work_outline::FieldPatch::Unchanged,
+                    operation_id: p.operation_id.clone(),
+                }, now_ms).map(|_| empty)
+            }
+            WorkOutlineMutation::SetManagerWorkerModel(p) => {
+                use mast_proto::FieldSetting;
+                let item = self.live_item(&p.work_item_id)?;
+                if !item.is_project { return Err(invalid("Only a project has a Manager")); }
+                self.set_role_model_default(&mast_proto::work_outline::SetRoleModelDefaultParams {
+                    space_id: item.space_id.clone(),
+                    work_item_id: Some(p.work_item_id.clone()),
+                    role: mast_proto::LaunchRole::Worker,
+                    model: Some(p.worker_model.clone().map_or(FieldSetting::Inherit, FieldSetting::Value)),
+                    effort: None,
+                    context_window: None,
+                    dismissed: mast_proto::work_outline::FieldPatch::Unchanged,
+                    operation_id: p.operation_id.clone(),
+                }, now_ms).map(|_| empty)
             }
             WorkOutlineMutation::SetRoleModelDefault(p) => {
                 self.set_role_model_default(p, now_ms).map(|_| empty)
