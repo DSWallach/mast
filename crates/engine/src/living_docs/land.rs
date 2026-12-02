@@ -505,27 +505,21 @@ mod tests {
     #[test]
     fn fixing_a_drifted_doc_that_is_still_owed_returns_to_owed() {
         let (repo, _data, store) = fixture();
-        let known = known_for(&["whoami"], &["daemon"]);
-        let bad = commit(
-            repo.path(),
-            &[("docs/mcp.md", "# MCP\n\n`mcp__mast-agent__gone`\n")],
-            "bad doc",
-        );
-        process_landed(&store, "p", repo.path(), &bad, &known).unwrap();
-        assert_eq!(status(&store, "repo:docs/mcp.md"), DocDriftStatus::DriftDetected);
-        // Watched code lands without the doc, so the doc is owed; the doc is
-        // still wrong, then a later land fixes only the drift.
+        let with_tool = known_for(&["whoami"], &["daemon"]);
+        let without_tool = known_for(&["other"], &["daemon"]);
+        let doc = commit(repo.path(), &[("docs/mcp.md", "# MCP\n\n`mcp__mast-agent__whoami`\n")], "doc");
+        process_landed(&store, "p", repo.path(), &doc, &with_tool).unwrap();
+        assert_eq!(status(&store, "repo:docs/mcp.md"), DocDriftStatus::Fresh);
+        // Watched code lands without the doc (owed), and in the same land the
+        // tool the doc names stops existing (drifted).
         let code = commit(repo.path(), &[("crates/mcp/src/tools/echo.rs", "// 2\n")], "code");
-        apply_landed_commit(&store, "p", repo.path(), &code).unwrap();
-        // Rewrite the drifted row as owed-and-drifted the way a doc-less code land leaves it.
-        store
-            .update("p", |ledger| {
-                let row = ledger.rows.iter_mut().find(|r| r.doc_id == "repo:docs/mcp.md").unwrap();
-                row.owed_since_commit = Some(code.clone());
-            })
-            .unwrap();
-        let fixed = commit(repo.path(), &[("docs/mcp.md", "# MCP\n\n`mcp__mast-agent__whoami`\n")], "fix");
-        check_drift_at_commit(&store, "p", repo.path(), &fixed, &known).unwrap();
+        process_landed(&store, "p", repo.path(), &code, &without_tool).unwrap();
+        assert_eq!(status(&store, "repo:docs/mcp.md"), DocDriftStatus::DriftDetected);
+        let row = store.ledger("p").rows.into_iter().find(|r| r.doc_id == "repo:docs/mcp.md").unwrap();
+        assert_eq!(row.owed_since_commit.as_deref(), Some(code.as_str()));
+        // The tool is back and the doc is untouched: the drift clears, the debt stays.
+        let again = commit(repo.path(), &[("crates/mcp/src/tools/echo.rs", "// 3\n")], "code again");
+        process_landed(&store, "p", repo.path(), &again, &with_tool).unwrap();
         assert_eq!(status(&store, "repo:docs/mcp.md"), DocDriftStatus::OwedUpdate);
     }
 
@@ -557,6 +551,13 @@ mod tests {
     fn the_queue_applies_the_land_and_checks_drift_on_its_own_thread_in_order() {
         let (repo, _data, store) = fixture();
         let store = Arc::new(store);
+        struct ResetSymbols;
+        impl Drop for ResetSymbols {
+            fn drop(&mut self) {
+                set_known_symbols(KnownSymbols::default());
+            }
+        }
+        let _reset = ResetSymbols;
         set_known_symbols(known_for(&["whoami"], &["daemon"]));
         let bad = commit(repo.path(), &[("docs/mcp.md", "# MCP\n\n`mcp__mast-agent__queue_missing`\n")], "bad doc");
         let fixed = commit(repo.path(), &[("docs/mcp.md", "# MCP\n\n`mcp__mast-agent__whoami`\n")], "fixed doc");
@@ -575,6 +576,5 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "the worker did not finish both lands");
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        set_known_symbols(KnownSymbols::default());
     }
 }

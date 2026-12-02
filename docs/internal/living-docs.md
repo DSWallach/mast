@@ -100,7 +100,9 @@ tree from git at the landed commit (a land's `repo` is a git directory, so
 set `land::set_known_symbols`, which the `mast` binary fills at startup in
 long-running modes (`apps/mast/src/drift_symbols.rs`) with the tools the MCP
 server lists for a token and every `mast` subcommand, hidden ones included.
-Until it is set, those two checks stay off. Artifact documents are not read.
+Until it is set, those two checks stay off. Artifact documents are not read,
+and neither is a repo document deleted at the landed commit: that row stays
+drifted from the land itself and keeps any findings it had.
 It flags:
 
 - a relative link, or a code span under a top-level repo directory, naming a

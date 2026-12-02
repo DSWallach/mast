@@ -1104,6 +1104,14 @@ fn a_forced_cancel_does_not_hide_a_landing_it_could_not_save() {
     f.assert_clean();
 }
 
+fn wait_until(what: &str, ready: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !ready() {
+        assert!(std::time::Instant::now() < deadline, "timed out waiting: {what}");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 #[test]
 fn landing_mcp_tool_code_without_docs_mcp_owes_the_doc() {
     use mast_engine::living_docs::land::merge_queue_hook;
@@ -1144,6 +1152,8 @@ fn landing_mcp_tool_code_without_docs_mcp_owes_the_doc() {
     f.drive();
     let landed = f.state(&request);
     assert_eq!(landed.state, LandState::Landed, "{:?}", landed.reason);
+    // The land hook hands the land to a background thread.
+    wait_until("the hook applied the land", || docs(&store).drift_status == DocDriftStatus::OwedUpdate);
     let row = docs(&store);
     assert_eq!(row.drift_status, DocDriftStatus::OwedUpdate);
     assert_eq!(row.owed_since_commit, landed.candidate_sha);
@@ -2407,13 +2417,19 @@ fn concurrent_landings_drain_in_commit_order_even_when_a_hook_reenters() {
         ]
     );
     assert_eq!(*landings.borrow_and_update(), 2);
-    let ledger = store.ledger("proj");
-    let doc = ledger
-        .rows
-        .iter()
-        .find(|row| row.doc_id == "repo:docs/mcp.md")
-        .unwrap();
-    assert_eq!(doc.drift_status, DocDriftStatus::Fresh);
+    // Lands are applied on a background thread, in land order: wait for the
+    // second land (the doc) to be recorded.
+    let doc_hash = git(&f.repo, &["rev-parse", &format!("{doc}:docs/mcp.md")]);
+    let ledger_doc = || {
+        store
+            .ledger("proj")
+            .rows
+            .into_iter()
+            .find(|row| row.doc_id == "repo:docs/mcp.md")
+            .unwrap()
+    };
+    wait_until("the doc land was recorded", || ledger_doc().current_hash == doc_hash);
+    assert_eq!(ledger_doc().drift_status, DocDriftStatus::Fresh);
 }
 
 #[test]
