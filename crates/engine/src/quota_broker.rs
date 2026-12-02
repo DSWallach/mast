@@ -4466,13 +4466,13 @@ mod tests {
                     models: Vec::new(),
                 },
                 agy_window("Opus Week", "Opus", 0.90, None, &[]),
-                agy_window("Sonnet Week", "Sonnet", 0.83, None, &[]),
+                agy_window("Sonnet Week", "Sonnet", 0.847, None, &[]),
             ],
             credit_budget_fraction: None,
         };
         let (b, clock, shared) = bound_broker(BrokerConfig::default(), reading, acct);
 
-        // Claude ModelFamily regression: Opus is capped, Sonnet fits at 0.83+0.02, Haiku fits via AccountWide.
+        // Claude ModelFamily regression: Opus is capped, Sonnet fits at 0.847+0.002, Haiku fits via AccountWide.
         assert_eq!(
             b.dispatch_on_source_for_model(
                 Provider::ClaudeCode, &Source::Default, Some(acct), None, Some("claude-opus-5-5"), 0.02
@@ -4491,7 +4491,8 @@ mod tests {
             ).verdict,
             AdmissionVerdict::Reserved
         );
-        // Second Sonnet is capped by the in-flight Sonnet reservation (0.83 + 0.02 + 0.02 > 0.85).
+        // Second Sonnet is capped by the in-flight Sonnet reservation, scaled to the
+        // weekly window (0.847 + 0.002 + 0.002 > 0.85).
         assert_eq!(
             b.dispatch_on_source_for_model(
                 Provider::ClaudeCode, &Source::Default, Some(acct), None, Some("claude-sonnet-5-5"), 0.02
