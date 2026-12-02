@@ -47,6 +47,7 @@ chrono-tz = "0.10"
 notify.workspace = true
 portable-pty.workspace = true
 base64 = "0.22"
+toml.workspace = true
 libc.workspace = true
 gethostname.workspace = true
 tokio-util = { workspace = true, features = ["rt"] }

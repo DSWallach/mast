@@ -3667,6 +3667,80 @@ async fn context_read_slice_returns_heading_bounded_text_of_the_callers_own_plan
     );
 }
 
+fn write_space_profile(rig: &Rig, agents: &str) {
+    let dir = rig.space_path.join(".mast");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("AGENTS.md"), agents).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_space_profile_heads_the_worker_packet_and_reports_what_it_left_out() {
+    let (rig, token) = worker_rig().await;
+    write_space_profile(
+        &rig,
+        "# Space Rules\n<!-- mast: priority=high -->\nKeep commits small.\n\n## Reviewer Notes\n<!-- mast: roles=reviewer -->\nOnly for reviewers.\n\n## Tier Three Only\n<!-- mast: tiers=3 -->\nBig-model guidance.\n",
+    );
+    let reply = tool(&rig, &token, "artifact_get_plan", json!({})).await.unwrap();
+    let packet = reply["packet"].as_str().unwrap();
+    assert!(packet.contains("Keep commits small."), "{packet}");
+    assert!(!packet.contains("Only for reviewers.") && !packet.contains("Big-model guidance."), "{packet}");
+    assert!(reply["profileTokens"].as_u64().unwrap() > 0, "{reply}");
+    // Only the tier omission is listed; another role's section is not.
+    let dropped: Vec<&str> = reply["profileDropped"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+    assert_eq!(dropped, ["Tier Three Only"], "{reply}");
+    let rows = reply["profileSections"].as_array().unwrap();
+    assert!(rows.iter().any(|r| r["id"] == "context_profile:space-rules" && r["stage"] == "kept" && r["bytes"].as_u64().unwrap() > 0), "{rows:?}");
+    assert!(rows.iter().any(|r| r["id"] == "context_profile:total"), "{rows:?}");
+    assert!(reply.get("profileOverCap").is_none() && reply.get("profileDiagnostics").is_none(), "{reply}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bad_tag_and_bad_toml_are_reported_not_silent() {
+    let (rig, token) = worker_rig().await;
+    write_space_profile(&rig, "# Space Rules\n<!-- mast: priority=urgent -->\nKeep commits small.\n");
+    std::fs::write(rig.space_path.join(".mast/context.toml"), "[profile.default\nbudget_tokens = ").unwrap();
+    let reply = tool(&rig, &token, "artifact_get_plan", json!({})).await.unwrap();
+    let problems = reply["profileDiagnostics"].as_array().expect("diagnostics in the reply");
+    assert!(problems.len() >= 2, "{problems:?}");
+    assert!(problems.iter().any(|p| p["file"].as_str().unwrap_or("").ends_with("context.toml")), "{problems:?}");
+    assert!(reply["packet"].is_string(), "a bad profile never fails the launch");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_oversized_profile_slice_is_left_out_and_the_reply_says_so() {
+    let (rig, token) = worker_rig().await;
+    let big = "word ".repeat(10_000);
+    write_space_profile(&rig, &format!("# Space Rules\n<!-- mast: priority=high -->\n{big}\n"));
+    let reply = tool(&rig, &token, "artifact_get_plan", json!({})).await.unwrap();
+    assert_eq!(reply["profileOverCap"], true, "{reply}");
+    assert_eq!(reply["profileTokens"], 0);
+    assert!(reply["profileNote"].as_str().unwrap().contains("Space Rules"), "{reply}");
+    let packet = reply["packet"].as_str().expect("the packet still builds without the slice");
+    assert!(!packet.contains("word word word"), "the slice is not in the packet");
+    // Still reachable by name.
+    let section = tool(&rig, &token, "context_read_slice", json!({ "target": "agents:Space Rules", "reason": "need it" }))
+        .await
+        .unwrap();
+    assert!(section["text"].as_str().unwrap().starts_with("# Space Rules"), "{section}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn context_read_slice_lists_and_reads_agents_sections() {
+    let (rig, token) = worker_rig().await;
+    write_space_profile(&rig, "# Space Rules\nKeep commits small.\n\n## Build Slots\nOne job per slot.\n");
+    let list = tool(&rig, &token, "context_read_slice", json!({ "target": "agents", "reason": "what is there" }))
+        .await
+        .unwrap();
+    let text = list["text"].as_str().unwrap();
+    assert!(text.contains("Space Rules") && text.contains("Build Slots"), "{list}");
+    let one = tool(&rig, &token, "context_read_slice", json!({ "target": "agents:Build Slots", "reason": "slots" }))
+        .await
+        .unwrap();
+    assert!(one["text"].as_str().unwrap().contains("One job per slot."), "{one}");
+    assert!(one["replayId"].as_str().unwrap().starts_with("cs_"), "{one}");
+    assert!(tool(&rig, &token, "context_read_slice", json!({ "target": "agents:Nope", "reason": "x" })).await.is_err());
+}
+
 /// The worker rig with the plan replaced by the structured example plan
 /// (kind `plan`, JSON) and its item retitled after ticket T2.
 async fn json_plan_worker() -> (Rig, String, String) {
