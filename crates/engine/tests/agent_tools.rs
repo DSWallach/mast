@@ -10047,6 +10047,40 @@ async fn omitted_manager_reviewer_config_uses_target_defaults_within_parent_sand
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn manager_rotation_during_a_prepared_child_launch_prevents_the_first_write() {
+    let (rig, project) = manager_rig().await;
+    let (_lease, token) = mint_token(&rig, CHAT);
+    let key = "stale-manager-child";
+    let operation = mast_proto::agent_tools::operation_id(CHAT, key);
+    let child = derive_id(&operation, roles::CHAT);
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let signal = entered.clone();
+    let tracker = rig.core.sessions.agent_tokens();
+    tracker.manager_status().set_test_hook(Some(Arc::new(move |event, id| {
+        if event == "launch_hold" && id == operation.as_str() {
+            signal.notify_one();
+            return true;
+        }
+        false
+    })));
+    let launch = tool(&rig, &token, "chat_launch_child_for_item", json!({
+        "workItemId": project.ticket, "prompt": "stale launch", "launchRole": "reviewer",
+        "idempotencyKey": key,
+    }));
+    let rotate = async {
+        tokio::time::timeout(Duration::from_secs(10), entered.notified()).await.expect("launch reached gate");
+        rig.core.workspace.reserve_standing_role_hand_off(CHAT, HAND_CHAT, "stale-manager-rotation", None).unwrap();
+        rig.core.workspace.rotate_standing_role_for_chat(CHAT, HAND_CHAT).unwrap();
+        tracker.manager_status().set_test_hook(None);
+    };
+    let (reply, ()) = tokio::join!(launch, rotate);
+    let refusal = reply.expect_err("former Manager cannot finish the prepared launch");
+    assert!(refusal.contains("Manager"), "{refusal}");
+    assert!(rig.core.workspace.chat(&child).unwrap().is_none());
+    assert!(rig.harness.requests.lock().unwrap().iter().all(|r| r.prompt != "stale launch"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn read_only_worker_destination_checks_manager_default_before_creating_item() {
     let (rig, p) = manager_rig().await;
     let (_lease, token) = mint_token(&rig, CHAT);
