@@ -2649,6 +2649,197 @@ async fn manager_continuation_preserves_source_ask_and_rules() {
     }
 }
 
+
+const TRANSFER_SOURCE: &str = "errored-transfer-source";
+const TRANSFER_WORKER: &str = "dependent-transfer-worker";
+const TRANSFER_REPORT: &str = "unique report held across the transfer boundary";
+const TRANSFER_KEY: &str = "worker-transfer-replay";
+
+struct WorkerTransfer {
+    rig: Rig,
+    project: ProjectRig,
+    successor: String,
+    wake_id: String,
+    args: Value,
+}
+
+impl WorkerTransfer {
+    async fn new() -> Self {
+        let (rig, project) = manager_rig().await;
+        let workspace = &rig.core.workspace;
+        let config = hand_off_test_config(false);
+        workspace.set_chat_config(CHAT, &config).unwrap();
+        workspace.create_chat_with_parent(TRANSFER_SOURCE, Some(SPACE), Some(&rig.core.device_id),
+            Some(config), Some(rig.space_path.clone()), Some(CHAT.into())).unwrap();
+        assign_chat(&rig, "source-assignment", TRANSFER_SOURCE, &project.ticket).await;
+        workspace.create_chat_with_parent(TRANSFER_WORKER, Some(SPACE), Some(&rig.core.device_id),
+            None, None, Some(TRANSFER_SOURCE.into())).unwrap();
+        rig.core.sessions.agent_tokens().manager_status().set_test_hook(Some(Arc::new(|event, _| {
+            event == "hold_transfer_wake_delivery"
+        })));
+        *rig.harness.events.lock().unwrap() = vec![
+            AgentEvent::Error { code: None, resets_at: None, message: "usage limit".into() },
+            AgentEvent::Done { status: DoneStatus::Errored, result: None, error: None, session_id: None },
+        ];
+        rig.core.doc_host.queue_command(TRANSFER_SOURCE, run_command("stop transfer source", &rig.space_path)).unwrap();
+        wait_for(|| rig.core.sessions.session_status(TRANSFER_SOURCE).is_some_and(|s| s.status == mast_proto::SessionStatus::Errored),
+            "source's errored turn").await;
+        rig.harness.events.lock().unwrap().clear();
+        rig.core.orchestrator_wakes.report_to_parent(TRANSFER_WORKER, TRANSFER_REPORT).await.unwrap();
+        let wake_id = rig.core.orchestrator_wakes.status(TRANSFER_SOURCE).held.into_iter()
+            .find(|event| event.report.as_deref() == Some(TRANSFER_REPORT)).expect("held worker report").id;
+        let mut args = launch_args(TRANSFER_KEY, &project.ticket, "workspace-write");
+        args["harnessOmitted"] = json!(true);
+        args["modelOmitted"] = json!(true);
+        let successor = derive_id(&mast_proto::agent_tools::operation_id(CHAT, TRANSFER_KEY), roles::CHAT);
+        Self { rig, project, successor, args, wake_id }
+    }
+
+    fn parent(&self, worker: &str) -> Option<String> {
+        self.rig.core.workspace.chat(worker).unwrap().unwrap().parent_chat_id
+    }
+
+    fn held_by(&self, chat: &str) -> usize {
+        self.rig.core.orchestrator_wakes.status(chat).held.iter().filter(|w| w.id == self.wake_id).count()
+    }
+
+    fn commands(&self) -> usize {
+        self.rig.core.doc_host.open(&self.successor).unwrap().doc().read_commands().unwrap().iter()
+            .filter(|c| matches!(c.payload, SessionCommandPayload::Run { .. } | SessionCommandPayload::RunWithInstructions { .. })).count()
+    }
+
+    fn wake_dispatches(&self) -> usize {
+        self.rig.harness.requests.lock().unwrap().iter().filter(|r| r.prompt.contains(TRANSFER_REPORT)).count()
+    }
+
+    async fn replay(&self, token: &str) -> Result<Value, String> {
+        tool(&self.rig, token, "chat_launch_child_for_item", self.args.clone()).await
+    }
+
+    fn rotate(&self) {
+        let workspace = &self.rig.core.workspace;
+        workspace.reserve_standing_role_hand_off(CHAT, HAND_CHAT, "rotate-before-transfer", None).unwrap();
+        workspace.rotate_standing_role_for_chat(CHAT, HAND_CHAT).unwrap();
+    }
+
+    async fn interrupt_after_registry_save(&self, token: &str) {
+        self.rig.core.sessions.agent_tokens().manager_status().set_test_hook(Some(Arc::new(|event, id| {
+            event == "hold_transfer_wake_delivery" || (event == "interrupt_before_wake_save" && id == TRANSFER_SOURCE)
+        })));
+        let error = self.replay(token).await.unwrap_err();
+        assert!(error.contains("injected interruption after durable registry transfer"), "{error}");
+        self.assert_split();
+    }
+
+    fn assert_split(&self) {
+        assert_eq!(self.parent(TRANSFER_WORKER).as_ref(), Some(&self.successor));
+        assert_eq!(self.rig.core.workspace.handed_off_to(TRANSFER_SOURCE).as_ref(), Some(&self.successor));
+        assert_eq!((self.held_by(TRANSFER_SOURCE), self.held_by(&self.successor)), (1, 0));
+        assert_eq!((self.commands(), self.wake_dispatches()), (0, 0));
+    }
+}
+
+async fn refuse_worker_transfer_after_change(rotate: bool) {
+    let case = WorkerTransfer::new().await;
+    let (_lease, token) = mint_token(&case.rig, CHAT);
+    let entered = Arc::new(Notify::new());
+    let signal = entered.clone();
+    let tracker = case.rig.core.sessions.agent_tokens();
+    tracker.manager_status().set_test_hook(Some(Arc::new(move |event, id| {
+        if event == "hold_before_worker_transfer" && id == TRANSFER_SOURCE {
+            signal.notify_one();
+            return true;
+        }
+        event == "hold_transfer_wake_delivery"
+    })));
+    let change = async {
+        tokio::time::timeout(Duration::from_secs(10), entered.notified()).await.expect("transfer reached gate");
+        if rotate {
+            case.rotate();
+        } else {
+            assign_chat(&case.rig, "reassign-before-transfer", TRANSFER_SOURCE, &case.project.planning).await;
+        }
+        tracker.manager_status().set_test_hook(Some(Arc::new(|event, _| event == "hold_transfer_wake_delivery")));
+    };
+    let (result, ()) = tokio::join!(case.replay(&token), change);
+    let state = (case.parent(TRANSFER_WORKER), case.held_by(TRANSFER_SOURCE), case.held_by(&case.successor),
+        case.rig.core.workspace.handed_off_to(TRANSFER_SOURCE), case.rig.core.workspace.superseded_by(TRANSFER_SOURCE),
+        case.commands(), case.wake_dispatches());
+    assert_eq!(state, (Some(TRANSFER_SOURCE.into()), 1, 0, None, None, 0, 0), "launch result: {result:?}");
+    let error = result.unwrap_err();
+    assert!(error.contains("unauthorized"), "{error}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn manager_rotation_before_worker_transfer_refuses_continuation() {
+    refuse_worker_transfer_after_change(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn same_project_source_reassignment_before_worker_transfer_refuses_continuation() {
+    refuse_worker_transfer_after_change(false).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn manager_continuation_recovers_committed_registry_before_wake_save() {
+    let case = WorkerTransfer::new().await;
+    let (lease, token) = mint_token(&case.rig, CHAT);
+    case.interrupt_after_registry_save(&token).await;
+    case.rig.core.shutdown().await;
+    drop(lease);
+    let WorkerTransfer { rig, project, successor, wake_id, args } = case;
+    let Rig { _tmp, core, client, service, harness, space_path } = rig;
+    drop((client, service, core));
+    let registry = HarnessRegistry::new();
+    registry.register(Arc::new(harness.clone()));
+    let core = EngineCore::assemble(&_tmp.path().join("data"), Arc::new(registry), HarnessId::Mock, None).unwrap();
+    core.sessions.agent_tokens().manager_status().set_test_hook(Some(Arc::new(|event, _| event == "hold_transfer_wake_delivery")));
+    core.sessions.set_agent_tools_launch(Some(AgentToolsLaunch {
+        command: "/opt/zeron/bin/zeron".into(), args: vec!["mcp".into()], ipc_port: Some(27999),
+    }));
+    let service = core.rpc_service();
+    let client = mast_rpc::memory_client(service.clone());
+    let rig = Rig { _tmp, core, service, client, harness, space_path };
+    let case = WorkerTransfer { rig, project, successor, wake_id, args };
+    case.assert_split();
+    let (_lease, token) = mint_token(&case.rig, CHAT);
+    assert_eq!(case.replay(&token).await.unwrap()["chatId"], case.successor);
+    assert_eq!(case.commands(), 1);
+    assert_eq!((case.held_by(TRANSFER_SOURCE), case.held_by(&case.successor)), (0, 1));
+    case.rig.harness.release.notify_one();
+    wait_for(|| case.rig.core.sessions.session_status(&case.successor).is_some_and(|s| s.status == mast_proto::SessionStatus::Idle),
+        "successor first turn settled").await;
+    case.rig.core.sessions.agent_tokens().manager_status().set_test_hook(None);
+    case.rig.core.orchestrator_wakes.evaluate(&case.successor, true).await;
+    wait_for(|| case.wake_dispatches() == 1, "recovered report dispatched").await;
+    case.rig.harness.release.notify_one();
+    wait_for(|| case.rig.core.sessions.session_status(&case.successor).is_some_and(|s| s.status == mast_proto::SessionStatus::Idle),
+        "report delivery settled").await;
+    assert_eq!(case.replay(&token).await.unwrap()["chatId"], case.successor);
+    case.rig.core.orchestrator_wakes.evaluate(&case.successor, true).await;
+    assert_eq!(case.parent(TRANSFER_WORKER).as_ref(), Some(&case.successor));
+    assert_eq!(case.wake_dispatches(), 1);
+    assert_eq!(case.rig.core.orchestrator_wakes.status(&case.successor).recent.iter()
+        .filter(|event| event.id == case.wake_id && event.delivered).count(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stale_manager_replay_cannot_transfer_late_children() {
+    let case = WorkerTransfer::new().await;
+    let (_lease, token) = mint_token(&case.rig, CHAT);
+    case.interrupt_after_registry_save(&token).await;
+    case.rotate();
+    let workspace = &case.rig.core.workspace;
+    workspace.create_chat_with_parent("late-worker", Some(SPACE), Some(&case.rig.core.device_id),
+        None, None, Some(TRANSFER_SOURCE.into())).unwrap();
+    let before = workspace.superseded_by(TRANSFER_SOURCE);
+    let result = case.replay(&token).await;
+    assert_eq!(case.parent("late-worker").as_deref(), Some(TRANSFER_SOURCE));
+    assert_eq!(workspace.superseded_by(TRANSFER_SOURCE), before);
+    case.assert_split();
+    assert!(result.is_err(), "retired Manager replay succeeded");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn launching_a_child_with_a_standing_role_reaches_the_lead_rules() {
     let rig = rig().await;

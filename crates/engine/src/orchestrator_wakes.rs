@@ -1558,6 +1558,10 @@ impl OrchestratorWakes {
     }
 
     pub(crate) async fn hand_off_orchestrator_without_delivery(&self, from: &str, to: &str, actor: &str) -> Result<Vec<String>, String> {
+        // Race fixture: pause after launch authorization, before the wake and registry locks.
+        while self.inner.sessions.agent_tokens().manager_status().test_hook("hold_before_worker_transfer", from) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
         let this = self.clone();
         let (from, to, actor) = (from.to_owned(), to.to_owned(), actor.to_owned());
         tokio::task::spawn_blocking(move || this.hand_off_orchestrator_blocking(&from, &to, &actor)).await
@@ -1607,6 +1611,10 @@ impl OrchestratorWakes {
                     return Err(error);
                 }
             };
+            if self.inner.sessions.agent_tokens().manager_status().test_hook("interrupt_before_wake_save", from) {
+                self.inner.workspace.persist_registry_now().map_err(|error| error.to_string())?;
+                return Err("injected interruption after durable registry transfer".into());
+            }
             state.hand_off_pending.insert(to.to_owned());
             // Registry and wake settings use separate stores. If a process
             // stopped after the registry write, complete the transfer on retry.
@@ -3314,6 +3322,9 @@ impl OrchestratorWakes {
     }
 
     fn evaluate_blocking(&self, orch: &str, force: bool) {
+        if self.inner.sessions.agent_tokens().manager_status().test_hook("hold_transfer_wake_delivery", orch) {
+            return;
+        }
         let now = self.now();
         let limit_reset = self.inner.sessions.usage_limit_reset(orch).filter(|at| *at > now);
         // Keep selection and queueing under the same lock: several watchers can
