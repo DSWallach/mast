@@ -42,6 +42,12 @@ pub(super) fn apply(params: &mut Map<String, Value>, profile: &ContextProfile) {
             }
         }
     }
+    if profile.servers.is_some() || profile.capabilities.is_some() {
+        // Apps and plugins register MCP tools outside the mcp_servers table.
+        let config = params.entry("config").or_insert_with(|| json!({}));
+        config["features.apps"] = json!(false);
+        config["features.plugins"] = json!(false);
+    }
     if let Some(enabled) = profile.memory_index {
         params.entry("config").or_insert_with(|| json!({}))["features.memories"] = json!(enabled);
     }
