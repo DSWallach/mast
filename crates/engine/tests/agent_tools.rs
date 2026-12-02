@@ -2756,8 +2756,10 @@ async fn refuse_worker_transfer_after_change(rotate: bool) {
         tokio::time::timeout(Duration::from_secs(10), entered.notified()).await.expect("transfer reached gate");
         if rotate {
             case.rotate();
+            assert_eq!(case.rig.core.workspace.standing_role_chat(mast_proto::StandingRoleKind::Manager, &case.project.project).as_deref(), Some(HAND_CHAT));
         } else {
             assign_chat(&case.rig, "reassign-before-transfer", TRANSFER_SOURCE, &case.project.planning).await;
+            assert_eq!(case.rig.core.workspace.chat_assigned_work_item(TRANSFER_SOURCE, SPACE).as_ref(), Some(&case.project.planning));
         }
         tracker.manager_status().set_test_hook(Some(Arc::new(|event, _| event == "hold_transfer_wake_delivery")));
     };
@@ -2818,6 +2820,15 @@ async fn manager_continuation_recovers_committed_registry_before_wake_save() {
     assert_eq!(case.replay(&token).await.unwrap()["chatId"], case.successor);
     case.rig.core.orchestrator_wakes.evaluate(&case.successor, true).await;
     assert_eq!(case.parent(TRANSFER_WORKER).as_ref(), Some(&case.successor));
+    let op = mast_proto::agent_tools::operation_id(CHAT, TRANSFER_KEY);
+    let launch_message = derive_id(&op, roles::MESSAGE);
+    let commands = case.rig.core.doc_host.open(&case.successor).unwrap().doc().read_commands().unwrap();
+    assert_eq!(commands.iter().filter(|entry| match &entry.payload {
+        SessionCommandPayload::Run { message_id, .. } | SessionCommandPayload::RunWithInstructions { message_id, .. } =>
+            message_id == &launch_message,
+        _ => false,
+    }).count(), 1);
+    assert_eq!((case.held_by(TRANSFER_SOURCE), case.held_by(&case.successor)), (0, 0));
     assert_eq!(case.wake_dispatches(), 1);
     assert_eq!(case.rig.core.orchestrator_wakes.status(&case.successor).recent.iter()
         .filter(|event| event.id == case.wake_id && event.delivered).count(), 1);
@@ -2837,7 +2848,8 @@ async fn stale_manager_replay_cannot_transfer_late_children() {
     assert_eq!(case.parent("late-worker").as_deref(), Some(TRANSFER_SOURCE));
     assert_eq!(workspace.superseded_by(TRANSFER_SOURCE), before);
     case.assert_split();
-    assert!(result.is_err(), "retired Manager replay succeeded");
+    let error = result.expect_err("retired Manager replay succeeded");
+    assert!(error.contains("unauthorized") || error.contains("agent-tools/forbidden"), "{error}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
