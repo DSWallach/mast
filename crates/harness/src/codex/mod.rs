@@ -2437,6 +2437,7 @@ mod tests {
         let mut start = thread_start_params(&request, false);
         assert_eq!(start["config"]["model_context_window"], json!(872000));
         let tools = crate::AgentToolsInjection {
+            claude_worker_setting_sources: None,
             tool_policy: None,
             server_name: "mast-agent".into(), command: "/opt/mast".into(),
             args: vec!["mcp".into()], env: Default::default(),
@@ -2544,6 +2545,7 @@ mod tests {
     #[test]
     fn agent_tools_ride_thread_start_and_resume_config() {
         let tools = crate::AgentToolsInjection {
+            claude_worker_setting_sources: None,
             tool_policy: None,
             server_name: "mast-agent".into(),
             command: std::path::PathBuf::from("/opt/mast/bin/mast"),

@@ -638,10 +638,19 @@ impl SessionsEngine {
         // The lean tool policy is harness-neutral; each adapter translates it.
         let workspace = self.inner.workspace()?;
         let spec = workspace.chat_task_spec(&chat.id, &space_id);
+        let role = workspace.chat_launch_role(&chat.id);
+        if harness.id() == HarnessId::ClaudeCode
+            && isolates_claude_settings(chat.parent_chat_id.is_some(), spec.as_ref(), role.as_deref())
+            && let Some(space) = workspace.space(&space_id).ok().flatten()
+            && space.device_id == self.inner.device_id
+        {
+            injection.claude_worker_setting_sources =
+                Some(claude_worker_setting_sources(std::path::Path::new(&space.path)));
+        }
         injection.tool_policy = launch_tool_policy_for(
             chat.parent_chat_id.is_some(),
             spec,
-            workspace.chat_launch_role(&chat.id).as_deref(),
+            role.as_deref(),
         );
         Some((lease, injection))
     }
@@ -7147,9 +7156,14 @@ fn launch_tool_policy_for(
     spec: Option<mast_proto::WorkItemTaskSpec>,
     launch_role: Option<&str>,
 ) -> Option<mast_harness::agent_tools::LaunchToolPolicy> {
-    use mast_proto::{LaunchRole, TaskRole};
     let spec = spec.filter(|spec| has_parent && spec.required_report && spec.claude_restrict_tools != Some(false))?;
-    let role = match launch_role {
+    let role = launch_role_for(&spec, launch_role);
+    Some(mast_harness::agent_tools::LaunchToolPolicy { role, extra_tools: spec.extra_tools })
+}
+
+fn launch_role_for(spec: &mast_proto::WorkItemTaskSpec, launch_role: Option<&str>) -> mast_proto::LaunchRole {
+    use mast_proto::{LaunchRole, TaskRole};
+    match launch_role {
         Some("reviewer") => LaunchRole::Reviewer,
         Some("verifier") => LaunchRole::Verifier,
         Some("lead" | "manager" | "coordinator") => LaunchRole::Coordinator,
@@ -7159,13 +7173,52 @@ fn launch_tool_policy_for(
             TaskRole::LeadIntegrator | TaskRole::ArchitectPlanner => LaunchRole::Coordinator,
             TaskRole::Implementer | TaskRole::TestAuthor | TaskRole::DocWriter => LaunchRole::Worker,
         },
+    }
+}
+
+fn isolates_claude_settings(
+    has_parent: bool,
+    spec: Option<&mast_proto::WorkItemTaskSpec>,
+    launch_role: Option<&str>,
+) -> bool {
+    has_parent && spec.is_some_and(|spec| {
+        spec.required_report
+            && spec.task_class.role != mast_proto::TaskRole::Reviewer
+            && launch_role != Some("reviewer")
+    })
+}
+
+fn claude_worker_setting_sources(root: &std::path::Path) -> Vec<mast_proto::context_profile::SettingsSource> {
+    use mast_proto::context_profile::SettingsSource;
+    use std::io::Read as _;
+
+    let path = root.join(".mast/settings.json");
+    let read = || -> anyhow::Result<Option<Vec<SettingsSource>>> {
+        let mut bytes = Vec::new();
+        std::fs::File::open(&path)?
+            .take(crate::context_profile::MAX_FILE_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        anyhow::ensure!(bytes.len() <= crate::context_profile::MAX_FILE_BYTES, "Space settings exceed size limit");
+        let settings: serde_json::Value = serde_json::from_slice(&bytes)?;
+        settings.pointer("/claude/workerSettingSources")
+            .map(|value| serde_json::from_value(value.clone()).map_err(Into::into))
+            .transpose()
     };
-    Some(mast_harness::agent_tools::LaunchToolPolicy { role, extra_tools: spec.extra_tools })
+    match read() {
+        Ok(Some(sources)) => return sources,
+        Ok(None) => {}
+        Err(error) => {
+            if !error.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+                tracing::warn!(path = %path.display(), "ignoring invalid Claude Space settings");
+            }
+        }
+    }
+    vec![SettingsSource::Project, SettingsSource::Local]
 }
 
 #[cfg(test)]
 mod launch_tool_policy_tests {
-    use super::launch_tool_policy_for;
+    use super::{claude_worker_setting_sources, isolates_claude_settings, launch_tool_policy_for};
     use mast_proto::{LaunchRole, TaskRole, WorkItemTaskSpec};
 
     fn spec(role: TaskRole) -> WorkItemTaskSpec {
@@ -7187,6 +7240,32 @@ mod launch_tool_policy_tests {
         assert_eq!(role(spec(TaskRole::LeadIntegrator), None), LaunchRole::Coordinator);
         assert_eq!(role(spec(TaskRole::DocWriter), Some("other")), LaunchRole::Worker);
         assert_eq!(launch_tool_policy_for(true, Some(spec(TaskRole::Implementer)), None).unwrap().extra_tools, ["Skill"]);
+    }
+
+    #[test]
+    fn claude_isolation_exempts_reviewers_and_interactive_chats() {
+        let mut worker = spec(TaskRole::Implementer);
+        worker.claude_restrict_tools = Some(false);
+        assert!(isolates_claude_settings(true, Some(&worker), None));
+        assert!(!isolates_claude_settings(false, Some(&worker), None));
+        assert!(!isolates_claude_settings(true, Some(&worker), Some("reviewer")));
+        assert!(!isolates_claude_settings(true, Some(&spec(TaskRole::Reviewer)), None));
+        worker.required_report = false;
+        assert!(!isolates_claude_settings(true, Some(&worker), None));
+    }
+
+    #[test]
+    fn claude_space_settings_restore_user_sources() {
+        use mast_proto::context_profile::SettingsSource::{Local, Project, User};
+        let space = tempfile::tempdir().unwrap();
+        let mast = space.path().join(".mast");
+        std::fs::create_dir(&mast).unwrap();
+        let settings = mast.join("settings.json");
+        assert_eq!(claude_worker_setting_sources(space.path()), [Project, Local]);
+        std::fs::write(&settings, r#"{"claude":{"workerSettingSources":["user","project","local"]}}"#).unwrap();
+        assert_eq!(claude_worker_setting_sources(space.path()), [User, Project, Local]);
+        std::fs::write(&settings, r#"{"claude":{"workerSettingSources":["invalid"]}}"#).unwrap();
+        assert_eq!(claude_worker_setting_sources(space.path()), [Project, Local]);
     }
 
     #[test]
@@ -7229,6 +7308,7 @@ mod worker_scrub_tests {
 
     fn injection(preset: Option<&str>) -> AgentToolsInjection {
         AgentToolsInjection {
+            claude_worker_setting_sources: None,
             tool_policy: None,
             server_name: "mast-agent".into(),
             command: "/bin/true".into(),

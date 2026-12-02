@@ -113,15 +113,7 @@ pub(super) fn apply(cmd: &mut Command, profile: &ContextProfile) {
         });
     }
     if let Some(sources) = &profile.settings_sources {
-        let sources: Vec<_> = sources
-            .iter()
-            .map(|source| match source {
-                SettingsSource::User => "user",
-                SettingsSource::Project => "project",
-                SettingsSource::Local => "local",
-            })
-            .collect();
-        cmd.arg("--setting-sources").arg(sources.join(","));
+        apply_settings_sources(cmd, sources);
     }
     if let Some(enabled) = profile.memory_index {
         cmd.env(
@@ -129,6 +121,18 @@ pub(super) fn apply(cmd: &mut Command, profile: &ContextProfile) {
             if enabled { "0" } else { "1" },
         );
     }
+}
+
+pub(super) fn apply_settings_sources(cmd: &mut Command, sources: &[SettingsSource]) {
+    let sources: Vec<_> = sources
+        .iter()
+        .map(|source| match source {
+            SettingsSource::User => "user",
+            SettingsSource::Project => "project",
+            SettingsSource::Local => "local",
+        })
+        .collect();
+    cmd.arg("--setting-sources").arg(sources.join(","));
 }
 
 #[cfg(test)]

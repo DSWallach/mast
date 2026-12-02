@@ -36,7 +36,9 @@ pub struct LaunchToolPolicy {
 /// One MCP stdio server the engine wants a Run to have.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentToolsInjection {
-    /// Host-side launch metadata, omitted from the MCP server config.
+    /// Default Claude setting sources for an isolated autonomous run.
+    pub claude_worker_setting_sources: Option<Vec<mast_proto::context_profile::SettingsSource>>,
+    /// Host-side tool policy, omitted from the MCP server config.
     pub tool_policy: Option<LaunchToolPolicy>,
     /// MCP server name (`mast-agent`).
     pub server_name: String,
@@ -249,6 +251,7 @@ mod tests {
 
     fn injection() -> AgentToolsInjection {
         AgentToolsInjection {
+            claude_worker_setting_sources: None,
             tool_policy: None,
             server_name: "mast-agent".into(),
             command: PathBuf::from("/opt/mast/bin/mast"),

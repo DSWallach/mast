@@ -288,6 +288,7 @@ impl ClaudeHarness {
         exe: &PathBuf,
         request: &RunRequest,
         instruction_args: Vec<std::ffi::OsString>,
+        mut settings: serde_json::Map<String, Value>,
     ) -> Command {
         let mut cmd = Command::new(exe);
         crate::compose_child_path(&mut cmd, exe);
@@ -405,7 +406,6 @@ impl ClaudeHarness {
             cmd.arg("--fork-session");
         }
         cmd.args(instruction_args);
-        let mut settings = serde_json::Map::new();
         if option_is_on(&request.model_options, "fastMode") {
             settings.insert("fastMode".into(), Value::Bool(true));
         }
@@ -828,6 +828,27 @@ fn apply_tool_mode(
     }
 }
 
+fn worker_settings(
+    profile: Option<&mast_proto::context_profile::ContextProfile>,
+    worker_sources: Option<&[mast_proto::context_profile::SettingsSource]>,
+) -> serde_json::Map<String, Value> {
+    use mast_proto::context_profile::SettingsSource;
+
+    let mut settings = serde_json::Map::new();
+    if let Some(default_sources) = worker_sources {
+        let sources = profile
+            .and_then(|profile| profile.settings_sources.as_deref())
+            .unwrap_or(default_sources);
+        if !sources.contains(&SettingsSource::User) {
+            settings.insert("attribution".into(), serde_json::json!({"commit": "", "pr": ""}));
+        }
+        if profile.and_then(|profile| profile.memory_index).is_none() {
+            settings.insert("autoMemoryEnabled".into(), Value::Bool(false));
+        }
+    }
+    settings
+}
+
 impl ClaudeHarness {
     async fn run_with_mode(
         &self,
@@ -846,7 +867,15 @@ impl ClaudeHarness {
         let (tool_args, mut mcp_config_file) =
             self.agent_tools_args(mcp_tools.filter(|_| strict_profile.is_none()))?;
         extra_args.extend(tool_args);
-        let mut cmd = self.build_command(&exe, &request, extra_args);
+        let worker_sources = agent_tools
+            .and_then(|tools| tools.claude_worker_setting_sources.as_deref())
+            .filter(|_| !title_only);
+        let mut cmd = self.build_command(
+            &exe,
+            &request,
+            extra_args,
+            worker_settings(profile, worker_sources),
+        );
         apply_tool_mode(&mut cmd, title_only, system_prompt, agent_tools, profile);
         crate::account_home::scrub_worker_env(
             &mut cmd,
@@ -857,6 +886,14 @@ impl ClaudeHarness {
         );
         if let Some(profile) = profile {
             context_profile::apply(&mut cmd, profile);
+        }
+        if let Some(sources) = worker_sources {
+            if profile.and_then(|profile| profile.settings_sources.as_ref()).is_none() {
+                context_profile::apply_settings_sources(&mut cmd, sources);
+            }
+            if profile.and_then(|profile| profile.memory_index).is_none() {
+                cmd.env_remove("CLAUDE_CODE_DISABLE_AUTO_MEMORY");
+            }
         }
         if let Some(profile) = strict_profile {
             mcp_config_file = Some(context_profile::apply_mcp(
@@ -1509,7 +1546,7 @@ mod tests {
             [("CLAUDE_CODE_MAX_SUBAGENTS_PER_SESSION", "8".to_owned())]
         );
         let harness = ClaudeHarness::default();
-        let cmd = harness.build_command(&PathBuf::from("/bin/claude"), &plain_request(), vec![]);
+        let cmd = harness.build_command(&PathBuf::from("/bin/claude"), &plain_request(), vec![], Default::default());
         let names: Vec<_> = cmd.as_std().get_envs().map(|(k, _)| k.to_string_lossy().into_owned()).collect();
         for (name, _) in subagent_limit_env(|name| std::env::var_os(name)) {
             assert!(names.iter().any(|n| n == name), "{name} not passed");
@@ -1596,7 +1633,7 @@ mod tests {
 
     fn argv(harness: &ClaudeHarness, request: &RunRequest) -> Vec<String> {
         let args = harness.instruction_args(request).unwrap();
-        let cmd = harness.build_command(&PathBuf::from("/bin/claude"), request, args);
+        let cmd = harness.build_command(&PathBuf::from("/bin/claude"), request, args, Default::default());
         cmd.as_std()
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
@@ -1610,7 +1647,7 @@ mod tests {
             let mut request = plain_request();
             request.scheduled_task = scheduled.map(Into::into);
             request.scheduled_notion_writes = writes;
-            let mut cmd = harness.build_command(&PathBuf::from("/bin/claude"), &request, vec![]);
+            let mut cmd = harness.build_command(&PathBuf::from("/bin/claude"), &request, vec![], Default::default());
             cmd.as_std_mut()
                 .get_envs()
                 .filter(|(k, _)| k.to_string_lossy().starts_with("MAST_SCHEDULED_"))
@@ -1650,7 +1687,7 @@ mod tests {
             if let Some(window) = window {
                 request.model_options.insert("contextWindow".into(), window.into());
             }
-            let cmd = harness.build_command(&PathBuf::from("/bin/claude"), &request, vec![]);
+            let cmd = harness.build_command(&PathBuf::from("/bin/claude"), &request, vec![], Default::default());
             cmd.as_std()
                 .get_args()
                 .map(|a| a.to_string_lossy().into_owned())
@@ -1674,7 +1711,7 @@ mod tests {
             if let Some(choice) = choice {
                 request.model_options.insert("contextWindow".into(), choice.into());
             }
-            let cmd = harness.build_command(&PathBuf::from("/bin/claude"), &request, vec![]);
+            let cmd = harness.build_command(&PathBuf::from("/bin/claude"), &request, vec![], Default::default());
             let std = cmd.as_std();
             let disabled = std
                 .get_envs()
@@ -1701,7 +1738,7 @@ mod tests {
                 .insert("contextWindow".into(), "default".into());
             request
         };
-        let cmd = harness.build_command(&PathBuf::from("/bin/claude"), &request, vec![]);
+        let cmd = harness.build_command(&PathBuf::from("/bin/claude"), &request, vec![], Default::default());
         assert!(
             cmd.as_std()
                 .get_envs()
@@ -1717,7 +1754,7 @@ mod tests {
             if let Some(choice) = choice {
                 request.model_options.insert("contextWindow".into(), choice.into());
             }
-            let cmd = harness.build_command(&PathBuf::from("/bin/claude"), &request, vec![]);
+            let cmd = harness.build_command(&PathBuf::from("/bin/claude"), &request, vec![], Default::default());
             let std = cmd.as_std();
             let env = |name: &str| {
                 std.get_envs()
@@ -1767,7 +1804,7 @@ mod tests {
             if let Some(choice) = choice {
                 request.model_options.insert("contextWindow".into(), choice.into());
             }
-            let cmd = harness.build_command(&PathBuf::from("/bin/claude"), &request, vec![]);
+            let cmd = harness.build_command(&PathBuf::from("/bin/claude"), &request, vec![], Default::default());
             let std = cmd.as_std();
             let compact = std
                 .get_envs()
@@ -1829,7 +1866,7 @@ mod tests {
         let harness = ClaudeHarness::new();
         let request = plain_request();
         let args_for = |title_only, tools: Option<&crate::AgentToolsInjection>| {
-            let mut cmd = harness.build_command(&PathBuf::from("/bin/claude"), &request, vec![]);
+            let mut cmd = harness.build_command(&PathBuf::from("/bin/claude"), &request, vec![], Default::default());
             apply_tool_mode(&mut cmd, title_only, None, tools, None);
             cmd.as_std().get_args().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>()
         };
@@ -2049,6 +2086,7 @@ mod tests {
 
     fn tools_injection() -> crate::AgentToolsInjection {
         crate::AgentToolsInjection {
+            claude_worker_setting_sources: None,
             tool_policy: None,
             server_name: "mast-agent".into(),
             command: PathBuf::from("/opt/mast/bin/mast"),
@@ -2080,7 +2118,7 @@ mod tests {
         let (extra, file) = harness.agent_tools_args(Some(&tools_injection())).unwrap();
         let file = file.expect("a config file");
         let args: Vec<String> = harness
-            .build_command(&PathBuf::from("/bin/claude"), &request, extra)
+            .build_command(&PathBuf::from("/bin/claude"), &request, extra, Default::default())
             .as_std()
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())

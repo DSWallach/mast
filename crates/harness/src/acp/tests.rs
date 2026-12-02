@@ -1041,6 +1041,7 @@ fn antigravity_session_params_include_mcp_servers_and_system_prompt_append() {
         transition: mast_proto::InstructionTransition::Fresh,
     });
     let tools = crate::AgentToolsInjection {
+        claude_worker_setting_sources: None,
         tool_policy: None,
         server_name: "mast-agent".into(),
         command: PathBuf::from("/usr/local/bin/mast"),
@@ -1366,6 +1367,7 @@ fn interactive_antigravity_launch_argv_and_session_params_are_unchanged() {
     // When Mast injects agent tools for Antigravity, configure_catalog selects
     // the compact profile over the same mast-agent server entry.
     let mut tools = crate::AgentToolsInjection {
+        claude_worker_setting_sources: None,
         tool_policy: None,
         server_name: "mast-agent".into(),
         command: PathBuf::from("/opt/mast/bin/mast"),
@@ -1400,6 +1402,7 @@ fn launch_tool_policy_leaves_antigravity_session_params_unchanged() {
     }))
     .unwrap();
     let mut tools = crate::AgentToolsInjection {
+        claude_worker_setting_sources: None,
         tool_policy: None,
         server_name: "mast-agent".into(),
         command: PathBuf::from("/opt/mast/bin/mast"),

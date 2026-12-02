@@ -105,7 +105,10 @@ async fn context_profile_launch_merges_selected_mcp_and_preserves_interactive_ar
     std::fs::write(&exe, r#"#!/bin/sh
 printf '%s\0' "$@" > argv
 while [ "$#" -gt 0 ]; do
-  if [ "$1" = --mcp-config ]; then cp "$2" mcp.json || exit 1; shift; fi
+  if [ "$1" = --mcp-config ]; then
+    if [ -f "$2" ]; then cp "$2" mcp.json || exit 1; fi
+    shift
+  fi
   shift
 done
 IFS= read -r first || exit 1
@@ -158,13 +161,16 @@ printf '%s\n' '{"type":"result","subtype":"success","result":"ok"}'
         settings_sources: Some(vec![SettingsSource::User]),
         ..Default::default()
     });
-    let events: Vec<_> = harness.run_with_agent_tools(req, profiled, mast_harness::AgentToolsInjection {
+    let mut tools = mast_harness::AgentToolsInjection {
+        claude_worker_setting_sources: None,
         tool_policy: None,
         server_name: "mast-agent".into(),
         command: "/opt/mast/bin/mast".into(),
         args: vec!["mcp".into()],
         env: [("MAST_AGENT_TOKEN".into(), "private".into())].into(),
-    }).await.unwrap().collect().await;
+    };
+    let events: Vec<_> = harness.run_with_agent_tools(req.clone(), profiled, tools.clone())
+        .await.unwrap().collect().await;
     assert!(events.iter().any(|event| matches!(event, Ok(AgentEvent::Done {
         status: DoneStatus::Completed, ..
     }))), "{events:?}");
@@ -184,6 +190,57 @@ printf '%s\n' '{"type":"result","subtype":"success","result":"ok"}'
     assert_eq!(config["mcpServers"]["notes"], user_config["mcpServers"]["notes"]);
     assert_eq!(config["mcpServers"]["mast-agent"]["command"], "/opt/mast/bin/mast");
     assert!(config["mcpServers"].get("excluded").is_none());
+
+    let (title, _steer, _token) = controls("A");
+    let _ = harness.run_title(req.clone(), title).await.unwrap().collect::<Vec<_>>().await;
+    let mut title_argv = encode_argv(&baseline[..baseline.len() - 3]);
+    title_argv.extend(encode_argv(&[
+        "--permission-mode", "default", "--allow-dangerously-skip-permissions",
+        "--system-prompt", mast_harness::TITLE_INSTRUCTIONS, "--tools", "",
+        "--strict-mcp-config", "--mcp-config", r#"{"mcpServers":{}}"#,
+        "--setting-sources", "",
+    ]));
+    assert_eq!(read_argv(), title_argv);
+
+    tools.claude_worker_setting_sources = Some(vec![SettingsSource::Project, SettingsSource::Local]);
+    let (worker, _steer, _token) = controls("A");
+    let mut req = req;
+    req.reasoning = Some(mast_proto::ReasoningLevel::Ultracode);
+    let events: Vec<_> = harness.run_with_agent_tools(req.clone(), worker, tools.clone())
+        .await.unwrap().collect().await;
+    assert!(events.iter().any(|event| matches!(event, Ok(AgentEvent::Done {
+        status: DoneStatus::Completed, ..
+    }))), "{events:?}");
+    let assert_worker_argv = |sources: &str, expected_settings: serde_json::Value| {
+        let argv = read_argv();
+        let args: Vec<_> = std::str::from_utf8(argv.strip_suffix(&[0]).unwrap())
+            .unwrap().split('\0').collect();
+        let value = |flag| {
+            let mut values = args.windows(2).filter(|pair| pair[0] == flag).map(|pair| pair[1]);
+            let value = values.next().unwrap();
+            assert!(values.next().is_none());
+            value
+        };
+        assert_eq!(value("--setting-sources"), sources);
+        assert_eq!(serde_json::from_str::<serde_json::Value>(value("--settings")).unwrap(), expected_settings);
+    };
+    assert_worker_argv("project,local", serde_json::json!({
+        "attribution": {"commit":"", "pr":""}, "autoMemoryEnabled": false, "ultracode": true,
+    }));
+
+    let (mut worker, _steer, _token) = controls("A");
+    worker.context_profile = Some(ContextProfile {
+        settings_sources: Some(vec![SettingsSource::User]),
+        memory_index: Some(true),
+        ..Default::default()
+    });
+    let events: Vec<_> = harness.run_with_agent_tools(req, worker, tools)
+        .await.unwrap().collect().await;
+    assert!(events.iter().any(|event| matches!(event, Ok(AgentEvent::Done {
+        status: DoneStatus::Completed, ..
+    }))), "{events:?}");
+    assert_worker_argv("user", serde_json::json!({"ultracode": true}));
+
 }
 
 #[tokio::test]

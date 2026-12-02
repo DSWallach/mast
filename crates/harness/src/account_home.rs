@@ -676,6 +676,7 @@ mod tests {
     #[test]
     fn the_scrub_applies_only_to_workspace_write_runs_with_an_agent_token() {
         let tools = |flag: Option<&str>| crate::AgentToolsInjection {
+            claude_worker_setting_sources: None,
             tool_policy: None,
             server_name: "mast-agent".into(),
             command: PathBuf::from("/bin/true"),
