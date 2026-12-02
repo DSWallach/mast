@@ -50,6 +50,9 @@ steps:
       visible: "#quota-cap-value-claude-code-95"
       not_visible: "#quota-caps-error"
     caption: Claude Code reads 95%, a valid hard cap.
+  - expect:
+      visible: "#quota-caps-save-enabled"
+    caption: The 95% hard cap can be saved.
   - click: "#quota-cap-claude-code-85"
     caption: Return Claude Code to its saved cap.
   - expect:
@@ -78,3 +81,17 @@ steps:
   - expect:
       visible: "#quota-cap-value-codex-80"
     caption: The saved 80% is still on Codex.
+  - click: "#settings-back"
+    caption: Close Settings.
+  - expect:
+      not_visible: "#settings-nav-Accounts"
+    caption: The Settings page is closed.
+  - key: "mod-,"
+    caption: Reopen Settings.
+  - click: "#settings-nav-Accounts"
+    caption: Reopen Accounts.
+  - scroll: { at: "#accounts-page", dy: -4000 }
+    caption: Scroll back to Quota caps.
+  - expect:
+      visible: "#quota-cap-value-codex-80"
+    caption: Accounts loads Codex's saved 80% hard cap.
