@@ -10111,6 +10111,7 @@ async fn manager_child_retry_after_restart_preserves_the_first_queued_command() 
         }).collect::<Vec<_>>()
     };
     let queued = attempts(&rig);
+    println!("checkpoint=queued claim={} commands={queued:?}", rig.core.workspace.ledger_holds(&format!("work-outline:launch:{op}")));
     let first = rig.core.workspace.chat_config(&child).unwrap();
     assert_eq!(first.model.as_deref(), Some("first-model"));
     set_project_worker_model(&rig, &project.project, "mock", "other-model", "later-choice").await;
@@ -10127,10 +10128,12 @@ async fn manager_child_retry_after_restart_preserves_the_first_queued_command() 
     let rig = Rig { _tmp, core, service, client, harness, space_path };
     let (_lease, token) = mint_token(&rig, CHAT);
     let restored = attempts(&rig);
+    println!("checkpoint=restored claim={} commands={restored:?}", rig.core.workspace.ledger_holds(&format!("work-outline:launch:{op}")));
     let replay = tool(&rig, &token, "chat_launch_child_for_item", args).await.unwrap();
     assert_eq!(replay["chatId"], child);
     assert_eq!(rig.core.workspace.chat_config(&child).unwrap(), first);
     let replayed = attempts(&rig);
+    println!("checkpoint=replayed claim={} commands={replayed:?}", rig.core.workspace.ledger_holds(&format!("work-outline:launch:{op}")));
     assert_eq!(replayed.len(), 1, "queued={queued:?}; restored={restored:?}; replayed={replayed:?}");
     rig.core.shutdown().await;
 }
