@@ -726,9 +726,10 @@ less by default. Each has an opt-in to get everything.
   device. If rendering is unavailable, `renderUnavailable` is true and
   `warnings` explains why.
 
-`wait_for_turn` returns the latest assistant message with up to 2,000
-characters of text. For longer replies, `turn.truncated` is true and
-`turn.chars` gives the original character count. Use `read_chat` for the
+A standalone `wait_for_turn` now returns only the last assistant message that
+has text, with at most its final 2,000 characters (reports put STATUS and
+VERDICT last). For longer replies the head is dropped, `turn.truncated` is true
+and `turn.chars` gives the original character count. Use `read_chat` for the
 transcript. It defaults to the newest six messages, preserves the tail of
 oversized messages, and provides `nextOffset` for paging when older messages
 remain. `work_outline_read_subtree` caps items and rows per item.

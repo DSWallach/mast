@@ -957,7 +957,7 @@ async fn w5_payload_sizes() {
     let replies = turn["replies"].as_array().unwrap();
     assert_eq!(replies.len(), 1);
     assert_eq!(replies[0]["id"], "message-23");
-    assert_eq!(replies[0]["text"], "é".repeat(2000));
+    assert_eq!(replies[0]["text"], "é".repeat(2000)); // tail kept
     assert_eq!(turn["chars"], 4000);
     assert_payload_size("wait_for_turn", &waited, 4_500);
 
@@ -978,6 +978,24 @@ async fn w5_payload_sizes() {
     assert_eq!(other["total"], 8);
     let across = tools.call("list_chats", json!({ "all_projects": true })).await.unwrap();
     assert_eq!(across["total"], 13);
+}
+
+#[tokio::test]
+async fn a_standalone_wait_falls_back_to_the_last_message_with_text() {
+    let world = Arc::new(World {
+        transcript_messages: Some(json!([
+            { "id": "m1", "role": "user", "deviceId": "dev-local", "createdAt": 1,
+              "parts": [{ "kind": "text", "id": "t", "text": "go" }] },
+            { "id": "m2", "role": "assistant", "deviceId": "dev-local", "createdAt": 2,
+              "parts": [{ "kind": "text", "id": "t", "text": "STATUS: done" }] },
+            { "id": "m3", "role": "assistant", "deviceId": "dev-local", "createdAt": 3,
+              "parts": [] }
+        ])),
+        ..World::default()
+    });
+    let tools = tools(world, Some(BETA_TOKEN));
+    let waited = tools.call("wait_for_turn", json!({ "chat": "alpha" })).await.unwrap();
+    assert_eq!(waited["turn"]["replies"][0]["text"], "STATUS: done");
 }
 
 fn assert_payload_size(name: &str, reply: &Value, ceiling: usize) {
@@ -1712,7 +1730,7 @@ async fn the_personal_assistant_reaches_and_changes_chats_in_every_space() {
             .unwrap_err()
             .contains("own Space")
     );
-    let listed = assistant.call("list_chats", json!({ "all_projects": true })).await.unwrap();
+    let listed = assistant.call("list_chats", json!({})).await.unwrap();
     let ids: Vec<&str> = listed["chats"]
         .as_array()
         .unwrap()
@@ -3216,7 +3234,7 @@ async fn a_wait_on_a_working_chat_reports_still_running_and_can_be_repeated() {
 }
 
 #[tokio::test]
-async fn an_oversized_wait_reply_has_a_prefix_and_transcript_recovery_hint() {
+async fn an_oversized_wait_reply_keeps_its_tail_and_says_the_head_was_dropped() {
     let world = Arc::new(World {
         big_reply: Some(100_000),
         ..World::default()
@@ -3235,9 +3253,9 @@ async fn an_oversized_wait_reply_has_a_prefix_and_transcript_recovery_hint() {
     let reply = &turn["replies"][0];
     let text = reply["text"].as_str().unwrap();
     assert_eq!(text.chars().count(), WAIT_REPLY_CHARS);
-    assert!(text.starts_with("HEAD"));
+    assert!(text.ends_with("TAIL") && !text.contains("HEAD"));
     assert_eq!(turn["chars"], 100_008);
-    assert!(turn["truncatedHint"].as_str().unwrap().contains("read_chat"));
+    assert!(turn["truncatedHint"].as_str().unwrap().contains("head of the reply was dropped"));
 
     let read = tools
         .call("read_chat", json!({ "chat": "alpha" }))

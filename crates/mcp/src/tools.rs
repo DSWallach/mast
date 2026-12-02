@@ -456,8 +456,8 @@ fn summarize_chat(chat: &Chat, spaces: &[Space], sessions: &[Session]) -> Value 
         "archived": chat.archived,
         "parentChatId": chat.parent_chat_id,
         "status": status,
-            "awaitingInput": session.as_ref().and_then(|s| s.awaiting_input.as_ref()),
-            "lastTurnToolFailures": session.as_ref().and_then(|s| s.last_turn_tool_failures.as_ref()),
+        "awaitingInput": session.as_ref().and_then(|s| s.awaiting_input.as_ref()),
+        "lastTurnToolFailures": session.as_ref().and_then(|s| s.last_turn_tool_failures.as_ref()),
         "statusAgeSecs": status_age,
         "lastMessageAt": chat.last_message_at,
         "lastMessagePreview": chat.last_message_preview,
@@ -921,7 +921,7 @@ impl Tools {
         if let Some(project) = args.project.as_deref() {
             let space = self.mast.resolve_space(project).await?;
             chats.retain(|c| c.space_id.as_deref() == Some(space.id.as_str()));
-        } else if let Some(origin) = origin.filter(|_| !args.all_projects) {
+        } else if let Some(origin) = origin.filter(|o| !o.personal_assistant && !args.all_projects) {
             chats.retain(|c| c.space_id.as_deref() == Some(origin.space_id.as_str()));
         }
         if args.device.is_some() {
@@ -2662,7 +2662,12 @@ impl Tools {
                 .collect()
         });
         if replies.is_empty() {
-            replies.extend(assistants().next_back().cloned());
+            // Prefer the last assistant message that has text: a tool-only
+            // last message renders empty without tool lines.
+            let last = assistants()
+                .rfind(|m| !m.text.trim().is_empty())
+                .or_else(|| assistants().next_back());
+            replies.extend(last.cloned());
         }
         let (status, _) = status_of(session.as_ref());
         let pending_input = last_pending_input(&rendered);
@@ -2671,11 +2676,14 @@ impl Tools {
             .is_some_and(|s| s.status == SessionStatus::Working);
         let mut preview_chars = None;
         let (replies, truncated) = if since_millis.is_none() {
-            if let Some(reply) = replies.last_mut()
-                && let Some((end, _)) = reply.text.char_indices().nth(WAIT_REPLY_CHARS)
-            {
-                preview_chars = Some(reply.text.chars().count());
-                reply.text.truncate(end);
+            if let Some(reply) = replies.last_mut() {
+                let chars = reply.text.chars().count();
+                if chars > WAIT_REPLY_CHARS
+                    && let Some((start, _)) = reply.text.char_indices().nth(chars - WAIT_REPLY_CHARS)
+                {
+                    preview_chars = Some(chars);
+                    reply.text.drain(..start);
+                }
             }
             (replies, preview_chars.is_some())
         } else {
@@ -2710,7 +2718,7 @@ impl Tools {
             turn["truncated"] = json!(true);
             turn["truncatedHint"] = if let Some(chars) = preview_chars {
                 turn["chars"] = json!(chars);
-                json!("Use read_chat for more of the reply.")
+                json!("The head of the reply was dropped; the tail is shown. Use read_chat for the full reply.")
             } else {
                 json!("Only the tail of a long reply is returned; read earlier messages with read_chat.")
             };
