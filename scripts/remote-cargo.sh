@@ -175,6 +175,8 @@ if [ "$mode" != - ]; then
     ok=0
     for sl in $slots; do [ "$sl" = "$slot" ] && ok=1; done
     [ "$ok" = 1 ] || fail "refused: slot $slot is not one of: $slots"
+    # Slots g and h are retired: refused even when a conf file still lists them.
+    case $slot in (a | b | c | d | e | f) ;; (*) fail "refused: slot $slot is retired or unknown; only a b c d e f exist" ;; esac
     want=$(conf "REMOTE_CARGO_DIR_$slot" "$HOME/Work/mast-wt-build-$slot") || fail "$confbad"
     d1=$(physical "$dir"); d2=$(physical "$want")
     [ "$sha" != - ] || [ -d "$want" ] || d2=

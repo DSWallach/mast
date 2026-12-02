@@ -302,7 +302,8 @@ check "six admitted jobs start side by side (3)" 0 "started $tag-ad3" -- $A $W/m
 check "six admitted jobs start side by side (4)" 0 "started $tag-ad8" -- $A $W/mast-wt-build-d d $tag-ad8 -- cargo sleep
 check "six admitted jobs start side by side (5, slot e)" 0 "started $tag-ad9" -- $M $W/mast-wt-build-e e $tag-ad9 -- cargo sleep
 check "six admitted jobs start side by side (6, slot f)" 0 "started $tag-ad10" -- $M $W/mast-wt-build-f f $tag-ad10 -- cargo sleep
-check "a seventh job is refused at the cap of 6" 1 "limit 6" -- env REMOTE_CARGO_SLOTS="a b c d e f g" sh "$script" start --admit h $W/mast-wt-build-g g $tag-ad4 -- cargo ok
+check "another job is refused at the cap (5 others running, limit 5)" 1 "limit 5" -- env REMOTE_CARGO_MAX_JOBS=5 sh "$script" start --admit h $W/mast-wt-build-a a $tag-ad4 -- cargo ok
+check "a retired slot is refused even when the conf lists it" 1 "retired or unknown" -- env REMOTE_CARGO_SLOTS="a b c d e f g h" sh "$script" start --admit h $W/mast-wt-build-g g $tag-ad5 -- cargo ok
 [ ! -e "/tmp/$tag-ad4.pid" ] && pass "a refused admission leaves no pid file" || fail "a refused admission left its pid file"
 check "an occupied slot is refused" 1 "slot a busy" -- env REMOTE_CARGO_MAX_JOBS=9 sh "$script" start --admit h $W/mast-wt-build-a a $tag-ad5 -- cargo ok
 check "a limit of one refuses a second job" 1 "limit 1" -- env REMOTE_CARGO_MAX_JOBS=1 sh "$script" start --admit h $W/mast-wt-build-b b $tag-ad6 -- cargo ok
