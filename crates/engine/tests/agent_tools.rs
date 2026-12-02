@@ -14049,7 +14049,9 @@ async fn completing_a_project_or_item_is_refused_while_its_docs_are_owed() {
             })
         })
         .unwrap();
-    let (_l, manager) = mint_token(&rig, CHAT);
+    extra_chat(&rig, "chat-dg-admin", &p.bystander).await;
+    rig.core.sessions.agent_tokens().admin().grant("chat-dg-admin", SPACE, Some(600), true);
+    let (_l, manager) = mint_token(&rig, "chat-dg-admin");
     for (target, key) in [(&p.ticket, "dg-item"), (&p.project, "dg-project")] {
         let err = tool(&rig, &manager, "work_outline_set_status", json!({ "workItemId": target, "status": "completed", "idempotencyKey": key })).await.unwrap_err();
         assert!(err.contains("artifact:arch") && err.contains("no override") && err.contains("publish"), "{target}: {err}");
