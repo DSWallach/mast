@@ -2786,14 +2786,25 @@ async fn a_child_started_for_a_descendant_item_gets_that_items_instructions() {
     assert!(err.contains("agent-tools/invalid"), "{err}");
     assert_eq!(rig.core.workspace.read_chats().unwrap().len(), chats_before);
 
-    // The re-association rule is NOT relaxed: the started child keeps the
-    // item it was started for.
+    // The started child runs with the Worker catalog, so it cannot call
+    // `work_outline_associate_current_chat`, and the re-association rule itself
+    // still refuses an interactive chat that already holds an item.
     let child_lease = tokens.mint(&child, "run-2", SPACE, &rig.core.device_id);
     let err = tool(
         &rig,
         child_lease.token(),
         "work_outline_associate_current_chat",
         json!({ "workItemId": root_a, "idempotencyKey": "reassoc" }),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("agent-tools/forbidden"), "{err}");
+    assert!(err.contains("not available to this role"), "{err}");
+    let err = tool(
+        &rig,
+        &token,
+        "work_outline_associate_current_chat",
+        json!({ "workItemId": a_grand, "idempotencyKey": "reassoc-parent" }),
     )
     .await
     .unwrap_err();
@@ -10020,7 +10031,7 @@ async fn a_projects_worker_model_applies_to_the_managers_next_worker_and_survive
     let (rig, p) = manager_rig().await;
     let (_lease, token) = mint_token(&rig, CHAT);
     let args = |key: &str| json!({
-        "idempotencyKey": key, "workItemId": p.ticket, "prompt": "go", "newChat": true,
+        "idempotencyKey": key, "workItemId": p.ticket, "prompt": "go", "separate": true,
         "harnessOmitted": true, "modelOmitted": true,
         "config": { "harness": "mock", "model": null, "reasoning": null,
                     "modelOptions": {}, "sandbox": "read-only", "autoApprove": false },

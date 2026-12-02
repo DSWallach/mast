@@ -3770,7 +3770,7 @@ mod tests {
             used_fraction: used,
             ..Default::default()
         };
-        put(&readings, Provider::ClaudeCode, vec![named("Session", 0.2), named("Week", 0.84)], None);
+        put(&readings, Provider::ClaudeCode, vec![named("Session", 0.2), named("Week", 0.849)], None);
         put(&readings, Provider::Codex, vec![named("Session", 0.1)], None);
         put(&readings, Provider::Antigravity, vec![named("5h", 0.95)], None);
         b.set_orchestration_active(true);
@@ -3778,13 +3778,13 @@ mod tests {
         let (decision, why) = b.preview_launch_explained(Provider::ClaudeCode, None, 0.02, &Provider::ALL);
         assert_eq!(decision, Decision::Dispatch(Provider::Codex));
         let why = why.unwrap();
-        // 84% fits an 85% cap, but not with the 2% launch cost on top.
+        // 84.9% fits an 85% cap, but not with the weekly-scaled 0.2% launch cost on top.
         assert!(!why.pinned_fits, "{why:?}");
         for part in [
-            "Week 84% + 0% in flight + 2% launch cost = 86% vs the 85% hard cap",
+            "Week 84.9% + 0% in flight + 0.2% launch cost = 85.1% vs the 85% hard cap",
             "fits only without the launch cost",
             "no current provider yet",
-            "Session 20% / Week 84%",
+            "Session 20% / Week 84.9%",
         ] {
             assert!(why.detail.contains(part), "{part}: {}", why.detail);
         }
@@ -3807,7 +3807,9 @@ mod tests {
         clock.advance(Duration::from_secs(3600));
         {
             let mut state = b.state.lock().unwrap();
-            state.providers.get_mut(&Provider::Codex).unwrap().last_polled = Some(clock.now());
+            let codex = state.providers.get_mut(&Provider::Codex).unwrap();
+            codex.last_polled = Some(clock.now());
+            codex.reading_at = Some(clock.now());
         }
         assert!(b.state.lock().unwrap().providers[&Provider::ClaudeCode].reading.is_some());
         let (decision, why) = b.preview_launch_explained(Provider::ClaudeCode, None, 0.02, &Provider::ALL);
