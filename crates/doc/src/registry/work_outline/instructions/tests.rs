@@ -1841,4 +1841,3 @@ fn adopting_a_manager_is_checked_against_the_budget_with_the_role() {
     // A replay of the adoption still succeeds.
     doc.adopt_standing_role(Manager, &a, "mgr", &[]).unwrap();
 }
-
