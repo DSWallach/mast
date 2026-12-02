@@ -2804,10 +2804,10 @@ impl RpcService for EngineRpc {
                 .await?;
                 RpcReply::value(&descriptors)
             }
-            methods::GET_QUOTA_SETTINGS
-            | methods::SET_QUOTA_SETTINGS
-            | methods::GET_SPACE_CONTEXT_PROFILE
-            | methods::SAVE_SPACE_CONTEXT_PROFILE => {
+            methods::GET_QUOTA_SETTINGS | methods::SET_QUOTA_SETTINGS => {
+                self.handle_settings_rpc(method, params)
+            }
+            methods::GET_SPACE_CONTEXT_PROFILE | methods::SAVE_SPACE_CONTEXT_PROFILE => {
                 self.handle_settings_rpc(method, params)
             }
             methods::GET_QUOTA_HEADROOM => {
