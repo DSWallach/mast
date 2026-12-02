@@ -439,6 +439,17 @@ impl TokenUsage {
             }
             let result = (|| {
                 inner.db.execute_batch("BEGIN IMMEDIATE").map_err(fail)?;
+                let start = format!("{run}:");
+                let end = format!("{run};");
+                let category = crate::context_profile::DIAGNOSTIC_CATEGORY;
+                inner.db.execute(
+                    "DELETE FROM usage_agents WHERE turn_id >= ?1 AND turn_id < ?2 AND kind GLOB ?3",
+                    params![start, end, format!("{category}:*")],
+                ).map_err(fail)?;
+                inner.db.execute(
+                    "DELETE FROM diagnostics WHERE turn_id >= ?1 AND turn_id < ?2 AND category = ?3",
+                    params![start, end, category],
+                ).map_err(fail)?;
                 for diagnostic in rows {
                     inner.observe(&chat, &AgentEvent::UsageDiagnostic { diagnostic })?;
                 }

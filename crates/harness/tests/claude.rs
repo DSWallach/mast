@@ -96,6 +96,86 @@ async fn run_to_end(
 }
 
 #[tokio::test]
+async fn context_profile_launch_merges_selected_mcp_and_preserves_interactive_argv() {
+    use mast_proto::context_profile::{Capability, ContextProfile, SettingsSource};
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir.path().join("claude");
+    std::fs::write(&exe, r#"#!/bin/sh
+printf '%s\0' "$@" > argv
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = --mcp-config ]; then cp "$2" mcp.json || exit 1; shift; fi
+  shift
+done
+read -r _ || exit 1
+printf '%s\n' '{"type":"result","subtype":"success","result":"ok"}'
+"#).unwrap();
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let user_config = serde_json::json!({"mcpServers": {
+        "notes": {"type":"stdio","command":"notes"},
+        "excluded": {"type":"stdio","command":"excluded"},
+        "mast-agent": {"type":"stdio","command":"wrong"}
+    }});
+    std::fs::write(dir.path().join(".claude.json"), user_config.to_string()).unwrap();
+    let harness = ClaudeHarness::new()
+        .with_executable(exe)
+        .with_account_home(dir.path())
+        .with_agent_tools_dir(dir.path().join("agent-tools"));
+    let mut req = request("test profile");
+    req.cwd = dir.path().to_string_lossy().into_owned();
+    req.model = Some("claude-fable-5".into());
+    let baseline = [
+        "--print", "--input-format", "stream-json", "--output-format", "stream-json",
+        "--verbose", "--include-partial-messages", "--thinking-display", "summarized",
+        "--permission-prompt-tool", "stdio", "--model", "claude-fable-5", "--permission-mode",
+        "bypassPermissions", "--dangerously-skip-permissions",
+    ];
+    let read_argv = || std::fs::read(dir.path().join("argv")).unwrap();
+    let encode_argv = |args: &[&str]| {
+        args.iter().flat_map(|arg| arg.bytes().chain([0])).collect::<Vec<_>>()
+    };
+    let (interactive, _steer, _token) = controls("A");
+    run_to_end(&harness, req.clone(), interactive).await;
+    assert_eq!(read_argv(), encode_argv(&baseline));
+    assert!(!dir.path().join("mcp.json").exists());
+
+    let (mut profiled, _steer, _token) = controls("A");
+    profiled.context_profile = Some(ContextProfile {
+        capabilities: Some(vec![Capability::Search, Capability::Mcp("notes".into()),
+                                Capability::Mcp("mast-agent".into())]),
+        servers: Some(vec!["user:notes".into(), "mast-agent".into()]),
+        settings_sources: Some(vec![SettingsSource::User]),
+        ..Default::default()
+    });
+    let events: Vec<_> = harness.run_with_agent_tools(req, profiled, mast_harness::AgentToolsInjection {
+        server_name: "mast-agent".into(),
+        command: "/opt/mast/bin/mast".into(),
+        args: vec!["mcp".into()],
+        env: [("MAST_AGENT_TOKEN".into(), "private".into())].into(),
+    }).await.unwrap().collect().await;
+    assert!(events.iter().any(|event| matches!(event, Ok(AgentEvent::Done {
+        status: DoneStatus::Completed, ..
+    }))), "{events:?}");
+    let mut expected = encode_argv(&baseline);
+    expected.extend(encode_argv(&[
+        "--tools", "Read,Grep,Glob,ToolSearch", "--no-chrome", "--setting-sources", "user",
+        "--strict-mcp-config", "--mcp-config",
+    ]));
+    let argv = read_argv();
+    let path = argv.strip_prefix(expected.as_slice()).unwrap().strip_suffix(&[0]).unwrap();
+    let path = std::str::from_utf8(path).unwrap();
+    assert!(std::path::Path::new(path).starts_with(dir.path().join("agent-tools")));
+    assert!(!path.contains('\0'));
+    let config: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(dir.path().join("mcp.json")).unwrap(),
+    ).unwrap();
+    assert_eq!(config["mcpServers"]["notes"], user_config["mcpServers"]["notes"]);
+    assert_eq!(config["mcpServers"]["mast-agent"]["command"], "/opt/mast/bin/mast");
+    assert!(config["mcpServers"].get("excluded").is_none());
+}
+
+#[tokio::test]
 async fn signed_out_cli_emits_actionable_authentication_error() {
     let (controls, _steer, _token) = controls("A");
     let events = run_to_end(&harness(), request("scenario:signed-out"), controls).await;

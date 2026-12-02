@@ -96,6 +96,50 @@ async fn run_to_end(
 }
 
 #[tokio::test]
+async fn context_profile_launch_disables_runtime_mcp_and_preserves_interactive_params() {
+    use mast_proto::context_profile::ContextProfile;
+
+    for (scenario, profile) in [
+        ("scenario:context-profile-interactive", None),
+        ("scenario:context-profile-empty", Some(ContextProfile {
+            servers: Some(vec![]),
+            ..Default::default()
+        })),
+    ] {
+        let (mut controls, _steer, _token) = controls("Yes");
+        let restricted = profile.is_some();
+        controls.context_profile = profile;
+        let mut req = request(scenario);
+        req.sandbox = SandboxLevel::DangerFullAccess;
+        let events = run_to_end(&harness(), req, controls).await;
+        let wire = events.iter().find_map(|event| match event {
+            AgentEvent::TextDelta { text } => Some(text.as_str()),
+            _ => None,
+        }).unwrap_or_else(|| panic!("{scenario}: {events:?}"));
+        if restricted {
+            let wire: serde_json::Value = serde_json::from_str(wire).unwrap();
+            let config = &wire["params"]["config"];
+            assert_eq!(config["features.apps"], false);
+            assert_eq!(config["features.plugins"], false);
+            assert_eq!(config["mcp_servers.test.enabled"], false);
+        } else {
+            let baseline = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "thread/start",
+                "params": {
+                    "cwd": "",
+                    "approvalPolicy": "never",
+                    "sandbox": "danger-full-access",
+                    "model": "gpt-5.6-sol"
+                }
+            });
+            assert_eq!(wire, baseline.to_string());
+        }
+    }
+}
+
+#[tokio::test]
 async fn signed_out_cli_emits_actionable_authentication_error() {
     const ISOLATED: &str = "MAST_TEST_SIGNED_OUT_CODEX_ISOLATED";
     if std::env::var_os(ISOLATED).is_none() {

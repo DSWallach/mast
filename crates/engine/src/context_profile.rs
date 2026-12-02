@@ -786,12 +786,9 @@ pub fn usage_diagnostics(slice: &CompiledSlice) -> Vec<UsageDiagnostic> {
     let mut rows: Vec<UsageDiagnostic> = slice
         .uses
         .iter()
-        .map(|used| UsageDiagnostic {
-            id: format!("{DIAGNOSTIC_CATEGORY}:{}{}", slugify(&used.title), match used.variant {
-                Some(SectionVariant::Short) => ":short",
-                Some(SectionVariant::Full) => ":full",
-                None => "",
-            }),
+        .enumerate()
+        .map(|(index, used)| UsageDiagnostic {
+            id: format!("{DIAGNOSTIC_CATEGORY}:section:{index}"),
             category: DIAGNOSTIC_CATEGORY.to_owned(),
             label: used.title.clone(),
             bytes: if used.kept { used.bytes as u64 } else { 0 },
@@ -1126,9 +1123,9 @@ mod tests {
         let slice = compiled(ProfileRole::Worker, PacketTier::Tier1, &[], None, true);
         let rows = usage_diagnostics(&slice);
         assert!(rows.iter().all(|r| r.category == "context_profile" && r.method == "bytesOnly"));
-        let rules = rows.iter().find(|r| r.id == "context_profile:space-rules").unwrap();
+        let rules = rows.iter().find(|r| r.label == "Space Rules").unwrap();
         assert_eq!((rules.stage.as_str(), rules.bytes), ("kept", 63));
-        let map = rows.iter().find(|r| r.id == "context_profile:crate-map").unwrap();
+        let map = rows.iter().find(|r| r.label == "Crate Map").unwrap();
         assert_eq!((map.stage.as_str(), map.bytes), ("dropped:otherTier", 0));
         assert_eq!(rows.last().unwrap().bytes, slice.text.len() as u64);
     }

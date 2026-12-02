@@ -54,8 +54,8 @@ When both lists are present, a server must appear in `capabilities` as `mcp:<nam
 
 | Harness | Mapping |
 | --- | --- |
-| Claude Code | Built-in tool allowlist, Chrome toggle, settings sources, auto memory and strict MCP configuration for the Mast server. Named native MCP servers are currently unsupported in strict mode. |
-| Codex | Shell, cached web search, subagents, browser and memory config. Omitting `edit` from an explicit capability list selects the read-only sandbox. Repository search uses the shell. Codex filters its configured MCP servers by name. |
+| Claude Code | Built-in tool allowlist, Chrome toggle, settings sources, auto memory and strict MCP configuration for Mast and selected user servers from the active Claude account. |
+| Codex | Shell, cached web search, subagents, browser and memory config. Omitting `edit` from an explicit capability list selects the read-only sandbox. Repository search uses the shell. An explicit allowlist filters configured MCP servers by name and disables Codex Apps and plugins. |
 | Cursor | SDK tool allowlist, project and user settings sources, and selection of the injected Mast server. |
 | ACP | Selection of the injected Mast server. The agent controls its own built-in tools and settings. |
 

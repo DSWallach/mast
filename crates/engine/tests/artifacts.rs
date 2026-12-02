@@ -3694,7 +3694,7 @@ async fn a_space_profile_heads_the_worker_packet_and_reports_what_it_left_out() 
     let dropped: Vec<&str> = reply["profileDropped"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
     assert_eq!(dropped, ["Tier Three Only"], "{reply}");
     let rows = reply["profileSections"].as_array().unwrap();
-    assert!(rows.iter().any(|r| r["id"] == "context_profile:space-rules" && r["stage"] == "kept" && r["bytes"].as_u64().unwrap() > 0), "{rows:?}");
+    assert!(rows.iter().any(|r| r["label"] == "Space Rules" && r["stage"] == "kept" && r["bytes"].as_u64().unwrap() > 0), "{rows:?}");
     assert!(rows.iter().any(|r| r["id"] == "context_profile:total"), "{rows:?}");
     assert!(reply.get("profileOverCap").is_none() && reply.get("profileDiagnostics").is_none(), "{reply}");
     // Snapshot waits for the asynchronous usage writer.
@@ -3702,12 +3702,53 @@ async fn a_space_profile_heads_the_worker_packet_and_reports_what_it_left_out() 
     let db = rusqlite::Connection::open(rig.store_root.join("token-usage.sqlite3")).unwrap();
     let stored: (u64, String) = db.query_row(
         "SELECT bytes, stage FROM diagnostics WHERE turn_id = 'run-w:0'
-         AND category = 'context_profile' AND source = 'context_profile:space-rules'",
+         AND category = 'context_profile' AND label = 'Space Rules'",
         [],
         |row| Ok((row.get(0)?, row.get(1)?)),
     ).unwrap();
-    let reply_row = rows.iter().find(|row| row["id"] == "context_profile:space-rules").unwrap();
+    let reply_row = rows.iter().find(|row| row["label"] == "Space Rules").unwrap();
     assert_eq!(stored, (reply_row["bytes"].as_u64().unwrap(), "kept".into()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn profile_recompile_replaces_section_diagnostics_and_dedupes_retries() {
+    let (rig, token) = worker_rig().await;
+    let usage = rig.core.sessions.token_usage().unwrap();
+    let request = serde_json::from_value(json!({
+        "prompt": "Read the plan", "cwd": rig.worktree, "sandbox": "workspace-write"
+    })).unwrap();
+    usage.begin("chat-worker", "run-w", &request, "worker");
+    let db = rusqlite::Connection::open(rig.store_root.join("token-usage.sqlite3")).unwrap();
+    let read_rows = || {
+        usage.snapshot(&mast_proto::token_usage::TokenUsageQuery::default()).unwrap();
+        let mut statement = db.prepare(
+            "SELECT source, label, stage, bytes FROM diagnostics WHERE turn_id = 'run-w:0'
+             AND category = 'context_profile' AND source <> 'context_profile:total' ORDER BY label",
+        ).unwrap();
+        statement.query_map([], |row| Ok((
+            row.get::<_, String>(0)?, row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?, row.get::<_, u64>(3)?,
+        ))).unwrap().collect::<Result<Vec<_>, _>>().unwrap()
+    };
+    write_space_profile(&rig, "# C++\nC++ guidance.\n\n## C#\nC# guidance.\n");
+    tool(&rig, &token, "artifact_get_plan", json!({})).await.unwrap();
+    let initial = read_rows();
+    assert_eq!(initial.iter().map(|(_, label, stage, _)| (label.as_str(), stage.as_str()))
+        .collect::<Vec<_>>(), [("C#", "kept"), ("C++", "kept")]);
+    assert_ne!(initial[0].0, initial[1].0);
+
+    write_space_profile(&rig, "# C++\n<!-- mast: tiers=3 -->\nOnly for tier three.\n\n## Rust\nRust guidance.\n");
+    tool(&rig, &token, "artifact_get_plan", json!({})).await.unwrap();
+    let updated = read_rows();
+    assert_eq!(updated.len(), 2);
+    assert_eq!(updated[0], (initial[1].0.clone(), "C++".into(), "dropped:otherTier".into(), 0));
+    assert_eq!((updated[1].1.as_str(), updated[1].2.as_str()), ("Rust", "kept"));
+    tool(&rig, &token, "artifact_get_plan", json!({})).await.unwrap();
+    assert_eq!(read_rows(), updated);
+
+    write_space_profile(&rig, "");
+    tool(&rig, &token, "artifact_get_plan", json!({})).await.unwrap();
+    assert!(read_rows().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]

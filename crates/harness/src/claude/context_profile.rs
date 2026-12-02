@@ -2,11 +2,82 @@ use mast_proto::{
     HarnessId,
     context_profile::{Capability, ContextProfile, SettingsSource},
 };
+use std::{
+    ffi::OsString,
+    path::{Path, PathBuf},
+};
+
+use serde_json::{Map, Value};
 use tokio::process::Command;
+
+use crate::{AgentToolsInjection, agent_tools::McpConfigFile};
 
 use crate::context_profile::warn_unmapped;
 
-pub(super) fn apply(cmd: &mut Command, profile: &ContextProfile, has_mcp_config: bool) {
+pub(super) fn restricts_mcp(profile: &ContextProfile) -> bool {
+    profile.servers.is_some() || profile.capabilities.is_some()
+}
+
+pub(super) fn apply_mcp(
+    cmd: &mut Command,
+    profile: &ContextProfile,
+    tools: Option<&AgentToolsInjection>,
+    dir: &Path,
+) -> std::io::Result<McpConfigFile> {
+    let config_path = child_env(cmd, "CLAUDE_CONFIG_DIR")
+        .or_else(|| child_env(cmd, "HOME"))
+        .or_else(|| crate::executable::home_dir().map(PathBuf::into_os_string))
+        .map(|dir| PathBuf::from(dir).join(".claude.json"));
+    let config = config_path
+        .and_then(|path| std::fs::read(path).ok())
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+    let configured = config
+        .as_ref()
+        .and_then(|value| value["mcpServers"].as_object());
+    let mut servers = Map::new();
+    let explicit = profile
+        .servers
+        .iter()
+        .flatten()
+        .filter_map(|entry| entry.strip_prefix("user:"));
+    let capabilities = profile
+        .capabilities
+        .iter()
+        .flatten()
+        .filter_map(|cap| match cap {
+            Capability::Mcp(name) if !matches!(name.as_str(), "mast-agent" | "mast-peer") => {
+                Some(name.as_str())
+            }
+            _ => None,
+        });
+    for name in explicit.chain(capabilities) {
+        if crate::context_profile::allows_server(profile, name) {
+            if let Some(config) = configured.and_then(|servers| servers.get(name)) {
+                servers.insert(name.to_owned(), config.clone());
+            } else {
+                warn_unmapped(HarnessId::ClaudeCode, &format!("mcp:{name}"));
+            }
+        }
+    }
+    if let Some(tools) = tools {
+        servers.insert(tools.server_name.clone(), tools.claude_server_config());
+    }
+    let file = crate::agent_tools::write_claude_mcp_servers(dir, servers)?;
+    cmd.arg("--strict-mcp-config")
+        .arg("--mcp-config")
+        .arg(file.path());
+    Ok(file)
+}
+
+fn child_env(cmd: &Command, key: &str) -> Option<OsString> {
+    match cmd.as_std().get_envs().find(|(name, _)| *name == key) {
+        Some((_, value)) => value.map(ToOwned::to_owned),
+        None => std::env::var_os(key),
+    }
+    .filter(|value| !value.is_empty())
+}
+
+pub(super) fn apply(cmd: &mut Command, profile: &ContextProfile) {
     if let Some(capabilities) = &profile.capabilities {
         let mut tools = Vec::new();
         for capability in capabilities {
@@ -17,12 +88,7 @@ pub(super) fn apply(cmd: &mut Command, profile: &ContextProfile, has_mcp_config:
                 Capability::Web => &["WebSearch", "WebFetch"],
                 Capability::Subagents => &["Agent"],
                 Capability::Browser => &[],
-                Capability::Mcp(server) => {
-                    if server != "mast-agent" {
-                        warn_unmapped(HarnessId::ClaudeCode, &format!("mcp:{server}"));
-                    }
-                    &["ToolSearch"]
-                }
+                Capability::Mcp(_) => &["ToolSearch"],
                 Capability::Unknown(name) => {
                     warn_unmapped(HarnessId::ClaudeCode, name);
                     &[]
@@ -58,17 +124,6 @@ pub(super) fn apply(cmd: &mut Command, profile: &ContextProfile, has_mcp_config:
             if enabled { "0" } else { "1" },
         );
     }
-    if let Some(servers) = &profile.servers {
-        for server in servers.iter().filter(|server| *server != "mast-agent") {
-            warn_unmapped(HarnessId::ClaudeCode, server);
-        }
-    }
-    if profile.servers.is_some() || profile.capabilities.is_some() {
-        cmd.arg("--strict-mcp-config");
-        if !has_mcp_config {
-            cmd.args(["--mcp-config", r#"{"mcpServers":{}}"#]);
-        }
-    }
 }
 
 #[cfg(test)]
@@ -91,7 +146,6 @@ mod tests {
                 memory_index: Some(false),
                 ..Default::default()
             },
-            false,
         );
         let args: Vec<_> = command.as_std().get_args().collect();
         assert_eq!(
@@ -102,9 +156,6 @@ mod tests {
                 "--no-chrome",
                 "--setting-sources",
                 "project,local",
-                "--strict-mcp-config",
-                "--mcp-config",
-                r#"{"mcpServers":{}}"#,
             ]
         );
         assert_eq!(

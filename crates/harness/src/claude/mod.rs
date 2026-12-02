@@ -793,7 +793,9 @@ impl ClaudeHarness {
         let mut extra_args = self.instruction_args(&request)?;
         let profile = controls.context_profile.as_ref().filter(|_| !title_only);
         let mcp_tools = crate::context_profile::injected_server(profile, agent_tools);
-        let (tool_args, mcp_config_file) = self.agent_tools_args(mcp_tools)?;
+        let strict_profile = profile.filter(|profile| context_profile::restricts_mcp(profile));
+        let (tool_args, mut mcp_config_file) =
+            self.agent_tools_args(mcp_tools.filter(|_| strict_profile.is_none()))?;
         extra_args.extend(tool_args);
         let mut cmd = self.build_command(&exe, &request, extra_args);
         crate::account_home::scrub_worker_env(
@@ -817,7 +819,12 @@ impl ClaudeHarness {
             ]);
         }
         if let Some(profile) = profile {
-            context_profile::apply(&mut cmd, profile, mcp_config_file.is_some());
+            context_profile::apply(&mut cmd, profile);
+        }
+        if let Some(profile) = strict_profile {
+            mcp_config_file = Some(context_profile::apply_mcp(
+                &mut cmd, profile, mcp_tools, &self.agent_tools_dir(),
+            )?);
         }
         let mut child = crate::process::spawn(&mut cmd).map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {

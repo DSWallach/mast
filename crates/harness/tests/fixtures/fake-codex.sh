@@ -123,6 +123,13 @@ case "$turnline" in
   ;;
 
 
+*scenario:context-profile*)
+  emit "{\"id\":$tid,\"result\":{\"turn\":{\"id\":\"t-1\"}}}"
+  escaped_thread=$(printf '%s' "$thread_line" | sed 's/"/\\"/g')
+  emit "{\"method\":\"item/agentMessage/delta\",\"params\":{\"threadId\":\"th-1\",\"delta\":\"$escaped_thread\"}}"
+  emit '{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"t-1"}}}'
+  ;;
+
 *scenario:agent-tools*)
   # Report whether thread/start carried the Mast MCP server overrides.
   emit "{\"id\":$tid,\"result\":{\"turn\":{\"id\":\"t-1\"}}}"

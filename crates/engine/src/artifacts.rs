@@ -3653,7 +3653,7 @@ impl ArtifactsService {
             object.insert("profileDropped".to_owned(), json!(slice.dropped));
             let mut rows = context_profile::usage_diagnostics(slice);
             let sections: Vec<Value> = rows.iter()
-                .map(|row| json!({"id": row.id, "bytes": row.bytes, "stage": row.stage}))
+                .map(|row| json!({"id": row.id, "label": row.label, "bytes": row.bytes, "stage": row.stage}))
                 .collect();
             object.insert("profileSections".to_owned(), json!(sections));
             let delivered = kept.is_some() && built.is_ok();
@@ -3664,6 +3664,8 @@ impl ArtifactsService {
                 }
             }
             record_profile(rows);
+        } else {
+            record_profile(Vec::new());
         }
         if let Some((slice, headroom)) = discarded {
             let names: Vec<&str> = slice.uses.iter().filter(|u| u.kept).map(|u| u.title.as_str()).collect();
