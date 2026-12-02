@@ -34,6 +34,7 @@ async fn main() -> anyhow::Result<()> {
         }),
         steering,
         interrupt: CancellationToken::new(),
+        context_profile: None,
         approval: None,
     };
     let request = RunRequest { scheduled_task: None, scheduled_notion_writes: None, approval_rules: false,
