@@ -778,16 +778,25 @@ impl State {
             .sum()
     }
 
-    /// Reserved share applicable to one window scope on `(provider, source)`.
+    /// Reserved share applicable to one window scope on `(provider, source)`,
+    /// each reservation scaled to the window's length (see [`window_cost`]).
     fn inflight_for_window(
         &self,
         provider: Provider,
         source: &Source,
         window_scope: &UsageWindowScope,
+        label: &str,
     ) -> f32 {
         self.reservations_in(provider, source)
             .filter(|r| r.applies_to_window(window_scope))
-            .map(|r| r.fraction)
+            .map(|r| window_cost(r.fraction, label))
+            .sum()
+    }
+
+    /// Every reservation on `(provider, source)`, scaled to one window's length.
+    fn inflight_all_for_label(&self, provider: Provider, source: &Source, label: &str) -> f32 {
+        self.reservations_in(provider, source)
+            .map(|r| window_cost(r.fraction, label))
             .sum()
     }
 
@@ -808,7 +817,8 @@ impl State {
     ) -> Option<f32> {
         let entry = self.entry(provider, source)?;
         if let Some(reading) = entry.reading.as_ref() {
-            let (_, limiting) = evaluate_reading_for_model(self, provider, source, reading, model)?;
+            let (_, limiting) =
+                evaluate_reading_for_model(self, provider, source, reading, model, 0.0)?;
             return Some(limiting.used + limiting.pending);
         }
         let fallback = entry.fallback_fraction?;
@@ -893,6 +903,45 @@ fn used_fraction(p: &ProviderState) -> Option<f32> {
     highest_fraction(usage_sources(p))
 }
 
+/// Length of a usage window in hours, read from its label ("Session", "5h",
+/// "Week", "Opus Week", "wk", "Month"). `None` when the label does not say.
+fn window_hours(label: &str) -> Option<f32> {
+    let l = label.to_ascii_lowercase();
+    let has = |needle: &str| l.contains(needle);
+    if has("week") || l.split(|c: char| !c.is_ascii_alphanumeric()).any(|t| t == "wk" || t == "weekly") {
+        Some(168.0)
+    } else if has("month") || l.split(|c: char| !c.is_ascii_alphanumeric()).any(|t| t == "mo") {
+        Some(720.0)
+    } else if has("session") || l.split(|c: char| !c.is_ascii_alphanumeric()).any(|t| t == "5h") {
+        Some(WINDOW_COST_REFERENCE_HOURS)
+    } else {
+        None
+    }
+}
+
+/// The 5-hour session window is the length `LAUNCH_COST` was sized for.
+const WINDOW_COST_REFERENCE_HOURS: f32 = 5.0;
+
+/// Smallest share of the base cost a long window is charged. A launch spends
+/// the same tokens whichever window counts them, so its share of a window falls
+/// with the window's length: 2% of a 5h session is about 0.06% of a week.
+/// Charging weekly the full 2% let four in-flight claims (0.08) push a week at
+/// 0.76 over the 0.85 cap while real usage was far below it. Strict
+/// proportion (0.02 * 5/168) rounds to nothing, so the charge is floored at a
+/// tenth of the base (0.002 of a week), which still counts a burst of claims.
+const WINDOW_COST_FLOOR_SHARE: f32 = 0.1;
+
+/// `cost` (sized for a 5h window) scaled to the window labelled `label`. An
+/// unknown length keeps the full `cost`.
+fn window_cost(cost: f32, label: &str) -> f32 {
+    match window_hours(label) {
+        Some(hours) if hours > WINDOW_COST_REFERENCE_HOURS => {
+            (cost * WINDOW_COST_REFERENCE_HOURS / hours).max(cost * WINDOW_COST_FLOOR_SHARE)
+        }
+        _ => cost,
+    }
+}
+
 /// A credit reading can tighten a limit, but does not establish plan headroom.
 fn authoritative_fraction(reading: &ProbeReading) -> Option<f32> {
     if reading.windows.is_empty() {
@@ -906,11 +955,14 @@ struct EvaluatedSource {
     ordinal: usize,
     used: f32,
     pending: f32,
+    /// The launch cost as charged to this window.
+    cost: f32,
     resets_at: Option<DateTime<Utc>>,
 }
 
 /// Evaluate all sources in `reading` that apply to `model`, returning the
-/// reservation scope to take and the limiting source (highest `used + pending`).
+/// reservation scope to take and the limiting source (highest
+/// `used + pending + cost`, with `cost` scaled to each window's length).
 /// Missing, non-finite, or negative figures fail closed (`None`).
 fn evaluate_reading_for_model(
     state: &State,
@@ -918,6 +970,7 @@ fn evaluate_reading_for_model(
     source: &Source,
     reading: &ProbeReading,
     model: Option<&str>,
+    cost: f32,
 ) -> Option<(ReservationScope, EvaluatedSource)> {
     let (res_scope, window_indices) = resolve_model_scope(reading, model);
     if window_indices.is_empty() && reading.credit_budget_fraction.is_none() {
@@ -929,7 +982,12 @@ fn evaluate_reading_for_model(
     let mut ordinal = 0usize;
     let mut limiting: Option<EvaluatedSource> = None;
 
-    let mut consider = |ord: usize, used: f32, pending: f32, resets_at: Option<DateTime<Utc>>| -> bool {
+    let mut consider = |ord: usize,
+                        used: f32,
+                        pending: f32,
+                        cost: f32,
+                        resets_at: Option<DateTime<Utc>>|
+     -> bool {
         if !used.is_finite() || used < 0.0 {
             return false;
         }
@@ -937,13 +995,14 @@ fn evaluate_reading_for_model(
             ordinal: ord,
             used,
             pending,
+            cost,
             resets_at,
         };
         let replace = match limiting {
             None => true,
             Some(prev) => {
-                let cand_eff = candidate.used + candidate.pending;
-                let prev_eff = prev.used + prev.pending;
+                let cand_eff = candidate.used + candidate.pending + candidate.cost;
+                let prev_eff = prev.used + prev.pending + prev.cost;
                 cand_eff > prev_eff || (cand_eff == prev_eff && candidate.used > prev.used)
             }
         };
@@ -956,23 +1015,24 @@ fn evaluate_reading_for_model(
     for (idx, w) in reading.windows.iter().enumerate() {
         let applicable = window_indices.binary_search(&idx).is_ok();
         let pending = if conservative {
-            all_inflight
+            state.inflight_all_for_label(provider, source, &w.label)
         } else {
-            state.inflight_for_window(provider, source, &w.scope)
+            state.inflight_for_window(provider, source, &w.scope, &w.label)
         };
-        if applicable && !consider(ordinal, w.used_fraction, pending, w.resets_at) {
+        let w_cost = window_cost(cost, &w.label);
+        if applicable && !consider(ordinal, w.used_fraction, pending, w_cost, w.resets_at) {
             return None;
         }
         ordinal += 1;
         if let Some(credit) = w.credit_budget_fraction {
-            if applicable && !consider(ordinal, credit, pending, w.resets_at) {
+            if applicable && !consider(ordinal, credit, pending, w_cost, w.resets_at) {
                 return None;
             }
             ordinal += 1;
         }
     }
     if let Some(credit) = reading.credit_budget_fraction
-        && !consider(ordinal, credit, all_inflight, None)
+        && !consider(ordinal, credit, all_inflight, cost, None)
     {
         return None;
     }
@@ -1151,7 +1211,8 @@ impl QuotaBroker {
             .map_or(ordinary, |reset| reset.min(ordinary))
     }
 
-    /// The usage new work is judged on. Fallback estimates remain visible in
+    /// The usage new work is judged on, with the launch cost as charged to the
+    /// limiting window. Fallback estimates remain visible in
     /// status, but only a fresh provider reading can authorize spend.
     fn dispatchable_in_for_model(
         &self,
@@ -1159,8 +1220,9 @@ impl QuotaBroker {
         provider: Provider,
         source: &Source,
         model: Option<&str>,
+        cost: f32,
         now: DateTime<Utc>,
-    ) -> Option<f32> {
+    ) -> Option<(f32, f32)> {
         let entry = state.entry(provider, source)?;
         if entry.needs_sign_in || self.is_stale_in(state, provider, source, now) {
             return None;
@@ -1169,8 +1231,9 @@ impl QuotaBroker {
         if reading.windows.is_empty() {
             return None;
         }
-        let (_, limiting) = evaluate_reading_for_model(state, provider, source, reading, model)?;
-        Some(limiting.used + limiting.pending)
+        let (_, limiting) =
+            evaluate_reading_for_model(state, provider, source, reading, model, cost)?;
+        Some((limiting.used + limiting.pending, limiting.cost))
     }
 
     /// Start tracking a managed source so polling reads it. Claims call this;
@@ -1475,7 +1538,7 @@ impl QuotaBroker {
             return AutomaticTransferQuota::KeepOwner;
         }
         let Some(reading) = state.providers.get(&provider).and_then(|entry| {
-            self.dispatchable_in_for_model(&state, provider, &Source::Default, model, now)?;
+            self.dispatchable_in_for_model(&state, provider, &Source::Default, model, 0.0, now)?;
             entry.reading.as_ref()
         }) else {
             return AutomaticTransferQuota::WaitForReading;
@@ -1668,7 +1731,7 @@ impl QuotaBroker {
             return receipt;
         };
         let Some((res_scope, limiting)) =
-            evaluate_reading_for_model(&state, provider, source, reading, model)
+            evaluate_reading_for_model(&state, provider, source, reading, model, cost)
         else {
             receipt.pending_fraction = Some(state.inflight_in(provider, source));
             receipt.verdict = AdmissionVerdict::ReadingMissing;
@@ -1684,7 +1747,7 @@ impl QuotaBroker {
         receipt.limiting_reset_at = limiting.resets_at;
         if self.is_stale_in(&state, provider, source, now) {
             receipt.verdict = AdmissionVerdict::ReadingStale;
-        } else if fits(limiting.used + limiting.pending, cost, receipt.cap) {
+        } else if fits(limiting.used + limiting.pending, limiting.cost, receipt.cap) {
             receipt.verdict = AdmissionVerdict::Reserved;
             receipt.reservation = Some(Self::reserve_locked(
                 &mut state, provider, source, res_scope, cost, now,
@@ -1855,8 +1918,8 @@ impl QuotaBroker {
         now: DateTime<Utc>,
     ) -> Decision {
         let cap = config.cap_for(config.policy, provider);
-        match self.dispatchable_in_for_model(state, provider, source, model, now) {
-            Some(fraction) if fits(fraction, cost, cap) => Decision::Dispatch(provider),
+        match self.dispatchable_in_for_model(state, provider, source, model, cost, now) {
+            Some((fraction, cost)) if fits(fraction, cost, cap) => Decision::Dispatch(provider),
             _ => Decision::Freeze {
                 provider,
                 fraction: state.effective_in_for_model(provider, source, model),
@@ -1879,10 +1942,11 @@ impl QuotaBroker {
             .iter()
             .copied()
             .filter_map(|p| {
-                self.dispatchable_in_for_model(state, p, &Source::Default, model_for(p), now)
-                    .map(|f| (p, f))
+                self.dispatchable_in_for_model(state, p, &Source::Default, model_for(p), cost, now)
+                    .map(|(f, c)| (p, f, c))
             })
-            .filter(|(p, f)| fits(*f, cost, cfg.hard_cap_for(*p)))
+            .filter(|(p, f, c)| fits(*f, *c, cfg.hard_cap_for(*p)))
+            .map(|(p, f, _)| (p, f))
             .map(|(p, f)| (p, cfg.hard_cap_for(p) - f))
             .collect();
         if headroom.is_empty() {
@@ -1955,7 +2019,7 @@ impl QuotaBroker {
         let interval = self.interval(provider);
         let next_poll = self.next_poll_at(entry, provider, now).max(now);
         if self
-            .dispatchable_in_for_model(state, provider, &Source::Default, model, now)
+            .dispatchable_in_for_model(state, provider, &Source::Default, model, cost, now)
             .is_none()
         {
             return Some(next_poll);
@@ -1968,17 +2032,17 @@ impl QuotaBroker {
 
         // Each applicable source carries its window scope so we only count
         // reservations that apply to that window.
-        let mut usage: Vec<(UsageWindowScope, f32, DateTime<Utc>)> = Vec::new();
+        let mut usage: Vec<(UsageWindowScope, f32, DateTime<Utc>, Option<&str>)> = Vec::new();
         for idx in window_indices {
             let w = &reading.windows[idx];
             let at = w.resets_at.filter(|at| *at > now).unwrap_or(next_poll);
-            usage.push((w.scope.clone(), w.used_fraction, at));
+            usage.push((w.scope.clone(), w.used_fraction, at, Some(w.label.as_str())));
             if let Some(credit) = w.credit_budget_fraction {
-                usage.push((w.scope.clone(), credit, at));
+                usage.push((w.scope.clone(), credit, at, Some(w.label.as_str())));
             }
         }
         if let Some(credit) = reading.credit_budget_fraction {
-            usage.push((UsageWindowScope::AccountWide, credit, next_poll));
+            usage.push((UsageWindowScope::AccountWide, credit, next_poll, None));
         }
         let reserved: Vec<(&Reservation, DateTime<Utc>)> = state
             .reservations_for(provider)
@@ -1990,34 +2054,28 @@ impl QuotaBroker {
             .collect();
         let mut times: Vec<DateTime<Utc>> = usage
             .iter()
-            .map(|(_, _, at)| *at)
+            .map(|(_, _, at, _)| *at)
             .chain(reserved.iter().map(|(_, at)| *at))
             .collect();
         times.sort();
         times.dedup();
         times.into_iter().find(|t| {
-            let all_inflight: f32 = reserved
-                .iter()
-                .filter(|(_, at)| at > t)
-                .map(|(r, _)| r.fraction)
-                .sum();
-            let worst = usage
-                .iter()
-                .map(|(scope, f, at)| {
-                    let used = if at > t { *f } else { 0.0 };
-                    let inflight = if conservative {
-                        all_inflight
-                    } else {
-                        reserved
-                            .iter()
-                            .filter(|(r, r_at)| r_at > t && r.applies_to_window(scope))
-                            .map(|(r, _)| r.fraction)
-                            .sum()
-                    };
-                    used + inflight
-                })
-                .fold(0.0_f32, f32::max);
-            fits(worst, cost, cap)
+            usage.iter().all(|(scope, f, at, label)| {
+                let used = if at > t { *f } else { 0.0 };
+                let scale = |r: &Reservation| match label {
+                    Some(label) => window_cost(r.fraction, label),
+                    None => r.fraction,
+                };
+                let inflight: f32 = reserved
+                    .iter()
+                    .filter(|(r, r_at)| {
+                        r_at > t && (conservative || label.is_none() || r.applies_to_window(scope))
+                    })
+                    .map(|(r, _)| scale(r))
+                    .sum();
+                let w_cost = label.map_or(cost, |label| window_cost(cost, label));
+                fits(used + inflight, w_cost, cap)
+            })
         })
     }
 
@@ -2910,6 +2968,93 @@ mod tests {
         b.poll_due();
         assert_eq!(decision(), AutomaticTransferQuota::KeepOwner);
         assert!(b.dispatch_exact_configured(source, 0.02).1.is_some());
+    }
+
+    fn labelled(label: &str, used: f32, resets_at: Option<DateTime<Utc>>) -> ScopedUsageWindow {
+        ScopedUsageWindow {
+            label: label.into(),
+            ..window(used, resets_at)
+        }
+    }
+
+    #[test]
+    fn window_cost_scales_to_window_length_and_falls_back_when_unknown() {
+        assert_eq!(window_cost(0.02, "Session"), 0.02);
+        assert_eq!(window_cost(0.02, "5h"), 0.02);
+        assert_eq!(window_cost(0.02, "Week"), 0.002);
+        assert_eq!(window_cost(0.02, "Opus Week"), 0.002);
+        assert_eq!(window_cost(0.02, "wk"), 0.002);
+        assert_eq!(window_cost(0.02, "Month"), 0.002);
+        // No length in the label: the old flat cost.
+        assert_eq!(window_cost(0.02, ""), 0.02);
+        assert_eq!(window_cost(0.02, "Gemini group"), 0.02);
+    }
+
+    #[test]
+    fn weekly_window_is_not_held_by_a_burst_of_in_flight_claims() {
+        let (b, clock, readings, _) = rig(None);
+        let source = Provider::ClaudeCode;
+        let now = clock.now();
+        put(
+            &readings,
+            source,
+            vec![
+                labelled("Session", 0.30, Some(now + chrono::TimeDelta::hours(4))),
+                labelled("Week", 0.76, Some(now + chrono::TimeDelta::days(3))),
+            ],
+            None,
+        );
+        b.set_orchestration_active(true);
+        b.poll_due();
+        // Four claims inside one poll window, then a fifth: 0.76 + 4 * 0.002
+        // + 0.002 fits under 0.85. A flat 0.02 each made it 0.86.
+        for _ in 0..4 {
+            assert!(b.dispatch_exact_configured(source, 0.02).1.is_some());
+        }
+        let fifth = b.dispatch_exact_configured(source, 0.02);
+        assert!(fifth.1.is_some(), "{fifth:?}");
+    }
+
+    #[test]
+    fn session_window_still_trips_at_its_cap_with_the_full_cost() {
+        let (b, clock, readings, _) = rig(None);
+        let source = Provider::ClaudeCode;
+        let now = clock.now();
+        put(
+            &readings,
+            source,
+            vec![
+                labelled("Session", 0.76, Some(now + chrono::TimeDelta::hours(4))),
+                labelled("Week", 0.10, Some(now + chrono::TimeDelta::days(3))),
+            ],
+            None,
+        );
+        b.set_orchestration_active(true);
+        b.poll_due();
+        for _ in 0..4 {
+            assert!(b.dispatch_exact_configured(source, 0.02).1.is_some());
+        }
+        // 0.76 + 4 * 0.02 + 0.02 = 0.86 > 0.85.
+        assert!(b.dispatch_exact_configured(source, 0.02).1.is_none());
+    }
+
+    #[test]
+    fn window_of_unknown_length_keeps_the_flat_cost() {
+        let (b, clock, readings, _) = rig(None);
+        let source = Provider::ClaudeCode;
+        let now = clock.now();
+        put(
+            &readings,
+            source,
+            vec![window(0.76, Some(now + chrono::TimeDelta::days(3)))],
+            None,
+        );
+        b.set_orchestration_active(true);
+        b.poll_due();
+        for _ in 0..4 {
+            assert!(b.dispatch_exact_configured(source, 0.02).1.is_some());
+        }
+        assert!(b.dispatch_exact_configured(source, 0.02).1.is_none());
     }
 
     #[test]
