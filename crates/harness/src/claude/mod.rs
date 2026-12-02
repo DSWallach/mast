@@ -1771,6 +1771,15 @@ mod tests {
         assert!(worker.as_std().get_envs().any(|(key, value)| {
             key == "CLAUDE_CODE_AUTO_COMPACT_WINDOW" && value.is_none()
         }));
+        // Launch path at the default 200K window: the flag and hook still ride.
+        let mut default_request = plain_request();
+        default_request.model = Some("claude-opus-5-5".into());
+        let default_hook = hooks::PreCompact::prepare(root.path(), effective_context_limit(&default_request.model_options))
+            .unwrap().unwrap();
+        let default_worker = harness.build_command(&exe, &default_request, vec![], Default::default(), Some(&default_hook));
+        let default_args = args(&default_worker);
+        assert_eq!(flag_value(&default_args, "--autocompact"), Some("170000"));
+        assert!(flag_value(&default_args, "--settings").is_some_and(|s| s.contains("PreCompact")));
         // The window is never compared with the model's native one: the
         // default 200K worker and a full 1M window compact at 85% too.
         assert_eq!(hooks::PreCompact::prepare(root.path(), 200_000).unwrap().unwrap().tokens, 170_000);
