@@ -1235,7 +1235,7 @@ mod tests {
 
     #[test]
     fn the_window_rises_when_the_peaks_no_longer_fit() {
-        // Medium tier holds 78% of the window: 90k peaks need more than 100k.
+        // Medium tier holds 70% of the window: 90k peaks need more than 100k.
         assert_eq!(
             window_of(
                 peaking(6, 90_000, 100_000, 2),
@@ -1260,10 +1260,10 @@ mod tests {
 
     #[test]
     fn the_window_boundary_is_inclusive_and_depends_on_the_tier() {
-        // 78_000 of 100_000 fits at the medium ceiling, 78_001 does not.
+        // 70_000 of 100_000 fits at the medium ceiling, 70_001 does not.
         assert_eq!(
             window_of(
-                peaking(6, 78_000, 200_000, 2),
+                peaking(6, 70_000, 200_000, 2),
                 Some(200_000),
                 vec![100_000, 200_000]
             ),
@@ -1271,16 +1271,16 @@ mod tests {
         );
         assert_eq!(
             window_of(
-                peaking(6, 78_001, 200_000, 2),
+                peaking(6, 70_001, 200_000, 2),
                 Some(200_000),
                 vec![100_000, 200_000]
             ),
             None
         );
-        // The small tier holds only 60%.
+        // The small tier holds only 55%.
         assert_eq!(
             window_of(
-                peaking(6, 60_000, 200_000, 1),
+                peaking(6, 55_000, 200_000, 1),
                 Some(200_000),
                 vec![100_000, 200_000]
             ),
@@ -1288,7 +1288,7 @@ mod tests {
         );
         assert_eq!(
             window_of(
-                peaking(6, 60_001, 200_000, 1),
+                peaking(6, 55_001, 200_000, 1),
                 Some(200_000),
                 vec![100_000, 200_000]
             ),

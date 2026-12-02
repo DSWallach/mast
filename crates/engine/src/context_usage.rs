@@ -463,7 +463,7 @@ pub mod swap {
             })
         }
 
-        /// The tier's defaults: 0.45 / 0.60 for Tier 1, 0.65 / 0.78 above.
+        /// The tier's defaults: 0.40 / 0.55 for Tier 1, 0.55 / 0.70 for Tier 2, 0.65 / 0.78 for Tier 3.
         pub fn for_tier(tier: ModelTier) -> Self {
             let tier = match tier {
                 ModelTier::Small => PacketTier::Tier1,
@@ -1157,9 +1157,11 @@ Keep using that checkout as it is. Only if it is gone or damaged, restore the co
         #[test]
         fn defaults_are_the_plan_values() {
             let t1 = ContextThresholds::for_tier(ModelTier::Small);
-            assert_eq!((t1.soft_wrap, t1.hard_swap), (0.45, 0.60));
+            assert_eq!((t1.soft_wrap, t1.hard_swap), (0.40, 0.55));
             let t2 = ContextThresholds::for_tier(ModelTier::Medium);
-            assert_eq!((t2.soft_wrap, t2.hard_swap), (0.65, 0.78));
+            assert_eq!((t2.soft_wrap, t2.hard_swap), (0.55, 0.70));
+            let t3 = ContextThresholds::for_tier(ModelTier::Large);
+            assert_eq!((t3.soft_wrap, t3.hard_swap), (0.65, 0.78));
         }
 
         #[tokio::test]
@@ -1361,7 +1363,7 @@ Keep using that checkout as it is. Only if it is gone or damaged, restore the co
 
         #[test]
         fn context_overload_is_not_reasoning_inadequacy() {
-            // Peak 70% of the window on a Tier 1 model, past the 60% ceiling.
+            // Peak 70% of the window on a Tier 1 model, past the 55% ceiling.
             let failed = TaskResult::Failed(FailureKind::GateCompileOrTestFail);
             assert!(context_overloaded(ModelTier::Small, Some(70), Some(100)));
             assert_eq!(
