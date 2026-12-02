@@ -38,6 +38,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 mod catalog;
+mod context_profile;
 mod instructions;
 mod state;
 
@@ -309,6 +310,7 @@ impl CursorHarness {
         controls: RunControls,
         tools: Option<crate::AgentToolsInjection>,
     ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
+        let profile = controls.context_profile.as_ref();
         crate::require_read_only_support(self.id(), &request)?;
         if request.instructions.is_some() {
             crate::require_instruction_support(self.id(), &self.instruction_support(), &request)?;
@@ -373,11 +375,11 @@ impl CursorHarness {
         // Same `mcpServers` shape as Claude's config; the shim hands it to
         // `Agent.create` and `Agent.resume`. It rides stdin, never argv,
         // because `env` carries the per-run capability token.
-        let mcp_servers = tools.map(|tools| {
+        let mcp_servers = crate::context_profile::injected_server(profile, tools.as_ref()).map(|tools| {
             json!({ tools.server_name.clone(): tools.claude_server_config() })
         });
         let hold_session_start = instructions::in_first_prompt(&request);
-        let first = json!({
+        let mut first = json!({
             "op": "run",
             "prompt": instructions::first_prompt(&request),
             "repin": instructions::repin_prefix(&request),
@@ -391,6 +393,12 @@ impl CursorHarness {
             "resume": request.resume,
             "storeDir": lease.as_ref().and_then(|lease| lease.store_dir.as_ref()),
         });
+        if let Some(tools) = profile.and_then(context_profile::tools) {
+            first["tools"] = json!(tools);
+        }
+        if let Some(sources) = profile.and_then(context_profile::settings_sources) {
+            first["settingSources"] = json!(sources);
+        }
         let _ = stdin_tx.send(first.to_string());
 
         let (event_tx, event_rx) = mpsc::channel::<Result<AgentEvent, HarnessError>>(256);

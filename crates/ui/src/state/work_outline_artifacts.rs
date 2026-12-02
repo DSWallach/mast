@@ -232,6 +232,11 @@ impl AppState {
         ));
     }
 
+    #[cfg(feature = "ui-driver")]
+    pub(crate) fn stop_artifact_render_executor(&mut self) {
+        self.artifact_render_task = None;
+    }
+
     /// Tests: install a Space's artifacts without a watch.
     #[cfg(any(test, feature = "snapshot"))]
     pub(crate) fn set_test_artifacts(&mut self, snapshot: mast_proto::ArtifactsSnapshot) {

@@ -184,13 +184,22 @@ pub fn write_claude_mcp_config(
     dir: &Path,
     injection: &AgentToolsInjection,
 ) -> std::io::Result<McpConfigFile> {
+    let servers = serde_json::Map::from_iter([(
+        injection.server_name.clone(),
+        injection.claude_server_config(),
+    )]);
+    write_claude_mcp_servers(dir, servers)
+}
+
+pub(crate) fn write_claude_mcp_servers(
+    dir: &Path,
+    servers: serde_json::Map<String, serde_json::Value>,
+) -> std::io::Result<McpConfigFile> {
     ensure_private_dir(dir)?;
     let run_dir = dir.join(format!("run-{}", uuid::Uuid::new_v4().simple()));
     // Not recursive: the per-Run directory must be new.
     private_dir_builder(false).create(&run_dir)?;
-    let body = json!({
-        "mcpServers": { injection.server_name.clone(): injection.claude_server_config() }
-    });
+    let body = json!({"mcpServers": servers});
     let guard = McpConfigFile {
         path: run_dir.join("mcp.json"),
         run_dir,

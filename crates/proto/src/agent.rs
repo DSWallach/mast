@@ -1426,8 +1426,9 @@ pub mod agent_tools {
         /// Read-only: the latest results artifact of one scheduled task, or of
         /// every task in the caller's Space, with run times.
         pub const BRIEFING_READ: &str = "briefing_read";
-        /// Render an artifact offscreen in the headed app and return a
-        /// screenshot plus errors and warnings.
+        /// Render an artifact offscreen in the headed app and return at most
+        /// 4 KiB of JSON: local PNG paths (`path`, `width`, `height`, `bytes`)
+        /// plus up to 20 warnings, with `warningsOmitted` when some were cut.
         pub const ARTIFACT_RENDER_CHECK: &str = "artifact_render_check";
 
         /// Record the git worktree the calling Chat works in as its diff
