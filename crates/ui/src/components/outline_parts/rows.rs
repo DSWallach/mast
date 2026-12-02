@@ -189,18 +189,14 @@ pub fn role_accent_strip(color: gpui::Hsla, theme: &Theme) -> Option<Div> {
         _ => (3.0, 3.0),
     };
     (color.a > 0.0).then(|| {
-        let strip = div()
+        div()
             .absolute()
             .left_0()
             .top(px(inset))
             .bottom(px(inset))
             .w(px(width))
-            .bg(color);
-        if inset > 0.0 {
-            strip.rounded(radius)
-        } else {
-            strip.rounded_l(radius)
-        }
+            .bg(color)
+            .rounded(radius)
     })
 }
 
