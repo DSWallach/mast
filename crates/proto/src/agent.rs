@@ -853,6 +853,16 @@ impl HarnessId {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn context_window_sizes_parse_by_tokens_not_spelling() {
+        for (text, tokens) in [("200k", 200_000), ("200K", 200_000), ("200000", 200_000), ("1m", 1_000_000), ("1M", 1_000_000), ("1.5m", 1_500_000), (" 250k ", 250_000)] {
+            assert_eq!(super::parse_context_window_tokens(text), Some(tokens), "{text}");
+        }
+        for text in ["", "default", "k", "m", "0", "0k", "-1k", "1x", "1.2.3k"] {
+            assert_eq!(super::parse_context_window_tokens(text), None, "{text}");
+        }
+    }
+
+    #[test]
     fn command_approval_abbreviates_only_literal_git_wrappers() {
         let merge = "git merge --no-edit 996743f167d8d428c747ad9614d0b44a82913994";
         let wrapped = format!("/bin/zsh -lc '{merge}'");
@@ -1147,6 +1157,25 @@ impl ContextUsage {
 /// Context-window limits offered on every model, in tokens. A model whose
 /// native window is lower offers only the sizes below it plus its own window.
 pub const CONTEXT_WINDOW_CHOICES: [u64; 4] = [250_000, 500_000, 750_000, 1_000_000];
+
+/// A context-window size as people and catalogs spell it: `200000`, `200k`,
+/// `250K`, `1m`, `1M`, `1.5m`. Harnesses list their choices in different
+/// forms (Claude Code `200k`/`1m`, Codex and Antigravity token counts), so a
+/// request is compared by tokens, never by spelling. `None` for anything else
+/// (including `default`) and for zero.
+pub fn parse_context_window_tokens(text: &str) -> Option<u64> {
+    let text = text.trim().to_ascii_lowercase().replace(['_', ','], "");
+    let (number, unit) = match text.chars().last()? {
+        'k' => (&text[..text.len() - 1], 1_000.0),
+        'm' => (&text[..text.len() - 1], 1_000_000.0),
+        _ => (text.as_str(), 1.0),
+    };
+    if number.is_empty() || !number.chars().all(|c| c.is_ascii_digit() || c == '.') {
+        return None;
+    }
+    let tokens = (number.parse::<f64>().ok()? * unit).round();
+    (tokens >= 1.0 && tokens <= i64::MAX as f64).then_some(tokens as u64)
+}
 
 /// The token limit a chat's `contextWindow` option chose, if it chose one:
 /// `250k`, `500k`, `750k`, `1m`, the retired `200k`, or a plain token count.

@@ -2300,7 +2300,7 @@ async fn create_chat_accepts_the_models_default_context_window_choice() {
 
 #[tokio::test]
 async fn create_chat_context_window_is_checked_against_the_models_choices() {
-    for window in [json!("200000"), json!(200_000)] {
+    for window in [json!("200000"), json!(200_000), json!("200k"), json!("200K"), json!(" 200k ")] {
         let world = Arc::new(World::default());
         let tools = tools(world.clone(), None);
         tools
@@ -2316,7 +2316,7 @@ async fn create_chat_context_window_is_checked_against_the_models_choices() {
 
     let world = Arc::new(World::default());
     let tools = tools(world.clone(), None);
-    for (model, window) in [("sonnet", json!("300000")), ("opus", json!("200000"))] {
+    for (model, window) in [("sonnet", json!("300000")), ("sonnet", json!("1m")), ("sonnet", json!("2k")), ("opus", json!("200000"))] {
         let err = tools
             .call(
                 "create_chat",
@@ -3464,4 +3464,28 @@ async fn create_chat_hands_the_named_account_to_the_engine_and_refuses_a_plain_c
         .await
         .unwrap_err();
     assert!(err.contains("accountId needs a workItemId"), "{err}");
+}
+
+#[test]
+fn context_window_strings_match_each_harnesss_own_spelling() {
+    // Claude Code lists `200k`/`1m`; Codex and Antigravity list token counts.
+    let claude = ["default", "200k", "250k", "1m"];
+    let codex = ["default", "200000", "250000", "1000000"];
+    for (asked, claude_id, codex_id) in [
+        ("200k", "200k", "200000"),
+        ("200K", "200k", "200000"),
+        ("200000", "200k", "200000"),
+        ("250k", "250k", "250000"),
+        ("1m", "1m", "1000000"),
+        ("1M", "1m", "1000000"),
+        ("1000000", "1m", "1000000"),
+    ] {
+        assert_eq!(resolve_context_window(asked, &claude).as_deref(), Some(claude_id), "{asked} on claude");
+        assert_eq!(resolve_context_window(asked, &codex).as_deref(), Some(codex_id), "{asked} on codex");
+    }
+    assert_eq!(resolve_context_window("default", &codex).as_deref(), Some("default"));
+    // Sizes a model does not list, and junk, stay refused.
+    for asked in ["300k", "2m", "k", "", "abc", "0"] {
+        assert_eq!(resolve_context_window(asked, &codex), None, "{asked}");
+    }
 }

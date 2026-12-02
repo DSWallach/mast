@@ -1235,13 +1235,11 @@ impl Tools {
                 .flat_map(|o| &o.choices)
                 .map(|c| c.id.as_str())
                 .collect();
-            if !choices.contains(&window.as_str()) {
-                anyhow::bail!(
-                    "contextWindow {window:?} is not offered by {harness:?} for this model; \
-                     available: {} (see list_models)",
-                    if choices.is_empty() { "none".to_owned() } else { choices.join(", ") }
-                );
-            }
+            let window = resolve_context_window(&window, &choices).ok_or_else(|| anyhow::anyhow!(
+                "contextWindow {window:?} is not offered by {harness:?} for this model; \
+                 available: {} (see list_models)",
+                if choices.is_empty() { "none".to_owned() } else { choices.join(", ") }
+            ))?;
             model_options.insert("contextWindow".into(), Value::String(window));
         }
         let config = ChatConfig {
@@ -1629,6 +1627,8 @@ impl Tools {
             }
             _ => None,
         };
+        let requested_harness = harness;
+        let requested_model = args.model.as_deref().map(str::trim).filter(|m| !m.is_empty()).map(str::to_owned);
         // The engine may have resolved a different harness or model than the
         // local defaults above (a Manager's worker default): report and keep
         // what the chat actually runs on.
@@ -1704,6 +1704,14 @@ impl Tools {
             "parentChatId": parent_chat_id,
             "replayed": replayed,
         });
+        // Never silent: say what was asked for next to what runs, and when the
+        // quota broker moved the launch, why.
+        result["requested"] = json!({ "harness": requested_harness, "model": requested_model });
+        let failover = launched.as_ref().and_then(|r| r.get("failover")).filter(|f| f.is_object());
+        result["failedOver"] = json!(failover.is_some());
+        if let Some(failover) = failover {
+            result["failover"] = failover.clone();
+        }
         if let Some(item) = &work_item_id {
             result["workItemId"] = json!(item);
             result["executionRoot"] = json!(cwd);
@@ -2788,6 +2796,21 @@ fn check_existing_posture(chat: &Chat, args: &CreateChatArgs) -> anyhow::Result<
 }
 
 /// Permissiveness order of sandbox levels.
+/// The harness's own spelling of the requested context window. `200k`,
+/// `200000` and `200K` are one size; Claude Code lists `200k` and Codex
+/// `200000`, so the request is matched by tokens and the catalog's choice id
+/// is what is stored. `None` when the model does not offer that size.
+fn resolve_context_window(requested: &str, choices: &[&str]) -> Option<String> {
+    if let Some(exact) = choices.iter().find(|c| **c == requested) {
+        return Some((*exact).to_owned());
+    }
+    let tokens = mast_proto::parse_context_window_tokens(requested)?;
+    choices
+        .iter()
+        .find(|c| mast_proto::parse_context_window_tokens(c) == Some(tokens))
+        .map(|c| (*c).to_owned())
+}
+
 fn sandbox_rank(level: SandboxLevel) -> u8 {
     match level {
         SandboxLevel::ReadOnly => 0,

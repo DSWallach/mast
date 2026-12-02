@@ -583,6 +583,8 @@ struct QuotaTicket {
     override_note: Option<String>,
     /// The note for a launch the broker moved: what the balancer chose and why.
     rerouted: Option<String>,
+    /// What the caller asked for, when the broker moved the launch.
+    requested: Option<(mast_proto::HarnessId, Option<String>)>,
 }
 
 impl QuotaTicket {
@@ -771,6 +773,7 @@ impl WorkItemLaunchService {
             }
             crate::quota_probes::LaunchQuota::Reroute(harness, why) => {
                 tracing::info!(target: "usage", from = ?config.harness, to = ?harness, why = %why.detail, "quota failover");
+                ticket.requested = Some((config.harness, config.model.clone()));
                 ticket.rerouted = Some(why.detail);
                 let mut moved = p.clone();
                 if let Some(config) = moved.config.as_mut() {
@@ -2190,6 +2193,23 @@ No active workers.");
         if let Some(role) = chat_launch_role(&self.workspace, hand_off.map(|(_, source, _, _)| source), p) {
             self.workspace.set_chat_launch_role_if_absent(&chat_id, role).map_err(engine_error)?;
         }
+        // A launch the broker moved off the requested harness is recorded on
+        // the chat (first value wins), so the move is never silent.
+        let mut failover = None;
+        if let (Some(why), Some((requested_harness, requested_model))) = (ticket.rerouted.as_deref(), ticket.requested.clone()) {
+            let actual = self.workspace.chat_config(&chat_id);
+            let record = mast_proto::LaunchFailover {
+                requested_harness,
+                requested_model,
+                actual_harness: actual.as_ref().map_or(requested_harness, |c| c.harness),
+                actual_model: actual.and_then(|c| c.model),
+                reason: why.to_owned(),
+            };
+            self.workspace.set_chat_launch_failover_if_absent(&chat_id, &record).map_err(engine_error)?;
+            failover = Some(record);
+        }
+        // A replay of a moved launch reports the recorded move.
+        let failover = failover.or_else(|| self.workspace.chat_launch_failover(&chat_id));
         self.checkpoint(LaunchStep::ChatCreated)?;
 
         // ── 4. assignment ──
@@ -2523,6 +2543,7 @@ No active workers.");
             execution_root: validated.execution_root,
             state,
             detail,
+            failover,
         })
     }
 
@@ -3928,6 +3949,18 @@ mod launch_quota_tests {
         let moved = launch.create_chat_for_work_item(&params("quota-reroute", HarnessId::ClaudeCode)).await.unwrap();
         assert_eq!(core.workspace.chat_config(&moved.chat_id).unwrap().harness, HarnessId::Codex);
         assert!(moved.detail.as_deref().is_some_and(|detail| detail.contains("Balanced failover preferred Codex") && !detail.contains("over its cap")), "{:?}", moved.detail);
+        // The move is structured in the reply and recorded on the chat, and a
+        // replay of the same operation still reports it.
+        let failover = moved.failover.clone().expect("a rerouted launch reports its failover");
+        assert_eq!((failover.requested_harness, failover.requested_model.as_deref()), (HarnessId::ClaudeCode, None));
+        assert_eq!(failover.actual_harness, HarnessId::Codex);
+        assert!(failover.reason.contains("Balanced failover preferred Codex"), "{failover:?}");
+        assert_eq!(core.workspace.chat_launch_failover(&moved.chat_id), Some(failover.clone()));
+        script(vec![(LaunchQuota::Proceed, Some(2))]);
+        let replayed = launch.create_chat_for_work_item(&params("quota-reroute", HarnessId::ClaudeCode)).await.unwrap();
+        assert_eq!(replayed.failover, Some(failover));
+        // A launch that stays where it was asked reports no failover.
+        assert!(retried.failover.is_none() && core.workspace.chat_launch_failover(&retried.chat_id).is_none());
 
         // A review never moves off the reviewer its dispatch recorded: it is
         // refused, nothing is made, and it starts on that harness later.

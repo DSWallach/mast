@@ -2959,6 +2959,20 @@ impl WorkspaceHost {
             .and_then(|row| row.fields.get("launchRole").and_then(|v| v.as_str().map(str::to_owned)))
     }
 
+    /// Record, once, that quota failover moved the chat's launch. Later calls
+    /// keep the first value. Returns whether this call wrote it.
+    pub fn set_chat_launch_failover_if_absent(&self, chat_id: &str, failover: &mast_proto::LaunchFailover) -> Result<bool, EngineError> {
+        let value = serde_json::to_value(failover).map_err(|e| EngineError::Other(e.to_string()))?;
+        Ok(self.mutate(|doc| doc.set_chat_launch_failover_if_absent(chat_id, value))?)
+    }
+
+    /// The failover recorded on the chat row, if its launch was moved.
+    pub fn chat_launch_failover(&self, chat_id: &str) -> Option<mast_proto::LaunchFailover> {
+        self.registry_row(mast_doc::KIND_CHATS, chat_id)
+            .and_then(|row| row.fields.get("launchFailover").cloned())
+            .and_then(|value| serde_json::from_value(value).ok())
+    }
+
     /// Stamp the model the harness reported it ran the chat on. Best-effort.
     pub fn set_chat_actual_model(&self, chat_id: &str, model: &str) {
         if let Err(err) = self.mutate(|doc| doc.set_chat_actual_model(chat_id, model)) {

@@ -1,0 +1,2 @@
+- `create_chat` takes a context window in any spelling a harness lists (`200k`, `200K`, `250k`, `1m`, `200000`) and stores the model's own choice id (Claude Code `200k`, Codex `200000`); sizes the model does not offer are still refused, listing what it does.
+- `create_chat` no longer hides a quota failover: the result carries `requested` (harness and model asked for), the actual `harness` and `model`, `failedOver`, and a `failover` object with the reason. The chat row records the move (`launchFailover`), and a replay of the same key reports it again.
