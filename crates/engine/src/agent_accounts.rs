@@ -2684,14 +2684,15 @@ fn quota_login_generation(access_token: &str) -> [u8; 32] {
     Sha256::digest(access_token.as_bytes()).into()
 }
 
-fn claude_profile_quota_account(
+pub(crate) fn claude_profile_quota_account(
     profile: &serde_json::Value,
     generation: [u8; 32],
 ) -> Option<ProbeAccount> {
     let organization = profile.get("organization")?;
     if !matches!(
         organization.get("organization_type")?.as_str()?,
-        "claude_pro" | "claude_max"
+        // Team's included usage windows are per member of the organization.
+        "claude_pro" | "claude_max" | "claude_team"
     ) {
         return None;
     }
@@ -3740,7 +3741,19 @@ mod tests {
         let generation = quota_login_generation("synthetic-claude-token");
         let personal = claude_profile_quota_account(&account("claude_max"), generation).unwrap();
         assert!(claude_profile_quota_account(&account("claude_pro"), generation) == Some(personal));
-        assert!(claude_profile_quota_account(&account("claude_team"), generation).is_none());
+        let team = account("claude_team");
+        let seat = claude_profile_quota_account(&team, generation).unwrap();
+        assert!(seat == personal);
+        let rotated = claude_profile_quota_account(&team, quota_login_generation("renewed")).unwrap();
+        assert!(seat != rotated && seat.same_pool(&rotated));
+        let mut teammate = team.clone();
+        teammate["account"]["uuid"] = serde_json::json!(second_id);
+        let teammate = claude_profile_quota_account(&teammate, generation).unwrap();
+        assert!(!seat.same_pool(&teammate));
+        let mut malformed = team;
+        malformed["organization"]["uuid"] = serde_json::json!("invalid");
+        assert!(claude_profile_quota_account(&malformed, generation).is_none());
+        assert!(claude_profile_quota_account(&account("claude_enterprise"), generation).is_none());
         assert!(claude_profile_quota_account(&serde_json::Value::Null, generation).is_none());
 
         let auth = |workspace, access| serde_json::json!({
