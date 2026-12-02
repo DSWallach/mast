@@ -1,0 +1,2 @@
+- Agents: a Manager can start the Manager of a project inside its own project (`create_chat` with `standingRole: "manager"`, or `adopt_manager` in `work_outline_admin`), and move chats inside its project under itself or another project chat (`reparent_chat`). Cycles are refused. An admin chat can reparent any chat in its Space, but each change waits for your approval in Needs You.
+- Chats: the chat menu has "Move under <Manager or Lead>" and "Detach from parent chat".
