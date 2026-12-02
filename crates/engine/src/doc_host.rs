@@ -892,6 +892,27 @@ impl Drop for RelayedWork<'_> {
     }
 }
 
+/// The entry with its turn origin forced to agent-led, when it must be: a
+/// command another chat sent (`source_chat_id`) or an automatic message. `None`
+/// when the entry already says what it is.
+pub(crate) fn agent_led_entry(entry: &SessionCommandEntry) -> Option<SessionCommandEntry> {
+    let from_agent = entry.source_chat_id.is_some();
+    let mut owned = entry.clone();
+    let requests = match &mut owned.payload {
+        SessionCommandPayload::AutoMessage { request, .. } => Some((request, true)),
+        SessionCommandPayload::Run { request, .. }
+        | SessionCommandPayload::RunWithInstructions { request, .. }
+        | SessionCommandPayload::RetryProviderTurn { request, .. } => Some((request, from_agent)),
+        _ => None,
+    };
+    let (request, force) = requests?;
+    if !force || request.origin.is_agent() {
+        return None;
+    }
+    request.origin = mast_proto::TurnOrigin::Agent;
+    Some(owned)
+}
+
 impl ChatDocHandle {
     /// Hold the queue drain for deterministic integration tests.
     #[cfg(debug_assertions)]
@@ -955,27 +976,6 @@ impl ChatDocHandle {
         }
         rx
     }
-
-    /// The entry with its turn origin forced to agent-led, when it must be: a
-/// command another chat sent (`source_chat_id`) or an automatic message. `None`
-/// when the entry already says what it is.
-pub(crate) fn agent_led_entry(entry: &SessionCommandEntry) -> Option<SessionCommandEntry> {
-    let from_agent = entry.source_chat_id.is_some();
-    let mut owned = entry.clone();
-    let requests = match &mut owned.payload {
-        SessionCommandPayload::AutoMessage { request, .. } => Some((request, true)),
-        SessionCommandPayload::Run { request, .. }
-        | SessionCommandPayload::RunWithInstructions { request, .. }
-        | SessionCommandPayload::RetryProviderTurn { request, .. } => Some((request, from_agent)),
-        _ => None,
-    };
-    let (request, force) = requests?;
-    if !force || request.origin.is_agent() {
-        return None;
-    }
-    request.origin = mast_proto::TurnOrigin::Agent;
-    Some(owned)
-}
 
 #[cfg(test)]
     pub(crate) fn message_watcher_count(&self) -> usize {
