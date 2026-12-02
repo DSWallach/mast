@@ -493,7 +493,7 @@ mod activity_tests {
             last_completed_turn: None,
             awaiting_input: None,
             last_turn_tool_failures: None,
-            todo_progress: None,
+            todo_progress: None, job_wait: None,
             chat_id: "c".into(),
             device_id: "d".into(),
             status,

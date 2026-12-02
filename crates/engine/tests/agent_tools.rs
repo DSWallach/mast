@@ -11208,6 +11208,20 @@ async fn a_finished_watched_job_wakes_the_chat_and_clears_its_waiting_state() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_watched_job_that_was_never_registered_wakes_the_chat_as_lost() {
+    let rig = rig().await;
+    let chat = "chat-job-lost";
+    rig.core.workspace.create_chat(chat, Some(SPACE), Some(&rig.core.device_id), None, None).unwrap();
+    let lease = rig.core.sessions.agent_tokens().mint(chat, "job-lost", SPACE, &rig.core.device_id);
+    let name = format!("joblost-{}", unique_key("n"));
+    tool(&rig, lease.token(), "await_background", json!({ "reason": "ghost", "maxMinutes": 5, "job": { "host": "local", "name": name } })).await.unwrap();
+    let id = mast_proto::work_outline::derive_id(&format!("{chat}:{name}"), "job-wake");
+    wait_for(|| wake_count(&rig, chat, &id) == 1, "the lost-job wake").await;
+    assert!(wake_text_of(&rig, chat, &id).unwrap().contains("is lost"));
+    wait_for(|| mast_engine::agent_tools::chat_job_waits(chat).is_empty(), "the waiting state to clear").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn run_command_wakes_the_chat_once_with_the_exit_code_and_failure_summary() {
     let rig = rig().await;
     configure_command_chat(&rig, CHAT, command_config(true, false, SandboxLevel::WorkspaceWrite));

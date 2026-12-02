@@ -2244,6 +2244,7 @@ impl RegistryDoc {
             ("awaitingInput", json!(session.awaiting_input)),
             ("lastTurnToolFailures", json!(session.last_turn_tool_failures)),
             ("todoProgress", json!(session.todo_progress)),
+            ("jobWait", json!(session.job_wait)),
             ("startedAt", opt_ms(session.started_at)),
             ("updatedAt", json!(session.updated_at.timestamp_millis())),
         ]);
@@ -2435,6 +2436,7 @@ impl RegistryDoc {
             ("awaitingInput", json!(session.awaiting_input)),
             ("lastTurnToolFailures", json!(session.last_turn_tool_failures)),
             ("todoProgress", json!(session.todo_progress)),
+            ("jobWait", json!(session.job_wait)),
                     ("startedAt", opt_ms(session.started_at)),
                     ("updatedAt", json!(session.updated_at.timestamp_millis())),
                 ]),

@@ -869,7 +869,7 @@ pub(crate) fn horizon_sidebar_chat_row(
     identity: gpui::Hsla,
     title: SharedString,
     status: crate::status_style::Status,
-    status_label: &'static str,
+    status_label: impl Into<SharedString>,
     selected: bool,
     searching: bool,
     account: Option<String>,
@@ -880,6 +880,7 @@ pub(crate) fn horizon_sidebar_chat_row(
     archived: bool,
     on_archive: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Option<gpui::Stateful<gpui::Div>> {
+    let status_label: SharedString = status_label.into();
     if !super::is_horizon(theme) || searching {
         return None;
     }

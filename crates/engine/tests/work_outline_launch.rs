@@ -7683,7 +7683,7 @@ fn leaf_session(chat: &str, status: mast_proto::SessionStatus) -> mast_proto::Se
         last_completed_turn: None,
         awaiting_input: None,
         last_turn_tool_failures: None,
-        todo_progress: None,
+        todo_progress: None, job_wait: None,
         chat_id: chat.into(),
         device_id: "d".into(),
         status,

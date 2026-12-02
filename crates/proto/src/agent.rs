@@ -2072,7 +2072,7 @@ pub mod agent_tools {
         ToolUsage {
             tool: tools::AWAIT_BACKGROUND,
             required: &[p("reason", "what you are waiting on"), p("maxMinutes", "1-60, how long to hold off auto-continue")],
-            optional: &[],
+            optional: &[p("job", "{host,name,slot?} of a remote-cargo job: you get a turn when it finishes or is lost")],
             example: r#"{"reason":"Waiting for the build","maxMinutes":5}"#,
         },
         ToolUsage {

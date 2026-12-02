@@ -483,6 +483,9 @@ fn acknowledge_skill_notices(journal: &RunJournal, chat_id: &str, changes: &[(st
 }
 
 impl SessionsEngine {
+    /// Records (or clears) the background job a chat waits on in its status row.
+    pub fn set_job_wait(&self, chat_id: &str, wait: Option<mast_proto::JobWait>) { self.inner.set_job_wait_inner(chat_id, wait); }
+
     pub fn set_chat_start_notice(&self, notice: ChatStartNotice) { *lock(&self.inner.chat_start_notice) = Some(notice); }
 
     pub fn set_token_usage(&self, usage: crate::token_usage::TokenUsage) { let _ = self.inner.token_usage.set(usage); }
@@ -3436,6 +3439,21 @@ impl Inner {
         self.close_reminder(chat_id, closed);
     }
 
+    /// Records (or clears) the background job the chat waits on, in its
+    /// status row, so views can show "waiting on build" apart from idle.
+    fn set_job_wait_inner(&self, chat_id: &str, wait: Option<mast_proto::JobWait>) {
+        {
+            let mut statuses = lock(&self.statuses);
+            let Some(entry) = statuses.get_mut(chat_id) else { return; };
+            if entry.job_wait == wait { return; }
+            entry.job_wait = wait;
+            let mut list: Vec<Session> = statuses.values().cloned().collect();
+            list.sort_by(|a, b| a.chat_id.cmp(&b.chat_id));
+            self.sessions_tx.send_replace(list);
+        }
+        self.mirror_status(chat_id);
+    }
+
     fn set_todo_progress(&self, chat_id: &str, progress: mast_proto::TodoProgress) {
         let session = {
             let mut statuses = lock(&self.statuses);
@@ -3490,8 +3508,9 @@ impl Inner {
         }
         let now = Utc::now();
         let delivered_reminder;
-        let previous_todo = if lock(&self.statuses).contains_key(chat_id) { None } else {
-            self.workspace().and_then(|workspace| workspace.session(chat_id)).and_then(|session| session.todo_progress)
+        let (previous_todo, previous_job_wait) = if lock(&self.statuses).contains_key(chat_id) { (None, None) } else {
+            let previous = self.workspace().and_then(|workspace| workspace.session(chat_id));
+            (previous.as_ref().and_then(|session| session.todo_progress), previous.and_then(|session| session.job_wait))
         };
         {
             let mut statuses = lock(&self.statuses);
@@ -3501,7 +3520,7 @@ impl Inner {
                 .or_insert_with(|| Session {
                     last_completed_turn: None,
                     awaiting_input: None,
-                    last_turn_tool_failures: None, todo_progress: previous_todo,
+                    last_turn_tool_failures: None, todo_progress: previous_todo, job_wait: previous_job_wait,
                     chat_id: chat_id.to_string(),
                     device_id: self.device_id.clone(),
                     status,
