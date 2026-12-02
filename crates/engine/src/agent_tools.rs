@@ -2051,7 +2051,12 @@ impl AgentToolsService {
                 let (service, caller) = self.artifact_call(context)?;
                 let role = self.catalog_role(context);
                 let scope = self.worker_plan_scope(context, role, &service, &caller);
-                Ok(service.agent_get_plan_for_role(&caller, role, &scope)?)
+                let usage = lock(&self.sessions).as_ref().and_then(|sessions| sessions.token_usage());
+                Ok(service.agent_get_plan_for_role(&caller, role, &scope, |rows| {
+                    if let Some(usage) = &usage {
+                        usage.record_profile_diagnostics(&caller.chat_id, &caller.run_id, rows);
+                    }
+                })?)
             }
             tools::CONTEXT_READ_SLICE => {
                 let (service, caller) = self.artifact_call(context)?;

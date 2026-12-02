@@ -688,12 +688,12 @@ pub(super) fn artifact_catalog() -> Vec<ToolDef> {
         },
         ToolDef {
             name: agent_tool_names::ARTIFACT_RENDER_CHECK,
-            description: "Render an artifact exactly as Mast shows it (same wrapper, sandbox, and theme) in the Mast window on this device and return screenshots plus errors (console errors, blocked resources, Mermaid parse errors, empty render) and warnings (overflow, content outside the viewport, low contrast, and layout heuristics in layoutWarnings: clipped text, overlapping siblings, narrow text columns, elements wider than their parent, fixed widths wider than the viewport). By default it renders a narrow (800x800) and a wide (1440x900) viewport in the current theme; pass `themes: [\"light\", \"dark\"]` to check both themes (at most 4 images per call; each image comes with a label). Warnings are heuristics: always look at every screenshot. Run it after creating or changing any visual artifact, fix what is wrong, and check again. If it fails with renderUnavailable, say the artifact was not checked.",
+            description: "Render an artifact in the Mast window on this device and return bounded diagnostics and local PNG paths. By default, check narrow (800x800) and wide (1440x900) viewports in the current theme. Pass themes to check light and dark, up to four screenshots. Open the screenshot paths to inspect the images. Run after visual edits, fix issues, and check again. Report renderUnavailable when the tool could not render.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "artifactId": { "type": "string", "description": "A published artifact of your work item." },
-                    "screenshots": { "type": "boolean", "default": false, "description": "Attach the screenshots. By default only errors, warnings and metrics return (the images are most of the size)." },
+                    "screenshots": { "type": "boolean", "default": false, "description": "Legacy option for older engines. Current engines return local PNG paths." },
                     "path": { "type": "string", "description": "Or an unpublished file you wrote." },
                     "kind": { "type": "string", "description": "Optional artifact kind override for a path." },
                     "viewports": {
@@ -1080,7 +1080,7 @@ impl ToolCatalogProfile {
                 tool.input_schema["properties"]["links"]["items"]["properties"]["target"] = json!({"type": "object"});
             }
             agent_tool_names::ARTIFACT_RENDER_CHECK => {
-                tool.description = "Check a visual artifact by artifactId or path after edits. Inspect warnings and screenshots (set screenshots=true). Report renderUnavailable.";
+                tool.description = "Check by artifactId or path after visual edits. Read warnings and open local screenshot paths. Report renderUnavailable.";
             }
             agent_tool_names::RUN_COMMAND => {
                 tool.description = "Start an allowed long command or attach using its idempotencyKey. Returns the log path; end the turn and Mast wakes you on exit. Use command_status to check state.";

@@ -333,6 +333,7 @@ fn harness_model_step_with(
                 }),
                 steering: steer_rx,
                 interrupt: interrupt.clone(),
+                context_profile: None,
                 approval: None,
             };
             let run = async {

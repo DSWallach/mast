@@ -33,7 +33,8 @@
 
 pub mod catalog;
 mod discovery;
-pub mod instructions;
+pub mod context_profile;
+mod instructions;
 mod normalize;
 mod wire;
 mod usage;
@@ -778,16 +779,32 @@ fn check_agent_option(request: &RunRequest) -> Result<(), HarnessError> {
     crate::agent_definition::request_agent(HarnessId::ClaudeCode, request).map(|_| ())
 }
 
-const CORE_TOOLS: &[&str] = &["Bash", "Read", "Edit", "Write", "Grep", "Glob", "ToolSearch"];
+/// The one place Claude's `--tools` is emitted. An explicit Space profile
+/// (`capabilities`) wins over the engine's role default; the task spec's
+/// `extra_tools` are Claude-native names appended to either.
+fn claude_tools_arg(
+    profile: Option<&mast_proto::context_profile::ContextProfile>,
+    tool_set: Option<&crate::agent_tools::ClaudeToolSet>,
+) -> Option<String> {
+    use mast_proto::context_profile::Capability;
 
-fn claude_tool_list(tool_set: &crate::agent_tools::ClaudeToolSet) -> String {
-    use mast_proto::LaunchRole;
-
-    let mut tools = CORE_TOOLS.to_vec();
-    if matches!(tool_set.role, LaunchRole::Reviewer | LaunchRole::Coordinator) {
-        tools.push("Agent");
-    }
-    for tool in &tool_set.extra_tools {
+    let mut tools = match profile.and_then(|profile| profile.capabilities.as_deref()) {
+        Some(capabilities) => context_profile::tools_for(capabilities),
+        None => {
+            let tool_set = tool_set?;
+            let mut capabilities = vec![
+                Capability::Shell,
+                Capability::Edit,
+                Capability::Search,
+                Capability::Mcp(String::new()),
+            ];
+            if matches!(tool_set.role, mast_proto::LaunchRole::Reviewer | mast_proto::LaunchRole::Coordinator) {
+                capabilities.push(Capability::Subagents);
+            }
+            context_profile::tools_for(&capabilities)
+        }
+    };
+    for tool in tool_set.map(|set| set.extra_tools.as_slice()).unwrap_or_default() {
         // Claude treats separators and the literal "default" specially.
         let valid = !tool.is_empty()
             && tool != "default"
@@ -798,7 +815,7 @@ fn claude_tool_list(tool_set: &crate::agent_tools::ClaudeToolSet) -> String {
             tools.push(tool);
         }
     }
-    tools.join(",")
+    Some(tools.join(","))
 }
 
 fn apply_tool_mode(
@@ -806,6 +823,7 @@ fn apply_tool_mode(
     title_only: bool,
     system_prompt: Option<&str>,
     agent_tools: Option<&crate::AgentToolsInjection>,
+    profile: Option<&mast_proto::context_profile::ContextProfile>,
 ) {
     if title_only {
         cmd.args([
@@ -819,8 +837,10 @@ fn apply_tool_mode(
             "--setting-sources",
             "",
         ]);
-    } else if let Some(tool_set) = agent_tools.and_then(|tools| tools.claude_tool_set.as_ref()) {
-        cmd.arg("--tools").arg(claude_tool_list(tool_set));
+    } else if let Some(list) =
+        claude_tools_arg(profile, agent_tools.and_then(|tools| tools.claude_tool_set.as_ref()))
+    {
+        cmd.arg("--tools").arg(list);
     }
 }
 
@@ -836,10 +856,14 @@ impl ClaudeHarness {
         let exe = self.resolve_executable()?;
         check_agent_option(&request)?;
         let mut extra_args = self.instruction_args(&request)?;
-        let (tool_args, mcp_config_file) = self.agent_tools_args(agent_tools)?;
+        let profile = controls.context_profile.as_ref().filter(|_| !title_only);
+        let mcp_tools = crate::context_profile::injected_server(profile, agent_tools);
+        let strict_profile = profile.filter(|profile| context_profile::restricts_mcp(profile));
+        let (tool_args, mut mcp_config_file) =
+            self.agent_tools_args(mcp_tools.filter(|_| strict_profile.is_none()))?;
         extra_args.extend(tool_args);
         let mut cmd = self.build_command(&exe, &request, extra_args);
-        apply_tool_mode(&mut cmd, title_only, system_prompt, agent_tools);
+        apply_tool_mode(&mut cmd, title_only, system_prompt, agent_tools, profile);
         crate::account_home::scrub_worker_env(
             &mut cmd,
             HarnessId::ClaudeCode,
@@ -847,6 +871,14 @@ impl ClaudeHarness {
             request.sandbox,
             agent_tools,
         );
+        if let Some(profile) = profile {
+            context_profile::apply(&mut cmd, profile);
+        }
+        if let Some(profile) = strict_profile {
+            mcp_config_file = Some(context_profile::apply_mcp(
+                &mut cmd, profile, mcp_tools, &self.agent_tools_dir(),
+            )?);
+        }
         let mut child = crate::process::spawn(&mut cmd).map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 HarnessError::NotInstalled(crate::executable::binary_hint(&exe))
@@ -1075,6 +1107,7 @@ async fn run_session(session: Session) {
         mut steering,
         interrupt,
         approval,
+        ..
     } = controls;
     let mut approval = approval;
     let request_input = Arc::new(request_input);
@@ -1472,6 +1505,8 @@ fn subagent_limit_env(
 mod tests {
     use super::*;
 
+    const CORE: &str = "Bash,Read,Edit,Write,Grep,Glob,ToolSearch";
+
     #[test]
     fn every_run_caps_subagents_unless_the_engine_environment_does() {
         let none = |_: &str| None;
@@ -1811,7 +1846,7 @@ mod tests {
         let request = plain_request();
         let args_for = |title_only, tools: Option<&crate::AgentToolsInjection>| {
             let mut cmd = harness.build_command(&PathBuf::from("/bin/claude"), &request, vec![]);
-            apply_tool_mode(&mut cmd, title_only, None, tools);
+            apply_tool_mode(&mut cmd, title_only, None, tools, None);
             cmd.as_std().get_args().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>()
         };
 
@@ -1831,7 +1866,7 @@ mod tests {
             let args = args_for(false, Some(&tools));
             assert_eq!(args[..baseline.len()], baseline);
             assert_eq!(args[baseline.len()], "--tools");
-            assert_eq!(args[baseline.len() + 1], format!("{}{role_tools},Skill", CORE_TOOLS.join(",")));
+            assert_eq!(args[baseline.len() + 1], format!("{}{role_tools},Skill", CORE));
             assert_eq!(args.len(), baseline.len() + 2);
         }
 
@@ -1842,14 +1877,43 @@ mod tests {
     }
 
     #[test]
+    fn explicit_profile_capabilities_beat_the_role_default_and_keep_extras() {
+        use mast_proto::context_profile::{Capability, ContextProfile};
+
+        let set = |role, extra: &[&str]| crate::agent_tools::ClaudeToolSet {
+            role,
+            extra_tools: extra.iter().map(|tool| tool.to_string()).collect(),
+        };
+        let profile = ContextProfile {
+            capabilities: Some(vec![Capability::Search, Capability::Subagents]),
+            ..Default::default()
+        };
+        // The profile wins: no Bash/Edit/ToolSearch from the worker default; its Subagents is honoured
+        // for a worker, and extras are appended.
+        assert_eq!(
+            claude_tools_arg(Some(&profile), Some(&set(mast_proto::LaunchRole::Worker, &["WebSearch"]))).unwrap(),
+            "Read,Grep,Glob,Agent,WebSearch"
+        );
+        // A profile without capabilities leaves the role default alone.
+        assert_eq!(
+            claude_tools_arg(Some(&ContextProfile::default()), Some(&set(mast_proto::LaunchRole::Reviewer, &[]))).unwrap(),
+            format!("{CORE},Agent")
+        );
+        // Profile alone, no engine tool set: the profile list is emitted.
+        assert_eq!(claude_tools_arg(Some(&profile), None).unwrap(), "Read,Grep,Glob,Agent");
+        assert!(claude_tools_arg(None, None).is_none());
+    }
+
+    #[test]
     fn extra_tools_drops_default_empty_and_non_builtin_names() {
         let list = |extra: &[&str]| {
-            claude_tool_list(&crate::agent_tools::ClaudeToolSet {
+            claude_tools_arg(None, Some(&crate::agent_tools::ClaudeToolSet {
                 role: mast_proto::LaunchRole::Worker,
                 extra_tools: extra.iter().map(|tool| tool.to_string()).collect(),
-            })
+            }))
+            .unwrap()
         };
-        let core = CORE_TOOLS.join(",");
+        let core = CORE;
         assert_eq!(list(&["default", "", "mcp__a-b__c", "Bash(ls)", "WebSearch", "WebSearch"]), format!("{core},WebSearch"));
     }
 

@@ -643,6 +643,49 @@ impl SessionsEngine {
         Some((lease, injection))
     }
 
+    fn launch_context_profile(&self, chat_id: &str) -> Option<mast_proto::context_profile::ContextProfile> {
+        use mast_proto::{StandingRoleKind, TaskRole, context_profile::ProfileRole};
+
+        let workspace = self.inner.workspace()?;
+        let chat = workspace.chat(chat_id).ok().flatten()?;
+        let space_id = chat.space_id.as_deref()?;
+        let space = workspace.space(space_id).ok().flatten()?;
+        // Read the Space profile on the execution host. Project/item layering
+        // belongs to the profile compiler, not the launch adapters.
+        if space.device_id != self.inner.device_id {
+            return None;
+        }
+        let files = crate::context_profile::load_files(&[std::path::PathBuf::from(space.path)]);
+        let (profiles, problems) = crate::context_profile::parse_profiles(files.profiles.as_deref().unwrap_or_default());
+        for problem in files.diagnostics.iter().filter(|problem| problem.file == "context.toml").chain(&problems) {
+            tracing::warn!(space = space_id, message = %problem.message, "context profile configuration");
+        }
+        if profiles.is_empty() {
+            return None;
+        }
+        let role = if chat.parent_chat_id.is_none() {
+            ProfileRole::Interactive
+        } else if let Some(standing) = workspace.standing_role_of_chat(chat_id) {
+            match standing.role {
+                StandingRoleKind::Manager => ProfileRole::Manager,
+                StandingRoleKind::Lead => ProfileRole::Lead,
+                StandingRoleKind::Assistant => ProfileRole::Interactive,
+            }
+        } else if workspace.peer_lead_item(chat_id).is_some() {
+            ProfileRole::Lead
+        } else if let Some(role) = workspace.chat_launch_role(chat_id).as_deref().and_then(ProfileRole::parse) {
+            role
+        } else {
+            match workspace.chat_task_spec(chat_id, space_id).map(|spec| spec.task_class.role) {
+                Some(TaskRole::Reviewer) => ProfileRole::Reviewer,
+                Some(TaskRole::SpecAuditor) => ProfileRole::Verifier,
+                Some(TaskRole::LeadIntegrator | TaskRole::ArchitectPlanner) => ProfileRole::Coordinator,
+                _ => ProfileRole::Worker,
+            }
+        };
+        Some(profiles.for_role(role))
+    }
+
     /// Whether `chat` runs as a task worker: a child chat whose assigned task
     /// is an Implementer, TestAuthor or DocWriter with a required report, and
     /// that holds no standing role, admin grant or assistant designation.
@@ -2047,6 +2090,7 @@ impl SessionsEngine {
             request_input,
             steering: steer_rx,
             interrupt: interrupt_token.clone(),
+            context_profile: self.launch_context_profile(chat_id),
             approval: Some(approval_rx),
         };
 

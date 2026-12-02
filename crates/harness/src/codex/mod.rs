@@ -69,6 +69,7 @@
 
 pub(crate) mod catalog;
 mod context;
+mod context_profile;
 pub mod instructions;
 mod normalize;
 mod usage;
@@ -806,6 +807,9 @@ impl CodexHarness {
         // requests still go to the input bridge rather than being accepted.
         // Auto-approve widens the sandbox below; the worker scrub follows what
         // was asked for, so an Auto worker is still scrubbed.
+        if !title_only && controls.context_profile.as_ref().is_some_and(context_profile::restricts_writes) {
+            request.restrict_to_read_only();
+        }
         let requested_sandbox = request.sandbox;
         request.sandbox = effective_sandbox(&request, title_only);
         let mut cmd = Command::new(&exe);
@@ -1165,6 +1169,7 @@ async fn run_session(session: Session) {
         request_input,
         mut steering,
         interrupt,
+        context_profile,
         ..
     } = controls;
     let request_input = Arc::new(request_input);
@@ -1183,7 +1188,12 @@ async fn run_session(session: Session) {
     let service_tier = service_tier(&request);
     let mut start_params = thread_start_params(&request, title_only);
     with_agent_instructions(&mut start_params, agent_instructions.as_deref());
-    with_agent_tools(&mut start_params, agent_tools.as_ref());
+    let profile = context_profile.as_ref().filter(|_| !title_only);
+    if let Some(profile) = profile {
+        context_profile::apply(&mut start_params, profile);
+    }
+    let mcp_tools = crate::context_profile::injected_server(profile, agent_tools.as_ref());
+    with_agent_tools(&mut start_params, mcp_tools);
 
     // ---- handshake + thread + first turn (interruptible) ------------------
     let setup = async {
@@ -1203,20 +1213,23 @@ async fn run_session(session: Session) {
         client.notify("initialized", None);
 
         let mut start_params = start_params.clone();
-        if title_only {
-            // Disable each configured MCP server explicitly: an empty table
-            // would merge with user configuration and leave servers enabled.
+        if title_only || profile.is_some_and(|p| p.servers.is_some() || p.capabilities.is_some()) {
+            // An empty table merges with the user's configuration. Disable
+            // each excluded server explicitly in the thread override layer.
             let config = client
-                .request("config/read", json!({"includeLayers": false}))
+                .request("config/read", json!({"includeLayers": false, "cwd": request.cwd}))
                 .await?;
-            if let Some(servers) = config["config"]["mcp_servers"].as_object() {
-                let overrides = start_params
-                    .get_mut("config")
-                    .and_then(Value::as_object_mut)
-                    .unwrap();
+            let servers = config["config"]["mcp_servers"].as_object();
+            if let Some(servers) = servers {
+                let overrides = start_params.entry("config").or_insert_with(|| json!({}));
                 for name in servers.keys() {
-                    overrides.insert(format!("mcp_servers.{name}.enabled"), false.into());
+                    if title_only || profile.is_some_and(|p| !crate::context_profile::allows_server(p, name)) {
+                        overrides[format!("mcp_servers.{name}.enabled")] = false.into();
+                    }
                 }
+            }
+            if let Some(profile) = profile {
+                context_profile::warn_missing_servers(profile, servers, mcp_tools);
             }
         }
         let thread = if let Some(resume) = &request.resume {
