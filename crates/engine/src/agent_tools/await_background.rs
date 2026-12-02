@@ -72,7 +72,12 @@ if [ -e "$f.exit" ]; then echo done; echo "exit=$(cat "$f.exit")"; exit 0; fi
 if [ "$(cat "$f.claim" 2>/dev/null)" = abandoned ]; then echo died; exit 0; fi
 if [ -e "$f.pid" ]; then
     p=$(head -n1 "$f.pid" | tr -dc 0-9)
-    if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then echo running; else echo died; fi
+    if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then echo running; exit 0; fi
+    # The runner may have exited just after writing its receipt: look again before calling it lost.
+    sleep 1
+    if [ -s "$f.done" ]; then echo done; cat "$f.done"; exit 0; fi
+    if [ -e "$f.exit" ]; then echo done; echo "exit=$(cat "$f.exit")"; exit 0; fi
+    echo died
     exit 0
 fi
 if [ -e "$f.receipt" ] || [ -e "$f.claim" ]; then echo running; exit 0; fi
@@ -96,6 +101,12 @@ fn probe_job(host: &str, name: &str) -> Probe {
         return Probe::Unreachable;
     }
     parse_probe(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Whether a probe that finds no trace counts toward "lost": at once for a local
+/// job, only after the grace for a remote one (it may be queued behind admission).
+fn unknown_counts(local: bool, now_ms: i64, since_ms: i64) -> bool {
+    local || now_ms - since_ms > JOB_UNKNOWN_GRACE_MS
 }
 
 fn probe_local(name: &str, dir: &str) -> Probe {
@@ -297,7 +308,7 @@ impl AgentToolsService {
                     Probe::Unknown => {
                         // A local job leaves its receipts at once; a remote one may still
                         // be queued behind admission or not yet started.
-                        if local || now - wait.since_ms > JOB_UNKNOWN_GRACE_MS {
+                        if unknown_counts(local, now, wait.since_ms) {
                             unknown += 1;
                         }
                         if unknown >= JOB_UNKNOWN_PROBES {
@@ -321,12 +332,17 @@ impl AgentToolsService {
                     slept += step;
                 }
             };
-            if let Some(end) = end {
+            if let Some(end) = end.filter(|_| !chat_gone()) {
                 let text = job_wake_text(&wait, &end);
                 // Unique per run, so a reused job name still wakes; stable across a restart.
                 let id = mast_proto::work_outline::derive_id(&format!("{chat_id}:{}:{}", wait.name, wait.since_ms), "job-wake");
                 let mut sent = Err(String::new());
                 for attempt in 0..6 {
+                    // Archived between the probe and now: no wake for a chat nobody reads.
+                    if chat_gone() {
+                        sent = Ok(());
+                        break;
+                    }
                     sent = handle
                         .block_on(doc_host.queue_user_message(&chat_id, Some(id.as_str()), &text, Vec::new(), true, None))
                         .map(|_| ())
@@ -445,5 +461,24 @@ mod tests {
         assert_eq!(probe_local("j", d), Probe::Running);
         std::fs::write(dir.path().join("j.done"), "exit=0\n").unwrap();
         assert!(matches!(probe_local("j", d), Probe::Done(_)));
+    }
+
+    #[test]
+    fn a_remote_job_with_no_trace_is_not_lost_inside_the_grace() {
+        assert!(unknown_counts(true, 1_000, 0));
+        assert!(!unknown_counts(false, JOB_UNKNOWN_GRACE_MS, 0));
+        assert!(unknown_counts(false, JOB_UNKNOWN_GRACE_MS + 1, 0));
+    }
+
+    #[test]
+    fn a_runner_that_exits_just_after_its_receipt_is_done_not_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path().to_str().unwrap();
+        // A dead pid and a receipt: the receipt wins.
+        std::fs::write(dir.path().join("k.pid"), "999999\n").unwrap();
+        std::fs::write(dir.path().join("k.done"), "exit=0\n").unwrap();
+        assert!(matches!(probe_local("k", d), Probe::Done(_)));
+        std::fs::remove_file(dir.path().join("k.done")).unwrap();
+        assert_eq!(probe_local("k", d), Probe::Died);
     }
 }

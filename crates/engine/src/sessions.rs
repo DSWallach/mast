@@ -3443,15 +3443,28 @@ impl Inner {
     /// Records (or clears) the background job the chat waits on, in its
     /// status row, so views can show "waiting on build" apart from idle.
     fn set_job_wait_inner(&self, chat_id: &str, wait: Option<mast_proto::JobWait>) {
+        let live = lock(&self.statuses).contains_key(chat_id);
+        // After a restart there is no live row: read the persisted one, so a clear reaches
+        // it and a new wait keeps what it recorded (todo progress, last completed turn).
+        let persisted = if live { None } else { self.workspace().and_then(|workspace| workspace.session(chat_id)) };
+        if !live && wait.is_none() {
+            if let (Some(workspace), Some(mut row)) = (self.workspace(), persisted) {
+                if row.job_wait.is_some() {
+                    row.job_wait = None;
+                    row.updated_at = Utc::now();
+                    workspace.record_session(&row);
+                }
+            }
+            return;
+        }
         {
             let mut statuses = lock(&self.statuses);
-            if wait.is_none() && !statuses.contains_key(chat_id) { return; }
             let now = Utc::now();
             let entry = statuses.entry(chat_id.to_string()).or_insert_with(|| Session {
-                last_completed_turn: None,
+                last_completed_turn: persisted.as_ref().and_then(|row| row.last_completed_turn.clone()),
                 awaiting_input: None,
                 last_turn_tool_failures: None,
-                todo_progress: None,
+                todo_progress: persisted.as_ref().and_then(|row| row.todo_progress),
                 job_wait: None,
                 chat_id: chat_id.to_string(),
                 device_id: self.device_id.clone(),

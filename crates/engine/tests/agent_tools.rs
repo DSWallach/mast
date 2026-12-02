@@ -11303,6 +11303,68 @@ async fn a_persisted_job_wait_is_rearmed_after_a_restart_and_ends_with_a_wake() 
     let _ = std::fs::remove_file(format!("/tmp/{name}.done"));
 }
 
+fn persisted_wait_row(rig: &Rig, chat: &str, name: &str) -> mast_proto::Session {
+    mast_proto::Session {
+        last_completed_turn: Some("turn-7".into()),
+        awaiting_input: None,
+        last_turn_tool_failures: None,
+        todo_progress: Some(mast_proto::TodoProgress { done: 2, total: 5 }),
+        job_wait: Some(mast_proto::JobWait { host: "local".into(), name: name.into(), slot: None, since_ms: chrono::Utc::now().timestamp_millis() - 60_000 }),
+        chat_id: chat.into(),
+        device_id: rig.core.device_id.clone(),
+        status: mast_proto::SessionStatus::Idle,
+        started_at: None,
+        updated_at: chrono::Utc::now(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_clears_the_waiting_state_of_an_archived_chat() {
+    let rig = rig().await;
+    let chat = "chat-job-restart-archived";
+    rig.core.workspace.create_chat(chat, Some(SPACE), Some(&rig.core.device_id), None, None).unwrap();
+    rig.core.workspace.record_session(&persisted_wait_row(&rig, chat, &format!("jobarch-{}", unique_key("n"))));
+    rig.core.workspace.set_chat_archived(chat, true).unwrap();
+    rig.service.agent_tools().resume_job_watches();
+    assert!(rig.core.workspace.session(chat).unwrap().job_wait.is_none(), "an archived chat must not stay waiting");
+    assert!(mast_engine::agent_tools::chat_job_waits(chat).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rearmed_wait_keeps_the_persisted_todo_progress_and_last_turn() {
+    let rig = rig().await;
+    let chat = "chat-job-restart-keeps";
+    rig.core.workspace.create_chat(chat, Some(SPACE), Some(&rig.core.device_id), None, None).unwrap();
+    let name = format!("jobkeep-{}", unique_key("n"));
+    rig.core.workspace.record_session(&persisted_wait_row(&rig, chat, &name));
+    // A new wait on a chat with no live row (as after a restart) seeds from the stored row.
+    let lease = rig.core.sessions.agent_tokens().mint(chat, "job-keep", SPACE, &rig.core.device_id);
+    tool(&rig, lease.token(), "await_background", json!({ "reason": "x", "maxMinutes": 5, "job": { "host": "local", "name": format!("{name}-b") } })).await.unwrap();
+    let row = rig.core.workspace.session(chat).unwrap();
+    assert_eq!(row.todo_progress, Some(mast_proto::TodoProgress { done: 2, total: 5 }));
+    assert_eq!(row.last_completed_turn.as_deref(), Some("turn-7"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn archiving_the_chat_stops_its_job_watch_without_a_wake() {
+    let rig = rig().await;
+    let chat = "chat-job-archive-cancel";
+    rig.core.workspace.create_chat(chat, Some(SPACE), Some(&rig.core.device_id), None, None).unwrap();
+    let lease = rig.core.sessions.agent_tokens().mint(chat, "job-cancel", SPACE, &rig.core.device_id);
+    let name = format!("jobcancel-{}", unique_key("n"));
+    // A running job: a pid file naming this test process.
+    std::fs::write(format!("/tmp/{name}.pid"), format!("{}\n", std::process::id())).unwrap();
+    tool(&rig, lease.token(), "await_background", json!({ "reason": "x", "maxMinutes": 5, "job": { "host": "local", "name": name } })).await.unwrap();
+    let since = mast_engine::agent_tools::chat_job_waits(chat)[0].since_ms;
+    rig.core.workspace.set_chat_archived(chat, true).unwrap();
+    wait_for(|| mast_engine::agent_tools::chat_job_waits(chat).is_empty(), "the watch to stop").await;
+    std::fs::write(format!("/tmp/{name}.done"), "exit=0\n").unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(wake_count(&rig, chat, &job_wake_id(chat, &name, since)), 0);
+    let _ = std::fs::remove_file(format!("/tmp/{name}.pid"));
+    let _ = std::fs::remove_file(format!("/tmp/{name}.done"));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn run_command_wakes_the_chat_once_with_the_exit_code_and_failure_summary() {
     let rig = rig().await;
