@@ -442,8 +442,9 @@ mod catalog_tests {
         let engine = Arc::new(CatalogEngine::default());
         let tools = agent_tools(engine.clone());
         // The budgets grew from 4_000 and 2_500 with the approved-build verdict tool, which a
-        // reviewer needs (Worker measured 4_049 and Verifier 2_565 with it).
-        for (role, budget) in [(AgentRoleProfile::Worker, 4_100), (AgentRoleProfile::Verifier, 2_600)] {
+        // reviewer needs (Worker measured 4_049 and Verifier 2_565 with it). The Worker budget grew
+        // again to 4_150 for the plan inheritance and watchGlobs text (4_109 after trimming it).
+        for (role, budget) in [(AgentRoleProfile::Worker, 4_150), (AgentRoleProfile::Verifier, 2_600)] {
             *engine.role.lock().unwrap() = Some(role);
             for profile in [ToolCatalogProfile::Full, ToolCatalogProfile::Compact] {
                 let reply = handle_request_with_catalog(&tools, profile, json!(1), "tools/list", json!({})).await;

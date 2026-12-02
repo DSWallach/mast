@@ -333,13 +333,13 @@ pub(super) fn work_outline_catalog() -> Vec<ToolDef> {
         },
         ToolDef {
             name: agent_tool_names::LIVING_DOC_REGISTER,
-            description: "Register or unregister a Living Doc of your project and link it to REQ ids of its pinned plan. Manager, project Lead or admin; runs on the project's host device.",
+            description: "Register or unregister a project Living Doc and link it to REQ ids of its pinned plan. Manager, Lead or admin; runs on the project host.",
             input_schema: json!({ "type": "object", "properties": {
                 "doc": { "type": "string", "description": "Repo path, or artifact:<id>." },
                 "op": { "type": "string", "enum": ["register", "unregister"] },
                 "owner": { "type": "string", "description": "Owner item in the project." },
                 "linkedReqIds": { "type": "array", "items": { "type": "string" }, "description": "REQ ids of the pinned plan; [] clears." },
-                "watchGlobs": { "type": "array", "items": { "type": "string" }, "description": "Repo globs owing it an update." },
+                "watchGlobs": { "type": "array", "items": { "type": "string" }, "description": "Repo globs; a change to matching files re-flags the doc." },
                 "projectId": { "type": "string", "description": "Defaults to your project." },
                 "idempotencyKey": idempotency_key_schema()
             }, "required": ["doc", "idempotencyKey"] }),
@@ -1074,7 +1074,7 @@ impl ToolCatalogProfile {
                 tool.description = "Publish a file as a planning artifact and link its mast-artifact URL. Supply path, or content for the Manager status record (Manager only). Reuse idempotencyKey on retry. Use pinAsPlan for the current plan and addressedComments for comments resolved by this revision.";
             }
             agent_tool_names::ARTIFACT_GET_PLAN => {
-                tool.description = "Read your work item's pinned plan, answers, open comments and picked options. With none on your item, the nearest ancestor's plan inside your project is returned (inheritedFromItemId, read only). livingDocs lists the project's Living Doc rows you may read. Call at chat start and build on the pinned revision when present.";
+                tool.description = "Read your item's pinned plan, answers, comments, picked options; else the nearest project ancestor's plan (inheritedFromItemId, read only). livingDocs: readable Living Doc rows. Call at chat start.";
             }
             agent_tool_names::CREATE_USER_ACTION_REQUEST => {
                 tool.description = "Ask the user in chat and in Required Actions when this item is blocked. Use a one-line request, detail for context and dedupeKey per topic (updates an open request; replaces idempotencyKey). Options use id and label. Link targets use type and id (artifact/chat), path and optional line (file), optional branch (diff), or url (pr/url).";
