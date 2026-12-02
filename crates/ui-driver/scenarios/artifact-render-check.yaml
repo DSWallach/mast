@@ -12,7 +12,7 @@ screenshot: on-fail
 steps:
   - open: { chat: "Review the workspace" }
     caption: Open the seeded chat attached to the fixture worktree.
-  - expect: { text: "Walk me through the design.", within: "#transcript-region" }
+  - expect: { text: "Review the workspace layout.", within: "#transcript-region" }
     criterion: chat-loaded
     caption: The chat transcript loads before invoking artifact_render_check.
   - artifact_render_check:
@@ -20,7 +20,7 @@ steps:
       screenshots: true
       max_bytes: 4096
     caption: artifact_render_check routes to the UI executor and returns <=4 KiB with a local PNG path.
-  - expect: { text: "Walk me through the design.", within: "#transcript-region" }
+  - expect: { text: "Review the workspace layout.", within: "#transcript-region" }
     criterion: render-check-compact
     caption: The compact check completed without an error and the UI still shows the chat.
   - artifact_render_check:
@@ -29,6 +29,6 @@ steps:
       max_bytes: 4096
       expect_omitted: true
     caption: Even with 25 long probe warnings the reply stays within 4 KiB and bounds warnings.
-  - expect: { text: "Walk me through the design.", within: "#transcript-region" }
+  - expect: { text: "Review the workspace layout.", within: "#transcript-region" }
     criterion: render-check-budget-cap
     caption: The budget-stress check completed and the UI is still responsive.
