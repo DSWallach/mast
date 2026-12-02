@@ -1839,18 +1839,19 @@ impl QuotaBroker {
         let now = self.clock.now();
         let cfg = self.config();
         let current_before = state.current;
-        let current_fraction = current_before.and_then(|c| {
-            let model = (c == pinned).then_some(model).flatten();
-            self.dispatchable_in_for_model(&state, c, &Source::Default, model, now)
-                .filter(|f| fits(*f, cost, cfg.hard_cap_for(c)))
-        });
+        let model_for = |p| (p == pinned).then_some(model).flatten();
+        let below_soft = |p| {
+            state.effective_in_for_model(p, &Source::Default, model_for(p))
+                .is_some_and(|fraction| fraction < cfg.soft_cap)
+        };
+        let can_dispatch = |p| {
+            self.dispatchable_in_for_model(&state, p, &Source::Default, model_for(p), cost, now)
+                .is_some_and(|(fraction, scaled_cost)| fits(fraction, scaled_cost, cfg.hard_cap_for(p)))
+        };
+        let current_fits = current_before.is_some_and(can_dispatch);
         let current_eligible = current_before.is_some_and(|c| eligible.contains(&c));
-        let below_soft_exists = eligible.iter().any(|&p| {
-            let model = (p == pinned).then_some(model).flatten();
-            self.dispatchable_in_for_model(&state, p, &Source::Default, model, now)
-                .is_some_and(|f| fits(f, cost, cfg.hard_cap_for(p)) && f < cfg.soft_cap)
-        });
-        let pinned_fraction = self.dispatchable_in_for_model(&state, pinned, &Source::Default, model, now);
+        let below_soft_exists = eligible.iter().any(|&p| can_dispatch(p) && below_soft(p));
+        let pinned_fits = can_dispatch(pinned);
         let decision = self.decide_locked(&mut state, cfg.policy, pinned, model, cost, now, eligible);
         let Decision::Dispatch(to) = decision else {
             return (decision, None);
@@ -1858,9 +1859,8 @@ impl QuotaBroker {
         if to == pinned {
             return (decision, None);
         }
-        let pinned_fits = pinned_fraction.is_some_and(|f| fits(f, cost, cfg.hard_cap_for(pinned)));
         let to_below_soft = state
-            .effective_in_for_model(to, &Source::Default, None)
+            .effective_in_for_model(to, &Source::Default, model_for(to))
             .is_some_and(|f| f < cfg.soft_cap);
         let soft = pct(cfg.soft_cap);
         // The rule in `decide_balanced`: among eligible providers with a fresh
@@ -1874,7 +1874,7 @@ impl QuotaBroker {
             ),
             (None, _) => "no current provider yet, so weighted round-robin over eligible providers that fit, by headroom".to_owned(),
             (Some(c), _) => {
-                if current_eligible && current_fraction.is_some() && below_soft_exists {
+                if current_eligible && current_fits && below_soft_exists {
                     format!(
                         "{} is at or past the {soft} soft cap, so weighted round-robin is restricted to eligible providers below it, by headroom",
                         c.display()
@@ -1884,7 +1884,7 @@ impl QuotaBroker {
                         "{} is not eligible for this launch (its login or capabilities do not match), so weighted round-robin over eligible providers that fit, by headroom",
                         c.display()
                     )
-                } else if current_fraction.is_none() {
+                } else if !current_fits {
                     let current_model = (c == pinned).then_some(model).flatten();
                     format!(
                         "{}, so weighted round-robin over eligible providers that fit, by headroom",
@@ -1930,7 +1930,7 @@ impl QuotaBroker {
             return format!("{name} has no usable reading");
         };
         let stale = self.is_stale_in(state, provider, &Source::Default, now);
-        let Some((_, limiting)) = evaluate_reading_for_model(state, provider, &Source::Default, reading, model, 0.0) else {
+        let Some((_, limiting)) = evaluate_reading_for_model(state, provider, &Source::Default, reading, model, cost) else {
             return format!("{name} has an unreadable usage figure");
         };
         let label = source_label(reading, limiting.ordinal)
@@ -1938,18 +1938,18 @@ impl QuotaBroker {
             .unwrap_or_else(|| "usage".to_owned());
         // Round up when the verdict is "no" and down when it is "yes", so the
         // sum shown always agrees with it.
-        let fit = fits(limiting.used + limiting.pending, cost, cap);
+        let fit = fits(limiting.used + limiting.pending, limiting.cost, cap);
         let up = !fit;
         let (u, f, c) = (
             tenths(limiting.used, up),
             tenths(limiting.pending, up),
-            tenths(cost, up),
+            tenths(limiting.cost, up),
         );
         // A refusal whose rounded total would only tie the cap (f32 noise, or
         // used + in flight already at the cap) shows the exact total and the
         // comparison instead, so the figure never contradicts the verdict.
         let (total, versus) = if !fit && u + f + c <= tenths(cap, true) {
-            let exact = (f64::from(limiting.used) + f64::from(limiting.pending) + f64::from(cost)) * 100.0;
+            let exact = (f64::from(limiting.used) + f64::from(limiting.pending) + f64::from(limiting.cost)) * 100.0;
             let digits = format!("{exact:.6}");
             let digits = digits.trim_end_matches('0').trim_end_matches('.');
             let op = if exact > f64::from(cap) * 100.0 + 1e-9 { ">" } else { ">=" };
