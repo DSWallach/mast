@@ -794,6 +794,25 @@ impl WorkOutlineActions {
         }
     }
 
+    /// `ReparentChat`: make a chat a child of another (or detach it). The
+    /// host replays a retry that finds the chat already there.
+    pub(crate) fn reparent_chat(
+        &self,
+        params: mast_proto::ReparentChatParams,
+    ) -> Task<Result<mast_proto::ReparentChatReply, WorkOutlineError>> {
+        match serde_json::to_value(&params) {
+            Ok(value) => self.call(
+                methods::REPARENT_CHAT,
+                value,
+                decode_json::<mast_proto::ReparentChatReply>,
+            ),
+            Err(error) => Task::ready(Err(WorkOutlineError::new(
+                WorkOutlineErrorCode::Invalid,
+                error.to_string(),
+            ))),
+        }
+    }
+
     /// `ContinueChatForWorkItem`: queue the next Turn of an existing Chat
     /// with ids derived from `operationId` (message `derive_id(op,
     /// "message")`, command `derive_id(op, "command")`). The host pins the

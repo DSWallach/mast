@@ -95,6 +95,8 @@ pub(crate) enum MenuAction {
     TogglePersonalAssistant(String),
     ArchiveChat(String),
     HandOffChat(String),
+    /// Move a chat under another chat (`Some`) or detach it (`None`).
+    ReparentChat(String, Option<String>),
     /// Open the chat an archived chat was handed off to.
     OpenSuccessor(String),
     /// Open a side chat of this Chat in its right pane.
@@ -160,6 +162,7 @@ impl MenuAction {
             | Self::RevokeAdmin(_)
             | Self::TogglePersonalAssistant(_)
             | Self::HandOffChat(_)
+            | Self::ReparentChat(..)
             | Self::OpenSuccessor(_)
             | Self::AskOnSide(_)
             | Self::HideSpace(_)

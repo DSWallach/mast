@@ -278,6 +278,24 @@ impl Shell {
                 MenuAction::HandOffChat(chat_id.clone()),
             ));
         }
+        if !is_manager && !chat.archived {
+            for (parent, title) in self.reparent_targets(&chat_id, cx) {
+                menu.entries.push(MenuEntry::new(
+                    "move-under-chat",
+                    format!("Move under {title}"),
+                    icons::CHAT_ROUND_LINE,
+                    MenuAction::ReparentChat(chat_id.clone(), Some(parent)),
+                ));
+            }
+            if chat.parent_chat_id.is_some() {
+                menu.entries.push(MenuEntry::new(
+                    "detach-from-parent",
+                    "Detach from parent chat",
+                    icons::CHAT_ROUND_LINE,
+                    MenuAction::ReparentChat(chat_id.clone(), None),
+                ));
+            }
+        }
         if !is_manager
             && chat.archived
             && let Some(successor) = self.hand_off_successor(&chat_id, cx)
@@ -580,6 +598,7 @@ impl Shell {
             }),
             MenuAction::ArchiveChat(chat_id) => self.archive_chat(chat_id, cx),
             MenuAction::HandOffChat(chat_id) => self.open_hand_off(chat_id, cx),
+            MenuAction::ReparentChat(chat_id, parent) => self.reparent_chat(chat_id, parent, cx),
             MenuAction::OpenSuccessor(chat_id) => self.open_chat(chat_id, cx),
             MenuAction::AskOnSide(chat_id) => self.ask_on_side(chat_id, None, cx),
             MenuAction::HideSpace(space_id) => {

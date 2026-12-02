@@ -57,6 +57,56 @@ impl Shell {
         })
     }
 
+    /// Live Manager and Lead chats of the chat's Space that it could move under:
+    /// not itself, not already its parent, and not one of its own descendants.
+    pub(super) fn reparent_targets(&self, chat_id: &str, cx: &App) -> Vec<(String, String)> {
+        let state = self.state.read(cx);
+        let Some(chat) = state.chats.iter().find(|c| c.id == chat_id) else { return Vec::new() };
+        let descends_from_chat = |mut id: &str| {
+            for _ in 0..=state.chats.len() {
+                if id == chat_id { return true; }
+                match state.chats.iter().find(|c| c.id == id).and_then(|c| c.parent_chat_id.as_deref()) {
+                    Some(parent) => id = parent,
+                    None => return false,
+                }
+            }
+            true
+        };
+        let mut targets = Vec::new();
+        for space in &state.spaces {
+            if chat.space_id.as_deref() != Some(space.id.as_str()) { continue; }
+            let Some(snapshot) = state.work_outline(&space.id).snapshot() else { continue };
+            for role in &snapshot.standing_roles {
+                let Some(holder) = role.current_chat_id.as_deref() else { continue };
+                if chat.parent_chat_id.as_deref() == Some(holder) || descends_from_chat(holder) { continue; }
+                if let Some(target) = state.chats.iter().find(|c| c.id == holder && !c.archived) {
+                    let title = target.title.clone().filter(|t| !t.is_empty()).unwrap_or_else(|| holder.to_owned());
+                    if !targets.iter().any(|(id, _)| id == holder) {
+                        targets.push((holder.to_owned(), title));
+                    }
+                }
+            }
+        }
+        targets
+    }
+
+    pub(super) fn reparent_chat(&mut self, chat_id: String, parent: Option<String>, cx: &mut Context<Self>) {
+        let task = self.state.read(cx).work_outline_actions().reparent_chat(mast_proto::ReparentChatParams {
+            chat_id,
+            parent_chat_id: parent,
+            operation_id: crate::work_outline::actions::new_operation_id(),
+            target_device_id: None,
+        });
+        cx.spawn(async move |_, _| {
+            // The registry change reaches the chat list through its own watch;
+            // a refusal has nowhere to show here yet, so it is only logged.
+            if let Err(error) = task.await {
+                tracing::warn!(error = %error.message, "could not reparent the chat");
+            }
+        })
+        .detach();
+    }
+
     pub(super) fn open_hand_off(&mut self, chat_id: String, cx: &mut Context<Self>) {
         let state = self.state.read(cx);
         let Some(chat) = state.chats.iter().find(|chat| chat.id == chat_id && !chat.archived && !chat.is_standing_role_predecessor()) else { return };
