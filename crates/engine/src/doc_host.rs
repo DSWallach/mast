@@ -956,7 +956,28 @@ impl ChatDocHandle {
         rx
     }
 
-    #[cfg(test)]
+    /// The entry with its turn origin forced to agent-led, when it must be: a
+/// command another chat sent (`source_chat_id`) or an automatic message. `None`
+/// when the entry already says what it is.
+pub(crate) fn agent_led_entry(entry: &SessionCommandEntry) -> Option<SessionCommandEntry> {
+    let from_agent = entry.source_chat_id.is_some();
+    let mut owned = entry.clone();
+    let requests = match &mut owned.payload {
+        SessionCommandPayload::AutoMessage { request, .. } => Some((request, true)),
+        SessionCommandPayload::Run { request, .. }
+        | SessionCommandPayload::RunWithInstructions { request, .. }
+        | SessionCommandPayload::RetryProviderTurn { request, .. } => Some((request, from_agent)),
+        _ => None,
+    };
+    let (request, force) = requests?;
+    if !force || request.origin.is_agent() {
+        return None;
+    }
+    request.origin = mast_proto::TurnOrigin::Agent;
+    Some(owned)
+}
+
+#[cfg(test)]
     pub(crate) fn message_watcher_count(&self) -> usize {
         self.messages_tx.receiver_count()
     }
@@ -3511,7 +3532,7 @@ impl DocHost {
                         row.attachments.len(), row.attachments.join(", ")));
                 }
                 if let Err(error) = self.queue_message_inner(
-                    target, &text, Vec::new(), row.hold_for_turn_end, true, Some(&row.id), None,
+                    target, &text, Vec::new(), row.hold_for_turn_end, true, Some(&row.id), None, mast_proto::TurnOrigin::Agent,
                 ) {
                     tracing::warn!(chat = %source, %error, "a queued message could not be forwarded to the successor yet");
                     outcome = QueueForward::Retry;
@@ -4463,7 +4484,7 @@ impl DocHost {
         attachments: Vec<String>,
         hold_for_turn_end: bool,
     ) -> Result<String, EngineError> {
-        self.queue_message_inner(chat_id, text, attachments, hold_for_turn_end, true, None, None)
+        self.queue_message_inner(chat_id, text, attachments, hold_for_turn_end, true, None, None, mast_proto::TurnOrigin::Agent)
     }
 
     /// Preserve a submitting client's identity across a lost acknowledgement.
@@ -4481,7 +4502,7 @@ impl DocHost {
         {
             return Ok(id.to_owned());
         }
-        self.queue_message_inner(chat_id, text, attachments, hold_for_turn_end, true, Some(id), None)
+        self.queue_message_inner(chat_id, text, attachments, hold_for_turn_end, true, Some(id), None, mast_proto::TurnOrigin::Agent)
     }
 
     /// Serialize a composer submission with source-queue draining and Manager
@@ -4489,6 +4510,18 @@ impl DocHost {
     pub async fn queue_user_message(
         &self, chat_id: &str, id: Option<&str>, text: &str,
         attachments: Vec<String>, hold_for_turn_end: bool, source_chat_id: Option<String>,
+    ) -> Result<String, EngineError> {
+        self.queue_message_from(chat_id, id, text, attachments, hold_for_turn_end, source_chat_id, mast_proto::TurnOrigin::Agent).await
+    }
+
+    /// [`Self::queue_user_message`] with the turn's origin stated by the
+    /// caller. Only the composer says `User`; a sender chat always makes the
+    /// row agent-led whatever the caller claims.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn queue_message_from(
+        &self, chat_id: &str, id: Option<&str>, text: &str,
+        attachments: Vec<String>, hold_for_turn_end: bool, source_chat_id: Option<String>,
+        origin: mast_proto::TurnOrigin,
     ) -> Result<String, EngineError> {
         let handle = self.open(chat_id)?;
         let _drain = handle.drain_lock.lock().await;
@@ -4514,7 +4547,7 @@ impl DocHost {
                 { return Ok(id.to_owned()); }
             }
         }
-        self.queue_message_inner(target, text, attachments, hold_for_turn_end, true, id, source_chat_id)
+        self.queue_message_inner(target, text, attachments, hold_for_turn_end, true, id, source_chat_id, origin)
     }
 
     /// Queue an instruction-only note from agent chat `source_chat_id`. It
@@ -4559,7 +4592,7 @@ impl DocHost {
         let now = now_ms();
         {
             let _ingress = lock(&target_handle.work_ingress);
-            target_handle.doc.push_queued(&QueuedMessage {
+            target_handle.doc.push_queued(&QueuedMessage { origin: Default::default(),
                 id: id.to_owned(),
                 text: text.to_owned(),
                 attachments: Vec::new(),
@@ -4585,7 +4618,7 @@ impl DocHost {
         text: &str,
         message_id: &str,
     ) -> Result<String, EngineError> {
-        self.queue_message_inner(chat_id, text, Vec::new(), false, false, Some(message_id), None)
+        self.queue_message_inner(chat_id, text, Vec::new(), false, false, Some(message_id), None, mast_proto::TurnOrigin::Agent)
     }
 
     /// Thin build-queue wake entry point (W3-T1): a batched `build_jobs` completion message,
@@ -4613,7 +4646,7 @@ impl DocHost {
         if self.sessions().is_some_and(|sessions| sessions.agent_tokens().manager_status().test_hook("queue", chat_id)) {
             return Err(EngineError::Other("injected context queue failure".into()));
         }
-        self.queue_message_inner(chat_id, text, Vec::new(), true, false, Some(id), None)
+        self.queue_message_inner(chat_id, text, Vec::new(), true, false, Some(id), None, mast_proto::TurnOrigin::Agent)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4626,8 +4659,9 @@ impl DocHost {
         from_user: bool,
         message_id: Option<&str>,
         source_chat_id: Option<String>,
+        origin: mast_proto::TurnOrigin,
     ) -> Result<String, EngineError> {
-        self.queue_message_core(chat_id, text, attachments, hold_for_turn_end, from_user, message_id, source_chat_id, true)
+        self.queue_message_core(chat_id, text, attachments, hold_for_turn_end, from_user, message_id, source_chat_id, origin, true)
     }
 
     /// [`Self::queue_message_inner`]. `refresh_directives` brings the chat's
@@ -4646,6 +4680,7 @@ impl DocHost {
         from_user: bool,
         message_id: Option<&str>,
         source_chat_id: Option<String>,
+        origin: mast_proto::TurnOrigin,
         refresh_directives: bool,
     ) -> Result<String, EngineError> {
         self.preflight_manager_host(chat_id)?;
@@ -4692,7 +4727,7 @@ impl DocHost {
         {
             let _ingress = lock(&handle.work_ingress);
             handle.doc.push_queued_marked(
-                &QueuedMessage {
+                &QueuedMessage { origin: Default::default(),
                     id: id.clone(),
                     text: text.to_string(),
                     attachments,
@@ -4701,6 +4736,7 @@ impl DocHost {
                     issued_at: now_ms(),
                     edited_at: None,
                     delivery_gate: None,
+                    origin: if source_chat_id.is_some() { mast_proto::TurnOrigin::Agent } else { origin },
                     source_chat_id,
                 },
                 instructions.as_ref(),
@@ -6074,6 +6110,8 @@ impl DocHost {
         request.prompt = prompt;
         request.resume = None; // dispatch re-derives the harness session
         request.attachments = item.attachments.clone();
+        // The row says who started the turn; the last run's origin never carries over.
+        request.origin = item.origin;
         // The captured revision, resolved and verified now (bounded wait while
         // it syncs). A row without one takes its Turn's revision from the
         // Execution Session in dispatch — never dropped, never the newest.
@@ -7587,6 +7625,10 @@ impl DocHost {
         entry: &SessionCommandEntry,
     ) -> Result<(SessionCommandStatus, Option<String>), EngineError> {
         let chat_id = &handle.chat_id;
+        // A command another chat sent, or an automatic message, is agent-led
+        // whatever origin its request claims.
+        let agent_led = agent_led_entry(entry);
+        let entry = agent_led.as_ref().unwrap_or(entry);
         let _delivery = if matches!(&entry.payload,
             SessionCommandPayload::Run { .. } | SessionCommandPayload::RunWithInstructions { .. }
             | SessionCommandPayload::Steer { .. } | SessionCommandPayload::AutoMessage { .. }
@@ -7805,6 +7847,8 @@ impl DocHost {
                     ));
                 };
                 request.prompt = respond_input_prompt(&questions, &validated_answers);
+                // The user's own answer to a question.
+                request.origin = mast_proto::TurnOrigin::User;
                 request.resume = None; // dispatch re-derives the harness session
                 request.attachments = Vec::new();
                 self.apply_chat_approval(chat_id, &mut request);
@@ -8004,7 +8048,7 @@ impl DocHost {
             }
             None => crate::directives::render::directive_cleared_message(),
         };
-        self.queue_message_core(chat_id, &text, Vec::new(), true, false, Some(id.as_str()), None, false)?;
+        self.queue_message_core(chat_id, &text, Vec::new(), true, false, Some(id.as_str()), None, mast_proto::TurnOrigin::Agent, false)?;
         lock(queued).insert(id);
         Ok(())
     }
@@ -8236,7 +8280,7 @@ impl DocHost {
                     ));
                 }
                 handle.doc.push_queued_with_instructions(
-                    &QueuedMessage {
+                    &QueuedMessage { origin: Default::default(),
                         id: message_id.clone(),
                         text: request.prompt.clone(),
                         attachments: request.attachments.clone(),
@@ -8838,7 +8882,7 @@ impl DocHost {
                     && !is_revival_command(entry)
                     && !prompt.trim_start().starts_with(mast_proto::SYSTEM_MESSAGE_PREFIX);
                 let queued = sessions.unless_awaiting_input(chat_id, ||
-                    handle.doc.push_queued_marked(&QueuedMessage {
+                    handle.doc.push_queued_marked(&QueuedMessage { origin: Default::default(),
                         id: message_id.to_owned(), text: prompt.to_owned(), attachments: request.attachments.clone(),
                         hold_for_turn_end: true, issued_by: entry.issued_by.clone(),
                         issued_at: entry.issued_at, edited_at: None, delivery_gate: None,
@@ -8900,7 +8944,7 @@ impl DocHost {
         let handle = self.open(chat_id)?;
         let id = message_id.map(str::to_string).unwrap_or_else(new_id);
         handle.doc.push_queued_marked(
-            &QueuedMessage {
+            &QueuedMessage { origin: Default::default(),
                 id,
                 text: prompt.to_string(),
                 attachments: Vec::new(),
@@ -9197,7 +9241,7 @@ impl DocHost {
             None => chat.cwd.unwrap_or_default(),
         };
         let config = chat.config;
-        Some(mast_proto::RunRequest { scheduled_task: None, scheduled_notion_writes: None, approval_rules: config.as_ref().is_some_and(|c| c.approval_rules),
+        Some(mast_proto::RunRequest { origin: Default::default(), scheduled_task: None, scheduled_notion_writes: None, approval_rules: config.as_ref().is_some_and(|c| c.approval_rules),
             prompt: prompt.to_string(),
             harness: config.as_ref().map(|c| c.harness),
             model: config.as_ref().and_then(|c| c.model.clone()),
@@ -9993,7 +10037,7 @@ mod held_release_decision_tests {
 
     /// A held note, written straight to the queue: `hold_message` needs a workspace to follow
     /// hand-offs, which these document-level tests do not wire.
-    fn held_row(id: &str, text: &str) -> QueuedMessage {
+    fn held_row(id: &str, text: &str) -> QueuedMessage { origin: Default::default(),
         let mut row = QueuedMessage::new(id, text, "writer");
         row.delivery_gate = Some(QueueDeliveryGate::HeldUntilWork { since_ms: now_ms() });
         row.source_chat_id = Some("mgr".into());
@@ -10058,7 +10102,7 @@ mod held_release_decision_tests {
         let command = |id: &str| SessionCommandEntry {
             id: id.into(),
             payload: SessionCommandPayload::Run {
-                request: mast_proto::RunRequest {
+                request: mast_proto::RunRequest { origin: Default::default(),
                     scheduled_task: None,
                     scheduled_notion_writes: None,
                     approval_rules: false,

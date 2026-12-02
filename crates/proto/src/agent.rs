@@ -199,9 +199,32 @@ pub struct ModelOptionChoice {
     pub label: String,
 }
 
+/// Who started a provider turn. Mast's quota caps only ever hold an
+/// agent-led turn: a message the user typed in the composer is always sent on
+/// the chat's own route. The default is `Agent`, so a turn that does not say
+/// otherwise stays under the caps (fail closed); only the composer path and
+/// rows a person typed set `User`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TurnOrigin {
+    User,
+    #[default]
+    Agent,
+}
+
+impl TurnOrigin {
+    pub fn is_agent(&self) -> bool {
+        matches!(self, TurnOrigin::Agent)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunRequest {
+    /// Who started this turn; see [`TurnOrigin`]. Absent on the wire means
+    /// agent-led.
+    #[serde(default, skip_serializing_if = "TurnOrigin::is_agent")]
+    pub origin: TurnOrigin,
     pub prompt: String,
     /// The harness picked at send time. Rides the command plane so
     /// claim-on-first-command (chat row still in flight on the registry

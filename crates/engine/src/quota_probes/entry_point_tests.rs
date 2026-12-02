@@ -2823,3 +2823,177 @@ async fn claude_reviewer_starts_during_rate_limit_and_ignores_worker_current_pro
     assert_eq!(fixture.starts(review_prompt), [HarnessId::ClaudeCode]);
     fixture.core.shutdown().await;
 }
+
+/// A chat whose first turn finished, then the quota reading rises to `used`.
+async fn chat_at(fixture: &Fixture, operation: &str, used: f32) -> String {
+    fixture.reading(Provider::ClaudeCode, 0.30);
+    let chat = fixture
+        .create(&Fixture::args(operation, &format!("quota fixture {operation} first")))
+        .await
+        .unwrap()
+        .chat_id;
+    fixture.wait_for_first_completion(&chat).await;
+    fixture.reading(Provider::ClaudeCode, used);
+    fixture.clock.advance(Duration::from_secs(90));
+    fixture.poll();
+    chat
+}
+
+fn hold_notices(fixture: &Fixture, chat: &str) -> Vec<String> {
+    fixture
+        .core
+        .doc_host
+        .open(chat)
+        .unwrap()
+        .doc()
+        .read_entries()
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.id)
+        .filter(|id| id.starts_with("provider-quota-hold:"))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_user_typed_queue_row_goes_out_at_the_hard_cap_and_the_freeze_cap() {
+    for (used, operation) in [(1.0, "user-at-hard"), (1.5, "user-at-freeze")] {
+        let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+        let chat = chat_at(&fixture, operation, used).await;
+        let text = format!("quota fixture user row {operation}");
+        let host = &fixture.core.doc_host;
+        host.queue_message_from(
+            &chat, Some("u1"), &text, Vec::new(), true, None, mast_proto::TurnOrigin::User,
+        )
+        .await
+        .unwrap();
+        let handle = host.open(&chat).unwrap();
+        host.drain_queue(&handle).await;
+        fixture.wait_for_start(&text).await;
+        // On the chat's own route, never rerouted, never held.
+        assert_eq!(fixture.starts(&text), [HarnessId::ClaudeCode]);
+        assert!(hold_notices(&fixture, &chat).is_empty());
+        assert!(handle.doc().read_queue().unwrap().is_empty());
+        fixture.core.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn a_user_turn_relayed_from_the_composer_goes_out_at_the_cap() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    let chat = chat_at(&fixture, "user-relay", 1.0).await;
+    let prompt = "quota fixture composer run at the cap";
+    let mut entry = fixture.relayed_run("composer-run", prompt);
+    if let mast_doc::SessionCommandPayload::Run { request, .. } = &mut entry.payload {
+        request.origin = mast_proto::TurnOrigin::User;
+    }
+    assert_ne!(fixture.relay(&chat, &entry).await["outcome"], "held");
+    fixture.wait_for_start(prompt).await;
+    assert_eq!(fixture.starts(prompt), [HarnessId::ClaudeCode]);
+    assert!(hold_notices(&fixture, &chat).is_empty());
+    fixture.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_agent_send_message_at_the_cap_is_still_held_even_if_it_claims_user() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    let chat = chat_at(&fixture, "agent-note", 1.0).await;
+    let text = "quota fixture note from another chat";
+    // A sender chat makes the row agent-led, whatever the caller says.
+    fixture
+        .core
+        .doc_host
+        .queue_message_from(
+            &chat, Some("a1"), text, Vec::new(), true, Some("mgr".into()),
+            mast_proto::TurnOrigin::User,
+        )
+        .await
+        .unwrap();
+    let handle = fixture.core.doc_host.open(&chat).unwrap();
+    for _ in 0..50 {
+        fixture.core.doc_host.drain_queue(&handle).await;
+        if !hold_notices(&fixture, &chat).is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(hold_notices(&fixture, &chat), ["provider-quota-hold:a1"]);
+    assert!(fixture.starts(text).is_empty());
+
+    // The same for a relayed command that carries a sender chat.
+    let prompt = "quota fixture relayed agent run";
+    let mut entry = fixture.relayed_run("agent-run", prompt);
+    entry.source_chat_id = Some("mgr".into());
+    if let mast_doc::SessionCommandPayload::Run { request, .. } = &mut entry.payload {
+        request.origin = mast_proto::TurnOrigin::User;
+    }
+    assert_eq!(fixture.relay(&chat, &entry).await["outcome"], "held");
+    assert!(fixture.starts(prompt).is_empty());
+    fixture.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_wake_message_at_the_cap_is_still_held() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    let chat = chat_at(&fixture, "wake-held", 1.0).await;
+    let text = "quota fixture worker updates wake";
+    fixture.core.doc_host.queue_event_message(&chat, text, "wake1").unwrap();
+    let handle = fixture.core.doc_host.open(&chat).unwrap();
+    for _ in 0..50 {
+        fixture.core.doc_host.drain_queue(&handle).await;
+        if !hold_notices(&fixture, &chat).is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(hold_notices(&fixture, &chat), ["provider-quota-hold:wake1"]);
+    assert!(fixture.starts(text).is_empty());
+    fixture.core.shutdown().await;
+}
+
+#[test]
+fn an_auto_continue_message_is_agent_led_even_if_its_request_says_user() {
+    let fixture_entry = |payload| mast_doc::SessionCommandEntry {
+        id: "e".into(),
+        payload,
+        issued_by: "dev".into(),
+        issued_at: 0,
+        based_on: None,
+        expires_at: None,
+        status: SessionCommandStatus::Pending,
+        resolution: None,
+        source_chat_id: None,
+    };
+    let user_request = || {
+        RunRequest {
+            origin: mast_proto::TurnOrigin::User,
+            scheduled_task: None,
+            scheduled_notion_writes: None,
+            approval_rules: false,
+            prompt: "p".into(),
+            harness: Some(HarnessId::ClaudeCode),
+            model: None,
+            reasoning: None,
+            model_options: Default::default(),
+            cwd: "/tmp".into(),
+            sandbox: SandboxLevel::WorkspaceWrite,
+            auto_approve: false,
+            attachments: Vec::new(),
+            worktree: None,
+            resume: None,
+            fork_from: None,
+            instructions: None,
+        }
+    };
+    let auto = fixture_entry(mast_doc::SessionCommandPayload::AutoMessage {
+        request: user_request(),
+        message_id: "m".into(),
+        instructions: None,
+    });
+    let forced = crate::doc_host::agent_led_entry(&auto).expect("auto messages are forced");
+    assert!(matches!(&forced.payload, mast_doc::SessionCommandPayload::AutoMessage { request, .. } if request.origin.is_agent()));
+    // A composer run with no sender stays a user turn; one with a sender does not.
+    let mut run = fixture_entry(mast_doc::SessionCommandPayload::Run { request: user_request(), message_id: "m".into() });
+    assert!(crate::doc_host::agent_led_entry(&run).is_none());
+    run.source_chat_id = Some("mgr".into());
+    assert!(crate::doc_host::agent_led_entry(&run).is_some());
+}

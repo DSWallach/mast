@@ -1277,6 +1277,9 @@ impl SessionsEngine {
                 // A fork happens once, on a side chat's first run; any re-run
                 // resumes (or decides afresh) instead.
                 request.fork_from = None;
+                // A new turn built from this config says for itself who
+                // started it; the last turn's origin never carries over.
+                request.origin = mast_proto::TurnOrigin::Agent;
                 request
             })
     }
@@ -1795,6 +1798,7 @@ impl SessionsEngine {
                             operation_id: &user_id,
                             chat_id,
                             command_id: command_id.as_deref(),
+                            origin: request.origin,
                         },
                         harness_id,
                         request.model.as_deref(),
@@ -1808,6 +1812,9 @@ impl SessionsEngine {
                 } else {
                     None
                 };
+                if quota.is_some() && !mid_turn {
+                    self.inner.note_user_quota_warning(chat_id, command_id.as_deref().unwrap_or(&user_id));
+                }
                 if quota.is_some()
                     && !mid_turn
                     && crate::quota_probes::provider_untracked(harness_id)
@@ -2875,7 +2882,7 @@ impl SessionsEngine {
             .or_else(|| host.request_from_chat_row(chat_id, prompt))
             .or_else(|| {
                 let (_, cwd) = self.inner.journal_harness_session(chat_id)?;
-                Some(RunRequest { scheduled_task: None, scheduled_notion_writes: None, approval_rules: false,
+                Some(RunRequest { origin: Default::default(), scheduled_task: None, scheduled_notion_writes: None, approval_rules: false,
                     prompt: String::new(), harness: None, model: None, reasoning: None,
                     model_options: Default::default(), cwd,
                     sandbox: mast_proto::SandboxLevel::WorkspaceWrite, auto_approve: false,
@@ -3219,6 +3226,22 @@ impl Inner {
             return None;
         }
         self.turn_quota.get()
+    }
+
+    /// A non-blocking notice for a turn the user typed that went out past a
+    /// quota cap. The turn is already on its way; nothing waits on this.
+    fn note_user_quota_warning(&self, chat_id: &str, attempt_id: &str) {
+        let Some(text) = self.turn_gate().and_then(|gate| gate.take_user_warning(attempt_id)) else {
+            return;
+        };
+        let Some(handle) = self.doc_host().and_then(|host| host.open(chat_id).ok()) else {
+            return;
+        };
+        if let Err(error) =
+            handle.write_system_notice(&format!("provider-quota-warning:{attempt_id}"), &text, now_ms())
+        {
+            tracing::warn!(chat = %chat_id, %error, "could not record the quota warning");
+        }
     }
 
     /// The visible label for a turn that started without a quota check
@@ -4995,6 +5018,7 @@ async fn drive_run(
                     operation_id: &resume_state.user_message_id,
                     chat_id: &chat_id,
                     command_id,
+                    origin: request.origin,
                 },
                 harness_id,
                 request.model.as_deref(),
@@ -5006,6 +5030,7 @@ async fn drive_run(
             match admitted {
                 Ok(admitted) => {
                     permit = admitted;
+                    inner.note_user_quota_warning(&chat_id, attempt_id);
                     if crate::quota_probes::provider_untracked(harness_id) {
                         inner.note_provider_untracked(&chat_id, attempt_id, harness_id);
                     }
@@ -7054,7 +7079,7 @@ mod tests {
     }
 
     fn request() -> RunRequest {
-        RunRequest { scheduled_task: None, scheduled_notion_writes: None, approval_rules: false,
+        RunRequest { origin: Default::default(), scheduled_task: None, scheduled_notion_writes: None, approval_rules: false,
             prompt: "first".into(),
             harness: None,
             model: Some("grok-4.6".into()),

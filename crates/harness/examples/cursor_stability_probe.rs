@@ -31,7 +31,7 @@ async fn turn(
             rx
         }),
     };
-    let request = RunRequest { scheduled_task: None, scheduled_notion_writes: None, approval_rules: false,
+    let request = RunRequest { origin: Default::default(), scheduled_task: None, scheduled_notion_writes: None, approval_rules: false,
         prompt,
         harness: None,
         model: Some(
@@ -153,7 +153,7 @@ async fn parked(harness: &CursorHarness, count: usize) {
             rx
         }),
     };
-    let request = RunRequest { scheduled_task: None, scheduled_notion_writes: None, approval_rules: false,
+    let request = RunRequest { origin: Default::default(), scheduled_task: None, scheduled_notion_writes: None, approval_rules: false,
         prompt: format!(
             "Remember this exact token: {nonce}. Reply only that token. Do not use tools or files."
         ),
@@ -265,7 +265,7 @@ async fn burst(harness: &CursorHarness, count: usize, cancel: bool) {
             rx
         }),
     };
-    let request = RunRequest { scheduled_task: None, scheduled_notion_writes: None, approval_rules: false,
+    let request = RunRequest { origin: Default::default(), scheduled_task: None, scheduled_notion_writes: None, approval_rules: false,
         prompt: if cancel {
             format!(
                 "Remember token {nonce}. First run shell command `sleep 30`, then reply only {nonce}."
@@ -405,7 +405,7 @@ async fn history(harness: &CursorHarness, count: usize) {
             rx
         }),
     };
-    let request = RunRequest { scheduled_task: None, scheduled_notion_writes: None, approval_rules: false,
+    let request = RunRequest { origin: Default::default(), scheduled_task: None, scheduled_notion_writes: None, approval_rules: false,
         prompt: format!(
             "Remember this token in conversation history: {}. Run shell command `sleep 3`, then reply only the token. Every later user message adds a token; retain them all without writing files.",
             tokens[0]

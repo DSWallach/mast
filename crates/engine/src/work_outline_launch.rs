@@ -3547,7 +3547,7 @@ No active workers.");
 
 /// A Turn's request from a prompt, a chat config, and a cwd.
 fn prompt_request(prompt: &WorkItemPrompt, config: Option<&ChatConfig>, cwd: &str) -> RunRequest {
-    RunRequest { scheduled_task: None, scheduled_notion_writes: None, approval_rules: config.is_some_and(|c| c.approval_rules),
+    RunRequest { origin: Default::default(), scheduled_task: None, scheduled_notion_writes: None, approval_rules: config.is_some_and(|c| c.approval_rules),
         prompt: crate::doc_host::queued_message_prompt(&prompt.text, &prompt.attachments),
         harness: config.map(|c| c.harness),
         model: config.and_then(|c| c.model.clone()),

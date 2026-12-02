@@ -25,7 +25,7 @@ async fn token_usage_queries_filter_agents_and_reject_unknown_devices() {
         .sessions
         .token_usage()
         .expect("ledger wired at assembly");
-    let request = RunRequest {
+    let request = RunRequest { origin: Default::default(),
         prompt: "fixture".into(),
         harness: Some(HarnessId::Mock),
         model: None,

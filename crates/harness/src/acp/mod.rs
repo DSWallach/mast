@@ -2436,7 +2436,7 @@ mod session_lifecycle_tests {
             context_profile: None,
             approval: None,
         };
-        let request = RunRequest {
+        let request = RunRequest { origin: Default::default(),
             prompt: "scratch-lifecycle".into(),
             harness: None,
             model: None,

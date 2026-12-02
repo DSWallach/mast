@@ -124,7 +124,7 @@ fn run(rig: &Rig, chat: &str, prompt: &str, message_id: &str) {
         .queue_command(
             chat,
             SessionCommandPayload::Run {
-                request: RunRequest {
+                request: RunRequest { origin: Default::default(),
                     scheduled_task: None,
                     scheduled_notion_writes: None,
                     approval_rules: false,

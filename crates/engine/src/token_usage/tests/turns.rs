@@ -29,7 +29,7 @@ fn analysis(store: &TokenUsage) -> (TokenUsageSnapshot, TurnAnalysis) {
 fn turn_profiles_reconcile_with_totals_and_record_session_context() {
     let dir = tempfile::tempdir().unwrap();
     let store = TokenUsage::open(dir.path()).unwrap();
-    let resumed = RunRequest {
+    let resumed = RunRequest { origin: Default::default(),
         resume: Some("native-session".into()),
         ..request()
     };
@@ -103,7 +103,7 @@ fn turn_profiles_reconcile_with_totals_and_record_session_context() {
     );
     store.observe("claude", &done());
 
-    let codex = RunRequest {
+    let codex = RunRequest { origin: Default::default(),
         harness: Some(mast_proto::HarnessId::Codex),
         ..request()
     };
@@ -240,7 +240,7 @@ fn turn_profiles_reconcile_with_totals_and_record_session_context() {
 fn legacy_only_turns_keep_cache_and_requests_unknown() {
     let dir = tempfile::tempdir().unwrap();
     let store = TokenUsage::open(dir.path()).unwrap();
-    let cursor = RunRequest {
+    let cursor = RunRequest { origin: Default::default(),
         harness: Some(mast_proto::HarnessId::Cursor),
         ..request()
     };

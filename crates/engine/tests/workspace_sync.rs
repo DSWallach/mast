@@ -146,7 +146,7 @@ where
 }
 
 fn run_request(prompt: &str) -> RunRequest {
-    RunRequest { scheduled_task: None, scheduled_notion_writes: None, approval_rules: false,
+    RunRequest { origin: Default::default(), scheduled_task: None, scheduled_notion_writes: None, approval_rules: false,
         prompt: prompt.into(),
         harness: None,
         model: None,
@@ -467,7 +467,7 @@ async fn claim_resolves_a_worktree_cwd_to_the_repo_root_space() {
         .await
         .expect("create space");
 
-    let request = RunRequest {
+    let request = RunRequest { origin: Default::default(),
         cwd: wt.to_string_lossy().into_owned(),
         ..run_request("go do it")
     };
@@ -500,7 +500,7 @@ async fn claimed_chat_row_records_the_run_harness() {
     let dir = tempfile::tempdir().unwrap();
     let core = assemble(dir.path(), "dev-a");
 
-    let request = RunRequest {
+    let request = RunRequest { origin: Default::default(),
         harness: Some(HarnessId::Cursor),
         ..run_request("go do it")
     };

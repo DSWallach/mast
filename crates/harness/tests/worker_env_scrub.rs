@@ -74,7 +74,7 @@ fn table() -> Vec<(&'static str, Build, &'static [&'static str])> {
 }
 
 fn request(sandbox: SandboxLevel) -> RunRequest {
-    RunRequest {
+    RunRequest { origin: Default::default(),
         scheduled_task: None,
         scheduled_notion_writes: None,
         approval_rules: false,

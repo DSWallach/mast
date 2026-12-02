@@ -135,7 +135,7 @@ fn main() -> anyhow::Result<()> {
     );
     let message = attachments::with_attachments(&body, &paths);
     let queue = vec![
-        mast_doc::QueuedMessage {
+        mast_doc::QueuedMessage { origin: Default::default(),
             id: "queued-review".into(),
             text: body,
             attachments: paths.clone(),
@@ -146,7 +146,7 @@ fn main() -> anyhow::Result<()> {
             delivery_gate: None,
             source_chat_id: None,
         },
-        mast_doc::QueuedMessage {
+        mast_doc::QueuedMessage { origin: Default::default(),
             id: "queued-text".into(),
             text: "Then check the spacing and keyboard navigation.".into(),
             attachments: vec![],

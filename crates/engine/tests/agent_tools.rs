@@ -383,7 +383,7 @@ async fn wait_for<F: FnMut() -> bool>(mut predicate: F, what: &str) {
 
 fn run_command(prompt: &str, cwd: &str) -> SessionCommandPayload {
     SessionCommandPayload::Run {
-        request: RunRequest { scheduled_task: None, scheduled_notion_writes: None, approval_rules: false,
+        request: RunRequest { origin: Default::default(), scheduled_task: None, scheduled_notion_writes: None, approval_rules: false,
             prompt: prompt.into(),
             harness: Some(HarnessId::Mock),
             model: None,
@@ -3173,7 +3173,7 @@ async fn health_archive_keeps_a_standing_role_chat_and_a_chat_with_a_queued_mess
     // An idle chat sends its queue head as the next turn, so a plain row races the check. A row held
     // for review stays queued, which is the state under test.
     let worker = rig.core.doc_host.open(HAND_CHAT).unwrap();
-    worker.doc().push_queued(&mast_doc::QueuedMessage {
+    worker.doc().push_queued(&mast_doc::QueuedMessage { origin: Default::default(),
         id: "ha-queued-message".into(), text: "Follow up".into(), attachments: vec![], hold_for_turn_end: false,
         issued_by: rig.core.device_id.clone(), issued_at: 1, edited_at: None,
         delivery_gate: Some(mast_doc::QueueDeliveryGate::ReviewRequired {
@@ -5909,7 +5909,7 @@ async fn final_handback_rpc_recovers_held_report_and_archives_once() {
         .filter(|event| event.kind == mast_proto::WakeEventKind::WorkerReport).count(), 1);
 
     let worker = core.doc_host.open(ARCHIVE_CHILD).unwrap();
-    worker.doc().push_queued(&mast_doc::QueuedMessage {
+    worker.doc().push_queued(&mast_doc::QueuedMessage { origin: Default::default(),
         id: "pending-worker-message".into(),
         text: "Queued follow-up pending review".into(),
         attachments: vec![],

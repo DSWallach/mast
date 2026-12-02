@@ -954,7 +954,7 @@ impl PrReviewLauncher {
 Work only inside {checkout}: run git and read files there. Never switch branches or check anything out in {} or any other checkout.", space.path
         );
         let prompt = with_agent_suggestions_note(prompt, &config);
-        let request = RunRequest {
+        let request = RunRequest { origin: Default::default(),
             scheduled_task: None,
             scheduled_notion_writes: None,
             approval_rules: config.approval_rules,
@@ -1330,7 +1330,7 @@ Work only inside {checkout}: run git and read files there. Never switch branches
         if let Some(item) = &p.work_item_id {
             self.ensure_assignment(&chat_id, item, op)?;
         }
-        let request = RunRequest {
+        let request = RunRequest { origin: Default::default(),
             scheduled_task: None,
             scheduled_notion_writes: None,
             approval_rules: config.approval_rules,

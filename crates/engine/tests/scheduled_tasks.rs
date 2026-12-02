@@ -2432,7 +2432,7 @@ async fn cleanup_previews_and_archives_only_confirmed_idle_runs_on_the_host() {
     core.workspace.change_sidebar_pin(&SidebarPinChange::Pin {
         session_id: "pinned".into(), before: None, after: None,
     }).unwrap();
-    core.doc_host.open("queued").unwrap().doc().push_queued(&mast_doc::QueuedMessage {
+    core.doc_host.open("queued").unwrap().doc().push_queued(&mast_doc::QueuedMessage { origin: Default::default(),
         id: "queued-message".into(),
         text: "Follow up".into(),
         attachments: vec![],
