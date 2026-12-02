@@ -34,14 +34,18 @@ pub(crate) fn injected_server<'a>(
     tools.filter(|tools| profile.is_none_or(|profile| allows_server(profile, &tools.server_name)))
 }
 
-pub(crate) fn warn_unmapped(harness: HarnessId, name: &str) {
+/// Records that `name` is unsupported on `harness`; true only the first time.
+fn first_unmapped(harness: HarnessId, name: &str) -> bool {
     static WARNED: LazyLock<Mutex<HashSet<(HarnessId, String)>>> =
         LazyLock::new(|| Mutex::new(HashSet::new()));
-    if WARNED
+    WARNED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert((harness, name.to_owned()))
-    {
+}
+
+pub(crate) fn warn_unmapped(harness: HarnessId, name: &str) {
+    if first_unmapped(harness, name) {
         tracing::warn!(
             ?harness,
             capability = name,
@@ -103,5 +107,29 @@ mod tests {
         assert!(allows_server(&profile, "mast-agent"));
         assert!(!allows_server(&profile, "notes"));
         assert!(!allows_server(&profile, "other"));
+    }
+
+    #[test]
+    fn an_unknown_capability_logs_once_and_never_fails_the_launch() {
+        // The warning gate lets the first report through and swallows repeats.
+        assert!(first_unmapped(HarnessId::ClaudeCode, "log-once-future"));
+        assert!(!first_unmapped(HarnessId::ClaudeCode, "log-once-future"));
+        // Each harness reports a name once on its own.
+        assert!(first_unmapped(HarnessId::Codex, "log-once-future"));
+        assert!(!first_unmapped(HarnessId::Codex, "log-once-future"));
+        // Mapping the same unknown capability again, as every launch does, is
+        // not an error and contributes no tool.
+        let caps = [Capability::Unknown("log-once-future".into()), Capability::Edit];
+        for _ in 0..3 {
+            warn_unmapped(HarnessId::ClaudeCode, "log-once-future");
+            warn_best_effort(
+                HarnessId::Codex,
+                Some(&ContextProfile {
+                    capabilities: Some(caps.to_vec()),
+                    ..Default::default()
+                }),
+            );
+        }
+        assert_eq!(capability_name(&caps[0]), "log-once-future");
     }
 }

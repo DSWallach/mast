@@ -1,0 +1,1 @@
+- Context profiles panel: **Settings → Context profiles** shows each role's compiled slice and token count and edits the Space's `.mast/AGENTS.md` and `.mast/context.toml` in place. Saves are atomic, refuse a file that changed on disk since it was loaded, and are read-only for files that are oversize, not UTF-8 or symlinked.
