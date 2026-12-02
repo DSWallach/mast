@@ -3623,7 +3623,7 @@ mod tests {
     #[test]
     fn leaving_a_current_provider_past_the_soft_cap_restricts_the_rotation() {
         let (b, clock, readings) = rig_with(BrokerConfig::default());
-        for (p, used) in [(Provider::ClaudeCode, 0.5), (Provider::Codex, 0.1), (Provider::Antigravity, 0.6)] {
+        for (p, used) in [(Provider::ClaudeCode, 0.5), (Provider::Codex, 0.05), (Provider::Antigravity, 0.1)] {
             put(&readings, p, vec![window(used, None)], None);
         }
         b.set_orchestration_active(true);

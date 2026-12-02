@@ -1625,7 +1625,7 @@ mod tests {
         assert_eq!(decision, Decision::Dispatch(Provider::Codex));
         let why = why.expect("the launch moved");
         assert!(why.pinned_fits, "{why:?}");
-        for part in ["preferred Codex", "current provider, kept while under the 78% soft cap", "Claude Code", "20%", "Claude Code fits (usage 20% + 0% in flight + 2% launch cost vs the 85% hard cap)"] {
+        for part in ["preferred Codex", "current provider, kept while under the 78% soft cap", "Claude Code", "20%", "Claude Code fits (usage 20% + 0% in flight + 2% launch cost = 22% vs the 85% hard cap)"] {
             assert!(why.detail.contains(part), "{part}: {}", why.detail);
         }
         assert!(!why.detail.contains("over its cap"), "{}", why.detail);
