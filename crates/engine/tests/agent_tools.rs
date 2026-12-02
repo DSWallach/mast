@@ -2609,6 +2609,47 @@ async fn launching_for_an_item_with_a_stopped_worker_continues_it_as_a_hand_off(
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn manager_continuation_preserves_source_ask_and_rules() {
+    for source_rules in [false, true] {
+        let (rig, project) = manager_rig().await;
+        let mut parent = hand_off_test_config(false);
+        parent.approval_rules = true;
+        rig.core.workspace.set_chat_config(CHAT, &parent).unwrap();
+        let mut source = parent.clone();
+        source.approval_rules = source_rules;
+        let id = "stopped-worker";
+        rig.client.call(methods::MUTATE, json!({
+            "op":"createChat","chatId":id,"spaceId":SPACE,"deviceId":rig.core.device_id,"parentChatId":CHAT,"config":source
+        })).await.unwrap();
+        assign_chat(&rig, "frozen-worker", id, &project.ticket).await;
+        *rig.harness.events.lock().unwrap() = vec![
+            AgentEvent::Error { code:None, resets_at:None, message:"usage limit".into() },
+            AgentEvent::Done { status:DoneStatus::Errored, result:None, error:None, session_id:None },
+        ];
+        rig.core.doc_host.queue_command(id, run_command("original", &rig.space_path)).unwrap();
+        wait_for(|| rig.core.sessions.session_status(id).is_some_and(|s| s.status == mast_proto::SessionStatus::Errored), "stopped worker").await;
+        let (_lease, token) = mint_token(&rig, CHAT);
+        let reply = tool(&rig, &token, "chat_launch_child_for_item", json!({
+            "workItemId":project.ticket,"prompt":"continue frozen worker","idempotencyKey":"continue-frozen",
+            "harnessOmitted":true,"modelOmitted":true
+        })).await.unwrap();
+        let successor = reply["chatId"].as_str().unwrap();
+        assert_eq!(rig.core.workspace.handed_off_to(id).as_deref(), Some(successor));
+        let saved = rig.core.workspace.chat_config(successor).unwrap();
+        assert_eq!(saved.approval_rules, source_rules);
+        assert!(!saved.auto_approve);
+        let commands = rig.core.doc_host.open(successor).unwrap().doc().read_commands().unwrap();
+        let run = commands.iter().find_map(|cmd| match &cmd.payload {
+            SessionCommandPayload::Run { request, .. } | SessionCommandPayload::RunWithInstructions { request, .. } => Some(request),
+            _ => None,
+        }).expect("successor first run");
+        assert_eq!(run.approval_rules, source_rules);
+        assert!(!run.auto_approve);
+        rig.core.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn launching_a_child_with_a_standing_role_reaches_the_lead_rules() {
     let rig = rig().await;
     let root = create_item(&rig, "role-root", "Coordinator", None).await;
@@ -10044,6 +10085,48 @@ async fn omitted_manager_reviewer_config_uses_target_defaults_within_parent_sand
     assert_eq!(run.model, saved.model);
     assert_eq!(run.sandbox, saved.sandbox);
     assert_eq!(run.auto_approve, saved.auto_approve);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn manager_child_retry_after_restart_preserves_the_first_queued_command() {
+    let (rig, project) = manager_rig().await;
+    let (lease, token) = mint_token(&rig, CHAT);
+    let args = json!({
+        "workItemId": project.ticket, "prompt":"persisted first turn", "idempotencyKey":"lost-child-reply",
+        "config": { "harness":"mock", "model":null, "sandbox":"read-only", "reasoning":null },
+        "harnessOmitted":true, "modelOmitted":true, "separate":true
+    });
+    set_project_worker_model(&rig, &project.project, "mock", "first-model", "original-choice").await;
+    rig.core.test_inject_work_item_launch_fault(mast_engine::work_outline_launch::LaunchStep::TurnQueued);
+    tool(&rig, &token, "chat_launch_child_for_item", args.clone()).await.unwrap_err();
+    let op = mast_proto::agent_tools::operation_id(CHAT, "lost-child-reply");
+    let child = derive_id(&op, roles::CHAT);
+    let first = rig.core.workspace.chat_config(&child).unwrap();
+    assert_eq!(first.model.as_deref(), Some("first-model"));
+    set_project_worker_model(&rig, &project.project, "mock", "other-model", "later-choice").await;
+    rig.core.workspace.flush();
+    rig.core.shutdown().await;
+    drop(lease);
+    let Rig { _tmp, core, service, client, harness, space_path } = rig;
+    drop((client, service, core));
+    let registry = HarnessRegistry::new();
+    registry.register(Arc::new(harness.clone()));
+    let core = EngineCore::assemble(&_tmp.path().join("data"), Arc::new(registry), HarnessId::Mock, None).unwrap();
+    let service = core.rpc_service();
+    let client = mast_rpc::memory_client(service.clone());
+    let rig = Rig { _tmp, core, service, client, harness, space_path };
+    let (_lease, token) = mint_token(&rig, CHAT);
+    let replay = tool(&rig, &token, "chat_launch_child_for_item", args).await.unwrap();
+    assert_eq!(replay["chatId"], child);
+    assert_eq!(rig.core.workspace.chat_config(&child).unwrap(), first);
+    let commands = rig.core.doc_host.open(&child).unwrap().doc().read_commands().unwrap();
+    let matching = commands.iter().filter(|entry| match &entry.payload {
+        SessionCommandPayload::Run { request, .. } | SessionCommandPayload::RunWithInstructions { request, .. } =>
+            request.prompt == "persisted first turn",
+        _ => false,
+    }).count();
+    assert_eq!(matching, 1);
+    rig.core.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
