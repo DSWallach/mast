@@ -88,7 +88,7 @@ may discard it when rewriting the options.
 | `send_message` | Chats the caller created or non-archived chats on items in its subtree or project; messaging your own parent via `send_message` is refused and directs you to `report_to_parent`. A non-child target cannot have a wider sandbox. An Ask chat can send a plain note to an Auto chat in the same nearest project using the default delivery or queue mode without waiting. Unknown argument fields now return an error. |
 | `report_to_parent` | Needs a parent chat. Optional `completion` (`testedSha`, `evidence`, and optional `changelogFragmentPath`, `docDeltaPaths`, `artifactRefs`) starts one reviewer for the full diff against the integration base, ending at that commit. The pointers are listed in the reviewer's prompt. Each path must be repo-relative with no `..` (at most 16, 256 bytes each) and each artifact ref must be `mast-artifact:<id>`; an invalid one is dropped on its own and the commit and evidence still count. The reviewer cannot change the reviewed item's status or use final handback for that item. The reply gains `reviewDispatch`. Not combinable with `finalHandback`. |
 | `hand_off_orchestrator` | Starts a successor on the same work item and transfers worker chats, including idle and archived workers. Use the same `idempotencyKey` to retry. Pass `autoApprove: true` only from an Auto chat. Omitting it keeps the source's approval settings. Pass `false` to turn off Auto. A delegated hand-off also requires the source chat to be on Auto when explicitly requesting Auto. |
-| `list_chats` | Lists the caller and its child chats. `workers: true` also lists workers in project scope. Each summary includes `autoApprove` and the configured `contextWindow` option, or `null` when no window is configured. |
+| `list_chats` | Lists reachable chats in the caller’s Space by default, excluding archived chats. Use `project` to select a Space, `all_projects: true` to list across reachable Spaces, or `include_archived: true` to include reachable archived chats. `workers: true` also lists workers in project scope. Each summary includes `autoApprove` and the configured `contextWindow` option, or `null` when no window is configured. |
 | `get_chat` | Reads a reachable chat’s metadata and status, including the same `autoApprove` and `contextWindow` fields. |
 | `list_projects`, `list_devices` | Only the token's project / device. |
 | `whoami`, `list_harnesses`, `list_models` | Unscoped (this device's capabilities). |
@@ -726,8 +726,12 @@ less by default. Each has an opt-in to get everything.
   device. If rendering is unavailable, `renderUnavailable` is true and
   `warnings` explains why.
 
-`read_chat` and `wait_for_turn` already cut long replies to their tail (see
-their descriptions); `work_outline_read_subtree` caps items and rows per item.
+`wait_for_turn` returns the latest assistant message with up to 2,000
+characters of text. For longer replies, `turn.truncated` is true and
+`turn.chars` gives the original character count. Use `read_chat` for the
+transcript. It defaults to the newest six messages, preserves the tail of
+oversized messages, and provides `nextOffset` for paging when older messages
+remain. `work_outline_read_subtree` caps items and rows per item.
 
 ## Smoke recipe
 

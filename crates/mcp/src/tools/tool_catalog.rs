@@ -57,7 +57,8 @@ pub(super) fn catalog() -> Vec<ToolDef> {
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "project": { "type": "string", "description": "Only chats in this Space (id, path, or name)." },
+                    "project": { "type": "string", "description": "Space id, path, or name. Defaults to the caller’s Space." },
+                    "all_projects": { "type": "boolean", "default": false, "description": "List all reachable Spaces if project is omitted." },
                     "device": { "type": "string", "description": "Only chats hosted on this device (id or name)." },
                     "include_archived": { "type": "boolean", "default": false },
                     "parent": { "type": "string", "description": "Only chats created by this chat (id, prefix, or title) — e.g. your own id to list the chats you spawned." },
@@ -132,9 +133,9 @@ pub(super) fn catalog() -> Vec<ToolDef> {
         },
         ToolDef {
             name: agent_tool_names::MCP_ONLY[8],
-            description: "Read a chat's transcript as plain messages (newest window by default). Tool calls are summarized one per line. The result is capped at about 48 KB of text (24 KB per message, keeping each message's tail): when `truncated` is true, `olderRemaining` / `nextOffset` page further back (pass `offset: nextOffset`) and `textOmittedBytes` on a message says how much of its start was cut. Reads your own chat, chats you created, and non-archived chats on items in your item subtree or project. Recorded handoff predecessors in that scope remain readable after archiving. The personal assistant chat reads every chat in every Space.",
+            description: "Read a chat's transcript as plain messages (newest window by default). Tool calls are summarized one per line. The result is capped at about 48 KB of text (24 KB per message, keeping each message's tail): page back with `offset: nextOffset` when `olderRemaining` is positive; `textOmittedBytes` on a message says how much of its start was cut. Reads your own chat, chats you created, and non-archived chats on items in your item subtree or project. Recorded handoff predecessors in that scope remain readable after archiving. The personal assistant chat reads every chat in every Space.",
             input_schema: chat_key_schema(json!({
-                "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 40, "description": "How many messages, counted from the newest." },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": super::DEFAULT_READ_CHAT_LIMIT, "description": "How many messages, counted from the newest." },
                 "offset": { "type": "integer", "minimum": 0, "default": 0, "description": "Skip this many newest messages (paging backwards)." },
                 "include_reasoning": { "type": "boolean", "default": false },
                 "include_tools": { "type": "boolean", "default": true }
@@ -186,7 +187,7 @@ pub(super) fn catalog() -> Vec<ToolDef> {
         },
         ToolDef {
             name: agent_tool_names::MCP_ONLY[11],
-            description: "Block until a reachable chat is no longer working (chats you created or non-archived chats on items in your subtree or project): returns completed, awaitingInput (answer with respond_to_input), errored, or timedOut, with the newest assistant message. A wait never exceeds 1500 s (the MCP client's idle limit is about 1990 s): if the chat is still working then, turn.status is \"stillRunning\" with turnId and elapsedSecs, and you call wait_for_turn again. Long replies are cut to their tail (turn.truncated, replies[].textOmittedBytes); page the full transcript with read_chat. The personal assistant chat can wait on any chat.",
+            description: "Block until a reachable chat is no longer working (chats you created or non-archived chats on items in your subtree or project): returns completed, awaitingInput (answer with respond_to_input), errored, or timedOut, with the newest assistant message. A wait never exceeds 1500 s (the MCP client's idle limit is about 1990 s): if the chat is still working then, turn.status is \"stillRunning\" with turnId and elapsedSecs, and you call wait_for_turn again. Replies show the first 2,000 characters (turn.truncated, turn.chars); use read_chat for more. The personal assistant chat can wait on any chat.",
             input_schema: chat_key_schema(json!({
                 "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 3600, "default": 600 }
             })),
@@ -1052,7 +1053,7 @@ impl ToolCatalogProfile {
         }
         match tool.name {
             "list_chats" => {
-                tool.description = "List chats with Space, device, harness, model, status and Mast session url. Link sessions as [title](url).";
+                tool.description = "List chats (default own Space) with device, model, status and session url. Link as [title](url).";
             }
             "hand_off_orchestrator" => {
                 tool.description = "Start a successor on this item (or sourceChat's item) transferring workers and wakes. Supply summary and idempotencyKey; hand off last.";
@@ -1064,7 +1065,7 @@ impl ToolCatalogProfile {
                 tool.description = "Start or reuse a child chat. With workItemId, pass prompt and omit cwd/branch; newChat skips reuse. Defaults to Ask; autoApprove needs Auto.";
             }
             "read_chat" => {
-                tool.description = "Read a chat's transcript (newest first, capped ~48 KB; page back with offset: nextOffset). Reads own, child, subtree, project and handoff chats.";
+                tool.description = "Read the newest 6 messages (up to ~48 KB; use offset: nextOffset to page back). Reads own, child, subtree, project and handoff chats.";
             }
             "send_message" => {
                 tool.description = "Message a non-parent chat (use report_to_parent for your parent). mode: auto, run, queue or steer (redirects work); wait collects the reply. holdUntilWork holds a note.";
@@ -1073,7 +1074,7 @@ impl ToolCatalogProfile {
                 tool.description = "Report to parent in at most 5 lines (STATUS / RESULT / NEXT). completion (testedSha, evidence) starts review. finalHandback uses assignmentGeneration + idempotencyKey.";
             }
             "wait_for_turn" => {
-                tool.description = "Block until a reachable chat finishes its turn (max 1500 s, then stillRunning). Returns status, pendingInput (use respond_to_input) and reply tail.";
+                tool.description = "Wait for a turn (max 1500 s, then stillRunning). Returns status, pendingInput and a 2,000-character reply preview (see read_chat).";
             }
             "respond_to_input" => {
                 tool.description = "Answer a pending question on a child or project chat using option labels or free text. Omit question_id for a single question.";

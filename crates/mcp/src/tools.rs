@@ -58,6 +58,8 @@ const MAX_WAIT: Duration = Duration::from_secs(3600);
 /// MCP clients drop a tool call that is silent for about 1990 s, so a wait
 /// returns `stillRunning` before that and the caller calls again.
 const WAIT_CAP: Duration = Duration::from_secs(1500);
+const DEFAULT_READ_CHAT_LIMIT: usize = 6;
+const WAIT_REPLY_CHARS: usize = 2_000;
 /// Largest text one message carries in a tool result (the tail is kept).
 const MAX_MESSAGE_BYTES: usize = 24_000;
 /// Largest combined message text in one tool result.
@@ -211,6 +213,8 @@ struct ListModelsArgs {
 #[derive(Deserialize, Default)]
 struct ListChatsArgs {
     project: Option<String>,
+    #[serde(default)]
+    all_projects: bool,
     device: Option<String>,
     #[serde(default)]
     include_archived: bool,
@@ -452,8 +456,8 @@ fn summarize_chat(chat: &Chat, spaces: &[Space], sessions: &[Session]) -> Value 
         "archived": chat.archived,
         "parentChatId": chat.parent_chat_id,
         "status": status,
-        "awaitingInput": session.as_ref().and_then(|s| s.awaiting_input.as_ref()),
-        "lastTurnToolFailures": session.as_ref().and_then(|s| s.last_turn_tool_failures.as_ref()),
+            "awaitingInput": session.as_ref().and_then(|s| s.awaiting_input.as_ref()),
+            "lastTurnToolFailures": session.as_ref().and_then(|s| s.last_turn_tool_failures.as_ref()),
         "statusAgeSecs": status_age,
         "lastMessageAt": chat.last_message_at,
         "lastMessagePreview": chat.last_message_preview,
@@ -917,6 +921,8 @@ impl Tools {
         if let Some(project) = args.project.as_deref() {
             let space = self.mast.resolve_space(project).await?;
             chats.retain(|c| c.space_id.as_deref() == Some(space.id.as_str()));
+        } else if let Some(origin) = origin.filter(|_| !args.all_projects) {
+            chats.retain(|c| c.space_id.as_deref() == Some(origin.space_id.as_str()));
         }
         if args.device.is_some() {
             let device = self.mast.resolve_device_id(args.device.as_deref()).await?;
@@ -1779,7 +1785,7 @@ impl Tools {
             result["sent"] = sent;
             if args.wait {
                 result["turn"] = self
-                    .await_turn(&chat, None, true, args.timeout_secs, now_millis())
+                    .await_turn(&chat, None, args.timeout_secs, Some(now_millis()))
                     .await?;
             }
         }
@@ -1812,7 +1818,7 @@ impl Tools {
             },
         );
         let total = rendered.len();
-        let limit = args.limit.unwrap_or(40).clamp(1, 500);
+        let limit = args.limit.unwrap_or(DEFAULT_READ_CHAT_LIMIT).clamp(1, 500);
         let end = total.saturating_sub(args.offset);
         let start = end.saturating_sub(limit);
         let (window, dropped) = cap_messages(
@@ -1835,6 +1841,8 @@ impl Tools {
         });
         if truncated {
             result["truncated"] = json!(true);
+        }
+        if start > 0 || truncated {
             result["nextOffset"] = json!(total - start);
         }
         Ok(result)
@@ -2004,7 +2012,7 @@ impl Tools {
             .await?;
         if args.wait {
             result["turn"] = self
-                .await_turn(&chat, baseline.as_ref(), true, args.timeout_secs, sent_at)
+                .await_turn(&chat, baseline.as_ref(), args.timeout_secs, Some(sent_at))
                 .await?;
         }
         Ok(result)
@@ -2069,7 +2077,7 @@ impl Tools {
             .reach_chat(origin, &args.chat, Reach::CommunicationScope)
             .await?;
         let turn = self
-            .await_turn(&chat, None, false, args.timeout_secs, 0)
+            .await_turn(&chat, None, args.timeout_secs, None)
             .await?;
         Ok(json!({ "chatId": chat.id, "title": chat.title, "turn": turn }))
     }
@@ -2619,54 +2627,67 @@ impl Tools {
     }
 
     /// Wait, then report the outcome with the assistant messages that
-    /// landed since `since_millis`.
+    /// landed since `since_millis`, or a preview of the last reply for a standalone wait.
     async fn await_turn(
         &self,
         chat: &Chat,
         baseline: Option<&Session>,
-        expect_turn: bool,
         requested_secs: Option<u64>,
-        since_millis: i64,
+        since_millis: Option<i64>,
     ) -> anyhow::Result<Value> {
         let started = std::time::Instant::now();
         let (outcome, session) = self
             .mast
-            .wait_for_turn(chat, baseline, expect_turn, wait_duration(requested_secs))
+            .wait_for_turn(
+                chat,
+                baseline,
+                since_millis.is_some(),
+                wait_duration(requested_secs),
+            )
             .await?;
         let elapsed_secs = started.elapsed().as_secs();
         let entries = self.mast.transcript(&chat.id).await.unwrap_or_default();
-        let rendered = render_entries(&entries, RenderOptions::default());
-        let replies: Vec<&RenderedMessage> = rendered
-            .iter()
-            .filter(|m| m.role == mast_doc::MessageRole::Assistant)
-            .filter(|m| m.created_at >= since_millis.saturating_sub(2_000))
-            .collect();
-        let replies: Vec<&RenderedMessage> = if replies.is_empty() {
-            rendered
-                .iter()
-                .rev()
-                .find(|m| m.role == mast_doc::MessageRole::Assistant)
-                .into_iter()
+        let rendered = render_entries(
+            &entries,
+            RenderOptions {
+                include_tools: since_millis.is_some(),
+                ..RenderOptions::default()
+            },
+        );
+        let assistants = || rendered.iter().filter(|m| m.role == mast_doc::MessageRole::Assistant);
+        let mut replies: Vec<RenderedMessage> = since_millis.map_or_else(Vec::new, |since| {
+            assistants()
+                .filter(|m| m.created_at >= since.saturating_sub(2_000))
+                .cloned()
                 .collect()
-        } else {
-            replies
-        };
+        });
+        if replies.is_empty() {
+            replies.extend(assistants().next_back().cloned());
+        }
         let (status, _) = status_of(session.as_ref());
         let pending_input = last_pending_input(&rendered);
         let working = session
             .as_ref()
             .is_some_and(|s| s.status == SessionStatus::Working);
-        let (replies, dropped) = cap_messages(
-            replies.into_iter().cloned().collect(),
-            MAX_MESSAGE_BYTES,
-            MAX_RESULT_BYTES,
-        );
-        let truncated = dropped > 0 || replies.iter().any(|m| m.text_omitted_bytes.is_some());
+        let mut preview_chars = None;
+        let (replies, truncated) = if since_millis.is_none() {
+            if let Some(reply) = replies.last_mut()
+                && let Some((end, _)) = reply.text.char_indices().nth(WAIT_REPLY_CHARS)
+            {
+                preview_chars = Some(reply.text.chars().count());
+                reply.text.truncate(end);
+            }
+            (replies, preview_chars.is_some())
+        } else {
+            let (replies, dropped) = cap_messages(replies, MAX_MESSAGE_BYTES, MAX_RESULT_BYTES);
+            let truncated = dropped > 0 || replies.iter().any(|m| m.text_omitted_bytes.is_some());
+            (replies, truncated)
+        };
         let mut turn = json!({
             "outcome": outcome,
             "status": status,
-        "awaitingInput": session.as_ref().and_then(|s| s.awaiting_input.as_ref()),
-        "lastTurnToolFailures": session.as_ref().and_then(|s| s.last_turn_tool_failures.as_ref()),
+            "awaitingInput": session.as_ref().and_then(|s| s.awaiting_input.as_ref()),
+            "lastTurnToolFailures": session.as_ref().and_then(|s| s.last_turn_tool_failures.as_ref()),
             "timedOut": outcome == TurnOutcome::TimedOut,
             "pendingInput": pending_input,
             "replies": replies,
@@ -2687,9 +2708,12 @@ impl Tools {
         }
         if truncated {
             turn["truncated"] = json!(true);
-            turn["truncatedHint"] = json!(
-                "Only the tail of a long reply is returned; read earlier messages with read_chat."
-            );
+            turn["truncatedHint"] = if let Some(chars) = preview_chars {
+                turn["chars"] = json!(chars);
+                json!("Use read_chat for more of the reply.")
+            } else {
+                json!("Only the tail of a long reply is returned; read earlier messages with read_chat.")
+            };
         }
         Ok(turn)
     }
