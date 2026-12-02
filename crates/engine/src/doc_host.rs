@@ -6401,12 +6401,14 @@ impl DocHost {
             .iter()
             .filter(|c| {
                 c.status == SessionCommandStatus::Pending
+                    && only.is_none_or(|mid| note_message_id(c) == Some(mid))
                     && !self.inner.store.is_processed(&c.id).unwrap_or(false)
             })
             .cloned()
             .collect();
         for entry in pending {
             let transfers = command_transfers(&entry);
+            self.test_hook("retry_pending_delivery", &entry.id);
             self.spawn_command_delivery(chat_id, entry, transfers);
         }
         // Dead attempts: a Run/Steer whose user message never landed and
@@ -6421,15 +6423,7 @@ impl DocHost {
         let message_landed = |mid: &str| messages.iter().any(|m| m.id == mid);
         let mut latest_dead: HashMap<String, &SessionCommandEntry> = HashMap::new();
         for c in &commands {
-            let Some(mid) = (match &c.payload {
-                SessionCommandPayload::Run { message_id, .. }
-                | SessionCommandPayload::RunWithInstructions { message_id, .. }
-                | SessionCommandPayload::AutoMessage { message_id, .. } => {
-                    Some(message_id.as_str())
-                }
-                SessionCommandPayload::Steer { message_id, .. } => message_id.as_deref(),
-                _ => None,
-            }) else {
+            let Some(mid) = note_message_id(c) else {
                 continue;
             };
             if message_landed(mid) || only.is_some_and(|only| only != mid) {

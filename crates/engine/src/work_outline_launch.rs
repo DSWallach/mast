@@ -3268,7 +3268,7 @@ No active workers.");
                     SessionCommandStatus::Rejected | SessionCommandStatus::Expired
                 ) =>
             {
-                self.doc_host.retry_delivery(chat_id).map_err(engine_error)
+                self.doc_host.retry_delivery_of(chat_id, Some(message_id)).map_err(|err| engine_error(*err))
             }
             Some(entry) => {
                 if command_prompt(&entry.payload) != command_prompt(&payload) {

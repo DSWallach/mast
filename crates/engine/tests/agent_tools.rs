@@ -10285,6 +10285,36 @@ async fn child_launch_replay_leaves_unrelated_rejected_message_alone() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn child_launch_replay_leaves_unrelated_pending_delivery_to_the_drain() {
+    let case = HeldChildLaunch::new().await;
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let attempts = observed.clone();
+    let held = case.child.clone();
+    case.rig.core.sessions.agent_tokens().manager_status().set_test_hook(Some(Arc::new(move |event, id| {
+        if event == "retry_pending_delivery" {
+            attempts.lock().unwrap().push(id.to_owned());
+        }
+        event == "hold_command_drain" && id == held
+    })));
+    let host = &case.rig.core.doc_host;
+    host.queue_command_with_id(&case.child, "unrelated-pending", run_command("other", &case.rig.space_path)).unwrap();
+    case.reject(&case.command, "fixture transient delivery rejection");
+    case.replay().await;
+    assert!(observed.lock().unwrap().is_empty(), "launch replay explicitly retried another command");
+    let attempts = case.attempts(&case.message);
+    assert_eq!(attempts.len(), 2);
+    let replacement = attempts.iter().find(|(_, status)| *status == mast_doc::SessionCommandStatus::Pending).unwrap();
+
+    // A user retry still explicitly re-drives both pending commands.
+    host.retry_delivery(&case.child).unwrap();
+    let mut actual = observed.lock().unwrap().clone();
+    actual.sort();
+    let mut expected = vec![replacement.0.clone(), "unrelated-pending".to_owned()];
+    expected.sort();
+    assert_eq!(actual, expected);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn manager_rotation_during_a_prepared_child_launch_prevents_the_first_write() {
     let (rig, project) = manager_rig().await;
     let (_lease, token) = mint_token(&rig, CHAT);
