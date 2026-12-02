@@ -119,6 +119,8 @@ pub struct SteerMessage {
 
 /// Host-side controls handed to a run: input-request bridge + steering mailbox.
 pub struct RunControls {
+    /// Space launch preferences resolved on the execution host.
+    pub context_profile: Option<mast_proto::context_profile::ContextProfile>,
     /// The run sends questions and awaits answers (blocks the agent, mirrors zeron).
     pub request_input: Box<
         dyn Fn(Vec<UserInputQuestion>) -> oneshot::Receiver<Vec<UserInputAnswer>> + Send + Sync,
@@ -318,6 +320,7 @@ pub use instruction_support::{
 pub mod account_home;
 pub mod claude;
 pub mod codex;
+mod context_profile;
 pub mod cursor;
 pub(crate) mod executable;
 pub(crate) mod jsonrpc;

@@ -3680,6 +3680,11 @@ async fn a_space_profile_heads_the_worker_packet_and_reports_what_it_left_out() 
         &rig,
         "# Space Rules\n<!-- mast: priority=high -->\nKeep commits small.\n\n## Reviewer Notes\n<!-- mast: roles=reviewer -->\nOnly for reviewers.\n\n## Tier Three Only\n<!-- mast: tiers=3 -->\nBig-model guidance.\n",
     );
+    let usage = rig.core.sessions.token_usage().unwrap();
+    let request = serde_json::from_value(json!({
+        "prompt": "Read the plan", "cwd": rig.worktree, "sandbox": "workspace-write"
+    })).unwrap();
+    usage.begin("chat-worker", "run-w", &request, "worker");
     let reply = tool(&rig, &token, "artifact_get_plan", json!({})).await.unwrap();
     let packet = reply["packet"].as_str().unwrap();
     assert!(packet.contains("Keep commits small."), "{packet}");
@@ -3692,6 +3697,17 @@ async fn a_space_profile_heads_the_worker_packet_and_reports_what_it_left_out() 
     assert!(rows.iter().any(|r| r["id"] == "context_profile:space-rules" && r["stage"] == "kept" && r["bytes"].as_u64().unwrap() > 0), "{rows:?}");
     assert!(rows.iter().any(|r| r["id"] == "context_profile:total"), "{rows:?}");
     assert!(reply.get("profileOverCap").is_none() && reply.get("profileDiagnostics").is_none(), "{reply}");
+    // Snapshot waits for the asynchronous usage writer.
+    usage.snapshot(&mast_proto::token_usage::TokenUsageQuery::default()).unwrap();
+    let db = rusqlite::Connection::open(rig.store_root.join("token-usage.sqlite3")).unwrap();
+    let stored: (u64, String) = db.query_row(
+        "SELECT bytes, stage FROM diagnostics WHERE turn_id = 'run-w:0'
+         AND category = 'context_profile' AND source = 'context_profile:space-rules'",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    let reply_row = rows.iter().find(|row| row["id"] == "context_profile:space-rules").unwrap();
+    assert_eq!(stored, (reply_row["bytes"].as_u64().unwrap(), "kept".into()));
 }
 
 #[tokio::test(flavor = "multi_thread")]

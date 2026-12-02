@@ -423,6 +423,35 @@ impl TokenUsage {
         }
     }
 
+    /// Persist a whole profile compile in one writer job. A late tool reply
+    /// can never put its diagnostics on a replacement run.
+    pub(crate) fn record_profile_diagnostics(
+        &self,
+        chat: &str,
+        run: &str,
+        rows: Vec<UsageDiagnostic>,
+    ) {
+        let (chat, run) = (chat.to_owned(), run.to_owned());
+        self.dispatch(move |usage| {
+            let mut inner = usage.0.lock().unwrap_or_else(|p| p.into_inner());
+            if inner.active.get(&chat).is_none_or(|active| active.run != run) {
+                return;
+            }
+            let result = (|| {
+                inner.db.execute_batch("BEGIN IMMEDIATE").map_err(fail)?;
+                for diagnostic in rows {
+                    inner.observe(&chat, &AgentEvent::UsageDiagnostic { diagnostic })?;
+                }
+                inner.db.execute_batch("COMMIT").map_err(fail)
+            })();
+            if let Err(error) = result {
+                let _ = inner.db.execute_batch("ROLLBACK");
+                inner.capture_failures += 1;
+                tracing::warn!(%error, "context profile diagnostics capture failed");
+            }
+        });
+    }
+
     pub fn request_delete_chat(&self, chat: &str) {
         let chat = chat.to_owned();
         self.dispatch(move |usage| {

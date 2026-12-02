@@ -33,7 +33,8 @@
 
 pub mod catalog;
 mod discovery;
-pub mod instructions;
+pub mod context_profile;
+mod instructions;
 mod normalize;
 mod wire;
 mod usage;
@@ -790,7 +791,9 @@ impl ClaudeHarness {
         let exe = self.resolve_executable()?;
         check_agent_option(&request)?;
         let mut extra_args = self.instruction_args(&request)?;
-        let (tool_args, mcp_config_file) = self.agent_tools_args(agent_tools)?;
+        let profile = controls.context_profile.as_ref().filter(|_| !title_only);
+        let mcp_tools = crate::context_profile::injected_server(profile, agent_tools);
+        let (tool_args, mcp_config_file) = self.agent_tools_args(mcp_tools)?;
         extra_args.extend(tool_args);
         let mut cmd = self.build_command(&exe, &request, extra_args);
         crate::account_home::scrub_worker_env(
@@ -812,6 +815,9 @@ impl ClaudeHarness {
                 "--setting-sources",
                 "",
             ]);
+        }
+        if let Some(profile) = profile {
+            context_profile::apply(&mut cmd, profile, mcp_config_file.is_some());
         }
         let mut child = crate::process::spawn(&mut cmd).map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
@@ -1041,6 +1047,7 @@ async fn run_session(session: Session) {
         mut steering,
         interrupt,
         approval,
+        ..
     } = controls;
     let mut approval = approval;
     let request_input = Arc::new(request_input);

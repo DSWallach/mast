@@ -36,10 +36,31 @@ exclude = ["Crate Map", "tag:priority=low"]
 deliver = true              # interactive chats get nothing unless the Space opts in
 ```
 
-`budget_tokens` defaults to half the tier's packet cap (1,500 for Tier 1, 3,000 for Tiers 2 and 3). Over budget, Mast drops `low` sections, switches full variants to short ones, then drops `normal` sections. `capabilities`, `servers`, `settings_sources`, `memory_index` and `layers` are carried for the harness adapters (W10-B) and do not affect the slice.
+`budget_tokens` defaults to half the tier's packet cap (1,500 for Tier 1, 3,000 for Tiers 2 and 3). Over budget, Mast drops `low` sections, switches full variants to short ones, then drops `normal` sections. The packet layer order is fixed.
+
+## Launch capabilities
+
+The execution host reads launch preferences from the Space root's `.mast/context.toml` when it starts a harness process. Omitted launch fields preserve the harness defaults. An explicit `[profile.interactive]` table opts parentless chats into launch preferences.
+
+```toml
+[profile.worker]
+capabilities = ["shell", "edit", "search", "mcp:mast-agent"]
+servers = ["mast-agent"]
+settings_sources = ["project", "local"]
+memory_index = "off"
+```
+
+When both lists are present, a server must appear in `capabilities` as `mcp:<name>` and in `servers` as `mast-agent` or `user:<name>`. An empty list selects none. Unsupported settings log once per harness and setting. Launch preferences control what the adapter exposes. Existing approval rules and sandbox restrictions still apply.
+
+| Harness | Mapping |
+| --- | --- |
+| Claude Code | Built-in tool allowlist, Chrome toggle, settings sources, auto memory and strict MCP configuration for the Mast server. Named native MCP servers are currently unsupported in strict mode. |
+| Codex | Shell, cached web search, subagents, browser and memory config. Omitting `edit` from an explicit capability list selects the read-only sandbox. Repository search uses the shell. Codex filters its configured MCP servers by name. |
+| Cursor | SDK tool allowlist, project and user settings sources, and selection of the injected Mast server. |
+| ACP | Selection of the injected Mast server. The agent controls its own built-in tools and settings. |
 
 ## What the chat sees
 
-The slice heads layer 3 of the worker packet, ahead of the memory rules. It ends with one line listing the headings left out for budget, tier or paths (not sections for other roles or excluded ones); read any of them with `context_read_slice {target: "agents:<heading>"}` (`agents` alone lists the headings). The line is left out when the chat cannot call `context_read_slice`, and always for the `title` role. The `artifact_get_plan` reply reports `profileTokens`, `profileDropped`, per-section bytes in `profileSections` (the `context_profile` diagnostics rows) and any parse problems in `profileDiagnostics`. If the slice cannot fit under the packet cap it is left out whole, and the reply says `profileOverCap: true` with a note naming its sections; they stay readable with `context_read_slice`.
+The slice heads layer 3 of the worker packet, ahead of the memory rules. It ends with one line listing the headings left out for budget, tier or paths (not sections for other roles or excluded ones); read any of them with `context_read_slice {target: "agents:<heading>"}` (`agents` alone lists the headings). The line is left out when the chat cannot call `context_read_slice`, and always for the `title` role. The `artifact_get_plan` reply reports `profileTokens`, `profileDropped`, per-section bytes in `profileSections` and any parse problems in `profileDiagnostics`. Mast records those rows in the active turn’s `diagnostics` table under `context_profile`, with zero delivered bytes for any slice omitted from the packet. If the slice cannot fit under the packet cap it is left out whole, and the reply says `profileOverCap: true` with a note naming its sections; they stay readable with `context_read_slice`.
 
 A worktree's `.mast/AGENTS.md` is trusted input: it is read from the checkout, so anyone who can commit to the branch can add text to the worker packet.

@@ -39,6 +39,7 @@ async fn main() {
         }),
         steering,
         interrupt: CancellationToken::new(),
+        context_profile: None,
         approval: None,
     };
     // Optional second arg overrides the prompt (e.g. the mock rig's

@@ -318,7 +318,7 @@ fn parse_profile(table: &toml::Table, role: &str, out: &mut Vec<ProfileDiagnosti
                 Some(flag) => profile.deliver = flag,
                 None => out.push(warn("context.toml", 0, format!("profile.{role}.deliver must be true or false; ignored"))),
             },
-            "memory_index" => match value.as_bool().or_else(|| value.as_str().map(|s| s == "on")) {
+            "memory_index" => match value.as_bool().or_else(|| value.as_str().and_then(|s| match s { "on" => Some(true), "off" => Some(false), _ => None })) {
                 Some(flag) => profile.memory_index = Some(flag),
                 None => out.push(warn("context.toml", 0, format!("profile.{role}.memory_index must be on or off; ignored"))),
             },
