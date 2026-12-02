@@ -13,7 +13,10 @@ edge/dist/
 .agents
 
 .workspace-root
-.mast/
+!/.mast/
+/.mast/*
+!/.mast/AGENTS.md
+!/.mast/context.toml
 .zeron/
 target-*/
 .worktrees/

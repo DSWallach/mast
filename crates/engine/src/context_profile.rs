@@ -905,6 +905,38 @@ mod tests {
     const AGENTS: &str = include_str!("../tests/fixtures/context_profile/AGENTS.md");
     const PROFILES: &str = include_str!("../tests/fixtures/context_profile/context.toml");
 
+    #[test]
+    fn mast_space_profile_compiles_within_budget() {
+        let (sections, diagnostics) = parse_agents(include_str!("../../../.mast/AGENTS.md"));
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        let (profiles, diagnostics) = parse_profiles(include_str!("../../../.mast/context.toml"));
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+        let owned_paths = ["crates/engine/src/rpc.rs", "crates/ui/**"].map(str::to_owned);
+        for role in ProfileRole::ALL {
+            let profile = profiles.for_role(role);
+            for tier in [PacketTier::Tier1, PacketTier::Tier2, PacketTier::Tier3] {
+                let slice = compile(&CompileInputs {
+                    sections: &sections,
+                    profile: &profile,
+                    role,
+                    tier,
+                    owned_paths: &owned_paths,
+                    read_slice_available: true,
+                    headroom_tokens: None,
+                });
+                assert!(!slice.over_budget, "{role:?} {tier:?}: {slice:?}");
+                assert!(slice.tokens <= slice.budget_tokens, "{role:?} {tier:?}: {slice:?}");
+                assert_eq!(slice.text.is_empty(), matches!(role, ProfileRole::Interactive | ProfileRole::Title));
+                if role == ProfileRole::Worker {
+                    assert!(slice.text.contains("Engine RPC verification"));
+                    assert!(slice.text.contains("UI verification"));
+                    assert_eq!(slice.text.contains("## Repository map"), tier != PacketTier::Tier1);
+                }
+            }
+        }
+    }
+
     fn compiled(role: ProfileRole, tier: PacketTier, owned: &[&str], budget: Option<u32>, read_slice: bool) -> CompiledSlice {
         let (sections, _) = parse_agents(AGENTS);
         let (profiles, _) = parse_profiles(PROFILES);
