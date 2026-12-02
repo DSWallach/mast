@@ -1750,7 +1750,7 @@ impl QuotaBroker {
             ),
             (None, _) => "no current provider yet, so weighted round-robin over eligible providers that fit, by headroom".to_owned(),
             (Some(c), _) => {
-                let rotation = if current_eligible && current_fraction.is_some() && below_soft_exists {
+                if current_eligible && current_fraction.is_some() && below_soft_exists {
                     format!(
                         "{} is at or past the {soft} soft cap, so weighted round-robin is restricted to eligible providers below it, by headroom",
                         c.display()
@@ -1767,8 +1767,7 @@ impl QuotaBroker {
                     )
                 } else {
                     "weighted round-robin over eligible providers that fit, by headroom".to_owned()
-                };
-                rotation
+                }
             }
         };
         let pinned_state = self.pinned_state_locked(&state, &cfg, pinned, model, cost, now);
