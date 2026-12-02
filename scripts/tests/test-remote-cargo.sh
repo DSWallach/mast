@@ -30,6 +30,12 @@ cat > "$tmp/bin/df" <<'EOF'
 #!/bin/sh
 # Fake `df -Pk`: one data line whose Available column is FAKE_DF_AVAIL_KIB.
 echo "Filesystem 1024-blocks Used Available Capacity Mounted on"
+# A path under FAKE_DF_ALT_DIR (after symlinks) is on a second filesystem with FAKE_DF_ALT_AVAIL_KIB.
+for last; do :; done
+real=$(readlink -f "$last" 2>/dev/null || echo "$last")
+case "${FAKE_DF_ALT_DIR:-}" in ('') ;; (*)
+    case $real in ("$FAKE_DF_ALT_DIR"*) echo "/dev/alt 1 1 ${FAKE_DF_ALT_AVAIL_KIB:-104857600} 1% /alt"; exit 0 ;; esac ;;
+esac
 echo "/dev/fake 1 1 ${FAKE_DF_AVAIL_KIB:-104857600} 1% /"
 EOF
 cat > "$tmp/bin/setsid" <<'EOF'
@@ -368,6 +374,20 @@ check "one running job reserves disk: admitted with a warning" 0 "below the 50 G
 check "a second job starts" 0 "started" -- $A $W/mast-wt-build-b b $tag-dk2 -- cargo sleep
 check "two running jobs reserve enough to refuse a third" 1 "below the 15 GiB floor" -- $A $W/mast-wt-build-c c $tag-dk3 -- cargo ok
 for n in dk1 dk2; do check "stop $n" 0 "stopped" -- rc stop h $tag-$n; done
+# The floor and the reservation follow the slot target's filesystem (symlinks followed), not $HOME.
+mkdir -p "$tmp/alt/t-c" "$tmp/alt/t-d"
+ln -s "$tmp/alt/t-c" $W/mast-target-c; ln -s "$tmp/alt/t-d" $W/mast-target-d
+mkdir -p "$tmp/alt/t-e"; ln -s "$tmp/alt/t-e" $W/mast-target-e
+export FAKE_DF_AVAIL_KIB=$((5 * 1048576)) FAKE_DF_ALT_DIR="$tmp/alt" FAKE_DF_ALT_AVAIL_KIB=$((30 * 1048576))
+check "a slot target on a roomy filesystem is admitted although \$HOME is low" 0 "below the 50 GiB" -- $A $W/mast-wt-build-c c $tag-fs1 -- cargo sleep
+check "a second job on the same filesystem still fits after its reservation" 0 "started" -- $A $W/mast-wt-build-d d $tag-fs2 -- cargo sleep
+check "a third job on that filesystem is refused after two reservations" 1 "after reserving for 2 running job(s) on it" -- $A $W/mast-wt-build-e e $tag-fs3 -- cargo ok
+rm -f $W/mast-target-e
+export FAKE_DF_AVAIL_KIB=$((40 * 1048576))
+check "jobs on the other filesystem reserve nothing against \$HOME (40 GiB, not 20)" 0 "40 GiB projected free" -- $A $W/mast-wt-build-a a $tag-fs4 -- cargo sleep
+for n in fs1 fs2 fs4; do check "stop $n" 0 "stopped" -- rc stop h $tag-$n; done
+rm -f $W/mast-target-c $W/mast-target-d
+unset FAKE_DF_ALT_DIR FAKE_DF_ALT_AVAIL_KIB
 export FAKE_DF_AVAIL_KIB=$((100 * 1048576))
 if [ -r /proc/meminfo ]; then
     check "low memory is refused" 1 "MemAvailable" -- env REMOTE_CARGO_MIN_MEM_KIB=999999999999 sh "$script" start --admit h $W/mast-wt-build-a a $tag-mem -- cargo ok
