@@ -464,6 +464,8 @@ work unattributed and unscoped. Contract:
 
 `living_doc_register` (Manager, Lead of the project and admin) requires `doc` and `idempotencyKey`. It accepts `op` (`register` or `unregister`), `owner`, `linkedReqIds`, `projectId` and `watchGlobs`. `watchGlobs` is a list of repo-relative globs: a landed commit that touches a matching path owes the document an update. The globs are merged into the row, deduplicated and never removed. An absolute glob, a glob with an empty, `.` or `..` segment or a backslash, an empty glob, more than 64 globs, or globs on `unregister` is refused. Omitting the field keeps the row's globs. See `docs/internal/living-docs.md`, "Registering".
 
+`spec_loop` (Manager of the project and admin; not Worker, Lead or Verifier) takes `op` (`start`, `stop` or `status`), `specArtifactId` (the first start) and `projectId`. The loop never starts without this call. See `docs/internal/spec-loop.md`.
+
 ### External runs
 
 A run outside a local harness, such as a GitHub Codespace, is recorded on a work item as a synced `externalRuns` row. The row records durable intent. The registry tools below read or write that record and can show cached observations. They never invoke the launcher or contact the provider.

@@ -58,6 +58,7 @@ mod codespace;
 mod approved_build;
 mod directive_tools;
 mod living_doc_tools;
+mod spec_loop_tools;
 pub(crate) use codespace::is_codespace_approval_key;
 pub(crate) mod command_run;
 mod external_run_observed;
@@ -1336,6 +1337,8 @@ pub struct AgentToolsService {
     linear: Mutex<Option<crate::linear::LinearService>>,
     /// Planning artifacts (`artifact_*` tools).
     artifacts: Mutex<Option<crate::artifacts::ArtifactsService>>,
+    /// The spec loop driver (`spec_loop`); `None` until the engine wires one.
+    spec_loop: Mutex<Option<Arc<crate::spec_loop_driver::SpecLoopDriver>>>,
     /// `(task id, current name)` of this device's scheduled tasks, for
     /// `briefing_read`; a plain reader, so it never retains the scheduler.
     scheduled_task_names: Mutex<Option<ScheduledTaskNames>>,
@@ -1374,6 +1377,7 @@ impl AgentToolsService {
             child_claims: Mutex::new(()),
             linear: Mutex::new(None),
             artifacts: Mutex::new(None),
+            spec_loop: Mutex::new(None),
             scheduled_task_names: Mutex::new(None),
             pr_ticket_cache: Mutex::new(None),
             merge_queue: Mutex::new(None),
@@ -1423,6 +1427,10 @@ impl AgentToolsService {
     }
 
     /// Attach the engine's artifact service (engine assembly).
+    pub fn set_spec_loop(&self, driver: Arc<crate::spec_loop_driver::SpecLoopDriver>) {
+        *lock(&self.spec_loop) = Some(driver);
+    }
+
     pub fn set_artifacts(&self, artifacts: crate::artifacts::ArtifactsService) {
         *lock(&self.artifacts) = Some(artifacts);
     }
@@ -1977,6 +1985,7 @@ impl AgentToolsService {
             tools::WORK_QUEUE_PAUSE => self.work_queue_pause(context, arguments),
             tools::MERGE_QUEUE_ARM => self.merge_queue_arm(context, arguments),
             tools::LIVING_DOC_REGISTER => self.living_doc_register(context, arguments),
+            tools::SPEC_LOOP => self.spec_loop(context, arguments),
             tools::CREATE_CHILD => self.create_child(context, arguments),
             tools::LINK => self.link(context, arguments),
             tools::EXTERNAL_RUN_UPSERT => self.external_run_upsert(context, arguments),

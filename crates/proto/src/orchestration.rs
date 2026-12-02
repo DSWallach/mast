@@ -102,5 +102,8 @@ pub struct OrchestrationState {
     pub blocked: Option<String>,
     /// The "Ready to merge" hand-off raised at closeout.
     pub ready_handoff_id: Option<String>,
+    /// The Manager stopped the driver. Nothing runs again until it calls
+    /// `spec_loop` start; the loop never starts or resumes by itself.
+    pub halted: bool,
     pub updated_at: i64,
 }

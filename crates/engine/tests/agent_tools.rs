@@ -14264,3 +14264,69 @@ async fn the_plan_fallback_does_not_climb_above_a_project_root() {
     let reply = tool(&rig, &root, "artifact_get_plan", json!({})).await.unwrap();
     assert!(reply["artifactId"].is_null(), "a plan above the project is not the project plan: {reply}");
 }
+
+// ---- spec_loop --------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn spec_loop_is_the_managers_explicit_start_and_never_starts_by_itself() {
+    use crate::spec_orchestrator::{Memory, World, driver_for};
+    use mast_engine::spec_orchestrator::StateStore;
+    let (rig, p) = manager_rig().await;
+    let (_l, manager) = mint_token(&rig, CHAT);
+    // An engine with no driver says so.
+    let err = tool(&rig, &manager, "spec_loop", json!({ "op": "status" })).await.unwrap_err();
+    assert!(err.contains("not available"), "{err}");
+
+    let (store, world) = (Arc::new(Memory::default()), World::new());
+    let gate = Arc::new(tokio::sync::Notify::new());
+    world.with(|w| w.gate = Some(gate.clone()));
+    rig.service.agent_tools().set_spec_loop(driver_for(&store, &world));
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let idle = tool(&rig, &manager, "spec_loop", json!({ "op": "status", "projectId": p.project })).await.unwrap();
+    assert_eq!(idle["running"], false, "{idle}");
+    assert!(idle["stage"].is_null(), "no row until the Manager starts it: {idle}");
+
+    // Only the project's Manager or an admin chat may call it.
+    let (_l, worker) = mint_token(&rig, HAND_CHAT);
+    let err = tool(&rig, &worker, "spec_loop", json!({ "op": "start", "specArtifactId": "spec-artifact" })).await.unwrap_err();
+    assert!(err.contains("only the project's Manager") || err.contains("not available"), "{err}");
+    let (_l, outsider) = mint_token(&rig, OTHER_CHAT);
+    assert!(tool(&rig, &outsider, "spec_loop", json!({ "op": "start", "projectId": p.project, "specArtifactId": "x" })).await.is_err());
+    assert!(store.load(&p.project).unwrap().is_none());
+
+    // start needs the spec the first time, then runs.
+    let err = tool(&rig, &manager, "spec_loop", json!({ "op": "start" })).await.unwrap_err();
+    assert!(err.contains("specArtifactId"), "{err}");
+    let started = tool(&rig, &manager, "spec_loop", json!({ "op": "start", "specArtifactId": "spec-artifact" })).await.unwrap();
+    assert_eq!(started["running"], true, "{started}");
+    let again = tool(&rig, &manager, "spec_loop", json!({ "op": "start" })).await.unwrap();
+    assert_eq!(again["result"], "already running");
+
+    // Stop mid-stage, let the stage finish, and the loop halts at a later stage.
+    let stopping = tool(&rig, &manager, "spec_loop", json!({ "op": "stop" })).await.unwrap();
+    assert_eq!(stopping["result"], "stop requested");
+    gate.notify_one();
+    let mut halted = Value::Null;
+    for _ in 0..400 {
+        halted = tool(&rig, &manager, "spec_loop", json!({ "op": "status" })).await.unwrap();
+        if halted["running"] == false {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert_eq!(halted["halted"], true, "{halted}");
+
+    // Start resumes it and it runs on to the end of what the world allows.
+    world.with(|w| w.gate = None);
+    tool(&rig, &manager, "spec_loop", json!({ "op": "start" })).await.unwrap();
+    let mut last = Value::Null;
+    for _ in 0..400 {
+        last = tool(&rig, &manager, "spec_loop", json!({ "op": "status" })).await.unwrap();
+        if last["running"] == false {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert_eq!(last["halted"], false, "{last}");
+    assert!(last["stage"] == "done" || last["blocked"].is_string(), "{last}");
+}

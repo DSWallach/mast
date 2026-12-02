@@ -329,6 +329,9 @@ impl SpecOrchestrator {
             }
             _ => {}
         }
+        if state.halted {
+            return Ok(Step::Blocked("the loop was stopped; call spec_loop start to resume it".into()));
+        }
         let outcome = self.run_stage(&mut state).await;
         state.updated_at = (self.now_ms)();
         match &outcome {

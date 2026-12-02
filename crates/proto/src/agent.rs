@@ -1327,6 +1327,9 @@ pub mod agent_tools {
         pub const MERGE_QUEUE_ARM: &str = "merge_queue_arm";
         /// Register, update or unregister a project Living Doc and link plan REQ ids.
         pub const LIVING_DOC_REGISTER: &str = "living_doc_register";
+        /// Start, resume, stop or read the project's spec loop (the project's
+        /// Manager or an admin chat). The loop never starts by itself.
+        pub const SPEC_LOOP: &str = "spec_loop";
         /// Create a child under the Chat's item or one of its descendants.
         pub const CREATE_CHILD: &str = "work_outline_create_child";
         /// Attach an external reference to a work item.
@@ -1499,6 +1502,7 @@ pub mod agent_tools {
             WORK_QUEUE_PAUSE,
             MERGE_QUEUE_ARM,
             LIVING_DOC_REGISTER,
+            SPEC_LOOP,
             CREATE_CHILD,
             LINK,
             EXTERNAL_RUN_UPSERT,
@@ -1989,6 +1993,15 @@ pub mod agent_tools {
                 p("projectId", "defaults to your project"),
             ],
             example: r#"{"doc": "docs/mcp.md", "linkedReqIds": ["REQ-2"], "idempotencyKey": "reg-mcp-doc"}"#,
+        },
+        ToolUsage {
+            tool: tools::SPEC_LOOP,
+            required: &[p("op", "start (also resumes), stop or status")],
+            optional: &[
+                p("specArtifactId", "start: the spec artifact (first start only)"),
+                p("projectId", "defaults to your project"),
+            ],
+            example: r#"{"op": "start", "specArtifactId": "<artifact id>"}"#,
         },
         ToolUsage {
             tool: tools::DIRECTIVE_LIST,
