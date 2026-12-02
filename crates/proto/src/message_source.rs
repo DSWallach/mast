@@ -86,7 +86,7 @@ pub fn classify(text: &str) -> (MessageSource, &str) {
                     return (source, body.trim_start());
                 }
             }
-            (None, None) => {}
+            _ => {}
         }
     }
     (MessageSource::Human, text)
